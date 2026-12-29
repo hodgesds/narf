@@ -1678,6 +1678,8 @@ fn get_one(
         (netconf::RTM_GETNETCONF, AF_INET) => netconf4::get(net_ns_id, req, strict, hdr.seq, msg),
         (netconf::RTM_GETNETCONF, AF_INET6) => netconf::get(net_ns_id, req, strict, hdr.seq, msg),
         (netconf::RTM_GETNETCONF, _) => Err(EOPNOTSUPP),
+        (RTM_GETMDB, dump::AF_BRIDGE) => mdb::get(net_ns_id, req, hdr.seq, msg),
+        (RTM_GETMDB, _) => Err(EOPNOTSUPP),
         _ => return None,
     })
 }
@@ -4113,7 +4115,8 @@ fn apply_mutation(
             if !authority.net_admin {
                 return Err(EPERM);
             }
-            dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWMDB)
+            let add = hdr.msg_type == RTM_NEWMDB;
+            mdb::change(authority.net_ns_id, request, add, hdr.flags, msg)
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
@@ -4760,6 +4763,7 @@ pub(crate) mod inet6_link;
 pub mod link_ops;
 #[path = "netlink_route/mcaddr4.rs"]
 pub mod mcaddr4;
+pub(crate) mod mdb;
 mod multipath;
 #[path = "netlink_route/nduseropt.rs"]
 pub(crate) mod nduseropt;

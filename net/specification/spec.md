@@ -1923,7 +1923,7 @@ remain at their authoritative initial value until a driver reports an event.
 Traffic-class dumps report an `mq` root's classes, one a queue;
 bridge-family neighbor dumps report bridge and vxlan forwarding
 tables; multicast-database dumps report a bridge's snooped and
-permanent groups by group address; address-label dumps report the
+permanent groups by group and source; address-label dumps report the
 namespace's label table, seeded with Linux's defaults. The matching
 add/delete requests work. Filters, actions, and nexthop objects do
 not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
@@ -4500,12 +4500,28 @@ for 255 s. While a querier of the family is there, and hosts have had the time t
 it, a frame for a group goes to those ports alone, and one for a group that nobody wants,
 or a report of version 1 or 2, to the routers alone; 224.0.0.0/24 and ff02::1 go
 everywhere, and so does every group without a querier. The answer to a query for a group
-is waited for twice its delay. A message that is not sound is dropped. As in the versions
-that a bridge begins with, sources do not count. `RTM_GETMDB` has the groups of both
-families, with the time that is left, and the ports with routers. LINUX-GAP: a bridge
-asks no queries itself (`IFLA_BR_MCAST_QUERIER` is kept and has no other effect), the
-versions and times cannot be set, `RTNLGRP_MDB` hears nothing, and there is no
-`/sys/class/net/<bridge>/bridge/`.
+is waited for twice its delay. A message that is not sound is dropped. Groups end with
+their port; those that an administrator added stay while it is only disabled.
+
+With `mcast_querier` the bridge asks itself, out of each port that is not blocked and for
+its own device, `mcast_startup_query_count` times at the start and then every
+`mcast_query_interval`, but not while another querier is there (the one with the lowest
+address counts). `mcast_igmp_version` 3 and `mcast_mld_version` 2 make sources count: each
+that a port wants of a group has an entry of its own, a frame goes to the ports that want
+its source, those behind a port are asked before a source or a group ends, and a port with
+`fast_leave` keeps which host wants what (`mcast_eht_hosts_limit`). The times, counts,
+`mcast_router` of the bridge and of a port, `mcast_hash_max`, `mcast_max_groups`,
+`mcast_to_unicast` and `mcast_stats_enabled` (`ip link xstats type bridge`) are in effect
+too. Timers are over within 64 ms after their time. All bridges together hold 65536 groups
+beyond the first 4096 of each.
+
+`RTM_NEWMDB` and `RTM_DELMDB` (`netlink_route::mdb`, `br_mdb_add`, `br_mdb_del`, with
+`NLM_F_BULK` `br_mdb_del_bulk`) change groups with their source, filter mode, source list
+and protocol, `RTM_GETMDB` has one group or all of them with the time that is left and the
+ports with routers, in messages of about 8 KiB, and `RTNLGRP_MDB` hears of every change.
+`/sys/class/net/<bridge>/bridge/` has the files of `br_sysfs_br.c` that the bridge has a
+value for. LINUX-GAP: `mcast_vlan_snooping` cannot be turned on, as a port has one VLAN, and
+`gc_timer`, `no_linklocal_learn`, `vlan_protocol` and `vlan_stats_*` have no file.
 
 ### Bridge ports (`bridge::port`, Linux `br_setport`)
 
@@ -4514,8 +4530,8 @@ port and link messages report all of them (`IFLA_INFO_SLAVE_DATA`,
 `br_port_fill_attrs`). In effect are the state, path cost, priority, `hairpin`,
 `guard`, `root_block`, `fast_leave` (a leave ends the membership of the port at once),
 `learning`, `flood`, `mcast_flood`, `bcast_flood`, `isolated` and `fdb_flush`.
-The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`,
-`mcast_router`, group limits, ...) are -EOPNOTSUPP for another value than their
+`mcast_router`, `mcast_max_groups`, `mcast_eht_hosts_limit` and `mcast_to_unicast` too.
+The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`, ...) are -EOPNOTSUPP for another value than their
 default. Errnos are Linux's: -ERANGE for a cost outside 1..65535, a priority
 above 63 or a short attribute, -EINVAL for no state, -EBUSY for a state while
 STP runs, -ENETDOWN for one of a port that is down. Without `cost` a port's

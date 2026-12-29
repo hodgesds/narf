@@ -71,11 +71,11 @@ pub const IFLA_BRPORT_NEIGH_FORWARD_GRAT: u16 = 45;
 pub(super) const BR_HAIRPIN_MODE: u32 = 1 << 0;
 pub(super) const BR_BPDU_GUARD: u32 = 1 << 1;
 pub(super) const BR_ROOT_BLOCK: u32 = 1 << 2;
-/// Without effect here: a leave always ends the membership at once.
 pub(super) const BR_MULTICAST_FAST_LEAVE: u32 = 1 << 3;
 pub(super) const BR_LEARNING: u32 = 1 << 5;
 pub(super) const BR_FLOOD: u32 = 1 << 6;
 pub(super) const BR_MCAST_FLOOD: u32 = 1 << 11;
+pub(super) const BR_MULTICAST_TO_UNICAST: u32 = 1 << 12;
 pub(super) const BR_BCAST_FLOOD: u32 = 1 << 14;
 pub(super) const BR_ISOLATED: u32 = 1 << 16;
 
@@ -88,29 +88,29 @@ const FLAGS: &[(u16, u32)] = &[
     (IFLA_BRPORT_LEARNING, BR_LEARNING),
     (IFLA_BRPORT_UNICAST_FLOOD, BR_FLOOD),
     (IFLA_BRPORT_MCAST_FLOOD, BR_MCAST_FLOOD),
+    (IFLA_BRPORT_MCAST_TO_UCAST, BR_MULTICAST_TO_UNICAST),
     (IFLA_BRPORT_BCAST_FLOOD, BR_BCAST_FLOOD),
     (IFLA_BRPORT_ISOLATED, BR_ISOLATED),
 ];
 
-/// `MDB_RTR_TYPE_TEMP_QUERY` and `BR_MCAST_DEFAULT_EHT_HOSTS_LIMIT`.
-const MULTICAST_ROUTER: u8 = 1;
-const EHT_HOSTS_LIMIT: u32 = 512;
+/// What `br_setport` changes of the port's `multicast_ctx`, in its order.
+const MULTICAST: [u16; 3] = [
+    IFLA_BRPORT_MULTICAST_ROUTER,
+    IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT,
+    IFLA_BRPORT_MCAST_MAX_GROUPS,
+];
 
 /// The options NARF's bridge does not have, each with Linux's default: that
 /// one can be set, another value is refused.
 const FIXED: &[(u16, u32)] = &[
     (IFLA_BRPORT_PROXYARP, 0),
     (IFLA_BRPORT_PROXYARP_WIFI, 0),
-    (IFLA_BRPORT_MULTICAST_ROUTER, MULTICAST_ROUTER as u32),
-    (IFLA_BRPORT_MCAST_TO_UCAST, 0),
     (IFLA_BRPORT_VLAN_TUNNEL, 0),
     (IFLA_BRPORT_GROUP_FWD_MASK, 0),
     (IFLA_BRPORT_NEIGH_SUPPRESS, 0),
     (IFLA_BRPORT_BACKUP_PORT, 0),
-    (IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT, EHT_HOSTS_LIMIT),
     (IFLA_BRPORT_LOCKED, 0),
     (IFLA_BRPORT_MAB, 0),
-    (IFLA_BRPORT_MCAST_MAX_GROUPS, 0),
     (IFLA_BRPORT_NEIGH_VLAN_SUPPRESS, 0),
     (IFLA_BRPORT_BACKUP_NHID, 0),
     (IFLA_BRPORT_NEIGH_FORWARD_GRAT, 0),
@@ -363,14 +363,22 @@ pub(super) fn slave_changelink(bridge: &str, port: &str, raw: &[u8]) -> Result<(
 /// `br_setport` for device `port`, a port of `bridge`, which it returns.
 pub(super) fn set(bridge: &str, port: &str, tb: &BTreeMap<u16, u32>) -> Result<DevUid, i32> {
     let dev = iface::lookup(port).ok_or(ENODEV)?;
-    let fdb = stp::with(
+    let (fdb, mdb) = stp::with(
         |b| b.name == bridge,
-        |stp| set_port(stp, &dev, tb).map(|()| stp.br.fdb.clone()),
+        |stp| set_port(stp, &dev, tb).map(|()| (stp.br.fdb.clone(), stp.br.mdb.clone())),
     )
     .ok_or(ENODEV)??;
     if tb.contains_key(&IFLA_BRPORT_FLUSH) {
         // `br_fdb_cleanup_by_dst`.
         fdb.retain(|e| e.is_static || e.dst != dev.uid);
+    }
+    let settings = MULTICAST
+        .iter()
+        .filter_map(|kind| Some((*kind, *tb.get(kind)?)));
+    for (kind, value) in settings {
+        let done = mdb.configure_port(dev.uid, kind, value);
+        mdb.settle();
+        done?;
     }
     Ok(dev.uid)
 }
@@ -380,6 +388,7 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
     let dev = iface::lookup(port)?;
     let bridge = bridge_by_name(bridge)?;
     let port = bridge.ports.iter().find(|p| p.uid == dev.uid)?;
+    let multicast = bridge.mdb.port_settings(dev.uid)?;
     let now = stp::now_ms();
     let mut out = Vec::new();
     let put_u8 = |out: &mut Vec<u8>, kind: u16, val: u8| put_attr(out, kind, &[val]);
@@ -405,7 +414,6 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
     for (kind, val) in [
         (IFLA_BRPORT_PROXYARP, 0),
         (IFLA_BRPORT_PROXYARP_WIFI, 0),
-        (IFLA_BRPORT_MCAST_TO_UCAST, 0),
         (
             IFLA_BRPORT_TOPOLOGY_CHANGE_ACK,
             u8::from(port.topology_change_ack),
@@ -419,7 +427,7 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
         (IFLA_BRPORT_MAB, 0),
         (IFLA_BRPORT_NEIGH_VLAN_SUPPRESS, 0),
         (IFLA_BRPORT_NEIGH_FORWARD_GRAT, 0),
-        (IFLA_BRPORT_MULTICAST_ROUTER, MULTICAST_ROUTER),
+        (IFLA_BRPORT_MULTICAST_ROUTER, multicast.router),
     ] {
         put_u8(&mut out, kind, val);
     }
@@ -431,13 +439,10 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
         put_attr(&mut out, kind, &stp::timer_value(timer, now).to_ne_bytes());
     }
     for (kind, val) in [
-        (IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT, EHT_HOSTS_LIMIT),
-        (IFLA_BRPORT_MCAST_EHT_HOSTS_CNT, 0),
-        (
-            IFLA_BRPORT_MCAST_N_GROUPS,
-            bridge.mdb.joined(port.uid, crate::l2_fdb::now_ms()) as u32,
-        ),
-        (IFLA_BRPORT_MCAST_MAX_GROUPS, 0),
+        (IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT, multicast.hosts_max),
+        (IFLA_BRPORT_MCAST_EHT_HOSTS_CNT, multicast.hosts),
+        (IFLA_BRPORT_MCAST_N_GROUPS, multicast.groups),
+        (IFLA_BRPORT_MCAST_MAX_GROUPS, multicast.groups_max),
     ] {
         put_u32(&mut out, kind, val);
     }

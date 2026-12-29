@@ -3,55 +3,129 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Which ports of a bridge want which multicast groups, and behind which of them a router
-//! is: what the bridge overhears of IGMP and Multicast Listener Discovery
-//! (net/bridge/br_multicast.c of v7.4, in the versions that a bridge begins with, 2 of IGMP
-//! and 1 of Multicast Listener Discovery, where sources do not count).
+//! is: what the bridge overhears of IGMP and Multicast Listener Discovery, and what it asks
+//! itself (net/bridge/br_multicast.c, br_multicast_eht.c and br_mdb.c of v7.4).
 //!
 //! A frame for a group goes to the ports that want it and to those with a router, but only
 //! while a querier is there: nobody would tell the bridge of the groups otherwise, and it
-//! sends the frame to every port. All times are in milliseconds of the monotonic clock, and
-//! what has passed its time is as if it were not there.
+//! sends the frame to every port. Where the bridge speaks version 3 of IGMP, or 2 of
+//! Multicast Listener Discovery, the sources that a port wants of a group count too: each
+//! has an entry of its own, a group with a source.
+//!
+//! [`Mdb`] has the lock (`br->multicast_lock`), which is taken after that of the bridges and
+//! held for no device: what is to be sent, and who is to be told, waits until it is free.
+//! All times are in milliseconds of the clock of the bridges' timers.
 
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
-use super::{MCAST_HASH_MAX, MCAST_MEMBERSHIP_INTERVAL_MS};
-use crate::iface::DevUid;
+use super::{stp, Port, BRIDGES};
+use crate::iface::{self, DevUid};
 use crate::pkt::ip_checksum;
 use crate::pkt_ipv6::pseudo_checksum;
-use crate::tcb_map::TcbMap;
 
-/// `multicast_querier_interval`: how long a querier, and a router, counts.
-const QUERIER_INTERVAL_MS: u64 = 255_000;
-/// `multicast_last_member_count`, and that many of `multicast_last_member_interval`.
-const LAST_MEMBER_COUNT: u64 = 2;
-const LAST_MEMBER_MS: u64 = LAST_MEMBER_COUNT * 1000;
+mod hosts;
+mod query;
+mod settings;
+mod state;
+mod stats;
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests;
 
-/// The address of a group, of either family.
+pub(crate) use settings::ATTRIBUTES;
+pub(crate) use state::{
+    Config, Failed, Flush, Mode, BLOCKED, FAST_LEAVE, PERMANENT, SOURCES_MAX, STAR_EXCL,
+};
+use state::{Key, State};
+pub(crate) use stats::{Kind, Way};
+
+/// The groups that all bridges hold together, and how many at most when one of them holds
+/// more than `BR_MULTICAST_DEFAULT_HASH_MAX`: its `mcast_hash_max` alone is no bound on the
+/// memory, where Linux finds none any more.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+const HELD_MAX: usize = 1 << 16;
+
+fn may_hold(held: usize) -> bool {
+    held < settings::HASH_MAX_DEFAULT as usize || HELD.load(Ordering::Relaxed) < HELD_MAX
+}
+
+/// A bridge that held `old` groups holds `new`.
+fn count_held(old: usize, new: usize) {
+    if new > old {
+        HELD.fetch_add(new - old, Ordering::Relaxed);
+    } else if old > new {
+        HELD.fetch_sub(old - new, Ordering::Relaxed);
+    }
+}
+
+/// The address of a group or a source, of either family or of the link layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Address {
     V4([u8; 4]),
     V6([u8; 16]),
+    Mac([u8; 6]),
 }
 
 impl Address {
     /// The 4 or 16 bytes of `raw`.
-    fn of(raw: &[u8]) -> Option<Self> {
+    pub(crate) fn of(raw: &[u8]) -> Option<Self> {
         let v4 = || raw.try_into().map(Self::V4);
         raw.try_into().map(Self::V6).or_else(|_| v4()).ok()
     }
 
-    fn is_any(&self) -> bool {
-        matches!(self, Self::V4([0, 0, 0, 0])) || *self == Self::V6([0; 16])
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::V4(addr) => addr,
+            Self::V6(addr) => addr,
+            Self::Mac(addr) => addr,
+        }
+    }
+
+    pub(crate) fn is_any(&self) -> bool {
+        self.bytes().iter().all(|byte| *byte == 0)
+    }
+
+    /// The address of zeros of the same family.
+    fn zero(&self) -> Self {
+        match self {
+            Self::V4(_) => Self::V4([0; 4]),
+            Self::V6(_) => Self::V6([0; 16]),
+            Self::Mac(_) => Self::Mac([0; 6]),
+        }
+    }
+
+    /// 0 for IPv4, 1 for IPv6.
+    fn family(&self) -> usize {
+        usize::from(matches!(self, Self::V6(_)))
     }
 
     /// Nobody is asked about it: `ipv4_is_local_multicast`, `ipv6_addr_is_ll_all_nodes`.
-    fn is_for_all(&self) -> bool {
+    pub(crate) fn is_for_all(&self) -> bool {
         match self {
             Self::V4(addr) => addr[..3] == [224, 0, 0],
             Self::V6(_) => *self == ALL_NODES,
+            Self::Mac(_) => false,
+        }
+    }
+
+    pub(crate) fn is_multicast(&self) -> bool {
+        match self {
+            Self::V4(addr) => addr[0] & 0xf0 == 224,
+            Self::V6(addr) => addr[0] == 0xff,
+            Self::Mac(addr) => addr[0] & 1 != 0,
+        }
+    }
+
+    /// `br_multicast_new_group_src`: it may be the source of something.
+    fn may_send(&self) -> bool {
+        match self {
+            Self::V4(addr) => addr[0] != 0 && !self.is_multicast(),
+            Self::V6(_) => !self.is_any() && !self.is_multicast(),
+            Self::Mac(_) => false,
         }
     }
 }
@@ -60,76 +134,23 @@ const ALL_HOSTS: Address = Address::V4([224, 0, 0, 1]);
 const ALL_NODES: Address = Address::V6([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 /// Where all PIM routers listen, and where routers make themselves known (RFC 4286).
 const PIM_ROUTERS: Address = Address::V4([224, 0, 0, 13]);
-const ALL_SNOOPERS: Address = Address::V4([224, 0, 0, 106]);
-const ALL_SNOOPERS6: Address = Address::V6([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x6a]);
+const SNOOPERS: [u8; 4] = [224, 0, 0, 106];
+const SNOOPERS6: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x6a];
 
-/// `struct br_ip`: a group in a VLAN, which is 0 where the bridge does not filter by them.
+/// `struct br_ip`: a group in a VLAN, which is 0 where the bridge does not filter by them,
+/// or what one source sends to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Group {
-    pub(crate) addr: Address,
     pub(crate) vid: u16,
+    pub(crate) addr: Address,
+    pub(crate) source: Option<Address>,
 }
 
-/// `struct net_bridge_port_group`: a port that wants a group until `until_ms`, or for good
-/// where an administrator said so (`MDB_PG_FLAGS_PERMANENT`).
-#[derive(Clone, Copy, Debug)]
-struct Member {
-    port: DevUid,
-    until_ms: Option<u64>,
-}
-
-impl Member {
-    fn counts(&self, now_ms: u64) -> bool {
-        self.until_ms.is_none_or(|until_ms| until_ms > now_ms)
+impl Group {
+    /// `br_multicast_is_star_g`: whatever the source is.
+    pub(crate) fn is_star(&self) -> bool {
+        self.source.is_none() && !matches!(self.addr, Address::Mac(_))
     }
-}
-
-/// `struct net_bridge_mdb_entry`: `host_until_ms` is for the bridge device.
-#[derive(Debug, Default)]
-struct Entry {
-    host_until_ms: u64,
-    members: TcbVec<Member>,
-}
-
-impl Entry {
-    fn counts(&self, now_ms: u64) -> bool {
-        self.host_until_ms > now_ms || self.members.iter().any(|m| m.counts(now_ms))
-    }
-
-    /// The time of `port`, or of the bridge device for [`DevUid::NONE`], is over at
-    /// `until_ms`, if not before.
-    fn ends(&mut self, port: DevUid, until_ms: u64) {
-        if port == DevUid::NONE {
-            self.host_until_ms = self.host_until_ms.min(until_ms);
-        }
-        for member in self.members.iter_mut().filter(|m| m.port == port) {
-            member.until_ms = member.until_ms.map(|old| old.min(until_ms));
-        }
-    }
-}
-
-/// `struct bridge_mcast_querier`, `struct bridge_mcast_other_query`: the querier of a
-/// family. It counts once hosts have had the time to answer it.
-#[derive(Clone, Copy, Debug)]
-struct Querier {
-    addr: Option<Address>,
-    since_ms: u64,
-    until_ms: u64,
-}
-
-/// A port, or the bridge device, with a router of each family behind it until then.
-#[derive(Clone, Copy, Debug)]
-struct Router {
-    port: DevUid,
-    until_ms: [u64; 2],
-}
-
-#[derive(Debug)]
-struct State {
-    groups: TcbMap<Group, Entry>,
-    routers: TcbVec<Router>,
-    /// For IPv4 and IPv6.
-    queriers: [Querier; 2],
 }
 
 /// Where a frame comes from.
@@ -137,20 +158,9 @@ struct State {
 pub(super) struct Arrival {
     /// [`DevUid::NONE`] for the bridge device.
     pub(super) port: DevUid,
-    /// `BR_MULTICAST_FAST_LEAVE`: there is one host behind the port.
-    pub(super) fast_leave: bool,
     pub(super) vid: u16,
-}
-
-/// What a frame is, as far as it matters for where it goes.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Found {
-    /// The group that it is for, none for a message about groups.
-    group: Option<Group>,
-    /// 0 for IPv4, 1 for IPv6.
-    family: usize,
-    /// `mrouters_only`: beside those that want it, routers alone get it.
-    routers_only: bool,
+    /// The bridge device has `IFF_ALLMULTI`.
+    pub(super) allmulti: bool,
 }
 
 /// Why a frame goes nowhere.
@@ -158,480 +168,264 @@ pub(super) struct Found {
 pub(super) enum Refused {
     /// A message that is not as it has to be.
     Broken,
-    /// `br_multicast_new_group`: another group is too much.
+    /// `br_multicast_new_group`: another group is too much. Nothing is snooped any more.
     Full,
+    /// The port is in as many groups as it may be, or the memory for them is used up.
+    NoMemory,
 }
 
 /// Where a frame goes that not every port gets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Targets {
     pub(super) ports: Vec<DevUid>,
+    /// Ports with `mcast_to_unicast`, each with a host behind it that gets a frame of its own.
+    pub(super) hosts: Vec<(DevUid, [u8; 6])>,
     /// The bridge device gets it too.
     pub(super) local: bool,
 }
 
-/// A port in a group as a dump shows it, `port` being [`DevUid::NONE`] for the bridge
-/// device, with the time that is left.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What is known of a frame for a group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Snooped {
+    /// The message about groups that it is, where they are counted.
+    pub(super) message: Option<Kind>,
+    /// `None` for every port.
+    pub(super) targets: Option<Targets>,
+}
+
+/// A port in a group as others are shown it, `port` being [`DevUid::NONE`] for the bridge
+/// device, with the time that is left, 0 for one that is not limited.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Shown {
     pub(crate) group: Group,
     pub(crate) port: DevUid,
-    pub(crate) left_ms: Option<u64>,
+    /// `MDB_PG_FLAGS_*`.
+    pub(crate) flags: u8,
+    pub(crate) left_ms: u64,
+    pub(crate) protocol: u8,
+    /// Where sources count, with those that it has.
+    pub(crate) mode: Option<Mode>,
+    pub(crate) sources: TcbVec<(Address, u64)>,
 }
 
-/// `br->mdb_hash_tbl` and the like.
+/// A port with a router behind it: how long that counts for each family with one, and what is
+/// left of the timer that runs longest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RouterPort {
+    pub(crate) port: DevUid,
+    pub(crate) kind: u8,
+    pub(crate) left_ms: [Option<u64>; 2],
+    pub(crate) most_ms: u64,
+}
+
+/// What listeners are told of.
 #[derive(Debug)]
-pub(super) struct Mdb {
-    state: IrqSafeSpinLock<State>,
+pub(crate) enum Event {
+    Group { gone: bool, shown: Shown },
+    Router { gone: bool, port: DevUid },
 }
 
-impl Mdb {
-    pub(super) fn new() -> Self {
-        let querier = Querier {
-            addr: None,
-            since_ms: 0,
-            until_ms: 0,
-        };
-        Self {
-            state: IrqSafeSpinLock::new(State {
-                groups: TcbMap::new(),
-                routers: TcbVec::new(),
-                queriers: [querier; 2],
-            }),
-        }
-    }
-
-    /// `br_multicast_rcv`: look at `frame`, which has no VLAN tag. `None` where it is neither
-    /// IPv4 nor IPv6.
-    pub(super) fn receive(
-        &self,
-        from: &Arrival,
-        frame: &[u8],
-        now_ms: u64,
-    ) -> Result<Option<Found>, Refused> {
-        let Some((head, packet)) = frame.split_at_checked(14) else {
-            return Ok(None);
-        };
-        match [head[12], head[13]] {
-            [0x08, 0x00] => self.receive4(from, packet, now_ms).map(Some),
-            [0x86, 0xdd] => self.receive6(from, packet, now_ms).map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    /// `br_multicast_ipv4_rcv`, `ip_mc_check_igmp`.
-    fn receive4(&self, from: &Arrival, packet: &[u8], now_ms: u64) -> Result<Found, Refused> {
-        let len = |at: usize| {
-            packet
-                .get(at..at + 2)
-                .map(|n| u16::from_be_bytes([n[0], n[1]]))
-        };
-        let header_len = packet
-            .first()
-            .map_or(0, |first| usize::from(first & 0xf) * 4);
-        let total = len(2).map_or(0, usize::from);
-        let whole = packet.get(..total).ok_or(Refused::Broken)?;
-        let (header, body) = whole.split_at_checked(header_len).ok_or(Refused::Broken)?;
-        if header_len < 20 || header[0] >> 4 != 4 || ip_checksum(header) != 0 {
-            return Err(Refused::Broken);
-        }
-        let of = |raw: &[u8]| Address::of(raw).ok_or(Refused::Broken);
-        let (source, to) = (of(&header[12..16])?, of(&header[16..20])?);
-        let is_igmp = header[9] == 2;
-        if is_igmp && (body.len() < 8 || ip_checksum(body) != 0) {
-            return Err(Refused::Broken);
-        }
-        let mut found = Found {
-            group: None,
-            family: 0,
-            routers_only: false,
-        };
-        let kind = if is_igmp { body[0] } else { 0 };
-        match kind {
-            // Reports of versions 1 and 2, which other hosts are not to hear.
-            0x12 | 0x16 => {
-                found.routers_only = true;
-                self.join(from, of(&body[4..8])?, now_ms)?;
-            }
-            0x17 => self.leave(from, of(&body[4..8])?, now_ms),
-            0x22 => self.report(from, 4, body, now_ms)?,
-            0x11 => {
-                let group = of(&body[4..8])?;
-                let is_old = body.len() == 8;
-                if (!is_old && body.len() < 12) || (group.is_any() && to != ALL_HOSTS) {
-                    return Err(Refused::Broken);
-                }
-                let (delay_ms, group) = match (is_old, body[1]) {
-                    // Version 1 asks for every group.
-                    (true, 0) => (10_000, Some(Address::V4([0; 4]))),
-                    (true, code) => (u64::from(code) * 100, Some(group)),
-                    (false, code) => {
-                        let delay_ms = decoded(code.into(), 4) * 100;
-                        (delay_ms, Some(group).filter(|_| body[10..12] == [0, 0]))
-                    }
-                };
-                self.query(from, (source, group), delay_ms, now_ms);
-            }
-            _ => {
-                // PIM version 2, a hello; a router that advertises itself.
-                let is_hello = header[9] == 103 && to == PIM_ROUTERS && body.first() == Some(&0x20);
-                if is_hello || (kind == 0x30 && to == ALL_SNOOPERS) {
-                    self.state.lock().mark_router(from.port, 0, now_ms);
-                }
-                found.routers_only = !to.is_for_all();
-                found.group = Some(Group {
-                    addr: to,
-                    vid: from.vid,
-                });
-            }
-        }
-        Ok(found)
-    }
-
-    /// `br_multicast_ipv6_rcv`, `ipv6_mc_check_mld`.
-    fn receive6(&self, from: &Arrival, packet: &[u8], now_ms: u64) -> Result<Found, Refused> {
-        let (header, rest) = packet.split_at_checked(40).ok_or(Refused::Broken)?;
-        let payload_len = usize::from(u16::from_be_bytes([header[4], header[5]]));
-        let payload = rest
-            .get(..payload_len)
-            .filter(|payload| !payload.is_empty());
-        let payload = payload.ok_or(Refused::Broken)?;
-        if header[0] >> 4 != 6 {
-            return Err(Refused::Broken);
-        }
-        let (mut source, mut to) = ([0; 16], [0; 16]);
-        source.copy_from_slice(&header[8..24]);
-        to.copy_from_slice(&header[24..40]);
-        let addr = Address::V6(to);
-        let data = Found {
-            group: Some(Group {
-                addr,
-                vid: from.vid,
-            }),
-            family: 1,
-            routers_only: addr != ALL_NODES,
-        };
-        // Messages about groups have the Router Alert option.
-        let body = match (header[6], payload) {
-            (0, [next, len, ..]) => {
-                let body = payload.get((usize::from(*len) + 1) * 8..);
-                let body = body.ok_or(Refused::Broken)?;
-                if *next != 58 {
-                    return Ok(data);
-                }
-                body
-            }
-            (0, _) => return Err(Refused::Broken),
-            _ => return Ok(data),
-        };
-        if body.len() < 8 || pseudo_checksum(source, to, 58, body) != 0 {
-            return Err(Refused::Broken);
-        }
-        let message = Found {
-            group: None,
-            family: 1,
-            routers_only: false,
-        };
-        let group = body.get(8..24).and_then(Address::of);
-        match (body[0], group) {
-            (131, Some(group)) => {
-                self.join(from, group, now_ms)?;
-                Ok(Found {
-                    routers_only: true,
-                    ..message
-                })
-            }
-            (132, Some(group)) => {
-                self.leave(from, group, now_ms);
-                Ok(message)
-            }
-            (143, Some(_)) => {
-                self.report(from, 16, body, now_ms)?;
-                Ok(message)
-            }
-            (130, Some(group)) => {
-                let is_old = body.len() == 24;
-                let is_link_local = source[0] == 0xfe && source[1] & 0xc0 == 0x80;
-                if !is_link_local
-                    || (!is_old && body.len() < 28)
-                    || (group.is_any() && addr != ALL_NODES)
-                {
-                    return Err(Refused::Broken);
-                }
-                let code = u16::from_be_bytes([body[4], body[5]]);
-                let (delay_ms, asks) = if is_old {
-                    (u64::from(code), code != 0)
-                } else {
-                    (decoded(code.into(), 12), body[26..28] == [0, 0])
-                };
-                let about = (Address::V6(source), Some(group).filter(|_| asks));
-                self.query(from, about, delay_ms, now_ms);
-                Ok(message)
-            }
-            _ => {
-                if body[0] == 151 && addr == ALL_SNOOPERS6 {
-                    self.state.lock().mark_router(from.port, 1, now_ms);
-                }
-                Ok(data)
-            }
-        }
-    }
-
-    /// `br_ip4_multicast_igmp3_report`, `br_ip6_multicast_mld2_report`: the records of a
-    /// report, with addresses of `size` bytes. The sources do not matter, but for that there
-    /// are some.
-    fn report(&self, from: &Arrival, size: usize, body: &[u8], now_ms: u64) -> Result<(), Refused> {
-        let mut rest = &body[8..];
-        for _ in 0..u16::from_be_bytes([body[6], body[7]]) {
-            let record = rest.split_at_checked(4 + size);
-            let (head, behind) = record.ok_or(Refused::Broken)?;
-            let sources = usize::from(u16::from_be_bytes([head[2], head[3]]));
-            rest = behind.get(sources * size..).ok_or(Refused::Broken)?;
-            let group = Address::of(&head[4..]).ok_or(Refused::Broken)?;
-            match head[0] {
-                // Nothing is wanted any more: IS_INCLUDE, TO_INCLUDE.
-                1 | 3 if sources == 0 => self.leave(from, group, now_ms),
-                1..=6 => self.join(from, group, now_ms)?,
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// `br_ip4_multicast_add_group`, `br_ip6_multicast_add_group`.
-    fn join(&self, from: &Arrival, addr: Address, now_ms: u64) -> Result<(), Refused> {
-        let until_ms = now_ms + MCAST_MEMBERSHIP_INTERVAL_MS;
-        let vid = from.vid;
-        if addr.is_for_all() || self.add(Group { addr, vid }, from.port, Some(until_ms)) {
-            return Ok(());
-        }
-        Err(Refused::Full)
-    }
-
-    /// `port`, or the bridge device for [`DevUid::NONE`], wants `group` until then, or for
-    /// good. `false` when the group is new and the table is full.
-    pub(super) fn add(&self, group: Group, port: DevUid, until_ms: Option<u64>) -> bool {
-        let mut state = self.state.lock();
-        let groups = &mut state.groups;
-        if !groups.contains_key(&group) {
-            if groups.len() >= MCAST_HASH_MAX {
-                return false;
-            }
-            groups.insert(group, Entry::default());
-        }
-        let Some(entry) = groups.get_mut(&group) else {
-            return false;
-        };
-        if port == DevUid::NONE {
-            entry.host_until_ms = until_ms.unwrap_or(u64::MAX);
-            return true;
-        }
-        match entry.members.iter_mut().find(|m| m.port == port) {
-            // What is for good stays so.
-            Some(member) => member.until_ms = member.until_ms.and(until_ms),
-            None => entry.members.push(Member { port, until_ms }),
-        }
-        true
-    }
-
-    /// `br_multicast_leave_group`: one host behind the port does not want `addr` any more.
-    /// Where a querier is there, it asks whether another one does.
-    fn leave(&self, from: &Arrival, addr: Address, now_ms: u64) {
-        let mut state = self.state.lock();
-        let family = usize::from(matches!(addr, Address::V6(_)));
-        let is_asked = state.queriers[family].until_ms > now_ms;
-        let vid = from.vid;
-        let entry = state.groups.get_mut(&Group { addr, vid });
-        let Some(entry) = entry.filter(|_| !addr.is_for_all()) else {
-            return;
-        };
-        if from.fast_leave && from.port != DevUid::NONE {
-            entry.ends(from.port, now_ms);
-        } else if !is_asked {
-            entry.ends(from.port, now_ms + LAST_MEMBER_MS);
-        }
-    }
-
-    /// `br_ip4_multicast_query`, `br_ip6_multicast_query`: `source` asks for `group`, or for
-    /// all of them. Who does not answer within the delay is gone.
-    fn query(
-        &self,
-        from: &Arrival,
-        (source, group): (Address, Option<Address>),
+/// A message about groups, or what else a frame is.
+#[derive(Debug)]
+enum Message<'a> {
+    Data,
+    /// From a router: PIM version 2, a hello, or one that advertises itself.
+    Router,
+    Join(Address),
+    Leave(Address),
+    /// Records with addresses of `size` bytes, behind the first 8 of `body`.
+    Report {
+        size: usize,
+        body: &'a [u8],
+    },
+    /// About one group or any, none where only sources are asked for; `suppress` in the layout
+    /// for sources.
+    Query {
+        group: Option<Address>,
         delay_ms: u64,
-        now_ms: u64,
-    ) {
-        let Some(addr) = group else {
-            return;
-        };
-        let delay_ms = delay_ms.max(1);
-        let mut state = self.state.lock();
-        if addr.is_any() {
-            state.heard_querier(from.port, source, delay_ms, now_ms);
-            return;
-        }
-        let vid = from.vid;
-        if let Some(entry) = state.groups.get_mut(&Group { addr, vid }) {
-            let until_ms = now_ms + delay_ms * LAST_MEMBER_COUNT;
-            entry.host_until_ms = entry.host_until_ms.min(until_ms);
-            for member in entry.members.iter_mut() {
-                member.until_ms = member.until_ms.map(|old| old.min(until_ms));
+        suppress: bool,
+    },
+}
+
+/// A frame as far as it matters for where it goes.
+#[derive(Debug)]
+struct Parsed<'a> {
+    /// 0 for IPv4, 1 for IPv6.
+    family: Option<usize>,
+    source: Address,
+    to: Address,
+    /// `mrouters_only`: beside those that want it, routers alone get it.
+    routers_only: bool,
+    kind: Option<Kind>,
+    message: Message<'a>,
+}
+
+/// `br_multicast_ipv4_rcv`, `ip_mc_check_igmp`.
+fn parse4(packet: &[u8]) -> Result<Parsed<'_>, Refused> {
+    let word = |at: usize| {
+        packet
+            .get(at..at + 2)
+            .map(|n| u16::from_be_bytes([n[0], n[1]]))
+    };
+    let first = packet.first().ok_or(Refused::Broken)?;
+    let header_len = usize::from(first & 0xf) * 4;
+    let total = word(2).map_or(0, usize::from);
+    let whole = packet.get(..total).ok_or(Refused::Broken)?;
+    let (header, body) = whole.split_at_checked(header_len).ok_or(Refused::Broken)?;
+    if header_len < 20 || first >> 4 != 4 || ip_checksum(header) != 0 {
+        return Err(Refused::Broken);
+    }
+    let of = |raw: &[u8]| Address::of(raw).ok_or(Refused::Broken);
+    let (source, to) = (of(&header[12..16])?, of(&header[16..20])?);
+    let is_igmp = header[9] == crate::igmp::PROTOCOL;
+    if is_igmp && (body.len() < 8 || ip_checksum(body) != 0) {
+        return Err(Refused::Broken);
+    }
+    let kind = if is_igmp { body[0] } else { 0 };
+    let message = match kind {
+        0x12 | 0x16 => Message::Join(of(&body[4..8])?),
+        0x17 => Message::Leave(of(&body[4..8])?),
+        0x22 => Message::Report { size: 4, body },
+        0x11 => {
+            let group = of(&body[4..8])?;
+            let is_old = body.len() == 8;
+            if (!is_old && body.len() < 12) || (group.is_any() && to != ALL_HOSTS) {
+                return Err(Refused::Broken);
             }
-        }
-    }
-
-    /// `br_multicast_querier_exists`, `br_multicast_flood`: where a frame goes, `None` for
-    /// every port.
-    pub(super) fn targets(&self, found: &Found, now_ms: u64) -> Option<Targets> {
-        let state = self.state.lock();
-        let family = found.family;
-        let querier = &state.queriers[family];
-        if querier.since_ms > now_ms || querier.until_ms <= now_ms {
-            return None;
-        }
-        let entry = found.group.and_then(|group| state.groups.get(&group));
-        let entry = entry.filter(|entry| entry.counts(now_ms));
-        if entry.is_none() && !found.routers_only {
-            return None;
-        }
-        let mut targets = Targets {
-            ports: Vec::new(),
-            local: entry.is_some_and(|entry| entry.host_until_ms > now_ms),
-        };
-        let members = entry.iter().flat_map(|entry| entry.members.iter());
-        let members = members.filter(|m| m.counts(now_ms)).map(|m| m.port);
-        let routers = state.routers.iter();
-        let routers = routers.filter(|r| r.until_ms[family] > now_ms);
-        for port in members.chain(routers.map(|r| r.port)) {
-            if port == DevUid::NONE {
-                targets.local = true;
-            } else if !targets.ports.contains(&port) {
-                targets.ports.push(port);
-            }
-        }
-        Some(targets)
-    }
-
-    /// `br_multicast_ngroups_get`: how many groups a port is a member of.
-    pub(super) fn joined(&self, port: DevUid, now_ms: u64) -> usize {
-        let state = self.state.lock();
-        let is_in = |m: &Member| m.port == port && m.counts(now_ms);
-        let groups = state.groups.values();
-        groups.filter(|e| e.members.iter().any(is_in)).count()
-    }
-
-    /// Whether `port` was in `group`, and is no more.
-    pub(super) fn remove(&self, group: &Group, port: DevUid) -> bool {
-        let mut state = self.state.lock();
-        let Some(entry) = state.groups.get_mut(group) else {
-            return false;
-        };
-        let had = entry.members.iter().any(|m| m.port == port);
-        entry.members.retain(|m| m.port != port);
-        if entry.members.is_empty() && entry.host_until_ms == 0 {
-            state.groups.remove(group);
-        }
-        had
-    }
-
-    /// `br_multicast_disable_port`: the port is a member of no group any more, and no router
-    /// is behind it.
-    pub(super) fn leave_all(&self, port: DevUid) {
-        let mut state = self.state.lock();
-        state.routers.retain(|router| router.port != port);
-        state.groups.retain(|_, entry| {
-            entry.members.retain(|m| m.port != port);
-            !entry.members.is_empty() || entry.host_until_ms != 0
-        });
-    }
-
-    /// What has passed its time takes no memory any more.
-    pub(super) fn age(&self, now_ms: u64) {
-        let mut state = self.state.lock();
-        let counts = |router: &Router| router.until_ms.iter().any(|until| *until > now_ms);
-        state.routers.retain(counts);
-        state.groups.retain(|_, entry| {
-            entry.members.retain(|m| m.counts(now_ms));
-            entry.counts(now_ms)
-        });
-    }
-
-    /// Every group with those in it.
-    pub(super) fn dump(&self, now_ms: u64) -> Vec<Shown> {
-        let state = self.state.lock();
-        let mut shown = Vec::new();
-        for (group, entry) in state.groups.iter() {
-            let group = *group;
-            if entry.host_until_ms > now_ms {
-                shown.push(Shown {
-                    group,
-                    port: DevUid::NONE,
-                    left_ms: Some(entry.host_until_ms - now_ms),
-                });
-            }
-            let members = entry.members.iter().filter(|m| m.counts(now_ms));
-            shown.extend(members.map(|m| Shown {
+            let code = body[1];
+            let (delay_ms, group) = match (is_old, code) {
+                // Version 1 asks for every group.
+                (true, 0) => (10_000, Some(group.zero())),
+                (true, _) => (u64::from(code) * 100, Some(group)),
+                (false, _) => {
+                    let delay_ms = decoded(code.into(), 4) * 100;
+                    (delay_ms, Some(group).filter(|_| body[10..12] == [0, 0]))
+                }
+            };
+            Message::Query {
                 group,
-                port: m.port,
-                left_ms: m.until_ms.map(|until_ms| until_ms - now_ms),
-            }));
+                delay_ms,
+                suppress: !is_old && body[8] & 0x08 != 0,
+            }
         }
-        shown
-    }
+        0x30 if to == Address::V4(SNOOPERS) => Message::Router,
+        _ if header[9] == 103 && to == PIM_ROUTERS && body.first() == Some(&0x20) => {
+            Message::Router
+        }
+        _ => Message::Data,
+    };
+    let kind = Kind::of(false, body).filter(|_| is_igmp);
+    let routers_only = match message {
+        // Other hosts are not to hear reports of versions 1 and 2.
+        Message::Join(_) => true,
+        _ => kind.is_none() && !to.is_for_all(),
+    };
+    Ok(Parsed {
+        family: Some(0),
+        source,
+        to,
+        routers_only,
+        kind,
+        message,
+    })
+}
 
-    /// The ports with a router behind them, and how long each of IPv4 and IPv6 still counts,
-    /// 0 for none.
-    pub(super) fn routers(&self, now_ms: u64) -> Vec<(DevUid, [u64; 2])> {
-        let state = self.state.lock();
-        let left = |r: &Router| (r.port, r.until_ms.map(|until| until.saturating_sub(now_ms)));
-        let routers = state.routers.iter().map(left);
-        let ports = routers.filter(|(port, left)| *port != DevUid::NONE && *left != [0; 2]);
-        ports.collect()
-    }
-
-    #[cfg(any(test, feature = "kernel-test"))]
-    pub(super) fn len(&self) -> usize {
-        self.state.lock().groups.len()
+/// `ipv6_skip_exthdr` from the Hop-by-Hop header on: what follows the extension headers of
+/// `payload`, and which protocol that is.
+fn skip_headers(payload: &[u8]) -> Result<(u8, &[u8]), Refused> {
+    const NO_NEXT: u8 = 59;
+    let (mut next, mut rest) = (0, payload);
+    loop {
+        let len = match next {
+            NO_NEXT => return Err(Refused::Broken),
+            0 | 43 | 44 | 51 | 60 => {
+                let head = rest.first_chunk::<4>().ok_or(Refused::Broken)?;
+                let blocks = usize::from(head[1]);
+                match next {
+                    // Behind a fragment that is not the first there is no header.
+                    44 if u16::from_be_bytes([head[2], head[3]]) & !7 != 0 => {
+                        return Ok((next, rest));
+                    }
+                    44 => 8,
+                    51 => (blocks + 2) * 4,
+                    _ => (blocks + 1) * 8,
+                }
+            }
+            _ => return Ok((next, rest)),
+        };
+        next = rest[0];
+        rest = rest.get(len..).unwrap_or_default();
     }
 }
 
-impl State {
-    /// `br_ip4_multicast_mark_router`, `br_ip6_multicast_mark_router`.
-    fn mark_router(&mut self, port: DevUid, family: usize, now_ms: u64) {
-        let until_ms = now_ms + QUERIER_INTERVAL_MS;
-        match self.routers.iter_mut().find(|r| r.port == port) {
-            Some(router) => router.until_ms[family] = until_ms,
-            None => {
-                let mut router = Router {
-                    port,
-                    until_ms: [0; 2],
-                };
-                router.until_ms[family] = until_ms;
-                self.routers.push(router);
+/// `br_multicast_ipv6_rcv`, `ipv6_mc_check_mld`.
+fn parse6(packet: &[u8]) -> Result<Parsed<'_>, Refused> {
+    let (header, rest) = packet.split_at_checked(40).ok_or(Refused::Broken)?;
+    let payload_len = usize::from(u16::from_be_bytes([header[4], header[5]]));
+    let payload = rest
+        .get(..payload_len)
+        .filter(|payload| !payload.is_empty());
+    let payload = payload.ok_or(Refused::Broken)?;
+    if header[0] >> 4 != 6 {
+        return Err(Refused::Broken);
+    }
+    let (mut source, mut to) = ([0; 16], [0; 16]);
+    source.copy_from_slice(&header[8..24]);
+    to.copy_from_slice(&header[24..40]);
+    let mut parsed = Parsed {
+        family: Some(1),
+        source: Address::V6(source),
+        to: Address::V6(to),
+        routers_only: Address::V6(to) != ALL_NODES,
+        kind: None,
+        message: Message::Data,
+    };
+    // Messages about groups have the Router Alert option.
+    if header[6] != 0 {
+        return Ok(parsed);
+    }
+    let (next, body) = skip_headers(payload)?;
+    if next != 58 {
+        return Ok(parsed);
+    }
+    if body.len() < 8 || pseudo_checksum(source, to, 58, body) != 0 {
+        return Err(Refused::Broken);
+    }
+    let group = body.get(8..24).and_then(Address::of);
+    parsed.message = match (body[0], group) {
+        (131, Some(group)) => Message::Join(group),
+        (132, Some(group)) => Message::Leave(group),
+        (143, Some(_)) => Message::Report { size: 16, body },
+        (130, Some(group)) => {
+            let is_old = body.len() == 24;
+            let is_link_local = source[0] == 0xfe && source[1] & 0xc0 == 0x80;
+            if !is_link_local
+                || (!is_old && body.len() < 28)
+                || (group.is_any() && parsed.to != ALL_NODES)
+            {
+                return Err(Refused::Broken);
+            }
+            let code = u16::from_be_bytes([body[4], body[5]]);
+            let (delay_ms, asks) = if is_old {
+                (u64::from(code), code != 0)
+            } else {
+                (decoded(code.into(), 12), body[26..28] == [0, 0])
+            };
+            Message::Query {
+                group: Some(group).filter(|_| asks),
+                delay_ms,
+                suppress: !is_old && body[24] & 0x08 != 0,
             }
         }
-    }
-
-    /// `br_ip4_multicast_query_received`, `br_multicast_select_querier`: of several queriers
-    /// the one with the lowest address counts.
-    fn heard_querier(&mut self, port: DevUid, source: Address, delay_ms: u64, now_ms: u64) {
-        let family = usize::from(matches!(source, Address::V6(_)));
-        let querier = &mut self.queriers[family];
-        let is_there = querier.until_ms > now_ms;
-        if is_there
-            && querier
-                .addr
-                .is_some_and(|addr| !addr.is_any() && source > addr)
-        {
-            return;
+        (151, _) if to == SNOOPERS6 => {
+            parsed.message = Message::Router;
+            return Ok(parsed);
         }
-        querier.addr = Some(source);
-        if !is_there {
-            querier.since_ms = now_ms + delay_ms;
-        }
-        querier.until_ms = now_ms + QUERIER_INTERVAL_MS;
-        self.mark_router(port, family, now_ms);
-    }
+        _ => return Ok(parsed),
+    };
+    parsed.kind = Kind::of(true, body);
+    parsed.routers_only = matches!(parsed.message, Message::Join(_));
+    Ok(parsed)
 }
 
 /// `igmpv3_mrt`, `mldv2_mrc`: a number, or one with an exponent of three bits in front of the
@@ -643,4 +437,376 @@ fn decoded(code: u32, bits: u32) -> u64 {
     }
     let mantissa = (code & ((1 << bits) - 1)) | (1 << bits);
     mantissa << (((code >> bits) & 7) + 3)
+}
+
+/// What is left to do once the lock is free.
+#[derive(Debug)]
+struct After {
+    events: TcbVec<Event>,
+    /// A time that the kernel's timer is to run until.
+    deadline: Option<u64>,
+    has_queries: bool,
+}
+
+/// `br->mdb_hash_tbl` and all that belongs to it.
+#[derive(Debug)]
+pub(crate) struct Mdb {
+    /// The number of the bridge.
+    bridge: u64,
+    state: IrqSafeSpinLock<State>,
+    /// The bridge device is in the groups of [`SNOOPERS`].
+    is_snooper: IrqSafeSpinLock<bool>,
+}
+
+impl Mdb {
+    pub(super) fn new(bridge: u64) -> Self {
+        Self {
+            bridge,
+            state: IrqSafeSpinLock::new(State::new()),
+            is_snooper: IrqSafeSpinLock::new(false),
+        }
+    }
+
+    /// `f` with the lock held at the time `now`. What it leaves to do is for [`Self::settle`],
+    /// so that the lock of the bridges may be held.
+    fn now<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let now = stp::now_ms();
+        let mut state = self.state.lock();
+        state.begin(now);
+        f(&mut state)
+    }
+
+    /// `f` with the lock held at the time `now`, and then what it left to do.
+    fn at<R>(&self, now: u64, f: impl FnOnce(&mut State) -> R) -> R {
+        let (result, after) = {
+            let mut state = self.state.lock();
+            state.begin(now);
+            let result = f(&mut state);
+            let deadline = state.end();
+            let after = After {
+                events: core::mem::take(&mut state.events),
+                deadline,
+                has_queries: state.has_queries(),
+            };
+            (result, after)
+        };
+        if let Some(deadline) = after.deadline {
+            stp::arm(deadline);
+        }
+        if after.has_queries {
+            stp::kick();
+        }
+        if !after.events.is_empty() {
+            crate::netlink_route::mdb::notify(self.bridge, &after.events);
+        }
+        result
+    }
+
+    /// Do what is left to do. Not with the lock of the bridges held.
+    pub(super) fn settle(&self) {
+        let snoops = self.at(stp::now_ms(), |state| state.running && state.set.snooping);
+        let changed = core::mem::replace(&mut *self.is_snooper.lock(), snoops) != snoops;
+        if changed {
+            self.follow_snoopers(snoops);
+        }
+    }
+
+    /// `br_multicast_join_snoopers`, `br_multicast_leave_snoopers`: routers make themselves
+    /// known to those that snoop (RFC 4286).
+    fn follow_snoopers(&self, joins: bool) {
+        let bridge = name_of(self.bridge).and_then(|name| iface::lookup(&name));
+        let Some(dev) = bridge else {
+            return;
+        };
+        let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
+        // A device without IPv4 or IPv6 has no groups of it.
+        if joins {
+            let everything = crate::igmp::Mode::Exclude;
+            let _ = crate::igmp::join(net_ns_id, name, &SNOOPERS, everything);
+            let _ = crate::ipv6::mcast::join(net_ns_id, name, &SNOOPERS6, everything);
+        } else {
+            let _ = crate::igmp::leave(net_ns_id, name, &SNOOPERS);
+            let _ = crate::ipv6::mcast::leave(net_ns_id, name, &SNOOPERS6);
+        }
+    }
+
+    /// The bridge is up or not, and has `ports`; those of `disabled` were disabled, and with
+    /// `selected` the states of the others decided anew. The lock of the bridges is held.
+    pub(super) fn sync(&self, up: bool, ports: &[Port], disabled: &[DevUid], selected: bool) {
+        self.now(|state| state.sync(up, ports, disabled, selected));
+    }
+
+    /// Run the timers that are over, and send the queries that wait.
+    pub(super) fn work(&self, name: &str) {
+        self.settle();
+        let queries = self.state.lock().take_queries();
+        if queries.is_empty() {
+            return;
+        }
+        if let Some(dev) = iface::lookup(name) {
+            for query in queries.iter() {
+                query::send(&dev, self, query);
+            }
+        }
+    }
+
+    /// The next time that something is to be done.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn next(&self) -> Option<u64> {
+        self.state.lock().next()
+    }
+
+    /// `br_multicast_select_own_querier`.
+    fn asked_from(&self, source: Address) {
+        self.state.lock().queriers[source.family()].addr = source;
+    }
+
+    /// `br_opt_toggle(br, BROPT_HAS_IPV6_ADDR, has)`.
+    fn has_ipv6(&self, has: bool) {
+        self.state.lock().has_ipv6 = has;
+    }
+
+    /// `br_multicast_count`.
+    pub(super) fn count(&self, port: DevUid, kind: Kind, way: Way) {
+        self.state.lock().count(port, kind, way);
+    }
+
+    /// `br_multicast_get_stats` for a port or, for [`DevUid::NONE`], the bridge device.
+    pub(super) fn stats(&self, port: DevUid) -> Vec<u8> {
+        let state = self.state.lock();
+        let context = state.context(port);
+        context.map_or(&state.counts, |p| &p.counts).bytes()
+    }
+
+    /// `br_multicast_rcv` for a frame for a group, which has no VLAN tag: what it says of
+    /// groups is kept. Then `br_mdb_entry_skb_get` and `br_multicast_querier_exists`: where it
+    /// goes.
+    pub(super) fn snoop(&self, from: &Arrival, frame: &[u8], now: u64) -> Result<Snooped, Refused> {
+        let split = frame.split_at_checked(crate::pkt::ETH_HDR_LEN);
+        let is_on = self.state.lock().set.snooping;
+        let Some((head, packet)) = split.filter(|_| is_on) else {
+            return Ok(Snooped::default());
+        };
+        let (mut to, mut mac) = ([0; 6], [0; 6]);
+        to.copy_from_slice(&head[..6]);
+        mac.copy_from_slice(&head[6..12]);
+        let parsed = match [head[12], head[13]] {
+            [0x08, 0x00] => parse4(packet),
+            [0x86, 0xdd] => parse6(packet),
+            _ => Ok(Parsed {
+                family: None,
+                source: Address::Mac(mac),
+                to: Address::Mac(to),
+                routers_only: false,
+                kind: None,
+                message: Message::Data,
+            }),
+        };
+        let parsed = parsed.inspect_err(|_| {
+            let family = usize::from(head[12] != 0x08);
+            self.state.lock().count_error(from.port, family);
+        })?;
+        let key = |addr| Key {
+            group: Group {
+                vid: from.vid,
+                addr,
+                source: None,
+            },
+            port: from.port,
+            mac,
+        };
+        let mut heard = Ok(());
+        if let Message::Report { size, body } = parsed.message {
+            heard = self.heard_report(&key, &parsed.source, (size, body), now);
+        }
+        self.at(now, |state| {
+            match parsed.message {
+                Message::Join(group) => heard = state.join(&key(group)),
+                Message::Leave(group) => state.leave(&key(group)),
+                Message::Router => state.mark_router(from.port, parsed.source.family()),
+                Message::Query {
+                    group: Some(group),
+                    delay_ms,
+                    suppress,
+                } => {
+                    if group.is_any() {
+                        state.heard_querier(from.port, parsed.source, delay_ms);
+                    } else if !(suppress && state.by_source(&group)) {
+                        state.heard_query(from.port, &key(group).group, delay_ms);
+                    }
+                }
+                _ => {}
+            }
+            let message = parsed.kind.filter(|_| state.set.stats);
+            if let Some(kind) = message {
+                state.count(from.port, kind, Way::Received);
+            }
+            heard?;
+            Ok(Snooped {
+                message,
+                targets: targets(state, from, &parsed),
+            })
+        })
+    }
+
+    /// `br_ip4_multicast_igmp3_report`, `br_ip6_multicast_mld2_report`: each record with the
+    /// lock taken anew.
+    fn heard_report(
+        &self,
+        key: &impl Fn(Address) -> Key,
+        host: &Address,
+        (size, body): (usize, &[u8]),
+        now: u64,
+    ) -> Result<(), Refused> {
+        let mut rest = &body[8..];
+        for _ in 0..u16::from_be_bytes([body[6], body[7]]) {
+            let record = rest.split_at_checked(4 + size);
+            let (head, behind) = record.ok_or(Refused::Broken)?;
+            let len = usize::from(u16::from_be_bytes([head[2], head[3]])) * size;
+            let (sources, behind) = behind.split_at_checked(len).ok_or(Refused::Broken)?;
+            rest = behind;
+            if !matches!(head[0], 1..=6) {
+                continue;
+            }
+            let group = Address::of(&head[4..]).ok_or(Refused::Broken)?;
+            let sources = sources.chunks_exact(size).filter_map(Address::of);
+            let sources: Vec<Address> = sources.collect();
+            self.at(now, |state| {
+                state.record(&key(group), head[0], &sources, host)
+            })?;
+        }
+        Ok(())
+    }
+
+    // ── An administrator, and who asks ──────────────────────────────────
+
+    /// `br_mdb_config_init`: groups are configured only while the bridge is up and snoops.
+    pub(crate) fn is_ready(&self) -> Result<(), Failed> {
+        let state = self.state.lock();
+        if !state.running {
+            return Err((super::EINVAL, "bridge: Bridge device is not running"));
+        }
+        if !state.set.snooping {
+            let why = "bridge: Bridge's multicast processing is disabled";
+            return Err((super::EINVAL, why));
+        }
+        Ok(())
+    }
+
+    /// `__br_mdb_add`.
+    pub(crate) fn configure(&self, config: &Config<'_>) -> Result<(), Failed> {
+        self.at(stp::now_ms(), |state| state.configure(config))
+    }
+
+    /// `__br_mdb_del`: whether `port`, or the bridge device for [`DevUid::NONE`], was in the
+    /// group.
+    pub(crate) fn remove(&self, group: &Group, port: DevUid) -> bool {
+        self.at(stp::now_ms(), |state| state.remove(group, port))
+    }
+
+    /// `br_mdb_flush`.
+    pub(crate) fn flush(&self, flush: &Flush) {
+        self.at(stp::now_ms(), |state| state.flush(flush));
+    }
+
+    /// The next groups behind `after`, each with those in it, a few at a time. Empty at the
+    /// end.
+    pub(crate) fn dump(&self, after: Option<&Group>) -> Vec<Vec<Shown>> {
+        const MOST: usize = 64;
+        self.at(stp::now_ms(), |_| ());
+        self.state.lock().dump(after, MOST)
+    }
+
+    /// `br_mdb_get`.
+    pub(crate) fn get(&self, group: &Group) -> Option<Vec<Shown>> {
+        self.at(stp::now_ms(), |_| ());
+        self.state.lock().get(group)
+    }
+
+    /// `br_rports_fill_info`.
+    pub(crate) fn routers(&self) -> Vec<RouterPort> {
+        self.state.lock().routers()
+    }
+
+    /// `br_multicast_dump_querier_state`: for each family that has a querier its address, the
+    /// port that it is behind, and what is left of its time.
+    pub(super) fn queriers(&self) -> [Option<(Address, DevUid, Option<u64>)>; 2] {
+        let state = self.state.lock();
+        [0, 1].map(|family| {
+            let other = state.other[family];
+            let querier = &state.queriers[family];
+            let left = other.map(|_| state.clock.left(other));
+            let is_there = state.set.snooping && (state.set.querier || other.is_some());
+            is_there.then_some((querier.addr, querier.port, left))
+        })
+    }
+
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn len(&self) -> usize {
+        self.state.lock().len()
+    }
+
+    /// The bridge of a test: up, with `ports`.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn open_for_test(&self, ports: &[Port], now: u64) {
+        self.at(now, |state| state.sync(true, ports, &[], true));
+    }
+}
+
+impl State {
+    fn count(&mut self, port: DevUid, kind: Kind, way: Way) {
+        if !self.set.stats {
+            return;
+        }
+        match self.context_mut(port) {
+            Some(context) => context.counts.add(kind, way),
+            None => self.counts.add(kind, way),
+        }
+    }
+
+    /// `br_multicast_err_count`.
+    fn count_error(&mut self, port: DevUid, family: usize) {
+        if !self.set.stats {
+            return;
+        }
+        match self.context_mut(port) {
+            Some(context) => context.counts.add_error(family),
+            None => self.counts.add_error(family),
+        }
+    }
+}
+
+/// Where a frame goes, `None` for every port.
+fn targets(state: &State, from: &Arrival, parsed: &Parsed<'_>) -> Option<Targets> {
+    let family = parsed.family;
+    if !state.set.snooping || family.is_some_and(|family| !state.has_querier(family)) {
+        return None;
+    }
+    let routers: Vec<DevUid> = state.router_ports(family.unwrap_or(0)).collect();
+    let mut targets = Targets::default();
+    let group = Group {
+        vid: from.vid,
+        addr: parsed.to,
+        source: Some(parsed.source).filter(|_| family.is_some()),
+    };
+    // Messages about groups go to nobody for being in one.
+    let is_data = parsed.kind.is_none();
+    let wanted = is_data.then(|| state.wanted(&group, &routers, &mut targets));
+    if wanted.flatten().is_none() && !parsed.routers_only {
+        return None;
+    }
+    for port in routers {
+        if !targets.ports.contains(&port) {
+            targets.ports.push(port);
+        }
+    }
+    targets.local |= state.is_router(family) || from.allmulti;
+    Some(targets)
+}
+
+/// The name of the bridge with this number.
+pub(crate) fn name_of(id: u64) -> Option<String> {
+    let bridges = BRIDGES.lock();
+    let bridge = bridges.iter().find(|b| b.id == id)?;
+    Some(String::from(bridge.name.as_str()))
 }

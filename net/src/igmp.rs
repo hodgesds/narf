@@ -514,6 +514,12 @@ pub fn is_there(net_ns_id: u64, name: &str) -> bool {
     known || came(net_ns_id, name)
 }
 
+/// `inet_select_addr` for the link of `dev`: its address, else that of another device, or
+/// none.
+pub(crate) fn select_address(net_ns_id: u64, dev: &NetIfaceSnapshot) -> Addr {
+    report::source_of(net_ns_id, dev, true)
+}
+
 /// `____ip_mc_inc_group`: one more in the device `name` wants `group`: from no source in
 /// particular, or in [`Mode::Include`] from those of [`add_sources`]. ENODEV where the
 /// device has no IPv4.
