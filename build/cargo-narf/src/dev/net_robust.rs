@@ -531,7 +531,8 @@ fn bigio_server(mut s: TcpStream, _r: &Report) -> Result<(), String> {
             wait_eof(&mut s)
         }
         3 => {
-            let mut buf = vec![0u8; 100_000];
+            // `inq_len` of the guest: within the first window of its socket.
+            let mut buf = vec![0u8; 50_000];
             rfill(&mut buf, 0, seed);
             io(s.write_all(&buf), "SIOCINQ bytes")?;
             if read_byte(&mut s)? != b'G' {

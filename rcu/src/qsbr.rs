@@ -111,6 +111,12 @@ impl CpuCell {
         self.use_bucket(self.bucket.lock(), f)
     }
 
+    /// [`Self::with_bucket`] while the caller has the bucket of a CPU with a
+    /// lower number.
+    fn with_second_bucket<R>(&self, f: impl FnOnce(&mut DeferBucket) -> R) -> R {
+        self.use_bucket(self.bucket.lock_nested(1), f)
+    }
+
     /// [`Self::with_bucket`], or `None` without having run `f` if the bucket is
     /// locked.
     fn try_with_bucket<R>(&self, f: impl FnOnce(&mut DeferBucket) -> R) -> Option<R> {
@@ -1408,7 +1414,7 @@ pub(super) fn move_callbacks(from: usize, to: usize) {
     // Both locked, the lower one first, so that no entry is in neither.
     let (low, high) = (from.min(to), from.max(to));
     CPUS[low].with_bucket(|low| {
-        CPUS[high].with_bucket(|high| {
+        CPUS[high].with_second_bucket(|high| {
             MIGRATIONS.fetch_add(1, Ordering::SeqCst);
             let (source, target) = if from < to { (low, high) } else { (high, low) };
             target.splice(NEXT, source.take_all());
