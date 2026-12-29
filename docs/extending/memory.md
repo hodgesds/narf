@@ -29,7 +29,7 @@ pub use mempolicy::{ set_active, alloc_frame_policied, Mempolicy, /* MPOL_* */ }
 `memory/src/heap_backend.rs:37`
 
 ```rust
-pub trait HeapBackend: Send + Sync + 'static {
+pub trait HeapBackend: Any + Send + Sync {
     fn name(&self) -> &'static str;                              // required
     unsafe fn alloc(&self, layout: Layout) -> *mut u8;          // required
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);     // required

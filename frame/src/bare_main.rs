@@ -3154,7 +3154,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             // the phase so the bare-metal status
                             // panel transitions out of StartRust.
                             narf_memory::diag::set_phase(narf_memory::diag::BootPhase::HeapUp);
-                            let _ = writeln!(console::Writer, "  heap: slab is live");
+                            let _ = writeln!(
+                                console::Writer,
+                                "  heap: {} is live",
+                                narf_memory::current_heap_backend_name().unwrap_or("no backend")
+                            );
                             // `setup_log_buf`: honour `log_buf_len=` now that
                             // the rings it asks for can be allocated.
                             if let Some(v) = narf_boot::args().value("log_buf_len") {
@@ -4445,7 +4449,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                     narf_memory::heap::promote_to_slab();
                     narf_memory::diag::set_phase(narf_memory::diag::BootPhase::HeapUp);
-                    let _ = writeln!(console::Writer, "  heap: slab is live");
+                    let _ = writeln!(
+                        console::Writer,
+                        "  heap: {} is live",
+                        narf_memory::current_heap_backend_name().unwrap_or("no backend")
+                    );
                     // `setup_log_buf`: honour `log_buf_len=` now that the
                     // rings it asks for can be allocated.
                     if let Some(v) = narf_boot::args().value("log_buf_len") {
