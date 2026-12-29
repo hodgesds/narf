@@ -297,16 +297,16 @@ common_trap:
      * (pks::pkrs_for_trap_entry, which tests pin to this formula):
      * FRAME (key 0) and the TCB key (15) read-write, plus every key
      * the interrupted context could already access; keys it was
-     * denied stay denied. AD bits are the odd bits of PKRS, so a
+     * denied stay denied. AD bits are the even bits of PKRS, so a
      * denied key contributes AD|WD below and an allowed key
      * contributes nothing. An IRQ/fault landing in a domain scope
      * therefore runs its frame-side prologue scoped to that domain
      * instead of all-allow; one landing in FRAME context (saved
      * PKRS 0) is unchanged. IRQ handlers narrow further to their
      * declared domain in dispatch (enter_irq_scope). */
-    and eax, 0xAAAAAAAA                 /* AD bits of the saved rights */
+    and eax, 0x55555555                 /* AD bits of the saved rights */
     mov edx, eax
-    shr edx, 1
+    shl edx, 1
     or eax, edx                        /* denied keys: AD|WD */
     and eax, 0x3FFFFFFC                /* FRAME + TCB keys read-write */
     xor edx, edx
