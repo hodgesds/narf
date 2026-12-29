@@ -1651,7 +1651,11 @@ namespace's objects held, one group at a time.
 address of its own (IFLA_VXLAN_LOCAL6) or of the other end (IFLA_VXLAN_GROUP6) sends and
 receives over IPv6, any other over IPv4. It has no address of the other family, and only
 one over IPv6 has a flow label (`EINVAL`); an entry of its forwarding table with an
-address of the other family is `EAFNOSUPPORT`. The packet around a frame has the
+address of the other family is `EAFNOSUPPORT`. A device that sends to a group, or from a
+link-local address, needs the device to send out of (`EINVAL`), on which IPv6 is not
+disabled (`EPERM`), and two devices of a namespace do not get the frames of one VNI on one
+port over one family (`EEXIST`). The MTU is no more than that of the device below less 50
+bytes, or 70 over IPv6 (`vxlan_config_apply`). The packet around a frame has the
 device's address as its source, or the one that the route gives; the device's TTL, or the
 hop limit of the device below, or 1 for a group; the device's flow label, or that of the
 frame's packet (IFLA_VXLAN_LABEL_POLICY); and the

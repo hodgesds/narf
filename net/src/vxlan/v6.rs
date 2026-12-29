@@ -5,9 +5,9 @@
 
 //! Tunnels over IPv6 (`VXLAN_F_IPV6`).
 
-use super::{active, outer_tos, VxlanDev, DEVS, HEADER_LEN};
+use super::{active, outer_tos, packet_in, VxlanDev, DEVS, HEADER_LEN};
 use crate::ipv6_stack::{send_udp, Udp6TxOpts};
-use crate::pkt::ETH_HDR_LEN;
+use crate::pkt::ETHERTYPE_IPV6;
 
 /// `IPV6_FLOWLABEL_MASK`.
 pub(super) const LABEL_MASK: u32 = 0x000f_ffff;
@@ -44,10 +44,10 @@ pub(super) fn xmit(
         ttl => ttl,
     };
     let frame = &payload[HEADER_LEN..];
-    let label = match frame.get(ETH_HDR_LEN - 2..ETH_HDR_LEN + 4) {
+    let label = match packet_in(frame) {
         _ if !dev.inherits_label => u32::from_be(dev.label),
         // `ip_tunnel_get_flowlabel`.
-        Some(&[0x86, 0xdd, _, high, middle, low]) => u32::from_be_bytes([0, high, middle, low]),
+        (ETHERTYPE_IPV6, &[_, high, middle, low, ..]) => u32::from_be_bytes([0, high, middle, low]),
         _ => 0,
     };
     let own = dev.local6.filter(|ip| *ip != [0; 16]);
@@ -134,7 +134,7 @@ mod kernel_smoke {
         frame
     }
 
-    fn newlink(attrs: &[(u16, &[u8])]) -> Result<String, i32> {
+    fn newlink(name: &str, attrs: &[(u16, &[u8])]) -> Result<String, i32> {
         let mut data = Vec::new();
         put_attr(&mut data, IFLA_VXLAN_ID, &9u32.to_ne_bytes());
         put_attr(&mut data, IFLA_VXLAN_PORT, &PORT.to_be_bytes());
@@ -142,7 +142,7 @@ mod kernel_smoke {
             put_attr(&mut data, *kind, value);
         }
         let req = LinkReq {
-            ifname: Some(DEV),
+            ifname: Some(name),
             net_ns_id: NET,
             ..LinkReq::default()
         };
@@ -184,21 +184,40 @@ mod kernel_smoke {
         }
         let label = 0x0001_2345u32.to_be_bytes();
         let refused = [
-            newlink(&[(IFLA_VXLAN_LABEL, &label)]),
-            newlink(&[
-                (IFLA_VXLAN_GROUP6, &ip(2)),
-                (IFLA_VXLAN_LOCAL, &[10, 0, 0, 1]),
-            ]),
+            newlink(DEV, &[(IFLA_VXLAN_LABEL, &label)]),
+            newlink(
+                DEV,
+                &[
+                    (IFLA_VXLAN_GROUP6, &ip(2)),
+                    (IFLA_VXLAN_LOCAL, &[10, 0, 0, 1]),
+                ],
+            ),
         ];
         if refused != [Err(EINVAL), Err(EINVAL)] {
             return Err("a device has addresses of two families, or a label over IPv4");
         }
-        newlink(&[
-            (IFLA_VXLAN_GROUP6, &ip(2)),
-            (IFLA_VXLAN_LABEL, &label),
-            (IFLA_VXLAN_TOS, &[1]),
-        ])
+        // A group and an address of one link need the device of that link.
+        let mut on_link = [0; 16];
+        on_link[..2].copy_from_slice(&[0xfe, 0x80]);
+        let refused = [
+            newlink(DEV, &[(IFLA_VXLAN_GROUP6, &[0xff; 16])]),
+            newlink(DEV, &[(IFLA_VXLAN_LOCAL6, &on_link)]),
+        ];
+        if refused != [Err(EINVAL), Err(EINVAL)] {
+            return Err("a group has no device to be sent out of");
+        }
+        newlink(
+            DEV,
+            &[
+                (IFLA_VXLAN_GROUP6, &ip(2)),
+                (IFLA_VXLAN_LABEL, &label),
+                (IFLA_VXLAN_TOS, &[1]),
+            ],
+        )
         .map_err(|_| "no device over IPv6")?;
+        if newlink("vx6t2", &[(IFLA_VXLAN_GROUP6, &ip(3))]) != Err(EEXIST) {
+            return Err("two devices are to get the same frames");
+        }
         let inner = frame(TO, 0xbb);
         let sent = around(&inner).ok_or("a frame does not go out over IPv6")?;
         // Traffic class 0xba and the flow label; hop limit of the device below.
@@ -236,15 +255,24 @@ mod kernel_smoke {
             return Err("an entry has an address of the other family");
         }
         let _ = vxlan_dellink(DEV);
-        newlink(&[
-            (IFLA_VXLAN_GROUP6, &ip(2)),
-            (IFLA_VXLAN_LOCAL6, &ip(7)),
-            (IFLA_VXLAN_TTL, &[9]),
-            (IFLA_VXLAN_LABEL_POLICY, &1u32.to_ne_bytes()),
-            (IFLA_VXLAN_UDP_ZERO_CSUM6_TX, &[1]),
-            (IFLA_VXLAN_UDP_ZERO_CSUM6_RX, &[1]),
-        ])
+        iface::try_set_mtu(LOWER, 1400).map_err(|_| "no MTU for the lower device")?;
+        let lower = iface::ifindex_of(LOWER).ok_or("no lower device")?;
+        newlink(
+            DEV,
+            &[
+                (IFLA_VXLAN_GROUP6, &ip(2)),
+                (IFLA_VXLAN_LOCAL6, &ip(7)),
+                (IFLA_VXLAN_LINK, &lower.to_ne_bytes()),
+                (IFLA_VXLAN_TTL, &[9]),
+                (IFLA_VXLAN_LABEL_POLICY, &1u32.to_ne_bytes()),
+                (IFLA_VXLAN_UDP_ZERO_CSUM6_TX, &[1]),
+                (IFLA_VXLAN_UDP_ZERO_CSUM6_RX, &[1]),
+            ],
+        )
         .map_err(|_| "no device without checksums")?;
+        if iface::lookup(DEV).is_none_or(|dev| dev.mtu != 1330) {
+            return Err("the MTU is not what the device below has room for");
+        }
         let sent = around(&inner).ok_or("a frame does not go out without a checksum")?;
         if sent[46..48] != [0, 0] || sent[7] != 9 || sent[8..24] != ip(7) {
             return Err("checksum, hop limit and source are not as they were given");
@@ -253,11 +281,15 @@ mod kernel_smoke {
             return Err("a datagram without a checksum is refused");
         }
         // IFLA_VXLAN_LABEL_POLICY: the flow label of the packet in the frame.
-        let mut inner = frame(TO, 0);
-        inner[12..18].copy_from_slice(&[0x86, 0xdd, 0x60, 0x05, 0x43, 0x21]);
-        let sent = around(&inner).ok_or("an IPv6 packet does not go out")?;
-        if sent[..4] != [0x60, 0x05, 0x43, 0x21] {
-            return Err("the flow label is not that of the packet in the frame");
+        // The second time it is behind a VLAN tag.
+        for at in [12, 16] {
+            let mut inner = frame(TO, 0);
+            inner[12..16].copy_from_slice(&[0x81, 0, 0, 5]);
+            inner[at..at + 6].copy_from_slice(&[0x86, 0xdd, 0x60, 0x05, 0x43, 0x21]);
+            let sent = around(&inner).ok_or("an IPv6 packet does not go out")?;
+            if sent[..4] != [0x60, 0x05, 0x43, 0x21] {
+                return Err("the flow label is not that of the packet in the frame");
+            }
         }
         // The numbers that programs use.
         let numbers = [
@@ -279,6 +311,7 @@ mod kernel_smoke {
         crate::create_network_namespace(NET);
         let result = check();
         let _ = vxlan_dellink(DEV);
+        let _ = vxlan_dellink("vx6t2");
         iface::unregister(LOWER);
         crate::release_network_namespace(NET);
         SENT.lock().clear();
