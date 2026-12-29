@@ -4684,7 +4684,7 @@ fn ghost_write_fault(pages: &mut SharedFilePages, phys: u64) -> bool {
 /// `execve` — does no I/O and waits for nothing (Linux `zap_pte_range` only
 /// transfers the PTE dirty bit to the folio).
 pub(crate) fn release_shared_file_page(phys: u64) -> bool {
-    let IdleOutcome { frames, slot } = {
+    let IdleOutcome { frame, slot } = {
         let mut pages = SHARED_FILE_PAGES.lock();
         let Some(page) = pages.by_phys.get_mut(&phys) else {
             return false;
@@ -4703,7 +4703,7 @@ pub(crate) fn release_shared_file_page(phys: u64) -> bool {
     if let Some(slot) = slot {
         defer_slot(slot);
     }
-    for frame in frames.into_iter().flatten() {
+    if let Some(frame) = frame {
         narf_memory::free_frame(narf_memory::PhysFrame::new(frame));
     }
     true
