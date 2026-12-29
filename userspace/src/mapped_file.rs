@@ -5864,7 +5864,7 @@ mod tests {
         const BASE: u64 = 0x1000;
         const LEN: u64 = 0x3000;
         let map = || {
-            register(WITNESSED, BASE, LEN, 0, Arc::new(LockWitness), None, None);
+            register(WITNESSED, BASE, LEN, 0, Arc::new(LockWitness), None, false);
         };
         let closed = || CLOSED.load(Ordering::Relaxed);
         drop_address_space(WITNESSED);
@@ -6538,7 +6538,7 @@ mod tests {
         drop_address_space(OVERLAP_AS);
         let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
 
-        register(GAP_AS, SOURCE, 0x1000, 0, Arc::clone(&owner), None, None);
+        register(GAP_AS, SOURCE, 0x1000, 0, Arc::clone(&owner), None, false);
         register(
             GAP_AS,
             SOURCE + 0x2000,

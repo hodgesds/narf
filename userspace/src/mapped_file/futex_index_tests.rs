@@ -95,7 +95,7 @@ fn smoke_futex_key_warm_lookup_avoids_owner_locks_and_callbacks() -> TestResult 
     let _spaces = Spaces(&[SPACE]);
     let observed = Arc::new(Observed::default());
     let ops = file(91, &observed);
-    register(SPACE, 0x1000, 0x3000, 0x8000, Arc::clone(&ops), None, None);
+    register(SPACE, 0x1000, 0x3000, 0x8000, Arc::clone(&ops), None, false);
     let calls = observed.identity_calls.load(Ordering::Relaxed);
     if shared_futex_key_at(SPACE, 0x2010) != key(91, 0x9010) {
         return TestResult::Fail("cold shared-futex lookup returned wrong file offset");
@@ -191,7 +191,7 @@ fn smoke_futex_key_invalidated_before_vma_publication() -> TestResult {
     const SPACE: u64 = u64::MAX - 2104;
     let _spaces = Spaces(&[SPACE]);
     let observed = Arc::new(Observed::default());
-    register(SPACE, 0x1000, 0x1000, 0, file(91, &observed), None, None);
+    register(SPACE, 0x1000, 0x1000, 0, file(91, &observed), None, false);
     let _ = shared_futex_key_at(SPACE, 0x1004);
     let mut invalidated = false;
     let result = publish_current_unowned_mapping(
@@ -232,7 +232,7 @@ fn smoke_futex_key_retirement_releases_file_without_grace_period() -> TestResult
     if shard.futex_owners.lookup(SPACE, 0x1004) != Some(None) {
         return TestResult::Fail("published directory did not resolve missing space");
     }
-    register(SPACE, 0x1000, 0x1000, 0, file(0, &observed), None, None);
+    register(SPACE, 0x1000, 0x1000, 0, file(0, &observed), None, false);
     let expected = Some(SharedFutexKey {
         identity: SharedFutexIdentity::Object(0xfeed),
         offset: 4,
