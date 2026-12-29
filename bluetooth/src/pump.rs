@@ -4697,20 +4697,16 @@ impl PumpCore {
         Ok(())
     }
 
-    /// Resolve a refused HCI Disconnect Command Status: no
-    /// Disconnection Complete follows a refusal, so the oldest
-    /// in-flight disconnect completes as FAILED here instead of
-    /// hanging until the link dies another way. A successful
-    /// status is a no-op — the Disconnection Complete is the
-    /// completion. Only a mgmt DISCONNECT that is pending gets a
-    /// Command Complete ([`crate::mgmt::disconnect_complete`]
-    /// ignores anything else, e.g. an UNPAIR-driven disconnect).
+    /// Resolve a refused HCI Disconnect Command Status: no Disconnection
+    /// Complete follows, so the oldest disconnect in flight ends here
+    /// ([`Self::disconnect_failed`]). A successful status is a no-op: the
+    /// Disconnection Complete is the completion.
     fn on_disconnect_command_done(&mut self, opcode: u16, status: u8) {
         if opcode != op::HCI_DISCONNECT || status == 0 {
             return;
         }
-        if let Some(handle) = self.disconnecting.pop_front() {
-            crate::mgmt::disconnect_complete(self.index, handle, crate::mgmt::STATUS_FAILED);
+        if let Some(handle) = self.disconnecting.front().copied() {
+            self.disconnect_failed(handle);
         }
     }
 
@@ -4889,6 +4885,30 @@ impl PumpCore {
         crate::mgmt::auth_failed(self.index, &peer);
         crate::mgmt::pairing_complete(self.index, peer, status);
         Ok(())
+    }
+
+    /// CANCEL_PAIR_DEVICE for an LE peer (Linux `cancel_pair_device`): the
+    /// pairing ends, the keys of the peer go, and so does a link that was made
+    /// for the pairing alone.
+    pub(crate) fn cancel_pairing_of(&mut self, peer: &[u8; 7]) {
+        // That PAIR_DEVICE has completed.
+        if let Some(conn) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.le && c.peer_addr == *peer)
+        {
+            conn.forget_parameters(false);
+        }
+        let _ = self.cancel_pair_call(peer);
+        let _ = self.unpair(peer);
+        let made_for_it = self
+            .connections
+            .iter()
+            .find(|c| c.le && c.peer_addr == *peer && c.is_for_pairing())
+            .map(|c| c.handle);
+        if let Some(handle) = made_for_it {
+            let _ = self.disconnect(handle);
+        }
     }
 
     /// Forget every key of an LE peer, its bond and its IRK, and end a
@@ -5752,83 +5772,11 @@ impl PumpCore {
             code if code == EventCode::DisconnectionComplete as u8 => {
                 if let Some(dc) = DisconnectionComplete::parse(event) {
                     if dc.status != 0 {
-                        // The link is still up (Linux
-                        // `mgmt_disconnect_failed`).
-                        self.disconnect_failed(dc.handle, dc.status);
+                        // Linux `hci_disconnect_sync` with an error.
+                        self.disconnect_failed(dc.handle);
                         return;
                     }
-                    self.release_handle_claims(dc.handle);
-                    // A pending outbound open on this link can never
-                    // complete, and a completed one lost its
-                    // channel (#1532).
-                    self.fail_outbound_for_handle(dc.handle);
-                    // A mgmt-initiated pairing dies with the link:
-                    // complete it as DISCONNECTED before the
-                    // connection (and its session) is dropped
-                    // (issue #815). mgmt ignores it when no
-                    // PAIR_DEVICE started the pairing.
-                    let dropped_peer = self
-                        .connections
-                        .iter()
-                        .find(|c| c.handle == dc.handle)
-                        .and_then(|c| {
-                            if matches!(c.smp, Some(SmpSession::Initiator(_))) {
-                                Some(c.peer_addr)
-                            } else {
-                                None
-                            }
-                        });
-                    // A host-initiated disconnect resolves here
-                    // (issue #1527): drop the in-flight record
-                    // wherever it sits in issue order and complete
-                    // the mgmt DISCONNECT. An UNPAIR-driven disconnect has no
-                    // pending mgmt record and completes nothing.
-                    let disconnecting = self
-                        .disconnecting
-                        .iter()
-                        .position(|h| *h == dc.handle)
-                        .and_then(|i| self.disconnecting.remove(i));
-                    if let Some(conn) = self.connection(dc.handle) {
-                        Self::tell_link_down(self.index, conn, dc.reason);
-                    }
-                    self.forget_link_packets(dc.handle);
-                    self.connections.retain(|c| c.handle != dc.handle);
-                    // A socket that waits on one of the link's channels
-                    // learns that they are gone.
-                    narf_filesystem::bluetooth::publish_bt_channel_event();
-                    // SCO links ride the ACL: a dead ACL takes its
-                    // SCO links with it, and a setup waiting on
-                    // this ACL fails with the disconnect reason.
-                    self.drop_sco_links_for_handle(dc.handle);
-                    if self
-                        .pending_sco
-                        .as_ref()
-                        .is_some_and(|p| p.acl_handle == Some(dc.handle))
-                    {
-                        self.fail_pending_sco_status(dc.reason);
-                    }
-                    self.sysfs_track_disconnect(dc.handle);
-                    if self.central.is_link(dc.handle) {
-                        self.central.note_link_down(dc.handle);
-                    }
-                    if self.classic.connected_handle == Some(dc.handle) {
-                        self.classic.note_disconnected();
-                    }
-                    self.classic_pairing_disconnected(dc.handle);
-                    if let Some(peer) = dropped_peer {
-                        crate::mgmt::pairing_complete(
-                            self.index,
-                            peer,
-                            crate::mgmt::STATUS_DISCONNECTED,
-                        );
-                    }
-                    if disconnecting.is_some() {
-                        crate::mgmt::disconnect_complete(
-                            self.index,
-                            dc.handle,
-                            crate::mgmt::STATUS_SUCCESS,
-                        );
-                    }
+                    self.link_ended(dc.handle, dc.reason);
                 }
             }
             code if code == EventCode::RemoteNameRequestComplete as u8 => {
@@ -6577,7 +6525,9 @@ impl PumpCore {
             } else {
                 crate::mgmt::STATUS_AUTH_FAILED
             };
-            crate::mgmt::pairing_complete(self.index, peer, status);
+            if crate::mgmt::pairing_complete(self.index, peer, status) {
+                self.connections[conn_idx].forget_parameters(false);
+            }
         }
         for out in outcome.outs {
             self.queue_frame(handle, le, &BFrame::new(CID_SMP, out.encode()));
@@ -7827,10 +7777,21 @@ pub(crate) fn call_and_pair(index: usize, peer: [u8; 7], io_cap: u8) -> bool {
     with_pump_core(index, |core| core.call_and_pair(peer, io_cap)).is_ok()
 }
 
-/// Give up what [`call_and_pair`] started. False when the link with `peer`
-/// is up by now, or nothing was started.
-pub(crate) fn cancel_pair_call(index: usize, peer: &[u8; 7]) -> bool {
-    with_pump_core(index, |core| core.cancel_pair_call(peer)) == Ok(true)
+/// mgmt CANCEL_PAIR_DEVICE for an LE peer: see
+/// `PumpCore::cancel_pairing_of`.
+pub(crate) fn cancel_pairing_of(index: usize, peer: &[u8; 7]) {
+    let _ = with_pump_core(index, |core| core.cancel_pairing_of(peer));
+}
+
+/// The peer of the LE link `handle` has been unpaired: its parameters go when
+/// the link does, unless PAIR_DEVICE pairs with it before (Linux
+/// `HCI_CONN_PARAM_REMOVAL_PEND`).
+pub(crate) fn forget_parameters_at_end(index: usize, handle: u16) {
+    let _ = with_core(index, |core| {
+        if let Some(conn) = core.connection_mut(handle) {
+            conn.forget_parameters(true);
+        }
+    });
 }
 
 /// Stop the discovery of controller `index`.

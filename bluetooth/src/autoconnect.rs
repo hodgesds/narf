@@ -250,6 +250,14 @@ pub fn is_known(index: usize, peer: &[u8; 7]) -> bool {
         .is_some_and(|c| c.peers.contains_key(peer))
 }
 
+/// Have a record of `peer`, without an action (Linux `hci_conn_params_add`).
+/// One that is there stays as it is.
+pub fn remember(index: usize, peer: &[u8; 7]) {
+    let mut reg = REGISTRY.lock();
+    let ctrl = reg.entry(index).or_default();
+    let _ = ctrl.peers.entry(*peer).or_default();
+}
+
 /// Set the flags of `peer`, of which there is a record from here on (Linux
 /// `set_device_flags`).
 pub fn set_flags(index: usize, peer: &[u8; 7], flags: u32) {

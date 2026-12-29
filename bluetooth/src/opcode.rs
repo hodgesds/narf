@@ -134,6 +134,8 @@ mod selftest {
 pub const HCI_INQUIRY: u16 = opcode(OGF_LINK_CONTROL, 0x0001);
 pub const HCI_INQUIRY_CANCEL: u16 = opcode(OGF_LINK_CONTROL, 0x0002);
 pub const HCI_CREATE_CONNECTION: u16 = opcode(OGF_LINK_CONTROL, 0x0005);
+/// HCI_Create_Connection_Cancel (§7.1.7): BD_ADDR(6).
+pub const HCI_CREATE_CONNECTION_CANCEL: u16 = opcode(OGF_LINK_CONTROL, 0x0008);
 /// HCI_Remote_Name_Request (§7.1.19). 10-byte parameter:
 /// BD_ADDR (6) + Page_Scan_Repetition_Mode (1) + Reserved (1) +
 /// Clock_Offset (2 LE). Returns Command Status; the name arrives

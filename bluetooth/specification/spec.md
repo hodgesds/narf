@@ -424,11 +424,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Complete with SUCCESS, AUTH_FAILED, DISCONNECTED, CANCELLED,
   NOT_POWERED or the reason that the call failed for;
   CANCEL_PAIR_DEVICE (issue #1528)
-  aborts an in-flight mgmt-started pairing via
-  `pump::smp_cancel_pairing` (Pairing Failed, Unspecified Reason,
-  Vol 3 Part H §3.5.5) and completes the pending PAIR_DEVICE
-  with CANCELLED — a cancel with no pending pairing for that
-  peer is INVALID_PARAMS, as in the kernel.
+  completes the pending PAIR_DEVICE with CANCELLED, ends the pairing
+  (Pairing Failed, Unspecified Reason, Vol 3 Part H §3.5.5), forgets the keys
+  of the peer and ends the link or the page that was made for the pairing
+  alone; a cancel with no pending pairing for that peer is INVALID_PARAMS.
   SET_IO_CAPABILITY stores the
   controller-wide IO capability used by responder pairings and
   Security-Request-triggered initiations. Every Just Works pairing
@@ -457,13 +456,17 @@ identity and complete firmware/protocol enable before generic HCI commands.
   backend); READ_LOCAL_OOB_DATA is NOT_SUPPORTED (no stable local
   SC keypair yet). DISCONNECT (issue #1527, powered-only) is async
   like PAIR_DEVICE — no immediate reply, Command Complete echoing
-  the address when the Disconnection Complete lands (or FAILED
-  when the controller refuses the HCI command). UNPAIR_DEVICE
+  the address when the link has ended. A controller that refuses the HCI
+  command does not keep the link: the host is done with it (Linux
+  `hci_abort_conn_sync`). A peer without a link is DISCONNECTED, and so is a
+  second DISCONNECT once the first has ended the link. UNPAIR_DEVICE
   forgets a peer's link key (BR/EDR), or its bond and IRK (LE,
   `pump::unpair`), ends an LE pairing with it that is under way
   (its PAIR_DEVICE completes AUTH_FAILED), stops auto-connecting
   to it, and with disconnect=1 then disconnects it; a peer with
-  neither key nor pairing is NOT_PAIRED and stays connected.
+  neither key nor pairing is NOT_PAIRED and stays connected. The parameters of
+  a linked peer go when the link ends, unless PAIR_DEVICE has paired with it
+  again.
   SET_ADVERTISING drives the legacy advertising HCI sequence
   (Set Advertising Parameters / Data / Scan Response Data /
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable

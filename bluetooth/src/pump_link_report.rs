@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{BT_SECURITY_LOW, BT_SECURITY_SDP};
 
-use super::{Connection, PumpCore};
+use super::{Connection, OutboundKind, PumpCore, SmpSession};
 use crate::classic;
 use crate::classic_security::mgmt_status_for;
 use crate::gap;
@@ -20,6 +20,9 @@ use crate::hci::Command;
 /// The page scan repetition mode a connected peer is asked its name with
 /// (Linux `hci_remote_features_evt`): R2.
 const NAME_REPETITION_MODE: u8 = 0x02;
+
+/// HCI error 0x1F, Unspecified Error.
+const REASON_UNSPECIFIED: u8 = 0x1f;
 
 /// What userspace knows of a link.
 #[derive(Debug, Default)]
@@ -36,6 +39,11 @@ pub(super) struct LinkReport {
     /// BR/EDR: the length of a new key is being read, after which the
     /// security of the link is reported.
     level_due: bool,
+    /// LE: PAIR_DEVICE alone had the link made (Linux
+    /// `CONN_REASON_PAIR_DEVICE`).
+    for_pairing: bool,
+    /// LE: the peer has been unpaired, and its parameters go with the link.
+    unpaired: bool,
 }
 
 impl LinkReport {
@@ -62,6 +70,21 @@ impl Connection {
     /// Whether userspace has been told of the link.
     pub(super) fn is_told(&self) -> bool {
         self.report.told
+    }
+
+    /// Whether PAIR_DEVICE alone had the link made.
+    pub(super) fn is_for_pairing(&self) -> bool {
+        self.report.for_pairing
+    }
+
+    /// Whether what is known of the peer goes when the link ends.
+    pub(super) fn forget_parameters(&mut self, forget: bool) {
+        self.report.unpaired = forget;
+    }
+
+    /// The LE peer whose parameters go with the link, if they do.
+    fn unwanted_peer(&self) -> Option<[u8; 7]> {
+        (self.le && self.report.unpaired).then_some(self.peer_addr)
     }
 }
 
@@ -204,6 +227,13 @@ impl PumpCore {
             return;
         };
         let (_, io_cap) = self.pair_calls.remove(pos);
+        let sockets = self
+            .outbound
+            .iter()
+            .any(|o| o.peer == *peer && matches!(o.kind, OutboundKind::LeCoc { .. }));
+        if let Some(conn) = self.connection_mut(handle) {
+            conn.report.for_pairing = !sockets;
+        }
         if self.smp_initiate_pairing_with_io(handle, io_cap).is_err() {
             crate::mgmt::pairing_complete(self.index, *peer, crate::mgmt::STATUS_FAILED);
         }
@@ -261,11 +291,86 @@ impl PumpCore {
         }
     }
 
-    /// The controller could not end the link `handle`, which goes on
-    /// (Linux `mgmt_disconnect_failed`).
-    pub(super) fn disconnect_failed(&mut self, handle: u16, status: u8) {
-        self.disconnecting.retain(|h| *h != handle);
-        crate::mgmt::disconnect_complete(self.index, handle, mgmt_status_for(status));
+    /// The controller could not end the link `handle`. The host is done with it
+    /// all the same (Linux `hci_abort_conn_sync`, `hci_conn_failed`).
+    pub(super) fn disconnect_failed(&mut self, handle: u16) {
+        if self.disconnecting.contains(&handle) {
+            self.link_ended(handle, REASON_UNSPECIFIED);
+        }
+    }
+
+    /// The link `handle` has ended with the HCI `reason`: whatever waits for
+    /// it or runs over it ends too.
+    pub(super) fn link_ended(&mut self, handle: u16, reason: u8) {
+        self.release_handle_claims(handle);
+        // A pending outbound open on this link can never
+        // complete, and a completed one lost its
+        // channel (#1532).
+        self.fail_outbound_for_handle(handle);
+        // A mgmt-initiated pairing dies with the link:
+        // complete it as DISCONNECTED before the
+        // connection (and its session) is dropped
+        // (issue #815). mgmt ignores it when no
+        // PAIR_DEVICE started the pairing.
+        let dropped_peer = self
+            .connections
+            .iter()
+            .find(|c| c.handle == handle)
+            .and_then(|c| {
+                if matches!(c.smp, Some(SmpSession::Initiator(_))) {
+                    Some(c.peer_addr)
+                } else {
+                    None
+                }
+            });
+        // A host-initiated disconnect resolves here
+        // (issue #1527): drop the in-flight record
+        // wherever it sits in issue order and complete
+        // the mgmt DISCONNECT. An UNPAIR-driven disconnect has no
+        // pending mgmt record and completes nothing.
+        let disconnecting = self
+            .disconnecting
+            .iter()
+            .position(|h| *h == handle)
+            .and_then(|i| self.disconnecting.remove(i));
+        let mut unwanted = None;
+        if let Some(conn) = self.connection(handle) {
+            Self::tell_link_down(self.index, conn, reason);
+            unwanted = conn.unwanted_peer();
+        }
+        self.forget_link_packets(handle);
+        self.connections.retain(|c| c.handle != handle);
+        // A socket that waits on one of the link's channels
+        // learns that they are gone.
+        narf_filesystem::bluetooth::publish_bt_channel_event();
+        // SCO links ride the ACL: a dead ACL takes its
+        // SCO links with it, and a setup waiting on
+        // this ACL fails with the disconnect reason.
+        self.drop_sco_links_for_handle(handle);
+        if self
+            .pending_sco
+            .as_ref()
+            .is_some_and(|p| p.acl_handle == Some(handle))
+        {
+            self.fail_pending_sco_status(reason);
+        }
+        self.sysfs_track_disconnect(handle);
+        if self.central.is_link(handle) {
+            self.central.note_link_down(handle);
+        }
+        if self.classic.connected_handle == Some(handle) {
+            self.classic.note_disconnected();
+        }
+        self.classic_pairing_disconnected(handle);
+        if let Some(peer) = dropped_peer {
+            crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_DISCONNECTED);
+        }
+        if disconnecting.is_some() {
+            crate::mgmt::disconnect_complete(self.index, handle);
+        }
+        if let Some(peer) = unwanted {
+            crate::autoconnect::forget_peer(self.index, &peer);
+        }
     }
 
     /// The link `conn` has ended with the HCI `reason`: tell userspace if it

@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
 
-use super::{with_core, PumpCore, STATUS_KEY_MISSING};
+use super::{with_core, OutboundKind, OutboundState, PumpCore, STATUS_KEY_MISSING};
 use crate::classic::{self, ClassicPhase};
 use crate::classic_security::{
     self as sec, ConfirmAnswer, IoCapAnswer, LinkKey, Pairing, UserWait,
@@ -668,24 +668,43 @@ impl PumpCore {
 
     /// Cancel the PAIR_DEVICE pairing with `bd` (Linux
     /// `cancel_pair_device`): the pairing stops being owned by mgmt,
-    /// and a link that was paged only for it is taken down. False
-    /// when no PAIR_DEVICE pairing with `bd` was running.
+    /// and a link that was paged only for it is taken down, or its page
+    /// called off. False when no PAIR_DEVICE pairing with `bd` was running.
     pub fn classic_cancel_pair(&mut self, bd: [u8; 6]) -> bool {
-        let Some(p) = self.pairing_mut(&bd) else {
+        let Some(p) = self.pairing_mut(&bd).filter(|p| p.mgmt_pair) else {
             return false;
         };
-        if !p.mgmt_pair {
-            return false;
-        }
         p.mgmt_pair = false;
         p.encrypt_pending = false;
         p.waiting = None;
-        if p.paged_for_pair {
-            if let Some(handle) = p.handle {
+        let (paged, handle) = (p.paged_for_pair, p.handle);
+        match handle {
+            _ if !paged => {}
+            Some(handle) => {
                 let _ = self.disconnect(handle);
             }
+            None => self.stop_page(bd),
         }
         true
+    }
+
+    /// Call off the page of `bd`, unless a socket waits for the link too
+    /// (Linux `hci_connect_cancel_sync`). The controller then reports a
+    /// connection that failed.
+    fn stop_page(&mut self, bd: [u8; 6]) {
+        let wanted = self.outbound.iter().any(|o| {
+            o.peer[1..] == bd
+                && o.state == OutboundState::AclPending
+                && !matches!(o.kind, OutboundKind::LeCoc { .. })
+        });
+        if wanted {
+            return;
+        }
+        if self.pending_page.as_ref().is_some_and(|p| p.bd_addr == bd) {
+            self.pending_page = None;
+        } else if self.classic.phase == ClassicPhase::Paging {
+            let _ = self.send_command(op::HCI_CREATE_CONNECTION_CANCEL, &bd);
+        }
     }
 
     /// Whether the PIN that `bd` waits for must have 16 digits, because

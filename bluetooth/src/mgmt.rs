@@ -248,7 +248,7 @@ static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BT
 /// same peer key shape as [`PENDING_PAIR`]. Linux keeps this as
 /// the hdev blocked list and refuses connections from it; the
 /// Enforcement: the LE auto-connect engine skips blocked peers,
-/// PAIR_DEVICE refuses them, BLOCK_DEVICE drops a live link to
+/// a PAIR_DEVICE for one waits, BLOCK_DEVICE drops a live link to
 /// the peer, and the pump disconnects a blocked peer whose link
 /// completes anyway (inbound or paged).
 static BLOCKED: IrqSafeSpinLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
@@ -382,24 +382,21 @@ pub(crate) fn remote_oob(index: u16, peer: &[u8; 7]) -> Option<crate::smp::OobDa
         .and_then(|m| m.get(peer).copied())
 }
 
-/// A DISCONNECT that has not been answered: what it named and who sent it.
+/// A DISCONNECT that waits for its link to end.
 struct PendingDisconnect {
+    index: u16,
+    handle: u16,
+    /// The mgmt addr_info that it named, for the Command Complete.
     addr_info: [u8; 7],
+    /// Who has sent it.
     from: MgmtSocket,
 }
 
-/// Disconnects started by mgmt DISCONNECT and still awaiting
-/// their async completion: (index, handle) → the mgmt addr_info
-/// (`bd_addr` + type) to echo in the Command Complete (issue
-/// #1527), and the socket that gets it. The pump clears an entry (and publishes the Command
-/// Complete) when the Disconnection Complete lands, or when the
-/// HCI Disconnect is refused by Command Status; direct
-/// `pump::disconnect` calls (e.g. UNPAIR_DEVICE disconnect=1)
-/// never create one. At most one disconnect is pending per
-/// controller — a second DISCONNECT while one is pending is BUSY
-/// (Linux `pending_find(MGMT_OP_DISCONNECT, hdev)`).
-static PENDING_DISCONNECT: IrqSafeSpinLock<BTreeMap<(u16, u16), PendingDisconnect>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// Every DISCONNECT that has not been answered, in the order they came (issue
+/// #1527). [`disconnect_complete`] answers those for one link;
+/// `pump::disconnect` alone, as UNPAIR_DEVICE calls it, adds none.
+static PENDING_DISCONNECT: IrqSafeSpinLock<Vec<PendingDisconnect>> =
+    IrqSafeSpinLock::new(Vec::new());
 
 /// Controllers whose local name / Class of Device userspace set via
 /// mgmt (SET_LOCAL_NAME / SET_DEV_CLASS). Power-on re-writes those
@@ -1262,72 +1259,46 @@ fn connection_handle(index: u16, peer: &[u8; 7], le: bool) -> Option<u16> {
     })
 }
 
-/// DISCONNECT (0x0014): `addr (6) + type (1)`. Powered-only;
-/// the reply echoes the address (BlueZ mgmt-api.txt,
-/// "Disconnect Command"; Linux `disconnect()` in
-/// net/bluetooth/mgmt.c). The reply is a Command Complete on
-/// success *or* failure: synchronous failures (bad type, not
-/// powered, a disconnect already pending, not connected) are
-/// Command Completes carrying the error status and echoing the
-/// address. The success path is async like PAIR_DEVICE: no
-/// reply now; the pump issues HCI Disconnect (reason Remote
-/// User Terminated Connection 0x13) and [`disconnect_complete`]
-/// publishes the Command Complete when the Disconnection
-/// Complete lands (or FAILED when the controller refuses the
-/// HCI command). A second DISCONNECT while one is pending on
-/// the controller is BUSY.
+/// DISCONNECT (0x0014, Linux `disconnect`): `addr (6) + type (1)`, echoed in
+/// every answer. A type past LE random is INVALID_PARAMS, an unpowered
+/// controller NOT_POWERED, and a peer without a link DISCONNECTED. Otherwise
+/// the link ends with reason Remote User Terminated Connection, and
+/// [`disconnect_complete`] answers when it has. A second DISCONNECT for the
+/// same peer waits for that too.
 fn disconnect_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<Vec<u8>> {
     if (index as usize) >= controller::controller_count() {
         return alloc::vec![cmd_status(index, OP_DISCONNECT, STATUS_INVALID_INDEX)];
     }
-    if params.len() < 7 {
+    let Some(&addr_info) = params.first_chunk::<7>() else {
         return alloc::vec![cmd_status(index, OP_DISCONNECT, STATUS_INVALID_PARAMS)];
-    }
-    let mut addr_info = [0u8; 7];
-    addr_info[..6].copy_from_slice(&params[..6]);
-    addr_info[6] = params[6];
+    };
     let echo = |status: u8| alloc::vec![cmd_complete(index, OP_DISCONNECT, status, &addr_info)];
-    let addr_type = params[6];
-    if addr_type != ADDR_BREDR && addr_type != ADDR_LE_PUBLIC && addr_type != ADDR_LE_RANDOM {
+    let addr_type = addr_info[6];
+    if addr_type > ADDR_LE_RANDOM {
         return echo(STATUS_INVALID_PARAMS);
     }
     if current_settings(index) & SETTING_POWERED == 0 {
         return echo(STATUS_NOT_POWERED);
     }
-    if PENDING_DISCONNECT
-        .lock()
-        .keys()
-        .any(|(idx, _)| *idx == index)
-    {
-        return echo(STATUS_BUSY);
-    }
-    let is_le = addr_type != ADDR_BREDR;
-    let mut peer = [0u8; 7];
-    peer[0] = match addr_type {
-        ADDR_LE_PUBLIC => 0,
-        ADDR_LE_RANDOM => 1,
-        _ => 0,
+    let peer = le_peer_key(addr_type, &addr_info[..6]);
+    let Some(handle) = connection_handle(index, &peer, addr_type != ADDR_BREDR) else {
+        return echo(STATUS_DISCONNECTED);
     };
-    peer[1..7].copy_from_slice(&params[..6]);
-    let Some(handle) = connection_handle(index, &peer, is_le) else {
-        return echo(STATUS_NOT_CONNECTED);
-    };
+    use crate::pump::DisconnectError;
     match crate::pump::disconnect(index as usize, handle) {
-        Some(Ok(())) => {
-            PENDING_DISCONNECT
-                .lock()
-                .insert((index, handle), PendingDisconnect { addr_info, from });
+        Some(Ok(()) | Err(DisconnectError::AlreadyDisconnecting)) => {
+            PENDING_DISCONNECT.lock().push(PendingDisconnect {
+                index,
+                handle,
+                addr_info,
+                from,
+            });
             Vec::new()
         }
-        Some(Err(crate::pump::DisconnectError::UnknownHandle)) => {
-            // Raced: the connection dropped between the lookup
-            // and the disconnect.
-            echo(STATUS_NOT_CONNECTED)
-        }
-        Some(Err(crate::pump::DisconnectError::AlreadyDisconnecting)) => echo(STATUS_BUSY),
-        // No pump, or the core is owned by a pump step right
-        // now: the disconnect could not be issued.
-        Some(Err(crate::pump::DisconnectError::Transport)) | None => echo(STATUS_FAILED),
+        // The link has gone since it was looked up.
+        Some(Err(DisconnectError::UnknownHandle)) => echo(STATUS_DISCONNECTED),
+        // The disconnect could not be issued.
+        Some(Err(DisconnectError::Transport)) | None => echo(STATUS_FAILED),
     }
 }
 
@@ -1367,24 +1338,16 @@ fn pair_device_start(index: u16, from: MgmtSocket, params: &[u8]) -> Result<(), 
     }
     // An LE peer that is known here goes by its identity (Linux
     // `hci_bdaddr_is_paired`, `hci_connect_le`).
-    let mut peer = le_peer_key(addr_type, &params[..6]);
-    let mut blocked_key = peer;
-    if addr_type != ADDR_BREDR {
-        peer = identity::resolve(index, &peer);
-        blocked_key = peer;
-        blocked_key[0] += ADDR_LE_PUBLIC;
-    }
-    // BLOCK_DEVICE enforcement: no link comes up with a blocked peer, so
-    // there is none to pair.
-    if is_blocked(index, &blocked_key) {
-        return Err(STATUS_REJECTED);
-    }
     if addr_type == ADDR_BREDR {
         return pair_device_bredr(index, from, params, io_cap);
     }
+    let peer = identity::resolve(index, &le_peer_key(addr_type, &params[..6]));
     if crate::pump::has_bond(index as usize, &peer).ok_or(STATUS_FAILED)? {
         return Err(STATUS_ALREADY_PAIRED);
     }
+    // The device is remembered for later connections, whatever becomes of
+    // the pairing.
+    crate::autoconnect::remember(index as usize, &peer);
     if current_settings(index) & SETTING_LE == 0 {
         return Err(STATUS_REJECTED);
     }
@@ -1458,91 +1421,42 @@ fn pair_device_bredr(index: u16, from: MgmtSocket, params: &[u8], io_cap: u8) ->
     Err(status)
 }
 
-/// CANCEL_PAIR_DEVICE (0x001a): `addr (6) + type (1)` (BlueZ
-/// `doc/mgmt-api.txt`; kernel `cancel_pair_device` in
-/// `net/bluetooth/mgmt.c`). Powered-only. The address must match
-/// a pending PAIR_DEVICE — no pending pairing, or a different
-/// peer, is INVALID_PARAMS (Command Status), exactly as the
-/// kernel answers when `pending_find(MGMT_OP_PAIR_DEVICE)`
-/// comes up empty or the address mismatches. A BR/EDR match stops
-/// the pairing in the pump (taking down a link that was paged only
-/// for it) and completes it CANCELLED. On an LE match the
-/// pump aborts the SMP session (Pairing Failed, Unspecified
-/// Reason, Vol 3 Part H §3.5.5), the pending PAIR_DEVICE
-/// completes with CANCELLED (0x10) on the mgmt event sink, and
-/// this command completes with SUCCESS echoing the addr_info.
+/// CANCEL_PAIR_DEVICE (0x001a, Linux `cancel_pair_device`): `addr (6) + type
+/// (1)`. NOT_POWERED while the controller is off, INVALID_PARAMS unless a
+/// PAIR_DEVICE for the address is pending, both as a Command Status. The
+/// PAIR_DEVICE completes with CANCELLED. The pairing ends, the keys of the peer
+/// go, and so does its link if it was made for the pairing alone.
 fn cancel_pair_device(index: u16, params: &[u8]) -> Vec<u8> {
+    let opcode = OP_CANCEL_PAIR_DEVICE;
     if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_INDEX);
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
-    if params.len() < 7 {
-        return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
-    }
-    let addr_type = params[6];
-    if addr_type != ADDR_BREDR && addr_type != ADDR_LE_PUBLIC && addr_type != ADDR_LE_RANDOM {
-        return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
-    }
+    let Some(&addr_info) = params.first_chunk::<7>() else {
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+    };
     if current_settings(index) & SETTING_POWERED == 0 {
-        return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_NOT_POWERED);
+        return cmd_status(index, opcode, STATUS_NOT_POWERED);
     }
-    if addr_type == ADDR_BREDR {
-        let mut bd = [0u8; 6];
-        bd.copy_from_slice(&params[..6]);
-        if !PENDING_PAIR_BREDR.lock().contains_key(&(index, bd)) {
-            return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
-        }
-        let _ = crate::pump::classic_cancel_pair(index as usize, bd);
-        bredr_pairing_complete(index as usize, bd, STATUS_CANCELLED);
-        return cmd_complete(
-            index,
-            OP_CANCEL_PAIR_DEVICE,
-            STATUS_SUCCESS,
-            &bredr_addr(&bd),
-        );
-    }
-    let mut peer = [0u8; 7];
-    peer[0] = match addr_type {
-        ADDR_LE_PUBLIC => 0,
-        _ => 1,
-    };
-    peer[1..7].copy_from_slice(&params[..6]);
-    // The kernel gate: cancel only matches a *pending
-    // PAIR_DEVICE*. A responder pairing or a direct
-    // `pump::smp_initiate_pairing` call never creates one, so
-    // cancelling those is INVALID_PARAMS — and the session is
-    // left alone, not aborted behind userspace's back.
-    if !PENDING_PAIR.lock().contains_key(&(index, peer)) {
-        return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
-    }
-    if crate::pump::cancel_pair_call(index as usize, &peer) {
+    let mut bd = [0u8; 6];
+    bd.copy_from_slice(&addr_info[..6]);
+    let peer = identity::resolve(index, &le_peer_key(addr_info[6], &bd));
+    // Whichever type the address was given with.
+    let le = PENDING_PAIR
+        .lock()
+        .keys()
+        .find(|(i, p)| *i == index && (p[1..] == bd || *p == peer))
+        .map(|(_, p)| *p);
+    if let Some(peer) = le {
         pairing_complete(index as usize, peer, STATUS_CANCELLED);
-        return cmd_complete(index, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS, &params[..7]);
+        crate::pump::cancel_pairing_of(index as usize, &peer);
+    } else if PENDING_PAIR_BREDR.lock().contains_key(&(index, bd)) {
+        bredr_pairing_complete(index as usize, bd, STATUS_CANCELLED);
+        forget_link_key(index, &bd);
+        let _ = crate::pump::classic_cancel_pair(index as usize, bd);
+    } else {
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
-    // Resolve the live connection for the peer. A disconnect
-    // already completed the pending pairing as DISCONNECTED and dropped the entry, so
-    // a missing connection here is unreachable in practice; the
-    // NOT_CONNECTED is defensive, mirroring PAIR_DEVICE.
-    let Some(handle) = connection_handle(index, &peer, true) else {
-        return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_NOT_CONNECTED);
-    };
-    match crate::pump::smp_cancel_pairing(index as usize, handle) {
-        Some(Ok(())) => {
-            let mut data = Vec::with_capacity(7);
-            data.extend_from_slice(&params[..6]);
-            data.push(addr_type);
-            cmd_complete(index, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS, &data)
-        }
-        // Raced: the session ended between the pending-entry
-        // check and the cancel, and its terminal path already
-        // completed the pairing — nothing left to cancel.
-        Some(Err(crate::pump::SmpCancelError::NotPairing)) => {
-            cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS)
-        }
-        Some(Err(crate::pump::SmpCancelError::UnknownHandle)) => {
-            cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_NOT_CONNECTED)
-        }
-        None => cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_FAILED),
-    }
+    cmd_complete(index, opcode, STATUS_SUCCESS, &addr_info)
 }
 
 /// UNPAIR_DEVICE (0x001b): `addr (6) + type (1) + disconnect (1)`
@@ -1592,8 +1506,10 @@ fn unpair_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     let handle = connection_handle(index, &peer, is_le);
     if is_le {
         let _ = crate::autoconnect::remove(index as usize, &peer);
-        if handle.is_none() {
-            crate::autoconnect::forget_peer(index as usize, &peer);
+        match handle {
+            // They stay while the link does, in case the two pair again.
+            Some(handle) => crate::pump::forget_parameters_at_end(index as usize, handle),
+            None => crate::autoconnect::forget_peer(index as usize, &peer),
         }
     }
     // The keys are gone whatever comes of the link (Linux
@@ -3803,19 +3719,25 @@ fn device_flags_changed(index: u16, from: MgmtSocket, addr: &[u8; 7], flags: u32
     publish_but(from, &event);
 }
 
-/// Complete a mgmt-initiated disconnect: called by the pump
-/// when the Disconnection Complete for a disconnecting handle
-/// lands, or when the HCI Disconnect is refused by Command
-/// Status. Only a disconnect DISCONNECT started (an entry in
-/// PENDING_DISCONNECT) gets a Command Complete — direct
-/// `pump::disconnect` calls (e.g. UNPAIR_DEVICE disconnect=1)
-/// do not. `status` is SUCCESS when the link came down, FAILED
-/// when the controller refused the disconnect.
-pub fn disconnect_complete(index: usize, handle: u16, status: u8) {
-    let ended = PENDING_DISCONNECT.lock().remove(&(index as u16, handle));
-    if let Some(PendingDisconnect { addr_info, from }) = ended {
-        let reply = cmd_complete(index as u16, OP_DISCONNECT, status, &addr_info);
-        answer(from, &reply);
+/// The link `handle` that this side has disconnected is gone: answer each
+/// DISCONNECT that waits for that. The first has ended the link, whatever the
+/// controller said of it, and has SUCCESS; the others come too late and have
+/// DISCONNECTED (Linux `disconnect_sync`).
+pub fn disconnect_complete(index: usize, handle: u16) {
+    let ended = |d: &PendingDisconnect| usize::from(d.index) == index && d.handle == handle;
+    let waiting: Vec<PendingDisconnect> = {
+        let mut pending = PENDING_DISCONNECT.lock();
+        let (done, rest) = core::mem::take(&mut *pending).into_iter().partition(ended);
+        *pending = rest;
+        done
+    };
+    let mut status = STATUS_SUCCESS;
+    for d in waiting {
+        answer(
+            d.from,
+            &cmd_complete(d.index, OP_DISCONNECT, status, &d.addr_info),
+        );
+        status = STATUS_DISCONNECTED;
     }
 }
 
@@ -3827,12 +3749,15 @@ pub fn disconnect_complete(index: usize, handle: u16, status: u8) {
 /// SMP failure, DISCONNECTED when the link died mid-pairing, and
 /// CANCELLED when userspace cancelled it via CANCEL_PAIR_DEVICE
 /// (issue #1528).
-pub fn pairing_complete(index: usize, peer: [u8; 7], status: u8) {
+///
+/// True when there was such a command.
+pub fn pairing_complete(index: usize, peer: [u8; 7], status: u8) -> bool {
     let ended = PENDING_PAIR.lock().remove(&(index as u16, peer));
     if let Some(from) = ended {
         let reply = cmd_complete(index as u16, OP_PAIR_DEVICE, status, &le_addr_info(&peer));
         answer(from, &reply);
     }
+    ended.is_some()
 }
 
 /// The LE peer known as `before` has said that it is `identity`: a
@@ -7220,9 +7145,30 @@ mod tests {
             .is_some_and(|(o, p)| o == op::HCI_LE_CREATE_CONNECTION && p[6..12] == peer);
         step(command_status_event(op::HCI_LE_CREATE_CONNECTION, 0));
         step(le_conn_complete_status(0, 0x0040, peer));
-        // Only a pairing that is under way can be cancelled over a link.
+        // Only a pairing that is under way can be cancelled over a link. The
+        // keys of the peer go with it, and the link that was made for it.
+        let bond = crate::bond_store::Bond {
+            peer_addr: le_peer_key(ADDR_LE_PUBLIC, &peer),
+            role: KeyRole::Both,
+            ltk: [0x5C; 16],
+            ediv: 0,
+            rand: [0; 8],
+            key_size: 16,
+            authenticated: false,
+            debug: false,
+            bonding: true,
+            peer_irk: None,
+            peer_identity_addr: None,
+            peer_csrk: None,
+        };
+        let key = bond.peer_addr;
+        let _ = crate::pump::store_bond(i, bond);
+        ok &= crate::autoconnect::is_known(i, &key);
         let cancel = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &params[..7]));
         let pairs = is_cmd_complete(&cancel, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS);
+        let link_ends =
+            last_sent(&lt).is_some_and(|(o, p)| o == op::HCI_DISCONNECT && p == [0x40, 0x00, 0x13]);
+        let keys_gone = crate::pump::has_bond(i, &key) == Some(false);
         crate::pump::test_entropy::clear();
         cleanup_mgmt();
         if !ok {
@@ -7231,9 +7177,56 @@ mod tests {
         if !pairs {
             return TestResult::Fail("PAIR_DEVICE did not pair once the link was up");
         }
+        if !link_ends || !keys_gone {
+            return TestResult::Fail("CANCEL_PAIR_DEVICE left the link or the keys of the peer");
+        }
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_pair_device_calls_the_peer);
+
+    /// UNPAIR_DEVICE leaves what is known of a peer that is linked until the
+    /// link ends, or for good when the two pair again (Linux
+    /// `HCI_CONN_PARAM_REMOVAL_PEND`). A PAIR_DEVICE for a blocked peer that
+    /// has no link waits.
+    fn smoke_mgmt_unpair_and_the_parameters() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let i = index as usize;
+        crate::pump::test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let peer = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+        let key = le_peer_key(ADDR_LE_PUBLIC, &peer);
+        let with = |last: u8| {
+            let mut params = peer.to_vec();
+            params.extend_from_slice(&[ADDR_LE_PUBLIC, last]);
+            params
+        };
+        for again in [false, true] {
+            lt.enqueue_event(le_conn_complete_event(0x0040, peer));
+            let _ = crate::pump::pump_once(i);
+            ok &= handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &with(0x03))).is_empty();
+            let unpaired = handle(&mgmt_cmd(OP_UNPAIR_DEVICE, index, &with(0)));
+            ok &= is_cmd_complete(&unpaired, OP_UNPAIR_DEVICE, STATUS_SUCCESS)
+                && crate::autoconnect::is_known(i, &key);
+            if again {
+                ok &= handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &with(0x03))).is_empty();
+                let cancel = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &with(0)[..7]));
+                ok &= is_cmd_complete(&cancel, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS);
+            }
+            lt.enqueue_event(disconnection_complete_event(0x0040));
+            let _ = crate::pump::pump_once(i);
+            ok &= crate::autoconnect::is_known(i, &key) == again;
+        }
+        let blocked = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &with(0)[..7]));
+        ok &= is_cmd_complete(&blocked, OP_BLOCK_DEVICE, STATUS_SUCCESS)
+            && handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &with(0x03))).is_empty();
+        crate::pump::test_entropy::clear();
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("UNPAIR_DEVICE did not treat the parameters as the link");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_unpair_and_the_parameters);
 
     /// Power-off ends the links and says so, and what the controller answers
     /// to that does not disturb the next power-on.
@@ -7344,12 +7337,10 @@ mod tests {
             .last()
             .map(|c| c.opcode == op::HCI_DISCONNECT && c.params == [0x40, 0x00, 0x13])
             .unwrap_or(false);
-        // A second DISCONNECT while one is pending is BUSY
-        // (Command Complete, echoing the address).
-        let busy = handle(&mgmt_cmd(OP_DISCONNECT, index, &disc_params));
-        let busy_ok = is_cmd_complete(&busy, OP_DISCONNECT, STATUS_BUSY)
-            && busy[0][9..15] == peer6[..]
-            && busy[0][15] == 0x01;
+        // A second DISCONNECT waits for the first.
+        let sent = lt.sent_commands().len();
+        let second = handle(&mgmt_cmd(OP_DISCONNECT, index, &disc_params));
+        let second_waits = second.is_empty() && lt.sent_commands().len() == sent;
         // The Command Status (accepted) does not complete it.
         lt.enqueue_event(command_status_event(op::HCI_DISCONNECT, 0x00));
         let _ = crate::pump::pump_once(index as usize);
@@ -7369,12 +7360,20 @@ mod tests {
                 && e[9..15] == peer6[..]
                 && e[15] == 0x01
         });
+        // The second one found no link by then.
+        let answers: Vec<u8> = CAPTURED
+            .lock()
+            .iter()
+            .filter(|e| e.len() >= 16 && e[6..8] == OP_DISCONNECT.to_le_bytes())
+            .map(|e| e[8])
+            .collect();
+        let second_late = answers == [STATUS_SUCCESS, STATUS_DISCONNECTED];
         let gone = crate::pump::connection_count(index as usize) == Some(0);
         let conns = handle(&mgmt_cmd(OP_GET_CONNECTIONS, index, &[]));
         let conns_empty = is_cmd_complete(&conns, OP_GET_CONNECTIONS, STATUS_SUCCESS)
             && u16::from_le_bytes([conns[0][9], conns[0][10]]) == 0;
         let again = handle(&mgmt_cmd(OP_DISCONNECT, index, &disc_params));
-        let nc_ok = is_cmd_complete(&again, OP_DISCONNECT, STATUS_NOT_CONNECTED)
+        let nc_ok = is_cmd_complete(&again, OP_DISCONNECT, STATUS_DISCONNECTED)
             && again[0][9..15] == peer6[..]
             && again[0][15] == 0x01;
         if let Some(prev) = previous {
@@ -7387,8 +7386,8 @@ mod tests {
         if !no_immediate_reply || !hci_sent {
             return TestResult::Fail("DISCONNECT did not issue HCI Disconnect with no reply");
         }
-        if !busy_ok {
-            return TestResult::Fail("second DISCONNECT while pending was not BUSY");
+        if !second_waits || !second_late {
+            return TestResult::Fail("a second DISCONNECT did not wait for the end of the first");
         }
         if !still_pending {
             return TestResult::Fail("Command Status completed the pending DISCONNECT early");
@@ -7397,7 +7396,7 @@ mod tests {
             return TestResult::Fail("Disconnection Complete did not land the disconnect");
         }
         if !nc_ok {
-            return TestResult::Fail("DISCONNECT for a gone peer was not NOT_CONNECTED");
+            return TestResult::Fail("DISCONNECT for a gone peer was not DISCONNECTED");
         }
         TestResult::Pass
     }
@@ -7406,7 +7405,7 @@ mod tests {
     /// #1527: DISCONNECT rejections are Command Completes
     /// echoing the address (Linux `disconnect()`): bad address
     /// type → INVALID_PARAMS, unpowered → NOT_POWERED, no
-    /// connection → NOT_CONNECTED. A bad index / short params
+    /// connection → DISCONNECTED. A bad index / short params
     /// stay Command Status (the general mgmt rule). DISCONNECT
     /// is advertised in READ_COMMANDS.
     fn smoke_mgmt_disconnect_rejections() -> TestResult {
@@ -7433,7 +7432,7 @@ mod tests {
         let np_ok = is_cmd_complete(&np, OP_DISCONNECT, STATUS_NOT_POWERED) && echo_ok(&np, 0x01);
         let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         let nc = handle(&mgmt_cmd(OP_DISCONNECT, index, &disc_params));
-        let nc_ok = is_cmd_complete(&nc, OP_DISCONNECT, STATUS_NOT_CONNECTED) && echo_ok(&nc, 0x01);
+        let nc_ok = is_cmd_complete(&nc, OP_DISCONNECT, STATUS_DISCONNECTED) && echo_ok(&nc, 0x01);
         let cmds = handle(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]));
         let advertised = {
             let c = &cmds[0];
@@ -7451,7 +7450,7 @@ mod tests {
             return TestResult::Fail("DISCONNECT power gating failed");
         }
         if !nc_ok {
-            return TestResult::Fail("DISCONNECT with no connection was not NOT_CONNECTED");
+            return TestResult::Fail("DISCONNECT with no connection was not DISCONNECTED");
         }
         if !advertised {
             return TestResult::Fail("READ_COMMANDS does not advertise DISCONNECT");
@@ -7460,74 +7459,47 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_disconnect_rejections);
 
-    /// #1527: a refused HCI Disconnect Command Status
-    /// completes the pending DISCONNECT as FAILED (no
-    /// Disconnection Complete follows a refusal) and the
-    /// connection stays up; a later DISCONNECT is accepted
-    /// again once the refusal cleared the pending record.
+    /// A controller that refuses the HCI Disconnect, or reports that it
+    /// failed, no longer decides about the link: the host is done with it,
+    /// tells of it and answers SUCCESS (Linux `disconnect_sync`,
+    /// `hci_abort_conn_sync`).
     fn smoke_mgmt_disconnect_refused_command_status() -> TestResult {
         let (lt, index) = setup_controller(controller::ControllerInfo::default());
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
-        let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
-        let peer6 = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
-        let mut disc_params = [0u8; 7];
-        disc_params[..6].copy_from_slice(&peer6);
-        disc_params[6] = 0x01; // LE public
-        lt.enqueue_event(le_conn_complete_event(0x0040, peer6));
-        let _ = crate::pump::pump_once(index as usize);
-        let connected = crate::pump::connection_count(index as usize) == Some(1);
-        CAPTURED.lock().clear();
-        let reply = handle(&mgmt_cmd(OP_DISCONNECT, index, &disc_params));
-        let accepted = reply.is_empty();
-        // Refused (Unknown Connection 0x02): FAILED, link stays up.
-        lt.enqueue_event(command_status_event(op::HCI_DISCONNECT, 0x02));
-        let _ = crate::pump::pump_once(index as usize);
-        let failed = CAPTURED.lock().iter().any(|e| {
-            e.len() >= 16
-                && u16::from_le_bytes([e[0], e[1]]) == EV_CMD_COMPLETE
-                && u16::from_le_bytes([e[6], e[7]]) == OP_DISCONNECT
-                && e[8] == STATUS_FAILED
-                && e[9..15] == peer6[..]
-                && e[15] == 0x01
-        });
-        let still_up = crate::pump::connection_count(index as usize) == Some(1);
-        // A fresh DISCONNECT is accepted again after the refusal.
-        CAPTURED.lock().clear();
-        let reply2 = handle(&mgmt_cmd(OP_DISCONNECT, index, &disc_params));
-        let accepted2 = reply2.is_empty();
-        lt.enqueue_event(command_status_event(op::HCI_DISCONNECT, 0x00));
-        let _ = crate::pump::pump_once(index as usize);
-        let still_pending = !CAPTURED.lock().iter().any(|e| {
-            e.len() >= 8
-                && u16::from_le_bytes([e[0], e[1]]) == EV_CMD_COMPLETE
-                && u16::from_le_bytes([e[6], e[7]]) == OP_DISCONNECT
-        });
-        lt.enqueue_event(disconnection_complete_event(0x0040));
-        let _ = crate::pump::pump_once(index as usize);
-        let completed = CAPTURED.lock().iter().any(|e| {
-            e.len() >= 16
-                && u16::from_le_bytes([e[0], e[1]]) == EV_CMD_COMPLETE
-                && u16::from_le_bytes([e[6], e[7]]) == OP_DISCONNECT
-                && e[8] == STATUS_SUCCESS
-                && e[9..15] == peer6[..]
-                && e[15] == 0x01
-        });
-        let gone = crate::pump::connection_count(index as usize) == Some(0);
+        let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let peer = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, ADDR_LE_PUBLIC];
+        let refused = command_status_event(op::HCI_DISCONNECT, 0x0c);
+        let mut failed = disconnection_complete_event(0x0041);
+        failed.params[0] = 0x0c;
+        for (handle_nr, answer) in [(0x0040, refused), (0x0041, failed)] {
+            let peer6 = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+            lt.enqueue_event(le_conn_complete_event(handle_nr, peer6));
+            let _ = crate::pump::pump_once(index as usize);
+            CAPTURED.lock().clear();
+            ok &= handle(&mgmt_cmd(OP_DISCONNECT, index, &peer)).is_empty();
+            lt.enqueue_event(answer);
+            let _ = crate::pump::pump_once(index as usize);
+            let seen = |opcode: u16| {
+                CAPTURED
+                    .lock()
+                    .iter()
+                    .any(|e| e[..2] == opcode.to_le_bytes())
+            };
+            ok &= seen(EV_DEVICE_DISCONNECTED)
+                && CAPTURED.lock().iter().any(|e| {
+                    e.len() == 16
+                        && e[6..8] == OP_DISCONNECT.to_le_bytes()
+                        && e[8] == STATUS_SUCCESS
+                        && e[9..] == peer
+                })
+                && crate::pump::connection_count(index as usize) == Some(0);
+        }
         if let Some(prev) = previous {
             narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
         }
         cleanup_mgmt();
-        if !powered || !connected {
-            return TestResult::Fail("fixture connection did not come up");
-        }
-        if !accepted || !failed || !still_up {
-            return TestResult::Fail("refused Command Status did not fail the DISCONNECT");
-        }
-        if !accepted2 || !still_pending {
-            return TestResult::Fail("DISCONNECT was not accepted again after the refusal");
-        }
-        if !completed || !gone {
-            return TestResult::Fail("retry DISCONNECT did not land on Disconnection Complete");
+        if !ok {
+            return TestResult::Fail("a disconnect that the controller refused kept the link");
         }
         TestResult::Pass
     }
