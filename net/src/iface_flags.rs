@@ -172,12 +172,18 @@ pub fn is_noarp(name: &str) -> bool {
 }
 
 /// The address that a neighbour of the device `name` has if the device asks for
-/// none (`arp_constructor`, `ndisc_constructor`): the device's own.
+/// none (`arp_constructor`, `ndisc_constructor`): the device's own. A device without
+/// `dev->header_ops` asks for none either.
 pub(crate) fn noarp_ha(name: &str) -> Option<[u8; 6]> {
     if !ANY_NOARP.load(Ordering::Acquire) {
         return None;
     }
-    let held = |dev: &mut NetIfaceEntry| (dev.dev_flags.own & IFF_NOARP != 0).then_some(dev.mac);
+    let held = |dev: &mut NetIfaceEntry| {
+        let DevFlags {
+            own, headerless, ..
+        } = dev.dev_flags;
+        (headerless || own & IFF_NOARP != 0).then_some(dev.mac)
+    };
     with_features(name, held).ok().flatten()
 }
 
@@ -213,6 +219,28 @@ pub(crate) fn is_headerless(name: &str) -> bool {
 pub(crate) fn setup_headerless(name: &str, flags: u32) {
     setup_as(name, flags);
     let _ = with_features(name, |entry| entry.dev_flags.headerless = true);
+}
+
+/// `bond_setup_by_slave`: the device `name` becomes one of the type `ARPHRD_NONE`, and
+/// a point-to-point device if the device `below` is one.
+pub(crate) fn become_headerless(name: &str, below: &NetIfaceSnapshot) {
+    let _ = with_features(name, |entry| {
+        entry.dev_flags.headerless = true;
+        ANY_NOARP.store(true, Ordering::Release);
+        if below.dev_flags.fixed & IFF_POINTOPOINT != 0 {
+            entry.dev_flags.fixed = IFF_POINTOPOINT;
+            set_own(entry, (entry.dev_flags.own & !IFF_MULTICAST) | IFF_NOARP);
+        }
+    });
+}
+
+/// `ether_setup` of a device that was of the type `ARPHRD_NONE`.
+pub(crate) fn become_ethernet(name: &str) {
+    setup_as(name, IFF_BROADCAST | IFF_MULTICAST);
+    let _ = with_features(name, |entry| {
+        entry.dev_flags.headerless = false;
+        entry.mtu = 1500;
+    });
 }
 
 /// The setup of a device that has the flags of the device `below`, but for those

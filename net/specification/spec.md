@@ -1552,8 +1552,8 @@ packet without it: SOCK_RAW and SOCK_DGRAM get the same bytes, `sll_halen` is 0,
 received packet is `PACKET_HOST`, a classic filter has both headers at the start of the
 packet, and `packet_snd` takes a packet as the device sends it, with the protocol of the
 sockaddr or, for SOCK_RAW without one, of the packet (`ip_tunnel_parse_protocol`).
-A bridge, a bond, macvlan, ipvlan and MACsec take only devices of the type
-`ARPHRD_ETHER`.
+A bridge, macvlan, ipvlan and MACsec take only devices of the type `ARPHRD_ETHER`. A
+bond is of the type of its slaves (Bonding devices).
 
 `iface::attrs::store(key, attr, data, asks)` is a write to a file of
 `/sys/class/net/<dev>/` (`netdev_store`): `data` is a number as `kstrtoul` reads it, or
@@ -4349,9 +4349,15 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
   device, -EBUSY for a device with another master, an `rx_handler` or a
-  macvlan on it,
-  -EOPNOTSUPP for another device that is not Ethernet, -EINVAL across
-  namespaces. The first slave gives the bond its address
+  macvlan on it, -EINVAL across namespaces. The slaves are all Ethernet
+  devices or all of the type `ARPHRD_NONE` (another type is -EOPNOTSUPP): the
+  first one gives the bond its type (`bond_take_type`: `NETDEV_PRE_TYPE_CHANGE`,
+  which macvlan, ipvlan and a bridge refuse, -EBUSY; then
+  `NETDEV_POST_TYPE_CHANGE`), one of the other type is -EINVAL, and so is the
+  type `ARPHRD_NONE` in 802.3ad mode. Devices of that type take no address:
+  active-backup sets `fail_over_mac` to `active` with the first one, the other
+  modes are -EOPNOTSUPP. When such a slave is unregistered as the last one, the
+  bond goes too. The first slave gives the bond its address
   (`NET_ADDR_STOLEN`) unless one was set. The slave gets the bond's MTU,
   address (by `fail_over_mac`), VLAN ids and receive mode, and is opened; a
   step that fails undoes the ones before it. A bond can be a slave of

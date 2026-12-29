@@ -398,6 +398,9 @@ fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
 /// `dev_set_mac_address` of a slave. One whose receive mode is being set just
 /// now is waited for: Linux takes the lock of its address lists.
 pub(super) fn set_dev_mac(name: &str, mac: [u8; 6]) -> Result<(), i32> {
+    if iface::flags::is_headerless(name) {
+        return Err(EOPNOTSUPP);
+    }
     retry_busy(|| iface::try_set_mac(name, mac))
 }
 
@@ -726,6 +729,71 @@ pub fn enslave(bond_name: &str, slave_name: &str) -> Result<(), i32> {
     bond_enslave(&bond, slave_name)
 }
 
+/// The part of `bond_enslave` that gives a bond without slaves the type of its first
+/// one. All slaves of a bond are of one type.
+fn bond_take_type(
+    bond: &BondDev,
+    bond_dev: &NetIfaceSnapshot,
+    slave: &NetIfaceSnapshot,
+) -> Result<(), i32> {
+    if bond_dev.is_headerless() == slave.is_headerless() {
+        return Ok(());
+    }
+    let (empty, mode) = {
+        let s = bond.state.lock();
+        (s.slaves.is_empty(), s.params.mode)
+    };
+    if !empty {
+        link_ops::set_extack("Device type is different from other slaves");
+        return Err(EINVAL);
+    }
+    if slave.is_headerless() && mode == BOND_MODE_8023AD {
+        link_ops::set_extack("8023AD mode requires Ethernet devices");
+        return Err(EINVAL);
+    }
+    let answer = nn::call_netdevice_notifiers(nn::NETDEV_PRE_TYPE_CHANGE, bond_dev);
+    if nn::notifier_to_errno(answer) != 0 {
+        return Err(EBUSY);
+    }
+    if slave.is_headerless() {
+        // `bond_setup_by_slave`.
+        if bond_dev.link_up {
+            iface::set_link_state(&bond.name, false);
+        }
+        iface::flags::become_headerless(&bond.name, slave);
+        if bond_dev.link_up {
+            iface::set_link_state(&bond.name, true);
+        }
+    } else {
+        // `bond_ether_setup`.
+        iface::flags::become_ethernet(&bond.name);
+    }
+    netdev_event(&bond.name, nn::NETDEV_POST_TYPE_CHANGE);
+    Ok(())
+}
+
+/// The part of `bond_enslave` for a slave without `ndo_set_mac_address`: "Setting
+/// fail_over_mac to active for active-backup mode" with the first one.
+fn bond_slave_keeps_address(bond: &BondDev, slave: &NetIfaceSnapshot) -> Result<(), i32> {
+    let mut s = bond.state.lock();
+    if !slave.is_headerless()
+        || s.params.mode != BOND_MODE_ACTIVEBACKUP
+        || s.params.fail_over_mac == BOND_FOM_ACTIVE
+    {
+        return Ok(());
+    }
+    if s.slaves.is_empty() {
+        s.params.fail_over_mac = BOND_FOM_ACTIVE;
+        return Ok(());
+    }
+    drop(s);
+    link_ops::set_extack(NO_SET_MAC);
+    Err(EOPNOTSUPP)
+}
+
+const NO_SET_MAC: &str =
+    "Slave device does not support setting the MAC address, but fail_over_mac is not set to active";
+
 /// `bond_enslave`: the checks, in Linux's order, then the steps with their
 /// undoing.
 pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), i32> {
@@ -751,22 +819,25 @@ pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), 
         link_ops::set_extack("Device can not be enslaved while up");
         return Err(EPERM);
     }
-    if slave.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    if slave.net_ns_id != bond_dev.net_ns_id {
+        return Err(EINVAL);
+    }
+    if slave.hatype() != crate::raw_sock::ARPHRD_ETHER && !slave.is_headerless() {
         if bond.state.lock().params.mode == BOND_MODE_8023AD {
             link_ops::set_extack("8023AD mode requires Ethernet devices");
             return Err(EINVAL);
         }
-        // A NARF bond stays an Ethernet device (`bond_setup_by_slave` would
-        // make it another kind).
-        link_ops::set_extack("Only Ethernet devices can be enslaved");
+        // A NARF bond has no other types.
+        link_ops::set_extack("Devices of this type cannot be enslaved");
         return Err(EOPNOTSUPP);
     }
-    if slave.net_ns_id != bond_dev.net_ns_id {
-        return Err(EINVAL);
-    }
-    netdev_event(slave_name, nn::NETDEV_JOIN);
+    bond_take_type(bond, &bond_dev, &slave)?;
+    let bond_dev = bond.dev().ok_or(ENODEV)?;
     let policy = bond.state.lock().params.fail_over_mac;
-    let result = bond_enslave_dev(bond, &slave, &bond_dev);
+    let result = bond_slave_keeps_address(bond, &slave).and_then(|()| {
+        netdev_event(slave_name, nn::NETDEV_JOIN);
+        bond_enslave_dev(bond, &slave, &bond_dev)
+    });
     if result.is_err() {
         // err_undo_flags:
         let empty = {
@@ -777,6 +848,12 @@ pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), 
         // "Enslave of first slave has failed and we need to fix master's mac"
         if empty && bond.dev().is_some_and(|d| d.mac == slave.mac) {
             bond_random_addr(bond);
+        }
+        if let Some(dev) = bond.dev().filter(|d| empty && d.is_headerless()) {
+            if dev.link_up {
+                iface::set_link_state(&bond.name, false);
+            }
+            iface::flags::become_ethernet(&bond.name);
         }
     }
     result
@@ -829,9 +906,7 @@ fn bond_enslave_dev(
             }
             Err(e) => {
                 if e == EOPNOTSUPP && active_backup {
-                    link_ops::set_extack(
-                        "Slave device does not support setting the MAC address, but fail_over_mac is not set to active",
-                    );
+                    link_ops::set_extack(NO_SET_MAC);
                 }
                 restore_mtu();
                 return Err(e);

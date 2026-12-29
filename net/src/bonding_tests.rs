@@ -23,8 +23,12 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::bonding;
 use crate::iface;
+use crate::iface::flags::IFF_POINTOPOINT;
 use crate::netlink_route::link_ops::{rtnl_link_ops_get, LinkReq};
+use crate::netlink_route::{IFF_BROADCAST, IFF_MULTICAST, IFF_NOARP};
+use crate::raw_sock::{ARPHRD_ETHER, ARPHRD_NONE};
 use crate::rx_mode::BusyDriver;
+use crate::tun_pi::{tun_detach, tun_read, tun_set_iff, TunCaller, IFF_NO_PI, IFF_TUN};
 
 const BOND: &str = "bondt0";
 const S0: &str = "bondts0";
@@ -3214,3 +3218,103 @@ kernel_test_in!(
     "net/bonding",
     smoke_bond_busy_slave_gets_the_receive_mode_later
 );
+
+fn no_group(_gid: u32) -> bool {
+    false
+}
+
+/// `ip tuntap add <name> mode tun`, held by a file.
+fn tunnel(name: &str) -> Result<u64, &'static str> {
+    let caller = TunCaller {
+        net_ns_id: 0,
+        net_admin: true,
+        euid: 0,
+        in_egroup: &no_group,
+    };
+    let made = tun_set_iff(name, IFF_TUN | IFF_NO_PI, &caller);
+    made.map(|(id, _)| id).map_err(|_| "no tun device")
+}
+
+/// The type of the bond, and of its flags those that go with the type.
+fn kind() -> (u16, u32) {
+    let of_type = IFF_BROADCAST | IFF_MULTICAST | IFF_POINTOPOINT | IFF_NOARP;
+    iface::lookup(BOND)
+        .map(|d| (d.hatype(), d.flags() & of_type))
+        .unwrap_or_default()
+}
+
+/// Linux `bond_enslave`: a bond without slaves takes the type of its first one, and all
+/// slaves are of one type. A tun device takes no address: active-backup has the bond
+/// use the one of the active slave, the other modes do without the device. The bond goes
+/// with its last tun device (`bond_release_and_destroy`).
+fn smoke_bond_of_tunnels() -> TestResult {
+    const T0: &str = "bondtt0";
+    const T1: &str = "bondtt1";
+    const ETHERNET: (u16, u32) = (ARPHRD_ETHER, IFF_BROADCAST | IFF_MULTICAST);
+    const TUNNEL: (u16, u32) = (ARPHRD_NONE, IFF_POINTOPOINT | IFF_NOARP);
+    let (Ok(t0), Ok(t1)) = (tunnel(T0), tunnel(T1)) else {
+        return TestResult::Fail("no tun device");
+    };
+    let run = result((|| {
+        for (mode, errno) in [
+            (bonding::BOND_MODE_ROUNDROBIN, 95),
+            (bonding::BOND_MODE_8023AD, 22),
+        ] {
+            setup(mode)?;
+            if bonding::enslave(BOND, T0) != Err(errno) || kind() != ETHERNET {
+                return Err("a mode that sets addresses took a tun device");
+            }
+        }
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        if !iface::set_link_state(BOND, true) {
+            return Err("bond up");
+        }
+        bonding::enslave(BOND, T0).map_err(|_| "enslave a tun device")?;
+        if kind() != TUNNEL || show("fail_over_mac") != "active 1\n" {
+            return Err("the bond is not of the type of its slave");
+        }
+        if iface::lookup(BOND).is_none_or(|d| !d.link_up || !d.address().is_empty()) {
+            return Err("the bond did not stay up, or has an address");
+        }
+        if bonding::enslave(BOND, S0) != Err(22) {
+            return Err("an Ethernet device in a bond of tun devices");
+        }
+        bonding::enslave(BOND, T1).map_err(|_| "enslave another tun device")?;
+        expect_active(T0, "the first tun device is not active")?;
+
+        let mut packet = [0u8; 28];
+        packet[0] = 0x45;
+        packet[3] = 28;
+        packet[8..10].copy_from_slice(&[64, 253]);
+        packet[20..].copy_from_slice(b"bondtun0");
+        let mut frame = alloc::vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&packet);
+        let sent = iface::lookup(BOND).is_some_and(|d| d.xmit(&frame).is_ok());
+        let mut got = [0u8; 2048];
+        // An IPv6 stack that found the device up may have sent before.
+        let mut reads =
+            core::iter::from_fn(|| tun_read(t0, &mut got).ok().map(|n| got[..n].to_vec()));
+        if !sent || !reads.any(|read| read == packet) {
+            return Err("a packet did not leave through the active tun device");
+        }
+
+        bonding::release_slave(BOND, T0).map_err(|_| "release a tun device")?;
+        bonding::release_slave(BOND, T1).map_err(|_| "release the other tun device")?;
+        bonding::enslave(BOND, S0).map_err(|_| "enslave an Ethernet device")?;
+        if kind() != ETHERNET || bonding::enslave(BOND, T0) != Err(22) {
+            return Err("the bond did not become an Ethernet device again");
+        }
+        bonding::release_slave(BOND, S0).map_err(|_| "release s0")?;
+        bonding::enslave(BOND, T0).map_err(|_| "enslave the tun device again")?;
+        tun_detach(t0);
+        if iface::lookup(BOND).is_some() {
+            return Err("the bond outlived its last tun device");
+        }
+        Ok(())
+    })());
+    tun_detach(t0);
+    tun_detach(t1);
+    run
+}
+kernel_test_in!("net/bonding", smoke_bond_of_tunnels);

@@ -732,7 +732,12 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             }
             if let Some(bond) = bond_of_uid(dev.uid) {
                 let _rtnl = rtnl_lock();
-                let _ = main::bond_release_one(&bond, dev.uid, Some(dev), None, false);
+                let released = main::bond_release_one(&bond, dev.uid, Some(dev), None, false);
+                // `bond_release_and_destroy`.
+                let empty = bond.state.lock().slaves.is_empty();
+                if released.is_ok() && empty && iface::flags::is_headerless(&bond.name) {
+                    bond_destroy(&bond);
+                }
             }
         }
         _ => {}
