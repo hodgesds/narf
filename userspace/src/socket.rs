@@ -9070,6 +9070,10 @@ impl SocketFile {
                 SocketOpResult::Err(SockError::NoDevice)
             }
             BtConnectStatus::Busy => SocketOpResult::Err(SockError::WouldBlock),
+            BtConnectStatus::Occupied => {
+                self.bt_connect_clear();
+                SocketOpResult::Err(SockError::Busy)
+            }
         }
     }
 

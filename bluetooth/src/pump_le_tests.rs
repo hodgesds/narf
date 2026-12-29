@@ -623,6 +623,43 @@ fn smoke_pump_connect_by_directed_advertising() -> TestResult {
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_connect_by_directed_advertising);
 
+/// With SET_ADVERTISING on one LE link is made at a time, and none to a peer
+/// that has one: another connect is told so at once (Linux `hci_connect_le`).
+fn smoke_pump_second_le_connect_is_busy() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        radio.set(SET_CONNECTABLE, &[1])?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        let mut other = [1u8; 7];
+        other[1..].copy_from_slice(&OTHER);
+        let first = || connect(0, peer_socket(), 0x0080, true, false);
+        let same_peer = || connect(0, peer_socket(), 0x0081, true, false);
+        let other_peer = || connect(0, other, 0x0080, true, false);
+        if first() != BtConnectStatus::Pending {
+            return Err("the connect does not wait for the peer");
+        }
+        // Before and after the controller has carried out the commands.
+        for _ in 0..2 {
+            if other_peer() != BtConnectStatus::Occupied
+                || same_peer() != BtConnectStatus::Occupied
+                || first() != BtConnectStatus::Pending
+            {
+                return Err("a second connect was not told that there is a first one");
+            }
+            radio.settle();
+        }
+        radio.links(0x40, 1, PEER);
+        if same_peer() != BtConnectStatus::Occupied {
+            return Err("a connect to a peer with a link was not refused");
+        }
+        if other_peer() != BtConnectStatus::Pending {
+            return Err("another peer was not asked to connect after the link was up");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_second_le_connect_is_busy);
+
 /// Turn on privacy with [`OWN_IRK`], and know [`PEER_IRK`].
 fn know_the_keys() {
     test_entropy::install_stream(0x0123_4567_89AB_CDEF);

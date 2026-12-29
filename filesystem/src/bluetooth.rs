@@ -476,6 +476,10 @@ pub enum BtConnectStatus {
     /// initiator is busy with another link setup; retry after the
     /// step / link completes. Nothing was started.
     Busy,
+    /// The peer was to be asked to connect to this side, and a link to it is
+    /// there or an LE link to somebody is being made. Nothing was started,
+    /// and the socket is told so (EBUSY).
+    Occupied,
 }
 
 /// `sec_level` is the `BT_SECURITY_*` level the link must have before the

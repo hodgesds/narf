@@ -43,6 +43,8 @@ pub(super) struct Advertising {
     /// The peer that a directed advertisement asks to connect, and when that
     /// is given up.
     directed: Option<([u8; 7], Deadline)>,
+    /// That advertisement is to be put on the air.
+    asking: bool,
     /// Links to blocked peers that are being ended.
     refused: Vec<u16>,
 }
@@ -159,11 +161,27 @@ impl PumpCore {
         self.advertising.due |= core::mem::take(&mut self.advertising.paused);
     }
 
-    /// Put the advertisement on the air again if it is time for that. Run
-    /// with the passive scan, whose commands it does not mix with.
+    /// Whether an LE link is being made, in either role (Linux
+    /// `hci_lookup_le_connect`).
+    pub(super) fn makes_le_link(&self) -> bool {
+        self.advertising.is_directed()
+            || self.pending_connect.is_some()
+            || self.central.phase == CentralPhase::Connecting
+    }
+
+    /// Put the advertisement on the air again, or a directed one, if it is
+    /// time for that. Run with the passive scan, whose commands it does not
+    /// mix with.
     pub(super) fn run_advertising(&mut self) {
         let index = self.index as u16;
-        if self.advertising.is_busy() || !self.advertising.due {
+        if self.advertising.is_busy() {
+            return;
+        }
+        if core::mem::take(&mut self.advertising.asking) {
+            self.advertise_to_peer();
+            return;
+        }
+        if !self.advertising.due || self.advertising.is_directed() {
             return;
         }
         self.advertising.due = false;
@@ -209,14 +227,20 @@ impl PumpCore {
     // ── Directed advertising ────────────────────────────────────────
 
     /// Have `peer` connect to this side with a directed advertisement (Linux
-    /// `hci_connect_le` in the peripheral role). False when the controller is
-    /// busy with another link or an active scan.
-    pub(super) fn ask_to_connect(&mut self, peer: [u8; 7]) -> bool {
+    /// `hci_connect_le` in the peripheral role), as soon as the controller
+    /// has done what it was told before. The outbound record is there.
+    pub(super) fn ask_to_connect(&mut self, peer: [u8; 7]) {
+        self.advertising.directed = Some((peer, Deadline::after_ms(DIRECTED_TIMEOUT_MS)));
+        self.advertising.asking = true;
+        self.background_service();
+    }
+
+    /// Put the directed advertisement of [`Self::ask_to_connect`] on the air.
+    fn advertise_to_peer(&mut self) {
+        let Some((peer, _)) = self.advertising.directed else {
+            return;
+        };
         let index = self.index as u16;
-        let scans = !self.central.at_rest() && !self.scans_passively();
-        if scans || self.advertising.directed.is_some() || self.advertising.is_busy() {
-            return false;
-        }
         let mut commands = VecDeque::new();
         if identity::advertised(index).is_some() {
             advertise::pausing(index);
@@ -230,7 +254,11 @@ impl PumpCore {
                 }
                 le_address(1, &address)
             }
-            Err(_) => return false,
+            Err(_) => {
+                self.advertising.directed = None;
+                self.fail_outbound_to(&peer);
+                return;
+            }
         };
         let own_type = self.own_address_type(&own) as u8;
         let on_air = identity::address_to_call(index, &peer);
@@ -248,15 +276,14 @@ impl PumpCore {
         self.advertising.own = Some(own);
         self.advertising.paused = false;
         self.advertising.due = false;
-        self.advertising.directed = Some((peer, Deadline::after_ms(DIRECTED_TIMEOUT_MS)));
         self.next_advertising_step();
-        true
     }
 
     /// `peer` has connected to this side.
     pub(super) fn directed_peer_connected(&mut self, peer: &[u8; 7]) {
         if self.advertising.asks(peer) {
             self.advertising.directed = None;
+            self.advertising.asking = false;
         }
         self.advertising.queue.clear();
     }
@@ -278,6 +305,7 @@ impl PumpCore {
             .any(|o| o.awaits_le_link() && o.peer == *peer);
         if self.advertising.asks(peer) && !waits {
             self.advertising.directed = None;
+            self.advertising.asking = false;
             self.stop_advertising();
             self.advertising.due = true;
         }
@@ -288,6 +316,7 @@ impl PumpCore {
         let directed = &mut self.advertising.directed;
         if let Some((peer, _)) = directed.take_if(|(_, until)| until.expired()) {
             self.fail_outbound_to(&peer);
+            self.advertising.asking = false;
             self.stop_advertising();
             self.advertising.due = true;
         }

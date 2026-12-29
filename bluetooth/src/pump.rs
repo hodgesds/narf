@@ -1648,6 +1648,16 @@ impl PumpCore {
         } else {
             OutboundKind::BrEdr { psm }
         };
+        // With SET_ADVERTISING on the peer is asked to connect, which has to
+        // be the only link in the making, and the first to that peer (Linux
+        // `l2cap_chan_connect`, `hci_connect_le`).
+        let asks = le && crate::mgmt::advertise::calls_by_advertising(self.index as u16);
+        if asks && crate::mgmt::low_energy(self.index as u16) {
+            let linked = |c: &Connection| c.le && c.peer_addr == peer;
+            if self.makes_le_link() || self.connections.iter().any(linked) {
+                return BtConnectStatus::Occupied;
+            }
+        }
         // A live ACL to the peer takes the channel-open exchange
         // straight away; otherwise the HCI link is established
         // first and the exchange follows on Connection Complete.
@@ -1670,18 +1680,15 @@ impl PumpCore {
                 // ECONNREFUSED (Linux `hci_connect_le_scan`).
                 return BtConnectStatus::Refused(0);
             }
-            if crate::mgmt::advertise::calls_by_advertising(self.index as u16) {
-                // The peer is asked to connect (Linux `l2cap_chan_connect`).
+            if asks {
                 // An active scan leaves no room for that, for which the
                 // socket gets ECONNREFUSED.
                 if self.central.phase == CentralPhase::Scanning && !self.scans_passively() {
                     return BtConnectStatus::Refused(0);
                 }
-                if !self.ask_to_connect(peer) {
-                    return BtConnectStatus::Busy;
-                }
                 self.outbound.push(OutboundOpen::new(peer, kind, sec_level));
-                return BtConnectStatus::Pending;
+                self.ask_to_connect(peer);
+                return self.take_outbound_status(self.outbound.len() - 1, false);
             }
             // The peer is called once it is heard (Linux
             // `hci_connect_le_scan`).

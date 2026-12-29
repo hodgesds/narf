@@ -4138,7 +4138,7 @@ fn smoke_bt_rfcomm_connect_open() -> TestResult {
 kernel_test_in!("userspace", smoke_bt_rfcomm_connect_open);
 
 /// #1532: connect failure mapping — a refused open is
-/// ECONNREFUSED, a failed link or an undiscovered BR/EDR peer is
+/// ECONNREFUSED, one next to another LE connect EBUSY, a failed link or an undiscovered BR/EDR peer is
 /// ENETUNREACH, and a failed open leaves no pending state behind
 /// (a fresh connect starts cleanly).
 fn smoke_bt_connect_refused_failed() -> TestResult {
@@ -4179,6 +4179,22 @@ fn smoke_bt_connect_refused_failed() -> TestResult {
         crate::socket::SocketOpResult::Err(crate::socket::SockError::NetUnreach)
     ) {
         return TestResult::Fail("failed connect should be ENETUNREACH");
+    }
+    // Another LE link is being made: this socket does not wait for its turn.
+    fake_bt_script_connect(
+        0,
+        peer,
+        0x0080,
+        true,
+        false,
+        narf_filesystem::bluetooth::BtConnectStatus::Occupied,
+    );
+    let addr = bt_l2cap_addr(0x0080, peer6, 1);
+    if !matches!(
+        s.dispatch_op(crate::socket::SocketOp::Connect { addr }),
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::Busy)
+    ) {
+        return TestResult::Fail("a connect next to another should be EBUSY");
     }
     // BR/EDR peer that cannot be reached: same mapping. The scripted peer
     // must carry addr type 0 (BR/EDR) to match the connect below;
