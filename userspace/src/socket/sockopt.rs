@@ -324,8 +324,6 @@ pub struct SockOptExt {
     pub ipv6_sticky_pktinfo: ([u8; 16], u32),
     /// `np->opt`: the extension headers of every packet (`IPV6_HOPOPTS` and so on).
     pub ipv6_headers: Option<Arc<TxHeaders>>,
-    /// `np->flow_label`: that of the address which the socket is connected to.
-    pub ipv6_flow_label: u32,
     pub ipv6_mc_list: Vec<Ip6McMembership>,
     /// `np->ipv6_ac_list`: anycast addresses, each with its device.
     pub ipv6_ac_list: Vec<([u8; 16], u32)>,
@@ -441,7 +439,6 @@ impl Default for SockOptExt {
             ipv6_srcprefs: 0,
             ipv6_sticky_pktinfo: ([0; 16], 0),
             ipv6_headers: None,
-            ipv6_flow_label: 0,
             ipv6_mc_list: Vec::new(),
             ipv6_ac_list: Vec::new(),
             udp_gso_size: 0,

@@ -152,7 +152,7 @@ impl SocketFile {
                 let _rtnl = rtnl_lock();
                 match name {
                     IPV6_ADD_MEMBERSHIP => self.join_group(&addr, ifindex, Mode::Exclude),
-                    IPV6_DROP_MEMBERSHIP => self.leave_group(&addr, ifindex),
+                    IPV6_DROP_MEMBERSHIP => self.leave_group6(&addr, ifindex),
                     IPV6_JOIN_ANYCAST => self.join_anycast(&addr, ifindex),
                     _ => self.leave_anycast(&addr, ifindex),
                 }
@@ -169,7 +169,7 @@ impl SocketFile {
                 if name == MCAST_JOIN_GROUP {
                     self.join_group(&group, ifindex, Mode::Exclude)
                 } else {
-                    self.leave_group(&group, ifindex)
+                    self.leave_group6(&group, ifindex)
                 }
             }
             MCAST_BLOCK_SOURCE
@@ -260,7 +260,7 @@ impl SocketFile {
     }
 
     /// `ipv6_sock_mc_drop`: EADDRNOTAVAIL where the socket is not in the group there.
-    fn leave_group(&self, group: &[u8; 16], ifindex: u32) -> Result<(), i32> {
+    fn leave_group6(&self, group: &[u8; 16], ifindex: u32) -> Result<(), i32> {
         if !is_multicast_v6(group) {
             return Err(EINVAL);
         }
@@ -363,7 +363,7 @@ impl SocketFile {
         let at = at.ok_or(EADDRNOTAVAIL)?;
         if found.sources.len() == 1 && mode == Mode::Include {
             // Nobody left to hear.
-            return self.leave_group(group, ifindex);
+            return self.leave_group6(group, ifindex);
         }
         let _ = mcast::remove_sources(self.net_ns_id(), &name, group, mode, &[*source], false);
         found.sources.remove(at);
@@ -401,7 +401,7 @@ impl SocketFile {
         let ns = self.net_ns_id();
         let (_, name) = device_for(ns, &group, ifindex).ok_or(ENODEV)?;
         if mode == Mode::Include && n == 0 {
-            return self.leave_group(&group, ifindex);
+            return self.leave_group6(&group, ifindex);
         }
         let old = self.membership(&group, ifindex).ok_or(EINVAL)?;
         if n != 0 && !self.has_optmem(sources_size(n)) {

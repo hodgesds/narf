@@ -1744,7 +1744,7 @@ fn missing_loopback_route(net_ns_id: u64) -> Option<crate::route::FibAlias> {
         metric: 0,
         scope: crate::route::Scope::Host,
         table: crate::route::TABLE_LOCAL,
-        protocol: crate::route::super::RTPROT_KERNEL,
+        protocol: crate::route::RTPROT_KERNEL,
     };
     Some(route.into())
 }
@@ -2560,7 +2560,7 @@ fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
                     const RTPROT_STATIC: u8 = 4;
                     let learned = shown.left_ms.is_some();
                     let by = if learned {
-                        RTPROT_KERNEL
+                        super::RTPROT_KERNEL
                     } else {
                         RTPROT_STATIC
                     };
