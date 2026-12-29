@@ -1226,7 +1226,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `/dev/video<N>` node with the controls, inputs and Extension Units of its chain
   (`uvc_register_terms`). `bind_cameras_with_transport` has one `UvcDevice` for each
   node; the nodes of a camera share its status endpoint, and all of them go with
-  the slot. A camera whose descriptors make no chain has its first VideoStreaming
+  the slot. Their requests wait for each other's on the default pipe, and transfers
+  wait while an endpoint of the slot comes or goes. A camera whose descriptors make
+  no chain has its first VideoStreaming
   interface with all of its units. A camera that cannot be used does not keep the
   others of the device from being bound. A module registers a node for each stream
   with `narf_usb_video_register`; its streams take turns on the default pipe.

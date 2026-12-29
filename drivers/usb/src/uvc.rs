@@ -979,54 +979,77 @@ impl UvcTransport for crate::xhci::Xhci {
         !device.is_some_and(|(_, speed, _)| matches!(speed, PortSpeed::Low | PortSpeed::Full))
     }
 
-    fn control_out<'a>(
-        &'a self,
+    async fn control_out(
+        &self,
         slot_id: u8,
         bm_request_type: u8,
         b_request: u8,
         w_value: u16,
         w_index: u16,
-        data: &'a [u8],
-    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
-        // Fully-qualified inherent method (same name) — not this
-        // trait method.
-        crate::xhci::Xhci::control_out(
-            self,
-            slot_id,
-            bm_request_type,
-            b_request,
-            w_value,
-            w_index,
-            data,
-        )
+        data: &[u8],
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let patience = narf_time::Deadline::after_ms(PIPE_PATIENCE_MS);
+        loop {
+            // Fully-qualified inherent method (same name) — not this
+            // trait method.
+            let result = crate::xhci::Xhci::control_out(
+                self,
+                slot_id,
+                bm_request_type,
+                b_request,
+                w_value,
+                w_index,
+                data,
+            )
+            .await;
+            if !matches!(result, Err(crate::xhci::XhciError::NotReady)) || patience.expired() {
+                return result;
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
 
-    fn control_in<'a>(
-        &'a self,
+    async fn control_in(
+        &self,
         slot_id: u8,
         bm_request_type: u8,
         b_request: u8,
         w_value: u16,
         w_index: u16,
-        out: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
-        crate::xhci::Xhci::control_in(
-            self,
-            slot_id,
-            bm_request_type,
-            b_request,
-            w_value,
-            w_index,
-            out,
-        )
+        out: &mut [u8],
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let patience = narf_time::Deadline::after_ms(PIPE_PATIENCE_MS);
+        loop {
+            let result = crate::xhci::Xhci::control_in(
+                self,
+                slot_id,
+                bm_request_type,
+                b_request,
+                w_value,
+                w_index,
+                out,
+            )
+            .await;
+            if !matches!(result, Err(crate::xhci::XhciError::NotReady)) || patience.expired() {
+                return result;
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
 
-    fn configure_endpoints<'a>(
-        &'a self,
+    async fn configure_endpoints(
+        &self,
         slot_id: u8,
-        endpoints: &'a [crate::xhci::EndpointConfig],
-    ) -> impl Future<Output = Result<(), crate::xhci::XhciError>> + Send + 'a {
-        crate::xhci::Xhci::configure_endpoints(self, slot_id, endpoints)
+        endpoints: &[crate::xhci::EndpointConfig],
+    ) -> Result<(), crate::xhci::XhciError> {
+        let patience = narf_time::Deadline::after_ms(PIPE_PATIENCE_MS);
+        loop {
+            let result = crate::xhci::Xhci::configure_endpoints(self, slot_id, endpoints).await;
+            if !matches!(result, Err(crate::xhci::XhciError::NotReady)) || patience.expired() {
+                return result;
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
 
     async fn release_endpoint(&self, slot_id: u8, dci: u8) -> Result<(), crate::xhci::XhciError> {
@@ -1075,6 +1098,10 @@ impl UvcTransport for crate::xhci::Xhci {
         }
     }
 }
+
+/// How long a request waits for its turn on the default pipe: the nodes of a
+/// camera share it, and the controller takes one request at a time.
+const PIPE_PATIENCE_MS: u64 = 5_000;
 
 /// Wait while another stream of the device starts or stops, for which the controller
 /// takes no transfer on any endpoint of the slot. None is lost for that.
