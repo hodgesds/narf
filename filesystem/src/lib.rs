@@ -12865,22 +12865,40 @@ struct InitramfsEntry {
     /// disagree but the spec already calls mtime_cycles a stub for
     /// Stage 3 and Stage 4 introduces a real wall-clock conversion.
     mtime: u64,
+    /// Device number of a block or character device.
+    rdev: u64,
+    /// The pipe of a FIFO, shared by all its openers.
+    fifo: Option<Arc<fifo::FifoShared>>,
 }
 
 impl InitramfsEntry {
     fn file_type(&self) -> FileType {
         initramfs_file_type(self.mode)
     }
+
+    /// The file of this entry, whose canonical path is `path`.
+    fn file(&self, path: &str) -> Arc<dyn FileOps> {
+        Arc::new(InitramfsFile {
+            data: self.data,
+            mode: self.mode,
+            mtime: self.mtime,
+            ino: initramfs_ino(path),
+            rdev: self.rdev,
+            fifo: self.fifo.clone(),
+        })
+    }
 }
 
-/// What an archive entry of `mode` is. The data of a symlink is its target
-/// (`do_symlink` in Linux `init/initramfs.c`).
-// LINUX-GAP: `do_name` makes device nodes, FIFOs and sockets with
-// `init_mknod`. Here those entries are empty files.
+/// What an archive entry of `mode` is (`do_name` and `do_symlink` in Linux
+/// `init/initramfs.c`). The data of a symlink is its target.
 fn initramfs_file_type(mode: u32) -> FileType {
     match mode & 0o170000 {
         0o040000 => FileType::Dir,
         0o120000 => FileType::Symlink,
+        0o020000 => FileType::Special,
+        0o060000 => FileType::Block,
+        0o010000 => FileType::Fifo,
+        0o140000 => FileType::Socket,
         _ => FileType::File,
     }
 }
@@ -12964,6 +12982,7 @@ impl Initramfs {
             let mode = parse_hex8(&hdr[14..22])?;
             let mtime = parse_hex8(&hdr[46..54])? as u64;
             let filesize = parse_hex8(&hdr[54..62])? as usize;
+            let rdev = devfs::linux_makedev(parse_hex8(&hdr[78..86])?, parse_hex8(&hdr[86..94])?);
             let namesize = parse_hex8(&hdr[94..102])? as usize;
 
             off += 110;
@@ -12993,15 +13012,29 @@ impl Initramfs {
             }
             let data = &archive[off..off + filesize];
 
+            // `do_header` passes over a symlink whose target is longer than
+            // PATH_MAX, and data on anything but a file or a symlink.
+            let kind = initramfs_file_type(mode);
+            let malformed = match kind {
+                FileType::File => false,
+                FileType::Symlink => filesize > 4096,
+                _ => filesize != 0,
+            };
+
             // Skip "." root entries — useful when produced by
             // `find . | cpio -o -H newc`. Not an error; just no
             // observable file to expose.
-            if name_str != "." {
+            if name_str != "." && !malformed {
                 entries.push(InitramfsEntry {
                     name: name_str,
                     data,
                     mode,
                     mtime,
+                    rdev: match kind {
+                        FileType::Special | FileType::Block => rdev,
+                        _ => 0,
+                    },
+                    fifo: (kind == FileType::Fifo).then(fifo::FifoShared::for_inode),
                 });
             }
 
@@ -13166,12 +13199,7 @@ impl DirOps for InitramfsDir {
         let target = self.child_prefix(name);
         for e in self.entries.iter() {
             if canonicalize_cpio_name(e.name) == target {
-                return Some(Arc::new(InitramfsFile {
-                    data: e.data,
-                    mode: e.mode,
-                    mtime: e.mtime,
-                    ino: initramfs_ino(&target),
-                }));
+                return Some(e.file(&target));
             }
         }
         // Synthesize virtual directory for implicit subdirectories —
@@ -13189,6 +13217,8 @@ impl DirOps for InitramfsDir {
                 mode: 0o040_755,
                 mtime: 0,
                 ino: initramfs_ino(&target),
+                rdev: 0,
+                fifo: None,
             }));
         }
         None
@@ -13266,12 +13296,7 @@ impl DirOps for InitramfsRoot {
         // archive-generation flexible.
         for e in self.entries().iter() {
             if canonicalize_cpio_name(e.name) == name {
-                return Some(Arc::new(InitramfsFile {
-                    data: e.data,
-                    mode: e.mode,
-                    mtime: e.mtime,
-                    ino: initramfs_ino(name),
-                }));
+                return Some(e.file(name));
             }
         }
         // Synthesize a virtual directory entry for implicit directories —
@@ -13293,6 +13318,8 @@ impl DirOps for InitramfsRoot {
                 mode: 0o040_755,
                 mtime: 0,
                 ino: initramfs_ino(name),
+                rdev: 0,
+                fifo: None,
             }));
         }
         None
@@ -13356,6 +13383,8 @@ struct InitramfsFile {
     mtime: u64,
     /// `st_ino`, from the entry's canonical path — see [`initramfs_ino`].
     ino: u64,
+    rdev: u64,
+    fifo: Option<Arc<fifo::FifoShared>>,
 }
 
 /// The initramfs superblock's `st_dev` (Linux unpacks initramfs into rootfs,
@@ -13436,6 +13465,27 @@ impl FileOps for InitramfsFile {
         InodeAttrs {
             dev: INITRAMFS_DEV.get(),
             ..Default::default()
+        }
+    }
+
+    fn rdev(&self) -> u64 {
+        self.rdev
+    }
+
+    fn is_stream(&self) -> bool {
+        self.fifo.is_some()
+    }
+
+    fn fifo_shared(&self) -> Option<Arc<fifo::FifoShared>> {
+        self.fifo.clone()
+    }
+
+    /// `do_dentry_open` of a device whose number no driver has claimed, and of
+    /// a socket (`no_open`), is ENXIO.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        match initramfs_file_type(self.mode) {
+            FileType::Special | FileType::Block | FileType::Socket => Err(FsError::NoDeviceAddress),
+            _ => Ok(None),
         }
     }
 
