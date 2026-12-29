@@ -2789,10 +2789,13 @@ IPv6 alike: PAWS, a sequence number within the receive window (and no data
 past it while there is data left to read, `tcp_sequence`), no SYN, and an
 acknowledgement number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
 highest sequence number sent (RFC 5961 §5.2). A segment that fails changes
-nothing, `ts_recent` included, and is answered with the current ACK. Dropped in
-silence are a late ACK without data that fails PAWS and, in ESTABLISHED, an
-acknowledgement of data never sent; an ACK that only repeats the latest ACK,
-older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
+nothing, `ts_recent` included, and is answered with the current ACK, one that
+acknowledges data never sent with a challenge ACK (`tcp_ack`). A late ACK without
+data that fails PAWS is dropped in silence; an ACK that only repeats the latest ACK,
+older by up to an RTO, is processed (`tcp_disordered_ack_check`). The receive window
+that counts here ends at the furthest edge that was ever offered
+(`tcp_max_receive_window`, `window::place`), though data is taken only within the
+present one. Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no

@@ -61,6 +61,7 @@ fn offered(t: &mut Tcb, window: u32) {
     t.rcv_wnd = window;
     t.rcv_wup = t.rcv_nxt;
     t.rcv_adv = t.rcv_nxt.wrapping_add(window);
+    t.rcv_mwnd_seq = None;
 }
 
 /// `tcp_sequence`: a segment that reaches past the window is refused while there is
@@ -115,6 +116,67 @@ fn smoke_segment_across_the_window_edge() -> TestResult {
     })
 }
 kernel_test_in!("net/tcp/robust", smoke_segment_across_the_window_edge);
+
+/// `tcp_sequence`, `tcp_max_receive_window`: what the peer sends within the furthest
+/// window that it was offered is processed, though the window became smaller since,
+/// but data past the present one is not taken. That counts as past the window, from
+/// its very edge on.
+fn smoke_segment_within_an_earlier_window() -> TestResult {
+    on_connection("tcp-rob-earlier", |peer, id| {
+        for (at, data, past, answers) in [
+            (1_000, &b""[..], 0, 0),
+            (1_001, b"", 1, 1),
+            (99, b"x", 0, 1),
+            (100, b"x", 1, 1),
+            (500, b"x", 1, 1),
+        ] {
+            let _ = drain();
+            // Each ACK offers a new one.
+            __with_tcb_mut(id, |t| {
+                offered(t, 100);
+                t.rcv_mwnd_seq = Some(t.rcv_nxt.wrapping_add(1_000));
+                t.last_oow_ack_cycles = 0;
+            });
+            let counts = counted([Mib::BeyondWindow], || {
+                arrive(peer, at, 0, data);
+                send_owed_ack(id);
+            });
+            check(
+                counts == [past] && windows().len() == answers && taken(id) == Some(0),
+                "a segment near the edge of the window was judged wrongly",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/tcp/robust", smoke_segment_within_an_earlier_window);
+
+/// `tcp_validate_incoming`: a reset that is not at RCV.NXT, but no older than our last
+/// ACK and not past the window's edge, is answered with a challenge ACK. One further
+/// off is dropped in silence. Neither ends the connection.
+fn smoke_reset_near_the_window_is_challenged() -> TestResult {
+    on_connection("tcp-rob-rstedge", |peer, id| {
+        arrive(peer, 0, 0, b"0123456789");
+        for (at, answers) in [(4, 0), (5, 1), (9, 1), (11, 1), (110, 1), (111, 0)] {
+            let _ = drain();
+            __with_tcb_mut(id, |t| {
+                offered(t, 100);
+                t.rcv_wup = RCV + 5;
+                t.last_oow_ack_cycles = 0;
+            });
+            inject(Seg {
+                flags: FLAG_RST,
+                ..syn(LOCAL, PORT, peer, 80, RCV + at)
+            });
+            check(
+                windows().len() == answers && lookup_tcb(id).is_some(),
+                "a reset near the window was judged wrongly",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/tcp/robust", smoke_reset_near_the_window_is_challenged);
 
 /// `tcp_data_queue` with a closed window and nothing to read: data is dropped and
 /// answered at once with the window there is now, a FIN without data is taken.

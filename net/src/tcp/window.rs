@@ -23,8 +23,10 @@
 //! sixteenth of the buffer, is not offered at all, so that the peer does not send
 //! crumbs. And it grows no faster than the data comes ([`grow`]).
 
-use super::congestion::{seq_leq, seq_lt};
-use super::core::Tcb;
+use crate::pkt_tcp::{TcpHeader, FLAG_FIN};
+
+use super::congestion::{seq_gt, seq_leq, seq_lt};
+use super::core::{seg_len, Tcb};
 use super::delack::{self, rcv_mss};
 use super::dst;
 use super::mib::{self, Mib};
@@ -44,8 +46,44 @@ pub(crate) fn receive_window(t: &Tcb) -> u32 {
 }
 
 /// The sequence number behind the receive window.
-pub(super) fn end(t: &Tcb) -> u32 {
+fn end(t: &Tcb) -> u32 {
     t.rcv_nxt.wrapping_add(receive_window(t))
+}
+
+/// The sequence number behind the furthest window that was ever offered
+/// (`tcp_max_receive_window`): what the peer sent into it was allowed then.
+fn furthest_end(t: &Tcb) -> u32 {
+    match t.rcv_mwnd_seq {
+        Some(edge) if seq_lt(end(t), edge) => edge,
+        _ => end(t),
+    }
+}
+
+/// Where a segment lies, for [`place`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    Fits,
+    /// Before what the peer last heard to be acknowledged.
+    Old,
+    Beyond,
+}
+
+/// `tcp_sequence`: whether a segment with `payload_len` bytes is in the receive
+/// window. A FIN may lie just past it, and with nothing left to read so may data,
+/// which is taken whole.
+pub(super) fn place(t: &Tcb, hdr: &TcpHeader, payload_len: usize) -> Place {
+    let seq = hdr.sequence;
+    let end_seq = seq.wrapping_add(seg_len(hdr, payload_len));
+    if seq_lt(end_seq, t.rcv_wup) {
+        return Place::Old;
+    }
+    let edge = furthest_end(t);
+    let data_end = end_seq.wrapping_sub(u32::from(hdr.flags & FLAG_FIN != 0));
+    let beyond = seq_gt(data_end, edge) && (seq_gt(seq, edge) || t.recv_buf.has_data());
+    match beyond {
+        true => Place::Beyond,
+        false => Place::Fits,
+    }
 }
 
 /// `tp->rcv_wnd` and `tp->rcv_wup`: `window` is offered from RCV.NXT on.
@@ -53,6 +91,10 @@ fn offer(t: &mut Tcb, window: u32) {
     t.rcv_wnd = window;
     t.rcv_wup = t.rcv_nxt;
     t.rcv_adv = t.rcv_nxt.wrapping_add(window);
+    // `tcp_update_max_rcv_wnd_seq`.
+    if t.rcv_mwnd_seq.is_none_or(|edge| seq_lt(edge, t.rcv_adv)) {
+        t.rcv_mwnd_seq = Some(t.rcv_adv);
+    }
 }
 
 /// The last offer, for a segment that the device may refuse.
@@ -179,6 +221,7 @@ pub(super) fn syn_field(t: &Tcb, answers: bool) -> u16 {
 /// there (`tcp_select_initial_window`, `tcp_connect_init`).
 pub(super) fn first_offer(t: &mut Tcb) {
     let window = initial(t);
+    t.rcv_mwnd_seq = None;
     offer(t, window);
     t.rcv_ssthresh = window;
 }
@@ -344,6 +387,8 @@ pub(super) fn admits(t: &mut Tcb, seq: u32, seq_end: u32) -> bool {
         mib::count(t, Mib::ZeroWindowDrop, 1);
     } else if seq_lt(seq, end(t)) {
         return true;
+    } else {
+        mib::count(t, Mib::BeyondWindow, 1);
     }
     delack::enter_quickack_mode(t);
     delack::schedule(t);

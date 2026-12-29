@@ -1738,10 +1738,10 @@ kernel_test_in!(
 /// `tcp_validate_incoming` and the ACK check of `tcp_ack`: on an open
 /// connection a segment out of the window, with a SYN, without an ACK, or
 /// acknowledging what was never sent delivers no data and leaves `ts_recent`
-/// alone. An acknowledgement of what was never sent and a segment without one
-/// are dropped in silence, the others are answered with our current ACK, the
-/// RFC 5961 ones at most once per `tcp_invalid_ratelimit`. The peer's next
-/// real segment is processed as if none had come.
+/// alone. A segment without an acknowledgement is dropped in silence, the others
+/// are answered with our current ACK, the RFC 5961 ones at most once per
+/// `tcp_invalid_ratelimit`. The peer's next real segment is processed as if none
+/// had come.
 fn smoke_refused_segment_changes_nothing() -> TestResult {
     const IFACE: &str = "tcp-rob-valid";
     const PORT: u16 = 40_122;
@@ -1779,18 +1779,18 @@ fn smoke_refused_segment_changes_nothing() -> TestResult {
             1,
         ),
         (
-            "an ACK of unsent data was taken or answered",
+            "an ACK of unsent data was taken or not answered",
             RCV,
             UNA + 1,
             FLAG_ACK,
-            0,
+            1,
         ),
         (
-            "a far ACK was taken or answered",
+            "a far ACK was taken or not answered",
             RCV,
             UNA + 0x4000_0000,
             FLAG_ACK,
-            0,
+            1,
         ),
         (
             "an ACK from before the start was taken or not answered",

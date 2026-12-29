@@ -154,6 +154,7 @@ fn smoke_acks_go_with_the_window_and_the_reader() -> TestResult {
                 t.rcv_ssthresh = bytes;
                 t.rcv_wnd = bytes;
                 t.rcv_adv = t.rcv_nxt.wrapping_add(bytes);
+                t.rcv_mwnd_seq = None;
             });
         };
         window(64_000, 256_000);

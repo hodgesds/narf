@@ -174,7 +174,7 @@ use super::state_machine::{DropCause, Shutdown, TcpState};
 use super::syncookies;
 use super::tunables;
 use super::tw::{self, Flow};
-use super::window;
+use super::window::{self, Place};
 
 // ── Configuration constants ─────────────────────────────────────────
 
@@ -425,6 +425,9 @@ pub struct Tcb {
     /// The right edge of that window, `rcv_wup + rcv_wnd`: what the peer may
     /// send ends here ([`super::window`]).
     pub rcv_adv: u32,
+    /// `tp->rcv_mwnd_seq`: the furthest right edge that any window had, which is
+    /// behind the last one only with `net.ipv4.tcp_shrink_window`.
+    pub rcv_mwnd_seq: Option<u32>,
     /// `tp->rcv_ssthresh`: the most that the next window offers. It grows with
     /// the data that arrives.
     pub rcv_ssthresh: u32,
@@ -1423,6 +1426,7 @@ impl Tcb {
             delayed_ack_deadline_cycles: 0,
             rcv_wup: 0,
             rcv_adv: 0,
+            rcv_mwnd_seq: None,
             rcv_ssthresh: u32::MAX,
             window_clamp: 0,
             rcv_mss_seen: 0,
@@ -8280,17 +8284,12 @@ fn validate_incoming(
         // ([`handle_in_syn_received`]).
         false
     } else {
-        // `tcp_sequence`. A FIN may lie just past the window, and with nothing
-        // left to read so may data, which is taken whole.
-        let window_end = window::end(t);
-        let data_end = end_seq.wrapping_sub(u32::from(hdr.flags & FLAG_FIN != 0));
-        let beyond =
-            seq_gt(seq, window_end) || (seq_gt(data_end, window_end) && t.recv_buf.has_data());
-        if seq_lt(end_seq, t.rcv_wup) || beyond {
+        let place = window::place(t, hdr, payload_len);
+        if place != Place::Fits {
             if syn {
                 return syn_challenge(t);
             }
-            if beyond {
+            if place == Place::Beyond {
                 mib::count(t, Mib::BeyondWindow, 1);
             }
             return Incoming::Ack(Mib::AckSkippedSeq);
@@ -8307,9 +8306,6 @@ fn validate_incoming(
         match ack_check(t, hdr.acknowledgement) {
             AckCheck::Current => true,
             AckCheck::Old => false,
-            // `tcp_rcv_established` drops it, `tcp_rcv_state_process`
-            // challenges it.
-            AckCheck::Unsent if t.state == TcpState::Established => return Incoming::Drop,
             AckCheck::Unsent | AckCheck::TooOld => return Incoming::Challenge,
         }
     };
@@ -8641,8 +8637,8 @@ fn handle_rst(
     // Synchronised states and a simultaneous open's SYN-RECEIVED (a listener's
     // child was judged above), RFC 5961 §3.2 as Linux `tcp_validate_incoming`
     // applies it: a reset at exactly RCV.NXT (or RCV.NXT - 1 once the peer's
-    // FIN was taken, `tcp_reset_check`) resets; one elsewhere in the window
-    // gets a challenge ACK; one outside the window is dropped silently.
+    // FIN was taken, `tcp_reset_check`) resets; one elsewhere that `tcp_sequence`
+    // lets pass gets a challenge ACK; any other is dropped silently.
     // Checking only "in the window" both reset on any in-window guess and,
     // with the receive buffer full (a zero window), refused even the exact
     // RST — a peer's abort never landed while we were not reading.
@@ -8655,17 +8651,16 @@ fn handle_rst(
                 .iter()
                 .map(|b| b.right)
                 .reduce(|m, r| if seq_gt(r, m) { r } else { m });
-        let exact = seg == t.rcv_nxt
-            || (seg == t.rcv_nxt.wrapping_sub(1)
-                && matches!(
-                    t.state,
-                    TcpState::CloseWait | TcpState::LastAck | TcpState::Closing
-                ))
-            || (t.opts.sack_active && max_sack == Some(seg));
-        if !exact {
-            let in_window = seq_geq(seg, t.rcv_nxt) && seq_lt(seg, window::end(&t));
+        let fits = window::place(&t, hdr, payload_len) == Place::Fits;
+        let after_fin = seg == t.rcv_nxt.wrapping_sub(1)
+            && matches!(
+                t.state,
+                TcpState::CloseWait | TcpState::LastAck | TcpState::Closing
+            );
+        let sacked = t.opts.sack_active && max_sack == Some(seg);
+        if !after_fin && !(fits && (seg == t.rcv_nxt || sacked)) {
             drop(t);
-            if in_window {
+            if fits {
                 send_challenge_ack(arc);
             }
             return;
