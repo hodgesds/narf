@@ -255,16 +255,7 @@ fn smoke_fs_fuse_set_times() -> TestResult {
             "a time that nobody set was sent",
         )?;
 
-        // An answer for another kind of file is none (`fuse_do_setattr`), and
-        // a server without FUSE_SETATTR is ENOSYS and not EOPNOTSUPP.
-        server(|server| server.attr.mode = S_IFDIR | 0o755);
-        ensure(
-            matches!(
-                file.set_times_async(None, Some(SEC)).await,
-                Err(FsError::Io(_))
-            ),
-            "a file turned into a directory",
-        )?;
+        // A server without FUSE_SETATTR is ENOSYS and not EOPNOTSUPP.
         server(|server| server.refuse = -38);
         ensure(
             file.set_times_async(None, Some(SEC)).await == Err(FsError::NotImplemented),
@@ -281,6 +272,28 @@ fn smoke_fs_fuse_set_times() -> TestResult {
             file.set_times_async(None, Some(SEC)).await
                 == Err(FsError::Io(narf_block::BlockError::IOError)),
             "ESTALE says that there are no times",
+        )?;
+
+        // An answer for another kind of file is none (`fuse_do_setattr`), and
+        // the file is not used any more (`fuse_make_bad`).
+        server(|server| {
+            server.refuse = 0;
+            server.attr.mode = S_IFDIR | 0o755;
+        });
+        ensure(
+            matches!(
+                file.set_times_async(None, Some(SEC)).await,
+                Err(FsError::Io(_))
+            ),
+            "a file turned into a directory",
+        )?;
+        server(|server| server.attr.mode = S_IFREG | 0o644);
+        ensure(
+            matches!(
+                file.set_times_async(None, Some(SEC)).await,
+                Err(FsError::Io(_))
+            ),
+            "a file that had turned into a directory was used again",
         )
     })
 }
