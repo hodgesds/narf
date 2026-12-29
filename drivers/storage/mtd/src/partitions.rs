@@ -239,6 +239,7 @@ pub fn add_partitions(
     parent: &Arc<MtdInfo>,
     parts: &[MtdPartition],
 ) -> Result<Vec<Arc<MtdInfo>>, MtdError> {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     narf_console::klog!(
         "mtd: creating {} MTD partitions on \"{}\":",
         parts.len(),
@@ -248,7 +249,7 @@ pub fn add_partitions(
     let mut cur_offset = 0u64;
     for (i, part) in parts.iter().enumerate() {
         let child = match allocate_partition(parent, part, i, cur_offset) {
-            Ok(c) => Arc::new(c),
+            Ok(c) => narf_lib::sync::shared_arc(c),
             Err(e) => {
                 rollback(&added);
                 return Err(e);

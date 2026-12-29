@@ -27,6 +27,8 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
+use narf_lib::sync::with_shared_alloc;
+
 use crate::engine::{self, Callback, Deferred, Desc, DmaDevice, Holder};
 use crate::types::{
     Caps, Cookie, Direction, DmaError, DmaStatus, Segment, SlaveConfig, Transfer, TxState,
@@ -234,7 +236,8 @@ impl Channel {
 
     fn prep(&self, xfer: Transfer) -> Result<TxDescriptor, DmaError> {
         self.dev.chan(self.ch)?;
-        let hw = self.dev.provider.prepare(self.ch, &xfer)?;
+        // Taken by the provider's interrupt, and freed there.
+        let hw = with_shared_alloc(|| self.dev.provider.prepare(self.ch, &xfer))?;
         Ok(TxDescriptor {
             dev: self.dev.clone(),
             ch: self.ch,
@@ -482,8 +485,10 @@ impl core::fmt::Debug for TxDescriptor {
 
 impl TxDescriptor {
     /// Run `cb` when the transaction finishes (each period, for a
-    /// cyclic one).
+    /// cyclic one). The provider's interrupt runs it, so `cb` is shared memory
+    /// (`narf_lib::sync::shared_arc`).
     pub fn with_callback(mut self, cb: Callback) -> Self {
+        narf_memory::debug_assert_shared(&*cb);
         self.callback = Some(cb);
         self
     }

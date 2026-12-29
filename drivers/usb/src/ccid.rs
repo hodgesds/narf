@@ -54,7 +54,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::xhci::{EndpointConfig, EndpointKind, Xhci};
 
@@ -811,7 +811,8 @@ impl CcidReader {
 /// Readers are `Arc`s so consumers (the `/dev/ccid<N>` bridge)
 /// can clone a handle under a short lock and run async transfers
 /// without holding the registry lock across an `.await`.
-pub static CCID_READERS: IrqSafeSpinLock<Vec<Arc<CcidReader>>> = IrqSafeSpinLock::new(Vec::new());
+pub static CCID_READERS: SharedRegistryLock<Vec<Arc<CcidReader>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Return the number of CCID readers currently registered.
 pub fn attached_count() -> usize {

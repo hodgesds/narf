@@ -18,6 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 
+use narf_lib::shared_alloc::SharedAllocScope;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
@@ -42,6 +43,7 @@ impl RamBlockDevice {
         let total = (logical_block_size as usize)
             .checked_mul(capacity_blocks as usize)
             .expect("RamBlockDevice capacity overflow");
+        let _shared = SharedAllocScope::enter();
         Arc::new(Self {
             storage: IrqSafeSpinLock::new(alloc::vec![0u8; total]),
             logical_block_size,
@@ -58,6 +60,13 @@ impl RamBlockDevice {
             "RamBlockDevice image length must be a multiple of lbs"
         );
         let capacity_blocks = (image.len() / lbs as usize) as u64;
+        let _shared = SharedAllocScope::enter();
+        // The caller's own memory is copied: the device is used everywhere.
+        let image = if narf_memory::is_shared(image.as_slice()) {
+            image
+        } else {
+            image.clone()
+        };
         Arc::new(Self {
             storage: IrqSafeSpinLock::new(image),
             logical_block_size: lbs,

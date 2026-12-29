@@ -21,7 +21,7 @@
 //!
 //! ## Design
 //!
-//! - Registry is a global `IrqSafeSpinLock<Vec<_>>` capped at
+//! - Registry is a global `IrqSafeSpinLock<TcbVec<_>>` capped at
 //!   `MAX_DRIVERS` entries. Held only during registration and the
 //!   initial VID/PID scan, never across a `.await`.
 //! - `probe_fn` is a plain sync fn. The probe stores the device Arc
@@ -53,7 +53,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::device::USBDevice;
@@ -501,7 +501,7 @@ pub fn dispatch_unbind(controller: u8, slot_id: u8) -> UnbindReport {
 
 /// `(controller, slot)` of every device whose bind is running in a task
 /// ([`spawn_probe`]).
-static PROBING: IrqSafeSpinLock<Vec<(u8, u8)>> = IrqSafeSpinLock::new(Vec::new());
+static PROBING: SharedRegistryLock<Vec<(u8, u8)>> = SharedRegistryLock::new(Vec::new());
 /// Woken when one of [`PROBING`] ends.
 static PROBE_DONE: WaitQueue = WaitQueue::new();
 static NEXT_PROBE_WAITER: AtomicU64 = AtomicU64::new(1);

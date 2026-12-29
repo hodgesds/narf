@@ -65,3 +65,77 @@ kernel_test_in!(
     "drivers/gpu/drm_i2c",
     smoke_drm_i2c_names_and_card_lifecycle
 );
+
+/// Records the domain that a transfer runs in, and answers a read with it.
+#[derive(Debug)]
+struct DomainBus(String);
+
+#[async_trait]
+impl I2cBus for DomainBus {
+    async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
+        for op in ops {
+            match op {
+                I2cOp::Write(data) if **data == [0x55, addr] => {}
+                I2cOp::Write(_) => return Err(I2cError::Nack),
+                I2cOp::Read(buf) => buf.fill(narf_arch::current_domain_byte()),
+            }
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+/// i2c-dev and a sensor driver call a display's bus from their own domain:
+/// the adapter and its names are shared memory, the transfer runs in the
+/// graphics domain, and the bytes come back.
+fn smoke_drm_i2c_transfer_crosses_into_the_graphics_domain() -> TestResult {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    registry::__reset_for_test();
+    let card = 0xdead_1000u64;
+    let adapter = {
+        let _hotplug = BuiltinDomainScope::enter(crate::domain::GRAPHICS);
+        register(card, Arc::new(DomainBus(String::from("drm-test-domain"))))
+    };
+    let result = {
+        let _user = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+        let mut read = [0u8; 2];
+        match &adapter {
+            None => Err("register"),
+            Some(adapter)
+                if !narf_memory::is_shared(&**adapter)
+                    || !narf_memory::is_shared(&**adapter.bus())
+                    || !narf_memory::is_shared(adapter.bus().name().as_bytes()) =>
+            {
+                Err("an adapter is its driver's own memory")
+            }
+            Some(adapter) => {
+                let mut ops = [I2cOp::Write(&[0x55, 0x37]), I2cOp::Read(&mut read)];
+                match narf_scheduler::block_on_spin(adapter.bus().transfer(0x37, &mut ops)) {
+                    Err(_) => Err("the bytes to write did not arrive"),
+                    Ok(()) if read != [crate::domain::GRAPHICS.raw(); 2] => {
+                        Err("the transfer did not run in the graphics domain")
+                    }
+                    Ok(()) if narf_arch::current_domain_byte() != DomainId::DRIVER_3.raw() => {
+                        Err("the transfer left its scope open")
+                    }
+                    Ok(()) => Ok(()),
+                }
+            }
+        }
+    };
+    unregister_card(card);
+    registry::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/gpu/drm_i2c",
+    smoke_drm_i2c_transfer_crosses_into_the_graphics_domain
+);

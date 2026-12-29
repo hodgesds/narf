@@ -271,6 +271,7 @@ fn link_ddc(kobj: &Arc<Kobject>, card: u32, connector: u32) {
 /// A connector's DDC adapter was recorded or went away: bring its device's
 /// `ddc` link in line.
 pub(crate) fn ddc_changed(card: u32, connector: u32) {
+    let _scope = crate::domain::enter();
     let kobj = NODES
         .lock()
         .iter()
@@ -293,6 +294,7 @@ fn remove_node(node: &Node) {
 /// each device's `add`/`remove` uevent. Returns whether any device came or
 /// went.
 fn sync_nodes(card: u32) -> bool {
+    let _scope = crate::domain::enter();
     let parent = crate::drm_sysfs_bridge::card_node(card);
     let wanted = if parent.is_some() {
         wanted(card)
@@ -350,6 +352,7 @@ fn sync_nodes(card: u32) -> bool {
 /// core's record of each connector's current state, against which later
 /// hotplug passes compare.
 pub(crate) fn register_connectors(card: u32) {
+    let _scope = crate::domain::enter();
     sync_nodes(card);
     if let Some(state) = crate::drm_registry::mode_state(card) {
         let mut state = state.lock();
@@ -361,6 +364,7 @@ pub(crate) fn register_connectors(card: u32) {
 /// `drm_connector_unregister` for every connector of card `card` (its
 /// minor is going away).
 pub(crate) fn remove_connectors(card: u32) {
+    let _scope = crate::domain::enter();
     let gone: Vec<Node> = {
         let mut nodes = NODES.lock();
         let mut gone = Vec::new();
@@ -412,6 +416,7 @@ pub fn connector_hotplug_event(card: u32, connector: u32) -> bool {
 /// changed.
 #[inline(never)]
 pub fn hpd_irq_event(card: u32) -> bool {
+    let _scope = crate::domain::enter();
     let devices_changed = sync_nodes(card);
     let changed = match crate::drm_registry::mode_state(card) {
         Some(state) => {

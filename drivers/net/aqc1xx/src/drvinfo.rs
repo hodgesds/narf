@@ -187,7 +187,7 @@ pub fn aq_drvinfo_init(nic: &Arc<AqNic>) -> AqResult {
             description: nic.board.name,
             bus_loc: "",
         },
-        Arc::new(AqHwmon::new(nic.clone())),
+        narf_lib::sync::shared_arc(AqHwmon::new(nic.clone())),
     );
     AQ_HWMON_DEVRES.lock().push((devres_key(nic), id));
     crate::ethtool::aq_ethtool_init(nic);

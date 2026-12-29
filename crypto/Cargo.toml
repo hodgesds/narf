@@ -18,6 +18,7 @@ path = "src/lib.rs"
 # the crate is the bare algorithm set — no kernel crate, no global state —
 # which is what a loadable module links (`modules/MODULE_AUTHORING.md`).
 narf-lib          = { path = "../lib", optional = true }
+narf-memory       = { path = "../memory", optional = true }
 narf-arch         = { path = "../arch", optional = true }
 narf-capabilities = { path = "../capabilities", optional = true }
 narf-ipc          = { path = "../ipc", optional = true }
@@ -63,6 +64,7 @@ default = ["kernel"]
 # post-quantum cap types and the kernel-resident test suites.
 kernel = [
     "dep:narf-lib",
+    "dep:narf-memory",
     "dep:narf-arch",
     "dep:narf-capabilities",
     "dep:narf-ipc",

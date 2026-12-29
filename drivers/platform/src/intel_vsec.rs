@@ -57,7 +57,7 @@ use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -476,8 +476,8 @@ fn read_cfg32(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, offset: u16) -
 
 // ── Driver-match registration ───────────────────────────────────────
 
-static CONTROLLER: IrqSafeSpinLock<Option<alloc::sync::Arc<VsecDevice>>> =
-    IrqSafeSpinLock::new(None);
+static CONTROLLER: SharedRegistryLock<Option<alloc::sync::Arc<VsecDevice>>> =
+    SharedRegistryLock::new(None);
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {

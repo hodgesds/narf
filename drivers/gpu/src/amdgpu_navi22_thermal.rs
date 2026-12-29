@@ -305,7 +305,7 @@ pub(crate) fn spawn(
     STATUS.lock().armed = Some(alert);
     for mut subscription in subscriptions {
         let mut hw = Hardware { ack, limits };
-        narf_scheduler::spawn(async move {
+        crate::domain::spawn(async move {
             loop {
                 match subscription.wait().await {
                     Ok(iv) if EPOCH.load(Ordering::Acquire) == epoch => {

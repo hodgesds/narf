@@ -348,7 +348,7 @@ pub fn bind_clients() -> usize {
                         description: "LM75-family I2C temperature sensor",
                         bus_loc: "i2c",
                     });
-                    crate::registry::register_device(Arc::new(dev));
+                    crate::registry::register_device(narf_lib::sync::shared_arc(dev));
                     bound += 1;
                 }
                 Err(e) => {

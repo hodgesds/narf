@@ -73,7 +73,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use narf_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_arena::TcbVec;
 use zeroize::Zeroizing;
 
@@ -492,13 +492,14 @@ impl<'a> RegionCursor<'a> {
 
 // ── Registry ─────────────────────────────────────────────────────────
 
-static HOOK_REGISTRY: IrqSafeSpinLock<TcbVec<Arc<dyn SuspendStateHook>>> =
-    IrqSafeSpinLock::new(TcbVec::new());
+static HOOK_REGISTRY: SharedRegistryLock<TcbVec<Arc<dyn SuspendStateHook>>> =
+    SharedRegistryLock::new(TcbVec::new());
 
 /// Register (or replace, by name) a suspend state hook. Follows the
 /// `system_pm` registry shape: idempotent re-registration by name,
 /// registration order preserved (it defines fan-out order).
 pub fn register_suspend_state_hook(hook: Arc<dyn SuspendStateHook>) {
+    narf_memory::debug_assert_shared(&*hook);
     let mut registry = HOOK_REGISTRY.lock();
     if let Some(slot) = registry.iter_mut().find(|h| h.name() == hook.name()) {
         *slot = hook;

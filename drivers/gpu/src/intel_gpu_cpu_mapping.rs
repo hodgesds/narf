@@ -99,7 +99,11 @@ fn release_cpu_frame(phys: u64) -> bool {
         *count -= 1;
         backing.clone()
     };
+    // munmap, exec and exit come here under the caller's rights. This may be
+    // the last hold on the buffer, whose parts are the graphics domain's.
+    let _graphics = crate::domain::enter();
     retire(&backing);
+    drop(backing);
     true
 }
 

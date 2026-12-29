@@ -221,7 +221,7 @@ impl InlineKey {
         .map_err(blk_err)?;
         blk_crypto::start_using_key(dev.profile.as_deref(), &key).map_err(blk_err)?;
         Ok(Self {
-            key: Arc::new(key),
+            key: narf_lib::sync::shared_arc(key),
             profile: dev.profile.clone(),
         })
     }

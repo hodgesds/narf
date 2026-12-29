@@ -53,13 +53,11 @@ pub mod profile;
 mod tests;
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_crypto::api::SkcipherTfm;
 use narf_lib::sync::IrqSafeSpinLock;
-use zeroize::Zeroizing;
 
+use crate::encrypted::KeyBytes;
 use crate::{BlockCompletion, BlockDevice, BlockError, BlockOp, BlockRequest};
 
 pub use profile::{CryptoCaps, CryptoLlOps, CryptoProfile, Keyslot};
@@ -227,10 +225,12 @@ static NEXT_KEY_ID: AtomicU64 = AtomicU64::new(1);
 pub struct BlkCryptoKey {
     cfg: CryptoConfig,
     data_unit_size_bits: u8,
-    bytes: Zeroizing<Vec<u8>>,
+    /// In KEYS: the key object itself is shared by every domain that submits
+    /// with it.
+    bytes: KeyBytes,
     id: u64,
     /// The fallback's transform, keyed with this key on first use.
-    fallback_tfm: IrqSafeSpinLock<Option<Arc<SkcipherTfm>>>,
+    fallback_tfm: IrqSafeSpinLock<Option<Arc<fallback::KeyedTfm>>>,
 }
 
 impl core::fmt::Debug for BlkCryptoKey {
@@ -290,7 +290,7 @@ impl BlkCryptoKey {
                 flags,
             },
             data_unit_size_bits: data_unit_size.trailing_zeros() as u8,
-            bytes: Zeroizing::new(bytes.to_vec()),
+            bytes: KeyBytes::copy_of(bytes),
             id: NEXT_KEY_ID.fetch_add(1, Ordering::Relaxed),
             fallback_tfm: IrqSafeSpinLock::new(None),
         })
@@ -300,10 +300,12 @@ impl BlkCryptoKey {
         &self.cfg
     }
 
-    /// The key bytes: the cipher key, or the wrapped blob. For a driver
-    /// programming a keyslot; never log them.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+    /// Run `f` on the key bytes: the cipher key, or the wrapped blob. For a
+    /// driver programming a keyslot; never log them. `f` runs in KEYS, where
+    /// the bytes are: it reaches shared memory and registers, not the heap of
+    /// another domain, and must not sleep.
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        self.bytes.with(f)
     }
 
     /// This key object's identity.

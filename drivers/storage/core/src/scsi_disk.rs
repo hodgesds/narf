@@ -39,7 +39,7 @@ use narf_block::{
 use narf_io::sg::Segment;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_scheduler::device_lock::{give_way, KeepCpu};
 
 use crate::scsi_cmd::{
@@ -1430,7 +1430,7 @@ impl Published {
 }
 
 /// Published units with removable media, for the media monitor.
-static REMOVABLE: IrqSafeSpinLock<Vec<Arc<Published>>> = IrqSafeSpinLock::new(Vec::new());
+static REMOVABLE: SharedRegistryLock<Vec<Arc<Published>>> = SharedRegistryLock::new(Vec::new());
 /// How often each is looked at (udev's default for Linux's poll).
 const MEDIA_POLL_MS: u64 = 2_000;
 

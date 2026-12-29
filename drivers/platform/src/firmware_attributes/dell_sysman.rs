@@ -33,7 +33,7 @@ use narf_aml::Value;
 use narf_filesystem::sysfs::firmware_attributes::{self as class, eio};
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use zeroize::Zeroizing;
 
 use super::{
@@ -156,7 +156,7 @@ impl core::fmt::Debug for DellSysman {
     }
 }
 
-static BOUND: IrqSafeSpinLock<Option<Arc<DellSysman>>> = IrqSafeSpinLock::new(None);
+static BOUND: SharedRegistryLock<Option<Arc<DellSysman>>> = SharedRegistryLock::new(None);
 
 // ── Wire format ───────────────────────────────────────────────────────
 

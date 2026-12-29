@@ -56,7 +56,6 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -302,7 +301,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         .map_err(|_| narf_bus::ProbeError::BadDevice)?
         .keep();
     // SAFETY: mmio is the exclusively-claimed window above.
-    let dev = Arc::new(Bcm2835Watchdog::new(unsafe { RealMmio::new(mmio) }));
+    let dev = narf_lib::sync::shared_arc(Bcm2835Watchdog::new(unsafe { RealMmio::new(mmio) }));
     let _ = writeln!(
         narf_console::Writer,
         "  bcm2835-wdt: {} @ {:#x} (running: {})",
