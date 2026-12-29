@@ -382,7 +382,7 @@ fn fsid_of(target: &Target, kind: u32) -> Result<Fsid, i64> {
     if let Some(errno) = problem.filter(|_| kind != 0) {
         return Err(errno);
     }
-    if kind != 0 && !crate::file_handle::can_decode(filesystem.fs_type()) {
+    if kind != 0 && !crate::file_handle::can_decode(&**filesystem) {
         // The reader could not find what an event is about.
         return Err(EOPNOTSUPP);
     }

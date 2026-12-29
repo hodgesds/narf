@@ -19,11 +19,11 @@ use narf_drivers_sound::format::SampleRate;
 use narf_drivers_sound::hardware::ControlWire;
 use narf_drivers_sound::mixer::{ControlId, ControlInfo, ControlKind, ControlValue};
 use narf_drivers_sound::SoundError;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::bus::{Bus, ControlRef};
 use crate::codec::{rate, Error};
 use crate::control::{Shape, Value};
-use crate::lock::DeviceLock;
 
 impl From<Error> for SoundError {
     fn from(e: Error) -> Self {

@@ -95,6 +95,7 @@ use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_memory::{SharedAlloc, FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
 use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
 
@@ -148,6 +149,14 @@ impl<const N: usize> PerCpuCounters<N> {
             }
             Box::from_raw(counters)
         }
+    }
+
+    /// [`Self::new_boxed`] in shared memory, for counters that are the kernel's and
+    /// not those of the domain that happens to make them. `None` without memory.
+    fn new_shared() -> Option<Box<Self, SharedAlloc>> {
+        let counters = Box::<Self, _>::try_new_zeroed_in(SharedAlloc).ok()?;
+        // SAFETY: all-zero bytes are `Self::new()`, as in `new_boxed`.
+        Some(unsafe { counters.assume_init() })
     }
 
     pub(crate) fn add(&self, item: usize, delta: i64) {
@@ -211,9 +220,56 @@ pub enum NodeStat {
     Dirtied = 3,
     /// `NR_WRITTEN`: pages written back since boot.
     Written = 4,
+    /// `NR_FILE_MAPPED`: pages that user mappings hold.
+    FileMapped = 5,
 }
 
-static NODE_STATS: PerCpuCounters<5> = PerCpuCounters::new();
+/// The counters of [`NodeStat`].
+const NODE_STAT_ITEMS: usize = 6;
+
+/// The counters of all nodes together.
+static NODE_STATS: PerCpuCounters<NODE_STAT_ITEMS> = PerCpuCounters::new();
+
+/// The same for each node but the first (Linux `pgdat->vm_stat`). What they leave of
+/// [`NODE_STATS`] is that of node 0, so a machine with one node counts once.
+static OTHER_NODES: [OtherNode; MAX_NUMA_NODES] = [const { OtherNode::new() }; MAX_NUMA_NODES];
+
+struct OtherNode {
+    /// What was counted before `counters` were there.
+    early: [AtomicI64; NODE_STAT_ITEMS],
+    /// Shared memory: whoever adds memory makes them, and every domain that has a
+    /// page of the node counts in them.
+    counters: OnceLock<Box<PerCpuCounters<NODE_STAT_ITEMS>, SharedAlloc>>,
+}
+
+impl OtherNode {
+    const fn new() -> Self {
+        Self {
+            early: [const { AtomicI64::new(0) }; NODE_STAT_ITEMS],
+            counters: OnceLock::new(),
+        }
+    }
+
+    fn sum(&self, item: usize) -> i64 {
+        let counted = self.counters.get().map_or(0, |counters| counters.sum(item));
+        counted + self.early[item].load(Ordering::Relaxed)
+    }
+}
+
+/// Give `node`, whose memory comes into use, counters for each CPU.
+pub(crate) fn init_node_stats(node: usize) {
+    let Some(node) = OTHER_NODES.get(node).filter(|_| node != 0) else {
+        return;
+    };
+    if node.counters.get().is_some() {
+        return;
+    }
+    // Without memory for them the node goes on with `early`.
+    if let Some(counters) = PerCpuCounters::new_shared() {
+        // Whoever comes second has made them in vain.
+        drop(node.counters.set(counters));
+    }
+}
 
 /// `global_node_page_state`: cheap, off by at most a batch per CPU.
 pub fn global_node_page_state(item: NodeStat) -> u64 {
@@ -226,6 +282,21 @@ pub fn node_page_state_snapshot(item: NodeStat) -> u64 {
     NODE_STATS.sum_positive(item as usize)
 }
 
+/// [`node_page_state_snapshot`] of `node`; `None` for all of them.
+pub fn node_page_state_on(node: Option<usize>, item: NodeStat) -> u64 {
+    let Some(node) = node else {
+        return node_page_state_snapshot(item);
+    };
+    let item = item as usize;
+    let count = if node == 0 {
+        let others: i64 = OTHER_NODES[1..].iter().map(|node| node.sum(item)).sum();
+        NODE_STATS.sum(item) - others
+    } else {
+        OTHER_NODES.get(node).map_or(0, |node| node.sum(item))
+    };
+    count.max(0) as u64
+}
+
 /// Fold every CPU's pending node-stat delta into the shared counts, so the
 /// cheap [`global_node_page_state`] reads are exact until the next update
 /// (Linux `vmstat_refresh`, what a test writes `/proc/sys/vm/stat_refresh`
@@ -235,8 +306,19 @@ pub fn __fold_node_stats() {
     NODE_STATS.fold();
 }
 
-pub(crate) fn node_stat_mod(item: NodeStat, delta: i64) {
-    NODE_STATS.add(item as usize, delta);
+/// `mod_node_page_state`: `delta` pages that lie on `node`.
+pub(crate) fn node_stat_mod(node: usize, item: NodeStat, delta: i64) {
+    let item = item as usize;
+    NODE_STATS.add(item, delta);
+    if node != 0 {
+        let node = &OTHER_NODES[node.min(MAX_NUMA_NODES - 1)];
+        match node.counters.get() {
+            Some(counters) => counters.add(item, delta),
+            None => {
+                node.early[item].fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// `enum wb_stat_item`.
@@ -918,38 +1000,42 @@ impl BackingDevInfo {
     /// and call [`Self::unregister`] when the superblock goes.
     pub fn register(name: &str) -> Arc<Self> {
         let now = jiffies();
-        let bdi = Arc::new_cyclic(|self_weak| Self {
-            name: ArenaString::copy_from_str(name),
-            self_weak: self_weak.clone(),
-            state: AtomicU32::new(WB_REGISTERED),
-            list_lock: IrqSafeSpinLock::new(WbLists {
-                b_dirty: TcbMap::new(),
-                b_io: TcbMap::new(),
-                b_more_io: TcbMap::new(),
-                seq: 0,
-            }),
-            dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
-            work_lock: IrqSafeSpinLock::new(()),
-            pass_lock: Mutex::new(()),
-            dwork_used: AtomicBool::new(false),
-            stats: PerCpuCounters::new_boxed(),
-            completions: dirty_throttle::FpropLocal::new(),
-            bw_lock: IrqSafeSpinLock::new(()),
-            bw: WbBandwidth {
-                time_stamp: AtomicU64::new(now),
-                dirtied_stamp: AtomicU64::new(0),
-                written_stamp: AtomicU64::new(0),
-                write_bandwidth: AtomicU64::new(dirty_throttle::INIT_BW),
-                avg_write_bandwidth: AtomicU64::new(dirty_throttle::INIT_BW),
-                dirty_ratelimit: AtomicU64::new(dirty_throttle::INIT_BW),
-                balanced_dirty_ratelimit: AtomicU64::new(dirty_throttle::INIT_BW),
-            },
-            dirty_exceeded: AtomicBool::new(false),
-            last_old_flush: AtomicU64::new(now),
-            start_all_reason: AtomicU8::new(WbReason::Background as u8),
-            last_bdp_sleep: AtomicU64::new(0),
-            cache: OnceLock::new(),
-            wb_err: IrqSafeSpinLock::new(None),
+        // Shared: the wheel and the workqueue link its work, also when a
+        // filesystem module mounts it from its own protection domain.
+        let bdi = narf_lib::sync::with_shared_alloc(|| {
+            Arc::new_cyclic(|self_weak| Self {
+                name: ArenaString::copy_from_str(name),
+                self_weak: self_weak.clone(),
+                state: AtomicU32::new(WB_REGISTERED),
+                list_lock: IrqSafeSpinLock::new(WbLists {
+                    b_dirty: TcbMap::new(),
+                    b_io: TcbMap::new(),
+                    b_more_io: TcbMap::new(),
+                    seq: 0,
+                }),
+                dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
+                work_lock: IrqSafeSpinLock::new(()),
+                pass_lock: Mutex::new(()),
+                dwork_used: AtomicBool::new(false),
+                stats: PerCpuCounters::new_boxed(),
+                completions: dirty_throttle::FpropLocal::new(),
+                bw_lock: IrqSafeSpinLock::new(()),
+                bw: WbBandwidth {
+                    time_stamp: AtomicU64::new(now),
+                    dirtied_stamp: AtomicU64::new(0),
+                    written_stamp: AtomicU64::new(0),
+                    write_bandwidth: AtomicU64::new(dirty_throttle::INIT_BW),
+                    avg_write_bandwidth: AtomicU64::new(dirty_throttle::INIT_BW),
+                    dirty_ratelimit: AtomicU64::new(dirty_throttle::INIT_BW),
+                    balanced_dirty_ratelimit: AtomicU64::new(dirty_throttle::INIT_BW),
+                },
+                dirty_exceeded: AtomicBool::new(false),
+                last_old_flush: AtomicU64::new(now),
+                start_all_reason: AtomicU8::new(WbReason::Background as u8),
+                last_bdp_sleep: AtomicU64::new(0),
+                cache: OnceLock::new(),
+                wb_err: IrqSafeSpinLock::new(None),
+            })
         });
         // The flusher's workqueue exists before anything can be dirtied:
         // the first dirtying may come from a page fault or from reclaim,
@@ -2235,11 +2321,12 @@ pub async fn sync_file_range(
 
 // ── Folio accounting (mm/page-writeback.c) ──────────────────────────────
 
-/// `folio_account_dirtied`: `nr` pages of a device's mapping became dirty.
-pub(crate) fn account_dirtied(wb: &BackingDevInfo, nr: usize) {
+/// `folio_account_dirtied`: `nr` pages of a device's mapping became dirty, which
+/// lie on `node`, as below.
+pub(crate) fn account_dirtied(wb: &BackingDevInfo, node: usize, nr: usize) {
     let nr = nr as i64;
-    node_stat_mod(NodeStat::FileDirty, nr);
-    node_stat_mod(NodeStat::Dirtied, nr);
+    node_stat_mod(node, NodeStat::FileDirty, nr);
+    node_stat_mod(node, NodeStat::Dirtied, nr);
     wb.stat_mod(WbStat::Reclaimable, nr);
     wb.stat_mod(WbStat::Dirtied, nr);
     dirty_throttle::task_account_dirtied(nr);
@@ -2247,29 +2334,29 @@ pub(crate) fn account_dirtied(wb: &BackingDevInfo, nr: usize) {
 
 /// `folio_account_cleaned`: `nr` dirty pages were dropped without being
 /// written (truncation).
-pub(crate) fn account_cleaned(wb: &BackingDevInfo, nr: usize) {
+pub(crate) fn account_cleaned(wb: &BackingDevInfo, node: usize, nr: usize) {
     let nr = nr as i64;
-    node_stat_mod(NodeStat::FileDirty, -nr);
+    node_stat_mod(node, NodeStat::FileDirty, -nr);
     wb.stat_mod(WbStat::Reclaimable, -nr);
 }
 
 /// `folio_clear_dirty_for_io`: `nr` dirty pages are about to be written.
-pub(crate) fn account_clear_dirty_for_io(wb: &BackingDevInfo, nr: usize) {
-    account_cleaned(wb, nr);
+pub(crate) fn account_clear_dirty_for_io(wb: &BackingDevInfo, node: usize, nr: usize) {
+    account_cleaned(wb, node, nr);
 }
 
 /// `__folio_start_writeback`.
-pub(crate) fn account_start_writeback(wb: &BackingDevInfo, nr: usize) {
+pub(crate) fn account_start_writeback(wb: &BackingDevInfo, node: usize, nr: usize) {
     let nr = nr as i64;
-    node_stat_mod(NodeStat::Writeback, nr);
+    node_stat_mod(node, NodeStat::Writeback, nr);
     wb.stat_mod(WbStat::Writeback, nr);
 }
 
 /// `__folio_end_writeback`.
-pub(crate) fn account_end_writeback(wb: &BackingDevInfo, nr: usize) {
+pub(crate) fn account_end_writeback(wb: &BackingDevInfo, node: usize, nr: usize) {
     let nr = nr as i64;
-    node_stat_mod(NodeStat::Writeback, -nr);
-    node_stat_mod(NodeStat::Written, nr);
+    node_stat_mod(node, NodeStat::Writeback, -nr);
+    node_stat_mod(node, NodeStat::Written, nr);
     wb.stat_mod(WbStat::Writeback, -nr);
     wb.stat_mod(WbStat::Written, nr);
     dirty_throttle::wb_writeout_add(wb, nr);
@@ -2277,9 +2364,9 @@ pub(crate) fn account_end_writeback(wb: &BackingDevInfo, nr: usize) {
 
 /// `folio_redirty_for_writepage`: the pages were dirtied again by writeback
 /// itself, not by a writer, so they do not count as newly dirtied.
-pub(crate) fn account_redirtied(wb: &BackingDevInfo, nr: usize) {
+pub(crate) fn account_redirtied(wb: &BackingDevInfo, node: usize, nr: usize) {
     let nr = nr as i64;
-    node_stat_mod(NodeStat::Dirtied, -nr);
+    node_stat_mod(node, NodeStat::Dirtied, -nr);
     wb.stat_mod(WbStat::Dirtied, -nr);
     dirty_throttle::task_account_dirtied(-nr);
 }

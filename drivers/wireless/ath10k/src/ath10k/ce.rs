@@ -46,8 +46,6 @@
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use super::hw::*;
 
 // ── MMIO trait ─────────────────────────────────────────────────────
@@ -223,7 +221,6 @@ pub fn program_src_ring<M: Ath10kMmio>(mmio: &mut M, cfg: &RingConfig) -> Result
 
     // Ensure the writes are observable before the device starts
     // walking the ring.
-    compiler_fence(Ordering::SeqCst);
     Ok(())
 }
 
@@ -245,7 +242,6 @@ pub fn program_dst_ring<M: Ath10kMmio>(mmio: &mut M, cfg: &RingConfig) -> Result
     );
     program_interrupts(mmio, base, cfg.host_int_disabled);
 
-    compiler_fence(Ordering::SeqCst);
     Ok(())
 }
 

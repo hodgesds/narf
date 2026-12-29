@@ -49,7 +49,8 @@ pub(super) fn start() {
                 };
                 if let Err(error) = boot.idle_media(narf_time::monotonic_ns()).await {
                     crate::amdgpu_navi48_interrupts::lose();
-                    if let Some(submitter) = SUBMITTER.lock().clone() {
+                    let submitter = SUBMITTER.lock().clone();
+                    if let Some(submitter) = submitter {
                         submitter.stop_all();
                     }
                     use core::fmt::Write;

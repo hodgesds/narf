@@ -67,6 +67,7 @@ use crate::platform::{responsive_spin_until, Deadline, MmioRegion};
 
 #[cfg(feature = "module")]
 use crate::platform::DmaBuffer;
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 #[cfg(feature = "builtin")]
 use narf_io::DmaBuffer;
 #[cfg(feature = "builtin")]
@@ -511,11 +512,10 @@ impl Rings {
         self.prepare_tx(index, pkt_type, payload);
         let next = (index + 1) % TX_DESCS;
         self.set_tr_hia(TXQ_NUM, next);
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        dma_wmb();
 
         // SAFETY: caller-asserted mapped CSR window.
         unsafe { csr.write32(CSR_HBUS_TARG_WRPTR, doorbell(next, TX_DB_VEC)) };
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 
         // The device retires the TFD by advancing the TX completion
         // ring's head. Polled rather than waiting on the MSI-X
@@ -566,7 +566,7 @@ impl Rings {
         // Every descriptor is armed, so the head wraps back to 0 and
         // the doorbell publishes the full ring.
         self.set_tr_hia(RXQ_NUM, 0);
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: caller-asserted mapped CSR window.
         unsafe { csr.write32(CSR_HBUS_TARG_WRPTR, doorbell(0, RX_DB_VEC)) };
     }
@@ -609,6 +609,9 @@ impl Rings {
         if cr_tia == cr_hia || cr_tia >= RX_DESCS {
             return None;
         }
+        // Read the completion and its buffer only after the head index that
+        // announces them.
+        dma_rmb();
 
         // `urbd1.frbd_tag` names which FRBD's buffer holds the data.
         // It is *not* the completion's own index — using `cr_tia` to
@@ -634,7 +637,7 @@ impl Rings {
 
         let frbd_next = (frbd_head + 1) % RX_DESCS;
         self.set_tr_hia(RXQ_NUM, frbd_next);
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: caller-asserted mapped CSR window.
         unsafe { csr.write32(CSR_HBUS_TARG_WRPTR, doorbell(frbd_next, RX_DB_VEC)) };
 

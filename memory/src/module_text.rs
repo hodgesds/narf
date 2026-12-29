@@ -103,9 +103,9 @@
 //! because its VA is never recycled.
 
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
+use crate::leaf_lock::LeafLock;
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
 // ── Window ─────────────────────────────────────────────────────────────
@@ -453,7 +453,7 @@ impl VaMap {
     }
 }
 
-static VA_MAP: IrqSafeSpinLock<VaMap> = IrqSafeSpinLock::new(VaMap::new());
+static VA_MAP: LeafLock<VaMap> = LeafLock::new(VaMap::new());
 
 // ── Handle ─────────────────────────────────────────────────────────────
 
@@ -673,6 +673,10 @@ unsafe fn reserve_top_slot(_root: PhysAddr, _slot: usize) -> Result<(), ModuleTe
 /// The guard page costs one VA slot and turns a module that runs off the end of
 /// its own image into a page fault with a diagnosable address, rather than a
 /// silent walk into the next module's text.
+///
+/// The pages are written through their own addresses, which carry the key of
+/// `domain`. The caller therefore holds rights to that domain
+/// (`DomainPrimitive::enter_irq_scope`), here and until the image is sealed.
 pub fn alloc(pages: usize, domain: DomainId) -> Result<ModuleImage, ModuleTextError> {
     if pages == 0 || pages >= MODULE_VA_PAGES {
         return Err(ModuleTextError::BadLen);
@@ -685,7 +689,10 @@ pub fn alloc(pages: usize, domain: DomainId) -> Result<ModuleImage, ModuleTextEr
     crate::deferred_free::drain_if_pending_at_least(crate::deferred_free::DRAIN_THRESHOLD);
     // +1 for the guard page: reserved in the bitmap, never mapped.
     let want = pages + 1;
-    let va_page = match VA_MAP.lock().alloc_run(want) {
+    // Bound first: a guard in the `match` head would live to the end of the
+    // `match`, and the drain takes this lock.
+    let claimed = VA_MAP.lock().alloc_run(want);
+    let va_page = match claimed {
         Some(page) => page,
         None => {
             crate::deferred_free::drain();
@@ -1282,6 +1289,8 @@ kernel_test_in!(
 /// one with teeth: a frame returned to the buddy still marked read-only is a
 /// fault in whatever allocates it next, arbitrarily far from here.
 fn smoke_module_text_free_restores_va_and_alias() -> TestResult {
+    // Images that earlier tests freed keep their addresses until a drain.
+    crate::deferred_free::drain_all_for_test();
     let before = pages_used();
     let mut img = match alloc(2, DomainId::SCRATCH) {
         Ok(i) => i,
@@ -1298,7 +1307,7 @@ fn smoke_module_text_free_restores_va_and_alias() -> TestResult {
     // SAFETY: never executed.
     unsafe { free(img) };
     // The unmap is deferred; drain is the synchronous point.
-    crate::deferred_free::drain();
+    crate::deferred_free::drain_all_for_test();
 
     if pages_used() != before {
         return TestResult::Fail("free did not release the VA run");
@@ -1335,13 +1344,26 @@ fn smoke_module_text_pages_carry_their_domain_key() -> TestResult {
     // Two different domains, so a pass cannot come from every page happening
     // to carry the same key.
     for domain in [DomainId::SCRATCH, DomainId::DRIVER_2] {
-        let mut img = match alloc(2, domain) {
-            Ok(i) => i,
-            Err(_) => return TestResult::Fail("module_text::alloc failed"),
+        // `alloc` fills the pages through their keyed addresses, which FRAME
+        // alone may not touch: the caller opens the domain, as the loader
+        // does around the whole build of an image.
+        // SAFETY: rights-only scope on this CPU, closed below on every path.
+        let rights = unsafe {
+            <narf_arch::Domain as narf_arch::DomainPrimitive>::enter_irq_scope(domain.raw())
         };
-        // Seal one page so the check also covers `protect`, which rewrites
-        // the leaf and could drop the key on the way through.
-        let sealed = protect(&mut img, 0, 1, Prot::Rx).is_ok();
+        let made = alloc(2, domain).map(|mut img| {
+            // Seal one page so the check also covers `protect`, which rewrites
+            // the leaf and could drop the key on the way through.
+            let sealed = protect(&mut img, 0, 1, Prot::Rx).is_ok();
+            (img, sealed)
+        });
+        if let Some(saved) = rights {
+            // SAFETY: the matching entry is above, on this CPU.
+            unsafe { <narf_arch::Domain as narf_arch::DomainPrimitive>::exit_domain(saved) };
+        }
+        let Ok((img, sealed)) = made else {
+            return TestResult::Fail("module_text::alloc failed");
+        };
         let Ok(root) = kernel_root() else {
             // SAFETY: never executed.
             unsafe { free(img) };
@@ -1470,3 +1492,30 @@ fn smoke_module_text_guard_page_unmapped() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory/module_text", smoke_module_text_guard_page_unmapped);
+
+/// A load that no run of the window can serve is refused. Regression: the
+/// second look, after a drain, waited for the map lock that the first still
+/// held.
+fn smoke_module_text_refuses_what_the_window_cannot_hold() -> TestResult {
+    let img = match alloc(1, DomainId::SCRATCH) {
+        Ok(img) => img,
+        Err(_) => return TestResult::Fail("module_text::alloc(1) failed"),
+    };
+    // With its guard page this is the whole window, which `img` is part of.
+    let whole = alloc(MODULE_VA_PAGES - 1, DomainId::SCRATCH);
+    // SAFETY: never executed.
+    unsafe { free(img) };
+    match whole {
+        Err(ModuleTextError::VaExhausted) => TestResult::Pass,
+        Err(_) => TestResult::Fail("refused for another reason than the window"),
+        Ok(whole) => {
+            // SAFETY: never executed.
+            unsafe { free(whole) };
+            TestResult::Fail("the whole window was served while part of it was in use")
+        }
+    }
+}
+kernel_test_in!(
+    "memory/module_text",
+    smoke_module_text_refuses_what_the_window_cannot_hold
+);

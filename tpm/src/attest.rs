@@ -526,7 +526,8 @@ pub fn install_measurement_hooks(hooks: MeasurementHooks) {
 /// The TCG event log bytes from the installed hook, or an empty
 /// log when no hook is installed (no measured boot has run).
 pub fn event_log_bytes() -> Vec<u8> {
-    match *MEASUREMENT_HOOKS.lock() {
+    let measurement_hooks = *MEASUREMENT_HOOKS.lock();
+    match measurement_hooks {
         Some(hooks) => (hooks.event_log)(),
         None => Vec::new(),
     }

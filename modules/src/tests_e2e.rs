@@ -866,8 +866,8 @@ kernel_test_in!("modules/e2e", e2e_mount_pin_blocks_provider_unload);
 //
 // Verifies the full unload sequence including the KSYMTAB sweep
 // introduced in DESIGN.md §6.  The module registers a symbol during
-// its init (attributed to module.id via the CURRENT_INIT_MODULE_ID
-// context); after unload that entry must be gone.  Re-loading the
+// its init (attributed to module.id via the init context of the stack
+// that runs it); after unload that entry must be gone.  Re-loading the
 // same module re-registers the symbol under a new ModuleId — the
 // idempotency test confirms the ownership model survives multiple
 // load/unload cycles.

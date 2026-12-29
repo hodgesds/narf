@@ -495,7 +495,8 @@ fn smoke_e2e_smp_public_key_exchange() -> TestResult {
         payload: pk_payload,
     };
     let our_pk: Pdu = match r.feed(&pk) {
-        Ok(mut v) if v.len() == 1 => v.remove(0),
+        // The confirm value of authentication stage 1 follows it.
+        Ok(mut v) if v.len() == 2 => v.remove(0),
         _ => return TestResult::Fail("responder did not emit own Public Key"),
     };
     if our_pk.code != SMP_PAIRING_PUBLIC_KEY {
@@ -504,8 +505,8 @@ fn smoke_e2e_smp_public_key_exchange() -> TestResult {
     if our_pk.payload.len() != 64 {
         return TestResult::Fail("public key must be 64 bytes (X||Y)");
     }
-    if r.state != ResponderState::SentPublicKey {
-        return TestResult::Fail("state did not advance to SentPublicKey");
+    if r.state != ResponderState::WaitRandom {
+        return TestResult::Fail("state did not advance to WaitRandom");
     }
     TestResult::Pass
 }
@@ -541,38 +542,27 @@ fn smoke_e2e_smp_phase2_ltk_derivation() -> TestResult {
     for v in pk_payload.iter_mut().skip(32) {
         *v = 0xBB;
     }
-    let _ = r.feed(&Pdu {
+    let out = match r.feed(&Pdu {
         code: SMP_PAIRING_PUBLIC_KEY,
         payload: pk_payload,
-    });
-
-    // 3) Peer Pairing Confirm: Ca commits the peer to Na (0x77×16)
-    // before it is revealed (§2.3.5.6.2), computed with the
-    // peer's key X (0xAA×32) first per §2.2.6 table 2.1; the
-    // E2eCrypto keygen gives the responder pub_x = 0x22×32. The
-    // responder answers [Cb, Nb]; Cb must be the responder's own
-    // f4 over Nb (0x55×16 from E2eCrypto's rand128).
-    let na = [0x77u8; 16];
-    let ca = smp::confirm_value(&E2eCrypto, &[0xAA; 32], &[0x22; 32], &na, 0);
-    let out = match r.feed(&Pdu {
-        code: SMP_PAIRING_CONFIRM,
-        payload: ca.to_vec(),
     }) {
         Ok(v) => v,
-        _ => return TestResult::Fail("responder rejected Pairing Confirm"),
+        _ => return TestResult::Fail("responder rejected the peer Public Key"),
     };
-    if out.len() != 2 || out[1].code != SMP_PAIRING_RANDOM || out[1].payload.len() != 16 {
-        return TestResult::Fail("responder did not answer Confirm with [Confirm, Random]");
-    }
+
+    // 3) The responder commits to Nb (0x55×16 from E2eCrypto's
+    // rand128) with Cb, its own key X (0x22×32) first per §2.2.6
+    // table 2.1.
     let want_cb = smp::confirm_value(&E2eCrypto, &[0x22; 32], &[0xAA; 32], &r.nb, 0);
-    if out[0].code != SMP_PAIRING_CONFIRM || out[0].payload != want_cb {
+    if out.len() != 2 || out[1].code != SMP_PAIRING_CONFIRM || out[1].payload != want_cb {
         return TestResult::Fail("responder's Cb is not the f4 confirm value");
     }
-    if r.state != ResponderState::SentRandom {
-        return TestResult::Fail("state did not advance to SentRandom");
+    if r.state != ResponderState::WaitRandom {
+        return TestResult::Fail("state did not advance to WaitRandom");
     }
 
-    // 4) Peer Pairing Random (Na): Ca verifies, f5 derives the LTK.
+    // 4) Peer Pairing Random (Na): f5 derives the LTK, Nb is revealed.
+    let na = [0x77u8; 16];
     let out = match r.feed(&Pdu {
         code: SMP_PAIRING_RANDOM,
         payload: na.to_vec(),
@@ -580,14 +570,18 @@ fn smoke_e2e_smp_phase2_ltk_derivation() -> TestResult {
         Ok(v) => v,
         _ => return TestResult::Fail("responder rejected Pairing Random"),
     };
-    if !out.is_empty() {
-        return TestResult::Fail("responder emitted a PDU on the Na step");
+    if out.len() != 1 || out[0].code != SMP_PAIRING_RANDOM || out[0].payload != r.nb {
+        return TestResult::Fail("responder did not answer Na with Nb");
     }
     if r.ltk == [0u8; 16] {
         return TestResult::Fail("LTK should be derived (non-zero) by f5");
     }
-    if r.state != ResponderState::WaitDhKeyCheck {
-        return TestResult::Fail("state did not advance to WaitDhKeyCheck");
+    // Just Works goes on when the user says so.
+    if r.state != ResponderState::WaitUserConfirm
+        || r.confirm_numeric_comparison(true).is_err()
+        || r.state != ResponderState::WaitDhKeyCheck
+    {
+        return TestResult::Fail("the user's yes did not advance to WaitDhKeyCheck");
     }
 
     // 5) Peer DHKey Check (Ea per §2.2.8 table 2.2, IOcapA =
@@ -619,8 +613,8 @@ fn smoke_e2e_smp_phase2_ltk_derivation() -> TestResult {
     if out.len() != 1 || out[0].code != SMP_PAIRING_DHKEY_CHECK || out[0].payload.len() != 16 {
         return TestResult::Fail("DHKey check shape wrong");
     }
-    if r.state != ResponderState::Done {
-        return TestResult::Fail("state did not advance to Done");
+    if r.state != ResponderState::AuthComplete {
+        return TestResult::Fail("responder does not wait for encryption");
     }
     TestResult::Pass
 }

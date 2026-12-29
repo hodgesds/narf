@@ -23,21 +23,22 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
     bring_up, discover, driver_ok, fail, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
-use crate::req_gate::ReqGate;
+use crate::queue::{keepable, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 
 pub const VIRTIO_VIDEO_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_VIDEO_PCI_DEVICE: u16 = 0x105E;
@@ -102,7 +103,7 @@ pub struct VirtioVideoPci {
     _commandq_buf: DmaBuffer,
     commandq_notify_off: u16,
     _eventq_buf: DmaBuffer,
-    req_gate: AtomicBool,
+    req_gate: DeviceGate,
     max_caps_length: u32,
     max_resp_length: u32,
     ready: AtomicBool,
@@ -175,8 +176,8 @@ impl VirtioVideoPci {
         let cq_size = queue_depth(&common, COMMANDQ, 16)?;
         let commandq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_2)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let cq_layout = VirtqueueLayout::new(cq_size, commandq_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let cq_layout =
+            VirtqueueLayout::new(cq_size, &commandq_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned; NO_VECTOR polled completion.
         let commandq_notify_off = unsafe { setup_queue(&common, COMMANDQ, &cq_layout, 0xFFFF) }?;
         // Eventq is set up so the device sees both queues; no
@@ -184,8 +185,8 @@ impl VirtioVideoPci {
         let eq_size = queue_depth(&common, EVENTQ, 16)?;
         let eventq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_2)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let eq_layout = VirtqueueLayout::new(eq_size, eventq_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let eq_layout =
+            VirtqueueLayout::new(eq_size, &eventq_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned; NO_VECTOR.
         let _eventq_notify_off = unsafe { setup_queue(&common, EVENTQ, &eq_layout, 0xFFFF) }?;
         // SAFETY: caller-owned; queues are set up.
@@ -202,7 +203,7 @@ impl VirtioVideoPci {
             _commandq_buf: commandq_buf,
             commandq_notify_off,
             _eventq_buf: eventq_buf,
-            req_gate: AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             max_caps_length,
             max_resp_length,
             ready: AtomicBool::new(true),
@@ -218,7 +219,7 @@ impl VirtioVideoPci {
         }
         let req = encode_query_capability(queue_type).ok_or(VirtioPciError::InvalidArgument)?;
         let resp_len = self.max_caps_length as usize;
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let scratch =
             narf_io::dma_alloc_coherent(&self.dma, (64 + resp_len).max(4096), DomainId::DRIVER_2)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
@@ -254,7 +255,6 @@ impl VirtioVideoPci {
             q.add_buffer(&descs)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(
@@ -276,6 +276,11 @@ impl VirtioVideoPci {
             self.ready.store(false, Ordering::Release);
             // SAFETY: live common-cfg mapping owned by this driver.
             unsafe { self.common.write8(CC_DEVICE_STATUS, 0) };
+            // The reset is not confirmed, so the scratch outlives it.
+            let scratch = keepable(scratch);
+            if let Some(q) = self.commandq.lock().as_mut() {
+                q.abandon(head, Some(scratch));
+            }
             return Err(VirtioPciError::CompletionTimeout);
         }
         let mut resp = alloc::vec![0u8; resp_len];
@@ -298,7 +303,7 @@ impl VirtioVideoPci {
     }
 }
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioVideoPci>> = IrqSafeSpinLock::new(None);
+static CONTROLLER: IrqSafeSpinLock<Option<Arc<VirtioVideoPci>>> = IrqSafeSpinLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLER.lock().is_some() {
@@ -317,7 +322,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Ok(d) => d,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
-    *CONTROLLER.lock() = Some(dev);
+    *CONTROLLER.lock() = Some(Arc::new(dev));
     Ok(())
 }
 
@@ -337,8 +342,11 @@ pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()
 }
 
+/// Run `f` on the device. No lock is held meanwhile: a query waits for
+/// the device, for up to a second.
 pub fn with_controller<R>(f: impl FnOnce(&VirtioVideoPci) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(f)
+    let dev = CONTROLLER.lock().clone()?;
+    Some(f(&dev))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

@@ -270,10 +270,8 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
         ),
         ("de", vm_flags.dont_expand),
         ("lf", perms.contains(RegionPerms::LOCK_ONFAULT)),
-        (
-            "ac",
-            !shared && perms.contains(RegionPerms::WRITE) && !device,
-        ),
+        ("ac", perms.contains(RegionPerms::ACCOUNT)),
+        ("nr", perms.contains(RegionPerms::NORESERVE)),
         ("ht", smap.vma.kernel_page_kb > 4),
         (
             "bt",

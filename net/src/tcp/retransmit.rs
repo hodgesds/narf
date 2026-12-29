@@ -187,8 +187,9 @@ impl RttEstimator {
         self.backoff_count = 0;
     }
 
-    /// The handshake ended with a resent SYN and no sample
-    /// (`tcp_init_metrics`, RFC 6298 §5.7): start from 3 s.
+    /// The handshake ended without a sample, since the SYN was resent or a SYN
+    /// cookie kept no record of it (`tcp_init_metrics`, RFC 6298 §5.7): start
+    /// from 3 s.
     pub fn syn_fallback(&mut self) {
         if !self.valid {
             self.rttvar_ns = RTO_FALLBACK_NS;

@@ -18,11 +18,11 @@ use narf_lib::id::DomainId;
 
 /// An open BPF hardware scope. Restores the previous logical domain
 /// and hardware rights on drop. Nested entry when already in the
-/// BPF domain is a no-op.
+/// BPF domain only sets the open shared-allocation windows aside.
 #[derive(Debug)]
 #[must_use = "the BPF scope ends when the guard is dropped"]
 pub struct BpfScope {
-    previous: Option<u8>,
+    previous: narf_arch::AllocRouting,
     #[cfg(target_arch = "x86_64")]
     saved: Option<narf_arch::x86_64::pks::SavedPkrs>,
     #[cfg(target_arch = "aarch64")]
@@ -34,15 +34,16 @@ pub struct BpfScope {
 /// denied) until the guard drops.
 #[inline]
 pub fn enter() -> BpfScope {
-    if narf_arch::current_domain_byte() == DomainId::BPF.raw() {
+    let nested = narf_arch::current_domain_byte() == DomainId::BPF.raw();
+    let previous = narf_arch::enter_domain_scope(DomainId::BPF.raw());
+    if nested {
         return BpfScope {
-            previous: None,
+            previous,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             saved: None,
             _not_send: core::marker::PhantomData,
         };
     }
-    let previous = narf_arch::enter_domain_scope(DomainId::BPF.raw());
     #[cfg(target_arch = "x86_64")]
     let saved = {
         use narf_arch::DomainPrimitive;
@@ -69,7 +70,7 @@ pub fn enter() -> BpfScope {
         }
     };
     BpfScope {
-        previous: Some(previous),
+        previous,
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         saved,
         _not_send: core::marker::PhantomData,
@@ -79,10 +80,7 @@ pub fn enter() -> BpfScope {
 impl Drop for BpfScope {
     #[inline]
     fn drop(&mut self) {
-        let Some(previous) = self.previous else {
-            return;
-        };
-        narf_arch::exit_domain_scope(previous);
+        narf_arch::exit_domain_scope(self.previous);
         #[cfg(target_arch = "x86_64")]
         if let Some(saved) = self.saved {
             use narf_arch::DomainPrimitive;

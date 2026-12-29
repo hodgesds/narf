@@ -354,7 +354,7 @@ kernel_test_in!("block/dmcrypt", smoke_dm_crypt_preserves_backing_guard);
 
 fn smoke_dm_crypt_userspace_key_domain() -> TestResult {
     use narf_arch::DomainPrimitive;
-    struct Restore(u8);
+    struct Restore(narf_arch::AllocRouting);
     impl Drop for Restore {
         fn drop(&mut self) {
             narf_scheduler::exit_domain_scope(self.0);

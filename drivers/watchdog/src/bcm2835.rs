@@ -235,7 +235,8 @@ impl<I: Mmio32> WatchdogDevice for Bcm2835Watchdog<I> {
         // Linux's keepalive ping re-runs start with the
         // programmed timeout. Never armed: nothing to reload,
         // and arming here would invent a timeout.
-        if let Some(secs) = *self.timeout.lock() {
+        let secs = *self.timeout.lock();
+        if let Some(secs) = secs {
             self.start(secs);
         }
     }
@@ -297,18 +298,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(dt.reg, dt.reg_size, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = narf_bus::MmioRegion {
-        phys: narf_memory::PhysAddr::new(dt.reg),
-        virt: region.va(),
-        len: dt.reg_size,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
+    let mmio = unsafe { narf_bus::claim_mmio(dt.reg, dt.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
     // SAFETY: mmio is the exclusively-claimed window above.
     let dev = Arc::new(Bcm2835Watchdog::new(unsafe { RealMmio::new(mmio) }));
     let _ = writeln!(

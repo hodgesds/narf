@@ -55,7 +55,7 @@ their governors, and probing SBSA/SP805 watchdogs (see §8).
   `narf_arch::x86_64::io_port`).
 - `itco::ItcoWatchdog<P: PortIo>` — `probe_from_info(WddtInfo,
   P, NoReboot) -> Option<Arc<Self>>`, `probe_from_wddt()` (x86_64,
-  boot-parsed WDDT), `allow_reset(bool) -> bool`, `base()`,
+  boot-parsed WDDT; claims the 32 ports of the block), `allow_reset(bool) -> bool`, `base()`,
   `tick_range()`.
 - `itco::NoReboot { Control, Gcs(MmioRegion) }` — where the chipset
   keeps the flag: TCO1_CNT bit 0 (TCO version 6, Cannon Lake on), or

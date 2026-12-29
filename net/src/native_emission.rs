@@ -4,20 +4,18 @@
 
 //! Concrete provider lifetimes for native emission fences. These observations
 //! contain no capability and can only deny an otherwise authorized operation.
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::sync::{Arc, Weak};
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     task::Waker,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 #[derive(Debug)]
 struct State {
     live: AtomicBool,
-    waiters: IrqSafeSpinLock<Vec<Waker>>,
+    waiters: IrqSafeSpinLock<TcbVec<Waker>>,
 }
 
 /// Owned by the actual registration/socket provider. Cloning shares that
@@ -30,7 +28,7 @@ pub struct Lifetime(Weak<State>);
 /// Wake only after releasing provider/registry/publication locks. Retiring
 /// closes the fence synchronously even when notification has not run yet.
 #[must_use = "notify the retained native owner after releasing provider locks"]
-pub struct Retirement(Vec<Waker>);
+pub struct Retirement(TcbVec<Waker>);
 impl core::fmt::Debug for Retirement {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Retirement")
@@ -54,7 +52,7 @@ impl ProviderLifetime {
     pub fn new() -> Self {
         Self(Arc::new(State {
             live: AtomicBool::new(true),
-            waiters: IrqSafeSpinLock::new(Vec::new()),
+            waiters: IrqSafeSpinLock::new(TcbVec::new()),
         }))
     }
     pub fn observe(&self) -> Lifetime {

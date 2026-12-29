@@ -185,9 +185,10 @@ impl HeapBackend for SlabBackend {
         match crate::slab::alloc(layout)
             .or_else(|refusal| crate::slab::domain::alloc_past_quota(layout, refusal))
         {
-            // Misaligned slab output leaks and reads as failure.
-            Ok(p) if crate::heap::ptr_aligned(p.as_ptr(), layout) => p.as_ptr(),
-            _ => core::ptr::null_mut(),
+            // The global allocator looks at the alignment, and reports a
+            // block that lacks it.
+            Ok(p) => p.as_ptr(),
+            Err(_) => core::ptr::null_mut(),
         }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -203,7 +204,6 @@ impl HeapBackend for SlabBackend {
     }
     fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
         crate::slab::try_alloc_atomic(layout)
-            .filter(|p| crate::heap::ptr_aligned(p.as_ptr(), layout))
     }
     unsafe fn try_dealloc_atomic(&self, ptr: *mut u8, layout: Layout) -> Result<(), ()> {
         if !crate::heap::ptr_aligned(ptr, layout) {
@@ -240,6 +240,11 @@ pub fn install_heap_backend(
     cap.check_live()?;
     set_active_backend(backend);
     Ok(())
+}
+
+/// Whether the shipped slab serves the heap.
+pub(crate) fn is_slab_backend() -> bool {
+    HEAP_BACKEND_KIND.load(core::sync::atomic::Ordering::Acquire) == K_SLAB
 }
 
 /// Which dispatch kind `backend` installs as, by identity, not by
@@ -348,6 +353,7 @@ pub(crate) fn current_backend() -> Option<&'static dyn HeapBackend> {
 /// Returns null on failure (including alignment above a page, which
 /// neither phase can promise), matching `GlobalAlloc::alloc`.
 pub fn alloc_shared(layout: Layout) -> *mut u8 {
+    crate::leaf_lock::assert_none_held("shared heap allocation");
     if layout.align() > crate::PAGE_SIZE as usize {
         return core::ptr::null_mut();
     }
@@ -379,18 +385,15 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
         _ => crate::heap::bump_alloc(layout),
     };
     // Misaligned output from any phase leaks and reads as failure.
-    let ptr = if crate::heap::ptr_aligned(ptr, layout) {
-        ptr
-    } else {
-        core::ptr::null_mut()
-    };
-    if ptr.is_null() {
+    let aligned = crate::heap::ptr_aligned(ptr, layout);
+    if ptr.is_null() || !aligned {
         // Same failure accounting as the global allocator: publish
         // bounded background reclaim and say where memory was,
         // rather than leaving the caller a bare null to panic on.
         let pages = layout.size().saturating_add(4095) / 4096;
         crate::reclaim::request_reclaim(crate::frame::current_cpu_node(), pages.clamp(1, 8));
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
+        return core::ptr::null_mut();
     }
     ptr
 }
@@ -415,6 +418,35 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
     crate::slab::domain::owner(ptr).map(|(domain, _class)| domain)
 }
 
+/// Whether every admitted scope can reach the live allocation that
+/// `object` starts: it is shared memory, or not heap memory at all.
+#[must_use]
+pub fn is_shared<T: ?Sized>(object: &T) -> bool {
+    use narf_lib::id::DomainId;
+    match allocation_domain(core::ptr::from_ref(object).cast::<u8>()) {
+        None => true,
+        Some(domain) => domain == DomainId::FRAME || domain == DomainId::USERSPACE_K,
+    }
+}
+
+/// The check of a publish seam: a registry whose rows code of any domain
+/// reads calls this for what it takes in. With debug assertions a
+/// publisher that built the object in its own domain's memory stops here,
+/// at its own call, and not at some later reader's page fault. On a machine
+/// without protection keys nothing else would show the mistake.
+#[inline]
+#[track_caller]
+pub fn debug_assert_shared<T: ?Sized>(object: &T) {
+    if cfg!(debug_assertions) && !is_shared(object) {
+        let owner = allocation_domain(core::ptr::from_ref(object).cast::<u8>());
+        panic!(
+            "{} published from domain {:?}'s own memory; build it with narf_lib::sync::shared_arc",
+            core::any::type_name::<T>(),
+            owner,
+        );
+    }
+}
+
 /// Free a block from [`alloc_shared`], from whatever domain is
 /// current. A bootstrap-arena block is leaked (bump semantics),
 /// exactly as a stranded bump-era `GlobalAlloc` pointer is, so a
@@ -422,10 +454,19 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
 /// it. A slab-phase block returns to the shared slab without
 /// consulting the domain-owner record.
 ///
+/// In an interrupt or under a spinlock the free is parked or
+/// deferred exactly as `GlobalAlloc::dealloc` does it: a registry
+/// drops its shared buffers under its own lock, and a large one
+/// would otherwise go through the buddy and the vmalloc unmap there.
+/// As there, a block is lost only when the CPU's deferred ring is full
+/// and the machine has no free page, counted in
+/// `heap::deferred_irq_free_stats`.
+///
 /// # Safety
 /// `ptr` must have been returned by `alloc_shared(layout)` with the
 /// same layout, and freed exactly once.
 pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout) {
+    crate::leaf_lock::assert_none_held("shared heap free");
     if ptr.is_null() || !crate::heap::ptr_aligned(ptr, layout) {
         return; // invalid free: leak, never corrupt a free list
     }
@@ -434,6 +475,15 @@ pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout) {
         return;
     }
     if crate::heap::in_bootstrap(ptr) {
+        return;
+    }
+    if crate::context::is_atomic_context() {
+        if let Some(b) = current_backend() {
+            // SAFETY: caller contract; the backend that served
+            // `alloc_shared`. The deferred half completes through its
+            // `dealloc`, which finds no domain owner for the block.
+            unsafe { crate::heap::dealloc_atomic(b, ptr, layout) };
+        }
         return;
     }
     use core::sync::atomic::Ordering;
@@ -517,6 +567,43 @@ pub fn shared_vec<T>() -> SharedVec<T> {
 pub fn shared_vec_deque<T>() -> SharedVecDeque<T> {
     alloc::collections::VecDeque::new_in(SharedAlloc)
 }
+
+/// A registry that drops a large shared buffer under its own spinlock defers
+/// the free. Done inline it goes through the buddy, and for a scattered block
+/// through an unmap that waits for every CPU.
+fn smoke_shared_free_under_a_spinlock_is_deferred() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    if HEAP_BACKEND_KIND.load(core::sync::atomic::Ordering::Acquire) != K_SLAB {
+        return TestResult::Skip("the slab is not the heap");
+    }
+    // More than the atomic reserve parks, so that only the ring is left.
+    let layout = Layout::from_size_align(256 * 1024, 4096).expect("layout");
+    let block = alloc_shared(layout);
+    if block.is_null() {
+        return TestResult::Skip("no memory for a large block");
+    }
+    crate::heap::drain_deferred_irq_frees();
+    let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+    let (pending, drained_under_lock) = {
+        let _held = lock.lock();
+        // SAFETY: from `alloc_shared` with this layout, freed once.
+        unsafe { dealloc_shared(block, layout) };
+        let (_, _, _, pending) = crate::heap::deferred_irq_free_stats();
+        (pending, crate::heap::drain_deferred_irq_frees())
+    };
+    crate::heap::drain_deferred_irq_frees();
+    if pending == 0 {
+        return TestResult::Fail("a large shared free ran inline under a spinlock");
+    }
+    if drained_under_lock != 0 {
+        return TestResult::Fail("deferred frees were completed under a spinlock");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/heap",
+    smoke_shared_free_under_a_spinlock_is_deferred
+);
 
 #[cfg(test)]
 mod tests {

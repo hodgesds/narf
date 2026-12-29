@@ -26,12 +26,11 @@
 //! side asks for MITM) and the state machines run it:
 //!
 //! - **Just Works / Numeric Comparison** (§2.3.5.6.2): the
-//!   commitment sequence below, shared by both methods. Just
-//!   Works proceeds straight to the DHKey Check; Numeric
-//!   Comparison parks after the f5 derivation with the g2 value
-//!   displayed, and the DHKey Check leaves only after the user
-//!   confirms the values match
-//!   ([`Initiator::confirm_numeric_comparison`] /
+//!   commitment sequence below, shared by both methods. Only the
+//!   responder commits. Both park after the f5 derivation, and the
+//!   DHKey Check leaves only after the user has answered: that the
+//!   g2 values on the two sides match, or, for Just Works, that the
+//!   two are to pair ([`Initiator::confirm_numeric_comparison`] /
 //!   [`Responder::confirm_numeric_comparison`]).
 //! - **Passkey Entry** (§2.3.5.6.3): 20 rounds of
 //!   Confirm/Random, one per passkey bit (`Cai = f4(PKax, PKbx,
@@ -39,11 +38,11 @@
 //!   with Na = Na20 / Nb = Nb20 for stage 2. The passkey is
 //!   generated for display or supplied via
 //!   [`Initiator::provide_passkey`] / [`Responder::provide_passkey`].
-//! - **Out of Band** (§2.3.5.6.4): the confirm commits each
-//!   side's own key to its own OOB random (`Ca = f4(PKax, PKax,
-//!   ra, 0)`), the OOB hash binds the peer's public key, and
-//!   stage 2 uses the OOB randoms as the f6 `R` values
-//!   (§2.2.8 table 2.2).
+//! - **Out of Band** (§2.3.5.6.4): the hash that came out of
+//!   band binds the peer's public key (`Cb = f4(PKbx, PKbx, rb,
+//!   0)`), so no confirm is exchanged: the two sides swap fresh
+//!   nonces, and stage 2 uses the OOB randoms as the f6 `R`
+//!   values (§2.2.8 table 2.2).
 //!
 //! The Just Works / Numeric Comparison commitment sequence:
 //!
@@ -53,13 +52,11 @@
 //!                     ◄───────── Pairing_Response
 //!   Public_Key (PKa)  ─────────►
 //!                     ◄───────── Public_Key (PKb)
-//!   (DHKey; Ca = f4(PKa, PKb, Na, 0))
-//!   Pairing_Confirm   ─────────►   (store Ca)
 //!                     ◄───────── Pairing_Confirm (Cb = f4(PKb, PKa, Nb, 0))
+//!   Pairing_Random (Na) ───────►
 //!                     ◄───────── Pairing_Random (Nb)
 //!   (verify Cb; MacKey‖LTK = f5(DHKey, Na, Nb, A, B);
 //!    Ea = f6(MacKey, Na, Nb, 0, IOcapA, A, B))
-//!   Pairing_Random    ─────────►   (verify Ca)
 //!   Pairing_DHKey_Check (Ea) ────► (verify Ea;
 //!                                   Eb = f6(MacKey, Nb, Na, 0, IOcapB, B, A))
 //!                     ◄───────── Pairing_DHKey_Check (Eb)
@@ -76,6 +73,12 @@
 //! of hardcoded.
 
 use alloc::vec::Vec;
+
+use narf_filesystem::bluetooth::{
+    BT_SECURITY_FIPS, BT_SECURITY_HIGH, BT_SECURITY_LOW, BT_SECURITY_MEDIUM,
+};
+
+use zeroize::Zeroize;
 
 // ── PDU codes (§3.3, table 3.1) ────────────────────────────────────
 pub const SMP_PAIRING_REQUEST: u8 = 0x01;
@@ -121,6 +124,7 @@ pub const SMP_FAILED_REPEATED_ATTEMPTS: u8 = 0x09;
 pub const SMP_FAILED_INVALID_PARAMETERS: u8 = 0x0A;
 pub const SMP_FAILED_DHKEY_CHECK_FAILED: u8 = 0x0B;
 pub const SMP_FAILED_NUMERIC_COMPARISON_FAILED: u8 = 0x0C;
+pub const SMP_FAILED_KEY_REJECTED: u8 = 0x0F;
 
 // ── IO Capability values (§3.5.1, table 3.3) ─────────────────────
 #[repr(u8)]
@@ -152,6 +156,16 @@ pub const AUTH_MITM: u8 = 1 << 2;
 pub const AUTH_SC: u8 = 1 << 3; // Secure Connections (LE-SC)
 pub const AUTH_KEYPRESS: u8 = 1 << 4;
 pub const AUTH_CT2: u8 = 1 << 5; // h7 KDF (BR/EDR cross-transport)
+/// What this side sets as its peer does in the pairing that the peer asks
+/// for (Linux `smp_cmd_pairing_req`, "match remote").
+const AUTH_FOLLOWED: u8 = AUTH_MITM | AUTH_KEYPRESS;
+
+/// Shortest encryption key, in octets, that a pairing agrees to (Linux
+/// `SMP_MIN_ENC_KEY_SIZE`, §2.3.4).
+pub const MIN_ENC_KEY_SIZE: u8 = 7;
+/// Longest one, which is what this side offers unless it is told to offer
+/// less (Linux `SMP_MAX_ENC_KEY_SIZE`).
+pub const MAX_ENC_KEY_SIZE: u8 = 16;
 
 /// Pairing method picked from IO Capabilities + AuthReq (§2.3.5.1, table 2.8).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -176,11 +190,10 @@ pub struct OobData {
 
 /// A 6-digit passkey as the 128-bit integer `f6` takes it (§2.2.8
 /// table 2.2: "ra and rb are 6-digit passkey values expressed as a
-/// 128-bit integer", e.g. 131313 is 0x00…0200f1 — big-endian).
+/// 128-bit integer"), least significant octet first like every other
+/// value the state machines hold.
 pub fn passkey_as_128(passkey: u32) -> [u8; 16] {
-    let mut r = [0u8; 16];
-    r[12..16].copy_from_slice(&passkey.to_be_bytes());
-    r
+    u128::from(passkey).to_le_bytes()
 }
 
 /// One bit of a passkey as the `f4` Z byte (§2.2.6: the most
@@ -200,9 +213,11 @@ pub enum SmpAttention {
     /// the user confirms the two sides match, via mgmt
     /// USER_CONFIRM_REPLY / NEG_REPLY.
     UserConfirm(u32),
-    /// Just Works asks whether to pair at all: there is no value to
-    /// compare. Answered via mgmt USER_CONFIRM_REPLY / NEG_REPLY.
-    AuthorizePairing,
+    /// Just Works asks whether to pair at all. The value is the one
+    /// Numeric Comparison would show, but the peer may have no display
+    /// to compare it with. Answered via mgmt USER_CONFIRM_REPLY /
+    /// NEG_REPLY.
+    AuthorizePairing(u32),
     /// Passkey entry needs the passkey typed in on this side
     /// (§2.3.5.3): answered via mgmt USER_PASSKEY_REPLY /
     /// NEG_REPLY.
@@ -265,6 +280,100 @@ pub fn pick_pairing_method(
         (KeyboardDisplay, KeyboardDisplay) => PairingMethod::NumericComparison,
         (DisplayYesNo, DisplayOnly) => PairingMethod::JustWorks,
     }
+}
+
+/// The method the two IO capabilities give when a key protected against a
+/// middleman is asked for, out of band data aside (Linux
+/// `get_auth_method`). A capability the specification does not define can
+/// do nothing.
+fn method_by_io(initiator_io: u8, responder_io: u8) -> PairingMethod {
+    match (
+        IoCapability::from_u8(initiator_io),
+        IoCapability::from_u8(responder_io),
+    ) {
+        (Some(initiator), Some(responder)) => {
+            pick_pairing_method(initiator, responder, true, true, false)
+        }
+        _ => PairingMethod::JustWorks,
+    }
+}
+
+/// The `BT_SECURITY_*` level a peer asks for with `auth_req` (Linux
+/// `authreq_to_seclevel`): FIPS for a key from Secure Connections that is
+/// protected against a middleman, HIGH for another one that is. This side
+/// can have no part in that with no input and no output, so it is not held
+/// to more than MEDIUM then.
+pub fn level_asked_for(own_io: u8, auth_req: u8) -> u8 {
+    if own_io == IoCapability::NoInputNoOutput as u8 || auth_req & AUTH_MITM == 0 {
+        BT_SECURITY_MEDIUM
+    } else if auth_req & AUTH_SC != 0 {
+        BT_SECURITY_FIPS
+    } else {
+        BT_SECURITY_HIGH
+    }
+}
+
+/// The `BT_SECURITY_*` level of a key from `method` (Linux
+/// `smp_cmd_public_key`).
+fn level_of(method: PairingMethod) -> u8 {
+    if method == PairingMethod::JustWorks {
+        BT_SECURITY_MEDIUM
+    } else {
+        BT_SECURITY_FIPS
+    }
+}
+
+/// How long a key both sides can use for a link that is to have `level`
+/// (Linux `check_enc_key_size`): at least `least` octets, and FIPS takes a
+/// full one only.
+fn agreed_key_size(level: u8, least: u8, own: u8, peers: u8) -> Result<u8, PairingError> {
+    let size = own.min(peers);
+    let least = if level >= BT_SECURITY_FIPS {
+        MAX_ENC_KEY_SIZE
+    } else {
+        least
+    };
+    if (least..=MAX_ENC_KEY_SIZE).contains(&size) {
+        Ok(size)
+    } else {
+        Err(PairingError::KeySize)
+    }
+}
+
+/// `key`, which is held and sent last octet first, cut to the `size`
+/// octets that were agreed on: those above are zero (§2.3.4).
+pub fn cut_to_size(mut key: [u8; 16], size: u8) -> [u8; 16] {
+    if let Some(rest) = key.get_mut(usize::from(size)..) {
+        rest.fill(0);
+    }
+    key
+}
+
+// ── The debug key pair (§2.3.5.6.1) ────────────────────────────────
+//
+// The specification publishes one P-256 key pair, so that a protocol
+// analyser can follow a pairing in which either side uses it. A key from
+// such a pairing is a debug key (Linux `SMP_FLAG_DEBUG_KEY`).
+
+/// The public half as it is sent, last octet first (Linux `debug_pk`).
+pub const DEBUG_PUBLIC_X: [u8; 32] = [
+    0xe6, 0x9d, 0x35, 0x0e, 0x48, 0x01, 0x03, 0xcc, 0xdb, 0xfd, 0xf4, 0xac, 0x11, 0x91, 0xf4, 0xef,
+    0xb9, 0xa5, 0xf9, 0xe9, 0xa7, 0x83, 0x2c, 0x5e, 0x2c, 0xbe, 0x97, 0xf2, 0xd2, 0x03, 0xb0, 0x20,
+];
+pub const DEBUG_PUBLIC_Y: [u8; 32] = [
+    0x8b, 0xd2, 0x89, 0x15, 0xd0, 0x8e, 0x1c, 0x74, 0x24, 0x30, 0xed, 0x8f, 0xc2, 0x45, 0x63, 0x76,
+    0x5c, 0x15, 0x52, 0x5a, 0xbf, 0x9a, 0x32, 0x63, 0x6d, 0xeb, 0x2a, 0x65, 0x49, 0x9c, 0x80, 0xdc,
+];
+/// The private half, first octet first as [`SmpCrypto`] takes it (Linux
+/// `debug_sk` in the opposite order).
+pub const DEBUG_PRIVATE: [u8; 32] = [
+    0x3f, 0x49, 0xf6, 0xd4, 0xa3, 0xc5, 0x5f, 0x38, 0x74, 0xc9, 0xb3, 0xe3, 0xd2, 0x10, 0x3f, 0x50,
+    0x4a, 0xff, 0x60, 0x7b, 0xeb, 0x40, 0xb7, 0x99, 0x58, 0x99, 0xb8, 0xa6, 0xcd, 0x3c, 0x1a, 0xbd,
+];
+
+/// Whether a public key is that of the debug key pair.
+fn is_debug_key(x: &[u8; 32], y: &[u8; 32]) -> bool {
+    *x == DEBUG_PUBLIC_X && *y == DEBUG_PUBLIC_Y
 }
 
 // ── PDU types ──────────────────────────────────────────────────────
@@ -372,7 +481,31 @@ pub trait SmpCrypto {
     fn rand128(&self) -> Option<[u8; 16]>;
 }
 
-// ── f4 / f5 / f6 derivation helpers (§2.2.6 – §2.2.8) ─────────────
+// ── f4 / f5 / f6 / g2 (§2.2.6 – §2.2.9) ───────────────────────────
+//
+// `f4`, `f5`, `f6` and `g2` are the formulas of the specification, which
+// writes every value with its most significant octet first. SMP and HCI
+// send the least significant octet first (§3.3, Vol 4 Part E §5.2), and
+// so do the state machines keep their keys and nonces. The functions the
+// state machines call (`confirm_value`, `derive_mac_key_and_ltk`,
+// `dhkey_check_value`, `numeric_comparison_value`) take and give values in
+// that order and turn them round for the formulas, as Linux does in its
+// `aes_cmac` (`net/bluetooth/smp.c`).
+
+/// `v` with its octets in the opposite order.
+fn reversed<const N: usize>(v: &[u8; N]) -> [u8; N] {
+    let mut out = *v;
+    out.reverse();
+    out
+}
+
+/// An address as f5 and f6 take it: the type, then the BD_ADDR with its
+/// most significant octet first.
+fn address_msb_first(addr: &[u8; 7]) -> [u8; 7] {
+    let mut out = *addr;
+    out[1..].reverse();
+    out
+}
 
 /// IOcap input to f6 (§2.2.8): the 24-bit value whose most
 /// significant octet is the AuthReq parameter, middle octet the
@@ -386,12 +519,21 @@ pub fn iocap_bytes(features: &PairingFeatureExchange) -> [u8; 3] {
     ]
 }
 
-/// f4 confirm value (§2.2.6): `AES-CMAC_X(U ‖ V ‖ Z)` where X is
-/// the computing device's own nonce. Per table 2.1 each device
-/// passes its **own** public-key X coordinate as U and the peer's
-/// as V — the initiator computes `Ca = f4(PKax, PKbx, Na, 0)` and
-/// the responder `Cb = f4(PKbx, PKax, Nb, 0)`. `z` is 0 for Just
-/// Works and Numeric Comparison.
+/// f4 (§2.2.6): `AES-CMAC_X(U ‖ V ‖ Z)`.
+pub fn f4(crypto: &dyn SmpCrypto, u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
+    let mut data = Vec::with_capacity(65);
+    data.extend_from_slice(u);
+    data.extend_from_slice(v);
+    data.push(z);
+    crypto.aes_cmac(x, &data)
+}
+
+/// The confirm value of [`f4`], where X is the computing device's own
+/// nonce. Per table 2.1 each device passes its **own** public-key X
+/// coordinate as U and the peer's as V — the initiator computes
+/// `Ca = f4(PKax, PKbx, Na, 0)` and the responder
+/// `Cb = f4(PKbx, PKax, Nb, 0)`. `z` is 0 for Just Works and Numeric
+/// Comparison.
 pub fn confirm_value(
     crypto: &dyn SmpCrypto,
     own_pk_x: &[u8; 32],
@@ -399,39 +541,40 @@ pub fn confirm_value(
     own_nonce: &[u8; 16],
     z: u8,
 ) -> [u8; 16] {
-    let mut data = Vec::with_capacity(65);
-    data.extend_from_slice(own_pk_x);
-    data.extend_from_slice(peer_pk_x);
-    data.push(z);
-    crypto.aes_cmac(own_nonce, &data)
+    reversed(&f4(
+        crypto,
+        &reversed(own_pk_x),
+        &reversed(peer_pk_x),
+        &reversed(own_nonce),
+        z,
+    ))
 }
 
 /// f5 key derivation (§2.2.7): returns `(MacKey, LTK)`, the
 /// counter-0 and counter-1 halves of `f5(W, N1, N2, A1, A2)` with
-/// `T = AES-CMAC_SALT(W)` and W = DHKey. A1/A2 are the initiator /
-/// responder addresses (type byte + BD_ADDR).
-pub fn derive_mac_key_and_ltk(
+/// `T = AES-CMAC_SALT(W)`.
+pub fn f5(
     crypto: &dyn SmpCrypto,
-    dh_key: &[u8; 32],
-    na: &[u8; 16],
-    nb: &[u8; 16],
-    iat_addr: &[u8; 7],
-    rat_addr: &[u8; 7],
+    w: &[u8; 32],
+    n1: &[u8; 16],
+    n2: &[u8; 16],
+    a1: &[u8; 7],
+    a2: &[u8; 7],
 ) -> ([u8; 16], [u8; 16]) {
     const SALT: [u8; 16] = [
         0x6C, 0x88, 0x83, 0x91, 0xAA, 0xF5, 0xA5, 0x38, 0x60, 0x37, 0x0B, 0xDB, 0x5A, 0x60, 0x83,
         0xBE,
     ];
-    let t = crypto.aes_cmac(&SALT, dh_key);
+    let t = crypto.aes_cmac(&SALT, w);
     // Layout (§2.2.7): counter (1) ‖ keyID "btle" ‖ N1 ‖ N2 ‖
     // A1 ‖ A2 ‖ Length (256 as two octets, 0x01 0x00).
     let mut buf = Vec::with_capacity(53);
     buf.push(0x00);
     buf.extend_from_slice(b"btle");
-    buf.extend_from_slice(na);
-    buf.extend_from_slice(nb);
-    buf.extend_from_slice(iat_addr);
-    buf.extend_from_slice(rat_addr);
+    buf.extend_from_slice(n1);
+    buf.extend_from_slice(n2);
+    buf.extend_from_slice(a1);
+    buf.extend_from_slice(a2);
     buf.extend_from_slice(&[0x01, 0x00]);
     let mac_key = crypto.aes_cmac(&t, &buf);
     // Counter 0x01 produces the LTK half.
@@ -440,8 +583,29 @@ pub fn derive_mac_key_and_ltk(
     (mac_key, ltk)
 }
 
+/// The MacKey and LTK of [`f5`] with W = DHKey, for the initiator and
+/// responder addresses (type byte + BD_ADDR) the link was made with.
+pub fn derive_mac_key_and_ltk(
+    crypto: &dyn SmpCrypto,
+    dh_key: &[u8; 32],
+    na: &[u8; 16],
+    nb: &[u8; 16],
+    iat_addr: &[u8; 7],
+    rat_addr: &[u8; 7],
+) -> ([u8; 16], [u8; 16]) {
+    let (mac_key, ltk) = f5(
+        crypto,
+        &reversed(dh_key),
+        &reversed(na),
+        &reversed(nb),
+        &address_msb_first(iat_addr),
+        &address_msb_first(rat_addr),
+    );
+    (reversed(&mac_key), reversed(&ltk))
+}
+
 /// The §2.2.8 f6 message inputs, in formula order. Bundled so
-/// [`dhkey_check_value`] takes the MacKey plus this one
+/// [`f6`] and [`dhkey_check_value`] take the MacKey plus this one
 /// spec-shaped block instead of six loose slices: the caller
 /// picks the initiator or the table-2.2 responder ordering by
 /// which values it places in `n1`/`n2` and `a1`/`a2`.
@@ -454,7 +618,8 @@ pub struct DhKeyCheckInputs<'a> {
     /// The 128-bit random (zero for Just Works / Numeric
     /// Comparison).
     pub r: &'a [u8; 16],
-    /// IO capabilities, from [`iocap_bytes`].
+    /// IO capabilities, from [`iocap_bytes`], which gives them most
+    /// significant octet first.
     pub iocap: &'a [u8; 3],
     /// First address (A for Ea, B for Eb): type byte + BD_ADDR.
     pub a1: &'a [u8; 7],
@@ -470,11 +635,7 @@ pub struct DhKeyCheckInputs<'a> {
 /// — the responder's form swaps both the nonce order and the
 /// address order. `inputs` carries the message block in formula
 /// order; see [`DhKeyCheckInputs`].
-pub fn dhkey_check_value(
-    crypto: &dyn SmpCrypto,
-    mac_key: &[u8; 16],
-    inputs: &DhKeyCheckInputs<'_>,
-) -> [u8; 16] {
+pub fn f6(crypto: &dyn SmpCrypto, w: &[u8; 16], inputs: &DhKeyCheckInputs<'_>) -> [u8; 16] {
     let mut data = Vec::with_capacity(65);
     data.extend_from_slice(inputs.n1);
     data.extend_from_slice(inputs.n2);
@@ -482,7 +643,27 @@ pub fn dhkey_check_value(
     data.extend_from_slice(inputs.iocap);
     data.extend_from_slice(inputs.a1);
     data.extend_from_slice(inputs.a2);
-    crypto.aes_cmac(mac_key, &data)
+    crypto.aes_cmac(w, &data)
+}
+
+/// The DHKey check of [`f6`].
+pub fn dhkey_check_value(
+    crypto: &dyn SmpCrypto,
+    mac_key: &[u8; 16],
+    inputs: &DhKeyCheckInputs<'_>,
+) -> [u8; 16] {
+    reversed(&f6(
+        crypto,
+        &reversed(mac_key),
+        &DhKeyCheckInputs {
+            n1: &reversed(inputs.n1),
+            n2: &reversed(inputs.n2),
+            r: &reversed(inputs.r),
+            iocap: inputs.iocap,
+            a1: &address_msb_first(inputs.a1),
+            a2: &address_msb_first(inputs.a2),
+        },
+    ))
 }
 
 // ── Pairing state machine (Just Works LE-SC, initiator side) ──────
@@ -511,8 +692,8 @@ pub enum PairingState {
     /// and our round random left, waiting for the peer's round
     /// random.
     PasskeyWaitRandom,
-    /// Authentication (Phase 2) completed and keys are negotiated
-    /// for distribution, but the link is not yet encrypted. Phase 3
+    /// Authentication (Phase 2) completed, but the link is not yet
+    /// encrypted with the new LTK. Phase 3
     /// distribution PDUs are only legal on an encrypted link (Part H
     /// §3.6.4–§3.6.6), so the session parks here until the pump
     /// reports encryption; the pump then calls
@@ -551,34 +732,108 @@ pub enum PairingError {
     /// pump maps this to Pairing Failed 0x02 (OOB Not Available).
     OobNotAvailable,
     /// The peer's public key cannot be used: it is not a point on
-    /// P-256 (§2.3.5.6.1), or it repeats our own X coordinate. The
-    /// pump maps this to Pairing Failed 0x08 (Unspecified Reason),
-    /// as Linux's `smp_cmd_public_key` does.
+    /// P-256 (§2.3.5.6.1). The pump maps this to Pairing Failed 0x08
+    /// (Unspecified Reason), as Linux's `smp_cmd_public_key` does.
     InvalidPublicKey,
-    /// The pairing can only be Just Works, and this side needs a key
-    /// protected against a middleman. The pump maps this to Pairing
-    /// Failed 0x03 (Authentication Requirements).
+    /// The peer's public key has our own X coordinate. The pump maps
+    /// this to Pairing Failed 0x0B (DHKey Check Failed), as Linux's
+    /// `smp_cmd_public_key` and `sc_send_public_key` do.
+    OwnPublicKey,
+    /// The pairing can only be Just Works while one of the two needs a
+    /// key protected against a middleman, or the peer does not do Secure
+    /// Connections. The pump maps this to Pairing Failed 0x03
+    /// (Authentication Requirements).
     AuthRequirements,
+    /// The two sides cannot both use a key as long as the link needs.
+    /// The pump maps this to Pairing Failed 0x06 (Encryption Key Size).
+    KeySize,
+    /// A PDU of the peer is too short for what it is. The pump maps this
+    /// to Pairing Failed 0x0A (Invalid Parameters).
+    InvalidParameters,
     /// The entropy source gave no randomness for a key or a nonce,
     /// so nothing derived from it leaves this side. The pump maps
     /// this to Pairing Failed 0x08.
     NoEntropy,
+    /// The peer hands out an IRK that userspace has blocked. The pump
+    /// maps this to Pairing Failed 0x0A (Invalid Parameters), as
+    /// Linux's `smp_cmd_ident_info` does.
+    BlockedKey,
+    /// The peer names an identity whose keys are held already, and is
+    /// not known to be that peer. The pump maps this to Pairing Failed
+    /// 0x0F (Key Rejected).
+    KnownIdentity,
+}
+
+/// Who this side is, as Phase 3 tells the peer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OwnIdentity {
+    /// The key this side makes its resolvable private addresses with.
+    pub irk: [u8; 16],
+    /// Its identity address: type byte + BD_ADDR.
+    pub address: [u8; 7],
+}
+
+/// What this side brings to a pairing (Linux `build_pairing_cmd`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KeyOffer {
+    /// The keys are to be kept (Bonding_Flags 01).
+    pub bonding: bool,
+    /// This side's identity, which a peer needs only when this side goes
+    /// out under private addresses.
+    pub own_identity: Option<OwnIdentity>,
+    /// Ask who the peer is.
+    pub peer_identity: bool,
+    /// The shortest and the longest key, in octets, that this side agrees
+    /// to (Linux `le_min_key_size`, `le_max_key_size`).
+    pub key_sizes: (u8, u8),
+}
+
+impl Default for KeyOffer {
+    fn default() -> Self {
+        Self {
+            bonding: true,
+            own_identity: None,
+            peer_identity: false,
+            key_sizes: (MIN_ENC_KEY_SIZE, MAX_ENC_KEY_SIZE),
+        }
+    }
+}
+
+impl KeyOffer {
+    /// The key distribution fields for this side's keys and the peer's.
+    fn distribution(&self) -> (u8, u8) {
+        let sign = if self.bonding { DIST_SIGN } else { 0 };
+        let id = |wanted| if wanted { DIST_IDKEY } else { 0 };
+        (
+            sign | id(self.own_identity.is_some()),
+            sign | id(self.peer_identity),
+        )
+    }
+
+    /// `auth_req` with the Bonding_Flags of this offer.
+    fn auth_req(&self, auth_req: u8) -> u8 {
+        (auth_req & !0x03) | if self.bonding { AUTH_BONDING } else { 0 }
+    }
 }
 
 /// Every secret one pairing draws before its first PDU: the round
-/// nonce, the ECDH key pair, and the IRK and CSRK Phase 3 hands out.
-/// The IRK and CSRK are fresh randoms per pairing — a stable device
-/// IRK (so a peer's stored bond can resolve our RPA across pairings)
-/// is future work; a fresh IRK per pairing is conformant, it only
-/// forfeits RPA resolution by previously-bonded peers.
+/// nonce, the ECDH key pair, and the CSRK Phase 3 hands out, which is
+/// a fresh random per pairing.
 #[derive(Debug)]
 struct SessionSecrets {
     nonce: [u8; 16],
     priv_key: [u8; 32],
     pub_x: [u8; 32],
     pub_y: [u8; 32],
-    irk: [u8; 16],
     csrk: [u8; 16],
+}
+
+impl Drop for SessionSecrets {
+    fn drop(&mut self) {
+        self.nonce.zeroize();
+        self.priv_key.zeroize();
+        self.csrk.zeroize();
+    }
 }
 
 impl SessionSecrets {
@@ -586,13 +841,18 @@ impl SessionSecrets {
     /// has all of its secrets or none of them.
     fn draw(crypto: &dyn SmpCrypto) -> Option<Self> {
         let nonce = crypto.rand128()?;
-        let (priv_key, pub_x, pub_y) = crypto.p256_keygen()?;
+        let (priv_key, pub_x, pub_y) = loop {
+            let pair = crypto.p256_keygen()?;
+            // As unlikely as it is.
+            if !is_debug_key(&pair.1, &pair.2) {
+                break pair;
+            }
+        };
         Some(Self {
             nonce,
             priv_key,
             pub_x,
             pub_y,
-            irk: crypto.rand128()?,
             csrk: crypto.rand128()?,
         })
     }
@@ -602,17 +862,19 @@ impl SessionSecrets {
 /// Like Linux's `smp_cmd_public_key`, an X coordinate equal to our own
 /// is refused whatever the method: the f4 commitments bind the two X
 /// coordinates, so they tell the two sides apart only while these
-/// differ.
+/// differ. With the debug key pair (`own_debug`) both sides may well
+/// have the same.
 fn agree_dh_key(
     crypto: &dyn SmpCrypto,
     own_priv: Option<&[u8; 32]>,
     own_x: &[u8; 32],
+    own_debug: bool,
     peer_x: &[u8; 32],
     peer_y: &[u8; 32],
 ) -> Result<[u8; 32], PairingError> {
     let own_priv = own_priv.ok_or(PairingError::NoEntropy)?;
-    if own_x == peer_x {
-        return Err(PairingError::InvalidPublicKey);
+    if !own_debug && own_x == peer_x {
+        return Err(PairingError::OwnPublicKey);
     }
     crypto
         .p256_dh(own_priv, peer_x, peer_y)
@@ -632,25 +894,22 @@ fn agree_dh_key(
 /// set, in §3.6.1 order: Identity Information, Identity Address
 /// Information, Signing Information.
 fn own_distribution_pdus(
-    irk: &[u8; 16],
+    identity: Option<OwnIdentity>,
     csrk: &[u8; 16],
     dist_send: u8,
-    own_addr: &[u8; 7],
 ) -> Vec<Pdu> {
     let mut out = Vec::new();
-    if dist_send & DIST_IDKEY != 0 {
+    if let Some(identity) = identity.filter(|_| dist_send & DIST_IDKEY != 0) {
         out.push(Pdu {
             code: SMP_IDENTITY_INFORMATION,
-            payload: irk.to_vec(),
+            payload: identity.irk.to_vec(),
         });
-        let mut addr = Vec::with_capacity(7);
-        addr.extend_from_slice(own_addr);
         out.push(Pdu {
             code: SMP_IDENTITY_ADDRESS_INFORMATION,
-            payload: addr,
+            payload: identity.address.to_vec(),
         });
     }
-    if dist_send & DIST_SIGN != 0 {
+    if let Some(csrk) = handed_out_csrk(csrk, dist_send) {
         out.push(Pdu {
             code: SMP_SIGNING_INFORMATION,
             payload: csrk.to_vec(),
@@ -659,12 +918,17 @@ fn own_distribution_pdus(
     out
 }
 
+/// The CSRK this side hands out with the `dist_send` set, if it does.
+fn handed_out_csrk(csrk: &[u8; 16], dist_send: u8) -> Option<[u8; 16]> {
+    (dist_send & DIST_SIGN != 0).then_some(*csrk)
+}
+
 /// Consume one peer Phase 3 PDU in §3.6.1 order. Returns true
 /// when the peer's distribution is complete (no keys remain
 /// expected). Strict: a PDU out of order, of the wrong code, or
-/// arriving when nothing is expected is a Protocol error — the
-/// caller fails the pairing rather than storing a half-parsed
-/// key set.
+/// arriving when nothing is expected is a Protocol error, one that is
+/// too short an InvalidParameters error — the caller fails the
+/// pairing rather than storing a half-parsed key set.
 #[allow(clippy::too_many_arguments)]
 fn consume_distribution_pdu(
     dist_expect: &mut u8,
@@ -675,29 +939,35 @@ fn consume_distribution_pdu(
     rx: &Pdu,
 ) -> Result<bool, PairingError> {
     if *dist_expect & DIST_IDKEY != 0 && !*got_identity {
-        if rx.code != SMP_IDENTITY_INFORMATION || rx.payload.len() != 16 {
+        if rx.code != SMP_IDENTITY_INFORMATION {
             return Err(PairingError::Protocol);
         }
-        let mut irk = [0u8; 16];
-        irk.copy_from_slice(&rx.payload);
-        *peer_irk = Some(irk);
+        let key = rx
+            .payload
+            .first_chunk::<16>()
+            .ok_or(PairingError::InvalidParameters)?;
+        *peer_irk = Some(*key);
         *got_identity = true;
     } else if *got_identity {
-        if rx.code != SMP_IDENTITY_ADDRESS_INFORMATION || rx.payload.len() != 7 {
+        if rx.code != SMP_IDENTITY_ADDRESS_INFORMATION {
             return Err(PairingError::Protocol);
         }
-        let mut addr = [0u8; 7];
-        addr.copy_from_slice(&rx.payload);
-        *peer_identity_addr = Some(addr);
+        let key = rx
+            .payload
+            .first_chunk::<7>()
+            .ok_or(PairingError::InvalidParameters)?;
+        *peer_identity_addr = Some(*key);
         *got_identity = false;
         *dist_expect &= !DIST_IDKEY;
     } else if *dist_expect & DIST_SIGN != 0 {
-        if rx.code != SMP_SIGNING_INFORMATION || rx.payload.len() != 16 {
+        if rx.code != SMP_SIGNING_INFORMATION {
             return Err(PairingError::Protocol);
         }
-        let mut csrk = [0u8; 16];
-        csrk.copy_from_slice(&rx.payload);
-        *peer_csrk = Some(csrk);
+        let key = rx
+            .payload
+            .first_chunk::<16>()
+            .ok_or(PairingError::InvalidParameters)?;
+        *peer_csrk = Some(*key);
         *dist_expect &= !DIST_SIGN;
     } else {
         return Err(PairingError::Protocol);
@@ -745,12 +1015,16 @@ pub struct Initiator<C: SmpCrypto> {
     /// for confirmation before [`Self::confirm_numeric_comparison`]
     /// is called.
     pub numeric_comparison: Option<u32>,
-    /// Ask the user before a Just Works pairing goes on. Just Works
-    /// proves nothing about the peer, so a pairing this side did not
-    /// ask for needs a yes from its user.
-    pub confirm_just_works: bool,
-    /// A Just Works key is of no use (see [`Self::require_mitm`]).
-    mitm_required: bool,
+    /// The `BT_SECURITY_*` level the key has to give the link (Linux
+    /// `pending_sec_level`, see [`Self::require_level`]), and from the
+    /// peer's public key on the one that it gives.
+    pub required_level: u8,
+    /// How many octets of the key the two sides use.
+    pub key_size: u8,
+    /// The fewest that this side agrees to.
+    min_key_size: u8,
+    /// One of the two sides used the debug key pair.
+    pub debug_key: bool,
     /// Passkey for Passkey Entry (typed in, or generated for
     /// display). `None` until supplied or generated.
     passkey: Option<u32>,
@@ -780,13 +1054,12 @@ pub struct Initiator<C: SmpCrypto> {
     /// non-bonded pairing's LTK lives for the connection only.
     pub bonded: bool,
     /// Keys this side sends in Phase 3, negotiated as (own byte) ∩
-    /// (peer byte) masked to [`DIST_SUPPORTED`]. Zero when not
-    /// bonding or when nothing was negotiated.
+    /// (peer byte) masked to [`DIST_SUPPORTED`].
     dist_send: u8,
     /// Keys the peer sends in Phase 3, same negotiation.
     dist_expect: u8,
-    /// IRK and CSRK this side hands out in Phase 3.
-    dist_irk: [u8; 16],
+    /// The identity and the CSRK this side hands out in Phase 3.
+    own_identity: Option<OwnIdentity>,
     dist_csrk: [u8; 16],
     /// True after Identity Information arrived while expecting
     /// IdKey — the next PDU must be Identity Address Information.
@@ -795,6 +1068,26 @@ pub struct Initiator<C: SmpCrypto> {
     pub peer_irk: Option<[u8; 16]>,
     pub peer_identity_addr: Option<[u8; 7]>,
     pub peer_csrk: Option<[u8; 16]>,
+}
+
+/// A pairing leaves none of its keys behind in memory that is used again
+/// (Linux `smp_chan_destroy`).
+impl<C: SmpCrypto> Drop for Initiator<C> {
+    fn drop(&mut self) {
+        self.priv_key.zeroize();
+        self.dh_key.zeroize();
+        self.ltk.zeroize();
+        self.mac_key.zeroize();
+        self.passkey.zeroize();
+        self.r_own.zeroize();
+        self.r_peer.zeroize();
+        if let Some(own) = self.own_identity.as_mut() {
+            own.irk.zeroize();
+        }
+        self.dist_csrk.zeroize();
+        self.peer_irk.zeroize();
+        self.peer_csrk.zeroize();
+    }
 }
 
 impl<C: SmpCrypto> Initiator<C> {
@@ -816,10 +1109,9 @@ impl<C: SmpCrypto> Initiator<C> {
         rat_addr: [u8; 7],
         io: IoCapability,
     ) -> Self {
-        let (priv_key, na, pub_x, pub_y, dist_irk, dist_csrk) = match SessionSecrets::draw(&crypto)
-        {
-            Some(s) => (Some(s.priv_key), s.nonce, s.pub_x, s.pub_y, s.irk, s.csrk),
-            None => (None, [0; 16], [0; 32], [0; 32], [0; 16], [0; 16]),
+        let (priv_key, na, pub_x, pub_y, dist_csrk) = match SessionSecrets::draw(&crypto) {
+            Some(s) => (Some(s.priv_key), s.nonce, s.pub_x, s.pub_y, s.csrk),
+            None => (None, [0; 16], [0; 32], [0; 32], [0; 16]),
         };
         let mitm = io != IoCapability::NoInputNoOutput;
         Self {
@@ -843,14 +1135,10 @@ impl<C: SmpCrypto> Initiator<C> {
                 io_capability: io as u8,
                 oob_data_flag: 0,
                 auth_req: AUTH_BONDING | AUTH_SC | if mitm { AUTH_MITM } else { 0 },
-                max_encryption_key_size: 16,
-                // Offer IdKey + Sign and request the same. The
-                // negotiated set is the intersection (§3.6.1: "The
-                // Peripheral shall not set to one any flag in the
-                // Response that the Central has set to zero in the
-                // Request"), so offering both never over-promises.
-                initiator_key_distribution: DIST_SUPPORTED,
-                responder_key_distribution: DIST_SUPPORTED,
+                max_encryption_key_size: MAX_ENC_KEY_SIZE,
+                // As in KeyOffer::default().
+                initiator_key_distribution: DIST_SIGN,
+                responder_key_distribution: DIST_SIGN,
             },
             peer_features: PairingFeatureExchange {
                 io_capability: 0,
@@ -861,8 +1149,10 @@ impl<C: SmpCrypto> Initiator<C> {
                 responder_key_distribution: 0,
             },
             numeric_comparison: None,
-            confirm_just_works: false,
-            mitm_required: false,
+            required_level: BT_SECURITY_LOW,
+            key_size: MAX_ENC_KEY_SIZE,
+            min_key_size: MIN_ENC_KEY_SIZE,
+            debug_key: false,
             passkey: None,
             peer_oob: None,
             r_own: [0; 16],
@@ -872,7 +1162,7 @@ impl<C: SmpCrypto> Initiator<C> {
             bonded: false,
             dist_send: 0,
             dist_expect: 0,
-            dist_irk,
+            own_identity: None,
             dist_csrk,
             got_identity: false,
             peer_irk: None,
@@ -881,13 +1171,46 @@ impl<C: SmpCrypto> Initiator<C> {
         }
     }
 
-    /// Ask for a key protected against a middleman, whatever this side's
-    /// IO capability is, and end the pairing with
+    /// Say which keys this side hands out and asks for, in place of
+    /// [`KeyOffer::default`]. Set before [`Self::start`].
+    pub fn offer(&mut self, offer: KeyOffer) {
+        let (own, peers) = offer.distribution();
+        self.features.auth_req = offer.auth_req(self.features.auth_req);
+        self.features.initiator_key_distribution = own;
+        self.features.responder_key_distribution = peers;
+        (self.min_key_size, self.features.max_encryption_key_size) = offer.key_sizes;
+        self.own_identity = offer.own_identity;
+    }
+
+    /// Have the pairing give the link `level`. From HIGH on it asks for a
+    /// key protected against a middleman, whatever this side's IO
+    /// capability is (Linux `smp_conn_security`), and ends with
     /// [`PairingError::AuthRequirements`] when it can only be Just Works
-    /// (Linux `smp_cmd_pairing_rsp`). Set before [`Self::start`].
-    pub fn require_mitm(&mut self) {
-        self.mitm_required = true;
-        self.features.auth_req |= AUTH_MITM;
+    /// (`smp_cmd_pairing_rsp`). Set before [`Self::start`].
+    pub fn require_level(&mut self, level: u8) {
+        self.required_level = level;
+        if level >= BT_SECURITY_HIGH {
+            self.features.auth_req |= AUTH_MITM;
+        }
+    }
+
+    /// Pair as the peer asks with the `auth_req` of its Security Request
+    /// (Linux `smp_cmd_security_req`). A key protected against a middleman
+    /// is asked for if the peer wants one, and has to be one unless this
+    /// side has neither input nor output. Set before [`Self::start`].
+    pub fn match_peer(&mut self, auth_req: u8) {
+        self.required_level = level_asked_for(self.features.io_capability, auth_req);
+        self.features.auth_req =
+            (self.features.auth_req & !AUTH_FOLLOWED) | (auth_req & AUTH_FOLLOWED);
+    }
+
+    /// Use the debug key pair (Linux `HCI_USE_DEBUG_KEYS`). Set before
+    /// [`Self::start`].
+    pub fn use_debug_key(&mut self) {
+        self.priv_key = self.priv_key.map(|_| DEBUG_PRIVATE);
+        self.pub_x = DEBUG_PUBLIC_X;
+        self.pub_y = DEBUG_PUBLIC_Y;
+        self.debug_key = true;
     }
 
     /// Record the peer's OOB data (from mgmt ADD_REMOTE_OOB_DATA)
@@ -960,8 +1283,8 @@ impl<C: SmpCrypto> Initiator<C> {
 
     /// Answer the parked Numeric Comparison (§2.3.5.6.2 steps 7–8),
     /// or the parked Just Works question.
-    /// `accepted == true` releases the Pairing Random + DHKey
-    /// Check; `false` aborts the pairing with
+    /// `accepted == true` releases the DHKey Check; `false` aborts
+    /// the pairing with
     /// [`PairingError::NumericComparisonRejected`] (the pump maps
     /// it to Pairing Failed 0x0C). Only valid from
     /// [`PairingState::WaitUserConfirm`].
@@ -973,16 +1296,16 @@ impl<C: SmpCrypto> Initiator<C> {
             self.state = PairingState::Failed;
             return Err(PairingError::NumericComparisonRejected);
         }
-        self.state = PairingState::SentDhKeyCheck;
-        Ok(self.emit_random_and_dhkey_check())
+        Ok(self.send_dhkey_check())
     }
 
-    /// Emit Pairing Random (Na) + the DHKey Check Ea (§2.3.5.6.5):
+    /// Authentication stage 2 (§2.3.5.6.5): the DHKey Check
     /// `Ea = f6(MacKey, Na, Nb, R, IOcapA, A, B)` with R the
     /// peer's `r` (§2.2.8 table 2.2) — zero for Just Works /
     /// Numeric Comparison, the peer's OOB randomizer for OOB, the
     /// passkey for Passkey Entry.
-    fn emit_random_and_dhkey_check(&mut self) -> Vec<Pdu> {
+    fn send_dhkey_check(&mut self) -> Vec<Pdu> {
+        self.state = PairingState::SentDhKeyCheck;
         let ea = dhkey_check_value(
             &self.crypto,
             &self.mac_key,
@@ -995,38 +1318,19 @@ impl<C: SmpCrypto> Initiator<C> {
                 a2: &self.rat_addr,
             },
         );
-        alloc::vec![
-            Pdu {
-                code: SMP_PAIRING_RANDOM,
-                payload: self.na.to_vec(),
-            },
-            Pdu {
-                code: SMP_PAIRING_DHKEY_CHECK,
-                payload: ea.to_vec(),
-            },
-        ]
+        alloc::vec![Pdu {
+            code: SMP_PAIRING_DHKEY_CHECK,
+            payload: ea.to_vec(),
+        }]
     }
 
-    /// Our confirm value for the Just Works / Numeric Comparison /
-    /// OOB commitment step: `f4(own_pk, peer_pk, nonce, 0)` except
-    /// for OOB, where the confirm commits our own key to our own
-    /// random (`Ca = f4(PKax, PKax, ra, 0)`, §2.2.6 table 2.1).
-    fn own_confirm(&self, nonce: &[u8; 16], z: u8) -> [u8; 16] {
-        if self.method == PairingMethod::OutOfBand {
-            confirm_value(&self.crypto, &self.pub_x, &self.pub_x, nonce, z)
-        } else {
-            confirm_value(&self.crypto, &self.pub_x, &self.peer_pub_x, nonce, z)
-        }
-    }
-
-    /// The peer's confirm value we expect: `f4(peer_pk, own_pk,
-    /// nonce, 0)` except for OOB (`Cb = f4(PKbx, PKbx, rb, 0)`).
-    fn peer_confirm_want(&self, nonce: &[u8; 16], z: u8) -> [u8; 16] {
-        if self.method == PairingMethod::OutOfBand {
-            confirm_value(&self.crypto, &self.peer_pub_x, &self.peer_pub_x, nonce, z)
-        } else {
-            confirm_value(&self.crypto, &self.peer_pub_x, &self.pub_x, nonce, z)
-        }
+    /// Reveal Na.
+    fn send_random(&mut self) -> Vec<Pdu> {
+        self.state = PairingState::WaitRandom;
+        alloc::vec![Pdu {
+            code: SMP_PAIRING_RANDOM,
+            payload: self.na.to_vec(),
+        }]
     }
 
     /// Begin pairing — emit Pairing_Request.
@@ -1035,9 +1339,7 @@ impl<C: SmpCrypto> Initiator<C> {
         self.features.encode(SMP_PAIRING_REQUEST)
     }
 
-    /// Feed one incoming PDU. Returns the outgoing PDUs to send
-    /// (one step emits two: Pairing_Random and the DHKey Check
-    /// leave together once Nb has been verified).
+    /// Feed one incoming PDU. Returns the outgoing PDUs to send.
     pub fn feed(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
         if rx.code == SMP_PAIRING_FAILED {
             self.state = PairingState::Failed;
@@ -1068,6 +1370,11 @@ impl<C: SmpCrypto> Initiator<C> {
         }
     }
 
+    /// The CSRK this side hands out in the pairing, if it does.
+    pub fn own_csrk(&self) -> Option<[u8; 16]> {
+        handed_out_csrk(&self.dist_csrk, self.dist_send)
+    }
+
     /// Start Phase 3 after the pump reports the link encrypted.
     /// The responder (Peripheral) distributes first (§3.6.1), so
     /// the initiator sends nothing yet when it still expects peer
@@ -1079,12 +1386,7 @@ impl<C: SmpCrypto> Initiator<C> {
         }
         if self.dist_expect == 0 {
             self.state = PairingState::Done;
-            return own_distribution_pdus(
-                &self.dist_irk,
-                &self.dist_csrk,
-                self.dist_send,
-                &self.iat_addr,
-            );
+            return own_distribution_pdus(self.own_identity, &self.dist_csrk, self.dist_send);
         }
         self.state = PairingState::WaitDistribution;
         Vec::new()
@@ -1104,10 +1406,9 @@ impl<C: SmpCrypto> Initiator<C> {
         }
         self.state = PairingState::Done;
         Ok(own_distribution_pdus(
-            &self.dist_irk,
+            self.own_identity,
             &self.dist_csrk,
             self.dist_send,
-            &self.iat_addr,
         ))
     }
 
@@ -1115,26 +1416,40 @@ impl<C: SmpCrypto> Initiator<C> {
         if rx.code != SMP_PAIRING_RESPONSE {
             return Err(PairingError::Protocol);
         }
-        let peer = PairingFeatureExchange::decode(rx).ok_or(PairingError::Protocol)?;
+        let peer = PairingFeatureExchange::decode(rx).ok_or(PairingError::InvalidParameters)?;
         self.peer_features = peer;
         if self.priv_key.is_none() {
             self.state = PairingState::Failed;
             return Err(PairingError::NoEntropy);
         }
 
-        let mitm = (self.features.auth_req & AUTH_MITM) != 0 || (peer.auth_req & AUTH_MITM) != 0;
-        let sc = (self.features.auth_req & AUTH_SC) != 0 && (peer.auth_req & AUTH_SC) != 0;
+        // In the order of Linux's `smp_cmd_pairing_rsp`: the key's size,
+        // Secure Connections, which every pairing here takes, and a method
+        // that gives the level this pairing is for.
+        self.key_size = agreed_key_size(
+            self.required_level,
+            self.min_key_size,
+            self.features.max_encryption_key_size,
+            peer.max_encryption_key_size,
+        )?;
+        if peer.auth_req & AUTH_SC == 0 {
+            return Err(PairingError::AuthRequirements);
+        }
+        let by_io = method_by_io(self.features.io_capability, peer.io_capability);
+        if self.required_level >= BT_SECURITY_HIGH && by_io == PairingMethod::JustWorks {
+            return Err(PairingError::AuthRequirements);
+        }
+        let mitm = (self.features.auth_req | peer.auth_req) & AUTH_MITM != 0;
         // OOB is selected when ONE OR BOTH sides have OOB data
         // (§2.3.5.1 table 2.7) — an AND here would silently
         // downgrade one-direction OOB to the IO-capability table.
-        let oob = self.features.oob_data_flag != 0 || peer.oob_data_flag != 0;
-        let local_io =
-            IoCapability::from_u8(self.features.io_capability).ok_or(PairingError::Protocol)?;
-        let peer_io = IoCapability::from_u8(peer.io_capability).ok_or(PairingError::Protocol)?;
-        self.method = pick_pairing_method(local_io, peer_io, mitm, sc, oob);
-        if self.mitm_required && self.method == PairingMethod::JustWorks {
-            return Err(PairingError::AuthRequirements);
-        }
+        self.method = if self.features.oob_data_flag != 0 || peer.oob_data_flag != 0 {
+            PairingMethod::OutOfBand
+        } else if mitm {
+            by_io
+        } else {
+            PairingMethod::JustWorks
+        };
 
         if self.method == PairingMethod::OutOfBand {
             // §2.3.5.6.4 rule 3: when the peer has no OOB data
@@ -1151,9 +1466,6 @@ impl<C: SmpCrypto> Initiator<C> {
             // The peer's `r` is its OOB randomizer when we hold
             // its OOB data, else zero (rule 1/2).
             self.r_peer = self.peer_oob.map(|o| o.randomizer).unwrap_or([0; 16]);
-            // The random this side reveals in-band IS our `r`
-            // (Na = ra for the f5/f6 inputs, table 2.2).
-            self.na = self.r_own;
         }
 
         // Negotiate bonding and Phase 3 distribution (§3.6.1).
@@ -1164,17 +1476,13 @@ impl<C: SmpCrypto> Initiator<C> {
         // byte, its expect set its own responder byte ∩ the peer's
         // responder byte — each masked to the bits this lane
         // implements (EncKey ignored for SC, LinkKey out of scope).
-        // Without bonding the distribution bytes are ignored and
-        // the pairing completes at authentication, as before.
         self.bonded = (self.features.auth_req & 0x03) == 0x01 && (peer.auth_req & 0x03) == 0x01;
-        if self.bonded {
-            self.dist_send = self.features.initiator_key_distribution
-                & peer.initiator_key_distribution
-                & DIST_SUPPORTED;
-            self.dist_expect = self.features.responder_key_distribution
-                & peer.responder_key_distribution
-                & DIST_SUPPORTED;
-        }
+        self.dist_send = self.features.initiator_key_distribution
+            & peer.initiator_key_distribution
+            & DIST_SUPPORTED;
+        self.dist_expect = self.features.responder_key_distribution
+            & peer.responder_key_distribution
+            & DIST_SUPPORTED;
 
         // Send our public key.
         let mut pk = Vec::with_capacity(64);
@@ -1193,7 +1501,7 @@ impl<C: SmpCrypto> Initiator<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 64 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         self.peer_pub_x.copy_from_slice(&rx.payload[0..32]);
         self.peer_pub_y.copy_from_slice(&rx.payload[32..64]);
@@ -1201,6 +1509,7 @@ impl<C: SmpCrypto> Initiator<C> {
             &self.crypto,
             self.priv_key.as_ref(),
             &self.pub_x,
+            self.debug_key,
             &self.peer_pub_x,
             &self.peer_pub_y,
         ) {
@@ -1210,6 +1519,8 @@ impl<C: SmpCrypto> Initiator<C> {
                 return Err(e);
             }
         };
+        self.debug_key |= is_debug_key(&self.peer_pub_x, &self.peer_pub_y);
+        self.required_level = level_of(self.method);
 
         match self.method {
             PairingMethod::PasskeyEntryInitiatorDisplays
@@ -1256,22 +1567,14 @@ impl<C: SmpCrypto> Initiator<C> {
                         return Err(PairingError::BadConfirm);
                     }
                 }
-                self.state = PairingState::WaitConfirm;
-                Ok(alloc::vec![Pdu {
-                    code: SMP_PAIRING_CONFIRM,
-                    payload: self.own_confirm(&self.r_own, 0).to_vec(),
-                }])
+                Ok(self.send_random())
             }
-            // Authentication stage 1 (§2.3.5.6.2): commit to both
-            // public keys and our nonce with Ca (§2.2.6 table 2.1)
-            // before Na is revealed to the responder.
+            // Authentication stage 1 (§2.3.5.6.2): the responder
+            // commits to both public keys and Nb with Cb before Na
+            // is revealed to it.
             _ => {
-                let ca = self.own_confirm(&self.na, 0);
                 self.state = PairingState::WaitConfirm;
-                Ok(alloc::vec![Pdu {
-                    code: SMP_PAIRING_CONFIRM,
-                    payload: ca.to_vec(),
-                }])
+                Ok(Vec::new())
             }
         }
     }
@@ -1284,7 +1587,7 @@ impl<C: SmpCrypto> Initiator<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         // Cbi cannot be checked yet — it commits the responder
         // to Nbi, revealed by the next PDU.
@@ -1306,7 +1609,7 @@ impl<C: SmpCrypto> Initiator<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         self.nb.copy_from_slice(&rx.payload[..16]);
         let z = passkey_bit_z(self.passkey.unwrap_or(0), self.passkey_round);
@@ -1320,9 +1623,14 @@ impl<C: SmpCrypto> Initiator<C> {
             return self.start_passkey_round();
         }
         // Round 19 done: Na20/Nb20 are already in na/nb. Derive
-        // MacKey + LTK via f5 (§2.2.7), then the DHKey Check —
-        // stage 2 sends only the check (both round-20 randoms
-        // were already exchanged).
+        // MacKey + LTK via f5 (§2.2.7), then the DHKey Check.
+        self.derive_keys();
+        Ok(self.send_dhkey_check())
+    }
+
+    /// The MacKey and LTK from both nonces ([`f5`]), the LTK as long as
+    /// agreed.
+    fn derive_keys(&mut self) {
         let (mac_key, ltk) = derive_mac_key_and_ltk(
             &self.crypto,
             &self.dh_key,
@@ -1332,24 +1640,7 @@ impl<C: SmpCrypto> Initiator<C> {
             &self.rat_addr,
         );
         self.mac_key = mac_key;
-        self.ltk = ltk;
-        let ea = dhkey_check_value(
-            &self.crypto,
-            &self.mac_key,
-            &DhKeyCheckInputs {
-                n1: &self.na,
-                n2: &self.nb,
-                r: &self.r_peer,
-                iocap: &iocap_bytes(&self.features),
-                a1: &self.iat_addr,
-                a2: &self.rat_addr,
-            },
-        );
-        self.state = PairingState::SentDhKeyCheck;
-        Ok(alloc::vec![Pdu {
-            code: SMP_PAIRING_DHKEY_CHECK,
-            payload: ea.to_vec(),
-        }])
+        self.ltk = cut_to_size(ltk, self.key_size);
     }
 
     fn on_pairing_confirm(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
@@ -1357,13 +1648,12 @@ impl<C: SmpCrypto> Initiator<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         // Cb cannot be checked yet — it commits the responder to
-        // Nb, which is only revealed by the next PDU.
+        // Nb, which it reveals in answer to Na.
         self.peer_confirm.copy_from_slice(&rx.payload[..16]);
-        self.state = PairingState::WaitRandom;
-        Ok(Vec::new())
+        Ok(self.send_random())
     }
 
     fn on_pairing_random(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
@@ -1371,65 +1661,50 @@ impl<C: SmpCrypto> Initiator<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         self.nb.copy_from_slice(&rx.payload[..16]);
 
         // Verify Cb now that Nb is revealed (§2.2.6 table 2.1:
         // the responder's confirm takes the responder's key
-        // first; for OOB it takes the responder's key twice).
-        // A mismatch aborts the pairing — the caller maps
-        // BadConfirm to Pairing Failed 0x04.
-        let want_cb = self.peer_confirm_want(&self.nb, 0);
-        if self.peer_confirm != want_cb {
-            self.state = PairingState::Failed;
-            return Err(PairingError::BadConfirm);
+        // first). A mismatch aborts the pairing — the caller maps
+        // BadConfirm to Pairing Failed 0x04. With OOB there is no
+        // Cb: the public key was checked when it came.
+        if self.method != PairingMethod::OutOfBand {
+            let want_cb = confirm_value(&self.crypto, &self.peer_pub_x, &self.pub_x, &self.nb, 0);
+            if self.peer_confirm != want_cb {
+                self.state = PairingState::Failed;
+                return Err(PairingError::BadConfirm);
+            }
         }
-
-        // Derive MacKey + LTK via f5 (§2.2.7).
-        let (mac_key, ltk) = derive_mac_key_and_ltk(
-            &self.crypto,
-            &self.dh_key,
-            &self.na,
-            &self.nb,
-            &self.iat_addr,
-            &self.rat_addr,
-        );
-        self.mac_key = mac_key;
-        self.ltk = ltk;
+        self.derive_keys();
+        // The out of band data said who the peer is.
+        if self.method == PairingMethod::OutOfBand {
+            return Ok(self.send_dhkey_check());
+        }
 
         // Numeric Comparison (§2.3.5.6.2 steps 7–8): both sides
         // display the g2 value and the user confirms they match
-        // BEFORE the DHKey Check leaves. Park here — the Random
-        // and DHKey Check wait for confirm_numeric_comparison.
-        if self.method == PairingMethod::NumericComparison {
-            let value = numeric_comparison_value(
-                &self.crypto,
-                &self.pub_x,
-                &self.peer_pub_x,
-                &self.na,
-                &self.nb,
-            );
+        // BEFORE the DHKey Check leaves. Just Works proves nothing
+        // about the peer, so it goes on only on the user's word too,
+        // whichever side started the pairing (Linux
+        // `smp_cmd_pairing_random`). Park here — the DHKey Check waits
+        // for confirm_numeric_comparison.
+        let value = numeric_comparison_value(
+            &self.crypto,
+            &self.pub_x,
+            &self.peer_pub_x,
+            &self.na,
+            &self.nb,
+        );
+        self.state = PairingState::WaitUserConfirm;
+        self.attention_pending = Some(if self.method == PairingMethod::JustWorks {
+            SmpAttention::AuthorizePairing(value)
+        } else {
             self.numeric_comparison = Some(value);
-            self.state = PairingState::WaitUserConfirm;
-            self.attention_pending = Some(SmpAttention::UserConfirm(value));
-            return Ok(Vec::new());
-        }
-
-        // Just Works on the user's say-so: Na and the DHKey Check wait
-        // for the answer, as Linux's `smp_cmd_pairing_random` does
-        // with `confirm_hint` set.
-        if self.method == PairingMethod::JustWorks && self.confirm_just_works {
-            self.state = PairingState::WaitUserConfirm;
-            self.attention_pending = Some(SmpAttention::AuthorizePairing);
-            return Ok(Vec::new());
-        }
-
-        // Authentication stage 2 (§2.3.5.6.5): our DHKey Check
-        // Ea leaves with Na. Ea = f6(MacKey, Na, Nb, R, IOcapA,
-        // A, B) per §2.2.8 table 2.2, with R the peer's `r`.
-        self.state = PairingState::SentDhKeyCheck;
-        Ok(self.emit_random_and_dhkey_check())
+            SmpAttention::UserConfirm(value)
+        });
+        Ok(Vec::new())
     }
 
     fn on_dhkey_check(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
@@ -1437,7 +1712,7 @@ impl<C: SmpCrypto> Initiator<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         // Verify Eb = f6(MacKey, Nb, Na, R, IOcapB, B, A)
         // (§2.2.8 table 2.2) — the responder's form swaps both
@@ -1462,27 +1737,29 @@ impl<C: SmpCrypto> Initiator<C> {
             self.state = PairingState::Failed;
             return Err(PairingError::BadDhKeyCheck);
         }
-        // Authentication is complete. With negotiated distribution
-        // keys the session parks at AuthComplete until the pump
-        // reports encryption (Phase 3 needs an encrypted link);
-        // otherwise pairing completes here, as before.
-        if self.bonded && (self.dist_send != 0 || self.dist_expect != 0) {
-            self.state = PairingState::AuthComplete;
-        } else {
-            self.state = PairingState::Done;
-        }
+        // Authentication is complete. The session parks until the pump
+        // reports the link encrypted with the new LTK, which Phase 3
+        // needs and without which the pairing gave nothing.
+        self.state = PairingState::AuthComplete;
         Ok(Vec::new())
     }
 }
 
 // ── Numeric Comparison g2 helper (§2.2.9) ──────────────────────────
 
+/// g2 (§2.2.9): the low 32 bits of `AES-CMAC_X(U ‖ V ‖ Y)`.
+pub fn g2(crypto: &dyn SmpCrypto, u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], y: &[u8; 16]) -> u32 {
+    let mut data = Vec::with_capacity(80);
+    data.extend_from_slice(u);
+    data.extend_from_slice(v);
+    data.extend_from_slice(y);
+    let mac = crypto.aes_cmac(x, &data);
+    u32::from_be_bytes([mac[12], mac[13], mac[14], mac[15]])
+}
+
 /// Numeric Comparison value derivation. Both sides display this
-/// 6-digit decimal and the user confirms they match.
-///
-/// `g2(U, V, X, Y) = AES-CMAC_X(U || V || Y) mod 1_000_000`
-/// where U, V are public keys (32 bytes each) and X, Y are the
-/// nonces.
+/// 6-digit decimal and the user confirms they match:
+/// `g2(PKax, PKbx, Na, Nb) mod 1_000_000` ([`g2`]).
 pub fn numeric_comparison_value(
     crypto: &dyn SmpCrypto,
     initiator_pk_x: &[u8; 32],
@@ -1490,15 +1767,13 @@ pub fn numeric_comparison_value(
     initiator_nonce: &[u8; 16],
     responder_nonce: &[u8; 16],
 ) -> u32 {
-    let mut data = alloc::vec::Vec::with_capacity(80);
-    data.extend_from_slice(initiator_pk_x);
-    data.extend_from_slice(responder_pk_x);
-    data.extend_from_slice(responder_nonce);
-    let mac = crypto.aes_cmac(initiator_nonce, &data);
-    // Per §2.2.9, take the low 32 bits big-endian of the MAC and
-    // mod 10^6 to get the 6-digit display value.
-    let v = u32::from_be_bytes([mac[12], mac[13], mac[14], mac[15]]);
-    v % 1_000_000
+    g2(
+        crypto,
+        &reversed(initiator_pk_x),
+        &reversed(responder_pk_x),
+        &reversed(initiator_nonce),
+        &reversed(responder_nonce),
+    ) % 1_000_000
 }
 
 // ── Responder-side state machine (Just Works LE-SC, §2.3.5.6) ─────
@@ -1512,8 +1787,9 @@ pub fn numeric_comparison_value(
 pub enum ResponderState {
     Idle,
     GotRequest,
-    SentPublicKey,
-    SentRandom,
+    /// Our public key left, with the confirm value unless the public
+    /// keys were bound out of band: waiting for Na.
+    WaitRandom,
     WaitDhKeyCheck,
     /// Numeric Comparison value computed and displayed; the
     /// peer's DHKey Check must not be answered until the user
@@ -1532,8 +1808,8 @@ pub enum ResponderState {
     /// arrived and our round random left, waiting for the
     /// initiator's next round confirm.
     PasskeyWaitConfirm,
-    /// Authentication (Phase 2) completed and keys are negotiated
-    /// for distribution, but the link is not yet encrypted. Same
+    /// Authentication (Phase 2) completed, but the link is not yet
+    /// encrypted with the new LTK. Same
     /// parking state as [`PairingState::AuthComplete`]: the pump
     /// calls [`Responder::begin_distribution`] once encryption is
     /// reported. A responder at AuthComplete whose LTK Request
@@ -1566,7 +1842,8 @@ pub struct Responder<C: SmpCrypto> {
     pub ltk: [u8; 16],
     /// MacKey half of f5 — keys the f6 DHKey checks.
     pub mac_key: [u8; 16],
-    /// Peer's confirm value Ca (captured from Pairing_Confirm).
+    /// Peer's confirm value Cai of a passkey round (captured from
+    /// Pairing_Confirm).
     peer_confirm: [u8; 16],
     iat_addr: [u8; 7],
     rat_addr: [u8; 7],
@@ -1576,17 +1853,22 @@ pub struct Responder<C: SmpCrypto> {
     /// NumericComparison). Application surfaces this to the user
     /// for confirmation.
     pub numeric_comparison: Option<u32>,
-    /// Ask the user before a Just Works pairing goes on. Just Works
-    /// proves nothing about the peer, so a pairing this side did not
-    /// ask for needs a yes from its user.
-    pub confirm_just_works: bool,
-    /// A Just Works key is of no use: end the pairing with
-    /// [`PairingError::AuthRequirements`] when it can be nothing else.
-    pub mitm_required: bool,
-    /// The initiator's DHKey Check when it arrived while the user was
-    /// still being asked. The initiator does not wait for our user, so
-    /// this is checked once they accept.
-    held_dhkey_check: Option<Pdu>,
+    /// The `BT_SECURITY_*` level the key has to give the link (Linux
+    /// `pending_sec_level`): from HIGH on, the pairing ends with
+    /// [`PairingError::AuthRequirements`] when it can only be Just Works.
+    /// From the peer's public key on it is the one that the key gives.
+    pub required_level: u8,
+    /// How many octets of the key the two sides use.
+    pub key_size: u8,
+    /// The fewest that this side agrees to.
+    min_key_size: u8,
+    /// One of the two sides used the debug key pair.
+    pub debug_key: bool,
+    /// What the initiator sent while our user was still being asked: its
+    /// DHKey Check, or the first confirm value of the passkey rounds. It
+    /// does not wait for our user, so this is taken up once they have
+    /// answered.
+    held: Option<Pdu>,
     /// Passkey for Passkey Entry (typed in, or generated for
     /// display). `None` until supplied or generated.
     passkey: Option<u32>,
@@ -1618,8 +1900,8 @@ pub struct Responder<C: SmpCrypto> {
     dist_send: u8,
     /// Keys the peer sends in Phase 3, same negotiation.
     dist_expect: u8,
-    /// IRK and CSRK this side hands out in Phase 3.
-    dist_irk: [u8; 16],
+    /// The identity and the CSRK this side hands out in Phase 3.
+    own_identity: Option<OwnIdentity>,
     dist_csrk: [u8; 16],
     /// True after Identity Information arrived while expecting
     /// IdKey — the next PDU must be Identity Address Information.
@@ -1628,6 +1910,26 @@ pub struct Responder<C: SmpCrypto> {
     pub peer_irk: Option<[u8; 16]>,
     pub peer_identity_addr: Option<[u8; 7]>,
     pub peer_csrk: Option<[u8; 16]>,
+}
+
+/// A pairing leaves none of its keys behind in memory that is used again
+/// (Linux `smp_chan_destroy`).
+impl<C: SmpCrypto> Drop for Responder<C> {
+    fn drop(&mut self) {
+        self.priv_key.zeroize();
+        self.dh_key.zeroize();
+        self.ltk.zeroize();
+        self.mac_key.zeroize();
+        self.passkey.zeroize();
+        self.r_own.zeroize();
+        self.r_peer.zeroize();
+        if let Some(own) = self.own_identity.as_mut() {
+            own.irk.zeroize();
+        }
+        self.dist_csrk.zeroize();
+        self.peer_irk.zeroize();
+        self.peer_csrk.zeroize();
+    }
 }
 
 impl<C: SmpCrypto> Responder<C> {
@@ -1647,10 +1949,9 @@ impl<C: SmpCrypto> Responder<C> {
         rat_addr: [u8; 7],
         io: IoCapability,
     ) -> Self {
-        let (priv_key, nb, pub_x, pub_y, dist_irk, dist_csrk) = match SessionSecrets::draw(&crypto)
-        {
-            Some(s) => (Some(s.priv_key), s.nonce, s.pub_x, s.pub_y, s.irk, s.csrk),
-            None => (None, [0; 16], [0; 32], [0; 32], [0; 16], [0; 16]),
+        let (priv_key, nb, pub_x, pub_y, dist_csrk) = match SessionSecrets::draw(&crypto) {
+            Some(s) => (Some(s.priv_key), s.nonce, s.pub_x, s.pub_y, s.csrk),
+            None => (None, [0; 16], [0; 32], [0; 32], [0; 16]),
         };
         let mitm = io != IoCapability::NoInputNoOutput;
         Self {
@@ -1674,12 +1975,10 @@ impl<C: SmpCrypto> Responder<C> {
                 io_capability: io as u8,
                 oob_data_flag: 0,
                 auth_req: AUTH_BONDING | AUTH_SC | if mitm { AUTH_MITM } else { 0 },
-                max_encryption_key_size: 16,
-                // Same offer as the initiator: IdKey + Sign, both
-                // directions. The negotiated set is the
-                // intersection, so this never over-promises.
-                initiator_key_distribution: DIST_SUPPORTED,
-                responder_key_distribution: DIST_SUPPORTED,
+                max_encryption_key_size: MAX_ENC_KEY_SIZE,
+                // As in KeyOffer::default().
+                initiator_key_distribution: DIST_SIGN,
+                responder_key_distribution: DIST_SIGN,
             },
             features_peer: PairingFeatureExchange {
                 io_capability: 0,
@@ -1690,9 +1989,11 @@ impl<C: SmpCrypto> Responder<C> {
                 responder_key_distribution: 0,
             },
             numeric_comparison: None,
-            confirm_just_works: false,
-            mitm_required: false,
-            held_dhkey_check: None,
+            required_level: BT_SECURITY_LOW,
+            key_size: MAX_ENC_KEY_SIZE,
+            min_key_size: MIN_ENC_KEY_SIZE,
+            debug_key: false,
+            held: None,
             passkey: None,
             peer_oob: None,
             r_own: [0; 16],
@@ -1702,13 +2003,36 @@ impl<C: SmpCrypto> Responder<C> {
             bonded: false,
             dist_send: 0,
             dist_expect: 0,
-            dist_irk,
+            own_identity: None,
             dist_csrk,
             got_identity: false,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
         }
+    }
+
+    /// Say which keys this side hands out and asks for, in place of
+    /// [`KeyOffer::default`]. Set before the Pairing Request arrives.
+    pub fn offer(&mut self, offer: KeyOffer) {
+        let (own, peers) = offer.distribution();
+        self.features_local.auth_req = offer.auth_req(self.features_local.auth_req);
+        self.features_local.responder_key_distribution = own;
+        self.features_local.initiator_key_distribution = peers;
+        (
+            self.min_key_size,
+            self.features_local.max_encryption_key_size,
+        ) = offer.key_sizes;
+        self.own_identity = offer.own_identity;
+    }
+
+    /// Use the debug key pair (Linux `HCI_USE_DEBUG_KEYS`). Set before the
+    /// Pairing Request arrives.
+    pub fn use_debug_key(&mut self) {
+        self.priv_key = self.priv_key.map(|_| DEBUG_PRIVATE);
+        self.pub_x = DEBUG_PUBLIC_X;
+        self.pub_y = DEBUG_PUBLIC_Y;
+        self.debug_key = true;
     }
 
     /// Record the peer's OOB data (from mgmt ADD_REMOTE_OOB_DATA)
@@ -1728,9 +2052,9 @@ impl<C: SmpCrypto> Responder<C> {
 
     /// Supply the passkey (mgmt USER_PASSKEY_REPLY) and, when the
     /// session is parked in [`ResponderState::WaitPasskey`],
-    /// resume it (the responder waits for the initiator's round
-    /// confirm — no PDU leaves here). Values above 999999 are
-    /// rejected (§2.3.5.3: six decimal digits).
+    /// resume it: the initiator's first round confirm is answered
+    /// here if it came already. Values above 999999 are rejected
+    /// (§2.3.5.3: six decimal digits).
     pub fn provide_passkey(&mut self, passkey: u32) -> Result<Vec<Pdu>, PairingError> {
         if passkey > 999_999 {
             return Err(PairingError::Protocol);
@@ -1740,7 +2064,10 @@ impl<C: SmpCrypto> Responder<C> {
             return Ok(Vec::new());
         }
         self.state = ResponderState::PasskeyWaitConfirm;
-        Ok(Vec::new())
+        match self.held.take() {
+            Some(confirm) => self.on_passkey_confirm(&confirm),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Record a passkey and the f6 `r` values it implies (§2.2.8
@@ -1778,30 +2105,9 @@ impl<C: SmpCrypto> Responder<C> {
             return Err(PairingError::NumericComparisonRejected);
         }
         self.state = ResponderState::WaitDhKeyCheck;
-        match self.held_dhkey_check.take() {
+        match self.held.take() {
             Some(check) => self.on_dhkey_check(&check),
             None => Ok(Vec::new()),
-        }
-    }
-
-    /// Our confirm value for the Just Works / Numeric Comparison /
-    /// OOB commitment step: `f4(own_pk, peer_pk, nonce, 0)` except
-    /// for OOB (`Cb = f4(PKbx, PKbx, rb, 0)`, §2.2.6 table 2.1).
-    fn own_confirm(&self, nonce: &[u8; 16], z: u8) -> [u8; 16] {
-        if self.method == PairingMethod::OutOfBand {
-            confirm_value(&self.crypto, &self.pub_x, &self.pub_x, nonce, z)
-        } else {
-            confirm_value(&self.crypto, &self.pub_x, &self.peer_pub_x, nonce, z)
-        }
-    }
-
-    /// The peer's confirm value we expect: `f4(peer_pk, own_pk,
-    /// nonce, 0)` except for OOB (`Ca = f4(PKax, PKax, ra, 0)`).
-    fn peer_confirm_want(&self, nonce: &[u8; 16], z: u8) -> [u8; 16] {
-        if self.method == PairingMethod::OutOfBand {
-            confirm_value(&self.crypto, &self.peer_pub_x, &self.peer_pub_x, nonce, z)
-        } else {
-            confirm_value(&self.crypto, &self.peer_pub_x, &self.pub_x, nonce, z)
         }
     }
 
@@ -1818,27 +2124,40 @@ impl<C: SmpCrypto> Responder<C> {
         match self.state {
             ResponderState::Idle => self.on_request(rx),
             ResponderState::GotRequest => self.on_initiator_public_key(rx),
-            ResponderState::SentPublicKey => self.on_pairing_confirm(rx),
             ResponderState::PasskeyWaitConfirm => self.on_passkey_confirm(rx),
-            ResponderState::SentRandom => self.on_pairing_random(rx),
+            ResponderState::WaitRandom => self.on_pairing_random(rx),
             ResponderState::PasskeyWaitRandom => self.on_passkey_random(rx),
             ResponderState::WaitDhKeyCheck => self.on_dhkey_check(rx),
             ResponderState::WaitDistribution => self.on_distribution(rx),
-            // The initiator's user may be quicker than ours.
+            // The initiator's user may be quicker than ours. A check that
+            // is wrong ends the pairing at once.
             ResponderState::WaitUserConfirm
-                if rx.code == SMP_PAIRING_DHKEY_CHECK && self.held_dhkey_check.is_none() =>
+                if rx.code == SMP_PAIRING_DHKEY_CHECK && self.held.is_none() =>
             {
-                self.held_dhkey_check = Some(rx.clone());
+                self.verify_dhkey_check(rx)?;
+                self.held = Some(rx.clone());
+                Ok(Vec::new())
+            }
+            ResponderState::WaitPasskey
+                if rx.code == SMP_PAIRING_CONFIRM
+                    && rx.payload.len() >= 16
+                    && self.held.is_none() =>
+            {
+                self.held = Some(rx.clone());
                 Ok(Vec::new())
             }
             // AuthComplete parks the session until the pump
             // reports encryption; a distribution PDU here is
-            // nonconformant — fail, do not buffer it.
-            // WaitPasskey parks for the user; a peer PDU here, and any
-            // but the DHKey Check in WaitUserConfirm, is equally
+            // nonconformant — fail, do not buffer it. Any PDU but the
+            // two above that comes while the user is asked is equally
             // nonconformant.
             _ => Err(PairingError::Protocol),
         }
+    }
+
+    /// The CSRK this side hands out in the pairing, if it does.
+    pub fn own_csrk(&self) -> Option<[u8; 16]> {
+        handed_out_csrk(&self.dist_csrk, self.dist_send)
     }
 
     /// Start Phase 3 after the pump reports the link encrypted.
@@ -1851,12 +2170,7 @@ impl<C: SmpCrypto> Responder<C> {
         if self.state != ResponderState::AuthComplete {
             return Vec::new();
         }
-        let out = own_distribution_pdus(
-            &self.dist_irk,
-            &self.dist_csrk,
-            self.dist_send,
-            &self.rat_addr,
-        );
+        let out = own_distribution_pdus(self.own_identity, &self.dist_csrk, self.dist_send);
         if self.dist_expect == 0 {
             self.state = ResponderState::Done;
         } else {
@@ -1885,30 +2199,52 @@ impl<C: SmpCrypto> Responder<C> {
         if rx.code != SMP_PAIRING_REQUEST {
             return Err(PairingError::Protocol);
         }
-        let peer = PairingFeatureExchange::decode(rx).ok_or(PairingError::Protocol)?;
+        let peer = PairingFeatureExchange::decode(rx).ok_or(PairingError::InvalidParameters)?;
         self.features_peer = peer;
         if self.priv_key.is_none() {
             self.state = ResponderState::Failed;
             return Err(PairingError::NoEntropy);
         }
 
-        let mitm =
-            (peer.auth_req & AUTH_MITM) != 0 || (self.features_local.auth_req & AUTH_MITM) != 0;
-        let sc = (peer.auth_req & AUTH_SC) != 0 && (self.features_local.auth_req & AUTH_SC) != 0;
-        // OOB is selected when ONE OR BOTH sides have OOB data
-        // (§2.3.5.1 table 2.7).
-        let oob = peer.oob_data_flag != 0 || self.features_local.oob_data_flag != 0;
-        let local_io = IoCapability::from_u8(self.features_local.io_capability)
-            .ok_or(PairingError::Protocol)?;
-        let peer_io = IoCapability::from_u8(peer.io_capability).ok_or(PairingError::Protocol)?;
-        // Note: for the responder the IO-capability table swaps
-        // initiator/responder positions. pick_pairing_method's
-        // signature is (initiator, responder, ...) so we pass peer
-        // first since the peer started this exchange.
-        self.method = pick_pairing_method(peer_io, local_io, mitm, sc, oob);
-        if self.mitm_required && self.method == PairingMethod::JustWorks {
+        // In the order of Linux's `smp_cmd_pairing_req`: Secure
+        // Connections, which every pairing here takes, a method that gives
+        // the level that either side asks for, and the key's size.
+        if peer.auth_req & AUTH_SC == 0 {
             return Err(PairingError::AuthRequirements);
         }
+        // The peer started this, so it says whether the key is to be
+        // protected against a middleman, unless the link needs that
+        // anyway.
+        let mut mitm = peer.auth_req & AUTH_MITM;
+        self.required_level = self.required_level.max(level_asked_for(
+            self.features_local.io_capability,
+            peer.auth_req,
+        ));
+        let by_io = method_by_io(peer.io_capability, self.features_local.io_capability);
+        if self.required_level >= BT_SECURITY_HIGH {
+            if by_io == PairingMethod::JustWorks {
+                return Err(PairingError::AuthRequirements);
+            }
+            mitm = AUTH_MITM;
+        }
+        self.features_local.auth_req = (self.features_local.auth_req & !AUTH_FOLLOWED)
+            | (peer.auth_req & AUTH_FOLLOWED)
+            | mitm;
+        self.key_size = agreed_key_size(
+            self.required_level,
+            self.min_key_size,
+            self.features_local.max_encryption_key_size,
+            peer.max_encryption_key_size,
+        )?;
+        // OOB is selected when ONE OR BOTH sides have OOB data
+        // (§2.3.5.1 table 2.7).
+        self.method = if peer.oob_data_flag != 0 || self.features_local.oob_data_flag != 0 {
+            PairingMethod::OutOfBand
+        } else if mitm != 0 {
+            by_io
+        } else {
+            PairingMethod::JustWorks
+        };
 
         if self.method == PairingMethod::OutOfBand {
             // §2.3.5.6.4 rule 3: when the peer has no OOB data
@@ -1922,27 +2258,26 @@ impl<C: SmpCrypto> Responder<C> {
                 return Err(PairingError::OobNotAvailable);
             }
             self.r_peer = self.peer_oob.map(|o| o.randomizer).unwrap_or([0; 16]);
-            // The random this side reveals in-band IS our `r`
-            // (Nb = rb for the f5/f6 inputs, table 2.2).
-            self.nb = self.r_own;
         }
 
         // Negotiate bonding and Phase 3 distribution (§3.6.1),
         // mirrored from the initiator side: the responder's send
         // set is its own responder byte ∩ the peer's responder
         // byte, its expect set its own initiator byte ∩ the peer's
-        // initiator byte — each masked to DIST_SUPPORTED. Without
-        // bonding the distribution bytes are ignored.
+        // initiator byte — each masked to DIST_SUPPORTED. The
+        // response names just these: "The Peripheral shall not set
+        // to one any flag in the Response that the Central has set
+        // to zero in the Request".
         self.bonded =
             (peer.auth_req & 0x03) == 0x01 && (self.features_local.auth_req & 0x03) == 0x01;
-        if self.bonded {
-            self.dist_send = self.features_local.responder_key_distribution
-                & peer.responder_key_distribution
-                & DIST_SUPPORTED;
-            self.dist_expect = self.features_local.initiator_key_distribution
-                & peer.initiator_key_distribution
-                & DIST_SUPPORTED;
-        }
+        self.dist_send = self.features_local.responder_key_distribution
+            & peer.responder_key_distribution
+            & DIST_SUPPORTED;
+        self.dist_expect = self.features_local.initiator_key_distribution
+            & peer.initiator_key_distribution
+            & DIST_SUPPORTED;
+        self.features_local.responder_key_distribution = self.dist_send;
+        self.features_local.initiator_key_distribution = self.dist_expect;
 
         let rsp = self.features_local.encode(SMP_PAIRING_RESPONSE);
         self.state = ResponderState::GotRequest;
@@ -1954,7 +2289,7 @@ impl<C: SmpCrypto> Responder<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 64 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         self.peer_pub_x.copy_from_slice(&rx.payload[0..32]);
         self.peer_pub_y.copy_from_slice(&rx.payload[32..64]);
@@ -1962,6 +2297,7 @@ impl<C: SmpCrypto> Responder<C> {
             &self.crypto,
             self.priv_key.as_ref(),
             &self.pub_x,
+            self.debug_key,
             &self.peer_pub_x,
             &self.peer_pub_y,
         ) {
@@ -1971,6 +2307,8 @@ impl<C: SmpCrypto> Responder<C> {
                 return Err(e);
             }
         };
+        self.debug_key |= is_debug_key(&self.peer_pub_x, &self.peer_pub_y);
+        self.required_level = level_of(self.method);
 
         if self.method == PairingMethod::OutOfBand {
             // The peer's OOB hash binds its public key to the
@@ -2022,9 +2360,25 @@ impl<C: SmpCrypto> Responder<C> {
                 }
                 Ok(alloc::vec![out])
             }
-            _ => {
-                self.state = ResponderState::SentPublicKey;
+            // The peer's public key is as good as its OOB data, and the
+            // initiator sends its nonce first.
+            PairingMethod::OutOfBand => {
+                self.state = ResponderState::WaitRandom;
                 Ok(alloc::vec![out])
+            }
+            // Authentication stage 1 (§2.3.5.6.2): commit to both
+            // public keys and Nb with Cb, which takes our own key
+            // first (§2.2.6 table 2.1).
+            _ => {
+                let cb = confirm_value(&self.crypto, &self.pub_x, &self.peer_pub_x, &self.nb, 0);
+                self.state = ResponderState::WaitRandom;
+                Ok(alloc::vec![
+                    out,
+                    Pdu {
+                        code: SMP_PAIRING_CONFIRM,
+                        payload: cb.to_vec(),
+                    },
+                ])
             }
         }
     }
@@ -2037,7 +2391,7 @@ impl<C: SmpCrypto> Responder<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         self.peer_confirm.copy_from_slice(&rx.payload[..16]);
         let z = passkey_bit_z(self.passkey.unwrap_or(0), self.passkey_round);
@@ -2061,7 +2415,7 @@ impl<C: SmpCrypto> Responder<C> {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
         self.na.copy_from_slice(&rx.payload[..16]);
         let z = passkey_bit_z(self.passkey.unwrap_or(0), self.passkey_round);
@@ -2081,16 +2435,7 @@ impl<C: SmpCrypto> Responder<C> {
         // Round 19 done: Na20/Nb20 are already in na/nb. Derive
         // MacKey + LTK via f5 (§2.2.7) and wait for the
         // initiator's DHKey Check.
-        let (mac_key, ltk) = derive_mac_key_and_ltk(
-            &self.crypto,
-            &self.dh_key,
-            &self.na,
-            &self.nb,
-            &self.iat_addr,
-            &self.rat_addr,
-        );
-        self.mac_key = mac_key;
-        self.ltk = ltk;
+        self.derive_keys();
         self.state = ResponderState::WaitDhKeyCheck;
         Ok(alloc::vec![Pdu {
             code: SMP_PAIRING_RANDOM,
@@ -2098,58 +2443,9 @@ impl<C: SmpCrypto> Responder<C> {
         }])
     }
 
-    fn on_pairing_confirm(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
-        if rx.code != SMP_PAIRING_CONFIRM {
-            return Err(PairingError::Protocol);
-        }
-        if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
-        }
-        self.peer_confirm.copy_from_slice(&rx.payload[..16]);
-
-        // Commit Cb and reveal Nb together (§2.3.5.6.2). Our
-        // confirm takes our own key first (§2.2.6 table 2.1);
-        // for OOB it takes our own key twice and the nonce is
-        // our `r`. Ca itself is verified when Na arrives — a
-        // commitment cannot be checked before its nonce is
-        // revealed.
-        let cb = self.own_confirm(&self.nb, 0);
-        self.state = ResponderState::SentRandom;
-        Ok(alloc::vec![
-            Pdu {
-                code: SMP_PAIRING_CONFIRM,
-                payload: cb.to_vec(),
-            },
-            Pdu {
-                code: SMP_PAIRING_RANDOM,
-                payload: self.nb.to_vec(),
-            },
-        ])
-    }
-
-    fn on_pairing_random(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
-        if rx.code != SMP_PAIRING_RANDOM {
-            return Err(PairingError::Protocol);
-        }
-        if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
-        }
-        self.na.copy_from_slice(&rx.payload[..16]);
-
-        // Verify the initiator's commitment Ca now that Na is
-        // revealed (§2.2.6 table 2.1: Ca takes the initiator's
-        // key first; for OOB it takes the initiator's key twice).
-        // A mismatch aborts the pairing — the caller maps
-        // BadConfirm to Pairing Failed 0x04.
-        let want_ca = self.peer_confirm_want(&self.na, 0);
-        if self.peer_confirm != want_ca {
-            self.state = ResponderState::Failed;
-            return Err(PairingError::BadConfirm);
-        }
-
-        // Derive MacKey + LTK via f5 (§2.2.7) before any park:
-        // the MacKey must be live when the peer's DHKey Check
-        // arrives after the user confirms.
+    /// The MacKey and LTK from both nonces ([`f5`]), the LTK as long as
+    /// agreed.
+    fn derive_keys(&mut self) {
         let (mac_key, ltk) = derive_mac_key_and_ltk(
             &self.crypto,
             &self.dh_key,
@@ -2159,52 +2455,66 @@ impl<C: SmpCrypto> Responder<C> {
             &self.rat_addr,
         );
         self.mac_key = mac_key;
-        self.ltk = ltk;
-
-        // Compute Numeric Comparison value if that's the negotiated
-        // method — application confirms before we answer the
-        // peer's DHKey Check.
-        if self.method == PairingMethod::NumericComparison {
-            self.numeric_comparison = Some(numeric_comparison_value(
-                &self.crypto,
-                &self.peer_pub_x,
-                &self.pub_x,
-                &self.na,
-                &self.nb,
-            ));
-            // Park for the user's confirmation (§2.3.5.6.2 steps
-            // 7–8): the peer's DHKey Check must not be answered
-            // until confirm_numeric_comparison runs.
-            self.state = ResponderState::WaitUserConfirm;
-            self.attention_pending =
-                Some(SmpAttention::UserConfirm(self.numeric_comparison.unwrap()));
-            return Ok(Vec::new());
-        }
-
-        // Just Works on the user's say-so: the DHKey Check is not
-        // answered before they accept.
-        if self.method == PairingMethod::JustWorks && self.confirm_just_works {
-            self.state = ResponderState::WaitUserConfirm;
-            self.attention_pending = Some(SmpAttention::AuthorizePairing);
-            return Ok(Vec::new());
-        }
-
-        self.state = ResponderState::WaitDhKeyCheck;
-        Ok(Vec::new())
+        self.ltk = cut_to_size(ltk, self.key_size);
     }
 
-    fn on_dhkey_check(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
-        if rx.code != SMP_PAIRING_DHKEY_CHECK {
+    fn on_pairing_random(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
+        if rx.code != SMP_PAIRING_RANDOM {
             return Err(PairingError::Protocol);
         }
         if rx.payload.len() < 16 {
-            return Err(PairingError::Protocol);
+            return Err(PairingError::InvalidParameters);
         }
-        // Verify Ea = f6(MacKey, Na, Nb, R, IOcapA, A, B)
-        // (§2.2.8 table 2.2), with R our own `r` (zero for Just
-        // Works / Numeric Comparison, our OOB random for OOB, the
-        // passkey for Passkey Entry). A mismatch aborts the
-        // pairing (Pairing Failed 0x0B at the caller).
+        self.na.copy_from_slice(&rx.payload[..16]);
+        // Na is there: Nb may be revealed.
+        let nb = alloc::vec![Pdu {
+            code: SMP_PAIRING_RANDOM,
+            payload: self.nb.to_vec(),
+        }];
+
+        // Derive MacKey + LTK via f5 (§2.2.7) before any park:
+        // the MacKey must be live when the peer's DHKey Check
+        // arrives after the user confirms.
+        self.derive_keys();
+        // The out of band data said who the peer is.
+        if self.method == PairingMethod::OutOfBand {
+            self.state = ResponderState::WaitDhKeyCheck;
+            return Ok(nb);
+        }
+
+        // Park for the user, for Numeric Comparison (§2.3.5.6.2 steps
+        // 7–8) and Just Works alike: the peer's DHKey Check must not be
+        // answered until confirm_numeric_comparison runs.
+        let value = numeric_comparison_value(
+            &self.crypto,
+            &self.peer_pub_x,
+            &self.pub_x,
+            &self.na,
+            &self.nb,
+        );
+        // A peer that wants protection and names a capability nobody
+        // knows may have a display: Linux has the user compare then.
+        let may_display = self.features_local.auth_req & AUTH_MITM != 0
+            && IoCapability::from_u8(self.features_peer.io_capability).is_none();
+        self.state = ResponderState::WaitUserConfirm;
+        self.attention_pending = Some(if self.method == PairingMethod::JustWorks && !may_display {
+            SmpAttention::AuthorizePairing(value)
+        } else {
+            self.numeric_comparison = Some(value);
+            SmpAttention::UserConfirm(value)
+        });
+        Ok(nb)
+    }
+
+    /// Verify Ea = f6(MacKey, Na, Nb, R, IOcapA, A, B) (§2.2.8 table
+    /// 2.2), with R our own `r` (zero for Just Works / Numeric
+    /// Comparison, our OOB random for OOB, the passkey for Passkey
+    /// Entry). A mismatch aborts the pairing (Pairing Failed 0x0B at the
+    /// caller).
+    fn verify_dhkey_check(&mut self, rx: &Pdu) -> Result<(), PairingError> {
+        if rx.payload.len() < 16 {
+            return Err(PairingError::InvalidParameters);
+        }
         let want_ea = dhkey_check_value(
             &self.crypto,
             &self.mac_key,
@@ -2221,6 +2531,14 @@ impl<C: SmpCrypto> Responder<C> {
             self.state = ResponderState::Failed;
             return Err(PairingError::BadDhKeyCheck);
         }
+        Ok(())
+    }
+
+    fn on_dhkey_check(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
+        if rx.code != SMP_PAIRING_DHKEY_CHECK {
+            return Err(PairingError::Protocol);
+        }
+        self.verify_dhkey_check(rx)?;
         // Answer with Eb — the swapped form (§2.2.8 table 2.2),
         // with R the peer's `r`.
         let eb = dhkey_check_value(
@@ -2235,14 +2553,9 @@ impl<C: SmpCrypto> Responder<C> {
                 a2: &self.iat_addr,
             },
         );
-        // Authentication is complete. With negotiated distribution
-        // keys the session parks at AuthComplete until the pump
-        // reports encryption; otherwise pairing completes here.
-        if self.bonded && (self.dist_send != 0 || self.dist_expect != 0) {
-            self.state = ResponderState::AuthComplete;
-        } else {
-            self.state = ResponderState::Done;
-        }
+        // Authentication is complete. The session parks until the
+        // central has encrypted the link with the new LTK.
+        self.state = ResponderState::AuthComplete;
         Ok(alloc::vec![Pdu {
             code: SMP_PAIRING_DHKEY_CHECK,
             payload: eb.to_vec(),

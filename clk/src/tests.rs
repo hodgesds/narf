@@ -98,6 +98,96 @@ fn smoke_clk_prepare_enable_refcounted() -> TestResult {
 }
 kernel_test_in!("clk", smoke_clk_prepare_enable_refcounted);
 
+/// A provider behind a firmware mailbox: it waits for each answer.
+struct MailboxProvider {
+    calls: IrqSafeSpinLock<u32>,
+    masked: IrqSafeSpinLock<u32>,
+}
+
+impl MailboxProvider {
+    fn transaction(&self) {
+        let locked = narf_lib::sync::irq_safe_locks_held().unwrap_or(0) != 0;
+        *self.calls.lock() += 1;
+        *self.masked.lock() += u32::from(locked);
+    }
+}
+
+impl ClockProvider for MailboxProvider {
+    fn rate(&self, _specifier: &[u32]) -> Result<u64, ClockError> {
+        Err(ClockError::RateUnknown)
+    }
+    fn prepare(&self, _specifier: &[u32]) -> Result<(), ClockError> {
+        self.transaction();
+        Ok(())
+    }
+    fn unprepare(&self, _specifier: &[u32]) {
+        self.transaction();
+    }
+}
+
+/// The provider's transactions run with interrupts on: the counts were under a
+/// spin lock that masked them for as long as the firmware took.
+fn smoke_clk_provider_waits_unmasked() -> TestResult {
+    let provider = Arc::new(MailboxProvider {
+        calls: IrqSafeSpinLock::new(0),
+        masked: IrqSafeSpinLock::new(0),
+    });
+    let clock = Clock::from_provider(provider.clone(), Vec::new());
+    if clock.prepare_enable().is_err() {
+        return TestResult::Fail("prepare_enable failed");
+    }
+    clock.disable_unprepare();
+    if *provider.calls.lock() != 2 {
+        return TestResult::Fail("each transition must reach the provider once");
+    }
+    if *provider.masked.lock() != 0 {
+        return TestResult::Fail("a provider ran under a spin lock that masks interrupts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("clk", smoke_clk_provider_waits_unmasked);
+
+/// An interrupt handler may enable and disable a prepared clock and, through it,
+/// the clock's parent, also while a task prepares it: gating waited for that
+/// task, and was not for handlers at all.
+fn smoke_clk_enable_in_an_interrupt() -> TestResult {
+    let provider = MockProvider::new(24_000_000);
+    let parent = Clock::from_provider(provider.clone(), Vec::new());
+    let Some(factor) = FixedFactorClock::new(parent.clone(), 1, 2) else {
+        return TestResult::Fail("valid factor refused");
+    };
+    let clock = Clock::from_provider(Arc::new(factor), Vec::new());
+    if clock.prepare().is_err() {
+        return TestResult::Fail("prepare failed");
+    }
+    let preparing = (
+        clock.inner.preparing.lock(),
+        parent.inner.preparing.lock_chained(),
+    );
+    let (enabled, on, off) = narf_lib::sync::without_interrupts(|| {
+        narf_lib::context::enter_irq();
+        let enabled = clock.enable();
+        let on = parent.is_enabled();
+        clock.disable();
+        let off = !parent.is_enabled();
+        narf_lib::context::exit_irq();
+        (enabled, on, off)
+    });
+    drop(preparing);
+    clock.unprepare();
+    if enabled.is_err() || !on || !off {
+        return TestResult::Fail("a handler could not gate the clock and its parent");
+    }
+    if *provider.enables.lock() != 1 || *provider.disables.lock() != 1 {
+        return TestResult::Fail("each transition must reach the provider once");
+    }
+    if parent.is_prepared() {
+        return TestResult::Fail("the parent stayed prepared");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("clk", smoke_clk_enable_in_an_interrupt);
+
 fn smoke_clk_registry_deferred_then_resolves() -> TestResult {
     // A phandle no other clk test touches.
     let phandle = 0xC10C_0001;

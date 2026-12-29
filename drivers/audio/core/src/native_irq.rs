@@ -112,7 +112,7 @@ pub struct Route {
     owns_vector: bool,
     state: Arc<State>,
     msix: Option<MsixTable>,
-    msi: Option<(narf_memory::PhysAddr, u64)>,
+    msi: Option<narf_bus::msi::MsiConfig>,
     /// The shared INTx line the handler was requested on.
     #[cfg(target_arch = "x86_64")]
     line: Option<SharedLine>,
@@ -150,7 +150,13 @@ impl Route {
         allow_msi: bool,
     ) -> Option<Self> {
         let v = vector::alloc().ok()?;
-        dispatch::install_handler_named(v, "native-audio", Arc::as_ptr(&state) as u64, handler);
+        let action = narf_interrupts::IrqAction {
+            name: "native-audio",
+            cookie: Arc::as_ptr(&state) as u64,
+            handler,
+            domain: narf_lib::id::DomainId::DRIVER_3,
+        };
+        action.install(v);
         let mut route = Self {
             vector: v,
             owns_vector: true,
@@ -184,31 +190,19 @@ impl Route {
                 }
             }
             // The AMD analog controller normally exposes MSI, not MSI-X.
-            // ARM MSI needs a device-specific ITS mapping; use MSI-X there.
-            #[cfg(target_arch = "x86_64")]
+            // `activate_msi` maps the event on either architecture.
             if let Ok(mut msi) = narf_bus::msi::enable_msi(cap, device, 1) {
-                let BusKind::Pcie { cfg_phys, .. } = device.kind else {
-                    return None;
-                };
-                // SAFETY: The claimed PCI function has a live ECAM mapping.
-                let offset = unsafe { narf_bus::pci_cap::find_cap(device, 5) }
-                    .ok()
-                    .flatten()?;
-                route.msi = Some((cfg_phys, offset));
                 // SAFETY: owned config space and live handler.
                 if unsafe { narf_bus::msi::activate_msi(&mut msi, v, None) }.is_ok()
                     // SAFETY: Route owns the claimed device configuration and installs its handler before enabling IRQs.
                     && unsafe { narf_bus::msi::enable(&msi) }.is_ok()
                 {
+                    route.msi = Some(msi);
                     return Some(route);
                 }
                 // A failed MSI setup must not remain enabled during INTx fallback.
-                // SAFETY: Route owns the claimed device configuration and installs its handler before enabling IRQs.
-                unsafe {
-                    let control = narf_bus::ecam::ptr_for(cfg_phys, offset + 2)?.cast::<u16>();
-                    control.write_volatile(control.read_volatile() & !1);
-                }
-                route.msi = None;
+                // SAFETY: as above; no message can be in flight to lose.
+                let _ = unsafe { narf_bus::msi::disable(&msi) };
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -227,10 +221,8 @@ impl Route {
                 return None;
             }
             let gsi = irq.entry.source_index;
-            let cookie = Arc::as_ptr(&route.state) as u64;
             // INTx arrives on its line's vector, not the fresh one.
-            dispatch::remove_handler(v, "native-audio", cookie);
-            dispatch::synchronize_irq(v);
+            action.remove(v);
             let _ = vector::free(v);
             route.owns_vector = false;
             // `request_irq(pci->irq, .., IRQF_SHARED, ..)` (azx_acquire_irq,
@@ -246,7 +238,7 @@ impl Route {
             match unsafe { SharedLine::get_gsi(gsi, trigger) } {
                 Ok(line) => {
                     route.vector = line.vector();
-                    line.request_irq("native-audio", cookie, handler).ok()?;
+                    line.request_irq(action).ok()?;
                     route.line = Some(line);
                 }
                 Err(shared_intx::Error::Busy) => {
@@ -266,7 +258,7 @@ impl Route {
                         return None;
                     }
                     route.vector = existing;
-                    dispatch::install_handler_named(existing, "native-audio", cookie, handler);
+                    action.install(existing);
                 }
                 Err(_) => return None,
             }
@@ -286,14 +278,9 @@ impl Drop for Route {
                 table.disable();
             }
         }
-        if let Some((cfg, offset)) = self.msi {
+        if let Some(msi) = self.msi.as_ref() {
             // SAFETY: this route exclusively owns the device's MSI enable.
-            unsafe {
-                if let Some(p) = narf_bus::ecam::ptr_for(cfg, offset + 2) {
-                    let p = p.cast::<u16>();
-                    p.write_volatile(p.read_volatile() & !1);
-                }
-            }
+            let _ = unsafe { narf_bus::msi::disable(msi) };
         }
         let cookie = Arc::as_ptr(&self.state) as u64;
         #[cfg(target_arch = "x86_64")]

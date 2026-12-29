@@ -165,7 +165,8 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         let name = description.name();
         (
             Ok(st),
-            name.as_ref().and_then(|name| name.mount_id),
+            crate::file_handle::kernel_mount_id(&*ops)
+                .or_else(|| name.as_ref().and_then(|name| name.mount_id)),
             name.is_some_and(|name| name.mount_root),
             CheckedPath::unwalked(alloc::string::String::new()),
         )

@@ -31,17 +31,19 @@ use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv6::{device, device_in, Key};
 
 use crate::netlink_dump::behind;
 use crate::pkt_ipv6::{
     self, append_nd_option, iter_nd_options, neighbor_advertisement, neighbor_solicitation,
     router_solicitation, ICMPV6_NEIGHBOR_ADVERTISEMENT, ICMPV6_NEIGHBOR_SOLICITATION,
-    ICMPV6_REDIRECT, ICMPV6_ROUTER_ADVERTISEMENT, NA_FLAG_OVERRIDE, NA_FLAG_SOLICITED,
-    ND_OPT_PREFIX_INFORMATION, ND_OPT_SOURCE_LINK_LAYER_ADDR, ND_OPT_TARGET_LINK_LAYER_ADDR,
+    ICMPV6_REDIRECT, NA_FLAG_OVERRIDE, NA_FLAG_SOLICITED, ND_OPT_SOURCE_LINK_LAYER_ADDR,
+    ND_OPT_TARGET_LINK_LAYER_ADDR,
 };
 
 use super::addrs::{self, solicited_node_multicast};
-use super::route::{self, Route};
+pub use super::ra::{on_ra, on_ra_in, RaInfo, RaPrefix};
+use super::route;
 use super::timer;
 
 // ── `nd_tbl` (`net/ipv6/ndisc.c`) ───────────────────────────────────
@@ -52,12 +54,19 @@ const GC_THRESH1: usize = 128;
 pub const GC_THRESH3: usize = 1024;
 /// GC_STALETIME: how long a neighbour stays after its last use.
 const GC_STALETIME_NS: u64 = 60_000_000_000;
-/// BASE_REACHABLE_TIME (`ND_REACHABLE_TIME`).
-const REACHABLE_TIME_NS: u64 = 30_000_000_000;
 /// DELAY_PROBE_TIME.
 const DELAY_PROBE_TIME_NS: u64 = 5_000_000_000;
-/// RETRANS_TIME (`ND_RETRANS_TIMER`).
-const RETRANS_TIME_NS: u64 = 1_000_000_000;
+
+/// RETRANS_TIME of the device, which a router may have set.
+fn retrans_ns(net_ns_id: u64, iface: &str) -> u64 {
+    u64::from(super::conf::get(net_ns_id, iface).retrans_ms) * 1_000_000
+}
+
+/// BASE_REACHABLE_TIME of the device.
+fn reachable_ns(net_ns_id: u64, iface: &str) -> u64 {
+    u64::from(super::conf::get(net_ns_id, iface).reachable_ms) * 1_000_000
+}
+
 /// MCAST_PROBES while the address is unknown, UCAST_PROBES once it is.
 const MAX_PROBES: u8 = 3;
 
@@ -155,7 +164,8 @@ impl NamespacedNeigh {
     /// The first solicitation of a resolution is on its way.
     fn start_resolution(&mut self, now_ns: u64) {
         self.neigh.state = NeighState::Incomplete;
-        self.neigh.deadline_ns = now_ns.saturating_add(RETRANS_TIME_NS);
+        let wait = retrans_ns(self.net_ns_id, &self.neigh.iface);
+        self.neigh.deadline_ns = now_ns.saturating_add(wait);
         self.probes = 1;
         self.used_ns = now_ns;
     }
@@ -191,7 +201,8 @@ impl NamespacedNeigh {
             (Some(known), _) => (known, self.neigh.state),
         };
         if state == NeighState::Reachable && up.confirmed {
-            self.neigh.deadline_ns = now_ns.saturating_add(REACHABLE_TIME_NS);
+            let time = reachable_ns(self.net_ns_id, &self.neigh.iface);
+            self.neigh.deadline_ns = now_ns.saturating_add(time);
             self.probes = 0;
         } else if state != self.neigh.state || known != Some(mac) {
             self.neigh.deadline_ns = 0;
@@ -388,7 +399,7 @@ pub(crate) fn begin_resolution(net_ns_id: u64, iface: &str, ip: [u8; 16]) -> Res
         }
     }
     lost(gone);
-    timer::arm_at(now.saturating_add(RETRANS_TIME_NS));
+    timer::arm_at(now.saturating_add(retrans_ns(net_ns_id, iface)));
     timer::arm_gc();
     Resolution::Started
 }
@@ -578,7 +589,7 @@ pub(crate) fn timer_pass(now_ns: u64) -> (Vec<NeighProbe>, Vec<FailedNeigh>, Opt
             continue;
         }
         e.probes += 1;
-        n.deadline_ns = now_ns.saturating_add(RETRANS_TIME_NS);
+        n.deadline_ns = now_ns.saturating_add(retrans_ns(e.net_ns_id, &n.iface));
         probes.push(NeighProbe {
             net_ns_id: e.net_ns_id,
             iface: n.iface.clone(),
@@ -646,7 +657,7 @@ pub fn routers_in(net_ns_id: u64) -> Vec<DefaultRouter> {
         .collect()
 }
 
-fn router_upsert_in(net_ns_id: u64, r: DefaultRouter) {
+pub(super) fn router_upsert_in(net_ns_id: u64, r: DefaultRouter) {
     let mut g = ROUTERS.lock();
     if let Some(e) = g
         .iter_mut()
@@ -661,10 +672,22 @@ fn router_upsert_in(net_ns_id: u64, r: DefaultRouter) {
     }
 }
 
-fn router_remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
+pub(super) fn router_remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     ROUTERS.lock().retain(|e| {
         !(e.net_ns_id == net_ns_id && e.router.iface == iface && &e.router.addr == addr)
     });
+}
+
+/// `rt6_purge_dflt_routers`: the namespace has become a router. The default routes
+/// that others advertised go, but for those out of a device that listens to them
+/// whether or not it is a router itself (`accept_ra` 2).
+pub(super) fn purge_default_routers(net_ns_id: u64) {
+    for r in routers_in(net_ns_id) {
+        if device(&r.iface, Key::AcceptRa) != 2 {
+            router_remove_in(net_ns_id, &r.iface, &r.addr);
+            route::forget_learned_in(net_ns_id, &[0u8; 16], 0, &r.iface, Some(r.addr));
+        }
+    }
 }
 
 // ── Outbound message builders ───────────────────────────────────────
@@ -711,26 +734,51 @@ pub(crate) fn build_dad_ns_nonce(target: [u8; 16], nonce: [u8; 6]) -> Vec<u8> {
 /// Target LL Address option = our MAC. The caller multicasts it to
 /// ff02::1 with hop limit 255 and source = `target`.
 pub fn build_unsolicited_na(target: [u8; 16], src_mac: [u8; 6]) -> Vec<u8> {
+    advertisement(NA_FLAG_OVERRIDE, target, Some(src_mac))
+}
+
+/// `ndisc_send_na`: an advertisement of `target` with `flags`, and with the hardware
+/// address `lladdr`.
+fn advertisement(flags: u32, target: [u8; 16], lladdr: Option<[u8; 6]>) -> Vec<u8> {
     let mut opts = Vec::new();
-    let mut data = Vec::with_capacity(6);
-    data.extend_from_slice(&src_mac);
-    let _ = append_nd_option(&mut opts, ND_OPT_TARGET_LINK_LAYER_ADDR, &data);
-    neighbor_advertisement(NA_FLAG_OVERRIDE, target, &opts)
+    if let Some(lladdr) = lladdr {
+        let _ = append_nd_option(&mut opts, ND_OPT_TARGET_LINK_LAYER_ADDR, &lladdr);
+    }
+    neighbor_advertisement(flags, target, &opts)
+}
+
+/// `ndisc_send_unsol_na`: the unsolicited advertisement of an address of `iface`. An
+/// optimistic one (RFC 4429) overrides nothing.
+pub(crate) fn own_unsolicited_na(
+    net_ns_id: u64,
+    iface: &str,
+    target: [u8; 16],
+    src_mac: [u8; 6],
+) -> Vec<u8> {
+    let mut flags = router_flag(iface);
+    if !addrs::is_optimistic(net_ns_id, iface, &target) {
+        flags |= NA_FLAG_OVERRIDE;
+    }
+    advertisement(flags, target, Some(src_mac))
+}
+
+fn router_flag(iface: &str) -> u32 {
+    if narf_lib::sysctl::ipv6::device_forwarding(iface) {
+        pkt_ipv6::NA_FLAG_ROUTER
+    } else {
+        0
+    }
 }
 
 /// Build a Neighbor Advertisement body for `target` with the S/O
 /// flags set (Solicited + Override). Includes a Target LL Address
 /// option.
 pub fn build_na(target: [u8; 16], src_mac: [u8; 6], router: bool) -> Vec<u8> {
-    let mut opts = Vec::new();
-    let mut data = Vec::with_capacity(6);
-    data.extend_from_slice(&src_mac);
-    let _ = append_nd_option(&mut opts, ND_OPT_TARGET_LINK_LAYER_ADDR, &data);
     let mut flags = NA_FLAG_SOLICITED | NA_FLAG_OVERRIDE;
     if router {
         flags |= pkt_ipv6::NA_FLAG_ROUTER;
     }
-    neighbor_advertisement(flags, target, &opts)
+    advertisement(flags, target, Some(src_mac))
 }
 
 // ── Inbound dispatch ────────────────────────────────────────────────
@@ -772,14 +820,19 @@ pub fn on_ns(
     src_mac_opt: Option<[u8; 6]>,
     body: &[u8],
 ) -> NdRxResult {
-    on_ns_in(iface_namespace(iface), iface, src_ip, src_mac_opt, body)
+    let net_ns_id = iface_namespace(iface);
+    on_ns_in(net_ns_id, iface, src_ip, src_mac_opt, true, body)
 }
 
-pub fn on_ns_in(
+/// [`on_ns`] on a device of namespace `net_ns_id` (`ndisc_recv_ns`). `to_group` is
+/// whether the solicitation came to a multicast address: whoever sent it to our own knows
+/// our hardware address.
+pub(crate) fn on_ns_in(
     net_ns_id: u64,
     iface: &str,
     src_ip: [u8; 16],
     src_mac_opt: Option<[u8; 6]>,
+    to_group: bool,
     body: &[u8],
 ) -> NdRxResult {
     // RFC 4861 §7.1.1: ICMP Code must be 0 and the Target Address must not
@@ -812,10 +865,12 @@ pub fn on_ns_in(
             // It is the other node's to answer for.
             return NdRxResult::Ignored;
         }
-        if local.state == AddrState::Tentative {
+        let optimistic = addrs::is_optimistic(net_ns_id, iface, &target);
+        if local.state == AddrState::Tentative && (dad || !optimistic) {
             // A peer's DAD probe for the same address is a conflict; our own
             // that the link returned is not, and any other solicitation is
-            // not answered while our own DAD runs (RFC 4862 §5.4.3).
+            // not answered while our own DAD runs (RFC 4862 §5.4.3), but for an
+            // optimistic address (RFC 4429).
             let returned = iter_nd_options(&body[24..])
                 .find(|opt| opt.typ == pkt_ipv6::ND_OPT_NONCE)
                 .is_some_and(|opt| addrs::is_own_probe(net_ns_id, iface, &target, opt.data));
@@ -837,7 +892,7 @@ pub fn on_ns_in(
             // §7.2.4): Solicited clear, multicast to the all-nodes
             // address. The peer's DAD fails on receipt.
             return NdRxResult::SendBody {
-                body: build_unsolicited_na(target, mac),
+                body: own_unsolicited_na(net_ns_id, iface, target, mac),
                 src_ip: target,
                 dst_ip: super::addrs::ALL_NODES_MULTICAST,
                 dst_mac: None,
@@ -859,13 +914,20 @@ pub fn on_ns_in(
                 },
             );
         }
-        // Solicited NA (RFC 4861 §7.2.4): Solicited + Override set,
-        // unicast to the solicitation's source. The link-layer
+        // Solicited NA (RFC 4861 §7.2.4), unicast to the solicitation's
+        // source: with our hardware address, which overrides another, where
+        // the solicitation was sent to a group (`inc`), and with the address
+        // always where `force_tllao` asks for that. The link-layer
         // destination is the Source LL Address option when present;
         // otherwise the transmit path resolves it via the neighbor
         // cache (queueing + soliciting when it is not there yet).
+        let mut flags = NA_FLAG_SOLICITED | router_flag(iface);
+        if to_group && !optimistic {
+            flags |= NA_FLAG_OVERRIDE;
+        }
+        let tllao = to_group || device_in(net_ns_id, iface, Key::ForceTllao) != 0;
         return NdRxResult::SendBody {
-            body: build_na(target, mac, false),
+            body: advertisement(flags, target, tllao.then_some(mac)),
             src_ip: target,
             dst_ip: src_ip,
             dst_mac: sll.or(src_mac_opt),
@@ -875,13 +937,20 @@ pub fn on_ns_in(
 }
 
 /// Process an inbound Neighbor Advertisement (`ndisc_recv_na`): update the
-/// neighbor cache entry of its target. A target that is not in the cache is
-/// not added; if it was tentative-DAD, signal `DadConflict`.
+/// neighbor cache entry of its target, which is the sender itself. A target that is not
+/// in the cache is not added; if it was tentative-DAD, signal `DadConflict`.
 pub fn on_na(iface: &str, body: &[u8]) -> NdRxResult {
-    on_na_in(iface_namespace(iface), iface, body)
+    let sender: Option<[u8; 16]> = body.get(8..24).and_then(|target| target.try_into().ok());
+    on_na_in(
+        iface_namespace(iface),
+        iface,
+        sender.unwrap_or_default(),
+        body,
+    )
 }
 
-pub fn on_na_in(net_ns_id: u64, iface: &str, body: &[u8]) -> NdRxResult {
+/// [`on_na`] on a device of namespace `net_ns_id`, from `src_ip`.
+pub(crate) fn on_na_in(net_ns_id: u64, iface: &str, src_ip: [u8; 16], body: &[u8]) -> NdRxResult {
     // RFC 4861 §7.1.2: ICMP Code must be 0 and the Target Address must not
     // be multicast.
     if body.len() < 24 || body[0] != ICMPV6_NEIGHBOR_ADVERTISEMENT || body[1] != 0 {
@@ -893,6 +962,11 @@ pub fn on_na_in(net_ns_id: u64, iface: &str, body: &[u8]) -> NdRxResult {
         return NdRxResult::Ignored;
     }
     let flags = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+    // 802.11 without trust among its stations: nobody but who is asked may say
+    // where an address is.
+    if flags & NA_FLAG_SOLICITED == 0 && device_in(net_ns_id, iface, Key::DropUnsolicitedNa) != 0 {
+        return NdRxResult::Ignored;
+    }
     let Ok(tll) = lladdr_option(&body[24..], ND_OPT_TARGET_LINK_LAYER_ADDR) else {
         return NdRxResult::Ignored;
     };
@@ -918,19 +992,78 @@ pub fn on_na_in(net_ns_id: u64, iface: &str, body: &[u8]) -> NdRxResult {
             router: Some(flags & pkt_ipv6::NA_FLAG_ROUTER != 0),
             create: false,
         },
-    );
+    ) || (tll.is_some()
+        && takes_untracked(net_ns_id, iface, &src_ip)
+        && !is_known(net_ns_id, iface, &target)
+        // RFC 9131: a router enters a neighbour that says who it is unasked, to be
+        // able to reach it with the first packet.
+        && neigh_update_in(
+            net_ns_id,
+            iface,
+            target,
+            NeighUpdate {
+                lladdr: tll,
+                confirmed: false,
+                replace: true,
+                router: Some(flags & pkt_ipv6::NA_FLAG_ROUTER != 0),
+                create: true,
+            },
+        ));
     // RFC 4861 §7.2.5: a router that says that it is none any more, at the
     // address we know or from now on know for it, is no default router.
-    // LINUX-GAP: `ndisc_recv_na` takes the neighbour from the IPv6 source.
     if known && flags & pkt_ipv6::NA_FLAG_ROUTER == 0 && has_address(net_ns_id, iface, &target, tll)
     {
-        router_remove_in(net_ns_id, iface, &target);
-        route::clean_tohost_in(net_ns_id, iface, &target);
+        router_remove_in(net_ns_id, iface, &src_ip);
+        route::clean_tohost_in(net_ns_id, iface, &src_ip);
     }
     if known {
         NdRxResult::Updated
     } else {
         NdRxResult::Ignored
+    }
+}
+
+/// `accept_untracked_na`: whether `iface`, a router, enters neighbours that it has not
+/// asked for: 1 for all, 2 for those that send from a prefix of the device.
+fn takes_untracked(net_ns_id: u64, iface: &str, src_ip: &[u8; 16]) -> bool {
+    if device_in(net_ns_id, iface, Key::Forwarding) == 0 {
+        return false;
+    }
+    match device_in(net_ns_id, iface, Key::AcceptUntrackedNa) {
+        1 => true,
+        // `ipv6_chk_prefix`.
+        2 => addrs::list_iface_in(net_ns_id, iface)
+            .iter()
+            .any(|a| a.prefix_len != 0 && route::match_prefix(&a.addr, src_ip, a.prefix_len)),
+        _ => false,
+    }
+}
+
+fn is_known(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> bool {
+    NEIGH.lock().iter().any(|e| e.is(net_ns_id, iface, ip))
+}
+
+/// `ndisc_recv_rs`: a router remembers the host that asks for its advertisement.
+pub(crate) fn on_rs_in(net_ns_id: u64, iface: &str, src_ip: [u8; 16], body: &[u8]) {
+    if body.len() < 8 || body[1] != 0 || src_ip == [0; 16] {
+        return;
+    }
+    if device_in(net_ns_id, iface, Key::Forwarding) == 0 {
+        return;
+    }
+    if let Ok(Some(lladdr)) = lladdr_option(&body[8..], ND_OPT_SOURCE_LINK_LAYER_ADDR) {
+        neigh_update_in(
+            net_ns_id,
+            iface,
+            src_ip,
+            NeighUpdate {
+                lladdr: Some(lladdr),
+                confirmed: false,
+                replace: true,
+                router: Some(false),
+                create: true,
+            },
+        );
     }
 }
 
@@ -948,217 +1081,32 @@ fn has_address(net_ns_id: u64, iface: &str, ip: &[u8; 16], mac: Option<[u8; 6]>)
 /// `ndisc_opt_addr_data`: the Ethernet address in the first option of type
 /// `typ`, if there is one. An option of another length makes the message
 /// invalid.
-fn lladdr_option(options: &[u8], typ: u8) -> Result<Option<[u8; 6]>, ()> {
+pub(super) fn lladdr_option(options: &[u8], typ: u8) -> Result<Option<[u8; 6]>, ()> {
     match iter_nd_options(options).find(|opt| opt.typ == typ) {
         Some(opt) => opt.data.try_into().map(Some).map_err(|_| ()),
         None => Ok(None),
     }
 }
 
-/// Result of RA dispatch: lifetimes + RDNSS list parsed out of the
-/// message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RaInfo {
-    pub router_lifetime_s: u16,
-    pub managed_flag: bool,
-    pub other_flag: bool,
-    pub prefixes: Vec<RaPrefix>,
-    pub rdnss: Vec<[u8; 16]>,
-    pub mtu: Option<u32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RaPrefix {
-    pub prefix: [u8; 16],
-    pub prefix_len: u8,
-    pub on_link: bool,
-    pub autonomous: bool,
-    pub valid_lifetime_s: u32,
-    pub preferred_lifetime_s: u32,
-}
-
-impl RaPrefix {
-    /// `addrconf_prefix_rcv`'s checks: neither a link-local nor a multicast
-    /// prefix, and not preferred for longer than it is valid.
-    pub(super) fn usable(&self) -> bool {
-        self.prefix_len <= 128
-            && self.prefix[0] != 0xFF
-            && !is_link_local(&self.prefix)
-            && self.preferred_lifetime_s <= self.valid_lifetime_s
-    }
-}
-
-fn is_link_local(addr: &[u8; 16]) -> bool {
+pub(super) fn is_link_local(addr: &[u8; 16]) -> bool {
     addr[0] == 0xFE && addr[1] & 0xC0 == 0x80
 }
 
-/// Process an inbound Router Advertisement. Updates the default-router
-/// list and the prefix list; returns the parsed info so SLAAC can
-/// run against it.
-pub fn on_ra(iface: &str, src_addr: [u8; 16], body: &[u8], now_ns: u64) -> Option<RaInfo> {
-    on_ra_in(iface_namespace(iface), iface, src_addr, body, now_ns)
-}
-
-pub fn on_ra_in(
-    net_ns_id: u64,
-    iface: &str,
-    src_addr: [u8; 16],
-    body: &[u8],
-    now_ns: u64,
-) -> Option<RaInfo> {
-    // RFC 4861 §6.1.2: ICMP Code must be 0, and the source must be a
-    // link-local address — routers are identified by their link-local
-    // address, and anything else is either off-link or forged.
-    if body.len() < 16 || body[0] != ICMPV6_ROUTER_ADVERTISEMENT || body[1] != 0 {
-        return None;
-    }
-    if !is_link_local(&src_addr) {
-        return None;
-    }
-    let Ok(sll) = lladdr_option(&body[16..], ND_OPT_SOURCE_LINK_LAYER_ADDR) else {
-        return None;
-    };
-    if sll.is_some() {
-        neigh_update_in(
-            net_ns_id,
-            iface,
-            src_addr,
-            NeighUpdate {
-                lladdr: sll,
-                confirmed: false,
-                replace: true,
-                router: Some(true),
-                create: true,
-            },
-        );
-    }
-    let mo_flags = body[5];
-    let managed_flag = (mo_flags & pkt_ipv6::RA_FLAG_MANAGED) != 0;
-    let other_flag = (mo_flags & pkt_ipv6::RA_FLAG_OTHER_CONFIG) != 0;
-    let router_lifetime_s = u16::from_be_bytes([body[6], body[7]]);
-    // `ndisc_router_discovery`: the RA's 2-bit preference; the reserved
-    // value 10 is medium (`ICMPV6_ROUTER_PREF_INVALID` → MEDIUM).
-    let router_pref = match (mo_flags >> 3) & 3 {
-        2 => route::PREF_MEDIUM,
-        p => p,
-    };
-    // Default router update.
-    if router_lifetime_s > 0 {
-        let deadline_ns = now_ns.saturating_add((router_lifetime_s as u64) * 1_000_000_000);
-        // Install a default route via the RA source.
-        let learned = route::learn_in(
-            net_ns_id,
-            Route {
-                prefix: [0u8; 16],
-                prefix_len: 0,
-                gateway: Some(src_addr),
-                iface: String::from(iface),
-                metric: 1024,
-                valid_deadline_ns: deadline_ns,
-                // `rt6_add_dflt_router`: RTPROT_RA, RTF_PREF(pref).
-                protocol: route::RTPROT_RA,
-                pref: router_pref,
-            },
-        );
-        if learned {
-            router_upsert_in(
-                net_ns_id,
-                DefaultRouter {
-                    iface: String::from(iface),
-                    addr: src_addr,
-                    deadline_ns,
-                },
-            );
-        }
-    } else {
-        // RFC 4861 §6.3.4: it is a default router no longer.
-        router_remove_in(net_ns_id, iface, &src_addr);
-        route::forget_learned_in(net_ns_id, &[0u8; 16], 0, iface, Some(src_addr));
-    }
-    let mut prefixes = Vec::new();
-    let mut rdnss = Vec::new();
-    let mut mtu = None;
-    for opt in iter_nd_options(&body[16..]) {
-        match opt.typ {
-            // Prefix Information Option (RFC 4861 §4.6.2): 30-byte
-            // body (after the 2-byte option header).
-            ND_OPT_PREFIX_INFORMATION => {
-                if opt.data.len() >= 30 {
-                    let prefix_len = opt.data[0];
-                    let lflags = opt.data[1];
-                    let on_link = (lflags & 0x80) != 0;
-                    let autonomous = (lflags & 0x40) != 0;
-                    let valid_lifetime_s =
-                        u32::from_be_bytes([opt.data[2], opt.data[3], opt.data[4], opt.data[5]]);
-                    let preferred_lifetime_s =
-                        u32::from_be_bytes([opt.data[6], opt.data[7], opt.data[8], opt.data[9]]);
-                    let mut prefix = [0u8; 16];
-                    prefix.copy_from_slice(&opt.data[14..30]);
-                    let pio = RaPrefix {
-                        prefix,
-                        prefix_len,
-                        on_link,
-                        autonomous,
-                        valid_lifetime_s,
-                        preferred_lifetime_s,
-                    };
-                    if on_link && pio.usable() {
-                        if valid_lifetime_s > 0 {
-                            route::learn_in(
-                                net_ns_id,
-                                Route {
-                                    prefix,
-                                    prefix_len,
-                                    gateway: None,
-                                    iface: String::from(iface),
-                                    metric: 256,
-                                    valid_deadline_ns: now_ns
-                                        .saturating_add((valid_lifetime_s as u64) * 1_000_000_000),
-                                    // `addrconf_prefix_route`: RTPROT_KERNEL.
-                                    protocol: route::RTPROT_KERNEL,
-                                    pref: route::PREF_MEDIUM,
-                                },
-                            );
-                        } else {
-                            route::forget_learned_in(net_ns_id, &prefix, prefix_len, iface, None);
-                        }
-                    }
-                    prefixes.push(pio);
-                }
-            }
-            // MTU option (RFC 4861 §4.6.4).
-            pkt_ipv6::ND_OPT_MTU => {
-                if opt.data.len() >= 6 {
-                    let v =
-                        u32::from_be_bytes([opt.data[2], opt.data[3], opt.data[4], opt.data[5]]);
-                    mtu = Some(v);
-                }
-            }
-            // RDNSS option (RFC 8106 §5.1, IANA type 25). Body:
-            // 2 bytes reserved, 4 bytes lifetime, then N×16-byte
-            // addresses.
-            25 => {
-                if opt.data.len() >= 6 {
-                    let mut p = 6;
-                    while p + 16 <= opt.data.len() {
-                        let mut a = [0u8; 16];
-                        a.copy_from_slice(&opt.data[p..p + 16]);
-                        rdnss.push(a);
-                        p += 16;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(RaInfo {
-        router_lifetime_s,
-        managed_flag,
-        other_flag,
-        prefixes,
-        rdnss,
-        mtu,
-    })
+/// `ndisc_router_discovery`: the router `router` is on the link of `iface`, with the
+/// hardware address `lladdr`.
+pub(super) fn heard_router(net_ns_id: u64, iface: &str, router: [u8; 16], lladdr: [u8; 6]) {
+    neigh_update_in(
+        net_ns_id,
+        iface,
+        router,
+        NeighUpdate {
+            lladdr: Some(lladdr),
+            confirmed: false,
+            replace: true,
+            router: Some(true),
+            create: true,
+        },
+    );
 }
 
 /// Process an inbound Redirect from `src_ip` (RFC 4861 §8, Linux
@@ -1240,6 +1188,18 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     ROUTERS
         .lock()
         .retain(|entry| !of_device(entry.net_ns_id, &entry.router.iface));
+    if iface != "lo" {
+        crate::ipv6_stack::remove_interface(iface);
+    }
+}
+
+/// `neigh_changeaddr`, `neigh_carrier_down`: forget the neighbours of `iface`, those that
+/// were entered for ever too with `permanent`, and what waited for their answer.
+pub(super) fn forget_neighbours(net_ns_id: u64, iface: &str, permanent: bool) {
+    NEIGH.lock().retain(|e| {
+        let stays = e.neigh.state == NeighState::Reachable && e.neigh.deadline_ns == 0;
+        e.net_ns_id != net_ns_id || e.neigh.iface != iface || (stays && !permanent)
+    });
     if iface != "lo" {
         crate::ipv6_stack::remove_interface(iface);
     }

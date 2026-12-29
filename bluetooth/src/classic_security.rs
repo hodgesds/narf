@@ -35,6 +35,8 @@
 
 use alloc::vec::Vec;
 
+use narf_filesystem::bluetooth::{BT_SECURITY_LOW, BT_SECURITY_MEDIUM};
+
 // ── IO capability / authentication requirement (§7.1.29) ───────────
 
 /// IO capability DisplayYesNo.
@@ -79,6 +81,10 @@ pub const ERR_AUTH_FAILURE: u8 = 0x05;
 
 /// Legacy combination key.
 pub const LK_COMBINATION: u8 = 0x00;
+/// Legacy unit key of the controller itself.
+pub const LK_LOCAL_UNIT: u8 = 0x01;
+/// Legacy unit key of the peer.
+pub const LK_REMOTE_UNIT: u8 = 0x02;
 /// Debug combination key: SSP with the published debug key pair.
 pub const LK_DEBUG_COMBINATION: u8 = 0x03;
 /// Unauthenticated combination key from P-192 SSP.
@@ -94,10 +100,9 @@ pub const LK_AUTH_COMBINATION_P256: u8 = 0x08;
 
 // ── Link key store ──────────────────────────────────────────────────
 
-/// Most link keys one controller holds. Linux has no cap; this one
-/// bounds memory against remote-triggered pairings, and is far above
-/// what bluetoothd loads for a desktop.
-pub const MAX_LINK_KEYS: usize = 256;
+/// Most link keys one controller holds: as many as one LOAD_LINK_KEYS can
+/// carry (Linux `load_link_keys`, `max_key_count`).
+pub const MAX_LINK_KEYS: usize = (u16::MAX as usize - 3) / 25;
 
 /// One BR/EDR link key, in the shape mgmt `mgmt_link_key_info`
 /// carries it (address type is always BR/EDR).
@@ -246,6 +251,16 @@ pub struct Pairing {
     /// A program on this host asked for the security of the link (Linux
     /// `HCI_CONN_AUTH_INITIATOR`).
     pub initiator: bool,
+    /// The controller gave an all-zero link key before the link was up:
+    /// the link ends as soon as it is.
+    pub zero_key: bool,
+    /// The most that programs have asked of the link, or PAIR_DEVICE for
+    /// them (Linux `pending_sec_level`), since it had a key whose type
+    /// says what it gives.
+    pub level_asked: u8,
+    /// The link's key has a type that says nothing of its level (see
+    /// [`Self::set_key`]).
+    pub unrated_key: bool,
 }
 
 impl Pairing {
@@ -269,6 +284,22 @@ impl Pairing {
             waiting: None,
             mitm_required: false,
             initiator: false,
+            zero_key: false,
+            level_asked: BT_SECURITY_LOW,
+            unrated_key: false,
+        }
+    }
+
+    /// The link has a key of `key_type` from here on (Linux
+    /// `conn_set_key`). A unit or a debug key says nothing of the level:
+    /// the link gets [`Self::level_asked`] with it.
+    pub fn set_key(&mut self, key_type: u8) {
+        self.unrated_key = matches!(
+            key_type,
+            LK_LOCAL_UNIT | LK_REMOTE_UNIT | LK_DEBUG_COMBINATION
+        );
+        if !self.unrated_key {
+            self.level_asked = BT_SECURITY_LOW;
         }
     }
 
@@ -284,6 +315,7 @@ impl Pairing {
         };
         self.mgmt_pair = true;
         self.initiator = true;
+        self.level_asked = self.level_asked.max(BT_SECURITY_MEDIUM);
     }
 }
 
@@ -496,22 +528,23 @@ pub mod mgmt_status {
 }
 
 /// mgmt status for an HCI error code (Linux `mgmt_status_table`,
-/// for the codes a pairing can end with; anything else is FAILED).
+/// for the codes a connect or a pairing can end with; anything else is
+/// FAILED).
 pub fn mgmt_status_for(hci_status: u8) -> u8 {
     use mgmt_status::*;
     match hci_status {
         0x00 => SUCCESS,
         0x01 => 0x01, // UNKNOWN_COMMAND
         0x02 => NOT_CONNECTED,
-        0x04 => CONNECT_FAILED,
-        0x05 | 0x06 => AUTH_FAILED,
+        0x04 | 0x3e | 0x3f => CONNECT_FAILED,
+        0x05 | 0x06 | 0x3d => AUTH_FAILED,
         0x07 | 0x09 | 0x0d | 0x14 => NO_RESOURCES,
-        0x08 | 0x10 | 0x22 => TIMEOUT,
+        0x08 | 0x10 | 0x22 | 0x3c => TIMEOUT,
         0x0b => ALREADY_CONNECTED,
-        0x0c | 0x17 => BUSY,
-        0x0e | 0x0f | 0x18 => REJECTED,
+        0x0c | 0x17 | 0x38 | 0x3a => BUSY,
+        0x0e | 0x0f | 0x18 | 0x39 => REJECTED,
         0x11 | 0x1a | 0x29 | 0x37 => NOT_SUPPORTED,
-        0x12 => INVALID_PARAMS,
+        0x12 | 0x3b => INVALID_PARAMS,
         0x13 | 0x15 | 0x16 => DISCONNECTED,
         _ => FAILED,
     }
@@ -711,7 +744,8 @@ mod tests {
         if mgmt_status_for(0x05) != mgmt_status::AUTH_FAILED
             || mgmt_status_for(0x04) != mgmt_status::CONNECT_FAILED
             || mgmt_status_for(0x13) != mgmt_status::DISCONNECTED
-            || mgmt_status_for(0x3F) != mgmt_status::FAILED
+            || mgmt_status_for(0x3E) != mgmt_status::CONNECT_FAILED
+            || mgmt_status_for(0x1F) != mgmt_status::FAILED
         {
             return TestResult::Fail("mgmt_status_for does not match mgmt_status");
         }

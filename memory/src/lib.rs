@@ -20,6 +20,7 @@ extern crate alloc;
 
 pub mod addr;
 pub mod address_space;
+mod alloc_lock;
 pub mod asid_alloc;
 pub mod atomic_pool;
 mod creator;
@@ -38,6 +39,7 @@ pub mod bpf_text;
 pub mod buddy;
 #[cfg(feature = "cgroup")]
 pub mod cgroup_charge;
+pub mod commit;
 pub mod compress;
 pub mod compressed_ramdisk;
 pub mod context;
@@ -52,6 +54,8 @@ pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
 pub mod hugetlb;
+pub mod iomem;
+pub mod ioport;
 mod ioremap_cache;
 pub mod ioremap_cap;
 #[cfg(feature = "kasan")]
@@ -61,6 +65,7 @@ pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+mod leaf_lock;
 pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;
@@ -282,8 +287,9 @@ pub use heap::BumpAllocator;
 pub use heap::{bootstrap_remaining, spill_stats as heap_spill_stats};
 pub use heap_backend::{
     alloc_shared, allocation_domain, current_heap_backend_name, dealloc_shared,
-    install_heap_backend, shared_vec, shared_vec_deque, BumpBackend, HeapAuthority, HeapBackend,
-    HeapError, SharedAlloc, SharedVec, SharedVecDeque, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
+    debug_assert_shared, install_heap_backend, is_shared, shared_vec, shared_vec_deque,
+    BumpBackend, HeapAuthority, HeapBackend, HeapError, SharedAlloc, SharedVec, SharedVecDeque,
+    SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
 };
 pub use mempolicy::{
     active as mempolicy_active, alloc_cache_frame, alloc_cache_pages, alloc_frame_policied,

@@ -970,6 +970,7 @@ dependencies = [
  "narf-power",
  "narf-scheduler",
  "narf-time",
+ "zeroize",
 ]
 
 [[package]]
@@ -1148,6 +1149,7 @@ dependencies = [
  "narf-firmware-fdt",
  "narf-kernel-test",
  "narf-lib",
+ "narf-scheduler",
 ]
 
 [[package]]
@@ -1295,7 +1297,6 @@ version = "7.0.0"
 dependencies = [
  "narf-acpi",
  "narf-aml",
- "narf-arch",
  "narf-bus",
  "narf-capabilities",
  "narf-drivers-sound",
@@ -2931,7 +2932,6 @@ name = "narf-drivers-storage-ata-piix"
 version = "7.0.0"
 dependencies = [
  "narf-acpi",
- "narf-arch",
  "narf-block",
  "narf-bus",
  "narf-capabilities",
@@ -3014,7 +3014,6 @@ dependencies = [
 name = "narf-drivers-storage-mptfusion"
 version = "7.0.0"
 dependencies = [
- "narf-arch",
  "narf-block",
  "narf-bus",
  "narf-capabilities",
@@ -3047,6 +3046,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-regulator",
+ "narf-scheduler",
  "narf-time",
 ]
 
@@ -3670,6 +3670,7 @@ dependencies = [
  "narf-crypto",
  "narf-firmware",
  "narf-kernel-test",
+ "narf-lib",
  "narf-scheduler",
  "narf-time",
 ]
@@ -4009,6 +4010,7 @@ dependencies = [
  "narf-init",
  "narf-kernel-test",
  "narf-lib",
+ "narf-memory",
 ]
 
 [[package]]

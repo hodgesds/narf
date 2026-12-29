@@ -303,14 +303,11 @@ fn smoke_nvme_io_round_trip() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
-    let phys = buf.dma_addr().raw();
+    let cpu = buf.cpu_mut_ptr::<u8>();
     // SAFETY: identity-mapped DMA buffer.
     unsafe {
         for i in 0..512usize {
-            core::ptr::write_volatile(
-                (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                (i as u8) ^ 0xA5,
-            );
+            core::ptr::write_volatile(cpu.add(i), (i as u8) ^ 0xA5);
         }
     }
     if ctrl.write_lba(0, 1, &buf).is_err() {
@@ -319,22 +316,17 @@ fn smoke_nvme_io_round_trip() -> TestResult {
     // SAFETY: still our identity-mapped DMA buffer.
     unsafe {
         for i in 0..4096usize {
-            core::ptr::write_volatile(
-                (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                0,
-            );
+            core::ptr::write_volatile(cpu.add(i), 0);
         }
     }
     if ctrl.read_lba(0, 1, &buf).is_err() {
         return TestResult::Fail("read_lba(0) failed");
     }
     for i in 0..512usize {
-        // SAFETY: `phys` is the 4096-byte identity-mapped DMA buffer the
+        // SAFETY: `cpu` is the 4096-byte identity-mapped DMA buffer the
         // controller just wrote via `read_lba`; `i` < 512 stays in-bounds.
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let v = unsafe {
-            core::ptr::read_volatile((narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>()).add(i))
-        };
+        let v = unsafe { core::ptr::read_volatile(cpu.add(i)) };
         let expected = (i as u8) ^ 0xA5;
         if v != expected {
             return TestResult::Fail("read-back pattern mismatch");
@@ -517,15 +509,12 @@ fn smoke_nvme_block_device_async_round_trip() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
-    let phys = buf.dma_addr().raw();
+    let cpu = buf.cpu_mut_ptr::<u8>();
     // Write a sentinel pattern through the identity map.
     // SAFETY: alloc_coherent returns a live identity-mapped DMA page.
     unsafe {
         for i in 0..512usize {
-            core::ptr::write_volatile(
-                (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                (i as u8).wrapping_mul(0x37),
-            );
+            core::ptr::write_volatile(cpu.add(i), (i as u8).wrapping_mul(0x37));
         }
     }
     let write_cap = register_with_cap(buf);
@@ -600,10 +589,7 @@ fn smoke_nvme_block_device_async_round_trip() -> TestResult {
     // SAFETY: same identity-mapped DMA page.
     unsafe {
         for i in 0..4096usize {
-            core::ptr::write_volatile(
-                (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                0,
-            );
+            core::ptr::write_volatile(cpu.add(i), 0);
         }
     }
 
@@ -628,9 +614,7 @@ fn smoke_nvme_block_device_async_round_trip() -> TestResult {
 
     for i in 0..512usize {
         // SAFETY: same DMA page; bounded read.
-        let v = unsafe {
-            core::ptr::read_volatile((narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>()).add(i))
-        };
+        let v = unsafe { core::ptr::read_volatile(cpu.add(i)) };
         let expected = (i as u8).wrapping_mul(0x37);
         if v != expected {
             return TestResult::Fail("async-trait read-back pattern mismatch");
@@ -695,14 +679,11 @@ fn smoke_nvme_io_msix_irq_driven() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
-    let phys = buf.dma_addr().raw();
+    let cpu = buf.cpu_mut_ptr::<u8>();
     // SAFETY: identity-mapped DMA page.
     unsafe {
         for i in 0..512usize {
-            core::ptr::write_volatile(
-                (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                (i as u8).wrapping_mul(7),
-            );
+            core::ptr::write_volatile(cpu.add(i), (i as u8).wrapping_mul(7));
         }
     }
     if ctrl
@@ -714,10 +695,7 @@ fn smoke_nvme_io_msix_irq_driven() -> TestResult {
     // SAFETY: same.
     unsafe {
         for i in 0..4096usize {
-            core::ptr::write_volatile(
-                (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                0,
-            );
+            core::ptr::write_volatile(cpu.add(i), 0);
         }
     }
     if ctrl
@@ -727,13 +705,11 @@ fn smoke_nvme_io_msix_irq_driven() -> TestResult {
         return TestResult::Fail("submit_io_irq(Read) failed");
     }
     for i in 0..512usize {
-        // SAFETY: `phys` is the live identity-mapped 4-KiB DMA page from
+        // SAFETY: `cpu` is the live identity-mapped 4-KiB DMA page from
         // `alloc_coherent`; `i < 512` stays well within the page, so
-        // `phys+i` is a valid, aligned `u8` to read back.
+        // `cpu + i` is a valid, aligned `u8` to read back.
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let v = unsafe {
-            core::ptr::read_volatile((narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>()).add(i))
-        };
+        let v = unsafe { core::ptr::read_volatile(cpu.add(i)) };
         if v != (i as u8).wrapping_mul(7) {
             return TestResult::Fail("IRQ-driven read-back pattern mismatch");
         }
@@ -877,7 +853,7 @@ fn smoke_nvme_probe_wires_msix_irq_datapath() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
-    let phys = buf.dma_addr().raw();
+    let cpu = buf.cpu_mut_ptr::<u8>();
     // Eight write+read round trips through the production
     // read_lba/write_lba path: 16 submissions, on this CPU's queue.
     for round in 0..8u8 {
@@ -885,7 +861,7 @@ fn smoke_nvme_probe_wires_msix_irq_datapath() -> TestResult {
         unsafe {
             for i in 0..512usize {
                 core::ptr::write_volatile(
-                    (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
+                    cpu.add(i),
                     (i as u8).wrapping_mul(7).wrapping_add(round),
                 );
             }
@@ -896,24 +872,17 @@ fn smoke_nvme_probe_wires_msix_irq_datapath() -> TestResult {
         // SAFETY: same.
         unsafe {
             for i in 0..4096usize {
-                core::ptr::write_volatile(
-                    (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                    0,
-                );
+                core::ptr::write_volatile(cpu.add(i), 0);
             }
         }
         if ctrl.read_lba(1, 1, &buf).is_err() {
             return TestResult::Fail("read_lba via IRQ path failed");
         }
         for i in 0..512usize {
-            // SAFETY: `phys` is the live identity-mapped 4-KiB DMA page from
+            // SAFETY: `cpu` is the live identity-mapped 4-KiB DMA page from
             // `alloc_coherent`; `i < 512` stays well within the page.
             // SAFETY: Valid MMIO bounds or trusted driver environment
-            let v = unsafe {
-                core::ptr::read_volatile(
-                    (narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>()).add(i),
-                )
-            };
+            let v = unsafe { core::ptr::read_volatile(cpu.add(i)) };
             if v != (i as u8).wrapping_mul(7).wrapping_add(round) {
                 return TestResult::Fail("IRQ-path read-back pattern mismatch");
             }
@@ -989,14 +958,11 @@ fn smoke_nvme_submit_io_irq_async_round_trip() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("alloc_coherent failed"),
     };
-    let phys = buf.dma_addr().raw();
+    let cpu = buf.cpu_mut_ptr::<u8>();
     // SAFETY: identity-mapped DMA page.
     unsafe {
         for i in 0..512usize {
-            core::ptr::write_volatile(
-                (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                (i as u8).wrapping_mul(11),
-            );
+            core::ptr::write_volatile(cpu.add(i), (i as u8).wrapping_mul(11));
         }
     }
     // Poll a future to completion, bounded at 5 s. The no-op waker
@@ -1035,10 +1001,7 @@ fn smoke_nvme_submit_io_irq_async_round_trip() -> TestResult {
     // SAFETY: same identity-mapped DMA page.
     unsafe {
         for i in 0..4096usize {
-            core::ptr::write_volatile(
-                (narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>()).add(i),
-                0,
-            );
+            core::ptr::write_volatile(cpu.add(i), 0);
         }
     }
     let r = poll_until(ctrl.submit_io_irq_async(IoOpcode::Read as u8, 1, 1, &buf));
@@ -1049,12 +1012,10 @@ fn smoke_nvme_submit_io_irq_async_round_trip() -> TestResult {
         return TestResult::Fail("submit_io_irq_async(Read) failed");
     }
     for i in 0..512usize {
-        // SAFETY: `phys` is the live identity-mapped 4-KiB DMA page from
+        // SAFETY: `cpu` is the live identity-mapped 4-KiB DMA page from
         // `alloc_coherent`; `i < 512` stays well within the page.
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        let v = unsafe {
-            core::ptr::read_volatile((narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>()).add(i))
-        };
+        let v = unsafe { core::ptr::read_volatile(cpu.add(i)) };
         if v != (i as u8).wrapping_mul(11) {
             return TestResult::Fail("async IRQ read-back pattern mismatch");
         }

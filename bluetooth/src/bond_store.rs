@@ -5,7 +5,8 @@
 //! Bond store — persistent (across disconnects) SMP bonding state.
 //!
 //! Spec: Bluetooth Core Specification 5.3 Vol 3 Part H. Public
-//! Bluetooth SIG document. No GPL Linux source consulted.
+//! Bluetooth SIG document. Which key serves which side, and how many are
+//! held, follows Linux `net/bluetooth/hci_core.c` and `mgmt.c`.
 //!
 //! A bond is what survives a disconnect: the LTK derived by LE
 //! Secure Connections pairing plus whatever the peer distributed
@@ -30,8 +31,10 @@
 //! land, bonds still live for the controller lifetime.
 //!
 //! Lookup rules (fail-closed):
-//! - Bonds are keyed by peer address (`[address-type, bd_addr]`,
-//!   the same 7-byte shape the pump tracks per connection).
+//! - Bonds are keyed by the peer's identity address
+//!   (`[address-type, bd_addr]`, the same 7-byte shape the pump
+//!   tracks per connection), and by the side of the link the key is
+//!   for: a legacy key belongs to one side ([`KeyRole`]).
 //! - An LE LTK Request is answered only when the stored EDIV and
 //!   Rand match the event's values exactly. For LE Secure
 //!   Connections both are zero by spec (Part H §2.4.3.1: "When both
@@ -41,21 +44,46 @@
 //!   never hands out an LTK for a diversifier it did not record.
 //! - Storing a bond for an already-bonded peer replaces the old
 //!   one (re-pairing overwrites). The store holds at most
-//!   [`MAX_BONDS`] bonds and evicts the oldest on overflow, so
-//!   remote-triggered pairings cannot grow it without bound.
+//!   [`MAX_BONDS`] bonds; a full one takes no further peer, so a
+//!   pairing neither grows it without bound nor costs another peer
+//!   its bond.
 
 use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
 
-/// Maximum bonds held. An implementation choice, not a protocol
-/// constant: 32 peers is ample for a host stack, and the cap bounds
-/// memory growth from remote-triggered pairings.
-pub const MAX_BONDS: usize = 32;
+use zeroize::Zeroize;
+
+use crate::identity::{is_identity, rebuild};
+use crate::smp::cut_to_size;
+
+/// Maximum bonds held: as many keys as one LOAD_LONG_TERM_KEYS can
+/// carry (Linux `load_long_term_keys`, `max_key_count`).
+pub const MAX_BONDS: usize = (u16::MAX as usize - 2) / 36;
 
 /// Length in bytes of a full encryption key (Linux
 /// `HCI_LINK_KEY_SIZE`): every key a pairing here derives has it.
 pub const FULL_KEY_SIZE: u8 = 16;
+
+/// Which side of a link may use an LTK. LE Secure Connections derives one
+/// key for both; in a legacy pairing each side hands out the key for
+/// itself as the Peripheral (Linux `smp_ltk_is_sc`, `ltk_role`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRole {
+    /// Whatever this side is.
+    Both,
+    /// While this side is the Central (Linux `SMP_LTK`).
+    Central,
+    /// While this side is the Peripheral (Linux `SMP_LTK_RESPONDER`).
+    Peripheral,
+}
+
+impl KeyRole {
+    /// Whether a key for `self` is of use to `other`.
+    fn overlaps(self, other: Self) -> bool {
+        self == other || self == Self::Both || other == Self::Both
+    }
+}
 
 /// One bonded peer: the LTK plus the peer's Phase 3 keys.
 ///
@@ -68,8 +96,11 @@ pub const FULL_KEY_SIZE: u8 = 16;
 /// set to zero and shall not be distributed").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bond {
-    /// Peer address: `[address-type, bd_addr(wire order, 6)]`.
+    /// The peer's identity address (`[address-type, bd_addr(wire
+    /// order, 6)]`), or the address it paired from when it named none.
     pub peer_addr: [u8; 7],
+    /// The side of a link the LTK is for.
+    pub role: KeyRole,
     /// LTK from f5 (LE Secure Connections), or one mgmt loaded.
     pub ltk: [u8; 16],
     /// How many bytes of `ltk` the pairing agreed to use: a loaded
@@ -84,6 +115,10 @@ pub struct Bond {
     /// does not gate LTK replies (the LTK Request match is
     /// address + EDIV/Rand, above).
     pub authenticated: bool,
+    /// The pairing used the debug key pair of the specification (Linux
+    /// `SMP_LTK_P256_DEBUG`). Such a bond lasts as long as the store: no
+    /// image holds one.
+    pub debug: bool,
     /// Peer's IRK from Identity Information, if distributed.
     pub peer_irk: Option<[u8; 16]>,
     /// Peer's identity address from Identity Address Information,
@@ -91,6 +126,15 @@ pub struct Bond {
     pub peer_identity_addr: Option<[u8; 7]>,
     /// Peer's CSRK from Signing Information, if distributed.
     pub peer_csrk: Option<[u8; 16]>,
+}
+
+/// A bond that goes leaves none of its keys behind.
+impl Drop for Bond {
+    fn drop(&mut self) {
+        self.ltk.zeroize();
+        self.peer_irk.zeroize();
+        self.peer_csrk.zeroize();
+    }
 }
 
 /// Small bond database, insertion-ordered (index 0 is oldest).
@@ -101,12 +145,12 @@ pub struct BondStore {
 
 impl Bond {
     /// The `BT_SECURITY_*` level a link encrypted with this bond's key has
-    /// (Linux `smp_ltk_sec_level`). A bond with an EDIV or Rand is a legacy
-    /// one, whose key is not from P-256.
+    /// (Linux `smp_ltk_sec_level`). A key for one side only is a legacy one,
+    /// which is not from P-256.
     pub fn sec_level(&self) -> u8 {
         if !self.authenticated {
             BT_SECURITY_MEDIUM
-        } else if self.ediv == 0 && self.rand == [0; 8] {
+        } else if self.role == KeyRole::Both {
             BT_SECURITY_FIPS
         } else {
             BT_SECURITY_HIGH
@@ -117,23 +161,25 @@ impl Bond {
     /// public or static random address, and the peer's own when it paired
     /// from such an address (Linux `smp_cmd_ident_addr_info`).
     pub fn identity_valid(&self) -> bool {
-        fn is_identity(addr: &[u8; 7]) -> bool {
-            addr[0] & 1 == 0 || addr[6] & 0xC0 == 0xC0
-        }
         self.peer_identity_addr.is_some_and(|id| {
-            // The peer writes the type too: 0 is public, 1 random.
-            id[0] <= 1
-                && id[1..7] != [0; 6]
+            id[1..7] != [0; 6]
                 && is_identity(&id)
-                && (!is_identity(&self.peer_addr)
-                    || (id[0] == self.peer_addr[0] & 1 && id[1..7] == self.peer_addr[1..7]))
+                && (!is_identity(&self.peer_addr) || id == self.peer_addr)
         })
+    }
+
+    /// The LTK as the controller takes it: of the size agreed on, with
+    /// zeroes in place of the rest (Linux `hci_le_start_enc`,
+    /// `hci_le_ltk_request_evt`).
+    pub fn sized_ltk(&self) -> [u8; 16] {
+        cut_to_size(self.ltk, self.key_size)
     }
 
     /// Encode one bond as a record: peer address (7), LTK (16),
     /// EDIV (2 LE), Rand (8), authenticated (1), presence flags
     /// (1: bit 0 IRK, bit 1 identity address, bit 2 CSRK, bit 3
-    /// key size), then the present optional fields in IRK /
+    /// key size, bit 4 a key for the Central only, bit 5 one for the
+    /// Peripheral only), then the present optional fields in IRK /
     /// identity-address / CSRK / key-size order. A bond without
     /// the key size has a full key. This is our own on-disk
     /// record layout, not a wire format — the version byte on the
@@ -158,6 +204,11 @@ impl Bond {
         if self.key_size != FULL_KEY_SIZE {
             flags |= 0x08;
         }
+        flags |= match self.role {
+            KeyRole::Both => 0,
+            KeyRole::Central => 0x10,
+            KeyRole::Peripheral => 0x20,
+        };
         out.push(flags);
         if let Some(irk) = self.peer_irk {
             out.extend_from_slice(&irk);
@@ -198,9 +249,12 @@ impl Bond {
             _ => return None,
         };
         let flags = bytes[34];
-        if flags & !0x0F != 0 {
-            return None;
-        }
+        let role = match flags & !0x0F {
+            0 => KeyRole::Both,
+            0x10 => KeyRole::Central,
+            0x20 => KeyRole::Peripheral,
+            _ => return None,
+        };
         let mut pos = 35;
         let take = |bytes: &[u8], pos: &mut usize, n: usize| -> Option<Vec<u8>> {
             if bytes.len() < *pos + n {
@@ -239,11 +293,13 @@ impl Bond {
         Some((
             Self {
                 peer_addr,
+                role,
                 ltk,
                 key_size,
                 ediv,
                 rand,
                 authenticated,
+                debug: false,
                 peer_irk,
                 peer_identity_addr,
                 peer_csrk,
@@ -269,26 +325,42 @@ impl BondStore {
         self.bonds.is_empty()
     }
 
-    /// Store a bond, replacing any bond for the same peer. Evicts
-    /// the oldest bond when the store is already at capacity.
-    pub fn store(&mut self, bond: Bond) {
-        if let Some(slot) = self
-            .bonds
-            .iter_mut()
-            .find(|b| b.peer_addr == bond.peer_addr)
-        {
-            *slot = bond;
-            return;
+    /// Store a bond, replacing what is held for the same peer and the
+    /// same side of a link. False when there is no room for another peer's.
+    pub fn store(&mut self, bond: Bond) -> bool {
+        let same = |b: &Bond| b.peer_addr == bond.peer_addr && b.role.overlaps(bond.role);
+        let held = self.bonds.iter().any(same);
+        if self.bonds.len() >= MAX_BONDS && !held {
+            return false;
         }
-        if self.bonds.len() >= MAX_BONDS {
-            self.bonds.remove(0);
+        if held || self.bonds.len() == self.bonds.capacity() {
+            rebuild(&mut self.bonds, |b| !same(b));
         }
         self.bonds.push(bond);
+        true
     }
 
-    /// Look up a bond by peer address.
-    pub fn lookup(&self, peer_addr: &[u8; 7]) -> Option<&Bond> {
-        self.bonds.iter().find(|b| &b.peer_addr == peer_addr)
+    /// Whether a bond with `peer_addr` would find room.
+    pub fn has_room_for(&self, peer_addr: &[u8; 7]) -> bool {
+        self.bonds.len() < MAX_BONDS || self.lookup(peer_addr, KeyRole::Both).is_some()
+    }
+
+    /// Look up the bond with `peer_addr` whose key is for `role`; any with
+    /// that peer for [`KeyRole::Both`].
+    pub fn lookup(&self, peer_addr: &[u8; 7], role: KeyRole) -> Option<&Bond> {
+        self.bonds
+            .iter()
+            .find(|b| &b.peer_addr == peer_addr && b.role.overlaps(role))
+    }
+
+    /// The bonds held.
+    pub fn iter(&self) -> impl Iterator<Item = &Bond> {
+        self.bonds.iter()
+    }
+
+    /// Forget all bonds.
+    pub fn clear(&mut self) {
+        self.bonds.clear();
     }
 
     /// Record the peer IRK for an already-bonded peer (mgmt
@@ -298,48 +370,48 @@ impl BondStore {
     /// exists for the peer — the IRK is then held only in the
     /// mgmt-level IRK list, never fabricated into a bond.
     pub fn set_peer_irk(&mut self, peer_addr: &[u8; 7], irk: [u8; 16]) -> bool {
-        match self.bonds.iter_mut().find(|b| &b.peer_addr == peer_addr) {
-            Some(bond) => {
-                bond.peer_irk = Some(irk);
-                true
-            }
-            None => false,
+        let mut found = false;
+        for bond in self.bonds.iter_mut().filter(|b| &b.peer_addr == peer_addr) {
+            bond.peer_irk = Some(irk);
+            found = true;
         }
+        found
     }
 
-    /// Look up the bond answering an LE LTK Request: peer address
-    /// must match and the event's EDIV/Rand must match the stored
-    /// values exactly. Anything else returns `None` (the caller
-    /// negative-replies).
+    /// Look up the bond answering an LE LTK Request, which comes to the
+    /// Peripheral: peer address must match and the event's EDIV/Rand
+    /// must match the stored values exactly. Anything else returns
+    /// `None` (the caller negative-replies).
     pub fn lookup_for_ltk_request(
         &self,
         peer_addr: &[u8; 7],
         ediv: u16,
         rand: u64,
     ) -> Option<&Bond> {
-        self.lookup(peer_addr)
+        self.lookup(peer_addr, KeyRole::Peripheral)
             .filter(|b| b.ediv == ediv && u64::from_le_bytes(b.rand) == rand)
     }
 
-    /// Forget a peer's bond. Returns true when one was removed.
+    /// Forget all a peer's bonds. Returns true when one was removed.
     pub fn forget(&mut self, peer_addr: &[u8; 7]) -> bool {
-        if let Some(pos) = self.bonds.iter().position(|b| &b.peer_addr == peer_addr) {
-            self.bonds.remove(pos);
-            true
-        } else {
-            false
+        let held = self.lookup(peer_addr, KeyRole::Both).is_some();
+        if held {
+            rebuild(&mut self.bonds, |b| &b.peer_addr != peer_addr);
         }
+        held
     }
 
-    /// Encode every bond as one versioned image (the on-disk
-    /// format): magic + version + count + one record per bond.
+    /// Encode every bond but those of debug keys, which need a new
+    /// pairing (Linux `load_long_term_keys`), as one versioned image (the
+    /// on-disk format): magic + version + count + one record per bond.
     /// Decoding is strict — see [`BondStore::decode`].
     pub fn encode(&self) -> Vec<u8> {
+        let lasting = || self.bonds.iter().filter(|b| !b.debug);
         let mut out = Vec::with_capacity(11 + self.bonds.len() * 61);
         out.extend_from_slice(BOND_IMAGE_MAGIC);
         out.push(BOND_IMAGE_VERSION);
-        out.extend_from_slice(&(self.bonds.len() as u16).to_le_bytes());
-        for bond in &self.bonds {
+        out.extend_from_slice(&(lasting().count() as u16).to_le_bytes());
+        for bond in lasting() {
             out.extend_from_slice(&bond.encode());
         }
         out
@@ -358,7 +430,9 @@ impl BondStore {
         if count > MAX_BONDS {
             return None;
         }
-        let mut store = Self::new();
+        let mut store = Self {
+            bonds: Vec::with_capacity(count),
+        };
         let mut rest = &image[11..];
         for _ in 0..count {
             let (bond, used) = Bond::decode(rest)?;

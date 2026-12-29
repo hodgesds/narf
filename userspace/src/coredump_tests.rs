@@ -144,8 +144,11 @@ fn smoke_coredump_metadata_batches_writes_and_retries_short_writes() -> TestResu
         &notes,
     )
     .is_err()
-        || *full.bytes.lock() != *short.bytes.lock()
     {
+        return TestResult::Fail("a sink of short writes was refused");
+    }
+    let written = short.bytes.lock().clone();
+    if *full.bytes.lock() != written {
         return TestResult::Fail("short metadata writes did not preserve every byte");
     }
     TestResult::Pass
@@ -280,7 +283,7 @@ fn smoke_coredump_filter_selects_mappings() -> TestResult {
     let page = frame.kernel_mut_ptr::<[u8; 4]>();
     // SAFETY: a fresh frame, mapped by the direct map and nobody else's.
     unsafe { page.write(*b"\x7fELF") };
-    let region = |perms: u32| Region {
+    let region = |perms| Region {
         base: narf_memory::VirtAddr::new(0x7000_0000),
         len: 2 * 4096,
         perms: P(perms),

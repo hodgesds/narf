@@ -1080,13 +1080,11 @@ fn smoke_physmap_virt_flash_live() -> TestResult {
     let (base, len) = node.banks[0];
     let size = PhysmapNode::map_size(len);
     // SAFETY: the flash node's own reg window; the mapping is kept.
-    let Ok(m) = (unsafe {
-        narf_memory::ioremap::ioremap(base, size, narf_memory::ioremap::MmioAttrs::Device)
-    }) else {
-        return TestResult::Fail("ioremap of the virt flash bank failed");
+    let Ok(claim) = (unsafe { narf_bus::claim_mmio(base, size, "cfi test") }) else {
+        return TestResult::Fail("claim_mmio of the virt flash bank failed");
     };
     // SAFETY: the mapping covers `size` bytes and is never unmapped.
-    let map = unsafe { cfi::MmioMap::new(m.va(), size, node.bankwidth) };
+    let map = unsafe { cfi::MmioMap::new(claim.region().virt, size, node.bankwidth) };
     let Some(p) = cfi::probe(&map) else {
         return TestResult::Fail("no CFI answer from the virt flash");
     };

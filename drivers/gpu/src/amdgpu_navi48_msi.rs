@@ -9,7 +9,6 @@
 //! `narf_bus::msi::activate_msi` writes its message; this owner then
 //! re-writes that message with readback and enables it.
 use crate::{amdgpu::AmdGpu, amdgpu_discovery as ip, amdgpu_ih7 as ih, amdgpu_psp_ring::bank};
-use core::sync::atomic::{compiler_fence, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap, BusKind, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 
@@ -47,31 +46,21 @@ struct Mmio {
 }
 impl Io for Mmio {
     fn cfg16(&mut self, at: u64) -> u16 {
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: mapped PCI function; exact MSI structure/command bounds and
         // alignment checked by construction, under live Cap::invoke.
-        let v = unsafe { core::ptr::read_volatile((self.config + at) as *const u16) };
-        compiler_fence(Ordering::SeqCst);
-        v
+        unsafe { narf_arch::mmio::read16(self.config + at) }
     }
     fn cfg32(&mut self, at: u64) -> u32 {
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: same checked aligned config window and authority.
-        let v = unsafe { core::ptr::read_volatile((self.config + at) as *const u32) };
-        compiler_fence(Ordering::SeqCst);
-        v
+        unsafe { narf_arch::mmio::read32(self.config + at) }
     }
     fn write16(&mut self, at: u64, v: u16) {
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: same bounds; 16-bit Command writes never touch W1C Status.
-        unsafe { core::ptr::write_volatile((self.config + at) as *mut u16, v) };
-        compiler_fence(Ordering::SeqCst);
+        unsafe { narf_arch::mmio::write16(self.config + at, v) };
     }
     fn write32(&mut self, at: u64, v: u32) {
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: exact MSI address/mask fields, exclusive retained PCI owner.
-        unsafe { core::ptr::write_volatile((self.config + at) as *mut u32, v) };
-        compiler_fence(Ordering::SeqCst);
+        unsafe { narf_arch::mmio::write32(self.config + at, v) };
     }
     fn reg_read(&mut self, at: u64) -> u32 {
         // SAFETY: exact NBIO discovery bank and current capability invocation.

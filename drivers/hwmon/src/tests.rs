@@ -1067,7 +1067,7 @@ fn smoke_bridge_nct6779d_five_fan_inputs() -> TestResult {
     use alloc::sync::Arc;
     narf_filesystem::sysfs::__reset_for_test();
     crate::registry::__reset_devices_for_test();
-    let dev = Nct6775::new(NctChip::Nct6779D, NCT6779D_ID, 0x2E, 0x2F);
+    let dev = Nct6775::new(NctChip::Nct6779D, NCT6779D_ID, 0x2E, None);
     crate::registry::register_device(Arc::new(dev));
     crate::sysfs_bridge::populate_hwmon_class();
     let kobj = match narf_filesystem::sysfs::sysfs_root()

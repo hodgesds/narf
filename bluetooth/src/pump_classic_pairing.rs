@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
 
-use super::{with_core, PumpCore};
+use super::{with_core, PumpCore, STATUS_KEY_MISSING};
 use crate::classic::{self, ClassicPhase};
 use crate::classic_security::{
     self as sec, ConfirmAnswer, IoCapAnswer, LinkKey, Pairing, UserWait,
@@ -38,6 +38,7 @@ use crate::event::{
     IoCapabilityResponse, LinkKeyNotification, SimplePairingComplete, UserConfirmationRequest,
     UserPasskeyNotification,
 };
+use crate::gap;
 use crate::hci::Event;
 use crate::opcode as op;
 
@@ -206,9 +207,10 @@ impl PumpCore {
     }
 
     /// Connection Request (§7.7.4, Linux `hci_conn_request_evt`).
-    /// Blocked peers and a controller that is not connectable are
-    /// refused with Unacceptable BD_ADDR; so are synchronous links,
-    /// which no listener here accepts. A full link table refuses
+    /// A request under our own address, a blocked peer and one to a
+    /// controller that is not connectable are refused with
+    /// Unacceptable BD_ADDR; so are synchronous links, which no
+    /// listener here accepts. A full link table refuses
     /// with Limited Resources. Anything else is accepted, staying
     /// peripheral.
     fn on_connection_request(&mut self, req: &ConnectionRequest) {
@@ -217,7 +219,8 @@ impl PumpCore {
         key[0] = crate::mgmt::ADDR_BREDR;
         key[1..7].copy_from_slice(&req.bd_addr);
         let page_scan = self.classic.scan_mode & 0x02 != 0;
-        let refuse = if req.link_type != LINK_TYPE_ACL
+        let refuse = if req.bd_addr == self.info.bd_addr
+            || req.link_type != LINK_TYPE_ACL
             || crate::mgmt::is_blocked(index, &key)
             || !(crate::mgmt::connectable(index) || page_scan)
         {
@@ -229,9 +232,32 @@ impl PumpCore {
         };
         let cmd = match refuse {
             Some(reason) => classic::build_reject_connection(req.bd_addr, reason),
-            None => classic::build_accept_connection(req.bd_addr, ROLE_REMAIN_PERIPHERAL),
+            None => {
+                self.called_by = (req.bd_addr, req.class_of_device);
+                classic::build_accept_connection(req.bd_addr, ROLE_REMAIN_PERIPHERAL)
+            }
         };
         self.send_classic(&cmd);
+    }
+
+    /// The name and the class of a BR/EDR peer, as far as they are known, in
+    /// the records that Linux `mgmt_device_connected` makes of them.
+    pub(super) fn classic_eir(&self, bd: &[u8; 6]) -> Vec<u8> {
+        let found = self.classic.peer(bd);
+        let name = found.map(|p| p.name_bytes()).unwrap_or_default();
+        let class = if self.called_by.0 == *bd {
+            self.called_by.1
+        } else {
+            found.map(|p| p.class_of_device).unwrap_or_default()
+        };
+        let mut eir = Vec::with_capacity(name.len() + 7);
+        if !name.is_empty() {
+            gap::append_record(&mut eir, gap::AD_COMPLETE_LOCAL_NAME, name);
+        }
+        if class != [0; 3] {
+            gap::append_record(&mut eir, gap::AD_CLASS_OF_DEVICE, &class);
+        }
+        eir
     }
 
     /// Link Key Request (§7.7.23): answer from the store, unless the
@@ -244,6 +270,7 @@ impl PumpCore {
             Some(k) => {
                 if let Some(p) = self.pairing_mut(&bd) {
                     p.pin_len = k.pin_len;
+                    p.set_key(k.key_type);
                 }
                 classic::build_link_key_reply(bd, &k.value)
             }
@@ -252,12 +279,27 @@ impl PumpCore {
         self.send_classic(&cmd);
     }
 
-    /// Link Key Notification (§7.7.24): record the key, tell
-    /// userspace (NEW_LINK_KEY, with whether to keep it), and mark
-    /// keys that must not outlive the link. Debug keys are reported
-    /// but never kept.
+    /// Link Key Notification (§7.7.24, Linux `hci_link_key_notify_evt`):
+    /// record the key, tell userspace (NEW_LINK_KEY, with whether to keep
+    /// it), and mark keys that must not outlive the link. An all-zero key is
+    /// none, so the link ends and nothing is recorded. A debug key is
+    /// reported, and dropped at once unless userspace has debug keys kept.
     fn on_link_key_notification(&mut self, n: &LinkKeyNotification) {
         let index = self.index as u16;
+        // A pairing before the link is up has its record already.
+        let handle = self.bredr_handle_for(&n.bd_addr);
+        if handle.is_none() && self.pairing(&n.bd_addr).is_none() {
+            return;
+        }
+        if n.link_key == [0; 16] {
+            if let Some(handle) = handle {
+                // An error means that it is already on its way down.
+                let _ = self.hang_up(handle, gap::DISCONNECT_REASON_AUTH_FAILURE);
+            } else if let Some(p) = self.pairing_mut(&n.bd_addr) {
+                p.zero_key = true;
+            }
+            return;
+        }
         let old = crate::mgmt::link_key(index, &n.bd_addr).map(|k| k.key_type);
         let (new, pin_len) = {
             let p = self.pairing(&n.bd_addr);
@@ -273,14 +315,14 @@ impl PumpCore {
             pin_len,
         };
         crate::mgmt::new_link_key(self.index, &key, new.persistent);
-        if n.key_type == sec::LK_DEBUG_COMBINATION {
+        let p = self.pairing_entry(&n.bd_addr);
+        p.set_key(new.stored_type);
+        if new.stored_type == sec::LK_DEBUG_COMBINATION && !crate::mgmt::keeps_debug_keys(index) {
             crate::mgmt::forget_link_key(index, &n.bd_addr);
             return;
         }
+        p.flush_key = !new.persistent;
         crate::mgmt::store_link_key(index, key);
-        if let Some(p) = self.pairing_mut(&n.bd_addr) {
-            p.flush_key = !new.persistent;
-        }
     }
 
     /// PIN Code Request (§7.7.22, legacy pairing): refused when the
@@ -344,11 +386,12 @@ impl PumpCore {
         let index = self.index;
         let Some(conn) = self
             .connections
-            .iter()
+            .iter_mut()
             .find(|c| c.handle == handle && !c.le)
         else {
             return;
         };
+        conn.auth_failure |= status == STATUS_KEY_MISSING;
         let encrypted = conn.encrypted;
         let mut bd = [0u8; 6];
         bd.copy_from_slice(&conn.peer_addr[1..7]);
@@ -401,6 +444,7 @@ impl PumpCore {
         let p = self.pairing_entry(&bd);
         p.handle = Some(handle);
         p.initiator |= initiator;
+        p.level_asked = p.level_asked.max(level);
         let running = p.auth_pending || p.encrypt_pending;
         // What is under way becomes a pairing that is kept when a channel
         // asks for that meanwhile, but not the other way round.
@@ -520,6 +564,10 @@ impl PumpCore {
             return;
         }
         p.handle = Some(handle);
+        if p.zero_key {
+            let _ = self.hang_up(handle, gap::DISCONNECT_REASON_AUTH_FAILURE);
+            return;
+        }
         if p.mgmt_pair && p.paged_for_pair && !p.auth_pending {
             p.auth_pending = true;
             p.encrypt_pending = true;
