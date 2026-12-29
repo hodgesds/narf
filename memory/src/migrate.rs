@@ -126,7 +126,6 @@ fn count_failed(error: MigrateError) {
 }
 
 /// Migrate a page that only the swap cache has.
-#[cfg(target_arch = "x86_64")]
 fn migrate_frame_cached(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     if !crate::swap_cache::is_cached(src) {
         return Err(MigrateError::NotMapped);
