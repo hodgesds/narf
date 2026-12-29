@@ -56,7 +56,9 @@ pub(super) fn init_buffer_space(t: &mut Tcb) {
     // `struct skb_shared_info` (320 bytes each) and `struct sk_buff`.
     let mss = send_mss(t);
     let of_segment = (mss + 640).next_power_of_two() + 256;
-    let segments = (t.cong.cwnd / mss).max(10).max(t.rack.reordering + 1);
+    let segments = (t.cong.cwnd / mss)
+        .max(10)
+        .max(t.rack.reordering.saturating_add(1));
     let wanted = 2 * u64::from(of_segment) * u64::from(segments);
     let most = u64::from(t.ctl.wmem[2].unsigned());
     t.send_buf.limit = t.send_buf.limit.max(wanted.min(most) as usize);
