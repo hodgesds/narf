@@ -120,7 +120,7 @@ fn slot0_irq() {
         let _ = narf_time::hpet::disarm(comp);
         // Another device can drive the pin; with the comparator off nothing
         // would quieten it. The next arm routes the pin afresh.
-        let _ = ioapic::mask_entries_for_vector(SLOT0.vector.load(Ordering::Acquire));
+        let _ = narf_acpi::ioapic::mask_entries_for_vector(SLOT0.vector.load(Ordering::Acquire));
     }
     SLOT0.armed.store(false, Ordering::Release);
 
