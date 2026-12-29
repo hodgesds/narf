@@ -635,10 +635,13 @@ fn smoke_vm_overcommit_memory_valid() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/sys_vm", smoke_vm_overcommit_memory_valid);
 
+/// The name of a switch, its value, and whether the OOM killer takes it to be on.
+type Switch = (&'static str, &'static AtomicI32, fn() -> bool);
+
 /// `vm.oom_dump_tasks` and `vm.oom_kill_allocating_task` are off with 0 alone.
 fn smoke_vm_oom_switches() -> TestResult {
     ensure_registered();
-    let switches: [(&str, &AtomicI32, fn() -> bool); 2] = [
+    let switches: [Switch; 2] = [
         ("oom_dump_tasks", &OOM_DUMP_TASKS, oom_dump_tasks),
         (
             "oom_kill_allocating_task",
