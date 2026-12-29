@@ -154,13 +154,11 @@ def check_busybox(busybox, copy):
 
 
 def initramfs(busybox, root, output):
-    for directory in ["bin", "dev", "proc", "sys", "tmp"]:
+    for directory in ["bin", "dev", "proc", "run", "sys", "tmp"]:
         (root / directory).mkdir()
     shutil.copyfile(busybox, root / "bin/busybox")
     (root / "bin/busybox").chmod(0o755)
     check_busybox(busybox, root / "bin/busybox")
-    for name in "cat date dmesg echo free grep head ls mkdir mount ps pwd sh tail uname uptime".split():
-        (root / "bin" / name).symlink_to("busybox")
     shutil.copyfile(HERE / "init.sh", root / "init.sh")
     entries = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
     with (output / "initramfs.cpio").open("wb") as archive:

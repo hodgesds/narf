@@ -139,17 +139,16 @@ def use_shell(page, terminal, timeout):
     page.keyboard.press("Enter")
     expect(terminal).to_contain_text("AGAIN-42", timeout=timeout)
     expect(terminal).to_contain_text("narf /tmp #", timeout=timeout)
-    # A program that the shell starts through exec, after Ctrl+C has thrown
+    # A program that the shell starts through its link, after Ctrl+C has thrown
     # away a line.
     page.wait_for_timeout(3000)
     page.keyboard.type("echo dropped", delay=55)
     page.keyboard.press("Control+c")
     expect(terminal).to_contain_text("dropped^C", timeout=timeout)
-    page.keyboard.type("/bin/busybox ls /bin && echo LISTED-$((40+2))", delay=55)
+    page.keyboard.type("echo RAN-$(/run/uname -s)", delay=55)
     page.keyboard.press("Enter")
     started = time.monotonic()
-    expect(terminal).to_contain_text("LISTED-42", timeout=timeout)
-    expect(terminal).to_contain_text("busybox", timeout=timeout)
+    expect(terminal).to_contain_text("RAN-Linux", timeout=timeout)
     print(f"a program ran in {time.monotonic() - started:.1f} s", flush=True)
 
 

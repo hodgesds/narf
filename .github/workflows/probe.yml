@@ -7,9 +7,14 @@ permissions:
   contents: read
   actions: read
 jobs:
-  native:
+  probe:
+    name: ${{ matrix.v }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [smoke, native]
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -19,15 +24,19 @@ jobs:
           gh run download 52401828059 --name demo-parts --dir p &
           (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio qemu-system-x86 busybox-static >/dev/null 2>&1) &
           wait
-          b=p/demo-busybox/busybox; chmod +x $b packaging/qemu-wasm/init.sh
-          sed -i 's|shutil.copyfile(HERE / "init.sh"|shutil.copy(HERE / "init.sh"|' packaging/qemu-wasm/build.py
-          python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox $b --qemu p/demo-qemu --output site
+          b=p/demo-busybox/busybox; chmod +x $b
+          [ ${{ matrix.v }} = smoke ] || sed -i 's|^    shutil.copyfile(HERE / "init.sh"|    [(root / "bin" / n).symlink_to("busybox") for n in ("uname", "cat", "ls")]\n&|' packaging/qemu-wasm/build.py
+          for s in 1 2; do
+            python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox $b --qemu p/demo-qemu --output site$s; b=/bin/busybox
+          done
+          if [ ${{ matrix.v }} = smoke ]; then
+            pip install -q playwright; python3 -m playwright install --with-deps chromium >/dev/null
+            for s in 1 2 1; do timeout 300 python3 packaging/qemu-wasm/smoke.py --timeout 120 site$s 2>&1 | grep -v "GET /\|console:" || true; done
+            exit
+          fi
           objcopy --strip-all k/narf-frame k/narf-frame.stripped
           gcc -O2 -shared -fPIC -o /tmp/slow.so demo-probe/slow.c
-          timeout 150 python3 demo-probe/native.py 1 1 trace || true
-          python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --qemu p/demo-qemu --output site2
-          mv site site1; mv site2 site
-          timeout 150 python3 demo-probe/native.py 1 1 trace || true
-          mv site site2; mv site1 site
+          for s in 1 2; do ln -sfn site$s site; timeout 150 python3 demo-probe/native.py 1 1 trace || true; done
+          ln -sfn site1 site
           timeout 150 python3 demo-probe/native.py 1 40 || true
           timeout 200 python3 demo-probe/native.py 512 8 || true
