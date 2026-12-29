@@ -5509,13 +5509,32 @@ mod tests {
             arena_test_teardown();
             return TestResult::Fail("the fault did not install the arena's own frame");
         }
-        // What userspace reads through that mapping is what the kernel wrote.
-        // SAFETY: the frame is one the arena owns and holds for its whole life;
-        // `kernel_ptr` is the direct-map view of it.
-        let seen = unsafe { region.phys[1].kernel_ptr::<u64>().read_volatile() };
-        if seen != 0xFEED_FACE_0000_0001 {
+        // What userspace reads through that mapping is what the kernel wrote. A
+        // debugger and a core dump read it as here (`process_vm_readv`,
+        // `get_dump_page`): through the kernel's own alias of the frame, which has
+        // the protection key of the BPF domain.
+        let remote = |page: u64| -> Option<u64> {
+            let mut bytes = [0u8; 8];
+            let access = narf_memory::RemoteAccess {
+                write: false,
+                force: false,
+                expand_stack: None,
+            };
+            let buf = narf_memory::RemoteBuf::Read(&mut bytes);
+            // SAFETY: `aspace` is a live user root; paging is active.
+            let read = unsafe { aspace.access_remote(base + page * 4096, buf, access) };
+            (read == 8).then(|| u64::from_ne_bytes(bytes))
+        };
+        if remote(1) != Some(0xFEED_FACE_0000_0001) {
             arena_test_teardown();
             return TestResult::Fail("the mapping did not show the bytes written after the mmap");
+        }
+        let mut dumped = [0u8; 8];
+        if !aspace.read_dump_page(base + 4096, &mut dumped)
+            || u64::from_ne_bytes(dumped) != 0xFEED_FACE_0000_0001
+        {
+            arena_test_teardown();
+            return TestResult::Fail("a core dump does not have the bytes of the mapping");
         }
 
         // ── direction 2: userspace faults a page the arena had not backed ──
@@ -5544,8 +5563,7 @@ mod tests {
         // A freshly populated page must be zeroed — arena memory is
         // program-visible and must never carry the previous owner's bytes into
         // a userspace mapping.
-        // SAFETY: as above.
-        if unsafe { region.phys[2].kernel_ptr::<u64>().read_volatile() } != 0 {
+        if remote(2) != Some(0) {
             arena_test_teardown();
             return TestResult::Fail("a demand-populated arena page reached userspace unzeroed");
         }

@@ -127,6 +127,33 @@ fn write_needs_notify(perms: RegionPerms, phys: PhysAddr) -> bool {
     is_external_shared(perms) && !user_page_writable(perms, phys)
 }
 
+/// Run `f`, which goes through the kernel's own alias of the frame `phys`, with the right
+/// to do so. A page of a BPF arena has the protection key of the BPF domain on that alias,
+/// also while programs in user space have it mapped, and the rights of the kernel outside
+/// that domain do not include it. All other rights stay as they are, since the bytes go to
+/// or come from memory of the caller. The caller holds the lock of the regions, so that
+/// the frame keeps its key and `f` stays on this CPU.
+fn with_alias_rights<R>(phys: PhysAddr, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::pks;
+        let key = crate::pageattr::protection_key_of_page(phys).filter(|_| pks::is_active());
+        if let Some(key) = key {
+            // SAFETY: protection keys are on; `restore` below puts back what was there.
+            let saved = unsafe { pks::save() };
+            // SAFETY: as above, and a page's key is one of the 16.
+            unsafe { pks::set_rights(key, pks::DomainRights::ALLOW_ALL) };
+            let result = f();
+            // SAFETY: as above, on the same CPU.
+            unsafe { pks::restore(saved) };
+            return result;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = phys;
+    f()
+}
+
 impl AddressSpace {
     /// Linux `access_remote_vm(mm, addr, buf, len, gup_flags)`: copy between
     /// `buf` and this address space starting at `addr`. Returns the number
@@ -232,15 +259,17 @@ impl AddressSpace {
         if phys.raw() == 0 || !crate::frame::is_system_ram(phys) {
             return false;
         }
-        // SAFETY: the bytes lie within one RAM frame, which the region lock
-        // keeps, read through the direct map; `buf` is the caller's own.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            );
-        }
+        with_alias_rights(phys, || {
+            // SAFETY: the bytes lie within one RAM frame, which the region lock
+            // keeps, read through the direct map; `buf` is the caller's own.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                );
+            }
+        });
         true
     }
 
@@ -306,10 +335,12 @@ impl AddressSpace {
                                 };
                             }
                         }
-                        op(
-                            perms,
-                            PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
-                        );
+                        with_alias_rights(phys, || {
+                            op(
+                                perms,
+                                PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
+                            );
+                        });
                         PageStep::Done
                     }
                 } else {
