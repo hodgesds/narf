@@ -11921,7 +11921,16 @@ impl SocketFile {
                             } else {
                                 return SocketOpResult::Err(SockError::DestAddrReq);
                             };
-                            (*protocol, *local_addr, dest)
+                            // The port of the address is the protocol, 0 for the socket's.
+                            let named = match explicit {
+                                Some((_, port, _)) if port != 0 => u32::from(port),
+                                _ => *protocol,
+                            };
+                            let another = named != *protocol && *protocol != IPPROTO_RAW;
+                            if another || named > 255 {
+                                return SocketOpResult::Err(SockError::InvalidArg);
+                            }
+                            (named, *local_addr, dest)
                         }
                         _ => return SocketOpResult::Err(SockError::InvalidArg),
                     }

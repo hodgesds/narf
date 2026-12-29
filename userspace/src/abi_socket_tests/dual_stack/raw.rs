@@ -265,6 +265,15 @@ fn raw6_checksum_and_header() -> Result<(), &'static str> {
     if shown(fd)? != 2 || shown(icmp)? != 2 {
         return Err("IPV6_CHECKSUM does not read as what was set");
     }
+    // The port of the address names the protocol of the socket or none.
+    let other = sockaddr(At::Inet6(PEER6), EXPERIMENT as u16 + 1);
+    let same = sockaddr(At::Inet6(PEER6), EXPERIMENT as u16);
+    if send_to(fd, b"ab??cd", &other, &[]) != Some(EINVAL)
+        || send_to(fd, b"ab??cd", &same, &[]) != Some(6)
+        || one_left6()?.len() != 46
+    {
+        return Err("a send to an address with a protocol has another answer");
+    }
     // The field itself does not count.
     if send_raw(fd, b"ab??cd", At::Inet6(PEER6)) != Some(6)
         || send_raw(fd, b"abc", At::Inet6(PEER6)) != Some(EINVAL)
