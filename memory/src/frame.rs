@@ -7966,12 +7966,18 @@ fn smoke_reserve_claim_headroom_is_atomic() -> narf_kernel_test::TestResult {
     if try_reserve_claim_on(&COUNTER, || 110, 4, 100).is_some() {
         return TestResult::Fail("claims overshot the floor together");
     }
-    if try_reserve_claim_on(&COUNTER, || 110, 2, 100).is_none() {
+    // Held to the end: a claim that is not kept is given back at once.
+    let last = try_reserve_claim_on(&COUNTER, || 110, 2, 100);
+    if last.is_none() {
         return TestResult::Fail("claim exactly to the floor refused");
     }
     drop(first);
     if COUNTER.load(Ordering::Acquire) != 2 {
         return TestResult::Fail("dropping a claim did not return its headroom");
+    }
+    drop(last);
+    if COUNTER.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("the last claim left headroom behind");
     }
     TestResult::Pass
 }
