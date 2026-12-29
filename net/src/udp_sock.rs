@@ -945,14 +945,10 @@ fn udp_send_inner(
     // GSO payload is checksummed per segment by `udp_gso::segment_v4` or by
     // the device. A device that sums datagrams gets this one unsummed
     // (`udp4_hwcsum`), unless it leaves in fragments or IPsec may take it.
-    // Behind IP options the datagram is finished here: devices are told of a
-    // header of 20 bytes.
-    let plain_header = options.ip_options.is_none();
     let unsummed = !segment
         && !options.no_check_tx
-        && plain_header
         && iface.offloads.tx_udp_checksum
-        && ip_total <= mtu as usize
+        && ip_total + optlen <= mtu as usize
         && !crate::xfrm::active();
     if !segment && !options.no_check_tx && !unsummed {
         let cs = crate::pkt_tcp::ipv4_pseudo_checksum_proto(
@@ -988,8 +984,8 @@ fn udp_send_inner(
         };
     }
     // A datagram that the device cuts itself goes to it whole.
-    let whole = options.inner.is_some()
-        || (segment && plain_header && frame_len <= iface.offloads.max_uso_bytes as usize);
+    let longest = iface.offloads.max_uso_bytes as usize;
+    let whole = options.inner.is_some() || (segment && frame.len() <= longest);
     let mut meta = crate::TxMeta::plain();
     if whole || unsummed {
         meta = crate::TxMeta {
@@ -1011,7 +1007,9 @@ fn udp_send_inner(
     }
     // `udp_set_csum` of a tunnel, too.
     if (whole || unsummed) && !options.no_check_tx {
-        // With the addresses that the hooks may have changed.
+        // With the addresses that the hooks may have changed, and behind the
+        // options of the IP header.
+        let udp_off = udp_off + optlen;
         let (mut src, mut dst) = ([0u8; 4], [0u8; 4]);
         src.copy_from_slice(&frame[ETH_HDR_LEN + 12..ETH_HDR_LEN + 16]);
         dst.copy_from_slice(&frame[ETH_HDR_LEN + 16..ETH_HDR_LEN + 20]);

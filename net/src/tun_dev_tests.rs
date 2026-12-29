@@ -9,10 +9,13 @@
 //! messages, sysfs and ethtool; and the long packets that this machine's own
 //! sockets and tunnels give a reader that can take them.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+use crate::gso::{headers_of, segment, Offload};
 use crate::iface::dev_change_carrier;
+use crate::ip_options::IpOptions;
+use crate::ipv6::tx_headers::TxHeaders;
 use crate::netlink_route::link_ops::{self, LinkReq};
 use crate::netlink_route::{self as rt, IFLA_CARRIER};
 use crate::pkt::{ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_TCP, IP_PROTO_UDP};
@@ -156,59 +159,87 @@ fn on_a_network(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+const FROM6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x94, 1];
+const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+/// What the reader of `file` gets of a datagram of `len` bytes over IPv4 that a
+/// socket of this machine sends with `options`.
+fn sent4(file: u64, len: usize, options: &UdpOptions) -> Result<Vec<Vec<u8>>, &'static str> {
+    let _ = read_all(file);
+    let peer = SocketAddrV4::new(PEER, DPORT);
+    match udp_send_from(0, SPORT, peer, &payload(len), options, None) {
+        Ok(sent) if sent == len => Ok(ours(file, false)),
+        _ => Err("a datagram was not sent"),
+    }
+}
+
+/// The same over IPv6, to `to` on the device `index`.
+fn sent6(
+    (file, index): (u64, u32),
+    len: usize,
+    gso_size: u16,
+    to: [u8; 16],
+    headers: &TxHeaders,
+) -> Result<Vec<Vec<u8>>, &'static str> {
+    let _ = read_all(file);
+    let options = crate::ipv6_stack::Udp6TxOpts {
+        gso_size,
+        ..Default::default()
+    };
+    let sent = crate::ipv6_stack::send_udp_tstamped(
+        0,
+        Some(FROM6),
+        SPORT,
+        to,
+        DPORT,
+        &payload(len),
+        index,
+        1,
+        0,
+        None,
+        2, // IPV6_PMTUDISC_DO
+        false,
+        headers,
+        options,
+        None,
+    );
+    match sent {
+        Ok(sent) if sent == len => Ok(ours(file, true)),
+        _ => Err("a datagram was not sent"),
+    }
+}
+
+/// The datagrams to [`DPORT`] that wait for the file. The stack may say something
+/// of its own there.
+fn ours(file: u64, v6: bool) -> Vec<Vec<u8>> {
+    let ours = |p: &Vec<u8>| {
+        let frame = &p[HDR_LEN..];
+        headers_of(frame).is_some_and(|at| {
+            at.v6 == v6 && frame.get(at.l4 + 2..at.l4 + 4) == Some(&DPORT.to_be_bytes()[..])
+        })
+    };
+    read_all(file).into_iter().filter(ours).collect()
+}
+
 /// `udp_send_skb` and `udp_v6_send_skb`: with `UDP_SEGMENT` the packet leaves
 /// whole by a device that cuts it, and any datagram without its checksum by one
 /// that sums it.
 fn smoke_tun_local_datagrams() -> TestResult {
     const NAME: &str = "tundevu1";
-    const FROM6: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x94, 1];
-    const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     with(&[NAME], || {
         let file = attach(NAME, TAP)?;
         on_a_network(NAME)?;
         let index = iface::ifindex_of(NAME).ok_or("no device")?;
-        let send = |v6: bool, len: usize, gso_size: u16| -> Result<Vec<Vec<u8>>, &'static str> {
-            let _ = read_all(file);
-            let sent = if v6 {
-                let options = crate::ipv6_stack::Udp6TxOpts {
-                    gso_size,
-                    ..Default::default()
-                };
-                let data = payload(len);
-                crate::ipv6_stack::send_udp(
-                    0,
-                    Some(FROM6),
-                    SPORT,
-                    ALL_NODES,
-                    DPORT,
-                    &data,
-                    index,
-                    1,
-                    0,
-                    None,
-                    2, // IPV6_PMTUDISC_DO
-                    false,
-                    options,
-                )
-                .ok()
-            } else {
-                let options = UdpOptions {
-                    gso_size,
-                    ..UdpOptions::default()
-                };
-                let peer = SocketAddrV4::new(PEER, DPORT);
-                udp_send_from(0, SPORT, peer, &payload(len), &options, None).ok()
-            };
-            if sent != Some(len) {
-                return Err("a datagram was not sent");
+        let send = |v6: bool, len: usize, gso_size: u16| {
+            if v6 {
+                let none = TxHeaders::default();
+                return sent6((file, index), len, gso_size, ALL_NODES, &none);
             }
-            // The stack may say something of its own there.
-            let ours = |p: &Vec<u8>| {
-                let l4 = HDR_LEN + ETH_HDR_LEN + if v6 { 40 } else { 20 };
-                let is_v6 = p[HDR_LEN + 12..HDR_LEN + 14] == ETHERTYPE_IPV6.to_be_bytes();
-                is_v6 == v6 && p.get(l4 + 2..l4 + 4) == Some(&DPORT.to_be_bytes()[..])
+            let options = UdpOptions {
+                gso_size,
+                ..UdpOptions::default()
             };
-            Ok(read_all(file).into_iter().filter(ours).collect())
+            sent4(file, len, &options)
         };
         for v6 in [false, true] {
             tun_set_offload(file, 0).map_err(|_| "TUNSETOFFLOAD")?;
@@ -232,6 +263,79 @@ fn smoke_tun_local_datagrams() -> TestResult {
     })
 }
 kernel_test_in!("net/tun", smoke_tun_local_datagrams);
+
+/// The same behind the options of an IPv4 header and behind IPv6 extension
+/// headers. A datagram behind the latter has its checksum unless it is to be cut
+/// (`__ip6_append_data`). With a routing header the checksum is about the last
+/// node and not about the one in the header (RFC 8200, 8.1).
+fn smoke_tun_local_datagrams_behind_headers() -> TestResult {
+    const NAME: &str = "tundevu2";
+    const LAST: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x94, 2];
+    const NOT_LEFT: &str = "a reader with offloads was not left the work behind other headers";
+    with(&[NAME], || {
+        let file = attach(NAME, TAP)?;
+        on_a_network(NAME)?;
+        let device = (file, iface::ifindex_of(NAME).ok_or("no device")?);
+        let all = TUN_F_CSUM | USO;
+        tun_set_offload(file, all).map_err(|_| "TUNSETOFFLOAD")?;
+        // Four times IPOPT_NOOP.
+        let four = IpOptions::compile(&[1; 4], true, |_| true).ok_or("no options")?;
+        let mut options = UdpOptions {
+            ip_options: Some((Arc::new(four), PEER)),
+            ..UdpOptions::default()
+        };
+        for (len, gso_size, gso_type) in [(2500, 1000, GSO_UDP_L4), (100, 0, 0)] {
+            options.gso_size = gso_size;
+            match sent4(file, len, &options)?.as_slice() {
+                [got] if left_whole(got, gso_type, gso_size, len) => {}
+                _ => return Err(NOT_LEFT),
+            }
+        }
+        // Destination options with four bytes of padding.
+        let padding = TxHeaders {
+            dst1: vec![0, 0, 1, 4, 0, 0, 0, 0],
+            ..TxHeaders::default()
+        };
+        match sent6(device, 2500, 1000, ALL_NODES, &padding)?.as_slice() {
+            [got] if left_whole(got, GSO_UDP_L4, 1000, 2500) => {}
+            _ => return Err(NOT_LEFT),
+        }
+        let short = sent6(device, 100, 0, ALL_NODES, &padding)?;
+        if short.iter().any(|p| p[..HDR_LEN] != [0; HDR_LEN])
+            || !whole(short.iter().map(|p| &p[HDR_LEN..]), 1, 100)
+        {
+            return Err("a datagram behind extension headers left without its checksum");
+        }
+        // Type 2, with one node to visit: the packet goes to the one in the header.
+        let route = TxHeaders {
+            routing: [&[0u8, 2, 2, 1, 0, 0, 0, 0][..], &ALL_NODES].concat(),
+            ..TxHeaders::default()
+        };
+        let long = sent6(device, 2500, 1000, LAST, &route)?;
+        let [long] = long.as_slice() else {
+            return Err("a long datagram with a routing header did not leave whole");
+        };
+        let long = &long[HDR_LEN..];
+        let meta = TxMeta {
+            csum_l4: Some(L4CsumKind::Udp),
+            ..TxMeta::with_tso(1000)
+        };
+        let left = Offload::of_tx(long, &meta).map_err(|()| "not a datagram")?;
+        let left = left.gso.ok_or("nothing to cut")?;
+        let mut cut = Vec::new();
+        segment(long, ETH_HDR_LEN, ETHERTYPE_IPV6, &left, &mut |piece| {
+            cut.push(piece);
+        })
+        .ok_or("the datagram was not cut")?;
+        tun_set_offload(file, 0).map_err(|_| "TUNSETOFFLOAD")?;
+        let pieces = sent6(device, 2500, 1000, LAST, &route)?;
+        if cut.len() != 3 || !pieces.iter().map(|p| &p[HDR_LEN..]).eq(cut.iter()) {
+            return Err("a device cuts a datagram with a routing header into others");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/tun", smoke_tun_local_datagrams_behind_headers);
 
 /// `NETIF_F_GSO_SOFTWARE` of a VXLAN device: a long packet goes into the tunnel
 /// whole if the device below can cut it there, and in segments if not.

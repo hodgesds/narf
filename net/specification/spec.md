@@ -979,8 +979,9 @@ where the headers of a packet inside a UDP tunnel are (`SKB_GSO_UDP_TUNNEL`), an
 `TxMeta::csum_valid` says of a forwarded frame that its checksum was found right.
 TCP sends long frames by `max_tso_bytes` over IPv4 and by `max_tso6_bytes` over
 IPv6. A `UDP_SEGMENT` datagram that fits `max_uso_bytes` goes to the device whole,
-and any datagram without its checksum by `tx_udp_checksum`, unless IPsec is in use
-or it leaves in fragments. A bridge, a router, a VLAN, bonding, macvlan or VXLAN
+and any datagram without its checksum by `tx_udp_checksum`, unless IPsec is in use,
+it leaves in fragments, or it is a short one behind IPv6 extension headers. Both may
+have IP options or extension headers before them. A bridge, a router, a VLAN, bonding, macvlan or VXLAN
 device that hands a frame to a device that cannot do what it asks for has it done
 before (`vlan::sw_fallback`, `validate_xmit_skb`). ethtool shows and switches
 these as `tx-tcp-segmentation`, `tx-tcp6-segmentation` (one switch unless

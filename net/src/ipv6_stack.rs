@@ -1243,13 +1243,14 @@ pub fn send_udp_tstamped(
         false
     };
     // `udp6_hwcsum`: the device cuts the datagram and sums each piece, or sums
-    // it. IPsec has to have it finished, and extension headers too
-    // (`__ip6_append_data` leaves the sum open only behind a plain header).
-    let ip_len = IPV6_HDR_LEN + 8 + payload.len();
-    let ready = crate::xfrm::active() || !headers.is_empty();
+    // it. IPsec has to have it finished. Behind extension headers it is summed
+    // here, unless it is to be cut (`__ip6_append_data`).
+    let ip_len = IPV6_HDR_LEN + headers.len() + 8 + payload.len();
+    let ready = crate::xfrm::active();
     let whole = segment && !ready && ETH_HDR_LEN + ip_len <= iface.offloads.max_uso_bytes as usize;
     let unsummed = !segment
         && !ready
+        && headers.is_empty()
         && !tx.no_check6_tx
         && iface.offloads.tx_udp_checksum
         && ip_len <= path_mtu as usize;
@@ -1279,7 +1280,7 @@ pub fn send_udp_tstamped(
                 ..crate::TxMeta::with_csum(crate::L4CsumKind::Udp)
             };
             let len = udp.len() as u32;
-            let seed = crate::pkt_ipv6::pseudo_seed(source, destination, NEXT_HEADER_UDP, len);
+            let seed = crate::pkt_ipv6::pseudo_seed(source, last, NEXT_HEADER_UDP, len);
             udp[6..8].copy_from_slice(&seed.to_be_bytes());
         }
         udps.push(udp);

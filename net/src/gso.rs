@@ -458,15 +458,35 @@ pub(crate) fn complete_checksum(packet: &mut [u8], csum: PartialCsum) {
     packet[field..field + 2].copy_from_slice(&sum.to_be_bytes());
 }
 
+/// The destination that the checksum of an IPv6 packet has: with a routing header
+/// that names nodes still to visit, the last of them (RFC 8200, 8.1). It is the first
+/// address of a header of type 2, which has no other, and of type 4.
+fn final_destination(packet: &[u8], at: &Headers) -> [u8; 16] {
+    let mut destination = [0u8; 16];
+    destination.copy_from_slice(&packet[at.l3 + 24..at.l3 + 40]);
+    let (mut proto, mut ext) = (packet[at.l3 + 6], at.l3 + IPV6_HDR_LEN);
+    while ext < at.l4 {
+        let address = packet.get(ext + 8..ext + 24).filter(|_| ext + 24 <= at.l4);
+        if proto == NEXTHDR_ROUTING && matches!(packet[ext + 2], 2 | 4) && packet[ext + 3] != 0 {
+            if let Some(address) = address {
+                destination.copy_from_slice(address);
+            }
+        }
+        proto = packet[ext];
+        ext += (usize::from(packet[ext + 1]) + 1) * 8;
+    }
+    destination
+}
+
 /// Compute the whole checksum of the TCP or UDP header at `at.l4`.
 fn write_l4_checksum(packet: &mut [u8], at: &Headers) {
     let udp = at.proto == IP_PROTO_UDP;
     let field = at.l4 + if udp { UDP_CSUM } else { TCP_CSUM };
     packet[field..field + 2].fill(0);
     let sum = if at.v6 {
-        let (mut src, mut dst) = ([0u8; 16], [0u8; 16]);
+        let mut src = [0u8; 16];
         src.copy_from_slice(&packet[at.l3 + 8..at.l3 + 24]);
-        dst.copy_from_slice(&packet[at.l3 + 24..at.l3 + 40]);
+        let dst = final_destination(packet, at);
         crate::pkt_ipv6::pseudo_checksum(src, dst, at.proto, &packet[at.l4..])
     } else {
         let (mut src, mut dst) = ([0u8; 4], [0u8; 4]);
