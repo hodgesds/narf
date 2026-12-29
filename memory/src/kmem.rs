@@ -232,6 +232,16 @@ mod charged {
         STOCKS[..cpus].iter().map(|stock| &stock.0)
     }
 
+    /// The process whose cgroup is charged now. An interrupt makes nothing for the task that
+    /// it comes in on (`in_task` in `current_obj_cgroup`).
+    fn charged_pid() -> Option<u64> {
+        if narf_lib::context::in_irq() {
+            None
+        } else {
+            current_charge_pid()
+        }
+    }
+
     /// `drain_obj_stock_slot`: what a CPU kept in `slot` goes to `memory.stat`, and then
     /// back to the cgroup. With no stock locked.
     fn settle(ops: &MemcgOps, slot: Slot) {
@@ -420,7 +430,7 @@ mod charged {
     /// `try_charge` with `GFP_KERNEL`, for [`KernelCharge::waiting`]. `Some(0)`: nobody is to
     /// be charged.
     fn charge_or_wait(item: KernelItem, node: usize, size: u64) -> Option<u32> {
-        let (Some(ops), Some(pid)) = (memcg::installed(), current_charge_pid()) else {
+        let (Some(ops), Some(pid)) = (memcg::installed(), charged_pid()) else {
             return Some(0);
         };
         if let Some(id) = from_stock(pid, item, node, size) {
@@ -474,7 +484,7 @@ mod charged {
     /// lock held.
     #[must_use]
     pub fn charge_first(size: u64) -> bool {
-        let (Some(ops), Some(pid)) = (memcg::installed(), current_charge_pid()) else {
+        let (Some(ops), Some(pid)) = (memcg::installed(), charged_pid()) else {
             return true;
         };
         let size = size.clamp(1, BATCH_BYTES.into());
@@ -539,7 +549,7 @@ mod charged {
         /// [`Self::current`] for memory that is `item`.
         #[must_use]
         pub fn of(item: KernelItem, bytes: u64) -> Option<Self> {
-            let (Some(ops), Some(pid)) = (memcg::installed(), current_charge_pid()) else {
+            let (Some(ops), Some(pid)) = (memcg::installed(), charged_pid()) else {
                 return Some(Self::NONE);
             };
             let node = local_node();
@@ -598,7 +608,7 @@ mod charged {
         /// calls [`charge_first`] before that.
         #[must_use]
         pub fn anyway(item: KernelItem, bytes: u64) -> Self {
-            let (Some(ops), Some(pid)) = (memcg::installed(), current_charge_pid()) else {
+            let (Some(ops), Some(pid)) = (memcg::installed(), charged_pid()) else {
                 return Self::NONE;
             };
             let node = local_node();
@@ -669,7 +679,7 @@ mod charged {
     /// ticket is what the fault waits for before it tries again. For any other the charge is
     /// made, and [`make_up_for_tables`] waits for room.
     pub(crate) fn charge_table(phys: PhysAddr, refusable: bool) -> Result<(), ReclaimTicket> {
-        let (Some(ops), Some(pid)) = (memcg::installed(), current_charge_pid()) else {
+        let (Some(ops), Some(pid)) = (memcg::installed(), charged_pid()) else {
             return Ok(());
         };
         let own = cgroup_of(ops, pid);

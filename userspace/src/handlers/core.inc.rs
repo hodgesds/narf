@@ -25956,6 +25956,8 @@ struct ShmSegment {
     removed: bool,
     /// The pages it holds of `vm_committed_as`. A copy of this record holds none.
     _commit: narf_memory::commit::Committed,
+    /// `newseg`: the memory cgroup of the task that made it pays for this record.
+    _memory: alloc::sync::Arc<narf_memory::KernelCharge>,
 }
 
 #[derive(Clone)]
@@ -27152,6 +27154,7 @@ mod shm_mremap_registry_tests {
                     locked: false,
                     removed: false,
                     _commit: narf_memory::commit::Committed::new(),
+                    _memory: Default::default(),
                 },
             );
     }

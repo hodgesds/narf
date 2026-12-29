@@ -18,6 +18,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_memory::kmem::{KernelCharge, KernelItem};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -126,6 +127,8 @@ pub enum MqueueError {
     MessageTooLarge,
     WouldBlock,
     Busy,
+    /// No room below the `memory.max` of the caller's cgroup.
+    NoMemory,
 }
 
 /// Creation and open-file-description inputs for [`open`].
@@ -175,6 +178,8 @@ pub struct MqueueNotification {
 struct Message {
     priority: u32,
     bytes: TcbVec<u8>,
+    /// `load_msg`: the memory cgroup of the task that sent it.
+    _memory: KernelCharge,
 }
 
 #[derive(Debug)]
@@ -204,6 +209,8 @@ struct Queue {
     /// publishes and `notify`s POLL_OUT. `notify` fires the wait-queue
     /// unconditionally so an EPOLLET consumer re-fires even at the same level.
     readiness: narf_lib::readiness::Readiness,
+    /// `mqueue_inode_cachep`: the memory cgroup of the task that made it.
+    _memory: KernelCharge,
 }
 
 impl Queue {
@@ -223,6 +230,7 @@ impl Queue {
             // A fresh queue is empty: has room (writable), no message (not
             // readable).
             readiness: narf_lib::readiness::Readiness::new(POLL_OUT),
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
         }
     }
 
@@ -656,6 +664,9 @@ pub fn send(
     if bytes.len() > file.queue.msgsize as usize {
         return Err(MqueueError::MessageTooLarge);
     }
+    let size = (size_of::<Message>() + bytes.len()) as u64;
+    let memory =
+        KernelCharge::waiting(KernelItem::SlabUnreclaimable, size).ok_or(MqueueError::NoMemory)?;
     let mut state = file.queue.state.lock();
     if state.messages.len() >= file.queue.maxmsg as usize {
         return Err(MqueueError::WouldBlock);
@@ -665,6 +676,7 @@ pub fn send(
     state.messages.push(Message {
         priority,
         bytes: bytes.into_iter().collect(),
+        _memory: memory,
     });
     let notification = if was_empty {
         state.notification.take()

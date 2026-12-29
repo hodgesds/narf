@@ -554,7 +554,10 @@ fn add_watch(number: u32, path: u64, arg: u32) -> Result<i32, i64> {
             mark::recalculate(&object);
             return Ok(mark.wd);
         }
-        // `inotify_new_watch`: the user may have no more, in any instance.
+        // `inotify_new_watch`: its memory first. The user may have no more, in any instance.
+        if !narf_memory::kmem::charge_first(Mark::BYTES) {
+            return Err(ENOMEM);
+        }
         let held = instance.held.another(Held::InotifyWatches).ok_or(ENOSPC)?;
         let wd = instance.take_descriptor().ok_or(ENOSPC)?;
         let mark = Arc::new(Mark {
@@ -572,6 +575,7 @@ fn add_watch(number: u32, path: u64, arg: u32) -> Result<i32, i64> {
             hold: IrqSafeSpinLock::new(target.hold()),
             _held: Some(held),
             attached: AtomicBool::new(true),
+            _memory: narf_memory::KernelCharge::current_anyway(Mark::BYTES),
         });
         let watch = Arc::downgrade(&mark);
         instance.descriptors.lock().marks.insert(wd, watch);

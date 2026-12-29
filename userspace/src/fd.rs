@@ -785,7 +785,7 @@ pub struct FdTable {
     record_locks: bool,
     /// `files_struct` and `alloc_fdtable`: a memory cgroup is charged for a shared table
     /// of the size [`Self::max_fds`], that of the task that made it as large.
-    memory: narf_memory::KernelCharge,
+    _memory: narf_memory::KernelCharge,
 }
 
 /// A file taken out of a descriptor table, with the reference on its open file
@@ -835,7 +835,7 @@ impl FdTable {
             read_view: None,
             owner_id: 0,
             record_locks: false,
-            memory: narf_memory::KernelCharge::NONE,
+            _memory: narf_memory::KernelCharge::NONE,
         }
     }
 
@@ -844,7 +844,7 @@ impl FdTable {
     fn charge_extent(&mut self) {
         let slot = size_of::<Option<FdEntry>>() + size_of::<Option<Description>>();
         let bytes = size_of::<SharedTable>() + self.max_fds * slot;
-        self.memory = narf_memory::KernelCharge::current_anyway(bytes as u64);
+        self._memory = narf_memory::KernelCharge::current_anyway(bytes as u64);
     }
 
     /// Who owns the POSIX record locks taken through this table. `taking` says

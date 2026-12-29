@@ -3491,7 +3491,7 @@ pub struct KernelTask {
     stack: KernelStack,
     /// Who is charged for the stack and for this, until the task is gone
     /// (`exit_task_stack_account`).
-    stack_memory: [KernelCharge; 2],
+    _stack_memory: [KernelCharge; 2],
     /// Set only on the RCU-confirmed-dead reclaim path
     /// (`StackfulAdapter::drop`). When set, `Drop` returns `stack` to the
     /// per-CPU stack cache for reuse; when clear (a `KernelTask` freed by any
@@ -3843,7 +3843,7 @@ impl KernelTask {
             callback: crate::callback_state::CallbackState::new(),
             future: crate::tcb::ArenaFuture::new(future),
             stack,
-            stack_memory: [KernelCharge::NONE; 2],
+            _stack_memory: [KernelCharge::NONE; 2],
             // Default: free the stack to the buddy on drop. Set true only on
             // the RCU reclaim path, which is the sole point the stack is
             // provably unreferenced and thus safe to recycle.
@@ -6968,7 +6968,7 @@ impl StackfulAdapter {
         let mut adapter = match stack {
             Some(UserStack { stack, memory }) => {
                 let mut task = KernelTask::on_stack(future, stack);
-                task.stack_memory = memory;
+                task._stack_memory = memory;
                 Self::configured(task, opts)
             }
             None => Self::with_options(future, opts),

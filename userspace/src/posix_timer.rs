@@ -356,6 +356,8 @@ struct PosixTimer {
     /// Its signal has room for as long as the timer exists
     /// (`posixtimer_init_sigqueue`).
     _signal_charge: crate::ucounts::Charge,
+    /// `posix_timers_cache`: the memory cgroup of the task that made it.
+    _memory: narf_memory::KernelCharge,
 }
 
 impl PosixTimer {
@@ -1482,6 +1484,7 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         overrun: 0,
         overrun_last: 0,
         _signal_charge: signal_charge,
+        _memory: narf_memory::KernelCharge::current_anyway(size_of::<PosixTimer>() as u64),
     };
     with_timers(|timers| timers.insert(owner, id, timer));
     ctx.set_return(SyscallReturn::ok(0));

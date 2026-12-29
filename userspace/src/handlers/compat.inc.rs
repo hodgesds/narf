@@ -10101,6 +10101,14 @@ struct QueueEntry {
     /// The user had no room for the siginfo. This stands for it until there is
     /// one to take with the signal.
     lost: bool,
+    /// `sigqueue_cachep`: the memory cgroup of the task that sent it, past its limit if
+    /// need be, since the signal is sent with locks held (`GFP_ATOMIC`).
+    _memory: narf_memory::KernelCharge,
+}
+
+/// What a memory cgroup is charged for a queued signal.
+fn queued_signal_memory() -> narf_memory::KernelCharge {
+    narf_memory::KernelCharge::current_anyway(size_of::<QueueEntry>() as u64)
 }
 
 type SigqueueMap = BTreeMap<(u64, u32), alloc::collections::VecDeque<QueueEntry>>;
@@ -10321,6 +10329,7 @@ impl PendingQueue {
                     info,
                     _charge: charge,
                     lost: false,
+                    _memory: queued_signal_memory(),
                 });
             } else if !standard && !from_kernel && info.code != SI_USER {
                 return Sent::Full;
@@ -10330,6 +10339,7 @@ impl PendingQueue {
                     info: QueuedSiginfo::generic(SI_USER, 0, 0),
                     _charge: None,
                     lost: true,
+                    _memory: queued_signal_memory(),
                 });
             }
         }

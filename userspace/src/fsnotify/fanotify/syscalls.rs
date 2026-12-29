@@ -563,6 +563,9 @@ fn add(
     } else {
         Some(listener.held.another(Held::FanotifyMarks).ok_or(ENOSPC)?)
     };
+    if !narf_memory::kmem::charge_first(Mark::BYTES) {
+        return Err(ENOMEM);
+    }
     if listener.flags & init::FID_BITS != 0 {
         check_fsid(group, fsid)?;
     }
@@ -595,6 +598,7 @@ fn add(
         hold: IrqSafeSpinLock::new(if holds { target.hold() } else { None }),
         _held: held,
         attached: AtomicBool::new(true),
+        _memory: narf_memory::KernelCharge::current_anyway(Mark::BYTES),
     });
     mark::attach(&mark);
     if matches!(on.object, Object::Inode(_)) {

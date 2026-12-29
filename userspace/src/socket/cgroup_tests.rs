@@ -903,6 +903,73 @@ kernel_test_in!(
     smoke_memcg_mappings_are_charged_to_their_maker
 );
 
+/// What `make` makes is charged to the cgroup of the task, `least` bytes or more, until
+/// `unmake` has taken it away, which no task of the cgroup does.
+fn object_is_charged<T>(
+    least: usize,
+    make: impl FnOnce() -> Result<T, &'static str>,
+    unmake: impl FnOnce(T) -> bool,
+) -> Result<(), &'static str> {
+    let before = stat("slab_unreclaimable")?;
+    let object = as_member(make)?;
+    let held = stat("slab_unreclaimable")?;
+    check(unmake(object), "could not take the object away")?;
+    check(
+        held >= before + least,
+        "an object is not charged to the cgroup of its maker",
+    )?;
+    check(
+        stat("slab_unreclaimable")? == before,
+        "an object that is gone is still charged",
+    )
+}
+
+fn ipc_objects() -> Result<(), &'static str> {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const LEN: usize = 1000;
+    let made = |answer: Option<i64>| {
+        answer
+            .filter(|id| *id >= 0)
+            .map(|id| id as u64)
+            .ok_or("could not make the object")
+    };
+    let semaphores = || made(call(Syscall::Semget.raw(), a2(0, 20, IPC_CREAT | 0o600)));
+    let queue = || made(call(Syscall::Msgget.raw(), a1(0, IPC_CREAT | 0o600)));
+    object_is_charged(20 * 4, semaphores, |id| {
+        call(Syscall::Semctl.raw(), a3(id, 0, IPC_RMID, 0)) == Some(0)
+    })?;
+    object_is_charged(1, queue, |id| {
+        call(Syscall::Msgctl.raw(), a2(id, IPC_RMID, 0)) == Some(0)
+    })?;
+    // The message belongs to its sender, and goes with the queue.
+    let id = queue()?;
+    let mut message = vec![0u8; 8 + LEN];
+    message[0] = 1;
+    let sent = object_is_charged(
+        LEN,
+        || {
+            let args = a3(id, message.as_ptr() as u64, LEN as u64, 0);
+            made(call(Syscall::Msgsnd.raw(), args))
+        },
+        |_| call(Syscall::Msgctl.raw(), a2(id, IPC_RMID, 0)) == Some(0),
+    );
+    sent.map_err(|_| "a message is not charged to the cgroup of its sender")?;
+    object_is_charged(
+        1,
+        || Ok(crate::pipe::pipe_pair()),
+        |pipe| {
+            drop(pipe);
+            true
+        },
+    )
+}
+
+fn smoke_memcg_ipc_is_charged_to_its_maker() -> TestResult {
+    in_test_group(ipc_objects)
+}
+kernel_test_in!("userspace/socket", smoke_memcg_ipc_is_charged_to_its_maker);
+
 /// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task
 /// current for a charge.
 fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {
