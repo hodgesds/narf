@@ -73,6 +73,7 @@ pub fn mark_accessed(phys: PhysAddr, pages: usize) {
         if (before ^ after) & ACTIVE != 0 {
             count_word(phys, after, pages as i64);
             count_event(VmEvent::Pgactivate, pages as u64);
+            crate::memcg::count_event_at(phys, VmEvent::Pgactivate, pages as u64);
             crate::workingset::age(crate::frame::node_for_phys(phys.raw()), pages);
         }
     }
@@ -131,11 +132,13 @@ pub fn passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool {
         return true;
     }
     count_node_event(node, VmEvent::Pgrefill, pages as u64);
+    crate::memcg::count_event_at(phys, VmEvent::Pgrefill, pages as u64);
     let rest =
         |word: u32| (word & ACTIVE != 0).then_some((word & !(ACTIVE | REFERENCED)) | WORKINGSET);
     if let Some((before, _)) = cow::change_frame_word(phys, rest) {
         count_word(phys, before, -(pages as i64));
         count_event(VmEvent::Pgdeactivate, pages as u64);
+        crate::memcg::count_event_at(phys, VmEvent::Pgdeactivate, pages as u64);
     }
     true
 }

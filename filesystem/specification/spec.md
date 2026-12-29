@@ -2242,7 +2242,12 @@ the inode numbers of the directory and the file, and the file's name) once for a
 mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released. `pids.events` and
 `pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
-(`pids_event`); the first one from a cgroup is logged. The watchers of a file are told
+(`pids_event`); the first one from a cgroup is logged. So do `memory.events` and
+`memory.swap.events` of a cgroup and of those above it, and its `memory.events.local`
+(`__memcg_memory_event`), `hugetlb.*.events` and `.events.local` of a page that a limit
+refused (`hugetlb_event`), and `cpuset.cpus.partition` when it is another than before
+(`notify_partition_change`). An event of a memory cgroup happens where a page is charged,
+under any lock, so a worker tells of it (`cgroupfs/memory_notify.rs`). The watchers of a file are told
 at most 100 times per second: changes within 10 ms of the last time are told together
 when these are over (`cgroup_file_notify`, `cgroupfs/notify.rs`).
 `cgroup.stat` has, for each controller, in how many cgroups from this one down it is on
@@ -2524,7 +2529,10 @@ a cgroup and those below it (`MemcgOps::count_active`). `pgactivate`, `pgdeactiv
 `pgrefill` count that (`memory/src/active.rs`). A page that comes back soon after reclaim
 took it is active at once: `workingset_refault_*`, `workingset_activate_*` and
 `workingset_restore_*` (`memory/src/workingset.rs`). `workingset_nodes` and
-`workingset_nodereclaim` are 0: there are no tree nodes for such pages.
+`workingset_nodereclaim` are 0: there are no tree nodes for such pages. `memory.stat`
+counts all these events for a cgroup and those below it, with `pswpin` and `pswpout`, in
+the order of `memory_stats[]` and `memcg_vm_event_stat[]`, and `memory.numa_stat` those
+that `enum node_stat_item` has (`MemcgOps::count_event`).
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
 Reclaimable slab is what the caches in the kernel heap could give back.

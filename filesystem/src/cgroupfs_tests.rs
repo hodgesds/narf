@@ -4927,6 +4927,18 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             LISTS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
         };
         let lists_base = [lists(&child), lists(parent)];
+        const EVENTS: [&str; 4] = [
+            "pgactivate",
+            "pgdeactivate",
+            "pgrefill",
+            "workingset_refault_file",
+        ];
+        let events = |cg: &Arc<dyn DirOps>| {
+            let stat = read_attr(cg, "memory.stat").unwrap_or_default();
+            EVENTS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
+        };
+        narf_memory::workingset::init();
+        let events_base = [events(&child), events(parent)];
         let (Some(child_base), Some(parent_base)) = (snapshot(&child), snapshot(parent)) else {
             cleanup();
             return TestResult::Fail("memory.stat lacks anon/file/shmem/inactive_file");
@@ -4973,6 +4985,13 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
                 }
             }
             let used = [lists(&child), lists(parent)];
+            // So does what happens to a page: one becomes inactive in a pass for a cgroup,
+            // and one is read again after reclaim took it.
+            narf_memory::active::passes_over(1, anon[0].start_address(), 1);
+            let file = narf_memory::workingset::File::new(u64::from(u32::MAX), 3, 4);
+            file.evicted(0, cache[1].start_address(), 1);
+            file.refault(0, cache[1].start_address(), 1);
+            let happened = [events(&child), events(parent)];
             let numa = read_attr(&child, "memory.numa_stat").unwrap_or_default();
             let stat = read_attr(&child, "memory.stat").unwrap_or_default();
             for frame in anon.iter().chain(cache.iter()) {
@@ -4990,8 +5009,15 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
                     return Err("memory.stat does not tell active pages from inactive ones");
                 }
             }
+            for (base, now) in events_base.iter().zip(&happened) {
+                let more: [u64; 4] = core::array::from_fn(|event| now[event] - base[event]);
+                if more != [2, 1, 1, 1] {
+                    return Err("memory.stat does not count what happened to the pages");
+                }
+            }
             let nodes = narf_memory::hugetlb::memory_nodes().count_ones() as usize;
-            for key in ["anon", "file", "shmem"].into_iter().chain(LISTS) {
+            let kinds = ["anon", "file", "shmem"].into_iter().chain(LISTS);
+            for key in kinds.chain(["pgrefill", "workingset_refault_file"]) {
                 match (numa_stat_value(&numa, key), stat_value(&stat, key)) {
                     (Some((total, listed)), Some(value)) if total == value && listed == nodes => {}
                     _ => return Err("memory.numa_stat does not sum to memory.stat per node"),
@@ -5052,10 +5078,27 @@ fn smoke_memcg_events_are_hierarchical() -> TestResult {
             cleanup();
             return TestResult::Fail("configure events leaf failed");
         }
+        let watched = [
+            (&child, "memory.events"),
+            (&child, "memory.events.local"),
+            (parent, "memory.events"),
+            (parent, "memory.events.local"),
+            (&child, "memory.swap.events"),
+        ]
+        .map(|(cg, file)| cg.lookup(file));
+        let told = || {
+            watched.each_ref().map(|file| {
+                let file = file.as_ref();
+                file.is_some_and(|file| file.poll_readiness() & crate::POLL_PRI != 0)
+            })
+        };
+        let told_before = told();
         let node = narf_memory::frame::local_node();
         let _ = narf_memory::reclaim::take_reclaim_request(node);
         let admitted = memory::charge_hook_for_test(pid, 8192);
         let _ = narf_memory::reclaim::take_reclaim_request(node);
+        crate::cgroupfs::__test_tell_of_memory_events();
+        let told_after = told();
         let max_of = |cg: &Arc<dyn DirOps>, file: &str| {
             read_attr(cg, file).and_then(|block| stat_value(&block, "max"))
         };
@@ -5072,6 +5115,11 @@ fn smoke_memcg_events_are_hierarchical() -> TestResult {
         }
         if counts != (Some(1), Some(1), Some(1), Some(0)) {
             return TestResult::Fail("memory.events is not hierarchical or .local is not local");
+        }
+        if told_before != [false; 5] || told_after != [true, true, true, false, false] {
+            return TestResult::Fail(
+                "other watchers than those of the files that changed are told",
+            );
         }
         if swap_events != "high 0\nmax 0\nfail 0\n" {
             return TestResult::Fail("memory.swap.events has the wrong shape");

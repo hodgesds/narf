@@ -46,6 +46,8 @@ pub mod hugetlb;
 pub mod io;
 #[cfg(feature = "cgroup-memory")]
 pub mod memory;
+#[cfg(feature = "cgroup-memory")]
+mod memory_notify;
 #[cfg(feature = "cgroup-misc")]
 pub mod misc;
 mod notify;
@@ -423,7 +425,7 @@ impl Cgroup {
         let perf_event = CssRef::new();
         perf_event.link("perf_event", Some(refs.clone()), parent.perf_event.get());
         let freezer = freezer::Freezer::new(parent.freezer.is_freezing());
-        Arc::new_cyclic(|me| Cgroup {
+        let cgroup = Arc::new_cyclic(|me| Cgroup {
             ino: alloc_cgroup_ino(),
             name: ArenaString::copy_from_str(&name),
             parent: Some(parent),
@@ -459,7 +461,13 @@ impl Cgroup {
             file_modes: IrqSafeSpinLock::new(TcbMap::new()),
             xattrs: IrqSafeSpinLock::new(TcbMap::new()),
             attachments: IrqSafeSpinLock::new(TcbMap::new()),
-        })
+        });
+        for (_, state) in snapshot_ctrl_states(&cgroup) {
+            if let Some(css) = state.css() {
+                css.bind(&cgroup.me);
+            }
+        }
+        cgroup
     }
 
     #[inline]
@@ -3150,6 +3158,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
             let state = ctrl.new_state(parent_cs.clone());
             if let Some(css) = state.css() {
                 css.link(name, child.pin(), parent_cs.as_ref().and_then(css_of));
+                css.bind(&child.me);
             }
             child.add_files(state.files(), maker);
             mutate_ctrl_state(child, |states| {
@@ -3201,6 +3210,13 @@ pub fn __test_swap_freeze_hook(h: Option<FreezeHook>) -> Option<FreezeHook> {
 #[doc(hidden)]
 pub fn __test_tell_the_late() {
     notify::tell_the_late();
+}
+
+/// Test seam: what a worker does after an event of a memory cgroup.
+#[cfg(feature = "cgroup-memory")]
+#[doc(hidden)]
+pub fn __test_tell_of_memory_events() {
+    memory_notify::tell();
 }
 
 /// Install the kill hook (SIGKILL delivery).
@@ -3298,8 +3314,25 @@ impl FileKind {
         matches!(
             self,
             FileKind::Core(CoreFile::Events)
-                | FileKind::Ctrl(_, "pids.events" | "pids.events.local")
+                | FileKind::Ctrl(
+                    _,
+                    "pids.events"
+                        | "pids.events.local"
+                        | "memory.events"
+                        | "memory.events.local"
+                        | "memory.swap.events"
+                        | "hugetlb.2MB.events"
+                        | "hugetlb.2MB.events.local"
+                        | "hugetlb.1GB.events"
+                        | "hugetlb.1GB.events.local"
+                        | "cpuset.cpus.partition"
+                )
         )
+    }
+
+    /// Whether a file of [`Self::is_events`] can be written too.
+    fn is_written(&self) -> bool {
+        matches!(self, FileKind::Ctrl(_, "cpuset.cpus.partition"))
     }
 
     /// How often the file of `cg` changed, if it is one that tells of it.
@@ -3348,8 +3381,8 @@ impl CgroupAttrFile {
         })
     }
 
-    /// True for a file with edge-poll semantics (`cgroup.events`, and the event
-    /// files of `pids`).
+    /// True for a file with edge-poll semantics: `cgroup.events`, the event files of
+    /// controllers, and `cpuset.cpus.partition`.
     fn is_events(&self) -> bool {
         self.kind.is_events()
     }
@@ -3557,10 +3590,15 @@ impl FileOps for CgroupAttrFile {
         }
         let live = self.kind.generation(&self.cg);
         let seen = self.seen_gen.load(Ordering::Acquire);
-        if live != seen {
-            POLL_IN | POLL_PRI
+        let ready = if self.kind.is_written() {
+            POLL_IN | crate::POLL_OUT
         } else {
             POLL_IN
+        };
+        if live != seen {
+            ready | POLL_PRI
+        } else {
+            ready
         }
     }
 

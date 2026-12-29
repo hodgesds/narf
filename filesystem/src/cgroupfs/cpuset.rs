@@ -905,8 +905,13 @@ impl ControllerState for CpuSetState {
                     return Err(FsError::InvalidData);
                 }
                 self.validate_partition(text)?;
+                let before = self.partition_kind();
                 *self.partition.lock() = crate::tcb_map::ArenaString::copy_from_str(text);
                 self.apply_change(true);
+                // `notify_partition_change`.
+                if before != text {
+                    self.css.notify("cpuset.cpus.partition");
+                }
                 Ok(())
             }
             _ => Err(FsError::ReadOnly),

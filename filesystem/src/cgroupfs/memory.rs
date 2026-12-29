@@ -59,11 +59,14 @@
 //!   Which of the pages are active is what reclaim goes by
 //!   (`narf_memory::active`), counted per node and cgroup like the pages.
 //!   Keys NARF does not track per
-//!   cgroup (dirty/writeback, THP, slab, workingset and fault counters) read
+//!   cgroup (dirty/writeback, THP, slab and fault counters) read
 //!   `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
 //!   takes (`pgsteal`) count in the cgroup they are charged to and its
 //!   ancestors, by who reclaims: kswapd, a task that needs the memory or
-//!   lowers a limit (`direct`), or `memory.reclaim` (`proactive`).
+//!   lowers a limit (`direct`), or `memory.reclaim` (`proactive`). So do those
+//!   that become active or inactive (`pgactivate`, `pgdeactivate`, `pgrefill`),
+//!   that come back after reclaim took them (`workingset_*`), and that go to
+//!   swap and come from there (`pswpout`, `pswpin`).
 //! * **`memory.events` / `memory.events.local` — Linux split.** An event
 //!   counts in `.local` of the cgroup it happened in and in `memory.events`
 //!   of that cgroup and every ancestor (`memcg_memory_event`). `oom_kill`
@@ -100,11 +103,11 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::memcg::{MemcgOps, MemcgUsage, ReclaimRounds};
 use narf_memory::reclaim::ReclaimFlags;
-use narf_memory::vmstat::Reclaimer;
+use narf_memory::vmstat::VmEvent;
 use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
-use super::{Css, CssRef};
+use super::{memory_notify, Css, CssRef};
 use crate::killable::SignalWatch;
 use crate::FsError;
 
@@ -146,41 +149,78 @@ const STAT_ZERO_MID: &[&str] = &[
 ];
 
 /// `memory.stat` keys after the LRU lists: untracked state.
-const STAT_ZERO_TAIL: &[&str] = &[
-    "slab_reclaimable",
-    "slab_unreclaimable",
-    "slab",
-    "hugetlb",
-    "workingset_refault_anon",
-    "workingset_refault_file",
-    "workingset_activate_anon",
-    "workingset_activate_file",
-    "workingset_restore_anon",
-    "workingset_restore_file",
-    "workingset_nodereclaim",
-    "pgdemote_kswapd",
-    "pgdemote_direct",
-    "pgdemote_khugepaged",
-    "pgpromote_success",
+const STAT_ZERO_TAIL: &[&str] = &["slab_reclaimable", "slab_unreclaimable", "slab", "hugetlb"];
+
+/// A counter of what happened to pages: its key, and the event that counts there. `None`
+/// is not tracked.
+type EventRow = (&'static str, Option<VmEvent>);
+
+/// The rest of `memory_stats[]`, which counts by node, for `memory.stat` and
+/// `memory.numa_stat`. All count pages and not bytes (`memcg_page_state_output_unit`).
+const NODE_EVENTS: [EventRow; 21] = [
+    (
+        "workingset_refault_anon",
+        Some(VmEvent::WorkingsetRefaultAnon),
+    ),
+    (
+        "workingset_refault_file",
+        Some(VmEvent::WorkingsetRefaultFile),
+    ),
+    (
+        "workingset_activate_anon",
+        Some(VmEvent::WorkingsetActivateAnon),
+    ),
+    (
+        "workingset_activate_file",
+        Some(VmEvent::WorkingsetActivateFile),
+    ),
+    (
+        "workingset_restore_anon",
+        Some(VmEvent::WorkingsetRestoreAnon),
+    ),
+    (
+        "workingset_restore_file",
+        Some(VmEvent::WorkingsetRestoreFile),
+    ),
+    ("workingset_nodereclaim", None),
+    ("pgdemote_kswapd", None),
+    ("pgdemote_direct", None),
+    ("pgdemote_khugepaged", None),
+    ("pgdemote_proactive", None),
+    ("pgsteal_kswapd", Some(VmEvent::PgstealKswapd)),
+    ("pgsteal_direct", Some(VmEvent::PgstealDirect)),
+    ("pgsteal_khugepaged", None),
+    ("pgsteal_proactive", Some(VmEvent::PgstealProactive)),
+    ("pgscan_kswapd", Some(VmEvent::PgscanKswapd)),
+    ("pgscan_direct", Some(VmEvent::PgscanDirect)),
+    ("pgscan_khugepaged", None),
+    ("pgscan_proactive", Some(VmEvent::PgscanProactive)),
+    ("pgrefill", Some(VmEvent::Pgrefill)),
+    ("pgpromote_success", None),
 ];
 
-/// The untracked event counters after those of reclaim, which Linux appends too
-/// (`memcg_vm_event_stat`).
-const STAT_ZERO_EVENTS: &[&str] = &[
-    "pgfault",
-    "pgmajfault",
-    "pgrefill",
-    "pgactivate",
-    "pgdeactivate",
-    "pglazyfree",
-    "pglazyfreed",
-    "zswpin",
-    "zswpout",
-    "zswpwb",
-    "thp_fault_alloc",
-    "thp_collapse_alloc",
-    "thp_swpout",
-    "thp_swpout_fallback",
+/// `memcg_vm_event_stat`, which ends `memory.stat`.
+const VM_EVENTS: [EventRow; 20] = [
+    ("pswpin", Some(VmEvent::Pswpin)),
+    ("pswpout", Some(VmEvent::Pswpout)),
+    ("pgfault", None),
+    ("pgmajfault", None),
+    ("pgactivate", Some(VmEvent::Pgactivate)),
+    ("pgdeactivate", Some(VmEvent::Pgdeactivate)),
+    ("pglazyfree", None),
+    ("pglazyfreed", None),
+    ("swpin_zero", None),
+    ("swpout_zero", None),
+    ("zswpin", None),
+    ("zswpout", None),
+    ("zswpwb", None),
+    ("thp_fault_alloc", None),
+    ("thp_collapse_alloc", None),
+    ("thp_swpout", None),
+    ("thp_swpout_fallback", None),
+    ("numa_pages_migrated", None),
+    ("numa_pte_updates", None),
+    ("numa_hint_faults", None),
 ];
 
 /// `memory.numa_stat` keys between `shmem` and the LRU lists (node-level
@@ -195,23 +235,8 @@ const NUMA_ZERO_MID: &[&str] = &[
     "shmem_thp",
 ];
 
-/// `memory.numa_stat` keys after the LRU lists.
-const NUMA_ZERO_TAIL: &[&str] = &[
-    "slab_reclaimable",
-    "slab_unreclaimable",
-    "hugetlb",
-    "workingset_refault_anon",
-    "workingset_refault_file",
-    "workingset_activate_anon",
-    "workingset_activate_file",
-    "workingset_restore_anon",
-    "workingset_restore_file",
-    "workingset_nodereclaim",
-    "pgdemote_kswapd",
-    "pgdemote_direct",
-    "pgdemote_khugepaged",
-    "pgpromote_success",
-];
+/// `memory.numa_stat` keys after the LRU lists, before [`NODE_EVENTS`].
+const NUMA_ZERO_TAIL: &[&str] = &["slab_reclaimable", "slab_unreclaimable", "hugetlb"];
 
 /// Guards the one-time install of the allocator charge hook. Set the
 /// first time any `memory` cgroup state is created (`new_state`), so no
@@ -416,6 +441,7 @@ fn ensure_hook_installed() {
         .is_ok()
     {
         init_memcg_ids();
+        memory_notify::init();
         narf_memory::install_cgroup_charge_hook(charge_hook);
         narf_memory::install_page_charge_hooks(
             charge_page_hook,
@@ -751,7 +777,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     sock_uncharge: uncharge_sock,
     sock_pressure,
     note_sock_pressure,
-    count_reclaim,
+    count_event,
     count_active,
 };
 
@@ -924,12 +950,18 @@ fn swap_failed(id: u32, pages: u64) {
     }
 }
 
-/// `count_memcg_events` for `pgscan_*` and `pgsteal_*`. Runs with any lock held.
-fn count_reclaim(id: u32, by: Reclaimer, scanned: u64, stolen: u64) {
+/// `count_memcg_events` and `mod_memcg_lruvec_state`. Runs with any lock held.
+fn count_event(id: u32, node: usize, event: VmEvent, pages: u64) {
+    let row_in = |rows: &[EventRow]| rows.iter().position(|row| row.1 == Some(event));
+    let (of_node, of_all) = (row_in(&NODE_EVENTS), row_in(&VM_EVENTS));
+    let node = node.min(MAX_NUMA_NODES - 1);
     walk_levels(id, |m| {
-        let [looked_at, taken] = &m.reclaim[by as usize];
-        looked_at.fetch_add(scanned, Ordering::Relaxed);
-        taken.fetch_add(stolen, Ordering::Relaxed);
+        if let Some(row) = of_node {
+            m.node_events[node][row].fetch_add(pages, Ordering::Relaxed);
+        }
+        if let Some(row) = of_all {
+            m.vm_events[row].fetch_add(pages, Ordering::Relaxed);
+        }
         true
     });
 }
@@ -1096,6 +1128,17 @@ fn note_sock_pressure(id: u32) {
             let until = narf_time::monotonic_ns().saturating_add(SOCK_PRESSURE_NS);
             m.sock_pressure_until.store(until, Ordering::Relaxed);
             SOCK_PRESSURE_UNTIL.fetch_max(until, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Tell the watchers of the event files of cgroup `id` that have changed. With no lock held.
+pub(super) fn tell_of_events(id: u32) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            for file in m.changed.take() {
+                m.css.notify(file);
+            }
         }
     }
 }
@@ -1275,7 +1318,9 @@ impl Controller for MemoryController {
                 events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
                 active: [const { [const { AtomicU64::new(0) }; 2] }; MAX_NUMA_NODES],
-                reclaim: [const { [const { AtomicU64::new(0) }; 2] }; Reclaimer::COUNT],
+                node_events: new_node_events(),
+                vm_events: [const { AtomicU64::new(0) }; VM_EVENTS.len()],
+                changed: memory_notify::Changed::new(),
                 oom_group: AtomicBool::new(false),
                 oom_victim: IrqSafeSpinLock::new(None),
                 zswap_writeback: AtomicBool::new(true),
@@ -1283,6 +1328,16 @@ impl Controller for MemoryController {
         register_memcg(&state, parent.as_ref());
         state
     }
+}
+
+/// [`MemoryState::node_events`] of a new cgroup.
+fn new_node_events() -> TcbVec<[AtomicU64; NODE_EVENTS.len()]> {
+    let mut nodes = TcbVec::new();
+    nodes.reserve(MAX_NUMA_NODES);
+    nodes.resize_with(MAX_NUMA_NODES, || {
+        [const { AtomicU64::new(0) }; NODE_EVENTS.len()]
+    });
+    nodes
 }
 
 #[derive(Debug)]
@@ -1336,9 +1391,13 @@ pub struct MemoryState {
     pages: [[AtomicU64; PAGE_KINDS]; MAX_NUMA_NODES],
     /// Bytes of `pages` that are active, by node: anonymous ones, and those of files.
     active: [[AtomicU64; 2]; MAX_NUMA_NODES],
-    /// Pages charged here and below that reclaim looked at and that it took, by
-    /// [`Reclaimer`].
-    reclaim: [[AtomicU64; 2]; Reclaimer::COUNT],
+    /// What happened to pages charged here and below, by node and by the row of
+    /// [`NODE_EVENTS`].
+    node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
+    /// The same on all nodes, by the row of [`VM_EVENTS`].
+    vm_events: [AtomicU64; VM_EVENTS.len()],
+    /// The event files whose watchers are yet to be told.
+    changed: memory_notify::Changed,
     /// `memory.oom.group` — kill the cgroup as a unit on OOM
     /// (systemd `OOMPolicy=kill`). Acted on in
     /// [`memcg_oom_hook`]: every member is queued for the OOM
@@ -1745,11 +1804,21 @@ impl MemoryState {
 
     /// `count` of [`Self::memory_event`].
     fn memory_events(&self, event: MemoryEvent, count: u64) {
+        let file = match event {
+            MemoryEvent::SwapHigh | MemoryEvent::SwapMax | MemoryEvent::SwapFail => {
+                memory_notify::SWAP
+            }
+            _ => memory_notify::EVENTS,
+        };
         let event = event as usize;
         self.events_local[event].fetch_add(count, Ordering::Relaxed);
+        if file == memory_notify::EVENTS {
+            self.changed.note(self.memcg_id(), memory_notify::LOCAL);
+        }
         let mut level = Some(self);
         while let Some(m) = level {
             m.events[event].fetch_add(count, Ordering::Relaxed);
+            m.changed.note(m.memcg_id(), file);
             level = m.parent.as_deref();
         }
     }
@@ -1881,26 +1950,29 @@ impl MemoryState {
         for key in STAT_ZERO_TAIL {
             line(key, 0);
         }
-        for (which, key) in ["pgscan", "pgsteal"].into_iter().enumerate() {
-            line(key, self.reclaimed(which).iter().sum());
+        for (row, (key, _)) in NODE_EVENTS.iter().enumerate() {
+            line(key, self.node_event(row));
         }
-        for (which, key) in ["pgscan", "pgsteal"].into_iter().enumerate() {
-            let [kswapd, direct, proactive] = self.reclaimed(which);
-            line(&format!("{key}_kswapd"), kswapd);
-            line(&format!("{key}_direct"), direct);
-            line(&format!("{key}_khugepaged"), 0);
-            line(&format!("{key}_proactive"), proactive);
-        }
-        for key in STAT_ZERO_EVENTS {
-            line(key, 0);
+        line("pgscan", self.node_events_of("pgscan_"));
+        line("pgsteal", self.node_events_of("pgsteal_"));
+        for ((key, _), count) in VM_EVENTS.iter().zip(&self.vm_events) {
+            line(key, count.load(Ordering::Relaxed));
         }
         s
     }
 
-    /// The pages that reclaim looked at (0) or that it took (1), by [`Reclaimer`].
-    fn reclaimed(&self, which: usize) -> [u64; Reclaimer::COUNT] {
-        [Reclaimer::Kswapd, Reclaimer::Direct, Reclaimer::Proactive]
-            .map(|by| self.reclaim[by as usize][which].load(Ordering::Relaxed))
+    /// What `row` of [`NODE_EVENTS`] counts on all nodes.
+    fn node_event(&self, row: usize) -> u64 {
+        let nodes = self.node_events.iter();
+        nodes.map(|rows| rows[row].load(Ordering::Relaxed)).sum()
+    }
+
+    /// The sum of the rows of [`NODE_EVENTS`] whose keys begin with `prefix`.
+    fn node_events_of(&self, prefix: &str) -> u64 {
+        (0..NODE_EVENTS.len())
+            .filter(|row| NODE_EVENTS[*row].0.starts_with(prefix))
+            .map(|row| self.node_event(row))
+            .sum()
     }
 
     /// `memory.numa_stat`: each node-level `memory.stat` key, one ` N<nid>=`
@@ -1951,6 +2023,11 @@ impl MemoryState {
         line("unevictable", &shmem);
         for key in NUMA_ZERO_TAIL {
             line(key, &|_| 0);
+        }
+        for (row, (key, _)) in NODE_EVENTS.iter().enumerate() {
+            line(key, &|nid: usize| {
+                self.node_events[nid][row].load(Ordering::Relaxed)
+            });
         }
         s
     }

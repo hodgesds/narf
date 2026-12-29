@@ -88,6 +88,12 @@ const FILES_ALL: &[&str] = &[
 /// Number of hstates NARF can have (`HugeSize::M2`, `HugeSize::G1`).
 const HSTATES: usize = 2;
 
+/// `events_file` and `events_local_file` of each hstate.
+const EVENT_FILES: [[&str; 2]; HSTATES] = [
+    ["hugetlb.2MB.events", "hugetlb.2MB.events.local"],
+    ["hugetlb.1GB.events", "hugetlb.1GB.events.local"],
+];
+
 /// Installs the `narf-memory` charge hooks once, from the first `new_state`.
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -346,6 +352,14 @@ fn charge_hook(pid: u64, page_bytes: u64, pages: &[(u64, usize)]) -> bool {
             if let Some(hs) = hstate_of(s, idx) {
                 hs.events.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        drop(charges);
+        let [file, local_file] = EVENT_FILES[idx];
+        if let Some(css) = chain[0].css() {
+            css.notify(local_file);
+        }
+        for css in chain.iter().filter_map(|state| state.css()) {
+            css.notify(file);
         }
         return false;
     }
