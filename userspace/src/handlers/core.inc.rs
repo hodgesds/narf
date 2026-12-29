@@ -26611,14 +26611,14 @@ pub(crate) fn shm_fault(
 }
 
 /// How many of the `pages` pages from `va` on, of the segment that the address space `as_key`
-/// has attached there, are in swap.
-pub(crate) fn shm_swapped(as_key: u64, va: u64, pages: u64) -> u64 {
+/// has attached there, are in memory, and how many in swap.
+pub(crate) fn shm_usage(as_key: u64, va: u64, pages: u64) -> (u64, u64) {
     let Some((handle, offset)) = shm_object_at(as_key, va) else {
-        return 0;
+        return (0, 0);
     };
     let first = offset >> 12;
-    shmem_vtable().map_or(0, |vtable| {
-        (vtable.usage)(handle, first, first.saturating_add(pages)).1
+    shmem_vtable().map_or((0, 0), |vtable| {
+        (vtable.usage)(handle, first, first.saturating_add(pages))
     })
 }
 

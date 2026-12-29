@@ -683,6 +683,34 @@ pub(crate) fn shmem_swap_usage(
     sum
 }
 
+/// `__mincore_unmapped_range` for shared memory: set the byte in `out`, which has one for each
+/// page from `start` on, of those pages that are in memory though `space` has not mapped them.
+pub(crate) fn add_resident_shmem(space: &AddressSpace, start: u64, out: &mut [u8]) {
+    let end = start.saturating_add(out.len() as u64 * 4096);
+    for region in space.regions_metadata_snapshot() {
+        let segment = region.perms.contains(RegionPerms::SYSV_SHM);
+        let base = region.base.as_u64();
+        let pages = base.max(start)..end.min(base.saturating_add(region.len));
+        if pages.is_empty() || !segment && !region.perms.contains(RegionPerms::SHMEM) {
+            continue;
+        }
+        for va in pages.step_by(4096) {
+            let slot = &mut out[((va - start) >> 12) as usize];
+            if *slot != 0 {
+                continue;
+            }
+            let resident = if segment {
+                crate::handlers::shm_usage(space.identity(), va, 1).0
+            } else {
+                shared_file_at(space.identity(), va)
+                    .and_then(|(ops, offset)| ops.cachestat_range(offset >> 12, offset >> 12))
+                    .map_or(0, |found| found.nr_cache)
+            };
+            *slot = u8::from(resident != 0);
+        }
+    }
+}
+
 /// How far into `region` of `space` the shared memory that it maps has pages in swap, in
 /// bytes.
 pub(crate) fn swapped_shmem_len(space: &AddressSpace, region: &narf_memory::Region) -> u64 {
@@ -696,7 +724,7 @@ pub(crate) fn swapped_shmem_len(space: &AddressSpace, region: &narf_memory::Regi
     let from = |page: u64| {
         if segment {
             let va = base + page * 4096;
-            return crate::handlers::shm_swapped(space.identity(), va, pages - page) != 0;
+            return crate::handlers::shm_usage(space.identity(), va, pages - page).1 != 0;
         }
         file.as_ref().is_some_and(|(ops, offset)| {
             let first = offset >> 12;
@@ -728,7 +756,7 @@ pub(crate) fn fault_swapped_shmem(space: &AddressSpace, va: u64) -> bool {
                     .cachestat_range(index, index)
                     .is_some_and(|found| found.nr_evicted != 0)
         }
-        None => crate::handlers::shm_swapped(space.identity(), va, 1) != 0,
+        None => crate::handlers::shm_usage(space.identity(), va, 1).1 != 0,
     };
     // SAFETY: the dumping task's own space, whose tables are live.
     in_swap && unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.is_ok()

@@ -5051,6 +5051,61 @@ kernel_test_in!(
     smoke_abi_ipc_shm_page_moves_only_with_every_mapping
 );
 
+/// A segment has no page until one is touched (`shm_fault`). Then every attachment gets that
+/// one, and `mincore` tells of it before it does.
+fn smoke_abi_ipc_shm_pages_come_at_first_touch() -> TestResult {
+    with_setup(|| {
+        with_ipc_shm_as(|space| {
+            let id = call(Syscall::Shmget.raw(), a2(0, 2 * 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+                    .ok_or("setup: shmat failed")
+            };
+            let backing = |base: u64| {
+                let region = space.lookup(VirtAddr::new(base))?;
+                let phys = region.phys.first().map(|phys| phys.raw())?;
+                (phys != 0).then_some(phys)
+            };
+            let resident = |base: u64| {
+                let mut pages = [0xFFu8; 2];
+                let asked = call(
+                    Syscall::Mincore.raw(),
+                    a2(base, 2 * 4096, pages.as_mut_ptr() as u64),
+                );
+                (asked == Some(0)).then_some(pages)
+            };
+            let (first, second) = (attach()?, attach()?);
+            let verdict = (|| -> Result<(), &'static str> {
+                if backing(first).is_some() || resident(first) != Some([0, 0]) {
+                    return Err("a segment has pages that nobody has touched");
+                }
+                touch(space, first)?;
+                if backing(second).is_some() || resident(second) != Some([1, 0]) {
+                    return Err("mincore does not tell of the segment's page");
+                }
+                touch(space, second)?;
+                if backing(first).is_none() || backing(first) != backing(second) {
+                    return Err("two attachments have different pages");
+                }
+                Ok(())
+            })();
+            for base in [first, second] {
+                let _ = call(Syscall::Shmdt.raw(), a0(base));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            verdict
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_pages_come_at_first_touch
+);
+
 /// `get_futex_key` of a word in a segment: the segment and the offset in it. It is
 /// one futex through every attachment, and it stays the same one when the page
 /// moves.

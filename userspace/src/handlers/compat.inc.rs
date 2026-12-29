@@ -13328,7 +13328,7 @@ pub fn proc_task_info(
                                 o.file_offset.saturating_add(base - o.base),
                             ),
                             None if r.perms.contains(RegionPerms::SYSV_SHM) => {
-                                shm_swapped(as_arc.identity(), base, r.len >> 12)
+                                shm_usage(as_arc.identity(), base, r.len >> 12).1
                             }
                             None => 0,
                         },
