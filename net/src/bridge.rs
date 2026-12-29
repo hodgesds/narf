@@ -55,11 +55,13 @@ mod multicast;
 mod port;
 mod stp;
 mod sysfs;
+mod sysfs_br;
 pub(crate) use port::{default_pvid, port_info, set_port_attrs, set_port_state};
 pub(crate) use sysfs::renamed as sysfs_renamed;
 pub use sysfs::{
     brport_sysfs_show, brport_sysfs_store, install_port_sysfs_hook, BRPORT_SYSFS_ATTRS,
 };
+pub use sysfs_br::{bridge_sysfs_show, bridge_sysfs_store, BRIDGE_SYSFS_ATTRS};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;

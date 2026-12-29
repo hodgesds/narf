@@ -4188,6 +4188,12 @@ fn smoke_sysfs_bridge_port_dir() -> TestResult {
             "flush" => Ok(()),
             _ => Err(crate::FsError::OutOfRange),
         },
+        bridge_attrs: &[("multicast_querier", 0o644), ("root_id", 0o444)],
+        bridge_show: |name, attr| Some(alloc::format!("{name} {attr}\n")),
+        bridge_store: |name, attr, buf| match (name, attr, buf) {
+            ("br0", "multicast_querier", b"1") => Ok(()),
+            _ => Err(crate::FsError::OutOfRange),
+        },
     }));
     PORT.store(false, Ordering::Relaxed);
     crate::sysfs::sync_net_iface("br0", false);
@@ -4202,8 +4208,17 @@ fn smoke_sysfs_bridge_port_dir() -> TestResult {
         let port = net.get_child("port0").ok_or("the port has no directory")?;
         let bridge = net.get_child("br0").ok_or("the bridge has no directory")?;
         let brif = bridge.get_child("brif").ok_or("a bridge without brif")?;
-        if port.get_child("brport").is_some() {
-            return Err("brport under a device that is no port");
+        if port.get_child("brport").is_some() || port.get_child("bridge").is_some() {
+            return Err("brport or bridge under a device that is neither");
+        }
+        let own = bridge
+            .get_child("bridge")
+            .ok_or("a bridge without bridge")?;
+        if own.attr_show("root_id").as_deref() != Some("br0 root_id\n")
+            || !matches!(own.attr_store("multicast_querier", b"1"), Some(Ok(())))
+            || own.attr_store("root_id", b"1").is_some()
+        {
+            return Err("the files of a bridge do not read and store as they should");
         }
         PORT.store(true, Ordering::Relaxed);
         crate::sysfs::sync_bridge_port("port0");
