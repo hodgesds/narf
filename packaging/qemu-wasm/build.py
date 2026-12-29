@@ -76,6 +76,7 @@ def runtime(args, output):
         for name, (start, end) in ROMS.items():
             (output / name).write_bytes(packed[start:end])
     strip_wasm(output / "qemu-system-x86_64.wasm")
+    signal_before_unlock(output / "qemu-system-x86_64.wasm")
     for package, version, digest, members in TERMINAL:
         url = f"https://registry.npmjs.org/{package}/-/{package}-{version}.tgz"
         with tarfile.open(fetch(cache, url, digest)) as archive:
@@ -122,6 +123,29 @@ def strip_wasm(path):
     if data[:4] != b"\0asm" or at != len(data):
         raise ValueError(f"expected a WebAssembly module in {path}")
     path.write_bytes(b"".join(kept))
+
+
+def signal_before_unlock(path):
+    """Keep QEMU's threads from missing a wakeup.
+
+    A thread that asks the browser's main thread for a system call waits on a
+    condition variable on its own stack. Emscripten 3.1.50 unlocks the mutex
+    beside it and then signals. By then the thread may have seen the result and
+    be in its next call, whose condition variable lies at the same address. The
+    late signal can take that call's waiter off the list, and it sleeps forever.
+    When this hits QEMU's main loop, the console takes no more keys.
+
+    Swap the two calls in emscripten_proxy_finish() and cancel_ctx(), as in
+    system/lib/pthread/proxying.c since Emscripten's pull request 26582."""
+    code = bytes.fromhex
+    # mutex.unlock(); object += cond; if (not rewinding) { cond.signal() }
+    before = code("200210d290012102" "200041286a2100" "0b232a452005410146720440" "200010929001" "2101")
+    # (object + cond).signal(); object = mutex; if (not rewinding) { unlock() }
+    after = code("200041286a10929001" "1a20022100" "01" "0b232a452005410146720440" "200010d29001" "2101")
+    data = path.read_bytes()
+    if len(before) != len(after) or data.count(before) != 2:
+        raise ValueError(f"check Emscripten's proxying code in {path}")
+    path.write_bytes(data.replace(before, after))
 
 
 def patch(path, before, after):

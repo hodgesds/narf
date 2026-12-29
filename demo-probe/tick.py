@@ -1,7 +1,9 @@
 """TEMPORARY: instructions per timer tick. tick.py KERNEL INITRD "APPEND" SHIFT[,SHIFT...] [SYMBOLS]
 With -icount each instruction takes 2^SHIFT ns of the guest's time, so the numbers do not depend on the host."""
 import bisect, collections, os, re, select, socket, subprocess, sys, time
+import os as _o
 kernel, initrd, append, shifts = sys.argv[1:5]
+MON = _o.environ.get("MON", "/tmp/mon1"); CPU, TCG = _o.environ.get("CPU", "max"), _o.environ.get("TCG", "tcg")
 syms = []
 if len(sys.argv) > 5:
     for line in subprocess.run(["nm", "-C", "--defined-only", sys.argv[5]], capture_output=True, text=True).stdout.splitlines():
@@ -13,9 +15,9 @@ def name(a):
     i = bisect.bisect_right(addrs, a) - 1
     return syms[i][1] if i >= 0 and a >= 0xffffffff80000000 else "?"
 for shift in shifts.split(","):
-    if os.path.exists("/tmp/mon"): os.unlink("/tmp/mon")
-    q = subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-chardev", "stdio,id=t", "-device", "isa-serial,chardev=t", "-monitor", "unix:/tmp/mon,server,nowait",
-        "-no-reboot", "-M", "pc", "-m", "1024M", "-cpu", "max", "-accel", "tcg", "-icount", f"shift={shift},sleep=off", "-nic", "none", "-kernel", kernel, "-initrd", initrd, "-append", append],
+    if os.path.exists(MON): os.unlink(MON)
+    q = subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-chardev", "stdio,id=t", "-device", "isa-serial,chardev=t", "-monitor", f"unix:{MON},server,nowait",
+        "-no-reboot", "-M", "pc", "-m", "1024M", "-cpu", CPU, "-accel", TCG, "-icount", f"shift={shift},sleep=off", "-nic", "none", "-kernel", kernel, "-initrd", initrd, "-append", append],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     log = b""
     def until(pattern, limit):
@@ -32,9 +34,9 @@ for shift in shifts.split(","):
     def send(t): q.stdin.write(t.encode()); q.stdin.flush()
     label = f"### shift {shift} ({1000 / 2 ** int(shift):.1f} MIPS):"
     t = time.monotonic()
-    if not until(rb"narf \S+ # ", 100): print(label, "no prompt; last:", log[-300:]); q.kill(); continue
+    if not until(rb"narf \S+ # ", 240): print(label, "no prompt; last:", log[-300:]); q.kill(); continue
     print(label, f"prompt after {time.monotonic() - t:.0f} s of the host", flush=True)
-    s = socket.socket(socket.AF_UNIX); s.connect("/tmp/mon"); s.settimeout(3)
+    s = socket.socket(socket.AF_UNIX); s.connect(MON); s.settimeout(3)
     def mon(c):
         s.sendall(c.encode() + b"\n"); out = b""
         while out.count(b"(qemu) ") < 1 or not out.rstrip().endswith(b"(qemu)"): out += s.recv(65536)
