@@ -5905,7 +5905,8 @@ fn smoke_locally_dropped_segment_stays_unsent() -> TestResult {
     // The connection finds its device with the first segment.
     let _ = send(id, &pattern(mss));
     ack_of(id, mss as u32, Vec::new());
-    iface::set_link_state("tcpnolink", false);
+    // Its route stays, unlike that out of a device that is set down.
+    iface::set_link_metadata("tcpnolink", false, None, None);
     CAPTURE_REFUSES.store(true, Ordering::SeqCst);
     let _ = send(id, &pattern(mss));
     CAPTURE_REFUSES.store(false, Ordering::SeqCst);
