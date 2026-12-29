@@ -29,7 +29,6 @@
 //! the CMOS may run in UTC or local time, so an alarm is written at
 //! `cmos_now + (alarm − wall_now)`.
 
-use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -56,6 +55,11 @@ const RTC_AIE: u8 = 0x20;
 
 /// `dev_name`.
 const DEVICE: &str = "rtc_cmos";
+
+/// Index and data port (`RTC_PORT(0)`, `RTC_EXTENT`). The driver holds them
+/// under the name of its class device, as Linux's does once that exists.
+const RTC_PORT: u16 = 0x70;
+const RTC_EXTENT: u32 = 2;
 
 /// `struct cmos_rtc`'s state.
 struct State {
@@ -451,10 +455,16 @@ pub fn init() -> bool {
     if fadt.no_cmos_rtc {
         return false;
     }
+    // `cmos_do_probe`: before the clock is touched. The bus prints who has
+    // the ports.
+    let Ok(ports) = narf_bus::claim_ports(RTC_PORT, RTC_EXTENT, "rtc0") else {
+        return false;
+    };
     let rtc = CmosRtc::from_fadt(fadt.day_alarm, fadt.month_alarm, fadt.century);
     if rtc.read_time().is_err() {
         return false;
     }
+    ports.keep();
     {
         let _g = CMOS_LOCK.lock();
         // SAFETY: CMOS_LOCK serialises the index/data ports.
@@ -464,9 +474,9 @@ pub fn init() -> bool {
     narf_filesystem::sysfs::add_rtc_device(DEVICE);
     // "RTC always wakes from S1/S2/S3, and often S4/STD"
     let _ = wakeup::platform_device_init_wakeup(DEVICE);
-    device_pm::register_device_pm_ops(DEVICE, Arc::new(rtc));
+    device_pm::register_device_pm_ops(DEVICE, narf_lib::sync::shared_arc(rtc));
     BOUND.store(true, Ordering::Release);
-    rtc_class::register_hardware(Arc::new(rtc));
+    rtc_class::register_hardware(narf_lib::sync::shared_arc(rtc));
     // `rtc_hctosys`: rtc0's time sets the system clock (again: the boot
     // path's CMOS anchor is the persistent clock, not hctosys).
     narf_time::hctosys::rtc_hctosys("rtc_cmos rtc_cmos", rtc.read_time());

@@ -854,16 +854,11 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim
     // (the bus DT-match registry binds a node at most once)
     // and `reg` is the firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let claim = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = claim.region();
     let io = MmioIo {
-        va: region.va() as usize,
+        va: region.virt as usize,
     };
     let controller = Controller::probe(io, clock_hz, node.reg_size as usize)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
@@ -875,6 +870,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let controller = Arc::new(controller);
     let (name, _) = can::register_device("can%d", "m_can", fd_capable, controller.clone())
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    claim.keep();
     let dev = narf_net::iface::uid_of(&name).unwrap_or(DevUid::NONE);
     controller.dev.store(dev.raw(), Ordering::Relaxed);
     let cookie = {
@@ -891,7 +887,16 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // the kernel's lifetime.
     match unsafe {
         narf_interrupts::of_irq::request_of_gic_spi(
-            blob, path, 0, "m_can", cookie, m_can_irq, false,
+            blob,
+            path,
+            0,
+            narf_interrupts::IrqAction {
+                name: "m_can",
+                cookie,
+                handler: m_can_irq,
+                domain: narf_lib::id::DomainId::DRIVER_0,
+            },
+            false,
         )
     } {
         Ok(line) => IRQ_LINES.lock().push(line),

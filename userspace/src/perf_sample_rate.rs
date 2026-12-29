@@ -34,9 +34,6 @@ use narf_arch::x86_64::pmu as counter;
 #[cfg(target_arch = "aarch64")]
 use narf_time::hrtimer::{ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
-// `max_samples_per_tick` and the frequency control count in the timer's ticks.
-const _: () = assert!(narf_lib::perf_limits::HZ == narf_time::timer::HZ);
-
 /// `MAX_INTERRUPTS`: `interrupts` of an event that is throttled.
 const MAX_INTERRUPTS: u64 = u64::MAX;
 /// The groups that one CPU can have throttled at a time. Those with a counter

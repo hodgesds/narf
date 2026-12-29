@@ -240,10 +240,12 @@ async fn publish(connector: &Connector) {
                 c.clone()
             } else {
                 // Connector identities and names are boot-lifetime objects.
-                let name = alloc::boxed::Box::leak(
-                    alloc::format!("{}:{}", connector.ppm, connector.number).into_boxed_str(),
-                );
-                let c = Arc::new(TypecConnector::new(name));
+                let name = narf_lib::shared_alloc::shared_static_str(&alloc::format!(
+                    "{}:{}",
+                    connector.ppm,
+                    connector.number
+                ));
+                let c = narf_lib::sync::with_shared_alloc(|| Arc::new(TypecConnector::new(name)));
                 created = true;
                 list.push((connector.ppm.clone(), connector.number, c.clone()));
                 c

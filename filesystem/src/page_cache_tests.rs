@@ -46,6 +46,52 @@ fn reset_globals() {
     set_free_pages_hook(None);
 }
 
+/// Reclaim for a node takes the pages of that node and no others, and the counters
+/// say on which node a page lies.
+#[cfg(feature = "kernel-test")]
+fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
+    use crate::writeback::{node_page_state_on, NodeStat};
+
+    // No test machine has as many nodes.
+    const FAR: usize = narf_memory::FRAME_MAX_NUMA_NODES - 1;
+    reset_globals();
+    let count = || node_page_state_on(Some(FAR), NodeStat::FilePages);
+    let before = count();
+    let cache = PageCache::with_capacity(0);
+    for i in 0..8 {
+        let node = if i % 2 == 0 { 0 } else { FAR as u8 };
+        cache.__insert_folio_for_test(key(i), clean_folio(i as u8).__on_node(node));
+    }
+    let here = |odd: u64| {
+        (0..8)
+            .filter(|page| page % 2 == odd && cache.lookup_folio(key(*page)).is_some())
+            .count()
+    };
+    if count() != before + 4 {
+        return TestResult::Fail("the pages of a node were not counted there");
+    }
+    if cache.shrink_on(Some(FAR), 3) != 3 || here(0) != 4 || here(1) != 1 {
+        return TestResult::Fail("reclaim for a node did not take three of its pages");
+    }
+    if cache.shrink_on(Some(FAR), 8) != 1 || here(0) != 4 || count() != before {
+        return TestResult::Fail("reclaim for a node went on to another one");
+    }
+    if cache.shrink_on(Some(FAR), 8) != 0 {
+        return TestResult::Fail("reclaim found pages on an empty node");
+    }
+    // A page that comes back elsewhere is found on its new node alone.
+    cache.__insert_folio_for_test(key(0), clean_folio(9).__on_node(FAR as u8));
+    if cache.shrink_on(Some(FAR), 8) != 1 || cache.shrink(8) != 3 || !cache.is_empty() {
+        return TestResult::Fail("a page that changed its node was lost");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_reclaim_keeps_to_its_node
+);
+
 /// Inserting past the hard ceiling evicts a cold clean page, keeping
 /// the resident set bounded.
 fn smoke_page_cache_hard_cap_evicts_clean() -> TestResult {
@@ -123,6 +169,43 @@ fn smoke_page_cache_never_evicts_dirty() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
+
+/// The walks over a range of a file with more folios than a list made under the
+/// cache's lock can hold: each finds all of them, and only them.
+fn smoke_page_cache_walks_a_long_file() -> TestResult {
+    const PAGES: u64 = 3000;
+    reset_globals();
+    let cache = PageCache::with_capacity(0);
+    for page in 0..PAGES {
+        cache.__insert_folio_for_test(key(page), clean_folio(page as u8));
+        if page % 2 == 0 && !cache.mark_dirty(key(page)) {
+            return TestResult::Fail("a resident page was not dirtied");
+        }
+    }
+    // Clean are the odd pages, 1490 of them from 10 to before 2990.
+    if cache.invalidate_range(0, 0, 10, PAGES - 10) != 1490
+        || cache.lookup_folio(key(9)).is_none()
+        || cache.lookup_folio(key(11)).is_some()
+        || cache.lookup_folio(key(PAGES - 11)).is_some()
+        || cache.lookup_folio(key(PAGES - 9)).is_none()
+    {
+        return TestResult::Fail("the clean pages of the range were not dropped");
+    }
+    let dirty = cache.take_dirty(0, 0, 0, u64::MAX);
+    if dirty.len() != 1500 || dirty.iter().zip(0..).any(|((at, _), n)| *at != key(2 * n)) {
+        return TestResult::Fail("the dirty pages were not all taken, in order");
+    }
+    drop(dirty);
+    // They are clean now.
+    if cache.drop_clean_range(0, 0, 0, 1000) != 505 {
+        return TestResult::Fail("dropbehind left pages of the range");
+    }
+    if cache.remove_range(0, 0, 0, u64::MAX) != 1005 || !cache.is_empty() {
+        return TestResult::Fail("the truncation left pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/page_cache", smoke_page_cache_walks_a_long_file);
 
 /// Reclaim finds a clean page behind many dirty ones, and the last try before
 /// the OOM killer runs looks at the whole cache.

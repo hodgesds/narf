@@ -318,6 +318,39 @@ fn smoke_exec_takes_calling_threads_credentials() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_exec_takes_calling_threads_credentials);
 
+/// What left its cgroup by exiting is known as such until its id is free, so
+/// that no write puts it into another one: a thread, and the whole process.
+#[cfg(feature = "cgroup")]
+fn smoke_exec_group_exits_from_its_cgroup() -> TestResult {
+    use crate::handlers::{cgroup_exit_observer, cgroup_task_exiting};
+    with_group(|| {
+        check(
+            !cgroup_task_exiting(TID) && !cgroup_task_exiting(PID),
+            "a running thread counts as one that exited",
+        )?;
+        let _ = crate::task::release_task(THREAD);
+        check(
+            cgroup_task_exiting(TID),
+            "a released thread does not count as one that exited",
+        )?;
+        check(
+            !cgroup_task_exiting(PID),
+            "a process has exited with one of its threads",
+        )?;
+        cgroup_exit_observer(PID, LEADER);
+        check(
+            cgroup_task_exiting(PID),
+            "a process that left its cgroup does not count as one that exited",
+        )?;
+        check(
+            !cgroup_task_exiting(PID + 1),
+            "an id that nothing has counts as one that exited",
+        )
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!("syscall_abi", smoke_exec_group_exits_from_its_cgroup);
+
 /// A thread that is not the leader execs: the leader's task goes on with
 /// everything the thread had, and the process keeps what it had.
 fn smoke_exec_adopts_calling_thread() -> TestResult {

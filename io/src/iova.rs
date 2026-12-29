@@ -55,6 +55,9 @@ enum RangeState {
     Live,
     TearingDown,
     Quarantined,
+    /// Never allocated: addresses that something else decodes, or a
+    /// firmware-mandated identity range.
+    Reserved,
 }
 
 /// IOVA page-frame allocator for one translation domain.
@@ -138,19 +141,38 @@ impl IovaAllocator {
         }
         let mut lo = pfn_lo;
         let mut hi = pfn_hi;
-        let overlapping: alloc::vec::Vec<u64> = self
+        while let Some(at) = self
             .ranges
             .iter()
-            .filter(|&&(l, h, _)| l <= pfn_hi && h >= pfn_lo)
-            .map(|&(l, _, _)| l)
-            .collect();
-        for l in overlapping {
-            if let Some((h, _)) = self.remove_range(l) {
-                lo = lo.min(l);
-                hi = hi.max(h);
-            }
+            .position(|&(l, h, _)| l <= pfn_hi && h >= pfn_lo)
+        {
+            let (l, h, _) = self.ranges.remove(at);
+            lo = lo.min(l);
+            hi = hi.max(h);
         }
-        self.insert_range(lo, hi, RangeState::Live);
+        self.insert_range(lo, hi, RangeState::Reserved);
+    }
+
+    /// [`Self::reserve`], unless a page of the range is in use: then `false`,
+    /// and nothing changes. For a range that becomes known when the domain
+    /// already has mappings.
+    pub fn try_reserve(&mut self, pfn_lo: u64, pfn_hi: u64) -> bool {
+        let used = self
+            .ranges
+            .iter()
+            .any(|&(l, h, state)| l <= pfn_hi && h >= pfn_lo && state != RangeState::Reserved);
+        if !used {
+            self.reserve(pfn_lo, pfn_hi);
+        }
+        !used
+    }
+
+    /// Every published mapping, as its first pfn and its page count.
+    pub(crate) fn live_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.ranges
+            .iter()
+            .filter(|&&(_, _, state)| state == RangeState::Live)
+            .map(|&(lo, hi, _)| (lo, hi - lo + 1))
     }
 
     /// Allocate `pages` pfns whose last pfn is `<= limit_pfn`, highest
@@ -255,9 +277,9 @@ impl IovaAllocator {
     /// freed page count, or `None` if `pfn` does not start a range.
     pub fn free(&mut self, pfn: u64) -> Option<u64> {
         let (hi, state) = self.remove_range(pfn)?;
-        if state == RangeState::Quarantined {
+        if matches!(state, RangeState::Quarantined | RangeState::Reserved) {
             // Terminal: put it back rather than recycle an IOVA whose
-            // invalidation never completed.
+            // invalidation never completed, or that was never allocated.
             self.insert_range(pfn, hi, state);
             return None;
         }

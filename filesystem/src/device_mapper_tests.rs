@@ -173,7 +173,7 @@ fn lifecycle() -> Result<(), &'static str> {
     Ok(())
 }
 fn dm_crypt_lifecycle() -> TestResult {
-    struct Restore(u8);
+    struct Restore(narf_arch::AllocRouting);
     impl Drop for Restore {
         fn drop(&mut self) {
             narf_scheduler::exit_domain_scope(self.0);
@@ -193,6 +193,7 @@ kernel_test_in!("filesystem/device_mapper", dm_crypt_lifecycle);
 struct Context(IrqSafeSpinLock<Vec<u8>>);
 impl IoctlContext for Context {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let g = self.0.lock();
         destination.copy_from_slice(
             g.get(address as usize..address as usize + destination.len())
@@ -201,6 +202,7 @@ impl IoctlContext for Context {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0
             .lock()
             .get_mut(address as usize..address as usize + source.len())
@@ -217,6 +219,7 @@ impl IoctlContext for Context {
 struct FaultingReadContext(Context);
 impl IoctlContext for FaultingReadContext {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address >= FIXED as u64 && !destination.is_empty() {
             let prefix = destination.len().min(8);
             self.0.read(address, &mut destination[..prefix])?;
@@ -225,6 +228,7 @@ impl IoctlContext for FaultingReadContext {
         self.0.read(address, destination)
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.write(address, source)
     }
     fn nonblocking(&self) -> bool {
@@ -349,7 +353,7 @@ impl Drop for BootRootFixture {
         if let Some((dm, _)) = boot_root() {
             release_boot_root(dm);
         }
-        MAPPER_LINKS.lock().clear();
+        crate::devfs::__reset_mknod_for_test();
         policy::__reset_root_for_test();
         policy::__set_policy_for_test(None);
         policy::__set_root_arg_for_test(None);
@@ -757,7 +761,11 @@ fn boot_root_udev() -> Result<(), &'static str> {
     }
 
     // /dev/mapper: the synthesized link, then udev's atomic replacement.
-    let mapper = MapperDir;
+    let mapper = {
+        use crate::FsInstance;
+        let root = crate::devfs::DevFs::new().root();
+        root.lookup_dir("mapper").ok_or("no /dev/mapper")?
+    };
     let link = mapper.lookup(BOOT_NAME).ok_or("mapper link")?;
     if link_target(&link) != format!("/dev/{dm}") {
         return Err("synthesized mapper link target");
@@ -766,7 +774,7 @@ fn boot_root_udev() -> Result<(), &'static str> {
     let relative = format!("../{dm}");
     if !matches!(
         narf_scheduler::block_on_spin(mapper.symlink(BOOT_NAME, &relative)),
-        Err(FsError::AlreadyExists)
+        Err(FsError::Busy)
     ) {
         return Err("symlink over a live mapping name is EEXIST");
     }

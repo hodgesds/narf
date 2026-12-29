@@ -43,8 +43,10 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_lib::tcb_map::TcbChunks;
 
 /// Linux `enum rpm_status` (without `RPM_INVALID` / `RPM_BLOCKED`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -125,6 +127,11 @@ pub type RpmFuture<'a> = Pin<Box<dyn Future<Output = Result<(), RpmError>> + Sen
 /// to the caller without suspending. Implementations never retain an
 /// IRQ-safe lock across an await.
 pub trait RuntimePmOps: Send + Sync {
+    /// The protection domain of the driver's state, which the core enters
+    /// around every callback ([`DomainId::FRAME`]: none).
+    fn domain(&self) -> DomainId {
+        DomainId::FRAME
+    }
     fn runtime_suspend(&self) -> RpmFuture<'_>;
     fn runtime_resume(&self) -> RpmFuture<'_>;
     fn runtime_idle(&self) -> RpmFuture<'_> {
@@ -203,7 +210,7 @@ struct Inner {
     timer_autosuspends: bool,
     /// The parent reference this device's active state holds.
     counted_in_parent: bool,
-    waiters: TcbVec<Waker>,
+    waiters: TcbChunks<Waker>,
     suspends: u64,
     resumes: u64,
     accounting_at_ns: u64,
@@ -258,7 +265,7 @@ impl fmt::Debug for RuntimePmDevice {
 struct Deferred {
     queue_work: bool,
     arm_timer: Option<u64>,
-    wake: TcbVec<Waker>,
+    wake: TcbChunks<Waker>,
 }
 
 impl RuntimePmDevice {
@@ -271,7 +278,11 @@ impl RuntimePmDevice {
         env: Arc<dyn RpmEnv>,
     ) -> Arc<Self> {
         let no_callbacks = ops.is_none();
-        Arc::new(Self {
+        if let Some(ops) = &ops {
+            narf_memory::debug_assert_shared(&**ops);
+        }
+        // The core's work and timer tasks, sysfs and the children hold it.
+        narf_lib::sync::shared_arc(Self {
             name: TcbString::copy_from_str(name),
             ops,
             parent,
@@ -295,7 +306,7 @@ impl RuntimePmDevice {
                 timer_expires: 0,
                 timer_autosuspends: false,
                 counted_in_parent: false,
-                waiters: TcbVec::new(),
+                waiters: TcbChunks::new(),
                 suspends: 0,
                 resumes: 0,
                 accounting_at_ns: 0,
@@ -396,7 +407,7 @@ impl RuntimePmDevice {
         }
         if status == RpmStatus::Active && !i.counted_in_parent {
             if let Some(parent) = &self.parent {
-                let mut p = parent.inner.lock();
+                let mut p = parent.inner.lock_nested(1);
                 if p.disable_depth == 0 && !p.ignore_children && p.status != RpmStatus::Active {
                     return Err(RpmError::Busy);
                 }
@@ -405,7 +416,7 @@ impl RuntimePmDevice {
             }
         } else if status == RpmStatus::Suspended && i.counted_in_parent {
             if let Some(parent) = &self.parent {
-                let mut p = parent.inner.lock();
+                let mut p = parent.inner.lock_nested(1);
                 p.child_count = p.child_count.saturating_sub(1);
             }
             i.counted_in_parent = false;
@@ -983,7 +994,7 @@ impl RuntimePmDevice {
         };
         if let Some(ops) = callback {
             let guard = Notification(self);
-            let result = ops.runtime_idle().await;
+            let result = crate::callback::future(ops.domain(), || ops.runtime_idle()).await;
             drop(guard);
             result?;
         }
@@ -1055,7 +1066,9 @@ impl RuntimePmDevice {
                 };
                 let guard = Transition(self);
                 let result = match &ops {
-                    Some(ops) => map_callback(ops.runtime_suspend().await),
+                    Some(ops) => map_callback(
+                        crate::callback::future(ops.domain(), || ops.runtime_suspend()).await,
+                    ),
                     None => Ok(()),
                 };
                 core::mem::forget(guard);
@@ -1101,7 +1114,7 @@ impl RuntimePmDevice {
             let mut parent = None;
             if i.counted_in_parent {
                 if let Some(p) = &self.parent {
-                    let mut pi = p.inner.lock();
+                    let mut pi = p.inner.lock_nested(1);
                     pi.child_count = pi.child_count.saturating_sub(1);
                     parent = (!pi.ignore_children).then(|| p.clone());
                 }
@@ -1207,7 +1220,9 @@ impl RuntimePmDevice {
                 };
                 let guard = Transition(self);
                 let result = match &ops {
-                    Some(ops) => map_callback(ops.runtime_resume().await),
+                    Some(ops) => map_callback(
+                        crate::callback::future(ops.domain(), || ops.runtime_resume()).await,
+                    ),
                     None => Ok(()),
                 };
                 core::mem::forget(guard);
@@ -1220,7 +1235,7 @@ impl RuntimePmDevice {
                             i.resumes += 1;
                             i.last_busy_ns = now;
                             if let Some(p) = &parent_ref {
-                                p.inner.lock().child_count += 1;
+                                p.inner.lock_nested(1).child_count += 1;
                                 i.counted_in_parent = true;
                             }
                         }

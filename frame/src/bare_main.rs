@@ -49,6 +49,10 @@ use narf_boot::{BootInfo, RawBootInfo};
 use narf_console::{self as console, UartKind};
 use narf_memory::BumpAllocator;
 
+/// The timer interrupt's rate on each CPU.
+#[cfg(target_arch = "x86_64")]
+const HZ: u32 = narf_time::timer::HZ as u32;
+
 static mut RAW_BOOT_INFO: Option<RawBootInfo> = None;
 static mut BOOT_INFO: Option<BootInfo> = None;
 
@@ -2085,6 +2089,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             });
         }
     }
+
+    // A debug kernel says when locks are taken in an order that can deadlock.
+    // In the kernel-test image the harness asks after each test.
+    #[cfg(not(feature = "kernel-test"))]
+    narf_lib::lockdep::set_report_hook(|report| {
+        let _ = writeln!(console::Writer, "WARNING: {report}");
+    });
 
     // aarch64 feature probe — mirrors the x86_64 block above. Gates
     // the MTE/GICv3/PAC enable on actual silicon support so the same
@@ -6295,6 +6306,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 )
             ))]
             {
+                // Before the first driver asks for a port.
+                narf_memory::ioport::note_standard();
+                narf_memory::ioport::note_fixed(0xCF8, 8, "PCI conf1");
                 init_hpet_and_calibrate_tsc();
 
                 // Anchor CLOCK_REALTIME to CMOS RTC now that the TSC timebase is
@@ -6622,17 +6636,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     #[cfg(feature = "kernel-test")]
     {
         narf_scheduler::release_boot_tasks();
+        narf_lib::sysctl::tcp::configure_for_tests();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.
         // `run_async_demo` gives them HZ; this boot never reaches it.
         #[cfg(target_arch = "x86_64")]
         {
-            let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(1000);
+            let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(HZ);
             let _ = writeln!(
                 console::Writer,
-                "  clockevent: {} AP tick(s) set to 1000 Hz",
-                retuned
+                "  clockevent: {} AP tick(s) set to {} Hz",
+                retuned,
+                HZ
             );
         }
         // Snapshot the composed initcall registry before any smoke
@@ -6734,7 +6750,10 @@ fn init_hpet_and_calibrate_tsc() {
             narf_memory::ioremap::MmioAttrs::Device,
         )
     } {
-        Ok(m) => narf_time::hpet::set_base_phys(m.virt),
+        Ok(m) => {
+            narf_memory::iomem::note_fixed(m.phys, m.len, "HPET 0");
+            narf_time::hpet::set_base_phys(m.virt);
+        }
         Err(e) => {
             let _ = writeln!(console::Writer, "  hpet: ioremap failed: {e:?}");
         }
@@ -6900,7 +6919,7 @@ fn run_async_demo() -> ! {
         }
 
         let selected = narf_time::clockevent::select_primary(
-            1000, // 1000 Hz tick — 1 ms period (match Linux CONFIG_HZ_1000)
+            HZ, // the build's tick rate (Linux CONFIG_HZ), 1000 by default
             narf_interrupts::VECTOR_TIMER,
         );
         match selected {
@@ -6913,12 +6932,13 @@ fn run_async_demo() -> ! {
                     dev.tick_count(),
                 );
                 // The APs started their ticks before calibration; give
-                // them the same 1000 Hz as this CPU.
-                let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(1000);
+                // them the same rate as this CPU.
+                let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(HZ);
                 let _ = writeln!(
                     console::Writer,
-                    "  clockevent: {} AP tick(s) set to 1000 Hz",
-                    retuned
+                    "  clockevent: {} AP tick(s) set to {} Hz",
+                    retuned,
+                    HZ
                 );
             }
             None => {

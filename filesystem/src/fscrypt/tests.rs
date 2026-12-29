@@ -945,6 +945,7 @@ impl IoctlContext for MockCx {
         Ok(())
     }
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let m = self.mem.lock();
         let src = m
@@ -954,6 +955,7 @@ impl IoctlContext for MockCx {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let mut m = self.mem.lock();
         let dst = m
@@ -1708,7 +1710,8 @@ pub(super) fn check_hw_wrapped_keys() -> Verdict {
             return Verdict::Fail("wrapped file has no inline context");
         };
         ensure!(
-            c.key.config().key_type == KeyType::HwWrapped && c.key.bytes() == &eph[..],
+            c.key.config().key_type == KeyType::HwWrapped
+                && c.key.with_bytes(|bytes| bytes == &eph[..]),
             "a regular file's inline key is the wrapped key"
         );
         let Ok(dir) = unlock(&kr, policy, InodeKind::Directory) else {

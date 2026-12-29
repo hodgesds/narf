@@ -185,7 +185,7 @@ fn smoke_serial_registry() -> TestResult {
         name: "test-COM1",
         baud: 115_200,
         kind: crate::registry::UartFamily::Uart8250,
-        virt: None,
+        regs: None,
     });
     let after = crate::registry::count();
     if after <= before {
@@ -209,7 +209,7 @@ fn smoke_serial_registry_mmio_entry_is_truthful() -> TestResult {
         name: "test-LPSS",
         baud: 115_200,
         kind: crate::registry::UartFamily::Uart8250,
-        virt: None,
+        regs: None,
     });
     let found = crate::registry::uarts()
         .into_iter()
@@ -238,7 +238,8 @@ fn smoke_lpss_uart_constructor() -> TestResult {
     use crate::uart_8250::Uart8250;
     use narf_memory::PhysAddr;
     let phys = PhysAddr::new(0xFE00_0000);
-    let u = Uart8250::new_mmio(phys, Some(12), 2, 100_000_000);
+    let regs = narf_bus::MmioRegion::over_memory(phys.raw(), 0x1000);
+    let u = Uart8250::new_mmio(regs, Some(12), 2, 100_000_000);
     if u.base != UartBase::Mmio(phys) {
         return TestResult::Fail("MMIO base address wrong");
     }
@@ -251,6 +252,69 @@ fn smoke_lpss_uart_constructor() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/serial/lpss", smoke_lpss_uart_constructor);
+
+/// An MMIO port rebuilt from its registry entry is driven through the
+/// window its probe claimed. The physical base only names it: here that
+/// is an address nothing is mapped at, as on a real machine, and an entry
+/// with no window gives no handle at all.
+fn smoke_8250_mmio_uses_the_claimed_window() -> TestResult {
+    use crate::registry::{UartFamily, UartInfo};
+    use crate::uart_8250::Uart8250;
+    use narf_memory::PhysAddr;
+    let backing: &'static mut [u8; 64] = alloc::boxed::Box::leak(alloc::boxed::Box::new([0; 64]));
+    let base = backing.as_mut_ptr();
+    let phys = PhysAddr::new(0xFE00_2000);
+    let window = narf_bus::MmioRegion {
+        phys,
+        virt: base as u64,
+        len: 64,
+        kind: narf_bus::BarKind::Mmio64 {
+            prefetchable: false,
+        },
+    };
+    let entry = UartInfo {
+        base: UartBase::Mmio(phys),
+        reg_shift: 2,
+        clock_hz: 100_000_000,
+        irq: None,
+        name: "test-LPSS-window",
+        baud: 115_200,
+        kind: UartFamily::Uart8250,
+        regs: Some(window),
+    };
+    let Some(uart) = Uart8250::from_entry(&entry) else {
+        return TestResult::Fail("an entry with a window gave no handle");
+    };
+    if uart.base != UartBase::Mmio(phys) || uart.clock_hz != 100_000_000 {
+        return TestResult::Fail("the rebuilt handle lost its identity");
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: LSR (register 5 at stride 4) and THR of the backing.
+        unsafe { base.add(5 << 2).write_volatile(crate::uart_8250::LSR_THRE) };
+        uart.write_byte(b'A');
+        // SAFETY: same buffer, register 0.
+        if unsafe { base.read_volatile() } != b'A' {
+            return TestResult::Fail("the byte did not go to the claimed window");
+        }
+    }
+    let unmapped = UartInfo {
+        regs: None,
+        ..entry.clone()
+    };
+    let short = UartInfo {
+        regs: Some(narf_bus::MmioRegion { len: 8, ..window }),
+        ..entry
+    };
+    if Uart8250::from_entry(&unmapped).is_some() || Uart8250::from_entry(&short).is_some() {
+        return TestResult::Fail("a handle was built over registers nobody mapped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/serial/8250",
+    smoke_8250_mmio_uses_the_claimed_window
+);
 
 // ── PCI serial ──────────────────────────────────────────────────────
 

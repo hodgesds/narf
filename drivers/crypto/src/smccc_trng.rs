@@ -43,7 +43,6 @@
 //! `SMCCC_TRNG_MAX_TRIES`); any other error fails the read. The
 //! quality is the core's default, as Linux sets none.
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use narf_arch::aarch64::psci;
@@ -152,7 +151,8 @@ pub fn probe() -> Result<(), Unavailable> {
     } else if psci::trng_features(psci::TRNG_RND64) < 0 {
         Err(Unavailable::NoRnd64)
     } else {
-        hwrng::register(HWRNG_NAME, 0, Arc::new(SmcccTrng)).map_err(Unavailable::Register)
+        hwrng::register(HWRNG_NAME, 0, narf_lib::sync::shared_arc(SmcccTrng))
+            .map_err(Unavailable::Register)
     };
     STATUS.store(
         match r {

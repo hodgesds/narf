@@ -1553,7 +1553,7 @@ pub fn dispatch<'a>(
     ctx: &'a dyn IoctlContext,
     events: Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> FsFuture<'a, u64> {
-    Box::pin(async move {
+    let request = async move {
         // An unplugged camera answers nothing (v4l2-dev.c: `v4l2_ioctl`
         // returns -ENODEV once the video device is unregistered).
         if dev.lock().disconnected {
@@ -1596,8 +1596,12 @@ pub fn dispatch<'a>(
         if ret == 0 && dir & IOC_READ != 0 {
             ctx.write(arg, &buf)?;
         }
-        Ok(ret)
-    })
+        Ok::<u64, FsError>(ret)
+    };
+    // The capture pump fills the buffers that a request sets up, and the
+    // class driver takes the device away: what a request leaves in the
+    // device is shared memory.
+    Box::pin(narf_lib::shared_alloc::SharedAllocFuture::new(request))
 }
 
 /// The requests with `INFO_FL_PRIO`: those that change what others see.
@@ -2973,7 +2977,8 @@ fn subscribe_event(
     if rd_u32(b, 0) != V4L2_EVENT_CTRL {
         return errno(EINVAL);
     }
-    let mut g = dev.lock();
+    // A program decides how many files listen.
+    let mut g = narf_lib::sync::lock_with_spare_in(|| dev.lock(), |g| &mut g.listeners, 1);
     let Some(control) = listed(&g.controls).find(|c| c.id == id) else {
         return errno(EINVAL);
     };

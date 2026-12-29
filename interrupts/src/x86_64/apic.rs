@@ -411,6 +411,11 @@ pub unsafe fn init_bsp() {
         outb(0x21, 0xFF);
         outb(0xA1, 0xFF);
     }
+    // No clock event here runs on the PIT, but firmware leaves channel 0
+    // counting, and its output also reaches IOAPIC pin 2, where the HPET may
+    // be routed. Linux `pit_timer_init` stops a PIT it does not use.
+    // SAFETY: boot CPU at CPL=0; nothing uses channel 0.
+    unsafe { narf_arch::x86_64::pit::stop_ch0() };
 
     // x2APIC enable — gated on CPUID.x2APIC support. Writing the
     // EXTD bit on a CPU that doesn't advertise x2APIC raises #GP
@@ -1430,6 +1435,7 @@ pub fn remap_mmio() {
         narf_memory::ioremap::ioremap(phys, 0x1000, narf_memory::ioremap::MmioAttrs::Device)
     } {
         LAPIC_VA.store(m.va() as usize, core::sync::atomic::Ordering::Release);
+        narf_memory::iomem::note_fixed(phys, 0x1000, "Local APIC");
     }
 }
 

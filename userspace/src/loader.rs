@@ -300,6 +300,7 @@ pub unsafe fn load_elf_into_at(
 ///
 /// Returns the entry point. Demand-paged segments fault in on first touch
 /// after the new image starts; there is no eager page-in.
+#[inline(never)]
 pub(crate) unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
@@ -559,7 +560,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 file_offset: seg.file_off & !0xFFF,
                                 ops: alloc::sync::Arc::clone(ops),
                                 lifetime: None,
-                                writeback_phys: None,
+                                fallback: false,
                                 futex_identity: None,
                                 private_copy: true,
                                 replace: false,
@@ -725,6 +726,7 @@ pub unsafe fn load_elf_bytes(
 ///
 /// # Safety
 /// Same contract as [`load_elf_bytes`].
+#[inline(never)]
 pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,

@@ -23,12 +23,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use narf_bus::{BusDevice, BusDeviceCap, MmioRegion, ProbeError};
+use narf_bus::{BusDevice, BusDeviceCap, MmioRegion, PortRegion, ProbeError};
 use narf_capabilities::{Cap, Write};
 use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_fallible_writable_attr, Kobject};
 use narf_filesystem::FsError;
 use narf_init::InitResult;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::pci_pm::{EcamSleepIo, PciSleepIo};
 
 /// `PVPANIC_PANICKED`: the kernel is dead.
@@ -41,8 +41,7 @@ pub const CRASH_LOADED: u8 = 1 << 1;
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum Register {
     Memory(MmioRegion),
-    #[cfg(target_arch = "x86_64")]
-    Port(u16),
+    Port(PortRegion),
     /// A byte of the tests'.
     #[cfg(feature = "kernel-test")]
     Model(&'static AtomicU8),
@@ -54,9 +53,8 @@ impl Register {
             // SAFETY: the probe checked that the region holds the register
             // and owns the device.
             Self::Memory(r) => unsafe { r.read8(0) },
-            #[cfg(target_arch = "x86_64")]
             // SAFETY: the port is the device's by its `_CRS`.
-            Self::Port(p) => unsafe { narf_arch::x86_64::io_port::inb(*p) },
+            Self::Port(p) => unsafe { p.read8(0) },
             #[cfg(feature = "kernel-test")]
             Self::Model(b) => b.load(Ordering::Acquire),
         }
@@ -65,9 +63,8 @@ impl Register {
         match self {
             // SAFETY: as in `read`.
             Self::Memory(r) => unsafe { r.write8(0, v) },
-            #[cfg(target_arch = "x86_64")]
             // SAFETY: as in `read`.
-            Self::Port(p) => unsafe { narf_arch::x86_64::io_port::outb(*p, v) },
+            Self::Port(p) => unsafe { p.write8(0, v) },
             #[cfg(feature = "kernel-test")]
             Self::Model(b) => b.store(v, Ordering::Release),
         }
@@ -118,7 +115,7 @@ impl Instance {
     }
 }
 
-static INSTANCES: IrqSafeSpinLock<Vec<Arc<Instance>>> = IrqSafeSpinLock::new(Vec::new());
+static INSTANCES: SharedRegistryLock<Vec<Arc<Instance>>> = SharedRegistryLock::new(Vec::new());
 
 /// `pvpanic_panic_notify`.
 fn notify() {
@@ -167,7 +164,7 @@ struct Function {
 }
 
 /// The bound PCI functions, for their sysfs directories and for resume.
-static PCI: IrqSafeSpinLock<Vec<Function>> = IrqSafeSpinLock::new(Vec::new());
+static PCI: SharedRegistryLock<Vec<Function>> = SharedRegistryLock::new(Vec::new());
 
 /// `pvpanic_pci_probe`.
 fn pci_probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
@@ -244,19 +241,23 @@ fn acpi_probe() -> InitResult {
     found
 }
 
-/// The first port or memory resource of a `_CRS`.
+/// The first port of a `_CRS`.
+fn acpi_port(crs: &[narf_aml::resource::ResourceItem]) -> Option<u16> {
+    use narf_aml::resource::ResourceItem;
+    crs.iter().find_map(|r| match *r {
+        ResourceItem::Io { min, length, .. } if length != 0 => Some(min),
+        ResourceItem::FixedIo { base, length } if length != 0 => Some(base),
+        _ => None,
+    })
+}
+
+/// The first port or memory resource of a `_CRS`, claimed.
 pub(crate) fn acpi_register(crs: &[narf_aml::resource::ResourceItem]) -> Option<Register> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use narf_aml::resource::ResourceItem;
-        let port = crs.iter().find_map(|r| match *r {
-            ResourceItem::Io { min, length, .. } if length != 0 => Some(min),
-            ResourceItem::FixedIo { base, length } if length != 0 => Some(base),
-            _ => None,
-        });
-        if let Some(port) = port {
-            return Some(Register::Port(port));
-        }
+    if let Some(port) = acpi_port(crs) {
+        // Each device is bound once, and never unbound.
+        return narf_bus::claim_ports(port, 1, "pvpanic")
+            .ok()
+            .map(|claim| Register::Port(claim.keep()));
     }
     let (base, len) = crate::intel_scu_ipc::first_memory_resource(crs)?;
     map(base, len)
@@ -268,18 +269,10 @@ fn map(base: u64, len: u64) -> Option<Register> {
     }
     // SAFETY: firmware describes the window as this device's register, and
     // each device is bound once.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .ok()?;
-    Some(Register::Memory(MmioRegion {
-        phys: narf_memory::PhysAddr::new(base),
-        virt: region.va(),
-        len,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    }))
+    let region = unsafe { narf_bus::claim_mmio(base, len, "pvpanic") }
+        .ok()?
+        .keep();
+    Some(Register::Memory(region))
 }
 
 /// `qemu,pvpanic-mmio` in a device tree.
@@ -348,19 +341,32 @@ mod tests {
     }
     kernel_test_in!("drivers/platform/pvpanic", smoke_pvpanic_events);
 
-    /// QEMU's `_CRS` is a single port, 0x505 unless told otherwise.
+    /// QEMU's `_CRS` is a single port, 0x505 unless told otherwise. A port
+    /// that another driver holds is not used.
     #[cfg(target_arch = "x86_64")]
     fn smoke_pvpanic_acpi_port() -> TestResult {
         use narf_aml::resource::ResourceItem;
-        let crs = [ResourceItem::Io {
-            info: 1,
-            min: 0x505,
-            max: 0x505,
-            alignment: 1,
-            length: 1,
-        }];
-        kt_assert!(matches!(acpi_register(&crs), Some(Register::Port(0x505))));
+        let crs = |port| {
+            [ResourceItem::Io {
+                info: 1,
+                min: port,
+                max: port,
+                alignment: 1,
+                length: 1,
+            }]
+        };
+        kt_assert_eq!(acpi_port(&crs(0x505)), Some(0x505));
         kt_assert!(acpi_register(&[]).is_none());
+        // A port that no device of a test machine has.
+        const NOBODYS: u16 = 0x9380;
+        let held = narf_bus::claim_ports(NOBODYS, 1, "other");
+        kt_assert!(held.is_ok());
+        kt_assert!(acpi_register(&crs(NOBODYS)).is_none());
+        drop(held);
+        let Some(Register::Port(port)) = acpi_register(&crs(NOBODYS)) else {
+            return TestResult::Fail("a free port was not claimed");
+        };
+        kt_assert_eq!(port.base(), NOBODYS);
         TestResult::Pass
     }
     #[cfg(target_arch = "x86_64")]

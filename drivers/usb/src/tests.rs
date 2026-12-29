@@ -6137,7 +6137,8 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
             dci,
             data: data_vec.clone(),
         });
-        let n = match *self.bulk_out_short.lock() {
+        let short = *self.bulk_out_short.lock();
+        let n = match short {
             Some(short) => short.min(data_vec.len()),
             None => data_vec.len(),
         };
@@ -6272,12 +6273,14 @@ impl MemCtx {
 
 impl narf_filesystem::IoctlContext for MemCtx {
     fn read(&self, address: u64, dest: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let off = self.offset(address, dest.len())?;
         dest.copy_from_slice(&self.mem.lock()[off..off + dest.len()]);
         Ok(())
     }
 
     fn write(&self, address: u64, src: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let off = self.offset(address, src.len())?;
         self.mem.lock()[off..off + src.len()].copy_from_slice(src);
         Ok(())
@@ -6316,7 +6319,8 @@ fn smoke_fp_ctrl_transfer_ioctl() -> TestResult {
     use narf_filesystem::FsError;
     __reset_fp_for_test();
     let idx = __test_register_device(7, FpVendor::Goodix, 3, 2);
-    let dev = match FP_DEVICES.lock().get(idx).cloned() {
+    let registered = FP_DEVICES.lock().get(idx).cloned();
+    let dev = match registered {
         Some(d) => d,
         None => {
             __reset_fp_for_test();
@@ -11356,6 +11360,7 @@ impl FixtureCtx {
 
 impl narf_filesystem::IoctlContext for FixtureCtx {
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let m = self.mem.lock();
         let a = a as usize;
         b.copy_from_slice(
@@ -11365,6 +11370,7 @@ impl narf_filesystem::IoctlContext for FixtureCtx {
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let mut m = self.mem.lock();
         let a = a as usize;
         m.get_mut(a..a + b.len())

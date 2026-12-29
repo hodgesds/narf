@@ -126,6 +126,7 @@ struct Mem {
 
 impl IoctlContext for Mem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 0 {
             return Err(FsError::BadAddress);
         }
@@ -142,6 +143,7 @@ impl IoctlContext for Mem {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 0 {
             return Err(FsError::BadAddress);
         }

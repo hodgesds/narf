@@ -3,7 +3,7 @@
 # the narf-drivers-storage facade (no cycle). Mirrors narf-drivers-net-core.
 [package]
 name         = "narf-drivers-storage-core"
-description  = "Shared helpers for NARF storage drivers (emmc/sd_proto/ufs/req_gate/scsi_disk)."
+description  = "Shared helpers for NARF storage drivers (emmc/sd_proto/ufs/scsi_disk)."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true

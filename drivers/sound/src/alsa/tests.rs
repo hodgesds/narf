@@ -48,6 +48,7 @@ impl IoctlContext for Memory {
         42
     }
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let data = self.bytes.lock();
         let a = usize::try_from(a).map_err(|_| FsError::BadAddress)?;
         if a == 0 {
@@ -58,6 +59,7 @@ impl IoctlContext for Memory {
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if self.read_only.load(Ordering::Acquire) == a {
             return Err(FsError::BadAddress);
         }
@@ -2016,4 +2018,31 @@ test!(alsa_ctl_hwdep_rawmidi_info_enxio_not_enotty, {
         run(c.ioctl_user(command(b'U', 0x21, 2, 220), 0, &m)),
         Err(FsError::BadAddress)
     );
+});
+
+// `/dev/snd` runs in the audio domain, and the process keeps the mapping: it
+// ends in `munmap` or at exit, with the rights of a system call.
+test!(alsa_pcm_mapping_is_shared_memory, {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    let fixture = Fixture::new();
+    let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let f = fixture.pcm(false);
+    let m = Memory::new();
+    {
+        // As the syscall layer calls a file of that domain.
+        let _instance = BuiltinDomainScope::enter(f.ioctl_domain());
+        configure(f.as_ref(), &m, 0).unwrap();
+    }
+    let backing = f.mmap_backing(0, 4096).unwrap();
+    assert!(narf_memory::is_shared(backing.frames.as_slice()));
+    assert!(narf_memory::is_shared(
+        &**backing.lifetime.as_ref().unwrap()
+    ));
+    let frames = f.mmap_frames(0, 4096).unwrap();
+    assert!(narf_memory::is_shared(frames.as_slice()));
+    assert_eq!(frames, backing.frames);
+    drop(f);
+    drop(backing);
 });

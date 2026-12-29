@@ -8,15 +8,15 @@
 //! them may share it is for `tcp_port` to say.
 
 use super::{SockError, SockOptions, SocketFile, INET6_LISTENERS, INET_LISTENERS};
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 /// The listening sockets by (network namespace, address, port): several with
-/// SO_REUSEPORT, or bound to different devices.
-pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), Vec<Arc<SocketFile>>>;
+/// SO_REUSEPORT, or bound to different devices. That may be any number.
+pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), TcbChunks<Arc<SocketFile>>>;
 
 /// Where a connection within the host arrives.
 #[derive(Clone, Copy)]
@@ -45,13 +45,13 @@ fn listener_on<A: Ord>(
         (serves(&options) && (bound == 0 || bound == dev)).then_some(bound != 0)
     };
     let best = group.iter().filter_map(takes).max()?;
-    let mut equal: Vec<_> = group.iter().filter(|&l| takes(l) == Some(best)).collect();
-    let pick = match equal.len() {
+    let equal = |listener: &&Arc<SocketFile>| takes(listener) == Some(best);
+    let pick = match group.iter().filter(equal).count() {
         0 => return None,
         1 => 0,
         n => usize::from(narf_net::ip_output::get_random_u16()) % n,
     };
-    Some(equal.swap_remove(pick).clone())
+    group.iter().filter(equal).nth(pick).cloned()
 }
 
 /// The listener for an IPv4 connection to `ip`: of those on this address, and
@@ -76,9 +76,13 @@ pub(super) fn listener6(ip: [u8; 16], to: Arriving) -> Option<Arc<SocketFile>> {
 }
 
 /// `sk_acceptq_is_full`: a listener holds one connection more than its backlog,
-/// which `listen` limits to `net.core.somaxconn`.
-pub(super) fn accept_queue_is_full(pending: &VecDeque<Arc<SocketFile>>, backlog: u32) -> bool {
-    pending.len() > narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize)
+/// which `listen` limits to `net.core.somaxconn` of the listener's namespace.
+pub(super) fn accept_queue_is_full(
+    pending: &TcbQueue<Arc<SocketFile>>,
+    backlog: u32,
+    net_ns_id: u64,
+) -> bool {
+    pending.len() > narf_lib::sysctl::tcp::of(net_ns_id).clamp_backlog(backlog as usize)
 }
 
 impl SocketFile {

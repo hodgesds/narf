@@ -49,8 +49,6 @@ pub mod fw;
 pub mod rings;
 pub mod transport;
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use crate::platform::{responsive_spin_until, Deadline, Lock, MmioRegion};
 
 #[cfg(feature = "builtin")]
@@ -429,7 +427,6 @@ impl BtIntelPcie {
         reg |= FUNC_CTRL_BUS_MASTER_DISCON;
         // SAFETY: same; `FUNC_CTRL` is a writable control register.
         unsafe { self.mmio.write32(CSR_FUNC_CTRL, reg) };
-        compiler_fence(Ordering::SeqCst);
 
         // Linux does not treat a quiesce timeout as fatal — it falls
         // through to the reset either way — so the result is ignored
@@ -451,7 +448,6 @@ impl BtIntelPcie {
         reg |= FUNC_CTRL_SW_RESET;
         // SAFETY: same.
         unsafe { self.mmio.write32(CSR_FUNC_CTRL, reg) };
-        compiler_fence(Ordering::SeqCst);
         settle(RESET_SETTLE_MS);
 
         // A successful shared hardware reset leaves BOOT_STAGE at
@@ -498,7 +494,6 @@ impl BtIntelPcie {
                 self.mmio
                     .write32(CSR_FUNC_CTRL, reg | FUNC_CTRL_MAC_ACCESS_REQ)
             };
-            compiler_fence(Ordering::SeqCst);
         }
         let granted = responsive_spin_until(
             || {
@@ -528,7 +523,6 @@ impl BtIntelPcie {
                 self.mmio
                     .write32(CSR_FUNC_CTRL, reg & !FUNC_CTRL_MAC_ACCESS_REQ)
             };
-            compiler_fence(Ordering::SeqCst);
         }
     }
 
@@ -569,7 +563,6 @@ impl BtIntelPcie {
                 self.mmio.write32(CSR_CI_ADDR_LSB, ci as u32);
                 self.mmio.write32(CSR_CI_ADDR_MSB, (ci >> 32) as u32);
             }
-            compiler_fence(Ordering::SeqCst);
 
             // SAFETY: same.
             let mut reg = unsafe { self.mmio.read32(CSR_FUNC_CTRL) };
@@ -577,7 +570,6 @@ impl BtIntelPcie {
             reg |= FUNC_CTRL_FUNC_ENA | FUNC_CTRL_MAC_INIT;
             // SAFETY: same.
             unsafe { self.mmio.write32(CSR_FUNC_CTRL, reg) };
-            compiler_fence(Ordering::SeqCst);
 
             // MAC is up; enable the BT function on top of it.
             // SAFETY: same.
@@ -589,7 +581,6 @@ impl BtIntelPcie {
             // SAFETY: same.
             let _ = unsafe { self.mmio.read32(CSR_FUNC_CTRL) };
         }
-        compiler_fence(Ordering::SeqCst);
 
         // Linux waits on the GP0 mailbox interrupt; this polls
         // BOOT_STAGE for the same transition, which is the state that
@@ -663,7 +654,6 @@ impl BtIntelPcie {
             self.mmio
                 .write32(CSR_FUNC_CTRL, (reg & !enable) | FUNC_CTRL_BUS_MASTER_DISCON)
         };
-        compiler_fence(Ordering::SeqCst);
         let drained = responsive_spin_until(
             || {
                 // SAFETY: the same BAR0 window remains valid for these reads.

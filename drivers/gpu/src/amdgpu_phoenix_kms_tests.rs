@@ -269,7 +269,7 @@ impl Scanout {
         use narf_driver_runtime::{alloc_coherent, DomainId};
         let memory = alloc_coherent(16 * 4096, DomainId::DRIVER_2).unwrap();
         let map = narf_bus::MmioRegion {
-            phys: narf_memory::PhysAddr::new(memory.dma_addr().raw()),
+            phys: memory.phys_addr(),
             virt: memory.cpu_mut_ptr_at::<u8>(0) as u64,
             len: 16 * 4096,
             kind: narf_bus::BarKind::Mmio64 { prefetchable: true },

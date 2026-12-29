@@ -75,7 +75,10 @@ impl VramClearer {
         let fence = Arc::new(ClearFence::new(self.0.progress.clone()));
         let start = {
             let mut state = self.0.state.lock();
-            state.queued.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+            state
+                .queued
+                .try_reserve_one()
+                .map_err(|()| FsError::NoSpace)?;
             state.queued.push_back(Clear {
                 work,
                 fence: fence.clone(),
@@ -84,7 +87,7 @@ impl VramClearer {
             !core::mem::replace(&mut state.draining, true)
         };
         if start {
-            narf_scheduler::spawn(self.clone().drain());
+            crate::domain::spawn(self.clone().drain());
         }
         Ok(fence)
     }

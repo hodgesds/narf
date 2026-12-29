@@ -788,6 +788,7 @@ impl TypecAltmodeDriver for DpDriver {
                 Some(fw)
             }
         });
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let dp = Arc::new_cyclic(|me| DpAltmode {
             me: me.clone(),
             alt: Arc::downgrade(alt),
@@ -844,7 +845,7 @@ impl TypecAltmodeDriver for DpDriver {
 
 /// `module_typec_altmode_driver(dp_altmode_driver)`.
 pub fn typec_displayport_init() {
-    typec_altmode_register_driver(Arc::new(DpDriver));
+    typec_altmode_register_driver(narf_lib::sync::shared_arc(DpDriver));
 }
 
 #[cfg(feature = "kernel-test")]

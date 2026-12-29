@@ -47,6 +47,7 @@ mod ipi_smp_tests;
 #[path = "its_tests.rs"]
 mod its_tests;
 mod lapic_oneshot_tests;
+mod routing_tests;
 mod spurious_tests;
 mod tests;
 mod timer_rate_tests;
@@ -58,8 +59,8 @@ pub use dispatch::{
     interrupted_user_state, is_masked, nmi_fire_count, nmi_spurious_count, on_irq,
     on_irq_with_context, on_irq_with_user_state, on_nmi, on_nmi_with_state, remove_handler,
     remove_nmi_handler, snapshot_counters, spurious_count, synchronize_irq, wakes_invoked,
-    with_interrupted_state, HandlerEntry, InterruptedUserState, IrqCounterSnapshot, IrqStatus,
-    NmiHandler, NmiHandlerId, SyncHandler, NUM_VECTORS, PERCPU_FIRES_MAX,
+    with_interrupted_state, HandlerEntry, InterruptedUserState, IrqAction, IrqCounterSnapshot,
+    IrqStatus, NmiHandler, NmiHandlerId, SyncHandler, NUM_VECTORS, PERCPU_FIRES_MAX,
 };
 pub use wait::{wait_for_irq, wait_for_irq_until, WaitForIrq};
 

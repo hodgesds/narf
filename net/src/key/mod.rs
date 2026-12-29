@@ -50,7 +50,8 @@ use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbQueue;
 use zeroize::Zeroize;
 
 use self::msg::{proto2satype, set_hdr, Hdr};
@@ -152,7 +153,7 @@ struct Dump {
 }
 
 struct Inner {
-    queue: VecDeque<Vec<u8>>,
+    queue: TcbQueue<Vec<u8>>,
     /// `sk_rmem_alloc`.
     rmem: usize,
     rcvbuf: usize,
@@ -184,12 +185,15 @@ static SOCKS: IrqSafeSpinLock<TcbVec<Weak<PfkeySock>>> = IrqSafeSpinLock::new(Tc
 
 /// The live PF_KEY sockets of `net_ns_id`.
 fn socks_in(net_ns_id: u64) -> Vec<Arc<PfkeySock>> {
-    let mut v = SOCKS.lock();
-    v.retain(|w| w.strong_count() != 0);
-    v.iter()
-        .filter_map(Weak::upgrade)
-        .filter(|s| s.net_ns_id == net_ns_id)
-        .collect()
+    SOCKS.lock().retain(|w| w.strong_count() != 0);
+    let mut live: Vec<Arc<PfkeySock>> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.len(),
+        |socks, live| live.extend(socks.iter().filter_map(Weak::upgrade)),
+    );
+    // Without the lock: this may drop a socket's last reference.
+    live.retain(|s| s.net_ns_id == net_ns_id);
+    live
 }
 
 /// `pfkey_broadcast`: deliver `msg` to the sockets of `net_ns_id` that
@@ -244,7 +248,7 @@ impl PfkeySock {
         let sock = Arc::new(Self {
             net_ns_id,
             inner: IrqSafeSpinLock::new(Inner {
-                queue: VecDeque::new(),
+                queue: TcbQueue::new(),
                 rmem: 0,
                 rcvbuf,
                 sndbuf,
@@ -254,7 +258,7 @@ impl PfkeySock {
             dump: IrqSafeSpinLock::new(None),
             readiness: Readiness::new(POLL_OUT),
         });
-        let mut v = SOCKS.lock();
+        let mut v = lock_with_spare(|| SOCKS.lock(), 1);
         v.retain(|w| w.strong_count() != 0);
         v.push(Arc::downgrade(&sock));
         sock
@@ -306,7 +310,8 @@ impl PfkeySock {
         SOCKS
             .lock()
             .retain(|w| w.strong_count() != 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(self)));
-        if let Some(mut d) = self.dump.lock().take() {
+        let d = self.dump.lock().take();
+        if let Some(mut d) = d {
             if let Some(h) = d.held.as_mut() {
                 h.zeroize();
             }
@@ -325,13 +330,14 @@ impl PfkeySock {
     /// `pfkey_broadcast_one`: queue `msg` unless the receive buffer is
     /// already over `sk_rcvbuf` (`-ENOBUFS`).
     fn deliver(&self, msg: &[u8]) -> Result<(), i32> {
+        let message = msg.to_vec();
         {
             let mut g = self.inner.lock();
             if g.rmem > g.rcvbuf {
                 return Err(ENOBUFS);
             }
             g.rmem += truesize(msg.len());
-            g.queue.push_back(msg.to_vec());
+            g.queue.push_back(message);
             // `sk->sk_data_ready`: the level under the queue lock, so a
             // concurrent receive cannot leave POLL_IN set on an empty queue.
             self.readiness.set(POLL_IN, 0);

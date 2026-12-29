@@ -11,6 +11,16 @@ repository.workspace   = true
 name = "narf_lib"
 path = "src/lib.rs"
 
+[features]
+# Check the order in which spin locks are taken, as every debug build does
+# (src/lockdep.rs). The kernel-test image turns it on.
+lockdep = []
+# Timer ticks per second, `HZ` in src/perf_limits.rs. Without one of these
+# it is 1000 (Linux `CONFIG_HZ_100`, `_250`, `_300`, `_1000`; kernel/Kconfig.hz).
+hz-100 = []
+hz-250 = []
+hz-300 = []
+
 [dependencies]
 narf-kernel-test = { path = "../verification/kernel-test" }
 

@@ -179,7 +179,7 @@ pub(super) struct SoftwareClock {
     // `hwc->period_left` of each task the event is on. Allocated at open/fork,
     // never by a switch or IRQ. It follows the task across CPU migration,
     // independently of descendants.
-    remaining: IrqSafeSpinLock<Vec<(u64, i64)>>,
+    remaining: IrqSafeSpinLock<TcbChunks<(u64, i64)>>,
     event_id: u64,
     /// `event->event_limit` while no timer of the event runs.
     limit: AtomicU32,
@@ -234,7 +234,7 @@ impl SoftwareClock {
             enabled: AtomicBool::new(false),
             timers,
             period: AtomicU64::new(period),
-            remaining: IrqSafeSpinLock::new(alloc::vec![(target, period as i64)]),
+            remaining: IrqSafeSpinLock::new(TcbChunks::from_iter([(target, period as i64)])),
             event_id: id,
             limit: AtomicU32::new(0),
             throttled: AtomicBool::new(false),

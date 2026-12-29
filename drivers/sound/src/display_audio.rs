@@ -53,8 +53,10 @@
 //! ```
 
 use alloc::vec::Vec;
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::waker_list::WakerList;
+use narf_scheduler::domain_scope::NestedDomainScope;
 
 /// Fixed part of the baseline ELD, before the monitor name.
 pub const ELD_FIXED_BYTES: usize = 20;
@@ -356,7 +358,9 @@ pub fn display_audio_snapshot() -> Vec<(DisplaySinkId, DisplayAudioPublication)>
 // both addressed by its pin NID through `pin2port`. The HDA-core helpers
 // take the two halves explicitly so a scripted codec can drive them; the
 // registry wrappers pass the bound ones. No lock is held across a call
-// into either half.
+// into either half. Each half runs in the protection domain of its own
+// driver: the audio driver gets [`BoundComponent`], which enters the graphics
+// domain, and [`notify_pin_eld`] enters the audio domain.
 
 /// The component calls' errors.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -488,9 +492,50 @@ pub fn unbind_display_audio_component() {
     *COMPONENT.lock() = None;
 }
 
-/// The bound display half, if any.
+/// The bound display half, if any. The display driver runs in its own domain.
 pub fn display_audio_component() -> Option<&'static (dyn DisplayAudioComponent + Sync)> {
-    *COMPONENT.lock()
+    let bound = COMPONENT.lock().is_some();
+    bound.then_some(&BoundComponent as &'static (dyn DisplayAudioComponent + Sync))
+}
+
+/// The display half that is bound at the time of the call, called in the
+/// graphics domain. What a call allocates is shared memory.
+struct BoundComponent;
+
+impl BoundComponent {
+    fn call<R>(
+        f: impl FnOnce(&'static (dyn DisplayAudioComponent + Sync)) -> R,
+    ) -> Result<R, ComponentError> {
+        let component = (*COMPONENT.lock()).ok_or(ComponentError::NoDevice)?;
+        let _scope = NestedDomainScope::enter(DomainId::DRIVER_2);
+        Ok(narf_lib::sync::with_shared_alloc(|| f(component)))
+    }
+}
+
+impl DisplayAudioComponent for BoundComponent {
+    fn get_power(&self) -> u64 {
+        Self::call(|component| component.get_power()).unwrap_or(0)
+    }
+    fn put_power(&self, cookie: u64) {
+        let _ = Self::call(|component| component.put_power(cookie));
+    }
+    fn codec_wake_override(&self, enable: bool) {
+        let _ = Self::call(|component| component.codec_wake_override(enable));
+    }
+    fn get_cdclk_freq(&self) -> Result<u32, ComponentError> {
+        Self::call(|component| component.get_cdclk_freq())?
+    }
+    fn sync_audio_rate(&self, port: i32, pipe: i32, rate: u32) -> Result<(), ComponentError> {
+        Self::call(|component| component.sync_audio_rate(port, pipe, rate))?
+    }
+    fn get_eld(
+        &self,
+        port: i32,
+        pipe: i32,
+        buf: &mut [u8],
+    ) -> Result<(bool, usize), ComponentError> {
+        Self::call(|component| component.get_eld(port, pipe, buf))?
+    }
 }
 
 /// Register the codec's half (`snd_hdac_acomp_register_notifier`).
@@ -508,7 +553,7 @@ pub fn unregister_display_audio_codec() {
 pub fn notify_pin_eld(port: i32, pipe: i32) {
     let codec = *CODEC.lock();
     if let Some(codec) = codec {
-        codec.pin_eld_notify(port, pipe);
+        crate::domain::call(|| codec.pin_eld_notify(port, pipe));
     }
 }
 
@@ -992,5 +1037,83 @@ pub mod tests {
     kernel_test_in!(
         "drivers/sound/display_audio",
         smoke_display_audio_bound_waits_for_bind
+    );
+
+    static ASKED_IN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    static NOTIFIED_IN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+    struct Placed;
+    impl DisplayAudioComponent for Placed {
+        fn get_power(&self) -> u64 {
+            ASKED_IN.store(
+                narf_arch::current_domain_byte(),
+                core::sync::atomic::Ordering::Release,
+            );
+            5
+        }
+        fn put_power(&self, _cookie: u64) {}
+        fn codec_wake_override(&self, _enable: bool) {}
+        fn get_cdclk_freq(&self) -> Result<u32, ComponentError> {
+            Err(ComponentError::Invalid)
+        }
+        fn sync_audio_rate(&self, _: i32, _: i32, _: u32) -> Result<(), ComponentError> {
+            Ok(())
+        }
+        fn get_eld(&self, _: i32, _: i32, buf: &mut [u8]) -> Result<(bool, usize), ComponentError> {
+            buf[0] = 0x10;
+            Ok((true, 1))
+        }
+    }
+    impl DisplayAudioCodec for Placed {
+        fn pin2port(&self, _pin_nid: u32) -> Option<i32> {
+            None
+        }
+        fn pin_eld_notify(&self, _port: i32, _pipe: i32) {
+            NOTIFIED_IN.store(
+                narf_arch::current_domain_byte(),
+                core::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+    static PLACED: Placed = Placed;
+
+    /// The audio driver calls the display half in the graphics domain, and
+    /// the display driver the codec half in the audio domain.
+    fn smoke_display_audio_halves_run_in_their_domains() -> TestResult {
+        use core::sync::atomic::Ordering;
+        let codec = CODEC.lock().replace(&PLACED);
+        let bound = COMPONENT.lock().replace(&PLACED);
+        let asked = {
+            let _audio = NestedDomainScope::enter(DomainId::DRIVER_3);
+            let mut buf = [0u8; 4];
+            display_audio_component().map(|display| {
+                (
+                    display.get_power(),
+                    display.get_eld(0, 0, &mut buf),
+                    display.get_cdclk_freq(),
+                    buf[0],
+                )
+            })
+        };
+        {
+            let _graphics = NestedDomainScope::enter(DomainId::DRIVER_2);
+            notify_pin_eld(0, 0);
+        }
+        *COMPONENT.lock() = bound;
+        *CODEC.lock() = codec;
+        if asked != Some((5, Ok((true, 1)), Err(ComponentError::Invalid), 0x10)) {
+            return TestResult::Fail("the display half does not answer through the crossing");
+        }
+        if ASKED_IN.load(Ordering::Acquire) != DomainId::DRIVER_2.raw() {
+            return TestResult::Fail("the display half ran outside the graphics domain");
+        }
+        if NOTIFIED_IN.load(Ordering::Acquire) != DomainId::DRIVER_3.raw() {
+            return TestResult::Fail("the codec half ran outside the audio domain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/sound/display_audio",
+        smoke_display_audio_halves_run_in_their_domains
     );
 }

@@ -20,6 +20,7 @@
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
 use crate::handlers::sig_bit;
 
@@ -45,15 +46,15 @@ struct Row {
 struct Forks {
     /// Orders the joins and the lists of the senders.
     clock: u64,
-    rows: Vec<Row>,
+    rows: TcbChunks<Row>,
     /// When each sender on its way took its list.
-    senders: Vec<u64>,
+    senders: TcbChunks<u64>,
 }
 
 static FORKS: IrqSafeSpinLock<Forks> = IrqSafeSpinLock::new(Forks {
     clock: 0,
-    rows: Vec::new(),
-    senders: Vec::new(),
+    rows: TcbChunks::new(),
+    senders: TcbChunks::new(),
 });
 
 impl Forks {
@@ -146,7 +147,7 @@ impl GroupSend {
         let since = forks.tick();
         forks.senders.push(since);
         let joining = forks.rows.iter().filter(|row| row.joined.is_none());
-        let made: Vec<u64> = joining.filter_map(|row| row.child).collect();
+        let made: TcbSet<u64> = joining.filter_map(|row| row.child).collect();
         let targets = targets(&|task| made.contains(&task));
         (Self { since }, targets)
     }

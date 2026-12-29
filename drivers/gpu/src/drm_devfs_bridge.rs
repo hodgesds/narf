@@ -33,9 +33,17 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_filesystem::ioctl_domain::{
+    shared_lifetime, shared_mmap_backing, shared_vec, InstanceOwned,
+};
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat,
 };
+use narf_lib::id::DomainId;
+
+/// The domain of every file here: what `ioctl_domain` answers, what each entry
+/// point enters, and whose memory the files' state is.
+const DRIVER_2: DomainId = DomainId::DRIVER_2;
 
 /// Holds an arena-backed GEM mapping for the life of an mmap
 /// (`MmapLifetime` is a blanket trait; the holder is the
@@ -76,11 +84,15 @@ fn drm_node_get_xattr(meta: &DrmMeta, name: &str) -> Result<Vec<u8>, FsError> {
         // Missing ACL is ENODATA (FsError::NotFound), NOT "no xattr support":
         // libacl's acl_get_file synthesises a base ACL from the mode on ENODATA,
         // but treats EOPNOTSUPP as "this fs has no ACLs" and gives up.
-        meta.lock()
-            .access_acl
-            .as_ref()
-            .map(|acl| acl.as_slice().to_vec())
-            .ok_or(FsError::NotFound)
+        let mut value = Vec::new();
+        let meta = narf_lib::sync::lock_with_room(
+            || meta.lock(),
+            &mut value,
+            |meta| meta.access_acl.as_ref().map_or(0, |acl| acl.len()),
+        );
+        value.extend_from_slice(meta.access_acl.as_ref().ok_or(FsError::NotFound)?);
+        drop(meta);
+        Ok(value)
     } else {
         Err(FsError::NotFound)
     }
@@ -88,7 +100,8 @@ fn drm_node_get_xattr(meta: &DrmMeta, name: &str) -> Result<Vec<u8>, FsError> {
 
 fn drm_node_set_xattr(meta: &DrmMeta, name: &str, value: &[u8]) -> Result<(), FsError> {
     if name == DRM_ACL_XATTR {
-        meta.lock().access_acl = Some(value.iter().copied().collect());
+        let acl = value.iter().copied().collect();
+        meta.lock().access_acl = Some(acl);
         Ok(())
     } else {
         // A non-ACL name on a device node has no store — devtmpfs answers
@@ -128,7 +141,20 @@ fn drm_node_remove_xattr(meta: &DrmMeta, name: &str) -> Result<(), FsError> {
 ///
 /// Linux ref: `drivers/gpu/drm/drm_drv.c` + `include/uapi/linux/major.h`.
 #[derive(Debug)]
-pub struct DriCardFile {
+pub struct DriCardFile(InstanceOwned<DriCardState>);
+
+impl core::ops::Deref for DriCardFile {
+    type Target = DriCardState;
+
+    fn deref(&self) -> &DriCardState {
+        &self.0
+    }
+}
+
+/// What a [`DriCardFile`] keeps. Ioctls fill it in the graphics domain, so its
+/// drop, the fields' included, runs there whoever closes the file.
+#[derive(Debug)]
+pub struct DriCardState {
     index: u32,
     /// Unique per-open identity, used for DRM master arbitration: this open
     /// holds master iff the card's `current_master` equals this id. Assigned
@@ -276,7 +302,7 @@ impl DriCardFile {
         #[cfg(feature = "amdgpu")]
         crate::amdgpu_navi48_runtime_pm::on_open(index);
         let event_wait = crate::drm::card::DrmEventWait::new();
-        Some(DriCardFile {
+        let state = DriCardState {
             index,
             open_id,
             metadata,
@@ -301,7 +327,8 @@ impl DriCardFile {
             drm_file: crate::drm_file::DrmFileHandle::open(index, index, open_id),
             #[cfg(feature = "intel")]
             _intel_client: intel_client,
-        })
+        };
+        Some(DriCardFile(InstanceOwned::new(DRIVER_2, state)))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -320,10 +347,106 @@ impl DriCardFile {
     }
 }
 
-impl Drop for DriCardFile {
+/// Free the buffers that went with what was released, once `card` is free.
+fn free_released_backing(
+    mut card: narf_lib::sync::IrqSafeSpinLockGuard<'_, crate::drm::card::Card>,
+) {
+    let released = card.take_released_backing();
+    drop(card);
+    for (phys, order) in released {
+        crate::drm_ioctl_bridge::free_backing_pages(phys, order);
+    }
+}
+
+/// The buffer behind an mmap offset of this open. The answers are the graphics
+/// domain's memory; [`FileOps`] hands out shared ones.
+impl DriCardState {
+    fn map_buffer(&self, offset: u64, len: usize) -> Result<narf_filesystem::MmapBacking, FsError> {
+        #[cfg(feature = "intel")]
+        if crate::drm_registry::driver_name(self.index) == Some("intel-gpu")
+            && offset >= 0x1000_0000_0000
+        {
+            return self.intel.gem.mmap_backing(offset, len);
+        }
+        #[cfg(feature = "amdgpu")]
+        if crate::drm_registry::driver_name(self.index) == Some("amdgpu")
+            && offset >> 12 >= crate::amdgpu_gem::MMAP_PAGE_BASE
+        {
+            return self.amdgpu_gem.mmap_backing(offset, len);
+        }
+        match map_dumb(self.index, self.open_id, offset, len) {
+            // The same fallback as `mmap_frames`: not a dumb buffer of this
+            // open, so an offset of its virtio-gpu table.
+            Err(dumb_miss)
+                if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") =>
+            {
+                map_virtgpu(&self.virtgpu, offset, len).map_err(|miss| match dumb_miss {
+                    FsError::PermissionDenied => dumb_miss,
+                    _ => miss,
+                })
+            }
+            mapped => mapped,
+        }
+    }
+
+    fn buffer_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        match crate::drm_ioctl_bridge::dispatch_mmap(self.index, self.open_id, offset, len) {
+            Ok(frames) => Ok(frames),
+            Err(dumb_miss) => {
+                if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") {
+                    // The number of another open's dumb buffer can be one of
+                    // this open's resources too.
+                    crate::drm_ioctl_bridge::dispatch_virtgpu_mmap(&self.virtgpu, offset, len)
+                        .map_err(|miss| match dumb_miss {
+                            FsError::PermissionDenied => dumb_miss,
+                            _ => miss,
+                        })
+                } else if crate::drm_registry::driver_name(self.index) == Some("amdgpu")
+                // A dumb buffer of the card this open holds no handle to.
+                && dumb_miss != FsError::PermissionDenied
+                {
+                    // An amdgpu GEM offset, from this open's table only — a
+                    // client cannot map a buffer it does not hold a handle to.
+                    #[cfg(feature = "amdgpu")]
+                    {
+                        self.amdgpu_gem.mmap_frames(offset, len)
+                    }
+                    #[cfg(not(feature = "amdgpu"))]
+                    {
+                        Err(dumb_miss)
+                    }
+                } else {
+                    Err(dumb_miss)
+                }
+            }
+        }
+    }
+
+    fn mapping_owner(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        if let Some(lease) = retain_dumb_mapping(self.index, self.open_id, offset, len) {
+            return Some(lease as Arc<dyn MmapLifetime>);
+        }
+        #[cfg(feature = "amdgpu")]
+        if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
+            // The mapping holds the buffer: GEM_CLOSE must not free pages a
+            // process still maps.
+            return self
+                .amdgpu_gem
+                .mapping_object(offset, len)
+                .map(|object| Arc::new(GemMappingHold(object)) as Arc<dyn MmapLifetime>);
+        }
+        if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
+            return None;
+        }
+        self.virtgpu
+            .mapping_resource(offset, len)
+            .map(|resource| resource as Arc<dyn MmapLifetime>)
+    }
+}
+
+impl Drop for DriCardState {
     fn drop(&mut self) {
-        let _instance_scope =
-            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        // In the graphics domain already: `InstanceOwned`.
         #[cfg(feature = "intel")]
         self.events.lock().close();
         // Quiesce any virtio-gpu host resources this open created (Mesa may
@@ -338,20 +461,43 @@ impl Drop for DriCardFile {
                 mode_state.lock().close_virtgpu_handle(handle);
             }
         }
+        // What this open has, a few at a time: it may be a lot, and the card is
+        // locked meanwhile.
+        #[cfg(feature = "amdgpu")]
+        let mut shown = alloc::vec::Vec::new();
+        if let Some(mode) = crate::drm_registry::mode_state(self.index) {
+            const STEP: usize = 64;
+            #[cfg(feature = "amdgpu")]
+            {
+                shown = mode.lock().crtcs_showing_owner(self.open_id);
+            }
+            // drm_fb_release: every framebuffer on its fb list, each
+            // removed as RMFB removes it (atomic_remove_fb: the CRTC
+            // showing it goes off and its connectors are detached).
+            let mut from = Some(0);
+            while let Some(after) = from {
+                let mut card = mode.lock();
+                from = card.release_some_framebuffers(self.open_id, after, STEP).1;
+                free_released_backing(card);
+            }
+            // drm_gem_release: its dumb buffer handles.
+            let mut is_more = true;
+            while is_more {
+                let mut card = mode.lock();
+                is_more = card.release_file_dumb_handles(self.open_id, STEP);
+                free_released_backing(card);
+            }
+            // drm_property_destroy_user_blobs.
+            let mut from = Some(0);
+            while let Some(after) = from {
+                from = mode.lock().release_file_blobs(self.open_id, after, STEP);
+            }
+        }
         // drm_master_release: if this fd held DRM master, drop it so the device
         // is free for the next session's SET_MASTER (greeter→user handoff).
         let was_master = if let Some(ms) = crate::drm_registry::mode_state(self.index) {
             let mut ms = ms.lock();
             let was_master = ms.is_master(self.open_id);
-            // drm_fb_release: every framebuffer on its fb list, each
-            // removed as RMFB removes it (atomic_remove_fb: the CRTC
-            // showing it goes off and its connectors are detached).
-            #[cfg(feature = "amdgpu")]
-            let shown = ms.crtcs_showing_owner(self.open_id);
-            ms.release_file_framebuffers(self.open_id);
-            // drm_gem_release: its dumb buffer handles.
-            ms.release_file_dumb_handles(self.open_id);
-            ms.release_file_blobs(self.open_id);
             ms.release_unique(self.open_id);
             #[cfg(feature = "amdgpu")]
             if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
@@ -372,11 +518,6 @@ impl Drop for DriCardFile {
             }
             ms.master_release(self.open_id);
             ms.magic_release(self.open_id);
-            let released = ms.take_released_backing();
-            drop(ms);
-            for (phys, order) in released {
-                crate::drm_ioctl_bridge::free_backing_pages(phys, order);
-            }
             was_master
         } else {
             false
@@ -425,31 +566,23 @@ impl FileOps for DriCardFile {
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        #[cfg(feature = "intel")]
-        if crate::drm_registry::driver_name(self.index) == Some("intel-gpu")
-            && offset >= 0x1000_0000_0000
+        shared_mmap_backing(DRIVER_2, self.map_buffer(offset, len)?)
+    }
+    /// An Intel buffer, whose pages come with the faults.
+    #[cfg(feature = "intel")]
+    fn mmap_object(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Option<Result<narf_filesystem::MmapObject, FsError>> {
+        if crate::drm_registry::driver_name(self.index) != Some("intel-gpu")
+            || offset < 0x1000_0000_0000
         {
-            return self.intel.gem.mmap_backing(offset, len);
+            return None;
         }
-        #[cfg(feature = "amdgpu")]
-        if crate::drm_registry::driver_name(self.index) == Some("amdgpu")
-            && offset >> 12 >= crate::amdgpu_gem::MMAP_PAGE_BASE
-        {
-            return self.amdgpu_gem.mmap_backing(offset, len);
-        }
-        match map_dumb(self.index, self.open_id, offset, len) {
-            // The same fallback as `mmap_frames`: not a dumb buffer of this
-            // open, so an offset of its virtio-gpu table.
-            Err(dumb_miss)
-                if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") =>
-            {
-                map_virtgpu(&self.virtgpu, offset, len).map_err(|miss| match dumb_miss {
-                    FsError::PermissionDenied => dumb_miss,
-                    _ => miss,
-                })
-            }
-            mapped => mapped,
-        }
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        intel_mmap_object(self.intel.gem.mmap_object(offset, len))
     }
     /// An amdgpu buffer's pending clear or move.
     #[cfg(feature = "amdgpu")]
@@ -465,9 +598,13 @@ impl FileOps for DriCardFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
-        crate::intel_gpu_gem::cpu_mapping::published(lifetime);
+        crate::intel_gpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(feature = "amdgpu")]
-        crate::amdgpu_gem::cpu_mapping::published(lifetime);
+        crate::amdgpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(not(any(feature = "intel", feature = "amdgpu")))]
         let _ = lifetime;
     }
@@ -564,7 +701,9 @@ impl FileOps for DriCardFile {
     fn drm_take_out_fences(&self) -> Vec<(u64, u64)> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        core::mem::take(&mut *self.pending_out_fences.lock())
+        let pairs = core::mem::take(&mut *self.pending_out_fences.lock());
+        // The syscall layer reads and frees them. One pair a CRTC.
+        narf_lib::sync::with_shared_alloc(|| pairs.clone())
     }
 
     /// Consume this task's pending fenced-EXECBUFFER fence for FENCE_FD_OUT.
@@ -653,7 +792,8 @@ impl FileOps for DriCardFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let __inner = {
-            let r = drm_node_get_xattr(&self.metadata, name);
+            let r = drm_node_get_xattr(&self.metadata, name)
+                .and_then(|value| shared_vec(DRIVER_2, value));
             Box::pin(async move { r })
         };
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
@@ -673,8 +813,8 @@ impl FileOps for DriCardFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let __inner = {
-            let out = drm_node_list_xattr(&self.metadata);
-            Box::pin(async move { Ok(out) })
+            let out = shared_vec(DRIVER_2, drm_node_list_xattr(&self.metadata));
+            Box::pin(async move { out })
         };
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
@@ -691,10 +831,12 @@ impl FileOps for DriCardFile {
 
     /// drm_show_fdinfo.
     fn show_fdinfo(&self, out: &mut String) {
-        let _instance_scope =
-            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
-        drm_show_fdinfo(self.index, &self.amdgpu_gem, out);
+        narf_filesystem::ioctl_domain::scope_fdinfo(
+            narf_lib::id::DomainId::DRIVER_2,
+            out,
+            |lines| drm_show_fdinfo(self.index, &self.amdgpu_gem, lines),
+        );
         #[cfg(not(feature = "amdgpu"))]
         let _ = out;
     }
@@ -1110,59 +1252,14 @@ impl FileOps for DriCardFile {
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        match crate::drm_ioctl_bridge::dispatch_mmap(self.index, self.open_id, offset, len) {
-            Ok(frames) => Ok(frames),
-            Err(dumb_miss) => {
-                if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") {
-                    // The number of another open's dumb buffer can be one of
-                    // this open's resources too.
-                    crate::drm_ioctl_bridge::dispatch_virtgpu_mmap(&self.virtgpu, offset, len)
-                        .map_err(|miss| match dumb_miss {
-                            FsError::PermissionDenied => dumb_miss,
-                            _ => miss,
-                        })
-                } else if crate::drm_registry::driver_name(self.index) == Some("amdgpu")
-                    // A dumb buffer of the card this open holds no handle to.
-                    && dumb_miss != FsError::PermissionDenied
-                {
-                    // An amdgpu GEM offset, from this open's table only — a
-                    // client cannot map a buffer it does not hold a handle to.
-                    #[cfg(feature = "amdgpu")]
-                    {
-                        self.amdgpu_gem.mmap_frames(offset, len)
-                    }
-                    #[cfg(not(feature = "amdgpu"))]
-                    {
-                        Err(dumb_miss)
-                    }
-                } else {
-                    Err(dumb_miss)
-                }
-            }
-        }
+        shared_vec(DRIVER_2, self.buffer_frames(offset, len)?)
     }
 
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        if let Some(lease) = retain_dumb_mapping(self.index, self.open_id, offset, len) {
-            return Some(lease as Arc<dyn MmapLifetime>);
-        }
-        #[cfg(feature = "amdgpu")]
-        if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
-            // The mapping holds the buffer: GEM_CLOSE must not free pages a
-            // process still maps.
-            return self
-                .amdgpu_gem
-                .mapping_object(offset, len)
-                .map(|object| Arc::new(GemMappingHold(object)) as Arc<dyn MmapLifetime>);
-        }
-        if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
-            return None;
-        }
-        self.virtgpu
-            .mapping_resource(offset, len)
-            .map(|resource| resource as Arc<dyn MmapLifetime>)
+        self.mapping_owner(offset, len)
+            .map(|owner| shared_lifetime(DRIVER_2, owner))
     }
 
     /// This IS a DRM master card node — hand back its index so
@@ -1192,7 +1289,7 @@ impl FileOps for DriCardFile {
         if let Some(resource) = self.virtgpu.export_resource(gem_handle) {
             return Ok(narf_filesystem::ioctl_domain::shared_file(
                 VirtGpuPrimeDmaBufFile {
-                    resource,
+                    resource: InstanceOwned::new(DRIVER_2, resource),
                     inode: dma_buf_inode(),
                 },
             ));
@@ -1287,6 +1384,7 @@ impl FileOps for DriCardFile {
 macro_rules! dma_buf_poll_ops {
     () => {
         fn poll_readiness(&self) -> u32 {
+            let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(DRIVER_2);
             self.dma_buf_object().poll_readiness()
         }
 
@@ -1296,6 +1394,7 @@ macro_rules! dma_buf_poll_ops {
             interest: u32,
             waker: &core::task::Waker,
         ) -> Option<core::task::Poll<u32>> {
+            let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(DRIVER_2);
             Some(self.dma_buf_object().arm_readiness(id, interest, waker))
         }
 
@@ -1305,6 +1404,7 @@ macro_rules! dma_buf_poll_ops {
             interest: u32,
             waker: &core::task::Waker,
         ) -> Option<u32> {
+            let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(DRIVER_2);
             Some(
                 self.dma_buf_object()
                     .arm_readiness_persistent(id, interest, waker),
@@ -1312,6 +1412,7 @@ macro_rules! dma_buf_poll_ops {
         }
 
         fn disarm_readiness(&self, id: u64) -> bool {
+            let _instance_scope = narf_filesystem::ioctl_domain::enter_instance(DRIVER_2);
             self.dma_buf_object().disarm_readiness(id);
             true
         }
@@ -1345,10 +1446,11 @@ pub struct PrimeDmaBufFile {
     /// KMS framebuffer to scan out).
     gem_handle: u32,
     /// Pins the backing from PRIME export through final fd/mapping teardown.
+    /// Shared memory, and its drop enters the graphics domain.
     backing: Arc<DumbBackingLease>,
     /// The dumb buffer's reservation and name, shared with every other
     /// export of the same handle (it lives on the card's `DumbBacking`).
-    dma_buf: Arc<narf_filesystem::dma_buf::DmaBufObject>,
+    dma_buf: InstanceOwned<Arc<narf_filesystem::dma_buf::DmaBufObject>>,
     /// This dma-buf's inode. See [`dma_buf_inode`].
     inode: narf_filesystem::inode_id::InodeId,
 }
@@ -1367,8 +1469,20 @@ use narf_filesystem::dma_buf::dma_buf_inode;
 #[derive(Debug)]
 struct IntelPrimeDmaBufFile {
     card: u32,
-    object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
+    object: InstanceOwned<crate::intel_gpu_gem::ExportRef>,
     inode: narf_filesystem::inode_id::InodeId,
+}
+
+/// `FileOps::mmap_object` for a buffer. One that the CPU does not reach leaves the
+/// `mmap` to the path that refuses it.
+#[cfg(feature = "intel")]
+fn intel_mmap_object(
+    object: Result<narf_filesystem::MmapObject, FsError>,
+) -> Option<Result<narf_filesystem::MmapObject, FsError>> {
+    match object {
+        Err(FsError::Unsupported) => None,
+        object => Some(object),
+    }
 }
 
 /// A dma-buf of `object` on `card`. Re-exporting a foreign import names the
@@ -1384,7 +1498,7 @@ pub(crate) fn intel_dma_buf_file(
     // caller's fd table after the instance scope closes.
     narf_filesystem::ioctl_domain::shared_file(IntelPrimeDmaBufFile {
         card,
-        object,
+        object: InstanceOwned::new(DRIVER_2, crate::intel_gpu_gem::ExportRef::new(object)),
         inode: dma_buf_inode(),
     })
 }
@@ -1461,7 +1575,23 @@ impl FileOps for IntelPrimeDmaBufFile {
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)
+        let backing = crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)?;
+        shared_mmap_backing(DRIVER_2, backing)
+    }
+    /// `drm_gem_dmabuf_mmap`: the buffer, whose pages come with the faults.
+    fn mmap_object(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Option<Result<narf_filesystem::MmapObject, FsError>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        intel_mmap_object(crate::intel_gpu_gem::GemObject::mmap_object(
+            &self.object,
+            0,
+            offset,
+            len,
+        ))
     }
     fn dma_buf_vmap<'a>(
         &'a self,
@@ -1471,22 +1601,25 @@ impl FileOps for IntelPrimeDmaBufFile {
         let __inner = {
             Some(Box::pin(crate::intel_gpu_gem::cpu_mapping::vmap(
                 self.card,
-                self.object.clone(),
+                self.object.share(),
             )))
         };
         __inner.map(|__fut| {
-            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+            narf_filesystem::ioctl_domain::scope_vmap(narf_lib::id::DomainId::DRIVER_2, __fut)
         })
     }
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        crate::intel_gpu_gem::cpu_mapping::published(lifetime);
+        crate::intel_gpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
     }
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        Ok(crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)?.frames)
+        let backing = crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)?;
+        shared_vec(DRIVER_2, backing.frames)
     }
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
         let _instance_scope =
@@ -1494,6 +1627,7 @@ impl FileOps for IntelPrimeDmaBufFile {
         crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)
             .ok()?
             .lifetime
+            .map(|owner| shared_lifetime(DRIVER_2, owner))
     }
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
         narf_lib::id::DomainId::DRIVER_2
@@ -1587,7 +1721,7 @@ fn retain_dumb_mapping(
     let gem_handle = mode_state
         .lock()
         .retain_dumb_backing_by_offset(open_id, offset, len)?;
-    Some(Arc::new(DumbBackingLease {
+    Some(narf_lib::sync::shared_arc(DumbBackingLease {
         card_index,
         gem_handle,
     }))
@@ -1613,7 +1747,7 @@ fn map_dumb(
     };
     Ok(narf_filesystem::MmapBacking {
         frames,
-        lifetime: Some(Arc::new(DumbBackingLease {
+        lifetime: Some(narf_lib::sync::shared_arc(DumbBackingLease {
             card_index,
             gem_handle,
         })),
@@ -1712,13 +1846,14 @@ impl FileOps for PrimeDmaBufFile {
         }
         let pages = len / 4096;
         let base = self.phys + offset;
-        Ok((0..pages as u64).map(|i| base + i * 4096).collect())
+        let frames = (0..pages as u64).map(|i| base + i * 4096).collect();
+        shared_vec(DRIVER_2, frames)
     }
 
     fn mmap_lifetime(&self, _offset: u64, _len: usize) -> Option<Arc<dyn MmapLifetime>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        Some(Arc::clone(&self.backing) as Arc<dyn MmapLifetime>)
+        Some(shared_lifetime(DRIVER_2, self.backing.clone()))
     }
 
     /// Linux `dma_buf_ioctl` against the buffer's shared reservation.
@@ -1751,7 +1886,7 @@ impl FileOps for PrimeDmaBufFile {
 /// importing DRM open can attach that exact object to its own VirGL context.
 #[derive(Debug)]
 struct VirtGpuPrimeDmaBufFile {
-    resource: Arc<crate::drm_ioctl_bridge::VirtGpuResource>,
+    resource: InstanceOwned<Arc<crate::drm_ioctl_bridge::VirtGpuResource>>,
     /// This dma-buf's inode. See [`dma_buf_inode`].
     inode: narf_filesystem::inode_id::InodeId,
 }
@@ -1818,15 +1953,16 @@ impl FileOps for VirtGpuPrimeDmaBufFile {
             return Err(FsError::InvalidData);
         }
         let first = offset as usize / 4096;
-        Ok((0..len / 4096)
+        let frames = (0..len / 4096)
             .map(|page| self.resource.page_phys(first + page))
-            .collect())
+            .collect();
+        shared_vec(DRIVER_2, frames)
     }
 
     fn mmap_lifetime(&self, _offset: u64, _len: usize) -> Option<Arc<dyn MmapLifetime>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        Some(Arc::clone(&self.resource) as Arc<dyn MmapLifetime>)
+        Some(shared_lifetime(DRIVER_2, self.resource.clone()))
     }
 
     /// Linux `dma_buf_ioctl` against the resource's shared reservation, which
@@ -1861,7 +1997,7 @@ impl FileOps for VirtGpuPrimeDmaBufFile {
 #[derive(Debug)]
 #[cfg(feature = "amdgpu")]
 pub(crate) struct AmdgpuDmaBufFile {
-    object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
+    object: InstanceOwned<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>>,
     /// This dma-buf's inode. See [`dma_buf_inode`].
     inode: narf_filesystem::inode_id::InodeId,
 }
@@ -1923,7 +2059,7 @@ pub(crate) fn amdgpu_dma_buf_file(
     // Shared header: installed by the syscall layer (see above).
     Ok(narf_filesystem::ioctl_domain::shared_file(
         AmdgpuDmaBufFile {
-            object,
+            object: InstanceOwned::new(DRIVER_2, object),
             inode: dma_buf_inode(),
         },
     ))
@@ -1947,7 +2083,8 @@ impl FileOps for AmdgpuDmaBufFile {
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        crate::amdgpu_gem::cpu_mapping::backing(self.object.clone(), offset, len)
+        let backing = crate::amdgpu_gem::cpu_mapping::backing(self.object.clone(), offset, len)?;
+        shared_mmap_backing(DRIVER_2, backing)
     }
     fn dma_buf_vmap<'a>(
         &'a self,
@@ -1960,7 +2097,7 @@ impl FileOps for AmdgpuDmaBufFile {
             )))
         };
         __inner.map(|__fut| {
-            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+            narf_filesystem::ioctl_domain::scope_vmap(narf_lib::id::DomainId::DRIVER_2, __fut)
         })
     }
     /// The buffer's pending clear or move.
@@ -1976,7 +2113,9 @@ impl FileOps for AmdgpuDmaBufFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
-        crate::amdgpu_gem::cpu_mapping::published(lifetime);
+        crate::amdgpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(not(feature = "amdgpu"))]
         let _ = lifetime;
     }
@@ -2026,7 +2165,7 @@ impl FileOps for AmdgpuDmaBufFile {
         if self.object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 {
             return Err(FsError::OperationNotPermitted);
         }
-        self.object.frames(offset, len)
+        shared_vec(DRIVER_2, self.object.frames(offset, len)?)
     }
 
     fn mmap_lifetime(&self, _offset: u64, _len: usize) -> Option<Arc<dyn MmapLifetime>> {
@@ -2035,11 +2174,8 @@ impl FileOps for AmdgpuDmaBufFile {
         if self.object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 {
             return None;
         }
-        Some(
-            Arc::new(GemMappingHold(crate::amdgpu_gem::GemObject::mapping(
-                &self.object,
-            ))) as Arc<dyn MmapLifetime>,
-        )
+        let hold = GemMappingHold(crate::amdgpu_gem::GemObject::mapping(&self.object));
+        Some(shared_lifetime(DRIVER_2, Arc::new(hold)))
     }
 
     /// Linux `dma_buf_ioctl` against the buffer's shared reservation.
@@ -2070,7 +2206,7 @@ pub(crate) fn test_virtgpu_dma_buf_file(
     resource: Arc<crate::drm_ioctl_bridge::VirtGpuResource>,
 ) -> Arc<dyn FileOps> {
     Arc::new(VirtGpuPrimeDmaBufFile {
-        resource,
+        resource: InstanceOwned::new(DRIVER_2, resource),
         inode: dma_buf_inode(),
     })
 }
@@ -2093,7 +2229,7 @@ pub(crate) fn prime_export_dumb(
         }
         card.retain_dumb_backing(gem_handle)?
     };
-    let backing = Arc::new(DumbBackingLease {
+    let backing = narf_lib::sync::shared_arc(DumbBackingLease {
         card_index,
         gem_handle,
     });
@@ -2104,7 +2240,7 @@ pub(crate) fn prime_export_dumb(
             byte_len,
             gem_handle,
             backing,
-            dma_buf,
+            dma_buf: InstanceOwned::new(DRIVER_2, dma_buf),
             inode: dma_buf_inode(),
         },
     ))
@@ -2119,7 +2255,20 @@ pub(crate) fn prime_export_dumb(
 ///
 /// Linux ref: `drivers/gpu/drm/drm_drv.c::drm_dev_register` render branch.
 #[derive(Debug)]
-pub struct DriRenderFile {
+pub struct DriRenderFile(InstanceOwned<DriRenderState>);
+
+impl core::ops::Deref for DriRenderFile {
+    type Target = DriRenderState;
+
+    fn deref(&self) -> &DriRenderState {
+        &self.0
+    }
+}
+
+/// What a [`DriRenderFile`] keeps, dropped in the graphics domain as
+/// [`DriCardState`] is.
+#[derive(Debug)]
+pub struct DriRenderState {
     index: u32,
     metadata: narf_lib::tcb_arena::TcbArc<
         narf_lib::sync::IrqSafeSpinLock<crate::drm_registry::DrmNodeMetadata>,
@@ -2170,7 +2319,7 @@ impl DriRenderFile {
         #[cfg(feature = "amdgpu")]
         crate::amdgpu_navi48_runtime_pm::on_open(index);
         device_opened(index);
-        Some(DriRenderFile {
+        let state = DriRenderState {
             index,
             metadata,
             virtgpu: crate::drm_ioctl_bridge::VirtGpuRenderState::new(),
@@ -2189,14 +2338,62 @@ impl DriRenderFile {
             event_wait: narf_lib::readiness::WaitQueue::new(),
             #[cfg(feature = "intel")]
             _intel_client: intel_client,
-        })
+        };
+        Some(DriRenderFile(InstanceOwned::new(DRIVER_2, state)))
     }
 }
 
-impl Drop for DriRenderFile {
+/// The buffer behind an mmap offset of this open. The answers are the graphics
+/// domain's memory; [`FileOps`] hands out shared ones.
+impl DriRenderState {
+    fn map_buffer(&self, offset: u64, len: usize) -> Result<narf_filesystem::MmapBacking, FsError> {
+        #[cfg(feature = "intel")]
+        if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
+            return self.intel.gem.mmap_backing(offset, len);
+        }
+        #[cfg(feature = "amdgpu")]
+        if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
+            return self.amdgpu_gem.mmap_backing(offset, len);
+        }
+        if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
+            return Err(FsError::Unsupported);
+        }
+        map_virtgpu(&self.virtgpu, offset, len)
+    }
+
+    fn buffer_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
+        if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") {
+            return crate::drm_ioctl_bridge::dispatch_virtgpu_mmap(&self.virtgpu, offset, len);
+        }
+        #[cfg(feature = "amdgpu")]
+        if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
+            // As on the card node: this open's GEM table and no other.
+            return self.amdgpu_gem.mmap_frames(offset, len);
+        }
+        Err(FsError::Unsupported)
+    }
+
+    fn mapping_owner(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
+        #[cfg(feature = "amdgpu")]
+        if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
+            // As on the card node: the mapping holds the buffer.
+            return self
+                .amdgpu_gem
+                .mapping_object(offset, len)
+                .map(|object| Arc::new(GemMappingHold(object)) as Arc<dyn MmapLifetime>);
+        }
+        if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
+            return None;
+        }
+        self.virtgpu
+            .mapping_resource(offset, len)
+            .map(|resource| resource as Arc<dyn MmapLifetime>)
+    }
+}
+
+impl Drop for DriRenderState {
     fn drop(&mut self) {
-        let _instance_scope =
-            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        // In the graphics domain already: `InstanceOwned`.
         device_closed(self.index);
         // Quiesce the host resource before `DmaBuffer::drop` releases its
         // pages. If the device is already gone or rejects teardown, retain
@@ -2212,10 +2409,12 @@ impl Drop for DriRenderFile {
 impl FileOps for DriRenderFile {
     /// drm_show_fdinfo.
     fn show_fdinfo(&self, out: &mut String) {
-        let _instance_scope =
-            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "amdgpu")]
-        drm_show_fdinfo(self.index, &self.amdgpu_gem, out);
+        narf_filesystem::ioctl_domain::scope_fdinfo(
+            narf_lib::id::DomainId::DRIVER_2,
+            out,
+            |lines| drm_show_fdinfo(self.index, &self.amdgpu_gem, lines),
+        );
         #[cfg(not(feature = "amdgpu"))]
         let _ = out;
     }
@@ -2226,18 +2425,21 @@ impl FileOps for DriRenderFile {
     ) -> Result<narf_filesystem::MmapBacking, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        #[cfg(feature = "intel")]
-        if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
-            return self.intel.gem.mmap_backing(offset, len);
+        shared_mmap_backing(DRIVER_2, self.map_buffer(offset, len)?)
+    }
+    /// An Intel buffer, whose pages come with the faults.
+    #[cfg(feature = "intel")]
+    fn mmap_object(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Option<Result<narf_filesystem::MmapObject, FsError>> {
+        if crate::drm_registry::driver_name(self.index) != Some("intel-gpu") {
+            return None;
         }
-        #[cfg(feature = "amdgpu")]
-        if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
-            return self.amdgpu_gem.mmap_backing(offset, len);
-        }
-        if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
-            return Err(FsError::Unsupported);
-        }
-        map_virtgpu(&self.virtgpu, offset, len)
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        intel_mmap_object(self.intel.gem.mmap_object(offset, len))
     }
     /// An amdgpu buffer's pending clear or move.
     #[cfg(feature = "amdgpu")]
@@ -2253,9 +2455,13 @@ impl FileOps for DriRenderFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
-        crate::intel_gpu_gem::cpu_mapping::published(lifetime);
+        crate::intel_gpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(feature = "amdgpu")]
-        crate::amdgpu_gem::cpu_mapping::published(lifetime);
+        crate::amdgpu_gem::cpu_mapping::published(
+            lifetime.map(narf_filesystem::ioctl_domain::driver_lifetime),
+        );
         #[cfg(not(any(feature = "intel", feature = "amdgpu")))]
         let _ = lifetime;
     }
@@ -2383,7 +2589,8 @@ impl FileOps for DriRenderFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let __inner = {
-            let r = drm_node_get_xattr(&self.metadata, name);
+            let r = drm_node_get_xattr(&self.metadata, name)
+                .and_then(|value| shared_vec(DRIVER_2, value));
             Box::pin(async move { r })
         };
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
@@ -2403,8 +2610,8 @@ impl FileOps for DriRenderFile {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let __inner = {
-            let out = drm_node_list_xattr(&self.metadata);
-            Box::pin(async move { Ok(out) })
+            let out = shared_vec(DRIVER_2, drm_node_list_xattr(&self.metadata));
+            Box::pin(async move { out })
         };
         narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __inner)
     }
@@ -2697,7 +2904,7 @@ impl FileOps for DriRenderFile {
         };
         Ok(narf_filesystem::ioctl_domain::shared_file(
             VirtGpuPrimeDmaBufFile {
-                resource,
+                resource: InstanceOwned::new(DRIVER_2, resource),
                 inode: dma_buf_inode(),
             },
         ))
@@ -2732,34 +2939,14 @@ impl FileOps for DriRenderFile {
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        if crate::drm_registry::driver_name(self.index) == Some("virtio_gpu") {
-            return crate::drm_ioctl_bridge::dispatch_virtgpu_mmap(&self.virtgpu, offset, len);
-        }
-        #[cfg(feature = "amdgpu")]
-        if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
-            // As on the card node: this open's GEM table and no other.
-            return self.amdgpu_gem.mmap_frames(offset, len);
-        }
-        Err(FsError::Unsupported)
+        shared_vec(DRIVER_2, self.buffer_frames(offset, len)?)
     }
 
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        #[cfg(feature = "amdgpu")]
-        if crate::drm_registry::driver_name(self.index) == Some("amdgpu") {
-            // As on the card node: the mapping holds the buffer.
-            return self
-                .amdgpu_gem
-                .mapping_object(offset, len)
-                .map(|object| Arc::new(GemMappingHold(object)) as Arc<dyn MmapLifetime>);
-        }
-        if crate::drm_registry::driver_name(self.index) != Some("virtio_gpu") {
-            return None;
-        }
-        self.virtgpu
-            .mapping_resource(offset, len)
-            .map(|resource| resource as Arc<dyn MmapLifetime>)
+        self.mapping_owner(offset, len)
+            .map(|owner| shared_lifetime(DRIVER_2, owner))
     }
 }
 
@@ -3479,7 +3666,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
 pub fn install_dri_dir() {
-    narf_filesystem::devfs::register_dri_dir(Arc::new(DriDir));
+    narf_filesystem::devfs::register_dri_dir(narf_lib::sync::shared_arc(DriDir));
 }
 // ── IntelGpuCard ──────────────────────────────────────────────────────────
 

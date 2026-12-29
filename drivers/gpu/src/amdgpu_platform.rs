@@ -1014,7 +1014,8 @@ fn prepare_boxed() -> Result<alloc::boxed::Box<(Loader, Arc<Pool>)>, Error> {
             crate::amdgpu_phoenix_handoff::gate(family, enabled),
         )?;
     }
-    let boot_range = if let Some(boot) = *BOOT_FB.lock() {
+    let boot_fb = *BOOT_FB.lock();
+    let boot_range = if let Some(boot) = boot_fb {
         let size = (boot.pitch as u64)
             .checked_mul(boot.height as u64)
             .filter(|n| *n != 0)
@@ -1343,6 +1344,36 @@ async unsafe fn run_graphics_phoenix(boot: &mut crate::amdgpu_phoenix_boot::Phoe
         }
     }
 }
+/// Strix's cold-boot owner, boxed in a frame that is gone before the boot
+/// future runs its stages (see `build_phoenix_boot`). A refusal is reported.
+#[inline(never)]
+fn build_strix_boot(
+    pool: &Pool,
+    mes_start: [u64; 2],
+) -> Option<alloc::boxed::Box<crate::amdgpu_strix_boot::StrixColdBoot>> {
+    use core::fmt::Write as _;
+    let authority = crate::amdgpu::pci_authority()?;
+    let device = crate::amdgpu::pci_device()?;
+    let boot = crate::amdgpu::with_controller(|gpu| {
+        // SAFETY: this display owner holds the whole GPU after the boot
+        // handoff: no other graphics owner exists, the pool is its free
+        // carve-out, and the PSP has loaded the graphics set. Construction
+        // performs no register I/O.
+        unsafe {
+            crate::amdgpu_strix_boot::StrixColdBoot::new(gpu, authority, pool, &device, mes_start)
+        }
+    })?;
+    match boot {
+        Ok(boot) => Some(alloc::boxed::Box::new(boot)),
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: strix graphics refused: {error:?}"
+            );
+            None
+        }
+    }
+}
 /// Bring Strix's graphics engines up on the display path's pool, once its
 /// PSP session loaded the graphics set and the RLC autoload completed. A
 /// failure is reported and leaves the display as it is; the owner is returned
@@ -1357,30 +1388,12 @@ async unsafe fn run_graphics_phoenix(boot: &mut crate::amdgpu_phoenix_boot::Phoe
 async fn graphics_boot_strix(
     pool: &Pool,
     mes_start: [u64; 2],
-) -> Option<crate::amdgpu_strix_boot::StrixColdBoot> {
-    use core::fmt::Write as _;
-    let authority = crate::amdgpu::pci_authority()?;
-    let device = crate::amdgpu::pci_device()?;
-    let boot = crate::amdgpu::with_controller(|gpu| {
-        // SAFETY: this display owner holds the whole GPU after the boot
-        // handoff: no other graphics owner exists, the pool is its free
-        // carve-out, and the PSP has loaded the graphics set. Construction
-        // performs no register I/O.
-        unsafe {
-            crate::amdgpu_strix_boot::StrixColdBoot::new(gpu, authority, pool, &device, mes_start)
-        }
-    })?;
-    let mut boot = match boot {
-        Ok(boot) => boot,
-        Err(error) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: strix graphics refused: {error:?}"
-            );
-            return None;
-        }
-    };
-    // SAFETY: as above, and the RLC autoload has completed.
+) -> Option<alloc::boxed::Box<crate::amdgpu_strix_boot::StrixColdBoot>> {
+    // Boxed and built out of line, as Phoenix's (`graphics_boot_phoenix`): by
+    // value the owner takes this future's poll frame over the stack budget.
+    let mut boot = build_strix_boot(pool, mes_start)?;
+    // SAFETY: the owner is new, this display owner holds the whole GPU,
+    // and the RLC autoload has completed.
     unsafe { run_graphics_strix(&mut boot) }.await;
     Some(boot)
 }
@@ -1999,10 +2012,17 @@ pub(crate) fn after_psp_stop(
 /// as Navi22's suspend drain).
 const RING_DRAIN_MS: u64 = 10_000; // linux: n/a (NARF policy, amdgpu_fence_wait_empty bound)
 /// Whether every kernel queue's and media ring's submitted jobs completed
-/// within `ms` (`amdgpu_fence_driver_hw_fini` waits on every ring).
-async fn rings_idle(ms: u64) -> bool {
+/// within `ms` (`amdgpu_fence_driver_hw_fini` waits on every ring). A caller
+/// that holds the clients' `gate` passes it: a job can be behind an edit that
+/// needs it.
+async fn rings_idle(ms: u64, gate: Option<&crate::amdgpu_gem::PlacementGuard>) -> bool {
     let deadline = narf_time::Deadline::after_ms(ms);
     loop {
+        if let Some(gate) = gate {
+            crate::amdgpu_vm::make_edits(gate);
+        }
+        // Before the fences: a job leaves its queue once it is emitted.
+        let emitted = crate::amdgpu_navi22_cs::queues_empty();
         let queues = match crate::amdgpu_rdna2_client::queue_progress().await {
             Ok(samples) => samples
                 .iter()
@@ -2017,7 +2037,7 @@ async fn rings_idle(ms: u64) -> bool {
                 None => true,
             }
         };
-        if queues && media {
+        if emitted && queues && media {
             return true;
         }
         if deadline.expired() {
@@ -2086,7 +2106,7 @@ async fn prepare_graphics_s0ix() {
             }
         }
     }
-    drain_rings().await;
+    drain_rings(None).await;
     let mut guard = DISPLAY.lock().await;
     let Some(display) = guard.as_mut() else {
         return;
@@ -2113,12 +2133,12 @@ async fn prepare_graphics_suspend() {
         return;
     }
     // amdgpu_fence_driver_hw_fini waits for the rings to empty first.
-    drain_rings().await;
+    drain_rings(None).await;
     quiesce_graphics(GraphicsPm::Quiesced, Vec::new()).await;
 }
-async fn drain_rings() {
+async fn drain_rings(gate: Option<&crate::amdgpu_gem::PlacementGuard>) {
     use core::fmt::Write as _;
-    if !rings_idle(RING_DRAIN_MS).await {
+    if !rings_idle(RING_DRAIN_MS, gate).await {
         let _ = writeln!(
             narf_console::Writer,
             "amdgpu: raphael rings still busy at suspend; their jobs fail"
@@ -2146,14 +2166,14 @@ async fn prepare_graphics_hibernate() -> Result<(), narf_power::device_pm::Devic
         return Ok(());
     }
     let Some(card) = crate::amdgpu_navi22_cs::drm_card() else {
-        drain_rings().await;
+        drain_rings(None).await;
         quiesce_graphics(GraphicsPm::Freezing, Vec::new()).await;
         return Ok(());
     };
     let gate = crate::amdgpu_gem::lock_placement_live(card)
         .await
         .map_err(|_| narf_power::device_pm::DevicePmError::Busy)?;
-    drain_rings().await;
+    drain_rings(Some(&gate)).await;
     let heap = crate::amdgpu_navi22_cs::client_heap();
     let evicted = match evict_for_hibernation(&gate, heap).await {
         Ok(evicted) => evicted,
@@ -2334,6 +2354,9 @@ async fn resume_graphics() {
 /// clients are served.
 struct GraphicsSystemPm;
 impl narf_power::system_pm::AsyncSystemPm for GraphicsSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         alloc::boxed::Box::pin(async {
             prepare_graphics_suspend().await;
@@ -2369,7 +2392,7 @@ impl narf_power::system_pm::AsyncSystemPm for GraphicsSystemPm {
                 },
                 alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false)),
                 |cleanup| {
-                    narf_scheduler::spawn(cleanup);
+                    crate::domain::spawn(cleanup);
                 },
             )
             .await
@@ -2440,7 +2463,7 @@ async fn gate_graphics_strix(graphics: &mut crate::amdgpu_strix_boot::StrixColdB
 ///
 /// [`DELAY_MS`]: crate::amdgpu_raphael_gfxoff::DELAY_MS
 pub(crate) fn schedule_gfx_off(allow: crate::amdgpu_raphael_gfxoff::Allow) {
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         use core::fmt::Write as _;
         let delay = crate::amdgpu_raphael_gfxoff::DELAY_MS;
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(delay).as_instant()).await;
@@ -2469,7 +2492,7 @@ fn serve_clients(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     // S3 with graphics up (`GraphicsPm`). Replaced by name on a rebuild.
     narf_power::system_pm::register_async_system_pm(
         "amdgpu-raphael-graphics",
-        alloc::sync::Arc::new(GraphicsSystemPm),
+        narf_lib::sync::shared_arc(GraphicsSystemPm),
     );
 }
 /// Publish the native Phoenix submitter after fresh preamble/frame proofs.
@@ -2562,7 +2585,7 @@ fn serve_clients_strix(graphics: &mut crate::amdgpu_strix_boot::StrixColdBoot) {
 ///
 /// [`DELAY_MS`]: crate::amdgpu_raphael_gfxoff::DELAY_MS
 pub(crate) fn schedule_gfx_off_phoenix(allow: crate::amdgpu_raphael_gfxoff::Allow) {
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         use core::fmt::Write as _;
         let delay = crate::amdgpu_raphael_gfxoff::DELAY_MS;
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(delay).as_instant()).await;
@@ -2583,7 +2606,7 @@ pub(crate) fn schedule_gfx_off_phoenix(allow: crate::amdgpu_raphael_gfxoff::Allo
 ///
 /// [`DELAY_MS`]: crate::amdgpu_raphael_gfxoff::DELAY_MS
 pub(crate) fn schedule_gfx_off_strix(allow: crate::amdgpu_raphael_gfxoff::Allow) {
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         use core::fmt::Write as _;
         let delay = crate::amdgpu_raphael_gfxoff::DELAY_MS;
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(delay).as_instant()).await;
@@ -3136,7 +3159,7 @@ struct Display {
     /// Unreachable until the firmware lane lands `Firmware::open_strix`
     /// and the Strix `set_graphics` arm: no Strix set can be loaded today,
     /// so `start()` never fills this in.
-    graphics_strix: Option<crate::amdgpu_strix_boot::StrixColdBoot>,
+    graphics_strix: Option<alloc::boxed::Box<crate::amdgpu_strix_boot::StrixColdBoot>>,
     /// Strix owners a mode 2 recovery replaced; same quarantine policy.
     /// Unread until the Strix recovery lane lands (`recover()` has no
     /// Strix arm yet — it falls through to `Busy`); the recovery lane
@@ -3171,7 +3194,7 @@ impl Graphics {
         self.0.as_mut()?.graphics_phoenix.as_deref_mut()
     }
     pub(crate) fn get_strix(&mut self) -> Option<&mut crate::amdgpu_strix_boot::StrixColdBoot> {
-        self.0.as_mut()?.graphics_strix.as_mut()
+        self.0.as_mut()?.graphics_strix.as_deref_mut()
     }
     /// The native coordinator's PMFW mailbox for the APU telemetry owner:
     /// that coordinator owns the mailbox, so its table messages go through it.
@@ -3183,7 +3206,7 @@ impl Graphics {
         if let Some(phoenix) = display.graphics_phoenix.as_deref_mut() {
             return Some(Coordinator::Phoenix(phoenix.smu_mut()));
         }
-        if let Some(strix) = display.graphics_strix.as_mut() {
+        if let Some(strix) = display.graphics_strix.as_deref_mut() {
             return Some(Coordinator::Strix(strix.smu_mut()));
         }
         let raphael = display.graphics.as_mut()?;
@@ -3356,12 +3379,13 @@ pub(crate) fn start() -> bool {
         {
             let mut guard = DISPLAY.lock().await;
             let display = guard.as_mut().unwrap();
-            // Boxed, like the graphics bring-up below: the PSP/DMUB boot,
-            // sink discovery and arming would otherwise make this task's
-            // own poll frame exceed the kernel stack-frame budget.
-            let result = alloc::boxed::Box::pin(async {
-                display.loader.boot(Default::default()).await?;
-                display.loader.enable_notifications().await
+            // Out of line, like the graphics bring-up below: the PSP/DMUB
+            // boot, sink discovery and arming would otherwise make this
+            // task's own poll frame exceed the kernel stack-frame budget.
+            let loader = &mut display.loader;
+            let result = crate::out_of_line::boxed!(async move {
+                loader.boot(Default::default()).await?;
+                loader.enable_notifications().await
             })
             .await;
             if let Err(error) = result {
@@ -3375,7 +3399,7 @@ pub(crate) fn start() -> bool {
                 return;
             }
             if display.loader.graphics_booted() {
-                // Boxed: these futures hold the whole bring-up, which inline
+                // Out of line: these futures hold the whole bring-up, which inline
                 // would make this task's own frame and future too large.
                 // Strix first, checked by DID: the Phoenix branch below
                 // matches on family, and Strix is its own family
@@ -3393,20 +3417,19 @@ pub(crate) fn start() -> bool {
                 if is_strix {
                     match display.loader.mes_start_addrs() {
                         Some(mes_start) => {
-                            display.graphics_strix = alloc::boxed::Box::pin(graphics_boot_strix(
-                                &display.pool,
-                                mes_start,
-                            ))
+                            display.graphics_strix = crate::out_of_line::boxed!(
+                                graphics_boot_strix(&display.pool, mes_start)
+                            )
                             .await;
                             if let Some(graphics) = display.graphics_strix.as_mut() {
-                                alloc::boxed::Box::pin(media_boot_strix(graphics)).await;
+                                crate::out_of_line::boxed!(media_boot_strix(graphics)).await;
                                 if let crate::amdgpu_strix_boot::State::Ready(report) =
                                     graphics.state()
                                 {
                                     display.gb_addr_config = Some(report.topology.gb_addr_config);
                                 }
                                 serve_clients_strix(graphics);
-                                gate_graphics_strix(graphics).await;
+                                crate::out_of_line::boxed!(gate_graphics_strix(graphics)).await;
                             }
                         }
                         None => {
@@ -3428,20 +3451,23 @@ pub(crate) fn start() -> bool {
                                 );
                                 return;
                             };
-                            display.graphics_phoenix = alloc::boxed::Box::pin(
-                                graphics_boot_phoenix(&display.pool, mes_start, hardware),
+                            display.graphics_phoenix = crate::out_of_line::boxed!(
+                                graphics_boot_phoenix(&display.pool, mes_start, hardware)
                             )
                             .await;
                             if let Some(graphics) = display.graphics_phoenix.as_mut() {
-                                alloc::boxed::Box::pin(media_boot_phoenix(graphics)).await;
+                                crate::out_of_line::boxed!(media_boot_phoenix(graphics)).await;
                                 if let crate::amdgpu_phoenix_boot::State::Ready(report) =
                                     graphics.state()
                                 {
                                     display.gb_addr_config = Some(report.topology.gb_addr_config);
                                 }
-                                serve_clients_phoenix(graphics, display.loader.phoenix_versions())
-                                    .await;
-                                gate_graphics_phoenix(graphics).await;
+                                crate::out_of_line::boxed!(serve_clients_phoenix(
+                                    graphics,
+                                    display.loader.phoenix_versions()
+                                ))
+                                .await;
+                                crate::out_of_line::boxed!(gate_graphics_phoenix(graphics)).await;
                             }
                         }
                         None => {
@@ -3454,14 +3480,19 @@ pub(crate) fn start() -> bool {
                     }
                 } else {
                     let firmware = display.loader.graphics_versions();
-                    display.graphics =
-                        alloc::boxed::Box::pin(graphics_boot(&display.pool, firmware)).await;
+                    // Raphael's owner is not boxed: it is put in its place in a
+                    // frame of its own.
+                    let (graphics, pool) = (&mut display.graphics, &display.pool);
+                    crate::out_of_line::boxed!(async move {
+                        *graphics = crate::out_of_line::boxed!(graphics_boot(pool, firmware)).await;
+                    })
+                    .await;
                     if let Some(graphics) = display.graphics.as_mut() {
-                        alloc::boxed::Box::pin(media_boot(graphics, &mut display.loader)).await;
+                        crate::out_of_line::boxed!(media_boot(graphics, &mut display.loader)).await;
                         display.gb_addr_config =
                             crate::amdgpu_info::navi22_gb_addr_config().or(display.gb_addr_config);
                         serve_clients(graphics);
-                        gate_graphics(graphics).await;
+                        crate::out_of_line::boxed!(gate_graphics(graphics)).await;
                     }
                 }
             }
@@ -3471,14 +3502,15 @@ pub(crate) fn start() -> bool {
             if crate::amdgpu_usbc::begin_cycle() {
                 let result = {
                     let mut guard = DISPLAY.lock().await;
-                    alloc::boxed::Box::pin(arm_hdmi(guard.as_mut().unwrap())).await;
-                    alloc::boxed::Box::pin(guard.as_mut().unwrap().loader.discover_sinks()).await
+                    crate::out_of_line::boxed!(arm_hdmi(guard.as_mut().unwrap())).await;
+                    crate::out_of_line::boxed!(guard.as_mut().unwrap().loader.discover_sinks())
+                        .await
                 };
                 match result {
                     Ok(found) => {
                         {
                             let mut guard = DISPLAY.lock().await;
-                            alloc::boxed::Box::pin(arm(guard.as_mut().unwrap(), &found)).await;
+                            crate::out_of_line::boxed!(arm(guard.as_mut().unwrap(), &found)).await;
                         }
                         crate::amdgpu_usbc::publish_sinks(found);
                     }

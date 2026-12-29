@@ -58,10 +58,11 @@ impl From<CapError> for PeekError {
     }
 }
 
-type ProviderBox = alloc::boxed::Box<dyn Provider>;
+/// Shared, so a sample walks a copy of the list with no lock held.
+type ProviderRef = alloc::sync::Arc<dyn Provider>;
 
 struct Registry {
-    providers: Vec<ProviderBox>,
+    providers: Vec<ProviderRef>,
 }
 
 impl core::fmt::Debug for Registry {
@@ -81,7 +82,7 @@ pub fn register<P: Provider>(p: P) {
     let reg = r.get_or_insert_with(|| Registry {
         providers: Vec::new(),
     });
-    reg.providers.push(alloc::boxed::Box::new(p));
+    reg.providers.push(alloc::sync::Arc::new(p));
 }
 
 /// Number of installed providers.
@@ -97,10 +98,14 @@ pub fn sample_all(
 ) -> Result<(), PeekError> {
     cap.invoke(NoopOp)?;
     out.clear();
-    if let Some(ref r) = *REG.lock() {
-        for p in &r.providers {
-            p.sample(out);
-        }
+    // A provider takes locks of its own, so it runs with ours released.
+    let providers = REG
+        .lock()
+        .as_ref()
+        .map(|r| r.providers.clone())
+        .unwrap_or_default();
+    for p in &providers {
+        p.sample(out);
     }
     Ok(())
 }

@@ -852,7 +852,9 @@ impl GemObject {
     /// Retain a backing an async move replaced while jobs were still in
     /// flight: dropping it would free memory the GPU may still read.
     pub(crate) fn retire_placement(&self, placement: narf_lib::tcb_arena::TcbArc<GemPlacement>) {
-        self.retired.lock().push(placement);
+        crate::tcb_map::lock_with_room(&self.retired, 1)
+            .expect("replaced backings of a buffer")
+            .push(placement);
     }
     /// Free retired backings once no fence is outstanding on the
     /// reservation: every job that could read them has signalled. Cheap
@@ -1676,15 +1678,21 @@ impl GemPlacement {
         {
             return Err(FsError::InvalidData);
         }
-        (0..len / PAGE_SIZE)
-            .map(|i| match self.backing {
+        let pages = len / PAGE_SIZE;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(pages as usize)
+            .map_err(|_| FsError::OutOfMemory)?;
+        for i in 0..pages {
+            frames.push(match self.backing {
                 Backing::System(_) | Backing::User(_) | Backing::Foreign { .. } => self
                     .locate(offset + i * PAGE_SIZE)
                     .map(|(at, _)| at)
-                    .ok_or(FsError::InvalidData),
-                _ => Ok(self.phys + offset + i * PAGE_SIZE),
-            })
-            .collect()
+                    .ok_or(FsError::InvalidData)?,
+                _ => self.phys + offset + i * PAGE_SIZE,
+            });
+        }
+        Ok(frames)
     }
 
     /// Where the buffer lives: `AMDGPU_GEM_DOMAIN_VRAM` or `_GTT`.
@@ -1748,8 +1756,8 @@ fn replaced_by_cpu(replaced: &mut narf_lib::tcb_arena::TcbArc<GemPlacement>) {
 }
 
 /// VRAM that an engine still wipes for its release, by card.
-static WIPES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u32, Weak<dyn Send + Sync>)>> =
-    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static WIPES: IrqSafeSpinLock<narf_lib::tcb_map::TcbChunks<(u32, Weak<dyn Send + Sync>)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_map::TcbChunks::new());
 
 /// `amdgpu_bo_release_notify`, and `amdgpu_move_blit` for the VRAM that a
 /// buffer leaves: the card's engine zeroes the range, which goes back to its
@@ -1820,12 +1828,13 @@ impl Drop for GemPlacement {
 /// One open's GEM handles, and the open's identity for accounting.
 #[derive(Debug)]
 struct GemTable {
-    handles: IrqSafeSpinLock<crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>,
+    handles:
+        IrqSafeSpinLock<narf_lib::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>,
     client: accounting::Client,
 }
 impl core::ops::Deref for GemTable {
     type Target =
-        IrqSafeSpinLock<crate::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>;
+        IrqSafeSpinLock<narf_lib::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>>;
     fn deref(&self) -> &Self::Target {
         &self.handles
     }
@@ -2005,13 +2014,7 @@ fn eviction_candidates(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<GemObject>>
     let mut candidates = if LRU_CARDS.lock().contains(&card) {
         card_objects(card)
     } else {
-        let tables: Vec<_> = GEM_TABLES
-            .lock()
-            .iter()
-            .filter(|(c, _)| *c == card)
-            .filter_map(|(_, table)| table.upgrade())
-            .collect();
-        table_objects(&tables)
+        table_objects(&card_tables(card))
     };
     candidates.sort_by_key(|object| object.last_used_ns());
     candidates
@@ -2038,6 +2041,21 @@ fn card_objects(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<GemObject>> {
         );
         return objects;
     }
+}
+
+/// The handle tables of card `card`'s opens.
+fn card_tables(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<GemTable>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || GEM_TABLES.lock(),
+        |all| all.len(),
+        |all, tables| {
+            tables.extend(
+                all.iter()
+                    .filter(|(c, _)| *c == card)
+                    .filter_map(|(_, table)| table.upgrade()),
+            );
+        },
+    )
 }
 
 /// The buffers `tables` hold, each once, in table then handle order (a
@@ -2188,7 +2206,7 @@ async fn reclaim_vram_locked(
                 // have ended. TTM hands it on at once, behind the move's
                 // fence (`man->move`); here the allocation waits for them.
                 let jobs = crate::amdgpu_vm::jobs_reaching(card, &object);
-                crate::amdgpu_cs::settle_jobs(card, jobs, deadline).await;
+                crate::amdgpu_cs::settle_jobs(gate, jobs, deadline).await;
                 object.prune_retired();
                 settle_wipes(card, deadline).await;
             }
@@ -2646,7 +2664,8 @@ impl GemState {
         object.stats = stats::for_card(object.card);
         let object = narf_lib::tcb_arena::TcbArc::new(object);
         if let Some(card) = object.card {
-            let mut all = CARD_OBJECTS.lock();
+            let mut all = crate::tcb_map::lock_with_room(&CARD_OBJECTS, 1)
+                .map_err(|()| FsError::OutOfMemory)?;
             all.retain(|(_, o)| o.strong_count() != 0);
             all.push((card, narf_lib::tcb_arena::TcbArc::downgrade(&object)));
         }
@@ -2667,7 +2686,7 @@ impl GemState {
         let table = self.table();
         // drm_file_update_pid: the process using the open now.
         table.client.touch();
-        table.lock().insert(handle, object);
+        table.handles.lock().insert(handle, object);
         Ok(handle)
     }
 
@@ -2768,21 +2787,30 @@ impl GemState {
     }
 
     fn table(&self) -> narf_lib::tcb_arena::TcbArc<GemTable> {
-        let mut table = self.objects.lock();
+        if let Some(table) = self.objects.lock().as_ref() {
+            return table.clone();
+        }
+        let fresh = narf_lib::tcb_arena::TcbArc::new(GemTable {
+            handles: IrqSafeSpinLock::new(narf_lib::tcb_map::TcbMap::new()),
+            client: accounting::Client::new(),
+        });
+        let table = self
+            .objects
+            .lock()
+            .get_or_insert_with(|| fresh.clone())
+            .clone();
+        // Listed by the caller whose table the open keeps. The list is as long
+        // as programs open the card, so it grows with no lock held.
+        if let Some(card) = self
+            .card
+            .filter(|_| narf_lib::tcb_arena::TcbArc::ptr_eq(&table, &fresh))
+        {
+            let mut tables =
+                crate::tcb_map::lock_with_room(&GEM_TABLES, 1).expect("list of handle tables");
+            tables.retain(|(_, t)| t.strong_count() != 0);
+            tables.push((card, narf_lib::tcb_arena::TcbArc::downgrade(&table)));
+        }
         table
-            .get_or_insert_with(|| {
-                let table = narf_lib::tcb_arena::TcbArc::new(GemTable {
-                    handles: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
-                    client: accounting::Client::new(),
-                });
-                if let Some(card) = self.card {
-                    let mut tables = GEM_TABLES.lock();
-                    tables.retain(|(_, t)| t.strong_count() != 0);
-                    tables.push((card, narf_lib::tcb_arena::TcbArc::downgrade(&table)));
-                }
-                table
-            })
-            .clone()
     }
     fn get(&self, handle: u32) -> Option<narf_lib::tcb_arena::TcbArc<GemObject>> {
         self.table().lock().get(&handle).cloned()

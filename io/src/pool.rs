@@ -67,6 +67,7 @@ impl DmaPool {
     /// A pool of `buf_len`-byte buffers in `domain`, holding at most `cap`
     /// recycled buffers before `release` starts freeing. `const` so a driver
     /// can hold one in a `static` and fill it lazily on first `acquire`.
+    #[track_caller]
     pub const fn new(buf_len: usize, domain: DomainId, cap: usize) -> Self {
         Self {
             free: IrqSafeSpinLock::new(TcbVec::new()),

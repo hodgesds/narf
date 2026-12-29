@@ -107,8 +107,8 @@ pub struct FaultInfo {
     pub vmhub: u32,
 }
 
-static FAULTS: narf_lib::sync::IrqSafeSpinLock<crate::tcb_map::TcbMap<Pasid, FaultInfo>> =
-    narf_lib::sync::IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
+static FAULTS: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_map::TcbMap<Pasid, FaultInfo>> =
+    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_map::TcbMap::new());
 
 /// Charge a fault to `pasid` if it is allocated. As Linux, a zero status
 /// (a follow-on fault of the same burst) does not replace a useful one.
@@ -137,8 +137,8 @@ static IH_TRACKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 /// before release may still sit in the IH ring; reusing the PASID before
 /// they are processed would charge them to its next owner. An empty-ring
 /// pass that started after release is the second increment past the mark.
-static RETIRING: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(Pasid, u64)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+static RETIRING: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_map::TcbChunks<(Pasid, u64)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_map::TcbChunks::new());
 /// An interrupt service drained its ring to empty after reading the write
 /// pointer: every IV written before that read has been attributed.
 pub fn ih_drained() {
@@ -150,7 +150,8 @@ pub fn track_ih_drains(on: bool) {
     IH_TRACKING.store(on, core::sync::atomic::Ordering::Release);
     if !on {
         let mut used = PASIDS.lock();
-        for (pasid, _) in core::mem::take(&mut *RETIRING.lock()) {
+        let retiring = core::mem::take(&mut *RETIRING.lock());
+        for (pasid, _) in retiring {
             used[usize::from(pasid) / 64] &= !(1 << (pasid % 64));
         }
     }

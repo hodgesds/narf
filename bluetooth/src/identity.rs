@@ -13,20 +13,23 @@
 //! random, as everywhere in the pump, and keys and addresses are least
 //! significant octet first, as they are sent. mgmt and the pump both read
 //! and change this state, so it lives in shared memory under one lock,
-//! which is never held over a call into either.
+//! which is never held over a call into either. The lists are in blocks: they
+//! grow under that lock, to as much as one mgmt command carries.
 //!
 //! Spec: Bluetooth Core Specification 5.3, Vol 3 Part H §2.2.2 (`ah`), Vol 6
 //! Part B §1.3 (device addresses).
 
 use alloc::alloc::Allocator;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 use narf_memory::{shared_vec, SharedAlloc, SharedVec};
 use narf_time::Deadline;
 use zeroize::Zeroize;
 
-use crate::smp::SmpCrypto;
+use crate::smp::{SmpCrypto, MAX_ENC_KEY_SIZE, MIN_ENC_KEY_SIZE};
 
 /// How many IRKs a controller keeps: as many as one LOAD_IRKS can carry
 /// (Linux `load_irks`, `max_irk_count`).
@@ -82,14 +85,17 @@ pub(crate) type BlockedKey = (u8, [u8; 16]);
 
 struct Controller {
     index: u16,
-    irks: SharedVec<Irk>,
-    blocked: SharedVec<BlockedKey>,
+    /// Each stays where it is until it goes, and is overwritten then.
+    irks: TcbChunks<Box<Irk, SharedAlloc>>,
+    blocked: TcbChunks<BlockedKey>,
     /// Peers are asked for their identity: userspace knows of IRKs (Linux
     /// `HCI_RPA_RESOLVING`).
     resolving: bool,
     /// This side's resolvable private address, and when it has run out.
     own_rpa: Option<([u8; 6], Deadline)>,
     rpa_timeout: u32,
+    /// The shortest and the longest LE key a pairing agrees to.
+    key_sizes: (u8, u8),
     /// The random address the controller was told of last.
     programmed: Option<[u8; 6]>,
     /// The address, with its type, that the advertisement on the air goes
@@ -115,11 +121,12 @@ fn with<R>(index: u16, f: impl FnOnce(&mut Controller) -> R) -> R {
         None => {
             all.push(Controller {
                 index,
-                irks: shared_vec(),
-                blocked: shared_vec(),
+                irks: TcbChunks::new(),
+                blocked: TcbChunks::new(),
                 resolving: false,
                 own_rpa: None,
                 rpa_timeout: DEFAULT_RPA_TIMEOUT,
+                key_sizes: (MIN_ENC_KEY_SIZE, MAX_ENC_KEY_SIZE),
                 programmed: None,
                 advertised: None,
             });
@@ -248,6 +255,27 @@ pub(crate) fn advertises_privately(index: u16) -> Option<bool> {
     })
 }
 
+/// The shortest and the longest LE key, in octets, that a pairing agrees
+/// to (Linux `le_min_key_size`, `le_max_key_size`).
+pub(crate) fn key_sizes(index: u16) -> (u8, u8) {
+    with(index, |c| c.key_sizes)
+}
+
+/// Set one of [`key_sizes`], the longest or the shortest. False when it is
+/// beyond what the specification or the other one allows (Linux
+/// `min_key_size_set`, `max_key_size_set`).
+pub(crate) fn set_key_size(index: u16, longest: bool, size: u8) -> bool {
+    with(index, |c| {
+        let (min, max) = c.key_sizes;
+        let new = if longest { (min, size) } else { (size, max) };
+        let valid = new.0 >= MIN_ENC_KEY_SIZE && new.1 <= MAX_ENC_KEY_SIZE && new.0 <= new.1;
+        if valid {
+            c.key_sizes = new;
+        }
+        valid
+    })
+}
+
 /// For how many seconds [`own_rpa`] gives the same address.
 pub(crate) fn rpa_timeout(index: u16) -> u32 {
     with(index, |c| c.rpa_timeout)
@@ -273,9 +301,32 @@ pub(crate) fn start_resolving(index: u16) {
     with(index, |c| c.resolving = true);
 }
 
+/// A copy of the rows of a list of controller `index`. The memory for it comes
+/// with the lock free, and a copy of a key is never moved.
+fn copy_of<T, R>(
+    index: u16,
+    list: fn(&Controller) -> &TcbChunks<T>,
+    row: fn(&T) -> R,
+) -> SharedVec<R> {
+    let mut copy = shared_vec();
+    loop {
+        copy.reserve_exact(with(index, |c| list(c).len()));
+        let fits = with(index, |c| {
+            let fits = list(c).len() <= copy.capacity();
+            if fits {
+                copy.extend(list(c).iter().map(row));
+            }
+            fits
+        });
+        if fits {
+            return copy;
+        }
+    }
+}
+
 /// Controller `index`'s IRKs, the one held longest first.
 pub(crate) fn irks(index: u16) -> SharedVec<Irk> {
-    with(index, |c| c.irks.clone())
+    copy_of(index, |c| &c.irks, |irk| Irk::clone(irk))
 }
 
 /// The identity behind `addr`: that of the peer whose IRK made it, or
@@ -294,7 +345,10 @@ pub(crate) fn resolve(index: u16, addr: &[u8; 7]) -> [u8; 7] {
 fn find_by_rpa(index: u16, addr: &[u8; 7]) -> Option<Irk> {
     let mut rpa = [0u8; 6];
     rpa.copy_from_slice(&addr[1..]);
-    let known = with(index, |c| c.irks.iter().find(|i| i.rpa == rpa).cloned());
+    let known = with(index, |c| {
+        let known = c.irks.iter().find(|i| i.rpa == rpa);
+        known.map(|irk| Irk::clone(irk))
+    });
     let found = known.or_else(|| search(index, &rpa))?;
     (!is_blocked(index, KeyKind::Identity, &found.key)).then_some(found)
 }
@@ -303,7 +357,7 @@ fn find_by_rpa(index: u16, addr: &[u8; 7]) -> Option<Irk> {
 fn search(index: u16, rpa: &[u8; 6]) -> Option<Irk> {
     // One key at a time, so that the lock is free during the computations.
     let mut pos = 0;
-    while let Some(irk) = with(index, |c| c.irks.get(pos).cloned()) {
+    while let Some(irk) = with(index, |c| c.irks.get(pos).map(|irk| Irk::clone(irk))) {
         if irk_matches(&irk.key, rpa) {
             with(index, |c| {
                 let held = c.irks.iter_mut().find(|i| i.identity == irk.identity);
@@ -322,7 +376,8 @@ fn search(index: u16, rpa: &[u8; 6]) -> Option<Irk> {
 /// `hci_find_irk_by_addr`).
 pub(crate) fn by_address(index: u16, identity: &[u8; 7]) -> Option<Irk> {
     let found = with(index, |c| {
-        c.irks.iter().find(|i| i.identity == *identity).cloned()
+        let found = c.irks.iter().find(|i| i.identity == *identity);
+        found.map(|irk| Irk::clone(irk))
     })?;
     (!is_blocked(index, KeyKind::Identity, &found.key)).then_some(found)
 }
@@ -345,16 +400,13 @@ pub(crate) fn address_to_call(index: u16, peer: &[u8; 7]) -> [u8; 7] {
 pub(crate) fn add(index: u16, irk: Irk) -> bool {
     with(index, |c| {
         if let Some(held) = c.irks.iter_mut().find(|i| i.identity == irk.identity) {
-            *held = irk;
+            **held = irk;
             return true;
         }
         if c.irks.len() >= MAX_IRKS {
             return false;
         }
-        if c.irks.len() == c.irks.capacity() {
-            rebuild(&mut c.irks, |_| true);
-        }
-        c.irks.push(irk);
+        c.irks.push(Box::new_in(irk, SharedAlloc));
         true
     })
 }
@@ -375,20 +427,20 @@ pub(crate) fn load(index: u16, irks: &[Irk]) {
 
 /// Forget the IRK of `identity` (Linux `hci_remove_irk`).
 pub(crate) fn remove(index: u16, identity: &[u8; 7]) {
-    with(index, |c| rebuild(&mut c.irks, |i| i.identity != *identity));
+    with(index, |c| c.irks.retain(|i| i.identity != *identity));
 }
 
 /// Replace the keys that are not to be used on controller `index` (Linux
 /// `set_blocked_keys`).
 pub(crate) fn set_blocked(index: u16, keys: impl Iterator<Item = BlockedKey>) {
-    let mut list = shared_vec();
-    list.extend(keys);
-    with(index, |c| c.blocked = list);
+    let list = TcbChunks::from_iter(keys);
+    let old = with(index, |c| core::mem::replace(&mut c.blocked, list));
+    drop(old);
 }
 
 /// The keys that are not to be used on controller `index`.
 pub(crate) fn blocked(index: u16) -> SharedVec<BlockedKey> {
-    with(index, |c| c.blocked.clone())
+    copy_of(index, |c| &c.blocked, |key| *key)
 }
 
 /// Whether `key` is not to be used as a `kind` of key (Linux

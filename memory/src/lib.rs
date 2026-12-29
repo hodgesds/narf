@@ -20,6 +20,7 @@ extern crate alloc;
 
 pub mod addr;
 pub mod address_space;
+mod alloc_lock;
 pub mod asid_alloc;
 pub mod atomic_pool;
 mod creator;
@@ -38,6 +39,7 @@ pub mod bpf_text;
 pub mod buddy;
 #[cfg(feature = "cgroup")]
 pub mod cgroup_charge;
+pub mod commit;
 pub mod compress;
 pub mod compressed_ramdisk;
 pub mod context;
@@ -52,6 +54,8 @@ pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
 pub mod hugetlb;
+pub mod iomem;
+pub mod ioport;
 mod ioremap_cache;
 pub mod ioremap_cap;
 #[cfg(feature = "kasan")]
@@ -79,6 +83,7 @@ pub mod reclaim;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
+mod sealed;
 pub mod stack_highwater;
 // The slab writes intrusive free-list links + per-block canaries INTO freed
 // blocks; under KASAN those blocks are poisoned, so the slab's own accesses
@@ -283,18 +288,19 @@ pub use heap::BumpAllocator;
 pub use heap::{bootstrap_remaining, spill_stats as heap_spill_stats};
 pub use heap_backend::{
     alloc_shared, allocation_domain, current_heap_backend_name, dealloc_shared,
-    install_heap_backend, shared_vec, shared_vec_deque, BumpBackend, HeapAuthority, HeapBackend,
-    HeapError, SharedAlloc, SharedVec, SharedVecDeque, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
+    debug_assert_shared, install_heap_backend, is_shared, shared_vec, shared_vec_deque,
+    BumpBackend, HeapAuthority, HeapBackend, HeapError, OwnAllocScope, SharedAlloc, SharedVec,
+    SharedVecDeque, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
 };
 pub use mempolicy::{
     active as mempolicy_active, alloc_cache_frame, alloc_cache_pages, alloc_frame_policied,
     alloc_new_mapping_frame, alloc_private_file_frame, clear_active as mempolicy_clear,
     install_policy_hook, install_stack_growth_hook, interleave_auto, interleave_node_at,
-    interleave_weight, nearest_node, request_cache_room, set_active as mempolicy_set,
-    set_interleave_auto, set_interleave_bandwidth, set_interleave_weight, shared_policy_possible,
-    Mempolicy, PolicyOf, RangePolicy, SharedPolicy, SharedPolicyFull, MPOL_BIND, MPOL_DEFAULT,
-    MPOL_F_RELATIVE_NODES, MPOL_F_STATIC_NODES, MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_PREFERRED,
-    MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
+    interleave_weight, nearest_node, request_cache_room, request_device_room,
+    set_active as mempolicy_set, set_interleave_auto, set_interleave_bandwidth,
+    set_interleave_weight, shared_policy_possible, Mempolicy, PolicyOf, RangePolicy, SharedPolicy,
+    SharedPolicyFull, MPOL_BIND, MPOL_DEFAULT, MPOL_F_RELATIVE_NODES, MPOL_F_STATIC_NODES,
+    MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_PREFERRED, MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
 };
 pub use numa_tier::{demotion_target, node_tier, set_node_performance, tier_nodes};
 pub use pager::{

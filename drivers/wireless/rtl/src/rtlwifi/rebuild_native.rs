@@ -194,7 +194,8 @@ impl NativeEnvironment {
             io.read8(wow::REG_MCUTST_WOWLAN)
                 .map_err(prepare::Error::Access)?,
         );
-        if let Some(device) = self.device.lock().upgrade() {
+        let device = self.device.lock().upgrade();
+        if let Some(device) = device {
             *device.lifecycle.wakeup.lock() = Some(reason);
             // cfg80211_report_wowlan_wakeup.
             crate::platform::wireless::nl80211::report_wowlan_wakeup(

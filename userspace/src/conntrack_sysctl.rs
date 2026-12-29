@@ -16,8 +16,8 @@ use narf_lib::sysctl::conntrack::{of, Tunables};
 use crate::net_sysctl::NetSysctl;
 
 /// `proc_dointvec_jiffies`: seconds that have to fit an int as jiffies
-/// (`INT_MAX / HZ`, HZ 1000).
-const SECONDS: u32 = i32::MAX as u32 / 1000;
+/// (`INT_MAX / HZ`).
+const SECONDS: u32 = i32::MAX as u32 / narf_time::timer::HZ as u32;
 
 /// Which of a namespace's numbers a file has.
 type Number = fn(&Tunables) -> &AtomicU32;

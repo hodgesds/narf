@@ -5,10 +5,10 @@
 //! The shared sound-card interface for the implemented VirtIO playback
 //! and capture streams, plus the event-queue jack state and
 //! control-element mixer surface.
-use super::{ctl_info_kind, PcmParams, ReqGate, VirtioSoundPci, VIRTIO_SND_S_OK};
+use super::{ctl_info_kind, PcmParams, VirtioSoundPci, VIRTIO_SND_S_OK};
 use crate::queue::{VirtqDesc, VIRTQ_DESC_F_WRITE};
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::Ordering;
 use narf_drivers_sound::{
     format::{ChannelCount, HwParams, SampleFormat, SampleRate},
     hardware::{PcmDevice, PcmHardware},
@@ -105,7 +105,7 @@ impl PcmDevice for Card {
             let Some(stream_id) = self.0.capture_stream_id else {
                 return Err(SoundError::NoSuchDevice);
             };
-            let _gate = ReqGate::acquire(&self.0.req_gate);
+            let _gate = self.0.req_gate.lock();
             if self.0.failed.load(Ordering::Acquire) {
                 return Err(SoundError::BadState);
             }
@@ -125,7 +125,7 @@ impl PcmDevice for Card {
                 rx: IrqSafeSpinLock::new(Rx::default()),
             }));
         }
-        let _gate = ReqGate::acquire(&self.0.req_gate);
+        let _gate = self.0.req_gate.lock();
         if self.0.failed.load(Ordering::Acquire) {
             return Err(SoundError::BadState);
         }
@@ -219,7 +219,7 @@ impl PcmDevice for Card {
             return Err(SoundError::NoSuchControl);
         }
         let value = {
-            let _gate = ReqGate::acquire(&self.0.req_gate);
+            let _gate = self.0.req_gate.lock();
             self.0
                 .ctl_read_value(elem.id)
                 .map_err(|_| SoundError::BadState)?
@@ -283,7 +283,7 @@ impl PcmDevice for Card {
             }
             _ => return Err(SoundError::InvalidParams),
         }
-        let _gate = ReqGate::acquire(&self.0.req_gate);
+        let _gate = self.0.req_gate.lock();
         self.0
             .ctl_write_value(elem.id, &raw)
             .map_err(|_| SoundError::BadState)?;
@@ -474,7 +474,6 @@ impl Tx {
             }
         }
         if queued {
-            compiler_fence(Ordering::SeqCst);
             device.kick_tx();
         }
     }
@@ -564,7 +563,7 @@ impl Playback {
     /// played, and Linux likewise discards them on release.
     fn halt(&mut self) -> Result<(), SoundError> {
         let stopped = {
-            let _gate = ReqGate::acquire(&self.device.req_gate);
+            let _gate = self.device.req_gate.lock();
             self.device.stop_pcm_locked()
         };
         self.running = false;
@@ -610,6 +609,11 @@ impl PcmHardware for Playback {
         let meta =
             narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_3)
                 .map_err(|_| SoundError::NoMemory)?;
+        // `write` fills it under the lock.
+        let mut pending = VecDeque::new();
+        pending
+            .try_reserve_exact(params.buffer_bytes as usize)
+            .map_err(|_| SoundError::NoMemory)?;
         let mut tx = self.tx.lock();
         if !tx.in_flight.is_empty() {
             return Err(SoundError::BadState);
@@ -620,6 +624,7 @@ impl PcmHardware for Playback {
             message_bytes,
             frame_bytes,
             slots,
+            pending,
             ..Tx::default()
         };
         drop(tx);
@@ -648,7 +653,7 @@ impl PcmHardware for Playback {
         }
         let params = self.params.ok_or(SoundError::BadState)?;
         {
-            let _gate = ReqGate::acquire(&self.device.req_gate);
+            let _gate = self.device.req_gate.lock();
             self.device
                 .ensure_started(params)
                 .map_err(|_| SoundError::BadState)?;
@@ -940,7 +945,6 @@ impl Rx {
             }
         }
         if queued {
-            compiler_fence(Ordering::SeqCst);
             device.kick_rx();
         }
     }
@@ -1005,7 +1009,7 @@ impl Capture {
     /// take back every queued message.
     fn halt(&mut self) -> Result<(), SoundError> {
         let stopped = {
-            let _gate = ReqGate::acquire(&self.device.req_gate);
+            let _gate = self.device.req_gate.lock();
             self.device
                 .stream_stop(&self.device.capture, self.stream_id)
         };
@@ -1052,6 +1056,10 @@ impl PcmHardware for Capture {
         let meta =
             narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_3)
                 .map_err(|_| SoundError::NoMemory)?;
+        // `reap` fills it under the lock.
+        let mut read = VecDeque::new();
+        read.try_reserve_exact(params.buffer_bytes as usize)
+            .map_err(|_| SoundError::NoMemory)?;
         let mut rx = self.rx.lock();
         if !rx.in_flight.is_empty() {
             return Err(SoundError::BadState);
@@ -1062,6 +1070,7 @@ impl PcmHardware for Capture {
             message_bytes,
             frame_bytes,
             slots,
+            read,
             buffer_bytes: params.buffer_bytes as usize,
             ..Rx::default()
         };
@@ -1094,7 +1103,7 @@ impl PcmHardware for Capture {
         let params = self.params.ok_or(SoundError::BadState)?;
         let info = self.device.capture_info.ok_or(SoundError::BadState)?;
         {
-            let _gate = ReqGate::acquire(&self.device.req_gate);
+            let _gate = self.device.req_gate.lock();
             self.device
                 .stream_prepare(&self.device.capture, self.stream_id, info, params)
                 .map_err(|_| SoundError::BadState)?;
@@ -1105,7 +1114,7 @@ impl PcmHardware for Capture {
         self.running = true;
         self.service()?;
         {
-            let _gate = ReqGate::acquire(&self.device.req_gate);
+            let _gate = self.device.req_gate.lock();
             if self
                 .device
                 .stream_start(&self.device.capture, self.stream_id)

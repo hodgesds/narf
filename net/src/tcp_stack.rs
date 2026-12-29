@@ -29,7 +29,7 @@
 use crate::tcb_map::TcbMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::arp_cache;
 use crate::iface;
@@ -286,14 +286,21 @@ fn neigh_del_timer(name: &str, ip: [u8; 4]) {
 /// Out of line: `iface::unregister` is on a deep device teardown path.
 #[inline(never)]
 pub(crate) fn neigh_del_timers_on(name: &str) {
-    let gone: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = {
-        let mut m = NEIGH_TIMERS.lock();
-        let keys: alloc::vec::Vec<NeighKey> =
-            m.keys().filter(|(n, _)| n == name).cloned().collect();
-        keys.iter().filter_map(|k| m.remove(k)).collect()
-    };
-    for nt in gone {
-        neigh_timer_stop(nt);
+    /// So many are taken with the lock over the timers held.
+    const TAKEN: usize = 32;
+    loop {
+        let gone: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = {
+            let mut m = NEIGH_TIMERS.lock();
+            let on_it = m.keys().filter(|(n, _)| n == name).take(TAKEN);
+            let keys: alloc::vec::Vec<NeighKey> = on_it.cloned().collect();
+            keys.iter().filter_map(|k| m.remove(k)).collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for nt in gone {
+            neigh_timer_stop(nt);
+        }
     }
 }
 
@@ -363,8 +370,11 @@ fn neigh_timer_handler(nt: &alloc::sync::Arc<NeighTimer>) {
 /// Run every neighbour timer's handler now, whatever its deadline (tests
 /// that drive ARP time by hand; normal operation runs each from its timer).
 pub fn neigh_tick() {
-    let all: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> =
-        NEIGH_TIMERS.lock().values().cloned().collect();
+    let all: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = narf_lib::sync::snapshot_pre_reserved(
+        || NEIGH_TIMERS.lock(),
+        |timers| timers.len(),
+        |timers, all| all.extend(timers.values().cloned()),
+    );
     for nt in all {
         neigh_timer_handler(&nt);
     }
@@ -451,7 +461,22 @@ fn rx_handler_inner(
     };
     rx_handler_with(ingress.as_ref(), iface_name, frame, native, meta, queue)
 }
+/// Where every driver's frame enters the stack. The driver may run in its own
+/// protection domain, but what the stack keeps of the frame (a new connection,
+/// a listener's accept queue, received data, a held GRO segment) is used by
+/// whichever task has the socket, so it is shared memory. The rights stay the
+/// driver's: the frame is in its buffer.
 fn rx_handler_with(
+    ingress: Option<&iface::NetIfaceSnapshot>,
+    iface_name: &str,
+    frame: &mut [u8],
+    native: bool,
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) {
+    with_shared_alloc(|| receive_frame(ingress, iface_name, frame, native, meta, queue));
+}
+fn receive_frame(
     ingress: Option<&iface::NetIfaceSnapshot>,
     iface_name: &str,
     frame: &mut [u8],
@@ -593,9 +618,12 @@ fn rx_handler_with(
 /// (`skb_complete_rx_timestamp`): it continues where
 /// `skb_defer_rx_timestamp` stopped it.
 pub(crate) fn phy_rx_reinject(name: &str, frame: &mut [u8], meta: &crate::RxMeta) {
-    let dev = iface::lookup(name);
-    let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
-    crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
+    // Shared, as in [`rx_handler_with`].
+    with_shared_alloc(|| {
+        let dev = iface::lookup(name);
+        let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
+        crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
+    });
 }
 
 /// The protocol handlers' half of `__netif_receive_skb_core`
@@ -1129,6 +1157,7 @@ fn local_deliver_finish(
                 && crate::pkt_tcp::ipv4_pseudo_checksum(ip.src_ip, ip.dst_ip, payload) != 0
             {
                 rx_csum::TCP_CSUM_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::tcp::snmp::received_corrupt(net_ns_id, payload);
                 return;
             }
             // The arrival device (`inet_iif`) for SO_BINDTODEVICE matching.

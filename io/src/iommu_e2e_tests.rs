@@ -400,7 +400,7 @@ fn iommu_e2e_03_host_writes_visible_to_device() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Skip("frame allocator unavailable"),
     };
-    let phys = buf.dma_addr().raw();
+    let phys = buf.phys_addr().raw();
 
     // CPU writes the pattern through the kernel mapping.
     buf.as_mut_slice()[0..8].fill(PATTERN);
@@ -813,18 +813,11 @@ fn iommu_e2e_08_scatter_gather_multi_page() -> TestResult {
     // The FakeDevice dma_read resolves only the page base, so we access the
     // last byte via a direct phys read — modelling a device that has already
     // resolved the IOVA to phys and then DMAed to an offset within the page.
-    let last_phys = bufs[N_PAGES - 1].dma_addr().raw();
-    // SAFETY: `last_phys` is the physical base of a live 4096-byte
-    // coherent buffer (`alloc_coherent(4096, ..)` at the top of this
-    // test, still owned in `bufs`), and coherent DMA memory is
-    // identity-mapped, so `last_phys` is a valid readable address.
-    // Offset 4095 is the last byte of that 4096-byte frame — the same
-    // byte written via `as_mut_slice()[4095] = LAST_SENTINEL` above —
-    // so the read is in-bounds and reads an initialized `u8`.
-    // SAFETY: Valid memory or trusted environment
-    let last_val = unsafe {
-        core::ptr::read_volatile(narf_memory::PhysAddr::new(last_phys + 4095).kernel_ptr::<u8>())
-    };
+    let last_page = &bufs[N_PAGES - 1];
+    // SAFETY: `last_page` is a live 4096-byte coherent buffer, still owned
+    // in `bufs`; offset 4095 is its last byte, written through
+    // `as_mut_slice()[4095] = LAST_SENTINEL` above.
+    let last_val = unsafe { core::ptr::read_volatile(last_page.cpu_ptr_at::<u8>(4095)) };
     if last_val != LAST_SENTINEL {
         for i in 0..N_PAGES {
             let _ = iommu.unmap_page(base_iova + (i as u64) * PAGE_SIZE);

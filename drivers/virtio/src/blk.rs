@@ -274,33 +274,31 @@ impl VirtioBlkDevice {
             .dma
             .alloc_coherent(4096, domain)
             .map_err(|_| VirtioError::NoMemory)?;
-        let q_ptr = q_buf.dma_addr().raw();
-
-        let layout = VirtqueueLayout::new(queue_size, q_ptr).ok_or(VirtioError::QueueTooLarge)?;
+        let layout = VirtqueueLayout::new(queue_size, &q_buf).ok_or(VirtioError::QueueTooLarge)?;
 
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DESC_LOW,
-            layout.desc_table as u32,
+            layout.desc_table().raw() as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DESC_HIGH,
-            (layout.desc_table >> 32) as u32,
+            (layout.desc_table().raw() >> 32) as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DRIVER_LOW,
-            layout.avail_ring as u32,
+            layout.avail_ring().raw() as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DRIVER_HIGH,
-            (layout.avail_ring >> 32) as u32,
+            (layout.avail_ring().raw() >> 32) as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DEVICE_LOW,
-            layout.used_ring as u32,
+            layout.used_ring().raw() as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DEVICE_HIGH,
-            (layout.used_ring >> 32) as u32,
+            (layout.used_ring().raw() >> 32) as u32,
         );
 
         self.mmio.write_u32(VirtioMmioDevice::REG_QUEUE_READY, 1);
@@ -422,14 +420,35 @@ impl VirtioBlkDevice {
 
     /// Poll for completions.
     pub fn poll(&self) {
+        // Woken with the device unlocked, a few at a time.
+        const BATCH: usize = 16;
+        loop {
+            let mut wakers = [const { None::<Waker> }; BATCH];
+            let taken = self.take_completions(&mut wakers);
+            for waker in wakers.into_iter().flatten() {
+                waker.wake();
+            }
+            if taken < BATCH {
+                return;
+            }
+        }
+    }
+
+    /// Finish as many completed requests as `wakers` has room for, and put the
+    /// wakers of their owners there. How many there were.
+    fn take_completions(&self, wakers: &mut [Option<Waker>]) -> usize {
         let mut inner_guard = self.inner.lock();
         let inner = if let Some(ref mut i) = *inner_guard {
             i
         } else {
-            return;
+            return 0;
         };
 
-        while let Some((id, _len)) = inner.queue.poll_used() {
+        let mut taken = 0;
+        while taken < wakers.len() {
+            let Some((id, _len)) = inner.queue.poll_used() else {
+                break;
+            };
             if let Some(mut req) = inner.requests.remove(&(id as u16)) {
                 // SAFETY: `inner_guard` (the IrqSafeSpinLock on `self.inner`)
                 // is held for this whole function, serialising every path that
@@ -441,12 +460,12 @@ impl VirtioBlkDevice {
                     pool.free(req.pool_idx);
                 }
 
-                if let Some(waker) = req.waker.take() {
-                    waker.wake();
-                }
+                wakers[taken] = req.waker.take();
                 inner.queue.free_chain(id);
             }
+            taken += 1;
         }
+        taken
     }
 
     /// Submit a request and await completion via MSI-X. The

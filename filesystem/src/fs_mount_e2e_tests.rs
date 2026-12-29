@@ -1718,6 +1718,62 @@ fn smoke_vfs_initramfs_symlinks() -> TestResult {
 }
 kernel_test_in!("filesystem/e2e/mount", smoke_vfs_initramfs_symlinks);
 
+/// `do_name` makes a device node, a FIFO or a socket with `init_mknod`.
+/// `do_header` passes over an entry of another kind than a file that has
+/// data, and over a symlink with a target longer than PATH_MAX.
+fn smoke_vfs_initramfs_special_files() -> TestResult {
+    let entry = |name, mode, data| CpioEntry { name, mode, data };
+    let long = [b'a'; 4097];
+    let mut archive = build_cpio_archive(&[
+        entry("null", 0o020666, b"".as_slice()),
+        entry("disk", 0o060660, b""),
+        entry("pipe", 0o010600, b""),
+        entry("sock", 0o140700, b""),
+        entry("odd", 0o020600, b"data"),
+        entry("long", 0o120777, &long),
+        entry("last", 0o100644, b"end"),
+    ]);
+    // c_rdevmajor and c_rdevminor of the first entry: /dev/null is 1:3.
+    archive[78..94].copy_from_slice(b"0000000100000003");
+    let Ok(fs) = Initramfs::from_cpio("fme7c", Vec::leak(archive)) else {
+        return TestResult::Fail("the archive was refused");
+    };
+    let root = fs.root();
+    for (name, kind) in [
+        ("null", FileType::Special),
+        ("disk", FileType::Block),
+        ("pipe", FileType::Fifo),
+        ("sock", FileType::Socket),
+        ("last", FileType::File),
+    ] {
+        let Some(file) = root.lookup(name) else {
+            return TestResult::Fail("an entry is missing");
+        };
+        if file.stat().mode.file_type != kind {
+            return TestResult::Fail("an entry has the wrong type");
+        }
+        let opens = !matches!(
+            file.open_instance_checked(false),
+            Err(FsError::NoDeviceAddress)
+        );
+        if opens != matches!(kind, FileType::Fifo | FileType::File) {
+            return TestResult::Fail("a node with no driver opened, or another did not");
+        }
+    }
+    if root.lookup("null").map(|f| f.rdev()) != Some(crate::devfs::linux_makedev(1, 3)) {
+        return TestResult::Fail("the device number is wrong");
+    }
+    let pipe = || root.lookup("pipe").and_then(|f| f.fifo_shared());
+    if !matches!((pipe(), pipe()), (Some(a), Some(b)) if Arc::ptr_eq(&a, &b)) {
+        return TestResult::Fail("two opens of a FIFO do not meet");
+    }
+    if root.lookup("odd").is_some() || root.lookup("long").is_some() {
+        return TestResult::Fail("an entry that Linux passes over was made");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/e2e/mount", smoke_vfs_initramfs_special_files);
+
 // ── Smoke 8: multiple simultaneous mounts ────────────────────────────
 //
 // Mount two independent FSes on "/fme8a" and "/fme8b".

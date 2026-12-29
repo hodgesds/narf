@@ -25,7 +25,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{MtdError, MtdInfo, MTD_POWERUP_LOCK, MTD_WRITEABLE};
 
@@ -57,8 +58,8 @@ impl core::fmt::Debug for MtdUser {
 }
 
 /// Index-keyed table. `None` slots are free indices.
-static TABLE: IrqSafeSpinLock<Vec<Option<Arc<MtdInfo>>>> = IrqSafeSpinLock::new(Vec::new());
-static USERS: IrqSafeSpinLock<Vec<MtdUser>> = IrqSafeSpinLock::new(Vec::new());
+static TABLE: SharedRegistryLock<Vec<Option<Arc<MtdInfo>>>> = SharedRegistryLock::new(Vec::new());
+static USERS: SharedRegistryLock<Vec<MtdUser>> = SharedRegistryLock::new(Vec::new());
 static COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// `add_mtd_device()`: give `mtd` the lowest free index and announce
@@ -68,7 +69,12 @@ static COUNT: AtomicU32 = AtomicU32::new(0);
 /// record twice is refused with [`MtdError::Busy`] (`-EEXIST` in
 /// Linux). A writeable `MTD_POWERUP_LOCK` device is unlocked first,
 /// as Linux does.
+///
+/// Used by filesystems, UBI, `/dev/mtd*` and sysfs, each in its own domain:
+/// `mtd` is shared memory (`narf_lib::sync::shared_arc`).
 pub fn add_device(mtd: &Arc<MtdInfo>) -> Result<i32, MtdError> {
+    narf_memory::debug_assert_shared(&**mtd);
+    let _shared = SharedAllocScope::enter();
     if mtd.index() >= 0 {
         return Err(MtdError::Busy);
     }

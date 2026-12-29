@@ -61,9 +61,8 @@
 //! direction: the alternative is wrapping over commands the engine has not
 //! consumed.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use crate::amdgpu_kernel_memory::{Allocator, Memory};
+use narf_arch::barrier::dma_wmb;
 use narf_driver_runtime::MmioRegion;
 
 /// Doorbell BAR (BAR2 on Vega/Navi). Each per-queue doorbell is a quadword, so
@@ -411,7 +410,7 @@ impl Ring {
             unsafe { self.put(w) };
         }
         // The dwords must be visible before the doorbell announces them.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         Ok(self.wptr_dw)
     }
 
@@ -456,7 +455,7 @@ impl Ring {
             .wptr_dw
             .wrapping_add((total_dw - packet.len() - usize::from(nop_header.is_some())) as u64);
         // The dwords must be visible before the doorbell announces them.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         Ok(self.wptr_dw)
     }
 

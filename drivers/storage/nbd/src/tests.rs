@@ -346,9 +346,11 @@ struct Caller {
 
 impl IoctlContext for Caller {
     fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn nonblocking(&self) -> bool {
@@ -408,7 +410,8 @@ fn run(body: impl Future<Output = Checked> + Send + 'static) -> TestResult {
     let deadline = Deadline::after_ms(60_000);
     loop {
         narf_scheduler::poll_one_round();
-        match outcome.lock().take() {
+        let taken_outcome = outcome.lock().take();
+        match taken_outcome {
             Some(Ok(())) => break,
             // Those that it started may wait for ever.
             Some(Err(why)) => return TestResult::Fail(why),

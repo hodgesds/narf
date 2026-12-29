@@ -40,7 +40,8 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Waker;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::types::{Caps, Cookie, Directions, DmaError, DmaStatus, SlaveConfig, Transfer, TxState};
 
@@ -284,7 +285,8 @@ pub struct DmaDevice {
     pub(crate) id: u32,
     pub(crate) info: ProviderInfo,
     pub(crate) provider: Arc<dyn Provider>,
-    pub(crate) chans: Vec<IrqSafeSpinLock<ChanState>>,
+    /// What is queued on a channel by one domain is retired by another.
+    pub(crate) chans: Vec<SharedRegistryLock<ChanState>>,
     pub(crate) gone: AtomicBool,
 }
 
@@ -309,7 +311,7 @@ impl DmaDevice {
         self.id
     }
 
-    pub(crate) fn chan(&self, ch: u32) -> Result<&IrqSafeSpinLock<ChanState>, DmaError> {
+    pub(crate) fn chan(&self, ch: u32) -> Result<&SharedRegistryLock<ChanState>, DmaError> {
         if self.gone.load(Ordering::Acquire) {
             return Err(DmaError::Gone);
         }
@@ -456,7 +458,7 @@ fn finish(st: &mut ChanState, desc: Desc, result: Result<(), DmaError>, deferred
 
 // ── Registry ───────────────────────────────────────────────────────
 
-static DEVICES: IrqSafeSpinLock<Vec<Arc<DmaDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<DmaDevice>>> = SharedRegistryLock::new(Vec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Register a DMA device (`dma_async_device_register`, plus
@@ -470,7 +472,11 @@ pub fn register(
     provider: Arc<dyn Provider>,
 ) -> Result<Arc<DmaDevice>, DmaError> {
     use crate::types::Direction;
-    let mut info = info;
+    // Clients of any domain call through it, and completions come in from the
+    // provider's interrupt.
+    narf_memory::debug_assert_shared(&*provider);
+    let _shared = SharedAllocScope::enter();
+    let mut info = info.clone();
     if info.channels == 0 || info.caps.bits() & !Caps::PRIVATE.bits() == 0 || info.max_segment == 0
     {
         return Err(DmaError::Invalid);
@@ -501,7 +507,7 @@ pub fn register(
         return Err(DmaError::Busy);
     }
     let chans = (0..info.channels)
-        .map(|_| IrqSafeSpinLock::new(ChanState::new()))
+        .map(|_| SharedRegistryLock::new(ChanState::new()))
         .collect();
     let dev = Arc::new(DmaDevice {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),

@@ -54,6 +54,7 @@ pub mod psi;
 #[cfg(feature = "cgroup-rdma")]
 pub mod rdma;
 pub mod root_flags;
+mod threadgroup;
 
 use crate::tcb_map::{ArenaString, TcbMap, TcbSet};
 use alloc::boxed::Box;
@@ -65,6 +66,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use threadgroup::{Attach, Change};
 
 use crate::{
     simple_xattr, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN,
@@ -152,7 +154,8 @@ static NEXT_CGROUP_ATTR_INO: core::sync::atomic::AtomicU64 =
 /// of which controllers a level has. A limit of the hierarchy is compared with
 /// what the `mkdir` before has counted, and a level that gets a controller has
 /// the same tasks until it has taken them over. Forks and exits do not wait for
-/// it. The settings of `cpu` and `cpuset`, for which Linux has
+/// it: what must not come next to them holds [`Attach`] as well, which is taken
+/// after this. The settings of `cpu` and `cpuset`, for which Linux has
 /// `cfs_constraints_mutex` and `cpuset_mutex`, are written under it as well.
 static CGROUP_MUTEX: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
 
@@ -494,12 +497,22 @@ impl Cgroup {
 
     /// `kernfs_xattr_get`.
     fn xattr(&self, ino: u64, name: &str) -> Result<Vec<u8>, FsError> {
-        let xattrs = self.xattrs.lock();
-        let value = xattrs
-            .get(&ino)
-            .and_then(|attrs| attrs.get(name))
-            .map(|v| v.as_slice().to_vec());
-        value.ok_or(FsError::NotFound)
+        // Up to 64 KiB (`XATTR_SIZE_MAX`).
+        let mut value = Vec::new();
+        let xattrs = narf_lib::sync::lock_with_room(
+            || self.xattrs.lock(),
+            &mut value,
+            |xattrs| {
+                let attrs = xattrs.get(&ino);
+                attrs
+                    .and_then(|attrs| attrs.get(name))
+                    .map_or(0, |v| v.len())
+            },
+        );
+        let held = xattrs.get(&ino).and_then(|attrs| attrs.get(name));
+        value.extend_from_slice(held.ok_or(FsError::NotFound)?);
+        drop(xattrs);
+        Ok(value)
     }
 
     /// `kernfs_iop_listxattr`.
@@ -572,28 +585,26 @@ impl Cgroup {
         &self,
         enter: impl Fn(&Cgroup) -> bool,
     ) -> impl Iterator<Item = Arc<Cgroup>> {
-        let mut stack: Vec<Arc<Cgroup>> = self
-            .children
-            .lock()
-            .entries()
-            .iter()
-            .rev()
-            .map(|(_, c)| c.clone())
-            .collect();
+        let mut stack = self.children_last_first();
         core::iter::from_fn(move || loop {
             let cg = stack.pop()?;
             if enter(&cg) {
-                stack.extend(
-                    cg.children
-                        .lock()
-                        .entries()
-                        .iter()
-                        .rev()
-                        .map(|(_, c)| c.clone()),
-                );
+                stack.append(&mut cg.children_last_first());
                 return Some(cg);
             }
         })
+    }
+
+    /// Its children, for a walk that takes them from the end. Room for them is
+    /// allocated with the lock free: there is no limit on how many a cgroup has.
+    fn children_last_first(&self) -> Vec<Arc<Cgroup>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, listed| {
+                listed.extend(children.values().rev().cloned());
+            },
+        )
     }
 
     /// Linux `cgroup_is_populated`: this cgroup or any descendant has a member
@@ -951,10 +962,6 @@ impl Placed {
                 self.leave(id, prev);
             } else {
                 charge_unasked(prev, id);
-                if placement(id).is_none() {
-                    // Its exit may have left the levels there before this.
-                    charge_chain(prev).iter().for_each(|cg| tell_gone(cg, id));
-                }
             }
         }
         entered
@@ -1168,8 +1175,7 @@ pub fn cgroup_by_id(id: u64) -> Option<Arc<Cgroup>> {
         if cg.ino == id {
             return Some(cg);
         }
-        let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
-        pending.extend(children);
+        pending.append(&mut cg.children_last_first());
     }
     None
 }
@@ -1321,31 +1327,53 @@ fn place(
         return Err(FsError::InvalidData);
     }
     move_from_where_it_is(|| {
-        let src = cgroup_of(pid);
-        judge(&src)?;
+        let src = task_cgroup(pid);
+        judge(&src.clone().unwrap_or_else(root))?;
+        let _attach = Attach::lock();
         vet_migration_dst(dst)?;
-        move_process(pid, &src, dst, true)
+        if is_exiting(pid) {
+            return Ok(());
+        }
+        move_process(pid, src.as_ref(), dst, true)
     })
 }
 
-/// Move process `pid`'s membership (its leader) from `src` into `dst`. With
+/// Whether the process or thread `id` has exited, so that it left its cgroup for
+/// good, though its parent has not reaped it (`PF_EXITING`). A write that names
+/// it moves nothing.
+fn is_exiting(id: u64) -> bool {
+    EXITING_HOOK.get().is_some_and(|hook| hook(id))
+}
+
+static EXITING_HOOK: OnceLock<fn(u64) -> bool> = OnceLock::new();
+
+/// Install what answers whether the process or thread with the outer id it is
+/// given has left its cgroup by exiting. It is true from before the call of
+/// [`task_exited`] or [`thread_exited`] until nothing has the id any more, and
+/// false for an id that nothing has. The first one stays.
+pub fn install_exiting_hook(hook: fn(u64) -> bool) {
+    let _ = EXITING_HOOK.set(hook);
+}
+
+/// Move process `pid`'s membership (its leader) from `src` into `dst`; `src` is
+/// `None` for one that has no placement yet. With
 /// `all_threads` every thread follows, as Linux's
 /// `cgroup_attach_task(.., threadgroup=true)` moves the whole thread group;
 /// without it only the leader moves (a `cgroup.threads` write of the
 /// leader's tid).
 fn move_process(
     pid: u64,
-    src: &Arc<Cgroup>,
+    src: Option<&Arc<Cgroup>>,
     dst: &Arc<Cgroup>,
     all_threads: bool,
 ) -> Result<(), NotMoved> {
-    let prev = TASK_CGROUP.lock().get(&pid).cloned();
-    if prev.is_none() && !src.is_root() {
+    let prev = task_cgroup(pid);
+    match (&prev, src) {
+        (None, None) => {}
+        (Some(here), Some(src)) if Arc::ptr_eq(here, src) => {}
         // It was in `src` and is nowhere now: it exited.
-        return Err(FsError::NoSuchProcess.into());
-    }
-    if !Arc::ptr_eq(&prev.clone().unwrap_or_else(root), src) {
-        return Err(NotMoved::Elsewhere);
+        (None, Some(_)) => return Err(FsError::NoSuchProcess.into()),
+        (Some(_), _) => return Err(NotMoved::Elsewhere),
     }
     if let Some(prev) = &prev {
         if Arc::ptr_eq(prev, dst) {
@@ -1359,7 +1387,6 @@ fn move_process(
     charge_unasked(dst, pid);
     Placed::Process.commit(pid, prev.as_ref(), dst)?;
     perf_cgroup_attach(pid);
-    settle_move(pid, src);
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, Some(dst));
     freeze_on_move(
@@ -1382,6 +1409,7 @@ fn move_process(
 /// `dst` finds the cgroup of a task, or the root. If that one is removed before
 /// `pid` is in it, the task has left it, and `dst` is asked again.
 fn place_forced(pid: u64, dst: impl Fn() -> Arc<Cgroup>) {
+    let _change = Change::begin();
     while pid != 0 && !try_place_forced(pid, &dst(), None) {}
 }
 
@@ -1424,7 +1452,9 @@ fn try_place_forced(pid: u64, dst: &Arc<Cgroup>, fork: Option<&mut Fork>) -> boo
 
 /// What Linux's `perf_event_cgrp_subsys` does when the hierarchy changes. The
 /// perf code sits above this crate and installs it. Both hooks run in task
-/// context, with no cgroup lock held.
+/// context. `css_online` runs with no cgroup lock held, `attach` with
+/// `cgroup_threadgroup_rwsem`: it does not sleep, nor put a task in a cgroup or
+/// take one out.
 #[derive(Clone, Copy, Debug)]
 pub struct PerfHooks {
     /// `perf_cgroup_css_online`: this cgroup was made.
@@ -1459,6 +1489,7 @@ pub fn attach_to_root(pid: u64) {
 /// controller on every level up to the root before fork or clone creates
 /// anything; `None` is the fork's -EAGAIN (`pids.max`).
 pub fn can_fork(parent_pid: u64, parent_tid: u64) -> Option<Fork> {
+    let _change = Change::begin();
     Fork::begin(&thread_cgroup_of(parent_tid, parent_pid))
 }
 
@@ -1536,6 +1567,7 @@ impl Fork {
     /// thread that was moved into a threaded cgroup starts there, not in its
     /// parent process's.
     pub fn join_process(&mut self, parent_tid: u64, parent_tgid: u64, child: u64) {
+        let _change = Change::begin();
         while child != 0
             && !try_place_forced(
                 child,
@@ -1548,6 +1580,7 @@ impl Fork {
     /// The new thread `child` starts in the cgroup of the one that creates it,
     /// which may be a threaded-subtree override.
     pub fn join_thread(&mut self, parent_tid: u64, parent_tgid: u64, child: u64) {
+        let _change = Change::begin();
         inherit_thread(parent_tid, parent_tgid, child, Some(self));
     }
 
@@ -1572,66 +1605,34 @@ pub fn fork_inherit(parent_pid: u64, child_pid: u64) {
     place_forced(child_pid, || cgroup_of(parent_pid));
 }
 
-/// The controllers' part of Linux `cgroup_post_fork`: the thread `tid` is in its
-/// cgroup, its ids are published and it has not run yet. Its placement came before
-/// that, when no controller could reach the task.
-///
-/// The nearest level that has `cpu`, and that for `cpuset`, takes the task: a
-/// cgroup without the controller leaves its tasks to the next one above it that
-/// has it. Which one that is can have changed since the task joined its levels,
-/// and can change now: neither `cgroup.subtree_control` nor a move waits for a
-/// fork, and nothing waits for an exit.
+/// Linux `cgroup_post_fork`: the thread `tid` is in its cgroup, its ids are
+/// published and it has not run yet. Its placement came before that, when neither
+/// the scheduler nor the freezer could reach the task, so what they do to the
+/// tasks of the cgroup reaches it now. Nothing that holds [`Attach`] comes in
+/// between, and what came after the placement has found the task there.
 pub fn post_fork(tid: u64) {
-    let nearest = |name: &'static str| {
-        let mut level = placement(tid);
-        while let Some(cg) = level {
-            if let Some(state) = snapshot_ctrl_state(&cg, name) {
-                return Some((cg, state));
-            }
-            level = cg.parent.clone();
-        }
-        None
+    let _change = Change::begin();
+    let Some(cgroup) = placement(tid) else {
+        return;
     };
-    for name in ["cpu", "cpuset"] {
-        let mut next = nearest(name);
-        while let Some((cg, state)) = next {
-            state.post_fork(tid);
-            if !sits_below(tid, &cg) {
-                state.on_detach(tid);
-            }
-            next = nearest(name).filter(|(_, now)| !Arc::ptr_eq(now, &state));
+    settle(tid, &cgroup);
+    if cgroup.effective_frozen() {
+        let hook = *FREEZE_HOOK.lock();
+        if let Some(freeze) = hook {
+            freeze(tid, true);
         }
     }
 }
 
-/// The thread `tid` was moved, and `from` is where it was. A fork that made it and
-/// ends just now may have looked before the move, and told the levels there of it
-/// once more ([`post_fork`]).
-fn settle_move(tid: u64, from: &Arc<Cgroup>) {
-    let was = charge_chain(from);
-    // Nobody else moves it meanwhile, and one that exits leaves the levels where it
-    // is itself.
-    let now = placement(tid).map_or_else(Vec::new, |cg| charge_chain(&cg));
-    // Both end at the root, and the levels above both have the task still.
-    let both = was
-        .iter()
-        .rev()
-        .zip(now.iter().rev())
-        .take_while(|(was, now)| Arc::ptr_eq(was, now))
-        .count();
-    let left = was.len() - both;
-    was.iter()
-        .take(left)
-        .for_each(|level| tell_gone(level, tid));
-    post_fork(tid);
-}
-
-/// The thread `tid` is not at `level` any more. The states that know their tasks by
-/// id may have heard of it once too often; they can be told twice.
-fn tell_gone(level: &Cgroup, tid: u64) {
-    for (_, state) in snapshot_ctrl_states(level) {
-        if state.has(tid) == Some(true) {
-            state.on_detach(tid);
+/// The thread `tid`, which is in `cgroup`, has the `cpu` and `cpuset` settings of
+/// the moment: a write to those files waits for no [`Change`]. A cgroup without the
+/// controller leaves its tasks to the nearest one above it that has it.
+fn settle(tid: u64, cgroup: &Arc<Cgroup>) {
+    let chain = charge_chain(cgroup);
+    for name in ["cpu", "cpuset"] {
+        let nearest = chain.iter().find_map(|cg| snapshot_ctrl_state(cg, name));
+        if let Some(state) = nearest {
+            state.post_fork(tid);
         }
     }
 }
@@ -1661,19 +1662,31 @@ fn thread_cgroup_of(tid: u64, tgid: u64) -> Arc<Cgroup> {
         .unwrap_or_else(|| cgroup_of(tgid))
 }
 
+/// The ids in `set`. As many as a program makes tasks.
+fn ids_in(set: &IrqSafeSpinLock<TcbSet<u64>>) -> Vec<u64> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || set.lock(),
+        |ids| ids.len(),
+        |ids, out| out.extend(ids.iter().copied()),
+    )
+}
+
+/// The threads of process `pid` that [`THREAD_TGID`] has.
+fn threads_of(pid: u64) -> Vec<u64> {
+    let of_pid = |(&tid, &tgid): (&u64, &u64)| (tgid == pid).then_some(tid);
+    narf_lib::sync::snapshot_pre_reserved(
+        || THREAD_TGID.lock(),
+        |threads| threads.iter().filter_map(of_pid).count(),
+        |threads, out| out.extend(threads.iter().filter_map(of_pid)),
+    )
+}
+
 /// A whole-process move (`cgroup.procs`, fork, boot placement) takes every
 /// non-leader thread recorded in `THREAD_TGID` along, so none stays behind
 /// in the previous cgroup's `cgroup.threads`. It ends when the process is moved
 /// on from `dst`: that move takes the threads, and they are not taken back.
 fn migrate_process_threads(pid: u64, dst: &Arc<Cgroup>) {
-    let candidate_tids: Vec<u64> = {
-        THREAD_TGID
-            .lock()
-            .iter()
-            .filter_map(|(&tid, &tgid)| (tgid == pid).then_some(tid))
-            .collect()
-    };
-    for tid in candidate_tids {
+    for tid in threads_of(pid) {
         let Some(from) = THREAD_CGROUP.lock().get(&tid).cloned() else {
             continue;
         };
@@ -1721,7 +1734,6 @@ fn place_thread(
     Placed::Thread.commit(tid, previous.as_ref(), dst)?;
     perf_cgroup_attach(tid);
     if let Some(old) = &previous {
-        settle_move(tid, old);
         old.notify_events();
     }
     if tgid != 0 {
@@ -1741,6 +1753,7 @@ fn place_thread(
 /// Ordinary CLONE_THREAD inheritance: the new Linux TID starts in the
 /// creating thread's css_set, which may be a threaded-subtree override.
 pub fn fork_thread_inherit(parent_tid: u64, parent_tgid: u64, child_tid: u64) {
+    let _change = Change::begin();
     inherit_thread(parent_tid, parent_tgid, child_tid, None);
 }
 
@@ -1777,10 +1790,17 @@ pub fn clone_into(
     }
     let caller = Mover::current();
     caller.may_write(dst)?;
-    // Where the child would start. It is nowhere yet, so it goes from here to
-    // `dst` whatever becomes of the caller in the meantime.
-    let src = thread_cgroup_of(parent_tid, parent_tgid);
-    caller.may_migrate(&src, dst)?;
+    let (_change, src) = loop {
+        // Where the child would start.
+        let src = thread_cgroup_of(parent_tid, parent_tgid);
+        caller.may_migrate(&src, dst)?;
+        let change = Change::begin();
+        // The caller may have been moved since, and what it may do depends on
+        // where it is.
+        if Arc::ptr_eq(&src, &thread_cgroup_of(parent_tid, parent_tgid)) {
+            break (change, src);
+        }
+    };
     vet_migration_dst(dst)?;
     if thread {
         vet_thread_move(&src, dst)?;
@@ -1830,6 +1850,7 @@ pub fn attach_thread_by_path(
     child_tid: u64,
 ) -> Result<(), FsError> {
     let dst = cgroup_by_path(path).ok_or(FsError::NotFound)?;
+    let _change = Change::begin();
     let src = thread_cgroup_of(parent_tid, parent_tgid);
     attach_thread(&src, &dst, parent_tgid, child_tid, None)
 }
@@ -1843,9 +1864,36 @@ pub fn attach_by_path(path: &str, pid: u64) -> Result<(), FsError> {
     place(pid, &cur, |_| Ok(()))
 }
 
+/// The thread `tid` of process `pid` runs a new program as the process, whose
+/// other threads are gone: Linux `de_thread` makes it the leader, and it stays in
+/// the cgroup it is in, which in a threaded subtree need not be the one of the
+/// leader before. Here the leader's id goes there, and `tid` counts no more.
+pub fn thread_becomes_leader(tid: u64, pid: u64) {
+    let _change = Change::begin();
+    let Some(cgroup) = THREAD_CGROUP.lock().remove(&tid) else {
+        return;
+    };
+    // As in an exit, it has no place any more when the levels hear of it. One of
+    // the two is counted at any time, and the cgroup is not empty.
+    detach_chain(&cgroup, tid);
+    let src = task_cgroup(pid);
+    let moved = move_process(pid, src.as_ref(), &cgroup, false);
+    debug_assert!(moved.is_ok(), "nothing else moves the process now");
+    settle(pid, &cgroup);
+    THREAD_TGID.lock().remove(&tid);
+    cgroup.forget(&cgroup.threads, tid);
+    cgroup.notify_events();
+}
+
 /// A non-leader thread exited: drop its threaded-subtree override and
 /// controller charges. Process membership remains owned by `task_exited`.
 pub fn thread_exited(tid: u64) {
+    let _change = Change::begin();
+    forget_thread(tid);
+}
+
+/// [`thread_exited`], with the lock held.
+fn forget_thread(tid: u64) {
     THREAD_TGID.lock().remove(&tid);
     let previous = THREAD_CGROUP.lock().remove(&tid);
     if let Some(cgroup) = previous {
@@ -1857,6 +1905,7 @@ pub fn thread_exited(tid: u64) {
 
 /// A process exited: drop its membership and uncharge controllers.
 pub fn task_exited(pid: u64) {
+    let _change = Change::begin();
     let cg = mutate_task_cgroup(|membership| membership.remove(&pid));
     #[cfg(feature = "cgroup-psi")]
     psi::publish(pid, None);
@@ -1868,20 +1917,9 @@ pub fn task_exited(pid: u64) {
     // Sweep any thread entry for `pid` itself or sibling `CLONE_THREAD` TIDs
     // belonging to `pid` that outlived leader teardown or raced thread cleanup,
     // so `cgroup.threads` cannot stay non-empty and wedge `populated 1`.
-    thread_exited(pid);
-    let sibling_tids: Vec<u64> = {
-        let mut tgid_map = THREAD_TGID.lock();
-        let tids: Vec<u64> = tgid_map
-            .iter()
-            .filter_map(|(&tid, &tgid)| (tgid == pid).then_some(tid))
-            .collect();
-        for tid in &tids {
-            tgid_map.remove(tid);
-        }
-        tids
-    };
-    for tid in sibling_tids {
-        thread_exited(tid);
+    forget_thread(pid);
+    for tid in threads_of(pid) {
+        forget_thread(tid);
     }
     TASK_NS_ROOT.lock().remove(&pid);
 }
@@ -2094,6 +2132,7 @@ pub fn cgroup_namespace_of(pid: u64) -> Arc<CgroupNamespace> {
 
 /// Join an existing cgroup namespace through `setns(2)`.
 pub fn install_cgroup_namespace(pid: u64, ns: Arc<CgroupNamespace>) {
+    narf_memory::debug_assert_shared(&*ns);
     TASK_NS_ROOT.lock().insert(pid, ns);
 }
 
@@ -2146,7 +2185,8 @@ fn cgroup_path_relative(cg: &Arc<Cgroup>, nsroot: &Arc<Cgroup>) -> String {
 /// `Type=notify` service timed out.
 pub fn proc_pid_cgroup(pid: u64, reader_pid: u64) -> Vec<u8> {
     let cg = cgroup_of(pid);
-    let path = match TASK_NS_ROOT.lock().get(&reader_pid).cloned() {
+    let namespace = TASK_NS_ROOT.lock().get(&reader_pid).cloned();
+    let path = match namespace {
         Some(namespace) => cgroup_path_relative(&cg, &namespace.root),
         None => cgroup_path(&cg),
     };
@@ -2373,9 +2413,9 @@ fn render_visible_ids(ids: &[u64]) -> String {
 /// Member processes of `cg` and of its threaded descendants: the processes
 /// a domain's `cgroup.procs` lists.
 fn thread_subtree_members(cg: &Arc<Cgroup>, out: &mut BTreeSet<u64>) {
-    out.extend(cg.members.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
     for below in cg.descendants_through(Cgroup::is_threaded) {
-        out.extend(below.members.lock().iter().copied());
+        out.extend(ids_in(&below.members));
     }
 }
 
@@ -2429,18 +2469,22 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover) -> Result<(), FsErro
         THREAD_TGID.lock().get(&tid).copied().unwrap_or(tid)
     };
     move_from_where_it_is(|| {
+        let process = task_cgroup(tgid);
         let src = if tgid == tid {
-            cgroup_of(tid)
+            process.clone().unwrap_or_else(root)
         } else {
             thread_cgroup_of(tid, tgid)
         };
         mover.may_migrate(&src, dst)?;
+        let _attach = Attach::lock();
         vet_migration_dst(dst)?;
         if !Arc::ptr_eq(&threaded_domain(&src), &threaded_domain(dst)) {
             return Err(FsError::Unsupported.into());
         }
-        if tgid == tid {
-            move_process(tid, &src, dst, false)
+        if is_exiting(tid) {
+            Ok(())
+        } else if tgid == tid {
+            move_process(tid, process.as_ref(), dst, false)
         } else {
             place_thread(tid, tgid, Some(&src), dst, None)
         }
@@ -2488,8 +2532,9 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
             // Every thread in this cgroup itself: leaders (whose tid is
             // their pid) and the other threads placed here. Tids are
             // reported in the reader's namespace like pids.
-            let mut ids: BTreeSet<u64> = cg.members.lock().iter().copied().collect();
-            ids.extend(cg.threads.lock().iter().copied());
+            let mut ids = BTreeSet::new();
+            ids.extend(ids_in(&cg.members));
+            ids.extend(ids_in(&cg.threads));
             let ids: Vec<u64> = ids.into_iter().collect();
             render_visible_ids(&ids)
         }
@@ -2631,6 +2676,9 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
         return Ok(());
     }
     let parent = cg.parent.as_ref().ok_or(FsError::Unsupported)?;
+    // No task comes in, by a move or a `CLONE_INTO_CGROUP`, between the look
+    // for tasks and the switch.
+    let attach = Attach::lock();
     // A populated cgroup, or one distributing a domain controller, cannot
     // switch.
     if cg.populated()
@@ -2660,6 +2708,7 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
             .filter_map(|name| states.remove(name).map(|state| (name, state)))
             .collect()
     });
+    drop(attach);
     for (name, state) in removed {
         #[cfg(feature = "cgroup-memory")]
         if name == "memory" {
@@ -2718,38 +2767,12 @@ fn placement(tid: u64) -> Option<Arc<Cgroup>> {
     own.or_else(|| TASK_CGROUP.lock().get(&tid).cloned())
 }
 
-/// Whether the thread `tid` is in `top` or below it.
-fn sits_below(tid: u64, top: &Arc<Cgroup>) -> bool {
-    placement(tid).is_some_and(|cg| {
-        charge_chain(&cg)
-            .iter()
-            .any(|level| Arc::ptr_eq(level, top))
-    })
-}
-
-/// `cgroup_update_dfl_csses`: a controller was turned on for `child`, and its
-/// new `state` takes over `tids`, those that were there before, and any other it
-/// does not know. [`CGROUP_MUTEX`] keeps them from being moved, not from
-/// exiting.
-fn take_over(child: &Arc<Cgroup>, state: &Arc<dyn ControllerState>, tids: Vec<u64>) {
-    let enable = |tid: u64| {
-        state.on_enable(tid);
-        if !sits_below(tid, child) {
-            state.on_detach(tid);
-        }
-    };
-    tids.into_iter().for_each(enable);
-    for tid in subtree_tids(child) {
-        if state.has(tid) == Some(false) {
-            enable(tid);
-        }
-    }
-}
-
 /// Parse and apply a `cgroup.subtree_control` write: `+ctrl`/`-ctrl`
 /// tokens. A controller can only be enabled if it is available to this
 /// cgroup (in `cgroup.controllers`). Toggling propagates the controller
-/// state onto/off existing children, with the tasks that they have.
+/// state onto/off existing children, with the tasks that they have
+/// (`cgroup_update_dfl_csses`): from then on the controller counts and governs
+/// them where its nearest state is now.
 fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     let available: BTreeSet<&'static str> = cg.available_controllers().into_iter().collect();
     // Validate the whole write first (atomic: reject without applying).
@@ -2776,6 +2799,21 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
         }
     }
 
+    let as_it_is = {
+        let enabled = cg.enabled.lock();
+        changes
+            .iter()
+            .all(|(name, &enable)| enable == enabled.contains(name))
+    };
+    if as_it_is {
+        return Ok(());
+    }
+
+    let maker = Mover::current().fsids();
+    // No task comes, goes or is being made meanwhile, nor is any moved: each
+    // state hears of each task once. The controllers' callbacks run with no lock
+    // of the tree held.
+    let _attach = Attach::lock();
     let newly_enabled: Vec<&'static str> = {
         let enabled = cg.enabled.lock();
         changes
@@ -2789,8 +2827,11 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     let (mut on, mut off) = (Vec::new(), Vec::new());
     // `children` before `enabled`, as `mkdir` takes them. A child that is made
     // from here on starts with what `enabled` says.
-    let below: Vec<Arc<Cgroup>> = {
-        let children = cg.children.lock();
+    let mut below: Vec<Arc<Cgroup>> = Vec::new();
+    {
+        // Room for them all, made with the lock free.
+        let children =
+            narf_lib::sync::lock_with_room(|| cg.children.lock(), &mut below, |c| c.len());
         let mut enabled = cg.enabled.lock();
         // Linux refuses to withdraw a controller while a child still delegates
         // it to its own descendants. Otherwise that child would advertise an
@@ -2800,7 +2841,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                 && enabled.contains(name)
                 && children
                     .values()
-                    .any(|child| child.enabled.lock().contains(name))
+                    .any(|child| child.enabled.lock_nested(1).contains(name))
             {
                 return Err(FsError::Busy);
             }
@@ -2812,10 +2853,9 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                 off.push(name);
             }
         }
-        children.values().cloned().collect()
-    };
+        below.extend(children.values().cloned());
+    }
 
-    let maker = Mover::current().fsids();
     for name in on {
         let Some(ctrl) = controller::find(name) else {
             continue;
@@ -2829,15 +2869,15 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
             }
             let state = ctrl.new_state(parent_cs.clone());
             child.add_files(state.files(), maker);
-            let tids = subtree_tids(child);
             mutate_ctrl_state(child, |states| {
                 states.get_or_insert_with(name, || state.clone());
             });
-            take_over(child, &state, tids);
+            for tid in subtree_tids(child) {
+                state.on_enable(tid);
+            }
         }
     }
     for name in off {
-        let above = snapshot_ctrl_state(cg, name);
         for child in &below {
             let Some(state) = mutate_ctrl_state(child, |states| states.remove(name)) else {
                 continue;
@@ -2848,15 +2888,9 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
             if name == "memory" {
                 memory::offline_memcg(&state);
             }
-            // The levels above have the tasks alone from now on. One that exited
-            // meanwhile may have left them before it was given to them; a state
-            // that knows its tasks by id can be told twice.
+            // The levels above have the tasks alone from now on.
             for tid in subtree_tids(child) {
                 state.on_disable(tid);
-                let gone = state.has(tid).is_some() && !sits_below(tid, child);
-                if let Some(above) = above.as_ref().filter(|_| gone) {
-                    above.on_detach(tid);
-                }
             }
         }
     }
@@ -2896,9 +2930,9 @@ pub fn install_kill_hook(h: KillHook) {
 
 /// Collect every member pid in `cg`'s subtree.
 fn subtree_pids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
-    out.extend(cg.members.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
     for below in cg.descendants() {
-        out.extend(below.members.lock().iter().copied());
+        out.extend(ids_in(&below.members));
     }
 }
 
@@ -2917,8 +2951,8 @@ fn bump_events_subtree(cg: &Arc<Cgroup>) {
 /// sit elsewhere (a threaded subtree) are not here; threads of a process
 /// whose leader sits elsewhere but who were placed here are.
 fn cgroup_tids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
-    out.extend(cg.members.lock().iter().copied());
-    out.extend(cg.threads.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
+    out.extend(ids_in(&cg.threads));
 }
 
 /// Tell the freeze hook about every thread in `cg`'s subtree, whose
@@ -2954,9 +2988,7 @@ fn freeze_on_move(tid: u64, was_frozen: bool, dst: &Arc<Cgroup>) {
 }
 
 /// Is the thread `tid` of process `tgid` (`tid == tgid` for a leader) in
-/// a frozen cgroup? The clone paths ask this of a new thread before it
-/// first runs (`cgroup_post_fork`), as its tid is not published yet when
-/// it is placed.
+/// a frozen cgroup?
 pub fn thread_frozen(tid: u64, tgid: u64) -> bool {
     thread_cgroup_of(tid, tgid).effective_frozen()
 }
@@ -2964,6 +2996,12 @@ pub fn thread_frozen(tid: u64, tgid: u64) -> bool {
 /// `cgroup.freeze` — freeze or thaw every thread in the subtree whose
 /// effective state this changes.
 fn set_frozen(cg: &Arc<Cgroup>, freeze: bool) {
+    // "Nothing changed? Just exit."
+    if cg.frozen.load(Ordering::Acquire) == freeze {
+        return;
+    }
+    // No thread comes, goes or is being made meanwhile.
+    let _attach = Attach::lock();
     let was = cg.effective_frozen();
     let changed = cg.frozen.swap(freeze, Ordering::AcqRel) != freeze;
     let hook = *FREEZE_HOOK.lock();
@@ -3552,8 +3590,13 @@ impl DirOps for CgroupDir {
                 out.push((f.to_string(), FileType::File));
             }
         }
-        for name in self.cg.children.lock().keys() {
-            out.push((String::from(name.as_str()), FileType::Dir));
+        let children = crate::tcb_map::list_locked(
+            &self.cg.children,
+            |children| children.len(),
+            |children, names| names.extend(children.keys().map(|n| String::from(n.as_str()))),
+        );
+        for name in children.unwrap_or_default() {
+            out.push((name, FileType::Dir));
         }
         out.into_iter().skip(cursor).take(max).collect()
     }
@@ -3640,7 +3683,8 @@ fn check_limits_for_new_child(parent: &Arc<Cgroup>) -> Result<(), FsError> {
                 return Err(FsError::TryAgain);
             }
         }
-        if let Some(maxn) = *c.max_descendants.lock() {
+        let maxn = *c.max_descendants.lock();
+        if let Some(maxn) = maxn {
             if c.nr_descendants() + 1 > maxn {
                 return Err(FsError::TryAgain);
             }

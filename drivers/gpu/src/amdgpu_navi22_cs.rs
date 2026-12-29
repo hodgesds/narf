@@ -151,6 +151,12 @@ fn current(generation: u64) -> Option<narf_lib::tcb_arena::TcbArc<Submitter>> {
     let current = CURRENT.lock().as_ref().and_then(|weak| weak.upgrade());
     current.filter(|current| current.epoch == generation)
 }
+/// Whether every submitted job reached its ring. What waits in a queue is lost
+/// when the engine is withdrawn.
+pub(crate) fn queues_empty() -> bool {
+    let current = CURRENT.lock().as_ref().and_then(|weak| weak.upgrade());
+    current.is_none_or(|engine| engine.queues.iter().all(|queue| queue.is_empty()))
+}
 /// A VCN engine reset force-completed `cancelled` (client ring, last
 /// completed, last emitted): those jobs end with `-ECANCELED`
 /// (`amdgpu_fence_driver_force_completion`). Called before the forced
@@ -902,13 +908,14 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 submission: submission.clone(),
                 health: health.clone(),
                 deps,
+                update: vm.last_update(),
                 ticket,
             };
             let worker = self.queues[id]
                 .enqueue(job, || current(self.epoch))
                 .inspect_err(|_| self.jobs.lock().discard_reservation(ticket))?;
             if let Some(this) = worker {
-                narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                crate::domain::spawn(crate::amdgpu_cs::serve_queue(
                     this,
                     move |s| &s.queues[id],
                     move |s| Submitter::drain(s, id),

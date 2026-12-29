@@ -384,8 +384,9 @@ impl AddressSpace {
         })
     }
 
-    /// The byte limits of [`Self::admit_new_mapping`] alone, asked before a
-    /// mapping is prepared.
+    /// The byte limits of [`Self::admit_new_mapping`], and whether
+    /// `vm.overcommit_memory` allows one that replaces others, asked before a
+    /// mapping is prepared: what it replaces is still there after a refusal.
     pub fn new_mapping_fits(
         &self,
         base: VirtAddr,
@@ -394,11 +395,27 @@ impl AddressSpace {
         replaces: bool,
         limits: MremapLimits,
     ) -> bool {
-        if !limits.bounds_bytes() {
+        // Without a mapping to lose it is asked when the new one is published.
+        let commits = replaces && perms.accountable();
+        if !commits && !limits.bounds_bytes() {
             return true;
         }
         let huge = self.huge_regions.lock();
         let regions = self.regions.lock();
+        if commits {
+            let (lo, hi) = (base.as_u64(), base.as_u64().saturating_add(len));
+            // `vms->nr_accounted`: what goes makes room for what comes.
+            let mut replaced = 0;
+            regions.for_each_overlapping(lo, hi, |region| {
+                if region.perms.contains(RegionPerms::ACCOUNT) {
+                    replaced += overlap(region.base.as_u64(), region.len, lo, hi);
+                }
+            });
+            let more = len.saturating_sub(replaced);
+            if regions.enough_memory(RegionPerms::ACCOUNT, more).is_err() {
+                return false;
+            }
+        }
         Self::check_new_mapping_bytes(&regions, &huge, (base, len), perms, replaces, limits).is_ok()
     }
 

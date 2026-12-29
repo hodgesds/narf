@@ -70,6 +70,7 @@ extern crate alloc;
 mod alsa;
 pub mod devfs_bridge;
 pub mod display_audio;
+pub mod domain;
 pub mod dummy;
 pub mod format;
 pub mod hardware;
@@ -180,8 +181,8 @@ impl SoundCard {
     }
 }
 
-static CARD_REGISTRY: narf_lib::sync::IrqSafeSpinLock<Vec<SoundCard>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static CARD_REGISTRY: narf_lib::sync::SharedRegistryLock<Vec<SoundCard>> =
+    narf_lib::sync::SharedRegistryLock::new(Vec::new());
 
 static NEXT_CARD_INDEX: AtomicUsize = AtomicUsize::new(0);
 
@@ -204,6 +205,7 @@ pub fn register_card(
     capture_count: u32,
 ) -> u32 {
     let _publication = CARD_PUBLICATION.lock();
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     assert!(
         playback_count <= 8 && capture_count <= 8,
         "ALSA static PCM minor limit"
@@ -211,9 +213,9 @@ pub fn register_card(
     let index = NEXT_CARD_INDEX.fetch_add(1, Ordering::AcqRel) as u32;
     let info = CardInfo {
         index,
-        driver,
-        id,
-        name,
+        driver: shared_name(driver),
+        id: shared_name(id),
+        name: shared_name(name),
         playback_count,
         capture_count,
     };
@@ -243,6 +245,13 @@ pub fn register_hardware_card_at(
     parent: Option<narf_bus::BusAddr>,
 ) -> u32 {
     let _publication = CARD_PUBLICATION.lock();
+    // The registry's own copies: every domain reads the card list.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*hardware);
+    let hardware = domain::card(hardware);
+    info.driver = shared_name(info.driver);
+    info.id = shared_name(info.id);
+    info.name = shared_name(info.name);
     assert!(
         info.playback_count <= 8 && info.capture_count <= 8,
         "ALSA static PCM minor limit"
@@ -282,6 +291,16 @@ pub fn register_hardware_card_at(
     index
 }
 
+/// `name` as every domain can read it: itself, or a shared copy if the
+/// driver made it up in its own memory. A card's name stays for good.
+fn shared_name(name: &'static str) -> &'static str {
+    if name.is_empty() || narf_memory::is_shared(name.as_bytes()) {
+        name
+    } else {
+        narf_lib::shared_alloc::shared_static_str(name)
+    }
+}
+
 /// The PCM device numbers a backend reported for one card at registration.
 struct CardPcmDevices {
     card: u32,
@@ -289,8 +308,8 @@ struct CardPcmDevices {
     capture: Vec<u32>,
 }
 
-static PCM_DEVICES: narf_lib::sync::IrqSafeSpinLock<Vec<CardPcmDevices>> =
-    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+static PCM_DEVICES: narf_lib::sync::SharedRegistryLock<Vec<CardPcmDevices>> =
+    narf_lib::sync::SharedRegistryLock::new(Vec::new());
 
 /// A card's PCM device numbers in one direction: the backend's own
 /// (`PcmDevice::pcm_devices`, recorded at registration), else `0..count`.
@@ -410,7 +429,9 @@ fn publish_card(info: &CardInfo, parent: Option<narf_bus::BusAddr>) {
 /// Remove a native card during driver teardown. Existing stream leases keep
 /// their hardware alive until they have stopped DMA.
 pub fn unregister_hardware_card(index: u32) {
+    let _settle = narf_filesystem::sysfs::SettleRemovals::after_unlock();
     let _publication = CARD_PUBLICATION.lock();
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let removed = {
         let mut cards = CARD_REGISTRY.lock();
         cards
@@ -829,6 +850,7 @@ pub fn supported_format(fmt: SampleFormat, rate: SampleRate, channels: ChannelCo
 /// Install devfs/procfs before announcing complete sysfs card graphs to udev.
 pub fn sound_fs_initcall() {
     let _publication = CARD_PUBLICATION.lock();
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     narf_filesystem::uevent::begin_boot_udevd_replay();
     FILESYSTEM_READY.store(true, Ordering::Release);
     crate::devfs_bridge::register_devfs_snd();

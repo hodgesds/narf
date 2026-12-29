@@ -12,18 +12,18 @@
 
 use super::netlink_nsid::Origin;
 use super::{
-    skb_truesize, SockError, SocketFile, SocketOpResult, SocketState, AF_NETLINK, MSG_PEEK,
-    NETLINK_NETFILTER, NETLINK_SOCKETS,
+    live_sockets, skb_truesize, SockError, SocketFile, SocketOpResult, SocketState, AF_NETLINK,
+    MSG_PEEK, NETLINK_NETFILTER, NETLINK_SOCKETS,
 };
 use crate::errno;
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
 use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::tcb_map::TcbQueue;
 use narf_net::netlink_dump::{Answer, Dump, Reader, LARGE};
 use narf_net::netlink_netfilter::Sender;
 use narf_net::netlink_route::link_ops::LinkNets;
@@ -162,11 +162,7 @@ impl<'a> CurrentTask<'a> {
 
     /// The netfilter sockets in `group` that hear the socket's namespace.
     fn members(&self, group: u32) -> Vec<(Arc<SocketFile>, Origin)> {
-        let sockets: Vec<Arc<SocketFile>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
+        let sockets = live_sockets(&NETLINK_SOCKETS);
         let namespace = self.socket.net_ns_id();
         let as_member = |socket: Arc<SocketFile>| {
             if socket.protocol != NETLINK_NETFILTER
@@ -250,7 +246,7 @@ impl Sender for CurrentTask<'_> {
 
 impl SocketState {
     /// Where a netlink socket keeps what the kernel sent it.
-    fn netlink_queue(&mut self) -> Option<&mut VecDeque<Vec<u8>>> {
+    fn netlink_queue(&mut self) -> Option<&mut TcbQueue<Vec<u8>>> {
         match self {
             Self::NetlinkRoute { replies }
             | Self::NetlinkGeneric { replies }
@@ -290,7 +286,9 @@ impl SocketFile {
     /// `netlink_rcv_wake`.
     pub(super) fn netlink_uncharge(&self, truesize: usize) {
         self.netlink_rmem.fetch_sub(truesize, Ordering::AcqRel);
-        self.netlink_send_waiters.lock().wake();
+        // They wake as they are dropped, with nothing locked.
+        let waiters = core::mem::take(&mut *self.netlink_send_waiters.lock());
+        drop(waiters);
     }
 
     /// `netlink_overrun`: a message from the kernel, or to a group, was lost.
@@ -330,8 +328,9 @@ impl SocketFile {
             return false;
         }
         let truesize = skb_truesize(message.len(), 0);
+        let message = message.to_vec();
         if let Some(queue) = self.state.lock().netlink_queue() {
-            queue.push_back(message.to_vec());
+            queue.push_back(message);
             let mut origins = self.netlink_reply_groups.lock();
             origins.push_back((origin, truesize));
         } else {

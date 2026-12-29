@@ -46,6 +46,7 @@
 //! ([`CtrError`]), checked in Linux's order (`crypt_ctr`), so `dmsetup`
 //! and cryptsetup see the failure they would on Linux.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -53,11 +54,11 @@ use alloc::vec::Vec;
 
 use narf_crypto::api::{self, CryptoError, Dir, HashTfm, SkcipherTfm};
 use narf_crypto::md5::Md5;
-use narf_lib::sync::IrqSafeSpinLock;
-use zeroize::{Zeroize, Zeroizing};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use zeroize::Zeroizing;
 
 use crate::dm_crypt_iv;
-use crate::encrypted::{DmCryptError, DmCryptParams, EncryptedBlockDevice, KeysScope};
+use crate::encrypted::{DmCryptError, DmCryptParams, EncryptedBlockDevice, KeyBytes, KeysScope};
 use crate::registry::BlockDeviceSync;
 
 /// Linux errno values a refused `crypt` table returns.
@@ -428,17 +429,23 @@ enum IvGen {
     Benbi(Option<u32>),
     Eboiv,
     Elephant(Option<SkcipherTfm>),
-    Lmk(Option<Zeroizing<[u8; LMK_SEED]>>),
-    Tcw {
-        seed: Zeroizing<[u8; 16]>,
-        whitening: Zeroizing<[u8; TCW_WHITENING]>,
-    },
+    Lmk(Option<Box<Zeroizing<[u8; LMK_SEED]>>>),
+    Tcw(Option<Box<TcwKey>>),
     Random,
+}
+
+/// The key material of a `tcw` generator. In a box, like the `lmk` seed: the
+/// engine itself is shared memory, the box is made in KEYS.
+struct TcwKey {
+    seed: Zeroizing<[u8; 16]>,
+    whitening: Zeroizing<[u8; TCW_WHITENING]>,
 }
 
 /// The data path of one crypt target: transforms, key layout and IV
 /// generator. Holds key material only inside the transforms and the IV
-/// generator state, all zeroized on drop.
+/// generator state, all of it KEYS memory: [`Self::set_key`], [`Self::crypt`]
+/// and the drop enter KEYS by themselves. The engine is shared memory, for a
+/// request may come from any domain and the last user may be in any.
 pub struct CryptEngine {
     tfms: Vec<SkcipherTfm>,
     /// Bytes of IV the bulk transform takes.
@@ -469,13 +476,23 @@ impl core::fmt::Debug for CryptEngine {
     }
 }
 
+impl Drop for CryptEngine {
+    /// The keys are wiped where they are, in KEYS. The transforms go with
+    /// them; the lists that held them are the engine's own.
+    fn drop(&mut self) {
+        let _keys = KeysScope::enter();
+        self.tfms.clear();
+        self.iv = IvGen::None;
+    }
+}
+
 impl CryptEngine {
     /// Allocate the transforms for `spec` and select its IV generator
     /// (`crypt_ctr_cipher` up to the key), for a key of `key_size` bytes.
     /// The engine encrypts nothing until [`Self::set_key`].
     pub fn prepare(spec: &str, key_size: usize, opts: CryptOptions) -> Result<Self, CtrError> {
         let parsed = parse_cipher_spec(spec, false)?;
-        Self::build(&parsed, key_size, opts, false)
+        with_shared_alloc(|| Self::build(&parsed, key_size, opts, false))
     }
 
     /// An engine for a LUKS keyslot area, which cryptsetup encrypts in
@@ -488,7 +505,7 @@ impl CryptEngine {
         if parsed.tfms_count != 1 {
             return Err(CtrError::inval(BAD_SPEC));
         }
-        Self::build(&parsed, key_size, CryptOptions::default(), true)
+        with_shared_alloc(|| Self::build(&parsed, key_size, CryptOptions::default(), true))
     }
 
     fn build(
@@ -627,10 +644,7 @@ impl CryptEngine {
             Some(IvMode::Eboiv) => IvGen::Eboiv,
             Some(IvMode::Elephant) => IvGen::Elephant(None),
             Some(IvMode::Lmk) => IvGen::Lmk(None),
-            Some(IvMode::Tcw) => IvGen::Tcw {
-                seed: Zeroizing::new([0; 16]),
-                whitening: Zeroizing::new([0; TCW_WHITENING]),
-            },
+            Some(IvMode::Tcw) => IvGen::Tcw(None),
             Some(IvMode::Random) => IvGen::Random,
         };
         Ok(Self {
@@ -655,7 +669,13 @@ impl CryptEngine {
     /// sub-keys of a multi-key specification, then any IV-generator key
     /// (LMK seed, TCW seed and whitening, Elephant key). Safe to repeat
     /// with another key of the same size (a LUKS keyslot per candidate).
+    /// `key` may be the caller's own memory.
     pub fn set_key(&mut self, key: &[u8]) -> Result<(), CtrError> {
+        KeyBytes::copy_of(key).with(|key| self.set_key_in_keys(key))
+    }
+
+    /// [`Self::set_key`] in KEYS, where `key` is.
+    fn set_key_in_keys(&mut self, key: &[u8]) -> Result<(), CtrError> {
         self.keyed = false;
         if key.len() != self.key_size {
             return Err(CtrError::inval(SET_KEY));
@@ -694,7 +714,7 @@ impl CryptEngine {
             // NARF: the LMK and TCW IVs are 16 bytes (an MD5 state, a
             // seed of two 8-byte halves); Linux reads past them for more.
             IvGen::Lmk(_) => self.sector_size == 512 && self.iv_size <= 16,
-            IvGen::Tcw { .. } => {
+            IvGen::Tcw(_) => {
                 self.sector_size == 512
                     && self.iv_size <= 16
                     && self.key_size > self.iv_size + TCW_WHITENING
@@ -721,16 +741,21 @@ impl CryptEngine {
                     // `key_size / key_parts` bytes.
                     let at = tfms * (self.key_size / self.key_parts as usize);
                     let bytes = key.get(at..at + 16).ok_or(init)?;
-                    let mut buf = Zeroizing::new([0u8; LMK_SEED]);
+                    let mut buf = Box::new(Zeroizing::new([0u8; LMK_SEED]));
                     buf[..16].copy_from_slice(bytes);
                     *seed = Some(buf);
                 }
             }
-            IvGen::Tcw { seed, whitening } => {
+            IvGen::Tcw(slot) => {
                 let at = self.key_size - self.iv_size - TCW_WHITENING;
-                seed.fill(0);
-                seed[..self.iv_size].copy_from_slice(&key[at..at + self.iv_size]);
-                whitening.copy_from_slice(&key[at + self.iv_size..at + self.iv_size + 16]);
+                let mut tcw = Box::new(TcwKey {
+                    seed: Zeroizing::new([0; 16]),
+                    whitening: Zeroizing::new([0; TCW_WHITENING]),
+                });
+                tcw.seed[..self.iv_size].copy_from_slice(&key[at..at + self.iv_size]);
+                tcw.whitening
+                    .copy_from_slice(&key[at + self.iv_size..at + self.iv_size + TCW_WHITENING]);
+                *slot = Some(tcw);
             }
             IvGen::Elephant(tfm) => {
                 if tfm.is_none() {
@@ -774,11 +799,28 @@ impl CryptEngine {
     /// Encrypt or decrypt whole encryption sectors in place. `cc_sector`
     /// is dm-crypt's sector of the first: the 512-byte sector number with
     /// the IV offset added (`cc_sector`), a multiple of the sector size in
-    /// 512-byte units.
+    /// 512-byte units. `data` may be the caller's own memory.
     pub fn crypt(&self, dir: Dir, cc_sector: u64, data: &mut [u8]) -> Result<(), CryptoError> {
         if !self.keyed {
             return Err(CryptoError::NoKey);
         }
+        if data.is_empty() || narf_memory::is_shared(data) {
+            let _keys = KeysScope::enter();
+            return self.crypt_in_keys(dir, cc_sector, data);
+        }
+        // The caller's domain keeps this buffer to itself, so KEYS cannot
+        // work on it.
+        let mut shared = Zeroizing::new(with_shared_alloc(|| data.to_vec()));
+        {
+            let _keys = KeysScope::enter();
+            self.crypt_in_keys(dir, cc_sector, &mut shared)?;
+        }
+        data.copy_from_slice(&shared);
+        Ok(())
+    }
+
+    /// [`Self::crypt`] in KEYS, on memory KEYS reaches.
+    fn crypt_in_keys(&self, dir: Dir, cc_sector: u64, data: &mut [u8]) -> Result<(), CryptoError> {
         let ss = self.sector_size;
         if data.len() % ss != 0 {
             return Err(CryptoError::BadLength);
@@ -838,8 +880,8 @@ impl CryptEngine {
             // Before the cipher: TCW reads lose their whitening, Elephant
             // writes gain their diffusion.
             match &self.iv {
-                IvGen::Tcw { whitening, .. } if !write => {
-                    dm_crypt_iv::tcw_whiten(whitening, iv_sector, unit);
+                IvGen::Tcw(Some(tcw)) if !write => {
+                    dm_crypt_iv::tcw_whiten(&tcw.whitening, iv_sector, unit);
                 }
                 IvGen::Elephant(Some(tfm)) if write => {
                     let ks = self.elephant_key(tfm, iv_sector)?;
@@ -877,13 +919,13 @@ impl CryptEngine {
             };
             match &self.iv {
                 IvGen::Lmk(seed) if !write => {
-                    let iv = lmk_iv(seed.as_deref(), iv_sector, unit);
+                    let iv = lmk_iv(seed.as_deref().map(|s| &**s), iv_sector, unit);
                     for (byte, mask) in unit.iter_mut().zip(iv.iter().take(self.iv_size)) {
                         *byte ^= mask;
                     }
                 }
-                IvGen::Tcw { whitening, .. } if write => {
-                    dm_crypt_iv::tcw_whiten(whitening, iv_sector, unit);
+                IvGen::Tcw(Some(tcw)) if write => {
+                    dm_crypt_iv::tcw_whiten(&tcw.whitening, iv_sector, unit);
                 }
                 IvGen::Elephant(Some(tfm)) if !write => {
                     let ks = self.elephant_key(tfm, iv_sector)?;
@@ -936,14 +978,16 @@ impl CryptEngine {
             }
             IvGen::Lmk(seed) => {
                 if write {
-                    let state = lmk_iv(seed.as_deref(), iv_sector, unit);
+                    let state = lmk_iv(seed.as_deref().map(|s| &**s), iv_sector, unit);
                     full[..16].copy_from_slice(&state[..]);
                 }
             }
-            IvGen::Tcw { seed, .. } => {
+            // Never encrypts without its key: `crypt` refuses.
+            IvGen::Tcw(None) => {}
+            IvGen::Tcw(Some(tcw)) => {
                 let sector = iv_sector.to_le_bytes();
                 for (index, out) in full[..n].iter_mut().enumerate() {
-                    *out = seed[index] ^ sector[index % 8];
+                    *out = tcw.seed[index] ^ sector[index % 8];
                 }
             }
         }
@@ -1016,36 +1060,33 @@ fn key_size(arg: &str) -> Result<(usize, KeyArg<'_>), CtrError> {
     Ok((size as usize, KeyArg::Keyring(desc)))
 }
 
-/// The key bytes of a key argument (`crypt_set_key` /
-/// `crypt_set_keyring_key`). Errors are "Error decoding and setting key".
-fn key_material(size: usize, arg: &KeyArg<'_>) -> Result<Zeroizing<Vec<u8>>, CtrError> {
+/// The key of a key argument, in KEYS (`crypt_set_key` /
+/// `crypt_set_keyring_key`). `arg` is the caller's memory, which KEYS does not
+/// reach. Errors are "Error decoding and setting key".
+fn key_material(size: usize, arg: &KeyArg<'_>) -> Result<KeyBytes, CtrError> {
     let fail = CtrError::inval(SET_KEY);
     match arg {
         KeyArg::Hex(hex) => {
             if size == 0 && *hex != "-" {
                 return Err(fail);
             }
-            let mut key = Zeroizing::new(alloc::vec![0u8; size]);
-            for (out, pair) in key.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-                let hi = (pair[0] as char).to_digit(16).ok_or(fail)?;
-                let lo = (pair[1] as char).to_digit(16).ok_or(fail)?;
-                *out = ((hi << 4) | lo) as u8;
-            }
-            Ok(key)
+            KeyBytes::from_hex(size, hex).ok_or(fail)
         }
         KeyArg::Keyring(spec) => {
             let (key_type, desc) = spec.split_once(':').ok_or(fail)?;
             // Only the user-payload types: NARF has no encrypted or
             // trusted keys, which Linux refuses the same way without them.
-            if key_type.is_empty() || desc.is_empty() || !matches!(key_type, "logon" | "user") {
+            if desc.is_empty() || !matches!(key_type, "logon" | "user") {
                 return Err(fail);
             }
             let lookup = keyring().ok_or(fail)?;
+            // Not in KEYS: a key that has to be constructed is waited for, and
+            // belongs to the keyrings of the caller.
             let payload = lookup(key_type, desc).map_err(|errno| CtrError::new(SET_KEY, errno))?;
             if payload.len() != size {
                 return Err(fail);
             }
-            Ok(payload)
+            Ok(KeyBytes::copy_of(&payload))
         }
     }
 }
@@ -1292,11 +1333,7 @@ pub fn crypt_ctr<D>(
                 iv_large_sectors: features.iv_large_sectors,
             },
         )?;
-        {
-            let _keys = KeysScope::enter();
-            let key = key_material(size, &key_arg)?;
-            engine.set_key(&key)?;
-        }
+        key_material(size, &key_arg)?.with(|key| engine.set_key(key))?;
         Some(engine)
     };
     let scale = u64::from(features.sector_size / 512);
@@ -1355,10 +1392,7 @@ fn check_aead(spec: &str, size: usize, key: &KeyArg<'_>) -> Result<(), CtrError>
             IvMode::from_name(mode).ok_or(CtrError::inval(INVALID_IV))?;
         }
     }
-    let _keys = KeysScope::enter();
-    let mut key = key_material(size, key)?;
-    key.zeroize();
-    Ok(())
+    key_material(size, key).map(drop)
 }
 
 #[path = "dm_crypt_spec_tests.rs"]

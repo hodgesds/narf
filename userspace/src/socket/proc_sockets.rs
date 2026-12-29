@@ -10,6 +10,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_net::tcp::within_host::End;
 
 // Address family, socket type, IP protocol, inode.
 type SocketKey = (u16, u32, u32, u64);
@@ -75,11 +76,14 @@ fn sockets_in(
         protocol.unwrap_or(u32::MAX),
         u64::MAX,
     );
-    let sockets: Vec<_> = SOCKETS
-        .lock()
-        .range(first..=last)
-        .map(|(_, socket)| socket.clone())
-        .collect();
+    let sockets = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKETS.lock(),
+        |sockets| sockets.range(first..=last).count(),
+        |sockets, listed| {
+            let of_them = sockets.range(first..=last);
+            listed.extend(of_them.map(|(_, socket)| socket.clone()));
+        },
+    );
     sockets
         .into_iter()
         .filter_map(|socket| socket.upgrade())
@@ -151,6 +155,23 @@ pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs:
             })
         })
         .collect()
+}
+
+/// How many ends of connections within the host a namespace has in ESTABLISHED and
+/// CLOSE-WAIT, for `CurrEstab` in `/proc/net/snmp`.
+pub fn tcp_established_within_host(namespace: u64) -> usize {
+    [AF_INET, AF_INET6]
+        .into_iter()
+        .flat_map(|family| sockets_in(family, namespace, Some(SOCK_STREAM), None))
+        .filter(|socket| match &*socket.state.lock() {
+            SocketState::InetConnected { tx, .. } | SocketState::Inet6Connected { tx, .. } => tx
+                .writer
+                .as_ref()
+                .inspect(|end| end.run_timers())
+                .is_some_and(End::is_established),
+            _ => false,
+        })
+        .count()
 }
 
 /// IPv6 counterpart of [`tcp4_loopback_snapshot_in`].

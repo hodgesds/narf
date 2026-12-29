@@ -358,7 +358,7 @@ pub(super) struct FairLock {
 struct FairState {
     held: bool,
     /// Waiters in arrival order: ticket and the waker to call.
-    queue: alloc::collections::VecDeque<(u64, Option<Waker>)>,
+    queue: narf_lib::tcb_map::TcbQueue<(u64, Option<Waker>)>,
     /// Ticket the lock was handed to and not yet claimed, if any.
     granted: Option<u64>,
     next_ticket: u64,
@@ -369,7 +369,7 @@ impl FairLock {
         Self {
             state: IrqSafeSpinLock::new(FairState {
                 held: false,
-                queue: alloc::collections::VecDeque::new(),
+                queue: narf_lib::tcb_map::TcbQueue::new(),
                 granted: None,
                 next_ticket: 0,
             }),
@@ -2067,13 +2067,45 @@ pub(crate) fn fallocate_serialized<R>(
 
 /// Every file with an entry on `device` (`None`: on any device).
 fn files_on(device: Option<u64>) -> Vec<(Arc<CachedFile>, Arc<dyn FileOps>)> {
-    let pages = SHARED_FILE_PAGES.lock();
-    pages
-        .files
-        .iter()
-        .filter(|(identity, _)| device.is_none_or(|device| identity.device == device))
-        .map(|(_, slot)| writer_of(slot))
-        .collect()
+    let there = |identity: &SharedFileIdentity| device.is_none_or(|at| identity.device == at);
+    narf_lib::sync::snapshot_pre_reserved(
+        || SHARED_FILE_PAGES.lock(),
+        |pages| pages.files.keys().filter(|file| there(file)).count(),
+        |pages, out| {
+            let files = pages.files.iter().filter(|(file, _)| there(file));
+            out.extend(files.map(|(_, slot)| writer_of(slot)));
+        },
+    )
+}
+
+/// Take the entries that `is_it` says yes to out of the table. There may be one
+/// for every file, so the lists are allocated with its lock free.
+fn take_slots(is_it: impl Fn(&SharedFileIdentity, &FileSlot) -> bool) -> Vec<FileSlot> {
+    let listed = narf_lib::sync::snapshot_pre_reserved(
+        || SHARED_FILE_PAGES.lock(),
+        |pages| {
+            let files = pages.files.iter();
+            files.filter(|(file, slot)| is_it(file, slot)).count()
+        },
+        |pages, out| {
+            let files = pages.files.iter();
+            let these = files.filter(|(file, slot)| is_it(file, slot));
+            out.extend(these.map(|(file, _)| *file));
+        },
+    );
+    let mut taken = Vec::with_capacity(listed.len());
+    let mut pages = SHARED_FILE_PAGES.lock();
+    for file in listed {
+        // It may have come into use since.
+        if pages
+            .files
+            .get(&file)
+            .is_some_and(|slot| is_it(&file, slot))
+        {
+            taken.extend(pages.remove_slot(file));
+        }
+    }
+    taken
 }
 
 /// `sync(2)`, `syncfs(2)`, an unmount, a shutdown: commit every dirty
@@ -2111,7 +2143,8 @@ pub(crate) fn sync_all_files(device: Option<u64>) -> Result<(), FsError> {
                 first.get_or_insert(FsError::Io(narf_block::BlockError::IOError));
             }
             Some(Ok(_)) => {
-                if let Some(error) = *file.error.lock() {
+                let current_error = *file.error.lock();
+                if let Some(error) = current_error {
                     first.get_or_insert(error);
                 }
             }
@@ -2200,20 +2233,9 @@ pub(crate) fn forget_device(device: u64) {
             break;
         }
     }
-    let gone: Vec<FileSlot> = {
-        let mut pages = SHARED_FILE_PAGES.lock();
-        let identities: Vec<SharedFileIdentity> = pages
-            .files
-            .iter()
-            .filter(|(identity, slot)| identity.device == device && slot.held == 0)
-            .map(|(identity, _)| *identity)
-            .collect();
-        identities
-            .into_iter()
-            .filter_map(|identity| pages.remove_slot(identity))
-            .collect()
-    };
-    drop(gone);
+    drop(take_slots(|identity, slot| {
+        identity.device == device && slot.held == 0
+    }));
     if lost != 0 {
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -2225,20 +2247,7 @@ pub(crate) fn forget_device(device: u64) {
 
 /// Drop every entry nothing needs any more.
 fn collect_unused() {
-    let unused: Vec<FileSlot> = {
-        let mut pages = SHARED_FILE_PAGES.lock();
-        let identities: Vec<SharedFileIdentity> = pages
-            .files
-            .iter()
-            .filter(|(_, slot)| slot_is_unused(slot))
-            .map(|(identity, _)| *identity)
-            .collect();
-        identities
-            .into_iter()
-            .filter_map(|identity| pages.remove_slot(identity))
-            .collect()
-    };
-    drop(unused);
+    drop(take_slots(|_, slot| slot_is_unused(slot)));
 }
 
 /// Give up on `identity`'s unmapped dirty pages. Returns how many were
@@ -2390,10 +2399,14 @@ async fn background_pass() {
     // A window of dirty pages says nothing about those behind it.
     const MAX_EMPTY_WINDOWS: usize = 16;
     let mut to_unmap = UNMAP_WANTED.swap(0, Ordering::AcqRel);
+    let nodes = match WANTED_NODES.swap(0, Ordering::SeqCst) {
+        0 => u64::MAX,
+        nodes => nodes,
+    };
     let mut empty = 0;
     while wanted != 0 && empty < MAX_EMPTY_WINDOWS {
-        let mut freed = reclaim_mapped(wanted);
-        let unmapped = unmap_cache_pages(to_unmap.min(wanted.saturating_sub(freed)));
+        let mut freed = reclaim_mapped(nodes, wanted);
+        let unmapped = unmap_cache_pages(nodes, to_unmap.min(wanted.saturating_sub(freed)));
         to_unmap = to_unmap.saturating_sub(unmapped);
         freed += unmapped;
         narf_scheduler::yield_now().await;
@@ -2412,15 +2425,17 @@ async fn background_pass() {
 
     // Pages nobody maps: all of them. They cannot change any more, and they
     // are memory the cache cannot release until they are on the file.
-    let idle: Vec<(Arc<CachedFile>, Arc<dyn FileOps>)> = {
-        let pages = SHARED_FILE_PAGES.lock();
-        pages
-            .files
-            .values()
-            .filter(|slot| slot.idle_dirty != 0)
-            .map(writer_of)
-            .collect()
-    };
+    let idle = narf_lib::sync::snapshot_pre_reserved(
+        || SHARED_FILE_PAGES.lock(),
+        |pages| {
+            let slots = pages.files.values();
+            slots.filter(|slot| slot.idle_dirty != 0).count()
+        },
+        |pages, out: &mut Vec<(Arc<CachedFile>, Arc<dyn FileOps>)>| {
+            let slots = pages.files.values();
+            out.extend(slots.filter(|slot| slot.idle_dirty != 0).map(writer_of));
+        },
+    );
     for (file, ops) in idle {
         if backing_off(&file) {
             continue;
@@ -2656,19 +2671,16 @@ fn shrink_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
 /// (Linux `inactive_is_low`), and none for `drop_caches`, which leaves mapped pages
 /// alone. The last try before an OOM kill takes them all.
 fn cache_pages_to_unmap(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
-    use narf_filesystem::writeback::{node_page_state_snapshot, NodeStat};
     use narf_memory::reclaim::ReclaimFlags;
 
-    let mapped = narf_filesystem::page_cache::mapped_pages();
+    let mapped = narf_filesystem::page_cache::mapped_pages(ctx.node);
     if mapped == 0 || ctx.flags.contains(ReclaimFlags::DROP_CACHES) {
         return 0;
     }
     if ctx.flags.contains(ReclaimFlags::LAST_TRY) {
         return mapped;
     }
-    let busy = node_page_state_snapshot(NodeStat::FileDirty)
-        + node_page_state_snapshot(NodeStat::Writeback);
-    let clean = node_page_state_snapshot(NodeStat::FilePages).saturating_sub(busy) as usize;
+    let clean = narf_filesystem::page_cache::clean_pages(ctx.node);
     if clean.saturating_sub(mapped) > mapped {
         0
     } else {
@@ -2697,6 +2709,14 @@ static RECLAIM_WANTED: AtomicUsize = AtomicUsize::new(0);
 /// request, not the sum of all. A pass that is still short asks again.
 static UNMAP_WANTED: AtomicUsize = AtomicUsize::new(0);
 
+/// The nodes those pages are to lie on, as a mask; none means any.
+static WANTED_NODES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the page at `phys` lies on one of `nodes`.
+fn lies_on(nodes: u64, phys: u64) -> bool {
+    (nodes >> narf_memory::frame::node_for_phys(phys)) & 1 != 0
+}
+
 /// Free up to `nr_pages` pages of clean cache, oldest listed first (Linux
 /// `shrink_folio_list` on the inactive list). Unmapped clean pages go at
 /// once. Mapped ones need every mapper's VMA transaction to unmap — locks
@@ -2709,16 +2729,22 @@ fn shrink_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize
     if want == 0 {
         return 0;
     }
+    let nodes = ctx.node.map_or(u64::MAX, |node| 1 << node);
     let mut freed = 0usize;
+    let mut from = 0;
     // One frame at a time, outside the lock.
     while freed < want {
         let frame = {
             let Some(mut pages) = SHARED_FILE_PAGES.try_lock() else {
                 break;
             };
-            let Some(victim) = pages.idle_clean.iter().next().copied() else {
+            let Some(victim) = pages.idle_clean.range(from..).next().copied() else {
                 break;
             };
+            if !lies_on(nodes, victim) {
+                from = narf_memory::frame::next_memory_block(victim);
+                continue;
+            }
             EVICTIONS.fetch_add(1, Ordering::Relaxed);
             pages.retire_phys(victim)
         };
@@ -2731,6 +2757,7 @@ fn shrink_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize
         if cache_pages_to_unmap(ctx) != 0 {
             UNMAP_WANTED.fetch_max(want - freed, Ordering::AcqRel);
         }
+        WANTED_NODES.fetch_or(nodes, Ordering::SeqCst);
         RECLAIM_WANTED.fetch_add(want - freed, Ordering::SeqCst);
         // Files that are only read through their mappings started no flusher.
         if narf_memory::context::irqs_enabled() {
@@ -2761,10 +2788,10 @@ static RECLAIM_CURSOR: AtomicU64 = AtomicU64::new(0);
 /// The same for the mapped pages of the filesystems' own caches.
 static FS_RECLAIM_CURSOR: AtomicU64 = AtomicU64::new(0);
 
-/// Unmap up to `target` clean pages of the filesystems' own caches from every
-/// mapper, after which the caches' shrinker can free them. Returns how many are not
-/// mapped any more.
-fn unmap_cache_pages(target: usize) -> usize {
+/// Unmap up to `target` clean pages of the filesystems' own caches that lie on
+/// `nodes` from every mapper, after which the caches' shrinker can free them.
+/// Returns how many are not mapped any more.
+fn unmap_cache_pages(nodes: u64, target: usize) -> usize {
     use narf_filesystem::page_cache::{is_mapped_page, mapped_clean_pages, MappedPage};
 
     /// Pages looked at in one go.
@@ -2777,7 +2804,7 @@ fn unmap_cache_pages(target: usize) -> usize {
             break;
         }
         let from = FS_RECLAIM_CURSOR.load(Ordering::Relaxed);
-        let (found, next) = mapped_clean_pages(from, &mut pages);
+        let (found, next) = mapped_clean_pages(nodes, from, &mut pages);
         FS_RECLAIM_CURSOR.store(next, Ordering::Relaxed);
         if found == 0 && next == from {
             break;
@@ -2797,12 +2824,12 @@ fn unmap_cache_pages(target: usize) -> usize {
     unmapped
 }
 
-/// Unmap up to `target` clean mapped pages from every mapper and free them
-/// (Linux `shrink_folio_list` → `try_to_unmap` → `folio_free`). A page that
-/// a store dirties meanwhile keeps its data: the store faulted on a
+/// Unmap up to `target` clean mapped pages that lie on `nodes` from every mapper
+/// and free them (Linux `shrink_folio_list` → `try_to_unmap` → `folio_free`). A
+/// page that a store dirties meanwhile keeps its data: the store faulted on a
 /// read-only PTE and recorded it, and an unmapped dirty page is kept for
 /// writeback. Returns the number freed.
-pub(super) fn reclaim_mapped(target: usize) -> usize {
+pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
     if target == 0 {
         return 0;
     }
@@ -2817,16 +2844,26 @@ pub(super) fn reclaim_mapped(target: usize) -> usize {
         let pages = SHARED_FILE_PAGES.lock();
         let from = RECLAIM_CURSOR.load(Ordering::Relaxed);
         let mut last = from;
-        for (phys, page) in pages
-            .by_phys
-            .range(from..)
-            .chain(pages.by_phys.range(..from))
-            .take(budget)
-        {
+        let mut wrapped = false;
+        let mut looked = 0;
+        while looked < budget {
+            let mut next = pages.by_phys.range(last..).next();
+            if next.is_none() && !wrapped {
+                wrapped = true;
+                next = pages.by_phys.range(..from).next();
+            }
+            let Some((phys, page)) = next.filter(|(phys, _)| !wrapped || **phys < from) else {
+                break;
+            };
             last = *phys + 1;
             if chosen.len() == target {
                 break;
             }
+            if !lies_on(nodes, *phys) {
+                last = narf_memory::frame::next_memory_block(*phys);
+                continue;
+            }
+            looked += 1;
             if page.dirty || page.wb_pins != 0 || page.pending != 0 || page.mappings == 0 {
                 continue;
             }

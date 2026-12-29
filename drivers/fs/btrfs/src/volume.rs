@@ -26,7 +26,8 @@ use narf_block::{BlockDevice, BlockError};
 use narf_filesystem::FsError;
 use narf_lib::id::DomainId;
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use alloc::string::String;
 
@@ -167,7 +168,7 @@ pub(crate) static WRITE_OUT_HELD: core::sync::atomic::AtomicBool =
 /// A data extent withheld from allocation while its write is in flight
 /// ([`BtrfsVolume::hold_inflight_data`]); released on drop.
 pub(crate) struct InflightData<'a> {
-    list: &'a IrqSafeSpinLock<Vec<(u64, u64)>>,
+    list: &'a IrqSafeSpinLock<TcbChunks<(u64, u64)>>,
     range: (u64, u64),
 }
 
@@ -458,8 +459,8 @@ impl NodeCache {
 }
 
 /// Every mounted filesystem's node cache, for the shrinker.
-static NODE_CACHES: IrqSafeSpinLock<Vec<Weak<IrqSafeSpinLock<NodeCache>>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static NODE_CACHES: SharedRegistryLock<Vec<Weak<IrqSafeSpinLock<NodeCache>>>> =
+    SharedRegistryLock::new(Vec::new());
 
 static NODE_SHRINKER_REGISTERED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -730,7 +731,7 @@ pub(crate) struct ReaderEpochs {
     active: BTreeMap<u64, u32>,
     /// Ranges a commit released while older readers ran: `(last epoch that
     /// can reference it, start, len)`, oldest epoch first.
-    retired: alloc::collections::VecDeque<(u64, u64, u64)>,
+    retired: TcbQueue<(u64, u64, u64)>,
 }
 
 impl ReaderEpochs {
@@ -756,18 +757,18 @@ impl ReaderEpochs {
         }
     }
 
-    /// A commit made these ranges unreachable from every tree a reader
-    /// starting from now on can sample. Returns the epoch the ranges were
-    /// retired at: a reader that started in that epoch or earlier may still
-    /// reference them.
-    fn retire(&mut self, ranges: &[(u64, u64)]) -> u64 {
-        let epoch = self.current;
+    /// A commit made this range unreachable from every tree a reader starting
+    /// after the next [`Self::advance`] can sample. A reader that started in the
+    /// current epoch or earlier may still reference it.
+    fn retire(&mut self, start: u64, len: u64) {
         if !self.active.is_empty() {
-            self.retired
-                .extend(ranges.iter().map(|&(start, len)| (epoch, start, len)));
+            self.retired.push_back((self.current, start, len));
         }
+    }
+
+    /// Whoever starts reading from now on starts in the next epoch.
+    fn advance(&mut self) {
         self.current += 1;
-        epoch
     }
 
     /// No running reader started in `epoch` or earlier, so a range retired
@@ -2036,7 +2037,7 @@ pub struct VolCore<B: BlockDevice> {
     /// while the previous one's superblock is still going out, a global
     /// release would hand the newer commit's freed blocks back before any
     /// durable superblock stopped referencing them.
-    pinned: IrqSafeSpinLock<alloc::vec::Vec<(u64, u64, u64)>>,
+    pinned: IrqSafeSpinLock<TcbChunks<(u64, u64, u64)>>,
     /// Data extents carved for a write whose data is still being written,
     /// with no transaction lock held (Linux: the reserved extent of an
     /// ordered extent, `btrfs_reserve_extent` before the bio, the file
@@ -2044,7 +2045,7 @@ pub struct VolCore<B: BlockDevice> {
     /// allocator withholds them ([`BtrfsVolume::pinned_ranges`]): the batch
     /// they were carved from may commit — without recording them — before
     /// the write stages them into a later one. See [`InflightData`].
-    data_inflight: IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>>,
+    data_inflight: IrqSafeSpinLock<TcbChunks<(u64, u64)>>,
     /// Tree roots a lock-free reader is walking from, with a count per
     /// address ([`BtrfsVolume::pin_live_root`]). A reader verifies every
     /// child it reads against its parent's pointer (generation, level, first
@@ -4600,8 +4601,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             crashed: core::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "kernel-test")]
             fail_before_publish: core::sync::atomic::AtomicBool::new(false),
-            pinned: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
-            data_inflight: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            pinned: IrqSafeSpinLock::new(TcbChunks::new()),
+            data_inflight: IrqSafeSpinLock::new(TcbChunks::new()),
             reader_roots: IrqSafeSpinLock::new(BTreeMap::new()),
             reader_epochs: IrqSafeSpinLock::new(ReaderEpochs::default()),
             evicting: IrqSafeSpinLock::new(BTreeSet::new()),
@@ -4742,12 +4743,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// The deleted subvolumes whose trees are still there.
     pub(crate) fn dead_roots(&self) -> Vec<u64> {
-        self.inode_tables
-            .lock()
-            .dead_roots
-            .keys()
-            .copied()
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.inode_tables.lock(),
+            |tables| tables.dead_roots.len(),
+            |tables, dead| dead.extend(tables.dead_roots.keys().copied()),
+        )
     }
 
     /// Whether the tree of the deleted subvolume `id` is being dropped, or is
@@ -4813,7 +4813,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         volume
             .view_read_only
             .store(self.view_read_only(), core::sync::atomic::Ordering::Release);
-        *volume.mount_options.lock() = self.mount_options.lock().clone();
+        let options = self.mount_options.lock().clone();
+        *volume.mount_options.lock() = options;
         volume
     }
 
@@ -5002,7 +5003,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Test-only: the data extents being written outside any transaction.
     #[cfg(feature = "kernel-test")]
     pub(crate) fn inflight_data(&self) -> alloc::vec::Vec<(u64, u64)> {
-        self.data_inflight.lock().clone()
+        self.data_inflight.lock().iter().copied().collect()
     }
 
     /// Leave the running transaction for a stretch of work that holds
@@ -6273,32 +6274,41 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// two under the `pinned` lock ([`Self::unpin_through`]), so a range
     /// found missing from it is already in them.
     pub(crate) fn pinned_ranges(&self) -> alloc::vec::Vec<(u64, u64)> {
-        let mut ranges: alloc::vec::Vec<(u64, u64)> = self
-            .pinned
-            .lock()
-            .iter()
-            .map(|&(_, start, len)| (start, len))
-            .collect();
-        ranges.extend(self.data_inflight.lock().iter().copied());
-        ranges.extend(self.discards.lock().withheld());
-        ranges.extend(
-            self.reader_epochs
-                .lock()
-                .retired
-                .iter()
-                .map(|&(_, start, len)| (start, len)),
-        );
+        use narf_lib::sync::snapshot_pre_reserved as snapshot;
+        // Room for each list is made with its lock free: a commit can have
+        // freed any number of extents.
+        let mut ranges = self.pinned_extents();
+        ranges.append(&mut snapshot(
+            || self.data_inflight.lock(),
+            |inflight| inflight.len(),
+            |inflight, ranges| ranges.extend(inflight.iter().copied()),
+        ));
+        ranges.append(&mut snapshot(
+            || self.discards.lock(),
+            |discards| discards.withheld().count(),
+            |discards, ranges| ranges.extend(discards.withheld()),
+        ));
+        ranges.append(&mut snapshot(
+            || self.reader_epochs.lock(),
+            |epochs| epochs.retired.len(),
+            |epochs, ranges| {
+                let retired = epochs.retired.iter();
+                ranges.extend(retired.map(|&(_, start, len)| (start, len)));
+            },
+        ));
         ranges
     }
 
     /// The extents freed by commits whose superblocks are not on the device
     /// yet, and the tree-log's blocks (Linux `bytes_pinned`): `(start, len)`.
     pub(crate) fn pinned_extents(&self) -> alloc::vec::Vec<(u64, u64)> {
-        self.pinned
-            .lock()
-            .iter()
-            .map(|&(_, start, len)| (start, len))
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.pinned.lock(),
+            |pinned| pinned.len(),
+            |pinned, extents| {
+                extents.extend(pinned.iter().map(|&(_, start, len)| (start, len)));
+            },
+        )
     }
 
     /// Enter the lock-free read side. Call before sampling any root: nothing
@@ -6412,7 +6422,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// ranges the allocator must not hand out.
     pub(crate) fn reader_root_ranges(&self) -> alloc::vec::Vec<(u64, u64)> {
         let n = self.nodesize() as u64;
-        self.reader_roots.lock().keys().map(|&a| (a, n)).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.reader_roots.lock(),
+            |roots| roots.len(),
+            |roots, ranges| ranges.extend(roots.keys().map(|&a| (a, n))),
+        )
     }
 
     /// Release the extents freed by transactions of generation `gen` or
@@ -6429,22 +6443,22 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // a range in none of the three places and hand it out while an older
         // reader still reads it or before its TRIM completes. Lock order:
         // `pinned`, then `discards`, then `reader_epochs`.
+        let discard = self.discard_mode() != crate::mount_opts::Discard::Off;
         let mut pinned = self.pinned.lock();
-        let mut released = alloc::vec::Vec::new();
+        let mut discards = discard.then(|| self.discards.lock());
+        let mut epochs = self.reader_epochs.lock();
+        let epoch = epochs.current;
         pinned.retain(|&(freed_at, start, len)| {
             let release = freed_at <= gen;
             if release {
-                released.push((start, len));
+                epochs.retire(start, len);
+                if let Some(discards) = &mut discards {
+                    discards.insert(start, len, epoch);
+                }
             }
             !release
         });
-        let epoch = self.reader_epochs.lock().retire(&released);
-        if self.discard_mode() != crate::mount_opts::Discard::Off {
-            let mut discards = self.discards.lock();
-            for &(start, len) in &released {
-                discards.insert(start, len, epoch);
-            }
-        }
+        epochs.advance();
     }
 
     /// Publish a node this volume has just written, so the read that follows
@@ -7018,11 +7032,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         chunk: &[u8],
     ) -> Result<(), FsError> {
         let length = format::le64(chunk, 0)?;
-        let _swapping = self.io_ranges.begin_write(logical, length).await;
-        self.state
-            .lock()
-            .chunk_map
-            .replace_chunk_item(logical, chunk)?;
+        {
+            let _swapping = self.io_ranges.begin_write(logical, length).await;
+            self.state
+                .lock()
+                .chunk_map
+                .replace_chunk_item(logical, chunk)?;
+        }
+        // It waits for readers of a file that it removes, who read the volume.
         crate::sysfs::sync_allocation(self);
         Ok(())
     }

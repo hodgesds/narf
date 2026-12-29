@@ -347,20 +347,15 @@ impl InputEventFile {
     }
 
     /// End this client, if it has effects its driver has to be told to
-    /// erase, and return the telling.
+    /// erase, and return the telling. The client's grab and its use of the
+    /// device end after its effects, as in `evdev_release`.
     fn take_effects(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let node = {
-            let reader = self.reader.as_ref().filter(|reader| reader.is_valid())?;
-            let left = reader
-                .node()
-                .ff()
-                .is_some_and(|ff| ff.disown(reader.client_id()));
-            left.then(|| Arc::clone(reader.node()))?
-        };
-        // The client is gone, whatever its effects still wait for.
-        self.reader = None;
+        let reader = self.reader.take_if(|reader| {
+            let ff = reader.node().ff().filter(|_| reader.is_valid());
+            ff.is_some_and(|ff| ff.disown(reader.client_id()))
+        })?;
         Some(async move {
-            if let Some(ff) = node.ff() {
+            if let Some(ff) = reader.node().ff() {
                 ff.flush_closed().await;
             }
         })
@@ -648,12 +643,12 @@ impl FileOps for InputEventFile {
 
 impl Drop for InputEventFile {
     /// `evdev_release`: a client's force-feedback effects go with the last
-    /// descriptor of its open file. Linux lets that close wait for the
-    /// driver; here a task sees to it.
+    /// descriptor of its open file, and a system call that closes it waits for
+    /// the driver (`input_ff_flush`).
     fn drop(&mut self) {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         if let Some(erased) = self.take_effects() {
-            narf_scheduler::spawn(erased);
+            narf_scheduler::domain_scope::finish_release(erased, narf_lib::id::DomainId::DRIVER_3);
         }
     }
 }
@@ -765,33 +760,15 @@ fn input_alias_name(kind: InputAliasKind, caps: &narf_input::evdev::DeviceCaps) 
     }
 }
 
-static INPUT_BY_ID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-static INPUT_BY_PATH_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-
-pub(crate) fn __reset_input_links_for_test() {
-    INPUT_BY_ID_LINKS.lock().clear();
-    INPUT_BY_PATH_LINKS.lock().clear();
-}
-
 /// One `/dev/input/by-id` or `/dev/input/by-path` directory. Entries
 /// are symlinks to `../eventN` and the like, regenerated from the live
 /// router on every lookup/enumeration so replug + removal stay consistent.
-/// Also supports dynamic symlink creation and unlinking by udev.
 #[derive(Debug)]
 struct DevInputAliasDir {
     kind: InputAliasKind,
 }
 
 impl DevInputAliasDir {
-    fn dynamic_map(&self) -> &'static IrqSafeSpinLock<crate::devfs::DynamicMap> {
-        match self.kind {
-            InputAliasKind::ById => &INPUT_BY_ID_LINKS,
-            InputAliasKind::ByPath => &INPUT_BY_PATH_LINKS,
-        }
-    }
-
     /// The generated aliases, each with the name of its node.
     ///
     /// udev's `60-persistent-input.rules` gives the nodes beside `eventN`
@@ -827,9 +804,6 @@ impl DirOps for DevInputAliasDir {
     }
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        if let Some(file) = crate::devfs::dynamic_lookup_file(self.dynamic_map(), name) {
-            return Some(file);
-        }
         let (_, node) = self.entries().into_iter().find(|(n, _)| n == name)?;
         Some(crate::devfs::symlink_file(
             name,
@@ -849,7 +823,7 @@ impl DirOps for DevInputAliasDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        let mut list = crate::devfs::dynamic_enumerate(self.dynamic_map());
+        let mut list: Vec<(String, FileType)> = Vec::new();
         for (name, _) in self.entries() {
             if !list.iter().any(|(n, _)| n == &name) {
                 list.push((name, FileType::Symlink));
@@ -864,21 +838,6 @@ impl DirOps for DevInputAliasDir {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move { Ok(self.enumerate(cursor, max)) })
-    }
-
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let result = crate::devfs::dynamic_symlink(self.dynamic_map(), name, target);
-        Box::pin(async move { result })
-    }
-
-    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_unlink(self.dynamic_map(), name);
-        Box::pin(async move { result })
-    }
-
-    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_rename(self.dynamic_map(), old_name, new_name);
-        Box::pin(async move { result })
     }
 }
 
@@ -1117,11 +1076,17 @@ fn smoke_evdev_usb_identity_aliases() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("filesystem/devfs_input", smoke_evdev_usb_identity_aliases);
 
+/// `/dev/input/<name>` as programs see it.
+fn dev_input_dir(name: &str) -> Option<Arc<dyn DirOps>> {
+    use crate::FsInstance;
+    let root = crate::devfs::DevFs::new().root();
+    root.lookup_dir("input")?.lookup_dir(name)
+}
+
 fn smoke_devfs_input_dynamic_symlink_create_and_unlink() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    __reset_input_links_for_test();
-    let dir = DevInputDir;
-    let Some(by_path) = dir.lookup_dir("by-path") else {
+    crate::devfs::__reset_mknod_for_test();
+    let Some(by_path) = dev_input_dir("by-path") else {
         return TestResult::Fail("/dev/input/by-path directory missing");
     };
     let name = "platform-narf-test-kbd";
@@ -1164,7 +1129,7 @@ fn smoke_devfs_input_dynamic_symlink_create_and_unlink() -> narf_kernel_test::Te
         return TestResult::Fail("dynamic symlink survived unlink");
     }
 
-    __reset_input_links_for_test();
+    crate::devfs::__reset_mknod_for_test();
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!(
@@ -1176,7 +1141,7 @@ fn smoke_input_alias_atomic_udev_publication() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let result = (|| {
         for kind in ["by-id", "by-path"] {
-            let Some(dir) = DevInputDir.lookup_dir(kind) else {
+            let Some(dir) = dev_input_dir(kind) else {
                 return TestResult::Fail("input alias directory missing");
             };
             if narf_scheduler::block_on(dir.symlink("narf-udev-alias", "../event0")).is_err() {
@@ -1192,9 +1157,7 @@ fn smoke_input_alias_atomic_udev_publication() -> narf_kernel_test::TestResult {
             {
                 return TestResult::Fail("input alias publication failed");
             }
-            let Some(alias) = DevInputDir
-                .lookup_dir(kind)
-                .and_then(|fresh| fresh.lookup("narf-udev-alias"))
+            let Some(alias) = dev_input_dir(kind).and_then(|fresh| fresh.lookup("narf-udev-alias"))
             else {
                 return TestResult::Fail("published input alias missing after lookup");
             };
@@ -1209,7 +1172,7 @@ fn smoke_input_alias_atomic_udev_publication() -> narf_kernel_test::TestResult {
         TestResult::Pass
     })();
     for kind in ["by-id", "by-path"] {
-        if let Some(dir) = DevInputDir.lookup_dir(kind) {
+        if let Some(dir) = dev_input_dir(kind) {
             let _ = narf_scheduler::block_on(dir.unlink("narf-udev-alias"));
             let _ = narf_scheduler::block_on(dir.unlink(".#narf-udev-stage"));
         }

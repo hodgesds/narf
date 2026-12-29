@@ -23,7 +23,8 @@
 use crate::pio::{Data, Registers, MAX_TRANSFER};
 use crate::sdhci::adma::{self, Mode, Segment};
 use crate::sdhci::regs::*;
-use core::sync::atomic::{compiler_fence, fence, Ordering};
+use core::sync::atomic::{fence, Ordering};
+use narf_io::barrier::{dma_rmb, dma_wmb};
 use narf_io::{DmaBuffer, DmaDevice, DmaDirection};
 use narf_lib::id::DomainId;
 
@@ -128,9 +129,9 @@ impl Engine {
         }
         // Invariant #4: fence around the cache maintenance (narf_io also
         // fences inside) so no payload store is reordered past the clean.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         self.bounce.sync_for_device(0, len, direction);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let addr = self.bounce.dma_addr().raw();
         if let Some(table) = self.table.as_mut() {
             let align_addr = table.dma_addr().raw();
@@ -185,9 +186,9 @@ impl Engine {
         let Some((len, direction)) = self.armed.take() else {
             return;
         };
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         self.bounce.sync_for_cpu(0, len, direction);
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         if let Data::Read { bytes, .. } = data {
             bytes[..len].copy_from_slice(&self.bounce.as_slice()[..len]);
         }

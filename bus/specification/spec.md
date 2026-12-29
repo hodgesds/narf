@@ -140,6 +140,52 @@ this entry point from their first mapping. Identical ready mappings reuse
 their VA; conflicting prior mappings still fail closed. Its exclusive
 device/config-space ownership contract is the same as `map_bar`.
 
+`unsafe claim_mmio(phys, len, holder) -> Result<MmioClaim, BarError>` is the same
+for a window firmware describes instead of a BAR: a devicetree `reg`, an ACPI
+`_CRS` memory range, a chipset base read from configuration space (Linux
+`devm_platform_ioremap_resource`). The window is reserved for `holder`, mapped
+Device, and refused when it is empty, wraps, or covers System RAM. A driver's
+constructor takes `claim.region()`, not the physical address: the kernel maps no
+MMIO at its physical address, so `MmioRegion::virt` is never `phys`.
+
+While an `MmioClaim` lives, nobody else gets any byte of its range: a second
+`claim_mmio`, and a `map_bar` of a BAR that covers part of it, end with
+`BarError::Busy(holder)`, and the bus prints both names. Dropping the claim gives
+the range back, so a probe that fails after it can be repeated or followed by
+another driver. A driver keeps the claim with its device, or calls
+`claim.keep()` once a device is bound that it never unbinds. A loadable
+module's window is held by its device context, until unload. `map_bar` records
+the BAR under the name of its function, which may map it again;
+`registry::remove_device` forgets it.
+
+`unsafe map_mmio_shared(phys, len) -> Result<MmioRegion, BarError>` maps without
+reserving (Linux `devm_ioremap`). It is for registers in a range that several
+drivers use: a function's own BAR, the mailbox page of an SMU, a chipset block of
+which each driver has registers of its own. `claim_firmware` and
+`map_firmware_shared` are the two forms for memory the firmware kept back (a
+firmware TPM's control area, a PCC subspace), and also take ACPI memory.
+
+Three host checks in `cargo-narf` hold this: no register access or `virt` takes a
+`PhysAddr`'s raw value, no driver maps Device memory with the unchecked
+`ioremap`, and the drivers that map registers without reserving them are the ones
+in a list.
+
+I/O ports have the same rules (`ports`, x86_64 only: elsewhere every claim
+fails). `claim_ports(base, len, holder) -> Result<PortClaim, BarError>` is Linux
+`request_region`, and `claim.region()` is a `PortRegion`, whose accessors check
+the offset. `claim_ports_muxed` is `request_muxed_region`: ports that several
+drivers use in turn, such as the index and data port of a Super I/O chip. It
+waits while another muxed claim has them, and is refused when somebody holds them
+with `claim_ports`. A driver takes it for one access and drops it. `unsafe
+map_io_bar(device, idx)` and `hold_io_bar(device, &bar)` record an I/O BAR under
+the name of its function. `unsafe PortRegion::shared` reserves nothing, for ports
+that somebody else holds. A fourth host check in `cargo-narf` refuses a driver
+that uses a port and reserves none, unless it is in a list.
+
+`unsafe pci_rom::read_image(device, max) -> Result<Vec<u8>, PciOpError>` gives
+the driver that owns a function its expansion ROM: the decoder is turned on,
+the ROM claimed and mapped, the image chain copied, and both undone.
+
 `MsixTable::enable()` enables delivery and clears the function mask after
 entries and handlers are programmed. `unsafe MsixTable::disable()` masks
 the function and clears MSI-X enable; the owner must stop device causes
@@ -611,13 +657,19 @@ As implemented today, hot-plug events flow as `HotplugEvent` via
 `probe_all` on attach and routes detach to the bound driver's
 remove hook (§9.6). The bridge-ISR event source is
 `pcie_port` (Linux `pcieport`): a class-06:04 match that wires
-one MSI vector per root/downstream port to `pcie_aer::aer_isr`
-+ `hotplug::hotplug_isr`, enables AER root-error reporting on
-root ports and Slot Control `HPIE|PDC` on hot-plug-capable
-slots. The hot-plug and AER workers run on any CPU and hold
-`PORT_SERVICE_WORK` while they call drivers, so a driver is never
-probed or removed in the middle of a recovery that they drive.
-PME/DPC port services and INTx fallback remain unwired.
+one MSI vector per root/downstream port to
+`pcie_aer::service_root_ports`, `hotplug::hotplug_isr` and the DPC
+service, enables AER root-error reporting on root ports and Slot
+Control `HPIE|PDC` on hot-plug-capable slots. The interrupt handler
+notes and clears what the AER root ports received
+(`pcie_aer_source::latch`, Linux `aer_irq`), since a port names the
+requester of its first error only, and queues one work item. The
+work runs on any CPU and holds `PORT_SERVICE_WORK` while it calls
+drivers, so a driver is never probed or removed in the middle of a
+recovery. When a port had several errors at once, the functions
+below it with an error on record are all recovered (Linux
+`find_source_device`).
+The PME port service and INTx fallback remain unwired.
 Error recovery is `pcie_recovery::do_recovery` (Linux
 `pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
 slot-reset → `resume`); `do_recovery_with_flr` backs its reset arm

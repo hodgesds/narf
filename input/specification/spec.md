@@ -77,8 +77,8 @@ All code is derived strictly from the references below.
   pads. Dev3 is the bare pass-through mouse (`"PS/2 ALPS Mouse"`,
   `input2` with a stick node else `input1`, `BUS_I8042 / 0x0002 /
   PSMOUSE_PS2 / 0`, same relative caps, `INPUT_PROP_POINTER`),
-  registered lazily on the first bare packet — which itself
-  produces no evdev event — except on V2 DUALPOINT pads, where
+  registered on the first bare packet, by the task that it wakes — the
+  packet itself produces no evdev event — except on V2 DUALPOINT pads, where
   bare packets report on dev2 and dev3 is never registered. Buttons:
   left/right/middle follow Linux `alps_report_buttons` on v1/v2 —
   each is reported on the device that last reported it pressed, else
@@ -322,7 +322,10 @@ All code is derived strictly from the references below.
   nothing. A transport without input processing of its own calls
   `HidDevice::bind`, which offers the device to the driver installed with
   `set_probe`; a bound `HidDriver` gets every report after the
-  subscribers and is dropped on `unregister`.
+  subscribers and is dropped on `unregister`. One report runs at a time and one
+  that comes meanwhile is lost, as with `driver_input_lock`; `unregister` drops
+  the driver after the report that runs. It waits for that if its caller may
+  sleep, and leaves the drop to a task if not.
   The one change hook (`set_change_hook`, installed by the
   filesystem's hidraw publisher) sees `Added` / `Removed`, with
   devices registered before it replayed; it runs with no registry
@@ -359,6 +362,15 @@ All code is derived strictly from the references below.
   lock held. A controller driver registers a function that moves pending
   bytes through its normal decoder, so a prompt running with interrupts
   masked still receives keys.
+
+### Protection domains
+
+An input device is published from the domain of its driver and read, granted
+and closed by system calls. Its node, routes, capabilities and output sinks are
+shared memory; `register_device_with` checks the sinks. A HID driver runs in
+`DomainId::DRIVER_3`: `hid_device` enters it for `probe`, every report and the
+drop, with a shared-allocation window for what the driver registers. Linux has
+one kernel address space and no counterpart.
 
 ### Out of scope (deferred)
 - F$12 next-generation touchpad function (extends F$11 with

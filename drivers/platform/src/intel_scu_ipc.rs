@@ -53,7 +53,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_lib::errno::{EBUSY, EINVAL, EIO, ENOMEM, ETIMEDOUT};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// The ACPI id of the platform IPC device (`intel_scu_acpi_ids`).
 pub const INTEL_SCU_ACPI_HID: &str = "INTC1026";
@@ -117,7 +117,7 @@ impl core::fmt::Debug for IntelScuIpcDev {
 }
 
 /// `ipcdev`: only one for now, as Linux says.
-static IPCDEV: IrqSafeSpinLock<Option<Arc<IntelScuIpcDev>>> = IrqSafeSpinLock::new(None);
+static IPCDEV: SharedRegistryLock<Option<Arc<IntelScuIpcDev>>> = SharedRegistryLock::new(None);
 /// `ipclock`: one command at a time.
 static IPCLOCK: Mutex<()> = Mutex::new(());
 
@@ -532,10 +532,8 @@ fn probe_one(path: &str, name: &str) -> Result<(), i64> {
     }
     // SAFETY: `_CRS` hands this block to the IPC driver alone; Device
     // attributes keep the registers uncached.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| ENOMEM)?;
+    let claim =
+        unsafe { narf_bus::claim_mmio(base, len, INTEL_SCU_DRIVER) }.map_err(claim_errno)?;
     let parent = acpi_platform_device_node(
         path,
         name,
@@ -546,13 +544,23 @@ fn probe_one(path: &str, name: &str) -> Result<(), i64> {
         Some(&parent),
         IntelScuIpcData {
             io: Arc::new(MmioIo {
-                va: mapping.va(),
+                va: claim.region().virt,
                 len,
             }),
             irq: first_irq(&items),
         },
-    )
-    .map(|_| ())
+    )?;
+    claim.keep();
+    Ok(())
+}
+
+/// The errno of a refused window: `-EBUSY` when another driver holds it,
+/// `-ENOMEM` when it could not be mapped.
+pub(crate) fn claim_errno(error: narf_bus::BarError) -> i64 {
+    match error {
+        narf_bus::BarError::Busy(_) => EBUSY,
+        _ => ENOMEM,
+    }
 }
 
 #[doc(hidden)]

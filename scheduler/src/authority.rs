@@ -14,9 +14,11 @@ use narf_capabilities::{
 use narf_lib::{
     id::DomainId,
     sync::SharedRegistryLock,
-    tcb_arena::{TcbArc, TcbVec, TcbWeak},
+    tcb_arena::{TcbArc, TcbWeak},
+    tcb_map::TcbChunks,
 };
 
+use crate::tcb::ArenaMap;
 use crate::TaskId;
 
 const DOMAIN_MASK: u64 = 0xff;
@@ -72,7 +74,7 @@ pub struct CallerAuthority {
     id: TaskId,
     pub(crate) domain: TcbArc<DomainState>,
     caps: SharedRegistryLock<CapTable>,
-    watchers: SharedRegistryLock<TcbVec<TcbWeak<AuthorityWatch>>>,
+    watchers: SharedRegistryLock<TcbChunks<TcbWeak<AuthorityWatch>>>,
     /// Bootstrap ring-id record (issue #2543): minted ids,
     /// generation, already-bootstrapped latch. The dispatch
     /// gate admits a presented ring id only through this
@@ -202,7 +204,7 @@ impl CallerAuthority {
             id,
             domain: TcbArc::new(DomainState::new(domain, false)),
             caps: SharedRegistryLock::new(CapTable::new()),
-            watchers: SharedRegistryLock::new(TcbVec::new()),
+            watchers: SharedRegistryLock::new(TcbChunks::new()),
             bootstrap_rings: SharedRegistryLock::new(
                 crate::bootstrap_ring_admission::BootstrapRingRecord::new(),
             ),
@@ -419,7 +421,7 @@ impl CallerAuthority {
     pub fn notify_dispatchers(&self) {
         // Upgrade under the lock into an arena buffer, wake after
         // releasing it: a woken dispatcher may re-enter `watch`.
-        let live: TcbVec<TcbArc<AuthorityWatch>> = self
+        let live: TcbChunks<TcbArc<AuthorityWatch>> = self
             .watchers
             .lock()
             .iter()
@@ -475,13 +477,13 @@ pub fn create_user_authority(
     let owner = TcbArc::new(CallerAuthority::prepared(id, DomainId::USERSPACE_K));
     let _ = owner.populate_bootstrap();
     let mut owners = OWNERS.lock();
-    if owners_get(&owners, id).is_some() {
+    if owners.contains_key(&id) {
         return Err(CapError::Revoked);
     }
     let control = AuthorityControl {
         owner: owner.clone(),
     };
-    owners.push((id, owner.clone()));
+    owners.insert(id, owner.clone());
     Ok((owner, control))
 }
 
@@ -519,36 +521,15 @@ impl AuthorityWatch {
 // Existing cross-task installation/transfer APIs need an administrative index.
 // It is never consulted by the bound caller-validation path.
 //
-// Arena-backed linear table, not a heap map: registration can
-// run inside a domain (spawn from a domain scope), and a
-// `BTreeMap` node allocated there would key the registry to
-// that domain for FRAME dispatch to fault on. Lookup is a
-// cold control path (see `task_authority`), so linear scan
-// over live tasks is the right trade; growth copies into a
-// fresh arena buffer and never re-keys to the caller. The
+// An arena map, not a heap map: registration can run inside a
+// domain (spawn from a domain scope), and a `BTreeMap` node
+// allocated there would key the registry to that domain for
+// FRAME dispatch to fault on.
 // The `TcbArc<CallerAuthority>` payloads are arena-allocated
 // too, so a dispatcher retaining an owner never faults on the
 // spawning domain's slab.
-static OWNERS: SharedRegistryLock<TcbVec<(TaskId, TcbArc<CallerAuthority>)>> =
-    SharedRegistryLock::new(TcbVec::new());
-
-fn owners_get(
-    owners: &[(TaskId, TcbArc<CallerAuthority>)],
-    id: TaskId,
-) -> Option<&TcbArc<CallerAuthority>> {
-    owners
-        .iter()
-        .find(|(task, _)| *task == id)
-        .map(|(_, owner)| owner)
-}
-
-fn owners_remove(
-    owners: &mut TcbVec<(TaskId, TcbArc<CallerAuthority>)>,
-    id: TaskId,
-) -> Option<TcbArc<CallerAuthority>> {
-    let at = owners.iter().position(|(task, _)| *task == id)?;
-    Some(owners.remove(at).1)
-}
+static OWNERS: SharedRegistryLock<ArenaMap<TaskId, TcbArc<CallerAuthority>>> =
+    SharedRegistryLock::new(ArenaMap::new());
 
 /// Prepare a user task before constructing its future. Spawn consumes this
 /// same owner; compatibility task preparation does not create native grants.
@@ -558,19 +539,19 @@ pub fn prepare_user_authority(id: TaskId) -> TcbArc<CallerAuthority> {
 
 pub(crate) fn prepare(id: TaskId, domain: DomainId) -> TcbArc<CallerAuthority> {
     let mut owners = OWNERS.lock();
-    if let Some(owner) = owners_get(&owners, id) {
+    if let Some(owner) = owners.get(&id) {
         return owner.clone();
     }
     let owner = TcbArc::new(CallerAuthority::prepared(id, domain));
     let _ = owner.populate_bootstrap();
-    owners.push((id, owner.clone()));
+    owners.insert(id, owner.clone());
     owner
 }
 
 /// Cold target selection for management APIs and dispatcher binding. Never
 /// invoke this per submitted operation; retain the returned owner instead.
 pub fn task_authority(id: TaskId) -> Option<TcbArc<CallerAuthority>> {
-    owners_get(&OWNERS.lock(), id).cloned()
+    OWNERS.lock().get(&id).cloned()
 }
 
 /// Drop an unpublished/retired task owner's administrative entry. Pointer
@@ -580,8 +561,9 @@ pub fn release_caller_authority(control: &AuthorityControl) {
     owner.retire();
     let removed = {
         let mut owners = OWNERS.lock();
-        if owners_get(&owners, owner.id).is_some_and(|entry| TcbArc::ptr_eq(entry, owner)) {
-            owners_remove(&mut owners, owner.id)
+        let entry = owners.get(&owner.id);
+        if entry.is_some_and(|entry| TcbArc::ptr_eq(entry, owner)) {
+            owners.remove(&owner.id)
         } else {
             None
         }
@@ -590,7 +572,7 @@ pub fn release_caller_authority(control: &AuthorityControl) {
 }
 
 pub(crate) fn unregister(id: TaskId) {
-    let owner = owners_remove(&mut OWNERS.lock(), id);
+    let owner = OWNERS.lock().remove(&id);
     if let Some(owner) = owner {
         owner.retire();
     }
@@ -598,7 +580,7 @@ pub(crate) fn unregister(id: TaskId) {
 
 pub(crate) fn reset() {
     let old = core::mem::take(&mut *OWNERS.lock());
-    for (_, owner) in old.iter() {
+    for owner in old.values() {
         owner.retire();
     }
 }
@@ -677,17 +659,18 @@ pub(crate) fn update_scope_domain(domain: u8) {
 
 /// Publish logical domain scope state before executing confined code. The
 /// existing architecture domain rights transition remains owned by its guard.
-pub fn enter_domain_scope(domain: u8) -> u8 {
+#[must_use = "exit_domain_scope needs what the scope displaced"]
+pub fn enter_domain_scope(domain: u8) -> narf_arch::AllocRouting {
     let _pin = crate::preempt_disable();
     let previous = narf_arch::enter_domain_scope(domain);
     update_scope_domain(domain);
     previous
 }
 
-pub fn exit_domain_scope(previous: u8) {
+pub fn exit_domain_scope(previous: narf_arch::AllocRouting) {
     let _pin = crate::preempt_disable();
     narf_arch::exit_domain_scope(previous);
-    update_scope_domain(previous);
+    update_scope_domain(previous.domain());
 }
 
 #[cfg(feature = "kernel-test")]

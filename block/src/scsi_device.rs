@@ -17,7 +17,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::shared_clone;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 use crate::disk_policy;
 use crate::scsi::{self, STATUS_CHECK_CONDITION};
@@ -666,8 +667,11 @@ pub const DEFAULT_SG_TIMEOUT_MS: u32 = 60_000;
 
 /// Register a logical unit (`scsi_sysfs_add_sdev`).
 pub fn add(info: ScsiInfo, transport: Arc<dyn ScsiTransport>) -> Arc<ScsiDevice> {
-    let device = Arc::new(ScsiDevice {
-        info,
+    // Found by the block worker or an ioctl of the family that scanned the
+    // bus, and used by `/dev/sg`, sysfs and every opener of the disk.
+    narf_memory::debug_assert_shared(&*transport);
+    let device = shared_arc(ScsiDevice {
+        info: shared_clone(&info),
         transport,
         gone: AtomicBool::new(false),
         sg_timeout: AtomicU32::new(0),

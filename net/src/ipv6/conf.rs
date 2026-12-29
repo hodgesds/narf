@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use narf_lib::tcb_arena::TcbString;
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{addrs, ifid};
@@ -118,6 +119,7 @@ pub(crate) fn hop_limit(net_ns_id: u64, name: &str) -> u8 {
 fn limit_mtu(net_ns_id: u64, name: &str, mtu: i32) {
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
     MTU_LIMITED.store(true, Ordering::Relaxed);
+    iface::mtu_changed();
 }
 
 /// `ndisc_router_discovery`: the device has heard a router, whose M and O flags are the
@@ -589,7 +591,7 @@ const RTNL_RETRY_NS: u64 = 10_000_000;
 
 /// The work of the devices that is due: returns when the next is.
 pub(crate) fn timer_pass(now_ns: u64) -> Option<u64> {
-    let mut due = Vec::new();
+    let mut due = TcbChunks::new();
     IDEVS.for_each(|devices| {
         for (name, state) in devices.iter_mut() {
             let failed = core::mem::take(&mut state.failed);

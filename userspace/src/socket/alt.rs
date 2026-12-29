@@ -64,8 +64,8 @@ pub(super) const LEVELS: u32 = narf_filesystem::POLL_IN
 /// Live `SocketFile`s by alt-protocol endpoint id, so a send /
 /// connect / shutdown / close can wake the peer socket's readiness
 /// cell (the registry itself knows endpoints, not files).
-static ALT_SOCKETS: IrqSafeSpinLock<Vec<(u32, Weak<SocketFile>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static ALT_SOCKETS: IrqSafeSpinLock<TcbChunks<(u32, Weak<SocketFile>)>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// Register a freshly created (or accepted) alt-protocol socket.
 pub(super) fn register_alt_socket(id: u32, sock: &Arc<SocketFile>) {
@@ -504,7 +504,7 @@ impl SocketFile {
                 }
                 match alt_proto::alt_listen(
                     id,
-                    narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize),
+                    narf_lib::sysctl::tcp::of(self.alt_net_ns()).clamp_backlog(backlog as usize),
                 ) {
                     Ok(()) => {
                         wake_alt_socket(id);
@@ -531,7 +531,9 @@ impl SocketFile {
                         );
                         socket.set_local_cred(self.local_cred());
                         #[cfg(feature = "container")]
-                        if let Some(namespace) = self.net_namespace.lock().clone() {
+                        let namespace = self.net_namespace.lock().clone();
+                        #[cfg(feature = "container")]
+                        if let Some(namespace) = namespace {
                             socket.set_net_namespace(namespace);
                         }
                         // `sctp_copy_sock`, `mptcp_sk_clone_init`: the options

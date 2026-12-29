@@ -367,7 +367,7 @@ pub fn xhci_create_intel_xhci_sw_pdev(
         .as_ref()
         .is_some_and(|n| fwnode_property_read_bool(n, "sw_switch_disable"));
     let rpm = RuntimePmDevice::new(DRV_NAME, None, None, env);
-    let provider = Arc::new(IntelXhciUsbSw {
+    let provider = narf_lib::sync::shared_arc(IntelXhciUsbSw {
         regs,
         rpm: rpm.clone(),
         enable_sw_switch,

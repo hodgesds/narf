@@ -20,18 +20,20 @@ The packager refuses it if `qemu-user` is installed to try it, or if the file
 says so itself.
 
 ```sh
-cargo narf build bzimage --arch=x86_64 --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
+cargo narf build bzimage --arch=x86_64 --features hz-250 \
+    --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
 python3 packaging/qemu-wasm/build.py \
     --kernel target/x86_64-unknown-none/release/narf-frame \
     --busybox /bin/busybox --pvh /usr/share/qemu/pvh.bin
 python3 -m http.server 8912 --bind 127.0.0.1 --directory target/qemu-wasm
 ```
 
-The first command builds a production kernel with `boot-init`. Skip it
-if you have that ELF already. The browser uses QEMU's direct Xen PVH
-entry in the ELF. The EFI executable and the kexec-specific bzImage
-have different entry protocols. The packager strips a temporary copy
-of the ELF after linking and checks that its Xen note survives.
+The first command builds a production kernel with `boot-init` and 250
+timer ticks a second. Skip it if you have that ELF already. The browser
+uses QEMU's direct Xen PVH entry in the ELF. The EFI executable and the
+kexec-specific bzImage have different entry protocols. The packager
+strips a temporary copy of the ELF after linking and checks that its Xen
+note survives.
 GNU objcopy may warn about the non-loadable `.note.Xen` section.
 
 Open **http://127.0.0.1:8912/** in a recent desktop Chromium with several

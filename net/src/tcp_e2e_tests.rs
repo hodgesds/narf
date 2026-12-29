@@ -55,7 +55,9 @@ use alloc::vec::Vec;
 use ::core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::domain_scope::BuiltinDomainScope;
 
 use crate::arp_cache;
 use crate::iface;
@@ -230,6 +232,9 @@ static WIRE: IrqSafeSpinLock<Wire> = IrqSafeSpinLock::new(Wire::new());
 /// out a real RTO.
 static FFWD: AtomicBool = AtomicBool::new(false);
 static DRAIN_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Frames arrive in the protection domain of a network driver, as from the
+/// receive task of virtio-net or the call of a loadable module.
+static DRIVER_RX: AtomicBool = AtomicBool::new(false);
 /// Number of RTO / persist firings the virtual clock forced.
 static FORCED_RTOS: AtomicU32 = AtomicU32::new(0);
 
@@ -360,6 +365,9 @@ fn deliver_one() -> bool {
         Some(mut f) => {
             // The WIRE lock is released: RX may transmit (ACKs, replies),
             // which re-enters `wire_send`.
+            let _driver = DRIVER_RX
+                .load(Ordering::Acquire)
+                .then(|| BuiltinDomainScope::enter(DomainId::DRIVER_0));
             crate::tcp_stack::rx_handler(IFACE, &mut f);
             true
         }
@@ -985,6 +993,56 @@ kernel_test_in!(
     smoke_tcp_e2e_defer_accept_timeout_releases_child
 );
 
+// ── 1b. A driver in its own protection domain ───────────────────────────────
+//
+// The driver's receive path runs the stack in the driver's domain. What the
+// stack keeps for the program (the queue of the listener, the connection, its
+// data) is read by the program's system calls, which have no right to the
+// driver's memory: on a CPU with protection keys accept(2) ended in a page
+// fault on the listener's queue.
+
+fn tcp_e2e_driver_domain() -> Result<(), &'static str> {
+    let is_drivers = |at: *const u8| narf_memory::allocation_domain(at) == Some(DomainId::DRIVER_0);
+    reset();
+    let listener = listen(SERVER_IP, SERVER_PORT, 16).map_err(|_| "listen failed")?;
+    let client = connect(SERVER_IP, SERVER_PORT).map_err(|_| "connect failed")?;
+    let queue = || {
+        __with_tcb(listener, |t| {
+            t.accept_queue.front().map(core::ptr::from_ref)
+        })
+        .flatten()
+    };
+    if !run_until(BUDGET_SMALL, || queue().is_some()) {
+        return Err("the connection did not reach the accept queue");
+    }
+    // Looked at before it is read: a queue of the driver's would fault.
+    if queue().is_none_or(|first| is_drivers(first.cast())) {
+        return Err("the accept queue is the driver's memory");
+    }
+    let server = accept_one(listener)?;
+    let child = lookup_tcb(server).ok_or("the accepted connection is gone")?;
+    if is_drivers(alloc::sync::Arc::as_ptr(&child).cast()) {
+        return Err("the accepted connection is the driver's memory");
+    }
+    drop(child);
+    let data = pattern(20_000, 7);
+    transfer(client, server, &data, BUDGET_SMALL)?;
+    transfer(server, client, &data, BUDGET_SMALL)
+}
+
+fn smoke_tcp_e2e_driver_domain() -> TestResult {
+    use narf_memory::slab::domain;
+    domain::mark_domains_ready();
+    let enabled = domain::enabled();
+    domain::set_enabled(true);
+    DRIVER_RX.store(true, Ordering::Release);
+    let result = finish(tcp_e2e_driver_domain());
+    DRIVER_RX.store(false, Ordering::Release);
+    domain::set_enabled(enabled);
+    result
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_driver_domain);
+
 // ── 2. Request / response ping-pong ─────────────────────────────────────────
 //
 // 64 rounds of variable-size request → echo. Sizes span sub-MSS writes
@@ -1316,7 +1374,9 @@ kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_fast_retransmit_server_data);
 
 fn tcp_e2e_tail_loss(early_retrans: u32) -> Result<(), &'static str> {
     reset();
-    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(early_retrans, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL
+        .early_retrans
+        .set(i64::from(early_retrans));
     let c = open()?;
     settle();
     set_fault(Fault::DropNthData {
@@ -1345,7 +1405,7 @@ fn tcp_e2e_tail_loss(early_retrans: u32) -> Result<(), &'static str> {
 
 fn smoke_tcp_e2e_tail_loss_rto() -> TestResult {
     let result = tcp_e2e_tail_loss(0);
-    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.early_retrans.set(3);
     finish(result)
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_tail_loss_rto);

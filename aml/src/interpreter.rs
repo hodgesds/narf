@@ -78,8 +78,9 @@ struct OnCpu {
 }
 
 // SAFETY: `PreemptGuard` is not `Send` because it has to be dropped on the CPU
-// that took it. It is only moved into and out of `INTERPRETER` by the owner,
-// which cannot change its CPU in between: this guard is what keeps it there.
+// that took it, and `NestedBlock` because it counts for the task that took it.
+// Both are only moved into and out of `INTERPRETER` by the owner, which cannot
+// change its CPU in between: the preempt guard is what keeps it there.
 unsafe impl Send for OnCpu {}
 
 #[derive(Debug)]

@@ -227,7 +227,7 @@ pub fn record_of(addr: BusAddr) -> Option<AuditRecord> {
 
 /// All audit records, enumeration order.
 pub fn audit_snapshot() -> Vec<AuditRecord> {
-    RECORDS.lock().iter().cloned().collect()
+    narf_lib::sync::tcb_vec_snapshot_pre_reserved(&RECORDS)
 }
 
 /// `(total, armed, refused)` audit counts for diagnostics.

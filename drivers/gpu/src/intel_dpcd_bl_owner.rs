@@ -455,20 +455,23 @@ impl<C: ControlledChannel + 'static> Vesa<C> {
         // CONTROL.enable=0 means effective initial intent is dark, regardless
         // of a nonzero stale BRIGHTNESS field. Registration must not enable it.
         let requested = confirmed;
-        Ok(Arc::new_cyclic(|me| Self {
-            name,
-            profile,
-            state: Mutex::new(State {
-                channel,
-                confirmed,
-                parked: false,
-                failed: false,
-                relight: None,
-                off_deadline: None,
-            }),
-            requested: AtomicU32::new(requested),
-            scheduled: AtomicBool::new(false),
-            me: me.clone(),
+        // The backlight class and power management keep the device.
+        Ok(narf_lib::sync::with_shared_alloc(|| {
+            Arc::new_cyclic(|me| Self {
+                name,
+                profile,
+                state: Mutex::new(State {
+                    channel,
+                    confirmed,
+                    parked: false,
+                    failed: false,
+                    relight: None,
+                    off_deadline: None,
+                }),
+                requested: AtomicU32::new(requested),
+                scheduled: AtomicBool::new(false),
+                me: me.clone(),
+            })
         }))
     }
     fn elected(&self) -> bool {
@@ -605,7 +608,7 @@ impl<C: ControlledChannel + 'static> Vesa<C> {
             return;
         }
         if let Some(owner) = self.me.upgrade() {
-            let _ = narf_scheduler::spawn(async move {
+            let _ = crate::domain::spawn(async move {
                 owner.process().await;
             });
         } else {

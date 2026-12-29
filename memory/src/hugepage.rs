@@ -45,7 +45,7 @@ extern crate alloc as alloc_crate;
 
 use alloc_crate::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbChunks, TcbMap, TcbSet};
 
 use crate::frame::{self, UsableRegion, MAX_NUMA_NODES};
 use crate::mempolicy::{
@@ -144,7 +144,7 @@ pub(crate) struct HState {
     ///
     /// Each stack's capacity is kept at least `nr_by_node[node]`, so
     /// `free_hugepage` never reallocates while holding `POOL`.
-    pub(crate) free: [TcbVec<u64>; MAX_NUMA_NODES],
+    pub(crate) free: [TcbChunks<u64>; MAX_NUMA_NODES],
     /// `nr_huge_pages_node`: pool pages on each node, free or in use.
     pub(crate) nr_by_node: [usize; MAX_NUMA_NODES],
     /// `surplus_huge_pages_node`.
@@ -167,9 +167,9 @@ pub(crate) struct HState {
 
 impl HState {
     const fn new() -> Self {
-        const NEW_VEC: TcbVec<u64> = TcbVec::new();
+        const NONE: TcbChunks<u64> = TcbChunks::new();
         Self {
-            free: [NEW_VEC; MAX_NUMA_NODES],
+            free: [NONE; MAX_NUMA_NODES],
             nr_by_node: [0; MAX_NUMA_NODES],
             surplus_by_node: [0; MAX_NUMA_NODES],
             nr: 0,
@@ -208,7 +208,9 @@ impl HState {
         self.nr_by_node[node] += 1;
         let want = self.nr_by_node[node];
         let have = self.free[node].len();
-        self.free[node].reserve(want.saturating_sub(have));
+        self.free[node]
+            .try_reserve(want.saturating_sub(have))
+            .expect("room for a free huge page");
     }
 
     /// Forget one pool page on `node` that is no longer on a free list
@@ -243,11 +245,11 @@ pub(crate) enum PageOrigin {
 pub(crate) struct HugePool {
     pub(crate) hs: [HState; 2],
     /// Pool pages carved from boot RAM and not yet released to the buddy.
-    pub(crate) boot_carved: TcbVec<u64>,
+    pub(crate) boot_carved: TcbSet<u64>,
     /// Pool pages that are order-9 buddy blocks.
-    pub(crate) from_buddy_block: TcbVec<u64>,
+    pub(crate) from_buddy_block: TcbSet<u64>,
     /// Pool pages pulled out of the buddy as frame ranges: base → frames.
-    pub(crate) from_buddy_range: TcbVec<(u64, u64)>,
+    pub(crate) from_buddy_range: TcbMap<u64, u64>,
     /// `h->demote_order` of the 1 GiB hstate.
     pub(crate) demote_to: Option<HugeSize>,
 }
@@ -256,15 +258,15 @@ impl HugePool {
     const fn new() -> Self {
         Self {
             hs: [HState::new(), HState::new()],
-            boot_carved: TcbVec::new(),
-            from_buddy_block: TcbVec::new(),
-            from_buddy_range: TcbVec::new(),
+            boot_carved: TcbSet::new(),
+            from_buddy_block: TcbSet::new(),
+            from_buddy_range: TcbMap::new(),
             demote_to: Some(HugeSize::M2),
         }
     }
 
     #[inline]
-    pub(crate) fn free_mut(&mut self, size: HugeSize, node: usize) -> &mut TcbVec<u64> {
+    pub(crate) fn free_mut(&mut self, size: HugeSize, node: usize) -> &mut TcbChunks<u64> {
         &mut self.hs[size.idx()].free[node]
     }
 
@@ -272,7 +274,7 @@ impl HugePool {
     pub(crate) fn origin(&self, phys: u64) -> PageOrigin {
         if self.from_buddy_block.contains(&phys) {
             PageOrigin::BuddyBlock
-        } else if self.from_buddy_range.iter().any(|&(p, _)| p == phys) {
+        } else if self.from_buddy_range.contains_key(&phys) {
             PageOrigin::BuddyRange
         } else if self.boot_carved.contains(&phys) {
             PageOrigin::Boot
@@ -285,21 +287,13 @@ impl HugePool {
     pub(crate) fn record_origin(&mut self, phys: u64, size: HugeSize, origin: PageOrigin) {
         match origin {
             PageOrigin::Boot => {
-                if !self.boot_carved.contains(&phys) {
-                    self.boot_carved.push(phys);
-                }
+                self.boot_carved.insert(phys);
             }
             PageOrigin::BuddyBlock => {
-                if !self.from_buddy_block.contains(&phys) {
-                    self.from_buddy_block.push(phys);
-                }
+                self.from_buddy_block.insert(phys);
             }
             PageOrigin::BuddyRange => {
-                if let Some(slot) = self.from_buddy_range.iter_mut().find(|(p, _)| *p == phys) {
-                    slot.1 = size.base_frames();
-                } else {
-                    self.from_buddy_range.push((phys, size.base_frames()));
-                }
+                self.from_buddy_range.insert(phys, size.base_frames());
             }
             PageOrigin::Foreign => {}
         }
@@ -307,9 +301,9 @@ impl HugePool {
 
     /// Drop the origin record of a page leaving the pool.
     pub(crate) fn forget_origin(&mut self, phys: u64) {
-        self.from_buddy_block.retain(|&p| p != phys);
-        self.from_buddy_range.retain(|&(p, _)| p != phys);
-        self.boot_carved.retain(|&p| p != phys);
+        self.from_buddy_block.remove(&phys);
+        self.from_buddy_range.remove(&phys);
+        self.boot_carved.remove(&phys);
     }
 }
 
@@ -326,29 +320,19 @@ pub(crate) static POOL: IrqSafeSpinLock<HugePool> = IrqSafeSpinLock::new(HugePoo
 /// owner, which is every private mapping — so the ordinary alloc/free path
 /// stays a plain pool operation with no map traffic, and the table only ever
 /// holds entries for genuinely shared frames.
-static EXTRA_REFS: IrqSafeSpinLock<TcbVec<(u64, u32)>> = IrqSafeSpinLock::new(TcbVec::new());
+static EXTRA_REFS: IrqSafeSpinLock<TcbMap<u64, u32>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// Take another reference to `frame`, so the next [`free_hugepage`] returns it
 /// to a sharer rather than to the pool.
 pub fn retain_hugepage(frame: HugeFrame) {
-    let mut refs = EXTRA_REFS.lock();
-    if let Some(slot) = refs.iter_mut().find(|(p, _)| *p == frame.phys) {
-        slot.1 += 1;
-    } else {
-        refs.push((frame.phys, 1));
-    }
+    *EXTRA_REFS.lock().get_or_insert(frame.phys, 0) += 1;
 }
 
 /// How many owners `frame` has. 1 unless it is shared; used by tests to prove
 /// a fork aliased rather than copied, and that an exit released rather than
 /// freed.
 pub fn hugepage_refs(frame: HugeFrame) -> u32 {
-    1 + EXTRA_REFS
-        .lock()
-        .iter()
-        .find(|(p, _)| *p == frame.phys)
-        .map(|&(_, n)| n)
-        .unwrap_or(0)
+    1 + EXTRA_REFS.lock().get(&frame.phys).copied().unwrap_or(0)
 }
 
 /// Carve naturally-aligned hugepages out of `usable` regions, up to the
@@ -449,8 +433,8 @@ pub unsafe fn reserve_from_regions(
         hs.account_new(node);
         hs.max_huge_pages += 1;
         hs.free[node].push(phys);
-        if boot && !pool.boot_carved.contains(&phys) {
-            pool.boot_carved.push(phys);
+        if boot {
+            pool.boot_carved.insert(phys);
         }
     }
     excludes
@@ -790,10 +774,10 @@ pub fn free_hugepage(frame: HugeFrame) {
     // — every other path takes POOL alone, so there is one order, not two.
     {
         let mut refs = EXTRA_REFS.lock();
-        if let Some(at) = refs.iter().position(|(p, _)| *p == frame.phys) {
-            refs[at].1 -= 1;
-            if refs[at].1 == 0 {
-                refs.remove(at);
+        if let Some(extra) = refs.get_mut(&frame.phys) {
+            *extra -= 1;
+            if *extra == 0 {
+                refs.remove(&frame.phys);
             }
             return;
         }
@@ -886,6 +870,28 @@ pub fn __forget_foreign_for_test(frame: HugeFrame) -> bool {
     hs.max_huge_pages = hs.max_huge_pages.saturating_sub(1);
     true
 }
+
+/// A fork shares every private huge page of its parent, however many.
+fn smoke_hugepage_many_can_be_shared() -> narf_kernel_test::TestResult {
+    // No memory has these addresses.
+    let frames = || {
+        (0..5000u64).map(|n| HugeFrame {
+            phys: (1 << 50) + n * HugeSize::M2.bytes(),
+            size: HugeSize::M2,
+        })
+    };
+    frames().for_each(retain_hugepage);
+    frames().take(100).for_each(retain_hugepage);
+    let refs: u64 = frames().map(|frame| u64::from(hugepage_refs(frame))).sum();
+    // Each of these gives back a shared reference only.
+    frames().for_each(free_hugepage);
+    frames().take(100).for_each(free_hugepage);
+    if refs != 2 * 5000 + 100 || frames().any(|frame| hugepage_refs(frame) != 1) {
+        return narf_kernel_test::TestResult::Fail("a reference was lost");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/hugepage", smoke_hugepage_many_can_be_shared);
 
 fn smoke_hugepage_pool_can_grow_under_its_lock() -> narf_kernel_test::TestResult {
     match crate::tcb_arena::grows_under(|| POOL.lock()) {

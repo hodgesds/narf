@@ -71,7 +71,7 @@ use core::any::Any;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::controller::{Controller, ControllerState};
 use crate::FsError;
@@ -266,7 +266,7 @@ impl Controller for CpuSetController {
             live: core::sync::atomic::AtomicBool::new(false),
         });
         if let Some(parent_state) = state.parent_state() {
-            let mut children = parent_state.children.lock();
+            let mut children = lock_with_spare(|| parent_state.children.lock(), 1);
             children.retain(|child| child.strong_count() > 0);
             children.push(Arc::downgrade(&state));
         }
@@ -443,9 +443,14 @@ impl CpuSetState {
     }
 
     fn children_states(&self) -> Vec<Arc<CpuSetState>> {
-        let mut children = self.children.lock();
-        children.retain(|child| child.strong_count() > 0);
-        children.iter().filter_map(Weak::upgrade).collect()
+        self.children
+            .lock()
+            .retain(|child| child.strong_count() > 0);
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, live| live.extend(children.iter().filter_map(Weak::upgrade)),
+        )
     }
 
     /// Every level below this one, each before those below it. No lock is held
@@ -529,7 +534,7 @@ impl CpuSetState {
         self.members.lock().iter().any(|pid| {
             !children
                 .iter()
-                .any(|child| child.members.lock().contains(pid))
+                .any(|child| child.members.lock_nested(1).contains(pid))
         })
     }
 
@@ -931,15 +936,9 @@ impl ControllerState for CpuSetState {
         push_mems(pid, self.binding_mems());
     }
 
-    fn has(&self, id: u64) -> Option<bool> {
-        Some(self.members.lock().contains(&id))
-    }
-
     /// `cpuset_fork`. The masks are pushed until they are the ones of the
-    /// moment, since a write to this level or one above may come in between. This
-    /// level may be a new one, which has not heard of the task yet.
+    /// moment, since a write to this level or one above may come in between.
     fn post_fork(&self, tid: u64) {
-        self.members.lock().insert(tid);
         let now = || (self.binding_mask(), self.binding_mems());
         let mut masks = now();
         loop {

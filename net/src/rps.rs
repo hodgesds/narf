@@ -59,6 +59,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::cpumask::{CpuMask, CPU_MASK_WORDS};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::iface::{DevUid, NetIfaceSnapshot};
 
@@ -70,6 +71,7 @@ pub const NETDEV_MAX_BACKLOG: usize = 1000;
 const GOLDEN_RATIO_32: u32 = 0x61C8_8647;
 
 const EINVAL: i32 = 22;
+const ENOMEM: i32 = 12;
 const EOVERFLOW: i32 = 75;
 
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
@@ -436,9 +438,19 @@ pub fn store_rps_flow_cnt(dev: DevUid, queue: u16, buf: &str) -> Result<(), i32>
         if mask > (i32::MAX as u64 / 8 - 1) {
             return Err(EINVAL);
         }
-        Some(alloc::vec![RpsDevFlow::EMPTY; (mask + 1) as usize])
+        // `vmalloc`, whose failure is -ENOMEM.
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact((mask + 1) as usize)
+            .map_err(|_| ENOMEM)?;
+        table.resize((mask + 1) as usize, RpsDevFlow::EMPTY);
+        Some(table)
     };
-    QUEUES.lock().entry((dev, queue)).or_default().flows = table;
+    let old = core::mem::replace(
+        &mut QUEUES.lock().entry((dev, queue)).or_default().flows,
+        table,
+    );
+    drop(old);
     Ok(())
 }
 
@@ -477,18 +489,24 @@ pub fn sock_flow_entries() -> u32 {
 pub fn set_sock_flow_entries(size: i64) -> Result<(), i32> {
     // `proc_dointvec` into an unsigned int: a negative value is huge.
     let size = size as u32;
-    let mut g = SOCK_FLOW.lock();
-    let had = g.is_some();
-    if size == 0 {
-        *g = None;
-    } else {
-        if size > 1 << 29 {
-            return Err(EINVAL);
-        }
-        *g = Some(alloc::vec![RPS_NO_CPU; size.next_power_of_two() as usize].into());
+    if size > 1 << 29 {
+        return Err(EINVAL);
     }
-    let has = g.is_some();
-    drop(g);
+    // Made with the lock free: the packets that arrive wait for it.
+    let table = match size {
+        0 => None,
+        size => {
+            let entries = size.next_power_of_two() as usize;
+            let mut table = TcbVec::new();
+            table.try_reserve(entries).map_err(|_| ENOMEM)?;
+            table.resize(entries, RPS_NO_CPU);
+            Some(table)
+        }
+    };
+    let has = table.is_some();
+    let old = core::mem::replace(&mut *SOCK_FLOW.lock(), table);
+    let had = old.is_some();
+    drop(old);
     if has && !had {
         RPS_NEEDED.fetch_add(1, Ordering::AcqRel);
         RFS_NEEDED.store(true, Ordering::Release);
@@ -1019,21 +1037,28 @@ pub fn store_flow_limit_cpu_bitmap(buf: &str) -> Result<(), i32> {
     let len = FLOW_LIMIT_TABLE_LEN.load(Ordering::Relaxed);
     for (cpu, b) in BACKLOGS.iter().enumerate() {
         let want = mask.contains(cpu);
-        let mut g = b.flow_limit.lock();
-        match (g.is_some(), want) {
-            (true, false) => *g = None,
-            (false, true) => {
-                *g = Some(alloc::boxed::Box::new(SdFlowLimit {
-                    count: 0,
-                    // `ilog2(netdev_flow_limit_table_len)`.
-                    log_buckets: 31 - len.max(1).leading_zeros(),
-                    history_head: 0,
-                    history: [0; FLOW_LIMIT_HISTORY],
-                    buckets: alloc::vec![0; len as usize],
-                }))
-            }
-            _ => {}
+        if b.flow_limit.lock().is_some() == want {
+            continue;
         }
+        let mut limit = None;
+        if want {
+            let mut buckets = Vec::new();
+            buckets
+                .try_reserve_exact(len as usize)
+                .map_err(|_| ENOMEM)?;
+            buckets.resize(len as usize, 0);
+            limit = Some(alloc::boxed::Box::new(SdFlowLimit {
+                count: 0,
+                // `ilog2(netdev_flow_limit_table_len)`.
+                log_buckets: 31 - len.max(1).leading_zeros(),
+                history_head: 0,
+                history: [0; FLOW_LIMIT_HISTORY],
+                buckets,
+            }));
+        }
+        // The old one is freed behind the lock.
+        let old = core::mem::replace(&mut *b.flow_limit.lock(), limit);
+        drop(old);
     }
     Ok(())
 }
@@ -1119,7 +1144,8 @@ fn schedule_backlog(cpu: u32) {
         narf_scheduler::spawn_with_spec(backlog_task(cpu), spec);
         return;
     }
-    if let Some(w) = b.waker.lock().take() {
+    let w = b.waker.lock().take();
+    if let Some(w) = w {
         w.wake();
     }
 }
@@ -1253,7 +1279,7 @@ pub fn render_softnet_stat() -> String {
 /// Forget the RX queue state of the device `dev` (unregister).
 pub(crate) fn remove_device(dev: DevUid) {
     let mut g = QUEUES.lock();
-    let keys: Vec<(DevUid, u16)> = g.keys().copied().filter(|k| k.0 == dev).collect();
+    let keys: TcbChunks<(DevUid, u16)> = g.keys().copied().filter(|k| k.0 == dev).collect();
     for k in keys {
         if let Some(q) = g.remove(&k) {
             if q.map.is_some() {

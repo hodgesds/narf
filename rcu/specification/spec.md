@@ -270,6 +270,10 @@ Optional third variant where:
   pointer into before dereferencing.
 - Writers scan all hazard slots; an object is reclaimable only when
   no slot names it.
+- The slots are read while the lock of the list of retired objects is held, and
+  what no slot names is dropped after it is released, sixteen at a time: a
+  destructor may retire something itself. The holder has interrupts masked and is
+  not preempted.
 - Bounded memory footprint regardless of grace-period length; higher
   read-side cost than epoch or QSBR.
 - Target use case: long-lived reads across many pointers (e.g.

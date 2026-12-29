@@ -1849,7 +1849,7 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         crate::sysfs::refresh_block_devices();
         let replacement = canonical.get_child("smoke-refresh0").unwrap();
         if Arc::ptr_eq(&first, &replacement)
-            || first.attr_show("size").as_deref() != Some("0\n")
+            || first.attr_show_result("size") != Err(crate::FsError::NoDevice)
             || replacement.attr_show("size").as_deref() != Some("16\n")
             || replacement
                 .get_child("queue")
@@ -2041,7 +2041,7 @@ fn smoke_sysfs_device_mapper_lifecycle() -> TestResult {
         if crate::device_mapper::__dispatch_for_test(4, &mut request(RENAMED)).is_err()
             || canonical.get_child("dm-250").is_some()
             || devnums.get_symlink("253:250").is_some()
-            || dm.attr_show("name").as_deref() != Some("")
+            || dm.attr_show_result("name") != Err(crate::FsError::NoDevice)
         {
             return TestResult::Fail("DM_REMOVE left a live sysfs projection");
         }
@@ -4082,13 +4082,14 @@ fn smoke_sysfs_net_adjacency_links() -> TestResult {
         ]
     }
 
-    fn links(name: &str) -> Vec<(String, String)> {
+    fn links(name: &str) -> narf_lib::tcb_map::TcbChunks<(String, String)> {
         let link = |link: &str, to: &str| (link.to_string(), to.to_string());
-        match name {
+        let links = match name {
             _ if !LINKED.load(Ordering::Relaxed) => Vec::new(),
             "adj0" => alloc::vec![link("master", "adjbond"), link("upper_adjbond", "adjbond")],
             _ => alloc::vec![link("lower_adj0", "adj0")],
-        }
+        };
+        links.into_iter().collect()
     }
 
     LINKED.store(false, Ordering::Relaxed);

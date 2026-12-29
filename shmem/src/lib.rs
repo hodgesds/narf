@@ -410,9 +410,24 @@ impl Iterator for SgIter {
 /// Snapshot of the per-page phys list, for the syscall handler
 /// that installs the user-VA mapping.
 pub fn frames_of(handle: u64) -> Option<Vec<PhysAddr>> {
-    let g = REGISTRY.lock();
+    let entry = |registry: &Option<Registry>| {
+        let entries = &registry.as_ref()?.entries;
+        entries
+            .get(&handle)
+            .filter(|e| !e.removed)
+            .map(|e| e.frames.len())
+    };
+    let mut pages = Vec::new();
+    // Room for as many pages as the region has, made with the lock free.
+    let g = narf_lib::sync::lock_with_room(
+        || REGISTRY.lock(),
+        &mut pages,
+        |registry| entry(registry).unwrap_or(0),
+    );
     let e = g.as_ref()?.entries.get(&handle).filter(|e| !e.removed)?;
-    Some(e.frames.iter().copied().map(PhysAddr::new).collect())
+    pages.extend(e.frames.iter().copied().map(PhysAddr::new));
+    drop(g);
+    Some(pages)
 }
 
 /// Total length (page-rounded) of the region.
@@ -550,7 +565,8 @@ pub fn __reset_for_test() {
             .collect()
     };
     for shard in &ANONYMOUS_PAGES {
-        if let Some(refs) = core::mem::take(&mut *shard.refs.lock()) {
+        let refs = core::mem::take(&mut *shard.refs.lock());
+        if let Some(refs) = refs {
             frames.extend(refs.into_keys());
         }
     }
@@ -789,7 +805,7 @@ fn vt_replace_frame(old_phys: u64, new_phys: u64) -> bool {
             .as_ref()
             .is_some_and(|refs| refs.contains_key(&old_phys))
         {
-            let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock();
+            let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock_nested(1);
             let count = old_guard
                 .as_mut()
                 .and_then(|refs| refs.remove(&old_phys))
@@ -805,7 +821,7 @@ fn vt_replace_frame(old_phys: u64, new_phys: u64) -> bool {
         }
     } else {
         let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock();
-        let mut old_guard = ANONYMOUS_PAGES[old_shard].refs.lock();
+        let mut old_guard = ANONYMOUS_PAGES[old_shard].refs.lock_nested(1);
         if let Some(count) = old_guard.as_mut().and_then(|refs| refs.remove(&old_phys)) {
             assert!(
                 new_guard

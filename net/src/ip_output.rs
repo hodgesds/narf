@@ -417,7 +417,8 @@ static IP_IDENTS_INIT: Once = Once::new();
 static IP_ID_KEY: OnceKey = OnceKey::new();
 
 fn ip_idents_init() {
-    IP_IDENTS_INIT.call_once(|| {
+    // An interrupt may send the first datagram while another path seeds.
+    IP_IDENTS_INIT.call_once_irqsafe(|| {
         // Seed the atomic table in bounded batches: this can run on an
         // RX-driven send path, where an 8 KiB temporary consumes the IRQ stack.
         const BATCH_IDS: usize = 64;
@@ -435,9 +436,9 @@ fn ip_idents_init() {
     });
 }
 
-/// `jiffies` at HZ=1000.
+/// The low half of `jiffies`.
 fn jiffies() -> u32 {
-    (narf_scheduler::narf_time::monotonic_ns() / 1_000_000) as u32
+    narf_scheduler::narf_time::timer::jiffies() as u32
 }
 
 /// `ip_idents_reserve(hash, segs)`: reserve `segs` consecutive IDs from the

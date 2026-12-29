@@ -535,7 +535,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         }
         _ => String::from("pwm-lpss-unknown"),
     };
-    let dev = Arc::new(LpssPwm::new(name.clone(), mmio, info));
+    let dev =
+        narf_lib::sync::with_shared_alloc(|| Arc::new(LpssPwm::new(name.clone(), mmio, info)));
     PROBED.lock().push(Arc::clone(&dev));
     // Register under the function's own DT node phandle when the
     // boot tree describes one, so DT consumers can resolve it; a
@@ -599,7 +600,7 @@ mod tests {
         let phys = narf_memory::PhysAddr::new(raw.as_ptr() as u64);
         let mmio = MmioRegion {
             phys,
-            virt: phys.raw(),
+            virt: raw.as_ptr() as u64,
             len: raw.len() as u64,
             kind: narf_bus::BarKind::Mmio32 {
                 prefetchable: false,

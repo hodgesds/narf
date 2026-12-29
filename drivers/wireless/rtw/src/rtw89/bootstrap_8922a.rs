@@ -329,15 +329,8 @@ impl Supervisor {
             narf_bus::dma::configure_masked(&self.device, super::tx_8922a::BUFFER_DMA_MASK)
                 .map_err(|_| Error::Memory)?;
         let storage = storage(&dma_device)?;
-        let factory = runtime
-            .factory
-            .as_ref()
-            .ok_or(Error::Identity)?
-            .factory
-            .clone();
-        let mut base =
-            Box::new(prepared_8922a::Prepared8922a::new(factory, cv).map_err(|_| Error::Memory)?);
-        base.record_chip_ver(chip_version);
+        let factory = &runtime.factory.as_ref().ok_or(Error::Identity)?.factory;
+        let base = prepare_base(factory, chip_version)?;
         let original = runtime.cold.take().ok_or(Error::Identity)?;
         // SAFETY: every ring/RX mapping is moved here exactly once; there is no
         // Rtw89Device storage alias, producer, IRQ or externally droppable copy.
@@ -368,19 +361,8 @@ impl Supervisor {
         // and no calibration qualification or emission authority is created.
         let assets = super::radio_assets::Assets::from_prepared_be(normal.firmware(), chip_version)
             .map_err(Error::Assets)?;
-        let tables = Box::new(
-            super::radio_be::Tables::from_assets(
-                &assets,
-                runtime
-                    .factory
-                    .as_ref()
-                    .ok_or(Error::Identity)?
-                    .factory
-                    .rfe_type,
-                cv,
-            )
-            .map_err(Error::Radio)?,
-        );
+        let factory = &runtime.factory.as_ref().ok_or(Error::Identity)?.factory;
+        let tables = select_tables(&assets, factory.rfe_type, cv)?;
         runtime.radio_assets = Some(assets);
         runtime.radio_tables = Some(tables);
         let features =
@@ -439,6 +421,29 @@ impl Supervisor {
         );
         Ok(())
     }
+}
+// The device state and the radio tables are large values until they are in
+// their boxes: each is made in a frame of its own, not in start_closed's.
+#[inline(never)]
+fn prepare_base(
+    factory: &efuse_be::BeFactory,
+    chip: super::mac_pre_init_8922a::HalChipVer,
+) -> Result<Box<prepared_8922a::Prepared8922a>, Error> {
+    let mut base = Box::new(
+        prepared_8922a::Prepared8922a::new(factory.clone(), chip.cv).map_err(|_| Error::Memory)?,
+    );
+    base.record_chip_ver(chip);
+    Ok(base)
+}
+#[inline(never)]
+fn select_tables(
+    assets: &super::radio_assets::Assets,
+    rfe_type: u8,
+    cv: u8,
+) -> Result<Box<super::radio_be::Tables>, Error> {
+    super::radio_be::Tables::from_assets(assets, rfe_type, cv)
+        .map(Box::new)
+        .map_err(Error::Radio)
 }
 // Keep the large signed-image and plan-construction return values out of
 // start_closed's frame. Only the final heap-retained plans cross this

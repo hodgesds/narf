@@ -92,7 +92,7 @@ Drivers build debugfs entries with the entry tree: `debugfs::DebugDir`
 (`root()`, `create_dir(name)` — `debugfs_create_dir`, `AlreadyExists` when
 taken; `dir(name)` — the shared get-or-create form several owners use for
 one directory; `child`, `names`, `remove(name)` —
-`debugfs_lookup_and_remove`, recursive; `create_symlink(name, target)`;
+`debugfs_lookup_and_remove`, recursive, waits for running callbacks; `create_symlink(name, target)`;
 `mount(name, Arc<dyn DirOps>)` for a hand-written subtree) and
 `create_file(name, debugfs::DebugFile)` / `ensure_file(name, make)`, where
 `DebugFile::show(mode, fn(&mut String))` and `show_async` are
@@ -599,18 +599,26 @@ idempotent; `unregister_provider` removes the family from every devtmpfs view.
 Callbacks run outside the provider lock. Builtin nodes have one descriptor
 for type, construction and visibility; `iter` and `enumerate` expose the same
 live entries, with duplicate names suppressed. Static names precede providers,
-then the block registry, then udev-created runtime nodes. Existing USB serial,
+then the block registry. Existing USB serial,
 video and RFCOMM installation wrappers adapt to this provider API.
 
-The existing `/dev/disk/by-*` and `/dev/input/by-*` writable symlink
-overlays support same-directory atomic rename, including replacement of an
-alias, so udev can publish a staged symlink. An overlay takes precedence over
-a generated alias of the same name and enumeration lists that name once. A
+What drivers and tables answer is a view, which programs see through a
+`devfs::DynamicDirectory` (`devfs/tree.rs`), one for each directory. It has what
+programs made there, and the names of the view's nodes that are gone. As in a
+tmpfs, any name can be given, replaced, exchanged or removed, and any directory
+takes any node. A name that a program gave comes before one of the view, except
+that a device number that a program registers at the name of its device opens the
+device. A device under another name finds its driver by its first one; when
+the driver has it no more, the node stays and an open is `ENXIO`. A directory of a
+view that is renamed takes along the nodes it has at that moment and shows no view
+any more. `sysfs::kobject_emit_uevent` tells devtmpfs of each device that is added
+or removed (`devtmpfs_create_node`, `devtmpfs_delete_node`): the device gets its
+own name back, and the directories on the way are made if they are gone, but
+nothing that a program put there is replaced. udev publishes an alias as a symlink
+that it renames over the generated one. A
 generated `by-label`, `by-uuid` or `by-partuuid` alias that several disks carry
 names a built-in one before a removable one, as `root=` does.
-Protected static root paths cannot be replaced: renaming a staged symlink to
-a static symlink with the same destination only consumes the staged entry,
-preserving the static inode and target. `/dev/rtc0` ownership and permissions
+`/dev/rtc0` ownership and permissions
 persist across lookups so authorized udev metadata updates survive closing
 the original fd; device identity and RTC operations remain fixed.
 `rtc_class` ports the Linux RTC class core behind `/dev/rtc0`: exclusive
@@ -645,6 +653,32 @@ callback. `populate_all()` snapshots callbacks and invokes them without its
 lock. Providers support explicit refresh after probes and use the existing
 kobject/class registration API. Every sysfs mount shares that live graph;
 mounting a new view never repopulates it or emits device ADD events.
+
+A kobject, its notification state and the box of every callback are shared
+memory, whichever protection domain publishes them, and so is a uevent on its
+way to a socket. What a callback captured stays in the memory of its publisher:
+a text attribute's `show` and `store`, a binary attribute's `read`, `write` and
+`mmap`, a `firmware_attributes` device's pair and a `DebugFile`'s callbacks
+record the domain that publishes them (`published.rs`), run in it for whoever
+opens the file, and are dropped in it. The text of a `show` reaches the reader
+as a shared copy; an asynchronous debugfs `show` is polled in that domain. A
+debugfs refresh hook runs in the domain that set it. What the kernel itself
+publishes (FRAME, or the kernel side of a system call) runs as its caller. A
+callback that needs a further domain enters it itself.
+
+`sysfs::kobject_remove_attr`, `Kobject::remove_child` (which removes everything
+below the directory too) and `DebugDir::remove` and `clear` let no callback of the
+files begin any more, and wait until those that run are over
+(`narf_scheduler::callback_gate`, Linux `kernfs_drain` and `debugfs_remove`). After
+that the driver may let go of what they work on. An open file of a removed sysfs
+file answers `NoDevice`, one of debugfs `Io`, and mappings of a removed binary file
+are taken from the programs that have them. A callback that removes its own file is
+not waited for. Where the caller may not sleep or has a lock nobody waits, and what
+a callback captured lives until its last run is over; who removes directories under
+a publication lock makes a `sysfs::SettleRemovals` before it takes the lock, which
+waits after that is released. The variables of a device's `uevent` file still go
+into an event that its owner sends after the removal.
+
 `sysfs::class_device_unregister(class, name)` removes a class device's
 `/sys/class/<class>/<name>` entry (directory or link placement) at driver
 teardown, returning whether an entry was removed; a second call is a
@@ -1151,7 +1185,8 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   both sides of the swap so a reader sampling across it retries. The move
   returns `None` when nothing was cached for the old name (a cold dcache);
   a negative dentry for the old name is left alone, since the name is still
-  absent. Cross-directory renames and `RENAME_EXCHANGE` keep the unhash +
+  absent, or the name of a whiteout that no lookup has met. Cross-directory
+  renames and `RENAME_EXCHANGE` keep the unhash +
   republish path: the moved dentry's parent pointer cannot be re-pointed
   at the `DirOps` layer, where the new parent dentry is not in hand. The
   in-memory filesystems (memfs, tmpfs, ramfs — one shared `MemDir`
@@ -1165,7 +1200,11 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the superblock's `rename_lock`. Moving a directory below itself is
   `InvalidPath` (EINVAL), replacing one that holds the source `Busy`
   (ENOTEMPTY). A `MemDir` that was removed or replaced takes no more names
-  (`NotFound`, Linux `S_DEAD`).
+  (`NotFound`, Linux `S_DEAD`). Whoever holds the names of two directories took
+  them from above to below: `rmdir` and a rename that replaces a directory lock
+  the parent and then the child, and a rename between two directories, only
+  with `rename_lock` held, the one above the other first, else by address, and
+  the replaced one last (`MemDir::lock_rename`).
 - Path resolution first attempts an RCU dentry walk. Hash buckets are immutable
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
@@ -1335,9 +1374,11 @@ pub trait FileOps {
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
+    fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<MmapObject, FsError>>; // default None
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
+    fn mmap_fault_policy(&self) -> MmapFaultPolicy; // default { around: 1, kill: true }
     fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
     /// Linux `mapping_map_writable`: a writable shared mapping is counted
     /// while what this returns is held, or refused.
@@ -1444,6 +1485,10 @@ pub trait RemoteMm: Send + Sync + Debug {
 
 pub trait MmapLifetime: Any + Send + Sync {} // blanket impl; providers downcast
 
+pub struct MmapObject { pub file: Arc<dyn FileOps>, pub memory_type: MemoryType,
+                        pub vm_flags: MmapVmFlags }
+pub struct MmapFaultPolicy { pub around: u64, pub kill: bool }
+
 pub mod mmap_relocation {
     pub type RelocationHook = fn(&[u64], &[u64], fn(u64) -> usize,
                                  &mut dyn FnMut() -> Result<(), FsError>)
@@ -1457,6 +1502,9 @@ pub mod mmap_relocation {
     pub fn install_alias_hooks(retain: fn(u64) -> bool, release: fn(u64) -> bool);
     pub fn retain_alias(phys: u64) -> bool;   // false: not a device alias
     pub fn release_alias(phys: u64) -> bool;
+    pub fn install_unmap(hook: fn(usize));                // VM owner (userspace)
+    pub fn replace_unmap(hook: Option<fn(usize)>) -> Option<fn(usize)>; // tests
+    pub fn unmap(identity: usize);            // FileOps::mmap_backing_identity
 }
 
 pub mod dma_buf {
@@ -1792,10 +1840,25 @@ kernel buffer). Cross-entry points that can touch allocations an
 ioctl retained — read/write, poll/readiness, mmap
 validate/backing/fault, flush/fsync, release — enter the same
 instance domain at the implementation entry (`enter_instance` /
-`scope_future`); a FRAME file's retained state is shared-heap and
-FRAME-reachable from every scope. The census in
+`scope_future`). On a stackful task, as every system call is, the
+scope may span a sleep: the domain goes with the task. Elsewhere it
+pins the CPU. A FRAME file's retained state is shared-heap and
+FRAME-reachable from every scope. What the caller keeps leaves the
+domain as shared memory: the file (`shared_file`), a mapping's frame
+list and owner (`shared_mmap_backing`, `shared_lifetime`, and
+`driver_lifetime` for the owner in `mmap_published`), and a returned
+buffer (`shared_vec`, an error and no panic when there is no memory).
+What the file keeps goes into one `InstanceOwned`, which is dropped in
+the instance domain. A `Drop` body cannot do that: the fields of a file
+are dropped after it, when its scope has ended. The census in
 `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
 `filesystem/src/ioctl_domain.rs`.
+What a file of the block family (`DRIVER_1`: disks, loop, zram, nbd,
+device-mapper, sg, NVMe, MTD) allocates in its instance scope is shared memory:
+an ioctl there leaves behind a disk, a partition, a mapping table or a request,
+which filesystems, swap, the block workers and sysfs use in domains of their
+own. The rights are the instance's all the same, and key material takes itself
+out (`narf_memory::OwnAllocScope`). Every other instance keeps its own memory.
 `caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
 request that names a descriptor and arrives without an `IoctlContext`, such as
 a netlink message: the calling process's table, `BadFd` for a descriptor that is
@@ -1893,6 +1956,28 @@ carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the
 syscall layer keeps for it as `advice` (`VM_SEQ_READ`, `VM_RAND_READ`,
 `VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints among the
 other `VmFlags` in the order of their Linux bits.
+`mmap_object` is for a `MAP_SHARED` mapping whose driver sets a
+`vm_ops->fault`: the pages of the object come with the faults and can be taken
+back. The syscall layer asks it before `mmap_shared_backing`; an error is the
+`mmap`'s, and `None` (the default) leaves the mapping to the frames that are
+there now. The mapping holds `MmapObject::file`, in which the object lies at the
+offsets of the mapped file. Its `mmap_fault_async` names a frame for each fault,
+with one alias of it counted already, as `retain_alias` would, and its `stat`
+size bounds the object. `memory_type` and `vm_flags` hold for the whole mapping;
+`no_split` is not supported there. `mmap_fault_policy` says how many pages a
+fault brings in (the aligned window around it, a power of two, of which each page
+that can not be had is left out), and whether the kernel may kill a process for
+the memory of one (`kill: false`: `OutOfMemory` waits for a reclaim cycle without
+that authority and the fault is tried again; every other error is SIGBUS).
+Overlay and idmapped files forward both.
+`mmap_relocation::unmap(identity)` is `unmap_mapping_range` over the object whose
+`mmap_backing_identity` is `identity`: the pages go from every process, and each
+is given back with `release_alias` after the TLB flush. The mappings stay, and the
+next access faults. A page that a fault has in hand, or that a fork copies, can
+be mapped after the call has passed: a provider refuses new faults first, frees
+nothing while its count of the aliases is not zero, and calls again. It is
+called with no spinlock held; reclaim calls it in its `MemallocScope`, whose
+reserve serves the list of address spaces.
 `mmap_published` runs once per successful device mapping, after its PTEs and
 owner are materialized and while that address space's shared-mapping
 transaction is held; a provider may treat its lifetime token as revocable only
@@ -1974,9 +2059,8 @@ character or block dev_t remains stat-able and available to `O_PATH`, but an
 ordinary open returns `ENXIO`; it never exposes fabricated EOF or
 write-discard I/O. This covers
 udev coldplug nodes, `/dev/{char,block}/MAJOR:MINOR`, and journald's
-`/dev/log -> /run/systemd/journal/dev-log`; static device aliases retain
-precedence over dynamic names and absent optional hardware nodes are not
-advertised by readdir. Static aliases include `/dev/fd -> /proc/self/fd` and
+`/dev/log -> /run/systemd/journal/dev-log`. Absent optional hardware nodes are
+not advertised by readdir. Static aliases include `/dev/fd -> /proc/self/fd` and
 `/dev/{stdin,stdout,stderr}` to the corresponding proc-fd entries. They are
 ordinary devtmpfs symlinks; their targets may cross from devtmpfs to procfs,
 so the VFS-level resolver, rather than a filesystem-local walk, owns the
@@ -2198,8 +2282,8 @@ allowed-node table on attach and on a write at the task's level or above it.
 Both masks reach the leader and the other threads of a process alike, by their
 Linux ids (`install_process_task_resolver`). A new thread or process is placed
 before its ids are published, so `cgroupfs::post_fork(tid)` gives it the
-masks of its cgroup before it first runs (`cpuset_fork`), and the `cpu` settings
-if `cgroup.subtree_control` was written or the task was moved during the fork.
+masks of its cgroup before it first runs (`cpuset_fork`). The `cpu` settings are
+kept by id, and it has them from its placement on.
 The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
@@ -2253,7 +2337,7 @@ children have (`ControllerState::on_enable`), and one that is turned off leaves
 them to the levels above, whose limits hold on (`on_disable`). One change of the
 hierarchy goes on at a time, as under Linux's `cgroup_mutex`: `mkdir`, `rmdir`,
 and the writes to the `cgroup.*`, `cpu.*` and `cpuset.*` files. Forks and exits
-do not wait for it.
+do not wait for it, but for the lock described below, which is taken after it.
 Cgroup-namespace paths are relative to the namespace root and use `..` components
 for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
@@ -2264,9 +2348,25 @@ thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
 `EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
-removes per-thread membership and controller charges. General migration of an
-existing process's complete thread group and automatic threaded-subtree type
-propagation are not yet provided.
+removes per-thread membership and controller charges, and
+`thread_becomes_leader(tid, pid)` puts a process where the thread is that runs
+its new program (`de_thread`). Automatic threaded-subtree type propagation is not
+yet provided.
+
+A process is moved with all its threads (`cgroup_threadgroup_rwsem`,
+`cgroupfs/threadgroup.rs`). A thread or process enters its first cgroup, leaves
+its last one or takes the leader's place under the shared side of one lock; a
+write to `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control` or
+`cgroup.freeze` takes effect under the side that is held alone. A thread that is
+being made is either moved with its process or starts where the process went, and
+each level of a controller hears once of a task that comes and once of one that
+goes, whatever else happens to the hierarchy. The lock
+does not sleep and is not taken in an interrupt, a page fault or a signal's
+delivery. Permissions are asked before it is taken, and again if the task has
+been moved since. `post_fork` binds a new task to the CPUs, the memory nodes and
+the freezer of its cgroup under the same lock. `install_exiting_hook` tells which
+processes and threads have exited and are not reaped: a write that names one
+succeeds and moves nothing.
 
 Moving a task needs write permission on the `cgroup.procs` of the common
 ancestor of the two cgroups, else `EACCES` (`cgroup_procs_write_permission`).
@@ -2302,8 +2402,8 @@ opened inside a cgroup namespace gets `EPERM` for a write to any of its namespac
 root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
-`memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
-`memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
+`memory_recursiveprot` are recorded and shown only (no move waits for a grace
+period; `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
 A new cgroup's directory and interface files belong to who made it
@@ -2431,7 +2531,12 @@ bandwidth coordinates exist. Writing `nodeN` selects manual mode.
 linker-retained GNU build-ID note for the running NARF kernel. Linux perf
 uses this note to identify kernel samples in persisted `perf.data`.
 `/proc/buddyinfo` reports live per-order free-block counts, while
-`/proc/zoneinfo` uses stable per-node managed totals and live NUMA events.
+`/proc/zoneinfo` has the zones `DMA32` and `Normal` of each node with their
+managed totals, free pages and shares of the watermarks, and live NUMA events.
+The page-cache counters (`nr_file_pages`, `nr_dirty`, `nr_writeback`,
+`nr_mapped`) are kept for each node there, in `nodeN/vmstat` and in
+`nodeN/meminfo`. The page cache has one CLOCK ring for each node, and reclaim
+for a node takes the pages that lie on it alone.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 
@@ -2967,6 +3072,15 @@ shared (a member of a peer group), slave (it receives from a master group),
 both, private, or unbindable; a clone of it is what `clone_mnt` gives a copy.
 `change_propagation_at(path, type, recursive)` is `do_change_type`, `false`
 where nothing is mounted. `share_group(from, to)` is `do_set_group`.
+
+What attaches, moves, detaches or copies mounts, or changes their propagation,
+holds one lock for all mount tables (`propagation::topology`, Linux
+`namespace_sem`) and then that of a table, and mountinfo that of its table. Both
+sleep, so their callers may not hold a spinlock: a namespace can have
+`fs.mount-max` mounts, 100000 by default, and the work lists are as long.
+Everything else (path resolution, a walk's mount crossings, `flags_at`, `list`)
+reads the routing snapshot, which each of those changes publishes once, and
+waits for nobody.
 
 - Attaching a tree on a shared mount makes each of its mounts shared and puts
   a copy at the same place in every mount that receives from that one: a peer
@@ -4291,6 +4405,20 @@ suppresses subsequent `FUSE_SYNCFS` requests, matching Linux.
 between two directories of one filesystem. FUSE translates the target
 directory inode into `fuse_rename_in.newdir` / the `FUSE_LINK` request
 node and uses `FUSE_RENAME2` when Linux `RENAME_*` flags are present.
+`DirOps::rename_whiteout` is `rename_to` with `RENAME_WHITEOUT`: the old name
+becomes the character device 0/0 with mode 0, owned by the user and group that
+the caller passes, in the same step as the move. memfs, devtmpfs, ext3/ext4 and
+btrfs make it; FUSE asks its server for it (`FUSE_RENAME2`). An overlay refuses the
+flag, as Linux does, and so does every filesystem that keeps the default.
+`RENAME_EXCHANGE` is a flag of `rename_to`, which `DirOps::supports_exchange`
+announces: memfs, devtmpfs, ext3/ext4, btrfs, exfat, minix, FUSE, and an overlay
+whose upper has it.
+
+devtmpfs renames as `shmem_rename2` does, within a directory and between two, the
+nodes of programs and of the kernel. `DirOps::devtmpfs_dir` gives a rename the
+other directory. One spinlock comes before the locks of two directories, so their
+order does not matter, and a directory knows its parent, so none goes below
+itself. What the drivers have at the two names is asked before the locks.
 Operations spanning distinct connections or mounts report `EXDEV`.
 
 `FileOps` and `DirOps` expose set/get/list/remove extended-attribute
@@ -4436,6 +4564,11 @@ exporter's `FileOps::inode_attrs` returns such an inode.
 `dma_buf_ops.vmap`: `DmaBufVmap::write(offset, data)` stores into the buffer,
 wherever its exporter keeps it, until the mapping is dropped. The default,
 `None`, is for an exporter whose buffer is the RAM that `mmap_backing` returns.
+The importer is another driver, in another domain. An exporter with an instance
+domain passes the future through `ioctl_domain::scope_vmap(domain, future)`: the
+mapping it gives out has a shared header, and each `write` and the drop enter
+the exporter's domain. Data in the importer's own memory is copied through a
+shared buffer of at most 16 KiB on the way.
 
 An exporter owns one `DmaBufObject` per underlying buffer, shared by every fd
 and handle naming that buffer, and forwards `FileOps::ioctl_user` to
@@ -5091,7 +5224,9 @@ link target plus live offset, status flags, mount ID, and inode identity, so
 carries the open file itself (`ProcFdSnapshot::file`), and `fdinfo/<fd>` ends
 with whatever that file's `FileOps::show_fdinfo` writes — Linux's
 `file_operations::show_fdinfo`, which DRM device files use for the
-`drm-*` usage keys. The default writes nothing.
+`drm-*` usage keys. The default writes nothing. A file with an instance domain
+uses `ioctl_domain::scope_fdinfo(domain, out, show)`: `show` writes its lines in
+that domain, and the reader's text grows in shared memory.
 `procfs::current_process_id()` and `procfs::process_comm(pid)` expose the
 caller's process id and a process's name to drivers through the same hooks
 procfs reads them with.
@@ -5187,6 +5322,8 @@ derive protocol in-use, TIME-WAIT, and allocation counts from the same
 namespace-scoped socket snapshots as the protocol tables. The `mem` fields are the
 pages of a protocol in all namespaces, and `orphan` its closed connections
 (`narf_net::sk_mem`, `narf_net::tcp::mem`).
+The `Tcp` line of `/proc/net/snmp` has the counters of the namespace
+(`narf_lib::sysctl::tcp_mib`, `narf_net::tcp::snmp`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
 does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavailable
@@ -5484,7 +5621,8 @@ coverage are recorded in
 
 `procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
 device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
+(`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
+`net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
 `net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
 network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
