@@ -59,10 +59,10 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use core::any::Any;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::IoDir;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -148,9 +148,12 @@ impl Controller for IoController {
         "io"
     }
 
-    fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
+    fn new_state(
+        &self,
+        _parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
         install_hook_once();
-        Arc::new(IoState {
+        TcbArc::new(IoState {
             weight: IrqSafeSpinLock::new(DEFAULT_WEIGHT),
             stats: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
             limits: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),

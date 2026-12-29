@@ -2248,7 +2248,7 @@ fn native_hda_pm_runtime_ops_and_pci_wrapper() -> TestResult {
     });
     let pci = narf_power::runtime_pm_pci::PciRuntimePm::new(
         io.clone(),
-        Some(Arc::new(HdaRuntimePm { dev: dev.clone() })),
+        Some(TcbArc::new(HdaRuntimePm { dev: dev.clone() })),
         None,
     );
     if narf_scheduler::block_on_spin(pci.runtime_suspend()).is_err()

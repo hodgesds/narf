@@ -86,6 +86,7 @@ mod imp {
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, InodeAttrs, Mode, Stat};
     use narf_lib::errno::{EINVAL, ENOMEM};
     use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+    use narf_lib::tcb_arena::TcbArc;
     use narf_memory::frame::PhysFrame;
     use narf_memory::{alloc_frame, free_frame, AddressSpace, PhysAddr};
     use narf_scheduler::narf_time::hrtimer::{clock_now, ClockId};

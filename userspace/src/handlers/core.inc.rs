@@ -23422,7 +23422,7 @@ impl narf_filesystem::cgroupfs::Credential for CgroupCred {
 /// `current_cred()` for a cgroup file that is opened or a clone into a cgroup.
 #[cfg(feature = "cgroup")]
 fn cgroup_current_cred() -> TcbArc<dyn narf_filesystem::cgroupfs::Credential> {
-    Arc::new(CgroupCred(crate::cred::snapshot(current_task_id())))
+    TcbArc::new(CgroupCred(crate::cred::snapshot(current_task_id())))
 }
 
 /// Calling task's fsuid in the host inode-id space, without materialising the

@@ -19,7 +19,6 @@
 
 #![allow(dead_code)]
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::os::{narf_drivers_hwmon, narf_lib};

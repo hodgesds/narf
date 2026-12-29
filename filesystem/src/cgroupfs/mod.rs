@@ -237,7 +237,7 @@ pub struct Cgroup {
     enabled: IrqSafeSpinLock<TcbSet<&'static str>>,
     /// Per-controller state active on *this* cgroup (its name is in the
     /// parent's `enabled` set). Keyed by controller name.
-    ctrl_state: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn ControllerState>>>,
+    ctrl_state: IrqSafeSpinLock<TcbMap<&'static str, TcbArc<dyn ControllerState>>>,
     /// `cgroup.max.depth` / `cgroup.max.descendants` (`None` = "max").
     max_depth: IrqSafeSpinLock<Option<u64>>,
     max_descendants: IrqSafeSpinLock<Option<u64>>,
@@ -337,6 +337,17 @@ impl core::fmt::Debug for Cgroup {
 fn drop_parents<T>(first: Option<Arc<T>>, mut parent: impl FnMut(&mut T) -> Option<Arc<T>>) {
     let mut next = first;
     while let Some(mut last) = next.and_then(Arc::into_inner) {
+        next = parent(&mut last);
+    }
+}
+
+/// [`drop_parents`] for arena-held parents (controller states).
+pub(super) fn drop_parents_tcb<T>(
+    first: Option<TcbArc<T>>,
+    mut parent: impl FnMut(&mut T) -> Option<TcbArc<T>>,
+) {
+    let mut next = first;
+    while let Some(mut last) = next.and_then(TcbArc::into_inner) {
         next = parent(&mut last);
     }
 }
@@ -1021,7 +1032,7 @@ fn move_from_where_it_is<T>(
 /// drop while one is locked must not recursively enter that walk.
 fn mutate_ctrl_state<R>(
     cg: &Cgroup,
-    f: impl FnOnce(&mut TcbMap<&'static str, Arc<dyn ControllerState>>) -> R,
+    f: impl FnOnce(&mut TcbMap<&'static str, TcbArc<dyn ControllerState>>) -> R,
 ) -> R {
     let mut states = cg.ctrl_state.lock();
     #[cfg(feature = "cgroup-memory")]
@@ -1031,7 +1042,7 @@ fn mutate_ctrl_state<R>(
 
 /// Clone the small controller-state set under its lock, then release the lock
 /// before invoking controller callbacks or allocating caller-owned output.
-fn snapshot_ctrl_states(cg: &Cgroup) -> Vec<(&'static str, Arc<dyn ControllerState>)> {
+fn snapshot_ctrl_states(cg: &Cgroup) -> Vec<(&'static str, TcbArc<dyn ControllerState>)> {
     let states = cg.ctrl_state.lock();
     #[cfg(feature = "cgroup-memory")]
     let _charge_bypass = memory::bypass_charge();
@@ -1045,7 +1056,7 @@ fn snapshot_ctrl_states(cg: &Cgroup) -> Vec<(&'static str, Arc<dyn ControllerSta
 /// may allocate, and allocator charging walks this same map, so every caller
 /// must invoke the returned state only after this helper has released the
 /// lock.
-fn snapshot_ctrl_state(cg: &Cgroup, name: &'static str) -> Option<Arc<dyn ControllerState>> {
+fn snapshot_ctrl_state(cg: &Cgroup, name: &'static str) -> Option<TcbArc<dyn ControllerState>> {
     cg.ctrl_state.lock().get(name).cloned()
 }
 
@@ -1053,10 +1064,10 @@ fn snapshot_ctrl_state(cg: &Cgroup, name: &'static str) -> Option<Arc<dyn Contro
 /// cgroup below it: the processes a memory-cgroup OOM may choose from.
 /// `None` when no live cgroup carries `state` (it has gone offline).
 #[cfg(feature = "cgroup-memory")]
-pub(super) fn memcg_member_pids(state: &Arc<dyn ControllerState>) -> Option<Vec<u64>> {
+pub(super) fn memcg_member_pids(state: &TcbArc<dyn ControllerState>) -> Option<Vec<u64>> {
     let root = root();
     let carries = |cg: &Arc<Cgroup>| {
-        snapshot_ctrl_state(cg, "memory").is_some_and(|s| Arc::ptr_eq(&s, state))
+        snapshot_ctrl_state(cg, "memory").is_some_and(|s| TcbArc::ptr_eq(&s, state))
     };
     let cg = if carries(&root) {
         root
@@ -1222,7 +1233,7 @@ fn caller_pid() -> Option<u64> {
 /// allocator charging pages, the block layer attributing I/O — rather
 /// than by membership. The callee downcasts via
 /// [`ControllerState::as_any`].
-pub fn with_chain_states<F: FnMut(&Arc<dyn ControllerState>)>(
+pub fn with_chain_states<F: FnMut(&TcbArc<dyn ControllerState>)>(
     pid: u64,
     name: &'static str,
     mut f: F,
@@ -1243,7 +1254,7 @@ pub fn with_chain_states<F: FnMut(&Arc<dyn ControllerState>)>(
 /// lookups, `Arc` clones, parent traversal, and state downcasts do not allocate;
 /// callers must keep `f` allocation-free as well.
 #[cfg(feature = "cgroup-memory")]
-pub(super) fn with_existing_chain_states<F: FnMut(&Arc<dyn ControllerState>)>(
+pub(super) fn with_existing_chain_states<F: FnMut(&TcbArc<dyn ControllerState>)>(
     pid: u64,
     name: &'static str,
     mut f: F,
@@ -1507,7 +1518,7 @@ pub struct Fork {
     /// The cgroup it was to start in before that one was killed.
     killed: bool,
     /// The states that have counted the child and that it has not joined.
-    counted: Vec<Arc<dyn ControllerState>>,
+    counted: Vec<TcbArc<dyn ControllerState>>,
 }
 
 impl Fork {
@@ -1551,7 +1562,7 @@ impl Fork {
         }
         for node in charge_chain(dst) {
             for (_, state) in snapshot_ctrl_states(&node) {
-                let counted = self.counted.iter().position(|c| Arc::ptr_eq(c, &state));
+                let counted = self.counted.iter().position(|c| TcbArc::ptr_eq(c, &state));
                 match counted {
                     Some(at) => {
                         self.counted.swap_remove(at);
@@ -1984,7 +1995,7 @@ pub fn ctrl_read_charge_reentry_for_test(pid: u64, delta_bytes: i64) -> bool {
     mutate_ctrl_state(&cg, |states| {
         states.insert(
             "__test_charge_on_read",
-            Arc::new(ChargeOnRead {
+            TcbArc::new(ChargeOnRead {
                 pid,
                 delta_bytes,
                 allowed: allowed.clone(),
@@ -2698,17 +2709,18 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
     cg.threaded.store(true, Ordering::Release);
     // `cgroup_apply_control`: a threaded cgroup keeps only threaded
     // controllers; its domain controller states go offline.
-    let removed: Vec<(&'static str, Arc<dyn ControllerState>)> = mutate_ctrl_state(cg, |states| {
-        let names: Vec<&'static str> = states
-            .keys()
-            .copied()
-            .filter(|name| !is_threaded_controller(name))
-            .collect();
-        names
-            .into_iter()
-            .filter_map(|name| states.remove(name).map(|state| (name, state)))
-            .collect()
-    });
+    let removed: Vec<(&'static str, TcbArc<dyn ControllerState>)> =
+        mutate_ctrl_state(cg, |states| {
+            let names: Vec<&'static str> = states
+                .keys()
+                .copied()
+                .filter(|name| !is_threaded_controller(name))
+                .collect();
+            names
+                .into_iter()
+                .filter_map(|name| states.remove(name).map(|state| (name, state)))
+                .collect()
+        });
     drop(attach);
     for (name, state) in removed {
         #[cfg(feature = "cgroup-memory")]

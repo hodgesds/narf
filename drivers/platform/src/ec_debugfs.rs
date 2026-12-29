@@ -136,6 +136,7 @@ mod tests {
     use super::*;
     use narf_filesystem::{FileOps, FsInstance};
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
 
     fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
         use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};

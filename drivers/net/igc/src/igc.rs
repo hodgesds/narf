@@ -2187,7 +2187,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let clock =
         narf_time::phc::register(Arc::new(control::PhcDevice(TcbArc::downgrade(&controller))));
     let clock = narf_time::phc::register(narf_lib::sync::shared_arc(control::PhcDevice(
-        Arc::downgrade(&controller),
+        TcbArc::downgrade(&controller),
     )));
     controller.phc_index.store(clock as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();

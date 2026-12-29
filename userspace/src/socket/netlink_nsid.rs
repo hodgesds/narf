@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use narf_filesystem::uevent::UeventEar;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_route::nsid::{peernet2id, peers_of, NOT_ASSIGNED};
 
 const CAP_NET_BROADCAST: u32 = 11;

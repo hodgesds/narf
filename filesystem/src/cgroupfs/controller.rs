@@ -33,7 +33,6 @@
 //! blocked by cgroup policies". Only a fork is ([`ControllerState::can_fork`]).
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use narf_lib::tcb_arena::TcbVec;

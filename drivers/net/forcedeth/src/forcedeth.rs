@@ -111,7 +111,6 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
@@ -2334,7 +2333,6 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut ForcedethNic) ->
 
 #[cfg(target_arch = "x86_64")]
 mod tests {
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use narf_driver_runtime::alloc_coherent;
 
     use super::*;

@@ -195,7 +195,7 @@ impl Environment for DeviceEnvironment {
         &self,
         channel: u8,
     ) -> Option<core::pin::Pin<Box<dyn Future<Output = Result<(), StationError>> + Send>>> {
-        let device = self.device.lock().as_ref().and_then(TcbWeak::upgrade)?;
+        let device = TcbWeak::upgrade(&self.device.lock())?;
         Some(
             match device.schedule(
                 super::super::super::super::super::interface::supervisor::Operation::Retune(
@@ -210,7 +210,7 @@ impl Environment for DeviceEnvironment {
     fn recovery(
         &self,
     ) -> Option<core::pin::Pin<Box<dyn Future<Output = Result<(), StationError>> + Send>>> {
-        let device = self.device.lock().as_ref().and_then(TcbWeak::upgrade)?;
+        let device = TcbWeak::upgrade(&self.device.lock())?;
         let pending = device
             .schedule(super::super::super::super::super::interface::supervisor::Operation::Recover);
         Some(match pending {
@@ -613,7 +613,7 @@ impl Harness {
             },
             1,
         ));
-        *device.environment_for_test().device.lock() = Some(TcbArc::downgrade(&device));
+        *device.environment_for_test().device.lock() = TcbArc::downgrade(&device);
         device.admit_for_test();
         if context {
             device.attach_stack_for_test().unwrap();

@@ -21,6 +21,7 @@
 #![cfg(feature = "container")]
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Register a task in every table a real spawned task appears in: the
 /// refcounted scheduler registry and the outer-pid ↔ TaskId maps. Only ever

@@ -119,8 +119,8 @@ fn as_user<R>(body: impl FnOnce() -> R) -> R {
             (USER_ID, USER_ID)
         }
     }
-    fn user() -> Arc<dyn Credential> {
-        Arc::new(User)
+    fn user() -> TcbArc<dyn Credential> {
+        TcbArc::new(User)
     }
 
     let saved = __test_swap_current_cred_hook(Some(user));
@@ -1099,7 +1099,7 @@ fn smoke_cgroup_cpu_fork_meets_a_controller_that_goes() -> TestResult {
     let limited =
         || narf_scheduler::cgroup_cpu_config_for_key(PID).is_some_and(|config| config.quota != 0);
     for level_goes_first in [true, false] {
-        let top: Arc<dyn ControllerState> = controller.new_state(None);
+        let top: TcbArc<dyn ControllerState> = controller.new_state(None);
         let level = controller.new_state(Some(top.clone()));
         let written = top.write("cpu.max", b"50000 100000").is_ok();
         // The fork saw both levels, and the one that goes does not know of it.
@@ -1173,7 +1173,7 @@ fn smoke_cgroup_cpu_fork_meets_a_move() -> TestResult {
     let controller = crate::cgroupfs::cpu::CpuController;
     let weight = || narf_scheduler::cgroup_cpu_config_for_key(PID).map(|config| config.weight);
     for fork_looks_first in [true, false] {
-        let top: Arc<dyn ControllerState> = controller.new_state(None);
+        let top: TcbArc<dyn ControllerState> = controller.new_state(None);
         let from = controller.new_state(Some(top.clone()));
         let to = controller.new_state(Some(top.clone()));
         let set =
@@ -2415,7 +2415,7 @@ fn smoke_cgroup_with_chain_states_walk() -> TestResult {
     let parse_current = |s: alloc::string::String| s.trim().parse::<u64>().unwrap_or(u64::MAX);
     let mut visited = 0usize;
     let mut before = alloc::vec::Vec::new();
-    with_chain_states(pid, "memory", |s: &Arc<dyn ControllerState>| {
+    with_chain_states(pid, "memory", |s: &TcbArc<dyn ControllerState>| {
         visited += 1;
         before.push(parse_current(s.read("memory.current")));
     });
@@ -2430,7 +2430,7 @@ fn smoke_cgroup_with_chain_states_walk() -> TestResult {
         return TestResult::Fail("chain charge denied");
     }
     let mut after = alloc::vec::Vec::new();
-    with_chain_states(pid, "memory", |s: &Arc<dyn ControllerState>| {
+    with_chain_states(pid, "memory", |s: &TcbArc<dyn ControllerState>| {
         after.push(parse_current(s.read("memory.current")));
     });
     let _ = memory::charge_hook_for_test(pid, -4096);
@@ -2768,7 +2768,7 @@ fn smoke_cgroup_cpu_max_of_every_level() -> TestResult {
     const DEPTH: usize = 8;
     const PID: u64 = 4_100_371_102;
     let controller = crate::cgroupfs::cpu::CpuController;
-    let mut levels: alloc::vec::Vec<Arc<dyn ControllerState>> = alloc::vec::Vec::new();
+    let mut levels: alloc::vec::Vec<TcbArc<dyn ControllerState>> = alloc::vec::Vec::new();
     for _ in 0..DEPTH {
         levels.push(controller.new_state(levels.last().cloned()));
     }
@@ -4171,11 +4171,11 @@ fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
             (0, 0)
         }
     }
-    fn thread_exits() -> Arc<dyn Credential> {
-        Arc::new(AskedAtExit(|| thread_exited(TID)))
+    fn thread_exits() -> TcbArc<dyn Credential> {
+        TcbArc::new(AskedAtExit(|| thread_exited(TID)))
     }
-    fn process_exits() -> Arc<dyn Credential> {
-        Arc::new(AskedAtExit(|| task_exited(PID)))
+    fn process_exits() -> TcbArc<dyn Credential> {
+        TcbArc::new(AskedAtExit(|| task_exited(PID)))
     }
     fn write_as(
         dir: &TcbArc<dyn DirOps>,
@@ -5480,7 +5480,7 @@ fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
     }
 
     crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
-    let cache = Arc::new(PageCache::new());
+    let cache = TcbArc::new(PageCache::new());
     register_for_reclaim(&cache);
     with_root_controller("memory", "t_memcg_pagecache", |cg| {
         let pid: u64 = 4_200_000_124;
@@ -6591,7 +6591,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_populated_counts);
 #[cfg(any(feature = "cgroup-cpu", feature = "cgroup-cpuset"))]
 fn deep_states(
     ctrl: &dyn crate::cgroupfs::Controller,
-) -> [Arc<dyn crate::cgroupfs::ControllerState>; 2] {
+) -> [TcbArc<dyn crate::cgroupfs::ControllerState>; 2] {
     let first = ctrl.new_state(None);
     let mut last = first.clone();
     for _ in 1..DEEP {

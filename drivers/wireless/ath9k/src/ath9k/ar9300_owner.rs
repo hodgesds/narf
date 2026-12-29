@@ -541,7 +541,7 @@ pub(super) fn probe(
                 poweroff: pm_freeze,
                 restore: pm_resume,
             },
-            alloc::sync::Arc::new(wow_sleeping),
+            narf_lib::tcb_arena::TcbArc::new(wow_sleeping),
         );
     }
     result

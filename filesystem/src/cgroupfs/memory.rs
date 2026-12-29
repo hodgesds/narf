@@ -86,11 +86,11 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
@@ -302,7 +302,7 @@ fn charge_hook(pid: u64, delta_bytes: i64) -> bool {
     }
 
     struct ChargeLevel {
-        state: Arc<dyn ControllerState>,
+        state: TcbArc<dyn ControllerState>,
         reserved_current: u64,
     }
 
@@ -447,7 +447,7 @@ const MEMCG_ID_MAX: usize = 65535;
 
 #[derive(Debug)]
 struct MemcgEntry {
-    state: Arc<dyn ControllerState>,
+    state: TcbArc<dyn ControllerState>,
     /// Id of the nearest ancestor with a memory state; 0 for the top.
     parent: narf_memory::MemcgId,
     /// The cgroup is gone; release the id once nothing is charged to it.
@@ -491,7 +491,10 @@ fn init_memcg_ids() {
 /// Give `state` an id. `parent` is the nearest ancestor's memory state. A
 /// full table leaves the state with id 0: its pages are then charged to the
 /// nearest ancestor that has an id (see `charge_page_hook`).
-fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn ControllerState>>) {
+fn register_memcg(
+    state: &TcbArc<dyn ControllerState>,
+    parent: Option<&TcbArc<dyn ControllerState>>,
+) {
     let Some(slots) = memcg_slots() else {
         return;
     };
@@ -526,7 +529,7 @@ fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn Cont
 /// Take `state`'s cgroup offline: it has been removed from the hierarchy.
 /// Its id is released now if nothing is charged to it, else by the uncharge
 /// that brings it to zero.
-pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>) {
+pub(super) fn offline_memcg(state: &TcbArc<dyn ControllerState>) {
     let Some(memory) = state.as_any().downcast_ref::<MemoryState>() else {
         return;
     };
@@ -606,7 +609,7 @@ fn charge_page_hook(
     }
     let _guard = Guard(cpu);
 
-    let mut levels: Vec<Arc<dyn ControllerState>> = Vec::new();
+    let mut levels: Vec<TcbArc<dyn ControllerState>> = Vec::new();
     super::with_chain_states(pid, "memory", |state| levels.push(state.clone()));
     // The id the page records: the nearest level that has one. Every level
     // from it up is charged, and its uncharge walks the same levels.
@@ -717,7 +720,7 @@ fn walk_levels(id: narf_memory::MemcgId, mut visit: impl FnMut(&MemoryState) -> 
 }
 
 /// The state of memory cgroup `id`, and whether the cgroup is gone.
-fn memcg_by_id(id: narf_memory::MemcgId) -> Option<(Arc<dyn ControllerState>, bool)> {
+fn memcg_by_id(id: narf_memory::MemcgId) -> Option<(TcbArc<dyn ControllerState>, bool)> {
     let slot = memcg_slots()?.get((id as usize).checked_sub(1)?)?;
     let entry = slot.entry.lock();
     entry.as_ref().map(|e| (e.state.clone(), e.offline))
@@ -1201,14 +1204,17 @@ impl Controller for MemoryController {
         "memory"
     }
 
-    fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
+    fn new_state(
+        &self,
+        parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
         ensure_hook_installed();
         let above = parent
             .as_ref()
             .and_then(|p| p.as_any().downcast_ref::<MemoryState>())
             .and_then(|p| p.me.upgrade());
-        let state: Arc<dyn ControllerState> =
-            Arc::new_cyclic(|me: &Weak<MemoryState>| MemoryState {
+        let state: TcbArc<dyn ControllerState> =
+            TcbArc::new_cyclic(|me: &TcbWeak<MemoryState>| MemoryState {
                 id: AtomicU32::new(0),
                 me: me.clone(),
                 parent: above,
@@ -1244,9 +1250,9 @@ pub struct MemoryState {
     /// This cgroup's `MemcgId` (0 = none: id table full, or released).
     id: AtomicU32,
     /// This state, for a child that is made to refer to it.
-    me: Weak<MemoryState>,
+    me: TcbWeak<MemoryState>,
     /// The nearest ancestor's memory state; events propagate up through it.
-    parent: Option<Arc<MemoryState>>,
+    parent: Option<TcbArc<MemoryState>>,
     /// `memory.current` — live charged bytes for this level.
     current: AtomicU64,
     /// `memory.peak` — high-water mark of `current`.
@@ -1300,7 +1306,7 @@ impl Drop for MemoryState {
     /// and no call per level.
     #[inline(never)]
     fn drop(&mut self) {
-        super::drop_parents(self.parent.take(), |state| state.parent.take());
+        super::drop_parents_tcb(self.parent.take(), |state| state.parent.take());
     }
 }
 

@@ -27,9 +27,9 @@ extern crate alloc;
 
 use crate::tcb_map::TcbMap;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -103,8 +103,11 @@ impl Controller for RdmaController {
         "rdma"
     }
 
-    fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
-        Arc::new(RdmaState {
+    fn new_state(
+        &self,
+        _parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
+        TcbArc::new(RdmaState {
             max: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }

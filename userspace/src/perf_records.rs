@@ -23,6 +23,7 @@ use super::{
     SAMPLE_CPU_SLOTS,
 };
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::procfs::ProcVma;

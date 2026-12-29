@@ -47,7 +47,6 @@
 //! | 0x5404  | RAH0   | Receive Address High + Address Valid   |
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use alloc::{sync::Arc, vec::Vec};
@@ -5132,9 +5131,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // datapath so ethtool ts_info never reports a clock index
     // that /dev/ptpN cannot open. Detach unregisters it.
     let phc = narf_time::phc::register(Arc::new(IgbPhcDevice(TcbArc::downgrade(&dev))));
-    let phc = narf_time::phc::register(narf_lib::sync::shared_arc(IgbPhcDevice(Arc::downgrade(
-        &dev,
-    ))));
+    let phc = narf_time::phc::register(narf_lib::sync::shared_arc(IgbPhcDevice(
+        TcbArc::downgrade(&dev),
+    )));
     dev.phc_index.store(phc as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     // Device-PM registration (#793): system suspend fans out

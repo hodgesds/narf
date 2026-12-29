@@ -731,7 +731,6 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_driver_macros::barrier::dma_wmb;
 #[cfg(target_arch = "x86_64")]
 use narf_driver_runtime::alloc_coherent;

@@ -755,7 +755,7 @@ impl narf_filesystem::DirOps for SyncCountDir {
     feature = "container"
 ))]
 struct SyncCountFs {
-    root: Arc<SyncCountDir>,
+    root: TcbArc<SyncCountDir>,
 }
 
 #[cfg(all(
@@ -810,7 +810,7 @@ fn smoke_execve_fs_interp_segments_hold_the_mount() -> TestResult {
     let interp = build_interp_elf();
     let files = narf_filesystem::MemFs::with_programs("pxld", &[("ld.so", interp.as_slice())]);
     let fs = TcbArc::new(SyncCountFs {
-        root: Arc::new(SyncCountDir {
+        root: TcbArc::new(SyncCountDir {
             files: narf_filesystem::FsInstance::root(&files),
             syncs: core::sync::atomic::AtomicUsize::new(0),
         }),

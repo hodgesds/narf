@@ -322,7 +322,7 @@ mod tests {
     fn smoke_accel_registry_register_and_list() -> TestResult {
         use crate::registry;
         let before = registry::list().len();
-        let dev = Arc::new(MockAccel::new()) as TcbArc<dyn AccelDeviceTrait>;
+        let dev = TcbArc::new(MockAccel::new()) as TcbArc<dyn AccelDeviceTrait>;
         registry::register(dev);
         if registry::list().len() != before + 1 {
             return TestResult::Fail("register didn't bump list length");

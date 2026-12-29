@@ -65,9 +65,10 @@
 //! `Documentation/admin-guide/cgroup-v2.rst` §"Cpuset".
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
@@ -236,7 +237,10 @@ impl Controller for CpuSetController {
         "cpuset"
     }
 
-    fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
+    fn new_state(
+        &self,
+        parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
         ensure_hooks();
         // Inheritance: the effective mask we may grant is bounded by
         // the parent's effective mask; the root's effective mask is
@@ -249,7 +253,7 @@ impl Controller for CpuSetController {
             .as_ref()
             .and_then(|p| p.as_any().downcast_ref::<CpuSetState>())
             .and_then(|p| p.me.upgrade());
-        let state = Arc::new_cyclic(|me: &Weak<CpuSetState>| CpuSetState {
+        let state = TcbArc::new_cyclic(|me: &TcbWeak<CpuSetState>| CpuSetState {
             is_root,
             me: me.clone(),
             parent,
@@ -268,7 +272,7 @@ impl Controller for CpuSetController {
         if let Some(parent_state) = state.parent_state() {
             let mut children = lock_with_spare(|| parent_state.children.lock(), 1);
             children.retain(|child| child.strong_count() > 0);
-            children.push(Arc::downgrade(&state));
+            children.push(TcbArc::downgrade(&state));
         }
         state
     }
@@ -281,15 +285,15 @@ pub struct CpuSetState {
     /// before the APs came up does not stay narrowed to the boot CPU.
     is_root: bool,
     /// This state, for a child that is made to refer to it.
-    me: Weak<CpuSetState>,
+    me: TcbWeak<CpuSetState>,
     /// Parent cgroup's cpuset state, retained so effective masks are
     /// computed from the live ancestor chain instead of a creation-time
     /// snapshot. `None` at the root (or when this is the topmost level
     /// with the controller active).
-    parent: Option<Arc<CpuSetState>>,
+    parent: Option<TcbArc<CpuSetState>>,
     /// Child cpuset states, weakly held: a write here re-propagates
     /// into every live descendant. Dead entries are pruned on use.
-    children: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Weak<CpuSetState>>>,
+    children: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TcbWeak<CpuSetState>>>,
     /// Requested cpu list, e.g. "0-3" (empty = inherit parent).
     cpus: IrqSafeSpinLock<crate::tcb_map::ArenaString>,
     /// `cpuset.cpus.exclusive`: CPUs this level reserves for itself among
@@ -442,20 +446,20 @@ impl CpuSetState {
         self.share().binding
     }
 
-    fn children_states(&self) -> Vec<Arc<CpuSetState>> {
+    fn children_states(&self) -> Vec<TcbArc<CpuSetState>> {
         self.children
             .lock()
             .retain(|child| child.strong_count() > 0);
         narf_lib::sync::snapshot_pre_reserved(
             || self.children.lock(),
             |children| children.len(),
-            |children, live| live.extend(children.iter().filter_map(Weak::upgrade)),
+            |children, live| live.extend(children.iter().filter_map(TcbWeak::upgrade)),
         )
     }
 
     /// Every level below this one, each before those below it. No lock is held
     /// between two steps.
-    fn descendants(&self) -> impl Iterator<Item = Arc<CpuSetState>> {
+    fn descendants(&self) -> impl Iterator<Item = TcbArc<CpuSetState>> {
         let mut stack = self.children_states();
         core::iter::from_fn(move || {
             let state = stack.pop()?;
@@ -833,7 +837,7 @@ impl Drop for CpuSetState {
     #[inline(never)]
     fn drop(&mut self) {
         self.hand_back();
-        super::drop_parents(self.parent.take(), |state| {
+        super::drop_parents_tcb(self.parent.take(), |state| {
             state.hand_back();
             state.parent.take()
         });
@@ -1185,7 +1189,7 @@ narf_kernel_test::kernel_test_in!(
 );
 
 /// The `CpuSetState` behind a controller state, for the tests below.
-fn cpuset_of(state: &Arc<dyn ControllerState>) -> &CpuSetState {
+fn cpuset_of(state: &TcbArc<dyn ControllerState>) -> &CpuSetState {
     state
         .as_any()
         .downcast_ref::<CpuSetState>()
