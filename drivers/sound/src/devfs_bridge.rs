@@ -34,7 +34,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::format::{ChannelCount, HwParams, SampleFormat, SampleRate};
 use crate::mixer::ControlValue;
@@ -67,8 +67,8 @@ struct SoundNodeMetadata {
     attrs: IrqSafeSpinLock<SoundNodeAttrs>,
 }
 
-static SOUND_NODE_METADATA: IrqSafeSpinLock<BTreeMap<u64, Arc<SoundNodeMetadata>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static SOUND_NODE_METADATA: SharedRegistryLock<BTreeMap<u64, Arc<SoundNodeMetadata>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 fn node_metadata(rdev: u64) -> Arc<SoundNodeMetadata> {
     let mut nodes = SOUND_NODE_METADATA.lock();
@@ -628,7 +628,10 @@ macro_rules! pcm_file {
             fn mmap_frames(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
                 let _instance_scope =
                     narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
-                self.pcm.mmap(offset, len)
+                narf_filesystem::ioctl_domain::shared_vec(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    self.pcm.mmap(offset, len)?,
+                )
             }
             fn mmap_max_prot(&self, offset: u64) -> u32 {
                 let _instance_scope =
@@ -646,7 +649,10 @@ macro_rules! pcm_file {
             ) -> Result<narf_filesystem::MmapBacking, FsError> {
                 let _instance_scope =
                     narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
-                self.pcm.mmap_backing(offset, len)
+                narf_filesystem::ioctl_domain::shared_mmap_backing(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    self.pcm.mmap_backing(offset, len)?,
+                )
             }
             fn mmap_lifetime(
                 &self,
@@ -655,7 +661,11 @@ macro_rules! pcm_file {
             ) -> Option<Arc<dyn narf_filesystem::MmapLifetime>> {
                 let _instance_scope =
                     narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
-                self.pcm.mmap_owner(offset, len)
+                let owner = self.pcm.mmap_owner(offset, len)?;
+                Some(narf_filesystem::ioctl_domain::shared_lifetime(
+                    narf_lib::id::DomainId::DRIVER_3,
+                    owner,
+                ))
             }
             fn validate_mmap(
                 &self,
@@ -820,7 +830,8 @@ impl DirOps for DevSndDir {
 /// Linux ref: `sound/core/sound.c::snd_register_device` — registers
 /// each ALSA device node in the devtmpfs/udev namespace.
 pub fn register_devfs_snd() {
-    let dir = alloc::sync::Arc::new(DevSndDir) as alloc::sync::Arc<dyn narf_filesystem::DirOps>;
+    let dir =
+        narf_lib::sync::shared_arc(DevSndDir) as alloc::sync::Arc<dyn narf_filesystem::DirOps>;
     narf_filesystem::register_snd_dir(dir);
 }
 

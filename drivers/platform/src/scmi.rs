@@ -74,7 +74,7 @@ use narf_firmware::scmi::{
 };
 use narf_firmware::scmi_provider::{protocol_id, Discovery, ProviderRegistry};
 use narf_firmware_fdt as fdt;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::device_lock::DeviceLock;
 
 pub const COMPATIBLE: &str = "arm,scmi";
@@ -98,14 +98,15 @@ pub trait MailboxDoorbell: Send + Sync + core::fmt::Debug {
     fn ring(&self, specifier: &[u32]) -> Result<(), ScmiError>;
 }
 
-static DOORBELLS: IrqSafeSpinLock<Vec<(u32, Arc<dyn MailboxDoorbell>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static DOORBELLS: SharedRegistryLock<Vec<(u32, Arc<dyn MailboxDoorbell>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register a mailbox controller's doorbell under its DT
 /// phandle, replacing any previous registration there. An
 /// SCMI probe that deferred for want of this doorbell binds
 /// on the next DT walk.
 pub fn register_mailbox_doorbell(phandle: u32, doorbell: Arc<dyn MailboxDoorbell>) {
+    narf_memory::debug_assert_shared(&*doorbell);
     let mut doorbells = DOORBELLS.lock();
     if let Some(slot) = doorbells.iter_mut().find(|(ph, _)| *ph == phandle) {
         slot.1 = doorbell;
@@ -974,7 +975,7 @@ pub fn bind(
                 }
                 narf_clk::register_provider(
                     clock.phandle,
-                    Arc::new(ScmiClockProvider { handle, num_clocks }),
+                    narf_lib::sync::shared_arc(ScmiClockProvider { handle, num_clocks }),
                 );
                 clock_registered = true;
             }
@@ -1045,7 +1046,7 @@ fn register_regulators(
         let initial_on = handle
             .with_client(|c| c.voltage_config_get(rail.domain_id))
             .unwrap_or(false);
-        let provider = Arc::new(ScmiRegulatorProvider {
+        let provider = narf_lib::sync::shared_arc(ScmiRegulatorProvider {
             handle: handle.clone(),
             domain_id: rail.domain_id,
             levels,
@@ -1098,7 +1099,7 @@ fn describe_levels(handle: &Arc<ScmiHandle>, domain_id: u32) -> Result<VoltageLe
 
 // ── DT probe ─────────────────────────────────────────────────────
 
-static BOUND_PATHS: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+static BOUND_PATHS: SharedRegistryLock<Vec<String>> = SharedRegistryLock::new(Vec::new());
 
 /// Register the DT match. The Stage::Device `probe_all_dt`
 /// walk binds the enabled node; on a tree without one

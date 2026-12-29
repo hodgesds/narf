@@ -202,7 +202,7 @@ impl SocketFile {
                 let mut v = if val < 0 { i32::MAX } else { val };
                 if self.is_tcp() {
                     // `tcp_set_rcvlowat`: capped at half of tcp_rmem[2].
-                    v = v.min(6_291_456 >> 1);
+                    v = v.min(self.tcp_sysctls().rmem[2].int() / 2);
                 }
                 // `sk_setsockopt` SO_RCVLOWAT: stream readiness and
                 // blocking reads wait for this many buffered bytes

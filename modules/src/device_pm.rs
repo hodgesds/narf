@@ -53,7 +53,7 @@ pub fn register(owner: u64, token: u64, callback: Callback) -> i32 {
         &format!("module-{owner}-{token}"),
         cap,
         device,
-        Arc::new(Driver {
+        narf_lib::sync::shared_arc(Driver {
             owner,
             token,
             callback,

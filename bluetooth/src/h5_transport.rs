@@ -464,7 +464,7 @@ impl H5Transport {
         // re-binding the same UART replaces its ops.
         narf_power::device_pm::register_device_pm_ops(
             &alloc::format!("h5-{}", transport.port_name()),
-            alloc::sync::Arc::new(H5TransportPm::new(transport.clone())),
+            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
         );
         Some(transport)
     }
@@ -1708,7 +1708,7 @@ pub mod tests {
         );
         device_pm::register_device_pm_ops(
             "h5-pm-fixture",
-            Arc::new(H5TransportPm::new(transport.clone())),
+            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
         );
         Some((peer, transport, index))
     }
@@ -1844,7 +1844,7 @@ pub mod tests {
         }
         device_pm::register_device_pm_ops(
             "h5-pm-no-index",
-            Arc::new(H5TransportPm::new(transport.clone())),
+            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
         );
         if !device_pm::suspend_all_devices().ok() || !peer.saw_link(LinkControlKind::Sleep) {
             return TestResult::Fail("suspend without an index did not send SLEEP");

@@ -1067,6 +1067,8 @@ pub fn probe(mem: &mut dyn SpiMem) -> Result<NorProbe, MtdError> {
 /// `mem` and build the MTD master called `name`. `NoDevice` when the
 /// ID is unknown and the chip has no SFDP.
 pub fn new_device(name: &str, mut mem: Box<dyn SpiMem>) -> Result<Arc<MtdInfo>, MtdError> {
+    // Every domain reads and writes the flash: its buffers and tables are shared.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let NorProbe {
         id,
         info,
@@ -1088,7 +1090,7 @@ pub fn new_device(name: &str, mut mem: Box<dyn SpiMem>) -> Result<Arc<MtdInfo>, 
         writebufsize: params.page_size,
         ..MtdGeometry::nor(params.size, setup.erasesize)
     };
-    let nor = Arc::new(SpiNor {
+    let nor = narf_lib::sync::shared_arc(SpiNor {
         mem: DeviceLock::new(mem),
         info,
         id,

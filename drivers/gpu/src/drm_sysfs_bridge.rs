@@ -90,6 +90,7 @@ fn remember_card_node(idx: u32, kobj: &Arc<Kobject>) {
 /// (`drm_hdcp_update_content_protection`). Returns `false`, sending
 /// nothing, for a card without a sysfs node.
 pub(crate) fn connector_property_event(card: u32, connector: u32, property: u32) -> bool {
+    let _scope = crate::domain::enter();
     let Some(kobj) = CARD_NODES
         .lock()
         .iter()
@@ -146,6 +147,9 @@ pub(crate) fn __forget_card_node_for_test(idx: u32) {
 /// Linux ref: `drm_sysfs_connector_add` / `drm_dev_register`
 /// (drivers/gpu/drm/drm_sysfs.c, drm_drv.c).
 pub fn populate_drm_class() {
+    // The attributes read the drivers' state, so they are added from the
+    // drivers' domain and run in it (`narf_filesystem::sysfs`).
+    let _scope = crate::domain::enter();
     // PCI is a bus-owned projection.  Publish it before attaching DRM minors,
     // so card<N>/device always names the function that was actually
     // enumerated rather than a driver-invented location.
@@ -189,6 +193,7 @@ pub fn populate_drm_class() {
 /// Keep PCI ancestry, devnum links and udev ADD replay identical to boot.
 /// A nonexistent card or missing real PCI parent is never fabricated.
 pub(crate) fn publish_registered_card(index: u32) -> bool {
+    let _scope = crate::domain::enter();
     if !crate::drm_registry::is_present(index) {
         return false;
     }
@@ -811,6 +816,7 @@ pub(crate) fn populate_platform_card_node(
 /// tree, `/sys/class/drm` and `/sys/dev/char`. Returns `false` when the card
 /// has no platform minor (never populated, or already removed).
 pub(crate) fn remove_platform_card_node(idx: u32) -> bool {
+    let _scope = crate::domain::enter();
     let Some(drm_dir) = ({
         let mut minors = PLATFORM_MINORS.lock();
         minors

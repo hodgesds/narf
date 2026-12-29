@@ -7445,7 +7445,7 @@ fn smoke_tcp_options_negotiate_picks_lower_mss() -> TestResult {
         mss: Some(536),
         ..Default::default()
     };
-    state.negotiate(&peer, 7);
+    state.negotiate(&peer, 7, &narf_lib::sysctl::tcp::INITIAL);
     if state.peer_mss != 536 {
         return TestResult::Fail("negotiated MSS should be the lower of the two");
     }
@@ -7577,7 +7577,7 @@ fn smoke_tcp_options_wscale_disabled_if_peer_silent() -> TestResult {
     use crate::tcp::options::{OptionsState, ParsedOptions};
     let mut state = OptionsState::new();
     let peer = ParsedOptions::default();
-    state.negotiate(&peer, 7);
+    state.negotiate(&peer, 7, &narf_lib::sysctl::tcp::INITIAL);
     if state.wscale_active {
         return TestResult::Fail("wscale must be disabled when peer didn't offer");
     }

@@ -55,7 +55,7 @@ use narf_acpi::ac_adapter::AcAdapterState;
 use narf_acpi::battery::{BatteryInfo, BatteryState};
 use narf_acpi::lid::LidState;
 use narf_capabilities::{Cap, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::laptop_state::LaptopStateSnapshot;
 use crate::{Power, PowerError};
@@ -208,6 +208,27 @@ pub struct StateProviders {
     pub gpu_temp_mc: Option<Arc<dyn Fn() -> Option<i32> + Send + Sync>>,
 }
 
+impl StateProviders {
+    /// The providers are called from the monitor's task, from sysfs and from
+    /// the shell, each in its own protection domain.
+    #[track_caller]
+    fn debug_assert_shared(&self) {
+        use narf_memory::debug_assert_shared;
+        if let Some(provider) = &self.ac_adapter {
+            debug_assert_shared(&**provider);
+        }
+        if let Some(provider) = &self.lid {
+            debug_assert_shared(&**provider);
+        }
+        if let Some(provider) = &self.battery {
+            debug_assert_shared(&**provider);
+        }
+        for provider in [&self.cpu_temp_mc, &self.gpu_temp_mc].into_iter().flatten() {
+            debug_assert_shared(&**provider);
+        }
+    }
+}
+
 impl core::fmt::Debug for StateProviders {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StateProviders")
@@ -263,7 +284,7 @@ struct ServiceState {
     stats: ServiceStats,
 }
 
-static STATE: IrqSafeSpinLock<ServiceState> = IrqSafeSpinLock::new(ServiceState {
+static STATE: SharedRegistryLock<ServiceState> = SharedRegistryLock::new(ServiceState {
     policy: PowerPolicy {
         suspend_on_lid_close: true,
         sleep_button: ButtonAction::Suspend,
@@ -332,6 +353,7 @@ pub fn install_action_executor(
     executor: Arc<dyn ActionExecutor>,
 ) -> Result<(), PowerError> {
     cap.check_live()?;
+    narf_memory::debug_assert_shared(&*executor);
     STATE.lock().executor = Some(executor);
     // An executor arriving after requests were queued makes them
     // executable — wake the worker so they are not stranded.
@@ -348,6 +370,7 @@ pub fn install_warning_hook(
     hook: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), PowerError> {
     cap.check_live()?;
+    narf_memory::debug_assert_shared(&*hook);
     STATE.lock().warning_hook = Some(hook);
     Ok(())
 }
@@ -361,6 +384,7 @@ pub fn register_state_providers(
     providers: StateProviders,
 ) -> Result<(), PowerError> {
     cap.check_live()?;
+    providers.debug_assert_shared();
     let mut state = STATE.lock();
     if providers.ac_adapter.is_some() {
         state.providers.ac_adapter = providers.ac_adapter;

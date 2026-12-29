@@ -567,7 +567,7 @@ fn smoke_tcb_gets_the_stored_option() -> TestResult {
             ) {
                 return Err("TCP_MAXSEG was refused");
             }
-            let stored = c.socket.options.lock().tcp_maxseg;
+            let stored = c.socket.options.lock().maxseg();
             if __with_tcb(c.tcb, |t| u32::from(t.opts.our_mss)) != Some(stored) {
                 return Err("the connection does not have the segment size of the socket");
             }

@@ -349,7 +349,9 @@ impl RuntimePmOps for PciRuntimePm {
     fn runtime_idle(&self) -> RpmFuture<'_> {
         Box::pin(async move {
             match &self.driver {
-                Some(driver) => driver.runtime_idle().await,
+                Some(driver) => {
+                    crate::callback::future(driver.domain(), || driver.runtime_idle()).await
+                }
                 None => Ok(()),
             }
         })
@@ -362,7 +364,7 @@ impl RuntimePmOps for PciRuntimePm {
                 return self.io.save_state().map_err(Self::pci_error);
             };
             self.state_saved.store(false, Ordering::Release);
-            driver.runtime_suspend().await?;
+            crate::callback::future(driver.domain(), || driver.runtime_suspend()).await?;
             if self.state_saved.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -379,7 +381,9 @@ impl RuntimePmOps for PciRuntimePm {
         Box::pin(async move {
             self.resume_early().await?;
             match &self.driver {
-                Some(driver) => driver.runtime_resume().await,
+                Some(driver) => {
+                    crate::callback::future(driver.domain(), || driver.runtime_resume()).await
+                }
                 None => Ok(()),
             }
         })
@@ -436,7 +440,7 @@ pub fn register_pci_device(
     env: Arc<dyn RpmEnv>,
 ) -> Result<PciRuntimeNode, RpmError> {
     let parent = narf_bus::pci::upstream_bridge(&device).and_then(|b| bridge_node(&b, &env));
-    let io: Arc<dyn PciPmIo> = Arc::new(EcamPciPm::new(cap, device));
+    let io: Arc<dyn PciPmIo> = narf_lib::sync::shared_arc(EcamPciPm::new(cap, device));
     let node = register_with_io(name, io, driver, platform, parent, env)?;
     crate::runtime_pm_sysfs::register(device.addr, &node.device);
     Ok(node)
@@ -451,7 +455,8 @@ pub fn register_with_io(
     parent: Option<Arc<RuntimePmDevice>>,
     env: Arc<dyn RpmEnv>,
 ) -> Result<PciRuntimeNode, RpmError> {
-    let pci = Arc::new(PciRuntimePm::new(io, Some(driver), platform));
+    narf_memory::debug_assert_shared(&*driver);
+    let pci = narf_lib::sync::shared_arc(PciRuntimePm::new(io, Some(driver), platform));
     let ops: Arc<dyn RuntimePmOps> = pci.clone();
     let device = RuntimePmDevice::new(name, Some(ops), parent, env);
     device.set_active()?;

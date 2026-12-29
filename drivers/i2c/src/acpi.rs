@@ -39,7 +39,7 @@ use narf_aml::acpi_scan::AcpiDevice;
 use narf_aml::resource::ResourceItem;
 use narf_aml::serial_bus::{self, enumerated_by_parent, SerialBusKind};
 pub use narf_aml::serial_bus::{irq_from_resources, resolve_resource_source};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::client::{AcpiBoardInfo, I2cClient};
 use crate::registry::I2cAdapter;
@@ -60,7 +60,7 @@ pub struct AcpiI2cDevice {
     pub info: AcpiBoardInfo,
 }
 
-static DEVICES: IrqSafeSpinLock<Option<Arc<Vec<AcpiI2cDevice>>>> = IrqSafeSpinLock::new(None);
+static DEVICES: SharedRegistryLock<Option<Arc<Vec<AcpiI2cDevice>>>> = SharedRegistryLock::new(None);
 
 /// `i2c_acpi_do_lookup` for `dev` with its `_CRS` decoded as `items`, and
 /// `resolve` standing in for `acpi_get_handle`: the device's first
@@ -121,7 +121,8 @@ pub fn devices() -> Arc<Vec<AcpiI2cDevice>> {
             lookup(dev, &items, resolve_resource_source)
         })
         .collect();
-    DEVICES.lock().get_or_insert(Arc::new(found)).clone()
+    let found = with_shared_alloc(|| Arc::new(found.clone()));
+    DEVICES.lock().get_or_insert(found).clone()
 }
 
 /// `i2c_acpi_register_devices(adapter)`: a client for each device in

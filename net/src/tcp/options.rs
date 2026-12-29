@@ -13,8 +13,9 @@
 //! - Window Scale (RFC 7323 §2): announce the shift count for the
 //!   receive window. Default: 7 (multiplies the 16-bit window by
 //!   128). Effective only if the peer also sends a WS option.
-//! - Timestamps (RFC 7323 §3): TSval = our monotonic clock, TSecr
-//!   = 0 on initial SYN. Once both ends ack TS, every subsequent
+//! - Timestamps (RFC 7323 §3): TSval = our monotonic clock plus an
+//!   offset for the two ends (`tcp::ts_offset`), TSecr = 0 on initial
+//!   SYN. Once both ends ack TS, every subsequent
 //!   segment carries the option for PAWS + better RTT samples.
 //! - SACK-Permitted (RFC 2018 §2): one-bit advertisement.
 //!
@@ -40,6 +41,8 @@
 
 use alloc::vec::Vec;
 
+use narf_lib::sysctl::tcp::Tunables;
+
 use crate::pkt_tcp::{
     iter_options, TcpOption, OPT_MSS, OPT_NOP, OPT_SACK, OPT_SACK_PERMITTED, OPT_TIMESTAMPS,
     OPT_WINDOW_SCALE,
@@ -47,10 +50,8 @@ use crate::pkt_tcp::{
 
 use super::sack::SackBlock;
 
-/// Window-scale shift count we advertise on SYN. RFC 7323 §2.2
-/// caps at 14. 7 (×128) gives us a 8.4 MB effective receive
-/// window which matches the default 256 KiB socket buffer × the
-/// 16-bit field.
+/// The window scale of an [`OptionsState`] until its connection knows how large its
+/// receive buffer may get (`Tunables::window_scale`).
 pub const DEFAULT_WSCALE: u8 = 7;
 
 /// MTU we assume in absence of an iface override; sender's MSS
@@ -76,6 +77,9 @@ pub struct ParsedOptions {
     /// borrow them from a stack-allocated slot in the parser to
     /// avoid an alloc on the fast path.
     pub sack_blocks: [Option<SackBlock>; 4],
+    /// What was taken off the TSecr in `timestamps`, which is as the peer sent
+    /// it while this is 0.
+    pub ts_offset: u32,
 }
 
 impl ParsedOptions {
@@ -154,6 +158,9 @@ pub struct OptionsState {
     /// Cycles snapshot at the moment `ts_recent` was updated —
     /// PAWS skews by this delta when scoring "old segment".
     pub ts_recent_at_cycles: u64,
+    /// `tp->tsoffset`: what our timestamps are ahead of the clock
+    /// (`tcp::ts_offset`).
+    pub ts_offset: u32,
 }
 
 /// `TCP_PAWS_WINDOW` — the per-host replay tolerance (`include/net/tcp.h:201`).
@@ -196,17 +203,34 @@ impl OptionsState {
             sack_active: false,
             ts_recent: 0,
             ts_recent_at_cycles: 0,
+            ts_offset: 0,
+        }
+    }
+
+    /// The TSval of a segment sent when the clock is at `clock`.
+    #[inline]
+    pub fn tsval(&self, clock: u32) -> u32 {
+        clock.wrapping_add(self.ts_offset)
+    }
+
+    /// What the clock was at when we sent the timestamp that the peer echoes as
+    /// `tsecr` (`tcp_fast_parse_options`). 0 stays 0: it echoes none.
+    #[inline]
+    pub fn echoed_clock(&self, tsecr: u32) -> u32 {
+        match tsecr {
+            0 => 0,
+            _ => tsecr.wrapping_sub(self.ts_offset),
         }
     }
 
     /// Apply the peer's SYN options to our state — called once
     /// when transitioning out of SYN-SENT or SYN-RECEIVED.
-    pub fn negotiate(&mut self, peer: &ParsedOptions, our_offered_wscale: u8) {
+    pub fn negotiate(&mut self, peer: &ParsedOptions, our_offered_wscale: u8, ctl: &Tunables) {
         // A knob that is off means the option is not merely un-offered but
         // un-acceptable: Linux gates `tcp_parse_options` on these sysctls
         // when `!estab`, so an option arriving on a SYN is never recorded and
         // the peer cannot switch back on something this host disabled.
-        let (ws_ok, ts_ok, sack_ok) = narf_lib::sysctl::ipv4::tcp_option_defaults();
+        let (ws_ok, ts_ok, sack_ok) = ctl.options();
         if let Some(m) = peer.mss {
             // RFC 9293 §3.7.1: use the *lower* of the two MSS so a
             // small-MSS link in the path doesn't fragment.
@@ -360,9 +384,9 @@ impl SynOptionPolicy {
         timestamps: true,
     };
 
-    /// What this host will offer on a SYN it originates.
-    pub fn from_sysctls() -> Self {
-        let (wscale, timestamps, sack) = narf_lib::sysctl::ipv4::tcp_option_defaults();
+    /// What a namespace offers on a SYN that it originates.
+    pub fn from_sysctls(ctl: &Tunables) -> Self {
+        let (wscale, timestamps, sack) = ctl.options();
         Self {
             wscale,
             sack,
@@ -464,19 +488,16 @@ pub fn data_options_len(state: &OptionsState, sack_blocks: usize) -> usize {
 
 /// Encode options for a non-SYN segment. Honours the negotiation
 /// state — only emits Timestamps if TS was negotiated, only emits
-/// SACK if SACK was negotiated.
-pub fn encode_data_options(
-    state: &OptionsState,
-    our_tsval: u32,
-    sack_blocks: &[SackBlock],
-) -> Vec<u8> {
+/// SACK if SACK was negotiated. `clock` is the time without
+/// [`OptionsState::ts_offset`].
+pub fn encode_data_options(state: &OptionsState, clock: u32, sack_blocks: &[SackBlock]) -> Vec<u8> {
     let mut opts = Vec::with_capacity(20);
     if state.timestamps_active {
         opts.push(OPT_NOP);
         opts.push(OPT_NOP);
         opts.push(OPT_TIMESTAMPS);
         opts.push(10);
-        opts.extend_from_slice(&our_tsval.to_be_bytes());
+        opts.extend_from_slice(&state.tsval(clock).to_be_bytes());
         opts.extend_from_slice(&state.ts_recent.to_be_bytes());
     }
     if state.sack_active && !sack_blocks.is_empty() {
@@ -501,6 +522,8 @@ pub fn encode_data_options(
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
+    use narf_lib::sysctl::tcp::INITIAL;
+
     use super::*;
 
     fn parse_finds_all_negotiated_options() -> narf_kernel_test::TestResult {
@@ -521,7 +544,7 @@ mod tests {
             mss: Some(536),
             ..Default::default()
         };
-        state.negotiate(&peer, 7);
+        state.negotiate(&peer, 7, &INITIAL);
         narf_kernel_test::kt_assert_eq!(state.peer_mss, 536);
         narf_kernel_test::TestResult::Pass
     }
@@ -559,7 +582,7 @@ mod tests {
     fn wscale_disabled_if_peer_didnt_offer() -> narf_kernel_test::TestResult {
         let mut state = OptionsState::new();
         let peer = ParsedOptions::default();
-        state.negotiate(&peer, 7);
+        state.negotiate(&peer, 7, &INITIAL);
         narf_kernel_test::kt_assert!(!state.wscale_active);
         narf_kernel_test::kt_assert_eq!(state.our_wscale, 0);
         narf_kernel_test::TestResult::Pass

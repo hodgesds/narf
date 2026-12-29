@@ -1716,7 +1716,7 @@ pub fn new_device(name: &str, map: Arc<dyn CfiMap>) -> Result<Arc<MtdInfo>, MtdE
     } else {
         None
     };
-    let ops = Arc::new(CfiFlash {
+    let ops = narf_lib::sync::shared_arc(CfiFlash {
         map,
         probe,
         cmdset,

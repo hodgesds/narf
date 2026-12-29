@@ -133,6 +133,9 @@ pub mod versions;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "kernel-test")]
+mod shared_registry_tests;
+
 #[doc(hidden)]
 mod tests_smoke;
 

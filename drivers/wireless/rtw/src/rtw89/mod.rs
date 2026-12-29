@@ -317,7 +317,7 @@ pub fn register() {
     // Linux `rtw89_pm_ops` + mac80211 stop/start; retirement is async.
     narf_power::system_pm::register_async_system_pm(
         "rtw89",
-        alloc::sync::Arc::new(bootstrap::SystemPm),
+        narf_lib::sync::shared_arc(bootstrap::SystemPm),
     );
 }
 
