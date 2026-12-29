@@ -997,34 +997,7 @@ fn xmit(
             crate::softnet::netif_rx(&route.dev, frame, crate::softnet::Entry::Loopback);
             return true;
         }
-        let dev = route.dev;
-        let name = dev.name.clone();
-        let len = frame.len();
-        let send = move |mac: Option<[u8; 6]>| {
-            let Some(mac) = mac else {
-                return;
-            };
-            frame[..6].copy_from_slice(&mac);
-            let info = crate::iface::TxSkbInfo {
-                priority: 0,
-                rx_queue: None,
-                edt_ns: 0,
-            };
-            let _ = crate::ip_output::ip_finish_output(ns, &frame, 14, mtu, local, |f| {
-                if meta.xfrm.is_some() && f.len() != frame.len() {
-                    // A fragment of a packet the device was to transform.
-                    return Err(());
-                }
-                dev.xmit_meta_info(f, meta, info)
-            });
-        };
-        crate::tcp_stack::neigh_output_on(
-            ns,
-            &name,
-            route.nexthop,
-            len,
-            alloc::boxed::Box::new(send),
-        );
+        to_next_hop(ns, route, frame, meta, local);
         return true;
     }
     let mut dst = [0u8; 16];
@@ -1080,6 +1053,42 @@ fn xmit(
         return false;
     }
     true
+}
+
+/// Send `frame`, whose Ethernet header lacks only the address of the next hop of
+/// `route`, once that is known. Out of line: a packet to an own address is received
+/// below [`xmit`], where what this holds is no use.
+#[inline(never)]
+fn to_next_hop(
+    ns: u64,
+    route: crate::iface::Ipv4Egress,
+    mut frame: Vec<u8>,
+    meta: crate::TxMeta,
+    local: bool,
+) {
+    let dev = route.dev;
+    let mtu = dev.mtu;
+    let name = dev.name.clone();
+    let len = frame.len();
+    let send = move |mac: Option<[u8; 6]>| {
+        let Some(mac) = mac else {
+            return;
+        };
+        frame[..6].copy_from_slice(&mac);
+        let info = crate::iface::TxSkbInfo {
+            priority: 0,
+            rx_queue: None,
+            edt_ns: 0,
+        };
+        let _ = crate::ip_output::ip_finish_output(ns, &frame, 14, mtu, local, |f| {
+            if meta.xfrm.is_some() && f.len() != frame.len() {
+                // A fragment of a packet the device was to transform.
+                return Err(());
+            }
+            dev.xmit_meta_info(f, meta, info)
+        });
+    };
+    crate::tcp_stack::neigh_output_on(ns, &name, route.nexthop, len, alloc::boxed::Box::new(send));
 }
 
 /// NAT keepalives (RFC 3948 §2.3, `XFRMA_NAT_KEEPALIVE_INTERVAL`): one
