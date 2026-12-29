@@ -87,6 +87,8 @@ pub struct PidNamespace {
     pub(crate) reboot: AtomicU32,
     /// Wakes init, which waits in `zap_pid_ns_processes` for the others to go.
     zap_waker: IrqSafeSpinLock<Option<core::task::Waker>>,
+    /// `pid_ns_cachep` is SLAB_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 impl Drop for PidNamespace {
@@ -130,6 +132,7 @@ impl PidNamespace {
             closed: AtomicBool::new(false),
             reboot: AtomicU32::new(0),
             zap_waker: IrqSafeSpinLock::new(None),
+            _memory: narf_memory::KernelCharge::current_anyway(size_of::<Self>() as u64),
         });
         register(&ns, owner_id);
         ns
@@ -433,6 +436,7 @@ pub fn initial_pid_ns() -> &'static Arc<PidNamespace> {
             closed: AtomicBool::new(false),
             reboot: AtomicU32::new(0),
             zap_waker: IrqSafeSpinLock::new(None),
+            _memory: narf_memory::KernelCharge::NONE,
         });
         register(&ns, 0);
         ns

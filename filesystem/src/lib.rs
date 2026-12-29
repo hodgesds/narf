@@ -8520,6 +8520,8 @@ pub struct Mount {
     /// This mount's active reference on its superblock (`s_active`): the
     /// last one to go syncs the filesystem (see [`super_active`]).
     active: Arc<super_active::SuperActive>,
+    /// `mnt_cache` is SLAB_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// Every `MNT_*` bit that has ever been set on any mount, OR-ed together.
@@ -8844,6 +8846,14 @@ impl Mount {
 }
 
 impl Mount {
+    const BYTES: u64 = core::mem::size_of::<Self>() as u64;
+
+    /// The charge of a new one. Mounts are copied with the table locked, so whoever has them
+    /// made has room for them made before ([`narf_memory::kmem::charge_first`]).
+    fn charge() -> narf_memory::KernelCharge {
+        narf_memory::KernelCharge::current_anyway(Self::BYTES)
+    }
+
     /// This mount attached again at `path`, as `pivot_root` reattaches the
     /// old root's tree: same filesystem, root dentry, `MNT_*` flags, peer
     /// group and source, under a new mount id. It is on what is at `path`, so
@@ -8873,6 +8883,7 @@ impl Mount {
             // is a new attachment over the same filesystem.
             module_pins: self.module_pins.clone(),
             active: Arc::clone(&self.active),
+            _memory: Self::charge(),
         }
     }
 
@@ -9938,6 +9949,8 @@ pub struct MountNamespace {
     /// The mounts copied from another namespace: theirs, and the copy's id.
     copied: TcbMap<u64, u64>,
     store: MountStore,
+    /// `alloc_mnt_ns` allocates with GFP_KERNEL_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// Every private mount namespace still alive, weakly. `sync(2)` and the
@@ -10107,6 +10120,7 @@ pub fn initial_mount_ns() -> Arc<MountNamespace> {
         owner: None,
         copied: TcbMap::new(),
         store: MountStore::Registry,
+        _memory: narf_memory::KernelCharge::NONE,
     });
     ns_tree_add(
         NS_INIT_ID_MNT,
@@ -10129,6 +10143,11 @@ impl MountNamespace {
             MountStore::Owned(v) => v,
             MountStore::Registry => &REGISTRY,
         }
+    }
+
+    /// What a copy of the table takes: whoever has one made has room for it made before.
+    pub fn copy_bytes(&self) -> u64 {
+        self.store().inner.lock().len() as u64 * Mount::BYTES
     }
 
     /// `copy_mnt_ns`: a namespace owned by `owner` holding a copy of each of
@@ -10194,6 +10213,7 @@ impl MountNamespace {
                 module_pins: m.module_pins.clone(),
                 // `clone_mnt` takes an `s_active` reference of its own.
                 active: Arc::clone(&m.active),
+                _memory: Mount::charge(),
             })
             .collect();
         let id = alloc_mount_ns_id();
@@ -10216,6 +10236,9 @@ impl MountNamespace {
                 user_ns: owner_id,
                 ns: id,
             })),
+            _memory: narf_memory::KernelCharge::current_anyway(
+                (core::mem::size_of::<Self>() + core::mem::size_of::<VfsRegistry>()) as u64,
+            ),
         });
         ns_tree_add(
             id,
@@ -12100,6 +12123,7 @@ impl VfsRegistry {
                 // hold on its owning module(s).
                 module_pins: covering_mount(&q[..], old_root).and_then(|m| m.module_pins.clone()),
                 active,
+                _memory: Mount::charge(),
             },
             None => {
                 let top = q

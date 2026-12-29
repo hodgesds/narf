@@ -1342,6 +1342,9 @@ impl VfsRegistry {
         if plan.full {
             return Err(FsError::NoSpace);
         }
+        if !narf_memory::kmem::charge_first(tree.len() as u64 * Mount::BYTES) {
+            return Err(FsError::OutOfMemory);
+        }
         let paths: Vec<String> = tree.iter().map(|mount| mount.path.clone()).collect();
         let parents = parents(paths.iter().map(String::as_str));
         let mut source: Vec<Mount> = Vec::with_capacity(tree.len());
@@ -1388,6 +1391,7 @@ impl VfsRegistry {
                 devname: node.devname,
                 module_pins,
                 active,
+                _memory: Mount::charge(),
             });
         }
         let (handle, superblock) = source

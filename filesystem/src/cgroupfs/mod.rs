@@ -2294,6 +2294,8 @@ pub struct CgroupNamespace {
     /// `setns` into it is gated on CAP_SYS_ADMIN here as well as in the
     /// caller's own namespace. `None` is the initial user namespace.
     owner: Option<Arc<dyn crate::NsOwner>>,
+    /// `alloc_cgroup_ns` allocates with GFP_KERNEL_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 impl CgroupNamespace {
@@ -2311,6 +2313,7 @@ impl CgroupNamespace {
             _refs: root.pin(),
             root,
             owner,
+            _memory: narf_memory::KernelCharge::current_anyway(core::mem::size_of::<Self>() as u64),
         });
         crate::ns_tree_add(
             id,

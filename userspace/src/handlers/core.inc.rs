@@ -16781,7 +16781,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ctx.set_return(errno_ret(EAGAIN));
         return;
     }
-    // `copy_net_ns`: the caller's memory cgroup pays for the namespace.
+    // `create_new_namespaces`: the caller's memory cgroup pays for them.
+    #[cfg(feature = "container")]
+    if !crate::namespaces::room_for(flags) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     #[cfg(feature = "container")]
     let net_memory = if flags & crate::namespaces::CLONE_NEWNET != 0 {
         let Some(memory) = crate::namespaces::NetNamespace::memory() else {

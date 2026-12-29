@@ -1007,3 +1007,48 @@ fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {
         TestResult::Skip("the memory controller is not built in")
     }
 }
+
+#[cfg(feature = "container")]
+fn namespaces() -> Result<(), &'static str> {
+    use crate::namespaces::{global_uts, room_for, UtsNamespace, CLONE_NEWNS, CLONE_NEWUTS};
+    use crate::pid_ns::PidNamespace;
+
+    fn gone<T>(object: T) -> bool {
+        drop(object);
+        true
+    }
+
+    object_is_charged(
+        size_of::<UtsNamespace>(),
+        || Ok(UtsNamespace::clone_from(&global_uts())),
+        gone,
+    )?;
+    object_is_charged(
+        size_of::<PidNamespace>(),
+        || Ok(PidNamespace::new_child(None, None)),
+        gone,
+    )?;
+    // With what it copies.
+    let mounts = narf_filesystem::initial_mount_ns().copy_bytes();
+    object_is_charged(
+        mounts as usize + 1,
+        || {
+            check(
+                room_for(CLONE_NEWNS | CLONE_NEWUTS),
+                "a cgroup without a limit has no room for a namespace",
+            )?;
+            Ok(narf_filesystem::MountNamespace::snapshot_global())
+        },
+        gone,
+    )
+}
+
+#[cfg(feature = "container")]
+fn smoke_memcg_namespaces_are_charged_to_their_maker() -> TestResult {
+    in_test_group(namespaces)
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "userspace/socket",
+    smoke_memcg_namespaces_are_charged_to_their_maker
+);
