@@ -39,8 +39,8 @@ use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::{
-    bootstrap_mount_authority, registry, resolve, DirOps, FileType, FsDqBlk, FsError, FsInstance,
-    MemFs, QuotaKind, RamFs, RamFsOptions, TmpFs, TmpFsOptions, QIF_BLIMITS,
+    bootstrap_mount_authority, registry, resolve, DirOps, FileOps, FileType, FsDqBlk, FsError,
+    FsInstance, MemFs, QuotaKind, RamFs, RamFsOptions, TmpFs, TmpFsOptions, QIF_BLIMITS,
 };
 
 // ── poll_once helper ──────────────────────────────────────────────────
