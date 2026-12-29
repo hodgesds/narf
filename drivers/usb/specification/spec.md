@@ -453,7 +453,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     it cannot clear a stall that the question may cause. If the medium was
     changed, the driver is bound anew (`module_usb::rebind`).
   - Cameras and sound cards: a camera gets SET_INTERFACE(0) and the controls
-    that somebody changed, and its stream starts again as after any sleep
+    that somebody changed (`devfs_bridge::restore_controls`), it is listened to
+    again (`uvc_status::listen`), and its stream starts again as after any sleep
     (`uvc::reset_resume_with`). A sound card gets its clock selector back. The
     rate and the mixer follow as after any sleep (`uac::reset_resume`).
   - Network adapters (`usbnet`): the tasks of a driver use its device in turns
