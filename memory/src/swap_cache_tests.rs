@@ -389,8 +389,8 @@ mod spaces {
     kernel_test_in!("memory/swap_cache", smoke_swap_cache_write_after_read_back);
 
     /// A page that one process alone has can be written to as soon as it is back, though it
-    /// keeps its slot. On aarch64 its first write faults. If it was, it is written to swap again, and else it is not. A child
-    /// never sees what the parent writes after the fork.
+    /// keeps its slot. (On aarch64 its first write faults.) If it was, it is written to swap
+    /// again, and else it is not. A child never sees what the parent writes after the fork.
     #[cfg(target_arch = "x86_64")]
     fn smoke_swap_cache_sole_owner_writes_at_once() -> TestResult {
         const BASE: u64 = 0x0000_0080_350e_0000;
