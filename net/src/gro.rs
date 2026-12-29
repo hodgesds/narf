@@ -50,7 +50,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 use crate::iface::NetIfaceSnapshot;
 use crate::pkt::{
@@ -828,12 +828,16 @@ fn deliver(r: &Released) {
 /// `napi_complete_done` → `gro_flush_normal`: drain every flow this CPU
 /// holds (NAPI-complete / RX-pump park). Each frame goes to the interface
 /// and namespace it was held for, since a drain can span flows from several
-/// ifaces handled on this core.
+/// ifaces handled on this core. A driver calls it in its own protection
+/// domain; what the sockets get is shared memory, as for a frame that is not
+/// held.
 pub fn gro_flush() {
-    let drained = NODES[cpu()].lock().flush();
-    for r in &drained {
-        deliver(r);
-    }
+    with_shared_alloc(|| {
+        let drained = NODES[cpu()].lock().flush();
+        for r in &drained {
+            deliver(r);
+        }
+    });
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
