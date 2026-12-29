@@ -464,10 +464,12 @@ pub(super) fn advertising_data(index: u16, settings: u32, instance: Option<&Inst
         }
     }
     out.extend_from_slice(own);
-    // A set has a TX power of its own.
+    // A set has a TX power of its own. The set 0 is SET_ADVERTISING's or that
+    // of a directed advertisement, and the other one has none.
     let id = instance.map_or(adv_sets::GLOBAL, |i| i.id);
     let power = if adv_sets::used(index) {
-        with_set(index, id, |set| set.power).flatten()
+        let of = |id: u8| with_set(index, id, |set| set.power).flatten();
+        of(id).or_else(|| of(adv_sets::DIRECTED).filter(|_| instance.is_none()))
     } else {
         facts::known(index).map(|f| f.adv_tx_power)
     };

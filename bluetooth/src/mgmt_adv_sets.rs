@@ -36,9 +36,6 @@ pub(crate) const GLOBAL: u8 = 0;
 /// has that number.
 pub(crate) const DIRECTED: u8 = 0xFF;
 
-/// Interval of a directed advertisement, as with the commands from before.
-const DIRECTED_INTERVAL: u32 = 0x0020;
-
 /// What the controller has of one advertisement (Linux `struct adv_info`, and
 /// `HCI_LE_ADV_0` for SET_ADVERTISING).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -477,17 +474,26 @@ pub(crate) fn go_on(
 
 /// The commands that ask `peer` to connect, under the address `own` of the
 /// type `kind` (Linux `hci_le_ext_directed_advertising_sync`). The set 0 is
-/// made anew: a directed advertisement has no data, and is refused for a set
-/// that has some.
+/// made anew, and gets the data of SET_ADVERTISING with `settings` after its
+/// parameters. Every set makes way for that; the instances are [`paused`].
 pub(crate) fn directed(
     index: u16,
+    settings: u32,
     own: &[u8; 7],
     kind: gap::OwnAddressType,
     peer: &[u8; 7],
 ) -> Vec<Step> {
-    let mut steps = Vec::with_capacity(5);
-    if handle_is_on(index, 0) {
-        steps.push(disable(index, DIRECTED));
+    let mut steps = Vec::with_capacity(6);
+    let ids = in_use(index).into_iter().chain([DIRECTED]);
+    let mut sets = ids.filter_map(|id| get(index, id));
+    if sets.any(|set| set.on_air()) {
+        let off = gap::ExtendedAdvertisingEnable::disable_all();
+        steps.push(Step::Command(
+            DIRECTED,
+            op::HCI_LE_SET_EXTENDED_ADVERTISING_ENABLE,
+            off.to_vec(),
+        ));
+        pause(index);
     }
     let mut holders = sharers(index, 0).into_iter();
     if holders.any(|id| get(index, id).is_some_and(|set| set.ready)) {
@@ -499,13 +505,14 @@ pub(crate) fn directed(
         event_properties: gap::ADV_PROP_CONNECTABLE
             | gap::ADV_PROP_DIRECTED
             | gap::ADV_PROP_USE_LEGACY_PDUS,
-        primary_interval_min: DIRECTED_INTERVAL,
-        primary_interval_max: DIRECTED_INTERVAL,
+        // Linux leaves them 0.
+        primary_interval_min: 0,
+        primary_interval_max: 0,
         own_address_type: kind,
         ..gap::ExtendedAdvertisingParameters::default()
     };
     let (configured, given) = configure(index, DIRECTED, params, peer, own);
-    steps.push(configured);
+    steps.extend([configured, Step::Data(DIRECTED, settings)]);
     steps.extend(given);
     steps.push(enable(index, DIRECTED));
     steps

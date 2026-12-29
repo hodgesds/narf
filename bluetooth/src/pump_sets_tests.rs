@@ -263,8 +263,11 @@ fn smoke_pump_each_set_has_an_address() -> TestResult {
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_each_set_has_an_address);
 
-/// A directed advertisement has the set 0, made anew and without data, next to
-/// the instances, and SET_ADVERTISING has it again afterwards.
+/// A directed advertisement has the set 0, made anew without an interval and
+/// with the data of SET_ADVERTISING (Linux
+/// `hci_le_ext_directed_advertising_sync`). The instances make way for that and
+/// go on next to it, and SET_ADVERTISING has the set again afterwards. A
+/// controller that refuses one of the commands fails the connect at once.
 fn smoke_pump_directed_advertising_with_a_set() -> TestResult {
     run_fixture(|| {
         let radio = Obedient::powered(EXTENDED)?;
@@ -273,7 +276,7 @@ fn smoke_pump_directed_advertising_with_a_set() -> TestResult {
         radio.set(SET_ADVERTISING, &[1])?;
         let _ = told(&radio)?;
         // ADV_DIRECT_IND to the peer.
-        let mut wanted = alloc::vec![0, 0x15, 0, 0x20, 0, 0, 0x20, 0, 0, 0x07, 0, 0];
+        let mut wanted = alloc::vec![0, 0x15, 0, 0, 0, 0, 0, 0, 0, 0x07, 0, 0];
         wanted.extend_from_slice(&PEER);
         wanted.extend_from_slice(&[0, 0x7F, 1, 0, 1, 0, 0]);
         for given_up in [true, false] {
@@ -282,8 +285,15 @@ fn smoke_pump_directed_advertising_with_a_set() -> TestResult {
             }
             radio.settle();
             let (letters, params) = told(&radio)?;
-            if letters != "EXPE" || params[2] != wanted || params[3] != switch(1, 0, 0) {
+            if letters != "EXPDEE" || params[0] != [0, 0] || params[2] != wanted {
                 return Err("the peer was not asked to connect");
+            }
+            // The TX power of the set.
+            if params[3] != [0, 3, 1, 3, 0x02, 0x0A, 0x11] {
+                return Err("the directed advertisement did not get the data");
+            }
+            if params[4..] != [switch(1, 0, 0), switch(1, 1, 0)] {
+                return Err("the instance does not go on next to the directed advertisement");
             }
             if given_up {
                 let _ = cancel_connect(0, peer_socket(), 0x0080, true, false);
@@ -301,6 +311,15 @@ fn smoke_pump_directed_advertising_with_a_set() -> TestResult {
             if letters != again || params.last() != Some(&switch(1, 0, 0)) {
                 return Err("SET_ADVERTISING did not get its set back");
             }
+        }
+        // The end of the link is told first.
+        let _ = cancel_connect(0, peer_socket(), 0x0080, true, false);
+        radio.settle();
+        *radio.refuses.lock() = Some(op::HCI_LE_SET_EXTENDED_ADVERTISING_DATA);
+        let _ = connect(0, peer_socket(), 0x0080, true, false);
+        radio.settle();
+        if connect(0, peer_socket(), 0x0080, true, false) != BtConnectStatus::Failed {
+            return Err("the connect did not fail with the command");
         }
         Ok(())
     })

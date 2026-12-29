@@ -905,8 +905,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   for all removes every set (`hci_clear_adv_sets_sync`), the one of
   SET_ADVERTISING as well, which stays on and comes back to the air when it is
   switched on again or SET_CONNECTABLE changes. A directed
-  advertisement has the set 0, made anew, next to the instances
-  (`hci_le_ext_directed_advertising_sync`).
+  advertisement has the set 0, made anew with an interval of 0 and the data of
+  SET_ADVERTISING; the instances make way for its commands and go on next to it
+  (`hci_le_ext_directed_advertising_sync`). Where the controller refuses one of
+  these commands the connect() fails at once.
 
 ## Scope
 

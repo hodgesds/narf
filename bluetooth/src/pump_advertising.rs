@@ -392,6 +392,9 @@ impl PumpCore {
             advertising
                 .queue
                 .extend(adv_sets::refused(index, id, opcode));
+            if id == DIRECTED {
+                self.fail_directed();
+            }
         } else {
             Plan::done(index, advertising.own, opcode, &params);
             adv_sets::done(index, id, opcode, &params, ret);
@@ -506,10 +509,18 @@ impl PumpCore {
         let mut queue: VecDeque<Step> = commands
             .map(|(opcode, params)| Step::Command(DIRECTED, opcode, params))
             .collect();
-        if sets {
-            queue.extend(adv_sets::directed(index, &own, own_type, &on_air));
-        }
         self.resume_advertising();
+        if sets {
+            let settings = crate::mgmt::current_settings(index);
+            let steps = adv_sets::directed(index, settings, &own, own_type, &on_air);
+            queue.extend(steps);
+            // The instances go on once the peer is asked.
+            for id in adv_sets::paused(index) {
+                if id != GLOBAL {
+                    self.advertising.add(id);
+                }
+            }
+        }
         self.advertising.queue = queue;
         self.advertising.own = Some(own);
         self.advertising.due = false;
@@ -572,6 +583,16 @@ impl PumpCore {
             .any(|o| o.awaits_le_link() && o.peer == *peer);
         if self.advertising.asks(peer) && !waits {
             self.advertising.directed = None;
+            self.advertising.asking = false;
+            self.end_directed();
+        }
+    }
+
+    /// The controller does not ask the peer to connect: whoever waits for it
+    /// is told at once (Linux `create_le_conn_complete`).
+    fn fail_directed(&mut self) {
+        if let Some((peer, _)) = self.advertising.directed.take() {
+            self.fail_outbound_to(&peer);
             self.advertising.asking = false;
             self.end_directed();
         }
