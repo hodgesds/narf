@@ -71,8 +71,8 @@ pub unsafe fn switch_to(root: &PerDomainRoot);
 ```
 
 x86_64: writes `CR3 = (root.root_phys & PML4_MASK) | (pcid_for(root) as u64) | NOFLUSH`.
-aarch64: writes `TTBR0_EL1 = (root.root_phys & BADDR_MASK) | ((asid_for(root) as u64) << 48)`,
-then `DSB ISH; ISB`.
+aarch64: `paging::load_ttbr0_el1` with
+`(root.root_phys & BADDR_MASK) | ((asid_for(root) as u64) << 48)`: `DSB ISH`, the write, `ISB`.
 
 `pcid_for(root)` / `asid_for(root)` consult the allocator
 (§2). Both paths are non-flushing — TLB entries from the
@@ -106,8 +106,21 @@ The tag remains bound to its root for the complete `AddressSpace` lifetime.
 Last-owner teardown issues a synchronous tag-wide invalidation before clearing
 the allocator bit (`INVPCID` plus targeted IPI rendezvous on x86_64, `TLBI
 ASIDE1IS` on aarch64), so no concurrent allocation can reissue a tag while
-stale translations remain. Pool exhaustion returns tag 0. A tag-0 root switch
-does not use NOFLUSH and therefore retires the previous tag-0 context.
+stale translations remain. Pool exhaustion returns tag 0. On x86_64 a tag-0 root
+switch does not use NOFLUSH and therefore retires the previous tag-0 context.
+
+On aarch64 ASID 0 is the kernel's low root's, which has no leaves (Linux
+`reserved_pg_dir`). An address space with tag 0 borrows it. The switch away from
+one invalidates the CPU's TLB, on the kernel's root, before the next root is
+loaded. So nothing is ever cached under ASID 0 but what belongs to the root that is
+loaded. `paging::load_ttbr0_el1` is the only way to load `TTBR0_EL1`, except at boot
+and at a resume from hibernation, which invalidate everything themselves.
+
+Every CPU has `TCR_EL1.AS` set and so compares all 16 bits of an ASID where it has
+them. The boot CPU's width decides which ASIDs are given out
+(`record_boot_asid_bits`), and a CPU with fewer bits does not come online
+(`current_cpu_has_asid_bits`, Linux `verify_cpu_asid_bits`). A CPU invalidates its
+TLB before it turns the MMU on.
 
 `allocator_init` is one-shot in production and allocation lazily invokes it, so
 a later explicit call cannot reset live tag ownership. The kernel-test reset
@@ -123,6 +136,8 @@ pub fn asid_for(domain: DomainId) -> u16;     // aarch64 (1..N)
 pub fn current_generation() -> u64;
 pub fn invalidate_tag(domain: DomainId);      // arch-dispatched
 pub fn rollover_now();                         // generation += 1, full flush
+pub fn record_boot_asid_bits();                // aarch64, on the boot CPU
+pub fn current_cpu_has_asid_bits() -> bool;    // aarch64, on each other CPU
 ```
 
 ## 3. Selective TLB invalidation
@@ -164,6 +179,7 @@ Wrapper module `arch::aarch64::sysreg::tlbi`:
 
 ```rust
 pub unsafe fn tlbi_all_inner_shareable();
+pub unsafe fn tlbi_all_local();
 pub unsafe fn tlbi_asid_inner_shareable(asid: u16);
 pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64);
 ```
@@ -173,7 +189,9 @@ Each wraps `DSB ISH; ISB` for ordering.
 Address-space page-table mutation uses `VAAE1IS` (or last-level
 `VAALE1IS`) because the modified root may not be active on the issuing CPU.
 Tag retirement uses `ASIDE1IS`; context switches do not invalidate a nonzero
-lifetime tag.
+lifetime tag. Every leaf of the low half has nG, so its translations are cached
+under the ASID, and `ASIDE1IS` and `VAE1IS` reach all of them. Kernel leaves are
+global and are invalidated with `VAAE1IS`, `VAALE1IS` or `VMALLE1IS`.
 
 ## 4. Cross-CPU TLB shootdown
 

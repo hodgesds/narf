@@ -544,6 +544,27 @@ pub unsafe fn tlbi_all_inner_shareable() {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Invalidate every EL1&0 TLB entry of every ASID on this CPU (Linux
+/// `local_flush_tlb_all`).
+///
+/// # Safety
+/// EL1. Callers must sequence it after the page-table edits it covers.
+#[inline]
+pub unsafe fn tlbi_all_local() {
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: TLBI VMALLE1 is legal at EL1.
+    unsafe {
+        asm!(
+            "dsb nshst",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            options(nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 /// Invalidate every TLB entry tagged with `asid` across all CPUs in
 /// the inner-shareable domain.
 ///
@@ -590,6 +611,10 @@ pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64) {
     }
     compiler_fence(Ordering::SeqCst);
 }
+
+/// `TCR_EL1.AS`: ASIDs have 16 bits. boot.S and smp_entry.S set it on every CPU, as
+/// Linux's `__cpu_setup` does. A CPU with 8-bit ASIDs ignores it.
+pub const TCR_EL1_AS: u64 = 1 << 36;
 
 /// Number of ASID bits the CPU implements (8 or 16). Read from
 /// `ID_AA64MMFR0_EL1.ASIDBits` (bits[7:4]); 0 = 8-bit ASIDs,

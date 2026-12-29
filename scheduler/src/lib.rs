@@ -11634,8 +11634,8 @@ unsafe fn read_active_address_space_root() -> u64 {
 unsafe fn restore_active_address_space_root(root: u64, _cpu: usize) {
     // SAFETY: `root` is the complete `(root, ASID)` TTBR0 value captured on
     // this CPU, and the retained Arc keeps the outgoing root live until after
-    // this restore. Lifetime-scoped ASIDs need no switch-time invalidation.
-    unsafe { narf_arch::aarch64::sysreg::write_ttbr0_el1(root) };
+    // this restore.
+    unsafe { narf_memory::aarch64::paging::load_ttbr0_el1(root) };
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

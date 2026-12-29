@@ -247,7 +247,7 @@ fn smoke_freezer_holds_a_running_user_task() -> TestResult {
     // SAFETY: as above.
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        narf_arch::aarch64::sysreg::write_ttbr0_el1(original_root);
+        narf_memory::aarch64::paging::load_ttbr0_el1(original_root);
     }
     // A failure must not leave the system frozen for the tests after it.
     freezer::thaw_processes();

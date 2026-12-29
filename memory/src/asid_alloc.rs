@@ -44,29 +44,32 @@ impl DomainTag {
 #[cfg(target_arch = "x86_64")]
 const MAX_TAG: u16 = 0xFFF; // 12-bit PCID
 
+/// `asid_bits` (`arch/arm64/mm/context.c`): how many bits an ASID has on the boot
+/// CPU, and so on every CPU. 0 before [`record_boot_asid_bits`].
+#[cfg(target_arch = "aarch64")]
+static ASID_BITS: AtomicU8 = AtomicU8::new(0);
+
+/// Settle how wide ASIDs are. The boot CPU calls it before any other CPU starts and
+/// before the first address space.
+#[cfg(target_arch = "aarch64")]
+pub fn record_boot_asid_bits() {
+    ASID_BITS.store(narf_arch::aarch64::sysreg::asid_bits(), Ordering::Release);
+}
+
+/// `verify_cpu_asid_bits`: whether this CPU tells apart all the ASIDs that are given
+/// out. One that has fewer bits than the boot CPU must not come online.
+#[cfg(target_arch = "aarch64")]
+pub fn current_cpu_has_asid_bits() -> bool {
+    narf_arch::aarch64::sysreg::asid_bits() >= ASID_BITS.load(Ordering::Acquire)
+}
+
 #[cfg(target_arch = "aarch64")]
 fn max_tag_runtime() -> u16 {
-    // SAFETY: `MRS` from `ID_AA64MMFR0_EL1` is a read of an
-    // architecturally-defined feature ID register, always legal at
-    // EL1 with no side effects; `nomem`/`nostack` hold and the only
-    // output is the register value moved into `v`.
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    // SAFETY: Valid memory or trusted environment
-    let bits = unsafe {
-        let v: u64;
-        core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) v, options(nomem, nostack));
-        if (v >> 4) & 0xF == 2 {
-            16u8
-        } else {
-            8u8
-        }
+    let bits = match ASID_BITS.load(Ordering::Acquire) {
+        0 => narf_arch::aarch64::sysreg::asid_bits(),
+        bits => bits,
     };
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    if bits == 16 {
-        0xFFFF
-    } else {
-        0xFF
-    }
+    u16::MAX >> (16 - u32::from(bits))
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

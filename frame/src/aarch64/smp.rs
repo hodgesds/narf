@@ -407,6 +407,15 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
         narf_arch::halt_forever();
     }
 
+    // Linux `verify_cpu_asid_bits`: this CPU would take two address spaces for one.
+    if !narf_memory::asid_alloc::current_cpu_has_asid_bits() {
+        let _ = writeln!(
+            Writer,
+            "  smp: AP {logical_id}: smaller ASID size than boot CPU"
+        );
+        narf_arch::halt_forever();
+    }
+
     // 2. Zero TPIDR_EL1 (UNKNOWN at reset) so entry code's
     //    no-per-CPU-stacks fallback is sound from the first vector,
     //    then install the EL1 vector table — APs share the BSP's

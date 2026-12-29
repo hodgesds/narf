@@ -304,7 +304,7 @@ pub unsafe fn read_ttbr1_el1() -> PhysAddr {
     PhysAddr::new(v & 0x0000_FFFF_FFFF_F000)
 }
 
-/// Install a fresh TTBR0_EL1. A `DSB ISH; ISB` pair ensures the
+/// Install a fresh TTBR0_EL1 under ASID 0. A `DSB ISH; ISB` pair ensures the
 /// translation change is observable to later instructions.
 ///
 /// # Safety
@@ -315,73 +315,90 @@ pub unsafe fn read_ttbr1_el1() -> PhysAddr {
 /// high half (TTBR1) so swapping TTBR0 is safe from the kernel's
 /// perspective.
 pub unsafe fn write_ttbr0_el1(root: PhysAddr) {
-    // SAFETY: forwarded contract; ASID 0 selects the flushing fallback.
+    // SAFETY: forwarded contract. What was cached under ASID 0 goes as the root does.
     unsafe { write_ttbr0_el1_asid(root, 0) };
 }
 
-/// Install `root` in TTBR0_EL1 under a lifetime-scoped process ASID.
-///
-/// A nonzero ASID preserves cached translations belonging to other address
-/// spaces. ASID 0 is the exhaustion/bootstrap fallback and performs a local
-/// full EL1 invalidation whenever the root changes. Reinstalling the exact
-/// `(root, ASID)` pair is a no-op, which avoids duplicate work when both the
-/// scheduler and the user-task wrapper activate the same address space.
+/// Install `root` in TTBR0_EL1 under a lifetime-scoped process ASID, as
+/// [`load_ttbr0_el1`] does.
 ///
 /// # Safety
 /// `root` must remain a valid low-half root for every CPU that can execute
 /// with `asid`. A nonzero `asid` must be owned exclusively by this root until
 /// a system-wide tag invalidation completes.
 pub(crate) unsafe fn write_ttbr0_el1_asid(root: PhysAddr, asid: u16) {
-    use core::arch::asm;
-    use core::sync::atomic::{compiler_fence, Ordering};
+    let next = (root.raw() & TTBR0_BADDR) | ((asid as u64) << 48);
+    // SAFETY: forwarded contract.
+    unsafe { load_ttbr0_el1(next) };
+}
 
-    let next = (root.raw() & 0x0000_FFFF_FFFF_F000) | ((asid as u64) << 48);
-    let current: u64;
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: TTBR0_EL1 is readable at EL1 and has no memory side effects.
-    unsafe {
-        asm!(
-            "mrs {current}, ttbr0_el1",
-            current = out(reg) current,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
-    if current == next {
-        return;
-    }
+/// The table base in a TTBR0_EL1 value.
+const TTBR0_BADDR: u64 = 0x0000_FFFF_FFFF_F000;
 
-    compiler_fence(Ordering::SeqCst);
-    if asid == 0 {
-        // SAFETY: ASID 0 may have described a different root on this CPU, so
-        // switching it requires invalidating every local EL1 translation.
-        unsafe {
-            asm!(
-                "dsb nsh",
-                "msr ttbr0_el1, {next}",
-                "isb",
-                "tlbi vmalle1",
-                "dsb nsh",
-                "isb",
-                next = in(reg) next,
-                options(nostack, preserves_flags),
-            );
+/// The root that TTBR0_EL1 holds, with ASID 0, while no program's is loaded: the
+/// one of boot.S, which has no leaves since the identity map was dropped from it
+/// (Linux `reserved_pg_dir`). 0 until then.
+static KERNEL_LOW_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `root`, which the calling CPU runs on, is the kernel's and has no leaves.
+pub(crate) fn set_kernel_low_root(root: PhysAddr) {
+    KERNEL_LOW_ROOT.store(root.raw(), core::sync::atomic::Ordering::Release);
+}
+
+/// Switches away from an address space that ran under ASID 0.
+#[cfg(feature = "kernel-test")]
+static ASID_0_FLUSHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "kernel-test")]
+#[doc(hidden)]
+pub fn __asid_0_flushes_for_test() -> u64 {
+    ASID_0_FLUSHES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Load `next`, a root and its ASID, into TTBR0_EL1 (Linux `cpu_do_switch_mm`).
+/// Loading what is there already does nothing: the scheduler and the user-task
+/// wrapper activate the same address space.
+///
+/// A nonzero ASID is one address space's until that ends, so what a CPU has cached
+/// under it stays. ASID 0 is the kernel's low root's, under which nothing can be
+/// cached. An address space for which no ASID was left borrows it. When a CPU
+/// switches away from such a one it forgets the translations, on the kernel's root,
+/// so whatever it loads next finds none that are not its own.
+///
+/// # Safety
+/// EL1. As for [`write_ttbr0_el1_asid`], or `next` is what TTBR0_EL1 held before.
+pub unsafe fn load_ttbr0_el1(next: u64) {
+    use core::sync::atomic::Ordering;
+    use narf_arch::aarch64::sysreg;
+
+    // The invalidation is local: it must run on the CPU that switches.
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: caller-asserted EL1.
+        let current = unsafe { sysreg::read_ttbr0_el1() };
+        if current == next {
+            return;
         }
-    } else {
-        // SAFETY: the caller guarantees that this ASID is exclusive to `root`.
-        // The pre-write DSB completes prior translation-table writes and the
-        // ISB makes the new translation context effective before later access.
-        unsafe {
-            asm!(
-                "dsb ish",
-                "msr ttbr0_el1, {next}",
-                "isb",
-                next = in(reg) next,
-                options(nostack, preserves_flags),
-            );
+        let kernel = KERNEL_LOW_ROOT.load(Ordering::Acquire);
+        if current >> 48 == 0 && current & TTBR0_BADDR != kernel {
+            // Before the kernel's root is known, only the identity map of boot.S
+            // can be loaded here, and `next` takes its place at once.
+            let between = if kernel == 0 { next } else { kernel };
+            // SAFETY: a live root, by the caller's contract or because the
+            // kernel's stays for good.
+            unsafe {
+                sysreg::write_ttbr0_el1(between);
+                sysreg::tlbi_all_local();
+            }
+            #[cfg(feature = "kernel-test")]
+            ASID_0_FLUSHES.fetch_add(1, Ordering::Relaxed);
+            if between == next {
+                return;
+            }
         }
-    }
-    compiler_fence(Ordering::SeqCst);
+        // SAFETY: the caller's contract. The barriers in here complete earlier
+        // table writes before the switch, and the switch before later accesses.
+        unsafe { sysreg::write_ttbr0_el1(next) };
+    });
 }
 
 /// Make a freshly-written translation-table descriptor visible to the table

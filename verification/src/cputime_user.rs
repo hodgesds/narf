@@ -320,7 +320,7 @@ pub(crate) fn run_process_with(
     // SAFETY: as above.
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        narf_arch::aarch64::sysreg::write_ttbr0_el1(original_root);
+        narf_memory::aarch64::paging::load_ttbr0_el1(original_root);
     }
     let exited = narf_userspace::task::task_has_exited(id.raw());
     let task = cputime.sample();

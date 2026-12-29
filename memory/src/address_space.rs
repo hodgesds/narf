@@ -17709,18 +17709,14 @@ impl AddressSpace {
             // executes and accesses physical memory through TTBR1's shared
             // high half.
             // A lifetime-scoped nonzero ASID keeps this address space's cached
-            // translations across switches. Pool exhaustion falls back to
-            // ASID 0 and the local full-invalidation path.
-            // Interrupts stay off, as on x86_64: that invalidation is local, so
-            // it must run on the CPU whose TTBR0 was written.
-            narf_lib::sync::without_interrupts(|| {
-                // SAFETY: `new_for_user` created `self.root` as a live L0
-                // table; TTBR1 carries the executing kernel across this
-                // low-half switch.
-                unsafe {
-                    crate::aarch64::paging::write_ttbr0_el1_asid(self.root, self.context_tag.tag);
-                }
-            });
+            // translations across switches. One that found no ASID left borrows
+            // ASID 0, and the switch away from it forgets its translations.
+            // SAFETY: `new_for_user` created `self.root` as a live L0
+            // table; TTBR1 carries the executing kernel across this
+            // low-half switch.
+            unsafe {
+                crate::aarch64::paging::write_ttbr0_el1_asid(self.root, self.context_tag.tag);
+            }
             Ok(())
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

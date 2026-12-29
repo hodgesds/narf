@@ -192,7 +192,7 @@ pub unsafe fn switch_to(root: &PerDomainRoot) {
     let tag = asid_alloc::asid_for(root.domain);
     // SAFETY: caller-asserted.
     unsafe {
-        narf_arch::aarch64::sysreg::write_ttbr0_el1_with_asid(root.root_phys, tag);
+        crate::aarch64::paging::write_ttbr0_el1_asid(crate::PhysAddr::new(root.root_phys), tag);
     }
 }
 

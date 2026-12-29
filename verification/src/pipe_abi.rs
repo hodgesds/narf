@@ -103,7 +103,7 @@ fn smoke_pipe_linux_abi_userspace() -> TestResult {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: restore the live harness root before releasing user mappings.
     unsafe {
-        narf_arch::aarch64::sysreg::write_ttbr0_el1(original_root);
+        narf_memory::aarch64::paging::load_ttbr0_el1(original_root);
     }
     let exited = narf_userspace::task::task_has_exited(id.raw());
     let result = address_space
