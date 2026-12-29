@@ -7,6 +7,7 @@
 //! The TCP sockets that listen on a port, for AF_INET and AF_INET6. Which of
 //! them may share it is for `tcp_port` to say.
 
+use super::reuseport::Candidates;
 use super::{
     SockError, SockOptions, SocketFile, AF_INET, INET6_LISTENERS, INET_LISTENERS, IPPROTO_TCP,
 };
