@@ -115,6 +115,8 @@ fn full_reset(iface_name: &'static str, local_ip: [u8; 4], gateway: [u8; 4]) {
     // rate-limit this test's first redirect (the aarch64-only
     // `smoke_ipv4_forward_sends_redirect_and_still_forwards` failure).
     crate::ip_forward::__reset_redirect_log_for_test();
+    // So can a sender have had enough of errors in the case before.
+    crate::icmp_limit::__reset_for_test();
     TX_CAPTURE.lock().clear();
 
     // Register the synthetic NIC — `SendFn` captures frames.
