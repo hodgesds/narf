@@ -312,6 +312,40 @@ fn smoke_bridge_multicast_groups_are_bounded() -> TestResult {
 }
 kernel_test_in!("net/bridge", smoke_bridge_multicast_groups_are_bounded);
 
+/// `br_multicast_new_group`: `mcast_hash_max` is the limit of each bridge alone. The groups
+/// are charged to who made the bridge, by the page, and given back when they end.
+fn groups_are_charged_to_who_made_the_bridge() -> TestResult {
+    const MOST: u16 = 300;
+    let run = || -> Run {
+        let beds = [Bed::new(&four()), Bed::new(&four())];
+        for bed in &beds {
+            bed.set(IFLA_BR_MCAST_HASH_MAX, MOST.into())?;
+            if bed.mdb.charged() != 0 {
+                return Err("a bridge without groups is charged for some");
+            }
+            for i in 0..MOST {
+                let _ = bed.hear(1, &report(i), 0);
+            }
+            if bed.mdb.len() != usize::from(MOST) {
+                return Err("a bridge does not keep as many groups as it may");
+            }
+        }
+        let [one, two] = beds.each_ref().map(|bed| bed.mdb.charged());
+        if one == 0 || one != two {
+            return Err("the groups of a bridge are not charged");
+        }
+        for _ in 0..8 {
+            beds[0].mdb.at(beds[0].base + 270_000, |_| ());
+        }
+        if beds.each_ref().map(|bed| bed.mdb.charged()) != [0, two] {
+            return Err("groups that ended are charged on, or others are not");
+        }
+        Ok(())
+    };
+    verdict(run())
+}
+kernel_test_in!("net/bridge", groups_are_charged_to_who_made_the_bridge);
+
 /// `br_multicast_del_port`, `br_multicast_disable_port`, `br_multicast_toggle`: with a port
 /// go its groups, and what it says later counts for nothing; a port that is only disabled
 /// keeps those that an administrator gave it.

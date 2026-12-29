@@ -13,6 +13,7 @@
 use alloc::vec::Vec;
 
 use narf_lib::tcb_arena::TcbVec;
+use narf_memory::{SockMemcg, PAGE_SIZE};
 
 use super::hosts::Hosts;
 use super::settings::Settings;
@@ -271,6 +272,55 @@ pub(crate) struct Flush {
     pub(crate) by_state: bool,
 }
 
+/// What the groups of a bridge take: whole pages, charged to the memory cgroup of who made the
+/// bridge, whatever hosts report the groups. `mcast_hash_max` is the limit of each bridge
+/// alone, and `memory.max` that of all that somebody makes.
+#[derive(Debug)]
+struct Memory {
+    payer: SockMemcg,
+    pages: u32,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            payer: SockMemcg::current(),
+            pages: 0,
+        }
+    }
+}
+
+impl Memory {
+    /// The pages of `groups` groups, each with a member.
+    fn pages_of(groups: usize) -> u32 {
+        const GROUP: usize = size_of::<Group>() + size_of::<Entry>() + size_of::<Member>();
+        (groups * GROUP).div_ceil(PAGE_SIZE as usize) as u32
+    }
+
+    /// Whether there is room for `groups` groups.
+    fn take(&mut self, groups: usize) -> bool {
+        let more = Self::pages_of(groups).saturating_sub(self.pages);
+        let has_room = self.payer.charge(more, false);
+        if has_room {
+            self.pages += more;
+        }
+        has_room
+    }
+
+    /// `groups` groups are left.
+    fn keep(&mut self, groups: usize) {
+        let less = self.pages.saturating_sub(Self::pages_of(groups));
+        self.payer.uncharge(less);
+        self.pages -= less;
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.payer.uncharge(self.pages);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct State {
     pub(super) clock: Clock,
@@ -296,8 +346,7 @@ pub(super) struct State {
     waiting: u32,
     /// The time that the kernel's timer runs until, as far as it is known here.
     armed: u64,
-    /// How many of the groups are in the number that all bridges have together.
-    counted: usize,
+    memory: Memory,
 }
 
 const NOBODY: [Querier; 2] = [
@@ -334,8 +383,13 @@ impl State {
             queries: TcbVec::new(),
             waiting: 0,
             armed: NEVER,
-            counted: 0,
+            memory: Memory::default(),
         }
+    }
+
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn charged(&self) -> u32 {
+        self.memory.pages
     }
 
     /// It is `now`: what was over before has happened.
@@ -352,8 +406,7 @@ impl State {
         if core::mem::take(&mut self.emptied) {
             self.groups.retain(|_, entry| !entry.is_empty());
         }
-        super::count_held(self.counted, self.groups.len());
-        self.counted = self.groups.len();
+        self.memory.keep(self.groups.len());
         if self.armed <= self.clock.now {
             self.armed = NEVER;
         }
@@ -789,7 +842,7 @@ impl State {
             self.set.snooping = false;
             return Err(Refused::Full);
         }
-        if !super::may_hold(held) {
+        if !self.memory.take(held + 1) {
             return Err(Refused::NoMemory);
         }
         self.groups.insert(*group, Entry::default());
@@ -2187,12 +2240,6 @@ impl State {
     #[cfg(any(test, feature = "kernel-test"))]
     pub(super) fn len(&self) -> usize {
         self.groups.len()
-    }
-}
-
-impl Drop for State {
-    fn drop(&mut self) {
-        super::count_held(self.counted, 0);
     }
 }
 

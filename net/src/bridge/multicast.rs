@@ -18,7 +18,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
@@ -42,25 +41,6 @@ pub(crate) use state::{
 };
 use state::{Key, State};
 pub(crate) use stats::{Kind, Way};
-
-/// The groups that all bridges hold together, and how many at most when one of them holds
-/// more than `BR_MULTICAST_DEFAULT_HASH_MAX`: its `mcast_hash_max` alone is no bound on the
-/// memory, where Linux finds none any more.
-static HELD: AtomicUsize = AtomicUsize::new(0);
-const HELD_MAX: usize = 1 << 16;
-
-fn may_hold(held: usize) -> bool {
-    held < settings::HASH_MAX_DEFAULT as usize || HELD.load(Ordering::Relaxed) < HELD_MAX
-}
-
-/// A bridge that held `old` groups holds `new`.
-fn count_held(old: usize, new: usize) {
-    if new > old {
-        HELD.fetch_add(new - old, Ordering::Relaxed);
-    } else if old > new {
-        HELD.fetch_sub(old - new, Ordering::Relaxed);
-    }
-}
 
 /// The address of a group or a source, of either family or of the link layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -744,6 +724,12 @@ impl Mdb {
     #[cfg(any(test, feature = "kernel-test"))]
     pub(super) fn len(&self) -> usize {
         self.state.lock().len()
+    }
+
+    /// The pages that the groups are charged as.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn charged(&self) -> u32 {
+        self.state.lock().charged()
     }
 
     /// The bridge of a test: up, with `ports`.
