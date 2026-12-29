@@ -2463,6 +2463,8 @@ pool with the workers it drops.
 
 ```rust
 pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+/// The return addresses of the caller and of who called it (`dump_stack`).
+pub fn unwind::walk_callers(visit: impl FnMut(u64) -> bool);
 pub fn unwind::read_kernel_text(address: u64, buffer: &mut [u8]) -> usize;
 ```
 

@@ -78,8 +78,31 @@ const PAUSES_OF_THE_DYING: u32 = 100;
 const OTHERS_NS: u64 = crate::oom::VICTIM_NS;
 
 /// How long an allocation may take before the log says so, and how long the log then says
-/// nothing of others (`ALLOC_STALL_WARN_MSECS`).
+/// nothing of others (`ALLOC_STALL_WARN_MSECS`). As long it says nothing of others after
+/// one that failed (`nopage_rs` in `warn_alloc`).
 const STALL_NS: u64 = 10_000_000_000;
+
+/// An allocation as the log tells of it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    pub order: u8,
+    /// The restrictions it runs under.
+    pub flags: AllocFlags,
+    /// Only memory below 4 GiB will do.
+    pub low: bool,
+}
+
+/// What the log is told of an allocation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// It has taken so many seconds (`check_alloc_stall_warn`).
+    Stall(u64),
+    /// It failed (`warn_alloc`).
+    Failure,
+    /// Nobody is left to kill for it (`out_of_memory`). That is the end of the kernel, but
+    /// not in a test.
+    Deadlock,
+}
 
 /// What this crate, which knows no tasks, has the one whose allocation was refused do.
 #[derive(Copy, Clone, Debug)]
@@ -98,16 +121,12 @@ pub struct Waiter {
     pub pause: fn(ReclaimTicket, u64),
     /// The pages of files that are not written yet, and those written since boot.
     pub writes: fn() -> (usize, u64),
-    /// Have a process killed for a block of this order, unless there is one by now.
-    pub kill: fn(u8) -> Relief,
-    /// Nobody is left to kill for a block of this order. That is the end of the kernel, but
-    /// not in a test.
-    pub deadlocked: fn(u8),
+    /// Have a process killed for an allocation, unless there is memory by now.
+    pub kill: fn(Request) -> Relief,
     /// Nanoseconds since boot.
     pub now: fn() -> u64,
-    /// Say in the log that an allocation has taken so many seconds, for a block of this
-    /// order.
-    pub stalled: fn(u64, u8),
+    /// Tell the log of an allocation.
+    pub report: fn(Trouble, Request),
 }
 
 static WAITER: AtomicPtr<Waiter> = AtomicPtr::new(core::ptr::null_mut());
@@ -157,27 +176,47 @@ pub(crate) struct Wanted {
 
 type Answer = Result<PhysFrame, FrameAllocError>;
 
-/// When the log was last told of an allocation that takes long, and 0 before that.
+/// When the log was last told of an allocation that takes long, and of one that failed; 0
+/// before that.
 static STALL_SAID_AT: AtomicU64 = AtomicU64::new(0);
+static FAILURE_SAID_AT: AtomicU64 = AtomicU64::new(0);
 
-/// `check_alloc_stall_warn`
-fn say_if_stalled(waiter: &Waiter, began: u64, order: u8) {
-    let now = (waiter.now)();
-    let stalled = now.saturating_sub(began);
-    if stalled < STALL_NS {
-        return;
-    }
-    let said = STALL_SAID_AT.load(Ordering::Relaxed);
+/// Tell the log of an allocation, if it has not heard of one for [`STALL_NS`] at `now`.
+fn say_seldom(waiter: &Waiter, said_at: &AtomicU64, now: u64, trouble: Trouble, request: Request) {
+    let said = said_at.load(Ordering::Relaxed);
     let is_due = said == 0 || now.saturating_sub(said) >= STALL_NS;
     // Of several at once one says it.
     if is_due
-        && STALL_SAID_AT
+        && said_at
             .compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let _scope = MemallocScope::reclaim();
-        (waiter.stalled)(stalled / 1_000_000_000, order);
+        report(waiter, trouble, request);
     }
+}
+
+fn report(waiter: &Waiter, trouble: Trouble, request: Request) {
+    let _scope = MemallocScope::reclaim();
+    (waiter.report)(trouble, request);
+}
+
+/// `check_alloc_stall_warn`
+fn say_if_stalled(waiter: &Waiter, began: u64, request: Request) {
+    let now = (waiter.now)();
+    let stalled = now.saturating_sub(began);
+    if stalled >= STALL_NS {
+        let trouble = Trouble::Stall(stalled / 1_000_000_000);
+        say_seldom(waiter, &STALL_SAID_AT, now, trouble, request);
+    }
+}
+
+/// `answer`, the last one, of which the log hears if it is a refusal (`warn_alloc`).
+fn say_if_failed(waiter: &Waiter, request: Request, answer: Answer) -> Answer {
+    if answer.is_err() {
+        let now = (waiter.now)();
+        say_seldom(waiter, &FAILURE_SAID_AT, now, Trouble::Failure, request);
+    }
+    answer
 }
 
 /// `__alloc_pages_slowpath`: `attempt` was refused or would be, so make room until it is
@@ -189,9 +228,24 @@ pub(crate) fn alloc(
     wanted: Wanted,
     attempt: &mut dyn FnMut(AllocContext) -> Answer,
 ) -> Answer {
+    let request = Request {
+        order: wanted.order,
+        flags: context::alloc_flags(),
+        low: wanted.low,
+    };
+    let answer = alloc_or_give_up(waiter, wanted, request, attempt);
+    say_if_failed(waiter, request, answer)
+}
+
+fn alloc_or_give_up(
+    waiter: &Waiter,
+    wanted: Wanted,
+    request: Request,
+    attempt: &mut dyn FnMut(AllocContext) -> Answer,
+) -> Answer {
     let Wanted { node, order, low } = wanted;
     let costly = order > COSTLY_ORDER;
-    let may_kill = context::alloc_flags().may_enter_fs() && !low;
+    let may_kill = request.flags.may_enter_fs() && !low;
     let mut retries = ReclaimRetries::new();
     let mut without_a_block = 0;
     let mut pauses = None;
@@ -221,7 +275,7 @@ pub(crate) fn alloc(
             sleep(waiter, ticket, PAUSE_MS);
             continue;
         }
-        say_if_stalled(waiter, began, order);
+        say_if_stalled(waiter, began, request);
         let mut freed = 0;
         (waiter.reclaim)(&mut |caller| {
             let caller = Caller {
@@ -266,11 +320,11 @@ pub(crate) fn alloc(
             if let Ok(frame) = attempt(AllocContext::KernelWaits) {
                 return Ok(frame);
             }
-            match kill(waiter, order) {
+            match kill(waiter, request) {
                 Relief::Killed(_) | Relief::Underway => {}
                 Relief::Overdue | Relief::Disabled => return attempt(AllocContext::Kernel),
                 Relief::NoVictim => {
-                    (waiter.deadlocked)(order);
+                    report(waiter, Trouble::Deadlock, request);
                     return attempt(AllocContext::Kernel);
                 }
             }
@@ -290,9 +344,9 @@ fn sleep(waiter: &Waiter, ticket: ReclaimTicket, ms: u64) {
     (waiter.pause)(ticket, ms);
 }
 
-fn kill(waiter: &Waiter, order: u8) -> Relief {
+fn kill(waiter: &Waiter, request: Request) -> Relief {
     let _scope = MemallocScope::reclaim();
-    (waiter.kill)(order)
+    (waiter.kill)(request)
 }
 
 /// The lock class `fs_reclaim`. The list of the sleeping locks that a stack holds
@@ -367,6 +421,7 @@ mod tests {
     static PAUSES: AtomicU32 = AtomicU32::new(0);
     static KILLS: AtomicU32 = AtomicU32::new(0);
     static DEADLOCKS: AtomicU32 = AtomicU32::new(0);
+    static FAILURES: AtomicU32 = AtomicU32::new(0);
 
     /// One that counts, frees nothing and has nobody to ask for a kill.
     const COUNTS: Waiter = Waiter {
@@ -384,11 +439,15 @@ mod tests {
             KILLS.fetch_add(1, Ordering::Relaxed);
             Relief::Disabled
         },
-        deadlocked: |_| {
-            DEADLOCKS.fetch_add(1, Ordering::Relaxed);
-        },
         now: || 0,
-        stalled: |_, _| (),
+        report: |trouble, _| {
+            let count = match trouble {
+                Trouble::Deadlock => &DEADLOCKS,
+                Trouble::Failure => &FAILURES,
+                Trouble::Stall(_) => return,
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+        },
     };
 
     const PAGE: Wanted = Wanted {
@@ -463,7 +522,7 @@ mod tests {
     /// killed does not end, or where there is no OOM killer, it is a page of the reserve or
     /// none.
     fn smoke_slowpath_ends_without_a_victim() -> TestResult {
-        let kills: [fn(u8) -> Relief; 3] = [
+        let kills: [fn(Request) -> Relief; 3] = [
             |_| Relief::Overdue,
             |_| Relief::Disabled,
             |_| Relief::NoVictim,
@@ -497,21 +556,30 @@ mod tests {
         SAID.store(0, Ordering::Relaxed);
         let before = STALL_SAID_AT.swap(0, Ordering::Relaxed);
         let waits = Waiter {
-            // Each kill takes two fifths of the time.
-            kill: |_| {
+            // Each pause takes two fifths of the time.
+            pause: |_, _| {
                 NOW.fetch_add(STALL_NS * 2 / 5, Ordering::Relaxed);
-                Relief::Underway
             },
             now: || NOW.load(Ordering::Relaxed),
-            stalled: |seconds, _| {
-                SAID.fetch_add(1, Ordering::Relaxed);
-                SECONDS.store(seconds, Ordering::Relaxed);
+            report: |trouble, request| {
+                let expected = Request {
+                    flags: AllocFlags::NO_FS,
+                    ..Request::default()
+                };
+                if let (Trouble::Stall(seconds), true) = (trouble, request == expected) {
+                    SAID.fetch_add(1, Ordering::Relaxed);
+                    SECONDS.store(seconds, Ordering::Relaxed);
+                }
             },
             ..COUNTS
         };
         let took = |fifths: u64| {
             let until = NOW.load(Ordering::Relaxed) + fifths * STALL_NS / 5;
-            ask(&waits, PAGE, |_| NOW.load(Ordering::Relaxed) >= until);
+            let _scope = MemallocScope::nofs();
+            // No page of the reserve for it, which would end the wait.
+            ask(&waits, PAGE, |ctx| {
+                ctx != AllocContext::Kernel && NOW.load(Ordering::Relaxed) >= until
+            });
             SAID.swap(0, Ordering::Relaxed)
         };
         let said = [took(4), took(12)];
@@ -523,6 +591,29 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/slowpath", smoke_slowpath_tells_of_a_stall);
+
+    /// The log hears of an allocation that failed, and of no other for a while.
+    fn smoke_slowpath_tells_of_a_failure() -> TestResult {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        const START: u64 = 1_000 * STALL_NS;
+        let fails = Waiter {
+            now: || NOW.load(Ordering::Relaxed),
+            ..COUNTS
+        };
+        let before = FAILURE_SAID_AT.swap(0, Ordering::Relaxed);
+        FAILURES.store(0, Ordering::Relaxed);
+        let said = [(0, false), (0, true), (1, false), (STALL_NS, false)].map(|(after, there)| {
+            NOW.store(START + after, Ordering::Relaxed);
+            ask(&fails, PAGE, |_| there);
+            FAILURES.swap(0, Ordering::Relaxed)
+        });
+        FAILURE_SAID_AT.store(before, Ordering::Relaxed);
+        if said != [1, 0, 0, 1] {
+            return TestResult::Fail("the log heard of the wrong failures");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/slowpath", smoke_slowpath_tells_of_a_failure);
 
     /// Reclaim is not repeated for a large block, and nobody killed for one. One of the
     /// largest size that is no such block is worth a kill.

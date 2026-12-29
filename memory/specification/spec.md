@@ -966,10 +966,14 @@ pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
 /// (`ALLOC_MIN_RESERVE`, `alloc_flags_slowpath`).
 /// Where not even half of the `min` reserve is left, the task waits for kswapd in one round
 /// and reclaims in the next all the same.
-/// After 10 seconds in one allocation the log says so.
+/// After 10 seconds in one allocation the log says so, and it hears of one that fails, at
+/// most once in 10 seconds each (`check_alloc_stall_warn`, `warn_alloc`): size, restrictions,
+/// stack and the state of memory. `report` also ends the kernel where nobody is left.
 pub const slowpath::COSTLY_ORDER: u8 = 3;
 pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, is_realtime, reclaim, pause, writes,
-                                 kill, deadlocked, now, stalled */ }
+                                 kill, now, report */ }
+pub struct slowpath::Request { pub order: u8, pub flags: AllocFlags, pub low: bool }
+pub enum slowpath::Trouble { Stall(u64), Failure, Deadlock }
 pub fn slowpath::install_waiter(waiter: Option<&'static Waiter>) -> Option<&'static Waiter>;
 /// The lock class of reclaim (`fs_reclaim_acquire`, `might_alloc`), in a kernel that checks
 /// the order of locks. A pass that may enter a filesystem holds it, and an allocation of
@@ -983,7 +987,9 @@ pub fn slowpath::as_reclaim<R>(enters_fs: bool, pass: impl FnOnce() -> R) -> R;
 /// but one who was killed still has memory. `Disabled`: no OOM killer is installed.
 pub enum oom::Relief { Killed(u64), Underway, Overdue, NoVictim, Disabled }
 pub const oom::VICTIM_NS: u64 = 2_000_000_000;
-pub fn oom::kill_for_kernel(order: u8) -> Relief;
+pub fn oom::kill_for_kernel(request: Request) -> Relief;
+/// What the choice that is made now is for, for the report of an [`OomKiller`].
+pub fn oom::request() -> Request;
 /// A scope around a future: its flags are on the CPU while it is polled, and only then.
 /// `nofs` (`memalloc_nofs_save`): reclaim takes clean pages and may swap, but enters no
 /// filesystem: `ReclaimFlags::NO_FS` tells a shrinker, and there is no OOM kill. `noio`
@@ -1035,7 +1041,8 @@ impl oom::ReclaimRetries {
 /// Serialize global victim selection, re-check viability, and stage one victim
 /// for the dedicated reaper before another node may select. With a `constraint` it
 /// is a task that can have memory on those nodes (`OomKiller::select_victim_on`).
-pub fn out_of_memory(constraint: Constraint, short: impl FnOnce() -> bool) -> Relief;
+pub fn out_of_memory(constraint: Constraint, request: Request, short: impl FnOnce() -> bool)
+    -> Relief;
 /// Install the allocation-free wake seam for a boot-preallocated reaper task.
 pub fn oom::set_reaper_wake_hook(hook: fn());
 /// Process one bounded snapshot of the O(1)-ended victim deque.

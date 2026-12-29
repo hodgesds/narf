@@ -2626,6 +2626,10 @@ What programs, files and mlock(2) have counts by zone too, and so do the pages w
 swap and zram disks have compressed (`nr_zspages`). A block counts once in the NUMA
 events, and with all its pages in `pgalloc_*` and `pgfree`. `pgscan_*`, `pgsteal_*` and
 `nr_vmscan_write` are counted by node.
+`show_mem::show_mem(out, nodes, lowmem)` writes the same numbers in the lines of Linux's
+`__show_mem`, for the kernel log when memory has run out, and `show_mem::show_stack(out)`
+the call chain of the caller by name. Neither allocates. `show_mem::note_present()` is
+called at boot, while the size of the zones can still be found out.
 The counters of `enum node_stat_item` are kept for each node: file pages (shared
 memory among them), dirty, written and mapped ones, anonymous memory, shared
 memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in

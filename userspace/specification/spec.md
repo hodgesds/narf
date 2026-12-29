@@ -6613,6 +6613,9 @@ instead: with 1 when the machine is out of memory, with 2 at a memory cgroup's
 limit too, and when only the nodes of a policy or a cpuset are full. With nobody left
 to kill, for a task that waits for memory of the machine, the kernel panics whatever it
 says (`out_of_memory`), but not while a process that was killed still has memory.
+Before each of these, and with up to ten kills in five seconds, the log has who asked
+for what, the stack and the state of memory (`dump_header`), in the lines of Linux
+(`alloc_report`). It has the same of an allocation of the kernel that fails or takes long.
 
 A login (`loginuid`, `sessionid`) belongs to the task and is inherited. The
 first write is free, and to change it needs `CAP_AUDIT_CONTROL`; each login gets

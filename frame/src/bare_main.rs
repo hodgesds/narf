@@ -538,6 +538,8 @@ async fn kswapd_out_of_memory(
     waited_for: bool,
     retries: &mut narf_memory::oom::ReclaimRetries,
 ) {
+    use narf_memory::slowpath::{Request, Trouble};
+
     let short = narf_memory::reclaim::user_memory_is_short;
     let (unwritten, written) = narf_userspace::oom::unwritten_file_pages();
     let worth_it = narf_memory::reclaim::could_reclaim_enough(constraint, unwritten);
@@ -550,10 +552,11 @@ async fn kswapd_out_of_memory(
     // The OOM helper serializes policy across all node workers, then re-checks the
     // same predicate that refused the allocation. It reaps the selected victim
     // before another node may select one.
-    let relief = narf_memory::oom::out_of_memory(constraint, || short(constraint));
+    let request = Request::default();
+    let relief = narf_memory::oom::out_of_memory(constraint, request, || short(constraint));
     reclaim_wait::say_if_killed(relief);
     if relief == narf_memory::oom::Relief::NoVictim && waited_for {
-        reclaim_wait::deadlocked_on_memory();
+        narf_userspace::alloc_report::report(Trouble::Deadlock, request);
     }
     // Give the victim time to exit before the waiters try again (Linux
     // `schedule_timeout_killable(1)`).
@@ -2759,6 +2762,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
             narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
             let _ = narf_memory::direct_reclaim::set_in_place_hook(reclaim_wait::reclaim_in_place);
+            narf_filesystem::show_mem::note_present();
             let _ = narf_memory::slowpath::install_waiter(Some(&reclaim_wait::KERNEL_MEMORY));
             narf_memory::slowpath::install_reclaim_class(
                 &narf_scheduler::lock_order::RECLAIM_CLASS,

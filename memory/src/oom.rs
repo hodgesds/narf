@@ -51,7 +51,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::address_space::AddressSpace;
+use crate::context::AllocFlags;
 use crate::reclaim::Constraint;
+use crate::slowpath::Request;
 
 /// A process the OOM policy selected to relieve memory pressure. The killer has
 /// already initiated its death (e.g. queued SIGKILL); the `address_space`
@@ -284,6 +286,7 @@ pub fn request_oom_relief() -> Option<u64> {
     // `&'static dyn OomKiller` is Copy, so this drops the registry lock before
     // calling into the (possibly allocating) policy.
     let killer = (*OOM_KILLER.lock())?;
+    *REQUEST.lock() = Request::default();
     let killed = enqueue_victim(killer.select_victim()?);
     drop(selection);
     if killed.is_some() {
@@ -314,13 +317,30 @@ pub enum Relief {
     Disabled,
 }
 
-/// `out_of_memory`: have a process killed for tasks that can use the nodes of `constraint`,
-/// if they are `short` still, and drain its queued pages. One choice is made at a time,
+/// What the choice that is made now is for. Written by who holds
+/// [`OOM_SELECTION_ACTIVE`].
+static REQUEST: IrqSafeSpinLock<Request> = IrqSafeSpinLock::new(Request {
+    order: 0,
+    flags: AllocFlags::NONE,
+    low: false,
+});
+
+/// The allocation that somebody is to be killed for, for [`OomKiller`]'s report.
+pub fn request() -> Request {
+    *REQUEST.lock()
+}
+
+/// `out_of_memory`: have a process killed for `request` of tasks that can use the nodes of
+/// `constraint`, if they are `short` still, and drain its queued pages. One choice is made at a time,
 /// whoever asks; somebody else who does gets [`Relief::Underway`], and asks again when an
 /// allocation is refused again.
 ///
 /// Call it with no spinlock held. It waits for nobody.
-pub fn out_of_memory(constraint: Constraint, short: impl FnOnce() -> bool) -> Relief {
+pub fn out_of_memory(
+    constraint: Constraint,
+    request: Request,
+    short: impl FnOnce() -> bool,
+) -> Relief {
     let _scope = crate::context::MemallocScope::reclaim();
     let Some(selection) = try_begin_oom_selection() else {
         return Relief::Underway;
@@ -328,6 +348,7 @@ pub fn out_of_memory(constraint: Constraint, short: impl FnOnce() -> bool) -> Re
     if !short() {
         return Relief::Underway;
     }
+    *REQUEST.lock() = request;
     // `&'static dyn OomKiller` is Copy, so this drops the registry lock before
     // calling into the (possibly allocating) policy.
     let Some(killer) = *OOM_KILLER.lock() else {
@@ -351,12 +372,11 @@ pub fn out_of_memory(constraint: Constraint, short: impl FnOnce() -> bool) -> Re
     }
 }
 
-/// A task of the kernel whose allocation of `1 << order` pages found nothing to reclaim
-/// has a process killed (`__alloc_pages_may_oom`). For more than one page that happens
+/// A task of the kernel whose allocation found nothing to reclaim has a process killed (`__alloc_pages_may_oom`). For more than one page that happens
 /// also with free memory left, which is then in too small pieces. See [`out_of_memory`].
-pub fn kill_for_kernel(order: u8) -> Relief {
-    out_of_memory(Constraint::None, || {
-        order != 0 || crate::reclaim::user_memory_is_short(Constraint::None)
+pub fn kill_for_kernel(request: Request) -> Relief {
+    out_of_memory(Constraint::None, request, || {
+        request.order != 0 || crate::reclaim::user_memory_is_short(Constraint::None)
     })
 }
 
@@ -464,6 +484,7 @@ mod reclaim_retry_tests {
 pub fn request_oom_relief_in(pids: &[u64]) -> Option<u64> {
     let selection = try_begin_oom_selection()?;
     let killer = (*OOM_KILLER.lock())?;
+    *REQUEST.lock() = Request::default();
     let killed = enqueue_victim(killer.select_victim_in(pids)?);
     drop(selection);
     wake_reaper();
@@ -500,7 +521,7 @@ mod kernel_relief_tests {
 
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    use super::{kill_for_kernel, reap_pending, OomKiller, OomVictim, Relief, OOM_KILLER};
+    use super::{kill_for_kernel, reap_pending, OomKiller, OomVictim, Relief, Request, OOM_KILLER};
 
     static ASKED: AtomicU32 = AtomicU32::new(0);
     static WAITS: AtomicBool = AtomicBool::new(false);
@@ -533,15 +554,21 @@ mod kernel_relief_tests {
         ASKED.store(0, Ordering::Relaxed);
         WAITS.store(false, Ordering::Relaxed);
         OVERDUE.store(false, Ordering::Relaxed);
-        let for_a_page = kill_for_kernel(0);
+        let kill = |order| {
+            kill_for_kernel(Request {
+                order,
+                ..Request::default()
+            })
+        };
+        let for_a_page = kill(0);
         let asked_for_a_page = ASKED.load(Ordering::Relaxed);
-        let nobody = kill_for_kernel(1);
+        let nobody = kill(1);
         OVERDUE.store(true, Ordering::Relaxed);
-        let overdue = kill_for_kernel(1);
+        let overdue = kill(1);
         WAITS.store(true, Ordering::Relaxed);
-        let exits = kill_for_kernel(1);
+        let exits = kill(1);
         *OOM_KILLER.lock() = None;
-        let disabled = kill_for_kernel(1);
+        let disabled = kill(1);
         *OOM_KILLER.lock() = killer;
         if (for_a_page, asked_for_a_page) != (Relief::Underway, 0) {
             return TestResult::Fail("somebody was to be killed for a page that is there");

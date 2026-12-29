@@ -126,11 +126,32 @@ fn note_victim(victim: &OomVictim, now: u64) {
 /// a memory cgroup's limit and for some full nodes (`constrained`) only with the
 /// value 2.
 fn check_panic_on_oom(constrained: bool) {
-    match narf_filesystem::procfs::sys_vm::panic_on_oom() {
-        2 => panic!("Out of memory: compulsory panic_on_oom is enabled"),
-        1 if !constrained => panic!("Out of memory: system-wide panic_on_oom is enabled"),
-        _ => {}
+    let which = match narf_filesystem::procfs::sys_vm::panic_on_oom() {
+        2 => "compulsory",
+        1 if !constrained => "system-wide",
+        _ => return,
+    };
+    crate::alloc_report::report_oom();
+    panic!("Out of memory: {which} panic_on_oom is enabled");
+}
+
+/// How many kills the log is told of with the state of memory in so much time
+/// (`DEFAULT_RATELIMIT_BURST` and `_INTERVAL`, of `oom_rs`).
+const REPORTS: u32 = 10;
+const REPORTS_NS: u64 = 5_000_000_000;
+
+/// When the time began that is counted in, and how many reports there were since.
+static REPORTED: IrqSafeSpinLock<(u64, u32)> = IrqSafeSpinLock::new((0, 0));
+
+/// Whether the log may have one more of them at `now`.
+fn may_report(reported: &IrqSafeSpinLock<(u64, u32)>, now: u64) -> bool {
+    let mut reported = reported.lock();
+    let (began, count) = &mut *reported;
+    if *count == 0 || now.saturating_sub(*began) >= REPORTS_NS {
+        (*began, *count) = (now, 0);
     }
+    *count += 1;
+    *count <= REPORTS
 }
 
 /// The pages of files that are dirty or being written, and the pages written since
@@ -213,6 +234,10 @@ impl ProcessOomKiller {
         });
 
         let (tid, pid, rss_pages, _badness, address_space) = best?;
+        // `oom_kill_process`. A memory cgroup's limit says nothing of the machine's memory.
+        if filter.is_none() && may_report(&REPORTED, narf_time::monotonic_ns()) {
+            crate::alloc_report::report_oom();
+        }
         report_kill(tid, pid, rss_pages);
         // Linux's __oom_kill_process also kills every task which shares the
         // selected mm, including CLONE_VM peers in a different thread group.
@@ -332,6 +357,24 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/oom", smoke_oom_badness_adj_scaling);
+
+    /// The state of memory goes into the log with ten kills in five seconds, and with
+    /// others only after that.
+    fn smoke_oom_reports_are_limited() -> TestResult {
+        let reported = IrqSafeSpinLock::new((0, 0));
+        let start = 7 * REPORTS_NS;
+        let at = |now, asked: u32| (0..asked).filter(|_| may_report(&reported, now)).count();
+        let counts = [
+            at(start, REPORTS + 3),
+            at(start + REPORTS_NS - 1, 1),
+            at(start + REPORTS_NS, REPORTS + 1),
+        ];
+        if counts != [REPORTS as usize, 0, REPORTS as usize] {
+            return TestResult::Fail("the wrong number of reports in five seconds");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/oom", smoke_oom_reports_are_limited);
 
     /// While the last victim still has memory no other process is taken; not for
     /// ever, and not once its memory is back.

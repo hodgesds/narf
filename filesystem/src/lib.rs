@@ -155,6 +155,7 @@ pub mod rw_refusal;
 pub mod scsi_generic;
 pub mod scsi_ioctl;
 pub mod securityfs;
+pub mod show_mem;
 pub mod simple_xattr;
 pub mod super_active;
 pub mod super_magic;
