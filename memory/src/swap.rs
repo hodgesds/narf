@@ -126,7 +126,7 @@ use crate::leaf::walk_to_leaf;
 use crate::paging::{SWP_MARKER, SWP_OFFSET_BITS, SWP_OFFSET_SHIFT, SWP_TYPE_SHIFT};
 use crate::region_backing::AnonPlace;
 use crate::swap_cache::Put;
-use crate::vmstat::{count_event, count_node_event, VmEvent};
+use crate::vmstat::{count_event, VmEvent};
 use crate::zpool::{Zpool, ZpoolError, ZpoolHandle, ZPAGE_COMPRESSED_MAX, ZPAGE_SIZE};
 use crate::zspages::Spare;
 use crate::PhysAddr;
@@ -1472,8 +1472,6 @@ pub(crate) struct SwapAreas {
     turn: u64,
     /// The slot of each page in the swap cache.
     pub(crate) frames: crate::swap_cache::FrameIndex,
-    /// Where reclaim goes on in the swap cache.
-    pub(crate) clock: crate::swap_cache::Place,
 }
 
 impl SwapAreas {
@@ -1482,7 +1480,6 @@ impl SwapAreas {
             areas: [const { None }; MAX_SWAP_AREAS],
             turn: 0,
             frames: crate::swap_cache::FrameIndex::new(),
-            clock: crate::swap_cache::Place::START,
         }
     }
 
@@ -2037,6 +2034,12 @@ fn remember_pages(ty: u8, base: u64, frames: &[PhysAddr]) {
             *shadow = crate::workingset::evicted(*phys, 1);
         }
     }
+}
+
+/// `NR_VMSCAN_WRITE`: the page at `phys` was written to its slot. Before the frame is freed.
+fn count_written(phys: PhysAddr) {
+    let node = node_for_phys(phys.raw());
+    crate::lru::count_state(crate::memcg::of_frame(phys), node, VmEvent::VmscanWrite, 1);
 }
 
 /// Give back charges that no slot carries.
@@ -2605,7 +2608,7 @@ pub(crate) unsafe fn swap_out_batch_owned(
     //       stays with its owner (and its pin). ──
     for (index, phys) in frames.iter().enumerate().filter(|(index, _)| !keep[*index]) {
         if index < n {
-            count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
+            count_written(*phys);
         }
         crate::frame::free_frame(crate::frame::PhysFrame::new(*phys));
         if let Some(old) = index.checked_sub(n) {
@@ -2853,7 +2856,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
     }
     if gone != 0 && backend.is_some() {
         // Before the frame can be somebody else's.
-        count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
+        count_written(phys);
         count_pages_out(swap_type, 1);
     }
     for _ in 0..gone {
@@ -2904,7 +2907,7 @@ pub(crate) fn store_pages(frames: &[PhysAddr]) -> Vec<SwapPte> {
         slots_are_written(swap_type, base, n);
         remember_pages(swap_type, base, &left[..n]);
         for phys in &left[..n] {
-            count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
+            count_written(*phys);
         }
         count_pages_out(swap_type, n as u64);
         entries.extend(slots.iter().map(|slot| SwapPte {

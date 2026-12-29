@@ -2386,6 +2386,9 @@ impl SharedFilePages {
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.wb_pins = page.wb_pins.saturating_sub(1);
             page.count();
+            if page.wb_pins == 0 {
+                narf_memory::vmscan::end_writeback(page.phys);
+            }
             return (true, None);
         }
         match self.doomed.get_mut(&phys) {
@@ -4359,6 +4362,7 @@ pub(crate) fn publish_shared_file_pages_checked(
                 phys
             } else {
                 let phys = candidate.raw();
+                narf_memory::lru::set_file_key(candidate, writeback::PAGE_KEY);
                 assert!(
                     pages
                         .by_phys
@@ -4684,6 +4688,7 @@ fn ghost_write_fault(pages: &mut SharedFilePages, phys: u64) -> bool {
     let identity = page.identity;
     let key = SharedFilePages::key(identity, page.offset);
     let owner = page.ops.clone();
+    narf_memory::lru::set_file_key(page.phys, writeback::PAGE_KEY);
     pages.by_phys.insert(phys, page);
     pages.by_file.insert(key, phys);
     writeback::page_filter_add(identity);
@@ -5791,12 +5796,11 @@ pub(crate) fn cached_page_state_for_test(
     let page = pages.by_phys.get(phys)?;
     Some((page.dirty, page.idle_dirty, page.mappings))
 }
-/// Kernel tests: run the flusher's mapped-page reclaim step directly.
+/// Kernel tests: have reclaim take pages of the cache, mapped or not.
 /// Used by the x86_64 `sys_mmap` tests only.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn reclaim_mapped_for_test(target: usize) -> usize {
-    let pass = narf_memory::reclaim::ReclaimCtx::for_node(0, target);
-    writeback::reclaim_mapped(u64::MAX, &pass)
+    writeback::reclaim_for_test(target)
 }
 pub(crate) use writeback::shrink_all_for_test;
 /// Read by the x86_64 `sys_mmap` writeback tests only.

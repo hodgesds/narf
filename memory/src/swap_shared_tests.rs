@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{swap_out_of_all, AddressSpace, LateUser, SharedSwapOut};
+use super::{swap_out_of_all, AddressSpace, SharedSwapOut};
 use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
 use crate::leaf::__set_accessed_for_test;
 use crate::paging::{flags_at, translate};
@@ -245,8 +245,8 @@ fn smoke_swap_shared_page_held_on_the_way_out() -> TestResult {
 }
 kernel_test_in!("memory/swap", smoke_swap_shared_page_held_on_the_way_out);
 
-/// A pass goes through the shared pages of an address space, spares those in use
-/// once, for every owner, and takes no more than it was asked for.
+/// What reclaim names by its frames goes for every owner, no more of it than it asked for,
+/// and what one of them has used stays when only unused pages are to go.
 fn smoke_swap_shared_pass_takes_unused_pages() -> TestResult {
     const BASE: u64 = 0x0000_0080_3430_0000;
     run(|| {
@@ -259,35 +259,20 @@ fn smoke_swap_shared_pass_takes_unused_pages() -> TestResult {
         }
         // SAFETY: the fixture's live root.
         unsafe { __set_accessed_for_test(child.root, page(BASE, 0)) };
-        parent.scheduler_attach_user_task();
-        child.scheduler_attach_user_task();
-        let pass = || SharedSwapOut {
-            spaces: [&parent, &child]
-                .map(|space| (space.root.as_u64(), LateUser::of(space)))
-                .into(),
-            ..SharedSwapOut::new()
-        };
-        let mut first = pass();
-        let taken = first.swap_out_of(&parent, 1, AnonScan::ALL);
-        // The child's turn in the same pass: what is left was looked at.
-        let again = first.swap_out_of(&child, 3, AnonScan::ALL);
-        drop(first);
-        // One that has asked all that it may takes nothing.
-        let mut over = SharedSwapOut {
-            asked: super::ASK,
-            ..pass()
-        };
-        let beyond = over.swap_out_of(&child, 3, AnonScan::ALL);
-        drop(over);
-        let mut second = pass();
-        let rest = second.swap_out_of(&child, 3, AnonScan::ALL);
-        drop(second);
+        for space in [&parent, &child] {
+            crate::migrate::__resolve_for_test(space);
+            space.scheduler_attach_user_task();
+        }
+        let found = [0, 1, 2].map(|index| frame(&parent, page(BASE, index)).raw());
+        let pass = |wanted| SharedSwapOut::new().swap_out_frames(&found, wanted, AnonScan::ALL);
+        let taken = pass(1);
+        let left = both.map(|space| frame(space, page(BASE, 0)).raw() == found[0]);
+        let rest = pass(3);
         // Before the checks, which may return.
         parent.scheduler_detach_user_task();
         child.scheduler_detach_user_task();
         check(taken == 1, "not the one page that was asked for")?;
-        check(again == 0, "looked twice at a page in one pass")?;
-        check(beyond == 0, "a pass has no end")?;
+        check(left == [true; 2], "a page went that one of them has used")?;
         check(rest == 2, "an unused page stayed")?;
         for (index, byte) in [(0, 0x65), (1, 0x66), (2, 0x67)] {
             check(reads(&parent, page(BASE, index), byte), "the parent's")?;

@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Tests of [`super`], on the lists of cgroups that no controller knows (see
+//! [`crate::lru::tests`]): a pass for such a cgroup takes pages of the test alone.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use super::*;
+use crate::active::is_active;
+use crate::address_space::{Region, RegionPerms};
+use crate::commit::SharedCommit;
+use crate::frame::{alloc_user_frame, free_frame, node_for_phys};
+use crate::leaf::__set_accessed_for_test;
+use crate::lru::tests::{charge_to, check, on_list, Check, Groups};
+use crate::shmem_object::ShmemObject;
+use crate::vmstat::events;
+use crate::{ClearRefs, PhysFrame, VirtAddr, ZramBackend};
+
+/// Run `body` with an empty swap area, which has to be empty again after it.
+fn run(body: impl FnOnce() -> Check) -> TestResult {
+    if crate::swap_stats().resident != 0 {
+        return TestResult::Skip("another swap lifecycle is active");
+    }
+    crate::install_swap_backend(ZramBackend::new());
+    let outcome = crate::shmem::__test_with_reclaim(body);
+    if let Err(result) = outcome {
+        return result;
+    }
+    if crate::swap_stats().resident != 0 {
+        return TestResult::Fail("the test leaked swap slots");
+    }
+    TestResult::Pass
+}
+
+/// An address space with `count` private pages at `base`, charged to cgroup `id` one after
+/// the other and not used since.
+fn space_with(base: u64, count: usize, id: u32) -> Result<Arc<AddressSpace>, TestResult> {
+    // SAFETY: paging and the frame allocator are live in the kernel suite.
+    let space = unsafe { AddressSpace::new_for_user() }
+        .map_err(|_| TestResult::Skip("new_for_user unavailable"))?;
+    let mut frames = Vec::new();
+    for index in 0..count {
+        let frame = alloc_user_frame().map_err(|_| TestResult::Skip("no memory"))?;
+        let phys = frame.start_address();
+        // SAFETY: a fresh frame of this test, through its kernel alias.
+        unsafe {
+            let byte = 0x40 + index as u8;
+            core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), byte, PAGE_SIZE as usize);
+        }
+        frames.push(phys);
+    }
+    let region = Region {
+        base: VirtAddr::new(base),
+        len: count as u64 * PAGE_SIZE,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: frames.clone().into(),
+    };
+    // They go with the address space.
+    space
+        .map_region(region)
+        .map_err(|_| TestResult::Fail("fixture mapping"))?;
+    // SAFETY: the inactive root is live and owns the region just mapped.
+    unsafe { space.materialize() }.map_err(|_| TestResult::Fail("materialize"))?;
+    let space = Arc::new(space);
+    crate::migrate::__resolve_for_test(&space);
+    // A page counts as used when it is mapped on aarch64.
+    space.clear_refs(ClearRefs::All);
+    // A pass keeps an address space only while a task has it.
+    space.scheduler_attach_user_task();
+    for phys in frames {
+        if let Err(result) = charge_to(phys, id) {
+            space.scheduler_detach_user_task();
+            return Err(result);
+        }
+    }
+    Ok(space)
+}
+
+/// Done with what [`space_with`] made.
+fn leave(space: Arc<AddressSpace>) {
+    space.scheduler_detach_user_task();
+}
+
+fn page(base: u64, index: u64) -> VirtAddr {
+    VirtAddr::new(base + index * PAGE_SIZE)
+}
+
+/// Whether the page at `at` is in memory.
+fn is_here(space: &AddressSpace, at: VirtAddr) -> bool {
+    space
+        .page_backing(at)
+        .is_some_and(|(_, phys)| phys.raw() != 0)
+}
+
+/// A pass for cgroup `id` that wants `pages` pages. Returns how many went.
+fn take(id: u32, pages: usize, swappiness: u64) -> usize {
+    crate::lru::drain_all();
+    shrink(&ReclaimCtx::for_memcg(id, pages), swappiness).freed
+}
+
+/// Below 1 GiB as many pages have to be inactive as are active, and with ten times 1 GiB one
+/// in eleven: the share falls with the square root of the size.
+fn smoke_vmscan_inactive_ratio() -> TestResult {
+    const GIB: u64 = 1 << (30 - 12);
+    let cases = [
+        (10, 10, false),
+        (9, 10, true),
+        // The square root of 10, and of 100.
+        (GIB / 4, 3 * GIB / 4, false),
+        (GIB / 4 - 1, 3 * GIB / 4 + 1, true),
+        (GIB, 9 * GIB, false),
+        (GIB / 2, 9 * GIB + GIB / 2, true),
+    ];
+    for (inactive, active, low) in cases {
+        if is_low(inactive, active) != low {
+            return TestResult::Fail("the wrong part of the pages has to be inactive");
+        }
+    }
+    TestResult::Pass
+}
+
+kernel_test_in!("memory/vmscan", smoke_vmscan_inactive_ratio);
+
+/// `vm.swappiness` 100 weighs both kinds the same, 0 and 200 name one kind alone, and what
+/// one kind cost lately moves the balance to the other.
+fn smoke_vmscan_balance_by_swappiness_and_cost() -> TestResult {
+    let [anon, file] = pressure_balance(100, [0, 0]);
+    if anon != file || anon == 0 {
+        return TestResult::Fail("swappiness 100 is not even");
+    }
+    if pressure_balance(0, [7, 9])[0] != 0 || pressure_balance(200, [7, 9])[1] != 0 {
+        return TestResult::Fail("swappiness 0 or 200 takes the other kind");
+    }
+    let [anon, file] = pressure_balance(100, [3000, 0]);
+    if file <= anon || file >= 3 * anon {
+        return TestResult::Fail("what one kind cost does not move the balance as it should");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_balance_by_swappiness_and_cost);
+
+/// How much a pass looks at of each list follows its priority and `vm.swappiness`. For a
+/// cgroup, 0 leaves programs alone.
+fn smoke_vmscan_scan_counts() -> TestResult {
+    const PAGES: usize = 16;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let mut pages: Vec<PhysFrame> = Vec::new();
+        let outcome = (|| {
+            for _ in 0..PAGES {
+                for page in [alloc_user_frame(), crate::alloc_cache_frame()] {
+                    let page = page.map_err(|_| TestResult::Skip("no memory"))?;
+                    pages.push(page);
+                    charge_to(page.start_address(), id)?;
+                }
+            }
+            let node = node_for_phys(pages[0].start_address().raw());
+            let elsewhere = |page: &PhysFrame| node_for_phys(page.start_address().raw()) != node;
+            if pages.iter().any(elsewhere) {
+                return Err(TestResult::Skip("the pages are on several nodes"));
+            }
+            crate::lru::drain_all();
+            let ctx = ReclaimCtx::for_memcg(id, 1);
+            let counts = |swappiness, priority| {
+                let mut pass = Pass::new(&ctx, swappiness);
+                pass.priority = priority;
+                pass.scan_counts(id, node)
+            };
+            check(
+                counts(0, 1) == [0, 0, 8, 0],
+                "swappiness 0 looks at programs",
+            )?;
+            check(
+                counts(200, 1) == [8, 0, 0, 0],
+                "swappiness 200 looks at files",
+            )?;
+            check(counts(100, 1) == [4, 0, 4, 0], "swappiness 100 is not even")?;
+            check(
+                counts(SWAPPINESS_ANON_ONLY, 0) == [16, 0, 0, 0],
+                "a pass for programs alone looks at files",
+            )?;
+            check(
+                counts(60, 0) == [16, 0, 16, 0],
+                "the last priority does not look at everything",
+            )?;
+            check(
+                counts(60, 12) == [0; 4],
+                "the first one looks at a small list",
+            )?;
+            let ctx = ReclaimCtx {
+                flags: ctx.flags.union(ReclaimFlags::NO_SWAP),
+                ..ctx
+            };
+            let mut pass = Pass::new(&ctx, 200);
+            pass.priority = 0;
+            check(
+                pass.scan_counts(id, node) == [0, 0, 16, 0],
+                "a pass without swap looks at programs",
+            )
+        })();
+        pages.into_iter().for_each(free_frame);
+        outcome
+    })
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_scan_counts);
+
+/// Pages go by their age, whoever has them: those of two programs and one of shared memory
+/// take turns as they came.
+fn smoke_vmscan_takes_the_oldest_of_all_owners() -> TestResult {
+    const ONE: u64 = 0x0000_0080_3a00_0000;
+    const OTHER: u64 = 0x0000_0080_3a10_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let one = space_with(ONE, 1, id)?;
+        let object = ShmemObject::new(1, SharedCommit::by_page());
+        let shared = match object.hold(0) {
+            Ok(held) => {
+                let phys = held.phys();
+                held.let_go(true);
+                charge_to(phys, id)
+            }
+            Err(_) => Err(TestResult::Skip("no memory")),
+        };
+        let outcome = shared.and_then(|()| {
+            let other = space_with(OTHER, 1, id)?;
+            let there = || {
+                [
+                    is_here(&one, page(ONE, 0)),
+                    object.usage(0, 1).0 == 1,
+                    is_here(&other, page(OTHER, 0)),
+                ]
+            };
+            let seen = [
+                there(),
+                (take(id, 1, 200), there()).1,
+                (take(id, 1, 200), there()).1,
+            ];
+            let last = (take(id, 1, 200), there());
+            leave(other);
+            check(seen[0] == [true; 3], "a page is gone before any pass")?;
+            check(seen[1] == [false, true, true], "the oldest page did not go")?;
+            check(seen[2] == [false, false, true], "the next one is not next")?;
+            check(last == (1, [false; 3]), "the newest page did not go last")
+        });
+        leave(one);
+        outcome
+    })
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_takes_the_oldest_of_all_owners);
+
+/// A page that was used since the last look stays, and is active if it was used twice.
+fn smoke_vmscan_used_page_stays() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3a20_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let space = space_with(BASE, 3, id)?;
+        let frame = |index| {
+            space
+                .page_backing(page(BASE, index))
+                .map_or(PhysAddr::new(0), |(_, phys)| phys)
+        };
+        let first = frame(0);
+        // SAFETY: the fixture's live root.
+        let touch = |index| unsafe { __set_accessed_for_test(space.root, page(BASE, index)) };
+        let node = node_for_phys(first.raw());
+        let ctx = ReclaimCtx::for_memcg(id, 1);
+        // One look at up to `pages` pages; a whole pass looks again until it has its goal.
+        let look = |pages| {
+            let _scope = crate::context::MemallocScope::reclaim();
+            Pass::new(&ctx, 200).shrink_inactive(id, node, Lru::InactiveAnon, pages)
+        };
+        let outcome = (|| {
+            check(touch(0) && touch(1), "the pages cannot be marked used")?;
+            let looked = events(VmEvent::PgscanAnon);
+            check(look(3) == 1, "not just the unused page went")?;
+            check(
+                is_here(&space, page(BASE, 0))
+                    && is_here(&space, page(BASE, 1))
+                    && !is_here(&space, page(BASE, 2)),
+                "a page went that was used",
+            )?;
+            check(
+                events(VmEvent::PgscanAnon) >= looked + 3,
+                "pgscan_anon does not count what a pass looks at",
+            )?;
+            check(!is_active(first), "a page that was used once is active")?;
+            check(
+                touch(0) && look(2) == 1,
+                "the page that was not used again did not go",
+            )?;
+            check(
+                frame(0) == first && !is_here(&space, page(BASE, 1)),
+                "the page that was used again went",
+            )?;
+            check(
+                on_list(id, node, Lru::ActiveAnon) == [first] && is_active(first),
+                "a page that was used twice is not active",
+            )
+        })();
+        leave(space);
+        outcome
+    })
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_used_page_stays);
+
+/// What a program gave up with `MADV_FREE` goes with the pages of files, without swap, and a
+/// page that it wrote to since is one of its pages again.
+fn smoke_vmscan_given_up_pages_need_no_swap() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3a40_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let space = space_with(BASE, 2, id)?;
+        let frame = |index| {
+            space
+                .page_backing(page(BASE, index))
+                .map_or(PhysAddr::new(0), |(_, phys)| phys)
+        };
+        let node = node_for_phys(frame(0).raw());
+        let outcome = (|| {
+            check(
+                space.madvise_free(page(BASE, 0), PAGE_SIZE).is_ok(),
+                "MADV_FREE",
+            )?;
+            check(
+                on_list(id, node, Lru::InactiveFile) == [frame(0)]
+                    && on_list(id, node, Lru::InactiveAnon) == [frame(1)],
+                "a page that was given up is not among those of files",
+            )?;
+            let ctx = ReclaimCtx {
+                flags: ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP),
+                ..ReclaimCtx::for_memcg(id, 8)
+            };
+            let taken = events(VmEvent::Pglazyfreed);
+            check(
+                shrink(&ctx, 60).freed == 1,
+                "not just the page given up went",
+            )?;
+            check(
+                events(VmEvent::Pglazyfreed) == taken + 1
+                    && !is_here(&space, page(BASE, 0))
+                    && is_here(&space, page(BASE, 1)),
+                "the wrong page went",
+            )?;
+            check(
+                crate::swap_stats().resident == 0,
+                "a page that was given up went to swap",
+            )
+        })();
+        leave(space);
+        outcome
+    })
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_given_up_pages_need_no_swap);
+
+/// A pass for a cgroup takes from the cgroups below it as well, and nothing from others; one
+/// that may not unmap leaves what is mapped.
+fn smoke_vmscan_keeps_to_its_cgroup() -> TestResult {
+    const MINE: u64 = 0x0000_0080_3a50_0000;
+    const BELOW: u64 = 0x0000_0080_3a60_0000;
+    const BESIDE: u64 = 0x0000_0080_3a70_0000;
+    run(|| {
+        let groups = Groups::new(&[None, Some(0), None])?;
+        let mut spaces: Vec<Arc<AddressSpace>> = Vec::new();
+        let outcome = (|| {
+            for (place, base) in [MINE, BELOW, BESIDE].into_iter().enumerate() {
+                spaces.push(space_with(base, 2, groups.id(place))?);
+            }
+            let pages = [MINE, BELOW, BESIDE].map(|base| [page(base, 0), page(base, 1)]);
+            let here = |of: usize| {
+                (pages[of].iter())
+                    .filter(|at| is_here(&spaces[of], **at))
+                    .count()
+            };
+            let ctx = ReclaimCtx {
+                flags: ReclaimFlags::DIRECT.union(ReclaimFlags::NO_UNMAP),
+                ..ReclaimCtx::for_memcg(groups.id(0), 16)
+            };
+            check(
+                shrink(&ctx, 200).freed == 0 && here(0) == 2,
+                "a pass that may not unmap took a mapped page",
+            )?;
+            check(
+                take(groups.id(0), 16, 200) == 4,
+                "not all pages of a cgroup went",
+            )?;
+            check(
+                (here(0), here(1), here(2)) == (0, 0, 2),
+                "a pass for one cgroup took pages of another",
+            )
+        })();
+        spaces.into_iter().for_each(leave);
+        outcome
+    })
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_keeps_to_its_cgroup);

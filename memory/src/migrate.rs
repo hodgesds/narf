@@ -10,8 +10,8 @@
 //! spaces without a dependency cycle — a pluggable **resolver** that maps a
 //! page-table `root` back to its live `Arc<AddressSpace>`. The task/scheduler
 //! layer implements [`AddressSpaceResolver`] and installs it at boot, exactly
-//! like the [`oom::OomKiller`](crate::oom::OomKiller) and
-//! [`reclaim::AnonReclaimer`](crate::reclaim::AnonReclaimer) seams.
+//! like the [`oom::OomKiller`](crate::oom::OomKiller) seam. Reclaim finds the mappings of a
+//! page the same way ([`crate::vmscan`]).
 //!
 //! `migrate_frame` (a later change) walks a frame's rmap owners, resolves each
 //! owning address space through this seam, and relocates via
@@ -50,10 +50,39 @@ pub fn resolver_armed() -> bool {
 /// Resolve `root` to its live address space, or `None` if no resolver is
 /// installed or the root is unknown (already torn down).
 pub fn resolve_address_space(root: PhysAddr) -> Option<Arc<AddressSpace>> {
+    if cfg!(feature = "kernel-test") {
+        if let Some(space) = test_space(root) {
+            return Some(space);
+        }
+    }
     // `&'static dyn` is Copy, so drop the registry lock before calling the
     // (task-enumerating, possibly allocating) resolver.
     let resolver = (*RESOLVER.lock())?;
     resolver.resolve(root)
+}
+
+/// Address spaces of tests, which no task has.
+static TEST_SPACES: IrqSafeSpinLock<alloc::vec::Vec<alloc::sync::Weak<AddressSpace>>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Test-only: `space` is found by its root as long as it is there, as that of a task is.
+#[doc(hidden)]
+pub fn __resolve_for_test(space: &Arc<AddressSpace>) {
+    let mut spaces = narf_lib::sync::lock_with_spare(|| TEST_SPACES.lock(), 1);
+    spaces.retain(|space| space.strong_count() != 0);
+    spaces.push(Arc::downgrade(space));
+}
+
+fn test_space(root: PhysAddr) -> Option<Arc<AddressSpace>> {
+    let mut index = 0;
+    loop {
+        // One at a time: what this drops may be the last one, and not under the lock.
+        let space = TEST_SPACES.lock().get(index)?.upgrade();
+        if let Some(space) = space.filter(|space| space.root == root) {
+            return Some(space);
+        }
+        index += 1;
+    }
 }
 
 /// Why a physical-frame migration could not proceed.

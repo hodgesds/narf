@@ -67,7 +67,7 @@ fn event_items() -> Vec<(&'static str, u64)> {
             events(VmEvent::KswapdHighWmarkHitQuickly),
         ),
         ("pageoutrun", events(VmEvent::Pageoutrun)),
-        ("pgrotated", 0),
+        ("pgrotated", events(VmEvent::Pgrotated)),
         ("drop_pagecache", events(VmEvent::DropPagecache)),
         ("drop_slab", events(VmEvent::DropSlab)),
         ("oom_kill", events(VmEvent::OomKill)),

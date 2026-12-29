@@ -221,52 +221,20 @@ fn kswapd_resize_hook() {
     }
 }
 
-/// One claimed chunk of a pass goal, reclaimed by `worker` over its
-/// hash-bucket partition (anon ranges + frame LRU + shrinker slots).
+/// One claimed chunk of a pass goal, taken from the lists of `node`. Workers share those, and
+/// each takes a cluster of pages at a time from their old end.
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
     feature = "idt-selftest"
 )))]
-fn kswapd_reclaim_chunk(node: usize, worker: usize, workers: usize, chunk: usize) -> usize {
+fn kswapd_reclaim_chunk(node: usize, chunk: usize) -> usize {
     // kswapd's own allocations may draw the reserve
     // and must not request reclaim/OOM, wake kswapd, or compact. What it waits for is
     // what every allocation may wait for (`balance_pgdat`).
     narf_memory::slowpath::as_reclaim(true, || {
-        // Split the chunk between anonymous (swap) and file-cache reclaim
-        // per `vm.swappiness`; both arms carry this node's ReclaimCtx
-        // (slice B) and run over this worker's hash partition (slice D).
         let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, chunk);
-        let (anon_share, file_share) =
-            narf_memory::reclaim::split_reclaim_target(chunk, narf_memory::reclaim::swappiness());
-        let anon_freed = narf_memory::reclaim::reclaim_anon_pages_worker(
-            &ctx.with_target(anon_share),
-            worker,
-            workers,
-        );
-        let file_freed =
-            narf_memory::reclaim::try_to_free_worker(&ctx.with_target(file_share), worker, workers);
-        // Spill undershoot to the other source, same partition: whichever
-        // source undershot its share, redirect the shortfall to the other
-        // (swappiness=0 still swaps once the file cache is exhausted).
-        let mut spill = 0;
-        let file_short = file_share - file_freed.min(file_share);
-        if file_short > 0 {
-            spill += narf_memory::reclaim::reclaim_anon_pages_worker(
-                &ctx.with_target(file_short),
-                worker,
-                workers,
-            );
-        }
-        let anon_short = anon_share - anon_freed.min(anon_share);
-        if anon_short > 0 {
-            spill += narf_memory::reclaim::try_to_free_worker(
-                &ctx.with_target(anon_short),
-                worker,
-                workers,
-            );
-        }
-        anon_freed.saturating_add(file_freed).saturating_add(spill)
+        narf_memory::reclaim::try_to_free_ctx(&ctx)
     })
 }
 
@@ -300,7 +268,7 @@ async fn kswapd_work_goal(node: usize, worker: usize, workers: usize, goal: usiz
         if granted == 0 {
             return;
         }
-        let freed = kswapd_reclaim_chunk(node, worker, workers, granted);
+        let freed = kswapd_reclaim_chunk(node, granted);
         narf_memory::reclaim::kswapd_finish_claim(node, freed);
         narf_scheduler::yield_now().await;
     }
@@ -633,6 +601,8 @@ async fn kswapd_kthread(node: usize) {
         // failure can come from fragmentation or reclaimable slab/cache state
         // that the aggregate free-page watermark does not expose.
         let request = narf_memory::reclaim::take_reclaim_request(node);
+        // For CPUs that came online since the last time.
+        narf_memory::lru::make_batches();
         let requested = request.target_pages;
         let oom_requested = request.oom_authorized;
         let oom_requires_waiter = request.oom_requires_waiter;
@@ -653,7 +623,7 @@ async fn kswapd_kthread(node: usize) {
             // The node's own shortage does not wait for them.
             if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
                 let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
-                total_freed = total_freed.saturating_add(kswapd_reclaim_chunk(node, 0, 1, goal));
+                total_freed = total_freed.saturating_add(kswapd_reclaim_chunk(node, goal));
                 narf_scheduler::yield_now().await;
             }
             match step {
@@ -696,8 +666,8 @@ async fn kswapd_kthread(node: usize) {
             };
 
             // Publish the pass goal and work it in parallel: leader
-            // + helpers claim chunks and reclaim disjoint hash
-            // partitions. Snapshot the worker count for this
+            // + helpers claim chunks and take them from the node's
+            // lists. Snapshot the worker count for this
             // generation; a resize applies from the next pass.
             let workers = kswapd_effective_workers(node);
             kswapd_spawn_workers(node, workers);
@@ -714,9 +684,9 @@ async fn kswapd_kthread(node: usize) {
             let freed = narf_memory::reclaim::kswapd_goal_freed(node);
 
             if freed == 0 {
-                // A CLOCK pass may only clear accessed bits. Give it one
-                // allocation-free second-chance pass before treating the
-                // cycle as genuinely unable to reclaim anything.
+                // A pass may only find pages in use, which start anew with it.
+                // Look once more before treating the cycle as genuinely unable
+                // to reclaim anything.
                 pass += 1;
                 if zero_progress_passes != 0 {
                     break;
@@ -2727,14 +2697,6 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 s.reserved,
                 (s.free as u64) * narf_memory::PAGE_SIZE / (1024 * 1024)
             );
-
-            // Size the file page-cache reclaim from RAM (Linux-shaped): let
-            // the cache grow to ~half of RAM as a hard backstop, but reclaim
-            // clean pages once free memory falls below ~3% of total so the
-            // *watermark*, not a fixed cap, is the primary limiter. Sized here
-            // because total RAM is only known after the frame allocator inits.
-            narf_filesystem::page_cache::set_default_capacity_pages(s.total / 2);
-            narf_filesystem::page_cache::set_low_watermark_pages(s.total / 32);
 
             // Install the central reclaim watermarks (min/low/high) — the
             // single free-memory pressure signal the reclaim subsystem
@@ -7164,7 +7126,7 @@ fn run_async_demo() -> ! {
 
     // Spawn parallel kswapd workers per online NUMA node
     // (`kswapd<node>.<worker>`): leader + helpers reclaiming
-    // disjoint hash partitions. Count: build-time TOML default,
+    // from the node's lists. Count: build-time TOML default,
     // overridden by boot cmdline `kswapd_threads=N` (0 = auto:
     // min(node CPUs, 8)), live-resizable via
     // `vm.kswapd_threads_per_node`.
@@ -7328,10 +7290,9 @@ fn boot_userspace_init() {
     if narf_boot::args().has_flag("zram") {
         narf_memory::install_default_swap_if_unset();
     }
-    // Install the anon-reclaim policy so kswapd can swap out cold private
-    // anonymous pages once clean caches + shrinkers no longer cover the
-    // watermark deficit (before resorting to the OOM killer).
-    narf_userspace::anon_reclaim::install();
+    // An address space whose last user turns out to be a pass of reclaim ends on
+    // a worker.
+    narf_userspace::last_users::install();
     // Install the root→AddressSpace resolver so physical-frame migration
     // (compaction) can map a frame's rmap owners back to their address spaces.
     narf_userspace::migrate::install();

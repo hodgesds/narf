@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
-// Linux references (v7.4): mm/rmap.c (`folio_referenced_one`, `try_to_unmap_one`).
+// Linux references (v7.4): mm/rmap.c (`try_to_unmap_one`).
 
 //! Taking a page of shared memory away from the address spaces that have it mapped.
 //!
@@ -10,19 +10,10 @@
 //! if a later one keeps it, the earlier ones find it again.
 
 use super::{release_shared_phys, AddressSpace, RegionPerms};
-use crate::leaf::test_and_clear_accessed_for_reclaim;
 use crate::mmu_notifier::MmuNotifierEvent;
 use crate::{PhysAddr, VirtAddr};
 
 impl AddressSpace {
-    /// Whether the page at `va` was used since this was last asked.
-    pub(crate) fn shmem_page_used(&self, va: VirtAddr) -> bool {
-        let _table = self.regions.lock();
-        // SAFETY: the region lock keeps this live root's tables.
-        let used = unsafe { test_and_clear_accessed_for_reclaim(self.root, va) };
-        used == Some(true)
-    }
-
     /// Unmap the page at `va`, which lies in `phys`. Once this returns true no CPU reaches
     /// the page through `va`, and the reference of the mapping is gone. `false` if it stays:
     /// it is locked in memory (`VM_LOCKED`), its file does not hand it out page by page, or

@@ -8898,7 +8898,7 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_address_space_batched_swap_lifecycle);
 
-/// The anon-reclaim VMA scan must emit exactly the runs the swap executor
+/// The look at the pages of an address space must emit exactly the runs the swap executor
 /// accepts: page-aligned resident private-anon runs (split at holes), never
 /// shared/locked/file/COW/PROT_NONE regions, and bounded by `max_pages`.
 fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
@@ -9031,97 +9031,7 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_collect_anon_reclaim_candidates);
 
-/// Bounded reclaim batches must continue where the preceding batch stopped.
-/// Restarting at the first VMA makes sustained pressure quadratic once an
-/// early prefix is swapped because every kswapd wake rescans that dead prefix.
-fn smoke_memory_anon_reclaim_cursor_rotates() -> TestResult {
-    use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
-
-    // SAFETY: paging and the frame allocator are live in the kernel suite.
-    let aspace = match unsafe { AddressSpace::new_for_user() } {
-        Ok(a) => a,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    const N: usize = 6;
-    const BATCH: usize = 2;
-    let base = VirtAddr::new(0x0000_0080_0028_0000);
-    let mut phys = alloc::vec::Vec::with_capacity(N);
-    for _ in 0..N {
-        match crate::alloc_frame() {
-            Ok(f) => phys.push(f.start_address()),
-            Err(_) => return TestResult::Skip("frame allocator drained"),
-        }
-    }
-    if aspace
-        .map_region(Region {
-            base,
-            len: N as u64 * 4096,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
-            phys: phys.into(),
-        })
-        .is_err()
-    {
-        return TestResult::Fail("map_region failed");
-    }
-    // SAFETY: aspace owns a live root and the validated region.
-    if unsafe { aspace.materialize() }.is_err() {
-        return TestResult::Fail("materialize failed");
-    }
-
-    // A page counts as used when it is mapped on aarch64.
-    aspace.clear_refs(crate::ClearRefs::All);
-
-    let result = (|| {
-        for batch in 0..3usize {
-            let mut out = alloc::vec::Vec::new();
-            aspace.collect_anon_reclaim_candidates(&mut out, BATCH);
-            if out.len() != 1
-                || out[0].pages != BATCH
-                || out[0].base.as_u64() != base.as_u64() + (batch * BATCH * 4096) as u64
-            {
-                return TestResult::Fail("bounded reclaim batch did not advance the cursor");
-            }
-        }
-
-        let mut wrapped = alloc::vec::Vec::new();
-        aspace.collect_anon_reclaim_candidates(&mut wrapped, BATCH);
-        if wrapped.len() != 1
-            || wrapped[0].pages != BATCH
-            || wrapped[0].base.as_u64() != base.as_u64()
-        {
-            return TestResult::Fail("reclaim cursor did not wrap to the first VMA");
-        }
-
-        // A walk in small steps, begun in the middle, sees every page once.
-        use crate::reclaim::{AnonScan, AnonWalk};
-        let scan = AnonScan {
-            max_pages: 4,
-            ..AnonScan::ALL
-        };
-        let mut walk = AnonWalk::default();
-        let mut seen = [0usize; N];
-        for _ in 0..N {
-            let mut out = alloc::vec::Vec::new();
-            aspace.collect_anon_reclaim_candidates_in(&mut out, 64, scan, &mut walk);
-            for run in out {
-                let first = ((run.base.as_u64() - base.as_u64()) / 4096) as usize;
-                seen[first..first + run.pages]
-                    .iter_mut()
-                    .for_each(|n| *n += 1);
-            }
-        }
-        if !walk.done || seen != [1; N] {
-            return TestResult::Fail("a walk did not see every page once");
-        }
-        TestResult::Pass
-    })();
-
-    let _ = aspace.unmap_region(base);
-    result
-}
-kernel_test_in!("memory", smoke_memory_anon_reclaim_cursor_rotates);
-
-/// End-to-end anon reclaim: the VMA scan's candidates must feed
+/// End-to-end anon reclaim: the candidates of a look must feed
 /// `plan_reclaim_ranges` and `swap_out_reclaim_plan` and actually swap the
 /// pages out — proving the scan emits executor-compatible ranges (the risk the
 /// hand-built swap-lifecycle test cannot catch).
@@ -9201,7 +9111,7 @@ fn smoke_memory_anon_reclaim_scan_drives_swap() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_anon_reclaim_scan_drives_swap);
 
-/// CLOCK aging: the scan must spare a recently-accessed page (its accessed bit or
+/// A look must spare a recently-accessed page (its accessed bit or
 /// access flag is set) — it is cleared for a second chance — and reclaim it only on a
 /// later pass once it stays cold. Proves the scan no longer swaps out hot pages.
 fn smoke_memory_anon_reclaim_clock_second_chance() -> TestResult {

@@ -47,11 +47,23 @@ pub enum NodeItem {
     /// Those of the page cache count there. A driver maps the pages of a graphics
     /// buffer without that (`vmf_insert_pfn`).
     ShmemMapped,
-    /// `NR_ACTIVE_ANON`: the part of [`Self::AnonPages`], and of the pages of shared memory
-    /// that can go to swap, that is active ([`crate::active`]).
+    /// `NR_INACTIVE_ANON`: pages of anonymous and of shared memory on the list of the
+    /// inactive ones ([`crate::lru`]).
+    InactiveAnon,
+    /// `NR_ACTIVE_ANON`.
     ActiveAnon,
-    /// `NR_ACTIVE_FILE`: the same of [`Self::File`].
+    /// `NR_INACTIVE_FILE`: the same for pages of files, and for anonymous ones that a
+    /// program gave up.
+    InactiveFile,
+    /// `NR_ACTIVE_FILE`.
     ActiveFile,
+    /// `NR_UNEVICTABLE`: pages that reclaim leaves alone.
+    Unevictable,
+    /// `NR_ISOLATED_ANON`: pages that somebody took off these lists, to reclaim or to move
+    /// them.
+    IsolatedAnon,
+    /// `NR_ISOLATED_FILE`.
+    IsolatedFile,
     /// `NR_FILE_MAPPED` for the pages of [`Self::File`] that a mapping brought in and no
     /// cache of a filesystem has. Those caches count their own.
     FileMapped,
@@ -272,17 +284,24 @@ pub(crate) const SHMEM_STAYS: u32 = 1 << 20;
 /// A file of shared memory has it, and each mapping of it has a reference of its own
 /// ([`crate::shmem`]).
 pub(crate) const SHMEM_COUNTED: u32 = 1 << 19;
-const MEMCG_MASK: u32 = SHMEM_COUNTED - 1;
+/// The opposite of `PG_swapbacked` for an anonymous page: its program gave it up with
+/// `MADV_FREE`, so it is among the pages of files.
+pub(crate) const LAZYFREE: u32 = 1 << 20;
+/// `PG_reclaim` of a page of a file: it goes to the old end of its list once it is written.
+pub(crate) const RECLAIM: u32 = 1 << 26;
+/// `PG_unevictable`: a mapping of it is locked in memory.
+pub(crate) const UNEVICTABLE: u32 = 1 << 18;
+/// It waits in the batch of a CPU for its list ([`crate::lru`]).
+pub(crate) const PENDING: u32 = 1 << 17;
+/// `PG_lru`: it is on the list that this word names.
+pub(crate) const LRU: u32 = 1 << 16;
+pub(crate) const MEMCG_MASK: u32 = LRU - 1;
+/// 0 for a frame that holds no page of a program or of a file.
+pub(crate) const KIND_BITS: u32 = 3 << KIND_SHIFT;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
     (memcg & MEMCG_MASK) | ((kind as u32) << KIND_SHIFT)
-}
-
-/// The word of a frame of a graphics buffer, which is shared memory and charged to
-/// nobody.
-pub(crate) const fn graphics_word() -> u32 {
-    of_graphics(frame_word(0, PageKind::Shmem))
 }
 
 /// `word` for a frame of a graphics buffer. Nothing takes its pages to swap: its driver
@@ -386,6 +405,10 @@ pub enum VmEvent {
     PgstealFile,
     /// `PGREFILL`: active pages that reclaim looked at to make them inactive.
     Pgrefill,
+    /// `PGROTATE_ANON`: anonymous pages that reclaim looked at and left in memory.
+    PgrotateAnon,
+    /// `PGROTATE_FILE`: the same for pages of files.
+    PgrotateFile,
     /// `NR_VMSCAN_WRITE`: pages that reclaim wrote to swap.
     VmscanWrite,
     /// `NR_VMSCAN_IMMEDIATE`: dirty pages of files that reclaim met, and left to the
@@ -448,6 +471,8 @@ pub enum VmEvent {
     Pgactivate,
     /// `PGDEACTIVATE`: active pages that reclaim made inactive.
     Pgdeactivate,
+    /// `PGROTATED`: pages that went to the old end of their list.
+    Pgrotated,
     /// `PGMIGRATE_SUCCESS`: pages that moved to another frame.
     PgmigrateSuccess,
     /// `PGMIGRATE_FAIL`: those that were to and could not.
@@ -596,7 +621,7 @@ pub enum Reclaimer {
 impl Reclaimer {
     /// Who makes the pass of `ctx`. `None`: one that is no reclaim for want of memory,
     /// as `vm.drop_caches`.
-    fn of(ctx: &ReclaimCtx) -> Option<Self> {
+    pub(crate) fn of(ctx: &ReclaimCtx) -> Option<Self> {
         let flags = ctx.flags;
         if flags.contains(ReclaimFlags::DROP_CACHES) {
             None
@@ -612,7 +637,7 @@ impl Reclaimer {
     }
 
     /// The counters of what it looked at and of what it took.
-    fn events(self) -> (VmEvent, VmEvent) {
+    pub(crate) fn events(self) -> (VmEvent, VmEvent) {
         match self {
             Self::Kswapd => (VmEvent::PgscanKswapd, VmEvent::PgstealKswapd),
             Self::Direct => (VmEvent::PgscanDirect, VmEvent::PgstealDirect),

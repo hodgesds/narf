@@ -46,6 +46,8 @@ mod map_count;
 mod mlock;
 #[path = "nofault.rs"]
 mod nofault;
+#[path = "page_age.rs"]
+mod page_age;
 #[path = "page_monitor.rs"]
 mod page_monitor;
 #[path = "region_index.rs"]
@@ -1475,21 +1477,6 @@ struct RegionTable {
     changes: Cell<u64>,
     /// For the check against `vm.max_map_count` ([`map_count`]).
     settled: map_count::Settled,
-    /// Next virtual page examined by anonymous CLOCK reclaim.
-    ///
-    /// Reclaim must rotate through the address space instead of restarting at
-    /// its first VMA on every wake.  Once an early prefix has been swapped,
-    /// repeatedly walking those zero slots makes sustained pressure quadratic
-    /// in RSS and can prevent a faulting process from reaching its timeout or
-    /// the OOM path.  The cursor is protected by the region-table lock and is
-    /// only an approximate policy hint: VMA mutations may leave it in a hole,
-    /// which the ordered scan handles by seeking to the next region.
-    anon_reclaim_cursor: Cell<u64>,
-    /// The same for the pages that other address spaces share (`swap_shared`).
-    shared_reclaim_cursor: Cell<u64>,
-    /// Pages may be left that `MADV_FREE` gave up. Without it a pass of reclaim need
-    /// not look for them in all of the address space.
-    lazyfree: Cell<bool>,
     /// For each mapping that had a page read back from swap, by its base, what
     /// [`crate::swap_cache::addresses_around`] remembers (`vma->swap_readahead_info`).
     swap_readahead: BTreeMap<u64, u64>,
@@ -1817,9 +1804,6 @@ impl RegionTable {
             commit_given_up: false,
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
-            anon_reclaim_cursor: Cell::new(0),
-            shared_reclaim_cursor: Cell::new(0),
-            lazyfree: Cell::new(false),
             swap_readahead: BTreeMap::new(),
         })
     }
@@ -1855,9 +1839,6 @@ impl RegionTable {
             commit_given_up: false,
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
-            anon_reclaim_cursor: Cell::new(0),
-            shared_reclaim_cursor: Cell::new(0),
-            lazyfree: Cell::new(false),
             swap_readahead: BTreeMap::new(),
         }
     }
@@ -11174,189 +11155,6 @@ impl AddressSpace {
         claimed
     }
 
-    /// Append cold private-anonymous reclaim candidates from this address
-    /// space to `out`, stopping once the emitted runs cover at least
-    /// `max_pages` resident pages (or a fixed per-call run cap is hit).
-    ///
-    /// Emits page-aligned contiguous runs of resident (`phys != 0`),
-    /// non-transitioning pages drawn only from regions the swap executor
-    /// accepts — private anonymous mappings (not `SHARED` / `FILE_DEMAND` /
-    /// `LOCKED`) with non-zero prot, and in them the pages no other address
-    /// space or KSM shares — so the runs feed
-    /// [`crate::reclaim::plan_reclaim_ranges`] and then
-    /// [`Self::swap_out_reclaim_plan`] without the executor rejecting them.
-    /// `mapcount` is 1 and `expected_free_pages` equals the run length because
-    /// a private anonymous page has a single mapping, so evicting it frees its
-    /// frame.
-    ///
-    /// Aging is a rotating CLOCK / second-chance pass over the leaf accessed
-    /// (A) bits
-    /// (see [`crate::leaf::test_and_clear_accessed`]): a page whose A
-    /// bit is set was touched since the previous scan, so it is spared and its
-    /// bit cleared; only a page still cold (A clear) since the last pass becomes
-    /// a candidate. Every emitted candidate is therefore in the coldest tier, so
-    /// `age` is 0 and the planner orders by yield then address. Because the scan
-    /// clears A bits it is NOT read-only — it mutates leaf PTEs (an approximate
-    /// hint, no TLB shootdown; see the helper) — but it only reads the region
-    /// table and fills a fixed stack buffer under the region lock, copying into
-    /// `out` after releasing it, so it never allocates while holding that lock.
-    /// A per-address-space virtual cursor resumes after the last inspected page
-    /// and wraps once, avoiding repeated scans of an already-swapped prefix.
-    ///
-    /// `scan` narrows the pages down and bounds this call; `walk` goes on where
-    /// the call before ended, and says when it has been everywhere. Pages of a
-    /// cgroup that may take no more swap (`memory.swap.max`) are always left
-    /// alone.
-    pub fn collect_anon_reclaim_candidates_in(
-        &self,
-        out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
-        max_pages: usize,
-        scan: crate::reclaim::AnonScan,
-        walk: &mut crate::reclaim::AnonWalk,
-    ) {
-        use crate::reclaim::ReclaimRangeCandidate;
-        if max_pages == 0 || walk.done {
-            return;
-        }
-        // Per-call cap on distinct runs. Anonymous regions are usually
-        // contiguous so a handful of runs cover them; a heavily fragmented
-        // space is bounded here and revisited on kswapd's next pass. A fixed
-        // buffer keeps the scan allocation-free under the region lock.
-        const MAX_RUNS: usize = 64;
-        let mut scratch: [Option<ReclaimRangeCandidate>; MAX_RUNS] = [None; MAX_RUNS];
-        let mut n = 0usize;
-        let mut collected = 0usize;
-        let mut looked = 0usize;
-        let mut scope = crate::memcg::SwapScope::new(scan.memcg);
-        let mut tally = scan.tally();
-        {
-            let table = self.regions.lock();
-            let cursor = table.anon_reclaim_cursor.get() & !0xFFF;
-            let (first, start) = walk.at.unwrap_or((cursor, cursor));
-            let next_cursor = core::cell::Cell::new(start);
-            let mut scan_interval = |lo: u64, hi: u64| {
-                let first_base = table
-                    .by_base
-                    .predecessor_or_equal(lo)
-                    .filter(|(_, entry)| {
-                        lo < entry.region.base.as_u64().saturating_add(entry.region.len)
-                    })
-                    .map_or(lo, |(base, _)| base);
-
-                for (_, entry) in table.by_base.range(first_base, hi) {
-                    let region = &entry.region;
-                    if !Self::may_swap_out(region.perms) {
-                        continue;
-                    }
-                    let rb = region.base.as_u64();
-                    let explicit_end = rb.saturating_add((region.phys.len() as u64) * 4096);
-                    let begin = lo.max(rb);
-                    let end = hi.min(explicit_end);
-                    if begin >= end {
-                        continue;
-                    }
-                    let root = self.root;
-                    let mut i = ((begin - rb) >> 12) as usize;
-                    let last = ((end - rb) >> 12) as usize;
-                    while let Some((next, _)) = region.phys.indexed_range(i, last).next() {
-                        if looked >= scan.max_pages {
-                            return true;
-                        }
-                        looked += 1;
-                        i = next;
-                        let va = rb + (i as u64) * 4096;
-                        next_cursor.set(va.saturating_add(4096));
-                        // Skip holes (unbacked) and pages mid-swap-transition — no
-                        // agable PTE there — and the pages the swap executor
-                        // keeps resident.
-                        if !Self::reclaim_looks_at(&table, region, i, &scan, &mut scope) {
-                            i += 1;
-                            continue;
-                        }
-                        // CLOCK reference step: clear+read the leaf accessed bit. A
-                        // warm page (A was set) is given a second chance — its bit is
-                        // cleared and it is skipped this pass; only a cold page
-                        // (untouched since the previous pass) starts a reclaim run.
-                        tally.scanned(region.phys[i], 1);
-                        // SAFETY: `root` is this space's live identity-reachable root.
-                        let cold = unsafe {
-                            crate::leaf::test_and_clear_accessed_for_reclaim(
-                                root,
-                                VirtAddr::new(va),
-                            )
-                        };
-                        if !scan.takes(region.phys[i], cold) {
-                            i += 1;
-                            continue;
-                        }
-                        // Extend a maximal cold run, ageing each page as we go.
-                        let run_base = va;
-                        let mut run_len = 1usize;
-                        i += 1;
-                        while i < last && collected + run_len < max_pages {
-                            let cva = rb + (i as u64) * 4096;
-                            if !Self::reclaim_looks_at(&table, region, i, &scan, &mut scope) {
-                                break;
-                            }
-                            looked += 1;
-                            tally.scanned(region.phys[i], 1);
-                            next_cursor.set(cva.saturating_add(4096));
-                            // SAFETY: `root` is this space's live identity-reachable root.
-                            let cold = unsafe {
-                                crate::leaf::test_and_clear_accessed_for_reclaim(
-                                    root,
-                                    VirtAddr::new(cva),
-                                )
-                            };
-                            if !scan.takes(region.phys[i], cold) {
-                                // Warm page: its A-bit was just cleared (second
-                                // chance). Consume it so the outer loop doesn't
-                                // re-examine the now-cold bit and wrongly include it.
-                                i += 1;
-                                break;
-                            }
-                            run_len += 1;
-                            i += 1;
-                        }
-                        scratch[n] = Some(ReclaimRangeCandidate {
-                            address_space_root: self.root,
-                            base: VirtAddr::new(run_base),
-                            pages: run_len,
-                            mapcount: 1,
-                            expected_free_pages: run_len,
-                            age: 0,
-                            locked: false,
-                        });
-                        n += 1;
-                        collected += run_len;
-                        if n == MAX_RUNS || collected >= max_pages {
-                            return true;
-                        }
-                    }
-                }
-                false
-            };
-
-            let mut stopped = !walk.wrapped && scan_interval(start, u64::MAX);
-            if !stopped {
-                let from = if walk.wrapped { start } else { 0 };
-                walk.wrapped = true;
-                next_cursor.set(from);
-                stopped = from < first && scan_interval(from, first);
-            }
-            if stopped {
-                if next_cursor.get() >= Self::USER_HALF_END {
-                    next_cursor.set(0);
-                    walk.wrapped = true;
-                }
-                table.anon_reclaim_cursor.set(next_cursor.get());
-            }
-            walk.at = Some((first, next_cursor.get()));
-            walk.done = !stopped;
-        }
-        out.extend(scratch.iter().take(n).filter_map(|c| *c));
-    }
-
     /// Whether reclaim may swap out pages of a mapping. Matches the eligibility of
     /// `swap_out_private_batch` exactly.
     fn may_swap_out(perms: RegionPerms) -> bool {
@@ -11383,10 +11181,16 @@ impl AddressSpace {
             && scope.takes(phys)
     }
 
-    /// [`Self::collect_anon_reclaim_candidates_in`] for the pages at `pages`,
-    /// addresses in ascending order that the reverse map gave, instead of a walk
-    /// through the address space. An address with no such page any more is passed
-    /// over.
+    /// Append to `out` those of the private pages at `pages`, addresses in ascending order
+    /// that the reverse map gave, which `scan` takes and which the swap executor accepts: page
+    /// by page, with neighbours in one run. So the runs feed
+    /// [`crate::reclaim::plan_reclaim_ranges`] and then [`Self::swap_out_reclaim_plan`]. An
+    /// address with no such page any more is passed over. A page of a cgroup that may take no
+    /// more swap (`memory.swap.max`) is left alone.
+    ///
+    /// Each look clears the accessed bit of the page
+    /// ([`crate::leaf::test_and_clear_accessed`]). The region table is only read, and `out`
+    /// has room before the region lock is taken.
     pub fn collect_anon_reclaim_candidates_at(
         &self,
         out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
@@ -11423,7 +11227,7 @@ impl AddressSpace {
                 let cold = unsafe {
                     crate::leaf::test_and_clear_accessed_for_reclaim(self.root, VirtAddr::new(va))
                 };
-                if !scan.takes(region.phys[index], cold) {
+                if !scan.takes(cold) {
                     continue;
                 }
                 let follows = |run: &crate::reclaim::ReclaimRangeCandidate| {
@@ -11445,21 +11249,6 @@ impl AddressSpace {
                 }
             }
         }
-    }
-
-    /// [`Self::collect_anon_reclaim_candidates_in`] for pages of any memory
-    /// cgroup, looking at the whole address space if need be.
-    pub fn collect_anon_reclaim_candidates(
-        &self,
-        out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
-        max_pages: usize,
-    ) {
-        self.collect_anon_reclaim_candidates_in(
-            out,
-            max_pages,
-            crate::reclaim::AnonScan::ALL,
-            &mut crate::reclaim::AnonWalk::default(),
-        );
     }
 
     /// Whether `va` is swapped out or on its way to or from swap.
@@ -14241,8 +14030,8 @@ impl AddressSpace {
     /// hardware — no fault, no refault, no zero-fill. aarch64 keeps no dirty
     /// bit here, so there the leaf is read-only until the first store, whose
     /// fault makes it writable again ([`Self::serve_present_leaf`]). Pages still clean when
-    /// memory pressure looks are discarded without IO by
-    /// [`Self::discard_lazyfree_pages`].
+    /// memory pressure looks are discarded without IO: such a page is on the list of the
+    /// inactive pages of files ([`crate::lru`]), and goes when its turn comes there.
     ///
     /// The prior implementation collapsed MADV_FREE into MADV_DONTNEED
     /// (eager release), which made every freed-then-reused page pay the full
@@ -14321,12 +14110,14 @@ impl AddressSpace {
                             )
                         }
                         .unwrap_or(0);
+                        for (page, &phys) in run.iter().enumerate() {
+                            if phys.raw() != 0 && pinned & (1 << page) == 0 {
+                                Self::give_up_page(phys);
+                            }
+                        }
                     }
                 }
             });
-            if marked != 0 {
-                regions.lazyfree.set(true);
-            }
         }
         if !touched {
             return Err(AddressSpaceError::Unmapped);
@@ -14339,143 +14130,6 @@ impl AddressSpace {
             self.flush_region_broadcast(base, (hi - lo) >> 12);
         }
         Ok(())
-    }
-
-    /// Discard still-clean `MADV_FREE` pages — the IO-free first tier of
-    /// anonymous reclaim, run before swap-based eviction. Walks this
-    /// space's private anonymous regions and retires every leaf whose
-    /// `LAZYFREE` bit survives with DIRTY still clear (see
-    /// `lazyfree_take_clean_4kb_range` for the walker-race contract);
-    /// rewritten pages lose the mark and stay resident, and so do pages
-    /// pinned for device or kernel access, which a device may have written
-    /// without setting DIRTY. Returns the number of pages freed, stopping
-    /// once `max_pages` have been collected.
-    pub fn discard_lazyfree_pages(&self, max_pages: usize) -> usize {
-        self.discard_lazyfree_pages_for(&crate::reclaim::ReclaimCtx::global(max_pages))
-    }
-
-    /// [`Self::discard_lazyfree_pages`] for the pass of `ctx`: up to its target, of
-    /// the pages that lie on its node if it has one.
-    pub fn discard_lazyfree_pages_for(&self, ctx: &crate::reclaim::ReclaimCtx) -> usize {
-        use crate::leaf::LazyFree;
-
-        let (node, max_pages) = (ctx.node, ctx.target_pages);
-        if self.root.as_u64() == 0 || max_pages == 0 || !self.regions.lock().lazyfree.get() {
-            return 0;
-        }
-        let mut freed: Vec<crate::frame::PhysFrame> = Vec::new();
-        if freed.try_reserve(max_pages.min(4096)).is_err() {
-            return 0;
-        }
-        {
-            let mut g = self.regions.lock();
-            let root = self.root;
-            let mut budget = max_pages;
-            // Given-up pages may be left, or there may be some once a mapping is
-            // not locked any more.
-            let mut left = false;
-            g.for_each_overlapping_mut(0, Self::USER_HALF_END, |r| {
-                left |= budget == 0 || r.perms.contains(RegionPerms::LOCKED);
-                if budget == 0 {
-                    return;
-                }
-                if r.perms.contains(RegionPerms::LOCKED)
-                    || r.perms.contains(RegionPerms::SHARED)
-                    || r.perms.contains(RegionPerms::FILE_DEMAND)
-                    || r.phys.is_empty()
-                {
-                    return;
-                }
-                let rb = r.base.as_u64();
-                // Collect (phys, va) pairs under the same region lock that
-                // keeps the phys slots stable, then retire bookkeeping for
-                // exactly the taken pages.
-                let mut taken: Vec<(PhysAddr, u64)> = Vec::new();
-                if taken.try_reserve(r.phys.allocated_slots()).is_err() {
-                    left = true;
-                    return;
-                }
-                for (first, slots) in r.phys.chunks(0, r.phys.len()) {
-                    for (window, run) in slots.chunks(64).enumerate() {
-                        // Never discard a page pinned for device access
-                        // (Linux try_to_unmap_one: an extra reference
-                        // restores the PTE). Pins are taken under the region
-                        // lock held here, so the mask is exact.
-                        let pinned = pinned_slots_mask(run);
-                        // SAFETY: identity-mapped; this allocated backing
-                        // block stays stable under the region lock.
-                        let _ = unsafe {
-                            crate::leaf::lazyfree_take_clean_4kb_range(
-                                root,
-                                VirtAddr::new(rb + (first + window * 64) as u64 * 4096),
-                                run.len() as u64,
-                                |page| {
-                                    let phys = run[page as usize].raw();
-                                    if pinned & (1 << page) != 0 {
-                                        LazyFree::Keep
-                                    } else if node.is_some_and(|node| {
-                                        crate::frame::node_for_phys(phys) != node
-                                    }) {
-                                        left = true;
-                                        LazyFree::Leave
-                                    } else {
-                                        LazyFree::Take
-                                    }
-                                },
-                                |phys, va| taken.push((phys, va.as_u64())),
-                            )
-                        };
-                    }
-                }
-                // The discarded pages leave this region's translation in the
-                // same lock hold that zeroes their slots; their frames are
-                // freed only after the lock drops.
-                let first = taken.iter().map(|&(_, va)| va).min();
-                let last = taken.iter().map(|&(_, va)| va).max();
-                if let (Some(first), Some(last)) = (first, last) {
-                    self.notify_invalidate(
-                        first,
-                        last.saturating_add(4096),
-                        crate::mmu_notifier::MmuNotifierEvent::Clear,
-                    );
-                }
-                // Every taken page must be retired — the helper walks whole
-                // regions, and leaving one unmapped but bookkept would strand
-                // a "backed" slot over an absent PTE. The budget therefore
-                // only limits which regions are visited, not this loop.
-                for &(phys, va) in taken.iter() {
-                    let index = ((va - rb) >> 12) as usize;
-                    // Mirror madvise_dontneed's per-page retirement: drop the
-                    // rmap owner before the frame can return to the buddy and
-                    // stamp the slot demand-zero.
-                    crate::rmap::remove(phys, root, VirtAddr::new(va));
-                    r.store_backing(index, PhysAddr::new(0));
-                    freed.push(crate::frame::PhysFrame::new(phys));
-                }
-                budget = budget.saturating_sub(taken.len());
-            });
-            g.lazyfree.set(left);
-            // Every discarded lazyfree page zeroed a backing slot above
-            // (in-place writes, invisible to the insert/remove accounting
-            // primitives).
-            g.acct.note_peak();
-            g.acct.resident_pages = g.acct.resident_pages.saturating_sub(freed.len() as u64);
-        }
-        if freed.is_empty() {
-            return 0;
-        }
-        self.flush_region_broadcast(VirtAddr::new(0), Self::USER_HALF_END >> 12);
-        // Linux has them on the lists of file pages, which need no swap either.
-        let mut tally = crate::vmstat::ReclaimTally::new(ctx, true);
-        for frame in &freed {
-            tally.scanned(frame.start_address(), 1);
-            tally.stolen(frame.start_address(), 1);
-            let event = crate::vmstat::VmEvent::Pglazyfreed;
-            crate::memcg::count_event_at(frame.start_address(), event, 1);
-        }
-        crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfreed, freed.len() as u64);
-        crate::frame::free_frame_batch(&freed);
-        freed.len()
     }
 
     /// PTE-walk helper for `change_perms_range`. For each page in

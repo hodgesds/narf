@@ -7,11 +7,12 @@
 
 //! Pages that come back soon after reclaim took them (`workingset_*` in `/proc/vmstat`).
 //!
-//! Each node has a clock that goes on by one for every page that reclaim takes there or
-//! that becomes active. A page that is taken leaves its time behind. If it comes back
-//! before as many others went by as there are pages in use, it would have stayed with a
-//! little more room: so it is active from the start, and the pages that nobody uses twice
-//! make way for it. One that was active once before counts as restored.
+//! The lists of each cgroup on each node have a clock ([`crate::lru`]) that goes on by one for
+//! every page that reclaim takes there or that becomes active, there or below. A page that is
+//! taken leaves its time behind. If it comes back before as many others went by as there are
+//! pages in use, it would have stayed with a little more room: so it is active from the start,
+//! and the pages that nobody uses twice make way for it. One that was active once before counts
+//! as restored.
 //!
 //! The time of an anonymous page stands with its swap slot. Those of pages of files stand
 //! in a table of a fixed size, one place for each page of memory, since reclaim cannot
@@ -21,65 +22,88 @@
 //! What leaves a file by truncation or invalidation leaves no time, and takes those of its
 //! range along.
 //!
-//! The clocks are by node, not by memory cgroup.
+//! A time has 32 bits, with the node and the cgroup in it. So it goes in steps of some pages,
+//! more where there is more memory, as on Linux where a time has that size (`bucket_order`).
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::frame::{cow, node_for_phys, MAX_NUMA_NODES};
-use crate::vmstat::{count_node_event, node_pages, NodeItem, VmEvent, ACTIVE, WORKINGSET};
+use crate::lru::{self, Lru};
+use crate::vmstat::{split_frame_word, VmEvent, ACTIVE, WORKINGSET};
 use crate::PhysAddr;
 
-/// `lruvec->nonresident_age` of each node.
-static AGE: [AtomicU64; MAX_NUMA_NODES] = [const { AtomicU64::new(0) }; MAX_NUMA_NODES];
-
-/// `workingset_age_nonresident`: `pages` more were taken from `node`, or became active.
-pub(crate) fn age(node: usize, pages: usize) {
-    AGE[node.min(MAX_NUMA_NODES - 1)].fetch_add(pages as u64, Ordering::Relaxed);
-}
-
 /// When a page was taken, and from where (`pack_shadow`): the time in the bits from
-/// `NODE_BITS + 2` on, the node, whether it was active once, and a 1.
+/// [`TIME_SHIFT`] on, the cgroup, the node, whether it was active once, and a 1.
+const WAS_ACTIVE: u32 = 1 << 1;
+const NODE_SHIFT: u32 = 2;
 const NODE_BITS: u32 = 4;
 const _: () = assert!(MAX_NUMA_NODES <= 1 << NODE_BITS);
-const TIME_SHIFT: u32 = NODE_BITS + 2;
-/// Bits of the time beside a swap slot. That is enough for 256 GiB of pages to go by.
+const MEMCG_SHIFT: u32 = NODE_SHIFT + NODE_BITS;
+const MEMCG_BITS: u32 = 16;
+const TIME_SHIFT: u32 = MEMCG_SHIFT + MEMCG_BITS;
 const TIME_BITS: u32 = 32 - TIME_SHIFT;
 const TIME_MASK: u32 = (1 << TIME_BITS) - 1;
-const WAS_ACTIVE: u32 = 1 << 1;
+
+/// `bucket_order`: a step of the time is 2 to this of pages, so that all of memory can go by
+/// before it starts anew.
+fn step_order() -> u32 {
+    /// One more than that, or 0 before it is known.
+    static ORDER: AtomicU32 = AtomicU32::new(0);
+    match ORDER.load(Ordering::Relaxed) {
+        0 => {
+            let pages = crate::frame::stats().total.max(1);
+            let order = (pages.ilog2() + 1).saturating_sub(TIME_BITS);
+            ORDER.store(order + 1, Ordering::Relaxed);
+            order
+        }
+        known => known - 1,
+    }
+}
+
+/// The time now for cgroup `id` on `node`.
+fn time_of(id: u32, node: usize) -> u32 {
+    (lru::now(id, node) >> step_order()) as u32 & TIME_MASK
+}
 
 /// `workingset_eviction`: reclaim takes the `pages` pages at `phys`, one folio. What to
 /// remember of it; never 0.
 pub(crate) fn evicted(phys: PhysAddr, pages: usize) -> u32 {
     let node = node_for_phys(phys.raw()).min(MAX_NUMA_NODES - 1);
-    let now = AGE[node].fetch_add(pages as u64, Ordering::Relaxed) as u32 & TIME_MASK;
-    let active_once = cow::frame_memcg_word(phys) & WORKINGSET != 0;
-    let was_active = if active_once { WAS_ACTIVE } else { 0 };
-    (now << TIME_SHIFT) | ((node as u32) << 2) | was_active | 1
+    let word = cow::frame_memcg_word(phys);
+    let id = lru::nearest_online(split_frame_word(word).map_or(0, |(id, _)| id));
+    let now = time_of(id, node);
+    lru::age(id, node, pages);
+    let was_active = if word & WORKINGSET != 0 {
+        WAS_ACTIVE
+    } else {
+        0
+    };
+    (now << TIME_SHIFT) | (id << MEMCG_SHIFT) | ((node as u32) << NODE_SHIFT) | was_active | 1
 }
 
 /// `workingset_test_recent`: whether the page of `shadow` was taken so lately that it would
 /// still be there if the pages in use had been its.
 pub(crate) fn is_recent(shadow: u32, file: bool) -> bool {
-    let node = (shadow >> 2) as usize & (MAX_NUMA_NODES - 1);
-    let now = AGE[node].load(Ordering::Relaxed) as u32;
-    let distance = now.wrapping_sub(shadow >> TIME_SHIFT) & TIME_MASK;
-    let pages = |item| node_pages(Some(node), item);
-    // The list that a page competes with, then the others that could make way for it.
-    let mut in_use = if file {
-        pages(NodeItem::ActiveFile)
-    } else {
-        pages(NodeItem::File)
-    };
-    if crate::swap::has_free_slots() {
-        in_use += if file {
-            // Shared memory that goes to swap is on the same list.
-            pages(NodeItem::AnonPages)
-                + pages(NodeItem::Shmem).saturating_sub(pages(NodeItem::ShmemStays))
-        } else {
-            pages(NodeItem::ActiveAnon)
-        };
+    let node = (shadow >> NODE_SHIFT) as usize & (MAX_NUMA_NODES - 1);
+    let id = (shadow >> MEMCG_SHIFT) & ((1 << MEMCG_BITS) - 1);
+    if !lru::is_online(id) {
+        return false;
     }
-    u64::from(distance) <= in_use
+    let steps = time_of(id, node).wrapping_sub(shadow >> TIME_SHIFT) & TIME_MASK;
+    let distance = u64::from(steps) << step_order();
+    let pages = |lru| lru::pages_within(id, node, lru);
+    // The list that a page competes with, then the others that could make way for it.
+    let mut in_use = pages(Lru::ActiveFile);
+    if !file {
+        in_use += pages(Lru::InactiveFile);
+    }
+    if crate::swap::has_free_slots() && crate::memcg::has_swap_room(id) {
+        in_use += pages(Lru::ActiveAnon);
+        if file {
+            in_use += pages(Lru::InactiveAnon);
+        }
+    }
+    distance <= in_use
 }
 
 /// `workingset_refault`: a page that left `shadow` behind is back, in the `pages` pages at
@@ -102,22 +126,21 @@ pub(crate) fn refault(phys: PhysAddr, pages: usize, shadow: u32, file: bool) {
             VmEvent::WorkingsetRestoreAnon,
         ]
     };
-    let count = |event| {
-        count_node_event(node, event, pages as u64);
-        crate::memcg::count_event_at(phys, event, pages as u64);
-    };
+    let id = split_frame_word(cow::frame_memcg_word(phys)).map_or(0, |(id, _)| id);
+    let count = |event| lru::count_state(id, node, event, pages as u64);
     count(back);
     if !is_recent(shadow, file) {
         return;
     }
-    let activate = |word: u32| (word != 0 && word & ACTIVE == 0).then_some(word | ACTIVE);
-    if let Some((_, word)) = cow::change_frame_word(phys, activate) {
-        crate::active::count_word(phys, word, pages as i64);
-    }
-    age(node, pages);
+    let restore = if shadow & WAS_ACTIVE != 0 {
+        WORKINGSET
+    } else {
+        0
+    };
+    lru::change_word(phys, |word| (word != 0).then_some(word | ACTIVE | restore));
+    lru::age(id, node, pages);
     count(active);
-    if shadow & WAS_ACTIVE != 0 {
-        cow::change_frame_word(phys, |word| (word != 0).then_some(word | WORKINGSET));
+    if restore != 0 {
         count(restored);
     }
 }
@@ -317,11 +340,9 @@ mod tests {
         let file = File::new(u64::from(u32::MAX), 1, 2);
         let rest = |word: u32| Some(word & !(ACTIVE | WORKINGSET));
         let set = |change: fn(u32) -> Option<u32>| {
-            if let Some((before, after)) = cow::change_frame_word(phys, change) {
-                crate::active::count_word(phys, before, -1);
-                crate::active::count_word(phys, after, 1);
-            }
+            lru::change_word(phys, change);
         };
+        lru::drain_all();
         let mut before = counted();
         let mut since = || {
             let now = counted();
@@ -348,10 +369,10 @@ mod tests {
             }
             set(rest);
             file.evicted(PAGE, phys, 1);
-            let long = u64::from(TIME_MASK / 2);
-            AGE[node].fetch_add(long, Ordering::Relaxed);
+            // As if half of what the time can tell of had gone by.
+            let long = (TIME_MASK as usize / 2) << step_order();
+            lru::age(crate::memcg::of_frame(phys), node, long);
             file.refault(PAGE, phys, 1);
-            AGE[node].fetch_sub(long, Ordering::Relaxed);
             if since() != [1, 0, 0] || crate::active::is_active(phys) {
                 return Err("a page that comes back late is active");
             }

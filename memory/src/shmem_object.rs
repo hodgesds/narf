@@ -182,6 +182,7 @@ impl ShmemObject {
                     let file: TcbWeak<dyn ShmemFile> = TcbArc::downgrade(&self.pages);
                     file
                 });
+                pages.info.place(&page, index);
                 Ok(page)
             }
             Err(error) => {

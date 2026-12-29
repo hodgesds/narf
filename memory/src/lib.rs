@@ -73,6 +73,7 @@ mod leaf;
 #[cfg(target_arch = "aarch64")]
 mod leaf_aarch64_tests;
 mod leaf_lock;
+pub mod lru;
 pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;
@@ -116,6 +117,7 @@ pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
+pub mod vmscan;
 pub mod vmstat;
 pub mod workingset;
 pub mod wx;

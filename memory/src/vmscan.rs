@@ -1,0 +1,1169 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+// Linux references (v7.4): mm/vmscan.c (`do_try_to_free_pages`, `shrink_node`,
+// `shrink_node_memcgs`, `prepare_scan_control`, `get_scan_count`, `shrink_lruvec`,
+// `shrink_active_list`, `shrink_inactive_list`, `shrink_folio_list`,
+// `folio_check_references`, `reclaim_pages`), mm/rmap.c (`folio_referenced`).
+
+//! Reclaim from the lists of [`crate::lru`].
+//!
+//! A pass goes to a node, and there through the cgroups that it is for. From each it looks
+//! at a part of every list, the smaller the higher its priority: at first at one page in
+//! 4096, and at all of them in the end. How much of that falls on anonymous pages and how
+//! much on pages of files says [`get_scan_count`](Pass::scan_counts), by `vm.swappiness` and
+//! by what either kind cost lately. Pages come off the old end of a list, up to
+//! [`CLUSTER`](lru::CLUSTER) at a time.
+//!
+//! An active page becomes inactive. An inactive one that was used since the last look stays,
+//! and becomes active if that happened before. The others go: to swap, or, if it is a page of
+//! a file, away. What has the page, a mapping, a file or the swap cache, is found from the
+//! frame: through the reverse map ([`crate::rmap`]), the slot of the swap cache, or the key
+//! that the cache of the file left with the page ([`lru::set_file_key`]). A page may be freed
+//! by its owner at any time while it is off its list, and the frame may have another page then.
+//! So every owner is asked for the page by name and checks that it is still in this frame,
+//! with its own lock held, before anything happens to it.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use crate::address_space::{AddressSpace, LateUser, SharedSwapOut};
+use crate::frame::{cow, MAX_NUMA_NODES};
+use crate::lru::{self, Cluster, Counted, FileKey, Isolated, Lru, CLUSTER};
+use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags, SWAPPINESS_ANON_ONLY};
+use crate::rmap::Owner;
+use crate::vmstat::{
+    count_event, mod_node, node_pages, split_frame_word, NodeItem, PageKind, Reclaimer, VmEvent,
+    ACTIVE, LAZYFREE, RECLAIM, REFERENCED, SWAPCACHE_ONLY, UNEVICTABLE, WORKINGSET,
+};
+use crate::{PhysAddr, PAGE_SIZE};
+
+/// `DEF_PRIORITY`.
+const DEF_PRIORITY: u32 = 12;
+/// `MAX_SWAPPINESS`.
+const MAX_SWAPPINESS: u64 = 200;
+
+// ── The caches of files ────────────────────────────────────────────
+
+/// How a page of a file is, as its cache sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilePageState {
+    /// A program has it mapped.
+    pub mapped: bool,
+    /// The file does not have its bytes yet.
+    pub dirty: bool,
+    /// It is being written.
+    pub writeback: bool,
+}
+
+/// What a cache of pages of files does for reclaim. All find the page by the key that the
+/// cache gave it, and none does anything unless that page is still in the frame.
+#[derive(Debug)]
+pub struct FileOwner {
+    /// How the page is. `None` if the frame has another one, or the cache is busy. Neither
+    /// waits nor allocates.
+    pub look: fn(FileKey, PhysAddr) -> Option<FilePageState>,
+    /// `try_to_unmap`: take the pages away from the programs that have them mapped. Those
+    /// that are locked in memory stay. Called with no lock held; may sleep.
+    pub unmap: fn(&[(FileKey, PhysAddr)]),
+    /// `__remove_mapping`: free the page, if it is clean and nobody but the cache has it.
+    /// With `true` it goes for want of room, and the cache remembers when
+    /// ([`crate::workingset`]). Neither waits nor allocates.
+    pub free: fn(FileKey, PhysAddr, bool) -> bool,
+}
+
+/// Who has pages of files. It is the highest byte of the first number of a [`FileKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum FileCache {
+    /// The caches of the filesystems.
+    Filesystems = 1,
+    /// The cache of mapped files whose filesystem has none.
+    Mapped = 2,
+}
+
+const CACHE_SHIFT: u32 = 56;
+
+impl FileCache {
+    /// The key of a page of this cache, which `first` (less than 2^56) and `rest` name there.
+    pub const fn key(self, first: u64, rest: [u64; 2]) -> FileKey {
+        [
+            ((self as u64) << CACHE_SHIFT) | (first & ((1 << CACHE_SHIFT) - 1)),
+            rest[0],
+            rest[1],
+        ]
+    }
+
+    /// What [`Self::key`] had for `first`.
+    pub const fn first_of(key: FileKey) -> u64 {
+        key[0] & ((1 << CACHE_SHIFT) - 1)
+    }
+}
+
+static FILE_OWNERS: [AtomicPtr<FileOwner>; 2] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; 2];
+
+/// Have reclaim find the pages of `cache` through `owner`.
+pub fn register_file_owner(cache: FileCache, owner: &'static FileOwner) {
+    let slot = &FILE_OWNERS[cache as usize - 1];
+    slot.store(core::ptr::from_ref(owner).cast_mut(), Ordering::Release);
+}
+
+fn file_owner(key: FileKey) -> Option<&'static FileOwner> {
+    let cache = (key[0] >> CACHE_SHIFT) as usize;
+    let slot = FILE_OWNERS.get(cache.checked_sub(1)?)?;
+    // SAFETY: only `register_file_owner` stores there, a `&'static`.
+    unsafe { slot.load(Ordering::Acquire).as_ref() }
+}
+
+/// A page of a file at `phys` is written (`folio_end_writeback`). If reclaim met it before
+/// that, it is the next to go (`folio_rotate_reclaimable`). For any context.
+pub fn end_writeback(phys: PhysAddr) {
+    let word = cow::frame_memcg_word(phys);
+    if word & RECLAIM == 0 || !matches!(split_frame_word(word), Some((_, PageKind::File))) {
+        return;
+    }
+    // One that is off its list just now keeps the mark, for who puts it back.
+    if word & crate::vmstat::LRU != 0 {
+        cow::change_frame_word(phys, |word| {
+            (word & RECLAIM != 0).then_some(word & !RECLAIM)
+        });
+        lru::queue(lru::Move::ToTail, phys);
+    }
+}
+
+/// `deactivate_file_folio`: the page of a file at `phys` is not needed soon, but could not go
+/// at once. `busy`: it is dirty or being written. For any context.
+pub fn deactivate_file(phys: PhysAddr, busy: bool) {
+    if Lru::of_word(cow::frame_memcg_word(phys)).is_some_and(|lru| lru != Lru::Unevictable) {
+        let how = if busy {
+            lru::Move::DeactivateBusy
+        } else {
+            lru::Move::DeactivateToTail
+        };
+        lru::queue(how, phys);
+    }
+}
+
+// ── The address spaces of a page ───────────────────────────────────
+
+/// The address spaces that a cluster of pages has met, by page-table root, each kept from
+/// exiting. `None` is one that is gone or about to be.
+#[derive(Default)]
+pub(crate) struct Spaces(BTreeMap<u64, Option<LateUser>>);
+
+impl core::fmt::Debug for Spaces {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Spaces").field(&self.0.len()).finish()
+    }
+}
+
+impl Spaces {
+    pub(crate) fn get(&mut self, root: PhysAddr) -> Option<&AddressSpace> {
+        self.meet(root);
+        self.there(root)
+    }
+
+    /// Keep the one with the page tables at `root`, for [`Self::there`].
+    pub(crate) fn meet(&mut self, root: PhysAddr) {
+        self.0.entry(root.as_u64()).or_insert_with(|| {
+            let space = crate::migrate::resolve_address_space(root)?;
+            let space = LateUser::of(&space)?;
+            // Frames that it unmapped and that wait for their batch only.
+            space.flush_deferred();
+            Some(space)
+        });
+    }
+
+    pub(crate) fn there(&self, root: PhysAddr) -> Option<&AddressSpace> {
+        self.0.get(&root.as_u64())?.as_deref()
+    }
+}
+
+/// What the mappings of a page say of it (`struct folio_referenced_arg`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct References {
+    /// How many of them used it since this was last asked.
+    used: u32,
+    /// One of these may run it.
+    exec: bool,
+    /// One is locked in memory.
+    locked: bool,
+}
+
+/// The frames of the pages of `folio`.
+fn frames_of(folio: &Isolated) -> impl Iterator<Item = PhysAddr> {
+    let first = folio.phys.raw();
+    (0..u64::from(folio.pages.max(1))).map(move |page| PhysAddr::new(first + page * PAGE_SIZE))
+}
+
+/// `folio_referenced`: ask every mapping of the pages of `folio`, which all start anew then.
+/// `None` if one of them cannot be asked now, as its address space is about to end.
+fn references(spaces: &mut Spaces, folio: &Isolated) -> Option<References> {
+    let mut found = References::default();
+    let mut owners: Vec<(PhysAddr, Owner)> = Vec::new();
+    for phys in frames_of(folio) {
+        crate::rmap::for_each_owner(phys, |owner| owners.push((phys, owner)));
+    }
+    for (phys, owner) in owners {
+        let page = spaces.get(owner.root)?.page_use(owner.va, phys);
+        found.used += u32::from(page.used);
+        found.exec |= page.used && page.exec;
+        found.locked |= page.locked;
+        if found.locked {
+            // `folio_referenced_one` stops at the first one.
+            break;
+        }
+    }
+    Some(found)
+}
+
+// ── What becomes of a page ─────────────────────────────────────────
+
+/// `enum folio_references`, and where the page goes then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    /// It is to go. If it does not, it becomes active.
+    Reclaim,
+    /// It stays inactive.
+    Keep,
+    /// It becomes active.
+    Activate,
+    /// It is written by now, and goes next (`folio_rotate_reclaimable`).
+    Next,
+    /// It is gone.
+    Gone,
+}
+
+/// `folio_check_references` for the page of `taken`.
+fn check_references(spaces: &mut Spaces, page: &Isolated) -> Fate {
+    let Some(found) = references(spaces, page) else {
+        return Fate::Keep;
+    };
+    if found.locked {
+        // `mlock_vma_folio`: the list of the unevictable ones is where it belongs. A folio of
+        // several pages stays here, as each of them is locked and unlocked by itself.
+        if page.pages <= 1 {
+            lru::set_unevictable(page.phys, true);
+        }
+        return Fate::Keep;
+    }
+    let was = cow::change_frame_word(page.phys, |word| {
+        (word & REFERENCED != 0).then_some(word & !REFERENCED)
+    })
+    .is_some();
+    if found.used == 0 {
+        return Fate::Reclaim;
+    }
+    // A mapping starts with the use that made it, so it takes two looks to see that a page
+    // is used more than once.
+    cow::change_frame_word(page.phys, |word| (word != 0).then_some(word | REFERENCED));
+    let of_file = Lru::of_word(page.word).is_some_and(Lru::is_file) && page.word & LAZYFREE == 0;
+    if was || found.used > 1 || (found.exec && of_file) {
+        Fate::Activate
+    } else {
+        Fate::Keep
+    }
+}
+
+/// What a cluster came to (`struct reclaim_stat`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Shrunk {
+    /// Pages freed.
+    freed: u64,
+    /// Pages of files that are dirty, and that are being written.
+    dirty: u64,
+    writeback: u64,
+}
+
+/// What a pass may do to a page.
+#[derive(Clone, Copy, Debug)]
+struct Allowed {
+    /// `may_unmap`.
+    unmap: bool,
+    /// Write to swap.
+    swap: bool,
+    /// Take pages that were used lately too (`ignore_references`).
+    used: bool,
+}
+
+/// `shrink_folio_list`: free the pages of `taken` that may go, and put the others back.
+#[inline(never)]
+fn shrink_cluster(taken: &Cluster, allowed: Allowed, node: usize) -> Shrunk {
+    let mut shrunk = Shrunk::default();
+    let mut fates = [Fate::Keep; CLUSTER];
+    let mut spaces = Spaces::default();
+    let pages = taken.pages();
+    for (page, fate) in pages.iter().zip(&mut fates) {
+        *fate = first_look(page, allowed, &mut spaces, &mut shrunk);
+    }
+    free_files(pages, &mut fates, node, &mut shrunk);
+    swap_out(pages, &mut fates, &mut spaces, &mut shrunk);
+    drop(spaces);
+    let mut activated = 0;
+    for (page, fate) in pages.iter().zip(&mut fates) {
+        if *fate == Fate::Reclaim {
+            *fate = Fate::Activate;
+        }
+        if *fate != Fate::Gone && is_written(page) {
+            *fate = Fate::Next;
+        }
+        if *fate == Fate::Activate {
+            activated += u64::from(page.pages);
+            let pages = u64::from(page.pages);
+            crate::memcg::count_event_at(page.phys, VmEvent::Pgactivate, pages);
+        }
+    }
+    count_event(VmEvent::Pgactivate, activated);
+    let of = |wanted: Fate| {
+        (pages.iter().zip(&fates))
+            .filter(move |(_, fate)| **fate == wanted)
+            .map(|(page, _)| page)
+    };
+    lru::put_back(of(Fate::Activate), 0, ACTIVE, |_| false);
+    lru::put_back(of(Fate::Keep), 0, 0, |_| false);
+    let next = lru::put_back(of(Fate::Next), ACTIVE | RECLAIM, 0, |_| true);
+    count_event(VmEvent::Pgrotated, next.0);
+    shrunk
+}
+
+/// Whether reclaim waited for the page of a file to be written, and it is.
+fn is_written(page: &Isolated) -> bool {
+    let word = cow::frame_memcg_word(page.phys);
+    word & RECLAIM != 0
+        && matches!(split_frame_word(word), Some((_, PageKind::File)))
+        && file_owner(page.key).and_then(|owner| (owner.look)(page.key, page.phys))
+            == Some(FilePageState::default())
+}
+
+/// The part of `shrink_folio_list` before anything is done to the page.
+fn first_look(page: &Isolated, allowed: Allowed, spaces: &mut Spaces, shrunk: &mut Shrunk) -> Fate {
+    let Some((_, kind)) = split_frame_word(page.word) else {
+        return Fate::Keep;
+    };
+    let word = cow::frame_memcg_word(page.phys);
+    if word & UNEVICTABLE != 0 {
+        return Fate::Keep;
+    }
+    if kind == PageKind::File {
+        let Some(state) = file_owner(page.key).and_then(|owner| (owner.look)(page.key, page.phys))
+        else {
+            return Fate::Keep;
+        };
+        if state.mapped && !allowed.unmap {
+            return Fate::Keep;
+        }
+        if state.writeback {
+            // It goes next once it is written.
+            cow::change_frame_word(page.phys, |word| (word != 0).then_some(word | RECLAIM));
+            shrunk.writeback += u64::from(page.pages);
+            return Fate::Activate;
+        }
+        if state.dirty {
+            shrunk.dirty += u64::from(page.pages);
+        }
+        // Whether it was used through the file only, that is no use here.
+        return if allowed.used {
+            Fate::Reclaim
+        } else {
+            check_references(spaces, page)
+        };
+    }
+    let given_up = word & LAZYFREE != 0;
+    let swap_cache_only = word & SWAPCACHE_ONLY != 0;
+    if !allowed.unmap && !swap_cache_only {
+        return Fate::Keep;
+    }
+    // A page that the swap cache alone has is in its slot already.
+    if !given_up && !swap_cache_only && !allowed.swap {
+        return Fate::Keep;
+    }
+    if allowed.used {
+        Fate::Reclaim
+    } else {
+        check_references(spaces, page)
+    }
+}
+
+/// Unmap and free the pages of files in `pages` that are to go.
+fn free_files(pages: &[Isolated], fates: &mut [Fate; CLUSTER], node: usize, shrunk: &mut Shrunk) {
+    let is_file =
+        |page: &Isolated| matches!(split_frame_word(page.word), Some((_, PageKind::File)));
+    let mut mapped = [([0; 3], PhysAddr::new(0)); CLUSTER];
+    for cache in &FILE_OWNERS {
+        // SAFETY: as in `file_owner`.
+        let Some(owner) = (unsafe { cache.load(Ordering::Acquire).as_ref() }) else {
+            continue;
+        };
+        let mut count = 0;
+        for (page, fate) in pages.iter().zip(fates.iter()) {
+            let here = is_file(page)
+                && *fate == Fate::Reclaim
+                && file_owner(page.key).is_some_and(|other| core::ptr::eq(other, owner));
+            if here && (owner.look)(page.key, page.phys).is_some_and(|state| state.mapped) {
+                mapped[count] = (page.key, page.phys);
+                count += 1;
+            }
+        }
+        if count != 0 {
+            (owner.unmap)(&mapped[..count]);
+        }
+    }
+    for (page, fate) in pages.iter().zip(fates.iter_mut()) {
+        if !is_file(page) || *fate != Fate::Reclaim {
+            continue;
+        }
+        let Some(owner) = file_owner(page.key) else {
+            continue;
+        };
+        *fate = match (owner.look)(page.key, page.phys) {
+            None => Fate::Keep,
+            Some(state) if state.mapped || frames_of(page).any(cow::is_pinned) => Fate::Activate,
+            Some(state) if state.dirty || state.writeback => {
+                // Only flushers write pages of files. It goes next once that is done.
+                crate::vmstat::count_node_event(
+                    node,
+                    VmEvent::VmscanImmediate,
+                    u64::from(page.pages),
+                );
+                cow::change_frame_word(page.phys, |word| (word != 0).then_some(word | RECLAIM));
+                Fate::Activate
+            }
+            Some(_) if (owner.free)(page.key, page.phys, true) => {
+                shrunk.freed += u64::from(page.pages);
+                Fate::Gone
+            }
+            Some(_) => Fate::Keep,
+        };
+    }
+}
+
+/// Free the pages of programs in `pages` that are to go: those that nobody but the swap
+/// cache has, those that were given up, and the others by way of swap.
+#[inline(never)]
+fn swap_out(
+    pages: &[Isolated],
+    fates: &mut [Fate; CLUSTER],
+    spaces: &mut Spaces,
+    shrunk: &mut Shrunk,
+) {
+    // Addresses by root, so that neighbours go together, and what several have.
+    let mut alone: Vec<(u64, u64)> = Vec::new();
+    let mut shared: Vec<u64> = Vec::new();
+    let mut of_files: Vec<Isolated> = Vec::new();
+    for (page, fate) in pages.iter().zip(fates.iter_mut()) {
+        let kind = split_frame_word(page.word).map(|(_, kind)| kind);
+        if *fate != Fate::Reclaim || matches!(kind, None | Some(PageKind::File)) {
+            continue;
+        }
+        let word = cow::frame_memcg_word(page.phys);
+        if word & SWAPCACHE_ONLY != 0 {
+            if crate::swap_cache::evict_unmapped(page.phys) {
+                shrunk.freed += 1;
+                *fate = Fate::Gone;
+            } else {
+                *fate = Fate::Keep;
+            }
+            continue;
+        }
+        if word & LAZYFREE != 0 {
+            *fate = discard(spaces, page.phys);
+            shrunk.freed += u64::from(*fate == Fate::Gone);
+            continue;
+        }
+        if kind == Some(PageKind::Shmem) {
+            of_files.push(*page);
+            continue;
+        }
+        let merged = crate::ksm::is_merged(page.phys);
+        match crate::rmap::sole_owner(page.phys).filter(|_| !merged) {
+            Some(owner) => alone.push((owner.root.as_u64(), owner.va.as_u64())),
+            None => shared.push(page.phys.raw()),
+        }
+    }
+    let scan = AnonScan {
+        used: true,
+        ..AnonScan::ALL
+    };
+    alone.sort_unstable();
+    for space in alone.chunk_by(|a, b| a.0 == b.0) {
+        let Some(user) = spaces.get(PhysAddr::new(space[0].0)) else {
+            continue;
+        };
+        let pages: Vec<u64> = space.iter().map(|&(_, va)| va).collect();
+        let mut candidates = Vec::new();
+        user.collect_anon_reclaim_candidates_at(&mut candidates, &pages, scan);
+        let plan = crate::reclaim::plan_reclaim_ranges(&candidates, pages.len(), pages.len());
+        if plan.ranges.is_empty() {
+            continue;
+        }
+        // What it looks at and takes is counted with the list.
+        let ctx = ReclaimCtx {
+            flags: ReclaimFlags::empty(),
+            ..ReclaimCtx::global(pages.len())
+        };
+        // SAFETY: `spaces` keeps the address space, whose root is live, and the executor
+        // checks every range against it.
+        let report = unsafe { user.swap_out_reclaim_plan(&plan, &ctx) };
+        shrunk.freed += report.swapped_pages as u64;
+    }
+    if !shared.is_empty() {
+        let gone = SharedSwapOut::new().swap_out_frames(&shared, shared.len(), scan);
+        shrunk.freed += gone as u64;
+    }
+    if !of_files.is_empty() {
+        shrunk.freed += crate::shmem::write_out_pages(&of_files) as u64;
+    }
+    // Which of them are gone the frames say: a page that is still there is on no list.
+    for (page, fate) in pages.iter().zip(fates.iter_mut()) {
+        let kind = split_frame_word(page.word).map(|(_, kind)| kind);
+        if *fate == Fate::Reclaim
+            && !matches!(kind, None | Some(PageKind::File))
+            && split_frame_word(cow::frame_memcg_word(page.phys)).is_none()
+        {
+            *fate = Fate::Gone;
+        }
+    }
+}
+
+/// `shrink_folio_list` for a page that its program gave up with `MADV_FREE`: it goes, unless
+/// it was written to since. Then it is a page like any other again.
+fn discard(spaces: &mut Spaces, phys: PhysAddr) -> Fate {
+    let Some(owner) = crate::rmap::sole_owner(phys) else {
+        // Several have it since a fork, or nobody any more.
+        take_back(phys);
+        return Fate::Activate;
+    };
+    let Some(space) = spaces.get(owner.root) else {
+        return Fate::Keep;
+    };
+    match space.discard_lazyfree_page(owner.va, phys) {
+        Some(true) => Fate::Gone,
+        Some(false) => {
+            take_back(phys);
+            Fate::Activate
+        }
+        None => Fate::Keep,
+    }
+}
+
+/// `folio_set_swapbacked`.
+fn take_back(phys: PhysAddr) {
+    lru::change_word(phys, |word| {
+        let given_up = matches!(split_frame_word(word), Some((_, PageKind::Anon)));
+        (given_up && word & LAZYFREE != 0).then_some(word & !LAZYFREE)
+    });
+}
+
+/// `reclaim_pages`: free those of `pages` that may go, used lately or not, and put the others
+/// back. The caller isolated them ([`lru::isolate_page`]) and may sleep; it holds no lock.
+/// Returns how many went.
+pub(crate) fn reclaim_pages(pages: &[Isolated]) -> usize {
+    let _scope = crate::context::MemallocScope::reclaim();
+    let allowed = Allowed {
+        unmap: true,
+        swap: crate::swap::has_free_slots(),
+        used: true,
+    };
+    let mut freed = 0;
+    for part in pages.chunks(CLUSTER) {
+        let mut taken = Cluster::new();
+        for page in part {
+            taken.push(*page);
+        }
+        let node = crate::frame::node_for_phys(part[0].phys.raw());
+        freed += shrink_cluster(&taken, allowed, node).freed as usize;
+    }
+    freed
+}
+
+/// Test-only: [`reclaim_pages`] for those of `pages` that are on the lists.
+#[doc(hidden)]
+pub fn __test_reclaim(pages: &[PhysAddr]) -> usize {
+    lru::drain_all();
+    let taken: Vec<Isolated> = (pages.iter())
+        .filter_map(|phys| lru::isolate_page(*phys))
+        .collect();
+    reclaim_pages(&taken)
+}
+
+// ── One pass ───────────────────────────────────────────────────────
+
+/// What a pass came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reclaimed {
+    /// Pages freed.
+    pub freed: usize,
+    /// It met pages of files that are dirty or being written.
+    pub dirty: bool,
+}
+
+/// `struct scan_control`.
+struct Pass<'a> {
+    ctx: &'a ReclaimCtx,
+    /// `target_mem_cgroup`, 0 for none.
+    memcg: u32,
+    swappiness: u64,
+    allowed: Allowed,
+    kswapd: bool,
+    priority: u32,
+    /// `nr_to_reclaim`, `nr_reclaimed`.
+    goal: u64,
+    freed: u64,
+    dirty: bool,
+    full_walk: bool,
+    force_deactivate: bool,
+    skipped_deactivate: bool,
+    low_reclaim: bool,
+    low_skipped: bool,
+    /// `no_cache_trim_mode`, `cache_trim_mode_failed`.
+    no_cache_trim: bool,
+    cache_trim_failed: bool,
+    // What `prepare` says of a node: for anonymous pages, and for those of files.
+    may_deactivate: [bool; 2],
+    cost: [u64; 2],
+    cache_trim: bool,
+    file_is_tiny: bool,
+}
+
+/// `inactive_is_low` for so many pages.
+fn is_low(inactive: u64, active: u64) -> bool {
+    let gb = (inactive + active) >> (30 - 12);
+    let ratio = if gb != 0 { (10 * gb).isqrt() } else { 1 };
+    inactive * ratio < active
+}
+
+/// `inactive_is_low` for cgroup `id` and those below it on `node`.
+fn inactive_is_low(id: u32, node: usize, file: bool) -> bool {
+    let pages = |active| lru::pages_within(id, node, Lru::evictable(file, active));
+    is_low(pages(false), pages(true))
+}
+
+/// `calculate_pressure_balance`: the shares of anonymous pages and of those of files.
+fn pressure_balance(swappiness: u64, cost: [u64; 2]) -> [u64; 2] {
+    let total = cost[0] + cost[1];
+    let [anon, file] = cost.map(|cost| total + cost);
+    let total = anon + file;
+    [
+        swappiness * (total + 1) / (anon + 1),
+        (MAX_SWAPPINESS - swappiness) * (total + 1) / (file + 1),
+    ]
+}
+
+/// The four lists that reclaim takes from.
+const EVICTABLE: [Lru; 4] = [
+    Lru::InactiveAnon,
+    Lru::ActiveAnon,
+    Lru::InactiveFile,
+    Lru::ActiveFile,
+];
+
+impl<'a> Pass<'a> {
+    fn new(ctx: &'a ReclaimCtx, swappiness: u64) -> Self {
+        let has = |flag| ctx.flags.contains(flag);
+        Self {
+            ctx,
+            memcg: ctx.memcg as u32,
+            swappiness,
+            allowed: Allowed {
+                unmap: !has(ReclaimFlags::NO_UNMAP),
+                swap: !has(ReclaimFlags::NO_SWAP) && !has(ReclaimFlags::NO_UNMAP),
+                used: false,
+            },
+            kswapd: Reclaimer::of(ctx) == Some(Reclaimer::Kswapd),
+            priority: DEF_PRIORITY,
+            goal: ctx.target_pages as u64,
+            freed: 0,
+            dirty: false,
+            full_walk: false,
+            force_deactivate: false,
+            skipped_deactivate: false,
+            low_reclaim: false,
+            low_skipped: false,
+            no_cache_trim: false,
+            cache_trim_failed: false,
+            may_deactivate: [false; 2],
+            cost: [0; 2],
+            cache_trim: false,
+            file_is_tiny: false,
+        }
+    }
+
+    /// `can_reclaim_anon_pages`.
+    fn can_swap(&self, id: u32) -> bool {
+        self.allowed.swap && crate::swap::has_free_slots() && crate::memcg::has_swap_room(id)
+    }
+
+    /// `prepare_scan_control`.
+    fn prepare(&mut self, node: usize) {
+        let target = lru::lruvec(self.memcg, node);
+        let pages = |lru| lru::pages_within(self.memcg, node, lru);
+        let counted = |what| lru::counted_within(self.memcg, node, what);
+        let sizes = EVICTABLE.map(pages);
+        let seen = [
+            (
+                counted(Counted::RotatedAnon),
+                counted(Counted::RestoredAnon).wrapping_add(counted(Counted::Written)),
+            ),
+            (
+                counted(Counted::RotatedFile),
+                counted(Counted::RestoredFile),
+            ),
+        ];
+        {
+            let mut costs = target.cost.lock();
+            for (cost, (rotated, io)) in costs.iter_mut().zip(seen) {
+                let turned = rotated.wrapping_sub(cost.last_rotated);
+                let read = io.wrapping_sub(cost.last_io);
+                cost.count = cost
+                    .count
+                    .saturating_add(read.saturating_mul(CLUSTER as u64))
+                    .saturating_add(turned);
+                (cost.last_rotated, cost.last_io) = (rotated, io);
+            }
+            let most = sizes.iter().sum::<u64>() / 4;
+            while costs[0].count.saturating_add(costs[1].count) > most {
+                costs[0].count /= 2;
+                costs[1].count /= 2;
+            }
+            self.cost = [costs[0].count, costs[1].count];
+        }
+        for (kind, may) in self.may_deactivate.iter_mut().enumerate() {
+            let what = [Counted::ActivatedAnon, Counted::ActivatedFile][kind];
+            let refaults = target.refaults[kind].load(Ordering::Relaxed);
+            *may = self.force_deactivate
+                || counted(what) != refaults
+                || is_low(sizes[2 * kind], sizes[2 * kind + 1]);
+        }
+        let inactive_file = sizes[Lru::InactiveFile as usize];
+        self.cache_trim =
+            inactive_file >> self.priority != 0 && !self.may_deactivate[1] && !self.no_cache_trim;
+        if self.memcg == 0 {
+            let of_node = |lru: Lru| node_pages(Some(node), lru.item());
+            let file = of_node(Lru::ActiveFile) + of_node(Lru::InactiveFile);
+            let (free, high) = crate::reclaim::free_and_high_pages(node);
+            self.file_is_tiny = file + free <= high
+                && !self.may_deactivate[0]
+                && of_node(Lru::InactiveAnon) >> self.priority != 0;
+        }
+    }
+
+    /// `get_scan_count`: how many pages of each list of cgroup `id` on `node` to look at.
+    fn scan_counts(&mut self, id: u32, node: usize) -> [u64; 4] {
+        enum Balance {
+            Equal,
+            Shares([u64; 2]),
+            Only { file: bool },
+        }
+        let own_cgroup = self.memcg != 0;
+        let balance = if self.swappiness == SWAPPINESS_ANON_ONLY {
+            if !self.can_swap(id) {
+                return [0; 4];
+            }
+            Balance::Only { file: false }
+        } else if !self.can_swap(id) || (own_cgroup && self.swappiness == 0) {
+            Balance::Only { file: true }
+        } else if self.priority == 0 && self.swappiness != 0 {
+            Balance::Equal
+        } else if self.file_is_tiny {
+            Balance::Only { file: false }
+        } else if self.cache_trim {
+            Balance::Only { file: true }
+        } else {
+            Balance::Shares(pressure_balance(self.swappiness, self.cost))
+        };
+        let online = lru::is_online(id);
+        let lists = lru::lruvec(id, node);
+        EVICTABLE.map(|lru| {
+            let size = lists.size(lru);
+            let mut scan = self.unprotected(id, size) >> self.priority;
+            if scan == 0 && !online {
+                scan = size.min(CLUSTER as u64);
+            }
+            match &balance {
+                Balance::Equal => scan,
+                Balance::Shares(shares) => {
+                    let share = scan * shares[usize::from(lru.is_file())];
+                    let all = (shares[0] + shares[1]).max(1);
+                    if online {
+                        share / all
+                    } else {
+                        share.div_ceil(all)
+                    }
+                }
+                Balance::Only { file } if *file == lru.is_file() => scan,
+                Balance::Only { .. } => 0,
+            }
+        })
+    }
+
+    /// `apply_proportional_protection`: what of `scan` pages of cgroup `id` its `memory.min`
+    /// and `memory.low` leave to look at.
+    fn unprotected(&mut self, id: u32, scan: u64) -> u64 {
+        let Some(cgroup) = crate::memcg::protection(self.memcg, id) else {
+            return scan;
+        };
+        if cgroup.min == 0 && cgroup.low == 0 {
+            return scan;
+        }
+        let protection = if !self.low_reclaim && cgroup.low > cgroup.min {
+            self.low_skipped = true;
+            cgroup.low
+        } else {
+            cgroup.min
+        };
+        let size = cgroup.usage.max(protection);
+        let spared = u128::from(scan) * u128::from(protection) / (u128::from(size) + 1);
+        (scan - spared as u64).max(CLUSTER as u64)
+    }
+
+    /// `shrink_lruvec` for the lists of cgroup `id` on `node`.
+    fn shrink_lists(&mut self, id: u32, node: usize) {
+        let mut left = self.scan_counts(id, node);
+        let targets = left;
+        let by_share = self.memcg == 0 && !self.kswapd && self.priority == DEF_PRIORITY;
+        let mut freed = 0;
+        let [inactive_anon, active_anon, inactive_file, active_file] = [0, 1, 2, 3];
+        while left[inactive_anon] != 0 || left[active_file] != 0 || left[inactive_file] != 0 {
+            for (lru, left) in EVICTABLE.into_iter().zip(&mut left) {
+                if *left != 0 {
+                    let scan = (*left).min(CLUSTER as u64);
+                    *left -= scan;
+                    freed += self.shrink_list(id, node, lru, scan as usize);
+                }
+            }
+            if freed < self.goal || by_share {
+                continue;
+            }
+            // The goal is reached. Stop with the kind of which less is left, and look at as
+            // much of the other as was looked at of that.
+            let file = left[inactive_file] + left[active_file];
+            let anon = left[inactive_anon] + left[active_anon];
+            if file == 0 || anon == 0 {
+                break;
+            }
+            let (stops, goes_on, rest) = if file > anon {
+                (inactive_anon, inactive_file, anon)
+            } else {
+                (inactive_file, inactive_anon, file)
+            };
+            let target = targets[stops] + targets[stops + 1] + 1;
+            let percent = rest * 100 / target;
+            left[stops] = 0;
+            left[stops + 1] = 0;
+            for list in [goes_on, goes_on + 1] {
+                let scanned = targets[list] - left[list];
+                let wanted = targets[list] * (100 - percent) / 100;
+                left[list] = wanted.saturating_sub(scanned);
+            }
+        }
+        self.freed += freed;
+        // `can_age_anon_pages`
+        if self.can_swap(id) && inactive_is_low(id, node, false) {
+            self.shrink_active(id, node, Lru::ActiveAnon, CLUSTER);
+        }
+    }
+
+    /// `shrink_list`: look at `scan` pages of list `lru`. Returns how many went.
+    fn shrink_list(&mut self, id: u32, node: usize, lru: Lru, scan: usize) -> u64 {
+        if !lru.is_active() {
+            return self.shrink_inactive(id, node, lru, scan);
+        }
+        if self.may_deactivate[usize::from(lru.is_file())] {
+            self.shrink_active(id, node, lru, scan);
+        } else {
+            self.skipped_deactivate = true;
+        }
+        0
+    }
+
+    /// `too_many_isolated`: whether others have more pages of the kind off the lists than are
+    /// left there.
+    fn too_many_isolated(&self, node: usize, file: bool) -> bool {
+        if self.kswapd {
+            return false;
+        }
+        let pages = |item| node_pages(Some(node), item);
+        let mut inactive = pages(Lru::evictable(file, false).item());
+        if !self.ctx.flags.contains(ReclaimFlags::NO_FS) {
+            inactive >>= 3;
+        }
+        pages(isolated(file)) > inactive
+    }
+
+    /// `shrink_inactive_list`.
+    #[inline(never)]
+    fn shrink_inactive(&mut self, id: u32, node: usize, lru: Lru, scan: usize) -> u64 {
+        let file = lru.is_file();
+        if self.too_many_isolated(node, file) {
+            return 0;
+        }
+        lru::drain();
+        let mut taken = Cluster::new();
+        let scanned = lru::isolate(id, node, lru, scan, &mut taken);
+        let count = taken.count();
+        let by = Reclaimer::of(self.ctx).map(Reclaimer::events);
+        if let Some((scan, _)) = by {
+            lru::count_state(id, node, scan, scanned);
+        }
+        let [scan_kind, steal_kind, rotate_kind] = if file {
+            [
+                VmEvent::PgscanFile,
+                VmEvent::PgstealFile,
+                VmEvent::PgrotateFile,
+            ]
+        } else {
+            [
+                VmEvent::PgscanAnon,
+                VmEvent::PgstealAnon,
+                VmEvent::PgrotateAnon,
+            ]
+        };
+        lru::count_state(id, node, scan_kind, scanned);
+        if count == 0 {
+            return 0;
+        }
+        mod_node(node, isolated(file), count as i64);
+        let shrunk = shrink_cluster(&taken, self.allowed, node);
+        mod_node(node, isolated(file), -(count as i64));
+        if let Some((_, steal)) = by {
+            lru::count_state(id, node, steal, shrunk.freed);
+        }
+        lru::count_state(id, node, steal_kind, shrunk.freed);
+        lru::count_state(id, node, rotate_kind, scanned.saturating_sub(shrunk.freed));
+        self.dirty |= shrunk.dirty + shrunk.writeback != 0;
+        if shrunk.dirty == count {
+            // `handle_reclaim_writeback`: the flushers do not keep up.
+            crate::reclaim::wake_flushers();
+        }
+        shrunk.freed
+    }
+
+    /// `shrink_active_list`.
+    #[inline(never)]
+    fn shrink_active(&mut self, id: u32, node: usize, lru: Lru, scan: usize) {
+        let file = lru.is_file();
+        lru::drain();
+        let mut taken = Cluster::new();
+        let scanned = lru::isolate(id, node, lru, scan, &mut taken);
+        lru::count_state(id, node, VmEvent::Pgrefill, scanned);
+        let count = taken.count();
+        if count == 0 {
+            return;
+        }
+        mod_node(node, isolated(file), count as i64);
+        let mut stays = [false; CLUSTER];
+        if self.allowed.unmap {
+            // Each look starts the page anew. What programs run of a file stays for one more
+            // trip if it was used.
+            let mut spaces = Spaces::default();
+            for (page, stays) in taken.pages().iter().zip(&mut stays) {
+                let found = references(&mut spaces, page).unwrap_or_default();
+                *stays = found.used != 0 && found.exec && file && page.word & LAZYFREE == 0;
+            }
+        }
+        let of = |wanted: bool| {
+            (taken.pages().iter().zip(&stays))
+                .filter(move |(_, stays)| **stays == wanted)
+                .map(|(page, _)| page)
+        };
+        let rotated = lru::put_back(of(true), 0, ACTIVE, |_| false).0;
+        let deactivated = lru::put_back(of(false), ACTIVE, WORKINGSET, |_| false).0;
+        count_event(VmEvent::Pgdeactivate, deactivated);
+        crate::memcg::count_event(id, node, VmEvent::Pgdeactivate, deactivated);
+        mod_node(node, isolated(file), -(count as i64));
+        let rotate_kind = if file {
+            VmEvent::PgrotateFile
+        } else {
+            VmEvent::PgrotateAnon
+        };
+        lru::count_state(id, node, rotate_kind, rotated);
+    }
+
+    /// `shrink_node_memcgs`, without the caches of objects.
+    fn shrink_memcgs(&mut self, node: usize) {
+        let cursor = &lru::lruvec(self.memcg, node).cursor;
+        let partial = !(self.kswapd || self.full_walk);
+        // A part goes on where the last one stopped, and once around at most.
+        let start = if partial {
+            let at = cursor.load(Ordering::Relaxed);
+            if at != 0 && lru::is_online(at) && lru::is_within(at, self.memcg) {
+                at
+            } else {
+                self.memcg
+            }
+        } else {
+            self.memcg
+        };
+        let mut id = start;
+        let mut wrapped = false;
+        loop {
+            self.shrink_memcg(id, node);
+            let (next, ends) = match lru::next_within(self.memcg, id) {
+                Some(next) => (next, wrapped && next >= start),
+                None => {
+                    let again = core::mem::replace(&mut wrapped, true);
+                    (self.memcg, again || start == self.memcg)
+                }
+            };
+            if partial {
+                cursor.store(next, Ordering::Relaxed);
+                if self.freed >= self.goal {
+                    break;
+                }
+            }
+            if ends {
+                break;
+            }
+            id = next;
+        }
+    }
+
+    /// The part of `shrink_node_memcgs` for one cgroup.
+    fn shrink_memcg(&mut self, id: u32, node: usize) {
+        if id != 0 && core::ptr::eq(lru::lruvec(id, node), lru::lruvec(0, node)) {
+            return;
+        }
+        if let Some(cgroup) = crate::memcg::protection(self.memcg, id) {
+            if cgroup.usage <= cgroup.min && cgroup.min != 0 {
+                return;
+            }
+            if cgroup.usage <= cgroup.low && cgroup.low != 0 {
+                if !self.low_reclaim {
+                    self.low_skipped = true;
+                    return;
+                }
+                crate::memcg::note_low(id);
+            }
+        }
+        self.shrink_lists(id, node);
+    }
+
+    /// `shrink_node`.
+    fn shrink_node(&mut self, node: usize) {
+        let before = self.freed;
+        self.prepare(node);
+        self.shrink_memcgs(node);
+        if self.freed == before && self.cache_trim {
+            self.cache_trim_failed = true;
+        }
+    }
+
+    /// `snapshot_refaults`.
+    fn snapshot_refaults(&self, node: usize) {
+        let target = lru::lruvec(self.memcg, node);
+        for (refaults, what) in target
+            .refaults
+            .iter()
+            .zip([Counted::ActivatedAnon, Counted::ActivatedFile])
+        {
+            let now = lru::counted_within(self.memcg, node, what);
+            refaults.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// The loop of `do_try_to_free_pages` over the priorities, down to `last`.
+    fn run(&mut self, nodes: u64, last: u32) {
+        self.priority = DEF_PRIORITY;
+        let each = || (0..MAX_NUMA_NODES).filter(move |node| (nodes >> node) & 1 != 0);
+        loop {
+            for node in each() {
+                self.shrink_node(node);
+                if self.freed >= self.goal {
+                    break;
+                }
+            }
+            if self.freed >= self.goal || self.priority == last {
+                break;
+            }
+            self.priority -= 1;
+        }
+        each().for_each(|node| self.snapshot_refaults(node));
+    }
+}
+
+const fn isolated(file: bool) -> NodeItem {
+    if file {
+        NodeItem::IsolatedFile
+    } else {
+        NodeItem::IsolatedAnon
+    }
+}
+
+/// Free up to about the target of `ctx` of the pages on the lists that it covers, by
+/// `swappiness`: `do_try_to_free_pages`, or `balance_pgdat` for a pass of kswapd. It can be a
+/// few more, since pages go in clusters.
+///
+/// With [`ReclaimFlags::NO_UNMAP`] only pages go that nobody has mapped, and the pass neither
+/// allocates, waits nor writes, so the caller may hold locks that sleep. Without it the caller
+/// holds no lock.
+pub(crate) fn shrink(ctx: &ReclaimCtx, swappiness: u64) -> Reclaimed {
+    if ctx.target_pages == 0 {
+        return Reclaimed::default();
+    }
+    // What this allocates does not reclaim.
+    let _scope = crate::context::MemallocScope::reclaim();
+    let nodes = match ctx.node {
+        Some(node) => 1u64 << node.min(MAX_NUMA_NODES - 1),
+        None => crate::frame::online_node_mask() | 1,
+    };
+    let mut pass = Pass::new(ctx, swappiness);
+    if ctx.flags.contains(ReclaimFlags::LAST_TRY) {
+        // What other CPUs have in their batches counts too, and nothing is spared.
+        lru::drain_all();
+        pass.full_walk = true;
+    }
+    let last = u32::from(pass.kswapd && !ctx.flags.contains(ReclaimFlags::LAST_TRY));
+    loop {
+        pass.run(nodes, last);
+        if pass.freed != 0 {
+            break;
+        }
+        if !pass.full_walk && !pass.kswapd {
+            pass.full_walk = true;
+        } else if pass.kswapd && pass.cache_trim_failed && !pass.no_cache_trim {
+            // `balance_pgdat` tries once without.
+            pass.no_cache_trim = true;
+        } else if pass.skipped_deactivate {
+            pass.force_deactivate = true;
+            pass.skipped_deactivate = false;
+        } else if pass.low_skipped {
+            pass.force_deactivate = false;
+            pass.low_reclaim = true;
+            pass.low_skipped = false;
+        } else {
+            break;
+        }
+    }
+    Reclaimed {
+        freed: pass.freed as usize,
+        dirty: pass.dirty,
+    }
+}
+
+/// The pages on the lists that a pass of `ctx` could take: `zone_reclaimable_pages`, and for
+/// a cgroup what is on its lists. Those of anonymous memory count only while there is room in
+/// swap.
+pub fn reclaimable_pages(ctx: &ReclaimCtx) -> usize {
+    let swaps = !ctx.flags.contains(ReclaimFlags::NO_SWAP) && crate::swap::has_free_slots();
+    let nodes = match ctx.node {
+        Some(node) => 1u64 << node.min(MAX_NUMA_NODES - 1),
+        None => crate::frame::online_node_mask() | 1,
+    };
+    let pages = |lru: Lru| -> u64 {
+        (0..MAX_NUMA_NODES)
+            .filter(|node| (nodes >> node) & 1 != 0)
+            .map(|node| lru::pages_within(ctx.memcg as u32, node, lru))
+            .sum()
+    };
+    EVICTABLE
+        .into_iter()
+        .filter(|lru| swaps || lru.is_file())
+        .map(pages)
+        .sum::<u64>() as usize
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "vmscan_tests.rs"]
+mod tests;

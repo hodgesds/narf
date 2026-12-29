@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Tests of [`super`], on pages of cgroups that no controller knows, so that the pages of
+//! whatever else runs are on other lists.
+
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use super::*;
+use crate::active::mark_accessed;
+use crate::frame::{alloc_shmem_frame, alloc_user_frame, free_frame, free_pages, AllocContext};
+use crate::vmstat::MEMCG_MASK;
+use crate::PhysFrame;
+
+pub(crate) type Check = Result<(), TestResult>;
+
+pub(crate) fn check(ok: bool, why: &'static str) -> Check {
+    ok.then_some(()).ok_or(TestResult::Fail(why))
+}
+
+/// The first of the numbers that these tests give their cgroups; no controller comes as far.
+const FIRST_ID: u32 = 0x700;
+
+/// Cgroups of a test: `parents[n]` is the place here of the one above the `n`th, or `None`
+/// for the root. They go with this, and what is left on their lists is the root's then.
+pub(crate) struct Groups(usize);
+
+impl Groups {
+    pub(crate) fn new(parents: &[Option<usize>]) -> Result<Self, TestResult> {
+        for (place, parent) in parents.iter().enumerate() {
+            let parent = parent.map_or(0, |parent| FIRST_ID + parent as u32);
+            if !memcg_online(FIRST_ID + place as u32, parent) {
+                return Err(TestResult::Skip("no memory for the lists of a cgroup"));
+            }
+        }
+        Ok(Self(parents.len()))
+    }
+
+    pub(crate) fn id(&self, place: usize) -> u32 {
+        assert!(place < self.0);
+        FIRST_ID + place as u32
+    }
+}
+
+impl Drop for Groups {
+    fn drop(&mut self) {
+        for place in (0..self.0).rev() {
+            memcg_offline(FIRST_ID + place as u32);
+        }
+    }
+}
+
+/// Give the page at `phys`, which nobody is charged for, to cgroup `id`, as its newest one.
+pub(crate) fn charge_to(phys: PhysAddr, id: u32) -> Check {
+    drain_all();
+    let page = isolate_page(phys).ok_or(TestResult::Fail("a new page is on no list"))?;
+    let charged = loop {
+        let word = cow::frame_memcg_word(phys);
+        if word & MEMCG_MASK != 0 {
+            break false;
+        }
+        if cow::replace_frame_word(phys, word, word | id) {
+            break true;
+        }
+    };
+    #[cfg(feature = "cgroup")]
+    if charged {
+        crate::cgroup_charge::__add_user_bytes_for_test(u64::from(page.pages) * crate::PAGE_SIZE);
+    }
+    put_back([&page], 0, 0, |_| false);
+    charged
+        .then_some(())
+        .ok_or(TestResult::Skip("the test runs in a cgroup"))
+}
+
+/// Pages of a test, which are freed with this.
+struct Pages(Vec<PhysFrame>);
+
+impl Pages {
+    /// `count` pages of a file for cgroup `id`, one after the other.
+    fn of_files(count: usize, id: u32) -> Result<Self, TestResult> {
+        let mut pages = Self(Vec::new());
+        for _ in 0..count {
+            let page = crate::alloc_cache_frame().map_err(|_| TestResult::Skip("no memory"))?;
+            pages.0.push(page);
+            charge_to(page.start_address(), id)?;
+        }
+        let node = |page: &PhysFrame| node_for_phys(page.start_address().raw());
+        if pages.0.iter().any(|page| node(page) != pages.node()) {
+            return Err(TestResult::Skip("the pages are on several nodes"));
+        }
+        Ok(pages)
+    }
+
+    fn at(&self, index: usize) -> PhysAddr {
+        self.0[index].start_address()
+    }
+
+    fn node(&self) -> usize {
+        node_for_phys(self.at(0).raw())
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        self.0.drain(..).for_each(free_frame);
+    }
+}
+
+/// The pages on list `lru` of cgroup `id` on `node`, the oldest first. Those that are
+/// unevictable have no order.
+pub(crate) fn on_list(id: u32, node: usize, lru: Lru) -> Vec<PhysAddr> {
+    let mut pages = Vec::with_capacity(64);
+    drain_all();
+    let held = Held::lock(id, node);
+    let mut pfn = held.guard.0[lru as usize].oldest;
+    while pfn != 0 && pages.len() < pages.capacity() {
+        pages.push(phys_of(pfn));
+        pfn = links_on_list(pfn).newer.load(Ordering::Relaxed);
+    }
+    pages
+}
+
+fn result(outcome: Check) -> TestResult {
+    outcome.err().unwrap_or(TestResult::Pass)
+}
+
+/// New pages come behind those that are there, one that is used twice is among the active
+/// ones, and one that is not needed any more comes back as the newest of the others.
+fn smoke_lru_keeps_the_order_of_use() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let pages = Pages::of_files(4, id)?;
+        let node = pages.node();
+        let inactive = || on_list(id, node, Lru::InactiveFile);
+        let active = || on_list(id, node, Lru::ActiveFile);
+        let [a, b, c, d] = [0, 1, 2, 3].map(|index| pages.at(index));
+        check(inactive() == [a, b, c, d], "new pages are not in order")?;
+        mark_accessed(a, 1);
+        check(
+            inactive() == [a, b, c, d] && active().is_empty(),
+            "a page that was used once moved",
+        )?;
+        mark_accessed(a, 1);
+        check(
+            inactive() == [b, c, d] && active() == [a],
+            "a page that was used twice is not active",
+        )?;
+        check(
+            lruvec(id, node).size(Lru::InactiveFile) == 3
+                && pages_within(id, node, Lru::ActiveFile) == 1,
+            "the lists are miscounted",
+        )?;
+        queue(Move::ToTail, d);
+        drain_all();
+        check(
+            inactive() == [d, b, c],
+            "a page to go next is not the oldest",
+        )?;
+        queue(Move::Deactivate, a);
+        drain_all();
+        check(
+            inactive() == [d, b, c, a] && active().is_empty(),
+            "a page that is not needed any more is still active",
+        )
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_keeps_the_order_of_use);
+
+/// A page of each kind is on the list for its kind, and on none once it is freed, also when
+/// it waited in a batch or was off its list.
+fn smoke_lru_freed_page_leaves_its_list() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let no_memory = |_| TestResult::Skip("no memory");
+        for (lru, page) in [
+            (Lru::InactiveAnon, alloc_user_frame().map_err(no_memory)?),
+            (
+                Lru::InactiveFile,
+                crate::alloc_cache_frame().map_err(no_memory)?,
+            ),
+            (
+                Lru::Unevictable,
+                alloc_shmem_frame(None, 0).map_err(no_memory)?,
+            ),
+        ] {
+            let phys = page.start_address();
+            let node = node_for_phys(phys.raw());
+            let charged = charge_to(phys, id);
+            let listed = if lru == Lru::Unevictable {
+                lruvec(id, node).size(lru) == 1
+            } else {
+                on_list(id, node, lru) == [phys]
+            };
+            free_frame(page);
+            charged?;
+            check(listed, "a page is not on the list for its kind")?;
+            check(
+                (Lru::ALL.iter()).all(|lru| lruvec(id, node).size(*lru) == 0)
+                    && (lru == Lru::Unevictable || on_list(id, node, lru).is_empty()),
+                "a freed page is still on a list",
+            )?;
+        }
+        let pages = Pages::of_files(2, id)?;
+        let node = pages.node();
+        let taken = isolate_page(pages.at(0)).ok_or(TestResult::Fail("no page to take"))?;
+        drop(pages);
+        check(
+            put_back([&taken], 0, 0, |_| false) == (0, 0),
+            "a page came back that was freed meanwhile",
+        )?;
+        // This one waits in a batch, if nothing else empties that. Somebody else may have the
+        // frame by now.
+        let page = alloc_user_frame().map_err(no_memory)?;
+        free_frame(page);
+        drain_all();
+        let word = cow::frame_memcg_word(page.start_address());
+        check(
+            word & LRU == 0 || split_frame_word(word).is_some(),
+            "a free page is on a list",
+        )?;
+        check(
+            on_list(id, node, Lru::InactiveFile).is_empty(),
+            "a freed page is still on a list",
+        )
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_freed_page_leaves_its_list);
+
+/// A page that is locked in memory is out of the way of reclaim, and is not active however
+/// often it is used. It is the newest of the others when it is not locked any more.
+fn smoke_lru_locked_page_is_out_of_the_way() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let pages = Pages::of_files(2, id)?;
+        let node = pages.node();
+        let (locked, other) = (pages.at(0), pages.at(1));
+        set_unevictable(locked, true);
+        for _ in 0..4 {
+            mark_accessed(locked, 1);
+        }
+        check(
+            lruvec(id, node).size(Lru::Unevictable) == 1
+                && on_list(id, node, Lru::InactiveFile) == [other]
+                && on_list(id, node, Lru::ActiveFile).is_empty(),
+            "a locked page is among those that can go",
+        )?;
+        let mut taken = Cluster::new();
+        isolate(id, node, Lru::InactiveFile, CLUSTER, &mut taken);
+        let found = taken.pages().iter().map(|page| page.phys);
+        let only_other = found.eq([other]);
+        put_back(taken.pages(), 0, 0, |_| false);
+        check(only_other, "a pass takes a locked page")?;
+        set_unevictable(locked, false);
+        check(
+            on_list(id, node, Lru::InactiveFile) == [other, locked],
+            "a page that is not locked any more is not back",
+        )
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_locked_page_is_out_of_the_way);
+
+/// Each cgroup has lists of its own. Those of one that is removed go to the one above it, as
+/// its oldest pages, also a page that was off its list just then.
+fn smoke_lru_removed_cgroup_leaves_its_pages_above() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None, Some(0)])?;
+        let (above, below) = (groups.id(0), groups.id(1));
+        let theirs = Pages::of_files(1, above)?;
+        let ours = Pages::of_files(3, below)?;
+        let node = theirs.node();
+        if ours.node() != node {
+            return Err(TestResult::Skip("the pages are on several nodes"));
+        }
+        let files = |id| on_list(id, node, Lru::InactiveFile);
+        let [a, b, c] = [0, 1, 2].map(|index| ours.at(index));
+        check(
+            files(above) == [theirs.at(0)] && files(below) == [a, b, c],
+            "the pages of two cgroups are on one list",
+        )?;
+        check(
+            pages_within(above, node, Lru::InactiveFile) == 4
+                && next_within(above, above) == Some(below)
+                && next_within(above, below).is_none(),
+            "a cgroup does not have what is below it",
+        )?;
+        let taken = isolate_page(c).ok_or(TestResult::Fail("no page to take"))?;
+        memcg_offline(below);
+        check(
+            files(above) == [a, b, theirs.at(0)],
+            "the pages are not the oldest ones above",
+        )?;
+        put_back([&taken], 0, 0, |_| false);
+        check(
+            files(above) == [a, b, theirs.at(0), c]
+                && lruvec(above, node).size(Lru::InactiveFile) == 4,
+            "a page that was off its list did not find the way",
+        )?;
+        drop(ours);
+        check(
+            files(above) == [theirs.at(0)] && lruvec(above, node).size(Lru::InactiveFile) == 1,
+            "a page of a removed cgroup did not leave the lists above",
+        )?;
+        // The number may be given out again.
+        check(memcg_online(below, above), "no lists for a new cgroup")?;
+        let new = Pages::of_files(1, below)?;
+        check(
+            files(below) == [new.at(0)] && files(above) == [theirs.at(0)],
+            "a new cgroup with the number of an old one has no lists of its own",
+        )
+    })())
+}
+kernel_test_in!(
+    "memory/lru",
+    smoke_lru_removed_cgroup_leaves_its_pages_above
+);
+
+/// A folio is one entry on its list, and counts with all its pages.
+fn smoke_lru_folio_counts_with_all_pages() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let folio = crate::alloc_cache_pages(2, AllocContext::KernelAboveMin)
+            .map_err(|_| TestResult::Skip("no memory in one piece"))?;
+        let phys = folio.start_address();
+        let node = node_for_phys(phys.raw());
+        let charged = charge_to(phys, id);
+        let sizes = || [Lru::InactiveFile, Lru::ActiveFile].map(|lru| lruvec(id, node).size(lru));
+        let new = (on_list(id, node, Lru::InactiveFile) == [phys], sizes());
+        mark_accessed(phys, 4);
+        mark_accessed(phys, 4);
+        drain_all();
+        let used = sizes();
+        free_pages(folio, 2);
+        charged?;
+        check(new == (true, [4, 0]), "a new folio does not count as four")?;
+        check(
+            used == [0, 4],
+            "a folio that was used did not move as a whole",
+        )?;
+        check(sizes() == [0, 0], "a freed folio counts")
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_folio_counts_with_all_pages);
+
+/// A page that moves to another frame is on its list there, with its name, and the frame it
+/// left is on none.
+fn smoke_lru_moved_page_keeps_its_name() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let pages = Pages::of_files(1, id)?;
+        let from = pages.at(0);
+        let name = [5 << 56, 6, 7];
+        set_file_key(from, name);
+        let target = crate::alloc_frame().map_err(|_| TestResult::Skip("no memory"))?;
+        let to = target.start_address();
+        crate::frame::transfer_frame_memcg(from, to);
+        drain_all();
+        let moved = isolate_page(to).map(|page| page.key);
+        let left = isolate_page(from).is_some();
+        free_frame(target);
+        check(moved == Some(name), "the page has another name")?;
+        check(!left, "the frame that the page left is on a list")?;
+        check(
+            lruvec(id, node_for_phys(to.raw())).size(Lru::InactiveFile) == 0,
+            "the page is counted twice",
+        )
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_moved_page_keeps_its_name);
