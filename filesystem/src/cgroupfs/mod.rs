@@ -68,6 +68,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
@@ -968,10 +969,9 @@ fn forget_process_of(tid: u64) {
 /// The recorded thread of `tgid` with the lowest tid above `after`.
 fn next_thread(tgid: u64, after: u64) -> Option<u64> {
     let threads = THREADS.lock();
-    match threads.by_process.range_after(&(tgid, after)).first() {
-        Some(&(process, tid)) if process == tgid => Some(tid),
-        _ => None,
-    }
+    let above = (Bound::Excluded((tgid, after)), Bound::Included((tgid, u64::MAX)));
+    let next = threads.by_process.range(above).next();
+    next.map(|&(_, tid)| tid)
 }
 
 /// How many tasks are gone through before others may have the CPU.
@@ -994,10 +994,12 @@ fn for_each_id(ids: &IrqSafeSpinLock<TcbSet<u64>>, mut f: impl FnMut(u64)) {
         let mut step = [0; STEP];
         let count = {
             let ids = ids.lock();
-            let rest = ids.range_after(&last);
-            let count = rest.len().min(STEP);
-            step[..count].copy_from_slice(&rest[..count]);
-            count
+            let above = ids.range((Bound::Excluded(last), Bound::Unbounded));
+            let filled = step.iter_mut().zip(above);
+            filled.fold(0, |count, (slot, &id)| {
+                *slot = id;
+                count + 1
+            })
         };
         for &id in &step[..count] {
             f(id);
