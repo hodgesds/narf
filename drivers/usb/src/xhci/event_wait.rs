@@ -24,6 +24,8 @@ pub(super) const DRAIN_BUDGET: usize = 32;
 /// the boot never reached the display manager. Every class therefore
 /// keeps the 250 ms bound until that wait can block; the classes stay
 /// distinct so the longer bounds can return without touching callers.
+/// A control transfer whose caller names its own limit sleeps instead
+/// (`control_wait.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Wait {
     Command,

@@ -50,7 +50,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_bus::driver_match::module_upcall_turn;
-use narf_bus::module_usb::{self, Completion, Datapath};
+use narf_bus::module_usb::{self, Completion, Datapath, VideoFrameInfo};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
@@ -77,6 +77,7 @@ const EPROTO: i32 = -71;
 const EOVERFLOW: i32 = -75;
 const ETIMEDOUT: i32 = -110;
 const EIO: i32 = -5;
+const ENOMEM: i32 = -12;
 
 /// Standard `SET_ADDRESS`: the xHCI controller owns device addressing, so a
 /// module may not issue it on EP0.
@@ -93,6 +94,8 @@ fn errno(error: UsbError) -> i32 {
         UsbError::NotConfigured => EINVAL,
         // `XhciError::NotReady`: the endpoint already owns a TD.
         UsbError::HardwareError(0xFE) => EBUSY,
+        // `XhciError::NoMemory`
+        UsbError::HardwareError(0xFB) => ENOMEM,
         UsbError::HardwareError(_) => EIO,
     }
 }
@@ -146,6 +149,8 @@ struct Context {
     /// xHCI poll re-arms after every report, so later requests only wait.
     armed: Vec<(u8, usize)>,
     urbs: Vec<Urb>,
+    /// What IN requests are received in ([`room`]).
+    scratch: Vec<u8>,
     pump_running: bool,
     serial: Option<u32>,
     /// The serial node is a ttyACM (family 4), not a ttyUSB.
@@ -153,8 +158,9 @@ struct Context {
     /// Alternate settings a completed `set_interface` selected, with the
     /// endpoints it configured: `(interface, alt, endpoint addresses)`.
     alt_settings: Vec<(u8, u8, Vec<u8>)>,
-    /// The module-backed `/dev/video<N>` node, if one was registered.
-    video: Option<u32>,
+    /// The module-backed `/dev/video<N>` nodes, each with the number of its
+    /// VideoStreaming interface.
+    video: Vec<(u8, u32)>,
 }
 
 struct ModulePort {
@@ -230,11 +236,12 @@ pub(crate) fn open(owner: u64, token: u64, device: Arc<USBDevice>, config: &[u8]
         configured: Vec::new(),
         armed: Vec::new(),
         urbs: Vec::new(),
+        scratch: Vec::new(),
         pump_running: false,
         serial: None,
         serial_acm: false,
         alt_settings: Vec::new(),
-        video: None,
+        video: Vec::new(),
     });
     true
 }
@@ -284,7 +291,7 @@ fn teardown(ctx: Context) {
             devfs_bridge::unregister_tty_usb(index as usize);
         }
     }
-    if let Some(node) = ctx.video {
+    for (_, node) in ctx.video {
         crate::module_video::retire(ctx.owner, ctx.token, node);
     }
     for urb in ctx.urbs {
@@ -459,8 +466,7 @@ pub(crate) fn endpoints_for_alt(
                         EndpointKind::BulkIn | EndpointKind::BulkOut => 0,
                         _ => d[6],
                     },
-
-                    companion: None,
+                    companion: crate::xhci::companion_after(config, offset),
                 });
             }
             _ => {}
@@ -538,6 +544,8 @@ async fn set_interface_task(
             ctx.configured.retain(|c| !old.contains(&c.ep_addr));
             ctx.armed.retain(|&(dci, _)| !dcis.contains(&dci));
             ctx.alt_settings.retain(|(i, _, _)| *i != iface);
+            // The next requests may be for less.
+            ctx.scratch = Vec::new();
         }
     }
     if !new.is_empty() {
@@ -551,12 +559,13 @@ async fn set_interface_task(
             .push((iface, alt, new.iter().map(|ep| ep.ep_addr).collect()));
     }
     match device
-        .control_out(
+        .control_out_within(
             RT_STD_TO_INTERFACE,
             STD_REQ_SET_INTERFACE,
             u16::from(alt),
             u16::from(iface),
             &[],
+            crate::control::SET_TIMEOUT_MS,
         )
         .await
     {
@@ -565,11 +574,31 @@ async fn set_interface_task(
     }
 }
 
+/// The endpoint whose halt the request `setup` clears.
+pub(crate) fn cleared_endpoint(setup: &[u8; 8]) -> Option<u8> {
+    const REQUEST: u8 = crate::control::REQ_CLEAR_FEATURE;
+    match *setup {
+        [0x02, REQUEST, 0, 0, address, 0, 0, 0] => Some(address),
+        _ => None,
+    }
+}
+
+/// Start `endpoint` anew at the controller, as `xhci_endpoint_reset` of Linux does
+/// once its halt has been cleared: the camera or other device counts its packets
+/// from the start again.
+async fn restart(device: &USBDevice, endpoint: EndpointConfig) -> Result<(), UsbError> {
+    let dci = crate::bulk::dci_for(endpoint.ep_addr);
+    device.drop_endpoints(&[dci]).await?;
+    device.configure_endpoints(&[endpoint]).await?;
+    Ok(())
+}
+
 fn control(
     owner: u64,
     token: u64,
     setup: [u8; 8],
     data: &[u8],
+    timeout_ms: Option<u32>,
     done: Completion,
 ) -> Result<u64, i32> {
     let [bm_request_type, b_request, v0, v1, i0, i1, l0, l1] = setup;
@@ -588,12 +617,22 @@ fn control(
     }
     let w_value = u16::from_le_bytes([v0, v1]);
     let w_index = u16::from_le_bytes([i0, i1]);
-    let (id, device) = {
+    let (id, device, cleared) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
         if ctx.urbs.len() >= MAX_URBS {
             return Err(ENOSPC);
         }
+        let cleared = cleared_endpoint(&setup).and_then(|address| {
+            let waiting =
+                |urb: &Urb| urb.endpoint == address && matches!(urb.state, State::Pending(_));
+            let bulk = |ep: &&EndpointConfig| {
+                ep.ep_addr == address
+                    && matches!(ep.kind, EndpointKind::BulkIn | EndpointKind::BulkOut)
+            };
+            let idle = !ctx.urbs.iter().any(waiting);
+            ctx.configured.iter().find(bulk).copied().filter(|_| idle)
+        });
         let id = next_urb_id()?;
         ctx.urbs.push(Urb {
             id,
@@ -601,16 +640,25 @@ fn control(
             state: State::Pending(Pending::Future),
             done,
         });
-        (id, Arc::clone(&ctx.device))
+        (id, Arc::clone(&ctx.device), cleared)
     };
     let out = data.to_vec();
     narf_scheduler::spawn(async move {
         if is_in {
             let mut buf = vec![0u8; w_length];
-            match device
-                .control_in(bm_request_type, b_request, w_value, w_index, &mut buf)
-                .await
-            {
+            let (kind, buffer) = (bm_request_type, &mut buf);
+            let read = match timeout_ms {
+                Some(limit) => {
+                    let read =
+                        device.control_in_within(kind, b_request, w_value, w_index, buffer, limit);
+                    read.await
+                }
+                None => {
+                    let read = device.control_in(kind, b_request, w_value, w_index, buffer);
+                    read.await
+                }
+            };
+            match read {
                 Ok(n) => {
                     buf.truncate(n.min(w_length));
                     let actual = buf.len();
@@ -619,11 +667,27 @@ fn control(
                 Err(e) => finish(owner, token, id, errno(e), 0, Vec::new()).await,
             }
         } else {
-            match device
-                .control_out(bm_request_type, b_request, w_value, w_index, &out)
-                .await
-            {
-                Ok(n) => finish(owner, token, id, 0, n, Vec::new()).await,
+            let kind = bm_request_type;
+            let sent = match timeout_ms {
+                Some(limit) => {
+                    let sent =
+                        device.control_out_within(kind, b_request, w_value, w_index, &out, limit);
+                    sent.await
+                }
+                None => {
+                    let sent = device.control_out(kind, b_request, w_value, w_index, &out);
+                    sent.await
+                }
+            };
+            match sent {
+                Ok(n) => {
+                    let restarted = match cleared {
+                        Some(endpoint) => restart(&device, endpoint).await,
+                        None => Ok(()),
+                    };
+                    let status = restarted.map_or_else(errno, |()| 0);
+                    finish(owner, token, id, status, n, Vec::new()).await;
+                }
                 Err(e) => finish(owner, token, id, errno(e), 0, Vec::new()).await,
             }
         }
@@ -654,6 +718,12 @@ fn transfer(
             .iter()
             .find(|c| c.ep_addr == endpoint)
             .ok_or(EINVAL)?;
+        if ep.kind != EndpointKind::IsochIn && len > module_usb::MAX_TRANSFER {
+            return Err(EINVAL);
+        }
+        if is_in && room(&mut ctx.scratch, len).is_none() {
+            return Err(ENOMEM);
+        }
         let dci = crate::bulk::dci_for(endpoint);
         // Allocate the id before posting anything, so no failure can leave a
         // TD posted without a request that owns it.
@@ -750,10 +820,36 @@ async fn finish(owner: u64, token: u64, id: u64, status: i32, actual: usize, dat
     fire_in_turn(owner, token, done).await;
 }
 
+/// `len` bytes to receive in, of a buffer that the requests of a device share: what is
+/// pending is looked at many times before something is there. `None` without memory for
+/// them.
+fn room(scratch: &mut Vec<u8>, len: usize) -> Option<&mut [u8]> {
+    if let Some(more) = len.checked_sub(scratch.len()) {
+        scratch.try_reserve_exact(more).ok()?;
+        scratch.resize(len, 0);
+    }
+    scratch.get_mut(..len)
+}
+
+/// The end of an IN request with `n` bytes at the start of `bytes`.
+fn received(bytes: &[u8], n: usize) -> (i32, usize, Vec<u8>) {
+    let bytes = bytes.get(..n).unwrap_or(bytes);
+    let mut data = Vec::new();
+    if data.try_reserve_exact(bytes.len()).is_err() {
+        return (ENOMEM, 0, data);
+    }
+    data.extend_from_slice(bytes);
+    (0, n, data)
+}
+
 /// Poll one pending bulk/interrupt request once. `Some((status, actual,
 /// data))` once it is terminal. Futures and stopping receipts are driven
 /// elsewhere and report `None` here.
-fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Vec<u8>)> {
+fn poll_pending(
+    device: &USBDevice,
+    pending: &Pending,
+    scratch: &mut Vec<u8>,
+) -> Option<(i32, usize, Vec<u8>)> {
     match pending {
         Pending::Bulk {
             receipt,
@@ -762,17 +858,14 @@ fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Ve
             isoch,
         } => {
             if *is_in {
-                let mut buf = vec![0u8; *len];
+                let buf = room(scratch, *len)?;
                 let polled = if *isoch {
-                    device.poll_isoch_in(receipt, &mut buf)
+                    device.poll_isoch_in(receipt, buf)
                 } else {
-                    device.poll_bulk_in(receipt, &mut buf)
+                    device.poll_bulk_in(receipt, buf)
                 };
                 match polled {
-                    Ok(Some(n)) => {
-                        buf.truncate(n);
-                        Some((0, n, buf))
-                    }
+                    Ok(Some(n)) => Some(received(buf, n)),
                     Ok(None) => None,
                     Err(e) => Some((errno(e), 0, Vec::new())),
                 }
@@ -785,12 +878,9 @@ fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Ve
             }
         }
         Pending::InterruptIn { dci, len } => {
-            let mut buf = vec![0u8; *len];
-            match device.poll_interrupt_in(*dci, &mut buf) {
-                Ok(Some(n)) => {
-                    buf.truncate(n.min(*len));
-                    Some((0, n, buf))
-                }
+            let buf = room(scratch, *len)?;
+            match device.poll_interrupt_in(*dci, buf) {
+                Ok(Some(n)) => Some(received(buf, n)),
                 Ok(None) => None,
                 Err(e) => Some((errno(e), 0, Vec::new())),
             }
@@ -810,23 +900,27 @@ fn pump_once(owner: u64, token: u64) -> Option<(Vec<Completion>, bool)> {
     let mut contexts = CONTEXTS.lock();
     let ctx = find(&mut contexts, owner, token).ok()?;
     let mut fired = Vec::new();
+    let mut failed = Vec::new();
     let mut still_pending = false;
     let device = Arc::clone(&ctx.device);
+    let scratch = &mut ctx.scratch;
     for urb in ctx.urbs.iter_mut() {
         let State::Pending(pending) = &urb.state else {
             continue;
         };
         let result = match pending {
             Pending::Future | Pending::Stopping => continue,
-            pending => poll_pending(&device, pending),
+            pending => poll_pending(&device, pending, scratch),
         };
         match result {
             Some((status, actual, data)) => {
-                urb.state = State::Done {
+                let done = State::Done {
                     status,
                     actual,
                     data,
                 };
+                let ended = core::mem::replace(&mut urb.state, done);
+                failed.extend(failed_isoch(ended, status));
                 fired.push(urb.done);
             }
             None => still_pending = true,
@@ -835,7 +929,32 @@ fn pump_once(owner: u64, token: u64) -> Option<(Vec<Completion>, bool)> {
     if !still_pending {
         ctx.pump_running = false;
     }
+    drop(contexts);
+    for receipt in failed {
+        retire_isoch(&device, receipt);
+    }
     Some((fired, still_pending))
+}
+
+/// The receipt of an isochronous TD that ended with the error `status`.
+fn failed_isoch(ended: State, status: i32) -> Option<BulkToken> {
+    match ended {
+        State::Pending(Pending::Bulk {
+            receipt,
+            isoch: true,
+            ..
+        }) if status < 0 => Some(receipt),
+        _ => None,
+    }
+}
+
+/// Have the place of an isochronous TD that failed back for the next one. If the controller
+/// is done with it there is nothing to stop.
+fn retire_isoch(device: &Arc<USBDevice>, receipt: BulkToken) {
+    let device = Arc::clone(device);
+    narf_scheduler::spawn(async move {
+        let _ = stop_td(&device, &receipt, true).await;
+    });
 }
 
 /// Per-context completion pump. Runs while bulk/interrupt requests are
@@ -1155,12 +1274,17 @@ fn wait_step(owner: u64, token: u64, id: u64) -> Option<i32> {
     let State::Pending(pending) = &urb.state else {
         return Some(0);
     };
-    let (status, actual, data) = poll_pending(&device, pending)?;
-    urb.state = State::Done {
+    let (status, actual, data) = poll_pending(&device, pending, &mut ctx.scratch)?;
+    let done = State::Done {
         status,
         actual,
         data,
     };
+    let ended = core::mem::replace(&mut urb.state, done);
+    drop(contexts);
+    if let Some(receipt) = failed_isoch(ended, status) {
+        retire_isoch(&device, receipt);
+    }
     Some(0)
 }
 
@@ -1209,19 +1333,39 @@ fn wait(owner: u64, token: u64, id: u64, timeout_ns: u64) -> i32 {
 // ── Module-backed video node ────────────────────────────────────────
 
 fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Result<u32, i32> {
-    let config = {
+    let has_node = |ctx: &Context| ctx.video.iter().any(|(iface, _)| *iface == vs_iface);
+    let (config, device) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
-        if ctx.video.is_some() {
+        if has_node(ctx) {
             return Err(EBUSY);
         }
-        ctx.config.clone()
+        let device = &ctx.device;
+        let slow = matches!(
+            device.speed(),
+            crate::xhci::PortSpeed::Low | crate::xhci::PortSpeed::Full
+        );
+        let (vendor, product) = (device.vendor_id(), device.product_id());
+        // `bcdDevice`
+        let place = (device.controller_id(), device.slot_id());
+        let record = crate::usbdev::find(place.0, place.1);
+        let (revision, bcd_usb) = record.map_or((0, 0), |r| (r.bcd_device(), r.bcd_usb()));
+        let facts = crate::module_video::DeviceFacts {
+            known: narf_drivers_video::uvc::quirks::lookup(vendor, product, revision),
+            d4xx: narf_drivers_video::uvc::quirks::has_d4xx_metadata(vendor, product),
+            place,
+            ids: (vendor, product),
+            high_speed: !slow,
+            link: crate::uvc::link_of(device.speed(), bcd_usb),
+            usb: Some(Arc::clone(device)),
+        };
+        (ctx.config.clone(), facts)
     };
-    let node = crate::module_video::register(owner, token, &config, vs_iface, event)?;
+    let node = crate::module_video::register(owner, token, &config, device, vs_iface, event)?;
     let mut contexts = CONTEXTS.lock();
     match find(&mut contexts, owner, token) {
-        Ok(ctx) if ctx.video.is_none() => {
-            ctx.video = Some(node);
+        Ok(ctx) if !has_node(ctx) => {
+            ctx.video.push((vs_iface, node));
             Ok(node)
         }
         // Retired, or a racing register won, while the node was built.
@@ -1242,8 +1386,43 @@ fn video_done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32 {
     crate::module_video::done(owner, token, node, seq, status)
 }
 
-fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
-    crate::module_video::frame(owner, token, node, data)
+fn video_frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32 {
+    crate::module_video::frame(owner, token, node, info, data)
+}
+
+fn video_header(
+    owner: u64,
+    token: u64,
+    node: u32,
+    when: u64,
+    usb_frame: u16,
+    header: &[u8],
+) -> i32 {
+    crate::module_video::header(owner, token, node, when, usb_frame, header)
+}
+
+fn video_log(owner: u64, token: u64, node: u32, named: bool, line: &str) -> i32 {
+    crate::module_video::log(owner, token, node, named, line)
+}
+
+fn video_stats(
+    owner: u64,
+    token: u64,
+    node: u32,
+    words: &[u32; narf_bus::module_usb::VIDEO_STATS],
+) -> i32 {
+    crate::module_video::stats(owner, token, node, words)
+}
+
+fn frame_number(owner: u64, token: u64) -> i32 {
+    let mut contexts = CONTEXTS.lock();
+    match find(&mut contexts, owner, token) {
+        Ok(ctx) => match ctx.device.controller() {
+            Some(controller) => i32::from(controller.frame_number()),
+            None => EOPNOTSUPP,
+        },
+        Err(e) => e,
+    }
 }
 
 fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
@@ -1282,6 +1461,10 @@ static DATAPATH: Datapath = Datapath {
     video_request,
     video_done,
     video_frame,
+    video_header,
+    video_log,
+    video_stats,
+    frame_number,
     video_ctrl_request,
     video_ctrl_data,
     video_ctrl_done,

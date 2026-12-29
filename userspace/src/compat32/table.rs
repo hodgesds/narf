@@ -1501,7 +1501,7 @@ fn compat_sys_ioctl(ctx: &mut dyn TrapContext) -> Option<Syscall> {
         // GIO_UNIMAP, PIO_UNIMAP and KDFONTOP (`vt_compat_ioctl`): the VT layer reads
         // the structure of the i386 ABI.
         c @ (0x4B66 | 0x4B67 | 0x4B72) => c | narf_filesystem::console_tty::COMPAT_VT_IOCTL,
-        c if ioctl_layout_compatible(c) => c,
+        c if ioctl_layout_compatible(c) || is_video_ioctl(c) => c,
         _ => {
             let fd = ctx.args().arg0 as u32;
             let open =
@@ -1514,6 +1514,24 @@ fn compat_sys_ioctl(ctx: &mut dyn TrapContext) -> Option<Syscall> {
     let mut args = *ctx.args();
     args.arg1 = u64::from(native_cmd);
     forward_args(ctx, Syscall::Ioctl, args, Ia32Abi::default())
+}
+
+/// The requests of `v4l2_compat_ioctl32`: those of V4L2, whose numbers share
+/// their letter with the VT ioctls but say a direction and a size, and the two of
+/// uvcvideo. The size in the number tells the driver which ABI the structure is
+/// of, so it converts them itself.
+fn is_video_ioctl(cmd: u32) -> bool {
+    const BASE_VIDIOC_PRIVATE: u32 = 192;
+    let v4l2 = (cmd >> 8) & 0xff == 0x56 && cmd >> 30 != 0;
+    v4l2 && cmd & 0xff < BASE_VIDIOC_PRIVATE
+        || matches!(
+            cmd,
+            // VIDIOC_LOG_STATUS
+            0x5646
+            // UVCIOC_CTRL_MAP32, UVCIOC_CTRL_QUERY32
+            | 0xC058_7520
+            | 0xC00C_7521
+        )
 }
 
 /// Commands `compat_sys_ioctl` serves unchanged: `do_vfs_ioctl`'s generic
