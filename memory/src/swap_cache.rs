@@ -43,7 +43,8 @@ use crate::frame::{cow, node_for_phys, PhysFrame, PAGE_SIZE};
 use crate::memcg::FileUse;
 use crate::reclaim::{ReclaimCtx, ReclaimFlags};
 use crate::swap::{
-    release_slots, SwapAreas, SwapBackend, SwapError, SwapPte, SwapSlot, MAX_SWAP_AREAS, SWAP,
+    release_slots, SwapAreas, SwapBackend, SwapError, SwapPte, SwapSlot, MAX_SWAP_AREAS, POISONED,
+    SWAP,
 };
 use crate::vmstat::{
     count_event, mod_node_of, NodeItem, ReclaimTally, VmEvent, SWAPCACHE, SWAPCACHE_ONLY,
@@ -476,6 +477,9 @@ fn look(swap: &mut SwapAreas, entry: SwapPte) -> Look {
 /// swapped it out. `ahead` is 0 for the page that is needed; one that is only read beside
 /// it is not worth to reclaim for.
 fn get_or_add(entry: SwapPte, ahead: usize) -> Result<(CachedPage, bool), SwapError> {
+    if entry == POISONED {
+        return Err(SwapError::Io);
+    }
     loop {
         let seen = look(&mut SWAP.lock(), entry);
         let (memcg, shadow) = match seen {
@@ -643,7 +647,7 @@ pub(crate) fn read_in(
                 others.push(page);
             }
             // Somebody has it, or it needs none.
-            Ok((_, false)) | Err(SwapError::SlotNotFound | SwapError::Busy) => {}
+            Ok((_, false)) | Err(SwapError::SlotNotFound | SwapError::Busy | SwapError::Io) => {}
             Err(_) => break,
         }
     }

@@ -1036,7 +1036,8 @@ pub trait SwapBackend: Send + Sync {
 /// moves to another frame takes its place in the cache along (`migrate_frame`), also one
 /// that nobody has mapped.
 /// `release_area` frees the slots that only the cache has, for swapoff after
-/// `AddressSpace::unuse_swap_area`. `AddressSpace::read_swapped_pages` reads into it for
+/// `AddressSpace::unuse_swap_area`, which goes on past a page that cannot be read: its
+/// owner gets `Bus` for it from then on. `AddressSpace::read_swapped_pages` reads into it for
 /// `MADV_WILLNEED`.
 pub fn swap_cache::release_area(swap_type: u8) -> usize;
 /// `vm.page-cluster`, 0 to `PAGE_CLUSTER_MAX`, and

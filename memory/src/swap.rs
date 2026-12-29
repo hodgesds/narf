@@ -254,6 +254,15 @@ pub struct SwapPte {
     pub offset: u64,
 }
 
+/// The entry of a page that could not be read when its area went away (Linux
+/// `make_poisoned_swp_entry`). It names no slot, and is copied and dropped like others.
+/// Whoever needs the page gets [`SwapError::Io`]. No area has this type
+/// ([`MAX_SWAP_AREAS`]).
+pub(crate) const POISONED: SwapPte = SwapPte {
+    swap_type: SwapPte::MAX_TYPE,
+    offset: 0,
+};
+
 /// PRESENT bit — clear in a swap PTE (the CPU faults on touch).
 const PTE_PRESENT: u64 = 1 << 0;
 /// SWAP_MARKER — set in a swap PTE, clear in an empty PTE.
@@ -1238,9 +1247,9 @@ impl SlotAllocator {
 
 // ── Global swap state ──────────────────────────────────────────────
 
-/// Maximum number of swap areas, bounded by the 5-bit `swap_type` PTE field
-/// (mirrors Linux's `MAX_SWAPFILES`-class budget).
-pub const MAX_SWAP_AREAS: usize = SwapPte::MAX_TYPE as usize + 1;
+/// Maximum number of swap areas, bounded by the 5-bit `swap_type` PTE field, whose last
+/// value is for [`POISONED`] (Linux's `MAX_SWAPFILES` leaves out such ones too).
+pub const MAX_SWAP_AREAS: usize = SwapPte::MAX_TYPE as usize;
 
 /// Memory-hierarchy tier of a swap area, fastest first. Priority
 /// (Linux `swapon -p`) still decides fill order; the tier names
@@ -3024,6 +3033,23 @@ fn read_pages_by_area(expected: &[(u64, SwapPte)], phys: &[PhysAddr]) -> Result<
     Ok(())
 }
 
+/// The page of `request` cannot be read, and its area is about to go: its leaf says so from
+/// now on, and names the slot no more (`unuse_pte`). The caller keeps others from the leaf.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn poison(request: &SwapInRequest) -> Result<(), SwapError> {
+    let (root, virt) = (request.pml4_phys, request.virt);
+    let entry = swap_entry_at(root, virt).ok_or(SwapError::SlotNotFound)?;
+    let commit = SwapMoveCommit {
+        virt,
+        expected_raw: entry.encode(),
+        new_raw: POISONED.encode(),
+    };
+    // SAFETY: the caller's live root, whose leaf nobody else changes.
+    unsafe { commit_swap_move_batch(root, &[commit]) }?;
+    retire_slots_by_area(&[entry], Put::Unmapped);
+    Ok(())
+}
+
 /// Drop one slot reference per entry (Linux `swap_free`). See
 /// [`retire_slots`].
 fn retire_slots_by_area(entries: &[SwapPte], how: Put) {
@@ -3096,6 +3122,9 @@ fn retire_slots(entries: &mut [SwapPte], scratch: &mut [SwapSlot], how: Put) {
 pub(crate) fn swap_duplicate_batch(entries: &[SwapPte]) -> Result<(), SwapError> {
     let mut swap = SWAP.lock();
     for (index, entry) in entries.iter().enumerate() {
+        if *entry == POISONED {
+            continue;
+        }
         let taken = swap
             .area_mut(entry.swap_type)
             .ok_or(SwapError::SlotNotFound)

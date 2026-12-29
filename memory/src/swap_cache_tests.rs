@@ -582,6 +582,63 @@ mod x86_64 {
         smoke_swap_cache_read_error_is_bus_for_each
     );
 
+    /// An area can go though a page of it can't be read. Everybody who has the page gets
+    /// `SIGBUS` for it then, and so does a child that is forked later.
+    fn smoke_swap_cache_swapoff_passes_unreadable_page() -> TestResult {
+        const BASE: u64 = 0x0000_0080_350d_0000;
+        run(|| {
+            let area = crate::activate_swap_area(crate::SwapAreaSpec {
+                backend: Arc::new(SlowArea(ZramBackend::new())),
+                priority: 100,
+                tier: crate::SwapTier::CompressedRam,
+                capacity_pages: 64,
+                bad_slots: &[],
+                discard_clusters: false,
+            })
+            .map_err(|_| TestResult::Fail("swap area activation"))?;
+            let bytes = [0x64, 0x65, 0x66];
+            let parent = swapped(BASE, &bytes)?;
+            let child = fork(&parent)?;
+            let slots = entries(&parent, BASE, 3);
+            check(slots.len() == 3, "fixture")?;
+            BROKEN.store(slots[1].offset, Ordering::Relaxed);
+            crate::set_swap_area_writable(area, false);
+            for space in [&parent, &child] {
+                let mut cursor = 0;
+                while space
+                    .unuse_swap_area(area, &mut cursor)
+                    .map_err(|_| TestResult::Fail("swapoff ends at a page"))?
+                {}
+            }
+            release_area(area);
+            check(
+                crate::swap_area_used(area) == Some(0) && cached() == 0,
+                "the area is still in use",
+            )?;
+            check(crate::remove_swap_area(area).is_ok(), "removal refused")?;
+            let late = fork(&parent)?;
+            for space in [&parent, &child, &late] {
+                check(
+                    fault(space, at(BASE, 1), false) == Err(AddressSpaceError::Bus),
+                    "a page that was lost is no SIGBUS",
+                )?;
+                check(
+                    holds(space, at(BASE, 0), 0x64) && holds(space, at(BASE, 2), 0x66),
+                    "the pages beside it",
+                )?;
+                check(
+                    space.memory_stats().swapped_pages == 0,
+                    "a page that was lost counts as swapped out",
+                )?;
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_swapoff_passes_unreadable_page
+    );
+
     /// Reclaim frees pages that nobody has mapped, not those that were just read, and
     /// leaves what is mapped alone. They are read again when they are needed.
     fn smoke_swap_cache_reclaim_frees_idle_pages() -> TestResult {
