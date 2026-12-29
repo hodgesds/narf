@@ -2,7 +2,7 @@ name: browser-demo
 
 # Builds the static site of packaging/qemu-wasm with everything a public copy
 # needs, boots it in three browsers behind Caddy and keeps it as an artifact.
-# It publishes nothing. See packaging/qemu-wasm/release/README.md.
+# It publishes nothing. The kernel ticks 250 times a second. See packaging/qemu-wasm/release/README.md.
 on:
   workflow_dispatch: {}
   push:

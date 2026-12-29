@@ -13124,24 +13124,6 @@ fn initramfs_file_type(mode: u32) -> FileType {
     }
 }
 
-impl InitramfsEntry {
-    fn file_type(&self) -> FileType {
-        initramfs_file_type(self.mode)
-    }
-}
-
-/// What an archive entry of `mode` is. The data of a symlink is its target
-/// (`do_symlink` in Linux `init/initramfs.c`).
-// LINUX-GAP: `do_name` makes device nodes, FIFOs and sockets with
-// `init_mknod`. Here those entries are empty files.
-fn initramfs_file_type(mode: u32) -> FileType {
-    match mode & 0o170000 {
-        0o040000 => FileType::Dir,
-        0o120000 => FileType::Symlink,
-        _ => FileType::File,
-    }
-}
-
 impl fmt::Debug for InitramfsEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InitramfsEntry")
