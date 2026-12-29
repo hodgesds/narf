@@ -78,9 +78,9 @@ impl AddressSpace {
         }
     }
 
-    /// `zap_present_folio_ptes`: the mapping of the pages `first..end` of `region` ends. The
-    /// lists learn which pages of a file or of shared memory were used through it, unless
-    /// that tells nothing. The private ones end with it.
+    /// `zap_present_folio_ptes`: the mapping of the pages `first..end` of `region` ends, or
+    /// they get guard markers. The lists learn which pages of a file or of shared memory were
+    /// used through it, unless that tells nothing. The private ones end with it.
     ///
     /// # Safety
     /// The caller keeps the region and the live root's tables, and has not touched the leaves.
@@ -192,9 +192,10 @@ impl AddressSpace {
             region.store_backing(index, PhysAddr::new(0));
             table.acct.note_peak();
             table.acct.resident_pages = table.acct.resident_pages.saturating_sub(1);
+            // Before the region lock goes: a fault may give the address a new page at once,
+            // and then no CPU may read the old one any more. No VMA transaction is held.
+            self.flush_region_broadcast(va, 1);
         }
-        // Another CPU may still read it through a translation that it has.
-        self.flush_region_broadcast(va, 1);
         crate::memcg::count_event_at(phys, VmEvent::Pglazyfreed, 1);
         crate::vmstat::count_event(VmEvent::Pglazyfreed, 1);
         crate::frame::free_frame(PhysFrame::new(phys));
@@ -390,11 +391,18 @@ impl AddressSpace {
                 let away = phys.raw() == 0
                     || table.swap_pages.contains_key(&va)
                     || crate::ksm::is_zero_page(phys);
-                // `folio_maybe_mapped_shared`
-                if away || crate::rmap::owner_count(phys) != 1 || self.root.as_u64() == 0 {
+                if away || self.root.as_u64() == 0 {
                     continue;
                 }
-                if anon_only && crate::vmstat::kind_of(phys) != Some(PageKind::Anon) {
+                let is_anon = crate::vmstat::kind_of(phys) == Some(PageKind::Anon);
+                // `folio_maybe_mapped_shared`. A page that a fork child has not touched is not
+                // in the reverse map for it, so whether others have one goes by its references.
+                let mine = crate::rmap::sole_owner(phys)
+                    .is_some_and(|owner| owner.root == self.root && owner.va.as_u64() == va);
+                if !mine || (is_anon && cow::count_beside_cache(phys) > 1) {
+                    continue;
+                }
+                if anon_only && !is_anon {
                     continue;
                 }
                 // SAFETY: the region lock keeps this live root's tables.

@@ -7567,6 +7567,10 @@ impl AddressSpace {
             // translations are already installed at their new coordinates.
             unsafe {
                 self.carry_use(&destination_leaf_view, old_base, kept_pages);
+                // The mapping of the pages that are cut off ends.
+                if let Some(source) = regions.get(source_region_base) {
+                    self.hand_on_use(source, first + kept_pages, first + old_pages);
+                }
                 self.unmap_virtual_range_local(old_base, old_len >> 12);
             }
             // Every owner leaves the source with its page, that of a page
@@ -8381,7 +8385,10 @@ impl AddressSpace {
                         // SAFETY: the validated interval names exactly the
                         // source leaves. Their backing remains owned by the
                         // source Region and the newly retained alias.
-                        unsafe { self.unmap_virtual_range_local(source, len >> 12) };
+                        unsafe {
+                            self.carry_use(&leaf_view, source, leaf_view.phys.len());
+                            self.unmap_virtual_range_local(source, len >> 12);
+                        }
                         for (index, &phys) in leaf_view.phys.indexed() {
                             if phys.raw() == 0 {
                                 continue;
@@ -14187,7 +14194,10 @@ impl AddressSpace {
             if first < backed_end {
                 // SAFETY: the region lock pins the shared region's backing; the
                 // broadcast below runs before it is released.
-                unsafe { self.unmap_region_window_local(r, first, backed_end) };
+                unsafe {
+                    self.hand_on_use(r, first, backed_end);
+                    self.unmap_region_window_local(r, first, backed_end);
+                }
                 for (index, phys) in r.phys.indexed_range(first, backed_end) {
                     if phys.raw() != 0 {
                         let page = VirtAddr::new(rb + index as u64 * 4096);

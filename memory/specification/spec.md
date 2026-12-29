@@ -931,9 +931,9 @@ pub fn lru::memcg_offline(id: u32);
 pub type lru::FileKey = [u64; 3];
 pub fn lru::set_file_key(phys: PhysAddr, key: FileKey);
 /// Use of a page through a file (`folio_mark_accessed`): the first one marks it, the second
-/// one makes it active. A mapping of shared pages that ends counts as one use of each that
-/// was used through it (`zap_present_folio_ptes`), and mremap takes along which were
-/// (`move_ptes`).
+/// one makes it active. A mapping of shared pages that ends, or gets guard markers there,
+/// counts as one use of each that was used through it (`zap_present_folio_ptes`), and mremap
+/// takes along which were (`move_ptes`), with `MREMAP_DONTUNMAP` too.
 pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
 pub fn active::is_active(phys: PhysAddr) -> bool;
 /// Reclaim from the lists (`mm/vmscan.c`). A pass goes through the cgroups that it is for,
@@ -965,7 +965,8 @@ pub fn vmscan::register_file_owner(cache: FileCache, owner: &'static FileOwner);
 pub fn vmscan::end_writeback(phys: PhysAddr);
 /// `zone_reclaimable_pages` for the scope of a pass.
 pub fn vmscan::reclaimable_pages(ctx: &ReclaimCtx) -> usize;
-/// `MADV_COLD`, and with `page_out` `MADV_PAGEOUT`, for pages that nobody else has mapped. The
+/// `MADV_COLD`, and with `page_out` `MADV_PAGEOUT`, for pages that nobody else has mapped. One
+/// that a fork child shares and has not touched counts as mapped by it. The
 /// pages that a mapping has of its file go only if `page_out` allows it for an address there;
 /// it is called with no lock held.
 impl AddressSpace {
@@ -2021,7 +2022,7 @@ impl AddressSpace {
     pub fn collect_anon_reclaim_candidates_at(
         &self,
         out: &mut Vec<ReclaimRangeCandidate>,
-        pages: &[u64],
+        pages: &[(u64, PhysAddr)],
         scan: AnonScan,
     );
     /// Materialize every recorded base-page region; used for exec build and

@@ -414,11 +414,13 @@ fn smoke_vmscan_use_counts_after_the_mapping() -> TestResult {
     enum End {
         Mapping,
         Pages,
+        Guard,
         Space,
     }
     let cases = [
         (End::Mapping, VmaAdvice::Normal, true),
         (End::Pages, VmaAdvice::Normal, true),
+        (End::Guard, VmaAdvice::Normal, true),
         (End::Space, VmaAdvice::Normal, true),
         (End::Mapping, VmaAdvice::Sequential, false),
     ];
@@ -448,6 +450,10 @@ fn smoke_vmscan_use_counts_after_the_mapping() -> TestResult {
         match end {
             End::Mapping => check(space.unmap_region(page(BASE, 0)).is_ok(), "munmap")?,
             End::Pages => check(space.punch_fixed(page(BASE, 1), PAGE_SIZE).is_ok(), "punch")?,
+            End::Guard => {
+                let guarded = space.madvise_guard_install(page(BASE, 1), PAGE_SIZE);
+                check(guarded.is_ok(), "MADV_GUARD_INSTALL")?;
+            }
             End::Space => {}
         }
         drop(space);
@@ -572,6 +578,51 @@ fn smoke_vmscan_madvise_cold_and_pageout() -> TestResult {
     })
 }
 kernel_test_in!("memory/vmscan", smoke_vmscan_madvise_cold_and_pageout);
+
+/// `MADV_COLD` and `MADV_PAGEOUT` leave a page alone that a fork shares, also if the child has
+/// not touched it and the parent alone has it mapped.
+fn smoke_vmscan_advice_spares_pages_of_a_fork_child() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3ab0_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let space = space_with(BASE, 1, id)?;
+        let at = page(BASE, 0);
+        let phys = space
+            .page_backing(at)
+            .map_or(PhysAddr::new(0), |(_, phys)| phys);
+        let active = || on_list(id, node_for_phys(phys.raw()), Lru::ActiveAnon) == [phys];
+        let outcome = (|| {
+            for _ in 0..2 {
+                crate::active::mark_accessed(phys, 1);
+            }
+            check(active(), "a used page is not active")?;
+            // SAFETY: the parent is a live, inactive address space.
+            let child = unsafe { space.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+            check(
+                crate::rmap::owner_count(phys) == 1,
+                "setup: the child has the page mapped",
+            )?;
+            for one in [&*space, &child] {
+                check(
+                    one.madvise_cold(at, PAGE_SIZE, None).is_ok()
+                        && one.madvise_cold(at, PAGE_SIZE, Some(&|_| true)).is_ok(),
+                    "the advice is refused",
+                )?;
+                check(active(), "a page went that the other one has too")?;
+            }
+            drop(child);
+            check(space.madvise_cold(at, PAGE_SIZE, None).is_ok(), "MADV_COLD")?;
+            check(!active(), "a page of one program alone stays active")
+        })();
+        leave(space);
+        outcome
+    })
+}
+kernel_test_in!(
+    "memory/vmscan",
+    smoke_vmscan_advice_spares_pages_of_a_fork_child
+);
 
 /// What a program gave up with `MADV_FREE` goes with the pages of files, without swap, and a
 /// page that it wrote to since is one of its pages again.
