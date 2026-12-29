@@ -68,6 +68,12 @@ impl Advertising {
         self.awaiting.is_some() || !self.queue.is_empty()
     }
 
+    /// Whether the controller is being told of the advertisement `id`.
+    fn is_about(&self, id: u8) -> bool {
+        let awaited = self.awaiting.as_ref().is_some_and(|(of, ..)| *of == id);
+        awaited || self.queue.iter().any(|step| step.id() == id)
+    }
+
     /// Whether the address of a set can be changed now.
     pub(super) fn takes_new_addresses(&self) -> bool {
         !self.is_busy() && !self.paused && self.sets.is_empty()
@@ -385,7 +391,8 @@ impl PumpCore {
             return;
         };
         if status != 0 {
-            advertising.queue.clear();
+            // The other sets have nothing to do with that.
+            advertising.queue.retain(|step| step.id() != id);
             advertising
                 .queue
                 .extend(adv_sets::refused(index, id, opcode));
@@ -432,7 +439,8 @@ impl PumpCore {
             }
         }
         // The peer that was asked has come to another advertisement.
-        if adv_sets::asks(index) && !self.advertising.is_directed() {
+        let asks = adv_sets::asks(index) || self.advertising.is_about(DIRECTED);
+        if asks && !self.advertising.is_directed() {
             self.end_directed();
         }
     }
