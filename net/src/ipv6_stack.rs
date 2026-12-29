@@ -3842,6 +3842,27 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, hop_limit: u8, bod
     crate::ip_pmtu::changed();
 }
 
+/// `rt6_exceptions_update_pmtu`: the path MTUs of the destinations behind the device `iface`,
+/// which sends `mtu` bytes now and not `mtu6` ([`crate::ipv6::route::mtu`]).
+pub(crate) fn path_mtus_follow(net_ns_id: u64, iface: &str, mtu: u32, mtu6: u32) {
+    use crate::ipv6::route::{lookup_flow_in, mtu::follows, NextHop};
+    let known = path_mtus_behind(net_ns_id, None, usize::MAX);
+    for (destination, _, _) in known
+        .into_iter()
+        .filter(|known| follows(known.1, mtu, mtu6))
+    {
+        let behind = match lookup_flow_in(net_ns_id, &destination, None, &Default::default()) {
+            NextHop::Direct(out) | NextHop::Gateway { iface: out, .. } => out == iface,
+            NextHop::Unreachable => false,
+        };
+        if behind {
+            if let Some(known) = PMTU.lock().get_mut(&(net_ns_id, destination)) {
+                known.mtu = mtu;
+            }
+        }
+    }
+}
+
 /// The next `count` destinations in `net_ns_id` behind `last`, or the first ones,
 /// whose path MTU is known, with it and when it is forgotten.
 pub(crate) fn path_mtus_behind(

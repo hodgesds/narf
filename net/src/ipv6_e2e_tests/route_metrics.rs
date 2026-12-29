@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: include/net/ip6_route.h (ip6_dst_mtu_maybe_forward),
-// net/ipv6/ip6_output.c (ip6_dst_hoplimit), net/ipv6/route.c (__ip6_rt_update_pmtu) of v7.4.
+// net/ipv6/ip6_output.c (ip6_dst_hoplimit), net/ipv6/route.c (__ip6_rt_update_pmtu,
+// rt6_mtu_change) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! `RTAX_MTU` and `RTAX_HOPLIMIT` of an IPv6 route count for each packet that takes it.
@@ -85,3 +86,47 @@ fn smoke_v6_route_metrics_count_for_packets() -> TestResult {
     }
 }
 kernel_test_in!("net/ipv6_e2e", smoke_v6_route_metrics_count_for_packets);
+
+fn a_device_changes_its_mtu(hosts: &Routed) -> Result<(), &'static str> {
+    let way = || mtus6(0, &hosts.remote, 0, &Flow6::default()).map(|(_, way)| way);
+    let changes = |mtu| match crate::iface::set_mtu(hosts.iface, mtu) {
+        true => Ok(()),
+        false => Err("setup: the device has no new MTU"),
+    };
+    // What the route says, whether it is locked, and the MTU of the way after the device
+    // went from 1500 to 1400 and to 1600.
+    let lock = (Metric::Lock, 1 << Metric::Mtu as u32);
+    for (given, smaller, larger) in [
+        (&[(Metric::Mtu, 1500)][..], 1400, 1600),
+        (&[(Metric::Mtu, 1450)][..], 1400, 1600),
+        (&[(Metric::Mtu, 1300)][..], 1300, 1300),
+        (&[(Metric::Mtu, 1450), lock][..], 1450, 1450),
+    ] {
+        route_with(hosts, given)?;
+        changes(1400)?;
+        if way() != Some(smaller) {
+            return Err("a smaller MTU of the device does not count for the way");
+        }
+        changes(1600)?;
+        let raised = way();
+        changes(1500)?;
+        if raised != Some(larger) {
+            return Err("a larger MTU counts for a way that had less, or not for one that had all");
+        }
+    }
+    Ok(())
+}
+
+/// `rt6_mtu_change`: a route with the MTU of its device, or more, has the new one when that
+/// changes, unless its own is locked. One with less keeps it.
+fn smoke_v6_routes_follow_the_mtu_of_the_device() -> TestResult {
+    let hosts = Routed::new("v6e2e-mtu");
+    let result = a_device_changes_its_mtu(&hosts);
+    let _ = crate::iface::set_mtu(hosts.iface, 1500);
+    crate::ipv6::route::remove_in(0, &hosts.remote, 128, hosts.iface);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_routes_follow_the_mtu_of_the_device);

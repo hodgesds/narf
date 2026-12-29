@@ -1577,7 +1577,10 @@ Two count for every packet of the host that takes the route
 (`ip_dst_mtu_maybe_forward`, `ip6_mtu`): an ICMP error that says less counts before it,
 and a locked one changes with no error for IPv4 and lets its packets be fragmented on
 their way, 576 bytes through a gateway if it has no number. What an IPv4 route says
-holds for forwarded packets too, over IPv6 only a locked MTU does. `RTAX_HOPLIMIT` is
+holds for forwarded packets too, over IPv6 only a locked MTU does. When the MTU of a
+device changes, an IPv6 route through it that had all of the old one, or has more than the
+new one, takes the new one, and so do the path MTUs of single destinations
+(`ipv6::route::mtu`, `rt6_mtu_change`); a locked one stays. `RTAX_HOPLIMIT` is
 the TTL or hop limit where the socket names none (`ip4_dst_hoplimit`,
 `ip6_dst_hoplimit`).
 
