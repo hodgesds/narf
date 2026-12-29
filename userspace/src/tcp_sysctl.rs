@@ -28,9 +28,10 @@ const U8_MAX: i64 = u8::MAX as i64;
 /// `HZ` 1000).
 const SECONDS: i64 = INT_MAX / 1000;
 
-/// The number at the start of `text` and what follows it, by `proc_get_long`: a sign,
-/// then digits in base 10, 16 with `0x` or 8 with a `0`, then white space or the end.
-fn number(text: &str) -> Option<(i64, &str)> {
+/// `proc_get_long`: what the number at the start of `text` is without its sign, whether
+/// it has a `-`, and what follows it. Digits in base 10, 16 with `0x` or 8 with a `0`,
+/// then white space or the end.
+fn long(text: &str) -> Option<(u64, bool, &str)> {
     let end = text.find([' ', '\t', '\n']).unwrap_or(text.len());
     let (word, rest) = text.split_at(end);
     // `TMPBUFLEN - 1`.
@@ -53,8 +54,14 @@ fn number(text: &str) -> Option<(i64, &str)> {
         return None;
     }
     let value = u64::from_str_radix(digits, base).ok()?;
+    Some((value, negative, rest.trim_start()))
+}
+
+/// The number at the start of `text` and what follows it.
+fn number(text: &str) -> Option<(i64, &str)> {
+    let (value, negative, rest) = long(text)?;
     let value = i64::try_from(value).ok()?;
-    Some((if negative { -value } else { value }, rest.trim_start()))
+    Some((if negative { -value } else { value }, rest))
 }
 
 /// Which of a namespace's numbers a file has.
@@ -73,6 +80,21 @@ fn store(ns: u64, text: &str, least: i64, most: i64, of_file: Number) -> Result<
     }
     of_file(&of(ns)).set(value);
     Ok(())
+}
+
+fn show_long(ns: u64, of_file: Number) -> String {
+    format!("{}\n", of_file(&of(ns)).unsigned_long())
+}
+
+/// `proc_doulongvec_minmax`: any `unsigned long`.
+fn store_long(ns: u64, text: &str, of_file: Number) -> Result<(), FsError> {
+    match long(text) {
+        Some((value, false, _)) => {
+            of_file(&of(ns)).set(value as i64);
+            Ok(())
+        }
+        _ => Err(FsError::InvalidData),
+    }
 }
 
 fn show_sizes(ns: u64, of_file: Sizes) -> String {
@@ -124,10 +146,14 @@ pub(crate) fn install() {
     }
     install! {
         "core/somaxconn", somaxconn, 0, INT_MAX;
+        "core/txrehash", txrehash, 0, 1;
         // `proc_dointvec`.
         "ipv4/tcp_max_syn_backlog", max_syn_backlog, INT_MIN, INT_MAX;
+        "ipv4/tcp_max_tw_buckets", max_tw_buckets, INT_MIN, INT_MAX;
         "ipv4/tcp_challenge_ack_limit", challenge_ack_limit, INT_MIN, INT_MAX;
         "ipv4/tcp_limit_output_bytes", limit_output_bytes, INT_MIN, INT_MAX;
+        "ipv4/tcp_base_mss", base_mss, INT_MIN, INT_MAX;
+        "ipv4/tcp_probe_threshold", probe_threshold, INT_MIN, INT_MAX;
         // `proc_dointvec_ms_jiffies`.
         "ipv4/tcp_invalid_ratelimit", invalid_ratelimit, 0, INT_MAX;
         // `proc_dointvec_jiffies`.
@@ -152,20 +178,64 @@ pub(crate) fn install() {
         "ipv4/tcp_mtu_probing", mtu_probing, 0, U8_MAX;
         "ipv4/tcp_moderate_rcvbuf", moderate_rcvbuf, 0, U8_MAX;
         "ipv4/tcp_no_metrics_save", no_metrics_save, 0, U8_MAX;
+        "ipv4/tcp_no_ssthresh_metrics_save", no_ssthresh_metrics_save, 0, 1;
+        "ipv4/tcp_slow_start_after_idle", slow_start_after_idle, 0, U8_MAX;
+        "ipv4/tcp_retrans_collapse", retrans_collapse, 0, U8_MAX;
+        "ipv4/tcp_stdurg", stdurg, 0, U8_MAX;
+        "ipv4/tcp_early_demux", early_demux, 0, U8_MAX;
+        "ipv4/tcp_fack", fack, 0, U8_MAX;
+        "ipv4/tcp_migrate_req", migrate_req, 0, 1;
+        "ipv4/tcp_min_tso_segs", min_tso_segs, 1, U8_MAX;
+        "ipv4/tcp_tso_rtt_log", tso_rtt_log, 0, U8_MAX;
+        "ipv4/tcp_tso_win_divisor", tso_win_divisor, 0, U8_MAX;
+        "ipv4/tcp_autocorking", autocorking, 0, 1;
         "ipv4/tcp_early_retrans", early_retrans, 0, 4;
         // `MAX_TCP_SYNCNT`.
         "ipv4/tcp_syn_retries", syn_retries, 1, 127;
         "ipv4/tcp_syn_linear_timeouts", syn_linear_timeouts, 0, 127;
         // `tcp_ecn_mode_max`: 3 to 5 are those of Accurate ECN.
         "ipv4/tcp_ecn", ecn, 0, 5;
+        "ipv4/tcp_fwmark_accept", fwmark_accept, 0, U8_MAX;
+        "ipv4/tcp_shrink_window", shrink_window, 0, 1;
+        "ipv4/tcp_workaround_signed_windows", workaround_signed_windows, 0, U8_MAX;
+        "ipv4/tcp_app_win", app_win, 0, 31;
+        "ipv4/tcp_rfc1337", rfc1337, 0, U8_MAX;
+        "ipv4/tcp_tw_reuse", tw_reuse, 0, 2;
+        "ipv4/tcp_pingpong_thresh", pingpong_thresh, 1, U8_MAX;
+        "ipv4/tcp_comp_sack_nr", comp_sack_nr, 0, U8_MAX;
+        "ipv4/tcp_comp_sack_rtt_percent", comp_sack_rtt_percent, 1, 1000;
         // `proc_dointvec_minmax`.
+        "ipv4/tcp_adv_win_scale", adv_win_scale, -31, 31;
+        "ipv4/tcp_min_snd_mss", min_snd_mss, 48, 65_535;
+        "ipv4/tcp_mtu_probe_floor", mtu_probe_floor, 48, 65_535;
+        "ipv4/tcp_pacing_ss_ratio", pacing_ss_ratio, 0, 1000;
+        "ipv4/tcp_pacing_ca_ratio", pacing_ca_ratio, 0, 1000;
+        "ipv4/tcp_min_rtt_wlen", min_rtt_wlen, 0, 24 * 60 * 60;
         "ipv4/tcp_max_reordering", max_reordering, 1, INT_MAX;
+        "ipv4/tcp_rcvbuf_low_rtt", rcvbuf_low_rtt, 0, INT_MAX;
         "ipv4/tcp_rto_min_us", rto_min_us, 1, INT_MAX;
         "ipv4/tcp_rto_max_ms", rto_max_ms, 1000, 120_000;
         // `proc_douintvec`, `proc_douintvec_minmax`.
         "ipv4/tcp_notsent_lowat", notsent_lowat, 0, i64::from(u32::MAX);
+        "ipv4/tcp_probe_interval", probe_interval, 0, i64::from(u32::MAX) / 1000;
         "ipv4/tcp_child_ehash_entries", child_ehash_entries, 0, 16 << 20;
+        // `TCP_PAWS_MSL`.
+        "ipv4/tcp_tw_reuse_delay", tw_reuse_delay, 1, 60_000;
     }
+    NetSysctl {
+        path: "net/ipv4/tcp_comp_sack_delay_ns",
+        read: |ns| show_long(ns, |own| &own.comp_sack_delay_ns),
+        write: |ns, text| store_long(ns, text, |own| &own.comp_sack_delay_ns),
+        append: None,
+    }
+    .register();
+    NetSysctl {
+        path: "net/ipv4/tcp_comp_sack_slack_ns",
+        read: |ns| show_long(ns, |own| &own.comp_sack_slack_ns),
+        write: |ns, text| store_long(ns, text, |own| &own.comp_sack_slack_ns),
+        append: None,
+    }
+    .register();
     NetSysctl {
         path: "net/ipv4/tcp_reordering",
         read: |ns| show(ns, |own| &own.reordering),
@@ -213,6 +283,21 @@ pub(crate) fn install() {
     NetSysctl {
         path: "net/ipv4/tcp_available_congestion_control",
         read: |_| CONGESTION_CONTROLS.join(" ") + "\n",
+        write: |_, _| Err(FsError::ReadOnly),
+        append: None,
+    }
+    .register_for(Writers::Nowhere);
+    // The machine has it once (`ipv4_table`), and nothing goes by it any more.
+    NetSysctl {
+        path: "net/ipv4/tcp_low_latency",
+        read: |_| show(0, |own| &own.low_latency),
+        write: |_, text| store(0, text, INT_MIN, INT_MAX, |own| &own.low_latency),
+        append: None,
+    }
+    .register_for(Writers::InitialNamespace);
+    NetSysctl {
+        path: "net/ipv4/tcp_available_ulp",
+        read: |_| crate::socket::ulp::available_ulps() + "\n",
         write: |_, _| Err(FsError::ReadOnly),
         append: None,
     }

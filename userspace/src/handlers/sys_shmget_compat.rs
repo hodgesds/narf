@@ -162,8 +162,7 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
     let pages = size.div_ceil(4096);
     let mut commit = narf_memory::commit::Committed::new();
     if flg & SHM_NORESERVE != 0
-        && narf_memory::reclaim::overcommit_mode()
-            != narf_memory::reclaim::OvercommitMode::Never
+        && narf_memory::reclaim::overcommit_mode() != narf_memory::reclaim::OvercommitMode::Never
     {
         commit.settle(pages);
     } else {

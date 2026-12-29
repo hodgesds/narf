@@ -80,7 +80,7 @@ impl SocketFile {
         narf_net::xfrm::sock::user_policy(
             &self.xfrm_weak(),
             self.net_ns_id(),
-            self.family(),
+            self.domain,
             optname,
             data,
         )
