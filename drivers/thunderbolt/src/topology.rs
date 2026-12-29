@@ -1902,6 +1902,17 @@ mod tests {
     /// from before a sleep neither approves nor stages a key for the
     /// device that took the route; the replacement's own node does.
     fn usb4_held_sysfs_node_ends_with_its_device() -> TestResult {
+        // ENODEV, as from a removed kernfs file.
+        fn ended(node: &narf_filesystem::sysfs::Kobject) -> bool {
+            [("authorized", &b"1\n"[..]), ("key", &b"\n"[..])]
+                .into_iter()
+                .all(|(name, data)| {
+                    matches!(
+                        node.attr_store(name, data),
+                        None | Some(Err(narf_filesystem::FsError::NoDevice))
+                    )
+                })
+        }
         fn run() -> Result<(), &'static str> {
             let mut f = ConfirmFixture::new();
             if f.scan(false).is_err() {
@@ -1920,19 +1931,14 @@ mod tests {
             let Some(fresh) = f.publish() else {
                 return Err("replacement not published");
             };
-            if held.attr_store("authorized", b"1\n").is_some()
-                || held.attr_store("key", b"\n").is_some()
-                || f.authorized()
-            {
+            if !ended(&held) || f.authorized() {
                 return Err("the old node still acts on the route");
             }
             if fresh.attr_store("authorized", b"1\n") != Some(Ok(())) || !f.authorized() {
                 return Err("replacement cannot be approved through its node");
             }
             super::super::sysfs::unpublish_domain(CONFIRM_DOMAIN);
-            if fresh.attr_store("authorized", b"1\n").is_some()
-                || fresh.attr_store("key", b"\n").is_some()
-            {
+            if !ended(&fresh) {
                 return Err("a node outlived its domain");
             }
             Ok(())

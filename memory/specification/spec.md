@@ -144,7 +144,8 @@ unmap, broadcast invalidation and frame release run in
 lock held and by the matching allocators when the queue backs up or
 their VA/slot space runs out. Until drained, the VA stays mapped and
 unreused and the frames stay out of the buddy, so a stale
-translation never names reused memory; the free paths themselves
+translation never names reused memory. A retired range still ends the
+one below it, so neighbours are freed in any order; the free paths themselves
 never wait for a shootdown acknowledgement under whatever lock the
 caller holds (`GlobalAlloc::dealloc`, RCU reclaim, unload paths).
 `drain()` does nothing in an interrupt or with a spinlock held. A
@@ -1922,7 +1923,7 @@ impl AddressSpace {
     /// coalescing.
     pub unsafe fn replace_private_anonymous_region_locked_limited(
         &self, region: Region, explicit_lock: bool,
-        limit_bytes: u64, bypass_limit: bool,
+        limit_bytes: u64, bypass_limit: bool, shared_transaction_held: bool,
     ) -> Result<(), AddressSpaceError>;
     /// Receipt-returning variants bind deferred completion to the exact VMA
     /// publication rather than only its reusable base/length coordinates.
@@ -1949,6 +1950,14 @@ impl AddressSpace {
     /// address-space incarnation against cross-address-space migration.
     pub fn with_address_space_shared_mapping_transaction<R>(
         address_space_id: u64, op: impl FnOnce() -> R,
+    ) -> R;
+    /// With the VMA transaction held: run `f` inside the one above if a shared
+    /// mapping overlaps the range, and tell `f` so. Whoever retires a range and
+    /// holds the file owners' rows meanwhile takes them in `f`: the order is VMA
+    /// transaction, shared-mapping transaction, owner rows. The `_locked` calls
+    /// that retire a target take what `f` was told.
+    pub unsafe fn with_shared_transaction_over<R>(
+        &self, base: VirtAddr, len: u64, f: impl FnOnce(bool) -> R,
     ) -> R;
     /// Exclude shared-alias mutations in every address space. Reserved for
     /// operations, such as MOVE_ALL page migration, which update all aliases.
