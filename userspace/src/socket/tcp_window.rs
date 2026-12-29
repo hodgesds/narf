@@ -54,6 +54,17 @@ fn now_us() -> u64 {
 }
 
 impl RingInner {
+    /// `rcv_rtt_est` in microseconds and `rcvq_space.space`.
+    pub(super) fn tcp_space(&self) -> (u32, u32) {
+        let Window { space, .. } = &self.window;
+        let of_reader = match space.space {
+            // `tcp_init_buffer_space`.
+            0 => self.window.bytes(),
+            of_reader => of_reader,
+        };
+        (space.rtt_us8 >> 3, of_reader)
+    }
+
     /// `tcp_event_data_recv`: data of the other end has come in.
     pub(super) fn data_came(&mut self) {
         let window = self.window.bytes();

@@ -128,6 +128,55 @@ impl SocketFile {
         }
     }
 
+    /// `tcp_get_info` of this end, which reads `rx` and writes `tx`: what a connection of
+    /// the stack has too, and the rest in `info` (`struct tcp_info`).
+    #[inline(never)]
+    pub(super) fn tcp_info_within_host(
+        &self,
+        rx: &RingBuf,
+        tx: &RingBuf,
+        info: &mut [u8; 288],
+    ) -> Option<narf_net::tcp_stack::TcpInfoSnapshot> {
+        let state = tcp_diag::state_of(rx, tx);
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let end = tx.writer.as_ref()?.info(now);
+        let max_pacing_rate = self.options.lock().ext.max_pacing_rate;
+        let mut put = |at: usize, value: &[u8]| info[at..at + value.len()].copy_from_slice(value);
+        let (rcv_rtt, rcv_space) = rx.inner.lock().tcp_space();
+        for (at, value) in [
+            (44, end.last_data_sent_ms),
+            (52, end.last_data_recv_ms),
+            (56, end.last_ack_recv_ms),
+            (92, rcv_rtt),
+            (136, end.segs_out),
+            (140, end.segs_in),
+            (148, end.min_rtt_us),
+            (152, end.data_segs_in),
+            (156, end.data_segs_out),
+            (192, end.delivered),
+        ] {
+            put(at, &value.to_ne_bytes());
+        }
+        for (at, value) in [
+            (104, end.pacing_rate.min(max_pacing_rate)),
+            (112, max_pacing_rate),
+            (120, end.bytes_acked),
+            (128, end.bytes_received),
+            (200, end.bytes_sent),
+        ] {
+            put(at, &value.to_ne_bytes());
+        }
+        // What waits to be read is not in the window.
+        let left = |window: u32, ring: &RingBuf| window.saturating_sub(ring.len() as u32);
+        Some(narf_net::tcp_stack::TcpInfoSnapshot {
+            state,
+            rcv_space,
+            snd_wnd: left(end.tcb.snd_wnd, tx),
+            rcv_wnd: left(end.tcb.rcv_wnd, rx),
+            ..end.tcb
+        })
+    }
+
     /// `do_tcp_getsockopt` for TCP_MAXSEG, which this socket has set to `own` if that is
     /// not 0: what the segments of a connection hold, or without one what was asked for.
     pub(super) fn tcp_mss(&self, own: u32) -> u32 {

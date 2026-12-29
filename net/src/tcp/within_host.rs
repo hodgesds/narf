@@ -54,6 +54,9 @@ use super::tunables::fin_time_of;
 use super::tw::within as time_wait;
 pub use super::tw::within::Left;
 
+mod info;
+pub use info::Info;
+
 /// [`Side::keepidle`] of a socket without TCP_KEEPIDLE: `tcp_keepalive_time`.
 const BY_SYSCTL: u32 = u32::MAX;
 
@@ -145,6 +148,7 @@ struct Side {
     rto_max_ms: AtomicU32,
     /// Its port came from a bind(), or is that of its listener.
     port_bound: AtomicBool,
+    traffic: info::Traffic,
     rest: RestLock,
 }
 
@@ -225,6 +229,12 @@ struct Connection {
     is_ipv6: bool,
     /// Whether the segments have the option of timestamps.
     timestamps: bool,
+    /// `(window_scaling, timestamps, sack)` that the SYN and its answer agreed on.
+    options: (bool, bool, bool),
+    /// When the SYN was sent, and answered, and the microseconds between.
+    began_ns: u64,
+    connected_ns: AtomicU64,
+    rtt_us: AtomicU32,
     /// `rx_opt.mss_clamp`: TCP_MAXSEG, and the MTU that `lo` had at first.
     mss_clamp: u32,
     /// What the MTU and that leave for data, and the [`iface::mtu_changes`] that it is of.
@@ -238,21 +248,28 @@ struct Connection {
     sides: [Side; 2],
 }
 
-/// `__tcp_mtu_to_mss` for `lo`, at most `mss_clamp`.
+/// `dst_mtu` of `lo`.
 #[cold]
 #[inline(never)]
-fn mss_of_lo(net_ns_id: u64, is_ipv6: bool, mss_clamp: u32) -> u32 {
+fn mtu_of_lo(net_ns_id: u64, is_ipv6: bool) -> u32 {
     // `IP6_MAX_MTU`, `IPV4_MAX_PMTU`.
-    let (most, headers) = match is_ipv6 {
-        true => (65_575, 60),
-        false => (65_535, 40),
+    let most = match is_ipv6 {
+        true => 65_575,
+        false => 65_535,
     };
     let mtu = iface::lookup_in(net_ns_id, "lo").map_or(65_536, |lo| match is_ipv6 {
         true => crate::ipv6::conf::mtu(&lo),
         false => lo.mtu,
     });
+    mtu.min(most)
+}
+
+/// `__tcp_mtu_to_mss` for `lo`, at most `mss_clamp`.
+fn mss_of_lo(net_ns_id: u64, is_ipv6: bool, mss_clamp: u32) -> u32 {
+    let headers = if is_ipv6 { 60 } else { 40 };
+    let mtu = mtu_of_lo(net_ns_id, is_ipv6);
     // `TCP_MIN_SND_MSS`.
-    mtu.min(most).saturating_sub(headers).min(mss_clamp).max(48)
+    mtu.saturating_sub(headers).min(mss_clamp).max(48)
 }
 
 /// What the options of a segment with data take.
@@ -301,19 +318,39 @@ impl Connection {
         bound_to_half(window, self.mss.load(Relaxed))
     }
 
+    /// `icsk_pmtu_cookie`.
+    fn mtu(&self) -> u32 {
+        mtu_of_lo(self.net_ns_id, self.is_ipv6)
+    }
+
     fn is_open(&self) -> bool {
         self.open.load(Relaxed)
     }
 
-    /// `n` segments go out and come in.
-    fn pass(&self, n: u32) {
+    /// `n` segments of side `at` go out and come in.
+    fn pass(&self, at: usize, n: u32) {
         self.ctl.mib.add(TcpMib::OutSegs, n);
         self.ctl.mib.add(TcpMib::InSegs, n);
+        self.sides[at].traffic.segs_out.fetch_add(n, Relaxed);
+        self.sides[1 - at].traffic.segs_in.fetch_add(n, Relaxed);
+    }
+
+    /// Each side sends `n` segments.
+    fn pass_both(&self, n: u32) {
+        self.pass(0, n);
+        self.pass(1, n);
     }
 
     /// Side `at` sends `len` bytes of data.
-    fn pass_data(&self, at: usize, len: usize) {
-        self.pass(segments(len, u16::try_from(self.mss(at)).ok()));
+    fn pass_data(&self, at: usize, len: usize, now: u64) {
+        let n = segments(len, u16::try_from(self.mss(at)).ok());
+        self.pass(at, n);
+        let traffic = &self.sides[at].traffic;
+        traffic.data_segs_out.fetch_add(n, Relaxed);
+        traffic.bytes_sent.fetch_add(len as u64, Relaxed);
+        traffic.sent_ns.store(now, Relaxed);
+        let theirs = &self.sides[1 - at].traffic;
+        theirs.data_segs_in.fetch_add(n, Relaxed);
     }
 
     /// `tcp_write_xmit`: side `at` sends `len` bytes, and with them its ACK. They come in
@@ -321,7 +358,7 @@ impl Connection {
     fn transmit(&self, at: usize, len: u32, now: u64) {
         let (side, other) = (&self.sides[at], &self.sides[1 - at]);
         let mss = self.mss(at);
-        self.pass_data(at, len as usize);
+        self.pass_data(at, len as usize, now);
         side.unsent_due_ns.store(0, Relaxed);
         if len % mss != 0 {
             // `tcp_minshall_update`.
@@ -346,7 +383,7 @@ impl Connection {
     /// `tcp_send_ack` of side `at`, if it has something to acknowledge.
     fn acknowledge(&self, at: usize, now: u64) {
         if self.sides[at].acknowledged() {
-            self.pass(1);
+            self.pass(at, 1);
             self.came_ack(1 - at, now);
         }
     }
@@ -354,6 +391,7 @@ impl Connection {
     /// `tcp_ack`, `tcp_data_snd_check`: all that side `at` has sent is acknowledged.
     fn came_ack(&self, at: usize, now: u64) {
         let side = &self.sides[at];
+        side.traffic.acked_ns.store(now, Relaxed);
         side.small.store(false, Relaxed);
         if side.unsent.load(Relaxed) == 0 {
             return;
@@ -452,7 +490,7 @@ impl Connection {
                 // "It is alive without keepalive".
                 let due = window_probes(now.saturating_sub(stalled), self.rto_max_ms(side));
                 let sent = side.probes.swap(due, Relaxed);
-                self.pass(2 * due.saturating_sub(sent));
+                self.pass_both(due.saturating_sub(sent));
                 continue;
             }
             let idle = match side.keepidle.load(Relaxed) {
@@ -467,7 +505,7 @@ impl Connection {
             let due = now.saturating_sub(last).checked_div(idle).unwrap_or(0);
             if due != 0 {
                 side.probed_ns.store(last + due * idle, Relaxed);
-                self.pass(u32::try_from(2 * due).unwrap_or(u32::MAX));
+                self.pass_both(u32::try_from(due).unwrap_or(u32::MAX));
             }
         }
     }
@@ -521,7 +559,7 @@ impl Connection {
         if !self.open.swap(false, SeqCst) {
             return;
         }
-        self.pass(1);
+        self.pass(by, 1);
         self.ctl.mib.count(TcpMib::OutRsts);
         for (at, side) in self.sides.iter().enumerate() {
             let waits = side.rest.0.lock().waits.take();
@@ -555,7 +593,8 @@ impl End {
     pub fn pair(net_ns_id: u64, to: IpAddr, window: usize, maxseg: [u32; 2]) -> [Self; 2] {
         let ctl = of(net_ns_id);
         let is_ipv6 = to.to_canonical().is_ipv6();
-        let timestamps = ctl.timestamps.is_on();
+        let options = ctl.options();
+        let timestamps = options.1;
         let mtu_changes = iface::mtu_changes();
         // `tcp_mss_clamp`, at both ends and for what the other one has announced.
         let of_lo = mss_of_lo(net_ns_id, is_ipv6, u32::MAX);
@@ -570,6 +609,10 @@ impl End {
             net_ns_id,
             is_ipv6,
             timestamps,
+            options,
+            began_ns: monotonic_ns(),
+            connected_ns: AtomicU64::new(0),
+            rtt_us: AtomicU32::new(0),
             mss_clamp,
             mss: AtomicU32::new(mss_clamp - options_len(timestamps)),
             mtu_changes: AtomicU32::new(mtu_changes),
@@ -610,10 +653,22 @@ impl End {
     /// `tcp_rcv_synsent_state_process`: the SYN of this end comes in, and a SYN-ACK and an
     /// ACK follow. The other end is [`Self::requested`] or [`Self::established`] then.
     pub fn answered(&self) {
-        self.connection.ctl.mib.count(TcpMib::InSegs);
-        self.connection.pass(2);
+        let connection = &*self.connection;
+        // The SYN-ACK is one of the request. That and the SYN are in what each side has.
+        connection.ctl.mib.add(TcpMib::InSegs, 2);
+        connection.ctl.mib.count(TcpMib::OutSegs);
+        self.side().traffic.segs_out.store(1, Relaxed);
+        self.side().traffic.segs_in.store(1, Relaxed);
+        self.other().traffic.segs_in.store(1, Relaxed);
+        connection.pass(self.at, 1);
+        let now = monotonic_ns();
+        let rtt = now.saturating_sub(connection.began_ns) / 1000;
+        connection
+            .rtt_us
+            .store(rtt.clamp(1, 1_000_000) as u32, Relaxed);
+        connection.connected_ns.store(now, Relaxed);
         self.accepted();
-        self.connection.open.store(true, Relaxed);
+        connection.open.store(true, Relaxed);
     }
 
     /// The listener has a request for this end, and no socket yet (`TCP_DEFER_ACCEPT`).
@@ -634,7 +689,7 @@ impl End {
 
     /// `tcp_rtx_synack`: the SYN-ACK of this end goes out again, and is acknowledged.
     pub fn repeated(&self) {
-        self.connection.pass(2);
+        self.connection.pass_both(1);
         self.connection.ctl.mib.count(TcpMib::RetransSegs);
     }
 
@@ -662,11 +717,6 @@ impl End {
         let limit = space.adjust(now_us, waiting, 0, other.advmss, limit, ctl)?;
         other.window.fetch_max(limit, Relaxed);
         Some(limit)
-    }
-
-    /// `tp->advmss`: what those of the other end may hold.
-    pub fn advmss(&self) -> u32 {
-        self.side().advmss
     }
 
     /// `inet_csk_accept`: a program has the socket of this end.
@@ -809,13 +859,16 @@ impl End {
         let last = self.other().finished.load(SeqCst) && connection.open.swap(false, SeqCst);
         if last && !connection.last_fin(1 - self.at) {
             // Nothing knows of the connection any more, and a reset is the answer.
-            connection.pass(2);
+            connection.pass_both(1);
             connection.ctl.mib.count(TcpMib::OutRsts);
             return;
         }
         // The same where the listener has forgotten it. That is counted with the reset.
         let unknown = self.other().request.load(Relaxed) == FORGOTTEN;
-        connection.pass(if unknown { 1 } else { 2 });
+        connection.pass(self.at, 1);
+        if !unknown {
+            connection.pass(1 - self.at, 1);
+        }
         for side in &connection.sides {
             side.acknowledged();
         }
@@ -858,7 +911,7 @@ impl End {
             return;
         }
         let window = self.other().window.load(Relaxed);
-        connection.pass_data(self.at, len.min(window as usize));
+        connection.pass_data(self.at, len.min(window as usize), monotonic_ns());
         connection.reset(1 - self.at);
     }
 }

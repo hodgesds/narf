@@ -11391,6 +11391,7 @@ impl SocketFile {
                 let put32 = |dst: &mut [u8; 288], off: usize, value: u32| {
                     dst[off..off + 4].copy_from_slice(&value.to_ne_bytes());
                 };
+                let mut within = None;
                 let wired = match &*self.state.lock() {
                     SocketState::InetWired { tcb_id, .. }
                     | SocketState::Inet6Wired { tcb_id, .. } => {
@@ -11417,11 +11418,7 @@ impl SocketFile {
                     }
                     SocketState::InetConnected { rx, tx, .. }
                     | SocketState::Inet6Connected { rx, tx, .. } => {
-                        info[0] = tcp_diag::state_of(rx, tx);
-                        if let Some(end) = &tx.writer {
-                            put32(&mut info, 16, end.mss());
-                            put32(&mut info, 84, end.advmss());
-                        }
+                        within = Some((rx.clone(), tx.clone()));
                         None
                     }
                     _ => {
@@ -11429,7 +11426,9 @@ impl SocketFile {
                         None
                     }
                 };
-                if let Some(t) = wired {
+                let within =
+                    within.and_then(|(rx, tx)| self.tcp_info_within_host(&rx, &tx, &mut info));
+                if let Some(t) = wired.or(within) {
                     info[0] = t.state;
                     info[1] = t.ca_state;
                     info[2] = t.retransmits;

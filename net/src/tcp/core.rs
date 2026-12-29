@@ -3051,7 +3051,8 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         // `tp->mdev_us >> 2`.
         rttvar_us: (t.rtt.mdev_ns / 4_000).min(u32::MAX as u64) as u32,
         snd_ssthresh: if t.cong.ssthresh == u32::MAX {
-            u32::MAX
+            // `TCP_INFINITE_SSTHRESH`.
+            0x7fff_ffff
         } else {
             t.cong.ssthresh / mss
         },
