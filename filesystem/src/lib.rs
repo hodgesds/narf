@@ -12912,8 +12912,8 @@ impl InitramfsEntry {
     }
 
     /// The file of this entry, whose canonical path is `path`.
-    fn file(&self, path: &str) -> Arc<dyn FileOps> {
-        Arc::new(InitramfsFile {
+    fn file(&self, path: &str) -> TcbArc<dyn FileOps> {
+        TcbArc::new(InitramfsFile {
             data: self.data,
             mode: self.mode,
             mtime: self.mtime,
@@ -13517,7 +13517,7 @@ impl FileOps for InitramfsFile {
 
     /// `do_dentry_open` of a device whose number no driver has claimed, and of
     /// a socket (`no_open`), is ENXIO.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         match initramfs_file_type(self.mode) {
             FileType::Special | FileType::Block | FileType::Socket => Err(FsError::NoDeviceAddress),
             _ => Ok(None),

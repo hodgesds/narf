@@ -6,11 +6,11 @@
 //! its attributes again.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;

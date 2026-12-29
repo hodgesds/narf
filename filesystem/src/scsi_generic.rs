@@ -59,11 +59,11 @@ use crate::sysfs::{
     kobject_add_uevent_attr, kobject_emit_uevent, Kobject,
 };
 use crate::uevent::UeventAction;
-use narf_lib::tcb_arena::TcbArc;
 use crate::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, UserIo, POLL_HUP, POLL_IN,
     POLL_OUT, POLL_RDNORM, POLL_WRNORM,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// `SCSI_GENERIC_MAJOR`.
 pub const SCSI_GENERIC_MAJOR: u32 = 21;

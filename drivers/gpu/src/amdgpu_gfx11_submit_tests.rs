@@ -1196,7 +1196,12 @@ fn phoenix_automatic_recovery_is_budgeted_per_boot() -> TestResult {
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
     let hang = |epoch| {
-        let engine = Navi31Submitter::new_epoch(CARD, cfg, narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()), epoch);
+        let engine = Navi31Submitter::new_epoch(
+            CARD,
+            cfg,
+            narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()),
+            epoch,
+        );
         engine.install_preamble(1).unwrap();
         Navi31Submitter::publish(&engine).unwrap();
         engine.jobs.lock().finish(FsError::Canceled);
@@ -1232,7 +1237,12 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
     let start = |epoch| {
-        let engine = Navi31Submitter::new_epoch(CARD, cfg, narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()), epoch);
+        let engine = Navi31Submitter::new_epoch(
+            CARD,
+            cfg,
+            narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()),
+            epoch,
+        );
         engine.install_preamble(1).unwrap();
         Navi31Submitter::publish(&engine).unwrap();
         engine
@@ -1555,7 +1565,12 @@ fn phoenix_cp_fault_blames_the_faulting_rings_oldest_job() -> TestResult {
     const COMPUTE: u8 = 1 << 2;
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
-    let engine = Navi31Submitter::new_epoch(CARD, cfg, narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()), 10);
+    let engine = Navi31Submitter::new_epoch(
+        CARD,
+        cfg,
+        narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()),
+        10,
+    );
     engine.install_preamble(1).unwrap();
     Navi31Submitter::publish(&engine).unwrap();
     let mut watched = [None; RING_IDS];

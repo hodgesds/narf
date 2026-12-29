@@ -27,9 +27,8 @@ use narf_filesystem::uevent::UeventAction;
 use narf_init::InitResult;
 use narf_interrupts::dispatch::IrqStatus;
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::ioremap::{ioremap, MmioAttrs};
 use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 

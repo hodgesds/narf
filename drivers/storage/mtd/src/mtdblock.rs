@@ -43,7 +43,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{
     register_block_device, unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError,

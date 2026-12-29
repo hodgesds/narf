@@ -894,9 +894,7 @@ mod poll_tests {
             let _ = this;
             let irq = self.irq.clone();
             Some(alloc::boxed::Box::pin(core::future::poll_fn(move |cx| {
-                irq
-                    .arm(POLLER + 1, POLL_IN, cx.waker())
-                    .map(|_| Ok(true))
+                irq.arm(POLLER + 1, POLL_IN, cx.waker()).map(|_| Ok(true))
             })))
         }
     }

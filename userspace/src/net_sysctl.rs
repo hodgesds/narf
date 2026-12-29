@@ -13,10 +13,10 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 #[cfg(feature = "container")]
 use alloc::sync::Weak;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::procfs::{register_proc, ProcFile};
 use narf_filesystem::{FileOps, FsError};

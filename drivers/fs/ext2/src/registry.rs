@@ -36,7 +36,7 @@ use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, SyncBlock};
 use narf_driver_runtime::DomainId;

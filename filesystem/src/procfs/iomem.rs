@@ -10,10 +10,10 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_memory::iomem::Region;
 

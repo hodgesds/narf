@@ -1,8 +1,8 @@
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use narf_driver_runtime::DmaBuffer;
 use narf_driver_runtime::{alloc_coherent, DomainId};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 pub(crate) fn gpu() -> AmdGpu {
     let mut gpu = crate::amdgpu_gfx_navi22::tests::gpu();

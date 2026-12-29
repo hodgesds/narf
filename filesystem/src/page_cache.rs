@@ -1905,7 +1905,8 @@ impl PageCache {
             let base = Self::containing_key(&g, key)?;
             let (pages, node) = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
                 Some(SlotState::Resident { folio, dirty, .. }) => {
-                    if same.is_some_and(|same| !core::ptr::eq(same.as_ptr(), TcbArc::as_ptr(folio))) {
+                    if same.is_some_and(|same| !core::ptr::eq(same.as_ptr(), TcbArc::as_ptr(folio)))
+                    {
                         return None;
                     }
                     let pages = if *dirty { 0 } else { folio.page_count() };

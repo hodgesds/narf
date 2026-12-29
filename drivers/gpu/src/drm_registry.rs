@@ -214,7 +214,9 @@ pub trait DrmCard: Send + Sync {
     }
 
     #[cfg(feature = "intel")]
-    fn intel_user_backend(&self) -> Option<narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>> {
+    fn intel_user_backend(
+        &self,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>> {
         None
     }
 

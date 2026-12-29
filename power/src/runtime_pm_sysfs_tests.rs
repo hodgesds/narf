@@ -45,7 +45,12 @@ fn is_eio(r: Result<String, FsError>) -> bool {
 /// A device as `pci_pm_init` + probe leave it: active, enabled, runtime PM
 /// forbidden and the probe's usage reference held.
 fn probed(env: &TcbArc<ManualEnv>) -> TcbArc<RuntimePmDevice> {
-    let dev = RuntimePmDevice::new("rpm-sysfs", Some(narf_lib::tcb_arena::TcbArc::new(Ops)), None, env.clone());
+    let dev = RuntimePmDevice::new(
+        "rpm-sysfs",
+        Some(narf_lib::tcb_arena::TcbArc::new(Ops)),
+        None,
+        env.clone(),
+    );
     let _ = dev.set_active();
     dev.enable();
     dev.get_noresume();

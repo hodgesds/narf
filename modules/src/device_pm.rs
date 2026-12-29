@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! PM upcalls use the same module lifetime/domain gate as packet callbacks.
-use alloc::{format, sync::Arc, vec::Vec};
+use alloc::{format, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
 type Callback = extern "C" fn(u64, u32) -> i32;

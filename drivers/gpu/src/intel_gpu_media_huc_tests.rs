@@ -19,7 +19,7 @@ use crate::intel_gpu_huc as huc;
 use crate::intel_gpu_render::{tests::User, DeviceInfo, RenderFile};
 use crate::intel_gpu_uapi::{put32, put64, u32_at};
 use crate::intel_gpu_user::{UserBackend, UserBatch, UserContext, UserStatus};
-use alloc::{boxed::Box, sync::Arc};
+use alloc::boxed::Box;
 use core::future::Future;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Waker};

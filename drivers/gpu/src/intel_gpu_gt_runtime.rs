@@ -372,7 +372,8 @@ struct Owner {
     /// `d3cold::allowed` admitted and VRAM eviction proved.
     d3cold_platform: narf_lib::tcb_arena::TcbArc<narf_power::runtime_pm_pci::GatedPlatformPm>,
     /// The root port's provider, for its `_PR3` fact only.
-    root_d3cold_platform: Option<narf_lib::tcb_arena::TcbArc<narf_power::runtime_pm_pci::GatedPlatformPm>>,
+    root_d3cold_platform:
+        Option<narf_lib::tcb_arena::TcbArc<narf_power::runtime_pm_pci::GatedPlatformPm>>,
 }
 
 #[derive(Debug)]
@@ -1951,7 +1952,8 @@ pub(crate) fn start_pending() {
             p.cap,
             p.device,
             ops.clone(),
-            Some(d3cold_platform.clone() as narf_lib::tcb_arena::TcbArc<dyn narf_power::runtime_pm_pci::PciPlatformPm>),
+            Some(d3cold_platform.clone()
+                as narf_lib::tcb_arena::TcbArc<dyn narf_power::runtime_pm_pci::PciPlatformPm>),
             narf_lib::tcb_arena::TcbArc::new(SchedulerEnv),
         ) {
             Ok(node) => node,

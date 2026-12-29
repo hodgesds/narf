@@ -92,8 +92,8 @@ use narf_scheduler::workqueue::{
     WorkRef, Workqueue, WQ_FREEZABLE, WQ_MEM_RECLAIM, WQ_UNBOUND,
 };
 
-use qos::{FreqQos, FreqQosRequest, FreqQosType, FREQ_QOS_MAX_DEFAULT_VALUE};
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use qos::{FreqQos, FreqQosRequest, FreqQosType, FREQ_QOS_MAX_DEFAULT_VALUE};
 
 pub mod cooling;
 pub mod governors;
@@ -193,7 +193,8 @@ pub struct DevfreqFreqs {
 /// A transition notifier (`devfreq_register_notifier(...,
 /// DEVFREQ_TRANSITION_NOTIFIER)`). Its future runs with the notifying
 /// device's lock held and may sleep (an SRCU chain in Linux).
-pub type TransitionNotifier = TcbArc<dyn Fn(Transition, DevfreqFreqs) -> NotifyFuture + Send + Sync>;
+pub type TransitionNotifier =
+    TcbArc<dyn Fn(Transition, DevfreqFreqs) -> NotifyFuture + Send + Sync>;
 
 /// `struct devfreq_dev_status`: busy and total time since the last
 /// sample (any unit), and the frequency during it.
@@ -329,7 +330,11 @@ pub trait Governor: Send + Sync {
     /// the frequency the governor wants.
     fn get_target_freq<'a>(&'a self, g: &'a DevfreqGuard<'a>, hint: u64) -> DevfreqFuture<'a, u64>;
     /// `event_handler`, without the device lock (the handler takes it).
-    fn event_handler<'a>(&'a self, df: &'a TcbArc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()>;
+    fn event_handler<'a>(
+        &'a self,
+        df: &'a TcbArc<Devfreq>,
+        event: GovEvent,
+    ) -> DevfreqFuture<'a, ()>;
 }
 
 /// `struct devfreq_stats`.
@@ -521,7 +526,8 @@ fn same_governor(a: &TcbArc<dyn Governor>, b: &TcbArc<dyn Governor>) -> bool {
 }
 
 /// `devfreq_list`, oldest first (Linux prepends; its walks are mirrored).
-static DEVICES: SharedRegistryLock<TcbVec<TcbArc<Devfreq>>> = SharedRegistryLock::new(TcbVec::new());
+static DEVICES: SharedRegistryLock<TcbVec<TcbArc<Devfreq>>> =
+    SharedRegistryLock::new(TcbVec::new());
 /// `devfreq_governor_list`, newest first (`list_add`).
 static GOVERNORS: SharedRegistryLock<TcbVec<TcbArc<dyn Governor>>> =
     SharedRegistryLock::new(TcbVec::new());
@@ -1804,7 +1810,8 @@ pub trait CpufreqSource: Send + Sync {
     fn policies(&self) -> Option<Vec<CpufreqPolicy>>;
 }
 
-static CPUFREQ: SharedRegistryLock<Option<TcbArc<dyn CpufreqSource>>> = SharedRegistryLock::new(None);
+static CPUFREQ: SharedRegistryLock<Option<TcbArc<dyn CpufreqSource>>> =
+    SharedRegistryLock::new(None);
 /// The passive devices following the CPU (`CPUFREQ_TRANSITION_NOTIFIER`
 /// registrations).
 static CPUFREQ_FOLLOWERS: SharedRegistryLock<TcbVec<TcbWeak<Devfreq>>> =

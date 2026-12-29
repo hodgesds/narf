@@ -70,14 +70,14 @@
 //! alias freeze, and a DG2 object with Flat-CCS metadata stays refused).
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::dma_buf::{DmaBufAttachOps, DmaBufCpuAccess, DmaDataDirection};
 use narf_filesystem::FsError;
 use narf_io::p2pdma::{P2pMapType, P2pTopology};
 use narf_io::sg::Segment;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::SharedMutex, sync::SharedRegistryLock};
 
 use crate::intel_gpu_gem::{GemObject, GemState};
@@ -752,7 +752,6 @@ pub(crate) fn import_foreign(
 /// whitelist, on a CPU that is not AMD Zen (no peer path).
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) mod fixture {
-    use alloc::sync::Arc;
     use narf_filesystem::FsError;
     use narf_io::p2pdma::{HostBridgeDev, P2pTopology};
 

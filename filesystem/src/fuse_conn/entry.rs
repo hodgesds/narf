@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use super::{FuseConnection, FuseInode};
 
@@ -267,7 +267,11 @@ fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     let mut freed_bytes = 0usize;
     let want = nr.saturating_mul(4096);
     while freed_bytes < want {
-        let caches: Vec<SharedCache> = REGISTRY.lock().iter().filter_map(TcbWeak::upgrade).collect();
+        let caches: Vec<SharedCache> = REGISTRY
+            .lock()
+            .iter()
+            .filter_map(TcbWeak::upgrade)
+            .collect();
         let mut progressed = false;
         for cache in caches {
             if freed_bytes >= want {

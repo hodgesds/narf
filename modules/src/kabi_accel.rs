@@ -7,7 +7,6 @@
 //! Accelerator registrations backed by a module's owner-scoped PCI token.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_accel::{
@@ -19,8 +18,8 @@ use narf_accel::{
 use narf_bus::{pci, BusAddr, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::iommu::{self, Bdf, DmaBlock, IommuMode};
-use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 const ENODEV: i32 = -19;
 const EAGAIN: i32 = -11;

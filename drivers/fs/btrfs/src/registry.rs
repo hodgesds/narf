@@ -19,7 +19,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_block::{BlockDeviceSync, DiskIdentity, SyncBlock};
 use narf_driver_runtime::DomainId;

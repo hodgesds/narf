@@ -183,7 +183,9 @@ pub fn remove(number: u32) -> Result<(), FsError> {
     narf_block::unregister_block_device(device.name);
     crate::sysfs::refresh_block_devices();
     // Last: until here, `add` must not take the number.
-    DEVICES.lock().retain(|other| !TcbArc::ptr_eq(other, &device));
+    DEVICES
+        .lock()
+        .retain(|other| !TcbArc::ptr_eq(other, &device));
     Ok(())
 }
 

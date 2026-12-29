@@ -10,8 +10,8 @@
 //! by a fill ticket of the page cache in place of a locked folio, and a wait for
 //! another writer ends with a fatal signal.
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::mutex::MutexGuard;
 

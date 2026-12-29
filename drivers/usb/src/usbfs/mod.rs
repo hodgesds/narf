@@ -34,11 +34,11 @@ mod engine;
 mod tests;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_filesystem::ioctl_domain::{self, InstanceOwned};
 use narf_filesystem::{
@@ -566,7 +566,8 @@ fn provider_lookup(_name: &str) -> Option<TcbArc<dyn FileOps>> {
 }
 
 fn provider_lookup_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
-    (name == "bus" && !usbdev::root_hubs().is_empty()).then(|| TcbArc::new(BusDir) as TcbArc<dyn DirOps>)
+    (name == "bus" && !usbdev::root_hubs().is_empty())
+        .then(|| TcbArc::new(BusDir) as TcbArc<dyn DirOps>)
 }
 
 fn provider_enumerate() -> Vec<(String, FileType)> {
@@ -1279,7 +1280,11 @@ impl Shared {
     /// Submit a URB the caller waits for (CONTROL/BULK ioctls), then wait
     /// up to `timeout_ms` (0 = forever) as `usbfs_start_wait_urb`.
     /// Returns `(status, urb)`; a URB the deadline killed is `-ETIMEDOUT`.
-    async fn run_sync(self: &TcbArc<Self>, mut s: Submit, timeout_ms: u32) -> Result<(i32, Urb), i32> {
+    async fn run_sync(
+        self: &TcbArc<Self>,
+        mut s: Submit,
+        timeout_ms: u32,
+    ) -> Result<(i32, Urb), i32> {
         let sync = {
             let mut st = self.state.lock();
             let sync = st.next_sync;
@@ -1535,7 +1540,11 @@ impl Shared {
         r
     }
 
-    async fn proc_control(self: &TcbArc<Self>, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
+    async fn proc_control(
+        self: &TcbArc<Self>,
+        arg: u64,
+        ctx: &dyn IoctlContext,
+    ) -> Result<u64, i32> {
         let mut b = [0u8; 24];
         get(ctx, arg, &mut b)?;
         let (rt, req, value, index, length) = (b[0], b[1], le16(&b, 2), le16(&b, 4), le16(&b, 6));
@@ -2484,7 +2493,11 @@ pub fn __reset_for_test() {
 
 /// Open `target` over a model pipe, no pump task (smokes).
 #[doc(hidden)]
-pub fn __open_for_test(target: Target, pipe: Option<TcbArc<dyn Pipe>>, write: bool) -> TcbArc<UsbfsFile> {
+pub fn __open_for_test(
+    target: Target,
+    pipe: Option<TcbArc<dyn Pipe>>,
+    write: bool,
+) -> TcbArc<UsbfsFile> {
     let meta = meta_for(&target);
     UsbfsFile::with_pipe(target, meta, pipe, write, false)
 }

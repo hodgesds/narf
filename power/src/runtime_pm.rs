@@ -44,8 +44,8 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbString, TcbVec};
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// Linux `enum rpm_status` (without `RPM_INVALID` / `RPM_BLOCKED`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

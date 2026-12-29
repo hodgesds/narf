@@ -39,10 +39,10 @@
 extern crate alloc;
 
 use alloc::format;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr,
@@ -350,7 +350,11 @@ fn state_show(dev: &dyn ExtconDevice) -> String {
 /// `device_register` of `extcon<id>`: the node with `uevent` (empty: no
 /// device number, no named type), `subsystem`, `device`, `name`, `state`
 /// and the `cable.<i>` groups, the class link, then `KOBJ_ADD`.
-fn publish(dev: &Arc<dyn ExtconDevice>, id: u32, parent: Option<&TcbArc<Kobject>>) -> TcbArc<Kobject> {
+fn publish(
+    dev: &Arc<dyn ExtconDevice>,
+    id: u32,
+    parent: Option<&TcbArc<Kobject>>,
+) -> TcbArc<Kobject> {
     let class = class_dir();
     // get_device_parent: the parent's `extcon/` glue directory.
     let container = match parent {

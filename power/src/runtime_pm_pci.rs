@@ -202,7 +202,10 @@ impl PciPlatformPm for GatedPlatformPm {
 /// ([`crate::pci_acpi::DeferredAcpiPciPlatform`], as `pci_acpi_setup`
 /// sets the companion up at device add). Pass the result to
 /// [`register_pci_device`] and keep a clone to gate D3cold per park.
-pub fn acpi_platform_pm(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> TcbArc<GatedPlatformPm> {
+pub fn acpi_platform_pm(
+    cap: Cap<BusDeviceCap, Write>,
+    device: BusDevice,
+) -> TcbArc<GatedPlatformPm> {
     GatedPlatformPm::new(crate::pci_acpi::DeferredAcpiPciPlatform::new(cap, device))
 }
 
@@ -403,7 +406,10 @@ static BRIDGES: IrqSafeSpinLock<TcbVec<(PcieAddr, TcbArc<RuntimePmDevice>)>> =
 
 /// The shared runtime-PM node of `bridge` and its ancestors: active and
 /// enabled, with runtime PM forbidden (an unbound Linux bridge).
-pub fn bridge_node(bridge: &BusDevice, env: &TcbArc<dyn RpmEnv>) -> Option<TcbArc<RuntimePmDevice>> {
+pub fn bridge_node(
+    bridge: &BusDevice,
+    env: &TcbArc<dyn RpmEnv>,
+) -> Option<TcbArc<RuntimePmDevice>> {
     let BusKind::Pcie { addr, .. } = bridge.kind else {
         return None;
     };

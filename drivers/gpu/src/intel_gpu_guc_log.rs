@@ -12,7 +12,7 @@
 //! abi/guc_log_abi.h and xe_guc_fwif.h. Passive copying does not consume logs,
 //! enable verbosity/notifications, flush firmware, or claim an atomic image.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::mutex::SharedMutex;

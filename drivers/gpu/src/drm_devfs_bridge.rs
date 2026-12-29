@@ -3594,7 +3594,8 @@ pub struct IntelGpuCard {
     hwconfig:
         narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_hwconfig::HardwareConfig>>>,
     topology: narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_topology::GtTopology>>>,
-    backend: narf_lib::sync::IrqSafeSpinLock<Option<TcbArc<dyn crate::intel_gpu_user::UserBackend>>>,
+    backend:
+        narf_lib::sync::IrqSafeSpinLock<Option<TcbArc<dyn crate::intel_gpu_user::UserBackend>>>,
     /// The function's LMEM BAR, mapped write-combining at discrete probe.
     lmem_bar: narf_lib::sync::IrqSafeSpinLock<Option<narf_bus::MmioRegion>>,
     vram: narf_lib::sync::IrqSafeSpinLock<
@@ -3797,7 +3798,9 @@ impl crate::drm_registry::DrmCard for IntelGpuCard {
     fn intel_vram(&self) -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>> {
         self.vram.lock().clone()
     }
-    fn intel_user_backend(&self) -> Option<narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>> {
+    fn intel_user_backend(
+        &self,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>> {
         self.backend.lock().clone()
     }
     fn subsystem_vendor(&self) -> u16 {

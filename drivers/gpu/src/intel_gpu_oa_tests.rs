@@ -6,7 +6,6 @@
 //! report and UAPI vectors: errno order, LRI emission, buffer landing,
 //! wrap/clear/head, status loss, authority and reset/suspend teardown.
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use crate::intel_gpu_guc_boot::BootError;
 use crate::intel_gpu_rcs::{GpuAllocator, SubmitError};
 use core::{
@@ -16,6 +15,7 @@ use core::{
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 const MTL: GtPlatform = GtPlatform::Integrated(crate::intel_gpu::Generation::MeteorLake);
 const LNL: GtPlatform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);
@@ -973,7 +973,11 @@ kernel_test_in!(
     smoke_oa_lri_groups_and_ordered_ring_jobs
 );
 
-fn open_stream(backend: &TcbArc<Backend>, wire: &Wire, props: &[(u32, u64)]) -> TcbArc<dyn FileOps> {
+fn open_stream(
+    backend: &TcbArc<Backend>,
+    wire: &Wire,
+    props: &[(u32, u64)],
+) -> TcbArc<dyn FileOps> {
     let at = wire.chain(0x1000, props);
     assert_eq!(
         ready(open(Some(backend.clone()), at, wire, &none, ALLOW, None)),

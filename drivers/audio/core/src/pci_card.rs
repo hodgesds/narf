@@ -15,7 +15,7 @@ use narf_bus::{BarKind, BusDevice, BusDeviceCap, MmioRegion, PcieAddr, PortRegio
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::SyncHandler;
 use narf_lib::id::DomainId;
-use narf_lib::sync::{shared_arc, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::device_pm::DeviceSuspendError;
 use narf_power::pci_intx::Intx;
 use narf_power::system_pm::{

@@ -53,8 +53,8 @@
 use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
-use core::sync::atomic::{AtomicBool, Ordering};
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,

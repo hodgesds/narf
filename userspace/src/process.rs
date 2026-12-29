@@ -1736,9 +1736,7 @@ fn open_interpreter(path: &CheckedPath, is_own: bool) -> Result<Option<OpenInter
 /// resolving globally instead returns `None` for a binary reachable only through
 /// a task's private mount table, which is how a pivot_rooted service sandbox
 /// presents its own rootfs.
-pub fn resolve_exec_file(
-    abs_path: &str,
-) -> Option<(TcbArc<dyn narf_filesystem::FileOps>, u64)> {
+pub fn resolve_exec_file(abs_path: &str) -> Option<(TcbArc<dyn narf_filesystem::FileOps>, u64)> {
     use crate::handlers::poll_io_to_completion;
 
     let walked = crate::handlers::is_walked(abs_path);
@@ -1818,10 +1816,7 @@ pub unsafe fn load_user_process_from_path(
 
 fn read_path_and_file_from_vfs(
     abs_path: &str,
-) -> Option<(
-    alloc::vec::Vec<u8>,
-    TcbArc<dyn narf_filesystem::FileOps>,
-)> {
+) -> Option<(alloc::vec::Vec<u8>, TcbArc<dyn narf_filesystem::FileOps>)> {
     use crate::handlers::poll_io_to_completion;
 
     // 1. Walk the VFS to a FileOps for `abs_path`, through the CALLER'S mount

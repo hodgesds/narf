@@ -10,7 +10,6 @@ use crate::{
     intel_gpu_user::UserBackend,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use narf_lib::tcb_arena::TcbArc;
 use core::{
     cell::{Cell, RefCell},
     sync::atomic::{fence, AtomicBool, Ordering},
@@ -19,6 +18,7 @@ use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, ReadOptions, Stat, POLL_ERR,
     POLL_HUP, POLL_IN,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{readiness::Readiness, sync::SharedRegistryLock};
 
 pub const PER_CORE: usize = 512 * 1024;

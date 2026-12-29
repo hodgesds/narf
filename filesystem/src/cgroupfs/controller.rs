@@ -53,7 +53,8 @@ pub trait Controller: Send + Sync + 'static {
     /// Create per-cgroup state. `parent` is the same controller's state
     /// on the nearest ancestor cgroup that also has it active, for
     /// value inheritance (`None` if this is the topmost active level).
-    fn new_state(&self, parent: Option<TcbArc<dyn ControllerState>>) -> TcbArc<dyn ControllerState>;
+    fn new_state(&self, parent: Option<TcbArc<dyn ControllerState>>)
+        -> TcbArc<dyn ControllerState>;
 }
 
 /// What a level says to one more task that is about to be forked into it.

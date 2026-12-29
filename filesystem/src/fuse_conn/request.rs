@@ -8,13 +8,13 @@
 //! answer in time (`fs/fuse/dev.c`, `fs/fuse/dev_uring.c`'s callers aside).
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -390,7 +390,8 @@ impl FuseConnection {
 }
 
 /// The connections whose server set a timeout.
-static TIMED: IrqSafeSpinLock<TcbVec<TcbWeak<FuseConnection>>> = IrqSafeSpinLock::new(TcbVec::new());
+static TIMED: IrqSafeSpinLock<TcbVec<TcbWeak<FuseConnection>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 static TIMEOUT_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(check_timeouts), false);
 
 /// `FUSE_TIMEOUT_TIMER_FREQ`.

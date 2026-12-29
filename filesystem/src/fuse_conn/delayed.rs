@@ -12,8 +12,8 @@
 //! who write, and new times are sent in the background unless somebody syncs.
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::open::caller_keeps_suidgid;
 use super::{

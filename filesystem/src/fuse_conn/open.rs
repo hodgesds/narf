@@ -148,7 +148,10 @@ impl FuseConnection {
 
 impl FuseInode {
     /// `fuse_open`: open the node with these flags of open(2).
-    pub(super) async fn open(self: &TcbArc<Self>, flags: u32) -> Result<TcbArc<FuseHandle>, FsError> {
+    pub(super) async fn open(
+        self: &TcbArc<Self>,
+        flags: u32,
+    ) -> Result<TcbArc<FuseHandle>, FsError> {
         const ENOSYS: i32 = 38;
         self.check_good()?;
         let conn = &self.conn;
@@ -308,9 +311,13 @@ impl FuseInode {
 
     /// `fuse_inode_uncached_io_start`: something bypasses the page cache, which
     /// no file open uses then: a direct write, or a file on `backing`.
-    pub(super) fn start_uncached(&self, backing: Option<&TcbArc<FuseBacking>>) -> Result<(), FsError> {
+    pub(super) fn start_uncached(
+        &self,
+        backing: Option<&TcbArc<FuseBacking>>,
+    ) -> Result<(), FsError> {
         let mut io = self.io.lock();
-        let other = |old: &TcbArc<FuseBacking>| backing.is_some_and(|new| !TcbArc::ptr_eq(old, new));
+        let other =
+            |old: &TcbArc<FuseBacking>| backing.is_some_and(|new| !TcbArc::ptr_eq(old, new));
         if io.users > 0 || io.backing.as_ref().is_some_and(other) {
             return Err(FsError::Busy);
         }

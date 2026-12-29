@@ -9,8 +9,8 @@
 //! Linux. `getcrosststamp` (WNM_PLATFORM_PTM_REQUEST_CMD) has no NARF
 //! `HardwareClock` hook and is not provided.
 use alloc::sync::{Arc, Weak};
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbWeak;
 
 /// `PTP_SCALE_FACTOR`: 1 ppm is 2^16 scaled_ppm, so the unit rate is

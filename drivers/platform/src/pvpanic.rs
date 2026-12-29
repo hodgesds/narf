@@ -28,9 +28,8 @@ use narf_capabilities::{Cap, Write};
 use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_fallible_writable_attr, Kobject};
 use narf_filesystem::FsError;
 use narf_init::InitResult;
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::pci_pm::{EcamSleepIo, PciSleepIo};
 
 /// `PVPANIC_PANICKED`: the kernel is dead.

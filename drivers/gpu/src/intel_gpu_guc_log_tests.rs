@@ -7,13 +7,13 @@
 //! xe_guc_log.{c,h}, abi/guc_log_abi.h. No extraction or decoder assumptions.
 
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use core::{
     future::Future,
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize},
     task::{Context, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 struct Memory {

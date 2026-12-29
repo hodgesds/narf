@@ -65,9 +65,9 @@
 //! `get_next_ino()` on the one superblock.
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 
 mod blk_mq;
 mod sched_boost;

@@ -11,7 +11,6 @@
 //! independently of the production constants. The models supply only
 //! hardware acknowledgements.
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use crate::intel_gpu::Generation;
 use crate::intel_gpu_gt::GtPlatform;
 use crate::intel_gpu_modeset::{Framebuffer, Mode, ModesetError, PixelFormat};
@@ -22,6 +21,7 @@ use crate::intel_gpu_xelpg_wm::{self as wm, Latency, Surface, Tiling};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A plain register file: reads return the stored value (0 when unset) and
 /// are counted, writes are logged and stored. `pll` mirrors
@@ -1828,7 +1828,6 @@ fn smoke_xe3lpd_gt_scanout_create_flag_follows_display_profile() -> TestResult {
     use crate::intel_gpu_gtt::{GEM_SCANOUT_GTT_END, GEM_SCANOUT_GTT_START, GGTT_ARRAY_BASE};
     use crate::intel_gpu_kms::tests::{complete, geometry, MockPlatform};
     use crate::intel_gpu_xe2lpd::gt_tests::{xe_gem_create, ProfileBackend};
-    use alloc::sync::Arc;
     use narf_filesystem::FsError;
 
     for (device_id, ip) in [

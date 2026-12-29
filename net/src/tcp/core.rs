@@ -1690,7 +1690,11 @@ fn conn_map_device<K: Ord + Copy>(
 }
 
 /// Take `arc` out of `map`, and no other connection.
-fn conn_map_remove<K: Ord + Copy>(map: &mut ConnMap<K>, key: K, arc: &TcbArc<IrqSafeSpinLock<Tcb>>) {
+fn conn_map_remove<K: Ord + Copy>(
+    map: &mut ConnMap<K>,
+    key: K,
+    arc: &TcbArc<IrqSafeSpinLock<Tcb>>,
+) {
     if let Some(oif) = conn_map_device(map, key, arc) {
         map.remove(&(key, oif));
     }
@@ -8008,7 +8012,11 @@ fn take_syn(
 }
 
 /// Send the SYN-ACK of `child`, from the SYN queue or as a cookie.
-fn answer_syn(child: &TcbArc<IrqSafeSpinLock<Tcb>>, admission: SynAdmission, flow: syncookies::Flow) {
+fn answer_syn(
+    child: &TcbArc<IrqSafeSpinLock<Tcb>>,
+    admission: SynAdmission,
+    flow: syncookies::Flow,
+) {
     match admission {
         SynAdmission::Queue(_) => {
             send_syn(child, true);
@@ -9272,7 +9280,11 @@ fn handle_in_fin_wait2(
     notify_rx(arc, hdr, payload);
 }
 
-fn handle_in_close_wait(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, parsed: &ParsedOptions) {
+fn handle_in_close_wait(
+    arc: &TcbArc<IrqSafeSpinLock<Tcb>>,
+    hdr: &TcpHeader,
+    parsed: &ParsedOptions,
+) {
     handle_ack(arc, hdr, parsed, 0);
     reack_retransmitted_fin(arc, hdr);
     pump_send(arc);

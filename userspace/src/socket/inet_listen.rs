@@ -8,12 +8,11 @@
 //! them may share it is for `tcp_port` to say.
 
 use super::{SockError, SockOptions, SocketFile, INET6_LISTENERS, INET_LISTENERS};
-use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The listening sockets by (network namespace, address, port): several with
 /// SO_REUSEPORT, or bound to different devices.

@@ -5,9 +5,9 @@
 //! Tests for Graphics Main GT (GT0) telemetry and sysfs attributes.
 
 use alloc::{format, sync::Arc};
-use narf_lib::tcb_arena::TcbArc;
 use narf_filesystem::sysfs::{Kobject, __reset_for_test};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::drm_registry::{register_drm_card, DrmCard};
 use crate::intel_gpu_engine::EngineSet;

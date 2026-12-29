@@ -122,8 +122,8 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::readiness::Readiness;

@@ -228,7 +228,10 @@ fn smoke_request_is_finished_elsewhere() -> TestResult {
         own: own.clone(),
         made: made.clone(),
     });
-    crate::register_block_device(DISK, narf_lib::tcb_arena::TcbArc::new(RecorderDisk { queue: recorder }));
+    crate::register_block_device(
+        DISK,
+        narf_lib::tcb_arena::TcbArc::new(RecorderDisk { queue: recorder }),
+    );
     __set_policy_for_test(Some(DiskPolicy::All));
     let requests = {
         // A filesystem's worker.
