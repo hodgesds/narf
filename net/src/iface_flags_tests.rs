@@ -41,9 +41,12 @@ fn dev() -> Result<NetIfaceSnapshot, &'static str> {
     iface::lookup(DEV).ok_or("the device is gone")
 }
 
+/// The errno, and the `ifi_flags` and `ifi_change` of each link message.
+type Answer = (i32, Vec<(u32, u32)>);
+
 /// `RTM_SETLINK` for [`DEV`] with `ifi_flags` and `ifi_change`: its errno, and the
 /// `ifi_flags` and `ifi_change` of what the listeners of `RTNLGRP_LINK` get.
-fn setlink(flags: u32, change: u32) -> Result<(i32, Vec<(u32, u32)>), &'static str> {
+fn setlink(flags: u32, change: u32) -> Result<Answer, &'static str> {
     const RTM_SETLINK: u16 = 19;
     /// `NLM_F_REQUEST | NLM_F_ACK`.
     const REQUEST: u16 = 5;
