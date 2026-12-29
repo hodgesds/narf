@@ -302,21 +302,24 @@ impl Vm {
 
     /// `prefetch_ranges` over the mirror VMAs a PREFETCH covers, with `state`
     /// held; nothing without a mirror.
-    pub fn svm_prefetch(
+    pub async fn svm_prefetch(
         &self,
         state: &State,
         bind: &Bind,
         user: &dyn IoctlContext,
     ) -> Result<(), FsError> {
         match &self.svm {
-            Some(svm) => svm.prefetch(
-                self,
-                state,
-                bind.address,
-                bind.length,
-                bind.prefetch_region,
-                user,
-            ),
+            Some(svm) => {
+                svm.prefetch(
+                    self,
+                    state,
+                    bind.address,
+                    bind.length,
+                    bind.prefetch_region,
+                    user,
+                )
+                .await
+            }
             None => Ok(()),
         }
     }
@@ -795,9 +798,8 @@ impl State {
     pub fn prepare(
         &self,
         binds: &[Bind],
-        scratch: bool,
     ) -> Result<narf_lib::tcb_arena::TcbVec<VmMapping>, FsError> {
-        self.prepare_all(binds, scratch, &[], &|_, _| false)
+        self.prepare_all(binds, &[], &|_, _| false)
             .map(|prepared| prepared.mappings)
     }
 
@@ -809,7 +811,6 @@ impl State {
     pub fn prepare_all(
         &self,
         binds: &[Bind],
-        scratch: bool,
         mirrors: &[svm::MirrorVma],
         svm_mapping: &dyn Fn(u64, u64) -> bool,
     ) -> Result<Prepared, FsError> {
@@ -868,14 +869,6 @@ impl State {
         }
         mappings.sort_unstable_by_key(|m| m.va);
         mirrors.sort_unstable_by_key(|vma| vma.start);
-        let bytes = mappings
-            .iter()
-            .filter(|m| m.object.is_some() || !scratch)
-            .try_fold(0u64, |sum, m| sum.checked_add(m.length))
-            .ok_or(FsError::OutOfMemory)?;
-        if bytes > 512 * 1024 * 1024 {
-            return Err(FsError::OutOfMemory);
-        }
         Ok(Prepared { mappings, mirrors })
     }
 
@@ -969,7 +962,7 @@ mod tests {
             prefetch_region: 0,
             mirror_vma: None,
         };
-        let mapped = state.prepare(&[unmap], true).unwrap();
+        let mapped = state.prepare(&[unmap]).unwrap();
         assert_eq!(
             mapped
                 .iter()
@@ -1002,7 +995,7 @@ mod tests {
             prefetch_region: 0,
             mirror_vma: None,
         };
-        let mapped = state.prepare(&[replace], true).unwrap();
+        let mapped = state.prepare(&[replace]).unwrap();
         assert_eq!(mapped.len(), 3);
         assert!(mapped[1].object.is_none());
         assert_eq!(mapped[2].offset, 12288);
@@ -1020,10 +1013,9 @@ mod tests {
             mirror_vma: None,
         };
         gem.close(handle).unwrap();
-        let mapped = state.prepare(&[all], true).unwrap();
+        let mapped = state.prepare(&[all]).unwrap();
         assert!(mapped.is_empty());
-        // Linux parity: no 4096-mapping cap on a VM. Null mappings on a
-        // scratch VM count no bytes against the job budget.
+        // Linux parity: no 4096-mapping cap on a VM.
         let binds: Vec<Bind> = (0..4097u64)
             .map(|i| Bind {
                 object: None,
@@ -1049,7 +1041,7 @@ mod tests {
             mappings: narf_lib::tcb_arena::TcbVec::new(),
             active: narf_lib::tcb_arena::TcbVec::new(),
         };
-        assert_eq!(fresh.prepare(&binds, true).unwrap().len(), 4097);
+        assert_eq!(fresh.prepare(&binds).unwrap().len(), 4097);
         assert!(weak.upgrade().is_some());
         drop(state);
         assert!(weak.upgrade().is_none());
@@ -1170,7 +1162,7 @@ mod tests {
                 mirror_vma: None,
             }]
         };
-        let left = |op| state.prepare(&change(op), false).map(|left| left.len());
+        let left = |op| state.prepare(&change(op)).map(|left| left.len());
         assert_eq!(left(4), Ok(1));
         assert!(gem.object(handle).unwrap().madvise_purgeable(true));
         assert_eq!(left(4), Err(FsError::Busy));
@@ -1247,7 +1239,7 @@ mod tests {
         );
         let mut batch =
             ResidentBatch::from_vm(platform, &[mapping(false)], None, false, None).unwrap();
-        batch.set_fault_vm(1, false, &[]);
+        batch.set_fault_vm(1, false);
         let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         assert_eq!(
             batch.fault_map(&[mapping(true)], &completion),

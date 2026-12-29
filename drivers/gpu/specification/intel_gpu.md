@@ -8050,7 +8050,7 @@ code is `intel_gpu_xe_svm.rs` (`intel_gpu_xe_vm::svm`).
   owner then writes the range or the whole buffer VMA into the tables of every
   job it holds for that ASID (`ResidentBatch::fault_map` over
   `Ppgtt::rebind`, which never frees a table the walker may cache; the job
-  retains the pages until it retires; 512 MiB budget), sends one
+  retains the pages until it retires), sends one
   page-selective `send_tlb_inval_ppgtt` for the ASID and, after its DONE,
   `PAGE_FAULT_RES_DESC` (`guc_ack_fault`; each ack rings the doorbell, where
   Linux flushes once per 16). A failed or no-op service answers at once. A
@@ -8060,8 +8060,8 @@ code is `intel_gpu_xe_svm.rs` (`intel_gpu_xe_vm::svm`).
   the GuC reports recoverable faults only through the ADS UM queues
   (`guc_um_init_params`), 192 KiB of DMA-contiguous memory that NARF's GuC
   arena cannot provide, so the ADS has no `um_init_data`. PREFETCH over a
-  mirror populates its chunks and skips CPU holes, at most 512 MiB of mirror
-  per PREFETCH.
+  mirror populates its chunks and steps over CPU holes
+  (`IoctlContext::next_mapped`, Linux `drm_gpusvm_find_vma_start`).
 - **madvise.** `DRM_IOCTL_XE_MADVISE` exists while GPUSVM is published
   (EINVAL otherwise). `madvise_args_are_sane` is followed per type; the VMAs
   split at the range's edges; mirror VMAs keep preferred location, atomic
@@ -8090,8 +8090,7 @@ code is `intel_gpu_xe_svm.rs` (`intel_gpu_xe_vm::svm`).
   of every job built afterwards, and EXEC refaults it from the creator's
   context, leaving it unmapped if that fails. An UNMAP also
   garbage-collects it, so only a new fault recreates it. A job built earlier
-  keeps its pins until it retires, as for USERPTR. Populated ranges count
-  against the job tables' 4096 entries and 512 MiB (ENOMEM).
+  keeps its pins until it retires, as for USERPTR.
 - **No device memory.** NARF behaves as Linux built without
   `CONFIG_DRM_XE_PAGEMAP`: `svm::Pagemap` is uninhabited, so ranges stay in
   system memory on Battlemage too, including for a PREFETCH to VRAM, an

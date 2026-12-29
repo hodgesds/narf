@@ -1459,10 +1459,9 @@ impl XeFile {
         // xe_svm_garbage_collector: CPU unmaps are processed first, so a
         // range they removed cannot make the VMA change below -EBUSY.
         vm.svm_collect_garbage(&state);
-        let prepared =
-            state.prepare_all(&binds, vm.scratch, &vm.svm_vmas(&state), &|start, end| {
-                vm.svm_has_mapping(start, end)
-            })?;
+        let prepared = state.prepare_all(&binds, &vm.svm_vmas(&state), &|start, end| {
+            vm.svm_has_mapping(start, end)
+        })?;
         // With GPUSVM published (`narf.intel.svm=1` on a USM device) a
         // fault-mode VM's bind does not wait for its jobs, as Linux zaps
         // and refaults instead of waiting there: a running job keeps the
@@ -1490,7 +1489,7 @@ impl XeFile {
             // prefetch_ranges: PREFETCH over mirror VMAs faults their CPU
             // pages in (system memory: there is no pagemap).
             for bind in binds.iter().filter(|b| b.op == 4) {
-                vm.svm_prefetch(&state, bind, user)?;
+                vm.svm_prefetch(&state, bind, user).await?;
             }
             if let (Some(pool), Some(backend)) = (info.vram.as_ref(), info.backend.as_ref()) {
                 if let Some(epoch) = backend
@@ -1598,6 +1597,7 @@ impl XeFile {
                 .map_err(|_| canceled(crate::intel_gpu_user::io_error()))?;
         }
         let mut state = queue.vm.state.lock().await;
+        let mut reclaim = crate::intel_gpu_gem::pages::Reclaim::default();
         loop {
             queue.check()?;
             // xe_vm_userptr_pin: re-collect invalidated MAP_USERPTR bindings
@@ -1651,25 +1651,25 @@ impl XeFile {
                 ensure_vram_residency(backend.as_ref(), pool, &state.mappings, status.epoch, None)
                     .await;
             }
-            let built = if parallel.is_some() {
-                ResidentBatch::from_vm_parallel(
-                    status.platform,
-                    job_mappings,
-                    addresses.as_deref(),
-                    width,
-                    queue.vm.scratch,
-                    sync.user_fence,
-                )
-            } else {
-                ResidentBatch::from_vm(
-                    status.platform,
-                    job_mappings,
-                    batch,
-                    queue.vm.scratch,
-                    sync.user_fence,
-                )
-            };
+            let built = ResidentBatch::from_user_vm(
+                status.platform,
+                job_mappings,
+                match &batch {
+                    Some(batch) => Some(core::slice::from_ref(batch)),
+                    None => addresses.as_deref(),
+                },
+                parallel.is_some().then_some(width),
+                queue.vm.scratch,
+                sync.user_fence,
+            )
+            .await;
             let mut resident = match built {
+                // The tables are the kernel's memory, which reclaim can make
+                // room for (Linux allocates them with GFP_KERNEL).
+                Err(FsError::OutOfMemory) => {
+                    reclaim.wait().await?;
+                    continue;
+                }
                 // An import notified of a move while the tables were built
                 // has no pages (`from_vm` refuses holes): map it again.
                 Err(FsError::WouldBlock) if crate::intel_gpu_prime::imports_stale(&imports) => {
@@ -1679,7 +1679,7 @@ impl XeFile {
             };
             // xe_lrc_init: the job's LRC carries its VM's ASID, through which
             // the GPU page-fault service finds the job's tables.
-            resident.set_fault_vm(queue.vm.asid(), queue.vm.scratch, job_mappings);
+            resident.set_fault_vm(queue.vm.asid(), queue.vm.scratch);
             // __xe_vm_userptr_needs_repin at the point of no return: a binding
             // invalidated while the tables were built is re-collected and the
             // tables rebuilt (xe_exec_ioctl's -EAGAIN retry). A move notified
@@ -1718,6 +1718,7 @@ impl XeFile {
                     ]));
                     return Ok(());
                 }
+                Err(FsError::OutOfMemory) => reclaim.wait().await?,
                 Err(FsError::WouldBlock) => {
                     narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant())
                         .await

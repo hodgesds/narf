@@ -192,6 +192,9 @@ impl IoctlContext for Cpu {
     fn address_space_identity(&self) -> Option<u64> {
         Some(self.space.identity())
     }
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        self.space.next_mapped(start, end)
+    }
     fn remote_mm(&self) -> Option<Arc<dyn narf_filesystem::RemoteMm>> {
         self.remote.lock().clone()
     }

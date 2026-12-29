@@ -1630,7 +1630,7 @@ impl<A: BootAllocator> GuCScheduler<A> {
         };
         let tail = image.read32(REGS + 7 * 4);
         let completion = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
-        if let Some(batch) = &resident {
+        if let Some(batch) = &mut resident {
             if let Err(error) = batch.reserve(&completion) {
                 if let Some(group) = parallel {
                     group.free(&mut r.allocator);
