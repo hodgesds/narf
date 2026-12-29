@@ -39,7 +39,7 @@
 use crate::{DrmFence, FileOps, FsError, FsFuture, InstallFdError, IoctlContext};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{tcb_vec_snapshot_pre_reserved, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 /// A new dma-buf inode: `dma_buf_getfile` makes one
@@ -256,25 +256,6 @@ impl Drop for DmaResvRetired {
 // invalidates its observation that all mapped reservations are clear.
 static KERNEL_FENCE_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// [`narf_lib::sync::vec_snapshot_pre_reserved`] for a `TcbVec`
-/// registry: the snapshot buffer is reserved with the lock released,
-/// so the locked section only clones elements and never allocates.
-fn tcb_snapshot_pre_reserved<T: Clone>(lock: &IrqSafeSpinLock<TcbVec<T>>) -> Vec<T> {
-    loop {
-        let len = lock.lock().len();
-        let mut out = Vec::new();
-        if out.try_reserve_exact(len).is_err() {
-            return lock.lock().iter().cloned().collect();
-        }
-        let guard = lock.lock();
-        if guard.len() > out.capacity() {
-            continue;
-        }
-        out.extend(guard.iter().cloned());
-        return out;
-    }
-}
-
 /// [`narf_lib::sync::vec_reserve_outside_lock`] for a `TcbVec`
 /// registry: replacement arena storage is allocated with no lock
 /// held, then the live elements move into it under the lock.
@@ -343,7 +324,7 @@ impl DmaResv {
     pub fn snapshot(&self) -> DmaResvSnapshot<'_> {
         // Snapshot storage is reserved with the reservation lock
         // released; the locked section only clones entries.
-        let entries = tcb_snapshot_pre_reserved(&self.fences);
+        let entries = tcb_vec_snapshot_pre_reserved(&self.fences);
         let generation = self.generation.load(core::sync::atomic::Ordering::Acquire);
         DmaResvSnapshot {
             owner: self,
@@ -438,7 +419,7 @@ impl DmaResv {
     }
     /// Linux dma_resv_get_fences: no foreign callback under the lock.
     pub fn fences(&self, usage: DmaResvUsage) -> Vec<Arc<dyn DrmFence>> {
-        let candidates: Vec<_> = tcb_snapshot_pre_reserved(&self.fences)
+        let candidates: Vec<_> = tcb_vec_snapshot_pre_reserved(&self.fences)
             .into_iter()
             .filter(|entry| entry.usage <= usage)
             .map(|entry| entry.fence.fence.clone())
@@ -694,10 +675,11 @@ impl DmaBufObject {
     /// not told. The callbacks run after the attachment list lock is
     /// released. Returns how many importers were notified.
     pub fn invalidate_mappings(&self) -> usize {
-        let importers: Vec<Arc<dyn DmaBufAttachOps>> = tcb_snapshot_pre_reserved(&self.importers)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let importers: Vec<Arc<dyn DmaBufAttachOps>> =
+            tcb_vec_snapshot_pre_reserved(&self.importers)
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
         for importer in &importers {
             importer.invalidate_mappings();
         }

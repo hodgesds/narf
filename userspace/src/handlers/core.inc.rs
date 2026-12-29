@@ -862,7 +862,8 @@ pub(crate) fn parked_wait_site(task: u64) -> Option<alloc::string::String> {
         return None;
     }
     let text = location_text(site)?;
-    Some(match PARKED_WAITER.lock().get(&task).copied() {
+    let waiter = PARKED_WAITER.lock().get(&task).copied();
+    Some(match waiter {
         Some(w) if w != 0 => alloc::format!("{text} waiter {w}"),
         _ => text,
     })
@@ -1753,6 +1754,7 @@ pub fn init_per_task_state() {
     crate::ping_group::install();
     // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
     crate::conntrack_sysctl::install();
+    crate::tcp_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
     narf_filesystem::procfs::register_proc("narf/tasks", Arc::new(NarfTasksFile));

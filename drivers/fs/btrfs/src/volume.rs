@@ -26,7 +26,7 @@ use narf_block::{BlockDevice, BlockError};
 use narf_filesystem::FsError;
 use narf_lib::id::DomainId;
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use alloc::string::String;
 
@@ -458,8 +458,8 @@ impl NodeCache {
 }
 
 /// Every mounted filesystem's node cache, for the shrinker.
-static NODE_CACHES: IrqSafeSpinLock<Vec<Weak<IrqSafeSpinLock<NodeCache>>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static NODE_CACHES: SharedRegistryLock<Vec<Weak<IrqSafeSpinLock<NodeCache>>>> =
+    SharedRegistryLock::new(Vec::new());
 
 static NODE_SHRINKER_REGISTERED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -4813,7 +4813,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         volume
             .view_read_only
             .store(self.view_read_only(), core::sync::atomic::Ordering::Release);
-        *volume.mount_options.lock() = self.mount_options.lock().clone();
+        let options = self.mount_options.lock().clone();
+        *volume.mount_options.lock() = options;
         volume
     }
 
@@ -7018,11 +7019,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         chunk: &[u8],
     ) -> Result<(), FsError> {
         let length = format::le64(chunk, 0)?;
-        let _swapping = self.io_ranges.begin_write(logical, length).await;
-        self.state
-            .lock()
-            .chunk_map
-            .replace_chunk_item(logical, chunk)?;
+        {
+            let _swapping = self.io_ranges.begin_write(logical, length).await;
+            self.state
+                .lock()
+                .chunk_map
+                .replace_chunk_item(logical, chunk)?;
+        }
+        // It waits for readers of a file that it removes, who read the volume.
         crate::sysfs::sync_allocation(self);
         Ok(())
     }

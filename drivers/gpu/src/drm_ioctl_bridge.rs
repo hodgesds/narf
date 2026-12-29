@@ -404,33 +404,40 @@ impl Drop for VirtGpuResource {
             drop(backing);
             return;
         }
-        // Linux `virtio_gpu_cmd_unref_resource` only queues UNREF; the backing
-        // is freed from the response callback (`virtio_gpu_cmd_unref_cb` →
-        // `virtio_gpu_cleanup_object`), so the final drop never waits for the
-        // device. Waiting here took the GPU request gate from whatever context
-        // dropped the last reference — an RCU reclaim, a file close, a cursor
-        // flush that already held that gate. The round-trip runs in its own
-        // stackful task instead, which can yield while the gate is busy; the
-        // backing travels with it and is released only on the host's ack.
-        let resource_id = self.resource_id;
-        // Declared DRIVER_2 (#4011 S4). Escaping BO handling: the
-        // backing travels with the task and is dropped only on
-        // the host's ack; on failure it is leaked (forgotten),
-        // never recycled while the host may DMA through it.
-        let _ = narf_scheduler::spawn_stackful_in_domain(
-            async move {
-                if host_unref(resource_id) {
-                    drop(backing);
-                } else {
-                    // The host may still DMA through its resource backing. Leaking
-                    // is bounded to the failed object and is safer than recycling
-                    // pages.
-                    core::mem::forget(backing);
-                }
-            },
-            narf_lib::id::DomainId::DRIVER_2,
-        );
+        release_with_host(self.resource_id, backing);
     }
+}
+
+/// Give `backing` back once the host has let go of `resource_id`: for the last
+/// reference to a resource, and for one whose creation failed. The host may
+/// have run a create that timed out, or attached the pages before a later step
+/// was refused.
+fn release_with_host(resource_id: u32, backing: ResourceBacking) {
+    // Linux `virtio_gpu_cmd_unref_resource` only queues UNREF; the backing
+    // is freed from the response callback (`virtio_gpu_cmd_unref_cb` →
+    // `virtio_gpu_cleanup_object`), so the final drop never waits for the
+    // device. Waiting here took the GPU request gate from whatever context
+    // dropped the last reference — an RCU reclaim, a file close, a cursor
+    // flush that already held that gate. The round-trip runs in its own
+    // stackful task instead, which can yield while the gate is busy; the
+    // backing travels with it and is released only on the host's ack.
+    // Declared DRIVER_2 (#4011 S4). Escaping BO handling: the
+    // backing travels with the task and is dropped only on
+    // the host's ack; on failure it is leaked (forgotten),
+    // never recycled while the host may DMA through it.
+    let _ = narf_scheduler::spawn_stackful_in_domain(
+        async move {
+            if host_unref(resource_id) {
+                drop(backing);
+            } else {
+                // The host may still DMA through its resource backing. Leaking
+                // is bounded to the failed object and is safer than recycling
+                // pages.
+                core::mem::forget(backing);
+            }
+        },
+        narf_lib::id::DomainId::DRIVER_2,
+    );
 }
 
 /// Send `RESOURCE_UNREF` for the host's final reference; `true` when the
@@ -438,7 +445,9 @@ impl Drop for VirtGpuResource {
 /// Indirected so a kernel test can observe *when* it runs.
 fn host_unref(resource_id: u32) -> bool {
     #[cfg(feature = "kernel-test")]
-    if let Some(hook) = *TEST_HOST_UNREF.lock() {
+    let hook = *TEST_HOST_UNREF.lock();
+    #[cfg(feature = "kernel-test")]
+    if let Some(hook) = hook {
         return hook(resource_id);
     }
     narf_drivers_virtio::gpu_pci::probed_device()
@@ -1052,7 +1061,7 @@ fn handle_resource_create_blob(arg: usize, state: &VirtGpuRenderState) -> Result
             let size = req.size as usize;
             let backing = alloc_guest_backing(dev.dma_device(), size)?;
             let entries = backing.entries();
-            dev.create_blob_resource(
+            let created = dev.create_blob_resource(
                 state.ctx_id,
                 resource_id,
                 req.blob_mem,
@@ -1060,8 +1069,11 @@ fn handle_resource_create_blob(arg: usize, state: &VirtGpuRenderState) -> Result
                 req.blob_id,
                 req.size,
                 &entries,
-            )
-            .map_err(|_| invalid_at(line!()))?;
+            );
+            if created.is_err() {
+                release_with_host(resource_id, ResourceBacking::Guest(backing));
+                return Err(invalid_at(line!()));
+            }
             state.insert_guest_blob(
                 handle,
                 resource_id,
@@ -1392,11 +1404,11 @@ fn register_card_virtgpu_resource(
     if handle != old_handle {
         state.rename_handle(old_handle, handle)?;
     }
-    if let Err(_error) =
+    let registered =
         mode_state
             .lock()
-            .register_virtgpu_import(open_id, handle, Arc::clone(&resource))
-    {
+            .register_virtgpu_import(open_id, handle, Arc::clone(&resource));
+    if let Err(_error) = registered {
         if let Some((resource, attached)) = state.take(handle) {
             release_virtgpu_resource(state.ctx_id, resource, attached);
         }
@@ -1593,7 +1605,7 @@ fn dispatch_virtgpu_render_inner(
                 .filter(|d| d.virgl_enabled())
                 .ok_or(FsError::NotImplemented)?;
             state.ensure_context(dev)?;
-            dev.create_virgl_resource(
+            let created = dev.create_virgl_resource(
                 state.ctx_id,
                 narf_drivers_virtio::gpu_pci::cmd::ResourceCreate3D {
                     resource_id,
@@ -1609,8 +1621,11 @@ fn dispatch_virtgpu_render_inner(
                     flags: req.flags,
                 },
                 &entries,
-            )
-            .map_err(|_| invalid_at(line!()))?;
+            );
+            if created.is_err() {
+                release_with_host(resource_id, ResourceBacking::Guest(backing));
+                return Err(invalid_at(line!()));
+            }
             let handle = state.allocate_handle();
             state.insert_backing(handle, resource_id, backing);
             req.bo_handle = handle;
@@ -2506,7 +2521,8 @@ fn dispatch_card_for_file_inner(
             if ctx.is_render_client() {
                 return Err(FsError::PermissionDenied);
             }
-            match mode_state.lock().drop_master(open_id) {
+            let dropped = mode_state.lock().drop_master(open_id);
+            match dropped {
                 Ok(()) => Ok(0),
                 Err(_) => Err(invalid_at(line!())), // → EINVAL
             }

@@ -725,7 +725,7 @@ pub fn probe(
     let pio_section_val = unsafe { mmio.read32(PIO_SECTION) };
     let pio_offset = (pio_section_val & 0xFFFF) as u64;
 
-    let driver = Arc::new(MipiHciI3cMaster {
+    let driver = narf_lib::sync::shared_arc(MipiHciI3cMaster {
         mmio,
         pio_offset,
         ibi_wakers: IrqSafeSpinLock::new([const { None }; 128]),

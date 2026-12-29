@@ -29,7 +29,7 @@
 use crate::tcb_map::TcbMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::SharedRegistryLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::arp_cache;
 use crate::iface;
@@ -451,7 +451,22 @@ fn rx_handler_inner(
     };
     rx_handler_with(ingress.as_ref(), iface_name, frame, native, meta, queue)
 }
+/// Where every driver's frame enters the stack. The driver may run in its own
+/// protection domain, but what the stack keeps of the frame (a new connection,
+/// a listener's accept queue, received data, a held GRO segment) is used by
+/// whichever task has the socket, so it is shared memory. The rights stay the
+/// driver's: the frame is in its buffer.
 fn rx_handler_with(
+    ingress: Option<&iface::NetIfaceSnapshot>,
+    iface_name: &str,
+    frame: &mut [u8],
+    native: bool,
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) {
+    with_shared_alloc(|| receive_frame(ingress, iface_name, frame, native, meta, queue));
+}
+fn receive_frame(
     ingress: Option<&iface::NetIfaceSnapshot>,
     iface_name: &str,
     frame: &mut [u8],
@@ -593,9 +608,12 @@ fn rx_handler_with(
 /// (`skb_complete_rx_timestamp`): it continues where
 /// `skb_defer_rx_timestamp` stopped it.
 pub(crate) fn phy_rx_reinject(name: &str, frame: &mut [u8], meta: &crate::RxMeta) {
-    let dev = iface::lookup(name);
-    let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
-    crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
+    // Shared, as in [`rx_handler_with`].
+    with_shared_alloc(|| {
+        let dev = iface::lookup(name);
+        let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
+        crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
+    });
 }
 
 /// The protocol handlers' half of `__netif_receive_skb_core`
@@ -1129,6 +1147,7 @@ fn local_deliver_finish(
                 && crate::pkt_tcp::ipv4_pseudo_checksum(ip.src_ip, ip.dst_ip, payload) != 0
             {
                 rx_csum::TCP_CSUM_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::tcp::snmp::received_corrupt(net_ns_id, payload);
                 return;
             }
             // The arrival device (`inet_iif`) for SO_BINDTODEVICE matching.

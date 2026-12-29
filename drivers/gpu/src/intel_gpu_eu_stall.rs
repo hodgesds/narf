@@ -444,8 +444,8 @@ async fn open_with_gate(
     }
     // Shared header: installed into the caller's fd table.
     let file = narf_filesystem::ioctl_domain::shared_file(File {
-        session,
-        backend,
+        session: crate::domain::owned(session),
+        backend: crate::domain::owned(backend),
         gate,
     });
     let fd = user.install_file(file, false)?;
@@ -465,13 +465,13 @@ impl Drop for PendingOpen {
 }
 
 struct File {
-    session: Arc<Session>,
-    backend: Arc<dyn UserBackend>,
+    session: crate::domain::Owned<Arc<Session>>,
+    backend: crate::domain::Owned<Arc<dyn UserBackend>>,
     gate: Gate,
 }
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("EuStallFile").field(&self.session).finish()
+        f.debug_tuple("EuStallFile").field(&*self.session).finish()
     }
 }
 impl Drop for File {

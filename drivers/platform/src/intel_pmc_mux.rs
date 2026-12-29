@@ -69,7 +69,7 @@ use narf_filesystem::sysfs::Kobject;
 use narf_lib::errno::{
     EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPROBE_DEFER, ERANGE,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::intel_scu_ipc::{self, IntelScuIpcDev};
 
@@ -699,7 +699,7 @@ impl PmcUsb {
 }
 
 /// The bound devices (Linux's driver data).
-static PMC_DEVICES: IrqSafeSpinLock<Vec<Arc<PmcUsb>>> = IrqSafeSpinLock::new(Vec::new());
+static PMC_DEVICES: SharedRegistryLock<Vec<Arc<PmcUsb>>> = SharedRegistryLock::new(Vec::new());
 
 /// The bound PMC mux devices.
 pub fn pmc_usb_devices() -> Vec<Arc<PmcUsb>> {
@@ -741,7 +741,7 @@ fn register_port(
 ) -> Result<PmcUsbPortDevs, i64> {
     let usb2_port = read_u8(fwnode, "usb2-port-number")?;
     let usb3_port = read_u8(fwnode, "usb3-port-number")?;
-    let port = Arc::new(PmcUsbPort {
+    let port = narf_lib::sync::shared_arc(PmcUsbPort {
         num: index,
         ipc: ipc.clone(),
         iom: iom.clone(),
@@ -922,6 +922,8 @@ pub fn pmc_usb_remove(pmc: &Arc<PmcUsb>) {
 struct MmioIom {
     va: u64,
     len: u64,
+    /// Given back with the mux, for one that did not bind.
+    _claim: narf_bus::MmioClaim,
 }
 
 impl IomIo for MmioIom {
@@ -959,15 +961,14 @@ fn probe_iom_acpi() -> Result<PmcUsbIom, i64> {
     }
     // SAFETY: `_CRS` hands the IOM block to this driver; Device attributes
     // keep the status registers uncached.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| ENOMEM)?;
+    let claim =
+        unsafe { narf_bus::claim_mmio(base, len, &path) }.map_err(intel_scu_ipc::claim_errno)?;
     Ok(PmcUsbIom {
         hid: hid.to_string(),
         io: Arc::new(MmioIom {
-            va: mapping.va(),
+            va: claim.region().virt,
             len,
+            _claim: claim,
         }),
         port_status_offset: iom_port_status_regs_offset(regs),
         port_status_size: iom_port_status_regs_size(regs),

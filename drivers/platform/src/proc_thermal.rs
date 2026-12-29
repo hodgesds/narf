@@ -51,7 +51,7 @@ extern crate alloc;
 
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -431,8 +431,8 @@ impl ProcThermal {
 
 // ── Driver-match registration ───────────────────────────────────────
 
-static CONTROLLER: IrqSafeSpinLock<Option<alloc::sync::Arc<ProcThermal>>> =
-    IrqSafeSpinLock::new(None);
+static CONTROLLER: SharedRegistryLock<Option<alloc::sync::Arc<ProcThermal>>> =
+    SharedRegistryLock::new(None);
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -510,7 +510,10 @@ pub fn is_probed() -> bool {
 
 /// Run `f` against the probed DTT function, if any.
 pub fn with_device<R>(f: impl FnOnce(&ProcThermal) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(|a| f(a))
+    // Cloned out: `f` may wait for the device, which nobody may do under the
+    // lock.
+    let a = CONTROLLER.lock().clone();
+    a.map(|a| f(&a))
 }
 
 #[doc(hidden)]

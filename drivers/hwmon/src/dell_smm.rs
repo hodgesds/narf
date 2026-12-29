@@ -102,7 +102,8 @@ pub struct SmmResult {
 pub unsafe fn smm_call(cmd: u32, arg: u32) -> SmmResult {
     #[cfg(any(test, feature = "kernel-test"))]
     {
-        if let Some(mock) = *SMM_MOCK.lock() {
+        let mock = *SMM_MOCK.lock();
+        if let Some(mock) = mock {
             return mock(cmd, arg);
         }
     }
@@ -351,7 +352,6 @@ fn is_dell_platform() -> bool {
 /// containing "Dell" parsed from SMBIOS.
 #[cfg(target_arch = "x86_64")]
 pub fn register_smm_driver() {
-    use alloc::sync::Arc;
     use core::fmt::Write as _;
 
     if !is_dell_platform() {
@@ -371,5 +371,5 @@ pub fn register_smm_driver() {
         description: "Dell SMM fan/temperature",
         bus_loc: "smm",
     });
-    registry::register_device(Arc::new(DellSmm::new()));
+    registry::register_device(narf_lib::sync::shared_arc(DellSmm::new()));
 }

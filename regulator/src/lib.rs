@@ -70,7 +70,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_capabilities::{CapKind, CapType};
 use narf_firmware_fdt as fdt;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 
 /// Why a regulator operation failed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -368,17 +369,21 @@ impl Regulator {
 // phandle or name is refused: replacing a live rail would
 // reset its enable count under its consumers.
 
-static RAILS: IrqSafeSpinLock<Vec<Regulator>> = IrqSafeSpinLock::new(Vec::new());
+static RAILS: SharedRegistryLock<Vec<Regulator>> = SharedRegistryLock::new(Vec::new());
 
 /// Register `provider` as the rail at DT phandle `phandle`
 /// under supply name `name`. `boot_on`/`always_on` rails are
 /// enabled at registration.
+///
+/// Consumers of every domain hold the rail and call through it: `provider` is
+/// shared memory (`narf_lib::sync::shared_arc`).
 pub fn register_provider(
     phandle: u32,
     name: &str,
     provider: Arc<dyn RegulatorProvider>,
     constraints: Constraints,
 ) -> Result<Regulator, RegulatorError> {
+    narf_memory::debug_assert_shared(&*provider);
     constraints.validate()?;
     {
         let rails = RAILS.lock();
@@ -393,6 +398,7 @@ pub fn register_provider(
     if provider_on {
         provider.enable()?;
     }
+    let _shared = SharedAllocScope::enter();
     let rail = Regulator {
         inner: Arc::new(Inner {
             name: String::from(name),
@@ -884,7 +890,7 @@ pub fn register_dt_fixed_regulators(blob: &[u8]) -> usize {
             return;
         }
         let name = name.unwrap_or_else(|| alloc::format!("regulator-{phandle:#x}"));
-        let provider = Arc::new(FixedRegulator::new(lo, boot_on || always_on));
+        let provider = shared_arc(FixedRegulator::new(lo, boot_on || always_on));
         let constraints = Constraints {
             min_uv: lo,
             max_uv: hi,

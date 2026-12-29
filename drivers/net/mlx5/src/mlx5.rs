@@ -28,12 +28,11 @@
 //! later stages — this file stays small and the smokes that prove it
 //! works live next door at `mlx5/tests.rs`.
 
-use core::fmt;
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use alloc::sync::Arc;
+use core::fmt;
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_io::DmaBuffer;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
@@ -830,7 +829,7 @@ impl Mlx5Hca {
                 core::ptr::write_volatile(self.cmdq.cpu_mut_ptr_at::<u8>(i as u64), b);
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Ring the cmd_dbell doorbell with bit 0 set (slot 0).
         self.ring_cmd_doorbell(1);
@@ -846,6 +845,8 @@ impl Mlx5Hca {
         if !done {
             return Err(Mlx5Error::CmdTimeout);
         }
+        // Read the response only after the ownership bit that completes it.
+        dma_rmb();
 
         // Read the completed CQE back out.
         let mut completed = [0u8; CQE_LEN];
@@ -984,7 +985,7 @@ impl Mlx5Hca {
                 core::ptr::write_volatile(self.cmdq.cpu_mut_ptr_at::<u8>(i as u64), b);
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         self.ring_cmd_doorbell(1);
 
         // Poll for completion.
@@ -999,6 +1000,8 @@ impl Mlx5Hca {
         if !done {
             return Err(Mlx5Error::CmdTimeout);
         }
+        // Read the response only after the ownership bit that completes it.
+        dma_rmb();
 
         // Decode CQE status; even on failure we want to surface
         // exactly what FW reported.
@@ -1082,7 +1085,7 @@ impl Mlx5Hca {
                 core::ptr::write_volatile(self.cmdq.cpu_mut_ptr_at::<u8>(i as u64), b);
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         self.ring_cmd_doorbell(1);
 
         let own_phys = slot_phys + CQE_OFF_STATUS_OWN as u64;
@@ -1094,6 +1097,8 @@ impl Mlx5Hca {
         if !done {
             return Err(Mlx5Error::CmdTimeout);
         }
+        // Read the response only after the ownership bit that completes it.
+        dma_rmb();
 
         let mut completed = [0u8; CQE_LEN];
         for (i, b) in completed.iter_mut().enumerate() {
@@ -1356,7 +1361,7 @@ impl Mlx5Hca {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let uar_page = q.params.uar_page;
         q.sq_tail = q.sq_tail.wrapping_add(1);
         let next_idx = (q.sq_tail % sq_capacity) as u16;
@@ -1391,7 +1396,7 @@ impl Mlx5Hca {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         q.rq_tail = q.rq_tail.wrapping_add(1);
         Ok(wqe_idx)
     }
@@ -1980,7 +1985,7 @@ impl Mlx5Hca {
         unsafe {
             core::ptr::copy_nonoverlapping(frame.as_ptr(), slot_va as *mut u8, frame.len());
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let qp_number = dp.qp_number;
         let tx_lkey = dp.tx_lkey;
         // `post_send` takes the QP lock (nested under the datapath

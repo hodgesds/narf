@@ -3090,6 +3090,7 @@ fn smoke_device_pm_hibernation_fanouts() -> TestResult {
     pm::register_device_pm("a", hib_a_suspend, hib_a_resume);
     pm::register_device_pm_hibernation(
         "b",
+        narf_lib::id::DomainId::FRAME,
         hib_b_suspend,
         hib_b_resume,
         HibernationFns {
@@ -3509,7 +3510,8 @@ fn smoke_pci_config_save_restore_round_trip_via_ops() -> TestResult {
         fn resume(&self) -> Result<(), DevicePmError> {
             self.resumes.fetch_add(1, Ordering::SeqCst);
             // Re-apply the saved cfg.
-            if let Some(snap) = *self.saved.lock() {
+            let snap = *self.saved.lock();
+            if let Some(snap) = snap {
                 *self.live.lock() = snap;
             }
             Ok(())

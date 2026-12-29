@@ -43,7 +43,10 @@ fn with_uart(name: &'static str, baud: u32, f: impl FnOnce() -> Check) -> TestRe
         // Already at the wanted rate: the bind programs nothing.
         baud,
         kind: UartFamily::Pl011,
-        virt: Some(regs.as_ptr() as u64),
+        regs: Some(narf_bus::MmioRegion::over_memory(
+            regs.as_ptr() as u64,
+            0x1000,
+        )),
     });
     let r = f();
     for t in transport::transports().iter().filter(|t| t.name() == name) {

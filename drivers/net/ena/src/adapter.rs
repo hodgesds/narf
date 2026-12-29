@@ -27,7 +27,7 @@ use narf_drivers_net_core::publish::{IfName, LinkSample};
 use narf_io::DmaDevice;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::iface::LinkDuplex;
-use narf_scheduler::{responsive_spin_until, sleep_pumps};
+use narf_scheduler::device_lock::{SleepingGuard, SleepingLock};
 use narf_time::Deadline;
 
 use crate::com::{Bars, Com, ComError, Features, Shared};
@@ -72,33 +72,9 @@ const RELEASE: &str = concat!(env!("CARGO_PKG_VERSION"), "-narf");
 /// Text the device may read for the driver's own counters.
 const DEBUG_AREA: usize = 64 << 10;
 
-/// An owner flag taken without a lock, so its holder may wait and call out.
-#[derive(Debug, Default)]
-struct Claim(AtomicBool);
-
-#[derive(Debug)]
-struct Claimed<'a>(&'a Claim);
-
-impl Claim {
-    fn try_take(&self) -> Option<Claimed<'_>> {
-        // Lazily: a `Claimed` dropped here would free the holder's claim.
-        (!self.0.swap(true, Ordering::Acquire)).then(|| Claimed(self))
-    }
-}
-
-impl Drop for Claimed<'_> {
-    fn drop(&mut self) {
-        self.0 .0.store(false, Ordering::Release);
-    }
-}
-
 /// The right to change the device's state. The waits under it run no task
 /// that could want it too.
-#[derive(Debug)]
-pub struct Gate<'a> {
-    _claim: Claimed<'a>,
-    _block: sleep_pumps::NestedBlock,
-}
+pub type Gate<'a> = SleepingGuard<'a, ()>;
 
 /// What this device can do, as it said at its last reset.
 #[derive(Copy, Clone, Debug)]
@@ -267,7 +243,7 @@ pub struct Adapter {
     /// Empty when the queues are polled, as a model's are.
     vectors: Vec<u8>,
 
-    gate: Claim,
+    gate: SleepingLock<()>,
     /// The device answers and is set up (`ENA_FLAG_DEVICE_RUNNING`).
     running: AtomicBool,
     /// The queues are there (`ENA_FLAG_DEV_UP`).
@@ -398,7 +374,7 @@ impl Adapter {
             shape: IrqSafeSpinLock::new(shape),
             queues: (0..queues).map(|_| Queue::new()).collect(),
             vectors: Vec::new(),
-            gate: Claim::default(),
+            gate: SleepingLock::new(()),
             running: AtomicBool::new(true),
             up: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
@@ -621,20 +597,9 @@ impl Adapter {
 
     /// The right to change the device's state, or `Busy`.
     pub fn enter(&self) -> Result<Gate<'_>, ComError> {
-        let mut claim = self.gate.try_take();
-        if claim.is_none() {
-            responsive_spin_until(
-                || {
-                    claim = self.gate.try_take();
-                    claim.is_some()
-                },
-                Deadline::after_ms(CONTROL_WAIT_MS),
-            );
-        }
-        Ok(Gate {
-            _claim: claim.ok_or(ComError::Busy)?,
-            _block: sleep_pumps::block_nested(),
-        })
+        self.gate
+            .lock_until(Deadline::after_ms(CONTROL_WAIT_MS))
+            .ok_or(ComError::Busy)
     }
 
     // ── queues ────────────────────────────────────────────────────────

@@ -63,11 +63,11 @@ use narf_input::hid_device::{
     self, Change, HidDevice, HidIoError, ReportType, HID_MAX_BUFFER_SIZE, HID_MAX_DESCRIPTOR_SIZE,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_bin_attr,
-    kobject_add_uevent_attr, kobject_emit_uevent, Kobject,
+    kobject_add_uevent_attr, kobject_emit_uevent, Kobject, SettleRemovals,
 };
 use crate::uevent::{uevent_value, UeventAction};
 use crate::{
@@ -293,8 +293,8 @@ impl core::fmt::Debug for HidrawNode {
 /// `hidraw_table[HIDRAW_MAX_DEVICES]`. A slot is taken at connect and
 /// freed only once the device is gone *and* its last open has closed
 /// (`drop_ref`), so a minor is never reused under an open fd.
-static TABLE: IrqSafeSpinLock<[Option<Arc<HidrawNode>>; HIDRAW_MAX_DEVICES]> =
-    IrqSafeSpinLock::new([const { None }; HIDRAW_MAX_DEVICES]);
+static TABLE: SharedRegistryLock<[Option<Arc<HidrawNode>>; HIDRAW_MAX_DEVICES]> =
+    SharedRegistryLock::new([const { None }; HIDRAW_MAX_DEVICES]);
 
 impl HidrawNode {
     /// The minor (`/dev/hidraw<minor>`).
@@ -780,7 +780,8 @@ impl FileOps for HidrawFile {
                     .lock()
                     .access_acl
                     .as_ref()
-                    .map(|acl| acl.as_slice().to_vec())
+                    // For the caller, which has its own rights.
+                    .map(|acl| with_shared_alloc(|| acl.as_slice().to_vec()))
                     .ok_or(FsError::NotFound)
             } else {
                 Err(FsError::NotFound)
@@ -808,11 +809,15 @@ impl FileOps for HidrawFile {
     fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let __inner = {
-            let mut out = Vec::new();
-            if self.node.meta.lock().access_acl.is_some() {
-                out.extend_from_slice(ACL_XATTR.as_bytes());
-                out.push(0);
-            }
+            let has_acl = self.node.meta.lock().access_acl.is_some();
+            let out = with_shared_alloc(|| {
+                let mut out = Vec::new();
+                if has_acl {
+                    out.extend_from_slice(ACL_XATTR.as_bytes());
+                    out.push(0);
+                }
+                out
+            });
             Box::pin(async move { Ok(out) })
         };
         crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
@@ -1005,7 +1010,7 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
         node
     };
     let weak = Arc::downgrade(&node);
-    let handle = hid.subscribe(Arc::new(move |data: &[u8]| {
+    let handle = hid.subscribe(shared_arc(move |data: &[u8]| {
         if let Some(node) = weak.upgrade() {
             node.report_event(data);
         }
@@ -1146,6 +1151,7 @@ fn remove_sysfs(entry: &Published) {
 
 /// `hid_add_device` + `hidraw_connect`, as the publisher sees them.
 fn publish(hid: &Arc<HidDevice>) {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     // A device the registry dropped without a `Removed` (its test-only
     // reset) would otherwise hold its minor forever.
@@ -1186,6 +1192,7 @@ fn publish(hid: &Arc<HidDevice>) {
 
 /// `hidraw_disconnect` + `hid_destroy_device`.
 fn unpublish(hid: &Arc<HidDevice>) {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     let entry = {
         let mut published = PUBLISHED.lock();
@@ -1230,6 +1237,7 @@ pub fn populate_hidraw_class() {
 /// fixtures that rebuild sysfs or the HID registry start clean.
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     let entries = core::mem::take(&mut *PUBLISHED.lock());
     for entry in &entries {

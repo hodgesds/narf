@@ -206,10 +206,11 @@ pub(crate) fn resolve_module_gated(name: &str, confinement: bool) -> Result<Doma
 /// pages by domain yet.
 #[derive(Debug)]
 pub struct DomainScope {
-    /// The domain this CPU was in before `enter`. Restored by `exit` rather
-    /// than reset to FRAME, because scopes nest: a BPF program invoked from
-    /// inside a module's `init()` opens a second one.
-    prev_domain: u8,
+    /// The domain this CPU was in before `enter`, and its open
+    /// shared-allocation windows. Restored by `exit` rather than reset to
+    /// FRAME, because scopes nest: a BPF program invoked from inside a
+    /// module's `init()` opens a second one.
+    prev_domain: narf_arch::AllocRouting,
     #[cfg(target_arch = "x86_64")]
     saved: narf_arch::x86_64::pks::SavedPkrs,
     /// `None` when MTE is absent, so `exit` does not write `SCTLR_EL1` back on

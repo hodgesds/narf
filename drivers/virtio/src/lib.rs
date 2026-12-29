@@ -35,7 +35,6 @@ pub mod packed;
 pub mod pci;
 pub mod pmem_pci;
 pub mod queue;
-pub(crate) mod req_gate;
 pub mod rng_pci;
 pub mod scsi_config;
 pub mod scsi_pci;
@@ -148,6 +147,13 @@ pub fn register_initcalls() {
         spawn_input_pump_task();
         InitResult::Ok
     });
+    narf_init::register(Stage::Late, "virtio-iommu-event-pump", || {
+        if !iommu_pci::is_probed() {
+            return InitResult::NotPresent;
+        }
+        iommu_pci::spawn_event_pump();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Late, "virtio-mem-config-pump", || {
         if !mem_pci::is_probed() {
             return InitResult::NotPresent;
@@ -215,7 +221,7 @@ fn spawn_input_pump_task() {
 }
 
 use alloc::boxed::Box;
-use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_bus::{BusDevice, BusKind};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
@@ -232,6 +238,9 @@ pub struct VirtioMmioDevice {
     device_id: u32,
     vendor_id: u32,
     version: u32,
+    /// The window is this transport's until it drops. `None` for registers
+    /// that [`Self::probe_raw`] was handed.
+    _window: Option<narf_bus::MmioClaim>,
 }
 
 impl VirtioMmioDevice {
@@ -286,13 +295,13 @@ impl VirtioMmioDevice {
         // own description of the device, and we own it while mapped.
         // `ioremap` handles the sub-page length (a virtio-mmio window is 0x200
         // bytes) and `va()` gives back the window's first byte.
-        let mapping = unsafe {
-            narf_memory::ioremap::ioremap(base.raw(), len, narf_memory::ioremap::MmioAttrs::Device)
-        }
-        .map_err(|_| ProbeError::MapFailed)?;
-        // SAFETY: `va()` is a live register window, which is exactly
+        let window = unsafe { narf_bus::claim_mmio(base.raw(), len, "virtio-mmio") }
+            .map_err(|_| ProbeError::MapFailed)?;
+        // SAFETY: the claim is a live register window, which is exactly
         // probe_raw's requirement.
-        unsafe { Self::probe_raw(mapping.va()) }
+        let mut device = unsafe { Self::probe_raw(window.region().virt) }?;
+        device._window = Some(window);
+        Ok(device)
     }
 
     /// Probe a virtio-mmio transport at a raw physical/identity-mapped base.
@@ -340,6 +349,7 @@ impl VirtioMmioDevice {
                 device_id,
                 vendor_id,
                 version,
+                _window: None,
             })
         }
     }
@@ -359,29 +369,24 @@ impl VirtioMmioDevice {
         self.regs
     }
 
+    /// Read a transport register, ordered before every later load (the
+    /// used index after `InterruptStatus`, Linux `readl`).
     #[inline]
     pub fn read_u32(&self, offset: u64) -> u32 {
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: `self.regs` was validated by `probe_raw` to be a live mapped
         // virtio-mmio window; callers pass a 4-byte-aligned register `offset`
-        // within that window, so this volatile read targets valid MMIO.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let val = unsafe { core::ptr::read_volatile((self.regs + offset) as *const u32) };
-        compiler_fence(Ordering::SeqCst);
-        val
+        // within that window, so this read targets valid MMIO.
+        unsafe { narf_arch::mmio::read32(self.regs + offset) }
     }
 
+    /// Write a transport register, ordered after every earlier store (the
+    /// ring entries before `QueueNotify`, Linux `writel`).
     #[inline]
     pub fn write_u32(&self, offset: u64, val: u32) {
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: `self.regs` was validated by `probe_raw` to be a live mapped
         // virtio-mmio window; callers pass a 4-byte-aligned register `offset`
-        // within that window, so this volatile write targets valid MMIO.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            core::ptr::write_volatile((self.regs + offset) as *mut u32, val);
-        }
-        compiler_fence(Ordering::SeqCst);
+        // within that window, so this write targets valid MMIO.
+        unsafe { narf_arch::mmio::write32(self.regs + offset, val) }
     }
 
     /// The full 64-bit device-feature bitmap (VirtIO 1.2 §4.2.2):
@@ -487,19 +492,25 @@ impl VirtioMmioDevice {
     pub fn setup_queue(&self, idx: u32, layout: &crate::queue::VirtqueueLayout) -> bool {
         self.write_u32(Self::REG_QUEUE_SEL, idx);
         let max = self.read_u32(Self::REG_QUEUE_NUM_MAX);
-        if max == 0 || u32::from(layout.capacity) > max {
+        if max == 0 || u32::from(layout.capacity()) > max {
             return false;
         }
-        self.write_u32(Self::REG_QUEUE_NUM, u32::from(layout.capacity));
-        self.write_u32(Self::REG_QUEUE_DESC_LOW, layout.desc_table as u32);
-        self.write_u32(Self::REG_QUEUE_DESC_HIGH, (layout.desc_table >> 32) as u32);
-        self.write_u32(Self::REG_QUEUE_DRIVER_LOW, layout.avail_ring as u32);
+        self.write_u32(Self::REG_QUEUE_NUM, u32::from(layout.capacity()));
+        self.write_u32(Self::REG_QUEUE_DESC_LOW, layout.desc_table().raw() as u32);
+        self.write_u32(
+            Self::REG_QUEUE_DESC_HIGH,
+            (layout.desc_table().raw() >> 32) as u32,
+        );
+        self.write_u32(Self::REG_QUEUE_DRIVER_LOW, layout.avail_ring().raw() as u32);
         self.write_u32(
             Self::REG_QUEUE_DRIVER_HIGH,
-            (layout.avail_ring >> 32) as u32,
+            (layout.avail_ring().raw() >> 32) as u32,
         );
-        self.write_u32(Self::REG_QUEUE_DEVICE_LOW, layout.used_ring as u32);
-        self.write_u32(Self::REG_QUEUE_DEVICE_HIGH, (layout.used_ring >> 32) as u32);
+        self.write_u32(Self::REG_QUEUE_DEVICE_LOW, layout.used_ring().raw() as u32);
+        self.write_u32(
+            Self::REG_QUEUE_DEVICE_HIGH,
+            (layout.used_ring().raw() >> 32) as u32,
+        );
         self.write_u32(Self::REG_QUEUE_READY, 1);
         true
     }
@@ -550,9 +561,10 @@ impl VirtioMmioDevice {
     }
 
     /// Program legacy queue `idx`: QueueSel, QueueNumMax check,
-    /// QueueNum, QueueAlign, QueuePFN from the queue memory address
-    /// (`addr` must satisfy [`crate::mmio_legacy::queue_pfn`]).
-    pub fn setup_queue_legacy(&self, idx: u32, num: u32, addr: u64) -> bool {
+    /// QueueNum, QueueAlign, QueuePFN from the device address of `ring`,
+    /// which must hold the whole legacy layout and satisfy
+    /// [`crate::mmio_legacy::queue_pfn`].
+    pub fn setup_queue_legacy(&self, idx: u32, num: u32, ring: &narf_io::DmaBuffer) -> bool {
         if !self.is_legacy() {
             return false;
         }
@@ -563,7 +575,12 @@ impl VirtioMmioDevice {
         }
         let align = self.read_u32(crate::mmio_legacy::REG_QUEUE_ALIGN as u64);
         let align = if align == 0 { 4096 } else { align };
-        let Some(q) = crate::mmio_legacy::queue_pfn(addr, 4096, align) else {
+        if crate::mmio_legacy::ring_layout(num, align)
+            .is_none_or(|layout| layout.total_bytes > ring.len())
+        {
+            return false;
+        }
+        let Some(q) = crate::mmio_legacy::queue_pfn(ring.dma_addr().raw(), 4096, align) else {
             return false;
         };
         self.write_u32(Self::REG_QUEUE_NUM, num);
@@ -692,7 +709,7 @@ impl Driver for VirtioSkeletonDriver {
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Virtio device IDs (VirtIO 1.2 §5).
 pub const VIRTIO_ID_NET: u32 = 1;
@@ -757,7 +774,7 @@ pub struct MmioBound {
     pub config: [u8; 16],
 }
 
-static MMIO_BOUND: IrqSafeSpinLock<Vec<MmioBound>> = IrqSafeSpinLock::new(Vec::new());
+static MMIO_BOUND: SharedRegistryLock<Vec<MmioBound>> = SharedRegistryLock::new(Vec::new());
 
 /// Every bound virtio-mmio device.
 pub fn mmio_bound() -> Vec<MmioBound> {
@@ -822,7 +839,8 @@ pub struct VirtioLeafDriver {
     pub probe: fn(&str) -> i32,
 }
 
-static LEAF_DRIVERS: IrqSafeSpinLock<Vec<VirtioLeafDriver>> = IrqSafeSpinLock::new(Vec::new());
+static LEAF_DRIVERS: SharedRegistryLock<Vec<VirtioLeafDriver>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register a leaf driver; probes already-bound devices of its
 /// class. Returns how many devices probed successfully.
@@ -898,24 +916,31 @@ pub fn mmio_class_queues(device_id: u32) -> u32 {
 
 /// Set up the class queues on a bound mmio device (modern layout
 /// or legacy PFN form) and notify each once so the device sees
-/// the rings. `ring_addrs` supplies one DMA address per queue.
+/// the rings. `rings` supplies one zeroed buffer per queue, allocated for
+/// this device; the caller keeps them until the device is reset.
+///
+/// A queue takes as many entries as its buffer holds, up to 256, and
+/// never more than `QueueNumMax`.
 pub fn mmio_setup_class_queues(
     dev: &VirtioMmioDevice,
-    ring_addrs: &[u64],
+    rings: &[narf_io::DmaBuffer],
 ) -> Result<u32, ProbeError> {
     let queues = mmio_class_queues(dev.device_id());
-    if (ring_addrs.len() as u32) < queues {
+    if (rings.len() as u32) < queues {
         return Err(ProbeError::UnsupportedVersion);
     }
-    for idx in 0..queues {
-        let ok = if dev.is_legacy() {
-            dev.setup_queue_legacy(idx, 256, ring_addrs[idx as usize])
-        } else {
-            match crate::queue::VirtqueueLayout::new(256, ring_addrs[idx as usize]) {
-                Some(layout) => dev.setup_queue(idx, &layout),
-                None => false,
+    for (idx, ring) in (0..queues).zip(rings) {
+        dev.write_u32(VirtioMmioDevice::REG_QUEUE_SEL, idx);
+        let max = dev.read_u32(VirtioMmioDevice::REG_QUEUE_NUM_MAX).min(256);
+        let sizes = (0..=8u32).rev().map(|shift| 1u32 << shift);
+        let ok = sizes.filter(|num| *num <= max).any(|num| {
+            if dev.is_legacy() {
+                dev.setup_queue_legacy(idx, num, ring)
+            } else {
+                crate::queue::VirtqueueLayout::new(num as u16, ring)
+                    .is_some_and(|layout| dev.setup_queue(idx, &layout))
             }
-        };
+        });
         if !ok {
             return Err(ProbeError::UnsupportedVersion);
         }
@@ -924,7 +949,8 @@ pub fn mmio_setup_class_queues(
     Ok(queues)
 }
 
-static MODULE_LEAF_PROBES: IrqSafeSpinLock<Vec<(u32, usize)>> = IrqSafeSpinLock::new(Vec::new());
+static MODULE_LEAF_PROBES: SharedRegistryLock<Vec<(u32, usize)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register a module leaf driver probe (`extern "C" fn(name_ptr,
 /// name_len) -> i32`) for a virtio device_id; probes bound

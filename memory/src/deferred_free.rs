@@ -393,6 +393,22 @@ pub fn drain_if_pending_at_least(threshold: usize) {
     }
 }
 
+/// Complete every deferred free, those included that another CPU's pump has
+/// taken out of the queue but not finished. For tests that compare a count
+/// from before their own free with one from after it.
+#[doc(hidden)]
+pub(crate) fn drain_all_for_test() {
+    for _ in 0..100_000_000u32 {
+        drain();
+        if pending() == 0 && !DRAINING.load(Ordering::Acquire) {
+            return;
+        }
+        // The other CPU may wait for this one's answer to a TLB flush.
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+}
+
 // ── In-kernel smoke ───────────────────────────────────────────────────
 
 use narf_kernel_test::{kernel_test_in, TestResult};

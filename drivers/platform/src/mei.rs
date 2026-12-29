@@ -165,13 +165,13 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 // ── PCI device IDs ──────────────────────────────────────────────────
 //
@@ -1437,7 +1437,7 @@ impl MeiDmaBuffer {
         if offset % 4 != 0 || !self.range_ok(offset, 4) {
             return false;
         }
-        compiler_fence(Ordering::SeqCst);
+        narf_arch::barrier::dma_wmb();
         // SAFETY: in bounds and aligned.
         unsafe {
             core::ptr::write_volatile(
@@ -1445,7 +1445,7 @@ impl MeiDmaBuffer {
                 value.to_le(),
             )
         };
-        compiler_fence(Ordering::SeqCst);
+        narf_arch::barrier::dma_wmb();
         true
     }
 
@@ -1678,7 +1678,6 @@ impl<R: HeciRegs> MeiDevice<R> {
         self.regs.write32(REG_H_CSR, hcsr);
         // Linux reads H_CSR straight back to flush the posted write.
         let _ = self.regs.read32(REG_H_CSR);
-        compiler_fence(Ordering::SeqCst);
 
         // Firmware answers a host reset by re-asserting ME_RDY.
         let ready = narf_scheduler::responsive_spin_until(
@@ -1699,7 +1698,6 @@ impl<R: HeciRegs> MeiDevice<R> {
         let mut hcsr = self.regs.read32(REG_H_CSR);
         hcsr |= H_IG | H_RDY;
         self.regs.write32(REG_H_CSR, hcsr);
-        compiler_fence(Ordering::SeqCst);
         Ok(())
     }
 
@@ -1777,7 +1775,6 @@ impl<R: HeciRegs> MeiDevice<R> {
         // host rings H_IG.
         let hcsr = self.regs.read32(REG_H_CSR);
         self.regs.write32(REG_H_CSR, hcsr | H_IG);
-        compiler_fence(Ordering::SeqCst);
         Ok(hdr)
     }
 
@@ -1968,10 +1965,8 @@ impl<R: HeciRegs> MeiDevice<R> {
             word[..chunk.len()].copy_from_slice(chunk);
             self.regs.write32(REG_H_CB_WW, u32::from_le_bytes(word));
         }
-        compiler_fence(Ordering::SeqCst);
         let hcsr = self.regs.read32(REG_H_CSR);
         self.regs.write32(REG_H_CSR, hcsr | H_IG);
-        compiler_fence(Ordering::SeqCst);
     }
 
     /// `mei_me_hbuf_write`: room check, packet, doorbell, then
@@ -1987,9 +1982,7 @@ impl<R: HeciRegs> MeiDevice<R> {
             word[..chunk.len()].copy_from_slice(chunk);
             self.regs.write32(REG_H_CB_WW, u32::from_le_bytes(word));
         }
-        compiler_fence(Ordering::SeqCst);
         self.set_hig();
-        compiler_fence(Ordering::SeqCst);
         if !self.me_ready() {
             return Err(errno::EIO);
         }
@@ -2895,7 +2888,6 @@ impl<R: HeciRegs> MeiDevice<R> {
         }
         self.regs
             .write32(REG_H_CSR, (hcsr | H_CSR_IE_MASK) & !H_CSR_IS_MASK);
-        compiler_fence(Ordering::SeqCst);
         self.irq_routed.store(true, Ordering::Release);
     }
 
@@ -3172,12 +3164,10 @@ impl<R: HeciRegs> MeiDevice<R> {
         hcsr &= !H_CSR_IE_MASK;
         self.regs.write32(REG_H_CSR, hcsr);
         let _ = self.regs.read32(REG_H_CSR);
-        compiler_fence(Ordering::SeqCst);
         // mei_me_hw_reset_release
         let hcsr = self.regs.read32(REG_H_CSR);
         self.regs
             .write32(REG_H_CSR, ((hcsr | H_IG) & !H_RST) & !H_CSR_IS_MASK);
-        compiler_fence(Ordering::SeqCst);
     }
 
     /// `HOST_STOP_REQ_CMD` — tell firmware the host is going away.
@@ -3224,7 +3214,7 @@ fn read_cfg32(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, offset: u16) -
 
 // ── Driver-match registration ───────────────────────────────────────
 
-static CONTROLLER: IrqSafeSpinLock<Option<Arc<MeiDevice>>> = IrqSafeSpinLock::new(None);
+static CONTROLLER: SharedRegistryLock<Option<Arc<MeiDevice>>> = SharedRegistryLock::new(None);
 /// The MSI vector the HECI interrupt arrives on; 0 until one is routed.
 static IRQ_VECTOR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 

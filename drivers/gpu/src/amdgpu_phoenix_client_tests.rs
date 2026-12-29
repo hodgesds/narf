@@ -98,7 +98,7 @@ fn fixture() -> (Arc<Backend>, DmaBuffer) {
         }
     }
     let map = MmioRegion {
-        phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),
+        phys: bar.phys_addr(),
         virt: bar.cpu_mut_ptr_at::<u8>(0) as u64,
         len: 4096,
         kind: narf_bus::BarKind::Mmio64 {

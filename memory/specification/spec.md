@@ -40,6 +40,30 @@ rollback and TLB shootdowns run with the cache lock released. Failure releases
 the pending claim only after installed leaves are removed; uncertain rollback
 retains the claim and virtual range. ARM rollback and teardown clear actual
 PTEs before releasing their claims, as on x86_64.
+
+A driver maps a range that firmware or a device named only through a claim of
+`ioremap_cap`, which says what the range is: `claim_device_window` refuses all
+known System RAM; `claim_firmware_window` takes memory the firmware kept back,
+ACPI RAM included, and refuses the kernel image, memory donated to the
+allocator and hotplugged memory; `claim_ram_window` is for RAM the caller owns
+and maps write-back only. `ioremap_window` maps a claim.
+
+`iomem` says whose a range is (Linux `iomem_resource`). `reserve(phys, len,
+holder) -> Result<Reservation, ReserveError>` gives a range to one holder, and
+`ReserveError::Busy` names the one that has part of it already. The range is free
+when the `Reservation` drops. `note_bar` and `forget_bars` are for the bus, and
+`note_fixed` for windows the kernel runs on, such as an interrupt controller:
+neither can be reserved by a driver. The rows are in the TCB arena, and the table
+grows with its lock released. `snapshot` is what `/proc/iomem` prints.
+
+`ioport` is the same for I/O ports (Linux `ioport_resource`), in a table of its
+own that `/proc/ioports` prints. `reserve_muxed(port, len, holder)` is async: it
+waits for other muxed reservations of the range, and for no others. The kernel
+holds the ports that every PC has (`note_standard`, the list of
+`standard_io_resources`), PCI configuration mechanism 1, and the blocks that the
+FADT describes, so no driver gets the interrupt controllers, the timer or the
+ACPI registers.
+
 The x86_64 ioremap window reserves 32 GiB so large resizable PCI BARs fit;
 the following 2 GiB remains the frame-backed valloc heap. Aligned 2 MiB
 non-RAM spans use large leaves, while unaligned spans and any span intersecting
@@ -2493,6 +2517,17 @@ pub fn slab::domain::owner(ptr: NonNull<u8>) -> Option<(DomainId, usize)>;
 pub fn alloc_shared(layout: Layout) -> *mut u8;
 pub unsafe fn dealloc_shared(ptr: *mut u8, layout: Layout);
 pub struct SharedAlloc; // impl Allocator
+/// Whether every admitted scope reaches the allocation `object` starts,
+/// and the check of a publish seam: a registry whose rows code of any
+/// domain reads calls the second for what it takes in, so a publisher
+/// that built the object in its own domain's memory stops at its own call.
+/// For a value of no size they look at the header of its `Arc`.
+pub fn is_shared<T: ?Sized>(object: &T) -> bool;
+pub fn debug_assert_shared<T: ?Sized>(object: &T);
+/// Closes the open `with_shared_alloc` windows of the task while it lives:
+/// key material allocated on a path that a layer with shared objects calls
+/// into stays behind its domain's key.
+pub struct OwnAllocScope;
 /// Hard per-domain cap on live usage and footprint (0 = unlimited) and
 /// soft reclaim watermark (0 = disabled; must not exceed a nonzero
 /// limit). Root-writable via `/sys/kernel/mm/domain_slab/domain<N>/`
@@ -2532,6 +2567,13 @@ pub struct DomainSavedState {
 impl DomainSavedState {
     pub fn current_domain(&self) -> DomainId;
     pub fn is_active(&self) -> bool;
+    /// The kernel's own rights, whatever scope the caller runs in: what a
+    /// task starts with.
+    pub fn neutral() -> Self;
+    /// With the caller's kernel stack reachable (PKS: its key admitted).
+    pub fn on_this_stack(self) -> Self;
+    /// Whether restoring either gives the CPU the same rights.
+    pub fn same_rights(&self, other: &Self) -> bool;
 }
 pub fn save_domain_state() -> DomainSavedState;
 pub fn restore_domain_state(s: &DomainSavedState);
@@ -3245,21 +3287,35 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `slab::try_alloc_atomic` / `try_alloc_shared_atomic`,
   `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.
   Atomic guarantees: no sleeping, reclaim, compaction, writeback,
-  deferred-drain waits, shootdown waits, or lock acquisition that can
-  spin without a bound on a holder the caller interrupted — per-CPU
-  magazines, central/domain lists and the buddy under bounded
-  try-locks, and pre-grown reserves, all bounded work. A shared class
+  deferred-drain waits, shootdown waits, or lock acquisition that
+  spins on a holder the caller interrupted — per-CPU magazines,
+  central/domain lists and the buddy, and pre-grown reserves, all
+  bounded work. The locks on that path (a zone's, a size class's, a
+  domain class's and those of the large reserves) are
+  `alloc_lock::AllocLock`s. An atomic caller waits for one that another
+  CPU holds, however long that CPU is kept from running, as Linux
+  `rmqueue_buddy` and `get_from_partial_node` do: an allocation fails for
+  want of memory, not because a lock was taken. The wait ends, since
+  a holder has IRQs masked, takes no other of these locks but a zone's
+  after a lower one's, allocates nothing and waits for no CPU. Each CPU
+  counts the `AllocLock`s that it has or is about to take, so that
+  `lock_atomic` never waits for its own CPU: on top of a holder (an NMI,
+  an exception) it takes only a lock that is free, and a panicking CPU,
+  whose peers may be stopped, looks 4096 times. A shared class
   whose central list is empty takes one page from the buddy, and a
   shared large request whose reserve is empty one block (Linux
   `GFP_ATOMIC`), so a lock holder is served before the first
-  maintenance drain too. Reserves (sleepable allocations may not draw
+  maintenance drain too. Pages come from the caller's own node first, then
+  from the others, nearest first. A failed heap allocation that is reported
+  names its CPU, mode, held spinlocks and domain (Linux `warn_alloc`), and
+  why the last page allocation of the kernel failed. Reserves (sleepable allocations may not draw
   them; maintenance drain refills in sleepable context): one page per
   `(domain, class)` plus one pre-mapped large block per order 1..=3
   per own-slab domain (charged to that domain, carved/popped under
   owner rights; its pages must be mapped, so an atomic caller gets no
   more than these), one central page per shared size class, and shared
   large blocks orders 1..=4 counts [4,2,1,1]; frame allocations draw
-  the atomic watermark headroom under a zone try-lock. Exhaustion is
+  the atomic watermark headroom. Exhaustion is
   a fallible `None`/`NoMemory`; an infallible `Box`/`Vec` panics only
   on true reserve exhaustion. Backstop: the global allocator and
   `slab::alloc[_shared]` auto-route IRQ/spinlock-held (or explicit

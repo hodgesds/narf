@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_firmware_fdt as fdt;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::thermal::ThermalState;
 
 use crate::registry::HwmonId;
@@ -417,7 +417,7 @@ impl SensorZone {
     }
 }
 
-static SENSORS: IrqSafeSpinLock<Vec<Arc<SensorZone>>> = IrqSafeSpinLock::new(Vec::new());
+static SENSORS: SharedRegistryLock<Vec<Arc<SensorZone>>> = SharedRegistryLock::new(Vec::new());
 
 /// The boot Devicetree, when there is one.
 fn boot_blob() -> Option<&'static [u8]> {
@@ -585,7 +585,8 @@ pub fn sensor_zone(id: HwmonId, channel: u32) -> Option<u32> {
 /// Forget every sensor zone (stopping its polls). TEST USE ONLY.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    for s in core::mem::take(&mut *SENSORS.lock()) {
+    let sensors = core::mem::take(&mut *SENSORS.lock());
+    for s in sensors {
         s.stopped.store(true, Ordering::Release);
     }
 }

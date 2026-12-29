@@ -28,7 +28,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_capabilities::{Cap, Read};
 use narf_io::{alloc_staging, DmaBuffer};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::{shared_static_str, SharedAllocScope};
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::signature;
 use crate::{BlobIdentity, BlobSource, BlobView, FirmwareBlob, FirmwareError};
@@ -124,12 +125,12 @@ struct CapBinding {
     payload_len: usize,
 }
 
-static IN_TREE: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
-static INITRAMFS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static IN_TREE: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
+static INITRAMFS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 /// Root-partition firmware scan tier. Populated by `firmware-scan-rootfs`
 /// after `root-mount-auto`; shadows Initramfs entries of the same name.
-static ROOTFS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
-static HOT_INSTALL: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static ROOTFS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
+static HOT_INSTALL: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 // A rejected explicit wireless policy must not look absent to the Linux
 // world-domain fallback. Only a later verified signed installation clears
@@ -147,7 +148,7 @@ pub(super) fn note_rejection(name: &str) {
 /// kept in priority order matching the source tiers above. A
 /// `Cap<FirmwareBlob, Read>::view()` looks up its sequence here
 /// to find the still-valid backing.
-static BINDINGS: IrqSafeSpinLock<Vec<CapBinding>> = IrqSafeSpinLock::new(Vec::new());
+static BINDINGS: SharedRegistryLock<Vec<CapBinding>> = SharedRegistryLock::new(Vec::new());
 
 /// Look up an entry by canonical name across all priority tiers,
 /// high → low. Returns the entry's binding parameters.
@@ -305,6 +306,10 @@ fn publish(
     version: Option<String>,
     source: BlobSource,
 ) -> Result<(), FirmwareError> {
+    // A driver asks for its firmware from its own domain; the blob is then
+    // every later caller's.
+    let _shared = SharedAllocScope::enter();
+    let version = version.clone();
     // 2. Prefer the existing coherent backing; fall back to individual pages
     //    mapped contiguously in kernel VA, without a high-order requirement.
     let payload_len = payload.len();
@@ -323,7 +328,7 @@ fn publish(
     // Only successfully staged rootfs entries need a permanent canonical name.
     let name: &'static str = match name {
         Cow::Borrowed(name) => name,
-        Cow::Owned(name) => alloc::boxed::Box::leak(name.into_boxed_str()),
+        Cow::Owned(name) => shared_static_str(&name),
     };
     let entry = Entry {
         name,

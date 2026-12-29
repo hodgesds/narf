@@ -20,6 +20,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use super::{get_or_create_child, get_root, kobject_add_uevent_attr, kobject_emit_uevent, Kobject};
+use crate::published;
 use crate::uevent::UeventAction;
 use crate::FsError;
 
@@ -129,15 +130,19 @@ pub fn add_attr(
     show: Option<Show>,
     store: Option<Store>,
 ) {
-    let show: Show = show.unwrap_or_else(|| Arc::new(|| Err(eio())));
-    kobj.attrs.lock().insert(name, show);
-    match store {
+    // The device's callbacks may be its driver's memory.
+    let show = match show {
+        Some(show) => published::show(move || show()),
+        None => published::show(|| Err(eio())),
+    };
+    // The callbacks before are dropped at the end, with no lock held.
+    let _show = kobj.attrs.lock().insert(name, show);
+    let _store = match store {
         Some(store) => {
-            kobj.store_attrs.lock().insert(name, store);
+            let store = published::store(move |data: &[u8]| store(data));
+            kobj.store_attrs.lock().insert(name, store)
         }
-        None => {
-            kobj.store_attrs.lock().remove(name);
-        }
-    }
+        None => kobj.store_attrs.lock().remove(name),
+    };
     kobj.modes.lock().insert(name, mode);
 }

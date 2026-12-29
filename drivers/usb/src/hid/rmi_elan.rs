@@ -1836,6 +1836,9 @@ pub struct RmiElanBinding {
     /// The led-class drive hook installed at bind time sends
     /// through this (issue #2798); the pump never touches it.
     pub mute_led: IrqSafeSpinLock<elan::ElanMuteLed>,
+    /// Its LED class device, until [`unregister_rmi_elan_evdev`]. The device's
+    /// drive hook has this binding, so the two would keep each other.
+    mute_led_class: IrqSafeSpinLock<Option<elan::MuteLed>>,
     /// Normalisation ranges for the global-ring TouchEvents:
     /// RMI F$12 is full-range u16, F$11 is 12-bit; Elan uses the
     /// probed max-X / max-Y.
@@ -2382,6 +2385,7 @@ async fn probe_and_register(
                     ),
                 ),
                 mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
+                mute_led_class: IrqSafeSpinLock::new(None),
                 x_range: (0, 0xFFFF),
                 y_range: (0, 0xFFFF),
                 evdev_id,
@@ -2454,6 +2458,7 @@ async fn probe_and_register(
                     ),
                 ),
                 mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(has_led)),
+                mute_led_class: IrqSafeSpinLock::new(None),
                 x_range: (0, params.max_x as i32),
                 y_range: (0, params.max_y as i32),
                 evdev_id,
@@ -2466,10 +2471,11 @@ async fn probe_and_register(
                 // the only hardware writer (issue #2798). Linux
                 // registers only, never writes at bind time — no
                 // LED write happens here (issue #1720).
-                elan::register_mute_led_with_drive(
+                let led = elan::register_mute_led_with_drive(
                     binding.evdev_node.clone(),
                     mute_led_drive_hook(&binding),
                 );
+                *binding.mute_led_class.lock() = Some(led);
             }
             RMI_ELAN_DEVICES.of(xhci_dev.id()).lock().push(binding);
             ATTACHED_RMI_ELAN_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -2718,13 +2724,19 @@ async fn run_rmi_work(binding: &RmiElanBinding, port: &impl RmiPort) {
 }
 
 /// Start the worker of `binding`, whose queue just got its first report.
+///
+/// In DRIVER_3, as the report pump that queued it and [`RESET_WORK`]: it
+/// decodes into the state that the pump keeps for the pad.
 fn start_rmi_work(binding: &Arc<RmiElanBinding>) {
     let RmiElanKind::Rmi { work, .. } = &binding.kind else {
         return;
     };
     let port = work.port();
     let binding = Arc::clone(binding);
-    narf_scheduler::spawn(async move { run_rmi_work(&binding, &port).await });
+    narf_scheduler::spawn_in_domain(
+        async move { run_rmi_work(&binding, &port).await },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 /// Take one report off the pump's hands. A report that has to wait for the
@@ -2955,15 +2967,21 @@ pub fn hub_ports(controller: u8) -> Vec<(u8, u8)> {
 /// Unregister an RMI/Elan touchpad's evdev DeviceNode from the
 /// ROUTER. Call when the device is detached / unplugged.
 pub fn unregister_rmi_elan_evdev(controller: u8, slot_id: u8) {
-    let mut g = RMI_ELAN_DEVICES.of(controller).lock();
-    if let Some(pos) = g.iter().position(|b| b.slot_id == slot_id) {
-        let binding = g.remove(pos);
-        if let RmiElanKind::Rmi { work, .. } = &binding.kind {
-            work.stop();
-        }
-        ROUTER.unregister_device(binding.evdev_id);
-        crate::hid::saturating_sub(&ATTACHED_RMI_ELAN_COUNT, 1);
+    let binding = {
+        let mut g = RMI_ELAN_DEVICES.of(controller).lock();
+        let Some(pos) = g.iter().position(|b| b.slot_id == slot_id) else {
+            return;
+        };
+        g.remove(pos)
+    };
+    if let RmiElanKind::Rmi { work, .. } = &binding.kind {
+        work.stop();
     }
+    // No lock is held while the LED leaves sysfs and the trigger engine.
+    let led = binding.mute_led_class.lock().take();
+    drop(led);
+    ROUTER.unregister_device(binding.evdev_id);
+    crate::hid::saturating_sub(&ATTACHED_RMI_ELAN_COUNT, 1);
 }
 
 /// What controller recovery does to one RMI/Elan binding
@@ -3397,6 +3415,7 @@ pub(crate) mod tests {
                 ),
             ),
             mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
+            mute_led_class: IrqSafeSpinLock::new(None),
             x_range: (0, 0xFFFF),
             y_range: (0, 0xFFFF),
             evdev_id,
@@ -3445,6 +3464,7 @@ pub(crate) mod tests {
                 ),
             ),
             mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(has_led)),
+            mute_led_class: IrqSafeSpinLock::new(None),
             x_range: (0, params.max_x as i32),
             y_range: (0, params.max_y as i32),
             evdev_id,
@@ -3545,6 +3565,45 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/hid/rmi-elan", smoke_classify_rmi_elan_tables);
+
+    /// The report pump queues in DRIVER_3; the supervisor that suspends or
+    /// unbinds the pad drops the queue in FRAME, which cannot read that
+    /// domain's memory.
+    fn smoke_rmi_elan_queued_report_is_shared() -> TestResult {
+        let work = RmiWork::new(
+            19,
+            UsbRmiPort {
+                controller: 0,
+                slot_id: 7,
+                generation: 0,
+                interface: 0,
+                out_dci: None,
+            },
+        );
+        let start = {
+            let _pump = narf_scheduler::domain_scope::NestedDomainScope::enter(
+                narf_lib::id::DomainId::DRIVER_3,
+            );
+            work.submit(&[0x0C, 1, 2])
+        };
+        if !start {
+            return TestResult::Fail("the first report did not ask for the worker");
+        }
+        let Some(report) = work.next() else {
+            return TestResult::Fail("the report was not queued");
+        };
+        if !matches!(
+            narf_memory::allocation_domain(report.as_ptr()),
+            None | Some(narf_lib::id::DomainId::FRAME)
+        ) {
+            return TestResult::Fail("a queued report is in the pump's own heap");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_elan_queued_report_is_shared
+    );
 
     /// Synthetic report descriptor for a group-routed RMI device
     /// (issue #1718): a Generic Desktop Pointer Application
@@ -5894,7 +5953,6 @@ pub(crate) mod tests {
         __reset_global_ring_for_test();
         let fail = |msg: &'static str| {
             RMI_ELAN_DEVICES.of(0).lock().retain(|b| b.slot_id != 7);
-            elan::unregister_mute_led();
             ROUTER.unregister_device(binding.evdev_id);
             ROUTER.unregister_device(plain.evdev_id);
             TestResult::Fail(msg)
@@ -6003,7 +6061,6 @@ pub(crate) mod tests {
             return fail("set_mute_led_for_slot off must send encode_mute_led(false)");
         }
         RMI_ELAN_DEVICES.of(0).lock().retain(|b| b.slot_id != 7);
-        elan::unregister_mute_led();
         ROUTER.unregister_device(binding.evdev_id);
         ROUTER.unregister_device(plain.evdev_id);
         TestResult::Pass

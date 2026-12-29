@@ -86,7 +86,8 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::{
     otp_op, EccReport, EraseRegion, MtdError, MtdGeometry, MtdInfo, MtdOps, MtdType, OtpInfo,
@@ -840,43 +841,8 @@ impl Timeouts {
 
 /// Spin until `done` or `us` microseconds pass; one last look after
 /// the deadline, so a slow tick never turns success into a timeout.
-fn wait_until(us: u64, mut done: impl FnMut() -> bool) -> bool {
-    let deadline = narf_time::Deadline::after_us(us);
-    loop {
-        if done() {
-            return true;
-        }
-        if deadline.expired() {
-            return done();
-        }
-        core::hint::spin_loop();
-    }
-}
-
-/// The chip mutex (`chip->mutex` across all chips): a spinning lock
-/// that leaves interrupts enabled, since an erase can take seconds.
-#[derive(Debug, Default)]
-struct ChipLock(AtomicBool);
-
-struct ChipGuard<'a>(&'a AtomicBool);
-
-impl ChipLock {
-    fn lock(&self) -> ChipGuard<'_> {
-        while self
-            .0
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        ChipGuard(&self.0)
-    }
-}
-
-impl Drop for ChipGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
+fn wait_until(us: u64, done: impl FnMut() -> bool) -> bool {
+    narf_scheduler::responsive_spin_until(done, narf_time::Deadline::after_us(us))
 }
 
 /// A probed CFI flash: the [`MtdOps`] of `cfi_intelext_*` or
@@ -891,7 +857,9 @@ pub struct CfiFlash {
     unlock1: u32,
     unlock2: u32,
     timeouts: Timeouts,
-    lock: ChipLock,
+    /// The chip mutex (`chip->mutex` across all chips). An erase can take
+    /// seconds.
+    lock: DeviceGate,
     /// The Intel primary extended query, when the part has one.
     intel_ext: Option<IntelExt>,
 }
@@ -1748,7 +1716,7 @@ pub fn new_device(name: &str, map: Arc<dyn CfiMap>) -> Result<Arc<MtdInfo>, MtdE
     } else {
         None
     };
-    let ops = Arc::new(CfiFlash {
+    let ops = narf_lib::sync::shared_arc(CfiFlash {
         map,
         probe,
         cmdset,
@@ -1757,7 +1725,7 @@ pub fn new_device(name: &str, map: Arc<dyn CfiMap>) -> Result<Arc<MtdInfo>, MtdE
         unlock1: unlock.0,
         unlock2: unlock.1,
         timeouts,
-        lock: ChipLock::default(),
+        lock: DeviceGate::new(()),
         intel_ext,
     });
     MtdInfo::new_master(name, geometry, ops)

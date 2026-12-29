@@ -845,16 +845,44 @@ impl LedDevice for ElanMuteLedClass {
     }
 }
 
+/// A registered mute LED. It leaves the LED class when this is dropped, which
+/// whoever owns the touchpad does when the device goes: Linux registers the LED
+/// with `devm_led_classdev_register`, for the life of the HID device.
+#[derive(Debug)]
+#[must_use = "the LED is unregistered when this is dropped"]
+pub struct MuteLed {
+    led: Arc<ElanMuteLedClass>,
+    /// As the class has it: a second touchpad's LED has another name.
+    class: Arc<dyn LedDevice>,
+}
+
+impl MuteLed {
+    fn register(led: ElanMuteLedClass) -> Self {
+        let led = narf_lib::sync::shared_arc(led);
+        let class = register_led(led.clone());
+        Self { led, class }
+    }
+}
+
+impl core::ops::Deref for MuteLed {
+    type Target = ElanMuteLedClass;
+    fn deref(&self) -> &ElanMuteLedClass {
+        &self.led
+    }
+}
+
+impl Drop for MuteLed {
+    fn drop(&mut self) {
+        unregister_led(self.class.name());
+    }
+}
+
 /// Register the mute LED class device for a bound HAS_LED Elan
 /// touchpad, publishing `/sys/class/leds/elan:red:mute/`.
 /// Call once per bound device, after its evdev node is
-/// registered; a same-name re-registration replaces the old
-/// device (LED registry idempotency convention). Returns the
-/// registered device.
-pub fn register_mute_led(node: Arc<DeviceNode>) -> Arc<ElanMuteLedClass> {
-    let dev = Arc::new(ElanMuteLedClass::new(node));
-    register_led(dev.clone());
-    dev
+/// registered, and keep the result for as long as the device is bound.
+pub fn register_mute_led(node: Arc<DeviceNode>) -> MuteLed {
+    MuteLed::register(ElanMuteLedClass::new(node))
 }
 
 /// Register the mute LED class device with a direct hardware
@@ -866,23 +894,8 @@ pub fn register_mute_led(node: Arc<DeviceNode>) -> Arc<ElanMuteLedClass> {
 pub fn register_mute_led_with_drive(
     node: Arc<DeviceNode>,
     drive: Arc<dyn Fn(bool) + Send + Sync>,
-) -> Arc<ElanMuteLedClass> {
-    let dev = Arc::new(ElanMuteLedClass::new(node).with_hardware_drive(drive));
-    register_led(dev.clone());
-    dev
-}
-
-/// Unregister the mute LED class device, removing
-/// `/sys/class/leds/elan:red:mute/`. No-op if not registered.
-///
-/// Test-teardown helper (and for any future detach path): the
-/// production detach paths leave the class device registered,
-/// matching the i2c-HID pump's give-up path, which unregisters
-/// the evdev nodes but not the LED — the class device holds an
-/// `Arc<DeviceNode>`, so it stays valid, and a same-name
-/// re-registration replaces it.
-pub fn unregister_mute_led() {
-    unregister_led(ELAN_MUTE_LED_NAME);
+) -> MuteLed {
+    MuteLed::register(ElanMuteLedClass::new(node).with_hardware_drive(drive))
 }
 
 // ── Clickpad classification ────────────────────────────────────────

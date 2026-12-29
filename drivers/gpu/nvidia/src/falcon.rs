@@ -29,8 +29,6 @@
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use narf_driver_runtime::MmioRegion;
 
 // ── Register offsets within a Falcon block ───────────────────────
@@ -185,7 +183,6 @@ impl<'a> Falcon<'a> {
         unsafe {
             self.wr32(FALCON_CPUCTL, CPUCTL_HALT);
         }
-        compiler_fence(Ordering::SeqCst);
     }
 
     /// Wait until IDLESTATE reads zero (Falcon idle).
@@ -310,7 +307,6 @@ impl<'a> Falcon<'a> {
             self.wr32(FALCON_BOOTVEC, bootvec);
             self.wr32(FALCON_CPUCTL, CPUCTL_STARTCPU);
         }
-        compiler_fence(Ordering::SeqCst);
     }
 
     /// Wait until the Falcon has halted (HALT bit in CPUCTL set).

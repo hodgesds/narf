@@ -228,38 +228,41 @@ fn smoke_virtio_gpu_pci_queue_layout() -> TestResult {
     use crate::queue::VirtqueueLayout;
     // controlq: idx 0, depth 16. VirtIO §3.2.1: desc=16*N, avail=6+2*N,
     // used 4-byte aligned with size 6+8*N.
-    let base = 0x1_0000u64;
-    let l = match VirtqueueLayout::new(CTRL_Q_DEPTH, base) {
+    let Ok(ring) = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::HOST) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let base = ring.dma_addr().raw();
+    let l = match VirtqueueLayout::new(CTRL_Q_DEPTH, &ring) {
         Some(l) => l,
         None => return TestResult::Fail("controlq layout returned None"),
     };
-    if l.capacity != CTRL_Q_DEPTH {
+    if l.capacity() != CTRL_Q_DEPTH {
         return TestResult::Fail("controlq capacity");
     }
-    if l.desc_table != base {
+    if l.desc_table().raw() != base {
         return TestResult::Fail("controlq desc base");
     }
     let desc_size = 16u64 * CTRL_Q_DEPTH as u64;
-    if l.avail_ring != base + desc_size {
+    if l.avail_ring().raw() != base + desc_size {
         return TestResult::Fail("controlq avail offset");
     }
-    let avail_end = l.avail_ring + 6 + 2 * CTRL_Q_DEPTH as u64;
+    let avail_end = l.avail_ring().raw() + 6 + 2 * CTRL_Q_DEPTH as u64;
     let used_expected = (avail_end + 3) & !3u64;
-    if l.used_ring != used_expected {
+    if l.used_ring().raw() != used_expected {
         return TestResult::Fail("controlq used not 4-byte aligned");
     }
     // cursorq: idx 1, depth 4 — exercises the small-depth path.
-    let l2 = match VirtqueueLayout::new(CURSOR_Q_DEPTH, base) {
+    let l2 = match VirtqueueLayout::new(CURSOR_Q_DEPTH, &ring) {
         Some(l) => l,
         None => return TestResult::Fail("cursorq layout returned None"),
     };
-    if l2.capacity != CURSOR_Q_DEPTH {
+    if l2.capacity() != CURSOR_Q_DEPTH {
         return TestResult::Fail("cursorq capacity");
     }
-    if l2.avail_ring != base + 16 * CURSOR_Q_DEPTH as u64 {
+    if l2.avail_ring().raw() != base + 16 * CURSOR_Q_DEPTH as u64 {
         return TestResult::Fail("cursorq avail offset");
     }
-    if (l2.used_ring & 3) != 0 {
+    if (l2.used_ring().raw() & 3) != 0 {
         return TestResult::Fail("cursorq used not 4-byte aligned");
     }
     // Both queue indices must differ — driver-side invariant.
@@ -517,34 +520,15 @@ kernel_test_in!(
 /// present on a black screen. See `gpu_pci::flush`.
 fn smoke_virtio_gpu_flush_reentrancy_skips_not_deadlocks() -> TestResult {
     use crate::gpu_pci;
-    use core::sync::atomic::Ordering;
 
-    // Pure predicate: same CPU = re-entrant (skip); a free gate or another
-    // CPU's submit is not.
-    if !gpu_pci::flush_would_reenter(0, 0) {
-        return TestResult::Fail("same-CPU flush must be detected as re-entrant");
-    }
-    if gpu_pci::flush_would_reenter(usize::MAX, 0) {
-        return TestResult::Fail("no active submit must not read as re-entrant");
-    }
-    if gpu_pci::flush_would_reenter(1, 0) {
-        return TestResult::Fail("another CPU's submit must not read as re-entrant");
-    }
-
-    // Live: on a real device, mark THIS cpu as submitting AND hold the gate as
-    // the outer submit would, then call flush(). Pre-fix this re-acquires the
-    // held gate and spins forever (the test hangs → the deadlock is back);
-    // post-fix it returns Ok immediately.
+    // Hold the gate as the outer submit would, then call flush(). It must not
+    // wait for the gate that this CPU already holds.
     let Some(c) = gpu_pci::probed_device() else {
         return TestResult::Skip("no virtio-gpu-pci device on this run");
     };
-    let prev = c
-        .req_gate_submit_cpu
-        .swap(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
-    c.req_gate.store(true, Ordering::Release); // outer submit holds the gate
-    let r = c.flush(); // MUST NOT block on the gate this "cpu" already holds
-    c.req_gate.store(false, Ordering::Release);
-    c.req_gate_submit_cpu.store(prev, Ordering::Relaxed);
+    let outer = c.req_gate.lock();
+    let r = c.flush();
+    drop(outer);
     match r {
         Ok(()) => TestResult::Pass,
         Err(_) => TestResult::Fail("re-entrant flush should skip with Ok, not error"),

@@ -29,7 +29,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use super::{cm::route_depth, tunnel::Protocol};
 
@@ -335,7 +335,7 @@ struct DomainSecurity {
     boot_acl: BootAcl,
 }
 
-static DOMAINS: IrqSafeSpinLock<Vec<DomainSecurity>> = IrqSafeSpinLock::new(Vec::new());
+static DOMAINS: SharedRegistryLock<Vec<DomainSecurity>> = SharedRegistryLock::new(Vec::new());
 
 fn domain_mut(domains: &mut Vec<DomainSecurity>, domain: u32) -> &mut DomainSecurity {
     let index = match domains.iter().position(|d| d.domain == domain) {
@@ -442,7 +442,8 @@ pub fn boot_acl(domain: u32) -> BootAcl {
 /// semantics: a short/long list is refused and the previous ACL
 /// is kept, exactly as [`BootAcl::parse`] specifies.
 pub fn write_boot_acl(domain: u32, text: &str) -> bool {
-    let Some(acl) = BootAcl::parse(text, BOOT_ACL_CAPACITY) else {
+    let acl = with_shared_alloc(|| BootAcl::parse(text, BOOT_ACL_CAPACITY));
+    let Some(acl) = acl else {
         return false;
     };
     domain_mut(&mut DOMAINS.lock(), domain).boot_acl = acl;

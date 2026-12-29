@@ -61,6 +61,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use narf_driver_macros::barrier::dma_wmb;
 use narf_driver_runtime::Lock as IrqSafeSpinLock;
 use narf_lib::sync::IrqSafeSpinLockGuard;
 
@@ -306,25 +307,10 @@ pub struct AqNic {
     /// The admin worker task is scheduled or running.
     pub(crate) admin_busy: core::sync::atomic::AtomicBool,
     /// `rtnl_lock` for this device's control paths ([`AqNic::rtnl_lock`]).
-    rtnl: core::sync::atomic::AtomicBool,
+    rtnl: narf_scheduler::device_lock::SleepingLock<()>,
     /// `aq_pci_remove` ran (or probe failed): the controller-table slot
     /// stays, but the function is no longer bound.
     pub(crate) removed: core::sync::atomic::AtomicBool,
-}
-
-/// [`AqNic::rtnl_lock`]'s guard.
-pub struct RtnlGuard<'a>(&'a core::sync::atomic::AtomicBool);
-
-impl core::fmt::Debug for RtnlGuard<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("RtnlGuard").finish_non_exhaustive()
-    }
-}
-
-impl Drop for RtnlGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
 }
 
 // SAFETY: every mutable field is an atomic or lives behind an IRQ-safe
@@ -1246,7 +1232,7 @@ impl AqNic {
             admin_up: core::sync::atomic::AtomicBool::new(false),
             admin_pending: core::sync::atomic::AtomicBool::new(false),
             admin_busy: core::sync::atomic::AtomicBool::new(false),
-            rtnl: core::sync::atomic::AtomicBool::new(false),
+            rtnl: narf_scheduler::device_lock::SleepingLock::new(()),
             removed: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -1256,35 +1242,18 @@ impl AqNic {
     /// Linux runs `ndo_open` / `ndo_stop`, `ndo_setup_tc`,
     /// `aq_suspend_common` / `atl_resume_common` and `aq_nic_shutdown`
     /// under rtnl. Held across hardware bring-up (never across an
-    /// `.await`); a waiter runs the sleep pumps. The NIC lock nests
-    /// inside it.
-    pub fn rtnl_lock(&self) -> RtnlGuard<'_> {
-        while self
-            .rtnl
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            narf_scheduler::sleep_pumps::run();
-            core::hint::spin_loop();
-        }
-        RtnlGuard(&self.rtnl)
+    /// `.await`). The NIC lock nests inside it.
+    pub fn rtnl_lock(&self) -> narf_scheduler::device_lock::SleepingGuard<'_, ()> {
+        self.rtnl.lock()
     }
 
     /// [`AqNic::rtnl_lock`], giving up after `ms` (the PM callbacks: a
     /// lock holder parked by the suspend fan-out must not hang it).
-    pub fn rtnl_lock_timeout(&self, ms: u64) -> Option<RtnlGuard<'_>> {
-        let try_lock = || {
-            self.rtnl
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        };
-        if try_lock()
-            || narf_scheduler::responsive_spin_until(try_lock, narf_time::Deadline::after_ms(ms))
-        {
-            Some(RtnlGuard(&self.rtnl))
-        } else {
-            None
-        }
+    pub fn rtnl_lock_timeout(
+        &self,
+        ms: u64,
+    ) -> Option<narf_scheduler::device_lock::SleepingGuard<'_, ()>> {
+        self.rtnl.lock_until(narf_time::Deadline::after_ms(ms))
     }
 
     /// Whether timer / admin work runs as tasks (off for fixtures).
@@ -2557,7 +2526,7 @@ fn aq_tx_copy(
     unsafe {
         core::ptr::copy_nonoverlapping(frame.as_ptr(), buf.cpu_mut_ptr::<u8>(), frame.len());
     }
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     Some(buf)
 }
 

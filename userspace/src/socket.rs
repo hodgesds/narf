@@ -40,6 +40,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::SockMemcg;
 use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
 use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
+use narf_net::tcp::within_host::End;
 
 mod addrform;
 pub(crate) mod af_alg;
@@ -90,6 +91,7 @@ pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use pfkey::{AF_KEY, PF_KEY_V2};
 pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
+    tcp_established_within_host,
 };
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
 pub use sockopt::{igmp6_snapshot_in, igmp_snapshot_in};
@@ -1824,6 +1826,8 @@ pub struct SockOptions {
     pub bpf_filter: Option<Arc<narf_bpf::prog::BpfProg>>,
     // TCP
     pub tcp_nodelay: bool,
+    /// `tp->keepalive_time`, `tp->keepalive_intvl` and `tp->keepalive_probes`; 0
+    /// takes the sysctl, here and in the others that say so.
     pub tcp_keepidle: u32,
     pub tcp_keepintvl: u32,
     pub tcp_keepcnt: u32,
@@ -1832,16 +1836,19 @@ pub struct SockOptions {
     /// `TCP_RTO_MAX_MS` / `TCP_RTO_MIN_US`; 0 takes the sysctl.
     pub tcp_rto_max_ms: u32,
     pub tcp_rto_min_us: u32,
+    /// `tp->linger2`; 0 takes `net.ipv4.tcp_fin_timeout`.
     pub tcp_linger2: i32,
     pub tcp_defer_accept: u32,
     pub tcp_window_clamp: u32,
     pub tcp_thin_linear_timeouts: bool,
     pub tcp_user_timeout: u32,
+    /// `rx_opt.user_mss`; 0 is none, see [`Self::maxseg`].
     pub tcp_maxseg: u32,
     pub tcp_cork: bool,
     pub tcp_quickack: bool,
     pub tcp_congestion: String,
     pub tcp_fastopen_no_cookie: bool,
+    /// `tp->notsent_lowat`; 0 takes `net.ipv4.tcp_notsent_lowat`.
     pub tcp_notsent_lowat: u32,
     pub tcp_inq: bool,
     pub tcp_tx_delay: u32,
@@ -1870,18 +1877,46 @@ pub struct SockOptions {
 
 impl SockOptions {
     /// Those of a new socket (`sock_init_data`, `inet6_create`,
-    /// `tcp_init_sock`, `mptcp_init_sock`).
+    /// `tcp_init_sock`, `mptcp_init_sock`), in the host's namespace.
     fn of_new_socket(domain: u16, kind: u32, protocol: u32) -> Self {
-        let tcp =
-            matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP;
-        let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults(tcp);
-        Self {
+        let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults();
+        let mut options = Self {
             sndbuf,
             rcvbuf,
             // `inet6_create`.
             ipv6_v6only: domain == AF_INET6 && narf_filesystem::procfs::sys_net::ipv6_bindv6only(),
             ..Self::default()
+        };
+        if has_tcp_options(domain, kind, protocol) {
+            options.take_tcp_sysctls(&narf_lib::sysctl::tcp::INITIAL);
         }
+        options
+    }
+
+    /// `tcp_init_sock`: the buffers and the congestion control of a socket that is
+    /// made in the namespace of `sysctls`.
+    fn take_tcp_sysctls(&mut self, sysctls: &narf_lib::sysctl::tcp::Tunables) {
+        self.sndbuf = sysctls.wmem[1].unsigned();
+        self.rcvbuf = sysctls.rmem[1].unsigned();
+        self.tcp_congestion = String::from(sysctls.congestion_control_name());
+    }
+
+    /// TCP_MAXSEG, or the MSS of a socket without it.
+    fn maxseg(&self) -> u32 {
+        match self.tcp_maxseg {
+            0 => 1460,
+            mss => mss,
+        }
+    }
+
+    /// `sk_clone`, `inet_csk_clone_lock`: those that a socket has which this listener
+    /// accepts. The cookie and the multicast groups stay with the listener.
+    fn of_accepted(&self) -> Self {
+        let mut options = self.clone();
+        options.ext.cookie = 0;
+        options.ext.ip_mc_list = Vec::new();
+        options.ext.ipv6_mc_list = Vec::new();
+        options
     }
 
     fn sk_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
@@ -1891,6 +1926,11 @@ impl SockOptions {
             None => self.classic_filter.clone().map(SkFilter::Classic),
         }
     }
+}
+
+/// Whether such a socket is TCP or MPTCP, which start with the sysctls of TCP.
+fn has_tcp_options(domain: u16, kind: u32, protocol: u32) -> bool {
+    matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM && protocol != IPPROTO_SCTP
 }
 
 impl Default for SockOptions {
@@ -1910,23 +1950,23 @@ impl Default for SockOptions {
             classic_filter: None,
             bpf_filter: None,
             tcp_nodelay: false,
-            tcp_keepidle: 7200,
-            tcp_keepintvl: 75,
-            tcp_keepcnt: 9,
+            tcp_keepidle: 0,
+            tcp_keepintvl: 0,
+            tcp_keepcnt: 0,
             tcp_syncnt: 0,
             tcp_rto_max_ms: 0,
             tcp_rto_min_us: 0,
-            tcp_linger2: 60,
+            tcp_linger2: 0,
             tcp_defer_accept: 0,
             tcp_window_clamp: 0,
             tcp_thin_linear_timeouts: false,
             tcp_user_timeout: 0,
-            tcp_maxseg: 1460,
+            tcp_maxseg: 0,
             tcp_cork: false,
             tcp_quickack: false,
             tcp_congestion: String::from("cubic"),
             tcp_fastopen_no_cookie: false,
-            tcp_notsent_lowat: u32::MAX,
+            tcp_notsent_lowat: 0,
             tcp_inq: false,
             tcp_tx_delay: 0,
             ipv6_v6only: false,
@@ -2621,7 +2661,7 @@ fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
             opts.tcp_user_timeout as i32,
         ),
         (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
-        (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
+        (narf_net::tcp_stack::TCP_MAXSEG, opts.maxseg() as i32),
         (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
         (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
         (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
@@ -2680,25 +2720,81 @@ impl SocketFile {
         }
     }
 
-    /// The rings of a loopback TCP connection that this socket opens: the one it
-    /// writes to, and the one it reads. What waits in a ring is memory of the
-    /// socket that reads it. The other end has no cgroup until it is accepted.
-    fn tcp_loopback_rings(&self) -> (Arc<RingBuf>, Arc<RingBuf>) {
+    /// The rings of a loopback TCP connection that this socket opens to `to`: the
+    /// one it writes to, and the one it reads, with its end of the connection.
+    /// What waits in a ring is memory of the socket that reads it. The other end
+    /// has no cgroup until it is accepted. The TCP_MAXSEG of the connection is
+    /// `maxseg`, 0 for none.
+    fn tcp_loopback_rings(
+        &self,
+        to: core::net::IpAddr,
+        maxseg: u32,
+    ) -> (Arc<RingBuf>, Arc<RingBuf>, End) {
         let ns = self.net_ns_id();
         let mine = self.memcg.lock().clone();
+        let [end, other] = End::pair(ns, to, RING_CAP, maxseg);
         (
-            Arc::new(RingBuf::new_tcp(ns, SockMemcg::default())),
-            Arc::new(RingBuf::new_tcp(ns, mine)),
+            Arc::new(RingBuf::new_tcp(ns, SockMemcg::default(), end.clone())),
+            Arc::new(RingBuf::new_tcp(ns, mine, other)),
+            end,
         )
+    }
+
+    /// Tell this end of a loopback connection whether, and when, it probes the
+    /// other one.
+    fn keepalive_within_host(&self) {
+        let Some((_, tx)) = self.loopback_rings() else {
+            return;
+        };
+        let (on, idle) = {
+            let opts = self.options.lock();
+            (opts.keepalive, opts.tcp_keepidle)
+        };
+        if let Some(end) = &tx.writer {
+            end.set_keepalive(on, idle);
+        }
+    }
+
+    /// This end of a loopback connection, if the socket has one.
+    fn end_within_host(&self) -> Option<End> {
+        self.loopback_rings()?.1.writer.clone()
+    }
+
+    /// Tell this end of a new loopback connection the options that its socket has.
+    fn options_within_host(&self) {
+        self.keepalive_within_host();
+        self.rto_max_within_host();
+        let (nodelay, cork) = {
+            let opts = self.options.lock();
+            (opts.tcp_nodelay, opts.tcp_cork)
+        };
+        if let Some(end) = self.end_within_host() {
+            end.set_nodelay(nodelay);
+            end.set_cork(cork);
+        }
+    }
+
+    /// Tell this end of a loopback connection the TCP_RTO_MAX_MS of its socket.
+    fn rto_max_within_host(&self) {
+        let Some((_, tx)) = self.loopback_rings() else {
+            return;
+        };
+        let most_ms = self.options.lock().tcp_rto_max_ms;
+        if let Some(end) = &tx.writer {
+            end.set_rto_max(most_ms);
+        }
     }
 
     /// `__inet_accept`: this end of a loopback connection, with what it holds
     /// by now, belongs to the cgroup of the task that accepts it.
     fn accepted_by_current(&self) {
         let memcg = SockMemcg::current();
-        if let SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } =
-            &*self.state.lock()
+        if let SocketState::InetConnected { rx, tx, .. }
+        | SocketState::Inet6Connected { rx, tx, .. } = &*self.state.lock()
         {
+            if let Some(end) = &tx.writer {
+                end.accepted();
+            }
             if let Some(mem) = rx.inner.lock().tcp.as_mut() {
                 mem.adopt(memcg.clone());
             }
@@ -4275,6 +4371,12 @@ impl SocketFile {
         };
         if let Some(retired) = retired {
             retired.notify();
+            // A socket gets its namespace when it is made, before anyone sets an
+            // option on it.
+            if has_tcp_options(self.domain, self.kind, self.protocol) {
+                let sysctls = self.tcp_sysctls();
+                self.options.lock().take_tcp_sysctls(&sysctls);
+            }
             // The net-layer half of a raw ICMPv6 socket filters by namespace.
             if let SocketState::Inet6Raw {
                 icmp6_sock_id: Some(sock),
@@ -4290,6 +4392,16 @@ impl SocketFile {
     pub fn set_net_namespace(&self, namespace: Arc<crate::namespaces::NetNamespace>) {
         self.set_net_ns_id(namespace.id());
         *self.net_namespace.lock() = Some(namespace);
+    }
+
+    /// `sock_net(sk)->ipv4`: the TCP sysctls of this socket's namespace.
+    fn tcp_sysctls(&self) -> narf_lib::sysctl::tcp::Namespace {
+        narf_lib::sysctl::tcp::of(self.net_ns_id())
+    }
+
+    /// The backlog that listen(2) gives, at most `net.core.somaxconn`.
+    fn clamp_backlog(&self, backlog: u32) -> u32 {
+        self.tcp_sysctls().clamp_backlog(backlog as usize) as u32
     }
 
     /// This socket's network-namespace id (0 = host/default).
@@ -8638,7 +8750,7 @@ impl SocketFile {
             dev,
             psm,
             le,
-            backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+            backlog: self.clamp_backlog(backlog),
         };
         match narf_filesystem::bluetooth::bt_register_psm(dev, l.listener(false, *sec_level)) {
             narf_filesystem::bluetooth::BtRegisterStatus::Registered => {
@@ -8704,7 +8816,7 @@ impl SocketFile {
             dev,
             psm: channel as u16,
             le: false,
-            backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+            backlog: self.clamp_backlog(backlog),
         };
         let error =
             match narf_filesystem::bluetooth::bt_register_psm(dev, l.listener(true, *sec_level)) {
@@ -10469,6 +10581,8 @@ impl SocketFile {
             (SOL_SOCKET, SO_KEEPALIVE) => match read_u32(value) {
                 Ok(v) => {
                     opts.keepalive = v != 0;
+                    drop(opts);
+                    self.keepalive_within_host();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10565,6 +10679,10 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_NODELAY) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_nodelay = v != 0;
+                    drop(opts);
+                    if let Some(end) = self.end_within_host() {
+                        end.set_nodelay(v != 0);
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10576,6 +10694,8 @@ impl SocketFile {
                 }
                 Ok(v) => {
                     opts.tcp_keepidle = v;
+                    drop(opts);
+                    self.keepalive_within_host();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10620,6 +10740,8 @@ impl SocketFile {
                 }
                 Ok(v) => {
                     opts.tcp_rto_max_ms = v;
+                    drop(opts);
+                    self.rto_max_within_host();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10738,7 +10860,7 @@ impl SocketFile {
                     if v != 0 && !(88..=32_767).contains(&v) {
                         return SocketOpResult::Err(SockError::InvalidArg);
                     }
-                    opts.tcp_maxseg = if v == 0 { 1460 } else { v as u32 };
+                    opts.tcp_maxseg = v as u32;
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10746,6 +10868,10 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_CORK) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_cork = v != 0;
+                    drop(opts);
+                    if let Some(end) = self.end_within_host() {
+                        end.set_cork(v != 0);
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10753,6 +10879,12 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_QUICKACK) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_quickack = v != 0;
+                    drop(opts);
+                    if let Some((rx, tx)) = self.loopback_rings() {
+                        if let Some(end) = &tx.writer {
+                            end.set_quickack(v != 0, !rx.has_data());
+                        }
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10808,16 +10940,22 @@ impl SocketFile {
                     .split('\0')
                     .next()
                     .unwrap_or("");
-                match n {
-                    // Only registered algorithms: accepting a name
-                    // the stack cannot install (vegas/westwood are
-                    // not implemented) would silently run CUBIC.
-                    "reno" | "cubic" | "bbr" => {
-                        opts.tcp_congestion = String::from(n);
-                        SocketOpResult::Ok(0)
-                    }
-                    _ => SocketOpResult::Err(SockError::NoEntry),
+                if opts.tcp_congestion == n {
+                    return SocketOpResult::Ok(0);
                 }
+                drop(opts);
+                // Only registered algorithms: accepting a name the stack cannot
+                // install would silently run another one.
+                let Some(algorithm) = narf_lib::sysctl::tcp::congestion_control_by_name(n) else {
+                    return SocketOpResult::Err(SockError::NoEntry);
+                };
+                if !narf_lib::sysctl::tcp::is_unrestricted(algorithm)
+                    && !self.task_net_admin(crate::handlers::current_task_id())
+                {
+                    return SocketOpResult::Err(SockError::PermDenied);
+                }
+                self.options.lock().tcp_congestion = String::from(n);
+                SocketOpResult::Ok(0)
             }
             // `do_ip_setsockopt` IP_TTL: optlen < 1 → EINVAL; -1 restores
             // the default; otherwise 1..=255. Int options accept a 1-byte
@@ -11117,32 +11255,29 @@ impl SocketFile {
             (SOL_SOCKET, SO_DOMAIN) => write_u32(buf, u32::from(self.family())),
             (SOL_SOCKET, SO_PROTOCOL) => write_u32(buf, self.protocol),
             (IPPROTO_TCP, TCP_NODELAY) => write_bool(buf, opts.tcp_nodelay),
-            (IPPROTO_TCP, TCP_KEEPIDLE) => write_u32(buf, opts.tcp_keepidle),
-            (IPPROTO_TCP, TCP_KEEPINTVL) => write_u32(buf, opts.tcp_keepintvl),
-            (IPPROTO_TCP, TCP_KEEPCNT) => write_u32(buf, opts.tcp_keepcnt),
-            (IPPROTO_TCP, TCP_SYNCNT) => {
-                // `icsk_syn_retries ? : sysctl_tcp_syn_retries`.
-                let retries = match opts.tcp_syncnt {
-                    0 => narf_lib::sysctl::ipv4::TCP_SYN_RETRIES.load(Ordering::Relaxed),
-                    n => n,
+            // `keepalive_time_when`, `icsk_syn_retries ? : sysctl_tcp_syn_retries` and
+            // the like: what the socket did not set is what its namespace says.
+            (
+                IPPROTO_TCP,
+                TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_SYNCNT | TCP_RTO_MAX_MS
+                | TCP_RTO_MIN_US | TCP_LINGER2,
+            ) => {
+                let sysctls = self.tcp_sysctls();
+                let (own, default) = match name {
+                    TCP_KEEPIDLE => (opts.tcp_keepidle, &sysctls.keepalive_time),
+                    TCP_KEEPINTVL => (opts.tcp_keepintvl, &sysctls.keepalive_intvl),
+                    TCP_KEEPCNT => (opts.tcp_keepcnt, &sysctls.keepalive_probes),
+                    TCP_SYNCNT => (opts.tcp_syncnt, &sysctls.syn_retries),
+                    TCP_RTO_MAX_MS => (opts.tcp_rto_max_ms, &sysctls.rto_max_ms),
+                    TCP_RTO_MIN_US => (opts.tcp_rto_min_us, &sysctls.rto_min_us),
+                    _ => (opts.tcp_linger2 as u32, &sysctls.fin_timeout),
                 };
-                write_u32(buf, retries)
-            }
-            (IPPROTO_TCP, TCP_RTO_MAX_MS) => {
-                let ms = match opts.tcp_rto_max_ms {
-                    0 => narf_lib::sysctl::ipv4::TCP_RTO_MAX_MS.load(Ordering::Relaxed),
-                    ms => ms,
+                let value = match own {
+                    0 => default.unsigned(),
+                    own => own,
                 };
-                write_u32(buf, ms)
+                write_u32(buf, value)
             }
-            (IPPROTO_TCP, TCP_RTO_MIN_US) => {
-                let us = match opts.tcp_rto_min_us {
-                    0 => narf_lib::sysctl::ipv4::TCP_RTO_MIN_US.load(Ordering::Relaxed),
-                    us => us,
-                };
-                write_u32(buf, us)
-            }
-            (IPPROTO_TCP, TCP_LINGER2) => write_u32(buf, opts.tcp_linger2 as u32),
             (IPPROTO_TCP, TCP_DEFER_ACCEPT) => write_u32(buf, opts.tcp_defer_accept),
             (IPPROTO_TCP, TCP_WINDOW_CLAMP) => write_u32(buf, opts.tcp_window_clamp),
             (IPPROTO_TCP, TCP_INFO) => {
@@ -11213,7 +11348,7 @@ impl SocketFile {
             }
             (IPPROTO_TCP, TCP_THIN_DUPACK) => write_u32(buf, 0),
             (IPPROTO_TCP, TCP_USER_TIMEOUT) => write_u32(buf, opts.tcp_user_timeout),
-            (IPPROTO_TCP, TCP_MAXSEG) => write_u32(buf, opts.tcp_maxseg),
+            (IPPROTO_TCP, TCP_MAXSEG) => write_u32(buf, opts.maxseg()),
             (IPPROTO_TCP, TCP_CORK) => write_bool(buf, opts.tcp_cork),
             (IPPROTO_TCP, TCP_QUICKACK) => write_bool(buf, opts.tcp_quickack),
             (IPPROTO_TCP, TCP_FASTOPEN_NO_COOKIE) => write_bool(buf, opts.tcp_fastopen_no_cookie),
@@ -12297,7 +12432,7 @@ impl SocketFile {
                     // Socket-activated daemons re-listen on inherited fds,
                     // so this must not be -EINVAL.
                     SocketState::UnixListener { backlog: b, .. } => {
-                        *b = narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32;
+                        *b = self.clamp_backlog(backlog);
                         drop(state);
                         // peer_wait wake (#4094): a grown backlog may
                         // admit a parked blocking connect.
@@ -12309,7 +12444,7 @@ impl SocketFile {
                 *state = SocketState::UnixListener {
                     addr: addr.clone(),
                     pending: VecDeque::new(),
-                    backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+                    backlog: self.clamp_backlog(backlog),
                     shutdown: 0,
                 };
                 // A fresh listener is not ready; drop any level a prior
@@ -12541,7 +12676,7 @@ impl SocketFile {
                             return SocketOpResult::Err(SockError::WouldBlock);
                         }
                         if let SocketState::UnixConnected { local_addr, .. } =
-                            &mut *server_end.state.lock()
+                            &mut *server_end.state.lock_nested(1)
                         {
                             *local_addr = Some(addr.clone());
                         }
@@ -12912,14 +13047,17 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(lid) {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        *child.options.lock() = self.options.lock().clone();
+                        let options = self.options.lock().of_accepted();
+                        *child.options.lock() = options;
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
-                        if let Some(namespace) = self.net_namespace.lock().clone() {
+                        let namespace = self.net_namespace.lock().clone();
+                        #[cfg(feature = "container")]
+                        if let Some(namespace) = namespace {
                             child.set_net_namespace(namespace);
                         }
                         // `inet_csk_accept` hands back the child sock whose
@@ -13069,6 +13207,9 @@ impl SocketFile {
                         // HUP, reporting a hangup for a mere SHUT_WR.
                         RingBuf::shutdown_unix(&rx, &tx, how);
                         if how != SHUT_RD {
+                            if let Some(end) = &tx.writer {
+                                end.finish();
+                            }
                             Self::psock_loopback_fin(&rx, &tx, false);
                         }
                         narf_net::readiness::notify(0);
@@ -13224,6 +13365,7 @@ impl SocketFile {
                 priority: o.ext.priority,
                 v6only: o.ipv6_v6only,
                 inet6: self.family() == AF_INET6,
+                refused: !listening,
                 ..Default::default()
             }
         };
@@ -13337,6 +13479,9 @@ impl SocketFile {
                 *state = self.tcp_closed_state();
                 drop(state);
                 // The peer gets the RST.
+                if let Some(end) = &tx.writer {
+                    end.close(true);
+                }
                 Self::psock_loopback_fin(&rx, &tx, true);
                 narf_net::readiness::notify(0);
             }
@@ -13978,6 +14123,9 @@ impl SocketFile {
                 // exactly `recv(fd, NULL, 0, MSG_PEEK|MSG_TRUNC)`, which
                 // `sd-device-monitor` calls before every real receive.
                 let peek = flags & MSG_PEEK != 0;
+                // Those who wait for room wake as this is dropped, after the
+                // state, which is declared after it, is unlocked.
+                let mut wake_senders = send_room::SendWaiters::default();
                 let mut state = self.state.lock();
                 if let SocketState::UnixDgram {
                     inbox,
@@ -14059,7 +14207,7 @@ impl SocketFile {
                         }
                         // `unix_dgram_recvmsg` wakes `u->peer_wait`.
                         if inbox.len() <= self.dgram_backlog as usize {
-                            send_waiters.wake();
+                            core::mem::swap(&mut wake_senders, send_waiters);
                         }
                         // Stash this record's ancillary data against the
                         // RECEIVING TASK so a concurrent receiver's dequeue
@@ -14117,6 +14265,7 @@ impl SocketFile {
                 }
                 if mask & (RCV_SHUTDOWN as u8) != 0 {
                     let mut discarded = VecDeque::new();
+                    let mut wake_senders = send_room::SendWaiters::default();
                     let mut state = self.state.lock();
                     if let SocketState::UnixDgram {
                         inbox,
@@ -14125,10 +14274,11 @@ impl SocketFile {
                     } = &mut *state
                     {
                         discarded = core::mem::take(inbox);
-                        // They find the shutdown.
-                        send_waiters.wake();
+                        wake_senders = core::mem::take(send_waiters);
                     }
                     drop(state);
+                    // They find the shutdown.
+                    drop(wake_senders);
                     // Closes the files in it, so not under the lock.
                     drop(discarded);
                     self.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -14288,7 +14438,8 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(listen_id) {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        *child.options.lock() = self.options.lock().clone();
+                        let options = self.options.lock().of_accepted();
+                        *child.options.lock() = options;
                         // `tcp_v6_syn_recv_sock`: bound to `ir_iif`, which
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
@@ -14296,7 +14447,9 @@ impl SocketFile {
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
-                        if let Some(namespace) = self.net_namespace.lock().clone() {
+                        let namespace = self.net_namespace.lock().clone();
+                        #[cfg(feature = "container")]
+                        if let Some(namespace) = namespace {
                             child.set_net_namespace(namespace);
                         }
                         // v4-mapped for an IPv4 connection.
@@ -14424,6 +14577,9 @@ impl SocketFile {
                         // both directions are closed.
                         RingBuf::shutdown_unix(&rx, &tx, how);
                         if how != SHUT_RD {
+                            if let Some(end) = &tx.writer {
+                                end.finish();
+                            }
                             Self::psock_loopback_fin(&rx, &tx, false);
                         }
                         narf_net::readiness::notify(0);
@@ -14622,6 +14778,9 @@ impl SocketFile {
             _ => return Err(SockError::NotConnected),
         };
         if tx.is_closed() {
+            if let Some(end) = &tx.writer {
+                end.sent_to_shut(buf.len());
+            }
             // `sk_stream_error`: a pending `sk_err` instead, if there is one.
             let error = (self.domain != AF_UNIX)
                 .then(|| self.take_pending_error())
@@ -14667,12 +14826,15 @@ impl SocketFile {
         // POLL_PRI. (The wired TCB path above does not model the URG
         // pointer yet — disclosed remainder on #4124.)
         if flags & MSG_OOB != 0 && self.domain != AF_UNIX && !buf.is_empty() {
-            let normal = tx.write(&buf[..buf.len() - 1])?;
+            let normal = tx.write(&buf[..buf.len() - 1], false)?;
             if normal < buf.len() - 1 {
                 if normal > 0 {
                     tx.wake_reader();
                 }
                 return Ok(normal);
+            }
+            if let Some(end) = &tx.writer {
+                end.sent_urgent(normal);
             }
             tx.set_urgent(buf[buf.len() - 1]);
             tx.wake_reader();
@@ -14686,9 +14848,13 @@ impl SocketFile {
             tx.write_stream(buf, automatic_cred)
         } else if let Some(r) = self.psock_peer_rx(&tx, buf, depth) {
             // The reading end runs a sockmap receive verdict.
+            if let (Some(end), Ok(n)) = (&tx.writer, &r) {
+                end.sent(*n, flags & MSG_MORE != 0);
+                end.was_read(true);
+            }
             r
         } else {
-            tx.write(buf)
+            tx.write(buf, flags & MSG_MORE != 0)
         }?;
         // A loopback TCP stream's `tcp_tx_timestamp`, and the stamps `lo`
         // gives it at once.
@@ -15178,7 +15344,8 @@ impl Drop for SocketFile {
                 narf_net::netlink_generic::notify_release(self.net_ns_id(), portid);
             }
         }
-        if let Some(echo) = self.icmp_echo.lock().socket.take() {
+        let echo = self.icmp_echo.lock().socket.take();
+        if let Some(echo) = echo {
             narf_net::icmp_sock::icmp_echo_close(&echo);
         }
         if let SocketState::Packet { sock } = &*self.state.lock() {
@@ -15256,8 +15423,20 @@ impl Drop for SocketFile {
         //   ring no one would ever read — a lost write reported as success.
         let mut unread = Vec::new();
         if let Some((rx, tx)) = self.loopback_rings() {
-            // `tcp_close`: a FIN, or an RST when received data was unread.
-            Self::psock_loopback_fin(&rx, &tx, rx.has_data());
+            // `tcp_close`: a FIN, or an RST when received data was unread or
+            // SO_LINGER leaves no time.
+            let (no_linger, no_fin_wait) = {
+                let opts = self.options.lock();
+                (opts.linger_on && opts.linger_sec == 0, opts.tcp_linger2 < 0)
+            };
+            let abort = no_linger || rx.has_data();
+            if let Some(end) = &tx.writer {
+                end.close(abort);
+                if no_fin_wait {
+                    end.leave_fin_wait();
+                }
+            }
+            Self::psock_loopback_fin(&rx, &tx, abort || no_fin_wait);
         }
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with
@@ -15327,6 +15506,8 @@ pub struct RingBuf {
     owner_task: AtomicU64,
     /// The sockmap psocks this ring feeds (`socket/sockmap.rs`).
     psock: sockmap::RingPsock,
+    /// Of a loopback TCP stream: the end of the connection that writes this ring.
+    writer: Option<End>,
     /// Durable per-ring readiness cell — the sole readiness mechanism (there is
     /// no edge token). A RingBuf is SHARED: it
     /// is one endpoint's `rx` and the peer's `tx`, so its cell carries the full
@@ -15585,6 +15766,7 @@ impl RingBuf {
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),
             psock: sockmap::RingPsock::new(),
+            writer: None,
             // A fresh ring is empty: writable (has space), not readable, not
             // closed.
             readiness: narf_lib::readiness::Readiness::new(
@@ -15593,9 +15775,11 @@ impl RingBuf {
         }
     }
 
-    /// A ring for a loopback TCP stream whose reader is charged to `memcg`.
-    fn new_tcp(net_ns_id: u64, memcg: SockMemcg) -> Self {
-        let ring = Self::new();
+    /// A ring for a loopback TCP stream that `writer` writes and whose reader is
+    /// charged to `memcg`.
+    fn new_tcp(net_ns_id: u64, memcg: SockMemcg, writer: End) -> Self {
+        let mut ring = Self::new();
+        ring.writer = Some(writer);
         ring.inner.lock().tcp = Some(SkMem::new(&TCP_MEM, net_ns_id, memcg));
         ring
     }
@@ -15865,7 +16049,19 @@ impl RingBuf {
             .map(|ancillary| ancillary.cred)
     }
 
-    fn write(&self, src: &[u8]) -> Result<usize, SockError> {
+    /// A write of the end that sends on this ring, with MSG_MORE if `more`.
+    fn write(&self, src: &[u8], more: bool) -> Result<usize, SockError> {
+        self.queue(src, self.writer.as_ref(), more)
+    }
+
+    /// [`Self::write`] of data that came to the reading end before, and that its
+    /// sockmap verdict leaves to it.
+    fn write_judged(&self, src: &[u8]) -> Result<usize, SockError> {
+        self.queue(src, None, false)
+    }
+
+    /// Queue what there is room for, as segments of the end `from`.
+    fn queue(&self, src: &[u8], from: Option<&End>, more: bool) -> Result<usize, SockError> {
         // Hold `publish` across the mutation so the sampled level and its
         // publication are one atomic step (see `publish_sampled`).
         let mut g = self.inner.lock();
@@ -15878,6 +16074,12 @@ impl RingBuf {
         g.stream_write_seq = g.stream_write_seq.saturating_add(n as u64);
         let sample = self.sample(&mut g);
         drop(g);
+        if let Some(end) = from {
+            end.sent(n, more);
+            if n < src.len() {
+                end.stalled();
+            }
+        }
         // Fire the readable wait-queue on EVERY write that adds bytes, not only
         // on the empty->non-empty transition (publish_sampled fires POLL_IN
         // unconditionally while a waiter is armed). Linux re-fires an
@@ -16142,6 +16344,9 @@ impl RingBuf {
         let sample = self.sample(&mut g);
         drop(g);
         if n != 0 {
+            if let Some(writer) = &self.writer {
+                writer.was_read(!sample.data);
+            }
             // Draining bytes can clear POLL_IN (ring now empty) and set POLL_OUT
             // (space freed); republish so a writer parked on this ring wakes.
             self.publish_sampled(narf_filesystem::POLL_OUT, sample);
@@ -19937,7 +20142,7 @@ fn smoke_unix_ring_storage_is_demand_grown() -> TestResult {
     if ring.inner.lock().buf.capacity() != 0 {
         return TestResult::Fail("an idle socket ring allocated stream storage");
     }
-    if ring.write(b"x") != Ok(1) {
+    if ring.write(b"x", false) != Ok(1) {
         return TestResult::Fail("demand-grown ring rejected its first byte");
     }
     let capacity = ring.inner.lock().buf.capacity();
@@ -19966,7 +20171,7 @@ fn smoke_unix_stream_rights_follow_byte_boundaries() -> TestResult {
         description: None,
     };
 
-    if ring.write(b"plain") != Ok(5)
+    if ring.write(b"plain", false) != Ok(5)
         || ring.write_stream_with_fds(b"fd", queued(passed_right), None) != Ok(2)
     {
         return TestResult::Fail("failed to seed stream control boundary");
@@ -20013,7 +20218,7 @@ fn smoke_unix_stream_multiple_rights_batches_preserve_order() -> TestResult {
     };
 
     if ring.write_stream_with_fds(b"a", queued(first_right), None) != Ok(1)
-        || ring.write(b"-") != Ok(1)
+        || ring.write(b"-", false) != Ok(1)
         || ring.write_stream_with_fds(b"b", queued(second_right), None) != Ok(1)
     {
         return TestResult::Fail("failed to seed multiple stream control batches");

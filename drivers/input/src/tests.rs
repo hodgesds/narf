@@ -15482,7 +15482,6 @@ fn smoke_hid_elan_mute_led_class_device() -> TestResult {
     }
     let (id, node) = ROUTER.register_device(caps);
     let fail = |msg: &'static str| {
-        narf_drivers_leds::unregister_led(ELAN_MUTE_LED_NAME);
         ROUTER.unregister_device(id);
         TestResult::Fail(msg)
     };
@@ -15520,7 +15519,21 @@ fn smoke_hid_elan_mute_led_class_device() -> TestResult {
     if dev.brightness() != 0 {
         return fail("brightness() must read back 0");
     }
-    narf_drivers_leds::unregister_led(ELAN_MUTE_LED_NAME);
+    // A second touchpad gets an LED of its own, and each takes its own away.
+    let second = crate::hid_elan::register_mute_led(node.clone());
+    let lookup = narf_drivers_leds::lookup_led_by_name;
+    if lookup("elan:red:mute_1").is_none() {
+        return fail("the second touchpad has no LED of its own");
+    }
+    drop(dev);
+    let left = (
+        lookup(ELAN_MUTE_LED_NAME).is_some(),
+        lookup("elan:red:mute_1").is_some(),
+    );
+    drop(second);
+    if left != (false, true) || lookup("elan:red:mute_1").is_some() {
+        return fail("a touchpad did not take its own LED away");
+    }
     ROUTER.unregister_device(id);
     TestResult::Pass
 }
@@ -19491,7 +19504,8 @@ mod smbus_rmi_smokes {
             if addr >= 256 {
                 return 0;
             }
-            match *self.page.lock() {
+            let page = *self.page.lock();
+            match page {
                 0 => self.mem.lock()[addr as usize],
                 1 => self.mem1.lock()[addr as usize],
                 _ => 0,
@@ -19502,7 +19516,8 @@ mod smbus_rmi_smokes {
             if addr >= 256 {
                 return;
             }
-            match *self.page.lock() {
+            let page = *self.page.lock();
+            match page {
                 0 => {
                     let sticky = *self.sticky_unconfigured.lock();
                     let mut mem = self.mem.lock();
@@ -24199,17 +24214,41 @@ mod alps_smokes {
         // First bare packet (0x09: left pressed, dx=5, dy=-3):
         // no evdev event anywhere — Linux drops it — but dev3
         // is registered for the next one.
+        // The packet comes in an interrupt, where no device is
+        // published. It wakes a worker, which does it.
+        narf_scheduler::spawn_with_spec(
+            i8042_mouse::__alps_worker_pass_for_test(),
+            narf_scheduler::TaskSpec::boot_cpu(),
+        );
+        for _ in 0..16 {
+            let _ = narf_scheduler::poll_one_round();
+        }
+        let bare_mouse = || {
+            ROUTER.device_ids().into_iter().find(|id| {
+                ROUTER
+                    .caps(*id)
+                    .is_some_and(|c| c.name == "PS/2 ALPS Mouse")
+            })
+        };
+        narf_lib::context::enter_irq();
         feed(&[0x09, 5, 3]);
+        narf_lib::context::exit_irq();
         if reader1.poll_event().is_some() {
             return TestResult::Fail("first bare packet must not reach dev1");
         }
-        let dev3_id = match ROUTER.device_ids().into_iter().find(|id| {
-            ROUTER
-                .caps(*id)
-                .is_some_and(|c| c.name == "PS/2 ALPS Mouse")
-        }) {
-            Some(id) => id,
-            None => return TestResult::Fail("first bare packet must register dev3"),
+        if bare_mouse().is_some() {
+            return TestResult::Fail("dev3 was registered in the interrupt");
+        }
+        let end = narf_time::Deadline::after_ms(2_000);
+        let dev3_id = loop {
+            if let Some(id) = bare_mouse() {
+                break id;
+            }
+            if end.expired() {
+                return TestResult::Fail("first bare packet must wake the worker for dev3");
+            }
+            let _ = narf_scheduler::poll_one_round();
+            core::hint::spin_loop();
         };
         let reader3 = ROUTER.open_reader(dev3_id).expect("dev3 reader");
         // Second bare packet, same buttons held: motion + the

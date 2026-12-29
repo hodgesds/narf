@@ -724,7 +724,7 @@ pub(crate) fn hwmon_register(
     if !narf_bus::driver_match::module_device_live(owner, dev) {
         return Err(ENODEV);
     }
-    let device = Arc::new(ModuleHwmon {
+    let device = narf_lib::sync::shared_arc(ModuleHwmon {
         name: narf_lib::tcb_arena::TcbString::copy_from_str(&info.name),
         labels: info.labels.iter().map(|(l, v)| (intern(l), *v)).collect(),
         ch: OpChannel::new(owner, dev, callback, cookie),
@@ -1041,18 +1041,28 @@ pub(crate) fn intx_bind(
         // A oneshot line is level-triggered: an edge is dropped while masked.
         return Err(ENXIO);
     }
+    // The task below waits for the vector's fire count, so there is nothing
+    // to notify and no domain for the hard half to reach.
     let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let domain = narf_lib::id::DomainId::FRAME;
     // SAFETY: the interrupt controllers are initialised before any module
     // loads, and the module exclusively owns the function whose INTx routes
     // to `line_no` (its live device context, checked by `intx_route`).
     let line = unsafe {
         if flags & INTX_GIC != 0 {
-            narf_interrupts::oneshot::Line::bind_spi_trigger(line_no, true, "module-intx", notify)
+            narf_interrupts::oneshot::Line::bind_spi_trigger(
+                line_no,
+                true,
+                "module-intx",
+                domain,
+                notify,
+            )
         } else {
             narf_interrupts::oneshot::Line::bind_exclusive_polarity(
                 line_no,
                 flags & INTX_ACTIVE_LOW != 0,
                 "module-intx",
+                domain,
                 notify,
             )
         }

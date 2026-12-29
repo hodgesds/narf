@@ -185,9 +185,10 @@ impl HeapBackend for SlabBackend {
         match crate::slab::alloc(layout)
             .or_else(|refusal| crate::slab::domain::alloc_past_quota(layout, refusal))
         {
-            // Misaligned slab output leaks and reads as failure.
-            Ok(p) if crate::heap::ptr_aligned(p.as_ptr(), layout) => p.as_ptr(),
-            _ => core::ptr::null_mut(),
+            // The global allocator looks at the alignment, and reports a
+            // block that lacks it.
+            Ok(p) => p.as_ptr(),
+            Err(_) => core::ptr::null_mut(),
         }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -203,7 +204,6 @@ impl HeapBackend for SlabBackend {
     }
     fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
         crate::slab::try_alloc_atomic(layout)
-            .filter(|p| crate::heap::ptr_aligned(p.as_ptr(), layout))
     }
     unsafe fn try_dealloc_atomic(&self, ptr: *mut u8, layout: Layout) -> Result<(), ()> {
         if !crate::heap::ptr_aligned(ptr, layout) {
@@ -385,18 +385,15 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
         _ => crate::heap::bump_alloc(layout),
     };
     // Misaligned output from any phase leaks and reads as failure.
-    let ptr = if crate::heap::ptr_aligned(ptr, layout) {
-        ptr
-    } else {
-        core::ptr::null_mut()
-    };
-    if ptr.is_null() {
+    let aligned = crate::heap::ptr_aligned(ptr, layout);
+    if ptr.is_null() || !aligned {
         // Same failure accounting as the global allocator: publish
         // bounded background reclaim and say where memory was,
         // rather than leaving the caller a bare null to panic on.
         let pages = layout.size().saturating_add(4095) / 4096;
         crate::reclaim::request_reclaim(crate::frame::current_cpu_node(), pages.clamp(1, 8));
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
+        return core::ptr::null_mut();
     }
     ptr
 }
@@ -419,6 +416,76 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
     }
     let ptr = NonNull::new(ptr as *mut u8)?;
     crate::slab::domain::owner(ptr).map(|(domain, _class)| domain)
+}
+
+/// An address inside the allocation that holds `object`. A driver's operations
+/// are often a type of no size: behind an `Arc` its address is the end of the
+/// allocation, which may be the next page and somebody else's, so step back
+/// into the header.
+fn address_within<T: ?Sized>(object: &T) -> *const u8 {
+    let start = core::ptr::from_ref(object).cast::<u8>();
+    if core::mem::size_of_val(object) == 0 {
+        start.wrapping_sub(1)
+    } else {
+        start
+    }
+}
+
+/// Whether every admitted scope can reach the live allocation that
+/// `object` starts: it is shared memory, or not heap memory at all.
+#[must_use]
+pub fn is_shared<T: ?Sized>(object: &T) -> bool {
+    use narf_lib::id::DomainId;
+    match allocation_domain(address_within(object)) {
+        None => true,
+        Some(domain) => domain == DomainId::FRAME || domain == DomainId::USERSPACE_K,
+    }
+}
+
+/// The check of a publish seam: a registry whose rows code of any domain
+/// reads calls this for what it takes in. With debug assertions a
+/// publisher that built the object in its own domain's memory stops here,
+/// at its own call, and not at some later reader's page fault. On a machine
+/// without protection keys nothing else would show the mistake.
+#[inline]
+#[track_caller]
+pub fn debug_assert_shared<T: ?Sized>(object: &T) {
+    if cfg!(debug_assertions) && !is_shared(object) {
+        let owner = allocation_domain(address_within(object));
+        panic!(
+            "{} published from domain {:?}'s own memory; build it with narf_lib::sync::shared_arc",
+            core::any::type_name::<T>(),
+            owner,
+        );
+    }
+}
+
+/// While it lives, what this task allocates comes from its own domain's memory
+/// again, though a caller has a window of `narf_lib::sync::with_shared_alloc`
+/// open: for memory that must stay behind its domain's key, such as key
+/// material, on a path that a layer with shared objects calls into. Without an
+/// open window it changes nothing.
+#[derive(Debug)]
+#[must_use = "allocations are the domain's own only while the guard lives"]
+pub struct OwnAllocScope {
+    depth: u8,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl OwnAllocScope {
+    /// Close the open windows until the guard is dropped.
+    pub fn enter() -> Self {
+        Self {
+            depth: narf_arch::replace_shared_alloc_windows(0),
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for OwnAllocScope {
+    fn drop(&mut self) {
+        narf_arch::replace_shared_alloc_windows(self.depth);
+    }
 }
 
 /// Free a block from [`alloc_shared`], from whatever domain is

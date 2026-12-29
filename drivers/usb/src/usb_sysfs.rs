@@ -39,7 +39,7 @@ use narf_filesystem::sysfs::{
     kobject_emit_uevent, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::usbdev::{RootHub, UsbDev};
 use crate::xhci::PortSpeed;
@@ -205,7 +205,7 @@ fn controller_path(addr: narf_bus::BusAddr) -> String {
 /// `(controller, slot)` → the sysfs path its device kobject was
 /// published at, so removal does not depend on its hub still being
 /// registered.
-static PUBLISHED: IrqSafeSpinLock<Vec<(u8, u8, String)>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<(u8, u8, String)>> = SharedRegistryLock::new(Vec::new());
 
 /// The kobject at `path` below `/sys`, if it exists.
 pub(crate) fn kobj_lookup(path: &str) -> Option<Arc<Kobject>> {

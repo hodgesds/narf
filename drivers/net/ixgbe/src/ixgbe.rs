@@ -12,15 +12,14 @@
 //! modules (credited in their headers); this file only drives them
 //! from the link task and the link interrupt.
 
-use core::sync::atomic::{
-    compiler_fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
-};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::dma_wmb;
 use narf_io::DmaBuffer;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
@@ -1972,7 +1971,7 @@ impl Ixgbe {
             );
         }
         let next_tail = (*tail_g + used) % (ring_len as u32);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let txq = queues::tx_queue_regs(q).expect("validated queue count is in range");
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -2140,7 +2139,7 @@ impl Ixgbe {
             );
         }
         let next_tail = (*tail_g + used) % (ring_len as u32);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let txq = queues::tx_queue_regs(q).expect("validated queue count is in range");
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -2264,7 +2263,7 @@ impl Ixgbe {
                 AdvRxDescRead::new(buf_phys),
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let rxq = queues::rx_queue_regs(q).expect("validated queue count is in range");
         // SAFETY: MMIO.
         unsafe {
@@ -2369,7 +2368,7 @@ impl Ixgbe {
                 new_desc,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let rxq = queues::rx_queue_regs(q).expect("validated queue count is in range");
         // SAFETY: MMIO.
         unsafe {
@@ -3100,7 +3099,8 @@ impl Ixgbe {
         if !eee::eee_capable(self.did) {
             return Err(IxgbeError::UnsupportedDevice);
         }
-        let stored = match *self.eee_state.lock() {
+        let eee_state = *self.eee_state.lock();
+        let stored = match eee_state {
             Some(state) => state,
             None => match eee::default_state(self.did) {
                 Some(state) => state,
@@ -3274,7 +3274,7 @@ impl Ixgbe {
         // Descriptor writes must be visible before the device
         // reads the rebuilt rings (same fence discipline as the
         // RX pump's re-arm path).
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // 3. Reprogram rings + enables, one entry per queue.
         // resume_rebuild_plan validates the base counts against
         // cfg.num_tx / cfg.num_rx itself, so a vector/cfg skew
@@ -3567,7 +3567,7 @@ impl Ixgbe {
         // Descriptor writes must be visible before the device
         // reads the rebuilt rings (same fence discipline as the
         // RX pump's re-arm path).
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // 6. Reprogram the station address from the recorded MAC.
         // The reset may have cleared RAR0; the write is idempotent
         // either way (same encoding as `read_mac_from_rar` decodes,
@@ -4715,7 +4715,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // PTP hardware clock (#4076): register before publishing the
     // datapath so ethtool ts_info never reports a clock index
     // that /dev/ptpN cannot open. Detach unregisters it.
-    let phc = narf_time::phc::register(Arc::new(IxgbePhcDevice(Arc::downgrade(&dev))));
+    let phc = narf_time::phc::register(narf_lib::sync::shared_arc(IxgbePhcDevice(Arc::downgrade(
+        &dev,
+    ))));
     dev.phc_index.store(phc as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     dev.init_ipsec_offload();
@@ -4842,7 +4844,8 @@ async fn ixgbe_link_task(device: Arc<Ixgbe>) {
         if device.relink.swap(false, Ordering::AcqRel) {
             state.relink(&info);
         }
-        if let Some((mode, disabled)) = device.pause_request.lock().take() {
+        let pause_request = device.pause_request.lock().take();
+        if let Some((mode, disabled)) = pause_request {
             // Re-advertise and restart the link (Linux reinits).
             state.fc.requested_mode = mode;
             state.fc.disable_fc_autoneg = disabled;

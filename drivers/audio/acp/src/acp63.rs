@@ -313,6 +313,10 @@ impl Controller {
 /// post-`init` baseline.
 struct AcpSystemPm;
 impl narf_power::device_pm::DevicePmOps for AcpSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         use narf_power::device_pm::DeviceSuspendError as E;
         let dev = CONTROLLER.lock().as_ref().map(|(dev, _)| dev.clone());
@@ -350,6 +354,10 @@ struct AcpRuntimePm {
     dev: Arc<Controller>,
 }
 impl narf_power::runtime_pm::RuntimePmOps for AcpRuntimePm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn runtime_suspend(&self) -> narf_power::runtime_pm::RpmFuture<'_> {
         let dev = self.dev.clone();
         Box::pin(async move {
@@ -375,7 +383,8 @@ impl Drop for Controller {
         }
         self.route.take();
         let stopped = Self::reset(self.mmio);
-        if let Some(ring) = self.capture.lock().ring.take() {
+        let ring = self.capture.lock().ring.take();
+        if let Some(ring) = ring {
             if !stopped {
                 core::mem::forget(ring);
             }
@@ -724,7 +733,7 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     };
     let card = narf_drivers_sound::register_hardware_card_at(
         info,
-        Arc::new(Card(dev.clone())),
+        narf_lib::sync::shared_arc(Card(dev.clone())),
         Some(device.addr),
     );
     *CONTROLLER.lock() = Some((dev.clone(), card));
@@ -767,7 +776,10 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     // System power management (#779): one registry entry for the
     // single PDM controller. Registration is idempotent on the
     // name, so re-probe is safe.
-    narf_power::device_pm::register_device_pm_ops("acp63-pdm", Arc::new(AcpSystemPm));
+    narf_power::device_pm::register_device_pm_ops(
+        "acp63-pdm",
+        narf_lib::sync::shared_arc(AcpSystemPm),
+    );
     Ok(())
 }
 pub fn register_pci_driver() {
@@ -1139,7 +1151,10 @@ mod tests {
             old: CONTROLLER.lock().clone(),
         };
         *CONTROLLER.lock() = Some((dev.clone(), 0));
-        narf_power::device_pm::register_device_pm_ops("acp63-pdm", Arc::new(AcpSystemPm));
+        narf_power::device_pm::register_device_pm_ops(
+            "acp63-pdm",
+            narf_lib::sync::shared_arc(AcpSystemPm),
+        );
         if !narf_power::device_pm::suspend_all_devices().ok()
             || !dev.suspended.load(Ordering::Acquire)
         {

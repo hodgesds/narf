@@ -83,6 +83,7 @@ pub(crate) use x86_cpuinfo::{cpu_modalias, vulnerability_facts};
 
 pub mod aggregate;
 pub mod bus;
+mod iomem;
 pub mod irq;
 pub mod kallsyms;
 pub mod keys;
@@ -1828,6 +1829,7 @@ pub(crate) static REGISTRY: IrqSafeSpinLock<Option<TcbMap<ArenaString, ProcNode>
 ///
 /// Linux ref: `proc_create_data` in `fs/proc/generic.c:566`.
 pub fn register_proc(path: &str, file: Arc<dyn ProcFile>) {
+    narf_memory::debug_assert_shared(&*file);
     let path = path.trim_matches('/');
     if path.is_empty() {
         return;

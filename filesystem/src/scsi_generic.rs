@@ -1332,7 +1332,7 @@ fn attach(device: &Arc<ScsiDevice>) {
         let Some(minor) = (0..MAX_DEVICES as u32).find(|m| !taken(*m)) else {
             return;
         };
-        let node = Arc::new(SgNode {
+        let node = narf_lib::sync::shared_arc(SgNode {
             minor,
             device: device.clone(),
             open: IrqSafeSpinLock::new(OpenState {

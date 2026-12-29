@@ -69,26 +69,6 @@ pub fn inline_reclaim_unsafe() -> bool {
     narf_lib::context::in_irq() || may_hold_spinlock()
 }
 
-/// Tries of [`try_briefly`].
-const BRIEF_TRIES: u32 = 4096;
-
-/// `try_lock` until it gets the lock, for a bounded number of tries.
-///
-/// For the allocator's own locks on the `GFP_ATOMIC` path. They mask IRQs, so
-/// a holder is running on another CPU and lets go within moments, and giving
-/// up at the first try would fail an allocation that has memory. Only when
-/// this CPU is the holder do the tries run out, and the caller then fails
-/// instead of hanging.
-pub(crate) fn try_briefly<T>(mut try_lock: impl FnMut() -> Option<T>) -> Option<T> {
-    for _ in 0..BRIEF_TRIES {
-        if let Some(guard) = try_lock() {
-            return Some(guard);
-        }
-        core::hint::spin_loop();
-    }
-    None
-}
-
 /// Global allocations entered while the caller may hold a
 /// spinlock. Such an allocation must never run inline reclaim
 /// (see [`inline_reclaim_unsafe`]) and is the shape the
@@ -220,6 +200,29 @@ impl AllocContext {
 /// they remove.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct AllocFlags(u32);
+
+/// As Linux's `%pGg` names a `gfp_t`.
+impl core::fmt::Display for AllocFlags {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:#x}(", self.0)?;
+        let mut separator = "";
+        for (flag, name) in [
+            (Self::NO_FS, "NOFS"),
+            (Self::NO_IO, "NOIO"),
+            (Self::ATOMIC, "ATOMIC"),
+            (Self::MEMALLOC, "MEMALLOC"),
+        ] {
+            if self.contains(flag) {
+                write!(f, "{separator}{name}")?;
+                separator = "|";
+            }
+        }
+        if separator.is_empty() {
+            f.write_str("KERNEL")?;
+        }
+        f.write_str(")")
+    }
+}
 
 impl AllocFlags {
     /// No restriction: may enter filesystem reclaim (Linux `GFP_KERNEL`).

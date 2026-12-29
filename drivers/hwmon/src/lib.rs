@@ -34,6 +34,7 @@ pub mod coretemp;
 pub mod dell_smm;
 pub mod ina219;
 pub mod ina226;
+pub mod isa;
 pub mod it87;
 pub mod jc42;
 pub mod k10temp;

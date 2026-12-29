@@ -117,6 +117,7 @@ use core::task::{Context, Poll, Waker};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
+use narf_scheduler::device_lock::SleepingLock;
 
 /// Maximum (and default) quality: full entropy, 1024 bits per 1024
 /// bits of output.
@@ -330,7 +331,7 @@ struct Core {
     /// current and quality stores, cleanup) so `init` and `cleanup`
     /// never race on one device. Not an IRQ-safe lock: `init` may
     /// take a while and runs under it, never under `reg`.
-    config: AtomicBool,
+    config: SleepingLock<()>,
     /// Linux `reading_mutex`: held across every read of a source, by
     /// the feeder and by [`Core::read_sleeping`]. Never taken under
     /// `reg` or `config`.
@@ -350,14 +351,6 @@ struct Core {
 }
 
 static CORE: Core = Core::new(true);
-
-struct ConfigGuard<'a>(&'a AtomicBool);
-
-impl Drop for ConfigGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
 
 /// A read in flight: [`Core::get_current`]'s reference to the source,
 /// dropped with it even when the read's future is dropped half way.
@@ -418,24 +411,13 @@ impl Core {
                 current: None,
                 by_user: false,
             }),
-            config: AtomicBool::new(false),
+            config: SleepingLock::new(()),
             reading: Mutex::new(()),
             feeding: Mutex::new(()),
             fill_stopped: AtomicU32::new(0),
             remainder: AtomicU64::new(0),
             feeds,
         }
-    }
-
-    fn config_lock(&self) -> ConfigGuard<'_> {
-        while self
-            .config
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        ConfigGuard(&self.config)
     }
 
     /// The source currently selected, with a read reference taken.
@@ -454,7 +436,7 @@ impl Core {
             src.refs.fetch_sub(1, Ordering::AcqRel) == 1
         };
         if last {
-            let _cfg = self.config_lock();
+            let _cfg = self.config.lock();
             self.cleanup_if_idle(src);
         }
     }
@@ -555,7 +537,7 @@ impl Core {
         } else {
             quality.min(QUALITY_MAX)
         };
-        let _cfg = self.config_lock();
+        let _cfg = self.config.lock();
         let src = TcbArc::new(Source {
             name: TcbString::copy_from_str(name),
             rng,
@@ -605,7 +587,7 @@ impl Core {
     /// Take the source named `name` off the list; its cleanup follows
     /// the last read in flight.
     fn remove(&self, name: &str) -> Option<TcbArc<Source>> {
-        let _cfg = self.config_lock();
+        let _cfg = self.config.lock();
         let (removed, was_current) = {
             let mut reg = self.reg.lock();
             let pos = reg.list.iter().position(|s| s.name.as_str() == name)?;
@@ -729,7 +711,7 @@ impl Core {
     }
 
     fn store_current(&self, name: &str) -> Result<(), HwRngError> {
-        let _cfg = self.config_lock();
+        let _cfg = self.config.lock();
         if name.is_empty() {
             return self.enable_best();
         }
@@ -749,7 +731,7 @@ impl Core {
         if quality > QUALITY_MAX {
             return Err(HwRngError::Invalid);
         }
-        let _cfg = self.config_lock();
+        let _cfg = self.config.lock();
         {
             let reg = self.reg.lock();
             let cur = reg.current.as_ref().ok_or(HwRngError::NoDevice)?;
@@ -848,7 +830,11 @@ impl Core {
 /// Linux's `min3` does. The source becomes current when the user has
 /// not chosen one and it beats the current source's quality; its
 /// `init` failing then fails the registration.
+///
+/// The feeder, in its own domain, and the readers of `/dev/hwrng` call through
+/// it: `rng` is shared memory (`narf_lib::sync::shared_arc`).
 pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError> {
+    narf_memory::debug_assert_shared(&*rng);
     CORE.register(name, quality, rng)
 }
 

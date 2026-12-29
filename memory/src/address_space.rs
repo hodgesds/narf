@@ -3525,8 +3525,9 @@ impl Drop for MmUser {
 // adds 8 more, for a 1080-byte ceiling. 1112: the in-flight no-hint mmap
 // placements add a lock and a Vec header, 32 bytes; the intervals
 // themselves live on the heap. 1248: the peak RSS and size, and the shmem,
-// stack and code counters of `/proc/<pid>/status`.)
-const _: () = assert!(core::mem::size_of::<AddressSpace>() <= 1248);
+// stack and code counters of `/proc/<pid>/status`.) A kernel that checks its
+// lock orders keeps a few words more in each lock.
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1248);
 
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;
@@ -15828,7 +15829,8 @@ impl AddressSpace {
             // the child's ownership is retained; the injected kernel-test
             // failure path reserves per region so a chosen reservation can
             // fail mid-publication to prove prefix/suffix COW rollback.
-            let mut child_regions = child.regions.lock();
+            // Under the parent's: no other task has the child yet.
+            let mut child_regions = child.regions.lock_nested(1);
             if !fork_child_reserve_failure_injected {
                 child_regions.try_reserve_nodes(g.len())?;
             }
@@ -18380,14 +18382,19 @@ impl Drop for AddressSpace {
                 }
             }
 
-            // Two stable states intentionally retain rmap ownership without a
-            // present descriptor: mprotect(PROT_NONE), so mprotect-back can
-            // reinstall the same backing, and NUMA hint sampling, so its next
-            // access identifies the executing node. Retire those exact owners
-            // after the present-leaf walk. All other absent fork leaves were
-            // never entered into rmap and need no per-page miss lookup.
+            // Some rmap owners have no present descriptor, and the walk above
+            // did not see them: a private page whose copy-on-write copy was
+            // made but not mapped yet (`cow_split_mode`; Linux `wp_page_copy`
+            // does both under one page-table lock), mprotect(PROT_NONE), so
+            // mprotect-back can reinstall the same backing, and NUMA hint
+            // sampling, so its next access identifies the executing node. An
+            // owner left behind would be taken for a mapping of whoever gets
+            // the frame next. Nothing tells the first case from a fork leaf
+            // that was never installed, so every resident private page is
+            // looked up. Shared pages are never copied: their absent leaves
+            // were not entered into rmap and need no per-page miss lookup.
             for region in regions.iter() {
-                if region.perms.prot_only().0 == 0 {
+                if region.perms.prot_only().0 == 0 || !region.perms.contains(RegionPerms::SHARED) {
                     self.remove_region_rmaps(region);
                 }
             }

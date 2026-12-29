@@ -801,7 +801,8 @@ fn vlan_syn(sport: u16, port: u16) -> Vec<u8> {
 /// The frames the real device sent since the last call.
 fn sent_on_real() -> Vec<(Vec<u8>, crate::TxMeta)> {
     let mut out: Vec<(Vec<u8>, crate::TxMeta)> = core::mem::take(&mut *TX_META.lock());
-    for f in core::mem::take(&mut *TX.lock()) {
+    let tx = core::mem::take(&mut *TX.lock());
+    for f in tx {
         out.push((f, crate::TxMeta::plain()));
     }
     out

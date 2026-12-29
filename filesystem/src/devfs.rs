@@ -717,6 +717,7 @@ static FB0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::ne
 /// Register the `/dev/fb0` file node. Called from the `fb-devfs`
 /// initcall after the scanout-picker confirms a backend is active.
 pub fn register_fb0(node: Arc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*node);
     *FB0_NODE.lock() = Some(node);
 }
 
@@ -819,6 +820,8 @@ static DRI_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
 pub fn register_dri_dir(dir: Arc<dyn DirOps>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*dir);
     // udev manages `/dev/dri/by-path` itself; see `devfs/delegate.rs`.
     *DRI_DIR.lock() = Some(Arc::new(delegate::DelegateDir {
         inner: dir,
@@ -840,6 +843,8 @@ static SND_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(
 /// Called once from `narf_drivers_sound::sound_fs_initcall()` after the
 /// first card is probed.  Idempotent.
 pub fn register_snd_dir(dir: Arc<dyn DirOps>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*dir);
     // udev manages `/dev/snd/by-path` itself; see `devfs/delegate.rs`.
     *SND_DIR.lock() = Some(Arc::new(delegate::DelegateDir {
         inner: dir,
@@ -896,14 +901,16 @@ impl FileOps for DevFb0Proxy {
     }
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        match FB0_NODE.lock().clone() {
+        let fb0_node = FB0_NODE.lock().clone();
+        match fb0_node {
             Some(n) => n.mmap_frames(offset, len),
             None => Err(FsError::Unsupported),
         }
     }
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        match FB0_NODE.lock().clone() {
+        let fb0_node = FB0_NODE.lock().clone();
+        match fb0_node {
             Some(node) => node.mmap_backing(offset, len),
             None => Err(FsError::Unsupported),
         }
@@ -971,6 +978,7 @@ pub fn register_nvme_controller(
     node: Arc<dyn FileOps>,
     namespaces: Vec<&'static str>,
 ) {
+    narf_memory::debug_assert_shared(&*node);
     NVME_CTRL_NODES.lock().insert(
         instance,
         NvmeCtrlNode {
@@ -1155,6 +1163,7 @@ static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn FileOps>>> =
 
 /// Register the namespace ioctl handler for block name `name`.
 pub fn register_nvme_namespace(name: &'static str, node: Arc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*node);
     NVME_NS_NODES.lock().insert(name, node);
 }
 
@@ -1203,6 +1212,8 @@ static TPMRM0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock:
 
 /// Register both TPM device nodes at once.  Called by `tpm::devfs_bridge::register_dev_nodes()`.
 pub fn register_tpm(tpm0: Arc<dyn FileOps>, tpmrm0: Arc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*tpm0);
+    narf_memory::debug_assert_shared(&*tpmrm0);
     *TPM0_NODE.lock() = Some(tpm0);
     *TPMRM0_NODE.lock() = Some(tpmrm0);
 }
@@ -2097,7 +2108,8 @@ pub(crate) fn dynamic_lookup_file(
     nodes: &IrqSafeSpinLock<DynamicMap>,
     name: &str,
 ) -> Option<Arc<dyn FileOps>> {
-    match nodes.lock().get(name).cloned()? {
+    let current_nodes = nodes.lock().get(name).cloned()?;
+    match current_nodes {
         DynamicNode::Node(node) => Some(Arc::new(MknodFile { node }) as Arc<dyn FileOps>),
         DynamicNode::Symlink { target, inode } => {
             Some(Arc::new(DevSymlink { target, inode }) as Arc<dyn FileOps>)
@@ -2193,7 +2205,7 @@ pub(crate) fn dynamic_unlink(
 fn dynamic_rmdir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Result<(), FsError> {
     let mut entries = nodes.lock();
     match entries.get(name) {
-        Some(DynamicNode::Directory(dir)) if dir.entries.lock().is_empty() => {
+        Some(DynamicNode::Directory(dir)) if dir.entries.lock_nested(1).is_empty() => {
             entries.remove(name);
             Ok(())
         }
@@ -2227,7 +2239,7 @@ pub(crate) fn dynamic_rename(
             return Err(FsError::Busy);
         }
         if let DynamicNode::Directory(dir) = target {
-            if !dir.entries.lock().is_empty() {
+            if !dir.entries.lock_nested(1).is_empty() {
                 return Err(FsError::Busy);
             }
         }

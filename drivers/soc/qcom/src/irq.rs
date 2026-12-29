@@ -112,8 +112,8 @@ impl GicSpi {
     }
 
     /// Chain a synchronous (hard-IRQ) handler on the line.
-    pub fn install(&self, name: &'static str, cookie: u64, handler: narf_interrupts::SyncHandler) {
-        narf_interrupts::install_handler_named(self.vector, name, cookie, handler);
+    pub fn install(&self, action: narf_interrupts::IrqAction) {
+        action.install(self.vector);
     }
 
     /// `enable_irq` / `disable_irq_nosync` (see [`spi_set_enabled`]).
@@ -298,7 +298,13 @@ impl Q6Irqs {
                     return Err(e);
                 }
             };
-            line.install("q6v5", q6v5_cookie(q6, event), q6v5_gic_handler);
+            line.install(narf_interrupts::IrqAction {
+                name: "q6v5",
+                cookie: q6v5_cookie(q6, event),
+                handler: q6v5_gic_handler,
+                // The Wi-Fi remoteproc's events, consumed by ath11k.
+                domain: narf_lib::id::DomainId::DRIVER_0,
+            });
             out.push(line);
         }
         Ok(out)

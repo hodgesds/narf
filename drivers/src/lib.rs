@@ -75,7 +75,7 @@ use core::pin::Pin;
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant, Write};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── Reclaim tokens ──────────────────────────────────────────────────
 //
@@ -114,9 +114,11 @@ pub enum ReclaimToken {
 /// Vectors held in quarantine for one unbind cycle before being
 /// returned to the IDT allocator. A new unbind drains the previous
 /// epoch's quarantine and parks its own freshly-released vectors.
-static VECTOR_QUARANTINE: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
+static VECTOR_QUARANTINE: SharedRegistryLock<Vec<u8>> = SharedRegistryLock::new(Vec::new());
 
 fn quarantine_swap(new: Vec<u8>) -> Vec<u8> {
+    // The next driver to unbind drains it, from its own domain.
+    let new = narf_lib::shared_alloc::shared_clone(&new);
     let mut q = VECTOR_QUARANTINE.lock();
     core::mem::replace(&mut *q, new)
 }
@@ -313,15 +315,15 @@ impl core::fmt::Debug for Registered {
 }
 
 /// Global registry. Wave 3a keeps everything under a single
-/// `IrqSafeSpinLock` — fine because registration is a boot-time event
+/// `SharedRegistryLock` — fine because registration is a boot-time event
 /// and lifecycle calls run as their own tasks.
 #[derive(Debug)]
 pub struct DriverRegistry {
-    inner: IrqSafeSpinLock<Vec<Registered>>,
+    inner: SharedRegistryLock<Vec<Registered>>,
 }
 
 static REGISTRY: DriverRegistry = DriverRegistry {
-    inner: IrqSafeSpinLock::new(Vec::new()),
+    inner: SharedRegistryLock::new(Vec::new()),
 };
 
 /// Reference the global registry.

@@ -815,7 +815,10 @@ impl narf_power::system_pm::AsyncSystemPm for TouchpadSystemPm {
 /// Register the touchpads' system-PM hook. Called once from the USB crate's
 /// Stage::Subsys initcalls; registration is idempotent on the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("usb-hid-touchpad", Arc::new(TouchpadSystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "usb-hid-touchpad",
+        narf_lib::sync::shared_arc(TouchpadSystemPm),
+    );
 }
 
 /// Hub contexts of all live touchpad bindings (root-attached
