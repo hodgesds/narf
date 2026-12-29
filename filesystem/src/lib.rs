@@ -10334,7 +10334,7 @@ impl MountNamespace {
 
     /// What a copy of the table takes: whoever has one made has room for it made before.
     pub fn copy_bytes(&self) -> u64 {
-        self.store().inner.lock().len() as u64 * Mount::BYTES
+        self.store().table().len() as u64 * Mount::BYTES
     }
 
     /// `copy_mnt_ns`: a namespace owned by `owner` holding a copy of each of
