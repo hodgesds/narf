@@ -287,6 +287,36 @@ fn joins_and_leaves_are_reported() -> TestResult {
 }
 kernel_test_in!("net/ipv6_mcast", joins_and_leaves_are_reported);
 
+/// `mld_add_delrec`: a device that leaves group after group, sooner than it can tell routers
+/// so, keeps [`mcast::MOST_GONE`] of them to be told of, and still reports the next one.
+fn so_many_groups_that_were_left_are_told_of() -> TestResult {
+    with_device("mldt-many", |name| {
+        for n in 0..mcast::MOST_GONE + 10 {
+            let mut group = group(2, n as u8);
+            (group[12], group[14]) = (0x6d, (n >> 8) as u8);
+            join(name, &group)?;
+            mcast::leave(0, name, &group).map_err(|_| "a group was not left")?;
+        }
+        mcast::run(0, name, LATER);
+        let left: usize = sent()
+            .iter()
+            .flat_map(Message::records)
+            .filter(|(kind, group, _)| *kind == TO_INCLUDE && group[12] == 0x6d)
+            .count();
+        if left != mcast::MOST_GONE {
+            return Err("the groups that a device has left are too many, or none");
+        }
+        settle(name);
+        let next = group(2, 0x72);
+        join(name, &next)?;
+        if records(name)? != [(TO_EXCLUDE, next, Vec::new())] {
+            return Err("a device that has left many groups does not report another");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_mcast", so_many_groups_that_were_left_are_told_of);
+
 /// `ipv6_mc_dad_complete`, `mld_send_initial_cr`: once the device has a link-local
 /// address, all that it is in is reported from there, though nothing changed.
 fn the_first_address_reports_all_groups() -> TestResult {

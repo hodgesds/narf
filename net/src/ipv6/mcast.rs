@@ -83,6 +83,9 @@ const NEVER: u64 = u64::MAX;
 
 /// How many groups are looked at before the lock is given up for a moment.
 const AT_ONCE: usize = 32;
+/// How many groups that it has left a device keeps until routers have been told. They ask
+/// before they forget the others, as where Linux finds no memory (`mld_add_delrec`).
+pub(crate) const MOST_GONE: usize = 1024;
 
 /// `struct ifmcaddr6`: a group that a device is in.
 #[derive(Debug)]
@@ -394,8 +397,10 @@ impl Dev {
             }
             return Ok(());
         }
-        let gone = group.filter.into_gone(self.robustness);
-        self.gone.insert(*addr, TcbBox::new(gone));
+        if self.gone.len() < MOST_GONE {
+            let gone = group.filter.into_gone(self.robustness);
+            self.gone.insert(*addr, TcbBox::new(gone));
+        }
         self.changed(conf);
         Ok(())
     }
