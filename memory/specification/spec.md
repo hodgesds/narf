@@ -3894,7 +3894,7 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `try_to_unmap` over every mapping). The reverse map names the owners. Each
   address space registers a swap batch and marks its page `Evicting`; a page
   that one of them has locked, pinned or used since the last look, or that has
-  more references than owners (a KSM page), stays for all of them. With every
+  more references than owners, stays for all of them. With every
   owner's page marked the owners are settled: fork, mremap, munmap and mprotect
   wait, migration refuses the page, and a COW break of it is made again later.
   Then `swap_out_shared_owned` puts the same swap entry, one slot with a
@@ -3903,6 +3903,13 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   so, every leaf comes back. Each owner then lets go under its region lock, and
   the references to the frame are dropped after the last one. The slot counts
   once in the swap of the cgroup that the frame is charged to.
+- **A page that KSM merged goes the same way**, also with one mapping left, and
+  is locked meanwhile, so that ksmd maps it nowhere else. The slot remembers that
+  its entries can be of areas that have nothing to do with each other. What is read
+  back is no merged page: it belongs to the area that has it first and to the forks
+  of that (`RegionBacking::anon_place`, Linux `folio->mapping` and `index`), and
+  any other gets a copy (`ksm_might_need_to_copy`, `ksm_swpin_copy`). A page that
+  is merged while the swap cache has it stays there and is mapped as it is.
 - A COW break removes a leaf that still maps the shared frame, and retires its
   translations, before it drops this owner's reference (`ptep_clear_flush`);
   `remap_page` or a fault then installs the private copy.

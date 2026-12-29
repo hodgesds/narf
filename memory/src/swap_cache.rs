@@ -42,6 +42,7 @@ use crate::address_space::{swap_pause, SWAP_PAUSES_WITHOUT_TASK};
 use crate::frame::{cow, node_for_phys, PhysFrame, PAGE_SIZE};
 use crate::memcg::FileUse;
 use crate::reclaim::{ReclaimCtx, ReclaimFlags};
+use crate::region_backing::AnonPlace;
 use crate::swap::{
     release_slots, SwapAreas, SwapBackend, SwapError, SwapPte, SwapSlot, MAX_SWAP_AREAS, SWAP,
 };
@@ -281,6 +282,7 @@ pub(crate) fn take_out(swap: &mut SwapAreas, entry: SwapPte) -> Option<PhysAddr>
     debug_assert_eq!(*word & READING, 0, "a page that is being read leaves");
     *word = 0;
     slots.count_cached(entry.offset, false);
+    slots.forget_home(entry.offset);
     swap.frames.remove(phys.raw());
     CACHED.fetch_sub(1, Ordering::Relaxed);
     let clear = |word: u32| {
@@ -350,6 +352,25 @@ pub(crate) struct CachedPage {
 impl CachedPage {
     pub(crate) fn phys(&self) -> PhysAddr {
         self.phys
+    }
+
+    /// Whether the page, which KSM did not merge, belongs to the mapping that has it at
+    /// `place` too (`folio_anon_rmap_compatible`). If nobody had it mapped since it was
+    /// read, it belongs there from now on.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn belongs_to(&self, place: AnonPlace) -> bool {
+        let mut swap = SWAP.lock();
+        let is_here = swap.frames.get(self.phys) == Some(self.entry);
+        let Some(area) = swap.area_mut(self.entry.swap_type) else {
+            return true;
+        };
+        if is_here {
+            return area.slots.is_at_home(self.entry.offset, place);
+        }
+        // It left the cache meanwhile, and its home is not known any more.
+        let merged = area.slots.is_merged(self.entry.offset);
+        drop(swap);
+        !merged || crate::rmap::owner_count(self.phys) == 0
     }
 
     /// Hand the reference over to a mapping, or to whoever keeps the page.

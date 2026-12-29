@@ -5,7 +5,8 @@
 //! KSM smokes: identical anonymous pages merge into one write-protected KSM
 //! page, which goes with its last mapping, a write breaks the sharing, and
 //! `MADV_UNMERGEABLE` unshares the rest (Linux
-//! `tools/testing/selftests/mm/ksm_tests.c` in miniature).
+//! `tools/testing/selftests/mm/ksm_tests.c` in miniature). Those with swap are in
+//! `ksm_swap_tests.rs`.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

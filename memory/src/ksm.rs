@@ -22,8 +22,10 @@
 //! (`cow::sharers`, `address_space::ksm_vm`).
 //!
 //! The stable tree has no reference to its pages ([`crate::ksm_pages`]). A
-//! page goes with its last mapping, by a write or an exit. ksmd finds its node
-//! stale later and drops it.
+//! page goes with its last mapping, by a write, an exit, or reclaim, which
+//! swaps it out for all who have it at once (`address_space::swap_shared`).
+//! ksmd finds its node stale later and drops it. A page that comes back from
+//! swap is no KSM page any more ([`needs_copy`]).
 //!
 //! Linux keeps both trees ordered by page contents; here pages are found by
 //! a keyed 64-bit hash of the contents, and every match is confirmed by
@@ -42,6 +44,8 @@ use narf_lib::tcb_arena::TcbVec;
 use crate::address_space::{ksm_compatible, AddressSpace, KsmCursor, RegionPerms};
 use crate::frame::{free_frame, node_for_phys, PhysFrame};
 use crate::ksm_pages::{self, Got, NodeId};
+use crate::region_backing::AnonPlace;
+use crate::swap_cache::CachedPage;
 use crate::PhysAddr;
 
 pub use crate::ksm_pages::is_merged;
@@ -1011,6 +1015,21 @@ pub fn has_merged_pages(aspace: &AddressSpace, base: u64, len: u64) -> bool {
 /// Give `[base, base + len)` pages of its own in place of KSM pages. It may be merged again.
 pub fn unshare_range(aspace: &AddressSpace, base: u64, len: u64) -> Result<(), KsmError> {
     unshare(aspace, base, base.saturating_add(len))
+}
+
+/// `ksm_might_need_to_copy`: whether the page that came back from swap has to be copied for
+/// the mapping that has it at `place`.
+///
+/// A page that is a KSM page still, because it was merged while the swap cache had it, can
+/// be mapped anywhere. Any other belongs to the area that has it first, and to those of its
+/// forks. That a KSM page had one slot for areas that have nothing to do with each other is
+/// no reason for them to share memory now: ksmd looks whether to merge them again.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn needs_copy(page: &CachedPage, place: AnonPlace) -> bool {
+    if is_merged(page.phys()) {
+        return run() & KSM_RUN_UNMERGE != 0 || ksm_pages::node_of(page.phys()).is_none();
+    }
+    !page.belongs_to(place)
 }
 
 fn page_range(base: u64, len: u64) -> Result<(u64, u64), KsmError> {

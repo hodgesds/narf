@@ -3005,8 +3005,9 @@ fn install_demand_range(
 
 /// Whether swap-out from one address space has to leave a resident private frame
 /// where it is: it is pinned (Linux `folio_maybe_dma_pinned`), or it has another
-/// owner and evicting it here would free nothing. A page that a fork shares goes
-/// for all its owners at once ([`SharedSwapOut`]); a KSM page stays.
+/// owner and evicting it here would free nothing. A page that a fork or KSM shares
+/// goes for all its owners at once ([`SharedSwapOut`]), and so does a KSM page that
+/// one mapping has left, since ksmd can find another one for it at any time.
 #[cfg(target_arch = "x86_64")]
 fn swap_must_keep(phys: PhysAddr) -> bool {
     crate::frame::cow::is_pinned(phys)
@@ -11467,7 +11468,7 @@ impl AddressSpace {
     ///   it was `Evicting`, even if the pin is already gone;
     /// - a page whose frame another address space still maps after a fork:
     ///   evicting it here would free nothing;
-    /// - a page that KSM merged, also with one mapping left;
+    /// - a page that KSM merged, which goes for all who have it at once;
     /// - a page whose leaf does not map its frame (yet);
     /// - the end of the run, if swap space is too fragmented to hold it all.
     ///
@@ -14884,6 +14885,7 @@ impl AddressSpace {
             let phys = if vma_advice::wiped_on_fork(region.perms) {
                 Ok(crate::region_backing::RegionBacking::new())
             } else {
+                region.phys.share_area();
                 region.phys.try_clone()
             };
             let mut phys = match phys {
@@ -18059,6 +18061,7 @@ impl AddressSpace {
             return Err(AddressSpaceError::NotImplemented);
         }
         let perms = region.perms;
+        let place = region.phys.anon_place(index);
         let base = region.base.as_u64();
         let region_end = base.saturating_add(region.len);
         // The page is always allocator RAM, so this leaf is write-back whatever
@@ -18072,13 +18075,22 @@ impl AddressSpace {
             1
         };
         let mut requests = Vec::with_capacity(most);
+        // The slots of a batch. KSM can have put two pages of one address space into one
+        // slot; the second then comes with the next batch.
+        let mut slots: Vec<u64> = Vec::new();
         let mut cursor = v;
         while cursor < region_end && requests.len() < most {
             let virt = VirtAddr::new(cursor);
-            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped)
-                || only_type.is_some_and(|ty| self.swapped_to(virt) != Some(ty))
-            {
+            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped) {
                 break;
+            }
+            if let Some(ty) = only_type {
+                match crate::swap::swap_entry_at(self.root, virt) {
+                    Some(entry) if entry.swap_type == ty && !slots.contains(&entry.offset) => {
+                        slots.push(entry.offset);
+                    }
+                    _ => break,
+                }
             }
             requests.push(crate::swap::SwapInRequest {
                 pml4_phys: self.root,
@@ -18108,6 +18120,11 @@ impl AddressSpace {
             // `should_try_to_free_swap`.
             free: write || only_type.is_some() || perms.contains(RegionPerms::LOCKED),
             ahead,
+            owner: crate::swap::SwapInOwner {
+                space: self.identity(),
+                place,
+                for_swapoff: only_type.is_some(),
+            },
             _transition: transition,
         }))
     }
@@ -18265,6 +18282,7 @@ impl AddressSpace {
             map: batch.map,
             free: batch.free,
             ahead: &batch.ahead.entries,
+            owner: Some(batch.owner),
         };
         let loaded = crate::swap::swap_in_batch_owned(&batch.requests, how, |frames| {
             let mut table = self.regions.lock();
@@ -18372,6 +18390,7 @@ struct SwapInBatch<'a> {
     /// Free the slots that nobody else needs.
     free: bool,
     ahead: SwapReadahead,
+    owner: crate::swap::SwapInOwner,
     /// Held until every record is settled again.
     _transition: vma_lock::SwapTransition<'a>,
 }

@@ -455,6 +455,9 @@ pub enum VmEvent {
     Pgmajfault,
     /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that a fault then found in memory.
     SwapRaHit,
+    /// `KSM_SWPIN_COPY`: pages that KSM had merged and that were copied when they came back
+    /// from swap.
+    KsmSwpinCopy,
     /// `COW_KSM`: writes to a page that KSM merged, for which it was copied.
     CowKsm,
     /// `PGREUSE`: writes to a page that was shared once and has one owner left, who

@@ -2616,7 +2616,7 @@ names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned
 pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
 dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
 a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
-`nr_file_pages` counts too and `Cached` does not; `cow_ksm` and
+`nr_file_pages` counts too and `Cached` does not; `ksm_swpin_copy`, `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
 `compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
 mappings, and for those of shared memory, which has no swap and so is never evictable;

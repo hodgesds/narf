@@ -33,7 +33,8 @@ pub struct PageView {
     /// The frame's number, or the swap type and offset of a swapped-out page
     /// (`swp_type | offset << MAX_SWAPFILES_SHIFT`).
     pub frame: u64,
-    /// How many address spaces map the page; 0 if none is known to.
+    /// How many address spaces map the page, or how many swap entries name its slot; 0 if
+    /// none is known to.
     pub sharers: u32,
     flags: u16,
 }
@@ -140,7 +141,8 @@ impl MemSizeStats {
     fn account(&mut self, page: &PageView, locked: bool, ksm: bool) {
         if page.is(PageView::SWAPPED) {
             self.swap += PAGE;
-            self.swap_pss += PAGE << Self::PSS_SHIFT;
+            // `swp_swapcount`
+            self.swap_pss += (PAGE << Self::PSS_SHIFT) / u64::from(page.sharers.max(1));
             return;
         }
         if !page.is(PageView::PRESENT) || page.is(PageView::SPECIAL) {
@@ -378,6 +380,7 @@ impl AddressSpace {
                     // The region lock keeps this root's tables in place.
                     if let Some(slot) = crate::swap::swap_entry_at(self.root, VirtAddr::new(va)) {
                         view.frame = u64::from(slot.swap_type) | slot.offset << 5;
+                        view.sharers = crate::swap::entry_count(slot);
                         view.flags |= PageView::SWAPPED | PageView::SOFT_DIRTY;
                         continue;
                     }
