@@ -256,11 +256,10 @@ static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BT
 /// Blocked peers per controller (BLOCK_DEVICE 0x0026 /
 /// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
 /// same peer key shape as [`PENDING_PAIR`]. Linux keeps this as
-/// the hdev blocked list and refuses connections from it; the
-/// Enforcement: the LE auto-connect engine skips blocked peers,
-/// a PAIR_DEVICE for one waits, BLOCK_DEVICE drops a live link to
-/// the peer, and the pump disconnects a blocked peer whose link
-/// completes anyway (inbound or paged).
+/// the hdev reject list. The passive scan passes blocked peers
+/// over, a PAIR_DEVICE for one waits, and the pump ends the link of
+/// one that completes anyway (inbound or paged). A link from before
+/// stays.
 static BLOCKED: IrqSafeSpinLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
@@ -4120,7 +4119,7 @@ fn get_conn_info(index: u16, params: &[u8]) -> Vec<u8> {
 /// LE random is INVALID_PARAMS; blocking a peer that is blocked already, or
 /// the all-zero address, is FAILED, and unblocking one that is not
 /// INVALID_PARAMS. The all-zero address unblocks every peer. The other mgmt
-/// sockets are told.
+/// sockets are told. A link that is up stays up: ending it is a DISCONNECT.
 fn block_device(index: u16, from: MgmtSocket, opcode: u16, params: &[u8], block: bool) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
@@ -4156,30 +4155,6 @@ fn block_device(index: u16, from: MgmtSocket, opcode: u16, params: &[u8], block:
         EV_DEVICE_UNBLOCKED
     };
     publish_but(from, &frame(told, index, &params[..7]));
-    if block {
-        // Linux mgmt_block_device drops any live link to the peer
-        // it just blocked; a blocked peer must not stay connected
-        // merely because it connected first. Best-effort: the
-        // block itself already succeeded.
-        if let Some(conns) = crate::pump::connections(index as usize) {
-            for c in conns {
-                let mut key = [0u8; 7];
-                key[0] = if c.le {
-                    if c.peer_addr[0] == 0 {
-                        ADDR_LE_PUBLIC
-                    } else {
-                        ADDR_LE_RANDOM
-                    }
-                } else {
-                    ADDR_BREDR
-                };
-                key[1..7].copy_from_slice(&c.peer_addr[1..7]);
-                if key == peer {
-                    let _ = crate::pump::disconnect(index as usize, c.handle);
-                }
-            }
-        }
-    }
     cmd_complete(index, opcode, STATUS_SUCCESS, &params[..7])
 }
 
@@ -5206,6 +5181,44 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_block_unblock_device);
+
+    /// BLOCK_DEVICE says who may connect from then on. A link that is up
+    /// stays, and the peer is refused when it comes back (Linux
+    /// `block_device`).
+    fn smoke_mgmt_block_device_keeps_the_link() -> TestResult {
+        let (lt, index, previous, mut ok) = bredr_fixture(false, false);
+        let peer6 = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+        let ended = || {
+            lt.sent_commands()
+                .iter()
+                .filter(|c| c.opcode == op::HCI_DISCONNECT)
+                .count()
+        };
+        feed(&lt, index, le_conn_complete_event(0x0040, peer6));
+        let block = handle(&mgmt_cmd(
+            OP_BLOCK_DEVICE,
+            index,
+            &bd_then(&peer6, &[ADDR_LE_PUBLIC]),
+        ));
+        ok &= is_cmd_complete(&block, OP_BLOCK_DEVICE, STATUS_SUCCESS);
+        let _ = crate::pump::pump_once(index as usize);
+        let stays = ended() == 0 && crate::pump::connection_count(index as usize) == Some(1);
+        feed(&lt, index, disconnection_complete_event(0x0040));
+        feed(&lt, index, le_conn_complete_event(0x0041, peer6));
+        let refused = ended() == 1 && crate::pump::connection_count(index as usize) == Some(0);
+        bredr_teardown(previous);
+        if !ok {
+            return TestResult::Fail("BLOCK_DEVICE failed");
+        }
+        if !stays {
+            return TestResult::Fail("BLOCK_DEVICE ended a link that was up");
+        }
+        if !refused {
+            return TestResult::Fail("a blocked peer got a new link");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_block_device_keeps_the_link);
 
     fn smoke_mgmt_device_id_wideband_conn_info() -> TestResult {
         let (_lt, index) = setup_controller(controller::ControllerInfo::default());

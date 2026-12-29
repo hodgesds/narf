@@ -387,7 +387,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   goes to the others (`MgmtAudience::AllBut`, Linux `skip_sk`). The late end of
   a command, as of PAIR_DEVICE or DISCONNECT, goes to its socket alone.
   BLOCK_DEVICE and UNBLOCK_DEVICE are told of with DEVICE_BLOCKED (0x0014) and
-  DEVICE_UNBLOCKED (0x0015). Set-mode ops issue real
+  DEVICE_UNBLOCKED (0x0015); a link to the peer that is up stays. Set-mode ops issue real
   HCI through the controller transport and record the setting
   only once the controller accepts it: power on/off (HCI_Reset +
   event mask + identity refresh + re-apply of every recorded
