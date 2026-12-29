@@ -5015,6 +5015,13 @@ mounted it (`SysFs::new`, `install_mounter_net_ns`; `SysFs::of_net_ns` for a giv
 one). The functions of `Kobject` see it as the initial namespace does. A device that
 moves is removed from the old namespace and added to the new one, with the queues'
 settings as they were.
+Each directory `queues/rx-<n>` and `queues/tx-<n>` has a uevent when it comes, before
+that of a new device, and when it goes, the last one first and before that of the
+device, with `SUBSYSTEM=queues` and no other variables (`net_queues`;
+`net_rx_queue_update_kobjects`, `netdev_queue_update_kobjects`). A device that is renamed
+or moved has none for its queues. Before the first reader such an event takes a number
+and is not kept (`uevent::emit_if_read`), so the queues of a device cannot push the
+events that wait for udevd out of the ring.
 `carrier`, `mtu`, `netdev_group`, `ifalias`, `tx_queue_len`, `gro_flush_timeout`,
 `napi_defer_hard_irqs`, `proto_down`, `threaded` and `flags` of a device are 0644:
 what is written goes to the function that

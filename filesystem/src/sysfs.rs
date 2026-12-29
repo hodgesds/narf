@@ -88,6 +88,7 @@ mod ksysfs;
 mod machinecheck;
 mod module_kobj;
 pub mod net_attrs;
+mod net_queues;
 mod node_attrs;
 mod pci_bus;
 pub mod pci_dev;
@@ -2956,21 +2957,15 @@ pub(crate) fn net_rx_queue_errno(errno: i32) -> FsError {
 /// `rx-<n>` directories at or past the count are removed (a channel
 /// change lowered it). Other entries of `queues/` are left alone. `moved` is a
 /// device under another name or in another namespace: its queues are the same.
-fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool) {
+///
+/// With `emit` there is a uevent for each directory that comes or goes.
+fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool, emit: bool) {
     let Some(hooks) = *NET_RX_QUEUE_HOOKS.lock() else {
         return;
     };
     let queues = get_or_create_child(kobj, "queues");
     let count = (hooks.count)(name);
-    for child in queues.child_names() {
-        let stale = child
-            .strip_prefix("rx-")
-            .and_then(|n| n.parse::<u16>().ok())
-            .is_some_and(|n| n >= count);
-        if stale {
-            queues.remove_child(&child);
-        }
-    }
+    net_queues::remove_from(kobj, "rx-", count, emit);
     for q in 0..count {
         let dir = format!("rx-{q}");
         let created = queues.get_child(&dir).is_none();
@@ -2978,6 +2973,7 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool) {
         if created && !moved {
             (hooks.added)(name, q);
         }
+        let is_new = created && emit;
         for attr in ["rps_cpus", "rps_flow_cnt"] {
             let (show_name, store_name) = (String::from(name), String::from(name));
             kobject_add_writable_attr(
@@ -2988,6 +2984,9 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool) {
                     (hooks.store)(&store_name, q, attr, data).map_err(net_rx_queue_errno)
                 },
             );
+        }
+        if is_new {
+            net_queues::uevent(kobj, &rx, UeventAction::Add);
         }
     }
 }
@@ -3023,8 +3022,9 @@ pub fn install_net_tx_queue_hooks(hooks: NetTxQueueHooks) {
 /// the rest 0644) and the queue's `xps_cpus` / `xps_rxqs` /
 /// `tx_maxrate` (0644, `tx_queue_default_groups`). The `tx-<n>`
 /// directories at or past the count are removed (a channel change
-/// lowered it), as `netdev_queue_update_kobjects` removes them.
-fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
+/// lowered it), as `netdev_queue_update_kobjects` removes them. With `emit` there is
+/// a uevent for each directory that comes or goes.
+fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str, emit: bool) {
     let Some(hooks) = *NET_TX_QUEUE_HOOKS.lock() else {
         return;
     };
@@ -3033,17 +3033,11 @@ fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
         return;
     }
     let queues = get_or_create_child(kobj, "queues");
-    for child in queues.child_names() {
-        let stale = child
-            .strip_prefix("tx-")
-            .and_then(|n| n.parse::<u16>().ok())
-            .is_some_and(|n| n >= count);
-        if stale {
-            queues.remove_child(&child);
-        }
-    }
+    net_queues::remove_from(kobj, "tx-", count, emit);
     for q in 0..count {
-        let tx = get_or_create_child(&queues, &format!("tx-{q}"));
+        let dir = format!("tx-{q}");
+        let is_new = emit && queues.get_child(&dir).is_none();
+        let tx = get_or_create_child(&queues, &dir);
         for attr in ["xps_cpus", "xps_rxqs", "tx_maxrate"] {
             let show_name = String::from(name);
             let store_name = String::from(name);
@@ -3082,6 +3076,9 @@ fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
                     _ => FsError::InvalidData,
                 })
             });
+        }
+        if is_new {
+            net_queues::uevent(kobj, &tx, UeventAction::Add);
         }
     }
 }
@@ -3501,7 +3498,7 @@ pub fn sync_net_iface(key: &str, emit: bool) {
     let _settle = SettleRemovals::after_unlock();
     let mut published = NET_PUBLICATION.lock();
     let Some(info) = net_snapshot(key) else {
-        unpublish_net_iface_locked(&mut published, key, emit);
+        unpublish_net_iface_locked(&mut published, key, emit, false);
         return;
     };
     let root = get_root();
@@ -3537,7 +3534,7 @@ pub fn sync_net_iface(key: &str, emit: bool) {
         let [there, here] = [before.0, info.net_ns].map(crate::net_owner::root_of);
         let link = class_net.symlink_in(&before.1, before.0);
         let old = find_net_kobjects(&devices, before.0, &before.1);
-        unpublish_net_iface_locked(&mut published, key, emit);
+        unpublish_net_iface_locked(&mut published, key, emit, true);
         published.insert(ArenaString::copy_from_str(&info.key), now);
         publish(emit, true);
         let new = find_net_kobjects(&devices, info.net_ns, &info.name);
@@ -3582,13 +3579,15 @@ pub fn sync_net_iface(key: &str, emit: bool) {
 pub fn unpublish_net_iface(key: &str) {
     let _settle = SettleRemovals::after_unlock();
     let mut published = NET_PUBLICATION.lock();
-    unpublish_net_iface_locked(&mut published, key, true);
+    unpublish_net_iface_locked(&mut published, key, true, false);
 }
 
+/// `moved` is a device that goes to another namespace: its queues stay what they are.
 fn unpublish_net_iface_locked(
     published: &mut TcbMap<ArenaString, (u64, ArenaString)>,
     key: &str,
     emit: bool,
+    moved: bool,
 ) {
     let Some((net_ns, name)) = published.remove(key) else {
         return;
@@ -3605,6 +3604,9 @@ fn unpublish_net_iface_locked(
             removed_wireless = true;
         }
         if emit {
+            if !moved {
+                net_queues::remove(&kobj);
+            }
             kobject_emit_uevent(&kobj, UeventAction::Remove);
         }
         net_dir.remove_child_in(name, net_ns);
@@ -3644,6 +3646,7 @@ fn publish_net_iface_entry(
             .is_some_and(|canonical| Arc::ptr_eq(&existing_net_dir, canonical));
         if !same_parent {
             if emit {
+                net_queues::remove(&existing_kobj);
                 kobject_emit_uevent(&existing_kobj, UeventAction::Remove);
             }
             existing_net_dir.remove_child_in(&name_owned, net_ns);
@@ -3803,8 +3806,9 @@ fn publish_net_iface_entry(
     // Linux's `netstat_group` is present on every netdev. Read the same
     // live counters that back /proc/net/dev and rtnetlink, so the three
     // compatibility surfaces never drift or manufacture placeholder data.
-    add_net_rx_queues(&kobj, &info.key, moved);
-    add_net_tx_queues(&kobj, &info.key);
+    let tell_of_queues = emit && !moved;
+    add_net_rx_queues(&kobj, &info.key, moved, tell_of_queues);
+    add_net_tx_queues(&kobj, &info.key, tell_of_queues);
 
     let statistics = get_or_create_child(&kobj, "statistics");
     for name in [

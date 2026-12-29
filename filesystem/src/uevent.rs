@@ -299,6 +299,8 @@ struct Ring {
     /// exactly `floor - cursor` events, which is what lets the netlink
     /// socket raise ENOBUFS instead of resuming at the tail in silence.
     floor: u64,
+    /// Whether there has been a reader since boot.
+    read: bool,
 }
 
 impl Ring {
@@ -309,7 +311,14 @@ impl Ring {
             hearers: TcbVec::new(),
             next_seqnum: 1,
             floor: 1,
+            read: false,
         }
+    }
+
+    /// The next number, for a reader that begins there.
+    fn begin_read(&mut self) -> u64 {
+        self.read = true;
+        self.next_seqnum
     }
 
     /// Number the event `env` and keep it for the readers that come for it. The
@@ -528,6 +537,20 @@ pub(crate) fn emit_in(
     deliver(heard);
 }
 
+/// [`emit_in`] for the event of a queue of a network device, of which there can be
+/// many. Before the first reader, and that is before init, it has a number and nobody
+/// gets it: the events that wait for udevd have the ring to themselves.
+pub(crate) fn emit_if_read(net_ns: u64, action: UeventAction, devpath: String, subsystem: String) {
+    {
+        let mut ring = UEVENT_RING.lock();
+        if !ring.read {
+            ring.next_seqnum += 1;
+            return;
+        }
+    }
+    emit_in(Some(net_ns), action, devpath, subsystem, Vec::new());
+}
+
 /// `uevent_net_broadcast`: the listeners of network namespace `net_ns` get the
 /// `message` of a program, with the next number, from a sender with `creds`
 /// ([`SentUevent::creds`]). `false` if it is too long: `others` is the length of
@@ -656,6 +679,7 @@ pub fn boot_udevd_replay_reader() -> UeventReader {
     if start == 0 {
         UeventReader::new()
     } else {
+        UEVENT_RING.lock().begin_read();
         // No overrun flag set here even though `start` may already be below
         // the ring's floor — that is the whole failure this fixes, and the
         // first `drain` detects it against the live floor rather than a
@@ -735,7 +759,7 @@ impl UeventReader {
     /// Position the reader at the *current* tail — future events only.
     pub fn new() -> Self {
         Self {
-            next_seqnum: next_seqnum(),
+            next_seqnum: UEVENT_RING.lock().begin_read(),
             scope: UeventScope::Initial,
             _listens: None,
             hearing: None,
@@ -746,12 +770,9 @@ impl UeventReader {
 
     /// Position the reader at the oldest event still in the ring.
     pub fn from_start() -> Self {
-        let ring = UEVENT_RING.lock();
-        let oldest = ring
-            .entries
-            .front()
-            .map(|e| e.seqnum)
-            .unwrap_or(ring.next_seqnum);
+        let mut ring = UEVENT_RING.lock();
+        let next = ring.begin_read();
+        let oldest = ring.entries.front().map_or(next, |e| e.seqnum);
         Self {
             next_seqnum: oldest,
             scope: UeventScope::Initial,
