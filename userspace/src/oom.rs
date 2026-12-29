@@ -64,8 +64,19 @@ struct Victim {
 impl Victim {
     /// Whether it still has memory.
     fn has_memory(&self) -> bool {
-        (self.space.upgrade()).is_some_and(|space| space.memory_stats().resident_pages != 0)
+        (self.space.upgrade()).is_some_and(|space| gives_memory_back(&space))
     }
+}
+
+/// Whether there is more to come from `space`, whose tasks were killed. As long as one of
+/// them lives there is: page tables and swap at least. Its pages come back after the last
+/// has left, and are not counted any more while they do (`MMF_OOM_SKIP`).
+fn gives_memory_back(space: &AddressSpace) -> bool {
+    if space.scheduler_user_tasks() != 0 || narf_memory::address_space::exits_underway() {
+        return true;
+    }
+    let stats = space.memory_stats();
+    stats.resident_pages + stats.swapped_pages != 0
 }
 
 /// The process killed last because the machine was out of memory.
@@ -93,7 +104,7 @@ fn has_killed_process() -> bool {
         found = pid > 1
             && crate::handlers::task_fatal_signal_pending(tid)
             && narf_scheduler::address_space_of_live(TaskId(tid))
-                .is_some_and(|space| space.memory_stats().resident_pages != 0);
+                .is_some_and(|space| gives_memory_back(&space));
         !found
     });
     found
@@ -476,4 +487,27 @@ mod tests {
         }
     }
     kernel_test_in!("userspace/oom", smoke_oom_waits_for_its_victim);
+
+    /// A process that was killed is waited for until its last task has left, also if none of
+    /// its pages is in memory: page tables and swap come back too.
+    fn smoke_oom_waits_for_a_victim_without_pages() -> TestResult {
+        // SAFETY: kernel tests run with paging and the frame allocator live; the
+        // space is never activated.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("no address space");
+        };
+        if narf_memory::address_space::exits_underway() {
+            return TestResult::Skip("a program ends");
+        }
+        let before = gives_memory_back(&space);
+        space.scheduler_attach_user_task();
+        let lives = gives_memory_back(&space);
+        let was_last = space.scheduler_detach_user_task();
+        let after = gives_memory_back(&space);
+        if (before, lives, was_last, after) != (false, true, true, false) {
+            return TestResult::Fail("not waited for a victim while a task of it lives");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/oom", smoke_oom_waits_for_a_victim_without_pages);
 }

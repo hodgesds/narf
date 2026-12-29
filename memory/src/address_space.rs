@@ -3567,6 +3567,32 @@ impl Drop for MmUser {
 // lock orders keeps a few words more in each lock.
 const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1264);
 
+/// How many address spaces give their memory back right now.
+static EXITS_UNDERWAY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the memory of some program that has ended comes back right now
+/// ([`AddressSpace::exit_mmap`]). Its mappings leave the tables that
+/// [`AddressSpace::memory_stats`] counts in before their pages are free.
+pub fn exits_underway() -> bool {
+    EXITS_UNDERWAY.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// One of the [`exits_underway`], while it lives.
+pub(crate) struct ExitUnderway;
+
+impl ExitUnderway {
+    pub(crate) fn begin() -> Self {
+        EXITS_UNDERWAY.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ExitUnderway {
+    fn drop(&mut self) {
+        EXITS_UNDERWAY.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;
 const LIVE_USER_TASKS_MASK: u32 = !MEMBARRIER_STATE_MASK;
@@ -8700,6 +8726,7 @@ impl AddressSpace {
             return 0;
         }
         debug_assert!(self.user_tasks_quiesced());
+        let _underway = ExitUnderway::begin();
         let pages = self.unmap_all_regions();
         #[cfg(target_arch = "x86_64")]
         if self.regions.lock().iter().next().is_none() && self.huge_regions.lock().is_empty() {

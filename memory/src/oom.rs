@@ -50,7 +50,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::address_space::AddressSpace;
+use crate::address_space::{exits_underway, AddressSpace};
 use crate::context::AllocFlags;
 use crate::reclaim::Constraint;
 use crate::slowpath::Request;
@@ -308,8 +308,9 @@ pub enum Relief {
     /// Nobody had to be, now: there is memory, another task sees to it, or an earlier
     /// victim still exits.
     Underway,
-    /// Nobody is left to kill, but somebody who was killed has not ended in [`VICTIM_NS`].
-    /// It may be waiting for what the caller holds.
+    /// Nobody is left to kill, but somebody who was killed has not ended in [`VICTIM_NS`],
+    /// or the memory of a program that has ended comes back right now. It may be waiting for
+    /// what the caller holds.
     Overdue,
     /// There is nobody to kill, and nobody who was killed has memory left.
     NoVictim,
@@ -332,16 +333,15 @@ pub fn request() -> Request {
 }
 
 /// `out_of_memory`: have a process killed for `request` of tasks that can use the nodes of
-/// `constraint`, if they are `short` still, and drain its queued pages. One choice is made at a time,
-/// whoever asks; somebody else who does gets [`Relief::Underway`], and asks again when an
-/// allocation is refused again.
+/// `constraint`, if they are `short` still, and drain its queued pages. One choice is made
+/// at a time, whoever asks; somebody else who does gets [`Relief::Underway`], and asks again
+/// when an allocation is refused again.
+///
+/// The kernel ends with [`Relief::NoVictim`], so that is the answer only when no memory was
+/// on its way back at any time of the choice.
 ///
 /// Call it with no spinlock held. It waits for nobody.
-pub fn out_of_memory(
-    constraint: Constraint,
-    request: Request,
-    short: impl FnOnce() -> bool,
-) -> Relief {
+pub fn out_of_memory(constraint: Constraint, request: Request, short: impl Fn() -> bool) -> Relief {
     let _scope = crate::context::MemallocScope::reclaim();
     let Some(selection) = try_begin_oom_selection() else {
         return Relief::Underway;
@@ -355,6 +355,9 @@ pub fn out_of_memory(
     let Some(killer) = *OOM_KILLER.lock() else {
         return Relief::Disabled;
     };
+    // Nobody is chosen while one who was killed still ends. That one can be gone when the
+    // choice is over, and then there may be others to kill.
+    let had_victim = killer.has_victim();
     let victim = match constraint {
         Constraint::None => killer.select_victim(),
         limited => killer.select_victim_on(limited),
@@ -368,13 +371,15 @@ pub fn out_of_memory(
     match killed {
         Some(pid) => Relief::Killed(pid),
         None if freed != 0 || killer.waits_for_victim() => Relief::Underway,
-        None if reap_pending() || killer.has_victim() => Relief::Overdue,
+        None if reap_pending() || killer.has_victim() || exits_underway() => Relief::Overdue,
+        None if had_victim || !short() => Relief::Underway,
         None => Relief::NoVictim,
     }
 }
 
-/// A task of the kernel whose allocation found nothing to reclaim has a process killed (`__alloc_pages_may_oom`). For more than one page that happens
-/// also with free memory left, which is then in too small pieces. See [`out_of_memory`].
+/// A task of the kernel whose allocation found nothing to reclaim has a process killed
+/// (`__alloc_pages_may_oom`). For more than one page that happens also with free memory
+/// left, which is then in too small pieces. See [`out_of_memory`].
 pub fn kill_for_kernel(request: Request) -> Relief {
     out_of_memory(Constraint::None, request, || {
         request.order != 0 || crate::reclaim::user_memory_is_short(Constraint::None)
@@ -527,6 +532,8 @@ mod kernel_relief_tests {
     static ASKED: AtomicU32 = AtomicU32::new(0);
     static WAITS: AtomicBool = AtomicBool::new(false);
     static OVERDUE: AtomicBool = AtomicBool::new(false);
+    /// Somebody who was killed is there when the choice begins, and gone afterwards.
+    static ENDS: AtomicBool = AtomicBool::new(false);
 
     /// Finds nobody.
     struct Nobody;
@@ -539,13 +546,14 @@ mod kernel_relief_tests {
             WAITS.load(Ordering::Relaxed)
         }
         fn has_victim(&self) -> bool {
-            OVERDUE.load(Ordering::Relaxed)
+            OVERDUE.load(Ordering::Relaxed) || ENDS.swap(false, Ordering::Relaxed)
         }
     }
 
     /// A page is asked for only while there are none. A block is also asked for when the
-    /// free memory is in pieces. That an earlier victim still exits, or does not end, is
-    /// not the same as that there is nobody, and neither is that there is no OOM killer.
+    /// free memory is in pieces. That an earlier victim still exits, has just ended, or does
+    /// not end, is not the same as that there is nobody. Neither is that a program gives its
+    /// memory back, or that there is no OOM killer.
     fn smoke_oom_kill_for_the_kernel() -> TestResult {
         static NOBODY: Nobody = Nobody;
         if reap_pending() || crate::reclaim::user_alloc_would_breach_reserve() {
@@ -555,6 +563,7 @@ mod kernel_relief_tests {
         ASKED.store(0, Ordering::Relaxed);
         WAITS.store(false, Ordering::Relaxed);
         OVERDUE.store(false, Ordering::Relaxed);
+        ENDS.store(false, Ordering::Relaxed);
         let kill = |order| {
             kill_for_kernel(Request {
                 order,
@@ -564,6 +573,13 @@ mod kernel_relief_tests {
         let for_a_page = kill(0);
         let asked_for_a_page = ASKED.load(Ordering::Relaxed);
         let nobody = kill(1);
+        let asked_for_a_block = ASKED.load(Ordering::Relaxed);
+        let gives_back = {
+            let _exit = crate::address_space::ExitUnderway::begin();
+            kill(1)
+        };
+        ENDS.store(true, Ordering::Relaxed);
+        let ended = kill(1);
         OVERDUE.store(true, Ordering::Relaxed);
         let overdue = kill(1);
         WAITS.store(true, Ordering::Relaxed);
@@ -574,8 +590,14 @@ mod kernel_relief_tests {
         if (for_a_page, asked_for_a_page) != (Relief::Underway, 0) {
             return TestResult::Fail("somebody was to be killed for a page that is there");
         }
-        if nobody != Relief::NoVictim || ASKED.load(Ordering::Relaxed) != 3 {
+        if nobody != Relief::NoVictim || asked_for_a_block != 1 {
             return TestResult::Fail("nobody to kill did not count as that");
+        }
+        if gives_back != Relief::Overdue {
+            return TestResult::Fail("memory that comes back counted as nobody to kill");
+        }
+        if ended != Relief::Underway {
+            return TestResult::Fail("a victim that has just ended counted as nobody");
         }
         if overdue != Relief::Overdue {
             return TestResult::Fail("a victim that does not end counted as nobody");

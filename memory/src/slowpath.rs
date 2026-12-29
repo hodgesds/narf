@@ -332,6 +332,10 @@ fn alloc_or_give_up(
                 Relief::Killed(_) | Relief::Underway => {}
                 Relief::Overdue | Relief::Disabled => return attempt(AllocContext::Kernel),
                 Relief::NoVictim => {
+                    // The last look before the end.
+                    if let Ok(frame) = attempt(AllocContext::KernelWaits) {
+                        return Ok(frame);
+                    }
                     report(waiter, Trouble::Deadlock, request);
                     return attempt(AllocContext::Kernel);
                 }

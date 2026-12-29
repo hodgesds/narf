@@ -985,7 +985,9 @@ pub fn slowpath::might_reclaim();
 pub fn slowpath::as_reclaim<R>(enters_fs: bool, pass: impl FnOnce() -> R) -> R;
 /// A victim for such an allocation, chosen with no lock held (`__alloc_pages_may_oom`).
 /// `Underway`: there is memory, or some is about to come back. `Overdue`: nobody is left,
-/// but one who was killed still has memory. `Disabled`: no OOM killer is installed.
+/// but one who was killed still has memory, or an `exit_mmap` is under way. `Disabled`: no
+/// OOM killer is installed. `NoVictim`, with which the kernel ends, is the answer only when
+/// neither was so at any time of the choice, and memory is short after it too.
 pub enum oom::Relief { Killed(u64), Underway, Overdue, NoVictim, Disabled }
 pub const oom::VICTIM_NS: u64 = 2_000_000_000;
 pub fn oom::kill_for_kernel(request: Request) -> Relief;
@@ -1042,7 +1044,7 @@ impl oom::ReclaimRetries {
 /// Serialize global victim selection, re-check viability, and stage one victim
 /// for the dedicated reaper before another node may select. With a `constraint` it
 /// is a task that can have memory on those nodes (`OomKiller::select_victim_on`).
-pub fn out_of_memory(constraint: Constraint, request: Request, short: impl FnOnce() -> bool)
+pub fn out_of_memory(constraint: Constraint, request: Request, short: impl Fn() -> bool)
     -> Relief;
 /// Install the allocation-free wake seam for a boot-preallocated reaper task.
 pub fn oom::set_reaper_wake_hook(hook: fn());
@@ -2465,6 +2467,8 @@ pub fn install_address_space_fork_hook(
 /// backing is released: at the end of exit_mmap, when the last user has gone and
 /// every region with it, and again with the last reference.
 pub fn install_address_space_drop_hook(drop: fn(address_space_id: u64));
+/// Whether the memory of a program that has ended comes back right now (exit_mmap).
+pub fn address_space::exits_underway() -> bool;
 // Runs when the last user (`mm_users`) of an address space goes, or an exec leaves
 // it: AddressSpace::release_unused.
 // `true`: the last user must run exit_mmap itself, before it goes on.
