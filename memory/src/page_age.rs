@@ -84,6 +84,8 @@ impl AddressSpace {
     ///
     /// # Safety
     /// The caller keeps the region and the live root's tables, and has not touched the leaves.
+    // Not in the frame of its callers: the end of an address space is on a deep path.
+    #[inline(never)]
     pub(super) unsafe fn hand_on_use(&self, region: &Region, first: usize, end: usize) {
         if !region.perms.contains(RegionPerms::SHARED)
             || !region.perms.has_recency()
@@ -118,6 +120,7 @@ impl AddressSpace {
     ///
     /// # Safety
     /// The caller keeps the region and the live root's tables.
+    #[inline(never)]
     pub(super) unsafe fn carry_use(&self, moved: &Region, from: VirtAddr, pages: usize) {
         for (index, slots) in moved.phys.chunks(0, pages) {
             for (step, slots) in slots.chunks(USED_PAGES).enumerate() {
