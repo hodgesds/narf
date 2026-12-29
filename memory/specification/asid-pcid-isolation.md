@@ -334,6 +334,9 @@ omitted, and it does not matter which CPU issues it. The one local flush is the
 `VMALLE1` that a CPU owes after a rollover (§2.2). It runs with interrupts masked
 together with the TTBR0 write, so both stay on one CPU.
 
+A new page table is filled before its descriptor is visible (`paging::link_table`,
+Linux `pmd_install`), since another thread's CPU may walk through it at once.
+
 ## 5. Test surface
 
 | smoke                              | what it asserts                |

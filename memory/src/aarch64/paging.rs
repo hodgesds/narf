@@ -739,6 +739,19 @@ fn is_canonical(v: VirtAddr) -> bool {
     top == 0x0000 || top == 0xFFFF
 }
 
+/// Let `entry` lead to `table`, a frame that its owner has filled (Linux
+/// `pmd_install`, `__pmd_populate`). A thread of the same address space may walk
+/// through it on another CPU as soon as the descriptor is there: it finds what was
+/// written to the table before, not what the frame held earlier.
+fn link_table(entry: &mut PageTableEntry, table: PhysAddr) {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    // Low bits 0b11 = valid + table.
+    let descriptor = PageTableEntry(table.raw() | 0b11);
+    // SAFETY: an exclusive reference is valid for a store. It is volatile because the
+    // table walkers of other CPUs read the entry (`WRITE_ONCE`).
+    unsafe { ptr::write_volatile(entry, descriptor) };
+}
+
 /// Install a next-level table descriptor at `entry`, allocating a
 /// fresh frame if the entry is currently empty. Returns the phys
 /// address of the next-level table.
@@ -761,8 +774,7 @@ unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapE
             core::mem::size_of::<PageTable>(),
         );
     }
-    // Table descriptor: low bits 0b11 = valid + table.
-    *entry = PageTableEntry(next.raw() | 0b11);
+    link_table(entry, next);
     Ok(next)
 }
 
