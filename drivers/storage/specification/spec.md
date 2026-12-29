@@ -562,7 +562,15 @@ All driver code is derived strictly from the references below.
   controller suspended, and a card removed while suspended
   unpublishes `sdhci0` instead of leaving a phantom. After 5 s idle
   the monitor gates the card clock + power; the next block I/O
-  ungates synchronously (#839).
+  ungates synchronously (#839). An eMMC runs its own sequence there
+  (`mmc_init_card`) and must come back with the same CID + capacity.
+  `sdhci::acpi` takes the hosts in the ACPI tables of Intel chips
+  (`sdhci-acpi.c`), found by `narf_power::sdhci_acpi`: polled PIO, 3.3 V
+  only. Their own power goes in a system sleep and while the monitor
+  gates the card (`pm::HostPower`). The driver has one controller: the
+  eMMC host comes first, and every other host is left off. Not done:
+  the `_DSM` of the voltage switch (`intel_dsm`) and a card detection by
+  GPIO (`mmc_gpiod_request_cd`).
 - **RTSX** (`rtsx`): Realtek PCIe SD card reader — probe, card
   identify (real CID/CSD decoded via `sd_proto`), single-block
   CMD17 / CMD24 block I/O over the ping-pong buffer. Cards are

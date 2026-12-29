@@ -14,6 +14,9 @@ use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
+mod acpi;
+pub use acpi::probe_acpi;
+
 /// The owned aperture behind its Linux host front-end profile
 /// (`sdhci::port`); the generic profile is an exact passthrough.
 pub type NativeRegisters = crate::sdhci::port::Ported<Aperture>;

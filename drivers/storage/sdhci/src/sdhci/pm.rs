@@ -21,7 +21,8 @@
 //!   (`device_resume` checks `power.is_suspended`).
 //! - **Resume**: re-run the bring-up hardware sequence against the
 //!   SAME mapped BAR0 (reset, 3.3 V power-on, 400 kHz init clock,
-//!   timeout, interrupt enables) and re-identify the card, then
+//!   timeout, interrupt enables) and re-identify the card with the
+//!   sequence of its kind (SD or eMMC, `mmc_init_card`), then
 //!   compare the fresh identity against the pre-suspend card. A
 //!   match (same CID + capacity + CCS; the RCA is host-assigned per
 //!   enumeration and is not identity) restores service; a mismatch
@@ -37,6 +38,9 @@
 //!   the request gate (same re-init + re-identify + verify as system
 //!   resume) before touching the hardware, so I/O never fails just
 //!   because the controller was idle.
+//! - **Power of the host**: a host of an Intel chip in the ACPI tables
+//!   sleeps itself while it is gated and in a system sleep
+//!   ([`HostPower`], `sdhci_acpi_pm_ops`).
 //!
 //! ## Why not `narf_power::runtime_pm`
 //!
@@ -80,10 +84,14 @@
 //!   system resume publishes/unpublishes). An empty slot is never
 //!   idle-gated, so insertion into it stays detectable.
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::acpi_lpss::{PlatformDriver, PlatformPm};
 use narf_power::device_pm::{register_device_pm, DeviceSuspendError};
 
+use super::emmc::EmmcCard;
 use super::{
     apply_resume_action, probed_sdhci, SdCard, Sdhci, SdhciError, CLK_INTERNAL_EN,
     CLK_INTERNAL_STABLE, CLK_SD_EN, POWER_3V3, POWER_ON, PSTATE_CARD_INSERTED, REG_CLOCK_CONTROL,
@@ -115,6 +123,36 @@ static LAST_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 /// Idempotent on the name.
 pub fn register() {
     register_device_pm("sdhci", suspend_all, resume_all);
+}
+
+/// The power of a host that sleeps while the controller is gated
+/// (`pm_runtime_get_sync` and `pm_runtime_put`).
+pub trait HostPower: Send + Sync {
+    /// The registers answer when this returns.
+    fn get(&self);
+    fn put(&self);
+}
+
+impl<D: PlatformDriver + 'static> HostPower for PlatformPm<D> {
+    fn get(&self) {
+        PlatformPm::get(self);
+    }
+    fn put(&self) {
+        PlatformPm::put(self);
+    }
+}
+
+/// `None` for a host whose power another part of the kernel has.
+static HOST_POWER: IrqSafeSpinLock<Option<Arc<dyn HostPower>>> = IrqSafeSpinLock::new(None);
+
+/// The controller needs `power`, which it holds now. `power` also calls
+/// [`suspend_all`] and [`resume_all`], in place of [`register`].
+pub fn set_host_power(power: Arc<dyn HostPower>) {
+    *HOST_POWER.lock() = Some(power);
+}
+
+fn host_power() -> Option<Arc<dyn HostPower>> {
+    HOST_POWER.lock().clone()
 }
 
 /// True while the system-suspend handler has this controller quiesced.
@@ -154,6 +192,17 @@ pub fn card_identity_matches(old: &SdCard, new: &SdCard) -> bool {
     old.cid == new.cid && old.capacity_blocks == new.capacity_blocks && old.ccs == new.ccs
 }
 
+/// The same for an eMMC (`mmc_init_card` compares the CID).
+fn emmc_identity_matches(old: &EmmcCard, new: &EmmcCard) -> bool {
+    old.cid == new.cid && old.capacity_blocks == new.capacity_blocks
+}
+
+/// What a resume found behind the host.
+enum Found {
+    Sd(SdCard),
+    Emmc(EmmcCard),
+}
+
 /// Cut the card clock + power (SDHCI 3.00 §2.2.14 / §2.2.10):
 /// SD clock off, internal clock off, then power off. Clock first,
 /// power second — powering off under a running SD clock is the
@@ -175,7 +224,7 @@ fn power_off(ctrl: &Sdhci) {
 /// so no sticky DATA-line state survives to need it), at the
 /// identification profile (400 kHz init clock, PIO, 1-bit).
 /// Returns the freshly identified card.
-fn reinit_and_identify(ctrl: &Sdhci) -> Result<SdCard, SdhciError> {
+fn reinit_and_identify(ctrl: &Sdhci) -> Result<Found, SdhciError> {
     // 1. Software reset — Reset All (§3.6); SRST_ALL self-clears
     // within 100 ms (§2.2.16).
     ctrl.io.write8(REG_SOFT_RESET, SRST_ALL);
@@ -219,13 +268,21 @@ fn reinit_and_identify(ctrl: &Sdhci) -> Result<SdCard, SdhciError> {
         return Err(SdhciError::NoCard);
     }
 
-    // 7. Re-run the identification sequence.
+    // 7. Re-run the identification sequence of the card that was there.
+    // An eMMC would ignore the SD one.
+    let is_emmc = ctrl.emmc.lock().is_some();
     // SAFETY: same exclusive-ownership reasoning as `bring_up` —
     // the controller is exclusively owned by this driver and no
     // transfer is in flight (callers hold the request gate), so
     // re-identification on resume is the sequence's second
     // legitimate call site.
-    unsafe { ctrl.identify_sequence() }
+    unsafe {
+        if is_emmc {
+            ctrl.identify_emmc_sequence().map(Found::Emmc)
+        } else {
+            ctrl.identify_sequence().map(Found::Sd)
+        }
+    }
 }
 
 /// Block-registry work a resume decided but must not perform
@@ -261,9 +318,37 @@ pub enum ResumeAction {
 ///
 /// Callers hold `ctrl`'s request gate.
 pub fn resume_locked(ctrl: &Sdhci) -> Result<ResumeAction, DeviceSuspendError> {
+    // A gated host has no power. In a system resume it has it already.
+    let power = is_runtime_gated().then(host_power).flatten();
+    if let Some(power) = &power {
+        power.get();
+    }
+    let result = resume_powered(ctrl);
+    if let Some(power) = power.filter(|_| result.is_err()) {
+        // Still gated: the next access tries again.
+        power.put();
+    }
+    result
+}
+
+fn resume_powered(ctrl: &Sdhci) -> Result<ResumeAction, DeviceSuspendError> {
     let old = *ctrl.card.lock();
     match reinit_and_identify(ctrl) {
-        Ok(fresh) => {
+        Ok(Found::Emmc(fresh)) => {
+            let mut emmc = ctrl.emmc.lock();
+            if !emmc.is_some_and(|old| emmc_identity_matches(&old, &fresh)) {
+                return Err(DeviceSuspendError::DriverError);
+            }
+            *emmc = Some(fresh);
+            drop(emmc);
+            // The identification selects the user area.
+            *ctrl.emmc_access.lock() = 0;
+            RUNTIME_GATED.store(false, Ordering::Release);
+            SYSTEM_SUSPENDED.store(false, Ordering::Release);
+            mark_busy();
+            Ok(ResumeAction::None)
+        }
+        Ok(Found::Sd(fresh)) => {
             // A card that came back with a different identity is a
             // swap under a suspended system: keep the controller
             // suspended and fail rather than serve a stranger's card
@@ -314,7 +399,7 @@ pub fn resume_locked(ctrl: &Sdhci) -> Result<ResumeAction, DeviceSuspendError> {
 
 /// Suspend every installed controller (there is at most one).
 /// No controller → nothing to suspend.
-fn suspend_all() -> Result<(), DeviceSuspendError> {
+pub(super) fn suspend_all() -> Result<(), DeviceSuspendError> {
     let Some(ctrl) = probed_sdhci() else {
         return Ok(());
     };
@@ -344,7 +429,7 @@ fn suspend_all() -> Result<(), DeviceSuspendError> {
 }
 
 /// Resume every installed controller. No controller → nothing to resume.
-fn resume_all() -> Result<(), DeviceSuspendError> {
+pub(super) fn resume_all() -> Result<(), DeviceSuspendError> {
     let Some(ctrl) = probed_sdhci() else {
         return Ok(());
     };
@@ -393,6 +478,9 @@ pub fn try_idle_gate_at(now_ns: u64) -> bool {
     }
     power_off(ctrl);
     RUNTIME_GATED.store(true, Ordering::Release);
+    if let Some(power) = host_power() {
+        power.put();
+    }
     true
 }
 
@@ -415,6 +503,7 @@ pub fn __reset_for_test() {
     SYSTEM_SUSPENDED.store(false, Ordering::Release);
     RUNTIME_GATED.store(false, Ordering::Release);
     LAST_BUSY_NS.store(0, Ordering::Release);
+    *HOST_POWER.lock() = None;
 }
 
 /// Test-only: set the last-busy timestamp directly, so idle-expiry

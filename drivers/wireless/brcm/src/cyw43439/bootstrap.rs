@@ -26,6 +26,12 @@ pub fn register() {
     narf_drivers_sdio::native::register_dt_driver();
 }
 
+/// Take the SDIO hosts in the ACPI tables, once the function drivers and the buses
+/// to the board's power chip are there.
+pub fn probe_acpi_hosts() {
+    narf_drivers_sdio::native::probe_acpi();
+}
+
 /// A parked whole-card owner. Missing provisioning is retryable; once the
 /// first F1/firmware mutation starts, cancellation/error is terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

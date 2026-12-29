@@ -29,6 +29,8 @@ struct State {
     endpoint_read: VecDeque<u8>,
     endpoint_write: Option<endpoint::Write>,
     pm: crate::sdio::function::PmFlags,
+    /// What SOFTWARE_RESET got, in order.
+    resets: Vec<u8>,
 }
 impl State {
     fn data_commands(&self) -> usize {
@@ -95,6 +97,7 @@ impl Model {
             endpoint_read: VecDeque::new(),
             endpoint_write: None,
             pm: crate::sdio::function::PmFlags::NONE,
+            resets: Vec::new(),
         };
         s.set32(CAPABILITIES, (50 << 8) | CAPS_CAN_VDD_330);
         s.registers[HOST_VERSION as usize] = SPEC_300 as u8;
@@ -183,7 +186,11 @@ impl Registers for Model {
         }
     }
     fn write8(&mut self, a: u32, value: u8) {
-        self.0.lock().registers[a as usize] = if a == SOFTWARE_RESET { 0 } else { value };
+        let mut s = self.0.lock();
+        if a == SOFTWARE_RESET {
+            s.resets.push(value);
+        }
+        s.registers[a as usize] = if a == SOFTWARE_RESET { 0 } else { value };
     }
     fn write16(&mut self, a: u32, value: u16) {
         let mut s = self.0.lock();

@@ -91,6 +91,7 @@ pub mod runtime_pm;
 pub mod runtime_pm_pci;
 pub mod runtime_pm_sysfs;
 pub mod s2idle;
+pub mod sdhci_acpi;
 #[cfg(target_arch = "x86_64")]
 pub mod serial_pm;
 pub mod service;

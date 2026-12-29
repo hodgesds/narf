@@ -1320,6 +1320,13 @@ ports of an LPSS (`8250_dw.c`), maps them and registers them. Such a port has ne
 clock nor power while nobody has it open (`dw8250_runtime_suspend`):
 `registry::opened` and `closed` of the serial crate are its users.
 
+`sdhci_acpi` finds the SD hosts of Intel chips in the ACPI tables and says what is behind
+each: an eMMC, an SD slot or an SDIO card (`sdhci_acpi_uids`). `Host::power_on` gives the
+host and its card power for the probe, and `Host::attach` puts the host and its driver into
+the `PlatformPm` above. A host without a driver sleeps (`Host::leave_off`), as the DMA
+controllers of the LPSS wait for every one of them. The driver never runs before the bridge
+of a Bay Trail was set again (`sdhci_acpi_byt_setting`).
+
 `pmc_atom` is that PMC (`drivers/platform/x86/pmc_atom.c`). At boot it keeps the LPC
 clock and the GPIOs from ending S0ix and registers the clocks that the chip gives to
 the board (`clk-pmc-atom.c`): `pmc_plt_clk_0` to `_5`, of which 3 is also `mclk` and

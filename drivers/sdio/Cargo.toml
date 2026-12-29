@@ -28,6 +28,7 @@ narf-time         = { path = "../../time" }
 narf-scheduler    = { path = "../../scheduler" }
 narf-clk          = { path = "../../clk" }
 narf-regulator    = { path = "../../regulator" }
+narf-power        = { path = "../../power" }
 
 [features]
 kernel-test = ["narf-bus/kernel-test"]

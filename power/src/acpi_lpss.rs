@@ -230,9 +230,17 @@ impl PowerDomain {
             saved: (0..private.count()).map(|_| AtomicU32::new(0)).collect(),
         });
         Self {
+            context,
+            ..Self::without_context(acpi, description)
+        }
+    }
+
+    /// The domain of a device that keeps its registers itself.
+    pub fn without_context(acpi: AcpiCompanion, description: Description) -> Self {
+        Self {
             acpi,
             description,
-            context,
+            context: None,
         }
     }
 
@@ -338,11 +346,19 @@ impl<D: PlatformDriver + 'static> RuntimePmOps for RuntimeOps<D> {
 }
 
 /// A platform device with its driver in a power domain.
-#[derive(Debug)]
 pub struct PlatformPm<D> {
     driver: Arc<D>,
     domain: Arc<PowerDomain>,
     runtime: Arc<RuntimePmDevice>,
+}
+
+impl<D> core::fmt::Debug for PlatformPm<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PlatformPm")
+            .field("domain", &self.domain)
+            .field("runtime", &self.runtime)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<D: PlatformDriver + 'static> PlatformPm<D> {

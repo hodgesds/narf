@@ -45,6 +45,11 @@ fn do_register() -> i32 {
     sdhci::dt::register_dt_driver();
     0
 }
+/// Take the hosts in the ACPI tables, once those are read.
+#[cfg(feature = "builtin")]
+pub fn probe_acpi() {
+    sdhci::acpi::probe();
+}
 #[cfg(feature = "module")]
 fn do_register() -> i32 {
     module_probe::register()

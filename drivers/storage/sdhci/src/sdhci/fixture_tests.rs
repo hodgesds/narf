@@ -1303,6 +1303,12 @@ impl FixtureTransport {
     pub fn set_sdma_boundary_once(&self) {
         self.state.lock().sdma_boundary_once = true;
     }
+    /// The eMMC refuses the next SWITCH, so that its identification fails.
+    fn refuse_next_switch(&self) {
+        let mut st = self.state.lock();
+        st.switch_error_on = Some(st.switch_count + 1);
+    }
+
     /// Insert a card into the modelled slot (raises the Card
     /// Insertion edge when the driver enabled it).
     pub fn insert_card(&self) {
@@ -3853,4 +3859,94 @@ fn fixture_sdhci_dma_window_constraint() -> TestResult {
 kernel_test_in!(
     "drivers/storage/sdhci/fixture",
     fixture_sdhci_dma_window_constraint
+);
+
+/// The users of a host's power.
+struct CountedPower(core::sync::atomic::AtomicU32);
+
+impl super::pm::HostPower for CountedPower {
+    fn get(&self) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+    fn put(&self) {
+        self.0.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// `sdhci_acpi_suspend`, `sdhci_acpi_resume` and their runtime halves for the host
+/// of an eMMC, whose card `mmc_init_card` sets up again. The host has power
+/// exactly while the controller is used.
+fn fixture_emmc_sleeps_with_its_host() -> TestResult {
+    use super::pm;
+    let (transport, saved) = install_emmc(
+        partitioned_image(),
+        fixture_part_image(),
+        fixture_ext_csd(16_777_216),
+        true,
+        None,
+    );
+    pm::__reset_for_test();
+    let power = Arc::new(CountedPower(core::sync::atomic::AtomicU32::new(1)));
+    let users = || power.0.load(core::sync::atomic::Ordering::Acquire);
+    let read = |name: &str, lba: u64| {
+        let mut block = [0u8; 512];
+        let device = narf_block::registry::find_block_device(name).ok_or("no such device")?;
+        let done = device.read(lba, 1, &mut block);
+        done.map(|()| block).map_err(|_| "a read failed")
+    };
+
+    let result: Result<(), &'static str> = (|| {
+        identify_emmc_and_publish()?;
+        pm::set_host_power(power.clone());
+        let user = read("emmc0", 2048)?;
+        let commands = transport.cmd_indices().len();
+        super::poll_card_slot();
+        if transport.cmd_indices().len() != commands {
+            return Err("the look for an SD card disturbs the eMMC");
+        }
+        // The card stays switched to the boot partition.
+        let boot = read("emmc0boot0", 0)?;
+
+        let commands = transport.cmd_indices().len();
+        pm::suspend_all().map_err(|_| "suspend failed")?;
+        if transport.reg16(REG_CLOCK_CONTROL) & CLK_SD_EN != 0 || users() != 1 {
+            return Err("the clock runs in the sleep, or the power went too early");
+        }
+        pm::resume_all().map_err(|_| "resume failed")?;
+        let sent = transport.cmd_indices().split_off(commands);
+        if sent.first() != Some(&0) || sent.contains(&55) || !sent.contains(&1) || users() != 1 {
+            return Err("the eMMC was not set up again as an eMMC");
+        }
+        if read("emmc0boot0", 0)? != boot || read("emmc0", 2048)? != user {
+            return Err("a partition reads other data after the sleep");
+        }
+
+        let later = narf_time::monotonic_ns() + 2 * pm::RUNTIME_IDLE_TIMEOUT_MS * 1_000_000;
+        if !pm::try_idle_gate_at(later) || users() != 0 {
+            return Err("an idle host keeps its power");
+        }
+        if read("emmc0", 2048)? != user || users() != 1 {
+            return Err("the next access does not bring the host back");
+        }
+        // A card that cannot be set up: the host sleeps on until the next try.
+        if !pm::try_idle_gate_at(later) {
+            return Err("the host did not become idle again");
+        }
+        transport.refuse_next_switch();
+        if read("emmc0", 2048).is_ok() || users() != 0 || !pm::is_runtime_gated() {
+            return Err("a failed resume holds the power");
+        }
+        Ok(())
+    })();
+
+    pm::__reset_for_test();
+    restore(saved);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(m) => TestResult::Fail(m),
+    }
+}
+kernel_test_in!(
+    "drivers/storage/sdhci/fixture",
+    fixture_emmc_sleeps_with_its_host
 );

@@ -178,6 +178,10 @@ pub fn register_initcalls() {
         cyw43439::register();
         InitResult::Ok
     });
+    narf_init::register(Stage::Late, "sdhci-acpi-sdio", || {
+        cyw43439::bootstrap::probe_acpi_hosts();
+        InitResult::Ok
+    });
     // rtl.ko owns both tables under `rtl-module-only`.
     #[cfg(not(feature = "rtl-module-only"))]
     narf_init::register(Stage::Subsys, "rtl8xxxu", || {
