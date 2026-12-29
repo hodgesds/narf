@@ -1811,6 +1811,21 @@ pub async fn try_bind_btusb_already_addressed(
         if ret.len() >= 9 && ret[0] == 0 {
             info.le_features.copy_from_slice(&ret[1..9]);
         }
+        // What an LE controller does at the same time (§7.8.27).
+        if let Ok(ret) = send_command_and_await_complete(
+            xhci_dev,
+            slot_id,
+            eps.interface,
+            event_dci,
+            op::HCI_LE_READ_SUPPORTED_STATES,
+            &[],
+        )
+        .await
+        {
+            if ret.len() >= 9 && ret[0] == 0 {
+                info.le_states.copy_from_slice(&ret[1..9]);
+            }
+        }
     }
 
     // Register a sync-context transport for Stage-1+ callers (L2CAP

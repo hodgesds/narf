@@ -78,6 +78,9 @@ pub const HCI_LE_SET_DEFAULT_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0031);
 /// TX_PHYS (1) + RX_PHYS (1) + PHY_options (2, Coded S=2/S=8).
 pub const HCI_LE_SET_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0032);
 pub const HCI_LE_READ_LOCAL_SUPPORTED_FEATURES: u16 = opcode(OGF_LE_CONTROLLER, 0x0003);
+/// LE Read Supported States (§7.8.27): what the controller does at the same
+/// time.
+pub const HCI_LE_READ_SUPPORTED_STATES: u16 = opcode(OGF_LE_CONTROLLER, 0x001C);
 pub const HCI_LE_SET_EVENT_MASK: u16 = opcode(OGF_LE_CONTROLLER, 0x0001);
 
 // ── LE Central GAP (§7.8) — scan + connect ────────────────────────

@@ -134,6 +134,9 @@ pub struct ControllerInfo {
     /// Bit 8 = LE 2M PHY, bit 11 = LE Coded PHY, bit 12 = LE
     /// Extended Advertising.
     pub le_features: [u8; 8],
+    /// LE_States (§7.8.27): which states and roles the controller combines.
+    /// All-zero, for none, like `le_features`.
+    pub le_states: [u8; 8],
 }
 
 // NOTE: no #[derive(Default)] — the pinned toolchain caps array
@@ -156,6 +159,7 @@ impl Default for ControllerInfo {
             local_name: [0; 248],
             short_name: [0; 10],
             le_features: [0; 8],
+            le_states: [0; 8],
         }
     }
 }
@@ -334,6 +338,11 @@ impl Controller {
         if let Ok(ret) = self.issue_command(opcode::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES, &[]) {
             if ret.len() >= 9 {
                 self.info.lock().le_features.copy_from_slice(&ret[1..9]);
+            }
+            if let Ok(ret) = self.issue_command(opcode::HCI_LE_READ_SUPPORTED_STATES, &[]) {
+                if ret.len() >= 9 {
+                    self.info.lock().le_states.copy_from_slice(&ret[1..9]);
+                }
             }
         }
 

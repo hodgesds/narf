@@ -9279,6 +9279,11 @@ mod tests {
             op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
             &[0, 0, 0, 0, 0, 0, 0, 0, 0],
         ));
+        // LE states (§7.8.27): every combination of Core 4.2.
+        fake.enqueue_event(cc(
+            op::HCI_LE_READ_SUPPORTED_STATES,
+            &[0, 0xFF, 0xFF, 0xFF, 0x1F, 0xFF, 0x03, 0, 0],
+        ));
     }
 
     fn le_connection_complete(handle: u16, peer: [u8; 6]) -> Event {
@@ -9397,6 +9402,7 @@ mod tests {
             op::HCI_READ_LOCAL_NAME,
             op::HCI_READ_CLASS_OF_DEVICE,
             op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+            op::HCI_LE_READ_SUPPORTED_STATES,
         ];
         if fake.sent_opcodes() != expected {
             reset_all();
