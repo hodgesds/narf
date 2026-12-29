@@ -2587,8 +2587,19 @@ the sender) leave a request without an answer and without a neighbour. `arp_acce
 makes neighbours of announcements and unsolicited replies (2: in a subnet of the
 device), `drop_gratuitous_arp` drops the announcements. A device that forwards answers
 with `proxy_arp` for what another device leads to, unless `medium_id` says that both are
-on one medium, and with `proxy_arp_pvlan` for what is on its own link; the answer goes
-out at once. With the defaults, a request for a multicast or
+on one medium, and with `proxy_arp_pvlan` for what is on its own link. The answer to a
+request that was sent to this host alone goes out at once, any other after a random time
+below 800 ms (`arp_proxy`, `proxy_delay` of `arp_tbl`; not more than 65 wait on a device).
+A request that `rp_filter` or a check for impossible addresses would not let in as a
+packet from the sender to the target gets no answer and makes no neighbour. A request of
+this host has the source of the packet that waits for it if that is an address of this
+host, with `arp_announce` 1 only if one subnet of the device has it and the target, with
+2 (or without such a source) the best address of the device. A device without carrier
+forgets its neighbours if `arp_evict_nocarrier` is set for all and for it, but for those
+entered with NUD_PERMANENT or NUD_NOARP, which no ARP message changes and which are never
+collected; one that is down or has another hardware address forgets all. With `arp_notify`
+a device that comes up, or has another hardware address, announces its addresses.
+With the defaults, a request for a multicast or
 (without `route_localnet`) loopback target is dropped; a request for any
 address local to the namespace is answered from the device it arrived on, with that device's MAC
 (so two NICs on one subnet each answer for both addresses, as Linux does);

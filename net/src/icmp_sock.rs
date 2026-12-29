@@ -568,6 +568,7 @@ pub fn icmp_echo_send_tstamped(
         let net_ns_id = sock.net_ns_id;
         let ignore_df = crate::ip_output::ip_sk_ignore_df(pmtudisc);
         let len = frame.len();
+        let source = crate::pkt::source_of(&frame);
         let on_device = iface.name.clone();
         let tstamp = tstamp.clone();
         let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
@@ -592,7 +593,7 @@ pub fn icmp_echo_send_tstamped(
                 );
             }
         });
-        crate::tcp_stack::neigh_output_on(net_ns_id, &on_device, nexthop, len, send);
+        crate::tcp_stack::neigh_output_for(net_ns_id, &on_device, nexthop, source, (len, send));
         return Ok(());
     }
     // `ip_finish_output`: a request that fits leaves as it was built (a
@@ -1024,18 +1025,14 @@ fn finish_output(
     let mut frame = frame.into_vec(&iface);
     let name = iface.name.clone();
     let len = frame.len();
-    crate::tcp_stack::neigh_output_on(
-        ns,
-        &name,
-        nexthop,
-        len,
-        alloc::boxed::Box::new(move |mac| {
-            if let Some(mac) = mac {
-                frame[..6].copy_from_slice(&mac);
-                let _ = transmit(&iface, &frame);
-            }
-        }),
-    );
+    let source = crate::pkt::source_of(&frame);
+    let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            let _ = transmit(&iface, &frame);
+        }
+    });
+    crate::tcp_stack::neigh_output_for(ns, &name, nexthop, source, (len, send));
     Ok(())
 }
 

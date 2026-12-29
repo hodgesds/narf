@@ -115,6 +115,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
 pub mod alt_proto;
 pub mod arp;
 pub mod arp_cache;
+mod arp_proxy;
 mod arp_rules;
 #[cfg(any(test, feature = "kernel-test"))]
 mod arp_rules_tests;

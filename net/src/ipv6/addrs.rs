@@ -445,7 +445,7 @@ pub(crate) fn optimistic_flag(net_ns_id: u64, iface: &str) -> u32 {
 }
 
 /// `get_random_u32_below`, 0 for a `limit` of 0.
-pub(super) fn random_below(limit: u64) -> u64 {
+pub(crate) fn random_below(limit: u64) -> u64 {
     let mut random = [0u8; 8];
     crate::ip_output::get_random_bytes(&mut random);
     u64::from_ne_bytes(random).checked_rem(limit).unwrap_or(0)

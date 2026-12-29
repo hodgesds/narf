@@ -2011,10 +2011,11 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
             (d.place.device, d.place.last) = (Some(device), None);
         }
         d.place.index = at;
-        for (ip, state, mac) in entries {
+        for (ip, state, mac, lasts) in entries {
             use crate::arp_cache::ArpState;
             let (state, valid) = match state {
                 ArpState::Incomplete => (NUD_INCOMPLETE, false),
+                ArpState::Reachable if lasts => (super::NUD_PERMANENT, true),
                 ArpState::Reachable => (NUD_REACHABLE, true),
                 ArpState::Stale => (NUD_STALE, true),
                 ArpState::Delay => (NUD_DELAY, true),

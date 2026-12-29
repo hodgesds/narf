@@ -97,11 +97,14 @@ pub fn send_arp_request_on(net_ns_id: u64, iface_name: &str, target_ip: [u8; 4])
 }
 
 fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Result<(), ()> {
-    let src = crate::route::iface_src_for(&iface.name, crate::ipv4::Ipv4Addr(target_ip));
-    let src = if src == crate::ipv4::Ipv4Addr::UNSPECIFIED {
-        iface.ipv4
+    let asked_for = arp_cache::get_entry(&iface.name, target_ip).map_or([0; 4], |e| e.asked_for);
+    let src = if arp_rules::announces(iface.net_ns_id, &iface.name, target_ip, asked_for) {
+        asked_for
     } else {
-        src.0
+        match crate::route::iface_src_for(&iface.name, crate::ipv4::Ipv4Addr(target_ip)) {
+            crate::ipv4::Ipv4Addr::UNSPECIFIED => iface.ipv4,
+            src => src.0,
+        }
     };
     arp_xmit(iface, |frame| {
         let n = pkt::build_arp_request(frame, iface.mac, src, target_ip)?;
@@ -140,6 +143,19 @@ pub fn neigh_output_on(
     len: usize,
     cont: arp_cache::NeighCont,
 ) {
+    neigh_output_for(net_ns_id, iface_name, nexthop, [0; 4], (len, cont));
+}
+
+/// [`neigh_output_on`] for a packet whose source is `source`: a request for the next hop
+/// may have it (`arp_announce`). `packet` is its length and what sends it.
+pub(crate) fn neigh_output_for(
+    net_ns_id: u64,
+    iface_name: &str,
+    nexthop: [u8; 4],
+    source: [u8; 4],
+    packet: (usize, arp_cache::NeighCont),
+) {
+    let (len, cont) = packet;
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         cont(Some(mac));
         return;
@@ -151,7 +167,7 @@ pub fn neigh_output_on(
         arp_cache::forget_unresolved(ns, &name, ip);
         neigh_del_timer(&name, ip);
     }
-    if let Some(mac) = neigh_start_on(net_ns_id, iface_name, nexthop) {
+    if let Some(mac) = neigh_start_for(net_ns_id, iface_name, nexthop, source) {
         neigh_resolved(net_ns_id, iface_name, nexthop, mac);
     }
 }
@@ -170,10 +186,23 @@ pub fn neigh_start_in(net_ns_id: u64, nexthop: [u8; 4]) -> Option<[u8; 6]> {
 /// answers and the request goes out that device. `None` once the request is
 /// out, the MAC if the device already knows it.
 pub fn neigh_start_on(net_ns_id: u64, iface_name: &str, nexthop: [u8; 4]) -> Option<[u8; 6]> {
+    neigh_start_for(net_ns_id, iface_name, nexthop, [0; 4])
+}
+
+fn neigh_start_for(
+    net_ns_id: u64,
+    iface_name: &str,
+    nexthop: [u8; 4],
+    source: [u8; 4],
+) -> Option<[u8; 6]> {
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         return Some(mac);
     }
-    if arp_cache::begin_resolution(iface_name, nexthop) {
+    let first = arp_cache::begin_resolution(iface_name, nexthop);
+    if source != [0; 4] {
+        arp_cache::note_source(iface_name, nexthop, source);
+    }
+    if first {
         neigh_add_timer(net_ns_id, iface_name, nexthop);
         let _ = send_arp_request_on(net_ns_id, iface_name, nexthop);
     }
@@ -789,6 +818,17 @@ fn handle_arp_input(
     iface_name: Option<&str>,
     ethernet_dst: Option<[u8; 6]>,
 ) {
+    arp_process(body, net_ns_id, iface_name, ethernet_dst, false);
+}
+
+/// `arp_process`. `again` for a request that has waited (`LOCALLY_ENQUEUED`).
+fn arp_process(
+    body: &[u8],
+    net_ns_id: u64,
+    iface_name: Option<&str>,
+    ethernet_dst: Option<[u8; 6]>,
+    again: bool,
+) {
     let Some(arp) = parse_arp(body) else { return };
     if !matches!(arp.op, ARP_OP_REQUEST | ARP_OP_REPLY)
         || arp.tpa[0] & 0xf0 == 0xe0
@@ -823,12 +863,19 @@ fn handle_arp_input(
         return;
     }
     let is_request = arp.op == ARP_OP_REQUEST;
-    let for_us = is_request && iface::is_local_addr_in(net_ns_id, arp.tpa);
+    // `ip_route_input_noref`: a request from where `rp_filter` lets nobody in is no request,
+    // but may still tell of a neighbour that is known.
+    let let_in = is_request && (arp.spa == [0; 4] || may_ask(net_ns_id, &dev.name, &arp));
+    let for_us = let_in && iface::is_local_addr_in(net_ns_id, arp.tpa);
     // What is not answered teaches nothing either.
     if for_us && !arp_rules::answers(net_ns_id, &dev.name, arp.spa, arp.tpa) {
         return;
     }
-    let answered = for_us || (is_request && answers_as_proxy(net_ns_id, &dev.name, &arp));
+    let by_proxy = !for_us
+        && let_in
+        && arp.spa != [0; 4]
+        && arp_rules::answers_for_another(net_ns_id, &dev.name, arp.spa, arp.tpa);
+    let answered = for_us || by_proxy;
     if arp.spa != [0; 4] {
         let confirmed = arp.op == ARP_OP_REPLY && ethernet_dst.unwrap_or(arp.tha) == dev.mac;
         let state = if confirmed {
@@ -864,22 +911,31 @@ fn handle_arp_input(
     if !answered {
         return;
     }
+    // The node itself, or another that answers for it, comes first (`pneigh_enqueue`).
+    let to_all = ethernet_dst.is_none_or(|dst| dst != dev.mac);
+    if by_proxy && to_all && !again {
+        crate::arp_proxy::answer_later(&dev, &arp);
+        return;
+    }
     let _ = arp_xmit(&dev, |frame| {
         pkt::build_arp_reply(frame, dev.mac, arp.tpa, &arp)
     });
 }
 
-/// Whether `dev` answers the request `arp` for an address that is not of this host. As for
-/// a packet that is forwarded, its sender has to be one that `rp_filter` lets in.
-fn answers_as_proxy(net_ns_id: u64, dev: &str, arp: &pkt::ArpPacket) -> bool {
-    if arp.spa == [0; 4] || !arp_rules::answers_for_another(net_ns_id, dev, arp.spa, arp.tpa) {
-        return false;
-    }
+/// `parp_redo`: a request that `dev` answers for another has waited long enough.
+pub(crate) fn answer_now(net_ns_id: u64, dev: &str, body: &[u8]) {
+    arp_process(body, net_ns_id, Some(dev), None, true);
+}
+
+/// `fib_validate_source` for a request: `rp_filter` lets its sender in on `dev`, as if it
+/// had sent a packet to the address that it asks for.
+fn may_ask(net_ns_id: u64, dev: &str, arp: &pkt::ArpPacket) -> bool {
     let mut header = [0u8; pkt::IPV4_HDR_LEN];
     header[0] = 0x45;
     header[12..16].copy_from_slice(&arp.spa);
     header[16..20].copy_from_slice(&arp.tpa);
-    reverse_path_ok(net_ns_id, dev, &header, 0)
+    crate::ip_local::martian(net_ns_id, dev, arp.spa, arp.tpa, 0).is_none()
+        && reverse_path_ok(net_ns_id, dev, &header, 0)
 }
 
 /// True iff this is a UDP datagram to the DHCP client port.

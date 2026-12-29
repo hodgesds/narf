@@ -60,6 +60,26 @@ fn filters(net_ns_id: u64, dev: &str, spa: [u8; 4], tpa: [u8; 4]) -> bool {
     !route::fib_lookup(&back).is_ok_and(|found| found.route.iface == dev)
 }
 
+/// `arp_announce`: whether a request for `target` out of `dev` has the source `source` of the
+/// packet that waits for the answer, all zero for none. If not, the best address of the
+/// device asks (`inet_select_addr`).
+pub(crate) fn announces(net_ns_id: u64, dev: &str, target: [u8; 4], source: [u8; 4]) -> bool {
+    if source == [0; 4] || !crate::iface::is_local_addr_in(net_ns_id, source) {
+        return false;
+    }
+    match conf::larger(dev, Key::ArpAnnounce) {
+        // Only one that the neighbour can know: an address in a subnet with it.
+        1 => {
+            let both = |a: &crate::ifaddr::IfaceAddr| {
+                a.covers(Ipv4Addr(target)) && a.covers(Ipv4Addr(source))
+            };
+            iface_addrs(dev).iter().any(both)
+        }
+        2 => false,
+        _ => true,
+    }
+}
+
 /// `arp_accept`: whether `dev` makes a neighbour of `spa` that nobody asked for.
 pub(crate) fn accepts_unasked(dev: &str, spa: [u8; 4]) -> bool {
     match conf::larger(dev, Key::ArpAccept) {

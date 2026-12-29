@@ -854,6 +854,7 @@ fn emit_tcb_frame_on(
         let tcb = arc.clone();
         let dev = dev.clone();
         let len = v.len();
+        let source = crate::pkt::source_of(&v);
         let device = dev.name.clone();
         let cont: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| match mac {
             Some(mac) => {
@@ -869,7 +870,10 @@ fn emit_tcb_frame_on(
             None => neigh_failed(&tcb, &v),
         });
         match flow6 {
-            None => crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont),
+            None => {
+                let packet = (len, cont);
+                crate::tcp_stack::neigh_output_for(net_ns_id, &device, nexthop, source, packet);
+            }
             // It comes back to this host, which takes no connection for an address that
             // it shares (`tcp_v6_conn_request`).
             Some((_, remote, ..)) if crate::ipv6::anycast::is_for(net_ns_id, &device, &remote) => {}

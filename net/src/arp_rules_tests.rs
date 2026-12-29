@@ -33,8 +33,8 @@ fn capture(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     Ok(())
 }
 
-/// Device A gets a message; the address that it answers for.
-fn arrives(op: u16, sha: [u8; 6], spa: [u8; 4], tpa: [u8; 4]) -> Option<[u8; 4]> {
+/// Device A gets a message.
+fn hears(op: u16, sha: [u8; 6], spa: [u8; 4], tpa: [u8; 4]) {
     let mut body = [0u8; 28];
     let tha = [0; 6];
     let message = ArpPacket {
@@ -47,6 +47,12 @@ fn arrives(op: u16, sha: [u8; 6], spa: [u8; 4], tpa: [u8; 4]) -> Option<[u8; 4]>
     let _ = write_arp(&mut body, &message);
     SENT.lock().clear();
     crate::tcp_stack::handle_arp_on_in(&body, NET, Some(A));
+}
+
+/// Device A gets a message; the address that it answers for, if need be after a while.
+fn arrives(op: u16, sha: [u8; 6], spa: [u8; 4], tpa: [u8; 4]) -> Option<[u8; 4]> {
+    hears(op, sha, spa, tpa);
+    let _ = crate::arp_proxy::timer_pass(u64::MAX);
     let sent = core::mem::take(&mut *SENT.lock());
     sent.iter().find_map(|frame| {
         let arp = frame.get(ETH_HDR_LEN..ETH_HDR_LEN + 28)?;
@@ -137,6 +143,12 @@ fn proxies() -> Outcome {
     set(Key::Forwarding, 0);
     check(!asks(NEAR, FAR), "proxy_arp: answer without forwarding")?;
     set(Key::Forwarding, 1);
+    // `proxy_delay`: others may answer first.
+    hears(ARP_OP_REQUEST, PEER, NEAR, FAR);
+    let at_once = SENT.lock().len();
+    let _ = crate::arp_proxy::timer_pass(u64::MAX);
+    check(at_once == 0, "proxy_arp: answer at once")?;
+    check(SENT.lock().len() == 1, "proxy_arp: no answer later")?;
     check(asks(NEAR, FAR), "proxy_arp: no answer")?;
     check(!asks(NEAR, beside), "proxy_arp: answer for its own link")?;
     set(Key::MediumId, 5);
@@ -151,6 +163,110 @@ fn proxies() -> Outcome {
     check(!asks(NEAR, FAR), "proxy_arp_pvlan: answer for another link")
 }
 
+/// The source of the request that a packet from `source` to `target` makes A send.
+fn requests_from(target: [u8; 4], source: [u8; 4]) -> Option<[u8; 4]> {
+    SENT.lock().clear();
+    let send: arp_cache::NeighCont = alloc::boxed::Box::new(|_| {});
+    crate::tcp_stack::neigh_output_for(NET, A, target, source, (60, send));
+    let sent = core::mem::take(&mut *SENT.lock());
+    arp_cache::flush(A, false);
+    let arp = sent.first()?.get(ETH_HDR_LEN..ETH_HDR_LEN + 28)?;
+    (arp[6..8] == ARP_OP_REQUEST.to_be_bytes()).then(|| [arp[14], arp[15], arp[16], arp[17]])
+}
+
+fn announces() -> Outcome {
+    let set = |key, value| conf::set_device(A, key, value);
+    let target = [10, 77, 1, 60];
+    check(
+        requests_from(target, B_IP) == Some(B_IP),
+        "arp_announce 0: not the source of the packet",
+    )?;
+    check(
+        requests_from(target, FAR) == Some(A_IP),
+        "arp_announce 0: the address of another host",
+    )?;
+    set(Key::ArpAnnounce, 1);
+    let own = requests_from(target, A_IP) == Some(A_IP);
+    check(
+        own && requests_from(target, B_IP) == Some(A_IP),
+        "arp_announce 1: an address of another subnet",
+    )?;
+    iface::add_addr(A, [10, 77, 1, 2], 24);
+    let second = requests_from(target, [10, 77, 1, 2]);
+    set(Key::ArpAnnounce, 2);
+    let first = requests_from(target, [10, 77, 1, 2]);
+    set(Key::ArpAnnounce, 0);
+    iface::del_addr(A, [10, 77, 1, 2], 24);
+    check(second == Some([10, 77, 1, 2]), "arp_announce 1: not in use")?;
+    check(
+        first == Some(A_IP),
+        "arp_announce 2: not the primary address",
+    )
+}
+
+/// `ip_route_input_noref`: who asks is let in by `rp_filter`, or gets no answer and is no
+/// new neighbour.
+fn askers_are_checked() -> Outcome {
+    let elsewhere = [10, 77, 2, 60];
+    conf::set_device(A, Key::RpFilter, 1);
+    let refused = !asks(elsewhere, A_IP) && !known(elsewhere);
+    let near = asks(NEAR, A_IP);
+    conf::set_device(A, Key::RpFilter, 0);
+    let after = asks(elsewhere, A_IP) && known(elsewhere);
+    check(refused, "rp_filter: answer to who is on another link")?;
+    check(near && after, "rp_filter: no answer to who may ask")
+}
+
+/// `arp_netdev_event`, `inetdev_event`: what a device knows when it has no carrier any more,
+/// and what it says when it is up.
+fn events() -> Outcome {
+    let set = |key, value| conf::set_device(A, key, value);
+    let (some, lasting) = ([10, 77, 1, 70], [10, 77, 1, 71]);
+    let learn = || {
+        arp_cache::insert(A, some, PEER);
+        arp_cache::insert_permanent(A, lasting, PEER);
+        iface::set_link_metadata(A, true, None, None);
+    };
+    let lose = || iface::set_link_metadata(A, false, None, None);
+    learn();
+    // A message on the link does not change the permanent one.
+    let mut other = PEER;
+    other[5] = 0x0b;
+    arrives(ARP_OP_REQUEST, other, lasting, A_IP);
+    let mac = arp_cache::get_entry(A, lasting).map(|e| e.mac);
+    check(mac == Some(PEER), "a permanent neighbour moved")?;
+    set(Key::ArpEvictNocarrier, 0);
+    lose();
+    check(known(some), "arp_evict_nocarrier 0: neighbours are gone")?;
+    set(Key::ArpEvictNocarrier, 1);
+    learn();
+    lose();
+    check(!known(some), "arp_evict_nocarrier: a neighbour is left")?;
+    check(
+        known(lasting),
+        "arp_evict_nocarrier: a permanent one is gone",
+    )?;
+    iface::set_link_metadata(A, true, None, None);
+    let says = || {
+        SENT.lock().clear();
+        iface::set_link_state(A, false);
+        iface::set_link_state(A, true);
+        let sent = core::mem::take(&mut *SENT.lock());
+        let announced = |f: &Vec<u8>| {
+            let arp = f.get(ETH_HDR_LEN..ETH_HDR_LEN + 28);
+            f[12..14] == [8, 6] && arp.is_some_and(|a| a[14..18] == A_IP && a[24..28] == A_IP)
+        };
+        sent.iter().any(announced)
+    };
+    let silent = !says();
+    check(!known(lasting), "a device that was down knows a neighbour")?;
+    set(Key::ArpNotify, 1);
+    let told = says();
+    set(Key::ArpNotify, 0);
+    check(silent, "arp_notify 0: an announcement")?;
+    check(told, "arp_notify: no announcement")
+}
+
 fn arp_goes_by_the_settings_of_the_device() -> TestResult {
     crate::create_network_namespace(NET);
     for (name, ip) in [(A, A_IP), (B, B_IP)] {
@@ -161,6 +277,9 @@ fn arp_goes_by_the_settings_of_the_device() -> TestResult {
     }
     let outcome = answers()
         .and_then(|()| neighbours())
+        .and_then(|()| announces())
+        .and_then(|()| askers_are_checked())
+        .and_then(|()| events())
         .and_then(|()| proxies());
     for name in [A, B] {
         iface::unregister(name);

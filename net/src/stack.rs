@@ -662,7 +662,13 @@ impl AdminHandle {
         ))
     }
 
-    pub fn set_ipv4_neighbor(&self, ip: [u8; 4], mac: [u8; 6]) -> Result<(), AdminError> {
+    /// `neigh_add` for IPv4: the neighbour `ip`, one that `lasts` until it is taken away.
+    pub fn set_ipv4_neighbor(
+        &self,
+        ip: [u8; 4],
+        mac: [u8; 6],
+        lasts: bool,
+    ) -> Result<(), AdminError> {
         self.check_live()?;
         if mac == [0; 6] || mac[0] & 1 != 0 {
             return Err(AdminError::InvalidMac);
@@ -670,7 +676,15 @@ impl AdminHandle {
         // `neigh_add` updates the device's entry in `arp_tbl`, the table the
         // stack resolves with, and releases what was queued on it.
         let net_ns_id = self.net_ns_id()?;
-        crate::arp_cache::insert(&self.iface_name, ip, mac);
+        if lasts {
+            crate::arp_cache::insert_permanent(&self.iface_name, ip, mac);
+        } else {
+            let old = crate::arp_cache::get_entry(&self.iface_name, ip);
+            if old.is_some_and(|old| old.is_permanent()) {
+                crate::arp_cache::remove(&self.iface_name, ip);
+            }
+            crate::arp_cache::insert(&self.iface_name, ip, mac);
+        }
         crate::tcp_stack::neigh_resolved(net_ns_id, &self.iface_name, ip, mac);
         Ok(())
     }

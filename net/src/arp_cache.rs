@@ -152,9 +152,18 @@ pub struct ArpEntry {
     /// Probe: the expiry of the neighbour's resolution timer
     /// (`tcp_stack`'s per-neighbour `timer_list`, Linux `neigh->timer`).
     pub retrans_at: u64,
+    /// The source of the last packet that waits for the first answer, which
+    /// `arp_solicit` may ask with (`arp_announce`); all zero for none.
+    pub(crate) asked_for: [u8; 4],
 }
 
 impl ArpEntry {
+    /// `NUD_PERMANENT`: an administrator entered it to stay. No message on the link
+    /// changes it.
+    pub(crate) fn is_permanent(&self) -> bool {
+        self.state == ArpState::Reachable && self.expires_at == u64::MAX
+    }
+
     /// The state at `now`: an entry that was not confirmed in time is stale.
     fn state_at(&self, now: u64) -> ArpState {
         if self.state == ArpState::Reachable && now >= self.expires_at {
@@ -203,6 +212,7 @@ fn maybe_evict(cache: &mut TcbMap<[u8; 4], ArpEntry>) {
     }
     let victim = cache
         .iter()
+        .filter(|(_, e)| !e.is_permanent())
         .min_by_key(|(_, e)| (rank(e), e.last_used_ns))
         .map(|(k, _)| *k);
     if let Some(k) = victim {
@@ -307,6 +317,10 @@ pub(super) fn update_mapping(
     let mut updated_at = now;
     let mut usable = false;
     if let Some(entry) = map.get(&ip) {
+        // `__neigh_update`: without NEIGH_UPDATE_F_ADMIN a permanent entry stays as it is.
+        if entry.is_permanent() {
+            return false;
+        }
         let valid = !matches!(entry.state, ArpState::Incomplete | ArpState::Failed);
         if valid
             && entry.mac != mac
@@ -339,6 +353,7 @@ pub(super) fn update_mapping(
             last_used_ns: now,
             requests_outstanding: 0,
             retrans_at: 0,
+            asked_for: [0; 4],
         },
     );
     drop(g);
@@ -392,6 +407,7 @@ fn start_probes(map: &mut TcbMap<[u8; 4], ArpEntry>, ip: [u8; 4], now: u64) {
         };
         entry.updated_at = now;
         entry.requests_outstanding = 1;
+        entry.asked_for = [0; 4];
         entry.retrans_at = now + RETRANS_TIME_NS;
         entry.last_used_ns = now;
         return;
@@ -407,8 +423,63 @@ fn start_probes(map: &mut TcbMap<[u8; 4], ArpEntry>, ip: [u8; 4], now: u64) {
             last_used_ns: now,
             requests_outstanding: 1,
             retrans_at: now + RETRANS_TIME_NS,
+            asked_for: [0; 4],
         },
     );
+}
+
+/// A packet from `source` waits for the first answer of `ip`.
+pub(crate) fn note_source(iface_name: &str, ip: [u8; 4], source: [u8; 4]) {
+    let mut caches = CACHES.lock();
+    let entry = get_or_create_cache(&mut caches, iface_name).get_mut(&ip);
+    if let Some(entry) = entry.filter(|entry| entry.state == ArpState::Incomplete) {
+        entry.asked_for = source;
+    }
+}
+
+/// `neigh_add` with NUD_PERMANENT, or with NUD_NOARP: `ip` is `mac` until somebody takes
+/// the entry away.
+pub(crate) fn insert_permanent(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
+    let now = now_ns();
+    let mut g = CACHES.lock();
+    let map = get_or_create_cache(&mut g, iface_name);
+    if map.get(&ip).is_none() {
+        maybe_evict(map);
+    }
+    let entry = ArpEntry {
+        mac,
+        state: ArpState::Reachable,
+        updated_at: now,
+        expires_at: u64::MAX,
+        last_used_ns: now,
+        requests_outstanding: 0,
+        retrans_at: 0,
+        asked_for: [0; 4],
+    };
+    map.insert(ip, entry);
+    drop(g);
+    crate::route::gateway_changed(iface_name, ip);
+}
+
+/// `neigh_flush_dev`: the device forgets its neighbours and the packets that wait for
+/// them, but for the permanent ones where `spare_permanent`.
+pub(crate) fn flush(iface_name: &str, spare_permanent: bool) {
+    let gone = {
+        let mut g = CACHES.lock();
+        let Some(cache) = g.iter_mut().find(|cache| cache.name == iface_name) else {
+            return;
+        };
+        let before = cache.entries.len();
+        cache
+            .entries
+            .retain(|_, entry| spare_permanent && entry.is_permanent());
+        before - cache.entries.len()
+    };
+    if gone != 0 {
+        remove_interface_pending(iface_name);
+        crate::tcp_stack::neigh_del_timers_on(iface_name);
+        crate::route::gateways_forgotten();
+    }
 }
 
 /// What the resolver should do next for an in-flight resolution.
@@ -973,6 +1044,7 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
             // Failed reports 0 alongside Incomplete: giving up on a
             // resolution does not produce a usable MAC.
             let flags = match e.state {
+                _ if e.is_permanent() => 0x06,
                 ArpState::Reachable | ArpState::Stale | ArpState::Delay | ArpState::Probe => 0x02,
                 ArpState::Incomplete | ArpState::Failed => 0x00,
             };
@@ -988,8 +1060,8 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
     out
 }
 
-/// A neighbour for a listing: address, state now, and MAC.
-pub(crate) type Listed = ([u8; 4], ArpState, [u8; 6]);
+/// A neighbour for a listing: address, state now, MAC, and whether it is permanent.
+pub(crate) type Listed = ([u8; 4], ArpState, [u8; 6], bool);
 
 /// The next few neighbours for a dump in namespace `net_ns_id` (`neigh_dump_table`):
 /// of the interface `device`, which had the number `index`, those behind `last`;
@@ -1019,7 +1091,7 @@ pub(crate) fn entries_from(
         }
         let entries = cache.entries.range((from, Bound::Unbounded)).take(TAKEN);
         let listed: Vec<Listed> = entries
-            .map(|(ip, e)| (*ip, e.state_at(now), e.mac))
+            .map(|(ip, e)| (*ip, e.state_at(now), e.mac, e.is_permanent()))
             .collect();
         if !listed.is_empty() {
             return Some((at, String::from(cache.name.as_str()), listed));
@@ -1047,6 +1119,7 @@ pub fn __insert_with_expiry(iface_name: &str, ip: [u8; 4], mac: [u8; 6], expires
             last_used_ns: now,
             requests_outstanding: 0,
             retrans_at: 0,
+            asked_for: [0; 4],
         },
     );
 }

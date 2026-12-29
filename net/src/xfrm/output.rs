@@ -1013,6 +1013,7 @@ fn xmit(
         let dev = route.dev;
         let name = dev.name.clone();
         let len = frame.len();
+        let source = crate::pkt::source_of(&frame);
         let send = move |mac: Option<[u8; 6]>| {
             let Some(mac) = mac else {
                 return;
@@ -1031,13 +1032,8 @@ fn xmit(
                 dev.xmit_meta_info(f, meta, info)
             });
         };
-        crate::tcp_stack::neigh_output_on(
-            ns,
-            &name,
-            route.nexthop,
-            len,
-            alloc::boxed::Box::new(send),
-        );
+        let packet: (usize, crate::arp_cache::NeighCont) = (len, alloc::boxed::Box::new(send));
+        crate::tcp_stack::neigh_output_for(ns, &name, route.nexthop, source, packet);
         return true;
     }
     let mut dst = [0u8; 16];

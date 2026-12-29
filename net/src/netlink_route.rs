@@ -4044,7 +4044,11 @@ fn apply_mutation(
                     .del_ipv4_neighbor(dst.try_into().map_err(|_| EINVAL)?)
                     .map_err(admin_errno),
                 (RTM_NEWNEIGH, AF_INET) if dst.len() == 4 => admin
-                    .set_ipv4_neighbor(dst.try_into().map_err(|_| EINVAL)?, mac.ok_or(EINVAL)?)
+                    .set_ipv4_neighbor(
+                        dst.try_into().map_err(|_| EINVAL)?,
+                        mac.ok_or(EINVAL)?,
+                        state & (NUD_PERMANENT | NUD_NOARP) != 0,
+                    )
                     .map_err(admin_errno),
                 (RTM_DELNEIGH, AF_INET6) if dst.len() == 16 => admin
                     .del_ipv6_neighbor(dst.try_into().map_err(|_| EINVAL)?)

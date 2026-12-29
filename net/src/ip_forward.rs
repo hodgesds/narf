@@ -286,16 +286,18 @@ pub(crate) fn try_forward_from(
     // an unresolved next hop queues the packet on the neighbour rather than
     // waiting for it; resolution failing drops it.
     let len = ETH_HDR_LEN + owned.len();
-    crate::tcp_stack::neigh_output_on(
+    let source = [owned[12], owned[13], owned[14], owned[15]];
+    let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
+        if let Some(mac) = mac {
+            send_ipv4(net_ns_id, &egress, mac, &owned, info, frag_max_size);
+        }
+    });
+    crate::tcp_stack::neigh_output_for(
         net_ns_id,
         &route.iface,
         route.nexthop.0,
-        len,
-        alloc::boxed::Box::new(move |mac| {
-            if let Some(mac) = mac {
-                send_ipv4(net_ns_id, &egress, mac, &owned, info, frag_max_size);
-            }
-        }),
+        source,
+        (len, send),
     );
     true
 }
@@ -548,18 +550,14 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
     }
     let len = frame.len();
     let name = egress.name.clone();
-    crate::tcp_stack::neigh_output_on(
-        net_ns_id,
-        &name,
-        nexthop.0,
-        len,
-        alloc::boxed::Box::new(move |mac| {
-            if let Some(mac) = mac {
-                frame[..6].copy_from_slice(&mac);
-                let _ = egress.xmit(&frame);
-            }
-        }),
-    );
+    let source = crate::pkt::source_of(&frame);
+    let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            let _ = egress.xmit(&frame);
+        }
+    });
+    crate::tcp_stack::neigh_output_for(net_ns_id, &name, nexthop.0, source, (len, send));
 }
 
 // ── ICMP Redirect ───────────────────────────────────────────────────────────

@@ -124,6 +124,7 @@ fn deadline_fn(_: WorkRef) {
         next_neighbour,
         next_probe,
         super::pneigh::timer_pass(now),
+        crate::arp_proxy::timer_pass(now),
         super::conf::timer_pass(now),
         super::mcast::timer_pass(now),
         super::addrs::age_tick(now),

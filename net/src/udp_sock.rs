@@ -492,6 +492,7 @@ fn queue_udp4(
 ) {
     let device = iface.name.clone();
     let len = frame.len();
+    let source = crate::pkt::source_of(&frame);
     let send: crate::arp_cache::NeighCont = Box::new(move |mac| {
         let Some(mac) = mac else {
             link_failure(net_ns_id, &frame[ETH_HDR_LEN..]);
@@ -509,7 +510,7 @@ fn queue_udp4(
             tstamp.as_ref(),
         );
     });
-    crate::tcp_stack::neigh_output_on(net_ns_id, &iface.name, neighbor, len, send);
+    crate::tcp_stack::neigh_output_for(net_ns_id, &iface.name, neighbor, source, (len, send));
 }
 
 /// `arp_error_report` → `ipv4_link_failure`: this host tells itself that the
