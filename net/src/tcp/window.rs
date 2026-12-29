@@ -5,7 +5,7 @@
 // tcp_select_window, __tcp_select_window), net/ipv4/tcp_input.c (tcp_sequence,
 // tcp_data_queue, tcp_grow_window, tcp_clamp_window), net/ipv4/tcp.c
 // (__tcp_cleanup_rbuf, tcp_set_window_clamp), include/net/tcp.h
-// (tcp_receive_window) of v6.17.
+// (tcp_receive_window) of v7.4.
 
 //! The window that a connection offers its peer, and what it takes.
 //!

@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 // Related Linux source: net/ipv4/tcp_input.c (__tcp_ack_snd_check,
 // tcp_sack_compress_send_ack, tcp_sack_new_ofo_skb), net/ipv4/tcp_output.c
-// (tcp_event_ack_sent), net/ipv4/tcp_timer.c (tcp_compressed_ack_kick) of v6.17.
+// (tcp_event_ack_sent), net/ipv4/tcp_timer.c (tcp_compressed_ack_kick) of v7.4.
 
 //! ACKs for data past a gap: one for several segments (SACK compression).
 //!
