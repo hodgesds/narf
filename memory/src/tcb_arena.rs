@@ -423,24 +423,39 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 /// them all back. Whether it did.
 #[doc(hidden)]
 pub fn take_new_pages() -> bool {
-    const LIMIT: usize = 64;
+    try_take_new_pages().is_ok()
+}
+
+/// [`take_new_pages`], with why it took none. However many chunks are free
+/// already are taken first: a hash table that outgrew its chunk leaves one per
+/// shard. They are chained through their first words, as the arena does it.
+fn try_take_new_pages() -> Result<(), &'static str> {
     let layout = Layout::from_size_align(CHUNK_BYTES, MIN_BLOCK).expect("layout");
     let before = CHUNKS.load(Ordering::Relaxed);
-    let mut blocks = [core::ptr::null_mut::<u8>(); LIMIT];
-    let mut grew = false;
-    for block in &mut blocks {
+    let mut taken = 0usize;
+    let result = loop {
         // SAFETY: a valid layout; every block is given back below.
-        *block = unsafe { alloc(layout) };
-        grew = CHUNKS.load(Ordering::Relaxed) != before;
-        if grew || block.is_null() {
-            break;
+        let block = unsafe { alloc(layout) };
+        if !block.is_null() {
+            // SAFETY: a whole chunk that nothing else uses.
+            unsafe { push(&mut taken, block as usize) };
         }
+        if CHUNKS.load(Ordering::Relaxed) != before {
+            break Ok(());
+        }
+        if block.is_null() {
+            break Err(if KEY_REFUSED.load(Ordering::Relaxed) {
+                "the arena's new pages did not take their key"
+            } else {
+                "no memory for a new chunk of the arena"
+            });
+        }
+    };
+    while let Some(block) = pop(&mut taken) {
+        // SAFETY: from `alloc` with this layout, and off the chain.
+        unsafe { dealloc(block as *mut u8, layout) };
     }
-    for block in blocks {
-        // SAFETY: from `alloc` with this layout, or null.
-        unsafe { dealloc(block, layout) };
-    }
-    grew
+    result
 }
 
 /// For the smokes of the memory manager's own registries: the arena takes and
@@ -451,12 +466,11 @@ pub(crate) fn grows_under<G>(hold: impl FnOnce() -> G) -> TestResult {
         return TestResult::Skip("no arena installed");
     }
     let held = hold();
-    let grew = take_new_pages();
+    let grew = try_take_new_pages();
     drop(held);
-    if grew {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("the arena took no new pages with the lock held")
+    match grew {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
     }
 }
 
