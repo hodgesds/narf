@@ -422,7 +422,7 @@ fn smoke_vmscan_use_counts_after_the_mapping() -> TestResult {
         (End::Space, VmaAdvice::Normal, true),
         (End::Mapping, VmaAdvice::Sequential, false),
     ];
-    let one = |end, advice, counts: bool, frames: [PhysAddr; 2]| -> Check {
+    let one = |end: End, advice: VmaAdvice, counts: bool, frames: [PhysAddr; 2]| -> Check {
         // SAFETY: paging and the frame allocator are live in the kernel suite.
         let space = unsafe { AddressSpace::new_for_user() }
             .map_err(|_| TestResult::Skip("new_for_user unavailable"))?;
