@@ -1245,6 +1245,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   format is compressed if it says `bVariableSize`. What is known of single cameras (`uvc::quirks`, `uvc_ids` of Linux
   v7.4) goes by the ids of the device descriptor. One that forgets its controls when
   it starts to stream has them set again (`uvc_ctrl_restore_values`).
+  One that describes a control which it does not have loses it
+  (`quirks::prune_controls`), and what GET_INFO says wrongly is corrected
+  (`quirks::known_info`). The built-in iSight cameras have packets of their own kind
+  (`uvc::Decoder`, `uvc_isight.c`). A camera that does not wake well has
+  `power/control` at `on` until it is changed by hand, and one that needs no reset
+  after a resume may sleep whatever `usb_quirks` says of its vendor
+  (`usb_power::note_driver_knows`).
   `VIDIOC_STREAMON` awaits the start hook — which commits the camera to its
   last answer (`commit_and_activate_video_stream_with`) — *before* the device
   is marked streaming; a negotiation or activation failure fails the ioctl

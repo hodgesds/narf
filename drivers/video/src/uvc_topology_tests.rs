@@ -188,3 +188,56 @@ fn smoke_uvc_chains_of_odd_cameras() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/uvc", smoke_uvc_chains_of_odd_cameras);
+
+/// `uvc_ctrl_prune_entity`, `uvc_ctrl_fixup_flags`: a camera does not have the
+/// control that it is known to describe by mistake, and no other loses any.
+fn smoke_uvc_known_cameras_lose_wrong_controls() -> TestResult {
+    use crate::uvc::control::{CT_ZOOM_ABSOLUTE_CONTROL, PU_BRIGHTNESS_CONTROL};
+    use crate::uvc::quirks::{known_info, prune_controls};
+    let mut terminal = camera(1);
+    let mut unit = processing(2, 1);
+    terminal[15..].fill(0xff);
+    unit[8..10].fill(0xff);
+    let config = [
+        alloc::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50],
+        control(0, &[1], &[&terminal, &unit, &output(3, 2)]),
+        streaming(1, 3),
+    ]
+    .concat();
+    // The bits of the unit, and those of the terminal.
+    let left = |ids: (u16, u16)| {
+        let mut cameras = cameras(&config);
+        prune_controls(ids, &mut cameras);
+        let chain = &cameras[0].streams[0].chain;
+        // The header has 13 bytes, and the output 9.
+        let (unit, terminal) = (&chain[13 + 9..], &chain[13 + 9 + 11..]);
+        (
+            [unit[8], unit[9]],
+            [terminal[15], terminal[16], terminal[17]],
+        )
+    };
+    let whole = [0xff; 3];
+    let known = [
+        ((0x13d3, 0x509b), ([0xff, 0xfd], whole)),
+        ((0x1c4f, 0x3000), ([0xbf, 0xff], whole)),
+        ((0x5986, 0x0241), ([0xfb, 0xff], whole)),
+        ((0x06f8, 0x3005), ([0xff, 0xff], [0xff, 0xfd, 0xff])),
+        ((0x06f8, 0x3006), ([0xff, 0xff], whole)),
+    ];
+    if known.iter().any(|&(ids, want)| left(ids) != want) {
+        return TestResult::Fail("a camera should lose its wrong control alone");
+    }
+    let zoom = CT_ZOOM_ABSOLUTE_CONTROL;
+    if known_info((0x3564, 0xfef8), 1, zoom) != Some(0x0b)
+        || known_info((0x3564, 0xfef8), 2, zoom).is_some()
+        || known_info((0x3564, 0xfef8), 1, PU_BRIGHTNESS_CONTROL).is_some()
+        || known_info((0x3564, 0xfef9), 1, zoom).is_some()
+    {
+        return TestResult::Fail("only what is known should take the place of GET_INFO");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_known_cameras_lose_wrong_controls
+);

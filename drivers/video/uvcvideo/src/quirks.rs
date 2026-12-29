@@ -6,7 +6,12 @@
 //! `drivers/media/usb/uvc/uvc_driver.c` in Linux v7.4, with the values of
 //! `UVC_QUIRK_*`.
 
+use crate::control::{
+    CT_PANTILT_ABSOLUTE_CONTROL, CT_PANTILT_RELATIVE_CONTROL, CT_ZOOM_ABSOLUTE_CONTROL,
+};
+use crate::descriptor::{CS_INTERFACE, ITT_CAMERA, VC_INPUT_TERMINAL, VC_PROCESSING_UNIT};
 use crate::streaming::{FrameLen, PixelFmt, RawFormat, StreamFormat};
+use crate::topology::Camera;
 
 /// The status endpoint's interval counts frames.
 pub const STATUS_INTERVAL: u32 = 0x1;
@@ -47,7 +52,7 @@ pub const MJPEG_NO_EOF: u32 = 0x20000;
 pub const SHIFTED_FORMAT: u32 = 1 << 31;
 
 /// What [`crate::decode::Decoder`] looks at.
-pub const DECODING: u32 = STREAM_NO_FID | INVALID_DEVICE_SOF | MJPEG_NO_EOF;
+pub const DECODING: u32 = STREAM_NO_FID | INVALID_DEVICE_SOF | MJPEG_NO_EOF | BUILTIN_ISIGHT;
 
 /// What is known of a camera (`struct uvc_device_info`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -121,6 +126,65 @@ pub fn correct_formats(known: Known, formats: &mut [StreamFormat]) {
         frame.continuous_max = None;
         frame.continuous_step = None;
     }
+}
+
+/// Take out of the descriptors of a device, by its `idVendor` and `idProduct`, the
+/// controls that it is known not to have (`uvc_ctrl_prune_entity`).
+pub fn prune_controls(ids: (u16, u16), cameras: &mut [Camera]) {
+    // The descriptor that names the control, and its bit in `bmControls`.
+    let (subtype, bit) = match ids {
+        // Gain.
+        (0x13d3, 0x509b) => (VC_PROCESSING_UNIT, 9),
+        // White balance temperature.
+        (0x1c4f, 0x3000) => (VC_PROCESSING_UNIT, 6),
+        // Hue.
+        (0x5986, 0x0241) => (VC_PROCESSING_UNIT, 2),
+        // Zoom.
+        (0x06f8, 0x3005) => (VC_INPUT_TERMINAL, 9),
+        _ => return,
+    };
+    for stream in cameras.iter_mut().flat_map(|camera| &mut camera.streams) {
+        let mut rest = &mut stream.chain[..];
+        while let Some(&len) = rest.first() {
+            let Some((descriptor, next)) = rest.split_at_mut_checked(usize::from(len).max(1))
+            else {
+                break;
+            };
+            // Where the size of `bmControls` is; they follow it.
+            let size = match *descriptor {
+                [_, CS_INTERFACE, VC_PROCESSING_UNIT, ..] => 7,
+                [_, CS_INTERFACE, VC_INPUT_TERMINAL, _, low, high, ..]
+                    if u16::from_le_bytes([low, high]) == ITT_CAMERA =>
+                {
+                    14
+                }
+                _ => 0,
+            };
+            let named = size != 0 && descriptor[2] == subtype;
+            let bytes = descriptor.get(size).filter(|_| named);
+            let there = bytes.is_some_and(|bytes| bit < 8 * usize::from(*bytes));
+            if let Some(controls) = descriptor.get_mut(size + 1 + bit / 8) {
+                if there {
+                    *controls &= !(1 << (bit % 8));
+                }
+            }
+            rest = next;
+        }
+    }
+}
+
+/// What GET_INFO should answer for control `selector` of `unit` of a camera that is
+/// known to answer it wrongly (`uvc_ctrl_fixup_flags`).
+pub fn known_info(ids: (u16, u16), unit: u8, selector: u8) -> Option<u8> {
+    /// It can be read and set, and changes by itself.
+    const GET_SET_AUTO_UPDATE: u8 = 0b1011;
+    let moved = [
+        CT_PANTILT_ABSOLUTE_CONTROL,
+        CT_PANTILT_RELATIVE_CONTROL,
+        CT_ZOOM_ABSOLUTE_CONTROL,
+    ];
+    let known = matches!(ids, (0x3564, 0xfef8 | 0xfefc)) && unit == 1;
+    (known && moved.contains(&selector)).then_some(GET_SET_AUTO_UPDATE)
 }
 
 static ROWS: [Row; 65] = [

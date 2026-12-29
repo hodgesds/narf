@@ -1231,6 +1231,7 @@ fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Re
             known: narf_drivers_video::uvc::quirks::lookup(vendor, product, revision),
             d4xx: narf_drivers_video::uvc::quirks::has_d4xx_metadata(vendor, product),
             place,
+            ids: (vendor, product),
             high_speed: !slow,
             usb: Some(Arc::clone(device)),
         };

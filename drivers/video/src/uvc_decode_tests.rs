@@ -518,3 +518,46 @@ kernel_test_in!(
     "drivers/video/uvc",
     smoke_uvc_headers_come_before_their_frame
 );
+
+/// `isight_decode`: a picture of a built-in iSight begins with a header in a packet
+/// of its own and ends with the next or with its buffer. A lost packet says nothing
+/// about it, and neither does its length.
+fn smoke_uvc_isight_pictures_have_one_header() -> TestResult {
+    let mut decoder = Decoder::new(DecoderConfig {
+        bounds: ReassemblyConfig::bounded(8),
+        frame_bytes: Some(8),
+        max_payload: 0,
+        quirks: crate::uvc::quirks::BUILTIN_ISIGHT,
+    });
+    let mark = [
+        0x11, 0x22, 0x33, 0x44, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xfa, 0xce,
+    ];
+    let header = [&[30, 0x80][..], &mark, &[0; 16]].concat();
+    // One with a byte more before it.
+    let longer = [&[0][..], &header].concat();
+    let packets: [&[u8]; 11] = [
+        // The rest of a picture whose header was not seen.
+        b"zz", &header, b"abc", &longer, b"defg", b"hijkl", b"mn", &header, b"o", b"p", &header,
+    ];
+    let mut frames = Vec::new();
+    let mut done = |frame: Frame| {
+        frames.push((frame.sequence, frame.timestamp, frame.damaged, frame.data));
+    };
+    for (now, packet) in packets.into_iter().enumerate() {
+        decoder.lost();
+        decoder.packet(packet, &At(now as u64, None), &mut done);
+    }
+    let want = [
+        (0, 1, false, b"abc".to_vec()),
+        (1, 3, false, b"defghijk".to_vec()),
+        (2, 7, false, b"op".to_vec()),
+    ];
+    if frames != want {
+        return TestResult::Fail("a picture should have all packets between two headers");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_isight_pictures_have_one_header
+);

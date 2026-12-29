@@ -193,6 +193,8 @@ pub(crate) struct DeviceFacts {
     pub(crate) d4xx: bool,
     /// The controller and the slot that it is at.
     pub(crate) place: (u8, u8),
+    /// `idVendor` and `idProduct`.
+    pub(crate) ids: (u16, u16),
     pub(crate) high_speed: bool,
 }
 
@@ -216,7 +218,8 @@ pub(crate) fn register(
         known: crate::uvc_params::with_forced_quirks(device.known),
         ..device
     };
-    let cameras = topology::cameras(config);
+    let mut cameras = topology::cameras(config);
+    quirks::prune_controls(device.ids, &mut cameras);
     let find = |camera: &topology::Camera| {
         let mut streams = camera.streams.iter();
         streams.position(|stream| stream.interface == vs_iface)
@@ -333,7 +336,8 @@ pub(crate) fn register(
         let msxu = crate::uvc_xu::has_msxu_metadata(&pipe, &own_units).await;
         crate::uvc_xu::add_metadata_formats(node as usize, d4xx, msxu);
         if query {
-            install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+            let (pu, ct) = ((pu_unit_id, pu_bitmap), (ct_unit_id, ct_bitmap));
+            install_controls(node, device.ids, pu, ct).await;
         }
         start_from_defaults(node).await;
     });
@@ -410,17 +414,16 @@ fn push_port(port: Port) {
 /// node (V4L2 list) and the port (transfer targets).
 async fn install_controls(
     node: u32,
-    pu_unit_id: u8,
-    pu_bitmap: u32,
-    ct_unit_id: u8,
-    ct_bitmap: u32,
+    ids: (u16, u16),
+    (pu_unit_id, pu_bitmap): (u8, u32),
+    (ct_unit_id, ct_bitmap): (u8, u32),
 ) {
     let Ok(streaming) = streaming_of(node as usize) else {
         return; // withdrawn
     };
     let uvc_version = streaming.uvc_version;
     let pipe = RelayPipe::new(node);
-    let bound = crate::uvc_ctrl::query_controls(
+    let mut bound = crate::uvc_ctrl::query_controls(
         &pipe,
         uvc_version,
         pu_unit_id,
@@ -429,6 +432,7 @@ async fn install_controls(
         ct_bitmap,
     )
     .await;
+    crate::uvc_ctrl::correct_flags(ids, (pu_unit_id, ct_unit_id), &mut bound);
     {
         let mut ports = PORTS.lock();
         let Some(port) = ports.iter_mut().find(|p| p.node == node) else {
@@ -985,7 +989,13 @@ pub async fn __install_controls_for_test(
     ct_unit_id: u8,
     ct_bitmap: u32,
 ) {
-    install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+    install_controls(
+        node,
+        (0, 0),
+        (pu_unit_id, pu_bitmap),
+        (ct_unit_id, ct_bitmap),
+    )
+    .await;
 }
 
 #[doc(hidden)]

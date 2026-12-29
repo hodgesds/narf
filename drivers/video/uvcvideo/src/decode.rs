@@ -163,15 +163,58 @@ impl Decoder {
     /// each frame that ends with it: the one before it and its own. The header is
     /// the host's ([`Host::header`]) between the two.
     pub fn packet(&mut self, packet: &[u8], host: &impl Host, done: &mut impl FnMut(Frame)) {
+        if self.is_isight() {
+            self.isight(packet, host, done);
+            return;
+        }
         if let Some((flags, data)) = self.begin(packet, host, done) {
             self.append(data);
             self.end(flags, done);
         }
     }
 
+    fn is_isight(&self) -> bool {
+        self.config.quirks & quirks::BUILTIN_ISIGHT != 0
+    }
+
+    /// `isight_decode`: the cameras that Apple built into its computers have one
+    /// header for a picture, in a packet of its own, and nothing but data in the
+    /// others. A picture ends with the next header or when its buffer is full.
+    /// Such a header tells the metadata node nothing.
+    fn isight(&mut self, packet: &[u8], host: &impl Host, done: &mut impl FnMut(Frame)) {
+        const MARK: [u8; 12] = [
+            0x11, 0x22, 0x33, 0x44, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xfa, 0xce,
+        ];
+        let marked = |at: usize| packet.get(at..at + MARK.len()) == Some(&MARK[..]);
+        // There may be one byte more before the header.
+        if marked(2) || marked(3) {
+            if !self.frame.data.is_empty() {
+                self.finish(done);
+            }
+            if !self.active {
+                self.active = true;
+                self.sequence = self.sequence.wrapping_add(1);
+                self.frame.sequence = self.sequence;
+                self.frame.timestamp = host.now();
+            }
+            return;
+        }
+        if !self.active {
+            return;
+        }
+        let limit = self.config.bounds.frame_limit();
+        let room = limit.saturating_sub(self.frame.data.len());
+        let taken = packet.get(..room).unwrap_or(packet);
+        self.frame.damaged |= !append_within(&mut self.frame.data, taken, limit);
+        if packet.len() >= room {
+            self.finish(done);
+        }
+    }
+
     /// The controller lost a packet, so the frame lacks something.
     pub fn lost(&mut self) {
-        self.frame.damaged = true;
+        // Of an iSight nobody knows what was in it.
+        self.frame.damaged |= !self.is_isight();
     }
 
     /// The answer to a bulk transfer of `asked` bytes. A shorter one ends the
@@ -335,7 +378,7 @@ impl Decoder {
         self.active = false;
         self.full = false;
         let len = frame.data.len();
-        let wanted = self.config.frame_bytes;
+        let wanted = self.config.frame_bytes.filter(|_| !self.is_isight());
         frame.damaged |= wanted.is_some_and(|wanted| wanted as usize != len);
         if frame.damaged {
             if !NO_DROP.load(Ordering::Relaxed) {

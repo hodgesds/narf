@@ -1363,12 +1363,12 @@ pub async fn control_set_with<T: UvcTransport>(
     crate::uvc_ctrl::set_values(&pipe, &bound, units, values, commit).await
 }
 
-/// What is known of the camera, by its device descriptor, and whether it is a
-/// RealSense D4xx. Nothing if it does not tell that.
+/// What is known of the camera, by its device descriptor, whether it is a
+/// RealSense D4xx, and its ids. Nothing if it does not tell that.
 async fn known_camera<T: UvcTransport>(
     transport: &T,
     slot_id: u8,
-) -> (narf_drivers_video::uvc::quirks::Known, bool) {
+) -> (narf_drivers_video::uvc::quirks::Known, bool, (u16, u16)) {
     const GET_DESCRIPTOR: u8 = 6;
     let mut device = [0u8; 18];
     let answer = transport.control_in(slot_id, 0x80, GET_DESCRIPTOR, 0x0100, 0, &mut device);
@@ -1380,6 +1380,7 @@ async fn known_camera<T: UvcTransport>(
     (
         lookup(word(8), word(10), word(12)),
         has_d4xx_metadata(word(8), word(10)),
+        (word(8), word(10)),
     )
 }
 
@@ -1409,7 +1410,7 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<Vec<Vec<usize>>, UvcError> {
-    let cameras = narf_drivers_video::uvc::topology::cameras(cfg);
+    let mut cameras = narf_drivers_video::uvc::topology::cameras(cfg);
     if cameras.is_empty() {
         return Err(UvcError::NotVideo);
     }
@@ -1429,7 +1430,8 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
     {
         return Err(UvcError::SetConfigFailed);
     }
-    let (known, d4xx) = known_camera(transport, slot_id).await;
+    let (known, d4xx, ids) = known_camera(transport, slot_id).await;
+    narf_drivers_video::uvc::quirks::prune_controls(ids, &mut cameras);
     let device = BoundDevice {
         transport,
         slot_id,
@@ -1437,6 +1439,7 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
         hub_port,
         known: crate::uvc_params::with_forced_quirks(known),
         d4xx,
+        ids,
         endpoints: find_video_streaming_endpoints(cfg),
     };
     let mut bound = Vec::new();
@@ -1462,6 +1465,8 @@ struct BoundDevice<'a, T> {
     known: narf_drivers_video::uvc::quirks::Known,
     /// It is a RealSense D4xx.
     d4xx: bool,
+    /// `idVendor` and `idProduct`.
+    ids: (u16, u16),
     endpoints: Vec<UvcStreamingEndpoint>,
 }
 
@@ -1533,8 +1538,9 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
                 let (transport, slot) = (self.transport, self.slot_id);
                 let controls =
                     query_uvc_controls(transport, slot, vc_iface, uvc_version, &stream.chain);
-                let controls = controls.await;
-                chains.push((&stream.chain, controls));
+                let (mut controls, pu, ct) = controls.await;
+                crate::uvc_ctrl::correct_flags(self.ids, (pu, ct), &mut controls);
+                chains.push((&stream.chain, (controls, pu, ct)));
             }
         }
         let units = crate::uvc_xu::units(&camera.descriptors);

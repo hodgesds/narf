@@ -43,6 +43,7 @@ use narf_drivers_video::uvc::control::{
     ae_mode_menu_mask, power_line_menu_mask, route_control, supported_controls, ControlKind,
     GET_CUR, GET_DEF, GET_INFO, GET_MAX, GET_MIN, GET_RES, SET_CUR,
 };
+use narf_drivers_video::uvc::quirks::known_info;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
     Committed, ControlState, INFO_ASYNCHRONOUS, INFO_AUTO_UPDATE, V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX,
@@ -277,6 +278,19 @@ pub async fn query_controls<P: UvcControlPipe>(
         }
     }
     out
+}
+
+/// Take what is known of the controls `bound` of units `pu` and `ct` in place of what
+/// the camera with the ids `ids` says of them (`uvc_ctrl_fixup_flags`).
+pub(crate) fn correct_flags(ids: (u16, u16), (pu, ct): (u8, u8), bound: &mut [BoundUvcControl]) {
+    for control in bound {
+        let route = route_control(control.id, pu, ct);
+        let known = route.and_then(|(unit, selector)| known_info(ids, unit, selector));
+        if let Some(info) = known {
+            control.state.flags &= !V4L2_CTRL_FLAG_READ_ONLY;
+            control.state.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
+        }
+    }
 }
 
 async fn query_one<P: UvcControlPipe>(
