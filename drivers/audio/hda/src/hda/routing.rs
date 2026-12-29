@@ -919,7 +919,8 @@ impl IntelHda {
         // Capture controls follow the currently selected input path,
         // so a jack-driven source switch re-publishes them for the
         // new source's amps.
-        if let Some(path) = self.input.lock().clone() {
+        let current_path = self.input.lock().clone();
+        if let Some(path) = current_path {
             if self.graphs[path.codec]
                 .widget(path.nodes.converter_nid)
                 .and_then(|w| w.in_amp)

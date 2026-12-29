@@ -450,6 +450,10 @@ kernel IPC. CI checks both native-ring feature configurations.
 - `cargo narf test host-test` — run the fast host unit-test allowlist.
   Only hardware-independent crates belong here; privileged, linker-script,
   and device integration coverage remains under `cargo narf test test`.
+  `cargo-narf`'s own tests include the source guards, which read every `.rs`
+  file of the repository: no device address is cast to a pointer, and no lock
+  taken in the head of an `if let`, `while let`, `match` or `for` is held over
+  a body that does not need it or that takes it again (`dev/lock_heads.rs`).
 - `cargo narf ci crate-release list|bump|check` manages crates.io preparation
   without uploading. A publishable package opts in with an explicit
   `[package].version` and `package.metadata.narf.release-managed = true`;

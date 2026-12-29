@@ -21,6 +21,7 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::pci::{
     bring_up, discover, driver_ok, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError,
@@ -588,7 +589,9 @@ unsafe fn setup_queue(
     Ok((buf, q, notify_off))
 }
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioVsockPci>> = IrqSafeSpinLock::new(None);
+/// Held across a request, which the device answers when it likes: so not a
+/// spin lock, which would keep interrupts off meanwhile.
+static CONTROLLER: DeviceLock<Option<VirtioVsockPci>> = DeviceLock::new(None);
 
 /// Probe entry — installed via `bus::register_pci_driver`.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {

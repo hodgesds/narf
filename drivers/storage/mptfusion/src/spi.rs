@@ -25,11 +25,11 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_block::scsi as t10;
-use narf_drivers_storage_core::req_gate::KeepCpu;
 use narf_drivers_storage_core::scsi_cmd::{DataDir, HostStatus, ScsiCmd, ScsiResult};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::KeepCpu;
 
 use crate::adapter::{Adapter, Lost, Pass, MEMBER};
 use crate::config::Found;

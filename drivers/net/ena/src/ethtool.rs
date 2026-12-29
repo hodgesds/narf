@@ -439,7 +439,10 @@ impl NicControl for Port {
     fn set_features(&self, features: u64, changed: u64) -> Result<(), i32> {
         if changed & NETIF_F_RXCSUM != 0 {
             let on = features & NETIF_F_RXCSUM != 0;
-            self.dev.adjust(|c| c.rx_checksum = on).map_err(errno)?;
+            self.dev
+                .adjust(|c| c.rx_checksum = on)
+                .map(drop)
+                .map_err(errno)?;
         }
         Ok(())
     }
