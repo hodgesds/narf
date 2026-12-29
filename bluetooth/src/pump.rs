@@ -617,6 +617,9 @@ struct Connection {
     on_air: [u8; 7],
     /// The address this side made it with.
     own_on_air: [u8; 7],
+    /// The advertising instance that the peer has connected to, 0 for
+    /// SET_ADVERTISING's (Linux `hci_conn::adv_instance`).
+    adv_instance: u8,
     /// The peer no longer has the key it bonded with (Linux
     /// `HCI_CONN_AUTH_FAILURE`).
     auth_failure: bool,
@@ -670,6 +673,7 @@ impl Connection {
             peer_addr,
             on_air: peer_addr,
             own_on_air: [0; 7],
+            adv_instance: 0,
             auth_failure: false,
             report: LinkReport::default(),
             dispatcher: l2cap::Dispatcher::new(),
@@ -5436,6 +5440,9 @@ impl PumpCore {
             self.connections.retain(|c| c.handle != handle);
             let mut conn = Connection::new(handle, true, peer);
             conn.on_air = on_air;
+            if !central_completed {
+                conn.adv_instance = crate::mgmt::instances::current(self.index as u16);
+            }
             // This side's address: the one it called or advertised from,
             // unless the controller made its own (Linux
             // `le_conn_update_addr`).
@@ -21687,7 +21694,13 @@ mod tests {
             let _ = crate::mgmt::handle(&mgmt_frame(0x0007, 0, &[1]));
             let set_facts = |switch: u8| {
                 let lmp = [switch, 0, 0, 0, 0x40, 0, 0, 0];
-                crate::mgmt::facts::__test_set(0, crate::mgmt::facts::Facts { lmp });
+                crate::mgmt::facts::__test_set(
+                    0,
+                    crate::mgmt::facts::Facts {
+                        lmp,
+                        ..Default::default()
+                    },
+                );
             };
             // The role in the answer to a Connection Request for an ACL link.
             let role = || {

@@ -484,15 +484,16 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable
   with a fresh non-resolvable random address when connectable
   is off) and is re-applied on power-on; an advertisement that is
-  on the air stops before it changes. READ_ADV_FEATURES /
-  GET_ADV_SIZE_INFO report the legacy advertising caps honestly
-  (31-byte payloads, the managed-record flags the render supports,
-  one instance — the single legacy set) with the kernel's
-  `tlv_data_max_len` size math; ADD/REMOVE_ADVERTISING carry that
-  one instance (managed Flags/Appearance/Local Name rendering,
-  ADVERTISING_ADDED/REMOVED events; a second instance is BUSY and
-  nonzero duration/timeout is NOT_SUPPORTED — no mgmt timer yet,
-  extended-advertising multi-set rotation is the #4064 remainder);
+  on the air stops before it changes. The ADVERTISING setting is
+  that of SET_ADVERTISING alone. The instances of ADD_ADVERTISING,
+  or of ADD_EXT_ADV_PARAMS and ADD_EXT_ADV_DATA
+  (`mgmt_instances.rs`), up to five, are on the air by turns while
+  SET_ADVERTISING is off, each for its duration (2 s if it has
+  none), and one with a timeout goes with an ADVERTISING_REMOVED
+  when that is used up. The managed Flags, TX Power, Appearance and
+  Local Name records are added for them, and READ_ADV_FEATURES /
+  GET_ADV_SIZE_INFO say what is supported (31-byte payloads) with
+  the kernel's `tlv_data_max_len` size math.
   SET_APPEARANCE records
   the appearance and carries it in the legacy scan response.
   SET_BREDR toggles the
@@ -837,7 +838,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `hci_update_scan_sync`).
 - **Advertising next to links** (`mgmt_advertise.rs`, `pump_advertising.rs`;
   Linux v7.4 `hci_enable_advertising`, `hci_pause_advertising_sync`,
-  `is_advertising_allowed`): SET_ADVERTISING or the first instance is put on
+  `is_advertising_allowed`): SET_ADVERTISING or the instance whose turn it is is put on
   the air by one sequence of commands, which mgmt waits for and the pump sends
   step by step. A link ends the advertisement that the peer connected to, and
   it goes on when that link has ended; a call to a peer takes it off the air
@@ -847,7 +848,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   side by a directed advertisement (`hci_le_directed_advertising_sync`), for
   at most 40 s.
   Known limits: an extended scan by `pump::ext_central_start_scan` holds the
-  passive one up.
+  passive one up, and what is advertised goes out with the commands from
+  before Bluetooth 5 on every controller.
   Power-off ends the advertising instances that have a timeout, each with an
   ADVERTISING_REMOVED, and every link (Disconnect with reason 0x15) with its
   DEVICE_DISCONNECTED and completes the pairings that wait for one.

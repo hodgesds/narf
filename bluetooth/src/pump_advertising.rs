@@ -18,6 +18,7 @@ use super::{le_address, PumpCore, PUMPS};
 use crate::gap::CentralPhase;
 use crate::identity;
 use crate::mgmt::advertise::{self, OnAir, Plan};
+use crate::mgmt::instances;
 use crate::opcode as op;
 
 /// Interval of a directed advertisement (Linux
@@ -125,11 +126,11 @@ impl PumpCore {
             self.advertising.refused.remove(pos);
             self.advertising.due = true;
         }
-        let peripheral = self
-            .connections
-            .iter()
-            .any(|c| c.handle == handle && c.le && !self.central.is_link(handle));
-        self.advertising.due |= peripheral;
+        let ended = self.connections.iter().find(|c| c.handle == handle && c.le);
+        if let Some(conn) = ended.filter(|_| !self.central.is_link(handle)) {
+            instances::go_on_with(self.index as u16, conn.adv_instance);
+            self.advertising.due = true;
+        }
     }
 
     /// Take the advertisement off the air while this side calls a peer (Linux
@@ -139,6 +140,32 @@ impl PumpCore {
             advertise::pausing(self.index as u16);
         }
         self.advertising.paused |= self.stop_advertising();
+        instances::pause_turns(self.index as u16);
+    }
+
+    /// When the turn of an instance ends, if one is on the air.
+    pub(super) fn next_turn_end(&self) -> Option<Deadline> {
+        let index = self.index as u16;
+        let turns = advertise::wanted(index)
+            && !advertise::calls_by_advertising(index)
+            && !self.advertising.is_busy()
+            && !self.advertising.is_directed();
+        instances::next_turn(index).filter(|_| turns)
+    }
+
+    /// Have the next instance take its turn, or take the last one off the air
+    /// when its time is used up (Linux `adv_timeout_expire`).
+    pub(super) fn run_turns(&mut self) {
+        let over = self.next_turn_end().is_some_and(|at| at.expired());
+        if !over {
+            return;
+        }
+        // The same one goes on, unless a peer has connected to it.
+        let changes = instances::end_turn(self.index as u16);
+        if changes || identity::advertised(self.index as u16).is_none() {
+            self.advertising.due = true;
+            self.background_service();
+        }
     }
 
     /// Take whatever is advertised, or about to be, off the air. False when
@@ -186,6 +213,7 @@ impl PumpCore {
         }
         self.advertising.due = false;
         if !advertise::wanted(index) {
+            self.stop_advertising();
             return;
         }
         let public = self.info.bd_addr;
@@ -261,6 +289,7 @@ impl PumpCore {
             }
         };
         let own_type = self.own_address_type(&own) as u8;
+        instances::pause_turns(index);
         let on_air = identity::address_to_call(index, &peer);
         commands.push_back((
             op::HCI_LE_SET_ADVERTISING_PARAMETERS,

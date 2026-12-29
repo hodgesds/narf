@@ -10,17 +10,30 @@ use alloc::collections::BTreeMap;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{issue, op};
+use super::{controller, issue, op, LE_EXTENDED_ADVERTISING};
 
 /// LMP feature bit 5 (Vol 2 Part C §3.3), Role Switch, and bit 38, LE
 /// (Linux `LMP_RSWITCH`, `LMP_LE`).
 const LMP_ROLE_SWITCH: (usize, u8) = (0, 0x20);
 const LMP_LE: (usize, u8) = (4, 0x40);
 
-/// The LMP features of a controller, page 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The LMP features of a controller, page 0, and how it advertises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub(crate) lmp: [u8; 8],
+    /// The power that it advertises with, in dBm (Linux `adv_tx_power`), or
+    /// 127 where it does not say.
+    pub(crate) adv_tx_power: i8,
+}
+
+impl Default for Facts {
+    fn default() -> Self {
+        Self {
+            lmp: [0; 8],
+            // Linux `HCI_TX_POWER_INVALID`.
+            adv_tx_power: 127,
+        }
+    }
 }
 
 impl Facts {
@@ -56,6 +69,16 @@ pub(super) fn learn(index: u16) -> Facts {
     if let Ok(ret) = issue(index, op::HCI_READ_LOCAL_SUPPORTED_FEATURES, &[]) {
         if let Some(lmp) = ret.get(1..).and_then(|r| r.first_chunk()) {
             facts.lmp = *lmp;
+        }
+    }
+    // Status, TX power (§7.8.6). A controller with LE Extended Advertising
+    // takes this one and those of extended scanning not together (§3.1.1).
+    let extended =
+        controller(index).is_some_and(|c| c.info().le_features[1] & LE_EXTENDED_ADVERTISING != 0);
+    if !extended {
+        let power = issue(index, op::HCI_LE_READ_ADVERTISING_CHANNEL_TX_POWER, &[]);
+        if let Ok([_, power, ..]) = power.as_deref() {
+            facts.adv_tx_power = *power as i8;
         }
     }
     FACTS.lock().insert(index, facts);

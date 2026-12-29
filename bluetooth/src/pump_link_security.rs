@@ -878,6 +878,7 @@ impl PumpCore {
             .chain(self.connect_until)
             .chain(self.discovery.next_timeout())
             .chain(self.advertising.next_timeout())
+            .chain(self.next_turn_end())
             .min()
     }
 
@@ -888,6 +889,7 @@ impl PumpCore {
         self.change_address();
         self.run_connect_timeout();
         self.run_directed_timeout();
+        self.run_turns();
         self.run_discovery_timeouts();
         for conn_idx in 0..self.connections.len() {
             let conn = &mut self.connections[conn_idx];

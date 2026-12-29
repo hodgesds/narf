@@ -3,19 +3,18 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The commands that put on the air what userspace advertises, with
-//! SET_ADVERTISING or the first instance (Linux v7.4 `hci_start_adv_sync`,
+//! SET_ADVERTISING or the instance whose turn it is (Linux v7.4 `hci_start_adv_sync`,
 //! `hci_enable_advertising_sync`). mgmt waits for each of them, and the pump
 //! sends the next one when the controller has answered.
 
 use alloc::vec::Vec;
 
 use super::{
-    adv_data_param, adv_instance, advertising_active, advertising_mode, build_adv_data,
-    build_instance_data, controller, current_settings, identity, is_powered, op,
-    own_random_address, privacy_mode, set_setting_bit, static_in_use, ADV_FLAG_APPEARANCE,
-    ADV_FLAG_CONNECTABLE, ADV_FLAG_DISCOV, ADV_FLAG_LOCAL_NAME, DISCOV_TIMEOUT, LE_LL_PRIVACY,
-    PRIVACY_LIMITED, SETTING_BONDABLE, SETTING_CONNECTABLE, SETTING_DISCOVERABLE, SETTING_LE,
-    STATUS_FAILED, STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS,
+    adv_data_param, advertising_active, advertising_mode, controller, current_settings, identity,
+    instances, is_powered, issue, op, own_random_address, privacy_mode, set_setting_bit,
+    static_in_use, DISCOV_TIMEOUT, LE_LL_PRIVACY, PRIVACY_LIMITED, SETTING_BONDABLE,
+    SETTING_CONNECTABLE, SETTING_DISCOVERABLE, SETTING_LE, STATUS_FAILED, STATUS_INVALID_INDEX,
+    STATUS_INVALID_PARAMS,
 };
 
 /// What else the controller does with LE.
@@ -90,8 +89,17 @@ pub(crate) fn pausing(index: u16) {
     }
 }
 
+/// Take whatever is advertised off the air, and wait for that.
+pub(super) fn stop(index: u16) {
+    if identity::advertised(index).is_some() {
+        let _ = issue(index, op::HCI_LE_SET_ADVERTISING_ENABLE, &[0]);
+        identity::set_advertised(index, None);
+    }
+}
+
 /// The commands that have controller `index` advertise what userspace asked
-/// for with `settings`, or nothing. `random` makes an address that nobody can
+/// for with `settings`, or nothing. An instance without a turn gets one.
+/// `random` makes an address that nobody can
 /// resolve.
 pub(crate) fn plan(
     index: u16,
@@ -101,12 +109,18 @@ pub(crate) fn plan(
 ) -> Result<Plan, u8> {
     let mode = advertising_mode(index);
     // SET_ADVERTISING comes first (Linux `set_adv_sync`).
-    let instance = adv_instance(index).filter(|_| mode == 0);
+    let instance = if mode == 0 {
+        instances::on_turn(index)
+    } else {
+        None
+    };
     let info = controller(index).ok_or(STATUS_INVALID_INDEX)?.info();
     let mut commands = Vec::with_capacity(6);
     let off = mode == 0 && instance.is_none();
     let connectable = match &instance {
-        Some(inst) => inst.flags & ADV_FLAG_CONNECTABLE != 0 || settings & SETTING_CONNECTABLE != 0,
+        Some(inst) => {
+            inst.flags & instances::FLAG_CONNECTABLE != 0 || settings & SETTING_CONNECTABLE != 0
+        }
         None => mode == 2 || settings & SETTING_CONNECTABLE != 0,
     };
     if !off && !allowed(&info.le_states, air, connectable) {
@@ -114,7 +128,7 @@ pub(crate) fn plan(
     }
     // While it advertises the controller takes neither another address
     // (§7.8.4) nor other parameters (§7.8.5), so it stops first.
-    if off || identity::advertised(index).is_some() {
+    if identity::advertised(index).is_some() {
         commands.push((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![0]));
     }
     if off {
@@ -126,7 +140,7 @@ pub(crate) fn plan(
     // Limited privacy shows the identity to whoever is to find and pair
     // with this side (Linux `adv_use_rpa`).
     let discoverable = match &instance {
-        Some(inst) => inst.flags & ADV_FLAG_DISCOV != 0,
+        Some(inst) => inst.flags & instances::FLAG_DISCOV != 0,
         None => settings & SETTING_DISCOVERABLE != 0,
     };
     let private = match privacy_mode(index) {
@@ -167,16 +181,12 @@ pub(crate) fn plan(
     };
     let adv_type = match &instance {
         _ if connectable => ADV_IND,
-        Some(inst)
-            if inst.scan_rsp.is_empty()
-                && inst.flags & (ADV_FLAG_APPEARANCE | ADV_FLAG_LOCAL_NAME) == 0 =>
-        {
-            ADV_NONCONN_IND
-        }
+        Some(inst) if !inst.is_scannable() => ADV_NONCONN_IND,
         _ => ADV_SCAN_IND,
     };
     let interval = if connectable || settings & SETTING_DISCOVERABLE != 0 {
-        INTERVAL
+        let (least, greatest) = instance.as_ref().map_or(INTERVALS, |i| i.intervals);
+        (least as u16, greatest as u16)
     } else {
         INTERVAL_FAST
     };
@@ -184,10 +194,8 @@ pub(crate) fn plan(
         op::HCI_LE_SET_ADVERTISING_PARAMETERS,
         parameters(interval, adv_type, own_type, &[0; 7]),
     ));
-    let (adv_data, scan_rsp) = match &instance {
-        Some(inst) => build_instance_data(index, settings, inst),
-        None => build_adv_data(index, settings),
-    };
+    let adv_data = instances::advertising_data(index, settings, instance.as_ref());
+    let scan_rsp = instances::scan_response(index, instance.as_ref());
     commands.push((op::HCI_LE_SET_ADVERTISING_DATA, adv_data_param(&adv_data)));
     commands.push((op::HCI_LE_SET_SCAN_RESPONSE_DATA, adv_data_param(&scan_rsp)));
     commands.push((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![1]));
@@ -203,9 +211,9 @@ pub(crate) const ADV_DIRECT_IND: u8 = 0x01;
 const ADV_SCAN_IND: u8 = 0x02;
 const ADV_NONCONN_IND: u8 = 0x03;
 
-/// The interval of an advertisement to everybody (Linux
-/// `le_adv_min_interval`, `le_adv_max_interval`).
-const INTERVAL: (u16, u16) = (0x0800, 0x0800);
+/// The interval of an advertisement to everybody, unless its instance has one
+/// (Linux `le_adv_min_interval`, `le_adv_max_interval`).
+pub(super) const INTERVALS: (u32, u32) = (0x0800, 0x0800);
 
 /// The least and the greatest one of an advertisement that nobody can connect
 /// to while this side is not discoverable (Linux

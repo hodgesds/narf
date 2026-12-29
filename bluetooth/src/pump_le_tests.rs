@@ -36,6 +36,9 @@ const ADD_DEVICE: u16 = 0x0033;
 const REMOVE_DEVICE: u16 = 0x0034;
 const ADD_ADVERTISING: u16 = 0x003e;
 const SET_DEVICE_FLAGS: u16 = 0x0050;
+const ADD_EXT_ADV_PARAMS: u16 = 0x0054;
+const ADD_EXT_ADV_DATA: u16 = 0x0055;
+const READ_ADV_FEATURES: u16 = 0x003d;
 
 /// `MGMT_SETTING_DISCOVERABLE` and `MGMT_SETTING_ADVERTISING`.
 const SETTING_DISCOVERABLE: u32 = 1 << 3;
@@ -531,6 +534,107 @@ fn smoke_pump_set_advertising_comes_first() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_set_advertising_comes_first);
+
+/// The reply of mgmt to `opcode`, from the status of a Command Complete on.
+fn answer(opcode: u16, params: &[u8]) -> Vec<u8> {
+    let mut frame = opcode.to_le_bytes().to_vec();
+    frame.extend_from_slice(&[0, 0, params.len() as u8, 0]);
+    frame.extend_from_slice(params);
+    match crate::mgmt::handle(&frame).first() {
+        Some(reply) if reply[0] == 0x01 => reply[8..].to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// The instances are on the air by turns, and one with a timeout goes when
+/// that is used up (Linux `adv_timeout_expire`,
+/// `hci_schedule_adv_instance_sync`).
+fn smoke_pump_instances_take_turns() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        // The last octet of the data that were sent, if any were.
+        let on_air = || {
+            let sent = radio.sent();
+            let data = sent
+                .iter()
+                .rfind(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_DATA);
+            data.map(|c| c.params[3])
+        };
+        // Whether, with the turn over, the instance `id` is the next one.
+        let next_is = |id: u8| {
+            crate::mgmt::instances::__test_expire_turn(0);
+            radio.settle();
+            on_air() == Some(id) && identity::advertised(0).is_some()
+        };
+        let count = || answer(READ_ADV_FEATURES, &[]).get(8).copied();
+        let _ = radio.sent();
+        for (id, timeout) in [(1, 0), (2, 0), (3, 1)] {
+            // Connectable, without a duration, with three octets of data.
+            let instance = [id, 1, 0, 0, 0, 0, 0, timeout, 0, 3, 0, 0x02, 0xFF, id];
+            radio.set(ADD_ADVERTISING, &instance)?;
+            if on_air() != (id == 1).then_some(1) {
+                return Err("a new instance did not wait for its turn");
+            }
+        }
+        if !next_is(3) || !next_is(2) || !next_is(1) {
+            return Err("the instances did not take turns");
+        }
+        if count() != Some(2) || !next_is(2) {
+            return Err("the instance whose time was up is still there");
+        }
+        radio.set(SET_ADVERTISING, &[2])?;
+        let _ = radio.sent();
+        crate::mgmt::instances::__test_expire_turn(0);
+        radio.settle();
+        if !radio.sent().is_empty() {
+            return Err("an instance had a turn with SET_ADVERTISING on");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_instances_take_turns);
+
+/// ADD_EXT_ADV_PARAMS makes an instance, which ADD_EXT_ADV_DATA puts on the
+/// air with its interval and data (Linux `add_ext_adv_params`,
+/// `add_ext_adv_data`).
+fn smoke_pump_instance_by_params_and_data() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        let _ = radio.sent();
+        // Connectable, and an interval of its own: 0x00A0 to 0x00B0.
+        let params = [
+            1, 0x01, 0x40, 0, 0, 0, 0, 0, 0, 0xA0, 0, 0, 0, 0xB0, 0, 0, 0, 0,
+        ];
+        if answer(ADD_EXT_ADV_PARAMS, &params) != [0, 1, 0x7F, 31, 31] {
+            return Err("the parameters of an instance were not taken");
+        }
+        if !radio.sent().is_empty() {
+            return Err("an instance without data was put on the air");
+        }
+        let data = [1, 3, 3, 0x02, 0xFF, 0x55, 0x02, 0xFF, 0x66];
+        radio.set(ADD_EXT_ADV_DATA, &data)?;
+        let sent = radio.sent();
+        if steps(&sent) != ADVERTISES
+            || sent[0].params[..5] != [0xA0, 0x00, 0xB0, 0x00, 0x00]
+            || sent[1].params[..4] != [3, 0x02, 0xFF, 0x55]
+            || sent[2].params[..4] != [3, 0x02, 0xFF, 0x66]
+        {
+            return Err("the instance was not put on the air as given");
+        }
+        // Data for an instance that is not there.
+        if radio.set(ADD_EXT_ADV_DATA, &[2, 0, 0]).is_ok() {
+            return Err("data without an instance were taken");
+        }
+        // A record that is cut off: the instance goes.
+        if radio.set(ADD_EXT_ADV_DATA, &[1, 2, 0, 0x02, 0xFF]).is_ok()
+            || answer(READ_ADV_FEATURES, &[]).get(8) != Some(&0)
+        {
+            return Err("an instance with bad data stayed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_instance_by_params_and_data);
 
 /// The ADVERTISING setting is that of SET_ADVERTISING alone, whether an
 /// instance is on the air or not (Linux `get_current_settings`).

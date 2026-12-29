@@ -226,6 +226,8 @@ pub const HCI_WRITE_SECURE_CONNECTIONS_HOST_SUPPORT: u16 = opcode(OGF_CONTROLLER
 // ── LE Advertising (§7.8.5..7.8.9) ────────────────────────────────
 /// HCI_LE_Set_Advertising_Parameters (§7.8.5).
 pub const HCI_LE_SET_ADVERTISING_PARAMETERS: u16 = opcode(OGF_LE_CONTROLLER, 0x0006);
+/// LE Read Advertising Physical Channel Tx Power (§7.8.6).
+pub const HCI_LE_READ_ADVERTISING_CHANNEL_TX_POWER: u16 = opcode(OGF_LE_CONTROLLER, 0x0007);
 /// HCI_LE_Set_Advertising_Data (§7.8.7). 32-byte param: length + 31-byte data.
 pub const HCI_LE_SET_ADVERTISING_DATA: u16 = opcode(OGF_LE_CONTROLLER, 0x0008);
 /// HCI_LE_Set_Scan_Response_Data (§7.8.8).
