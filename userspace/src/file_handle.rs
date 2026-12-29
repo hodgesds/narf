@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use narf_filesystem::inode_id::PseudoFs;
 use narf_filesystem::{DirOps, FileOps, FileType, FsInstance, HeldInode, InodeKey};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbQueue;
 
 use crate::errno::{EINTR, ESTALE};
 use crate::fd::{names, Description};
@@ -205,12 +206,12 @@ pub(crate) fn show(out: &mut String, inode: &Inode) {
 struct Seen {
     at: BTreeMap<Inode, Arc<str>>,
     /// The order they came in: the first goes when there are too many.
-    order: VecDeque<Inode>,
+    order: TcbQueue<Inode>,
 }
 
 static SEEN: IrqSafeSpinLock<Seen> = IrqSafeSpinLock::new(Seen {
     at: BTreeMap::new(),
-    order: VecDeque::new(),
+    order: TcbQueue::new(),
 });
 
 const MOST_SEEN: usize = 1024;
@@ -234,8 +235,8 @@ pub(crate) fn note_place(inode: Inode, path: &str) {
 
 /// The files on `shm_mnt` that programs got a handle for, by inode number, the
 /// newest last. No path leads to them.
-static SEEN_MEMFDS: IrqSafeSpinLock<VecDeque<(u64, Weak<dyn FileOps>)>> =
-    IrqSafeSpinLock::new(VecDeque::new());
+static SEEN_MEMFDS: IrqSafeSpinLock<TcbQueue<(u64, Weak<dyn FileOps>)>> =
+    IrqSafeSpinLock::new(TcbQueue::new());
 
 /// A program gets the handle of `file`, which is on `shm_mnt`.
 pub(crate) fn note_memfd(file: &Arc<dyn FileOps>) {

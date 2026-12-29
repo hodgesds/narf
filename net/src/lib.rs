@@ -920,7 +920,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         {
             return Ok(Err(ControlRegisterError::NotControl));
         }
-        let mut entries = self.registry.inner.lock();
+        let mut entries = narf_lib::sync::lock_with_spare(|| self.registry.inner.lock(), 1);
         if let Some(parent) = self.parent {
             let valid = entries
                 .iter()
@@ -1009,7 +1009,7 @@ impl Registry {
         authority.check_live()?;
         let name = String::from(iface.name());
         let control_namespace = iface.control_namespace();
-        let mut q = self.inner.lock();
+        let mut q = narf_lib::sync::lock_with_spare(|| self.inner.lock(), 1);
         if q.iter().any(|e| e.name == name) {
             return Err(RegisterError::DuplicateName);
         }
@@ -1111,7 +1111,8 @@ impl Registry {
 
     /// Snapshot every driver-backed interface without exposing its frame rings.
     pub fn snapshots(&self) -> Vec<InterfaceSnapshot> {
-        self.inner
+        let found: narf_lib::tcb_map::TcbChunks<InterfaceSnapshot> = self
+            .inner
             .lock()
             .iter()
             .filter(|entry| entry.iface.control_namespace().is_none())
@@ -1122,7 +1123,8 @@ impl Registry {
                 link_up: entry.iface.link_up(),
                 is_loopback: entry.iface.is_loopback(),
             })
-            .collect()
+            .collect();
+        found.into_iter().collect()
     }
 }
 

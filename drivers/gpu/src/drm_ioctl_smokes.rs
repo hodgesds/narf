@@ -514,6 +514,55 @@ kernel_test_in!(
     smoke_drm_ioctl_getresources_populates_crtc_ids
 );
 
+/// `drm_mode_getresources` walks `file_priv->fbs`: each open sees the
+/// framebuffers that it made, however many others have.
+fn smoke_drm_ioctl_getresources_lists_the_opens_framebuffers() -> TestResult {
+    const OTHERS: usize = 1000;
+    let idx = register_test_card();
+    let Some(state) = crate::drm_registry::mode_state(idx) else {
+        return TestResult::Fail("the test card has no mode state");
+    };
+    let mut ours = vec![];
+    for n in 0..OTHERS + 3 {
+        let mut card = state.lock();
+        let Ok(handle) = card.gem.alloc(0xBEEF_0000, 4096) else {
+            return TestResult::Fail("no GEM handle");
+        };
+        let Ok(id) = card.addfb2(32, 32, 0x3432_5258, 128, handle) else {
+            return TestResult::Fail("no framebuffer");
+        };
+        // Three in the middle are this open's.
+        let mine = (OTHERS / 2..OTHERS / 2 + 3).contains(&n);
+        if let Some(fb) = card.framebuffers.iter_mut().find(|fb| fb.id == id) {
+            fb.creator = Some(match mine {
+                true => SMOKE_MASTER_ID,
+                false => SMOKE_MASTER_ID + 1,
+            });
+        }
+        if mine {
+            ours.push(id);
+        }
+    }
+    let mut ids = [0u32; 8];
+    let mut req = DrmModeCardResUapi {
+        fb_id_ptr: ids.as_mut_ptr() as u64,
+        count_fbs: ids.len() as u32,
+        ..Default::default()
+    };
+    let arg = &mut req as *mut _ as usize;
+    if dispatch_card(idx, DRM_IOCTL_MODE_GETRESOURCES, arg, /*render*/ false).is_err() {
+        return TestResult::Fail("GETRESOURCES returned error");
+    }
+    if req.count_fbs != 3 || ids[..3] != ours[..] || ids[3..] != [0; 5] {
+        return TestResult::Fail("GETRESOURCES does not list this open's framebuffers");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_ioctl_getresources_lists_the_opens_framebuffers
+);
+
 // ── SET_CLIENT_CAP(ATOMIC) on a native-atomic card ─────────────────────
 //
 // A native display backend that published itself DRIVER_ATOMIC (Navi48)
@@ -3422,7 +3471,8 @@ fn smoke_drm_setcrtc_with_fb_succeeds() -> TestResult {
     let fb_id = {
         let ms = crate::drm_registry::mode_state(idx).unwrap();
         let card = ms.lock();
-        card.framebuffers.first().map(|f| f.id).unwrap_or(0)
+        let first = card.framebuffers.iter().next().map(|f| f.id);
+        first.unwrap_or(0)
     };
     if fb_id == 0 {
         return TestResult::Fail("no framebuffer registered");
@@ -3910,12 +3960,14 @@ impl DmaBufCtx {
 
 impl narf_filesystem::IoctlContext for DmaBufCtx {
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let data = self.bytes.lock();
         let a = a as usize;
         b.copy_from_slice(data.get(a..a + b.len()).ok_or(FsError::BadAddress)?);
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut data = self.bytes.lock();
         let a = a as usize;
         data.get_mut(a..a + b.len())

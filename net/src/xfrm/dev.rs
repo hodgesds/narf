@@ -53,7 +53,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::selector::Flow;
 use super::state::XfrmState;
@@ -289,7 +289,7 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     // Requests are not serialized against each other: check again under
     // the table lock and give the device back if another one won.
     {
-        let mut devs = DEVS.lock();
+        let mut devs = lock_with_spare(|| DEVS.lock(), 1);
         let clash = if p.collect_md {
             devs.iter().any(|d| d.net == net && d.p.collect_md)
         } else {
@@ -412,7 +412,11 @@ pub fn netns_exit(net_ns_id: u64) {
     if COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let devs: Vec<XfrmIf> = DEVS.lock().iter().cloned().collect();
+    let devs: Vec<XfrmIf> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, all| all.extend(devs.iter().cloned()),
+    );
     for d in devs {
         let Some(dev) = crate::iface::lookup_uid(d.uid) else {
             continue;

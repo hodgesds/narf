@@ -4080,13 +4080,14 @@ fn smoke_sysfs_net_adjacency_links() -> TestResult {
         ]
     }
 
-    fn links(name: &str) -> Vec<(String, String)> {
+    fn links(name: &str) -> narf_lib::tcb_map::TcbChunks<(String, String)> {
         let link = |link: &str, to: &str| (link.to_string(), to.to_string());
-        match name {
+        let links = match name {
             _ if !LINKED.load(Ordering::Relaxed) => Vec::new(),
             "adj0" => alloc::vec![link("master", "adjbond"), link("upper_adjbond", "adjbond")],
             _ => alloc::vec![link("lower_adj0", "adj0")],
-        }
+        };
+        links.into_iter().collect()
     }
 
     LINKED.store(false, Ordering::Relaxed);

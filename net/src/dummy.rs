@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
@@ -127,7 +127,7 @@ fn dummy_newlink(req: &LinkReq<'_>, _data: Option<&[u8]>) -> Result<String, i32>
     iface::set_driver_info(&name, "dummy", None, String::new());
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     {
-        let mut g = DUMMIES.lock();
+        let mut g = lock_with_spare(|| DUMMIES.lock(), 1);
         g.push(Dummy {
             id,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),

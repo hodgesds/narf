@@ -93,8 +93,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -156,7 +157,7 @@ struct Vlan {
     ingress_priority_map: [u32; 8],
     /// `egress_priority_map`: `(skb->priority, vlan_qos)` in insertion
     /// order (Linux buckets by `priority & 0xF`, newest first).
-    egress: TcbVec<(u32, u16)>,
+    egress: TcbChunks<(u32, u16)>,
     /// `real_dev_addr`: the real device's address the last time it was
     /// synced (`vlan_sync_address`).
     real_dev_addr: [u8; 6],
@@ -166,20 +167,12 @@ struct Vlan {
 
 /// A receive mode as a VLAN device passes it on: one promiscuity and one
 /// allmulti reference and one reference per address.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct RxMode {
     promisc: bool,
     allmulti: bool,
     /// `(address, unicast)`.
-    addrs: TcbVec<([u8; 6], bool)>,
-}
-
-impl PartialEq for RxMode {
-    fn eq(&self, other: &Self) -> bool {
-        self.promisc == other.promisc
-            && self.allmulti == other.allmulti
-            && self.addrs.as_slice() == other.addrs.as_slice()
-    }
+    addrs: TcbSet<([u8; 6], bool)>,
 }
 
 #[derive(Debug, Default)]
@@ -657,7 +650,7 @@ fn register_vlan_device_common(
         vid,
         flags: VLAN_FLAG_REORDER_HDR,
         ingress_priority_map: [0; 8],
-        egress: TcbVec::new(),
+        egress: TcbChunks::new(),
         real_dev_addr: real.mac,
         rx: narf_lib::tcb_arena::TcbArc::new(VlanRxMode::new()),
     };
@@ -722,7 +715,7 @@ fn register_vlan_device_common(
     iface::set_driver_fw_version(&name, String::from("N/A"));
     iface::set_offloads(&name, vlan_offloads(real, proto));
     {
-        let mut g = VLANS.lock();
+        let mut g = lock_with_spare(|| VLANS.lock(), 1);
         g.push(v);
         NR_VLANS.store(g.len(), Ordering::Release);
     }
@@ -762,7 +755,7 @@ pub fn set_vlan_features(name: &str, features: u64) -> bool {
     // The notifier forgets the entry with the device.
     ensure_notifier();
     {
-        let mut g = VLAN_FEATURES.lock();
+        let mut g = lock_with_spare(|| VLAN_FEATURES.lock(), 1);
         g.retain(|(i, _)| *i != dev.uid);
         g.push((dev.uid, features));
     }
@@ -1396,16 +1389,17 @@ impl iface::DeviceControl for VlanControl {
             }
         }
         {
-            let mut s = v.rx.0.lock();
-            if s.uninit {
-                return Ok(());
-            }
             let addrs = config.addresses.iter().map(|a| (a.addr, a.unicast));
-            s.want = RxMode {
+            let want = RxMode {
                 promisc: config.promiscuous,
                 allmulti: config.all_multicast,
                 addrs: addrs.collect(),
             };
+            let mut s = v.rx.0.lock();
+            if s.uninit {
+                return Ok(());
+            }
+            s.want = want;
         }
         // Linux's two operations return nothing: what a busy real device did
         // not take is passed on later.
@@ -1472,12 +1466,11 @@ fn on_real(uid: DevUid) -> Vec<Vlan> {
     if !active() {
         return Vec::new();
     }
-    VLANS
-        .lock()
-        .iter()
-        .filter(|v| v.real_uid == uid)
-        .cloned()
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || VLANS.lock(),
+        |vlans| vlans.iter().filter(|v| v.real_uid == uid).count(),
+        |vlans, on_it| on_it.extend(vlans.iter().filter(|v| v.real_uid == uid).cloned()),
+    )
 }
 
 /// `vlan_device_event` NETDEV_UP / NETDEV_DOWN on the real device `name`
@@ -1728,7 +1721,7 @@ fn name_type(net_ns_id: u64) -> u32 {
 }
 
 fn set_name_type(net_ns_id: u64, t: u32) {
-    let mut g = NAME_TYPES.lock();
+    let mut g = lock_with_spare(|| NAME_TYPES.lock(), 1);
     match g.iter_mut().find(|(ns, _)| *ns == net_ns_id) {
         Some(slot) => slot.1 = t,
         None => g.push((net_ns_id, t)),
@@ -1963,11 +1956,15 @@ pub fn proc_config_show(net_ns_id: u64) -> String {
             .copied()
             .unwrap_or("UNKNOWN")
     );
-    let mut devs: Vec<(u32, Arc<str>, u16, Arc<str>)> = VLANS
-        .lock()
-        .iter()
-        .map(|v| (String::from(v.name.as_str()), v.vid, v.real_uid))
-        .collect::<Vec<_>>()
+    let vlans = narf_lib::sync::snapshot_pre_reserved(
+        || VLANS.lock(),
+        |vlans| vlans.len(),
+        |vlans, all| {
+            let vlans = vlans.iter();
+            all.extend(vlans.map(|v| (String::from(v.name.as_str()), v.vid, v.real_uid)));
+        },
+    );
+    let mut devs: Vec<(u32, Arc<str>, u16, Arc<str>)> = vlans
         .into_iter()
         .filter_map(|(name, vid, real)| {
             let dev = iface::lookup(&name).filter(|d| d.net_ns_id == net_ns_id)?;

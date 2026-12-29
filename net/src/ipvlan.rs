@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare_in, IrqSafeSpinLock};
 
 pub use crate::iface::flags::is_noarp;
 use crate::iface::flags::LinkFlags;
@@ -207,7 +207,8 @@ fn register(
     )?;
     let uid = iface::uid_of(&name).ok_or(ENODEV)?;
     let key: Arc<str> = Arc::from(name.as_str());
-    port.state.lock().slaves.push(Slave {
+    let mut state = lock_with_spare_in(|| port.state.lock(), |state| &mut state.slaves, 1);
+    state.slaves.push(Slave {
         id,
         uid,
         name: key.clone(),
@@ -217,6 +218,7 @@ fn register(
         mc_filter: Default::default(),
         held: RxMode::default(),
     });
+    drop(state);
     let dev = Dev {
         uid,
         name: key,

@@ -29,7 +29,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::iface::walk::by_ifindex_from;
 use crate::netlink_generic::{
@@ -591,7 +592,7 @@ pub fn napi_add(ifname: &str) -> u32 {
             )
         })
         .unwrap_or_default();
-    let mut napis = NAPIS.lock();
+    let mut napis = lock_with_spare(|| NAPIS.lock(), 1);
     // With the lock held: the ids go down in the list.
     let id = NEXT_NAPI_ID.fetch_add(1, Ordering::Relaxed);
     napis.insert(
@@ -668,7 +669,7 @@ static QUEUE_NAPI: IrqSafeSpinLock<TcbVec<(String, u32, u32, u32)>> =
 
 /// `netif_queue_set_napi(dev, queue_index, type, napi)`; `None` clears it.
 pub fn netif_queue_set_napi(ifname: &str, queue: u32, qtype: u32, napi_id: Option<u32>) {
-    let mut g = QUEUE_NAPI.lock();
+    let mut g = lock_with_spare(|| QUEUE_NAPI.lock(), 1);
     g.retain(|q| !(q.0 == ifname && q.1 == qtype && q.2 == queue));
     if let Some(id) = napi_id {
         g.push((String::from(ifname), qtype, queue, id));
@@ -949,7 +950,7 @@ fn netdevice_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo
         NETDEV_UNREGISTER => {
             notify(info.dev, NETDEV_CMD_DEV_DEL_NTF);
             let name = info.dev.name.clone();
-            let gone: Vec<u32> = NAPIS
+            let gone: TcbChunks<u32> = NAPIS
                 .lock()
                 .iter()
                 .filter(|n| n.ifname == name)

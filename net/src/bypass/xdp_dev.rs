@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_scheduler::device_lock::{SleepingGuard, SleepingLock};
 
 use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
@@ -229,7 +229,7 @@ fn refresh_skb_any(devs: &[DevXdp]) {
 }
 
 fn with_dev<R>(iface: &str, f: impl FnOnce(&mut DevXdp) -> R) -> R {
-    let mut g = DEVS.lock();
+    let mut g = lock_with_spare(|| DEVS.lock(), 1);
     let pos = match g.iter().position(|d| d.iface == iface) {
         Some(p) => p,
         None => {

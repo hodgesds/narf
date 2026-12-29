@@ -217,21 +217,41 @@ fn reserve(net_ns_id: u64, text: &str, append: bool) -> Result<(), i32> {
             listed.push((first, last));
         }
     }
-    let mut all = SYSCTLS.lock();
-    let ns = all.entry(net_ns_id).or_default();
-    if append {
-        listed.extend(ns.reserved.iter().flat_map(|old| old.iter()));
-    }
-    listed.sort_unstable();
-    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(listed.len());
-    for (first, last) in listed {
-        match merged.last_mut() {
-            Some(run) if first <= run.1.saturating_add(1) => run.1 = run.1.max(last),
-            _ => merged.push((first, last)),
+    // The new list is made with the lock free, and again if another writer was
+    // faster.
+    loop {
+        let old = {
+            let all = SYSCTLS.lock();
+            all.get(&net_ns_id).and_then(|ns| ns.reserved.clone())
+        };
+        let mut listed = listed.clone();
+        if append {
+            listed.extend(old.iter().flat_map(|old| old.iter()));
+        }
+        listed.sort_unstable();
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(listed.len());
+        for (first, last) in listed {
+            match merged.last_mut() {
+                Some(run) if first <= run.1.saturating_add(1) => run.1 = run.1.max(last),
+                _ => merged.push((first, last)),
+            }
+        }
+        let new: Option<Arc<[(u16, u16)]>> = (!merged.is_empty()).then(|| Arc::from(merged));
+        let mut all = SYSCTLS.lock();
+        let ns = all.entry(net_ns_id).or_default();
+        let same = match (&ns.reserved, &old) {
+            (Some(now), Some(old)) => Arc::ptr_eq(now, old),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            // The old one is freed behind the lock.
+            let replaced = core::mem::replace(&mut ns.reserved, new);
+            drop(all);
+            drop(replaced);
+            return Ok(());
         }
     }
-    ns.reserved = (!merged.is_empty()).then(|| Arc::from(merged));
-    Ok(())
 }
 
 /// A set of ports.

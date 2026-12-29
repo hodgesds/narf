@@ -37,8 +37,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_arena::{TcbArc, TcbString};
+use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
@@ -202,7 +203,7 @@ struct Bridge {
     mcast_querier: u8,
     vlan_filtering: u8,
     vlan_default_pvid: u16,
-    ports: TcbVec<Port>,
+    ports: TcbChunks<Port>,
     /// `br->fdb_hash_tbl`: MAC to port. Shared with the per-frame copies of this
     /// structure.
     fdb: TcbArc<Fdb<DevUid>>,
@@ -243,7 +244,7 @@ impl Bridge {
             mcast_querier: 0,
             vlan_filtering: 0,
             vlan_default_pvid: 1,
-            ports: TcbVec::new(),
+            ports: TcbChunks::new(),
             fdb: TcbArc::new(Fdb::new()),
             fdb_max_learned: 0,
             mdb: TcbArc::new(Mdb::new()),
@@ -383,13 +384,14 @@ impl Mdb {
     /// Every group with its ports: (group, port, permanent).
     fn dump(&self) -> Vec<([u8; 4], DevUid, bool)> {
         let groups = self.groups.lock();
-        let mut out = Vec::new();
+        let mut out = TcbChunks::new();
         for (group, ports) in groups.iter() {
             for (port, _, permanent) in ports {
                 out.push((*group, *port, *permanent));
             }
         }
-        out
+        drop(groups);
+        out.into_iter().collect()
     }
 }
 
@@ -412,11 +414,11 @@ pub(crate) fn has_ip(net_ns_id: u64, ip: [u8; 4]) -> bool {
     if !active() {
         return false;
     }
-    let names: Vec<String> = BRIDGES
-        .lock()
-        .iter()
-        .map(|b| String::from(b.name.as_str()))
-        .collect();
+    let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+        || BRIDGES.lock(),
+        |bridges| bridges.len(),
+        |bridges, names| names.extend(bridges.iter().map(|b| String::from(b.name.as_str()))),
+    );
     names.iter().any(|name| {
         let mut addrs = iface::get_addrs(name).into_iter();
         addrs.any(|(addr, _)| addr.0 == ip) && iface::lookup_in(net_ns_id, name).is_some()
@@ -619,7 +621,7 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
         };
     });
     {
-        let mut g = BRIDGES.lock();
+        let mut g = lock_with_spare(|| BRIDGES.lock(), 1);
         // `br_dev_newlink`: only IFLA_ADDRESS goes into the identifier.
         g.push(Bridge::new(id, &name, req.address.unwrap_or_default()));
         NR_BRIDGES.store(g.len(), Ordering::Release);
@@ -1359,11 +1361,14 @@ pub(crate) fn age_tables(now_ms: u64) {
     if !active() {
         return;
     }
-    let tables: Vec<_> = BRIDGES
-        .lock()
-        .iter()
-        .map(|b| (b.fdb.clone(), b.mdb.clone(), b.hold_time()))
-        .collect();
+    let tables = narf_lib::sync::snapshot_pre_reserved(
+        || BRIDGES.lock(),
+        |bridges| bridges.len(),
+        |bridges, tables| {
+            let of_each = |b: &Bridge| (b.fdb.clone(), b.mdb.clone(), b.hold_time());
+            tables.extend(bridges.iter().map(of_each));
+        },
+    );
     for (fdb, mdb, ageing_ms) in tables {
         // `has_expired` with an ageing time of 0 is always true.
         fdb.age(now_ms, ageing_ms.max(1));
@@ -1438,7 +1443,7 @@ mod kernel_smoke {
                 (dummy.newlink)(&req, None).map_err(|_| "no dummy")?;
             }
             let numbers = || -> Vec<(String, u16)> {
-                let ports = bridge_by_name(NAME).map_or_else(TcbVec::new, |bridge| bridge.ports);
+                let ports = bridge_by_name(NAME).map_or_else(TcbChunks::new, |bridge| bridge.ports);
                 ports
                     .into_iter()
                     .map(|p| (String::from(p.name.as_str()), p.port_no))
