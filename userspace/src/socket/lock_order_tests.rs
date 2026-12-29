@@ -221,15 +221,18 @@ fn smoke_udp6_lookup_does_not_nest_options_and_state() -> TestResult {
         return TestResult::Fail("bind to loopback failed");
     }
     let ns = socket.net_ns_id();
-    let (found, order) = order_of(&socket.options, &socket.state, || {
-        inet6_dgram::sends(ns, LOOPBACK6, PORT, LOOPBACK6, 9, 0)
-    });
+    let lookup = || inet6_dgram::sends(ns, LOOPBACK6, PORT, LOOPBACK6, 9, 0);
+    let (found, after_options) = order_of(&socket.options, &socket.state, lookup);
+    let (found_again, after_state) = order_of(&socket.state, &socket.options, lookup);
     socket.unregister();
-    if !found {
+    if !found || !found_again {
         return TestResult::Fail("the lookup missed the bound socket");
     }
-    if order != Order::Apart {
+    if after_options == Order::Nested {
         return TestResult::Fail("the lookup took state with options held");
+    }
+    if after_state != Order::Apart {
+        return TestResult::Fail("the lookup did not take options after it let go of state");
     }
     TestResult::Pass
 }

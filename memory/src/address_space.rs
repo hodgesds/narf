@@ -451,8 +451,8 @@ pub fn with_address_space_shared_mapping_transaction<R>(
 /// space. This is reserved for operations such as NUMA migration which must
 /// replace all aliases of an externally-owned frame atomically.
 pub fn with_shared_mapping_transaction<R>(f: impl FnOnce() -> R) -> R {
-    let _guards: [_; SHARED_MAPPING_TRANSACTION_SHARDS] =
-        core::array::from_fn(|index| SHARED_MAPPING_TRANSACTIONS[index].lock.lock());
+    let shards = SHARED_MAPPING_TRANSACTIONS.each_ref();
+    let _guards = narf_lib::sync::lock_all(shards.map(|shard| &shard.lock));
     f()
 }
 
@@ -1781,6 +1781,12 @@ impl RegionTable {
 
     fn new() -> Self {
         Self::try_new().expect("allocate pre-sized address-space metadata")
+    }
+
+    /// Made here for every address space, so that all these locks are of one class
+    /// for the checker of lock orders: `with_revoked_shared_frames` holds many.
+    fn into_lock(self) -> IrqSafeSpinLock<Self> {
+        IrqSafeSpinLock::new(self)
     }
 
     /// A valid-but-empty table that performs NO allocation — every field
@@ -3693,7 +3699,7 @@ impl AddressSpace {
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             context_tag: crate::asid_alloc::DomainTag::RESERVED,
-            regions: IrqSafeSpinLock::new(RegionTable::new()),
+            regions: RegionTable::new().into_lock(),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
@@ -4927,7 +4933,7 @@ impl AddressSpace {
             root: phys,
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             context_tag: crate::asid_alloc::allocate_process_context(),
-            regions: IrqSafeSpinLock::new(regions),
+            regions: regions.into_lock(),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
@@ -4983,7 +4989,7 @@ impl AddressSpace {
             root: phys,
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             context_tag: crate::asid_alloc::allocate_process_context(),
-            regions: IrqSafeSpinLock::new(regions),
+            regions: regions.into_lock(),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
             vma_transaction: vma_lock::VmaLock::new(),
             deferred_flush: IrqSafeSpinLock::new(DeferredFlush::default()),
@@ -5386,16 +5392,24 @@ impl AddressSpace {
     /// The caller must hold [`Self::with_vma_transaction`]. It must also keep
     /// every external mapping-owner transaction that can describe the target
     /// locked until that owner has committed the corresponding fixed punch.
+    /// `shared_transaction_held` is what [`Self::with_shared_transaction_over`]
+    /// said of the target.
     pub unsafe fn replace_private_anonymous_region_locked_limited(
         &self,
         mut region: Region,
         explicit_lock: bool,
         limit_bytes: u64,
         bypass_limit: bool,
+        shared_transaction_held: bool,
     ) -> Result<(), AddressSpaceError> {
         Self::mark_private_anonymous_mergeable(&mut region)?;
         self.check_locked_mapping_limit(region.len, explicit_lock, limit_bytes, bypass_limit)?;
-        self.punch_fixed_locked_with_shared_reserving(region.base, region.len, false, 1)?;
+        self.punch_fixed_locked_with_shared_reserving(
+            region.base,
+            region.len,
+            shared_transaction_held,
+            1,
+        )?;
         let requested = explicit_lock.then_some(FutureLockPolicy::Eager);
         let (receipt, eager) = self.map_region_inner(region, requested, None)?;
         self.regions
@@ -5480,16 +5494,24 @@ impl AddressSpace {
     /// # Safety
     /// The caller must hold [`Self::with_vma_transaction`]. Shared regions
     /// additionally require [`with_address_space_shared_mapping_transaction`].
+    /// `shared_transaction_held` says whether that is held, as
+    /// [`Self::with_shared_transaction_over`] the target takes it.
     pub unsafe fn replace_region_locked_limited_receipt(
         &self,
         region: Region,
         explicit_lock: bool,
         limit_bytes: u64,
         bypass_limit: bool,
+        shared_transaction_held: bool,
     ) -> Result<MappingReceipt, AddressSpaceError> {
-        let shared = region.perms.contains(RegionPerms::SHARED);
+        debug_assert!(shared_transaction_held || !region.perms.contains(RegionPerms::SHARED));
         self.check_locked_mapping_limit(region.len, explicit_lock, limit_bytes, bypass_limit)?;
-        self.punch_fixed_locked_with_shared_reserving(region.base, region.len, shared, 1)?;
+        self.punch_fixed_locked_with_shared_reserving(
+            region.base,
+            region.len,
+            shared_transaction_held,
+            1,
+        )?;
         let requested = explicit_lock.then_some(FutureLockPolicy::Eager);
         self.map_region_inner(region, requested, None)
             .map(|(receipt, _)| receipt)
@@ -5892,6 +5914,7 @@ impl AddressSpace {
                 explicit_lock,
                 limit_bytes,
                 bypass_limit,
+                false,
             )
         }
     }
@@ -5901,6 +5924,8 @@ impl AddressSpace {
     /// # Safety
     /// The caller must hold [`Self::with_vma_transaction`] and uphold the live
     /// root/backing ownership contract of [`Self::map_huge_region`].
+    /// `shared_transaction_held` is what [`Self::with_shared_transaction_over`]
+    /// said of the target of a `fixed` mapping.
     pub unsafe fn map_huge_region_locked_limited(
         &self,
         mut region: HugeRegion,
@@ -5908,6 +5933,7 @@ impl AddressSpace {
         explicit_lock: bool,
         limit_bytes: u64,
         bypass_limit: bool,
+        shared_transaction_held: bool,
     ) -> Result<(), AddressSpaceError> {
         // Deferred-flush publisher gate (see `map_region_inner`).
         self.flush_deferred_if_overlapping(region.base.as_u64(), region.len.div_ceil(0x1000));
@@ -5917,7 +5943,11 @@ impl AddressSpace {
             return release_failed_huge_region(region, error);
         }
         if fixed {
-            if let Err(error) = self.punch_fixed_locked(region.base, region.len) {
+            if let Err(error) = self.punch_fixed_locked_with_shared(
+                region.base,
+                region.len,
+                shared_transaction_held,
+            ) {
                 return release_failed_huge_region(region, error);
             }
         }
@@ -6685,6 +6715,31 @@ impl AddressSpace {
         let hi = lo.checked_add(len).ok_or(AddressSpaceError::OutOfRange)?;
         let regions = self.regions.lock();
         Ok(regions.overlapping_any(lo, hi, |region| region.perms.contains(RegionPerms::SHARED)))
+    }
+
+    /// Run `f` with this address space's shared-mapping transaction held if a
+    /// borrowed/shared mapping overlaps `[base, base + len)`, and tell `f` whether
+    /// it is. For a caller about to lock what must come after that transaction,
+    /// such as the file owners of its mappings, and then retire the range: nothing
+    /// that `f` calls may take the transaction by itself.
+    ///
+    /// # Safety
+    /// The caller must hold [`Self::with_vma_transaction`], so that the mappings
+    /// in the range stay what they are until `f` changes them.
+    pub unsafe fn with_shared_transaction_over<R>(
+        &self,
+        base: VirtAddr,
+        len: u64,
+        f: impl FnOnce(bool) -> R,
+    ) -> R {
+        let (lo, hi) = (base.as_u64(), base.as_u64().saturating_add(len));
+        let shared = self
+            .regions
+            .lock()
+            .overlapping_any(lo, hi, |region| region.perms.contains(RegionPerms::SHARED));
+        let _transaction =
+            shared.then(|| lock_address_space_shared_mapping_transaction(self.identity()));
+        f(shared)
     }
 
     /// Complete eager locked-tail population after the caller releases every
@@ -8666,26 +8721,14 @@ impl AddressSpace {
         self.punch_fixed_locked_with_shared(base, len, false)
     }
 
-    /// Transaction-held MAP_FIXED punch used by syscall operations which must
-    /// update external ownership before releasing the VMA transaction.
-    ///
-    /// # Safety
-    /// The caller must hold [`Self::with_vma_transaction`].
-    pub unsafe fn punch_fixed_locked_for_syscall(
-        &self,
-        base: VirtAddr,
-        len: u64,
-    ) -> Result<(), AddressSpaceError> {
-        self.punch_fixed_locked(base, len)
-    }
-
-    /// Shared-aware syscall punch with both the VMA and shared-owner
-    /// transactions already held in that order.
+    /// MAP_FIXED punch used by syscall operations which must update external
+    /// ownership before releasing the VMA transaction.
     ///
     /// # Safety
     /// The caller must hold [`Self::with_vma_transaction`] and, when
     /// `shared_transaction_held` is true,
-    /// [`with_address_space_shared_mapping_transaction`].
+    /// [`with_address_space_shared_mapping_transaction`], taken in that order.
+    /// It says what [`Self::with_shared_transaction_over`] says of the range.
     pub unsafe fn punch_fixed_locked_for_syscall_with_shared(
         &self,
         base: VirtAddr,

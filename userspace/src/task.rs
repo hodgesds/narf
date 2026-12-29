@@ -850,7 +850,7 @@ pub(crate) fn set_process_group_id(leader: u64, pgid: u64) {
     // Process-group membership changes are rare; lock every shard in one
     // global order here to preserve the old all-tasks update boundary while
     // allowing ordinary lookup/clone/reap to touch only one shard.
-    let tasks: [_; TASK_SHARD_COUNT] = core::array::from_fn(|i| TASKS[i].tasks.lock());
+    let tasks = narf_lib::sync::lock_all(TASKS.each_ref().map(|shard| &shard.tasks));
     let Some(process_pid) = tasks[(leader as usize) & (TASK_SHARD_COUNT - 1)]
         .get(&leader)
         .map(|task| task.pid.load(Ordering::Acquire))

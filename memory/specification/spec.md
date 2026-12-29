@@ -1922,7 +1922,7 @@ impl AddressSpace {
     /// coalescing.
     pub unsafe fn replace_private_anonymous_region_locked_limited(
         &self, region: Region, explicit_lock: bool,
-        limit_bytes: u64, bypass_limit: bool,
+        limit_bytes: u64, bypass_limit: bool, shared_transaction_held: bool,
     ) -> Result<(), AddressSpaceError>;
     /// Receipt-returning variants bind deferred completion to the exact VMA
     /// publication rather than only its reusable base/length coordinates.
@@ -1949,6 +1949,14 @@ impl AddressSpace {
     /// address-space incarnation against cross-address-space migration.
     pub fn with_address_space_shared_mapping_transaction<R>(
         address_space_id: u64, op: impl FnOnce() -> R,
+    ) -> R;
+    /// With the VMA transaction held: run `f` inside the one above if a shared
+    /// mapping overlaps the range, and tell `f` so. Whoever retires a range and
+    /// holds the file owners' rows meanwhile takes them in `f`: the order is VMA
+    /// transaction, shared-mapping transaction, owner rows. The `_locked` calls
+    /// that retire a target take what `f` was told.
+    pub unsafe fn with_shared_transaction_over<R>(
+        &self, base: VirtAddr, len: u64, f: impl FnOnce(bool) -> R,
     ) -> R;
     /// Exclude shared-alias mutations in every address space. Reserved for
     /// operations, such as MOVE_ALL page migration, which update all aliases.
