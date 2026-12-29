@@ -3164,6 +3164,15 @@ struct Sender {
     seq: u32,
     /// NLM_F_ECHO (`nlmsg_report`): it is told by an answer, and not as a listener too.
     report: bool,
+    /// How many bytes of answers its queue takes at most.
+    room: usize,
+}
+
+/// The messages for a sender with NLM_F_ECHO.
+#[derive(Debug, Default)]
+struct Answers {
+    messages: Vec<Vec<u8>>,
+    bytes: usize,
 }
 
 impl Sender {
@@ -3183,15 +3192,7 @@ impl Sender {
 
     /// `nlmsg_notify`: tell the listeners, and with NLM_F_ECHO the sender by an answer
     /// in place of that.
-    fn notify(
-        &self,
-        net_ns_id: u64,
-        group_mask: u32,
-        mut message: Vec<u8>,
-        answers: &mut Vec<Vec<u8>>,
-    ) {
-        /// No receive queue has room for more.
-        const ANSWERS: usize = 1 << 16;
+    fn notify(&self, net_ns_id: u64, group_mask: u32, mut message: Vec<u8>, answers: &mut Answers) {
         self.stamp(&mut message);
         if !self.report {
             multicast(net_ns_id, group_mask, &message);
@@ -3202,8 +3203,11 @@ impl Sender {
             Some(sink) => sink(net_ns_id, group_mask, &message, self.portid),
             None => multicast(net_ns_id, group_mask, &message),
         }
-        if answers.len() < ANSWERS {
-            answers.push(message);
+        // More than its queue takes would be lost. The first that is too much is there,
+        // for the queue to say so.
+        if answers.bytes <= self.room {
+            answers.bytes += message.len();
+            answers.messages.push(message);
         }
     }
 }
@@ -4304,6 +4308,8 @@ pub struct ReplyOptions<'a> {
     /// The sender's port, which the messages about its changes have as `nlmsg_pid`; 0
     /// for none. With NLM_F_ECHO these are among the replies too.
     pub portid: u32,
+    /// How many bytes of answers the sender's queue takes at most, if that is limited.
+    pub room: Option<usize>,
 }
 
 pub fn build_replies_with_options(
@@ -4418,6 +4424,7 @@ pub fn build_replies_and_notifications_in(
                     portid: options.portid,
                     seq: hdr.seq,
                     report: hdr.flags & NLM_F_ECHO != 0,
+                    room: options.room.unwrap_or(usize::MAX),
                 },
             };
             let mut msg = None;

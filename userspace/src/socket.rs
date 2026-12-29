@@ -9792,6 +9792,7 @@ impl SocketFile {
                         net_admin: self.netlink_net_admin(),
                         nets: Some(&**self),
                         portid: dest_portid,
+                        room: Some(self.options.lock().rcvbuf as usize),
                     };
                     if answer.is_none() {
                         let ns = self.net_ns_id();

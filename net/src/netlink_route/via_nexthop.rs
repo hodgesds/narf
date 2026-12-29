@@ -14,7 +14,7 @@ use narf_lib::tcb_arena::TcbArc;
 
 use super::nexthop::{explained, RTNH_F_ONLINK};
 use super::{
-    build_newroute, build_route_v6, find_attr, multipath, next_hop, push_rtattr, Hop6,
+    build_newroute, build_route_v6, find_attr, multipath, next_hop, push_rtattr, Answers, Hop6,
     MutationAuthority, Node6, Sender, AF_INET6, EINVAL, EPERM, ESRCH, NLMSG_HDRLEN, NLM_F_REPLACE,
     RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE, RTN_BLACKHOLE,
 };
@@ -269,7 +269,7 @@ pub(super) fn tell_replaced(
     net_ns_id: u64,
     users: &[TcbArc<Nexthop>],
     sender: &Sender,
-    answers: &mut Vec<Vec<u8>>,
+    answers: &mut Answers,
 ) {
     if !nexthop_compat_mode(net_ns_id) {
         return;

@@ -540,6 +540,19 @@ fn a_sender_is_told_of_its_change() -> TestResult {
         if follows != [told(RTM_NEWNEXTHOP), told(RTM_NEWROUTE)] {
             return Err("a sender is not told which routes follow an object");
         }
+        // No more is kept for it than its queue takes, and one.
+        let flags = NLM_F_REQUEST | REPLACE | NLM_F_ECHO;
+        let request = frame_message(RTM_NEWNEXTHOP, flags, SEQ, 0, &via4(1, oifs[0]));
+        let options = ReplyOptions {
+            net_admin: true,
+            portid: PORT,
+            room: Some(0),
+            ..ReplyOptions::default()
+        };
+        let kept = build_replies_with_options_in(NET, &request, None, options);
+        if kept.map(|kept| kept.len()) != Ok(1) {
+            return Err("a sender has more answers than its queue takes");
+        }
         if ask(RTM_NEWADDR, ECHO, &address(AF_INET6, 64, &mine)) != [ack]
             || ask(RTM_DELROUTE, NLM_F_ACK, &route4(1)) != [ack]
         {

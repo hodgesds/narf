@@ -14,9 +14,9 @@ use narf_lib::tcb_arena::{TcbArc, TcbString};
 
 use super::rule::Attrs;
 use super::{
-    dump, frame_message, next_hop, push_rtattr, MutationAuthority, NlMsgHdr, AF_INET, AF_INET6,
-    EINVAL, ENETUNREACH, ENOENT, EOPNOTSUPP, EPERM, NLMSG_HDRLEN, NLM_F_CREATE, NLM_F_REPLACE,
-    RTM_DELNEXTHOP, RTM_NEWNEXTHOP, RTM_NEWNEXTHOPBUCKET,
+    dump, frame_message, next_hop, push_rtattr, Answers, MutationAuthority, NlMsgHdr, AF_INET,
+    AF_INET6, EINVAL, ENETUNREACH, ENOENT, EOPNOTSUPP, EPERM, NLMSG_HDRLEN, NLM_F_CREATE,
+    NLM_F_REPLACE, RTM_DELNEXTHOP, RTM_NEWNEXTHOP, RTM_NEWNEXTHOPBUCKET,
 };
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::route::Group as Group6;
@@ -221,9 +221,9 @@ pub(super) fn change(
     }
     let net_ns_id = authority.net_ns_id;
     let sender = &authority.sender;
-    let mut told = Vec::new();
+    let mut told = Answers::default();
     // `nexthop_notify`.
-    let tell = |shown: &Shown, msg_type: u16, told: &mut Vec<Vec<u8>>| {
+    let tell = |shown: &Shown, msg_type: u16, told: &mut Answers| {
         let message = build(shown, msg_type, hdr.flags, hdr.seq, 0);
         sender.notify(net_ns_id, NEXTHOP_GROUP, message, told);
     };
@@ -288,7 +288,7 @@ pub(super) fn change(
         }
         crate::ipv6::route::tell_gone(net_ns_id, rest);
     }
-    Ok(told)
+    Ok(told.messages)
 }
 
 /// `rtm_to_nh_config`: what a request asks for, but for what depends on the device it
