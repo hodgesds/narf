@@ -1350,6 +1350,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
 - 32-bit programs use both nodes through `drivers/video/src/compat_ioctl32.rs`
   (`v4l2-compat-ioctl32.c`): the number of a request names its layout, with
   32-bit and 64-bit times.
+- An integer control, or the exposure mode, whose limits the camera does not tell is
+  listed with `V4L2_CTRL_FLAG_DISABLED`, and a request that needs them fails with the
+  errno that the camera's refusal gives (`__uvc_query_v4l2_ctrl`, `uvc_ctrl_clamp`).
 - Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
   request for several is checked whole before the camera is asked for
   anything and reports `error_idx`, and a control that an automatic one has

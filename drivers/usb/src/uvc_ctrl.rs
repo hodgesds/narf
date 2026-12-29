@@ -46,8 +46,8 @@ use narf_drivers_video::uvc::control::{
 use narf_drivers_video::uvc::quirks::known_info;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
-    Committed, ControlState, INFO_ASYNCHRONOUS, INFO_AUTO_UPDATE, V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX,
-    V4L2_CTRL_FLAG_READ_ONLY, V4L2_CTRL_FLAG_WRITE_ONLY,
+    Committed, ControlState, INFO_ASYNCHRONOUS, INFO_AUTO_UPDATE, V4L2_CTRL_FLAG_DISABLED,
+    V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX, V4L2_CTRL_FLAG_READ_ONLY, V4L2_CTRL_FLAG_WRITE_ONLY,
 };
 
 const EIO: i64 = 5;
@@ -160,6 +160,29 @@ async fn query<P: UvcControlPipe>(
     answer.await.ok()
 }
 
+/// One of the limits of a control (`uvc_ctrl_populate_cache`). A camera that does not
+/// tell is asked once more, and says why.
+async fn limit<P: UvcControlPipe>(
+    camera: &mut Answers<'_, P>,
+    id: ControlId,
+    request: u8,
+) -> Result<i32, i64> {
+    if let Some(value) = camera.value(id, request).await {
+        return Ok(value);
+    }
+    let again = read(
+        camera.pipe,
+        request,
+        camera.selector,
+        camera.unit,
+        camera.len,
+    );
+    let data = again.await?;
+    camera.known.retain(|(asked, _)| *asked != request);
+    camera.known.push((request, Some(data)));
+    id.field().get(request, &data).ok_or(EIO)
+}
+
 /// [`query`], with the errno of a request that fails.
 async fn read<P: UvcControlPipe>(
     pipe: &P,
@@ -224,9 +247,9 @@ async fn power_line_menu<P: UvcControlPipe>(
 }
 
 /// Query the hardware ranges for every control the PU/CT bitmaps advertise
-/// and build the V4L2 control list from them. A control whose required
-/// answers fail, whose range is inverted, or whose menu is empty is
-/// skipped, never advertised with an invented range.
+/// and build the V4L2 control list from them. A control whose limits the camera
+/// does not tell is listed as [`disabled`], never with an invented range. One whose
+/// range is inverted, or whose menu is empty, is skipped.
 pub async fn query_controls<P: UvcControlPipe>(
     pipe: &P,
     uvc_version: u16,
@@ -293,6 +316,15 @@ pub(crate) fn correct_flags(ids: (u16, u16), (pu, ct): (u8, u8), bound: &mut [Bo
     }
 }
 
+/// `__uvc_query_v4l2_ctrl`: a control whose limits the camera does not tell is there,
+/// but not for use.
+fn disabled(mut state: ControlState, errno: i64) -> ControlState {
+    state.step = 0;
+    state.flags |= V4L2_CTRL_FLAG_DISABLED;
+    state.errno = errno;
+    state
+}
+
 async fn query_one<P: UvcControlPipe>(
     camera: &mut Answers<'_, P>,
     id: ControlId,
@@ -305,11 +337,16 @@ async fn query_one<P: UvcControlPipe>(
         // UVC gives it neither a range nor a value.
         ControlKind::Integer if id == ControlId::IrisRelative => state.step = 0,
         ControlKind::Integer => {
-            let mut min = camera.value(id, GET_MIN).await?;
-            let max = camera.value(id, GET_MAX).await?;
-            let def = camera.value(id, GET_DEF).await?;
+            let mut limits = [0; 3];
+            for (limit_of, request) in limits.iter_mut().zip([GET_DEF, GET_MIN, GET_MAX]) {
+                match limit(camera, id, request).await {
+                    Ok(value) => *limit_of = value,
+                    Err(errno) => return Some(disabled(state, errno)),
+                }
+            }
+            let [def, mut min, max] = limits;
             let cur = if id.has_value() {
-                camera.value(id, GET_CUR).await?
+                camera.value(id, GET_CUR).await.unwrap_or(def)
             } else {
                 0
             };
@@ -347,7 +384,10 @@ async fn query_one<P: UvcControlPipe>(
         }
         ControlKind::Menu => {
             let mask = if id == ControlId::AeMode {
-                ae_mode_menu_mask(camera.value(id, GET_RES).await?)
+                match limit(camera, id, GET_RES).await {
+                    Ok(modes) => ae_mode_menu_mask(modes),
+                    Err(errno) => return Some(disabled(state, errno)),
+                }
             } else {
                 power_line_menu(camera.pipe, camera.selector, camera.unit, uvc_version).await?
             };
@@ -592,6 +632,28 @@ mod tests {
             Ok(4)
         }
     }
+
+    /// A control whose limits the camera does not tell is listed, and cannot be set.
+    fn smoke_uvc_a_control_without_limits_is_disabled() -> TestResult {
+        // Brightness, whose limits every request asks for, and which refuses them.
+        let camera = Refusing(Some(7));
+        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, 2, 1, 0, 0));
+        let [control] = controls.as_slice() else {
+            return TestResult::Fail("the control should be listed");
+        };
+        let state = &control.state;
+        if state.flags & V4L2_CTRL_FLAG_DISABLED == 0 || (state.min, state.max) != (0, 0) {
+            return TestResult::Fail("the control should be marked");
+        }
+        if state.errno == 0 || state.validate(0) != Err(state.errno) {
+            return TestResult::Fail("to set it should fail as its limits did");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/uvc",
+        smoke_uvc_a_control_without_limits_is_disabled
+    );
 
     /// A camera that refuses everything, and has a word for why. Without one the
     /// request that asks for it fails too.

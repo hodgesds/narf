@@ -11755,6 +11755,7 @@ kernel_test_in!(
 /// control the descriptors lack must be rejected without touching
 /// the device.
 fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
+    use narf_drivers_video::v4l2_ioctl::V4L2_CTRL_FLAG_DISABLED;
     narf_drivers_video::devfs_bridge::__reset_for_test();
     crate::uvc::__reset_uvc_for_test();
     let transport = Arc::new(FixtureTransport::new(false, false, Vec::new()));
@@ -11788,7 +11789,7 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
         Some(dev) => dev,
         None => return TestResult::Fail("registered video device missing"),
     };
-    // The node advertises exactly the 9 controls that the camera answers
+    // The node offers for use exactly the 9 controls that the camera answers
     // for, in PU-then-CT selector order. It describes the components of the
     // white balance and pan and tilt too, but gives no answer for them, and
     // the scanning mode is no V4L2 control. The invented default table's 4
@@ -11798,6 +11799,7 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
         .lock()
         .controls
         .iter()
+        .filter(|c| c.flags & V4L2_CTRL_FLAG_DISABLED == 0)
         .map(|c| (c.id, c.min, c.max, c.default, c.value))
         .collect();
     let expect: Vec<(u32, i32, i32, i32, i32)> = alloc::vec![

@@ -36,7 +36,6 @@ const ID_MASK: u32 = 0x0fff_ffff;
 const SZ_MENU_INFO: usize = 36;
 
 const V4L2_CTRL_TYPE_BUTTON: u32 = 4;
-const V4L2_CTRL_FLAG_DISABLED: u32 = 0x0001;
 
 /// `UVC_CTRL_DATA_TYPE_SIGNED` and `UVC_CTRL_DATA_TYPE_BITMASK`, the last one
 /// that an application may name.

@@ -262,6 +262,8 @@ const V4L2_CTRL_TYPE_MENU: u32 = 3;
 const V4L2_CTRL_TYPE_CTRL_CLASS: u32 = 6;
 const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
 const V4L2_CTRL_FLAG_NEXT_COMPOUND: u32 = 0x4000_0000;
+/// `v4l2_queryctrl.flags`: the camera does not tell its limits.
+pub const V4L2_CTRL_FLAG_DISABLED: u32 = 0x0001;
 /// `v4l2_queryctrl.flags`: the control cannot be set.
 pub const V4L2_CTRL_FLAG_READ_ONLY: u32 = 0x0004;
 /// Another control has it, so setting it does nothing.
@@ -554,6 +556,9 @@ pub struct ControlState {
     /// Menu controls: bit *i* set when item *i* is usable (Linux
     /// `uvc_control_mapping::menu_mask`). 0 for other types.
     pub menu_mask: u64,
+    /// Why the camera does not tell the limits of a control that has
+    /// [`V4L2_CTRL_FLAG_DISABLED`], 0 for the others (`uvc_ctrl_clamp`).
+    pub errno: i64,
     /// Menu controls: item names indexed by value. Empty for other types.
     pub menu: &'static [&'static str],
     /// The bits of GET_INFO that no flag stands for: [`INFO_AUTO_UPDATE`] and
@@ -591,6 +596,7 @@ impl ControlState {
             default,
             value,
             menu_mask: 0,
+            errno: 0,
             menu: &[],
             info: 0,
             mapped: false,
@@ -603,6 +609,9 @@ impl ControlState {
     /// and one whose item the mask leaves out fails `EINVAL`. `Err`
     /// carries the positive errno.
     pub fn validate(&self, value: i32) -> Result<i32, i64> {
+        if self.errno != 0 {
+            return Err(self.errno);
+        }
         match self.ctrl_type {
             V4L2_CTRL_TYPE_MENU => {
                 if value < self.min || value > self.max {
@@ -3092,6 +3101,14 @@ async fn read_control(
     };
     if control.ctrl_type == V4L2_CTRL_TYPE_CTRL_CLASS {
         return Err(EACCES);
+    }
+    let limits = [
+        V4L2_CTRL_WHICH_DEF_VAL,
+        V4L2_CTRL_WHICH_MIN_VAL,
+        V4L2_CTRL_WHICH_MAX_VAL,
+    ];
+    if control.errno != 0 && limits.contains(&which) {
+        return Err(control.errno);
     }
     match which {
         V4L2_CTRL_WHICH_DEF_VAL => Ok(control.default),
