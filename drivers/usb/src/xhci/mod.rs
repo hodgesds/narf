@@ -90,6 +90,7 @@ use narf_lib::tcb_arena::TcbVec;
 mod bulk_owner;
 mod bulk_stop;
 mod bulk_stop_native;
+mod changing;
 mod cmd_abort;
 mod completion;
 mod control_cancel;
@@ -734,7 +735,10 @@ impl IrqMode {
 #[derive(Debug)]
 pub struct Device {
     generation: u64,
+    /// A command about the slot or its endpoints is under way.
     endpoint_configuration: bool,
+    /// The endpoints that the last such command is about.
+    changing: changing::Changing,
     control: bulk_owner::ControlState,
     pub slot_id: u8,
     pub port: u8,
@@ -762,6 +766,14 @@ pub struct Device {
     /// Per-endpoint state for non-control endpoints (DCI 2..31).
     /// Indexed by `dci - 2`. Bound when `configure_endpoints` runs.
     eps: alloc::vec::Vec<Option<EndpointState>>,
+}
+
+impl Device {
+    /// Whether a command that is under way is about endpoint `dci`, which takes no
+    /// transfer then.
+    fn is_changing(&self, dci: u8) -> bool {
+        self.endpoint_configuration && self.changing.has(dci)
+    }
 }
 
 /// One bulk endpoint's xHCI stream state (#833): the Primary
@@ -3902,6 +3914,7 @@ impl Xhci {
             {
                 device.generation = 0;
                 device.endpoint_configuration = true;
+                device.changing = changing::Changing::ALL;
             }
         }
         let d3 = (TRB_TYPE_DISABLE_SLOT_CMD << TRB_TYPE_SHIFT) | (u32::from(slot_id) << 24);
@@ -4267,6 +4280,7 @@ impl Xhci {
             let (new_enq, new_pcs) = Self::canonical_cursor(CTRL_TR_TRBS, enq, pcs);
             let target = (ring + (new_enq as u64) * 16) | u64::from(new_pcs & 1);
             device.endpoint_configuration = true;
+            device.changing = changing::Changing::these([dci]);
             (claim, target, new_enq, new_pcs, stream_targets)
         };
 
@@ -4747,6 +4761,7 @@ impl Xhci {
             let dev = Device {
                 generation,
                 endpoint_configuration: false,
+                changing: changing::Changing::ALL,
                 control: bulk_owner::ControlState::new(),
                 slot_id,
                 port,
@@ -4826,6 +4841,7 @@ impl Xhci {
             return Err(XhciError::NotReady);
         }
         device.endpoint_configuration = true;
+        device.changing = changing::Changing::ALL;
         Ok(EndpointConfiguration {
             controller: self,
             slot,
@@ -6052,6 +6068,7 @@ impl Xhci {
                 return Err(XhciError::NotReady);
             }
             device.endpoint_configuration = true;
+            device.changing = changing::Changing::these(endpoints.iter().map(|ep| ep.dci()));
             let existing_max = device
                 .eps
                 .iter()
@@ -6433,6 +6450,7 @@ impl Xhci {
                 return Err(XhciError::NotReady);
             }
             device.endpoint_configuration = true;
+            device.changing = changing::Changing::these(dcis.iter().copied());
             device
                 .eps
                 .iter()
@@ -6564,7 +6582,7 @@ impl Xhci {
             .get_mut(slot_id as usize)
             .and_then(Option::as_mut)
             .ok_or(XhciError::CmdFailed(0xFC))?;
-        if device.endpoint_configuration {
+        if device.is_changing(dci) {
             return Err(XhciError::NotReady);
         }
         let ep = device
@@ -6694,7 +6712,7 @@ impl Xhci {
             if generation == 0 || device.generation != generation {
                 return Err(XhciError::CmdFailed(0xFD));
             }
-            if device.endpoint_configuration {
+            if device.is_changing(dci) {
                 return Err(XhciError::NotReady);
             }
             let ep = device
@@ -6983,7 +7001,7 @@ impl Xhci {
             if generation == 0 || device.generation != generation {
                 return Err(XhciError::CmdFailed(0xFD));
             }
-            if device.endpoint_configuration {
+            if device.is_changing(dci) {
                 return Err(XhciError::NotReady);
             }
             let ep = device
@@ -7255,8 +7273,8 @@ impl Xhci {
             .map(|device| self.read_endpoint_context(device, dci).0)
     }
 
-    /// Whether commands about the endpoints of a slot are under way, for
-    /// which transfers on it wait.
+    /// Whether a command about the slot or its endpoints is under way, for which
+    /// requests on its default pipe and further commands wait.
     pub(crate) fn slot_is_changing(&self, slot_id: u8) -> bool {
         self.devices
             .lock()
@@ -7924,7 +7942,7 @@ impl Xhci {
             .and_then(|s| s.as_ref())
             .ok_or(XhciError::CmdFailed(0xFA))?;
         if !(2..=31).contains(&dci)
-            || dev.endpoint_configuration
+            || dev.is_changing(dci)
             || ep.kind != kind
             || ep.bulk.active()
             || ep.isoch.active()
@@ -8050,6 +8068,7 @@ impl control_cancel::Bus for ControlCancel<'_> {
         let target =
             (device.ctrl_tr.dma_addr().raw() + (enqueue as u64) * 16) | u64::from(cycle & 1);
         device.endpoint_configuration = true;
+        device.changing = changing::Changing::these([DCI_CONTROL_EP as u8]);
         Ok(control_cancel::Plan {
             slot: self.slot,
             generation: self.generation,

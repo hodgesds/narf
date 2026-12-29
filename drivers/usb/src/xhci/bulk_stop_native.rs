@@ -82,6 +82,7 @@ impl Bus for Xhci {
             (ep.tr.dma_addr().raw(), ep.enq, ep.pcs)
         };
         device.endpoint_configuration = true;
+        device.changing = super::changing::Changing::these([identity.dci]);
         Plan::new(identity, ring, CTRL_TR_TRBS, enq, pcs).map_err(Into::into)
     }
     async fn command(&self, words: [u32; 4]) -> Result<(), XhciError> {

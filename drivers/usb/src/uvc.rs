@@ -1064,7 +1064,6 @@ impl UvcTransport for crate::xhci::Xhci {
         dci: u8,
         out: &mut [u8],
     ) -> Result<usize, crate::xhci::XhciError> {
-        slot_settled(self, slot_id).await;
         crate::xhci::Xhci::isoch_in(self, slot_id, dci, out).await
     }
 
@@ -1088,7 +1087,6 @@ impl UvcTransport for crate::xhci::Xhci {
     ) -> Result<usize, crate::xhci::XhciError> {
         let generation = self.device_generation(slot_id);
         let generation = generation.ok_or(crate::xhci::XhciError::CmdFailed(0xFD))?;
-        slot_settled(self, slot_id).await;
         let token = self.begin_bulk_in(slot_id, dci, generation, out.len())?;
         loop {
             if let Some(received) = self.poll_bulk_in(&token, out)? {
@@ -1102,15 +1100,6 @@ impl UvcTransport for crate::xhci::Xhci {
 /// How long a request waits for its turn on the default pipe: the nodes of a
 /// camera share it, and the controller takes one request at a time.
 const PIPE_PATIENCE_MS: u64 = 5_000;
-
-/// Wait while another stream of the device starts or stops, for which the controller
-/// takes no transfer on any endpoint of the slot. None is lost for that.
-async fn slot_settled(controller: &crate::xhci::Xhci, slot_id: u8) {
-    let patience = narf_time::Deadline::after_ms(250);
-    while controller.slot_is_changing(slot_id) && !patience.expired() {
-        narf_scheduler::yield_now().await;
-    }
-}
 
 /// Find the first VideoControl interface in `cfg`.
 pub fn find_video_control_interface(cfg: &[u8]) -> Option<u8> {

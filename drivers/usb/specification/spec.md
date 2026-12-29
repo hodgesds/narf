@@ -534,6 +534,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `Xhci::configure_endpoints` translates USB 2.0 periodic endpoints into xHCI
   Max Packet, Max Burst, Interval, CErr, and Max ESIT Payload fields using the
   addressed slot's negotiated speed.
+- While a Configure Endpoint, Stop Endpoint or Reset Endpoint command of a slot is
+  under way, only the endpoints that it names take no transfer (`NotReady`);
+  the others go on (`drivers/usb/src/xhci/changing.rs`). So the stream of one
+  function of a device loses nothing while another starts or stops.
 - `Xhci::control_in` accepts only SETUP packets with the device-to-host
   direction bit set; `Xhci::control_out` accepts only host-to-device requests.
   Payload-bearing class requests (including HID `SET_REPORT`) must use the
