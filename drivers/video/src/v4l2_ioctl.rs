@@ -880,7 +880,7 @@ pub struct V4l2Buffer {
     /// The memory of an MMAP buffer.
     pub own: Option<Arc<PoolFrames>>,
     /// The pages of a USERPTR buffer.
-    pins: Vec<UserPagePin>,
+    pub(crate) pins: Vec<UserPagePin>,
     /// The dma-buf that a DMABUF buffer captures into.
     import: Option<Import>,
     /// The last frame is damaged, or did not get into the buffer
