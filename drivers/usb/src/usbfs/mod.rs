@@ -47,7 +47,9 @@ use narf_filesystem::{
 };
 use narf_lib::id::DomainId;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+#[cfg(feature = "kernel-test")]
+use narf_lib::sync::shared_arc;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::domain_scope::{finish_release, DomainTask};
 

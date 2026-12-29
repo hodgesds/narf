@@ -21,7 +21,6 @@
 
 use alloc::string::String;
 use core::fmt::Write as _;
-use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;

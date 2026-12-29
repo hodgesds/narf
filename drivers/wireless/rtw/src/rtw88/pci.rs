@@ -511,7 +511,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         "rtw88-pci-pm",
         cap,
         device,
-        alloc::sync::Arc::new(move || interface.as_ref().is_some_and(|iface| iface.wow_armed())),
+        TcbArc::new(move || interface.as_ref().is_some_and(|iface| iface.wow_armed())),
     );
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {

@@ -352,7 +352,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         "brcmfmac-pci-pm",
         cap,
         device,
-        alloc::sync::Arc::new(crate::cyw43439::interface::pcie_wowl_armed),
+        narf_lib::tcb_arena::TcbArc::new(crate::cyw43439::interface::pcie_wowl_armed),
     );
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {

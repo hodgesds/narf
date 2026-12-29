@@ -953,7 +953,7 @@ fn publish_owner(owner: Arc<Bootstrap>, reservation: Reservation) {
         "rtw89-pci-pm",
         owner.authority,
         device,
-        alloc::sync::Arc::new(move || {
+        TcbArc::new(move || {
             weak.upgrade()
                 .is_some_and(|owner| owner.wow.lock().is_some())
         }),

@@ -174,18 +174,18 @@ static CLOCKS: IrqSafeSpinLock<alloc::vec::Vec<(usize, u32, Arc<Phc>)>> =
 /// line: it runs inside the async boot/publish chain (build/frame-budget.txt).
 #[inline(never)]
 pub(super) fn register(device: &TcbArc<dyn Gp2>) -> u32 {
-    let key = Arc::as_ptr(device) as *const () as usize;
+    let key = TcbArc::as_ptr(device) as *const () as usize;
     if let Some((_, index, _)) = CLOCKS.lock().iter().find(|(k, _, _)| *k == key) {
         return *index;
     }
     let phc = narf_lib::sync::shared_arc(Phc {
-        device: Arc::downgrade(device),
+        device: TcbArc::downgrade(device),
         clock: IrqSafeSpinLock::new(Clock::new()),
     });
     let index = narf_time::phc::register(phc.clone());
     CLOCKS.lock().push((key, index, phc));
     // The ptp_data.dwork re-read: one task per clock while its device lives.
-    let watch = Arc::downgrade(device);
+    let watch = TcbArc::downgrade(device);
     let clock = CLOCKS
         .lock()
         .iter()

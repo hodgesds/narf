@@ -24,6 +24,7 @@
 
 use crate::tcb_map::ArenaString;
 use alloc::string::String;
+#[cfg(feature = "kernel-test")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;

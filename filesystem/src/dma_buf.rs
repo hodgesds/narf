@@ -37,6 +37,7 @@
 //! `drivers/dma-buf/dma-resv.c`, `include/uapi/linux/dma-buf.h`.
 
 use crate::{DrmFence, FileOps, FsError, FsFuture, InstallFdError, IoctlContext};
+#[cfg(feature = "kernel-test")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::{tcb_vec_snapshot_pre_reserved, IrqSafeSpinLock};
