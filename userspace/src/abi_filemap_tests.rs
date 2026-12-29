@@ -89,7 +89,7 @@ pub(crate) fn with_fixture(
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *FILEMAP_AS.lock() = Some(Arc::clone(&aspace));
+        drop(FILEMAP_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_filemap_as);
         let result = (|| {
             let device = RamBlockDevice::from_image(512, image);
@@ -112,7 +112,7 @@ pub(crate) fn with_fixture(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *FILEMAP_AS.lock() = None;
+        drop(FILEMAP_AS.replace(None));
         result
     })
 }

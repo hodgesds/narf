@@ -235,7 +235,7 @@ fn smoke_process_fork_basic_wait4_reap() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -252,7 +252,7 @@ fn smoke_process_fork_basic_wait4_reap() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork did not return child pid");
         }
     };
@@ -263,14 +263,14 @@ fn smoke_process_fork_basic_wait4_reap() -> TestResult {
         Some(t) => t,
         None => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("no PID→TaskId mapping registered by fork");
         }
     };
     let child_tid_obj = narf_scheduler::TaskId(child_task_raw);
     if narf_scheduler::address_space_of(child_tid_obj).is_none() {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child has no AS in scheduler after fork");
     }
 
@@ -299,13 +299,13 @@ fn smoke_process_fork_basic_wait4_reap() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("wait4 did not return OK");
         }
     };
     if reaped != child_pid {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("wait4 returned wrong child pid");
     }
     // wstatus low byte = 0 (normal exit, no signal), because
@@ -313,12 +313,12 @@ fn smoke_process_fork_basic_wait4_reap() -> TestResult {
     // See handlers.rs:3632 TODO.
     if status != 0 {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("wstatus should be 0 (exit-code threading not yet wired)");
     }
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -353,7 +353,7 @@ fn smoke_process_mprotect_unmapped_enomem() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(as_);
+    drop(PROC_PARENT_AS.replace(Some(as_)));
     install_address_space_lookup(lookup_proc_parent_as);
     LOOKUP_TASK.store(TASK, Ordering::Relaxed);
 
@@ -383,7 +383,7 @@ fn smoke_process_mprotect_unmapped_enomem() -> TestResult {
     };
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     outcome
 }
 #[cfg(target_arch = "x86_64")]
@@ -454,7 +454,7 @@ fn smoke_process_fork_return_values() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -470,19 +470,19 @@ fn smoke_process_fork_return_values() -> TestResult {
         Some(r) => r,
         None => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork: no return value set");
         }
     };
     if ret.status != SyscallReturn::OK {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("fork returned non-OK status");
     }
     // Parent gets the child's non-zero tid.
     if ret.value == 0 {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("parent should see non-zero child pid from fork");
     }
     // Child return value of 0 is embedded in the child's UserState.rax.
@@ -490,7 +490,7 @@ fn smoke_process_fork_return_values() -> TestResult {
     // (tests.rs); this smoke just pins the parent's side.
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -1853,7 +1853,7 @@ fn smoke_wave35_fork_returns_nonzero_child_pid() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user failed");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -1872,23 +1872,23 @@ fn smoke_wave35_fork_returns_nonzero_child_pid() -> TestResult {
         Some(r) => r,
         None => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork: no return value (ENOSYS stub hit?)");
         }
     };
     if ret.status != SyscallReturn::OK {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("fork returned non-OK status (ENOSYS stub?)");
     }
     if ret.value == 0 {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("fork returned 0 in parent (expected child pid)");
     }
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -2092,7 +2092,7 @@ fn smoke_wave35_getppid_differs_from_getpid() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user failed");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -2109,7 +2109,7 @@ fn smoke_wave35_getppid_differs_from_getpid() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork failed in getppid smoke");
         }
     };
@@ -2126,7 +2126,7 @@ fn smoke_wave35_getppid_differs_from_getpid() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("getpid in child returned non-OK");
         }
     };
@@ -2140,24 +2140,24 @@ fn smoke_wave35_getppid_differs_from_getpid() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("getppid in child returned non-OK");
         }
     };
 
     if child_pid_seen == child_ppid_seen {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child: getpid == getppid (ppid should be parent)");
     }
     if child_ppid_seen != PARENT {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child ppid should equal parent task id");
     }
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -2669,7 +2669,7 @@ fn smoke_wave38_fork_registers_mapping() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -2685,7 +2685,7 @@ fn smoke_wave38_fork_registers_mapping() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork failed");
         }
     };
@@ -2695,7 +2695,7 @@ fn smoke_wave38_fork_registers_mapping() -> TestResult {
         Some(t) => t,
         None => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("no PID→TaskId mapping registered by fork");
         }
     };
@@ -2705,7 +2705,7 @@ fn smoke_wave38_fork_registers_mapping() -> TestResult {
         Some(p) if p == child_pid => {}
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("task_to_pid_raw reverse lookup incorrect");
         }
     }
@@ -2714,7 +2714,7 @@ fn smoke_wave38_fork_registers_mapping() -> TestResult {
     let child_tid_obj = narf_scheduler::TaskId(child_task_raw);
     if narf_scheduler::address_space_of(child_tid_obj).is_none() {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child has no AS in scheduler after fork");
     }
 
@@ -2727,7 +2727,7 @@ fn smoke_wave38_fork_registers_mapping() -> TestResult {
     let _ = (child_pid, child_task_raw); // both valid, independently tracked
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -2756,7 +2756,7 @@ fn smoke_wave38_wait4_returns_child_process_id() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -2773,7 +2773,7 @@ fn smoke_wave38_wait4_returns_child_process_id() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork failed");
         }
     };
@@ -2781,7 +2781,7 @@ fn smoke_wave38_wait4_returns_child_process_id() -> TestResult {
         Some(t) => t,
         None => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("no PID→TaskId mapping");
         }
     };
@@ -2811,7 +2811,7 @@ fn smoke_wave38_wait4_returns_child_process_id() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("wait4 did not return OK");
         }
     };
@@ -2819,19 +2819,19 @@ fn smoke_wave38_wait4_returns_child_process_id() -> TestResult {
     // Reaped value must equal the child's ProcessId.
     if reaped != child_pid {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("wait4 returned TaskId instead of ProcessId");
     }
 
     // If ProcessId and TaskId differ, verify wait4 did NOT return TaskId.
     if ids_differ && reaped == child_task_raw {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("wait4 returned TaskId when ProcessId != TaskId");
     }
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -4058,7 +4058,7 @@ fn smoke_wave65_clone3_vm_thread_shared_as() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as.clone());
+    drop(PROC_PARENT_AS.replace(Some(parent_as.clone())));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -4112,7 +4112,7 @@ fn smoke_wave65_clone3_vm_thread_shared_as() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("clone3 did not return a child TID");
         }
     };
@@ -4120,14 +4120,14 @@ fn smoke_wave65_clone3_vm_thread_shared_as() -> TestResult {
     // (1) Child TID written into parent_tid by CLONE_PARENT_SETTID.
     if child_tid_slot as u64 != ret_tid {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("CLONE_PARENT_SETTID did not write child TID");
     }
 
     // (2) Child shares the parent's AS Arc.
     let Some(child_task_raw) = crate::handlers::linux_tid_to_task_raw(ret_tid) else {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child Linux TID has no scheduler task mapping");
     };
     let child_task = narf_scheduler::TaskId(child_task_raw);
@@ -4135,13 +4135,13 @@ fn smoke_wave65_clone3_vm_thread_shared_as() -> TestResult {
         Some(a) => a,
         None => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("child has no AS");
         }
     };
     if !Arc::ptr_eq(&child_as, &parent_as) {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         crate::fd::__test_reset();
         return TestResult::Fail("CLONE_VM child does not share parent AS");
     }
@@ -4170,7 +4170,7 @@ fn smoke_wave65_clone3_vm_thread_shared_as() -> TestResult {
         crate::fd::detach(PARENT);
         narf_scheduler::__reset_queues_for_test();
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("clone3(CLONE_FILES) did not preserve live fd allocation");
     }
 
@@ -4188,7 +4188,7 @@ fn smoke_wave65_clone3_vm_thread_shared_as() -> TestResult {
     crate::fd::detach(PARENT);
     narf_scheduler::__reset_queues_for_test();
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
@@ -4223,7 +4223,7 @@ fn smoke_clone3_pidfd_errno_rollback_and_publication() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut table = SyscallTable::new();
@@ -4359,7 +4359,7 @@ fn smoke_clone3_pidfd_errno_rollback_and_publication() -> TestResult {
     crate::pidfd::__test_reset();
     crate::handlers::__test_rlimit_reset();
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     match verdict {
         Ok(()) => TestResult::Pass,
         Err(reason) => TestResult::Fail(reason),
@@ -4459,7 +4459,7 @@ fn smoke_clone_thread_shares_sighand_fork_copies() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as.clone());
+    drop(PROC_PARENT_AS.replace(Some(parent_as.clone())));
     install_address_space_lookup(lookup_proc_parent_as);
     let mut t = SyscallTable::new();
     install_core_syscalls(&mut t);
@@ -4507,7 +4507,7 @@ fn smoke_clone_thread_shares_sighand_fork_copies() -> TestResult {
 
     let fail = |msg: &'static str| -> TestResult {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         TestResult::Fail(msg)
     };
 
@@ -4551,7 +4551,7 @@ fn smoke_clone_thread_shares_sighand_fork_copies() -> TestResult {
     }
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     crate::handlers::__test_sigaction_reset();
     TestResult::Pass
 }
@@ -4652,7 +4652,7 @@ fn smoke_wave65_clone_child_cleartid_wakes_on_exit() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as.clone());
+    drop(PROC_PARENT_AS.replace(Some(parent_as.clone())));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -4708,13 +4708,13 @@ fn smoke_wave65_clone_child_cleartid_wakes_on_exit() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("clone3 did not return a child TID");
         }
     };
     let Some(child_task_raw) = crate::handlers::linux_tid_to_task_raw(child_linux_tid) else {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child Linux TID has no scheduler task mapping");
     };
 
@@ -4723,7 +4723,7 @@ fn smoke_wave65_clone_child_cleartid_wakes_on_exit() -> TestResult {
         Some(a) if a == ca.child_tid => {}
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("CLONE_CHILD_CLEARTID did not record uaddr");
         }
     }
@@ -4763,14 +4763,14 @@ fn smoke_wave65_clone_child_cleartid_wakes_on_exit() -> TestResult {
     let post_shared = crate::handlers::__test_futex_wake_counter_scoped(shared_ns, ca.child_tid);
     if post_private <= pre_private {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail(
             "CLONE_CHILD_CLEARTID exit did not bump the PRIVATE futex counter",
         );
     }
     if post_shared <= pre_shared {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail(
             "CLONE_CHILD_CLEARTID exit did not bump the SHARED-op futex \
              counter — Linux's mm_release wake carries no FUTEX_PRIVATE_FLAG and \
@@ -4781,12 +4781,12 @@ fn smoke_wave65_clone_child_cleartid_wakes_on_exit() -> TestResult {
     // The slot should be drained (single-shot per Linux semantics).
     if crate::handlers::__test_peek_clear_child_tid(child_task_raw).is_some() {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("clear_child_tid slot not consumed on exit");
     }
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     TestResult::Pass
 }
 #[cfg(target_arch = "x86_64")]
@@ -4835,7 +4835,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         teardown_process_state();
         return TestResult::Fail("failed to install lazy ptrace mapping");
     }
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -4852,7 +4852,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork did not return child pid");
         }
     };
@@ -4881,7 +4881,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("ptrace PTRACE_ATTACH failed");
         }
     }
@@ -4890,7 +4890,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     if get_task_tracer(child_pid) != Some(PARENT) {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child tracer not registered correctly");
     }
 
@@ -4917,7 +4917,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     if !delivered {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("default_signal_delivery did not intercept SIGSTOP");
     }
 
@@ -4925,7 +4925,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     if !is_task_ptrace_stopped(child_task_raw) {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child is not in ptrace stopped state");
     }
 
@@ -4953,7 +4953,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("PTRACE_PEEKDATA did not page in a sparse tracee mapping");
         }
     }
@@ -4962,7 +4962,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         None => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("forked ptrace tracee has no address space");
         }
     };
@@ -4978,7 +4978,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     if !first_page || !second_page {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("PTRACE_PEEKDATA did not materialize both crossed tracee pages");
     }
 
@@ -5002,7 +5002,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("wait4 did not reap stopped child");
         }
     }
@@ -5010,7 +5010,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     if status != 0x137f {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("wait4 returned wrong wstatus for stopped child");
     }
 
@@ -5033,7 +5033,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("PTRACE_GETREGS failed");
         }
     }
@@ -5058,7 +5058,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("PTRACE_SETREGS failed");
         }
     }
@@ -5076,7 +5076,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     if updated_regs != 0x12345678 {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("register value not updated in child context");
     }
 
@@ -5098,7 +5098,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("PTRACE_CONT failed");
         }
     }
@@ -5107,7 +5107,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     if is_task_ptrace_stopped(child_task_raw) {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child still ptrace-stopped after CONT");
     }
 
@@ -5127,7 +5127,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("SIGSTOP did not return the resumed tracee to ptrace-stop");
     }
 
@@ -5150,7 +5150,7 @@ fn smoke_process_ptrace_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("PTRACE_DETACH failed");
         }
     }
@@ -5159,13 +5159,13 @@ fn smoke_process_ptrace_e2e() -> TestResult {
     if is_task_traced(child_pid) {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("child still traced after DETACH");
     }
 
     crate::task::release_task(child_task_raw);
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -5217,7 +5217,7 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -5234,7 +5234,7 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork did not return child pid");
         }
     };
@@ -5244,7 +5244,7 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
     let cleanup = || {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
     };
 
     // Attach.
@@ -5508,7 +5508,7 @@ fn smoke_process_ptrace_syscall_stop() -> TestResult {
 
     crate::task::release_task(child_task_raw);
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -5549,7 +5549,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -5574,7 +5574,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         Ok(h) => h,
         Err(_) => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("mount MemFs for coredump");
         }
     };
@@ -5597,7 +5597,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
     // `SyscallReturn::ok(..)`) — check the value so a failed chdir is caught.
     if !matches!(chdir_ctx.ret, Some(r) if r.status == SyscallReturn::OK && r.value == 0) {
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("chdir(/core_test) failed");
     }
 
@@ -5611,7 +5611,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("fork did not return child pid");
         }
     };
@@ -5652,7 +5652,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
             if dir.lookup(&leaf).is_some() {
                 crate::task::release_task(child_task_raw);
                 teardown_process_state();
-                *PROC_PARENT_AS.lock() = None;
+                drop(PROC_PARENT_AS.replace(None));
                 return TestResult::Fail("core written despite RLIMIT_CORE = 0");
             }
         }
@@ -5665,7 +5665,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
     if !crate::handlers::__test_set_rlimit(child_task_raw, 4, u64::MAX, u64::MAX) {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("could not raise RLIMIT_CORE");
     }
 
@@ -5689,7 +5689,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         if piped.is_err() || restored.is_err() || wrote {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("core file written to cwd under a pipe core_pattern");
         }
     }
@@ -5714,7 +5714,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         if set.is_err() || restored.is_err() || wrote || dumped {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("core file written although its directory is missing");
         }
     }
@@ -5727,7 +5727,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         if take_pending_termination(child_pid) != Some(encode_signaled_status(11, false)) {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("the wait status says that there is a core without one");
         }
     }
@@ -5765,7 +5765,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("wait4 did not reap terminated child");
         }
     }
@@ -5774,7 +5774,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
     if status != 0x8b {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("wait4 status did not report coredump bit");
     }
 
@@ -5785,7 +5785,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         None => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("could not resolve parent dir for core");
         }
     };
@@ -5795,7 +5795,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         None => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("core file was not created");
         }
     };
@@ -5806,7 +5806,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
         _ => {
             crate::task::release_task(child_task_raw);
             teardown_process_state();
-            *PROC_PARENT_AS.lock() = None;
+            drop(PROC_PARENT_AS.replace(None));
             return TestResult::Fail("failed to read core header");
         }
     };
@@ -5814,21 +5814,21 @@ fn smoke_process_coredump_e2e() -> TestResult {
     if n < 64 {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("core file is too short");
     }
 
     if header[0..4] != [0x7F, b'E', b'L', b'F'] {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("core file has bad magic");
     }
 
     if header[4] != 2 {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("core file is not 64-bit");
     }
 
@@ -5836,7 +5836,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
     if e_type != 4 {
         crate::task::release_task(child_task_raw);
         teardown_process_state();
-        *PROC_PARENT_AS.lock() = None;
+        drop(PROC_PARENT_AS.replace(None));
         return TestResult::Fail("core file has wrong e_type");
     }
 
@@ -5844,7 +5844,7 @@ fn smoke_process_coredump_e2e() -> TestResult {
     let _ = crate::handlers::poll_blocking(parent_dir.unlink(&leaf));
     crate::task::release_task(child_task_raw);
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
@@ -6084,7 +6084,7 @@ fn smoke_process_fork_child_pid_identity() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -6163,7 +6163,7 @@ fn smoke_process_fork_child_pid_identity() -> TestResult {
 
     LOOKUP_TASK.store(PARENT, Ordering::Relaxed);
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     match verdict {
         Ok(()) => TestResult::Pass,
         Err(m) => TestResult::Fail(m),
@@ -6215,7 +6215,7 @@ fn smoke_process_clone_thread_shares_pid() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut t = SyscallTable::new();
@@ -6291,7 +6291,7 @@ fn smoke_process_clone_thread_shares_pid() -> TestResult {
 
     LOOKUP_TASK.store(PARENT, Ordering::Relaxed);
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     match verdict {
         Ok(()) => TestResult::Pass,
         Err(m) => TestResult::Fail(m),
@@ -6330,7 +6330,7 @@ fn smoke_process_clone_thread_shares_rlimit() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut table = SyscallTable::new();
@@ -6391,7 +6391,7 @@ fn smoke_process_clone_thread_shares_rlimit() -> TestResult {
     LOOKUP_TASK.store(PARENT, Ordering::Relaxed);
     crate::handlers::__test_rlimit_reset();
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     match verdict {
         Ok(()) => TestResult::Pass,
         Err(message) => TestResult::Fail(message),
@@ -6429,7 +6429,7 @@ fn smoke_process_fork_copies_rlimit() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user");
         }
     };
-    *PROC_PARENT_AS.lock() = Some(parent_as);
+    drop(PROC_PARENT_AS.replace(Some(parent_as)));
     install_address_space_lookup(lookup_proc_parent_as);
 
     let mut table = SyscallTable::new();
@@ -6468,7 +6468,7 @@ fn smoke_process_fork_copies_rlimit() -> TestResult {
     LOOKUP_TASK.store(PARENT, Ordering::Relaxed);
     crate::handlers::__test_rlimit_reset();
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     match verdict {
         Ok(()) => TestResult::Pass,
         Err(message) => TestResult::Fail(message),
@@ -6512,7 +6512,7 @@ fn smoke_process_mprotect_deny_wx() -> TestResult {
         return TestResult::Fail("Failed to map region");
     }
 
-    *PROC_PARENT_AS.lock() = Some(as_);
+    drop(PROC_PARENT_AS.replace(Some(as_)));
     install_address_space_lookup(lookup_proc_parent_as);
     LOOKUP_TASK.store(TASK, Ordering::Relaxed);
 
@@ -6561,7 +6561,7 @@ fn smoke_process_mprotect_deny_wx() -> TestResult {
     };
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     outcome
 }
 #[cfg(target_arch = "x86_64")]
@@ -6586,7 +6586,7 @@ fn smoke_sys_munlockall_returns_ok() -> TestResult {
         }
     };
 
-    *PROC_PARENT_AS.lock() = Some(as_);
+    drop(PROC_PARENT_AS.replace(Some(as_)));
     install_address_space_lookup(lookup_proc_parent_as);
     LOOKUP_TASK.store(TASK, core::sync::atomic::Ordering::Relaxed);
 
@@ -6614,7 +6614,7 @@ fn smoke_sys_munlockall_returns_ok() -> TestResult {
     };
 
     teardown_process_state();
-    *PROC_PARENT_AS.lock() = None;
+    drop(PROC_PARENT_AS.replace(None));
     outcome
 }
 #[cfg(target_arch = "x86_64")]

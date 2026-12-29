@@ -87,7 +87,7 @@ fn with_file(
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *TRUNC_AS.lock() = Some(Arc::clone(&aspace));
+        drop(TRUNC_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_trunc_as);
         let result = (|| {
             // `_keep_alive` must stay bound until `body` has run: it is
@@ -111,7 +111,7 @@ fn with_file(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *TRUNC_AS.lock() = None;
+        drop(TRUNC_AS.replace(None));
         result
     })
 }

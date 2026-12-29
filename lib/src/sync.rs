@@ -563,6 +563,19 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
         self.lock_nested(lockdep::chained(&self.inner.map))
     }
 
+    /// Put `value` in and return the one that was there, for the caller to drop
+    /// with the lock released. `*lock.lock() = value` drops the old value with
+    /// the lock held and interrupts masked, along with whatever locks that drop
+    /// takes.
+    #[inline]
+    #[track_caller]
+    pub fn replace(&self, value: T) -> T
+    where
+        T: Sized,
+    {
+        core::mem::replace(&mut *self.lock(), value)
+    }
+
     /// Non-blocking acquire. Disables IRQs, attempts the lock exactly
     /// once; on failure restores the caller's IRQ state and returns
     /// `None` instead of spinning with interrupts masked.
@@ -2390,6 +2403,20 @@ mod tests {
     // even though this crate is `#![no_std]` (the threaded FIFO test
     // below needs it).
     extern crate std;
+
+    #[test]
+    fn replace_drops_the_old_value_unlocked() {
+        static LOCK: IrqSafeSpinLock<Option<LocksOnDrop>> = IrqSafeSpinLock::new(None);
+        struct LocksOnDrop;
+        impl Drop for LocksOnDrop {
+            fn drop(&mut self) {
+                assert!(LOCK.try_lock().is_some(), "dropped with the lock held");
+            }
+        }
+        assert!(LOCK.replace(Some(LocksOnDrop)).is_none());
+        drop(LOCK.replace(None));
+        assert!(LOCK.lock().is_none());
+    }
 
     #[test]
     fn spinlock_basic() {

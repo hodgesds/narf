@@ -170,11 +170,11 @@ fn with_loaded(
         Ok(p) => p,
         Err(_) => return TestResult::Fail("file-sourced load failed"),
     };
-    *PAGEIN_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(PAGEIN_AS.replace(Some(Arc::clone(&proc.address_space))));
     crate::handlers::install_address_space_lookup(lookup_pagein_as);
     let verdict = body(&proc);
     crate::handlers::restore_address_space_lookup(None);
-    *PAGEIN_AS.lock() = None;
+    drop(PAGEIN_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);
@@ -664,7 +664,7 @@ fn smoke_execve_fs_interp_not_relocated_nor_slurped() -> TestResult {
         Ok(p) => p,
         Err(_) => return finish(TestResult::Fail("file-sourced load with FS interp failed")),
     };
-    *PAGEIN_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(PAGEIN_AS.replace(Some(Arc::clone(&proc.address_space))));
     crate::handlers::install_address_space_lookup(lookup_pagein_as);
     let verdict = (|| {
         // (c) Entry is the interpreter's entry at its (pinned) bias.
@@ -692,7 +692,7 @@ fn smoke_execve_fs_interp_not_relocated_nor_slurped() -> TestResult {
         Ok(())
     })();
     crate::handlers::restore_address_space_lookup(None);
-    *PAGEIN_AS.lock() = None;
+    drop(PAGEIN_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);

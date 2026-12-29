@@ -3088,7 +3088,7 @@ fn smoke_abi_af_xdp_user_umem_and_mmap_rings() -> TestResult {
             Ok(a) => alloc::sync::Arc::new(a),
             Err(_) => return Err("failed to create user AddressSpace"),
         };
-        *XDP_TEST_AS.lock() = Some(aspace.clone());
+        drop(XDP_TEST_AS.replace(Some(aspace.clone())));
         crate::handlers::install_address_space_lookup(lookup_xdp_as);
         let res = (|| {
             let ifindex = nic(true)?;
@@ -3235,7 +3235,7 @@ fn smoke_abi_af_xdp_user_umem_and_mmap_rings() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *XDP_TEST_AS.lock() = None;
+        drop(XDP_TEST_AS.replace(None));
         res
     })
 }
@@ -3276,7 +3276,7 @@ fn smoke_abi_af_xdp_umem_is_memory_the_caller_may_write() -> TestResult {
             Ok(a) => alloc::sync::Arc::new(a),
             Err(_) => return Err("failed to create user AddressSpace"),
         };
-        *UMEM_TEST_AS.lock() = Some(aspace.clone());
+        drop(UMEM_TEST_AS.replace(Some(aspace.clone())));
         crate::handlers::install_address_space_lookup(lookup_umem_as);
         let access = |addr: u64, buf: narf_memory::RemoteBuf<'_>| {
             let access = narf_memory::RemoteAccess {
@@ -3341,7 +3341,7 @@ fn smoke_abi_af_xdp_umem_is_memory_the_caller_may_write() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *UMEM_TEST_AS.lock() = None;
+        drop(UMEM_TEST_AS.replace(None));
         res
     })
 }
