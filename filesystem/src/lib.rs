@@ -1221,6 +1221,9 @@ pub enum FsError {
     /// Somebody ended the connection from outside it (`fuse_conn_abort_write`).
     /// Linux returns `-ECONNABORTED`. Maps to `ECONNABORTED`.
     ConnectionAborted,
+    /// The other end reset the connection that a socket reads or writes
+    /// (`tcp_reset`). Maps to `ECONNRESET`.
+    ConnectionReset,
     /// An address the device cannot take: a slave that refuses the bond's
     /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
     /// `EADDRNOTAVAIL`.

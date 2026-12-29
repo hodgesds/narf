@@ -101,6 +101,8 @@ impl Drop for Sockets {
         for fd in self.0.drain(..) {
             let _ = call(Syscall::Close.raw(), a0(fd));
         }
+        // Their connections hold no port either.
+        narf_net::tcp::tw::__clear();
     }
 }
 
@@ -324,6 +326,55 @@ fn smoke_abi_local_port_range_of_one_socket() -> TestResult {
 kernel_test_in!(
     "syscall_abi/local_ports",
     smoke_abi_local_port_range_of_one_socket
+);
+
+/// `udp_lib_lport_inuse`: SO_REUSEADDR and SO_REUSEPORT share a UDP port that
+/// both sockets name. One that names none gets a port that no socket on its
+/// address has.
+fn smoke_abi_automatic_udp_port_is_nobody_elses() -> TestResult {
+    const PORT: u16 = 43_034;
+    with_setup(|| {
+        with_sysctl(RANGE, "43030 43039\n", || {
+            for family in [AF_INET, AF_INET6] {
+                for option in [SO_REUSEADDR, SO_REUSEPORT] {
+                    let mut sockets = Sockets::default();
+                    let mut open = |last: u16| -> Result<u64, &'static str> {
+                        let fd = sockets.open(family, SOCK_DGRAM)?;
+                        let range = (u32::from(PORT) | (u32::from(last) << 16)).to_ne_bytes();
+                        let on = 1i32.to_ne_bytes();
+                        for (level, name, value) in [
+                            (SOL_SOCKET, option, &on),
+                            (IPPROTO_IP, IP_LOCAL_PORT_RANGE, &range),
+                        ] {
+                            let args = a4(fd, level, name, value.as_ptr() as u64, 4);
+                            if call(Syscall::SocketSetSockOpt.raw(), args) != Some(0) {
+                                return Err("setsockopt failed");
+                            }
+                        }
+                        Ok(fd)
+                    };
+                    let (holder, sharer) = (open(PORT)?, open(PORT)?);
+                    let (refused, next) = (open(PORT)?, open(PORT + 1)?);
+                    if bind(holder, family, PORT) != Some(0)
+                        || bind(sharer, family, PORT) != Some(0)
+                    {
+                        return Err("the option does not share a port that both name");
+                    }
+                    if bind(refused, family, 0) != Some(EADDRINUSE) {
+                        return Err("bind() gave a port that another socket has");
+                    }
+                    if bind(next, family, 0) != Some(0) || port_of(next)? != PORT + 1 {
+                        return Err("bind() did not give the one port that is free");
+                    }
+                }
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/local_ports",
+    smoke_abi_automatic_udp_port_is_nobody_elses
 );
 
 /// `inet_port_requires_bind_service`: ports from `ip_unprivileged_port_start`
@@ -600,6 +651,7 @@ fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
     use narf_net::tcp::core as tcp_core;
     use narf_net::tcp::port_users::PortSharing;
     use narf_net::tcp::state_machine::TcpState;
+    use narf_net::tcp::tw;
     with_setup(|| {
         for (family, port) in [(AF_INET, 43100), (AF_INET6, 43101)] {
             let mut sockets = Sockets::default();
@@ -635,13 +687,13 @@ fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
             43102,
             peer,
             80,
-            TcpState::TimeWait,
+            TcpState::Established,
         );
         let result = (|| -> Result<(), &'static str> {
             let mut sockets = Sockets::default();
             let fd = sockets.with_option(AF_INET, SOL_SOCKET, SO_REUSEADDR)?;
             if bind(fd, AF_INET, 43102) != Some(EADDRINUSE) {
-                return Err("bind() did not see a connection in TIME-WAIT");
+                return Err("bind() did not see a connection of the TCP stack");
             }
             let sharing = PortSharing {
                 reuseaddr: true,
@@ -660,9 +712,15 @@ fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
             };
             let _ = tcp_core::set_port_sharing(id, sharing);
             drop(core::mem::take(&mut sockets));
-            for (state, expected) in [(TcpState::Established, EADDRINUSE), (TcpState::TimeWait, 0)]
-            {
-                let _ = tcp_core::__with_tcb_mut(id, |t| t.state = state);
+            for (expected, waits) in [(EADDRINUSE, false), (0, true)] {
+                if waits {
+                    tw::__start(id);
+                    let _ = tcp_core::close(id);
+                    let plain = sockets.open(AF_INET, SOCK_STREAM)?;
+                    if bind(plain, AF_INET, 43102) != Some(EADDRINUSE) {
+                        return Err("bind() did not see a connection in TIME-WAIT");
+                    }
+                }
                 let fd = sockets.with_option(AF_INET, SOL_SOCKET, SO_REUSEPORT)?;
                 if bind(fd, AF_INET, 43102) != Some(expected) {
                     return Err("SO_REUSEPORT with another uid's connection went wrong");
@@ -671,6 +729,7 @@ fn smoke_abi_tcp_connections_hold_their_port() -> TestResult {
             Ok(())
         })();
         tcp_core::remove_tcb(id);
+        tw::__end(id);
         result?;
         let mut sockets = Sockets::default();
         if sockets.bound(AF_INET, SOCK_STREAM, 43102)? != 43102 {
