@@ -2849,8 +2849,7 @@ fn reserve_permits_zoned(
     // bit when a lock may be held, so this is safe under allocator locks.
     let low = crate::reclaim::under_low_watermark_node_zone(node, zone);
     if low {
-        crate::reclaim::want_zone(node, zone);
-        crate::reclaim::wake_kswapd(node);
+        crate::reclaim::wake_kswapd_at_low_mark(node, zone);
     }
     if flags.contains(crate::context::AllocFlags::ATOMIC) {
         return Ok(ReserveClaim::INERT);
@@ -2930,8 +2929,7 @@ fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim
         return Ok(ReserveClaim::INERT);
     }
     if crate::reclaim::under_low_watermark_node(node) {
-        crate::reclaim::want_zone(node, zone);
-        crate::reclaim::wake_kswapd(node);
+        crate::reclaim::wake_kswapd_at_low_mark(node, zone);
     }
     let min = crate::reclaim::watermark_min_node_zone(node, zone);
     let claim = |floor| {

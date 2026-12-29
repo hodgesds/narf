@@ -1305,6 +1305,9 @@ impl<'a> Pass<'a> {
             } else if self.kswapd {
                 throttle::settle(node);
             }
+            if self.freed != 0 {
+                crate::reclaim::try_clear_hopeless(node, self.ctx.zone);
+            }
         }
     }
 }

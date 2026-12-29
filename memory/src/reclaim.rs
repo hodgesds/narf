@@ -23,7 +23,7 @@
 extern crate alloc as alloc_crate;
 
 use alloc_crate::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1318,6 +1318,60 @@ mod reclaim_request_tests {
     }
 
     kernel_test_in!("memory/reclaim", smoke_wake_kswapd_pends_under_lock);
+
+    /// A kswapd that failed often enough is not woken at the low mark any more, only by a
+    /// request, until its node has enough memory again.
+    fn smoke_kswapd_gives_up_until_there_is_memory() -> TestResult {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        /// It has no memory.
+        const NODE: usize = crate::frame::MAX_NUMA_NODES - 1;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        fn count(node: usize) {
+            WAKES.fetch_add(usize::from(node == NODE), Ordering::AcqRel);
+        }
+        fn nothing(_node: usize) {}
+        let woken = |wake: fn()| {
+            super::drain_pending_kswapd_wakes();
+            let before = WAKES.load(Ordering::Acquire);
+            wake();
+            super::drain_pending_kswapd_wakes();
+            WAKES.load(Ordering::Acquire) != before
+        };
+        let at_low_mark = || super::wake_kswapd_at_low_mark(NODE, crate::Zone::Normal);
+        super::set_kswapd_wake_hook(count);
+        for _ in 1..super::KSWAPD_TRIES {
+            super::count_kswapd_failure(NODE, crate::Zone::Normal);
+        }
+        let tries = woken(at_low_mark);
+        super::count_kswapd_failure(NODE, crate::Zone::Normal);
+        // Something was freed, but not enough.
+        super::try_clear_hopeless(NODE, crate::Zone::Normal);
+        let gave_up = super::kswapd_is_hopeless(NODE) && !woken(at_low_mark);
+        let asked = woken(|| request_reclaim(NODE, 1));
+        super::__test_note_free_above_high(NODE);
+        let again = !super::kswapd_is_hopeless(NODE) && woken(at_low_mark);
+        super::set_kswapd_wake_hook(nothing);
+        let _ = take_reclaim_request(NODE);
+        let _ = super::take_wanted_zone(NODE, crate::Zone::Normal);
+        if !tries {
+            return TestResult::Fail("kswapd gives up too soon");
+        }
+        if !gave_up {
+            return TestResult::Fail("a hopeless kswapd is woken at the low mark");
+        }
+        if !asked {
+            return TestResult::Fail("a hopeless kswapd does not hear a request");
+        }
+        if !again {
+            return TestResult::Fail("kswapd stays hopeless with enough memory");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_kswapd_gives_up_until_there_is_memory
+    );
 }
 
 // ── Overcommit policy (vm.overcommit_memory analogue) ──────────────────
@@ -1477,6 +1531,54 @@ pub fn wake_kswapd(node: usize) {
     }
 }
 
+/// `kswapd_failures` of each node: how often its kswapd tried to bring it to its high mark
+/// and freed nothing, since it last was there.
+static KSWAPD_FAILURES: [AtomicU32; crate::frame::MAX_NUMA_NODES] =
+    [const { AtomicU32::new(0) }; crate::frame::MAX_NUMA_NODES];
+
+/// `MAX_RECLAIM_RETRIES`: after so many failures it is left to those who need memory.
+const KSWAPD_TRIES: u32 = 16;
+
+/// `pgdat_balanced`: a zone of `node` up to `highest` is at its high mark.
+fn is_balanced(node: usize, highest: Zone) -> bool {
+    [Zone::Dma32, Zone::Normal].into_iter().any(|zone| {
+        zone.index() <= highest.index()
+            && watermark_high_node_zone(node, zone) != 0
+            && reclaim_goal_node_zone(node, zone) == 0
+    })
+}
+
+/// The kswapd of `node` tried to bring the zones up to `highest` to their high marks, and
+/// freed nothing. That is no failure if one of them is there.
+pub fn count_kswapd_failure(node: usize, highest: Zone) {
+    if !is_balanced(node, highest) {
+        KSWAPD_FAILURES[node].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `kswapd_test_hopeless`: whether the kswapd of `node` runs only for those who ask it to.
+pub fn kswapd_is_hopeless(node: usize) -> bool {
+    KSWAPD_FAILURES[node].load(Ordering::Relaxed) >= KSWAPD_TRIES
+}
+
+/// `kswapd_try_clear_hopeless`: something was freed in the zones of `node` up to `highest`.
+/// If there is enough now, its kswapd starts anew.
+pub(crate) fn try_clear_hopeless(node: usize, highest: Zone) {
+    let failures = &KSWAPD_FAILURES[node];
+    if failures.load(Ordering::Relaxed) != 0 && is_balanced(node, highest) {
+        failures.store(0, Ordering::Relaxed);
+    }
+}
+
+/// `wakeup_kswapd` for an allocation that finds `zone` of `node` below its low mark. A
+/// kswapd that is hopeless sleeps on: whoever is refused memory asks it with a request.
+pub(crate) fn wake_kswapd_at_low_mark(node: usize, zone: Zone) {
+    want_zone(node, zone);
+    if !kswapd_is_hopeless(node) {
+        wake_kswapd(node);
+    }
+}
+
 /// Nodes whose free memory crossed back above the high watermark
 /// on a free since the last drain. The free path only sets a bit
 /// and raises deferred work — it may hold a zone lock, so it must
@@ -1491,6 +1593,8 @@ static FREE_ABOVE_HIGH_NODES: AtomicU64 = AtomicU64::new(0);
 /// free made unnecessary. Atomic-only; safe under any lock.
 pub(crate) fn note_free_above_high(node: usize) {
     if node < crate::frame::MAX_NUMA_NODES {
+        // `kswapd_clear_hopeless`, as when pages come back to a zone in `__free_frozen_pages`.
+        KSWAPD_FAILURES[node].store(0, Ordering::Relaxed);
         FREE_ABOVE_HIGH_NODES.fetch_or(1u64 << node, Ordering::Release);
         narf_lib::deferred_wake::raise_work(narf_lib::deferred_wake::Work::AllocWaiters);
     }

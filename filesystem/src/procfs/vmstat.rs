@@ -305,10 +305,11 @@ fn show_zone(s: &mut String, node: usize, zone: Option<Zone>, first: bool) {
     // No blocks are set aside for atomic allocations: they have pages below `min`.
     let _ = write!(
         s,
-        "\n  node_unreclaimable:  0\
+        "\n  node_unreclaimable:  {}\
          \n  start_pfn:           {}\
          \n  reserved_highatomic: 0\
          \n  free_highatomic:     0\n",
+        u8::from(reclaim::kswapd_is_hopeless(node)),
         span.start
     );
 }

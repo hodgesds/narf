@@ -124,8 +124,12 @@ pub(crate) fn wait(node: usize, reason: Reason) {
 }
 
 /// `!skip_throttle_noprogress`: most of what a pass could take of `node` waits for a disk.
-/// Otherwise it goes on with the rest.
+/// Otherwise it goes on with the rest. Where kswapd gave up nobody waits: it is likely that
+/// memory is about to run out.
 fn is_worth_it(node: usize) -> bool {
+    if crate::reclaim::kswapd_is_hopeless(node) {
+        return false;
+    }
     let ctx = crate::reclaim::ReclaimCtx::for_node(node, 0);
     let reclaimable = crate::vmscan::reclaimable_pages(&ctx) as u64;
     2 * node_pages(Some(node), NodeItem::WritePending) > reclaimable

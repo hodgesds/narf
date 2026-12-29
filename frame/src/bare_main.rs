@@ -567,6 +567,9 @@ async fn kswapd_kthread(node: usize) {
             pass += 1;
             narf_scheduler::yield_now().await;
         }
+        if balance_to_high && total_freed == 0 {
+            narf_memory::reclaim::count_kswapd_failure(node, zone);
+        }
 
         // OOM-kill ONLY after a genuine exhaustion signal was paired with an
         // explicit pass on this node and that pass reclaimed nothing. A pass

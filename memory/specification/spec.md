@@ -845,6 +845,12 @@ pub fn wake_flushers();
 /// compaction, cache-drain-all, and OOM authorization in the allocator.
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
+/// A kswapd that freed nothing 16 times for a node with no zone at its high mark is hopeless
+/// (`kswapd_test_hopeless`): an allocation below the low mark does not wake it any more, only
+/// a request does, until the node has enough memory again. `/proc/zoneinfo` shows it as
+/// `node_unreclaimable`.
+pub fn count_kswapd_failure(node: usize, highest: Zone);
+pub fn kswapd_is_hopeless(node: usize) -> bool;
 /// `hook` starts the kswapd of a node, which gets its first memory while the system runs.
 pub fn set_kswapd_run_hook(hook: fn(node: usize));
 /// The highest zone that memory of `node` was asked for in since the last call, `before` if
