@@ -193,13 +193,17 @@ fn store_rpa_timeout(index: u16, text: &[u8]) -> Result<(), FsError> {
         .ok_or(FsError::InvalidData)
 }
 
-/// `force_no_mitm_write`: a boolean as `kstrtobool` reads it.
+/// `force_no_mitm_write`: a boolean as `kstrtobool` reads it, and EALREADY for
+/// what it is.
 fn store_no_mitm(index: u16, text: &[u8]) -> Result<(), FsError> {
     let on = match text {
         [b'1' | b'y' | b'Y' | b't' | b'T', ..] | [b'o' | b'O', b'n' | b'N', ..] => true,
         [b'0' | b'n' | b'N' | b'f' | b'F', ..] | [b'o' | b'O', b'f' | b'F', ..] => false,
         _ => return Err(FsError::InvalidData),
     };
+    if crate::mgmt::leaves_out_mitm(index) == on {
+        return Err(FsError::AlreadyStarted);
+    }
     crate::mgmt::leave_out_mitm(index, on);
     Ok(())
 }
@@ -564,7 +568,9 @@ mod tests {
                     && mode("rpa_timeout")? == 0o644
                     && read("force_no_mitm")? == "N\n"
                     && store_no_mitm(index as u16, b"x\n").is_err()
+                    && store_no_mitm(index as u16, b"N\n") == Err(FsError::AlreadyStarted)
                     && store_no_mitm(index as u16, b"Y\n").is_ok()
+                    && store_no_mitm(index as u16, b"on\n") == Err(FsError::AlreadyStarted)
                     && read("force_no_mitm")? == "Y\n"
                     && store_no_mitm(index as u16, b"0\n").is_ok()
                     && read("force_no_mitm")? == "N\n"
