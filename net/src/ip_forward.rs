@@ -51,11 +51,15 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv4 as sysctl;
 use narf_scheduler::narf_time;
 
+use crate::gso::Merged;
 use crate::iface;
 use crate::ifaddr;
 use crate::ipv4::Ipv4Addr;
+use crate::macvlan::port::xmit_lower;
 use crate::netfilter::conntrack::CtRef;
-use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IP_PROTO_ICMP};
+use crate::pkt::{
+    ip_checksum, write_eth_header, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_ICMP,
+};
 use crate::pkt_icmp_extra::{
     build_error, build_fragmentation_needed, build_redirect, build_time_exceeded,
     DUR_NET_UNREACHABLE, ICMP_DEST_UNREACHABLE, TE_TTL_EXCEEDED_IN_TRANSIT,
@@ -79,25 +83,46 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward_from(net_ns_id, iface_in, packet, 0, None, 0, None)
+    try_forward_from(net_ns_id, iface_in, packet, Transit::default(), None)
 }
 
-/// [`try_forward`] for a packet whose RX queue the driver recorded
-/// (`skb_record_rx_queue`): the forwarded frame keeps it, and the egress
-/// queue follows it (`netdev_pick_tx` → `skb_tx_hash` →
-/// `skb_get_rx_queue`). Its `skb->priority` is the TOS's
-/// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
-/// `ip_forward_update_priority` default). `mark` is the packet's (`skb->mark`),
-/// which the rules may ask for. A datagram that was reassembled
-/// here has the length of its largest fragment as `frag_max_size`, any other
-/// 0. `ct` is the flow that PRE_ROUTING found the packet to be of.
+/// What the receive path knows of a packet that goes on.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Transit {
+    /// `skb->mark`, which the rules may ask for.
+    pub mark: u32,
+    /// The RX queue that the driver recorded (`skb_record_rx_queue`): the
+    /// forwarded frame keeps it, and the egress queue follows it
+    /// (`netdev_pick_tx` → `skb_tx_hash` → `skb_get_rx_queue`).
+    pub rx_queue: Option<u16>,
+    /// The length of the largest fragment of a datagram that was reassembled
+    /// here, 0 for any other.
+    pub frag_max_size: usize,
+    /// `CHECKSUM_UNNECESSARY`: the transport checksum was found right.
+    pub csum_valid: bool,
+    /// What GRO made the packet of.
+    pub merged: Option<Merged>,
+}
+
+impl Transit {
+    /// What the device it leaves by is told of a packet that leaves as it came.
+    fn meta(&self) -> crate::TxMeta {
+        crate::TxMeta {
+            csum_valid: self.csum_valid,
+            ..crate::TxMeta::plain()
+        }
+    }
+}
+
+/// [`try_forward`] for a packet of which the receive path knows `rx`. Its
+/// `skb->priority` is the TOS's (`ip_forward`: `skb->priority =
+/// rt_tos2priority(iph->tos)`, the `ip_forward_update_priority` default). `ct`
+/// is the flow that PRE_ROUTING found the packet to be of.
 pub(crate) fn try_forward_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
-    mark: u32,
-    rx_queue: Option<u16>,
-    frag_max_size: usize,
+    rx: Transit,
     ct: Option<CtRef>,
 ) -> bool {
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
@@ -161,7 +186,7 @@ pub(crate) fn try_forward_from(
     }
 
     // ── Route ──
-    let flow = route::Flow4::received(net_ns_id, iface_in, packet, mark);
+    let flow = route::Flow4::received(net_ns_id, iface_in, packet, rx.mark);
     let route = match route::route_output(&flow) {
         Ok(route) => route,
         Err(why) => {
@@ -185,11 +210,16 @@ pub(crate) fn try_forward_from(
     // exactly that bit, and this is the reply path-MTU discovery depends on.
     // Without DF the packet is fragmented at send time instead.
     // A datagram that was reassembled here leaves in fragments again, so it is
-    // the largest of those it came in that has to fit.
+    // the largest of those it came in that has to fit; and one that GRO merged
+    // leaves in segments (`skb_gso_validate_network_len`).
     let df = u16::from_be_bytes([packet[FRAG_OFF], packet[FRAG_OFF + 1]]) & IP_DF != 0;
-    let largest = match frag_max_size {
-        0 => packet.len(),
-        largest => largest,
+    let segment = rx
+        .merged
+        .and_then(|merged| merged.segment_len(packet, 0, ETHERTYPE_IPV4));
+    let largest = match (segment, rx.frag_max_size) {
+        (Some(segment), _) => segment,
+        (None, 0) => packet.len(),
+        (None, largest) => largest,
     };
     if largest > egress.mtu as usize && df {
         if icmp_ok {
@@ -216,7 +246,7 @@ pub(crate) fn try_forward_from(
     owned[TTL_OFF] -= 1;
     let info = iface::TxSkbInfo {
         priority: crate::txq::rt_tos2priority(packet[1]),
-        rx_queue,
+        rx_queue: rx.rx_queue,
         edt_ns: 0,
     };
 
@@ -301,7 +331,7 @@ pub(crate) fn try_forward_from(
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
-                send_ipv4(net_ns_id, &egress, mac, &owned, info, frag_max_size);
+                send_ipv4(net_ns_id, &egress, mac, &owned, info, &rx);
             }
         }),
     );
@@ -374,23 +404,25 @@ pub(crate) fn icmp_error_permitted(packet: &[u8], ihl: usize) -> bool {
 /// to, and an incoming More Fragments bit forces MF on every piece. Options
 /// without the copied bit are kept only in the first fragment
 /// (`ip_options_fragment`). A datagram that was reassembled here
-/// (`frag_max_size` not 0) leaves as it came, in fragments
-/// ([`crate::ip_output::ip_refragment`]).
+/// ([`Transit::frag_max_size`] not 0) leaves as it came, in fragments
+/// ([`crate::ip_output::ip_refragment`]). One that GRO merged is cut by the
+/// device or for it (`ip_finish_output_gso`).
 fn send_ipv4(
     net_ns_id: u64,
     egress: &iface::NetIfaceSnapshot,
     dst_mac: [u8; 6],
     packet: &[u8],
     info: iface::TxSkbInfo,
-    frag_max_size: usize,
+    rx: &Transit,
 ) {
+    let frag_max_size = rx.frag_max_size;
     // A forwarded skb has no socket: `ip_skb_dst_mtu` takes the route MTU
     // (the device MTU here, clamped to IP_MAX_MTU), and `ignore_df` is clear.
     let mtu = egress.mtu.min(crate::ip_output::IP_MAX_MTU);
     // A packet that leaves whole is written straight into a buffer of the
     // egress queue's zero-copy pool and sent owned; a fragmented one is
     // built in memory.
-    if packet.len() <= mtu as usize && frag_max_size == 0 {
+    if packet.len() <= mtu as usize && frag_max_size == 0 && rx.merged.is_none() {
         let mut probe = [0u8; 58];
         write_eth_header(&mut probe, dst_mac, egress.mac, ETHERTYPE_IPV4);
         let head = packet.len().min(probe.len() - ETH_HDR_LEN);
@@ -398,13 +430,36 @@ fn send_ipv4(
         let mut frame = egress.tx_buf(ETH_HDR_LEN + packet.len(), &probe, info);
         frame[..ETH_HDR_LEN].copy_from_slice(&probe[..ETH_HDR_LEN]);
         frame[ETH_HDR_LEN..].copy_from_slice(packet);
-        let _ = frame.xmit(egress, crate::TxMeta::plain(), info);
+        let _ = frame.xmit(egress, rx.meta(), info);
         return;
     }
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN + packet.len()];
     write_eth_header(&mut frame, dst_mac, egress.mac, ETHERTYPE_IPV4);
     frame[ETH_HDR_LEN..].copy_from_slice(packet);
     let output = |f: &[u8]| egress.xmit_meta_info(f, crate::TxMeta::plain(), info);
+    if let Some(merged) = rx.merged {
+        let segment = merged.segment_len(&frame, ETH_HDR_LEN, ETHERTYPE_IPV4);
+        if segment.is_some_and(|len| len <= mtu as usize) {
+            if let Some(meta) = merged.tx(&mut frame, ETH_HDR_LEN, ETHERTYPE_IPV4) {
+                let _ = xmit_lower(egress, &frame, meta, info);
+                return;
+            }
+        }
+        // `ip_finish_output_gso`: each segment is cut into fragments.
+        let cut = merged.cut(&frame, ETH_HDR_LEN, ETHERTYPE_IPV4, &mut |segment| {
+            let _ = crate::ip_output::ip_finish_output(
+                net_ns_id,
+                &segment,
+                ETH_HDR_LEN,
+                mtu,
+                false,
+                output,
+            );
+        });
+        if cut.is_some() {
+            return;
+        }
+    }
     let _ = if frag_max_size != 0 {
         crate::ip_output::ip_refragment(net_ns_id, &frame, ETH_HDR_LEN, mtu, frag_max_size, output)
     } else {
@@ -855,16 +910,15 @@ fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
 /// §2.5.6): the route table resolves it Direct on the ingress
 /// scope, and forwarding it back out would loop it.
 pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward6_csum(net_ns_id, iface_in, packet, false)
+    try_forward6_from(net_ns_id, iface_in, packet, Transit::default())
 }
 
-/// [`try_forward6`] for a packet whose transport checksum is known to be right
-/// if `csum_unnecessary`.
-pub(crate) fn try_forward6_csum(
+/// [`try_forward6`] for a packet of which the receive path knows `rx`.
+pub(crate) fn try_forward6_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
-    csum_unnecessary: bool,
+    rx: Transit,
 ) -> bool {
     use core::sync::atomic::Ordering;
 
@@ -892,15 +946,9 @@ pub(crate) fn try_forward6_csum(
     }
     // `ipv6_rcv`: the first hook comes before the routing decision.
     let first = [crate::netfilter::HookPoint::PreRouting];
-    let Some(ct) = crate::netfilter::ipv6_hooks(
-        net_ns_id,
-        &first,
-        iface_in,
-        "",
-        packet,
-        csum_unnecessary,
-        None,
-    ) else {
+    let Some(ct) =
+        crate::netfilter::ipv6_hooks(net_ns_id, &first, iface_in, "", packet, rx.csum_valid, None)
+    else {
         return false;
     };
     if !narf_lib::sysctl::ipv6::forwards(net_ns_id, iface_in) {
@@ -950,7 +998,13 @@ pub(crate) fn try_forward6_csum(
     if !egress.link_up {
         return false;
     }
-    match ip6_forward_decision(true, packet, crate::ipv6::conf::mtu(&egress)) {
+    let mtu = crate::ipv6::conf::mtu(&egress);
+    // `ip6_pkt_too_big`: of a packet that GRO merged, each segment has to fit.
+    let segment = rx
+        .merged
+        .and_then(|merged| merged.segment_len(packet, 0, ETHERTYPE_IPV6));
+    let fits = segment.is_some_and(|len| len <= mtu as usize);
+    match ip6_forward_decision(true, packet, if fits { u32::MAX } else { mtu }) {
         Ip6ForwardDecision::Drop => false,
         Ip6ForwardDecision::TimeExceeded => {
             counters.ip(Ip6::InHdrErrors, 1);
@@ -1000,17 +1054,21 @@ pub(crate) fn try_forward6_csum(
             }
             outgoing.sent(packet.len(), false, false);
             let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
-            let Some(frame) =
+            let Some(mut frame) =
                 ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)
             else {
                 return false;
             };
+            let meta = rx
+                .merged
+                .and_then(|merged| merged.tx(&mut frame, ETH_HDR_LEN, ETHERTYPE_IPV6))
+                .unwrap_or_else(|| rx.meta());
             if mac.is_none() {
                 IP6_FORWARD_NEIGH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-                ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame);
+                ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame, meta);
                 return true;
             }
-            if iface::send_on(&egress_name, &frame).is_ok() {
+            if xmit_lower(&egress, &frame, meta, iface::TxSkbInfo::default()).is_ok() {
                 IP6_FORWARDED_COUNT.fetch_add(1, Ordering::Relaxed);
             }
             true
@@ -1028,6 +1086,7 @@ fn ip6_forward_queue(
     egress: alloc::string::String,
     next_hop: [u8; 16],
     mut frame: Vec<u8>,
+    meta: crate::TxMeta,
 ) {
     let Some(src) = crate::ipv6::addrs::pick_source_in(net_ns_id, &egress, &next_hop) else {
         return;
@@ -1045,7 +1104,10 @@ fn ip6_forward_queue(
             return;
         };
         frame[..6].copy_from_slice(&mac);
-        if iface::send_on(&out, &frame).is_ok() {
+        let Some(egress) = iface::lookup_in(net_ns_id, &out) else {
+            return;
+        };
+        if xmit_lower(&egress, &frame, meta, iface::TxSkbInfo::default()).is_ok() {
             IP6_FORWARDED_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     });

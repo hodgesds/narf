@@ -628,26 +628,83 @@ fn fragment_udp(
     Some(())
 }
 
-/// Cut the packet that software GRO made of `segs` TCP segments into as many
-/// again, for a way out of the machine. The arguments are those of [`segment`].
-pub(crate) fn unmerge(
-    packet: &[u8],
-    l3: usize,
-    protocol: u16,
+/// What GRO made a packet of: several TCP segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Merged {
     segs: u16,
-    out: &mut dyn FnMut(Vec<u8>),
-) -> Option<()> {
-    let at = headers_at(packet, l3, protocol)?;
-    let hdr_len = at.tcp_payload(packet)?;
-    let size = (packet.len() - hdr_len).div_ceil(usize::from(segs.max(1)));
-    let gso = Gso {
-        kind: if at.v6 { GsoKind::Tcp6 } else { GsoKind::Tcp4 },
-        size: u16::try_from(size).ok()?,
-        ecn: false,
-        hdr_len,
-        tunnel: None,
-    };
-    segment(packet, l3, protocol, &gso, out)
+    /// The payload of each but the last, 0 if it is not known.
+    size: u16,
+}
+
+impl Merged {
+    /// `None` for a packet that came as it is.
+    pub(crate) fn of(meta: &crate::RxMeta) -> Option<Self> {
+        (meta.gro_segs > 1).then_some(Self {
+            segs: meta.gro_segs,
+            size: meta.gro_size,
+        })
+    }
+
+    /// How the packet is cut again. The arguments are those of [`segment`].
+    /// `None` if it is no such packet.
+    fn gso(self, packet: &[u8], l3: usize, protocol: u16) -> Option<(Headers, Gso)> {
+        let at = headers_at(packet, l3, protocol)?;
+        let hdr_len = at.tcp_payload(packet)?;
+        let size = match self.size {
+            0 => (packet.len() - hdr_len).div_ceil(usize::from(self.segs)),
+            size => usize::from(size),
+        };
+        let gso = Gso {
+            kind: if at.v6 { GsoKind::Tcp6 } else { GsoKind::Tcp4 },
+            size: u16::try_from(size).ok().filter(|size| *size != 0)?,
+            ecn: packet[at.l4 + TCP_FLAGS] & FLAG_CWR != 0,
+            hdr_len,
+            tunnel: None,
+        };
+        Some((at, gso))
+    }
+
+    /// `skb_gso_network_seglen`: the length of a segment's IP packet.
+    pub(crate) fn segment_len(self, packet: &[u8], l3: usize, protocol: u16) -> Option<usize> {
+        let (at, gso) = self.gso(packet, l3, protocol)?;
+        Some(gso.hdr_len - at.l3 + usize::from(gso.size))
+    }
+
+    /// Cut the packet into the segments again.
+    pub(crate) fn cut(
+        self,
+        packet: &[u8],
+        l3: usize,
+        protocol: u16,
+        out: &mut dyn FnMut(Vec<u8>),
+    ) -> Option<()> {
+        let (_, gso) = self.gso(packet, l3, protocol)?;
+        segment(packet, l3, protocol, &gso, out)
+    }
+
+    /// Make the packet one that the device it leaves by cuts again
+    /// (`tcp4_gro_complete`, `tcp6_gro_complete`): its checksum is left to that
+    /// device. What a device cannot do is done for it
+    /// (`crate::vlan::sw_fallback`). `None`, with nothing changed, if it is no
+    /// such packet.
+    pub(crate) fn tx(self, packet: &mut [u8], l3: usize, protocol: u16) -> Option<crate::TxMeta> {
+        let (at, gso) = self.gso(packet, l3, protocol)?;
+        let len = packet.len() - at.l4;
+        let seed = if at.v6 {
+            let (mut src, mut dst) = ([0u8; 16], [0u8; 16]);
+            src.copy_from_slice(&packet[at.l3 + 8..at.l3 + 24]);
+            dst.copy_from_slice(&packet[at.l3 + 24..at.l3 + 40]);
+            crate::pkt_ipv6::pseudo_seed(src, dst, IP_PROTO_TCP, len as u32)
+        } else {
+            let (mut src, mut dst) = ([0u8; 4], [0u8; 4]);
+            src.copy_from_slice(&packet[at.l3 + 12..at.l3 + 16]);
+            dst.copy_from_slice(&packet[at.l3 + 16..at.l3 + 20]);
+            crate::pkt_tcp::ipv4_tcp_pseudo_seed(src, dst, len as u16)
+        };
+        let field = at.l4 + TCP_CSUM;
+        packet[field..field + 2].copy_from_slice(&seed.to_be_bytes());
+        Some(crate::TxMeta::with_tso(gso.size))
+    }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

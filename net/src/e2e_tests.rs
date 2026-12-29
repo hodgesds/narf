@@ -2425,7 +2425,7 @@ kernel_test_in!(
 );
 
 /// `ip_finish_output_gso`: a packet that GRO made of three segments leaves as
-/// three, none longer than those that came.
+/// three, none longer than those that came, or whole by a device that cuts it.
 fn smoke_ipv4_forward_cuts_what_gro_merged() -> TestResult {
     full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);
     make_router();
@@ -2451,9 +2451,19 @@ fn smoke_ipv4_forward_cuts_what_gro_merged() -> TestResult {
         gro_segs: 3,
         ..crate::RxMeta::default()
     };
+    let mut again = merged.clone();
     drain_captured();
     crate::tcp_stack::rx_handler_meta(None, RT_IFACE, &mut merged, &meta, None, false);
     let out = captured_forwarded();
+    let cuts = crate::OffloadCapabilities {
+        tx_checksum: true,
+        max_tso_bytes: 65_549,
+        ..Default::default()
+    };
+    crate::iface::set_offloads(RT_IFACE, cuts);
+    crate::tcp_stack::rx_handler_meta(None, RT_IFACE, &mut again, &meta, None, false);
+    let whole = captured_forwarded();
+    crate::iface::set_offloads(RT_IFACE, Default::default());
 
     narf_lib::sysctl::ipv4::__reset_for_test();
 
@@ -2474,6 +2484,18 @@ fn smoke_ipv4_forward_cuts_what_gro_merged() -> TestResult {
     }
     if sent != payload {
         return TestResult::Fail("the segments are not the payload");
+    }
+    let [whole] = whole.as_slice() else {
+        return TestResult::Fail("a device that cuts packets did not get one");
+    };
+    let (ip, tcp) = whole.split_at(IPV4_HDR_LEN);
+    let len = tcp.len() as u16;
+    let seed = crate::pkt_tcp::ipv4_tcp_pseudo_seed(FWD_SRC_IP, RT_FOREIGN_IP, len);
+    if ip_checksum(ip) != 0
+        || tcp[16..18] != seed.to_be_bytes()
+        || tcp[TCP_HDR_MIN..] != payload[..]
+    {
+        return TestResult::Fail("the long packet is not as its device expects it");
     }
     TestResult::Pass
 }
