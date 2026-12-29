@@ -35,6 +35,8 @@
 
 use alloc::vec::Vec;
 
+use narf_filesystem::bluetooth::{BT_SECURITY_LOW, BT_SECURITY_MEDIUM};
+
 // ── IO capability / authentication requirement (§7.1.29) ───────────
 
 /// IO capability DisplayYesNo.
@@ -79,6 +81,10 @@ pub const ERR_AUTH_FAILURE: u8 = 0x05;
 
 /// Legacy combination key.
 pub const LK_COMBINATION: u8 = 0x00;
+/// Legacy unit key of the controller itself.
+pub const LK_LOCAL_UNIT: u8 = 0x01;
+/// Legacy unit key of the peer.
+pub const LK_REMOTE_UNIT: u8 = 0x02;
 /// Debug combination key: SSP with the published debug key pair.
 pub const LK_DEBUG_COMBINATION: u8 = 0x03;
 /// Unauthenticated combination key from P-192 SSP.
@@ -94,10 +100,9 @@ pub const LK_AUTH_COMBINATION_P256: u8 = 0x08;
 
 // ── Link key store ──────────────────────────────────────────────────
 
-/// Most link keys one controller holds. Linux has no cap; this one
-/// bounds memory against remote-triggered pairings, and is far above
-/// what bluetoothd loads for a desktop.
-pub const MAX_LINK_KEYS: usize = 256;
+/// Most link keys one controller holds: as many as one LOAD_LINK_KEYS can
+/// carry (Linux `load_link_keys`, `max_key_count`).
+pub const MAX_LINK_KEYS: usize = (u16::MAX as usize - 3) / 25;
 
 /// One BR/EDR link key, in the shape mgmt `mgmt_link_key_info`
 /// carries it (address type is always BR/EDR).
@@ -246,6 +251,16 @@ pub struct Pairing {
     /// A program on this host asked for the security of the link (Linux
     /// `HCI_CONN_AUTH_INITIATOR`).
     pub initiator: bool,
+    /// The controller gave an all-zero link key before the link was up:
+    /// the link ends as soon as it is.
+    pub zero_key: bool,
+    /// The most that programs have asked of the link, or PAIR_DEVICE for
+    /// them (Linux `pending_sec_level`), since it had a key whose type
+    /// says what it gives.
+    pub level_asked: u8,
+    /// The link's key has a type that says nothing of its level (see
+    /// [`Self::set_key`]).
+    pub unrated_key: bool,
 }
 
 impl Pairing {
@@ -269,6 +284,22 @@ impl Pairing {
             waiting: None,
             mitm_required: false,
             initiator: false,
+            zero_key: false,
+            level_asked: BT_SECURITY_LOW,
+            unrated_key: false,
+        }
+    }
+
+    /// The link has a key of `key_type` from here on (Linux
+    /// `conn_set_key`). A unit or a debug key says nothing of the level:
+    /// the link gets [`Self::level_asked`] with it.
+    pub fn set_key(&mut self, key_type: u8) {
+        self.unrated_key = matches!(
+            key_type,
+            LK_LOCAL_UNIT | LK_REMOTE_UNIT | LK_DEBUG_COMBINATION
+        );
+        if !self.unrated_key {
+            self.level_asked = BT_SECURITY_LOW;
         }
     }
 
@@ -284,6 +315,7 @@ impl Pairing {
         };
         self.mgmt_pair = true;
         self.initiator = true;
+        self.level_asked = self.level_asked.max(BT_SECURITY_MEDIUM);
     }
 }
 
