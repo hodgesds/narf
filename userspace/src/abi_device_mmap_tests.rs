@@ -140,10 +140,20 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
     TOKENS_DROPPED.store(0, Ordering::Release);
     CENSUS_EXTRA.store(0, Ordering::Release);
     let result = with_setup(|| {
-        // `free_pages_prepare`: a page is not free while it is mapped.
-        let is_mapped = |&phys: &PhysAddr| narf_memory::rmap::owner_count(phys) != 0;
-        if owned.iter().any(is_mapped) {
-            return Err("the allocator gave out a frame that somebody still maps");
+        // `free_pages_prepare`: a page is not free while it is mapped. The
+        // address says which mapping kept its owner.
+        let mut mapped_at = None;
+        for &phys in &owned {
+            narf_memory::rmap::for_each_owner(phys, |owner| mapped_at = Some((phys, owner)));
+        }
+        if let Some((phys, owner)) = mapped_at {
+            let message = alloc::format!(
+                "the allocator gave out frame {:#x} that root {:#x} still maps at {:#x}",
+                phys.raw(),
+                owner.root.raw(),
+                owner.va.as_u64()
+            );
+            return Err(alloc::boxed::Box::leak(message.into_boxed_str()));
         }
         // SAFETY: paging is enabled; the root is owned by this test.
         let space = Arc::new(

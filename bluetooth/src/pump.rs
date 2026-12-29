@@ -11692,7 +11692,16 @@ mod tests {
             if refused && answer != Err(PairingError::InvalidPublicKey) {
                 return Err("a point off the curve was not refused");
             }
-            if !refused && !matches!(&answer, Ok(out) if out.len() == 1) {
+            // A key that is good is answered with our own and, in Just Works,
+            // with the commitment to both (Linux `smp_cmd_public_key`).
+            let accepted = matches!(
+                &answer,
+                Ok(out) if out.iter().map(|pdu| pdu.code).eq([
+                    smp::SMP_PAIRING_PUBLIC_KEY,
+                    smp::SMP_PAIRING_CONFIRM,
+                ])
+            );
+            if !refused && !accepted {
                 return Err("a point on the curve was refused");
             }
         }
@@ -17882,20 +17891,8 @@ mod tests {
             TestResult::Fail(msg)
         };
         let fake = Arc::new(ScriptedTransport::new());
-        if let Err(m) = smp888_bring_up_connect(&fake) {
+        if let Err(m) = mgmt_pair_bring_up(&fake) {
             return fail(m);
-        }
-        // Power the controller on through mgmt: the power-on CCs
-        // are scripted first (identity re-reads return the
-        // bring-up values).
-        enqueue_mgmt_power_on_ccs(&fake);
-        let on = crate::mgmt::handle(&mgmt_frame(MGMT_OP_SET_POWERED, 0, &[1]));
-        if on.len() != 1
-            || u16::from_le_bytes([on[0][0], on[0][1]]) != MGMT_EV_CMD_COMPLETE
-            || u16::from_le_bytes([on[0][6], on[0][7]]) != MGMT_OP_SET_POWERED
-            || on[0][8] != 0
-        {
-            return fail("mgmt power-on failed");
         }
         // PAIR_DEVICE via mgmt: Command Status (SUCCESS) now — the
         // pairing runs async and completes on the event sink.
@@ -18207,7 +18204,7 @@ mod tests {
 
     /// Bring up the scripted controller + connection and power it
     /// on through mgmt: the shared prologue for the
-    /// mgmt-driven MITM fixtures below.
+    /// mgmt-driven pairing fixtures.
     fn mgmt_pair_bring_up(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
         smp888_bring_up_connect(fake)?;
         // Power-on with privacy says more to the controller than these
