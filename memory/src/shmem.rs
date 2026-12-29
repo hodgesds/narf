@@ -740,9 +740,34 @@ const LOOK: usize = 256;
 /// Where the next pass goes on: a row of [`FILES`], and an index.
 static CLOCK: IrqSafeSpinLock<(usize, u64)> = IrqSafeSpinLock::new((0, 0));
 
+/// Whether pages of shared memory go when memory is short.
+///
+/// A kernel with tests in it has no kswapd, and tests put swap areas in and take them away
+/// again. The files that this kernel itself has are not to be in them, so there only the test
+/// that is about it lets them go ([`__test_with_reclaim`]).
+fn takes_part() -> bool {
+    !cfg!(feature = "kernel-test") || RECLAIMED.load(Ordering::Relaxed)
+}
+
+static RECLAIMED: AtomicBool = AtomicBool::new(false);
+
+/// Test hook, see [`takes_part`]: call `body` with reclaim taking shared memory of any file.
+/// The caller brings back what went.
+#[cfg(feature = "kernel-test")]
+#[doc(hidden)]
+pub fn __test_with_reclaim<R>(body: impl FnOnce() -> R) -> R {
+    RECLAIMED.store(true, Ordering::Relaxed);
+    let result = body();
+    RECLAIMED.store(false, Ordering::Relaxed);
+    result
+}
+
 /// How many of `pages` pages of anonymous memory that a pass is to free are to be shared
 /// memory: as many as that has of all of it.
 pub(crate) fn share(pages: usize) -> usize {
+    if !takes_part() {
+        return 0;
+    }
     let shmem = node_pages(None, NodeItem::Shmem)
         .saturating_sub(node_pages(None, NodeItem::ShmemStays)) as usize;
     let anon = node_pages(None, NodeItem::AnonPages) as usize;
@@ -760,6 +785,7 @@ pub(crate) fn share(pages: usize) -> usize {
 pub(crate) fn reclaim(ctx: &ReclaimCtx) -> usize {
     if ctx.target_pages == 0
         || ctx.flags.contains(ReclaimFlags::NO_SWAP)
+        || !takes_part()
         || !crate::swap::has_free_slots()
     {
         return 0;

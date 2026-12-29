@@ -312,7 +312,7 @@ fn smoke_shmem_reclaim_and_swapoff() -> TestResult {
             if object.usage(0, 3).0 == 0 {
                 break;
             }
-            shmem::reclaim(&ReclaimCtx::global(16).last_try());
+            shmem::__test_with_reclaim(|| shmem::reclaim(&ReclaimCtx::global(16).last_try()));
         }
         check(
             object.usage(0, 3) == (0, 3),
