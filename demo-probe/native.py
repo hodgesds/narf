@@ -26,12 +26,12 @@ need(rb"clockevent: selected", 100); open(flag, "w").close(); need(rb"narf / # "
 print(f"### native slow={slow}: prompt after {time.monotonic() - t:.1f} s", flush=True)
 time.sleep(2)
 if trace:
-    for n, command in enumerate(["/bin/uname -r | head -3", "/bin/busybox uname -r | head -3", "uname -r | head -3", "/bin/cat /proc/self/cmdline | head -c 300", "/bin/busybox cat /proc/self/cmdline | head -c 300",
-            "/bin/ls /bin | head -5", "/bin/busybox ls /bin | head -5", "cd /bin; ./uname -r | head -3; cd /", "ls -l /bin/uname /bin/busybox", "ln -s /bin/busybox /tmp/uname; /tmp/uname -r | head -3", "ln -s busybox /bin/arch; /bin/arch | head -3",
-            "cp /bin/busybox /tmp/date; /tmp/date | head -3", "head -c 80 /bin/uname | od -c | head -5", "X=1 /bin/uname -a | head -3", "/bin/uname -m -r | head -3", "(exec -a uname /bin/busybox -r) | head -3", "cat /proc/mounts"]):
+    for n, command in enumerate(["/bin/uname -r | /bin/busybox head -3", "/bin/busybox uname -r | /bin/busybox head -3", "uname -r | /bin/busybox head -3", "/bin/cat /proc/self/cmdline | /bin/busybox head -c 300", "/bin/busybox cat /proc/self/cmdline | /bin/busybox head -c 300",
+            "/bin/ls /bin | /bin/busybox head -5", "/bin/busybox ls /bin | /bin/busybox head -5", "cd /bin; ./uname -r | /bin/busybox head -3; cd /", "/bin/busybox ls -l /bin/uname /bin/busybox", "/bin/busybox ln -s /bin/busybox /tmp/uname; /tmp/uname -r | /bin/busybox head -3", "/bin/busybox ln -s busybox /bin/arch; /bin/arch | /bin/busybox head -3",
+            "/bin/busybox cp /bin/busybox /tmp/date; /tmp/date | /bin/busybox head -3", "/bin/busybox head -c 80 /bin/uname | /bin/busybox od -c | /bin/busybox head -5", "X=1 /bin/uname -a | /bin/busybox head -3", "/bin/uname -m -r | /bin/busybox head -3", "(exec -a uname /bin/busybox -r) | /bin/busybox head -3", "/bin/busybox cat /proc/mounts"]):
         send(command + f"; echo D{n}-$((1+1))\n"); ok = until(rf"D{n}-2".encode(), 60)
         time.sleep(0.3); until(rb"# $", 1); print(f"@@ {ok}")
-    print(log[log.rfind(b"narf / # /bin/uname -r | head -3; echo D0"):].decode(errors="replace").replace("\0", "<0>")); q.kill(); raise SystemExit
+    print(log[log.rfind(b"narf / # /bin/uname -r | /bin/busybox head -3; echo D0"):].decode(errors="replace").replace("\0", "<0>")); q.kill(); raise SystemExit
 times = []
 for i in range(20):
     t = time.monotonic(); send("a"); need(rb"a", 60); times.append((time.monotonic() - t) * 1000); time.sleep(0.1)

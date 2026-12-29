@@ -33,7 +33,7 @@ jobs:
       # build takes most of this workflow's time.
       - name: Name the kernel's source
         id: tree
-        run: echo "key=demo-kernel-$(git ls-tree HEAD | grep -vP '\t(packaging|\.github|.*\.md)$' | sha256sum | cut -c1-32)" | tee -a "$GITHUB_OUTPUT"
+        run: echo "key=demo-kernel-$(git ls-tree HEAD | grep -vP '\t(packaging|\.github|demo-probe|demo-probe|.*\.md)$' | sha256sum | cut -c1-32)" | tee -a "$GITHUB_OUTPUT"
       - name: Reuse a build of the same source
         id: cache
         uses: actions/cache@v5
@@ -49,8 +49,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --quiet --depth=1 origin fe6864e45980ab9565dde696e7534b3747fb50d1
-          test "$(git ls-tree FETCH_HEAD | grep -vP '\t(packaging|\.github|.*\.md)$' | sha256sum)" = \
-            "$(git ls-tree HEAD | grep -vP '\t(packaging|\.github|.*\.md)$' | sha256sum)"
+          test "$(git ls-tree FETCH_HEAD | grep -vP '\t(packaging|\.github|demo-probe|demo-probe|.*\.md)$' | sha256sum)" = \
+            "$(git ls-tree HEAD | grep -vP '\t(packaging|\.github|demo-probe|demo-probe|.*\.md)$' | sha256sum)"
           gh run download 52401828059 --name demo-kernel --dir target/x86_64-unknown-none/release
           echo fe6864e45980ab9565dde696e7534b3747fb50d1 >target/x86_64-unknown-none/release/narf-frame.commit
           echo done=true >>"$GITHUB_OUTPUT"
