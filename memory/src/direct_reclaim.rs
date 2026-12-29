@@ -21,11 +21,12 @@
 //! Memory of the kernel whose amount a program decides
 //! ([`crate::frame::AllocContext::KernelAboveMin`]) is refused at the `min` mark too. Such
 //! an allocation takes clean pages of files back in place and asks once more
-//! ([`reclaim_in_place`]). So does the kernel heap before it fails. `GlobalAlloc` does not
-//! say what its caller holds, and a cache may grow a table under the very lock that its
-//! shrinker takes; but those are spinlocks, which are counted, and with one held nothing
-//! is reclaimed. In place only the caches of files are asked, whose shrinkers wait for no
-//! lock of theirs, and nothing that sleeps is waited for.
+//! ([`reclaim_in_place`]). So does the kernel heap before it fails, also for the shared
+//! memory that code of a driver's domain asks for, but not for what is that domain's own.
+//! `GlobalAlloc` does not say what its caller holds, and a cache may grow a table under the
+//! very lock that its shrinker takes; but those are spinlocks, which are counted, and with
+//! one held nothing is reclaimed. In place only the caches of files are asked, whose
+//! shrinkers wait for no lock of theirs, and nothing that sleeps is waited for.
 //!
 //! The caches are not the caller's, who can be code of any protection domain, or the
 //! kernel itself in a page fault that such code took. So reclaim runs with the rights of
@@ -163,13 +164,6 @@ pub(crate) fn reclaim_in_place(node: usize, what: InPlaceFor) -> usize {
     // With what the context itself forbids: an interrupt, a spinlock held, or reclaim
     // that goes on already.
     if !crate::context::alloc_flags().may_reclaim() {
-        return 0;
-    }
-    // A driver's part of the heap ends at a limit of its own, which more free pages do not
-    // move.
-    if what == InPlaceFor::Heap
-        && crate::slab::domain::has_own_slab(narf_lib::assert::current_domain())
-    {
         return 0;
     }
     let mut freed = 0;

@@ -351,7 +351,8 @@ pub(crate) fn current_backend() -> Option<&'static dyn HeapBackend> {
 /// CPU allocates from the panic reserve, like `GlobalAlloc`.
 ///
 /// Returns null on failure (including alignment above a page, which
-/// neither phase can promise), matching `GlobalAlloc::alloc`.
+/// neither phase can promise), matching `GlobalAlloc::alloc`, and as
+/// there clean pages of files are taken back in place before it fails.
 pub fn alloc_shared(layout: Layout) -> *mut u8 {
     crate::leaf_lock::assert_none_held("shared heap allocation");
     if layout.align() > crate::PAGE_SIZE as usize {
@@ -368,21 +369,29 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
     }
     install_default_if_unset();
     use core::sync::atomic::Ordering;
-    let ptr = match HEAP_BACKEND_KIND.load(Ordering::Acquire) {
-        K_SLAB => match crate::slab::alloc_shared_gfp(layout, crate::context::alloc_flags()) {
-            Ok(p) => p.as_ptr(),
-            Err(_) => core::ptr::null_mut(),
-        },
-        K_CUSTOM => match current_backend() {
-            // SAFETY: layout contract forwarded from the caller, as
-            // for `GlobalAlloc::alloc`; a custom backend serving
-            // this seam returns shared memory (see above).
-            Some(b) => unsafe { b.alloc(layout) },
-            None => core::ptr::null_mut(),
-        },
-        // Bump phase (and the unreachable unset state, which
-        // `install_default_if_unset` just resolved to bump).
-        _ => crate::heap::bump_alloc(layout),
+    let node = crate::frame::current_cpu_node();
+    let mut rounds = 0;
+    let ptr = loop {
+        let ptr = match HEAP_BACKEND_KIND.load(Ordering::Acquire) {
+            K_SLAB => match crate::slab::alloc_shared_gfp(layout, crate::context::alloc_flags()) {
+                Ok(p) => p.as_ptr(),
+                Err(_) => core::ptr::null_mut(),
+            },
+            K_CUSTOM => match current_backend() {
+                // SAFETY: layout contract forwarded from the caller, as
+                // for `GlobalAlloc::alloc`; a custom backend serving
+                // this seam returns shared memory (see above).
+                Some(b) => unsafe { b.alloc(layout) },
+                None => core::ptr::null_mut(),
+            },
+            // Bump phase (and the unreachable unset state, which
+            // `install_default_if_unset` just resolved to bump).
+            _ => crate::heap::bump_alloc(layout),
+        };
+        // It is the kernel's memory, whichever domain asks for it.
+        if !ptr.is_null() || !crate::heap::made_room_in_place(node, &mut rounds) {
+            break ptr;
+        }
     };
     // Misaligned output from any phase leaks and reads as failure.
     let aligned = crate::heap::ptr_aligned(ptr, layout);
@@ -391,7 +400,7 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
         // bounded background reclaim and say where memory was,
         // rather than leaving the caller a bare null to panic on.
         let pages = layout.size().saturating_add(4095) / 4096;
-        crate::reclaim::request_reclaim(crate::frame::current_cpu_node(), pages.clamp(1, 8));
+        crate::reclaim::request_reclaim(node, pages.clamp(1, 8));
         crate::frame::report_allocation_failure(layout, ptr);
         return core::ptr::null_mut();
     }

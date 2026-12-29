@@ -558,6 +558,12 @@ pub const fn has_own_slab(domain: DomainId) -> bool {
     domain.raw() != DomainId::FRAME.raw() && domain.raw() != DomainId::USERSPACE_K.raw()
 }
 
+/// Whether an allocation made here and now comes from slab pages of the current
+/// domain. In a window of shared allocation it does not.
+pub(crate) fn serves_caller() -> bool {
+    enabled() && has_own_slab(narf_lib::assert::current_domain())
+}
+
 /// Print what `domain`'s quota stands at, for the report of a failed
 /// allocation. Loads only, no lock. Out of line, because that report ends the
 /// kernel's deepest call path.

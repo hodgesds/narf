@@ -390,12 +390,28 @@ pub(crate) fn ptr_aligned(ptr: *mut u8, layout: Layout) -> bool {
 /// How often one allocation takes clean pages of files back in place before it fails.
 const IN_PLACE_ROUNDS: usize = 4;
 
+/// The kernel's part of the heap refused an allocation near `node`: take clean pages of
+/// files back in place, and return whether to try again.
+///
+/// Only where the caller may sleep, holds no spinlock and has stack enough left, and a
+/// bounded number of times, which `rounds` counts from 0
+/// ([`crate::direct_reclaim::reclaim_in_place`]). No other cache is asked, and nothing is
+/// waited for: the caller may hold any lock that sleeps.
+#[cold]
+#[inline(never)]
+pub(crate) fn made_room_in_place(node: usize, rounds: &mut usize) -> bool {
+    use crate::direct_reclaim::{reclaim_in_place, InPlaceFor};
+
+    *rounds += 1;
+    *rounds <= IN_PLACE_ROUNDS && reclaim_in_place(node, InPlaceFor::Heap) != 0
+}
+
 /// Allocate from the backend, publishing background reclaim on failure.
 ///
-/// Before that, where the caller may sleep, holds no spinlock and has stack enough
-/// left, it takes clean pages of files back in place and tries again, a bounded
-/// number of times ([`crate::direct_reclaim::reclaim_in_place`]). No other cache is
-/// asked, and nothing is waited for: the caller may hold any lock that sleeps.
+/// Before that it makes room and tries again ([`made_room_in_place`]), but not for
+/// memory of a driver's own: that part of the heap ends at a limit of the domain, which
+/// more free pages do not move. What a driver allocates as shared memory is the kernel's.
+///
 /// Returning null preserves `GlobalAlloc`'s failure contract and lets an
 /// allocation-aware outer path decide whether it can park and retry safely.
 unsafe fn alloc_or_request(
@@ -403,17 +419,17 @@ unsafe fn alloc_or_request(
     layout: Layout,
     node: usize,
 ) -> *mut u8 {
-    use crate::direct_reclaim::{reclaim_in_place, InPlaceFor};
-
-    // SAFETY: the caller forwards the `GlobalAlloc::alloc` layout contract.
-    let mut ptr = unsafe { backend.alloc(layout) };
     let mut rounds = 0;
-    while ptr.is_null() && rounds < IN_PLACE_ROUNDS && reclaim_in_place(node, InPlaceFor::Heap) != 0
-    {
-        rounds += 1;
-        // SAFETY: as above.
-        ptr = unsafe { backend.alloc(layout) };
-    }
+    let ptr = loop {
+        // SAFETY: the caller forwards the `GlobalAlloc::alloc` layout contract.
+        let ptr = unsafe { backend.alloc(layout) };
+        if !ptr.is_null()
+            || crate::slab::domain::serves_caller()
+            || !made_room_in_place(node, &mut rounds)
+        {
+            break ptr;
+        }
+    };
     if !ptr.is_null() && !ptr_aligned(ptr, layout) {
         // A backend returning a misaligned block is corrupt;
         // handing it out is UB for the caller and freeing it is
@@ -1212,6 +1228,7 @@ mod allocation_failure_tests {
     /// The tests do not run in a task with a stack of its own.
     fn heap_may(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
         if what == InPlaceFor::Heap {
+            let _kernel = narf_arch::NeutralRouting::enter();
             reclaim();
         }
     }
@@ -1316,6 +1333,45 @@ mod allocation_failure_tests {
         })
     }
     kernel_test_in!("memory/heap", smoke_heap_reclaims_nothing_under_a_spinlock);
+
+    /// Shared memory is the kernel's, also what a driver allocates from its own domain,
+    /// by either way: files give up clean pages for it before it fails. They do not for
+    /// memory of the driver's own.
+    fn smoke_heap_reclaims_for_shared_memory_of_a_driver() -> TestResult {
+        use narf_lib::id::DomainId;
+
+        if !crate::slab::domain::enabled() || !crate::heap_backend::is_slab_backend() {
+            return TestResult::Skip("a driver has no part of the heap of its own");
+        }
+        // Refused for its size, before a page is taken.
+        let too_large = Layout::from_size_align(1 << 40, 8).expect("valid test layout");
+        with_caches(|| {
+            let before = narf_arch::enter_domain_scope(DomainId::DRIVER_1.raw());
+            let own = allocate(&SECOND);
+            let shared = narf_lib::sync::with_shared_alloc(|| allocate(&SECOND));
+            FILE_PASSES.store(0, Ordering::Relaxed);
+            let refused = crate::heap_backend::alloc_shared(too_large).is_null();
+            let passes = FILE_PASSES.load(Ordering::Relaxed);
+            narf_arch::exit_domain_scope(before);
+            for node in [NODE, crate::frame::current_cpu_node()] {
+                let _ = take_reclaim_request(node);
+            }
+            if own != (false, 1, 0) {
+                return Err("files gave up pages for a driver's own memory");
+            }
+            if shared != (true, 2, 1) {
+                return Err("shared memory of a driver failed without reclaim");
+            }
+            if !refused || passes != IN_PLACE_ROUNDS {
+                return Err("alloc_shared failed without reclaim");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/heap",
+        smoke_heap_reclaims_for_shared_memory_of_a_driver
+    );
 
     /// `GlobalAlloc` in IRQ context: a small block comes from the warm
     /// magazine, a large one from the atomic reserve or the frame allocator's
