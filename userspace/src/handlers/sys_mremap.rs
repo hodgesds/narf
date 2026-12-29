@@ -16,6 +16,29 @@ fn round_len(requested: u64) -> Result<u64, i64> {
         .ok_or(EINVAL)
 }
 
+/// No errno: the pages of the range that KSM merged have to be copied first, with no lock
+/// held, and the call made again ([`unshare_to_move`]).
+const HAS_MERGED_PAGES: i64 = i64::MAX;
+
+/// `prep_move_vma`: "Advise KSM to break any KSM pages in the area to be moved". The caller
+/// holds the VMA transaction, and is about to move private memory if `shared` is not set.
+fn merged_refusal(
+    as_ref: &AddressSpace,
+    old_addr: u64,
+    old_len: u64,
+    shared: bool,
+) -> Result<(), i64> {
+    if !shared && narf_memory::ksm::has_merged_pages(as_ref, old_addr, old_len) {
+        return Err(HAS_MERGED_PAGES);
+    }
+    Ok(())
+}
+
+/// After [`HAS_MERGED_PAGES`]: give the range pages of its own. This may wait for memory.
+fn unshare_to_move(as_ref: &AddressSpace, old_addr: u64, old_len: u64) -> Result<(), i64> {
+    narf_memory::ksm::unshare_range(as_ref, old_addr, old_len).map_err(|_| ENOMEM)
+}
+
 fn mremap_memory_errno(error: narf_memory::AddressSpaceError) -> i64 {
     match error {
         narf_memory::AddressSpaceError::LockLimit => EAGAIN,
@@ -513,6 +536,7 @@ fn fixed_move_locked(
     if new_addr < super::handler_sys_mmap::user_fixed_floor(as_ref) {
         return Err(EPERM);
     }
+    merged_refusal(as_ref, old_addr, old_len, source_shared)?;
     if source_shared {
         if old_len != 0 && flags & MREMAP_DONTUNMAP == 0 {
             let result = narf_memory::with_address_space_shared_mapping_transaction(
@@ -605,6 +629,32 @@ fn fixed_move_locked(
 }
 
 fn mremap_core_limited(
+    as_ref: &AddressSpace,
+    old_addr: u64,
+    raw_old_len: u64,
+    raw_new_len: u64,
+    flags: u64,
+    new_addr: u64,
+    limits: narf_memory::MremapLimits,
+) -> Result<u64, i64> {
+    loop {
+        match mremap_once(
+            as_ref,
+            old_addr,
+            raw_old_len,
+            raw_new_len,
+            flags,
+            new_addr,
+            limits,
+        ) {
+            Err(HAS_MERGED_PAGES) => unshare_to_move(as_ref, old_addr, round_len(raw_old_len)?)?,
+            result => return result,
+        }
+    }
+}
+
+/// [`mremap_core_limited`], or [`HAS_MERGED_PAGES`].
+fn mremap_once(
     as_ref: &AddressSpace,
     old_addr: u64,
     old_len_requested: u64,
@@ -875,6 +925,7 @@ fn mremap_core_limited(
                 return result.map_err(|failure| mremap_memory_errno(failure.error));
             }
             if flags & MREMAP_DONTUNMAP != 0 {
+                merged_refusal(as_ref, old_addr, old_len, false)?;
                 let hint = if new_addr < AddressSpace::USER_FIXED_FLOOR {
                     None
                 } else {
@@ -947,6 +998,7 @@ fn mremap_core_limited(
                 return Err(ENOMEM);
             }
             move_map_count(as_ref)?;
+            merged_refusal(as_ref, old_addr, old_len, false)?;
 
             // Linux routes a movable remap through the ordinary unmapped-area
             // search. The VMA transaction keeps the selected first-fit hole stable
@@ -1023,7 +1075,10 @@ fn remap_move(
         });
         // Also for what moved before an error. This may page in, and may sleep.
         as_ref.finish_relocation_population(eager);
-        result?;
+        match result {
+            Err(HAS_MERGED_PAGES) => unshare_to_move(as_ref, at, end - at)?,
+            result => result?,
+        }
     }
     Ok(new_addr)
 }
@@ -1740,6 +1795,85 @@ mod tests {
         "userspace",
         smoke_mremap_fixed_dontunmap_replaces_only_target
     );
+
+    /// Pages that KSM merged are copied when they move, whether the caller says where to or
+    /// not, and stay merged where nothing moves.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn smoke_mremap_copies_merged_pages() -> TestResult {
+        use narf_memory::ksm;
+
+        const SOURCE: u64 = AddressSpace::MMAP_CURSOR_BASE;
+        const TARGET: u64 = AddressSpace::MMAP_CURSOR_BASE + 0x38_0000;
+        const FAR: u64 = AddressSpace::MMAP_CURSOR_BASE + 0x40_0000;
+        // SAFETY: paging and the frame allocator are up in kernel tests.
+        let Ok(aspace) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("new_for_user unavailable");
+        };
+        let aspace = Arc::new(aspace);
+        let result = (|| {
+            for base in [SOURCE, FAR] {
+                let mut frames = alloc::vec::Vec::new();
+                for _ in 0..2 {
+                    let frame = narf_memory::frame::alloc_user_frame()
+                        .map_err(|_| "frame allocator drained")?
+                        .start_address();
+                    // SAFETY: a fresh frame of this test, through the direct map.
+                    unsafe { core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), 0x6d, 4096) };
+                    frames.push(frame);
+                }
+                let region = Region {
+                    base: VirtAddr::new(base),
+                    len: 0x2000,
+                    perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ANON_MERGEABLE,
+                    phys: frames.into(),
+                };
+                aspace.map_region(region).map_err(|_| "map_region")?;
+            }
+            // SAFETY: the test owns this inactive address space.
+            unsafe { aspace.materialize() }.map_err(|_| "materialize")?;
+            for base in [SOURCE, FAR] {
+                ksm::madvise(&aspace, base, 0x2000, true).map_err(|_| "MADV_MERGEABLE")?;
+            }
+            let merged = |base| ksm::has_merged_pages(&aspace, base, 0x2000);
+            for _ in 0..16 {
+                if merged(SOURCE) && merged(FAR) {
+                    break;
+                }
+                ksm::ksmd_scan(&|| 0);
+            }
+            if !merged(SOURCE) || !merged(FAR) {
+                return Err("equal pages were not merged");
+            }
+            let fixed = MREMAP_MAYMOVE | MREMAP_FIXED;
+            if mremap_core(&aspace, SOURCE, 0x2000, 0x2000, fixed, TARGET) != Ok(TARGET) {
+                return Err("the move failed");
+            }
+            if merged(TARGET) {
+                return Err("a merged page moved with the mapping");
+            }
+            if !merged(FAR) {
+                return Err("a mapping that did not move was unshared");
+            }
+            let moved = aspace.lookup(VirtAddr::new(TARGET)).ok_or("no mapping")?;
+            for index in 0..2 {
+                // SAFETY: a frame of the test's mapping, through the direct map.
+                let byte = unsafe { *moved.phys[index].kernel_ptr::<u8>() };
+                if byte != 0x6d {
+                    return Err("the copy has other contents");
+                }
+            }
+            Ok(())
+        })();
+        let _ = ksm::set_run(ksm::KSM_RUN_UNMERGE);
+        let _ = ksm::set_run(ksm::KSM_RUN_STOP);
+        drop(aspace);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::Fail(why),
+        }
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    kernel_test_in!("userspace", smoke_mremap_copies_merged_pages);
 
     fn smoke_mremap_fixed_replaces_target() -> TestResult {
         const SOURCE: u64 = AddressSpace::MMAP_CURSOR_BASE;

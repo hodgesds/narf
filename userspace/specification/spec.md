@@ -994,7 +994,9 @@ retain/release consult the device alias registry first. Userspace does not
 depend on the GPU crate.
 
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
-`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. With
+`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Pages that KSM
+merged are copied before private memory moves (`prep_move_vma`), with the locks let go
+of; without memory for that it is `ENOMEM`. With
 `MREMAP_FIXED` and one length for both it moves every mapping of the range
 (`remap_move`) and keeps the gaps between them; the range may not begin with
 one. All move under one hold of the locks, up to 64; a range of more lets go of
@@ -3033,7 +3035,8 @@ reports physical placement, and can replace resident private backing on
 another node. What is wrong with one page is its status (`-EFAULT` without a
 mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
 `MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
-failure of the call. A node without memory ends it with `ENODEV`, one outside
+failure of the call. A page that KSM merged counts as one that others map; with
+`MPOL_MF_MOVE_ALL` it moves for all who have it. A node without memory ends it with `ENODEV`, one outside
 `cpuset.mems` with `EACCES`, and a page that found no memory there with the
 number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
 between node masks. `set_mempolicy(2)` and `mbind(2)` placement
