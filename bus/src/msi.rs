@@ -30,8 +30,6 @@
 //!
 //! For 32-bit MSI (no 64-bit address), `Message Data` is at +8.
 
-use core::sync::atomic::Ordering;
-
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_memory::PhysAddr;
 

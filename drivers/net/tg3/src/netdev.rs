@@ -370,7 +370,13 @@ pub fn probe(
         let _ = narf_net::registry().register(&auth, Nic(port.clone()));
     }
 
-    if let Some(line) = Intx::request(&cap, &device, "tg3", index as u64, isr) {
+    let action = narf_interrupts::IrqAction {
+        name: "tg3",
+        cookie: index as u64,
+        handler: isr,
+        domain: narf_lib::id::DomainId::DRIVER_0,
+    };
+    if let Some(line) = Intx::request(&cap, &device, action) {
         port.vector.store(line.vector(), Ordering::Release);
         *port.irq.lock() = Some(line);
         port.nic.use_line(true);

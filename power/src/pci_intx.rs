@@ -9,8 +9,9 @@
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_interrupts::dispatch::{self, IrqAction};
+use narf_interrupts::dispatch::{self, IrqAction, SyncHandler};
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
@@ -100,7 +101,14 @@ fn request_port(
     cookie: u64,
     handler: SyncHandler,
 ) -> Option<u8> {
-    let intx = Intx::request(cap, device, "pcieport", cookie, handler)?;
+    let action = IrqAction {
+        name: "pcieport",
+        cookie,
+        handler,
+        // The port services are the bus core's own state.
+        domain: DomainId::FRAME,
+    };
+    let intx = Intx::request(cap, device, action)?;
     let vector = intx.vector();
     PORTS.lock().push(intx);
     Some(vector)

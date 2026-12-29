@@ -52,7 +52,6 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sync::SharedRegistryLock;
 use narf_time::Deadline;
 

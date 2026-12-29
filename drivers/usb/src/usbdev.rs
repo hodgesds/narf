@@ -37,7 +37,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::{shared_arc, SharedRegistryLock};
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::usb_quirks::flags as quirks;
 use crate::xhci::{route_port, PortSpeed, Route, Xhci};
