@@ -51,7 +51,7 @@ use narf_lib::tcb_map::{TcbChunks, TcbMap, TcbQueue};
 
 use narf_lib::byte_queue::ByteQueue;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::sync::{lock_with_spare, with_shared_alloc, IrqSafeSpinLock};
 
 use narf_scheduler::narf_time::hrtimer::{
     hrtimer_start_range_ns, ClockId, HrTimer, HrtimerMode, HrtimerRestart,
@@ -1122,7 +1122,8 @@ static CAN_TIMER_WORK: narf_scheduler::workqueue::DelayedWork =
 
 fn can_timer_fn(_: narf_scheduler::workqueue::WorkRef) {
     TIMER_ARMED.store(false, Ordering::Release);
-    tick(now_ns());
+    // What it queues on a socket belongs to the task that reads there.
+    with_shared_alloc(|| tick(now_ns()));
 }
 
 fn arm_timer() {
@@ -2378,7 +2379,8 @@ fn isotp_work_fn(_: narf_scheduler::workqueue::WorkRef) {
     // Before the look at the sockets, after which their first
     // time is set again.
     ISOTP_TIMER_AT.store(u64::MAX, Ordering::Release);
-    tick(now_ns());
+    // Shared, as in [`can_timer_fn`].
+    with_shared_alloc(|| tick(now_ns()));
 }
 
 /// Has [`ISOTP_TIMER`] expire at `at` or earlier.

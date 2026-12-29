@@ -333,6 +333,7 @@ pub fn parse(bytes: &[u8]) -> Result<ExecImage, ElfError> {
 /// [`parse`] against any [`ExecBytes`]. Identical validation, in identical
 /// order, so the error a malformed image produces does not depend on whether
 /// it was resident or file-backed.
+#[inline(never)]
 pub fn parse_from<S: ExecBytes + ?Sized>(src: &S) -> Result<ExecImage, ElfError> {
     let image_size = src.size();
     if image_size < 64 {

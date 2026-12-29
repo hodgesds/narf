@@ -20,6 +20,7 @@ extern crate alloc;
 
 pub mod addr;
 pub mod address_space;
+mod alloc_lock;
 pub mod asid_alloc;
 pub mod atomic_pool;
 mod creator;
