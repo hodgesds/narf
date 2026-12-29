@@ -1443,6 +1443,43 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Maskable interrupts are off on this CPU until this is dropped, which puts
+/// them back as they were: [`without_interrupts`] for a section that ends with
+/// a guard. The rules for its `f` hold for what runs meanwhile. Drop several in
+/// the opposite order of their making.
+#[must_use = "interrupts come back when this is dropped"]
+pub struct IrqsMasked {
+    saved: IrqSavedState,
+    /// `!Send`: the state belongs to the CPU that saved it.
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl IrqsMasked {
+    #[inline]
+    pub fn mask() -> Self {
+        Self {
+            // SAFETY: the canonical local IRQ mask on each arch, put back by
+            // `drop` on the same CPU, since this is `!Send`.
+            saved: unsafe { irq_save_disable() },
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for IrqsMasked {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: pairs with the save in `mask`.
+        unsafe { irq_restore(self.saved) };
+    }
+}
+
+impl fmt::Debug for IrqsMasked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrqsMasked").finish_non_exhaustive()
+    }
+}
+
 /// [`without_interrupts`] for the checker of lock orders, whose `f` is told
 /// whether they were on.
 #[cfg(all(

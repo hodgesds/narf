@@ -3245,10 +3245,21 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `slab::try_alloc_atomic` / `try_alloc_shared_atomic`,
   `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.
   Atomic guarantees: no sleeping, reclaim, compaction, writeback,
-  deferred-drain waits, shootdown waits, or lock acquisition that can
-  spin without a bound on a holder the caller interrupted — per-CPU
-  magazines, central/domain lists and the buddy under bounded
-  try-locks, and pre-grown reserves, all bounded work. A shared class
+  deferred-drain waits, shootdown waits, or lock acquisition that
+  spins on a holder the caller interrupted — per-CPU magazines,
+  central/domain lists and the buddy, and pre-grown reserves, all
+  bounded work. The locks on that path (a zone's, a size class's, a
+  domain class's and those of the large reserves) are
+  `alloc_lock::AllocLock`s. An atomic caller waits for one that another
+  CPU holds, however long that CPU is kept from running, as Linux
+  `rmqueue_buddy` and `get_from_partial_node` do: an allocation fails for
+  want of memory, not because a lock was taken. The wait ends, since
+  a holder has IRQs masked, takes no other of these locks but a zone's
+  after a lower one's, allocates nothing and waits for no CPU. Each CPU
+  counts the `AllocLock`s that it has or is about to take, so that
+  `lock_atomic` never waits for its own CPU: on top of a holder (an NMI,
+  an exception) it takes only a lock that is free, and a panicking CPU,
+  whose peers may be stopped, looks 4096 times. A shared class
   whose central list is empty takes one page from the buddy, and a
   shared large request whose reserve is empty one block (Linux
   `GFP_ATOMIC`), so a lock holder is served before the first
@@ -3262,7 +3273,7 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   owner rights; its pages must be mapped, so an atomic caller gets no
   more than these), one central page per shared size class, and shared
   large blocks orders 1..=4 counts [4,2,1,1]; frame allocations draw
-  the atomic watermark headroom under a zone try-lock. Exhaustion is
+  the atomic watermark headroom. Exhaustion is
   a fallible `None`/`NoMemory`; an infallible `Box`/`Vec` panics only
   on true reserve exhaustion. Backstop: the global allocator and
   `slab::alloc[_shared]` auto-route IRQ/spinlock-held (or explicit
