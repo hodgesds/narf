@@ -1114,7 +1114,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
 #[cfg(test)]
 mod tests {
     use super::{
-        applicable, judge_worst_path, parse_allowlist, parse_stack_sizes,
+        applicable, judge_worst_path, longest_paths, parse_allowlist, parse_stack_sizes,
         parse_worst_path_ceilings, record_verdict, recursion_findings, shim_callees, worst_path,
         ArchScope, VariantScope, CEILING_SLACK,
     };
