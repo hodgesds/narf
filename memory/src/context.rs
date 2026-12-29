@@ -309,14 +309,21 @@ fn scope_cpu() -> usize {
     narf_lib::percpu::current_cpu().min(SCOPE_CPUS - 1)
 }
 
+/// The flags of the scopes on this CPU. Masked, as they are set: a task that the timer
+/// moved between the two would read those of whoever runs where it was.
+fn scope_flags() -> AllocFlags {
+    narf_lib::sync::without_interrupts(|| {
+        AllocFlags(SCOPE_FLAGS[scope_cpu()].load(core::sync::atomic::Ordering::Acquire))
+    })
+}
+
 /// The ambient allocation flags on this CPU, with `ATOMIC` folded in when
 /// the execution context itself forbids sleeping (IRQ, or a spinlock may be
 /// held) — a caller that forgot to declare atomicity still cannot enter
 /// reclaim.
 #[inline]
 pub fn alloc_flags() -> AllocFlags {
-    let mut flags =
-        AllocFlags(SCOPE_FLAGS[scope_cpu()].load(core::sync::atomic::Ordering::Acquire));
+    let mut flags = scope_flags();
     if narf_lib::context::in_irq() || may_hold_spinlock() {
         flags = flags.union(AllocFlags::ATOMIC);
     }
@@ -338,13 +345,16 @@ pub fn is_atomic_context() -> bool {
 /// still OOM-authorized; only an explicit atomic scope or IRQ strips it.
 #[inline]
 pub fn explicit_alloc_flags() -> AllocFlags {
-    AllocFlags(SCOPE_FLAGS[scope_cpu()].load(core::sync::atomic::Ordering::Acquire))
+    scope_flags()
 }
 
 /// True inside a [`MemallocScope`] (any flags), on this CPU.
 #[inline]
 pub fn in_memalloc_scope() -> bool {
-    SCOPE_DEPTH[scope_cpu()].load(core::sync::atomic::Ordering::Acquire) > 0
+    // Masked as in `scope_flags`.
+    narf_lib::sync::without_interrupts(|| {
+        SCOPE_DEPTH[scope_cpu()].load(core::sync::atomic::Ordering::Acquire) > 0
+    })
 }
 
 /// The scopes of a task that is off the CPU: their flags, and how many they are.
