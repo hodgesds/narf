@@ -1685,16 +1685,6 @@ fn proc_net_namespace(
     Some(namespace)
 }
 
-/// Whether the caller has CAP_NET_ADMIN over its network namespace.
-fn proc_net_admin() -> bool {
-    let task = current_task_id();
-    #[cfg(feature = "container")]
-    if let Some(ns) = crate::namespaces::current_net_ns(task) {
-        return task_ns_capable(task, &ns.owner_user_ns(), CAP_NET_ADMIN);
-    }
-    task_capable(task, CAP_NET_ADMIN)
-}
-
 pub fn init_per_task_state() {
     bootstrap_init();
     narf_memory::address_space::install_demand_page_wait_hook(wait_for_demand_owner);
@@ -1740,13 +1730,16 @@ pub fn init_per_task_state() {
         crate::proc_ipc_limit_write,
     );
     narf_filesystem::procfs::net::install_namespace_resolver(proc_net_namespace);
-    narf_filesystem::procfs::net::install_net_admin(proc_net_admin);
     // securityfs `lsm` lists the modules `lsm_list_modules(2)` reports;
     // same reasoning as the UTS hooks above.
     crate::lsm::register_securityfs();
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    narf_filesystem::net_owner::install_administers(|net_ns_id| {
+        net_ns_capable(net_ns_id, CAP_NET_ADMIN)
+    });
+    narf_filesystem::procfs::sys::install_callers_bits(callers_sysctl_bits);
     // `/proc/net/ip6_flowlabel`; same reasoning.
     crate::flow_label_files::install();
     // What BPF programs do with perf events; same reasoning.
@@ -1783,6 +1776,9 @@ pub fn init_per_task_state() {
     // `net.ipv4.ping_group_range`, whose groups the caller's user namespace
     // numbers.
     crate::ping_group::install();
+    // `net.core.optmem_max` and `net.unix.max_dgram_qlen`, one for each network
+    // namespace; same reasoning.
+    crate::net_sysctl::install();
     // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
     crate::conntrack_sysctl::install();
     // `net.ipv4.nexthop_compat_mode`, likewise.
@@ -3787,10 +3783,13 @@ fn mode_permits_open(
     want_r: bool,
     may_write: bool,
 ) -> Result<(), i64> {
+    if let Some(may) = ops.permission(want_r, may_write) {
+        return if may { Ok(()) } else { Err(EACCES) };
+    }
     let stat = ops.stat();
     let (file_uid, file_gid) = ops.owners();
     let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
-    let owner = current_host_fsuid(task) == file_uid || ops.grants_owner_mode();
+    let owner = current_host_fsuid(task) == file_uid;
     // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
     // already mirrored into the mode's owner triplet, and no named ACL
     // entry may override it. The overwhelmingly common open-by-owner can
@@ -9162,6 +9161,31 @@ pub(crate) fn task_capable_over(task: u64, target: u64, cap: u32) -> bool {
     }
 }
 
+/// `test_perm`: the three bits of a sysctl's `mode` that are the caller's.
+fn callers_sysctl_bits(mode: u16) -> u16 {
+    let task = current_task_id();
+    let ids = read_uidgid(task);
+    if ids.euid == 0 {
+        mode >> 6
+    } else if ids.egid == 0 || in_supplementary_groups(task, 0) {
+        mode >> 3
+    } else {
+        mode
+    }
+}
+
+/// `ns_capable(net->user_ns, cap)` of the caller: `cap` over the network namespace
+/// `net_ns_id`, whichever one the caller is in. Nobody has it over one that ended.
+pub fn net_ns_capable(net_ns_id: u64, cap: u32) -> bool {
+    #[cfg(feature = "container")]
+    if net_ns_id != 0 {
+        let owner = crate::namespaces::net_ns_owner(net_ns_id);
+        return owner.is_some_and(|owner| ns_capable(&owner, cap));
+    }
+    let _ = net_ns_id;
+    capable(cap)
+}
+
 /// CAP_SYS_ADMIN with respect to `task`'s MOUNT namespace — the check
 /// `mount(2)` requires (`fs/namespace.c::may_mount`):
 ///
@@ -9193,30 +9217,96 @@ pub(crate) fn mount_admin(task: u64) -> bool {
     }
 }
 
+/// The namespaces that a filesystem context has of who made it
+/// (`alloc_fs_context`), whatever its user joins afterwards.
+#[derive(Clone)]
+pub(crate) struct ContextNamespaces {
+    /// `fc->cred->user_ns`.
+    #[cfg(feature = "container")]
+    user: Arc<crate::namespaces::UserNamespace>,
+    /// `fc->net_ns`, `None` for the initial one.
+    #[cfg(feature = "container")]
+    net: Option<Arc<crate::namespaces::NetNamespace>>,
+    /// `proc_fs_context::pid_ns`, which the filesystem then shows to every reader.
+    #[cfg(feature = "container")]
+    pid: Arc<crate::pid_ns::PidNamespace>,
+    /// `mqueue_fs_context::ipc_ns`.
+    #[cfg(feature = "container")]
+    ipc: Arc<crate::namespaces::IpcNamespace>,
+    /// `cgroup_fs_context::ns`.
+    #[cfg(feature = "cgroup")]
+    cgroup: Arc<narf_filesystem::cgroupfs::CgroupNamespace>,
+}
+
+impl ContextNamespaces {
+    #[inline(never)]
+    pub(crate) fn of_caller() -> Self {
+        #[cfg(any(feature = "container", feature = "cgroup"))]
+        let task = current_task_id();
+        Self {
+            #[cfg(feature = "container")]
+            user: crate::namespaces::current_user_ns(task),
+            #[cfg(feature = "container")]
+            net: crate::namespaces::current_net_ns(task),
+            #[cfg(feature = "container")]
+            pid: crate::pid_ns::current_pid_ns(task),
+            #[cfg(feature = "container")]
+            ipc: crate::namespaces::current_ipc_namespace(task),
+            #[cfg(feature = "cgroup")]
+            cgroup: narf_filesystem::cgroupfs::cgroup_namespace_of(
+                task_to_pid_raw(task).unwrap_or(task),
+            ),
+        }
+    }
+
+    /// Those that a filesystem can show.
+    pub(crate) fn shown(&self) -> narf_filesystem::MadeIn {
+        #[cfg(feature = "container")]
+        let shown = {
+            let net_ns = self.net.as_ref().map_or(0, |net| net.id());
+            narf_filesystem::MadeIn::new(net_ns, Some(self.ipc.id()))
+                .in_pid_ns(crate::pid_ns::proc_view(Arc::clone(&self.pid)))
+        };
+        #[cfg(not(feature = "container"))]
+        let shown = narf_filesystem::MadeIn::default();
+        #[cfg(feature = "cgroup")]
+        let shown = shown.in_cgroup_ns(Arc::clone(&self.cgroup));
+        shown
+    }
+
+    /// `kobj_ns_current_may_mount`, which the context of a type that shows a
+    /// network namespace asks for when it is made, of the caller's.
+    pub(crate) fn may_have(&self, fs_type: &narf_filesystem::FileSystemType) -> bool {
+        fs_type.owner != narf_filesystem::MountOwner::Net || mount_capable(fs_type, self)
+    }
+}
+
 /// `fs/super.c::mount_capable` — may the current task make a new instance of
-/// `fs_type`? Asked beside [`mount_admin`], which is about where the instance
+/// `fs_type` with a context that was made in `made_in`? Asked beside
+/// [`mount_admin`], which is about where the instance
 /// goes. A type that is not made for user namespaces takes the host's
 /// CAP_SYS_ADMIN, whoever owns the mount namespace.
-pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
+pub(crate) fn mount_capable(
+    fs_type: &narf_filesystem::FileSystemType,
+    made_in: &ContextNamespaces,
+) -> bool {
     #[cfg(feature = "container")]
     {
         use narf_filesystem::MountOwner;
         let task = current_task_id();
         let owner = match fs_type.owner {
             MountOwner::Host => return capable(CAP_SYS_ADMIN),
-            MountOwner::User => crate::namespaces::current_user_ns(task),
-            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
+            MountOwner::User => Arc::clone(&made_in.user),
+            MountOwner::Pid => made_in.pid.owner_user_ns(),
             // No network namespace of its own: the host's.
-            MountOwner::Net => match crate::namespaces::current_net_ns(task) {
+            MountOwner::Net => match &made_in.net {
                 Some(net_ns) => net_ns.owner_user_ns(),
                 None => return capable(CAP_SYS_ADMIN),
             },
-            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            MountOwner::Ipc => made_in.ipc.owner_user_ns(),
             #[cfg(feature = "cgroup")]
             MountOwner::Cgroup => {
-                let pid = task_to_pid_raw(task).unwrap_or(task);
-                let cgroup_ns = narf_filesystem::cgroupfs::cgroup_namespace_of(pid);
-                return match cgroup_ns.owner().and_then(|owner| {
+                return match made_in.cgroup.owner().and_then(|owner| {
                     owner
                         .as_any()
                         .downcast_ref::<crate::namespaces::UserNamespace>()
@@ -9233,7 +9323,7 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
     #[cfg(not(feature = "container"))]
     {
         // Every namespace is the host's.
-        let _ = fs_type;
+        let _ = (fs_type, made_in);
         capable(CAP_SYS_ADMIN)
     }
 }
@@ -9244,16 +9334,16 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
 /// superblock (`fc->global`: sysfs, cgroup) is the host's, whoever mounts it.
 pub(crate) fn new_superblock_owner(
     fs_type: &narf_filesystem::FileSystemType,
+    made_in: &ContextNamespaces,
 ) -> Option<Arc<dyn narf_filesystem::NsOwner>> {
     #[cfg(feature = "container")]
     {
         use narf_filesystem::MountOwner;
-        let task = current_task_id();
         let owner = match fs_type.owner {
             MountOwner::Host | MountOwner::Net | MountOwner::Cgroup => return None,
-            MountOwner::User => crate::namespaces::current_user_ns(task),
-            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
-            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            MountOwner::User => Arc::clone(&made_in.user),
+            MountOwner::Pid => made_in.pid.owner_user_ns(),
+            MountOwner::Ipc => made_in.ipc.owner_user_ns(),
         };
         if owner.is_initial() {
             return None;
@@ -9263,7 +9353,7 @@ pub(crate) fn new_superblock_owner(
     #[cfg(not(feature = "container"))]
     {
         // Every namespace is the host's.
-        let _ = fs_type;
+        let _ = (fs_type, made_in);
         None
     }
 }

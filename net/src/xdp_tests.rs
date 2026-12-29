@@ -349,11 +349,11 @@ fn smoke_xdp_generic_redirect_checks() -> TestResult {
         return TestResult::Fail("no ifindex");
     };
     let mtu = iface::lookup(IF).map_or(1500, |e| e.mtu) as usize;
-    let unknown = classifier::xdp_do_generic_redirect(0x7fff_fff2, &[0u8; 64]);
-    let too_long = classifier::xdp_do_generic_redirect(ifindex, &alloc::vec![0u8; mtu + 19]);
-    let ok = classifier::xdp_do_generic_redirect(ifindex, &[0x5Au8; 64]);
+    let unknown = classifier::xdp_do_generic_redirect(0x7fff_fff2, IF, &[0u8; 64]);
+    let too_long = classifier::xdp_do_generic_redirect(ifindex, IF, &alloc::vec![0u8; mtu + 19]);
+    let ok = classifier::xdp_do_generic_redirect(ifindex, IF, &[0x5Au8; 64]);
     iface::set_link_state(IF, false);
-    let down = classifier::xdp_do_generic_redirect(ifindex, &[0u8; 64]);
+    let down = classifier::xdp_do_generic_redirect(ifindex, IF, &[0u8; 64]);
     let _ = iface::unregister(IF);
     if unknown != Err(-22) || too_long != Err(-90) || down != Err(-100) {
         return TestResult::Fail("xdp_do_generic_redirect errnos differ from Linux");

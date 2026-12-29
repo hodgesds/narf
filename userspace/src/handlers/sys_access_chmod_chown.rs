@@ -394,14 +394,16 @@ fn access_file(
         // below does for its own `None`.
         None => None,
     };
-    let is_dir = st.mode.file_type == narf_filesystem::FileType::Dir;
-    let owners = file.owners();
-    let mut perms = st.mode.perms;
-    if file.grants_owner_mode() {
-        // As the owner's, whoever asks.
-        perms = ((perms >> 6) & 0o7) * 0o111;
-    }
-    if !access_permitted(mode, perms, owners, is_dir, acl.as_ref(), eaccess) {
+    let permitted = match file.permission(mode & 4 != 0, mode & ACCESS_W_OK != 0) {
+        // What has a check of its own cannot be run.
+        Some(may) => may && mode & 1 == 0,
+        None => {
+            let is_dir = st.mode.file_type == narf_filesystem::FileType::Dir;
+            let perms = st.mode.perms;
+            access_permitted(mode, perms, file.owners(), is_dir, acl.as_ref(), eaccess)
+        }
+    };
+    if !permitted {
         ctx.set_return(errno_ret(EACCES));
         return false;
     }

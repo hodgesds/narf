@@ -60,11 +60,13 @@ pub(crate) struct Headers {
     transport: usize,
 }
 
+type LinkHeader = Option<[u8; ETH_HDR_LEN]>;
+
 /// A value of each CPU for the time that it receives something.
 type PerCpu<T> = [IrqSafeSpinLock<Option<T>>; MAX_CPUS];
 
-/// The link header of the frame.
-static LINK: PerCpu<[u8; ETH_HDR_LEN]> = [const { IrqSafeSpinLock::new(None) }; MAX_CPUS];
+/// The link header of the frame, `None` inside for a device that has none.
+static LINK: PerCpu<LinkHeader> = [const { IrqSafeSpinLock::new(None) }; MAX_CPUS];
 
 /// The headers of the packet that the protocol handlers run for.
 static HEADERS: PerCpu<Headers> = [const { IrqSafeSpinLock::new(None) }; MAX_CPUS];
@@ -97,18 +99,22 @@ impl<T: 'static> Drop for Scope<T> {
     }
 }
 
-/// This CPU receives a frame with the link header `eth`.
+/// This CPU receives a frame with the link header `eth` from `device`. That of a tunnel
+/// without a link layer is the stack's own and not of the packet.
 #[must_use]
 #[inline(never)]
-pub(crate) fn frame(eth: &EthHeader) -> Option<Scope<[u8; ETH_HDR_LEN]>> {
+pub(crate) fn frame(eth: &EthHeader, device: Option<&str>) -> Option<Scope<LinkHeader>> {
     if PROGRAMS.load(Ordering::Relaxed) == 0 {
         return None;
+    }
+    if device.is_some_and(crate::iface::flags::is_headerless) {
+        return Some(Scope::enter(&LINK, None));
     }
     let mut link = [0; ETH_HDR_LEN];
     link[..6].copy_from_slice(&eth.dst);
     link[6..12].copy_from_slice(&eth.src);
     link[12..].copy_from_slice(&eth.ethertype.to_be_bytes());
-    Some(Scope::enter(&LINK, link))
+    Some(Scope::enter(&LINK, Some(link)))
 }
 
 /// This CPU runs the handler of `protocol` for `packet`, an IP packet with the header of
@@ -127,7 +133,7 @@ pub(crate) fn packet(packet: &[u8], transport: usize, protocol: u8) -> Option<Sc
         _ => return None,
     };
     let headers = packet.get(..transport + len)?;
-    let link = *of_this_cpu(&LINK).lock();
+    let link = of_this_cpu(&LINK).lock().flatten();
     let link = link.as_ref().map_or(&[][..], |link| &link[..]);
     let mut bytes = Vec::with_capacity(link.len() + headers.len());
     bytes.extend_from_slice(link);

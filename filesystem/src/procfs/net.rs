@@ -1578,19 +1578,6 @@ pub(super) fn callers_net_ns_id() -> Option<u64> {
     resolve_namespace(None).map(|namespace| namespace.id())
 }
 
-/// Whether the calling thread has CAP_NET_ADMIN over its own network namespace.
-static NET_ADMIN: OnceLock<fn() -> bool> = OnceLock::new();
-
-pub fn install_net_admin(is_admin: fn() -> bool) {
-    let _ = NET_ADMIN.set(is_admin);
-}
-
-/// `net_ctl_permissions`: whether the calling thread is in the network namespace
-/// `net_ns_id` and administers it.
-pub(super) fn caller_is_net_admin(net_ns_id: u64) -> bool {
-    callers_net_ns_id() == Some(net_ns_id) && NET_ADMIN.get().is_some_and(|is_admin| is_admin())
-}
-
 #[derive(Debug)]
 struct NetworkTable(fn(u64) -> Vec<u8>);
 

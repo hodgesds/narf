@@ -79,6 +79,10 @@ fn smoke_dummy_create_xmit_delete() -> TestResult {
         if dev.mac != MAC || dev.mtu != 9000 || !dev.carrier {
             return Err("dummy address/MTU/carrier wrong");
         }
+        // IFF_BROADCAST | IFF_NOARP.
+        if dev.flags() != 0x82 {
+            return Err("dummy flags are not those of dummy_setup");
+        }
         if dev.addr_assign_type != 3 {
             return Err("explicit dummy address not NET_ADDR_SET");
         }

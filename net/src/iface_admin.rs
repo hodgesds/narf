@@ -233,8 +233,9 @@ impl Effects {
     }
 
     /// Run the effects; returns the registry-only change's notifier errno
-    /// (`notifier_to_errno`: negative, 0 when none refused).
-    fn notify(self) -> i32 {
+    /// (`notifier_to_errno`: negative, 0 when none refused), and for a device that is up
+    /// or down now what its notifiers are still to hear.
+    fn notify(self) -> (i32, Option<LinkNotice>) {
         use crate::netdev_notifier as nn;
         for native in self.native {
             native.notify();
@@ -256,7 +257,7 @@ impl Effects {
             target,
         }) = self.link
         else {
-            return err;
+            return (err, None);
         };
         // `__dev_close_many`: NETDEV_GOING_DOWN, then `dev_deactivate_many`
         // (`noop_qdisc` on every queue), before `ndo_stop`.
@@ -284,6 +285,31 @@ impl Effects {
         if event.up() && event.current() {
             crate::txq::dev_activate(&event.snapshot);
         }
+        (err, Some(LinkNotice(Box::new(event))))
+    }
+}
+
+/// A device that `__dev_open` or `__dev_close_many` is through with: who listens to
+/// `RTNLGRP_LINK` hears of it next, and then NETDEV_UP or NETDEV_DOWN is raised.
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct LinkNotice(Box<OpenStopEvent>);
+
+impl LinkNotice {
+    /// The rest of `netif_open` and `netif_close_many`.
+    #[inline(never)]
+    pub(crate) fn tell(self) {
+        use crate::netlink_route::{rtmsg_ifinfo_change, IFF_RUNNING, IFF_UP};
+        let dev = &self.0.snapshot;
+        rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, IFF_UP | IFF_RUNNING);
+        self.call_notifiers();
+    }
+
+    /// NETDEV_UP or NETDEV_DOWN, once the link message is sent.
+    #[inline(never)]
+    pub(crate) fn call_notifiers(self) {
+        use crate::netdev_notifier as nn;
+        let event = self.0;
         // A reentrant callback may retire/rebind or reverse the transition.
         // Serialize this final original-event check with registration/mode
         // publication, then notify only that current metadata generation.
@@ -319,7 +345,6 @@ impl Effects {
                 &event.snapshot,
             );
         }
-        err
     }
 }
 
@@ -436,7 +461,7 @@ pub(crate) fn mutate(name: &str, binding: Binding, change: Change) -> Option<Eff
 pub(crate) fn apply(
     admin: &crate::stack::AdminHandle,
     change: Change,
-) -> Result<(), crate::stack::AdminError> {
+) -> Result<Option<LinkNotice>, crate::stack::AdminError> {
     #[cfg(feature = "kernel-test")]
     crate::stack::metadata::before_apply(admin.iface_name());
     let publish = monitor::PUBLISH.lock();
@@ -446,7 +471,7 @@ pub(crate) fn apply(
     drop(publish);
     let device = effects.device;
     let refused_mtu = effects.netdev_mtu();
-    let err = effects.notify();
+    let (err, notice) = effects.notify();
     if let (Some((old, new)), true) = (refused_mtu, err != 0) {
         // `netif_set_mtu_ext`: a NETDEV_CHANGEMTU errno puts the old MTU
         // back and notifies again. `notifier_to_errno` is negative; the
@@ -457,7 +482,7 @@ pub(crate) fn apply(
     }
     // Hardware-aware commit for DeviceControl interfaces, preserving the
     // driver's Linux errno.
-    let result = match device {
+    match device {
         // `AdminHandle::set_mtu` / `set_mac` ran the PRE checks.
         Some(Change::Mtu(mtu)) => {
             super::netif_set_mtu_ext(admin.iface_name(), mtu, true).map_err(|code| match code {
@@ -473,8 +498,8 @@ pub(crate) fn apply(
                 other => crate::stack::AdminError::DeviceError(other),
             }),
         _ => Ok(()),
-    };
-    result
+    }
+    .map(|()| notice)
 }
 pub(super) fn apply_name(name: &str, change: Change) -> bool {
     let publish = monitor::PUBLISH.lock();
@@ -484,6 +509,8 @@ pub(super) fn apply_name(name: &str, change: Change) -> bool {
     effects.invalidate();
     effects.tell_routes();
     drop(publish);
-    let _ = effects.notify();
+    if let (_, Some(notice)) = effects.notify() {
+        notice.tell();
+    }
     true
 }

@@ -88,6 +88,9 @@ mod ksysfs;
 mod machinecheck;
 mod mm_swap;
 mod module_kobj;
+pub mod net_attrs;
+mod net_queues;
+mod node_attrs;
 mod pci_bus;
 pub mod pci_dev;
 mod pci_hooks;
@@ -98,6 +101,7 @@ mod published_tests;
 mod rcutree;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
+mod synth_uevent;
 #[cfg(target_arch = "x86_64")]
 mod vulnerabilities;
 #[cfg(target_arch = "aarch64")]
@@ -134,6 +138,7 @@ use narf_scheduler::callback_gate::{may_wait, CallbackGate};
 use crate::published;
 use crate::uevent::UeventAction;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
+use node_attrs::{get_or_create_host_child, LinkNode, NodeAttrs, SELF};
 
 // ── NUMA topology weak hooks ──────────────────────────────────────────
 //
@@ -334,8 +339,7 @@ pub type BinAttrRead = Arc<dyn Fn(usize, &mut [u8]) -> usize + Send + Sync>;
 
 // ── Net interface snapshot hook ───────────────────────────────────────
 
-/// Snapshot of one net interface's key fields.  Returned by the hook
-/// so sysfs doesn't need to take a hard dep on `narf-net`.
+/// `base.duplex` of `struct ethtool_link_ksettings`, where it is known.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NetDuplex {
     Half,
@@ -405,13 +409,15 @@ pub struct NetIfaceInfo {
     /// The ifindex rtnetlink reports for this device (`lo` is 1), a number of its
     /// network namespace.
     pub ifindex: u32,
-    /// Loopback (`ARPHRD_LOOPBACK`) rather than what `link` says.
-    pub loopback: bool,
-    pub link: NetLinkType,
-    /// `dev->promiscuity != 0`: `IFF_PROMISC` is set in `dev->flags`.
-    pub promisc: bool,
-    /// `dev->allmulti != 0`: `IFF_ALLMULTI` is set in `dev->flags`.
-    pub allmulti: bool,
+    /// `dev->type`: `ARPHRD_ETHER`, `ARPHRD_LOOPBACK`, or `ARPHRD_NONE` for a device
+    /// whose packets have no header of the link.
+    pub arphrd: u16,
+    /// `dev->addr_len`.
+    pub addr_len: u8,
+    /// `dev->broadcast`, of which [`Self::addr_len`] bytes count.
+    pub broadcast: [u8; 6],
+    /// `dev->flags`, but for the bits that [`BondingAttrHooks::flags`] tells.
+    pub flags: u32,
     pub name_assign_type: u8,
     pub addr_assign_type: u8,
     pub dev_id: u32,
@@ -423,9 +429,8 @@ pub struct NetIfaceInfo {
     pub carrier_changes: u32,
     pub carrier_up_count: u32,
     pub carrier_down_count: u32,
-    pub speed_mbps: Option<u32>,
-    pub duplex: Option<NetDuplex>,
-    pub ifalias: String,
+    /// Any bytes but NUL.
+    pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,
     pub gro_flush_timeout_ns: u64,
     pub napi_defer_hard_irqs: u32,
@@ -434,40 +439,6 @@ pub struct NetIfaceInfo {
     pub is_wireless: bool,
     pub stats: NetIfaceStats,
     pub pci_parent: Option<NetPciParent>,
-}
-
-/// What kind of link an interface is. The default is Ethernet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NetLinkType {
-    /// `dev->type`, one of `ARPHRD_*`.
-    pub arphrd: u16,
-    pub addr_len: u8,
-    /// `dev->flags` of a device that is down.
-    pub flags: u32,
-}
-
-impl Default for NetLinkType {
-    /// `ether_setup`: `IFF_BROADCAST` and `IFF_MULTICAST`.
-    fn default() -> Self {
-        Self {
-            arphrd: 1,
-            addr_len: 6,
-            flags: IFF_BROADCAST | 0x1000,
-        }
-    }
-}
-
-const IFF_BROADCAST: u32 = 0x2;
-
-/// `sysfs_format_mac` of an address that `link` says the length of.
-fn format_mac(addr: [u8; 6], link: NetLinkType) -> String {
-    let mut text = String::new();
-    for at in 0..usize::from(link.addr_len) {
-        let colon = if at == 0 { "" } else { ":" };
-        text.push_str(&format!("{colon}{:02x}", addr.get(at).unwrap_or(&0)));
-    }
-    text.push('\n');
-    text
 }
 
 /// Hook type: the interface of a [`NetIfaceInfo::key`].
@@ -631,6 +602,9 @@ pub struct Kobject {
     /// Attributes whose show callback changes something
     /// ([`kobject_add_read_effect_attr`]).
     read_effects: IrqSafeSpinLock<TcbMap<&'static str, FallibleAttrShow>>,
+    /// Attributes that show bytes which need not be text
+    /// ([`kobject_add_bytes_attr`]).
+    byte_attrs: IrqSafeSpinLock<TcbMap<&'static str, published::ShowBytes>>,
     /// `bin_attribute::size` of a binary attribute that has one (its
     /// `st_size`; 0 when absent).
     bin_sizes: IrqSafeSpinLock<TcbMap<&'static str, u64>>,
@@ -645,6 +619,11 @@ pub struct Kobject {
     net_symlinks: IrqSafeSpinLock<TcbMap<(u64, ArenaString), NetSymlink>>,
     /// The attributes that every network namespace has for itself.
     net_attrs: IrqSafeSpinLock<TcbMap<&'static str, NetAttr>>,
+    /// The host's user and group id that the directory and what is in it first
+    /// have (`kobject_get_ownership`).
+    owner: IrqSafeSpinLock<(u32, u32)>,
+    /// What else single entries have, by their name.
+    nodes: IrqSafeSpinLock<TcbMap<ArenaString, NodeAttrs>>,
     /// `kernfs_node::active` of the files that were used: who is in a callback of
     /// the file, for its removal to wait for.
     gates: IrqSafeSpinLock<TcbMap<ArenaString, Arc<CallbackGate>>>,
@@ -660,6 +639,8 @@ struct NetSymlink {
     target: ArenaString,
     /// Its `st_ino`.
     ino: u64,
+    /// The host's user and group id of a network device's link in its class.
+    owner: Option<(u32, u32)>,
 }
 
 /// `show` and `store` of an attribute by the network namespace whose sysfs the
@@ -699,11 +680,14 @@ impl Kobject {
             bin_attrs: IrqSafeSpinLock::new(TcbMap::new()),
             modes: IrqSafeSpinLock::new(TcbMap::new()),
             read_effects: IrqSafeSpinLock::new(TcbMap::new()),
+            byte_attrs: IrqSafeSpinLock::new(TcbMap::new()),
             bin_sizes: IrqSafeSpinLock::new(TcbMap::new()),
             symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_ns: None,
             net_symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_attrs: IrqSafeSpinLock::new(TcbMap::new()),
+            owner: IrqSafeSpinLock::new((0, 0)),
+            nodes: IrqSafeSpinLock::new(TcbMap::new()),
             gates: IrqSafeSpinLock::new(TcbMap::new()),
             removed: AtomicBool::new(false),
             mapped: AtomicBool::new(false),
@@ -736,11 +720,14 @@ impl Kobject {
             bin_attrs: IrqSafeSpinLock::new(TcbMap::new()),
             modes: IrqSafeSpinLock::new(TcbMap::new()),
             read_effects: IrqSafeSpinLock::new(TcbMap::new()),
+            byte_attrs: IrqSafeSpinLock::new(TcbMap::new()),
             bin_sizes: IrqSafeSpinLock::new(TcbMap::new()),
             symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_ns,
             net_symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_attrs: IrqSafeSpinLock::new(TcbMap::new()),
+            owner: IrqSafeSpinLock::new(node_attrs::first_owner(&parent, net_ns)),
+            nodes: IrqSafeSpinLock::new(TcbMap::new()),
             gates: IrqSafeSpinLock::new(TcbMap::new()),
             removed: AtomicBool::new(false),
             mapped: AtomicBool::new(false),
@@ -948,9 +935,13 @@ impl Kobject {
         bin_ops::clear_all(self);
         if self.mapped.load(Ordering::Acquire) {
             for attr_name in self.bin_attr_names() {
-                let kobj = self.clone();
+                let file = SysBinAttrFile {
+                    kobj: self.clone(),
+                    attr_name,
+                    sb: SuperInfo::initial(),
+                };
                 // An address space that is gone meanwhile has no mapping either.
-                let _ = crate::unmap_mapping_range(&SysBinAttrFile { kobj, attr_name }, 0);
+                let _ = crate::unmap_mapping_range(&file, 0);
             }
         }
         self.for_children(|child| over &= child.drain());
@@ -982,7 +973,11 @@ impl Kobject {
 
     /// Remove a discovery link when its backing device is unregistered.
     pub fn remove_symlink(&self, name: &str) -> bool {
-        self.symlinks.lock().remove(name).is_some() || self.remove_net_symlink(name, 0)
+        let link = self.symlinks.lock().remove(name);
+        if link.is_some() {
+            self.nodes.lock().remove(name);
+        }
+        link.is_some() || self.remove_net_symlink(name, 0)
     }
 
     /// Symlink target for `name`, if any, as the initial network namespace has
@@ -1001,7 +996,8 @@ impl Kobject {
         let target = self.symlinks.lock().get(name).cloned();
         if let Some(target) = target {
             let ino = self.node_ino(name);
-            return Some(NetSymlink { target, ino });
+            let owner = None;
+            return Some(NetSymlink { target, ino, owner });
         }
         let links = self.net_symlinks.lock();
         links
@@ -1009,15 +1005,28 @@ impl Kobject {
             .cloned()
     }
 
-    /// The link of a network device of namespace `net_ns`, in its class.
-    fn add_net_symlink(&self, name: &str, net_ns: u64, target: String) {
+    /// The link of the network device `device` of namespace `net_ns`, in its class.
+    fn add_net_symlink(&self, name: &str, net_ns: u64, target: String, device: &Self) {
+        let owner = device.owner_of(SELF);
         let mut links = self.net_symlinks.lock();
         let link =
             links.get_or_insert_with((net_ns, ArenaString::copy_from_str(name)), || NetSymlink {
                 target: ArenaString::new(),
                 ino: kernfs_next_ino(),
+                owner: Some(owner),
             });
         link.target = ArenaString::copy_from_str(&target);
+    }
+
+    /// Whether namespace `net_ns` has a link of the device `name` here, which then
+    /// belongs to `owner`.
+    fn set_net_link_owner(&self, name: &str, net_ns: u64, owner: (u32, u32)) -> bool {
+        let mut links = self.net_symlinks.lock();
+        let Some(link) = links.get_mut(&(net_ns, ArenaString::copy_from_str(name))) else {
+            return false;
+        };
+        link.owner = Some(owner);
+        true
     }
 
     /// `show` and `store` of `name`, if every network namespace has its own.
@@ -1084,10 +1093,11 @@ impl Kobject {
         self.bin_attrs.lock().keys().copied().find(|&k| k == name)
     }
 
-    /// The `mode` attribute `name` was declared with, when it is not the
-    /// default.
+    /// The `mode` of attribute `name`, when `chmod` set it or it was declared
+    /// with another than the default.
     pub fn attr_mode(&self, name: &str) -> Option<u16> {
-        self.modes.lock().get(name).copied()
+        self.mode_of(name)
+            .or_else(|| self.modes.lock().get(name).copied())
     }
 
     /// `bin_attribute::size` of binary attribute `name`, when it has one.
@@ -1337,6 +1347,21 @@ where
     let _before = kobj.attrs.lock().insert(name, published::show(show));
 }
 
+/// [`kobject_add_fallible_attr`] for what need not be UTF-8: a read of the file gives
+/// the bytes as they are, and [`Kobject::attr_show`] has U+FFFD for those that are no
+/// text.
+pub(crate) fn kobject_add_bytes_attr<F>(kobj: &Kobject, name: &'static str, show: F)
+where
+    F: Fn() -> Result<Vec<u8>, FsError> + Send + Sync + 'static,
+{
+    let show = published::show_bytes(show);
+    let bytes = show.clone();
+    kobject_add_fallible_attr(kobj, name, move || {
+        bytes().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    });
+    let _before = kobj.byte_attrs.lock().insert(name, show);
+}
+
 /// Notify poll/epoll observers of a text attribute after publishing its value.
 /// Linux's `kernfs_notify` advances a shared event and wakes the attribute's
 /// wait queue; each open consumes that event only when it reads the attribute.
@@ -1362,6 +1387,7 @@ pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
     let _show = kobj.attrs.lock().remove(name);
     let _store = kobj.store_attrs.lock().remove(name);
     let _effect = kobj.read_effects.lock().remove(name);
+    let _bytes = kobj.byte_attrs.lock().remove(name);
     kobj.modes.lock().remove(name);
     kobj.attr_events.lock().remove(name);
     kobj.drain_file(name);
@@ -1507,73 +1533,45 @@ pub fn kobject_add_live_uevent_attr<F>(kobj: &Arc<Kobject>, body: F)
 where
     F: Fn() -> String + Send + Sync + 'static,
 {
-    let weak = Arc::downgrade(kobj);
-    kobject_add_writable_attr(kobj, "uevent", body, move |data: &[u8]| {
-        if let Some(k) = weak.upgrade() {
-            kobject_emit_uevent_from_write(&k, data);
-        }
-        Ok(())
-    });
+    kobject_add_writable_attr(kobj, "uevent", body, uevent_store(kobj));
 }
 
-/// Emit a uevent for `kobj` with `action`.
-/// Linux ref: `kobject_uevent` (lib/kobject_uevent.c:639).
-/// Map the string written to a `uevent` file ("add" / "change" / "remove"
-/// / "online" / "offline" …) to a [`UeventAction`]. Unknown verbs fall
-/// back to `Change` (matches Linux's `kobject_action_type` leniency for
-/// the common trigger verbs). Linux ref: `kobject_synth_uevent`.
-pub(crate) fn uevent_action_from_write(data: &[u8]) -> UeventAction {
-    let s = core::str::from_utf8(data).unwrap_or("").trim();
-    let verb = s.split_whitespace().next().unwrap_or("");
-    match verb {
-        "add" => UeventAction::Add,
-        "remove" => UeventAction::Remove,
-        "bind" => UeventAction::Bind,
-        "unbind" => UeventAction::Unbind,
-        "move" => UeventAction::Move,
-        _ => UeventAction::Change,
+/// `kobject_synth_uevent`: send the uevent of `kobj` that a program asks for by
+/// writing `data` to its `uevent` file. EINVAL, and a line in the log, for what names
+/// no action, and for arguments other than a UUID and variables.
+///
+/// The UUID comes back in the event as `SYNTH_UUID`: udevd hands it on, and a
+/// program that waits for its own event (systemd-logind at a seat) knows it by
+/// that.
+pub(crate) fn kobject_synth_uevent(kobj: &Kobject, data: &[u8]) -> Result<(), crate::FsError> {
+    let Some((action, vars)) = crate::uevent::parse_synth(data) else {
+        synth_uevent::log_refusal(kobj, data);
+        return Err(crate::FsError::InvalidData);
+    };
+    let vars: alloc::vec::Vec<(&str, &str)> = vars.iter().map(|(k, v)| (&**k, &**v)).collect();
+    kobject_emit_uevent_env(kobj, action, &vars);
+    Ok(())
+}
+
+/// `uevent_store`: what writing to the `uevent` file of the device `kobj` does. The file
+/// does not keep the object.
+pub(crate) fn uevent_store(
+    kobj: &Arc<Kobject>,
+) -> impl Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static {
+    let weak = Arc::downgrade(kobj);
+    move |data: &[u8]| match weak.upgrade() {
+        Some(kobj) => kobject_synth_uevent(&kobj, data)
+            .inspect_err(|_| synth_uevent::log_device_refusal(&kobj)),
+        None => Ok(()),
     }
 }
 
-/// Extract the synthetic-event UUID from a `uevent`-attr write, if present.
-/// `sd_device_trigger_with_uuid()` writes `"<action> <uuid>"` and the kernel
-/// echoes the UUID back as a `SYNTH_UUID=` property on the resulting netlink
-/// event; udevd propagates it to the processed event, and a waiter matches its
-/// triggered event to that completion. Dropping it makes systemd-logind's seat
-/// setup block forever (`"seat0: waiting for N events being processed by
-/// udevd"`) — it never marks the DRM card ready, so it never applies the
-/// `uaccess` ACL and the session user (the greeter) is denied `/dev/dri/card0`.
-/// A bare 8-4-4-4-12 UUID token after the verb is the SYNTH_UUID; `KEY=VALUE`
-/// tails are extra env, not a UUID. Linux ref: `kobject_synth_uevent`.
-pub(crate) fn uevent_synth_uuid_from_write(data: &[u8]) -> Option<String> {
-    let s = core::str::from_utf8(data).ok()?.trim();
-    let mut it = s.split_whitespace();
-    let _verb = it.next()?;
-    let tok = it.next()?;
-    let is_uuid = tok.len() == 36
-        && tok.as_bytes().iter().enumerate().all(|(i, &b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        });
-    is_uuid.then(|| tok.to_string())
-}
-
-/// Emit a uevent parsed from a `uevent`-attr write (`udevadm trigger`,
-/// `echo change > uevent`, or `sd_device_trigger_with_uuid`), carrying
-/// `SYNTH_UUID` when the writer supplied one.
-pub(crate) fn kobject_emit_uevent_from_write(kobj: &Kobject, data: &[u8]) {
-    kobject_emit_uevent_synth(
-        kobj,
-        uevent_action_from_write(data),
-        uevent_synth_uuid_from_write(data).as_deref(),
-    );
-}
-
+/// `kobject_uevent`: emit a uevent for `kobj` with `action`.
 pub fn kobject_emit_uevent(kobj: &Kobject, action: UeventAction) {
     if matches!(action, UeventAction::Add | UeventAction::Remove) {
         devtmpfs_follows(kobj, action);
     }
-    kobject_emit_uevent_synth(kobj, action, None);
+    kobject_emit_uevent_env(kobj, action, &[]);
 }
 
 /// `device_add` calls `devtmpfs_create_node` ahead of the event, and
@@ -1612,26 +1610,6 @@ fn devtmpfs_follows(kobj: &Kobject, action: UeventAction) {
 /// `envp_ext` precedes `uevent_ops->uevent`), e.g. `hwmon_notify_event`'s
 /// `NAME=<attribute>` on a KOBJ_CHANGE.
 pub fn kobject_emit_uevent_env(kobj: &Kobject, action: UeventAction, env: &[(&str, &str)]) {
-    kobject_emit_uevent_extra(kobj, action, None, env);
-}
-
-/// Like [`kobject_emit_uevent`] but folds a synthetic-event `SYNTH_UUID` into
-/// the broadcast when the triggering write carried one (see
-/// [`uevent_synth_uuid_from_write`]).
-pub(crate) fn kobject_emit_uevent_synth(
-    kobj: &Kobject,
-    action: UeventAction,
-    synth_uuid: Option<&str>,
-) {
-    kobject_emit_uevent_extra(kobj, action, synth_uuid, &[]);
-}
-
-fn kobject_emit_uevent_extra(
-    kobj: &Kobject,
-    action: UeventAction,
-    synth_uuid: Option<&str>,
-    env: &[(&str, &str)],
-) {
     // DEVPATH is relative to the sysfs mount: udev/udevd read `/sys$DEVPATH`,
     // so it must NOT carry the `/sys` prefix (else they look up
     // `/sys/sys/...` and the device is never found). `kobj.path()` returns
@@ -1676,11 +1654,6 @@ fn kobject_emit_uevent_extra(
             }
         }
     }
-    // Echo the synthetic-event UUID back so a waiter (systemd-logind) can match
-    // its `sd_device_trigger_with_uuid()` to the udev completion event.
-    if let Some(uuid) = synth_uuid {
-        extras.push((String::from("SYNTH_UUID"), String::from(uuid)));
-    }
     crate::uevent::emit_in(kobj.net_ns, action, devpath, subsystem, extras);
 }
 
@@ -1718,7 +1691,7 @@ pub fn coldplug() -> usize {
 fn coldplug_walk(kobj: &Arc<Kobject>, count: &mut usize) {
     if kobj.has_attr("uevent") {
         // No device is new, so devtmpfs gets no node.
-        kobject_emit_uevent_synth(kobj, UeventAction::Add, None);
+        kobject_emit_uevent_env(kobj, UeventAction::Add, &[]);
         *count += 1;
     }
     // Snapshot children so the emit above (and the recursion below) never runs
@@ -3090,21 +3063,15 @@ pub(crate) fn net_rx_queue_errno(errno: i32) -> FsError {
 /// `rx-<n>` directories at or past the count are removed (a channel
 /// change lowered it). Other entries of `queues/` are left alone. `moved` is a
 /// device under another name or in another namespace: its queues are the same.
-fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool) {
+///
+/// With `emit` there is a uevent for each directory that comes or goes.
+fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool, emit: bool) {
     let Some(hooks) = *NET_RX_QUEUE_HOOKS.lock() else {
         return;
     };
     let queues = get_or_create_child(kobj, "queues");
     let count = (hooks.count)(name);
-    for child in queues.child_names() {
-        let stale = child
-            .strip_prefix("rx-")
-            .and_then(|n| n.parse::<u16>().ok())
-            .is_some_and(|n| n >= count);
-        if stale {
-            queues.remove_child(&child);
-        }
-    }
+    net_queues::remove_from(kobj, "rx-", count, emit);
     for q in 0..count {
         let dir = format!("rx-{q}");
         let created = queues.get_child(&dir).is_none();
@@ -3112,6 +3079,7 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool) {
         if created && !moved {
             (hooks.added)(name, q);
         }
+        let is_new = created && emit;
         for attr in ["rps_cpus", "rps_flow_cnt"] {
             let (show_name, store_name) = (String::from(name), String::from(name));
             kobject_add_writable_attr(
@@ -3122,6 +3090,9 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool) {
                     (hooks.store)(&store_name, q, attr, data).map_err(net_rx_queue_errno)
                 },
             );
+        }
+        if is_new {
+            net_queues::uevent(kobj, &rx, UeventAction::Add);
         }
     }
 }
@@ -3157,8 +3128,9 @@ pub fn install_net_tx_queue_hooks(hooks: NetTxQueueHooks) {
 /// the rest 0644) and the queue's `xps_cpus` / `xps_rxqs` /
 /// `tx_maxrate` (0644, `tx_queue_default_groups`). The `tx-<n>`
 /// directories at or past the count are removed (a channel change
-/// lowered it), as `netdev_queue_update_kobjects` removes them.
-fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
+/// lowered it), as `netdev_queue_update_kobjects` removes them. With `emit` there is
+/// a uevent for each directory that comes or goes.
+fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str, emit: bool) {
     let Some(hooks) = *NET_TX_QUEUE_HOOKS.lock() else {
         return;
     };
@@ -3167,17 +3139,11 @@ fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
         return;
     }
     let queues = get_or_create_child(kobj, "queues");
-    for child in queues.child_names() {
-        let stale = child
-            .strip_prefix("tx-")
-            .and_then(|n| n.parse::<u16>().ok())
-            .is_some_and(|n| n >= count);
-        if stale {
-            queues.remove_child(&child);
-        }
-    }
+    net_queues::remove_from(kobj, "tx-", count, emit);
     for q in 0..count {
-        let tx = get_or_create_child(&queues, &format!("tx-{q}"));
+        let dir = format!("tx-{q}");
+        let is_new = emit && queues.get_child(&dir).is_none();
+        let tx = get_or_create_child(&queues, &dir);
         for attr in ["xps_cpus", "xps_rxqs", "tx_maxrate"] {
             let show_name = String::from(name);
             let store_name = String::from(name);
@@ -3216,6 +3182,9 @@ fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
                     _ => FsError::InvalidData,
                 })
             });
+        }
+        if is_new {
+            net_queues::uevent(kobj, &tx, UeventAction::Add);
         }
     }
 }
@@ -3370,7 +3339,7 @@ pub struct BondingAttrHooks {
     pub attrs: &'static [(&'static str, bool)],
     pub show: fn(&str, &str) -> Option<String>,
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
-    /// `IFF_MASTER`, `IFF_SLAVE` and `IFF_NOARP` of a device's `dev->flags`.
+    /// `IFF_MASTER` and `IFF_SLAVE` of a device's `dev->flags`.
     pub flags: fn(&str) -> u32,
     /// The files of a slave's `bonding_slave` (`slave_attrs`), read by slave
     /// and file.
@@ -3396,8 +3365,6 @@ pub(crate) fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
 /// `narf-net`). The devices go by their [`NetIfaceInfo::key`].
 #[derive(Clone, Copy, Debug)]
 pub struct NetDevAttrHooks {
-    /// `dev_change_carrier` for the task that writes `carrier`.
-    pub change_carrier: fn(&str, bool) -> Result<(), FsError>,
     /// A file of `tun_attr_group`; `None` for a device that is no tun or tap.
     pub tun_attr: fn(&str, &str) -> Option<String>,
 }
@@ -3460,7 +3427,7 @@ fn publish_bonding_slave(kobj: &Arc<Kobject>, key: &str) {
         kobj.remove_child("bonding_slave");
         return;
     }
-    let dir = get_or_create_child(kobj, "bonding_slave");
+    let dir = get_or_create_host_child(kobj, "bonding_slave");
     for &attr in hooks.slave_attrs {
         let slave = String::from(key);
         kobject_add_attr(&dir, attr, move || {
@@ -3592,7 +3559,7 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
             ..Default::default()
         };
         bin_ops::set(kobj, "brforward", ops);
-        let _ = get_or_create_child(kobj, "brif");
+        let _ = get_or_create_host_child(kobj, "brif");
     }
     let Some(bridge) = (hooks.bridge_of)(key) else {
         kobj.remove_child("brport");
@@ -3610,9 +3577,14 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
         return;
     };
     for (_, bridge) in find_net_kobjects(devices, bridge.net_ns, &bridge.name) {
-        dir.add_symlink("bridge", relative_path(&dir.path(), &bridge.path()));
-        let brif = get_or_create_child(&bridge, "brif");
-        brif.add_symlink(kobj.name.as_str(), relative_path(&brif.path(), &dir.path()));
+        dir.link_to(
+            "bridge",
+            &bridge,
+            &relative_path(&dir.path(), &bridge.path()),
+        );
+        let brif = get_or_create_host_child(&bridge, "brif");
+        let port = relative_path(&brif.path(), &dir.path());
+        brif.link_to(kobj.name.as_str(), &dir, &port);
     }
 }
 
@@ -3695,7 +3667,7 @@ fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
             };
             let path = relative_path(&from, &target.path());
             for link in links {
-                kobj.add_symlink(link.as_str(), path.as_str());
+                kobj.link_to(link, target, &path);
             }
         }
     }
@@ -3709,15 +3681,15 @@ pub fn sync_net_links(key: &str) {
 
 /// Synchronize sysfs `/sys/class/net/<name>` and its canonical `/sys/devices/...`
 /// kobject for an interface registered or updated after boot (for example
-/// async-firmware wireless radios), optionally emitting `ADD`/`CHANGE` (or
-/// `REMOVE` if absent) uevents. One that got another name moves there
+/// async-firmware wireless radios), optionally emitting the `ADD` uevent of a new one
+/// (or `REMOVE` if absent). One that got another name moves there
 /// (`device_rename`), and one that went to another network namespace is removed
 /// from the old one and new in the other. `key` is [`NetIfaceInfo::key`].
 pub fn sync_net_iface(key: &str, emit: bool) {
     let _settle = SettleRemovals::after_unlock();
     let mut published = NET_PUBLICATION.lock();
     let Some(info) = net_snapshot(key) else {
-        unpublish_net_iface_locked(&mut published, key, emit);
+        unpublish_net_iface_locked(&mut published, key, emit, false);
         return;
     };
     let root = get_root();
@@ -3747,31 +3719,48 @@ pub fn sync_net_iface(key: &str, emit: bool) {
         return;
     };
     if before.0 != info.net_ns {
-        // `__dev_change_net_namespace`: KOBJ_REMOVE there, KOBJ_ADD here.
-        unpublish_net_iface_locked(&mut published, key, emit);
+        // `__dev_change_net_namespace`: KOBJ_REMOVE there, KOBJ_ADD here. The
+        // files belong to the new namespace's root, unless that is the same one
+        // (`netdev_change_owner`).
+        let [there, here] = [before.0, info.net_ns].map(crate::net_owner::root_of);
+        let link = class_net.symlink_in(&before.1, before.0);
+        let old = find_net_kobjects(&devices, before.0, &before.1);
+        unpublish_net_iface_locked(&mut published, key, emit, true);
         published.insert(ArenaString::copy_from_str(&info.key), now);
         publish(emit, true);
+        let new = find_net_kobjects(&devices, info.net_ns, &info.name);
+        if let (Some((_, old)), Some((_, new))) = (old.first(), new.first()) {
+            new.take_nodes(old, there == here);
+        }
+        if let Some(owner) = link.and_then(|link| link.owner).filter(|_| there == here) {
+            class_net.set_net_link_owner(&info.name, info.net_ns, owner);
+        }
         return;
     }
     let (net_ns, old) = before;
     published.insert(ArenaString::copy_from_str(&info.key), now);
+    let link = class_net.symlink_in(&old, net_ns);
     class_net.remove_net_symlink(&old, net_ns);
     unlink_bridge_port(&devices, net_ns, &old);
-    let from = find_net_kobjects(&devices, net_ns, &old)
-        .into_iter()
-        .next()
-        .map(|(net_dir, kobj)| {
-            net_dir.remove_child_in(&old, net_ns);
-            kobj.path()
-        });
+    let from = find_net_kobjects(&devices, net_ns, &old).into_iter().next();
+    if let Some((net_dir, _)) = &from {
+        net_dir.remove_child_in(&old, net_ns);
+    }
     publish(false, true);
-    // `kobject_rename`: "DEVPATH_OLD=%s" with KOBJ_MOVE.
-    let Some(from) = from.filter(|_| emit) else {
+    if let Some(owner) = link.and_then(|link| link.owner) {
+        class_net.set_net_link_owner(&info.name, net_ns, owner);
+    }
+    let Some((_, from)) = from else {
         return;
     };
-    let from = from.strip_prefix("/sys").unwrap_or(&from);
+    let path = from.path();
+    let path = path.strip_prefix("/sys").unwrap_or(&path);
     for (_, kobj) in find_net_kobjects(&devices, net_ns, &info.name) {
-        kobject_emit_uevent_env(&kobj, UeventAction::Move, &[("DEVPATH_OLD", from)]);
+        kobj.take_nodes(&from, true);
+        // `kobject_rename`: "DEVPATH_OLD=%s" with KOBJ_MOVE.
+        if emit {
+            kobject_emit_uevent_env(&kobj, UeventAction::Move, &[("DEVPATH_OLD", path)]);
+        }
     }
 }
 
@@ -3781,13 +3770,15 @@ pub fn sync_net_iface(key: &str, emit: bool) {
 pub fn unpublish_net_iface(key: &str) {
     let _settle = SettleRemovals::after_unlock();
     let mut published = NET_PUBLICATION.lock();
-    unpublish_net_iface_locked(&mut published, key, true);
+    unpublish_net_iface_locked(&mut published, key, true, false);
 }
 
+/// `moved` is a device that goes to another namespace: its queues stay what they are.
 fn unpublish_net_iface_locked(
     published: &mut TcbMap<ArenaString, (u64, ArenaString)>,
     key: &str,
     emit: bool,
+    moved: bool,
 ) {
     let Some((net_ns, name)) = published.remove(key) else {
         return;
@@ -3804,6 +3795,9 @@ fn unpublish_net_iface_locked(
             removed_wireless = true;
         }
         if emit {
+            if !moved {
+                net_queues::remove(&kobj);
+            }
             kobject_emit_uevent(&kobj, UeventAction::Remove);
         }
         net_dir.remove_child_in(name, net_ns);
@@ -3843,6 +3837,7 @@ fn publish_net_iface_entry(
             .is_some_and(|canonical| Arc::ptr_eq(&existing_net_dir, canonical));
         if !same_parent {
             if emit {
+                net_queues::remove(&existing_kobj);
                 kobject_emit_uevent(&existing_kobj, UeventAction::Remove);
             }
             existing_net_dir.remove_child_in(&name_owned, net_ns);
@@ -3937,7 +3932,7 @@ fn publish_net_iface_entry(
             "../../../../class/net",
         ),
     };
-    class_net.add_net_symlink(&name_owned, net_ns, class_target);
+    class_net.add_net_symlink(&name_owned, net_ns, class_target, &kobj);
     publish_tun_attrs(&kobj, &info.key);
     publish_bonding_attrs(&kobj, &info.key);
     publish_bonding_slave(&kobj, &info.key);
@@ -3987,216 +3982,7 @@ fn publish_net_iface_entry(
         }
     }
     let ifindex = info.ifindex;
-    let loopback = info.loopback;
-    // Linux `net/core/net-sysfs.c`. udev keys the device on `ifindex`
-    // (its database file is `n<ifindex>`), so it must be the same number
-    // rtnetlink reports; `type` is the ARPHRD_* NetworkManager and udev's
-    // net_id builtin classify the link by.
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "mtu", move || {
-        format!("{}\n", net_snapshot(&live).map_or(0, |i| i.mtu))
-    });
-    kobject_add_attr(&kobj, "ifindex", move || format!("{}\n", ifindex));
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "iflink", move || {
-        let hook = *NET_IFLINK_HOOK.lock();
-        let iflink = hook.and_then(|hook| hook(&live));
-        format!("{}\n", iflink.unwrap_or(ifindex))
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "type", move || {
-        let arphrd = net_snapshot(&live).unwrap_or_default().link.arphrd;
-        format!("{}\n", if loopback { 772 } else { arphrd })
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "name_assign_type", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.name_assign_type)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "addr_assign_type", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.addr_assign_type)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "addr_len", move || {
-        let link = net_snapshot(&live).unwrap_or_default().link;
-        format!("{}\n", link.addr_len)
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "dev_id", move || {
-        format!("{:#x}\n", net_snapshot(&live).map_or(0, |info| info.dev_id))
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "dev_port", move || {
-        format!("{}\n", net_snapshot(&live).map_or(0, |info| info.dev_port))
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "link_mode", move || {
-        format!("{}\n", net_snapshot(&live).map_or(0, |info| info.link_mode))
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "netdev_group", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.netdev_group)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "address", move || {
-        net_snapshot(&live).map_or_else(String::new, |info| format_mac(info.mac, info.link))
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "broadcast", move || {
-        let link = net_snapshot(&live).unwrap_or_default().link;
-        let ethernet = !loopback && link.flags & IFF_BROADCAST != 0;
-        format_mac(if ethernet { [0xff; 6] } else { [0; 6] }, link)
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "operstate", move || match net_snapshot(&live) {
-        Some(i) if i.loopback => "unknown\n".to_string(),
-        Some(i) if i.link_up && i.carrier => "up\n".to_string(),
-        _ => "down\n".to_string(),
-    });
-    let live = info.key.clone();
-    let key = info.key.clone();
-    kobject_add_writable_attr(
-        &kobj,
-        "carrier",
-        move || {
-            format!(
-                "{}\n",
-                u8::from(net_snapshot(&live).is_some_and(|info| info.carrier))
-            )
-        },
-        // `carrier_store`.
-        move |buf| {
-            let hooks = net_dev_attr_hooks().ok_or(crate::FsError::OperationNotSupported)?;
-            (hooks.change_carrier)(&key, kstrtoull10(buf)? != 0)
-        },
-    );
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "speed", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live)
-                .and_then(|info| info.speed_mbps)
-                .map_or(-1, |speed| speed as i64)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "duplex", move || {
-        match net_snapshot(&live).and_then(|info| info.duplex) {
-            Some(NetDuplex::Half) => "half\n",
-            Some(NetDuplex::Full) => "full\n",
-            None => "unknown\n",
-        }
-        .to_string()
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "dormant", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.dormant))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "testing", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.testing))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier_changes", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.carrier_changes)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier_up_count", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.carrier_up_count)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier_down_count", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.carrier_down_count)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "ifalias", move || {
-        net_snapshot(&live).map_or_else(String::new, |info| info.ifalias)
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "tx_queue_len", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.tx_queue_len)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "gro_flush_timeout", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.gro_flush_timeout_ns)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "napi_defer_hard_irqs", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.napi_defer_hard_irqs)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "proto_down", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.proto_down))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "threaded", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.threaded))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "flags", move || {
-        // `dev->flags`: those of its kind of link (+ IFF_UP once up), or
-        // IFF_UP | IFF_LOOPBACK for `lo`. The volatile
-        // IFF_RUNNING / IFF_LOWER_UP are never stored there — only
-        // `dev_get_flags` (rtnetlink, SIOCGIFFLAGS) adds them.
-        let snap = net_snapshot(&live);
-        let up = snap.as_ref().is_some_and(|i| i.link_up);
-        let mut flags: u32 = if loopback {
-            0x1 | 0x8
-        } else {
-            let kind = snap.as_ref().map(|i| i.link).unwrap_or_default();
-            kind.flags | if up { 0x1 } else { 0 }
-        };
-        // `__dev_set_promiscuity` / `__dev_set_allmulti` keep IFF_PROMISC
-        // (0x100) / IFF_ALLMULTI (0x200) in `dev->flags` while their
-        // reference counts (packet-socket memberships) are non-zero.
-        if snap.as_ref().is_some_and(|i| i.promisc) {
-            flags |= 0x100;
-        }
-        if snap.as_ref().is_some_and(|i| i.allmulti) {
-            flags |= 0x200;
-        }
-        flags |= bonding_attr_hooks().map_or(0, |hooks| (hooks.flags)(&live));
-        format!("{:#x}\n", flags)
-    });
+    net_attrs::publish(&kobj, info);
     // A net interface is not a char/block device (no MAJOR/MINOR), but
     // udev still needs a walkable `uevent` file + a `subsystem` symlink so
     // the coldplug walker derives SUBSYSTEM=net and `udevadm info` accepts
@@ -4212,8 +3998,9 @@ fn publish_net_iface_entry(
     // Linux's `netstat_group` is present on every netdev. Read the same
     // live counters that back /proc/net/dev and rtnetlink, so the three
     // compatibility surfaces never drift or manufacture placeholder data.
-    add_net_rx_queues(&kobj, &info.key, moved);
-    add_net_tx_queues(&kobj, &info.key);
+    let tell_of_queues = emit && !moved;
+    add_net_rx_queues(&kobj, &info.key, moved, tell_of_queues);
+    add_net_tx_queues(&kobj, &info.key, tell_of_queues);
 
     let statistics = get_or_create_child(&kobj, "statistics");
     for name in [
@@ -4251,15 +4038,10 @@ fn publish_net_iface_entry(
         });
     }
 
-    if emit {
-        kobject_emit_uevent(
-            &kobj,
-            if kobj_existed {
-                UeventAction::Change
-            } else {
-                UeventAction::Add
-            },
-        );
+    // `netdev_register_kobject`. A network device has no event for a change of its
+    // state: that is an RTM_NEWLINK.
+    if emit && !kobj_existed {
+        kobject_emit_uevent(&kobj, UeventAction::Add);
     }
 }
 
@@ -4489,18 +4271,7 @@ fn publish_legacy_input_node(
     let kobj = Kobject::new_child(parent.clone(), name.clone());
     kobject_add_attr(&kobj, "dev", move || format!("13:{minor}\n"));
     let uevent = format!("MAJOR=13\nMINOR={minor}\nDEVNAME=input/{name}\n");
-    let weak = alloc::sync::Arc::downgrade(&kobj);
-    kobject_add_writable_attr(
-        &kobj,
-        "uevent",
-        move || uevent.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(&kobj, "uevent", move || uevent.clone(), uevent_store(&kobj));
     // From /sys/devices/<devpath>/<name>.
     let up = "../".repeat(devpath.split('/').count() + 2);
     kobj.add_symlink("subsystem", format!("{up}class/input"));
@@ -4578,17 +4349,11 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
         bus_platform_devices.add_symlink("narf-input", "../../../../devices/platform/narf-input");
         // Linux gives EVERY kobject a uevent attr (drivers/base/core.c
         // `uevent_store`); `udevadm trigger` writes "add" to each one it walks.
-        let weak = alloc::sync::Arc::downgrade(&narf_input);
         kobject_add_writable_attr(
             &narf_input,
             "uevent",
             || String::from("DRIVER=narf-input\n"),
-            move |data: &[u8]| {
-                if let Some(k) = weak.upgrade() {
-                    kobject_emit_uevent_from_write(&k, data);
-                }
-                Ok(())
-            },
+            uevent_store(&narf_input),
         );
     }
 
@@ -4690,18 +4455,7 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
             event_phys,
             event_uniq
         );
-        let weak = alloc::sync::Arc::downgrade(&inputn);
-        kobject_add_writable_attr(
-            &inputn,
-            "uevent",
-            move || pu.clone(),
-            move |data: &[u8]| {
-                if let Some(k) = weak.upgrade() {
-                    kobject_emit_uevent_from_write(&k, data);
-                }
-                Ok(())
-            },
-        );
+        kobject_add_writable_attr(&inputn, "uevent", move || pu.clone(), uevent_store(&inputn));
     }
     // subsystem → /sys/class/input (basename "input"). From
     // /sys/devices/platform/narf-input/inputN that is four levels up.
@@ -4737,17 +4491,11 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
     // uevent file) makes the kernel broadcast a netlink uevent. Weak ref
     // so the attr closure doesn't pin the kobject in a cycle. Linux ref:
     // `uevent_store` (drivers/base/core.c:2453).
-    let weak = alloc::sync::Arc::downgrade(&eventn);
     kobject_add_writable_attr(
         &eventn,
         "uevent",
         move || uevent.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
+        uevent_store(&eventn),
     );
     // subsystem → /sys/class/input (five levels up from the event node).
     eventn.add_symlink("subsystem", "../../../../../class/input");
@@ -6865,18 +6613,7 @@ pub(crate) mod perf_x86 {
 /// whose store-fn re-broadcasts the device's uevent (coldplug trigger). The
 /// weak upgrade breaks the closure↔kobject Arc cycle.
 fn add_writable_uevent(kobj: &Arc<Kobject>, text: String) {
-    let weak = Arc::downgrade(kobj);
-    kobject_add_writable_attr(
-        kobj,
-        "uevent",
-        move || text.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(kobj, "uevent", move || text.clone(), uevent_store(kobj));
 }
 
 /// Populate `/sys/class/leds/<name>/` with `brightness` (rw),
@@ -7002,18 +6739,7 @@ pub fn populate_rtc_class() {
     // carrying MAJOR/MINOR/DEVNAME so udevd creates /dev/rtc0. Weak ref
     // avoids a closure↔kobject refcount cycle.
     let uevent = format!("MAJOR={}\nMINOR={}\nDEVNAME=rtc0\n", RTC_MAJOR, RTC_MINOR);
-    let weak = alloc::sync::Arc::downgrade(&rtc0);
-    kobject_add_writable_attr(
-        &rtc0,
-        "uevent",
-        move || uevent.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(&rtc0, "uevent", move || uevent.clone(), uevent_store(&rtc0));
     rtc0.add_symlink("subsystem", "../../class/rtc");
 
     // /sys/dev/char/254:0 → the canonical class dir (udev by-devnum).
@@ -7387,10 +7113,12 @@ pub fn populate_all() {
 // allocated, id 1. NARF keeps the same shape: a kobject takes its id when it
 // is created, an attribute or symlink when it is first looked up (NARF's
 // attribute maps hold callbacks, not nodes), and every id comes from one
-// counter so no two nodes share one. The whole mount is one superblock with
-// its own anonymous `st_dev`.
+// counter so no two nodes share one. Each network namespace has one superblock
+// (`kernfs_test_super`) with its own anonymous `st_dev`.
 
 const SYSFS_ROOT_INO: u64 = 1;
+/// `sysfs_create_dir_ns`: S_IRWXU | S_IRUGO | S_IXUGO.
+const SYSFS_DIR_PERMS: u16 = 0o755;
 static KERNFS_NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(2);
 static SYSFS_DEV: crate::inode_id::LazyAnonDev = crate::inode_id::LazyAnonDev::new();
 
@@ -7401,16 +7129,33 @@ pub fn kernfs_next_ino() -> u64 {
     KERNFS_NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
-/// The sysfs superblock's `st_dev`.
+/// The `st_dev` of the initial network namespace's sysfs.
 pub fn sysfs_dev() -> u64 {
     SYSFS_DEV.get()
 }
 
-/// `InodeAttrs` for a sysfs node: the sysfs superblock's `st_dev`.
-pub fn sysfs_attrs() -> crate::InodeAttrs {
-    crate::InodeAttrs {
-        dev: sysfs_dev(),
-        ..Default::default()
+/// `struct kernfs_super_info`, as the nodes of a sysfs have it.
+#[derive(Clone, Copy, Debug)]
+struct SuperInfo {
+    /// The network namespace whose devices it shows.
+    net_ns: u64,
+    /// `sb->s_dev`.
+    dev: u64,
+}
+
+impl SuperInfo {
+    fn initial() -> Self {
+        Self {
+            net_ns: 0,
+            dev: sysfs_dev(),
+        }
+    }
+
+    fn attrs(self) -> crate::InodeAttrs {
+        crate::InodeAttrs {
+            dev: self.dev,
+            ..Default::default()
+        }
     }
 }
 
@@ -7420,12 +7165,13 @@ pub fn sysfs_attrs() -> crate::InodeAttrs {
 /// mounts a sysfs.
 static MOUNTER_NET_NS: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the function that tells [`SysFs::new`] whose network devices it shows.
+/// Install the function that tells whose network devices a sysfs shows that the
+/// calling task mounts.
 pub fn install_mounter_net_ns(current: fn() -> u64) {
     MOUNTER_NET_NS.store(current as usize, Ordering::Release);
 }
 
-fn mounter_net_ns() -> u64 {
+pub(crate) fn mounter_net_ns() -> u64 {
     let ptr = MOUNTER_NET_NS.load(Ordering::Acquire);
     if ptr == 0 {
         return 0;
@@ -7436,12 +7182,19 @@ fn mounter_net_ns() -> u64 {
     current()
 }
 
-/// The sysfs `FsInstance`.  Mount at `/sys`.
+/// The sysfs `FsInstance` of a network namespace: a superblock, which every mount
+/// of sysfs for that namespace has.
 #[derive(Debug)]
 pub struct SysFs {
-    /// `kernfs_super_info::ns`: the network namespace whose devices it shows.
+    /// `kernfs_super_info::ns`: the network namespace whose devices it shows. It
+    /// does not keep the namespace, and a mount outlasts it.
     net_ns: u64,
+    /// The `st_dev` of one that is not the initial namespace's.
+    dev: crate::inode_id::LazyAnonDev,
 }
+
+/// The sysfs of each network namespace, while something has it.
+static INSTANCES: IrqSafeSpinLock<TcbMap<u64, Weak<SysFs>>> = IrqSafeSpinLock::new(TcbMap::new());
 
 impl Default for SysFs {
     fn default() -> Self {
@@ -7450,27 +7203,63 @@ impl Default for SysFs {
 }
 
 impl SysFs {
-    /// A sysfs that the calling task mounts.
+    /// A sysfs for the calling task beside the one that mounts have.
     pub fn new() -> Self {
         Self::of_net_ns(mounter_net_ns())
     }
 
+    /// A sysfs beside the one that the mounts for `net_ns` have.
     pub fn of_net_ns(net_ns: u64) -> Self {
-        Self { net_ns }
+        Self {
+            net_ns,
+            dev: crate::inode_id::LazyAnonDev::new(),
+        }
+    }
+
+    /// `kernfs_get_tree`, `kernfs_test_super`: the sysfs of `net_ns`, the one that
+    /// is there if there is one.
+    pub fn for_mount(net_ns: u64) -> Arc<dyn FsInstance> {
+        let new = shared_arc(Self::of_net_ns(net_ns));
+        let mut instances = INSTANCES.lock();
+        let there = instances.get(&net_ns).and_then(Weak::upgrade);
+        let Some(there) = there else {
+            instances.retain(|_, fs| fs.strong_count() != 0);
+            instances.insert(net_ns, Arc::downgrade(&new));
+            return new;
+        };
+        drop(instances);
+        let there: Arc<dyn FsInstance> = there;
+        if crate::active_of(&*there).is_none() && crate::sb_flags::of(&there) != 0 {
+            // The superblock was shut down, though something still has the object:
+            // the new one starts afresh.
+            crate::sb_flags::update(&there, 0, u64::MAX);
+        }
+        there
+    }
+
+    fn info(&self) -> SuperInfo {
+        SuperInfo {
+            net_ns: self.net_ns,
+            dev: match self.net_ns {
+                0 => sysfs_dev(),
+                _ => self.dev.get(),
+            },
+        }
     }
 }
 
 impl FsInstance for SysFs {
     fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(SysRoot {
-            net_ns: self.net_ns,
-        })
+        Arc::new(SysRoot { sb: self.info() })
     }
     fn name(&self) -> &str {
         "sysfs"
     }
     fn inode_identity(&self) -> usize {
-        crate::shared_inodes::SYSFS
+        match self.net_ns {
+            0 => crate::shared_inodes::SYSFS,
+            _ => self.backing_identity(),
+        }
     }
 }
 
@@ -7479,7 +7268,7 @@ impl FsInstance for SysFs {
 /// The `/sys` root directory: delegates to the root Kobject.
 #[derive(Debug)]
 struct SysRoot {
-    net_ns: u64,
+    sb: SuperInfo,
 }
 
 impl DirOps for SysRoot {
@@ -7487,31 +7276,39 @@ impl DirOps for SysRoot {
         get_root().ino()
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
+    }
+    fn dir_owners(&self) -> (u32, u32) {
+        get_root().owner_of(SELF)
+    }
+    fn dir_mode(&self) -> u16 {
+        get_root().mode_of(SELF).unwrap_or(SYSFS_DIR_PERMS)
+    }
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        get_root().chown(SELF, uid, gid)
+    }
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        get_root().chmod(SELF, perms)
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         let kobj = get_root();
         // Text attrs: use find_attr_key so any dynamically-registered attr
         // is visible without a separate static allowlist.
         if let Some(attr_s) = kobj.find_attr_key(name) {
-            return Some(Arc::new(SysAttrFile::new(
-                kobj.clone(),
-                attr_s,
-                self.net_ns,
-            )));
+            return Some(Arc::new(SysAttrFile::new(kobj.clone(), attr_s, self.sb)));
         }
         // Sub-kobjects look like directories
         if let Some(kobj) = kobj.get_child(name) {
-            let net_ns = self.net_ns;
-            return Some(Arc::new(SysDirMarker { kobj, net_ns }));
+            let sb = self.sb;
+            return Some(Arc::new(SysDirMarker { kobj, sb }));
         }
         None
     }
 
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
         let kobj = get_root().get_child(name)?;
-        let net_ns = self.net_ns;
-        Some(Arc::new(SysNetDir { kobj, net_ns }))
+        let sb = self.sb;
+        Some(Arc::new(SysNetDir { kobj, sb }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -7557,11 +7354,11 @@ impl DirOps for SysRoot {
 }
 
 /// A directory that mirrors a `Kobject` node's children + attributes, as the sysfs
-/// of network namespace `net_ns` shows it.
+/// `sb` shows it.
 #[derive(Debug, Clone)]
 struct SysNetDir {
     kobj: Arc<Kobject>,
-    net_ns: u64,
+    sb: SuperInfo,
 }
 
 /// The directory of `kobj` as the sysfs of network namespace `net_ns` has it.
@@ -7569,7 +7366,7 @@ struct SysNetDir {
 pub(crate) fn __net_dir_for_test(kobj: &Arc<Kobject>, net_ns: u64) -> Arc<dyn DirOps> {
     Arc::new(SysNetDir {
         kobj: kobj.clone(),
-        net_ns,
+        sb: SysFs::of_net_ns(net_ns).info(),
     })
 }
 
@@ -7578,7 +7375,19 @@ impl DirOps for SysNetDir {
         self.kobj.ino()
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
+    }
+    fn dir_owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(SELF)
+    }
+    fn dir_mode(&self) -> u16 {
+        self.kobj.mode_of(SELF).unwrap_or(SYSFS_DIR_PERMS)
+    }
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(SELF, uid, gid)
+    }
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(SELF, perms)
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         // Text attrs: use find_attr_key so any dynamically-registered attr
@@ -7587,7 +7396,7 @@ impl DirOps for SysNetDir {
             return Some(Arc::new(SysAttrFile::new(
                 self.kobj.clone(),
                 attr_s,
-                self.net_ns,
+                self.sb,
             )));
         }
         // Binary attrs. Previously omitted, which made every bin attr
@@ -7600,33 +7409,38 @@ impl DirOps for SysNetDir {
             return Some(Arc::new(SysBinAttrFile {
                 kobj: self.kobj.clone(),
                 attr_name: bin,
+                sb: self.sb,
             }));
         }
         // Symlinks (subsystem/device/driver, …) — readlink reads the target.
-        if let Some(link) = self.kobj.symlink_in(name, self.net_ns) {
+        if let Some(link) = self.kobj.symlink_in(name, self.sb.net_ns) {
             return Some(Arc::new(SysSymlinkFile {
                 target: link.target.into(),
                 ino: link.ino,
+                node: LinkNode {
+                    dir: self.clone(),
+                    name: ArenaString::copy_from_str(name),
+                },
             }));
         }
         // Child dirs look like files so resolve() can stat them
-        let net_ns = self.net_ns;
-        if let Some(kobj) = self.kobj.get_child_in(name, net_ns) {
-            return Some(Arc::new(SysDirMarker { kobj, net_ns }));
+        let sb = self.sb;
+        if let Some(kobj) = self.kobj.get_child_in(name, sb.net_ns) {
+            return Some(Arc::new(SysDirMarker { kobj, sb }));
         }
         None
     }
 
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        let net_ns = self.net_ns;
-        let kobj = self.kobj.get_child_in(name, net_ns)?;
-        Some(Arc::new(Self { kobj, net_ns }))
+        let sb = self.sb;
+        let kobj = self.kobj.get_child_in(name, sb.net_ns)?;
+        Some(Arc::new(Self { kobj, sb }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        let child_names = self.kobj.child_names_in(self.net_ns);
+        let child_names = self.kobj.child_names_in(self.sb.net_ns);
         let attr_names = self.kobj.attr_names();
-        let symlink_names = self.kobj.symlink_names_in(self.net_ns);
+        let symlink_names = self.kobj.symlink_names_in(self.sb.net_ns);
         let mut entries: Vec<DirEntry> = Vec::new();
         for n in child_names {
             let leaked: &'static str = Box::leak(n.into_boxed_str());
@@ -7652,14 +7466,14 @@ impl DirOps for SysNetDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        let child_names = self.kobj.child_names_in(self.net_ns);
+        let child_names = self.kobj.child_names_in(self.sb.net_ns);
         let attr_names = self.kobj.attr_names();
         // Binary attrs are files too. Omitting them here left every bin attr
         // absent from readdir — so `ls` denied the file existed even when a
         // by-name open would have worked, and consumers that scan a directory
         // (rather than opening a fixed path) never found it.
         let bin_attr_names = self.kobj.bin_attr_names();
-        let symlink_names = self.kobj.symlink_names_in(self.net_ns);
+        let symlink_names = self.kobj.symlink_names_in(self.sb.net_ns);
         let mut all: Vec<(String, FileType)> = Vec::new();
         for n in child_names {
             all.push((n, FileType::Dir));
@@ -7705,7 +7519,7 @@ impl SysKobjDir {
     fn dir(&self) -> SysNetDir {
         SysNetDir {
             kobj: self.kobj.clone(),
-            net_ns: 0,
+            sb: SuperInfo::initial(),
         }
     }
 }
@@ -7715,7 +7529,19 @@ impl DirOps for SysKobjDir {
         self.kobj.ino()
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        SuperInfo::initial().attrs()
+    }
+    fn dir_owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(SELF)
+    }
+    fn dir_mode(&self) -> u16 {
+        self.kobj.mode_of(SELF).unwrap_or(SYSFS_DIR_PERMS)
+    }
+    fn set_dir_owners_async<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(SELF, uid, gid)
+    }
+    fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(SELF, perms)
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
         self.dir().lookup(name)
@@ -7753,7 +7579,7 @@ impl DirOps for SysKobjDir {
 #[derive(Debug)]
 struct SysDirMarker {
     kobj: Arc<Kobject>,
-    net_ns: u64,
+    sb: SuperInfo,
 }
 
 impl FileOps for SysDirMarker {
@@ -7762,7 +7588,16 @@ impl FileOps for SysDirMarker {
         self.kobj.ino()
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
+    }
+    fn owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(SELF)
+    }
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(SELF, uid, gid)
+    }
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(SELF, perms)
     }
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move { Err(FsError::Unsupported) })
@@ -7774,14 +7609,17 @@ impl FileOps for SysDirMarker {
         Stat {
             size: 0,
             blocks: 0,
-            mode: Mode::DIR_RO,
+            mode: Mode {
+                file_type: FileType::Dir,
+                perms: self.kobj.mode_of(SELF).unwrap_or(SYSFS_DIR_PERMS),
+            },
             mtime_cycles: 0,
         }
     }
     fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
         Some(Arc::new(SysNetDir {
             kobj: self.kobj.clone(),
-            net_ns: self.net_ns,
+            sb: self.sb,
         }))
     }
 }
@@ -7793,6 +7631,7 @@ impl FileOps for SysDirMarker {
 struct SysSymlinkFile {
     target: String,
     ino: u64,
+    node: LinkNode,
 }
 
 impl FileOps for SysSymlinkFile {
@@ -7800,7 +7639,13 @@ impl FileOps for SysSymlinkFile {
         self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.node.dir.sb.attrs()
+    }
+    fn owners(&self) -> (u32, u32) {
+        self.node.owner()
+    }
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.node.chown(uid, gid)
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
@@ -7839,6 +7684,7 @@ impl FileOps for SysSymlinkFile {
 struct SysBinAttrFile {
     kobj: Arc<Kobject>,
     attr_name: &'static str,
+    sb: SuperInfo,
 }
 
 impl fmt::Debug for SysBinAttrFile {
@@ -7850,11 +7696,28 @@ impl fmt::Debug for SysBinAttrFile {
 }
 
 impl FileOps for SysBinAttrFile {
+    fn open_with(
+        &self,
+        flags: u32,
+        _context: &dyn crate::IoctlContext,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        node_attrs::may_open(self.stat().mode.perms, true, flags)?;
+        Ok(None)
+    }
     fn ino(&self) -> u64 {
         self.kobj.node_ino(self.attr_name)
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
+    }
+    fn owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(self.attr_name)
+    }
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(self.attr_name, uid, gid)
+    }
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(self.attr_name, perms)
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         if let Some(r) = bin_ops::read(&self.kobj, self.attr_name, offset, buf) {
@@ -7926,8 +7789,7 @@ struct SysAttrFile {
     /// The key into `kobj.attrs`; must be `&'static str` because it
     /// is stored as such in the `BTreeMap`.
     attr_name: &'static str,
-    /// The network namespace whose sysfs the file is in.
-    net_ns: u64,
+    sb: SuperInfo,
     events: Arc<AttrEvents>,
     observed: AtomicU64,
     /// What the last read from the start gave, of an attribute that does
@@ -7936,7 +7798,7 @@ struct SysAttrFile {
 }
 
 impl SysAttrFile {
-    fn new(kobj: Arc<Kobject>, attr_name: &'static str, net_ns: u64) -> Self {
+    fn new(kobj: Arc<Kobject>, attr_name: &'static str, sb: SuperInfo) -> Self {
         let events = kobj
             .attr_events
             .lock()
@@ -7950,19 +7812,39 @@ impl SysAttrFile {
         Self {
             kobj,
             attr_name,
-            net_ns,
+            sb,
             events,
             observed: AtomicU64::new(0),
             effect: IrqSafeSpinLock::new(ArenaString::new()),
         }
     }
 
-    /// The attribute's text, for a read at `offset`.
-    fn show(&self, offset: u64) -> Result<String, FsError> {
+    fn perms(&self) -> u16 {
+        let default = if self.kobj.attr_is_writable(self.attr_name) {
+            0o644
+        } else {
+            0o444
+        };
+        self.kobj.attr_mode(self.attr_name).unwrap_or(default)
+    }
+
+    /// What the attribute shows, for a read at `offset`.
+    fn show(&self, offset: u64) -> Result<Vec<u8>, FsError> {
+        let (kobj, name) = (&self.kobj, self.attr_name);
+        let bytes = kobj.byte_attrs.lock().get(name).cloned();
+        if let Some(show) = bytes {
+            return kobj
+                .active(name, || show())
+                .unwrap_or(Err(FsError::NoDevice));
+        }
+        self.show_text(offset).map(String::into_bytes)
+    }
+
+    fn show_text(&self, offset: u64) -> Result<String, FsError> {
         let (kobj, name) = (&self.kobj, self.attr_name);
         if let Some(attr) = kobj.net_attr(name) {
             return kobj
-                .active(name, || (attr.show)(self.net_ns))
+                .active(name, || (attr.show)(self.sb.net_ns))
                 .ok_or(FsError::NoDevice);
         }
         let effect = kobj.read_effects.lock().get(name).cloned();
@@ -7993,9 +7875,19 @@ impl fmt::Debug for SysAttrFile {
 }
 
 impl FileOps for SysAttrFile {
+    fn open_with(
+        &self,
+        flags: u32,
+        _context: &dyn crate::IoctlContext,
+    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let stores = self.kobj.attr_is_writable(self.attr_name);
+        node_attrs::may_open(self.perms(), stores, flags)?;
+        Ok(self.open_instance())
+    }
+
     fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
         // Path lookup may be cached; only dup/fork share an open's cursor.
-        let file = Self::new(self.kobj.clone(), self.attr_name, self.net_ns);
+        let file = Self::new(self.kobj.clone(), self.attr_name, self.sb);
         Some(Arc::new(file))
     }
 
@@ -8044,7 +7936,16 @@ impl FileOps for SysAttrFile {
         self.kobj.node_ino(self.attr_name)
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        sysfs_attrs()
+        self.sb.attrs()
+    }
+    fn owners(&self) -> (u32, u32) {
+        self.kobj.owner_of(self.attr_name)
+    }
+    fn set_owners<'a>(&'a self, uid: u32, gid: u32) -> FsFuture<'a, ()> {
+        self.kobj.chown(self.attr_name, uid, gid)
+    }
+    fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
+        self.kobj.chmod(self.attr_name, perms)
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         // Capture before show(), as kernfs_seq_show does. A notification
@@ -8066,8 +7967,7 @@ impl FileOps for SysAttrFile {
         }
         let content = self.show(offset);
         Box::pin(async move {
-            let content = content?;
-            let bytes = content.as_bytes();
+            let bytes = content?;
             let start = offset as usize;
             if start >= bytes.len() {
                 return Ok(0);
@@ -8089,14 +7989,14 @@ impl FileOps for SysAttrFile {
     /// command line alone (Linux `kernfs_fop_open`).
     /// Linux ref: `sysfs_kf_write` (fs/sysfs/file.c:160).
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let mode = self.kobj.attr_mode(self.attr_name);
+        let mode = self.kobj.modes.lock().get(self.attr_name).copied();
         if mode.is_some_and(|mode| mode & 0o222 == 0) {
             return Box::pin(async { Err(FsError::PermissionDenied) });
         }
         let stored = match self.kobj.net_attr(self.attr_name) {
             Some(attr) => Some(
                 self.kobj
-                    .active(self.attr_name, || (attr.store)(self.net_ns, buf))
+                    .active(self.attr_name, || (attr.store)(self.sb.net_ns, buf))
                     .unwrap_or(Err(FsError::NoDevice)),
             ),
             None => self.kobj.attr_store(self.attr_name, buf),
@@ -8112,24 +8012,19 @@ impl FileOps for SysAttrFile {
     }
 
     fn stat(&self) -> Stat {
-        let is_writable = self.kobj.attr_is_writable(self.attr_name);
         let text = match self.kobj.net_attr(self.attr_name) {
             Some(attr) => self
                 .kobj
-                .active(self.attr_name, || (attr.show)(self.net_ns)),
+                .active(self.attr_name, || (attr.show)(self.sb.net_ns)),
             None => self.kobj.attr_show(self.attr_name),
         };
         let size = text.map_or(0, |text| text.len() as u64);
         Stat {
             size,
             blocks: 0,
-            mode: match self.kobj.attr_mode(self.attr_name) {
-                Some(perms) => Mode {
-                    file_type: FileType::File,
-                    perms,
-                },
-                None if is_writable => Mode::FILE_RW,
-                None => Mode::FILE_RO,
+            mode: Mode {
+                file_type: FileType::File,
+                perms: self.perms(),
             },
             mtime_cycles: 0,
         }
@@ -8143,7 +8038,7 @@ impl FileOps for SysAttrFile {
 pub fn mount_sysfs() {
     use crate::{bootstrap_mount_authority, registry};
     let auth = bootstrap_mount_authority();
-    let _ = registry().mount(&auth, "/sys", SysFs::new());
+    let _ = registry().mount_arc(&auth, "/sys", SysFs::for_mount(0));
     populate_all();
 }
 

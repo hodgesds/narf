@@ -5444,6 +5444,15 @@ impl FsInstance for MemFs {
         }
     }
 
+    /// `configfs_get_tree`, `fuse_ctl_get_tree`: one for the type.
+    fn superblock_identity(&self) -> (usize, u64) {
+        match self.name {
+            "configfs" => crate::single_superblock::CONFIGFS,
+            "fusectl" => crate::single_superblock::FUSECTL,
+            _ => (self.inode_identity(), 0),
+        }
+    }
+
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {
         Box::pin(async move { Ok(self.superblock.statfs()) })
     }

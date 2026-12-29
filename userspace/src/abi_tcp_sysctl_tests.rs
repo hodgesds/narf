@@ -4,7 +4,8 @@
 // net/ipv4/tcp_ipv4.c (tcp_sk_init), kernel/sysctl.c (proc_get_long) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
-//! Linux syscall ABI conformance — `net.ipv4.tcp_*` and `net.core.somaxconn`.
+//! Linux syscall ABI conformance — `net.ipv4.tcp_*` and the keys of `net.core` that
+//! each network namespace has for its sockets.
 
 use alloc::format;
 use alloc::string::String;
@@ -54,6 +55,9 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
     let keys = [
         ("core/somaxconn", (0, INT.1)),
         ("core/txrehash", (0, 1)),
+        ("core/tstamp_allow_data", (0, 1)),
+        ("core/bypass_prot_mem", (0, 1)),
+        ("core/txq_reselection_ms", (0, INT.1)),
         ("ipv4/tcp_max_syn_backlog", INT),
         ("ipv4/tcp_max_tw_buckets", INT),
         ("ipv4/tcp_challenge_ack_limit", INT),
@@ -379,4 +383,79 @@ fn smoke_abi_tcp_sysctls_of_a_network_namespace() -> TestResult {
 kernel_test_in!(
     "syscall_abi/tcp_sysctl",
     smoke_abi_tcp_sysctls_of_a_network_namespace
+);
+
+/// `netns_core_table`, `preinit_net_sysctl`: each network namespace has these keys of
+/// `net.core` and begins with Linux's values. A new TCP socket has the buffer and the
+/// `SO_TXREHASH` of its own namespace (`inet_create`, `sk_setsockopt`).
+#[cfg(feature = "container")]
+fn smoke_abi_net_core_sysctls_of_a_network_namespace() -> TestResult {
+    const CLONE_NEWNET: u64 = 0x4000_0000;
+    const SOL_SOCKET: u64 = 1;
+    const SO_SNDBUF: u64 = 7;
+    const SO_TXREHASH: u64 = 74;
+    const KEYS: [(&str, &str, &str); 4] = [
+        ("core/txrehash", "0", "1"),
+        ("core/txq_reselection_ms", "5", "1000"),
+        ("core/tstamp_allow_data", "0", "1"),
+        ("core/bypass_prot_mem", "1", "0"),
+    ];
+    let get = |fd: u64, name: u64| {
+        let mut value = -1i32;
+        let mut len = 4u32;
+        let (to, len) = (&raw mut value as u64, &raw mut len as u64);
+        let args = a4(fd, SOL_SOCKET, name, to, len);
+        let done = call(Syscall::SocketGetSockOpt.raw(), args);
+        (done == Some(0)).then_some(value)
+    };
+    let checks = || -> Result<(), &'static str> {
+        for (name, other, _) in KEYS {
+            if !takes(name, other, other) {
+                return Err(name);
+            }
+        }
+        if call(Syscall::Unshare.raw(), a0(CLONE_NEWNET)) != Some(0) {
+            return Err("unshare(CLONE_NEWNET) failed");
+        }
+        for (name, _, at_first) in KEYS {
+            if value(name)? != at_first {
+                return Err("a new namespace does not start with Linux's values");
+            }
+        }
+        if !takes("core/txrehash", "0", "0")
+            || !takes(
+                "ipv4/tcp_wmem",
+                "4096 20000 4194304",
+                "4096\t20000\t4194304",
+            )
+        {
+            return Err("the namespace does not take a value of its own");
+        }
+        let fd = match call(Syscall::SocketOpen.raw(), a2(2, 1, 0)) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("no socket in the namespace"),
+        };
+        let found = (get(fd, SO_TXREHASH), get(fd, SO_SNDBUF));
+        let default = -1i32;
+        let changed = takes("core/txrehash", "1", "1");
+        let args = a4(fd, SOL_SOCKET, SO_TXREHASH, &raw const default as u64, 4);
+        let set_default = call(Syscall::SocketSetSockOpt.raw(), args);
+        let now = get(fd, SO_TXREHASH);
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if found != (Some(0), Some(20_000)) {
+            return Err("a new socket does not have what its namespace says");
+        }
+        if !changed || set_default != Some(0) || now != Some(1) {
+            return Err("SO_TXREHASH of -1 is not what the namespace says");
+        }
+        Ok(())
+    };
+    let result = with_setup(checks);
+    narf_lib::sysctl::tcp::__reset_for_test();
+    result
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/tcp_sysctl",
+    smoke_abi_net_core_sysctls_of_a_network_namespace
 );

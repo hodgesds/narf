@@ -30,12 +30,6 @@ pub(super) fn filter_size(len: usize) -> usize {
     HEADER + len * 8
 }
 
-/// `sock_kmalloc`: whether `len` more bytes fit where `held` are taken.
-fn fits(held: usize, len: usize) -> bool {
-    let max = narf_filesystem::procfs::sys_net::optmem_max();
-    len <= max && held.saturating_add(len) < max
-}
-
 /// Option memory that a call takes while it is served.
 #[derive(Debug)]
 pub(crate) struct CallMemory<'a> {
@@ -88,9 +82,20 @@ impl SocketFile {
         options.optmem() + self.optmem_in_calls.load(Ordering::Relaxed)
     }
 
+    /// `sock_kmalloc`: what the limit of the socket's network namespace leaves beside
+    /// `held` bytes. More has to be less than that.
+    fn optmem_room_beside(&self, held: usize) -> usize {
+        narf_filesystem::procfs::sys_net::optmem_max(self.net_ns_id()).saturating_sub(held)
+    }
+
+    /// The room that the socket has left.
+    pub(crate) fn optmem_room(&self) -> usize {
+        self.optmem_room_beside(self.optmem_held())
+    }
+
     /// Whether `options`, which are this socket's, may hold `len` bytes more.
     pub(super) fn optmem_has_room(&self, options: &SockOptions, len: usize) -> bool {
-        fits(self.optmem_with(options), len)
+        len < self.optmem_room_beside(self.optmem_with(options))
     }
 
     fn take_for_call(&self, len: usize) -> CallMemory<'_> {
@@ -105,25 +110,25 @@ impl SocketFile {
 
     /// `sock_kmalloc` of `len` bytes until the result is dropped.
     pub(super) fn optmem_for_call(&self, len: usize) -> Option<CallMemory<'_>> {
-        fits(self.optmem_held(), len).then(|| self.take_for_call(len))
+        (len < self.optmem_room()).then(|| self.take_for_call(len))
     }
 
-    /// May a send whose socket holds `held` bytes of option memory carry `len`
+    /// May a send whose socket has `room` for option memory left carry `len`
     /// bytes of control messages (`____sys_sendmsg`)? Up to `sizeof(ctl)`
     /// bytes stay on the stack there; more come from `sock_kmalloc`.
-    pub(crate) fn control_fits(held: usize, len: usize) -> bool {
-        len <= STACK_CONTROL || fits(held, len)
+    pub(crate) fn control_fits(room: usize, len: usize) -> bool {
+        len <= STACK_CONTROL || len < room
     }
 
     /// The memory for `len` bytes of control messages of a send.
     pub(crate) fn optmem_for_control(&self, len: usize) -> Option<CallMemory<'_>> {
         let allocated = if len <= STACK_CONTROL { 0 } else { len };
         // The options are not looked at for what stays on the stack.
-        let held = if allocated == 0 {
+        let room = if allocated == 0 {
             0
         } else {
-            self.optmem_held()
+            self.optmem_room()
         };
-        Self::control_fits(held, len).then(|| self.take_for_call(allocated))
+        Self::control_fits(room, len).then(|| self.take_for_call(allocated))
     }
 }

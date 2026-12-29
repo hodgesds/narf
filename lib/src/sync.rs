@@ -560,7 +560,14 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
     #[inline]
     #[track_caller]
     pub fn lock_chained(&self) -> IrqSafeSpinLockGuard<'_, T> {
-        self.lock_nested(lockdep::chained(&self.inner.map))
+        self.lock_nested(self.chain_level())
+    }
+
+    /// The level at which [`Self::lock_chained`] takes the lock, for
+    /// `lock_nested` of the other locks that each member of the chain has.
+    #[inline]
+    pub fn chain_level(&self) -> u8 {
+        lockdep::chained(&self.inner.map)
     }
 
     /// Non-blocking acquire. Disables IRQs, attempts the lock exactly
@@ -2060,12 +2067,20 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
     #[inline]
     #[track_caller]
     pub fn lock(&self) -> IrqSafeTicketSpinLockGuard<'_, T> {
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] with another lock made at the same place held, or with one held
+    /// that is taken with such a lock held. See [`SpinLock::lock_nested`].
+    #[inline]
+    #[track_caller]
+    pub fn lock_nested(&self, nest: u8) -> IrqSafeTicketSpinLockGuard<'_, T> {
         // SAFETY: save+disable inline asm is the canonical local IRQ-
         // disable sequence on each arch; no platform state is touched
         // beyond the IF / DAIF.I bit of the running CPU.
         // SAFETY: Valid memory or trusted environment
         let saved = unsafe { irq_save_disable() };
-        lockdep::acquire(&self.inner.map, 0);
+        lockdep::acquire(&self.inner.map, nest);
         let ticket = self.inner.take_ticket();
         // Spin count drives a throttled `run_lock_spin_hook` (every 256 pause
         // iterations): we hold IRQs masked here, so without draining we can't

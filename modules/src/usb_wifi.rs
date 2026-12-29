@@ -116,6 +116,7 @@ pub fn netif_register(
     if NETIFS.lock().iter().any(|n| n.token == token) {
         return Err(-16);
     }
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = narf_net::iface::register_with_context("wlan%d", mac, token, netif_tx_bridge);
     narf_net::iface::set_driver_info(&name, "module", None, String::new());
     let Some(ifindex) = narf_net::iface::ifindex_of(&name) else {

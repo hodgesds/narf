@@ -853,12 +853,12 @@ fn local_sem_lookup_cache_slot(object: IpcObjectKey) -> &'static SemLookupCacheS
     &SEM_LOOKUP_CACHE[cpu][sem_lookup_cache_way(object)]
 }
 
-/// Drop every CPU's cached reference to `object`.
+/// Drop every CPU's cached reference to `object`, so that a set that is gone does not
+/// keep its memory.
 ///
-/// Called from both places a set leaves `state.sets`: `IPC_RMID` and
-/// `ipc_namespace_drop`. The cache is per-CPU, so the removing CPU has to
-/// reach across to slots it does not otherwise touch — a set removed on one
-/// CPU while another has it cached is exactly the case that breaks.
+/// Called after both places where a set leaves `state.sets`, `IPC_RMID` and
+/// `ipc_namespace_drop`, once their locks are released: [`with_cached_sem_set`] takes
+/// the lock of a set with that of a slot held.
 ///
 /// Only the one way this object hashes to is examined, so the sweep is
 /// `MAX_CPUS` lock acquisitions rather than the whole table.
@@ -880,72 +880,61 @@ fn invalidate_sem_lookup_cache(object: IpcObjectKey) {
 
 fn lookup_sem_set(object: IpcObjectKey) -> Option<SemSetRef> {
     let slot = local_sem_lookup_cache_slot(object);
-    if let Some(set) = {
+    let cached = {
         let cached = slot.0.lock();
         cached
             .as_ref()
             .filter(|entry| entry.object == object)
             .map(|entry| Arc::clone(&entry.set))
-    } {
-        return Some(set);
-    }
-
-    let set = with_sem_state(|state| state.sets.get(&object).cloned())?;
-    let old = {
-        let set_guard = set.lock();
-        if set_guard.removed {
-            drop(set_guard);
+    };
+    if let Some(set) = cached {
+        if !set.lock().removed {
             return Some(set);
         }
-        let mut cached = slot.0.lock();
-        cached.replace(SemLookupCacheEntry {
-            object,
-            set: Arc::clone(&set),
-        })
-    };
-    // Arc destruction can cascade; keep it outside both IRQ-safe locks.
+    }
+    find_and_cache_sem_set(slot, object)
+}
+
+/// The set that has the id now, which `slot` has from here on.
+fn find_and_cache_sem_set(slot: &SemLookupCacheSlot, object: IpcObjectKey) -> Option<SemSetRef> {
+    let set = with_sem_state(|state| state.sets.get(&object).cloned())?;
+    let old = slot.0.lock().replace(SemLookupCacheEntry {
+        object,
+        set: Arc::clone(&set),
+    });
+    // Arc destruction can cascade; keep it outside the IRQ-safe cache lock.
     drop(old);
     Some(set)
 }
 
-/// Run a short set-local operation while the calling CPU's cache entry keeps
+/// Run a short operation on a set, locked, while the calling CPU's cache entry keeps
 /// the `Arc` alive. The common semop path therefore avoids incrementing and
 /// decrementing one shared Arc refcount on every syscall; Linux's RCU lookup
 /// likewise reaches the array without a per-operation object reference bump.
 ///
-/// Removal DOES invalidate every CPU's slot — see
-/// [`invalidate_sem_lookup_cache`], called from both paths that drop a set
-/// out of `state.sets`. This comment used to claim the opposite, on the
-/// argument that "the complete sequence-bearing id cannot alias a
-/// replacement object, and `SemSet::removed` is checked under the set lock
-/// before every operation". That does not hold: an id IS reused once its
-/// set is gone, and a stale slot then answers a lookup for the NEW set with
-/// the old, removed one — whose `removed` flag makes every subsequent
-/// operation fail. Restoring the invalidation took the sysvipc suite from
-/// 27 failures to none.
+/// An id is used again once its set is gone, and a slot may still have that set, so
+/// an entry counts only while its set is not `removed`, which is asked under the lock
+/// of the set.
 ///
-/// Only the owning CPU reads its slot, so holding it across `f` still
-/// cannot block another CPU; invalidation is a write from the removing CPU
-/// and is rare.
-fn with_cached_sem_set<R>(object: IpcObjectKey, f: impl FnOnce(&SemSetRef) -> R) -> Option<R> {
+/// The slot stays locked meanwhile, and the lock of a set is taken with it held: who
+/// has a set or the table of the sets locked takes no slot
+/// ([`invalidate_sem_lookup_cache`]).
+fn with_cached_sem_set<R>(
+    object: IpcObjectKey,
+    f: impl FnOnce(&SemSetRef, &mut SemSet) -> R,
+) -> Option<R> {
     let slot = local_sem_lookup_cache_slot(object);
-    let mut cached = slot.0.lock();
-    if cached.as_ref().is_some_and(|entry| entry.object == object) {
-        return Some(f(&cached.as_ref().expect("matching cache entry").set));
+    let cached = slot.0.lock();
+    if let Some(entry) = cached.as_ref().filter(|entry| entry.object == object) {
+        let mut set = entry.set.lock();
+        if !set.removed {
+            return Some(f(&entry.set, &mut set));
+        }
     }
-
     drop(cached);
-    let set = with_sem_state(|state| state.sets.get(&object).cloned())?;
-    cached = slot.0.lock();
-    let old = cached.replace(SemLookupCacheEntry {
-        object,
-        set: Arc::clone(&set),
-    });
-    let result = f(&cached.as_ref().expect("installed cache entry").set);
-    drop(cached);
-    // Arc destruction can cascade; keep it outside the IRQ-safe cache lock.
-    drop(old);
-    Some(result)
+    let set_ref = find_and_cache_sem_set(slot, object)?;
+    let mut set = set_ref.lock();
+    Some(f(&set_ref, &mut set))
 }
 
 fn with_sem_set<R>(
@@ -3659,47 +3648,44 @@ fn semop_common(ctx: &mut dyn TrapContext, timed: bool) {
         Complete(Result<(), SemOpFailure>),
         Queued,
     }
-    let start = with_cached_sem_set(object, |set_ref| {
-        {
-            let mut set = set_ref.lock();
-            if set.removed {
-                SemopStart::Complete(Err((EIDRM, true, None)))
-            } else {
-                // Linux find_alloc_undo() creates one dense per-set adjustment array
-                // before EFBIG and permission validation.  Do the same, including for
-                // a zero operation carrying SEM_UNDO, so ENOMEM has Linux precedence.
-                let undo_index = undo_owner
-                    .map(|owner| ensure_sem_undo_set(&mut set, owner))
-                    .transpose();
-                let result = match undo_index {
-                    Err(errno) => Err((errno, true, None)),
-                    Ok(undo_index) => perform_semop_locked(
-                        &mut set,
-                        object,
-                        buf,
-                        nsops,
-                        pid,
-                        undo_index,
-                        caller_uid,
-                        caller_gid,
-                        &caller_groups,
-                        &mut first_wake,
-                        &mut more_wakes,
-                    ),
-                };
-                match result {
-                    Err((EAGAIN, false, blocking)) => match SemOps::try_copy_from(buf) {
-                        Err(()) => SemopStart::Complete(Err((ENOMEM, true, None))),
-                        Ok(retained) => match queue_new_sem_wait_locked(
-                            &mut set, set_ref, object, task, retained, nsops, timeout, blocking,
-                            pid, undo_owner,
-                        ) {
-                            Ok(()) => SemopStart::Queued,
-                            Err(errno) => SemopStart::Complete(Err((errno, true, None))),
-                        },
+    let start = with_cached_sem_set(object, |set_ref, set| {
+        if set.removed {
+            SemopStart::Complete(Err((EIDRM, true, None)))
+        } else {
+            // Linux find_alloc_undo() creates one dense per-set adjustment array
+            // before EFBIG and permission validation.  Do the same, including for
+            // a zero operation carrying SEM_UNDO, so ENOMEM has Linux precedence.
+            let undo_index = undo_owner
+                .map(|owner| ensure_sem_undo_set(set, owner))
+                .transpose();
+            let result = match undo_index {
+                Err(errno) => Err((errno, true, None)),
+                Ok(undo_index) => perform_semop_locked(
+                    set,
+                    object,
+                    buf,
+                    nsops,
+                    pid,
+                    undo_index,
+                    caller_uid,
+                    caller_gid,
+                    &caller_groups,
+                    &mut first_wake,
+                    &mut more_wakes,
+                ),
+            };
+            match result {
+                Err((EAGAIN, false, blocking)) => match SemOps::try_copy_from(buf) {
+                    Err(()) => SemopStart::Complete(Err((ENOMEM, true, None))),
+                    Ok(retained) => match queue_new_sem_wait_locked(
+                        set, set_ref, object, task, retained, nsops, timeout, blocking, pid,
+                        undo_owner,
+                    ) {
+                        Ok(()) => SemopStart::Queued,
+                        Err(errno) => SemopStart::Complete(Err((errno, true, None))),
                     },
-                    result => SemopStart::Complete(result),
-                }
+                },
+                result => SemopStart::Complete(result),
             }
         }
     })
@@ -3827,7 +3813,6 @@ pub fn sys_semctl(ctx: &mut dyn TrapContext) {
                                 return Err(EIDRM);
                             }
                             state.sets.remove(&object);
-                            invalidate_sem_lookup_cache(object);
                             state
                                 .ids
                                 .get_mut(&ipc_ns)
@@ -3875,6 +3860,7 @@ pub fn sys_semctl(ctx: &mut dyn TrapContext) {
             };
             match removed {
                 Ok(()) => {
+                    invalidate_sem_lookup_cache(object);
                     drain_sem_wakes(object);
                     ctx.set_return(SyscallReturn::ok(0));
                 }
@@ -5327,7 +5313,6 @@ pub(crate) fn ipc_namespace_drop(ipc_ns: u64) {
                 .is_some_and(|current| Arc::ptr_eq(current, &set_ref))
             {
                 state.sets.remove(&object);
-                invalidate_sem_lookup_cache(object);
             }
         });
         with_sem_wait_state(object, |state| {
@@ -5338,6 +5323,7 @@ pub(crate) fn ipc_namespace_drop(ipc_ns: u64) {
         set.zcnt.fill(0);
         set.undos.clear();
         drop(set);
+        invalidate_sem_lookup_cache(object);
         drain_sem_wakes(object);
     }
     with_sem_state(|state| {

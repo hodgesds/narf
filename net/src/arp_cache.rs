@@ -336,15 +336,23 @@ fn lookup4(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
     // `IFF_NOARP` (`arp_constructor`: NUD_NOARP with the device address).
     if let Some(ha) = crate::wireguard::device::noarp_ha(iface_name)
         .or_else(|| crate::xfrm::dev::noarp_ha(iface_name))
-        .or_else(|| crate::ipvlan::noarp_ha(iface_name))
+        .or_else(|| crate::tun_pi::noarp_ha(iface_name))
     {
         return Some(ha);
     }
+    let noarp = iface::flags::noarp_ha(iface_name);
     let now = now_ns();
     let mut g = CACHES.lock();
-    let entry = get_or_create_cache(&mut g, iface_name).get_mut(&ip)?;
+    let Some(entry) = get_or_create_cache(&mut g, iface_name).get_mut(&ip) else {
+        return noarp;
+    };
     if matches!(entry.state, ArpState::Incomplete | ArpState::Failed) {
-        return None;
+        return noarp;
+    }
+    if noarp.is_some() {
+        // A known neighbour keeps its address, and is not asked again.
+        entry.last_used_ns = now;
+        return Some(entry.mac);
     }
     let stale = entry.state == ArpState::Stale
         || (entry.state == ArpState::Reachable && now >= entry.expires_at);
@@ -1053,8 +1061,9 @@ pub fn entry_count(iface_name: &str) -> usize {
 /// Ref: Linux `arp_send_dst()` in `net/ipv4/arp.c`.
 pub fn send_gratuitous_arp(iface_name: &str, addr: [u8; 4]) {
     let snap = match iface::lookup(iface_name) {
-        Some(s) => s,
-        None => return,
+        // "No arp on this interface."
+        Some(s) if !iface::flags::is_noarp(iface_name) => s,
+        _ => return,
     };
     // A GARP is an ARP request with TPA == SPA (sender answers for itself).
     let _ = crate::tcp_stack::arp_xmit(&snap, |frame| {

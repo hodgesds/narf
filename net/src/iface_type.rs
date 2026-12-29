@@ -65,11 +65,14 @@ fn entry_of<'a>(
     ifaces.as_mut()?.iter_mut().find(|entry| entry.name == name)
 }
 
-/// Say what kind of link the new device `name` is.
+/// Say what kind of link the device `name` is from now on, with the flags that such a
+/// device has from the start.
 pub fn set_dev_type(name: &str, dev_type: DevType) {
     if let Some(entry) = entry_of(&mut IFACES.lock(), name) {
         entry.dev_type = dev_type;
     }
+    flags::setup_as(name, dev_type.flags);
+    flags::retyped(name);
 }
 
 /// `TUNSETLINK`'s change of `dev->type` and `dev->addr_len`: the listeners can
@@ -88,6 +91,7 @@ pub fn change_dev_type(name: &str, arphrd: u16, addr_len: u8) -> Result<(), i32>
         entry.dev_type.arphrd = arphrd;
         entry.dev_type.addr_len = addr_len;
     }
+    flags::retyped(name);
     if let Some(dev) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_POST_TYPE_CHANGE, &dev);
     }
@@ -110,21 +114,15 @@ pub fn dev_change_carrier(name: &str, carrier: bool) -> Result<(), i32> {
         None => return Err(ENODEV),
     };
     let (cookie, hook) = hook.ok_or(EOPNOTSUPP)?;
+    if !netif_device_present(name) {
+        return Err(ENODEV);
+    }
     hook(cookie, carrier)
 }
 
-/// `carrier_store` for the device that sysfs calls `key`: -EINVAL while it is
-/// down.
-pub fn sysfs_change_carrier(key: &str, carrier: bool) -> Result<(), i32> {
-    let dev = snapshot_by_sysfs_key(key).ok_or(ENODEV)?;
-    let hook = entry_of(&mut IFACES.lock(), &dev.name).and_then(|entry| entry.change_carrier);
-    if hook.is_none() {
-        return Err(EOPNOTSUPP);
-    }
-    if !dev.link_up {
-        return Err(EINVAL);
-    }
-    dev_change_carrier(&dev.name, carrier)
+/// `netdev_ops->ndo_change_carrier`: whether the device `name` has it.
+pub(super) fn can_change_carrier(name: &str) -> bool {
+    entry_of(&mut IFACES.lock(), name).is_some_and(|entry| entry.change_carrier.is_some())
 }
 
 /// `dev_set_mac_address_user` on `dev`, which `admin` is for: the address is in
@@ -176,9 +174,19 @@ impl NetIfaceSnapshot {
     /// `dev->broadcast`.
     #[must_use]
     pub fn broadcast_addr(&self) -> Vec<u8> {
+        self.padded(self.broadcast())
+    }
+
+    /// As much of `dev->broadcast` as an Ethernet device has.
+    #[must_use]
+    pub fn broadcast(&self) -> [u8; 6] {
         // Only `ether_setup` sets one.
         let ethernet = self.dev_type.flags & crate::netlink_route::IFF_BROADCAST != 0;
-        self.padded(if ethernet { [0xff; 6] } else { [0; 6] })
+        if ethernet && self.hatype() != crate::raw_sock::ARPHRD_LOOPBACK {
+            [0xff; 6]
+        } else {
+            [0; 6]
+        }
     }
 
     fn padded(&self, addr: [u8; 6]) -> Vec<u8> {

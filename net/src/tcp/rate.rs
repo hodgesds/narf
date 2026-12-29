@@ -456,6 +456,7 @@ mod tests {
                 queue: 0,
                 hash: t.txhash.hash,
                 account,
+                chosen_ns: 0,
             });
             let in_device = t.tx_bind.as_ref().map(|bind| bind.account.charge(1054));
             let before = mib::get(0, Mib::AutoCorking);

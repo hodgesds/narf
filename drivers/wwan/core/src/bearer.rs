@@ -419,6 +419,7 @@ pub fn publish_session_netdev(bearer: usize, session: u8) -> Result<String, Wwan
         };
         (rec.mac, name)
     };
+    let setup = narf_net::iface::DriverSetup::begin();
     let assigned = narf_net::iface::register_with_context(
         &name,
         mac,
@@ -426,6 +427,7 @@ pub fn publish_session_netdev(bearer: usize, session: u8) -> Result<String, Wwan
         mbim_send_ctx,
     );
     narf_net::iface::set_link_metadata(&assigned, false, None, None);
+    drop(setup);
     let mut g = BEARERS.lock();
     if let Some(rec) = g.get_mut(bearer) {
         rec.sessions.push(SessionNet {
