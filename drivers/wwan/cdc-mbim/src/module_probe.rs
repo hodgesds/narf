@@ -85,6 +85,9 @@ const ST_FAILED: u32 = 0xff;
 const CONNECT_POLLS: u32 = 16;
 
 unsafe extern "C" {
+    fn narf_monotonic_ns() -> u64;
+    fn narf_preempt_disable();
+    fn narf_preempt_enable();
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
     fn narf_kmalloc(size: usize, align: usize) -> *mut u8;
     fn narf_kfree(ptr: *mut u8, size: usize, align: usize);
@@ -168,11 +171,35 @@ struct Device {
     ctrl_buf: AtomicUsize,
     rx_buf: AtomicUsize,
     tx_buf: AtomicUsize,
+    /// Where a received datagram gets its Ethernet header.
+    frame_buf: AtomicUsize,
     opened: AtomicBool,
     connected: AtomicBool,
     rx_bytes: AtomicU64,
     tx_bytes: AtomicU64,
     drops: AtomicU64,
+}
+
+/// Take a lock word. Its holder is not preempted: a task that the timer put in
+/// its place on the same CPU would wait for a holder that cannot go on.
+fn lock_word(word: &AtomicBool) {
+    // SAFETY: undone by `unlock_word`.
+    unsafe { narf_preempt_disable() };
+    while word
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        // SAFETY: reads a clock. The kernel answers the holder's TLB flush there
+        // for a waiter with interrupts masked.
+        unsafe { narf_monotonic_ns() };
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_word(word: &AtomicBool) {
+    word.store(false, Ordering::Release);
+    // SAFETY: pairs with `lock_word`.
+    unsafe { narf_preempt_enable() };
 }
 
 impl Device {
@@ -200,6 +227,7 @@ impl Device {
             ctrl_buf: AtomicUsize::new(0),
             rx_buf: AtomicUsize::new(0),
             tx_buf: AtomicUsize::new(0),
+            frame_buf: AtomicUsize::new(0),
             opened: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             rx_bytes: AtomicU64::new(0),
@@ -208,16 +236,10 @@ impl Device {
         }
     }
     fn lock(&self) {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        lock_word(&self.busy);
     }
     fn unlock(&self) {
-        self.busy.store(false, Ordering::Release);
+        unlock_word(&self.busy);
     }
 }
 
@@ -301,13 +323,16 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
     dev.ctrl_buf.store(alloc_buf(CTRL_BUF), Ordering::Release);
     dev.rx_buf.store(alloc_buf(RX_BUF), Ordering::Release);
     dev.tx_buf.store(alloc_buf(TX_BUF), Ordering::Release);
+    dev.frame_buf.store(alloc_buf(TX_BUF), Ordering::Release);
     if dev.ctrl_buf.load(Ordering::Acquire) == 0
         || dev.rx_buf.load(Ordering::Acquire) == 0
         || dev.tx_buf.load(Ordering::Acquire) == 0
+        || dev.frame_buf.load(Ordering::Acquire) == 0
     {
         free_buf(&dev.ctrl_buf, CTRL_BUF);
         free_buf(&dev.rx_buf, RX_BUF);
         free_buf(&dev.tx_buf, TX_BUF);
+        free_buf(&dev.frame_buf, TX_BUF);
         dev.token.store(0, Ordering::Release);
         return ENOMEM;
     }
@@ -342,6 +367,7 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
         free_buf(&dev.ctrl_buf, CTRL_BUF);
         free_buf(&dev.rx_buf, RX_BUF);
         free_buf(&dev.tx_buf, TX_BUF);
+        free_buf(&dev.frame_buf, TX_BUF);
         dev.token.store(0, Ordering::Release);
         return rc;
     }
@@ -690,18 +716,17 @@ fn publish(dev: &Device, slot: usize, cfg: Option<codec::Ipv4Config>) {
     let mut mac = MAC;
     mac[5] = slot as u8;
     let mut ifindex = 0u32;
+    // Registration waits for other tasks that configure interfaces, which no
+    // holder of a spin lock may do. The device is not running yet, so nothing
+    // but its removal, which changes the generation, happens meanwhile.
+    let generation = dev.generation.load(Ordering::Acquire);
+    dev.unlock();
     // SAFETY: mac readable; ifindex writable; tx_c stays mapped
     // until unload withdraws the netif.
     let rc = unsafe {
         narf_usb_netif_register_with_context(token, mac.as_ptr(), tx_c as usize, &mut ifindex)
     };
-    if rc != 0 {
-        fail(dev, ST_RUNNING);
-        log(b"cdc_mbim: netif registration failed\n");
-        return;
-    }
-    dev.ifindex.store(ifindex, Ordering::Release);
-    if let Some(cfg) = cfg {
+    if let (0, Some(cfg)) = (rc, cfg) {
         let gateway = cfg.gateway.unwrap_or([0, 0, 0, 0]);
         // SAFETY: address/gateway readable 4-byte arrays.
         unsafe {
@@ -714,6 +739,16 @@ fn publish(dev: &Device, slot: usize, cfg: Option<codec::Ipv4Config>) {
             );
         }
     }
+    dev.lock();
+    if dev.generation.load(Ordering::Acquire) != generation {
+        return;
+    }
+    if rc != 0 {
+        fail(dev, ST_RUNNING);
+        log(b"cdc_mbim: netif registration failed\n");
+        return;
+    }
+    dev.ifindex.store(ifindex, Ordering::Release);
     dev.stage.store(ST_RUNNING, Ordering::Release);
     log_num(
         b"cdc_mbim: module driver bound ifindex ",
@@ -786,6 +821,13 @@ fn on_rx(dev: &Device, slot: usize) {
         if count == 0 {
             dev.drops.fetch_add(1, Ordering::Relaxed);
         }
+        // Deliver with the slot lock dropped: the stack may answer a
+        // datagram at once, and `tx_c` takes the same lock. The RX and
+        // frame buffers stay ours meanwhile: no request has the first,
+        // only this function uses the second, and only its end posts the
+        // next request.
+        let generation = dev.generation.load(Ordering::Acquire);
+        dev.unlock();
         for &(session, off, len) in datagrams.iter().take(count) {
             if u32::from(session) != SESSION || len == 0 || len + 14 > TX_BUF {
                 dev.drops.fetch_add(1, Ordering::Relaxed);
@@ -799,11 +841,8 @@ fn on_rx(dev: &Device, slot: usize) {
                     continue;
                 }
             };
-            // Synthesize the Ethernet header in tx_buf (TX idle here:
-            // the device lock serialises tx_c against this callback,
-            // and a posted TX URB's payload was already copied by the
-            // kernel at submit).
-            let Some(frame) = buf_slice(&dev.tx_buf, TX_BUF) else {
+            // Synthesize the Ethernet header.
+            let Some(frame) = buf_slice(&dev.frame_buf, TX_BUF) else {
                 continue;
             };
             let mut mac = MAC;
@@ -826,6 +865,11 @@ fn on_rx(dev: &Device, slot: usize) {
             if rc == 0 {
                 dev.rx_bytes.fetch_add(len as u64, Ordering::Relaxed);
             }
+        }
+        dev.lock();
+        // The lock was free meanwhile: the module may have been stopped.
+        if dev.generation.load(Ordering::Acquire) != generation {
+            return;
         }
     }
     if dev.stage.load(Ordering::Acquire) == ST_RUNNING {
@@ -1089,6 +1133,7 @@ pub fn exit() {
         free_buf(&dev.ctrl_buf, CTRL_BUF);
         free_buf(&dev.rx_buf, RX_BUF);
         free_buf(&dev.tx_buf, TX_BUF);
+        free_buf(&dev.frame_buf, TX_BUF);
         dev.token.store(0, Ordering::Release);
     }
 }

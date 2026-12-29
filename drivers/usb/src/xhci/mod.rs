@@ -630,8 +630,8 @@ pub struct Xhci {
     /// don't burn `MaxSlots+1` empty slots up-front.
     devices: IrqSafeSpinLock<alloc::vec::Vec<Option<Device>>>,
     slots: IrqSafeSpinLock<bulk_owner::Slots>,
-    /// A controller reset holds `slots` for its whole length
-    /// (`lock_slots`).
+    /// A controller reset has closed `slots` (`lock_slots`). Set and
+    /// read with `slots` locked.
     slots_resetting: core::sync::atomic::AtomicBool,
     command_completions: IrqSafeSpinLock<completion::Commands>,
     /// Demuxed event queues populated by `xhci_isr` (and by
@@ -1191,21 +1191,16 @@ impl Xhci {
     /// after MSI-X enable), but a transient hardware fault on real
     /// silicon could still trip HCE — recover instead of giving up.
     fn soft_recover(&self) -> Result<(), XhciError> {
-        // Hold the reservation lock through this synchronous reset so an
-        // Address Device attempt cannot publish ownership concurrently.
-        // Entry paths use `lock_slots`: a boot-context sleep pump may poll a
-        // peer USB task here, and that peer must fail rather than spin
-        // recursively.
         let slots = self.lock_slots()?;
         if slots.any_reserved() || self.command_completions.lock().active() {
             return Err(XhciError::NotReady);
         }
-        // Keep the reservation held across both halves of the dance:
-        // `slots` stays in scope (as `_reservation`) until the
-        // restart completes, so no Address Device attempt or command
-        // submission can publish against the half-reset controller.
-        let _reservation = slots;
-        let _resetting = SlotsResetting::begin(&self.slots_resetting);
+        // Closes the slot table until the restart completes, so no
+        // Address Device attempt or command submission can publish
+        // against the half-reset controller. The table is not locked
+        // meanwhile: a reset takes up to seconds, and runs the sleep
+        // pumps, which may poll a USB task on this very CPU.
+        let _resetting = SlotsResetting::begin(slots, &self.slots_resetting);
         self.stop_and_reset_hardware()?;
         self.reprogram_and_restart()
     }
@@ -1213,9 +1208,7 @@ impl Xhci {
     /// The slot table, for one short step (Linux takes `xhci->lock` for
     /// it). Another CPU that holds it for such a step is waited for:
     /// failing there would leave the caller's slot or endpoint claimed for
-    /// good. Only a controller reset holds it long, and it runs the sleep
-    /// pumps, which may poll a USB task on this very CPU: that one, and
-    /// everybody else until the reset is over, gets `NotReady`.
+    /// good. During a controller reset everybody gets `NotReady`.
     fn lock_slots(
         &self,
     ) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, bulk_owner::Slots>, XhciError> {
@@ -1462,9 +1455,10 @@ impl Xhci {
     /// Full controller recovery with live devices — the path
     /// `soft_recover` refuses (it bails when any slot is reserved).
     ///
-    /// Sequence, under the slot reservation (held throughout, so
-    /// command submission and Address Device fail `NotReady`
-    /// instead of publishing against a dying controller):
+    /// Sequence, with the slot table closed throughout
+    /// ([`SlotsResetting`]), so command submission and Address
+    /// Device fail `NotReady` instead of publishing against a dying
+    /// controller:
     ///   1. Invalidate every slot generation — in-flight operations
     ///      fail their next generation check rather than completing
     ///      against wiped state.
@@ -1492,8 +1486,8 @@ impl Xhci {
     /// retry the whole sequence.
     pub fn recover_controller(&self) -> Result<u64, XhciError> {
         let mut slots = self.lock_slots()?;
-        let _resetting = SlotsResetting::begin(&self.slots_resetting);
         slots.invalidate_all();
+        let _resetting = SlotsResetting::begin(slots, &self.slots_resetting);
 
         self.stop_and_reset_hardware()?;
 
@@ -1531,10 +1525,8 @@ impl Xhci {
 
         self.command_completions.lock().clear();
         self.cmd_last_completion.store(0, Ordering::Release);
-        slots.reset();
-        // `slots` stays in scope until the restart completes, so the
-        // reservation is held across `reprogram_and_restart` as the
-        // fn-level contract states.
+        // Still closed to everyone else, until the restart completes.
+        self.slots.lock().reset();
         self.reprogram_and_restart()?;
 
         self.stuck_ports.forget();
@@ -4040,13 +4032,13 @@ impl Xhci {
             device_dma_barrier();
             entry.take()
         };
-        // Release all of the slot's DMA while the reservation is
-        // held, so no new Address Device can observe the slot as
-        // simultaneously reclaimed and still DMA-backed.
-        drop(device);
         self.purge_slot_events(slot_id);
-        slots.reclaim(slot_id).map_err(bulk_error)?;
-        Ok(())
+        let reclaimed = slots.reclaim(slot_id).map_err(bulk_error);
+        drop(slots);
+        // Only this value still names the slot's DMA pages, now that its
+        // DCBAA entry is zero, so they are given back with nothing locked.
+        drop(device);
+        reclaimed
     }
 
     /// Canonical enqueue cursor for an endpoint ring: a cursor on
@@ -8223,11 +8215,17 @@ impl cmd_abort::Bus for CommandRingAbort<'_> {
 }
 
 /// [`Xhci::slots_resetting`] for the length of a controller reset, on every
-/// way out of it. Declared after the slot-table guard, so it ends first.
+/// way out of it.
 struct SlotsResetting<'a>(&'a core::sync::atomic::AtomicBool);
 impl<'a> SlotsResetting<'a> {
-    fn begin(flag: &'a core::sync::atomic::AtomicBool) -> Self {
+    /// Close the slot table and unlock it. Whoever has it locked before this is
+    /// through with it, and nobody is let in after.
+    fn begin<T>(
+        slots: narf_lib::sync::IrqSafeSpinLockGuard<'_, T>,
+        flag: &'a core::sync::atomic::AtomicBool,
+    ) -> Self {
         flag.store(true, Ordering::Release);
+        drop(slots);
         Self(flag)
     }
 }
@@ -8237,23 +8235,13 @@ impl Drop for SlotsResetting<'_> {
     }
 }
 
-/// Take `lock`, waiting for a holder on another CPU; `None` while a
-/// [`SlotsResetting`] is held along with it.
+/// Take `lock`; `None` between the two ends of a [`SlotsResetting`].
 fn lock_unless_resetting<'a, T>(
     lock: &'a IrqSafeSpinLock<T>,
     resetting: &core::sync::atomic::AtomicBool,
 ) -> Option<narf_lib::sync::IrqSafeSpinLockGuard<'a, T>> {
-    loop {
-        if let Some(guard) = lock.try_lock() {
-            return Some(guard);
-        }
-        if resetting.load(Ordering::Acquire) {
-            return None;
-        }
-        // `try_lock` answers nobody by itself.
-        narf_lib::sync::service_masked_spin();
-        core::hint::spin_loop();
-    }
+    let guard = lock.lock();
+    (!resetting.load(Ordering::Acquire)).then_some(guard)
 }
 
 struct AddressAttempt<'a> {

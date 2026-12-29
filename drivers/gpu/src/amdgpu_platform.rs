@@ -994,7 +994,8 @@ fn prepare_boxed() -> Result<alloc::boxed::Box<(Loader, Arc<Pool>)>, Error> {
             crate::amdgpu_phoenix_handoff::gate(family, enabled),
         )?;
     }
-    let boot_range = if let Some(boot) = *BOOT_FB.lock() {
+    let boot_fb = *BOOT_FB.lock();
+    let boot_range = if let Some(boot) = boot_fb {
         let size = (boot.pitch as u64)
             .checked_mul(boot.height as u64)
             .filter(|n| *n != 0)

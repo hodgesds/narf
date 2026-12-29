@@ -2988,7 +2988,9 @@ fn smoke_aer_isr_aggregates_counters() -> TestResult {
     // QEMU, but we CAN assert that the ISR walks without panicking and
     // that the counters are monotonic (i.e. the W1C write doesn't
     // corrupt them).
-    use crate::pcie_aer::{aer_isr, AER_CORRECTABLE_COUNT, AER_FATAL_COUNT, AER_NONFATAL_COUNT};
+    use crate::pcie_aer::{
+        service_root_ports, AER_CORRECTABLE_COUNT, AER_FATAL_COUNT, AER_NONFATAL_COUNT,
+    };
     use core::sync::atomic::Ordering;
 
     // Establish the live registry here instead of depending on whichever bus
@@ -3014,7 +3016,7 @@ fn smoke_aer_isr_aggregates_counters() -> TestResult {
     let c0 = AER_CORRECTABLE_COUNT.load(Ordering::Relaxed);
     let n0 = AER_NONFATAL_COUNT.load(Ordering::Relaxed);
     let f0 = AER_FATAL_COUNT.load(Ordering::Relaxed);
-    aer_isr();
+    service_root_ports();
     let c1 = AER_CORRECTABLE_COUNT.load(Ordering::Relaxed);
     let n1 = AER_NONFATAL_COUNT.load(Ordering::Relaxed);
     let f1 = AER_FATAL_COUNT.load(Ordering::Relaxed);

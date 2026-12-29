@@ -141,6 +141,7 @@ impl LinkSample {
 pub struct IfName(IrqSafeSpinLock<Option<&'static str>>);
 
 impl Default for IfName {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -148,6 +149,7 @@ impl Default for IfName {
 
 impl IfName {
     /// An empty slot (pre-probe).
+    #[track_caller]
     pub const fn new() -> Self {
         Self(IrqSafeSpinLock::new(None))
     }

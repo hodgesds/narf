@@ -168,7 +168,8 @@ impl<T: Send + 'static, const N: usize> crate::transport::RingTransport<T> for M
                             (*slot.val.get()).write(payload);
                         }
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
-                        if let Some(w) = self.consumer_waker.lock().take() {
+                        let w = self.consumer_waker.lock().take();
+                        if let Some(w) = w {
                             w.wake();
                         }
                         return Ok(());
@@ -209,7 +210,8 @@ impl<T: Send + 'static, const N: usize> crate::transport::RingTransport<T> for M
         self.head.0.store(pos.wrapping_add(1), Ordering::Relaxed);
         slot.seq
             .store(pos.wrapping_add(N as u64), Ordering::Release);
-        if let Some(w) = self.producer_waker.lock().take() {
+        let w = self.producer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
         Some(msg)
@@ -289,7 +291,8 @@ impl<T: Send + 'static, const N: usize> Clone for MpscRingProducer<T, N> {
 impl<T: Send + 'static, const N: usize> Drop for MpscRingProducer<T, N> {
     fn drop(&mut self) {
         if self.ring.producers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let Some(w) = self.ring.consumer_waker.lock().take() {
+            let w = self.ring.consumer_waker.lock().take();
+            if let Some(w) = w {
                 w.wake();
             }
         }
@@ -329,7 +332,8 @@ impl<T: Send + 'static, const N: usize> MpscRingProducer<T, N> {
                         // on `seq` — makes payload visible before
                         // the consumer observes the new sequence.
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
-                        if let Some(w) = self.ring.consumer_waker.lock().take() {
+                        let w = self.ring.consumer_waker.lock().take();
+                        if let Some(w) = w {
                             w.wake();
                         }
                         return Ok(());
@@ -442,7 +446,8 @@ impl<T: Send + 'static, const N: usize> MpscRingConsumer<T, N> {
             // `seq` for the same slot once wrap arrives at it again.
             slot.seq
                 .store(pos.wrapping_add(N as u64), Ordering::Release);
-            if let Some(w) = self.ring.producer_waker.lock().take() {
+            let w = self.ring.producer_waker.lock().take();
+            if let Some(w) = w {
                 w.wake();
             }
             Ok(Some(msg))
@@ -469,7 +474,8 @@ impl<T: Send + 'static, const N: usize> MpscRingConsumer<T, N> {
 impl<T: Send + 'static, const N: usize> Drop for MpscRingConsumer<T, N> {
     fn drop(&mut self) {
         self.ring.consumer_gone.store(true, Ordering::Release);
-        if let Some(w) = self.ring.producer_waker.lock().take() {
+        let w = self.ring.producer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     }

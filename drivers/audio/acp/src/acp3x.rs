@@ -308,7 +308,8 @@ impl Drop for Controller {
         }
         self.route.take();
         let stopped = Self::reset(self.mmio);
-        if let Some(ring) = self.capture.lock().ring.take() {
+        let ring = self.capture.lock().ring.take();
+        if let Some(ring) = ring {
             if !stopped {
                 core::mem::forget(ring);
             }

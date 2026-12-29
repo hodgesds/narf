@@ -27,15 +27,13 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_aml::acpi_scan::{ACPI_BUTTON_HID_POWERF, ACPI_BUTTON_HID_SLEEPF};
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::notifier::NotifierChain;
 
 use crate::button_pm;
 use crate::ec::{subscribe_platform_event, PlatformEvent};
@@ -47,11 +45,9 @@ pub enum Button {
     Sleep,
 }
 
-type Subscriber = Box<dyn Fn(Button) + Send + Sync + 'static>;
-
-static POWER_SUBS: IrqSafeSpinLock<Vec<Subscriber>> = IrqSafeSpinLock::new(Vec::new());
-static SLEEP_SUBS: IrqSafeSpinLock<Vec<Subscriber>> = IrqSafeSpinLock::new(Vec::new());
-static ANY_SUBS: IrqSafeSpinLock<Vec<Subscriber>> = IrqSafeSpinLock::new(Vec::new());
+static POWER_SUBS: NotifierChain<Button> = NotifierChain::new();
+static SLEEP_SUBS: NotifierChain<Button> = NotifierChain::new();
+static ANY_SUBS: NotifierChain<Button> = NotifierChain::new();
 
 static POWER_PRESSES: AtomicU64 = AtomicU64::new(0);
 static SLEEP_PRESSES: AtomicU64 = AtomicU64::new(0);
@@ -59,17 +55,17 @@ static SUBSCRIBED_TO_EC: AtomicBool = AtomicBool::new(false);
 
 /// Install a callback for power-button presses.
 pub fn subscribe_power<F: Fn(Button) + Send + Sync + 'static>(cb: F) {
-    POWER_SUBS.lock().push(Box::new(cb));
+    POWER_SUBS.register(move |button| cb(*button));
 }
 
 /// Install a callback for sleep-button presses.
 pub fn subscribe_sleep<F: Fn(Button) + Send + Sync + 'static>(cb: F) {
-    SLEEP_SUBS.lock().push(Box::new(cb));
+    SLEEP_SUBS.register(move |button| cb(*button));
 }
 
 /// Install a callback that fires for either button.
 pub fn subscribe_any<F: Fn(Button) + Send + Sync + 'static>(cb: F) {
-    ANY_SUBS.lock().push(Box::new(cb));
+    ANY_SUBS.register(move |button| cb(*button));
 }
 
 /// Total power-button presses observed since boot.
@@ -87,16 +83,10 @@ fn dispatch(button: Button) {
         Button::Power => POWER_PRESSES.fetch_add(1, Ordering::Release),
         Button::Sleep => SLEEP_PRESSES.fetch_add(1, Ordering::Release),
     };
-    let any = ANY_SUBS.lock();
-    for s in any.iter() {
-        s(button);
-    }
-    let specific = match button {
-        Button::Power => POWER_SUBS.lock(),
-        Button::Sleep => SLEEP_SUBS.lock(),
-    };
-    for s in specific.iter() {
-        s(button);
+    ANY_SUBS.call(&button);
+    match button {
+        Button::Power => POWER_SUBS.call(&button),
+        Button::Sleep => SLEEP_SUBS.call(&button),
     }
 }
 
@@ -180,9 +170,9 @@ pub fn __test_inject(button: Button) {
 /// Test helper: drain registries.
 #[doc(hidden)]
 pub fn __test_reset() {
-    POWER_SUBS.lock().clear();
-    SLEEP_SUBS.lock().clear();
-    ANY_SUBS.lock().clear();
+    POWER_SUBS.clear();
+    SLEEP_SUBS.clear();
+    ANY_SUBS.clear();
     POWER_PRESSES.store(0, Ordering::Release);
     SLEEP_PRESSES.store(0, Ordering::Release);
     SUBSCRIBED_TO_EC.store(false, Ordering::Release);

@@ -8,8 +8,9 @@
 //! (`drivers/pci/pcie/portdrv_pci.c`), which allocates the port's
 //! MSI vector(s) and registers the AER (`drivers/pci/pcie/aer.c`)
 //! and native hot-plug (`drivers/pci/hotplug/pciehp_core.c`)
-//! services on them. NARF had both ISRs — [`crate::pcie_aer::aer_isr`]
-//! and [`crate::hotplug::hotplug_isr`] — but nothing ever wired a
+//! services on them. NARF had both services —
+//! [`crate::pcie_aer::service_root_ports`] and
+//! [`crate::hotplug::hotplug_isr`] — but nothing ever wired a
 //! vector to them, enabled root-error reporting, or set the Slot
 //! Control interrupt enables, so on the Alder Lake census machine
 //! (root ports `8086:464d`/`51b0`/`51b1`, TB4 root ports
@@ -45,7 +46,7 @@
 //! capability get `configure_dpc` (Fatal-only trigger, Linux
 //! `dpc_enable` default) and `dpc_isr` service on the shared
 //! vector (the DPC Capability Interrupt Message Number defaults
-//! to vector 0). Recovery routing (#1845): the ISR drives
+//! to vector 0). Recovery routing (#1845): the service drives
 //! `do_recovery` over the source function with `reset_link` as
 //! the reset arm, and clears TRIGGERED even when no driver
 //! registered a callback, so a contained link comes back instead
@@ -55,8 +56,11 @@
 //! PME: root ports and Root Complex Event Collectors, if the
 //! firmware left it to the system ([`crate::pcie_pme`]).
 //!
-//! A task does the hot-plug work. On an INTx line the interrupt
-//! handler takes the events out of Slot Status first, as the
+//! The interrupt takes the errors off the ports, which name one requester at a
+//! time, and queues work. All three services call drivers,
+//! reset their devices or wait for a link, which no interrupt
+//! handler may; Linux threads them too. On an INTx line the handler
+//! takes the events out of Slot Status and DPC Status as well, as the
 //! line is asserted until they are gone.
 
 extern crate alloc;
@@ -65,6 +69,7 @@ use alloc::vec::Vec;
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::dispatch::{IrqStatus, SyncHandler};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{work_future, WorkFn, WorkFuture, WorkRef, WorkStruct};
 
 use crate::device::{BusDevice, BusKind};
 use crate::driver_match::{MatchKind, PciMatch, ProbeError};
@@ -174,10 +179,11 @@ pub struct WiredPort {
     /// setup only.
     pub vector: Option<u8>,
     pub services: PortServices,
-    /// AER cap offset when the AER service is wired.
+    /// AER cap offset when the AER service is wired, so that the interrupt
+    /// can take the port's errors off it.
     pub aer: Option<u16>,
     /// ECAM config base + DPC cap offset when the DPC service is
-    /// wired, so `port_isr` can service `dpc_isr` per port.
+    /// wired, so `service_ports` can service `dpc_isr` per port.
     pub dpc: Option<(u64, u16)>,
     /// ECAM config base + PCIe cap offset + slot caps for
     /// the slot check after a sleep (#1847); `None` without
@@ -199,7 +205,7 @@ pub fn wired_ports() -> Vec<WiredPort> {
     WIRED.lock().iter().cloned().collect()
 }
 
-/// DPC recovery outcomes driven from `port_isr` (#1845), by result.
+/// DPC recovery outcomes driven from `service_ports` (#1845), by result.
 pub static DPC_RECOVERY_RECOVERED_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 pub static DPC_RECOVERY_NO_DRIVER_COUNT: core::sync::atomic::AtomicU64 =
@@ -311,20 +317,60 @@ fn drive_dpc_recovery(
     }
 }
 
-/// Held by the hot-plug worker for a pass and by the AER worker for a
-/// recovery. Both call drivers, to probe and remove them and to reset their
-/// device, and run on any two CPUs. Linux: `pci_lock_rescan_remove`, and the
-/// `device_lock` that `report_error_detected` takes.
+/// Held by [`service_ports`] for a pass, which calls drivers, to probe and
+/// remove them and to reset their device. A pass may run on any CPU, and
+/// another interrupt may ask for the next one meanwhile. Linux:
+/// `pci_lock_rescan_remove`, and the `device_lock` that
+/// `report_error_detected` takes.
 pub(crate) static PORT_SERVICE_WORK: narf_lib::mutex::Mutex<()> = narf_lib::mutex::Mutex::new(());
 
-static HOTPLUG_WORKER_RUNNING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-static HOTPLUG_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The threaded half of [`port_isr`]. Linux requests all three services'
+/// interrupts with a thread (`aer_isr`, `pciehp_ist`, `dpc_handler`).
+static PORT_WORK: WorkStruct = WorkStruct::new(WorkFn::Async(port_work));
 
-/// The handler of a port's messages.
+/// Passes over the ports made by [`service_ports`].
+static PORT_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The handler of the messages of every wired port. Nothing has to be cleared
+/// here for a message to end: what happened stays latched in the ports until
+/// the work reads it. Errors are taken off the ports, since a port names the
+/// requester of one only (Linux `aer_irq`).
 fn port_isr(_cookie: u64) -> IrqStatus {
-    crate::pcie_aer::aer_isr();
-    start_hotplug_worker();
+    for port in WIRED.lock().iter() {
+        if let Some(aer) = port.aer {
+            crate::pcie_aer_source::latch(&port.device, aer);
+        }
+    }
+    queue_port_work();
+    IrqStatus::Handled
+}
+
+/// Have the ports looked at. The work may be pending already; it then sees
+/// this event too, since it is no longer pending once it begins to look.
+fn queue_port_work() {
+    // SAFETY: the work is a static.
+    unsafe {
+        narf_scheduler::workqueue::queue_work(
+            narf_scheduler::workqueue::system_long_wq(),
+            &PORT_WORK,
+        )
+    };
+}
+
+fn port_work(_: WorkRef) -> WorkFuture {
+    work_future(async {
+        let _work = PORT_SERVICE_WORK.lock().await;
+        service_ports();
+    })
+}
+
+/// Look at every port for errors, slot changes and contained links, and deal
+/// with them: drivers are called to stop, their device is reset and the link
+/// is trained again, which takes milliseconds to seconds. Not for an interrupt
+/// handler. The caller holds [`PORT_SERVICE_WORK`].
+fn service_ports() {
+    crate::pcie_aer::service_root_ports();
+    crate::hotplug::hotplug_isr();
     // DPC service (#1845): the shared vector carries every wired
     // port, so poll each DPC-armed port; `dpc_isr` returns None
     // (and touches nothing beyond the status read) when its port
@@ -332,46 +378,15 @@ fn port_isr(_cookie: u64) -> IrqStatus {
     // callbacks must not run under the WIRED lock.
     let ports = WIRED.lock().clone();
     for port in &ports {
-        service_dpc(port);
-    }
-    IrqStatus::Handled
-}
-
-fn start_hotplug_worker() {
-    // Threaded hot-plug dispatch (#1847, Linux pciehp
-    // threads it): coalesce pending events into one
-    // worker; the ISR only latches.
-    // SeqCst on both flags here and in the worker: either this sees the worker
-    // gone, or the worker sees the event before it goes.
-    HOTPLUG_PENDING.store(true, core::sync::atomic::Ordering::SeqCst);
-    if !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::SeqCst) {
-        narf_scheduler::spawn(async move {
-            loop {
-                if !HOTPLUG_PENDING.swap(false, core::sync::atomic::Ordering::SeqCst) {
-                    HOTPLUG_WORKER_RUNNING.store(false, core::sync::atomic::Ordering::SeqCst);
-                    // Re-check after clearing running flag.
-                    if HOTPLUG_PENDING.load(core::sync::atomic::Ordering::SeqCst)
-                        && !HOTPLUG_WORKER_RUNNING.swap(true, core::sync::atomic::Ordering::SeqCst)
-                    {
-                        continue;
-                    }
-                    break;
-                }
-                let _work = PORT_SERVICE_WORK.lock().await;
-                crate::hotplug::hotplug_isr();
+        if let Some((cfg_phys, dpc_off)) = port.dpc {
+            // SAFETY: cfg_phys/dpc_off captured at probe from the
+            // enumerated ECAM window and the validated cap walk.
+            if let Some(event) = unsafe { crate::pcie_dpc::dpc_isr(cfg_phys, dpc_off) } {
+                drive_dpc_recovery(port, cfg_phys, dpc_off, event);
             }
-        });
-    }
-}
-
-fn service_dpc(port: &WiredPort) {
-    if let Some((cfg_phys, dpc_off)) = port.dpc {
-        // SAFETY: cfg_phys/dpc_off captured at probe from the
-        // enumerated ECAM window and the validated cap walk.
-        if let Some(event) = unsafe { crate::pcie_dpc::dpc_isr(cfg_phys, dpc_off) } {
-            drive_dpc_recovery(port, cfg_phys, dpc_off, event);
         }
     }
+    PORT_PASSES.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
 /// The test of `aer_irq`: whether Root Error Status holds an error message.
@@ -392,8 +407,8 @@ const fn dpc_raised(status: u16) -> bool {
 
 /// The handler of a port on an INTx line. Other functions may share the line,
 /// and it stays asserted until its cause is gone. So each source of this port
-/// is looked at and cleared here (`aer_irq`, `pciehp_isr`, `dpc_irq`). PME has
-/// a handler of its own.
+/// is looked at and cleared here (`aer_irq`, `pciehp_isr`, `dpc_irq`), and the
+/// work does the rest. PME has a handler of its own.
 fn port_intx(cookie: u64) -> IrqStatus {
     use crate::pci_cfg as cfg;
     let port = WIRED
@@ -408,20 +423,23 @@ fn port_intx(cookie: u64) -> IrqStatus {
     if let Some(pos) = port.aer {
         let reg = u64::from(pos) + crate::pcie_aer::regs::ROOT_ERROR_STATUS as u64;
         if cfg::read32(&port.device, reg).is_some_and(aer_raised) {
-            crate::pcie_aer::aer_isr();
+            crate::pcie_aer_source::latch(&port.device, pos);
             status = IrqStatus::Handled;
         }
     }
     if port.slot.is_some() && crate::hotplug::take_slot_events(&port.device) {
-        start_hotplug_worker();
         status = IrqStatus::Handled;
     }
     if let Some((_, pos)) = port.dpc {
-        let reg = pos + crate::pcie_dpc::regs::STATUS;
-        if cfg::read16(&port.device, reg.into()).is_some_and(dpc_raised) {
-            service_dpc(&port);
+        let reg = u64::from(pos + crate::pcie_dpc::regs::STATUS);
+        if cfg::read16(&port.device, reg).is_some_and(dpc_raised) {
+            // The trigger stays, for the work to find the port by.
+            cfg::write16(&port.device, reg, crate::pcie_dpc::sts::INTERRUPT);
             status = IrqStatus::Handled;
         }
+    }
+    if status == IrqStatus::Handled {
+        queue_port_work();
     }
     status
 }
@@ -779,7 +797,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
                     crate::pci_link::LINK_RETRAIN_COUNT
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     // ECAM is not identity-mapped; resolve the
-                    // mapped window as aer_isr does.
+                    // mapped window as `service_root_ports` does.
                     let cfg_va = crate::ecam::va_for(narf_memory::PhysAddr::new(cfg_phys))
                         .unwrap_or(cfg_phys);
                     // SAFETY: cfg_va is the mapped ECAM window for
@@ -1317,4 +1335,34 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/pcie_port", smoke_pcie_port_interrupt_sources);
+
+    /// A port's interrupt leaves errors, slots and contained links to a worker:
+    /// recovery calls drivers and waits for links. A contained link used to be
+    /// recovered in the interrupt itself, and so was an error with the queue
+    /// full.
+    fn smoke_pcie_port_interrupt_only_queues() -> TestResult {
+        use super::{port_isr, PORT_PASSES, PORT_SERVICE_WORK};
+        use core::sync::atomic::Ordering;
+        // No pass can run meanwhile, on this CPU or another.
+        let Some(hold) = PORT_SERVICE_WORK.try_lock() else {
+            return TestResult::Skip("a pass is running");
+        };
+        let before = PORT_PASSES.load(Ordering::Acquire);
+        let _ = port_isr(0);
+        let in_interrupt = PORT_PASSES.load(Ordering::Acquire) != before;
+        drop(hold);
+        let end = narf_time::monotonic_ns() + 1_000_000_000;
+        while PORT_PASSES.load(Ordering::Acquire) == before && narf_time::monotonic_ns() < end {
+            let _ = narf_scheduler::poll_one_round();
+            core::hint::spin_loop();
+        }
+        if in_interrupt {
+            return TestResult::Fail("the interrupt handler serviced the ports itself");
+        }
+        if PORT_PASSES.load(Ordering::Acquire) == before {
+            return TestResult::Fail("nobody serviced the ports after the interrupt");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pcie_port", smoke_pcie_port_interrupt_only_queues);
 }

@@ -58,10 +58,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::{MtdError, MtdInfo, MtdType, MTD_WRITEABLE};
 
@@ -405,65 +405,16 @@ pub(crate) fn check_pattern(buf: &[u8], patt: u8) -> bool {
     buf.iter().all(|&b| b == patt)
 }
 
-// ── Locking ─────────────────────────────────────────────────────────
-
-/// Spin lock around one device's state (Linux's `device_mutex`,
-/// `volumes_lock`, `wl_lock`, `move_mutex`, `buf_mutex`, ... folded
-/// into one), taken with interrupts left on since erases and
-/// wear-leveling moves take milliseconds.
-struct DevLock {
-    busy: AtomicBool,
-    state: UnsafeCell<Ubi>,
-}
-
-// SAFETY: `state` is only reached through `DevGuard`, which `busy`
-// makes exclusive, and `Ubi` is `Send`.
-unsafe impl Sync for DevLock {}
-
-struct DevGuard<'a>(&'a DevLock);
-
-impl DevLock {
-    fn lock(&self) -> DevGuard<'_> {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        DevGuard(self)
-    }
-}
-
-impl core::ops::Deref for DevGuard<'_> {
-    type Target = Ubi;
-    fn deref(&self) -> &Ubi {
-        // SAFETY: the guard holds `busy`, so no `&mut` exists.
-        unsafe { &*self.0.state.get() }
-    }
-}
-
-impl core::ops::DerefMut for DevGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Ubi {
-        // SAFETY: the guard holds `busy`, so this is the only
-        // reference to `state` while it lives.
-        unsafe { &mut *self.0.state.get() }
-    }
-}
-
-impl Drop for DevGuard<'_> {
-    fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
-    }
-}
-
 // ── The device handle and registry ──────────────────────────────────
 
 /// An attached UBI device (`ubiN`).
 pub struct UbiDevice {
     ubi_num: u32,
     mtd: Arc<MtdInfo>,
-    lock: DevLock,
+    /// The device's state (Linux's `device_mutex`, `volumes_lock`, `wl_lock`,
+    /// `move_mutex`, `buf_mutex`, ... folded into one). Erases and
+    /// wear-leveling moves take milliseconds.
+    lock: DeviceLock<Ubi>,
     /// Open volume descriptors (`ubi->ref_count` beyond the
     /// device's own reference).
     open: IrqSafeSpinLock<u32>,
@@ -876,10 +827,7 @@ pub fn attach_mtd_dev(
     let dev = Arc::new(UbiDevice {
         ubi_num: num,
         mtd: mtd.clone(),
-        lock: DevLock {
-            busy: AtomicBool::new(false),
-            state: UnsafeCell::new(ubi),
-        },
+        lock: DeviceLock::new(ubi),
         open: IrqSafeSpinLock::new(0),
         gone: AtomicBool::new(false),
     });

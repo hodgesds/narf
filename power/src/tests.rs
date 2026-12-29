@@ -3439,7 +3439,8 @@ fn smoke_pci_config_save_restore_round_trip_via_ops() -> TestResult {
         fn resume(&self) -> Result<(), DevicePmError> {
             self.resumes.fetch_add(1, Ordering::SeqCst);
             // Re-apply the saved cfg.
-            if let Some(snap) = *self.saved.lock() {
+            let snap = *self.saved.lock();
+            if let Some(snap) = snap {
                 *self.live.lock() = snap;
             }
             Ok(())

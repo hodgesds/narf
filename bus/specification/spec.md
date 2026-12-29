@@ -620,12 +620,18 @@ As implemented today, hot-plug events flow as `HotplugEvent` via
 `probe_all` on attach and routes detach to the bound driver's
 remove hook (§9.6). The bridge-ISR event source is
 `pcie_port` (Linux `pcieport`): a class-06:04 match that wires
-the interrupt of a root/downstream port to `pcie_aer::aer_isr`
-+ `hotplug::hotplug_isr`, enables AER root-error reporting on
-root ports and Slot Control `HPIE|PDC` on hot-plug-capable
-slots. The hot-plug and AER workers run on any CPU and hold
-`PORT_SERVICE_WORK` while they call drivers, so a driver is never
-probed or removed in the middle of a recovery that they drive.
+the interrupt of a root/downstream port to
+`pcie_aer::service_root_ports`, `hotplug::hotplug_isr` and the DPC
+service, enables AER root-error reporting on root ports and Slot
+Control `HPIE|PDC` on hot-plug-capable slots. The interrupt handler
+notes and clears what the AER root ports received
+(`pcie_aer_source::latch`, Linux `aer_irq`), since a port names the
+requester of its first error only, and queues one work item. The
+work runs on any CPU and holds `PORT_SERVICE_WORK` while it calls
+drivers, so a driver is never probed or removed in the middle of a
+recovery. When a port had several errors at once, the functions
+below it with an error on record are all recovered (Linux
+`find_source_device`).
 For a system sleep, `pcie_port::suspend_services(addr)` turns the AER and DPC
 interrupts off, and the PME one unless it may wake the system, and notes the serial number of the card in a hot-plug slot,
 `resume_noirq_services(addr)` drops the slot events of the resume and returns
@@ -638,8 +644,9 @@ the MSI-X entries that its services name (`pcie_message_numbers`), else INTx.
 the bus the function that routes a port's pin and installs the handler, which
 `narf_power::pci_intx::serve_ports` sets before the ports are probed. The handler
 of a shared line looks at the sources of its own port, clears each one that is
-raised and answers `IrqStatus::None` if none was. It takes the slot events out of
-Slot Status for the hot-plug worker. A port that gets no interrupt has no
+raised, queues the same work and answers `IrqStatus::None` if none was. It takes
+the slot events out of Slot Status and keeps them for the work, and clears the
+interrupt of DPC but not its trigger. A port that gets no interrupt has no
 services and keeps its link setup.
 
 `pcie_pme` is the native PME service (Linux v7.4 `drivers/pci/pcie/pme.c`) of a

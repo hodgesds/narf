@@ -13,8 +13,8 @@
 //! up to the parent device, evaluate its `_CRS` to find the
 //! `I2cSerialBus` resource (carries the parent bus path + slave
 //! address), look up the bus in our registry, and issue the I2C
-//! transaction via `block_on` (sync→async bridge, since
-//! `I2cBus::transfer` is async).
+//! transaction via `block_on_any` (`I2cBus::transfer` is async, and
+//! an AML method may be evaluated by a task or outside one).
 //!
 //! Caching: OpRegion path → (bus path, slave address) lookup
 //! happens on every call; could cache once per OpRegion path
@@ -71,9 +71,8 @@ pub fn dispatch(region_path: &str, byte_offset: u64, op: GsbOp) -> u64 {
         None => return 0,
     };
 
-    // 4. Issue the I2C transaction via block_on. block_on holds
-    //    no IrqSafeSpinLock at this point — aml's read_unit /
-    //    write_unit dropped its locks before calling us.
+    // 4. Issue the I2C transaction. aml's read_unit / write_unit
+    //    dropped its spin locks before calling us.
     match op {
         GsbOp::Read { width } => i2c_read(&bus, addr, byte_offset as u8, width),
         GsbOp::Write { width, value } => {
@@ -90,10 +89,10 @@ fn i2c_read(bus: &Arc<dyn I2cBus>, addr: u8, offset: u8, width: usize) -> u64 {
     let w = width.min(8);
     let mut buf = [0u8; 8];
     let reg = [offset];
-    let bus_clone = bus.clone();
-    let r = narf_scheduler::block_on(async move {
+    // `async`, not `async move`: that would read into a copy of `buf`.
+    let r = narf_scheduler::block_on_any(async {
         let mut ops = [I2cOp::Write(&reg), I2cOp::Read(&mut buf[..w])];
-        bus_clone.transfer(addr, &mut ops).await
+        bus.transfer(addr, &mut ops).await
     });
     if r.is_err() {
         return 0;
@@ -114,9 +113,69 @@ fn i2c_write(bus: &Arc<dyn I2cBus>, addr: u8, offset: u8, width: usize, value: u
     for i in 0..w {
         buf[1 + i] = ((value >> (i * 8)) & 0xff) as u8;
     }
-    let bus_clone = bus.clone();
-    let _ = narf_scheduler::block_on(async move {
-        let mut ops = [I2cOp::Write(&buf[..1 + w])];
-        bus_clone.transfer(addr, &mut ops).await
-    });
+    let mut ops = [I2cOp::Write(&buf[..1 + w])];
+    let _ = narf_scheduler::block_on_any(bus.transfer(addr, &mut ops));
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use alloc::boxed::Box;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use async_trait::async_trait;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+    use crate::I2cError;
+
+    /// A chip that answers a read of a register with its offset, and one more
+    /// for each further byte. Not at once, as a real bus does not either.
+    #[derive(Debug)]
+    struct SlowChip;
+
+    #[async_trait]
+    impl I2cBus for SlowChip {
+        async fn transfer(&self, _addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
+            narf_scheduler::yield_now().await;
+            let mut next = 0;
+            for op in ops {
+                match op {
+                    I2cOp::Write(bytes) => next = bytes[0],
+                    I2cOp::Read(out) => {
+                        for byte in out.iter_mut() {
+                            *byte = next;
+                            next += 1;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "slow-chip"
+        }
+    }
+
+    /// The bytes that a GenericSerialBus field reads reach the AML method, also
+    /// when a task evaluates it.
+    fn smoke_gsb_read_returns_the_chip_s_bytes_inside_a_poll() -> TestResult {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let read = || i2c_read(&(Arc::new(SlowChip) as Arc<dyn I2cBus>), 0x15, 0x40, 2);
+        if read() != 0x4140 {
+            return TestResult::Fail("the field did not get the chip's bytes");
+        }
+        SEEN.store(0, Ordering::Relaxed);
+        narf_scheduler::__reset_queues_for_test();
+        narf_scheduler::spawn(async move { SEEN.store(read(), Ordering::Relaxed) });
+        narf_scheduler::run_until_empty();
+        if SEEN.load(Ordering::Relaxed) != 0x4140 {
+            return TestResult::Fail("a task's read did not get the chip's bytes");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/i2c/gsb",
+        smoke_gsb_read_returns_the_chip_s_bytes_inside_a_poll
+    );
 }

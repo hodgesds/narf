@@ -181,7 +181,7 @@
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::hid_sensor::{self, HidSensorKind, HidSensorProfile, SensorEvent};
 
@@ -1716,7 +1716,10 @@ impl<B: IshBus> IshHub<B> {
 // ── Production glue ──────────────────────────────────────────────
 
 /// The bound hub (one ISH function per machine).
-static HUB: IrqSafeSpinLock<Option<IshHub<MmioBus>>> = IrqSafeSpinLock::new(None);
+///
+/// A pass talks to the firmware and waits for its answers (a session rebuild
+/// takes seconds), so interrupts stay on while one has it.
+static HUB: DeviceLock<Option<IshHub<MmioBus>>> = DeviceLock::new(None);
 
 /// Whether an ISH hub was probed and brought up.
 pub fn is_probed() -> bool {
@@ -1730,10 +1733,9 @@ static DEVICE: IrqSafeSpinLock<Option<narf_driver_runtime::BusDevice>> = IrqSafe
 /// never veto system sleep (see [`IshHub::sleep`]).
 fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     let keeps_power = narf_power::suspend::pm_suspend_no_platform();
-    let stays_on = HUB
-        .lock()
-        .as_mut()
-        .is_some_and(|hub| hub.sleep(keeps_power));
+    let mut hub = HUB.lock();
+    let stays_on = hub.as_mut().is_some_and(|hub| hub.sleep(keeps_power));
+    drop(hub);
     if stays_on {
         // The saved state keeps the PCI layer from the function.
         let device = *DEVICE.lock();
@@ -1747,7 +1749,8 @@ fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
 /// device_pm resume hook: notify the firmware, or let the pump
 /// rebuild the session.
 fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    if let Some(hub) = HUB.lock().as_mut() {
+    let mut hub = HUB.lock();
+    if let Some(hub) = hub.as_mut() {
         hub.wake();
     }
     Ok(())
@@ -1762,24 +1765,28 @@ const PUMP_INTERVAL_MS: u64 = 5;
 /// reset underneath us.
 async fn pump_task() {
     loop {
-        let now = narf_time::monotonic_ns();
-        if let Some(hub) = HUB.lock().as_mut() {
-            if hub.asleep {
-                // Its registers may not be there.
-            } else if hub.session_dead() {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  intel-ish: firmware reset detected; rebuilding session"
-                );
-                if let Err(e) = hub.bring_up() {
+        {
+            let mut hub = HUB.lock_async().await;
+            // Read with the hub in hand: the wait for it may have been long.
+            let now = narf_time::monotonic_ns();
+            if let Some(hub) = hub.as_mut() {
+                if hub.asleep {
+                    // Its registers may not be there.
+                } else if hub.session_dead() {
                     let _ = writeln!(
                         narf_console::Writer,
-                        "  intel-ish: session rebuild failed: {e:?}"
+                        "  intel-ish: firmware reset detected; rebuilding session"
                     );
+                    if let Err(e) = hub.bring_up() {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  intel-ish: session rebuild failed: {e:?}"
+                        );
+                    }
+                } else {
+                    hub.service(now);
+                    hub.apply_pending_intervals();
                 }
-            } else {
-                hub.service(now);
-                hub.apply_pending_intervals();
             }
         }
         // Sleep between passes: a pump that only yields keeps its CPU busy.

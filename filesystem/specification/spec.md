@@ -1794,7 +1794,9 @@ kernel buffer). Cross-entry points that can touch allocations an
 ioctl retained — read/write, poll/readiness, mmap
 validate/backing/fault, flush/fsync, release — enter the same
 instance domain at the implementation entry (`enter_instance` /
-`scope_future`); a FRAME file's retained state is shared-heap and
+`scope_future`). On a stackful task, as every system call is, the
+scope may span a sleep: the domain goes with the task. Elsewhere it
+pins the CPU. A FRAME file's retained state is shared-heap and
 FRAME-reachable from every scope. The census in
 `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
 `filesystem/src/ioctl_domain.rs`.

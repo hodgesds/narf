@@ -6896,12 +6896,11 @@ fn rtl_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Result<()
     if usbnet::is_asleep(controller, slot_id) {
         return Err(());
     }
-    narf_scheduler::block_on(resume_parked(idx))?;
+    narf_scheduler::block_on_any(resume_parked(idx))?;
     let (slot_id, bulk_out_dci) = tx_target(idx).ok_or(())?;
     let send = |seg: &[u8]| {
         // The net stack's send hook is sync, and `usbnet::send`
-        // waits for the transfer. The TX paths are not inside an
-        // executor poll.
+        // waits for the transfer. The caller may be a task's poll.
         usbnet::send(controller, slot_id, bulk_out_dci, seg)
             .map(|_| ())
             .map_err(|_| ())

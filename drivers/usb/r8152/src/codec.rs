@@ -563,19 +563,19 @@ pub fn tx_descriptor(frame_len: usize, v2: bool, out: &mut [u8]) -> Option<usize
     Some(total)
 }
 
-/// Splice an 802.1Q tag back into a stripped frame into
-/// `out`; returns the new length. `None` if either buffer
-/// is too short.
-pub fn insert_vlan_tag(frame: &[u8], tag: u16, out: &mut [u8]) -> Option<usize> {
-    if frame.len() < 14 || out.len() < frame.len() + 4 {
+/// Put an 802.1Q tag back into the stripped frame at `offset` of `buf`, as
+/// `skb_vlan_push` does: the addresses move 4 bytes down, over the end of the
+/// descriptor in front of the frame. Returns where the tagged frame starts; it
+/// is 4 bytes longer. `None` if there is no such room, or no whole header.
+pub fn push_vlan_tag(buf: &mut [u8], offset: usize, len: usize, tag: u16) -> Option<usize> {
+    let start = offset.checked_sub(4)?;
+    if len < 14 || buf.len() < offset.checked_add(len)? {
         return None;
     }
-    out[..12].copy_from_slice(&frame[..12]);
-    out[12] = 0x81;
-    out[13] = 0x00;
-    out[14..16].copy_from_slice(&tag.to_be_bytes());
-    out[16..16 + frame.len() - 12].copy_from_slice(&frame[12..]);
-    Some(frame.len() + 4)
+    buf.copy_within(offset..offset + 12, start);
+    buf[start + 12..start + 14].copy_from_slice(&[0x81, 0x00]);
+    buf[start + 14..start + 16].copy_from_slice(&tag.to_be_bytes());
+    Some(start)
 }
 
 // ── Descriptor walk ────────────────────────────────────────────
@@ -731,10 +731,26 @@ mod tests {
             TX_V2_SIG
         );
         assert_eq!(tx_segment_len(TX_LEN_MASK as usize + 1, false), None);
-        let frame = [0xAAu8; 60];
-        let mut spliced = [0u8; 64];
-        assert_eq!(insert_vlan_tag(&frame, 0x0064, &mut spliced), Some(64));
-        assert_eq!(&spliced[12..16], &[0x81, 0x00, 0x00, 0x64]);
+    }
+
+    #[test]
+    fn a_vlan_tag_goes_back_in_front_of_the_ethertype() {
+        // A descriptor, then the stripped frame.
+        let mut buf = [0u8; RX_DESC_LEN + 60];
+        for (i, byte) in buf[RX_DESC_LEN..].iter_mut().enumerate() {
+            *byte = i as u8 + 1;
+        }
+        let stripped = buf[RX_DESC_LEN..].to_vec();
+        let start = push_vlan_tag(&mut buf, RX_DESC_LEN, 60, 0x0064).expect("room");
+        assert_eq!(start, RX_DESC_LEN - 4);
+        let tagged = &buf[start..start + 64];
+        assert_eq!(tagged[..12], stripped[..12]);
+        assert_eq!(tagged[12..16], [0x81, 0x00, 0x00, 0x64]);
+        assert_eq!(tagged[16..], stripped[12..]);
+        // No room in front of it, no whole header, or past the end.
+        assert_eq!(push_vlan_tag(&mut buf, 3, 60, 1), None);
+        assert_eq!(push_vlan_tag(&mut buf, RX_DESC_LEN, 13, 1), None);
+        assert_eq!(push_vlan_tag(&mut buf, RX_DESC_LEN, 61, 1), None);
     }
 
     #[test]

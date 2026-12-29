@@ -1265,7 +1265,8 @@ pub fn register() -> i32 {
 /// and HMC were torn down, whose PF reset completed and whose bus
 /// mastering is off; anything else stays quarantined.
 pub fn exit() {
-    for nic in CONTROLLERS.lock().drain(..) {
+    let controllers = core::mem::take(&mut *CONTROLLERS.lock());
+    for nic in controllers {
         let quiesced = {
             let hw = nic.hw.lock();
             nic.shutdown(&hw)

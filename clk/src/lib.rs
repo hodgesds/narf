@@ -61,10 +61,12 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{CapKind, CapType};
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::SleepingLock;
 
 /// Why a clock operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,10 +111,14 @@ impl CapType for ClockCapType {
 ///
 /// The framework refcounts prepare/enable per resolved clock, so
 /// `prepare`/`enable` here run only on the 0→1 transition and
-/// `unprepare`/`disable` only on 1→0. Implementations must not
-/// re-enter the same [`Clock`] handle (the counts lock is held
-/// across the call); reaching a *parent* clock, as
-/// [`FixedFactorClock`] does, is fine.
+/// `unprepare`/`disable` only on 1→0. As in Linux, `prepare`,
+/// `unprepare` and the rate calls may sleep, and `enable` and
+/// `disable` may not: a consumer may call them from an interrupt
+/// handler, and they run with interrupts masked. A provider that
+/// has to wait for its gate, as one behind a firmware mailbox
+/// does, moves it in `prepare` (Linux `scmi_clk_ops_select`).
+/// None may re-enter the same [`Clock`] handle; the same call on
+/// a *parent* clock, as in [`FixedFactorClock`], is fine.
 pub trait ClockProvider: Send + Sync {
     /// Current rate in Hz, or [`ClockError::RateUnknown`] when
     /// the provider cannot state one.
@@ -131,9 +137,8 @@ pub trait ClockProvider: Send + Sync {
         self.rate(specifier)
     }
 
-    /// Prepare (Linux `clk_prepare`): may sleep in Linux; here it
-    /// runs under the counts lock and must be bounded register or
-    /// firmware work. Default: nothing to prepare.
+    /// Prepare (Linux `clk_prepare`): may sleep. Default: nothing
+    /// to prepare.
     fn prepare(&self, _specifier: &[u32]) -> Result<(), ClockError> {
         Ok(())
     }
@@ -142,28 +147,42 @@ pub trait ClockProvider: Send + Sync {
     /// `clk_unprepare` is.
     fn unprepare(&self, _specifier: &[u32]) {}
 
-    /// Enable the gate (Linux `clk_enable`). Default: the clock
-    /// has no gate and is always running.
+    /// Enable the gate (Linux `clk_enable`), without a wait: an
+    /// interrupt handler may be the caller. Default: the clock has
+    /// no gate, or `prepare` moved it.
     fn enable(&self, _specifier: &[u32]) -> Result<(), ClockError> {
         Ok(())
     }
 
-    /// Undo [`ClockProvider::enable`]. Infallible, as Linux's
-    /// `clk_disable` is.
+    /// Undo [`ClockProvider::enable`], without a wait too.
+    /// Infallible, as Linux's `clk_disable` is.
     fn disable(&self, _specifier: &[u32]) {}
-}
-
-#[derive(Debug, Default)]
-struct Counts {
-    prepare: u32,
-    enable: u32,
 }
 
 struct Inner {
     phandle: Option<u32>,
     specifier: Vec<u32>,
     provider: Arc<dyn ClockProvider>,
-    counts: IrqSafeSpinLock<Counts>,
+    /// Held while `prepares` changes and the provider prepares or
+    /// unprepares, which may sleep (Linux `prepare_lock`).
+    preparing: SleepingLock<()>,
+    prepares: AtomicU32,
+    /// How often the clock is enabled. Held, with interrupts masked,
+    /// while the provider moves the gate (Linux `enable_lock`).
+    enables: IrqSafeSpinLock<u32>,
+}
+
+impl Inner {
+    fn new(phandle: Option<u32>, specifier: Vec<u32>, provider: Arc<dyn ClockProvider>) -> Self {
+        Self {
+            phandle,
+            specifier,
+            provider,
+            preparing: SleepingLock::new(()),
+            prepares: AtomicU32::new(0),
+            enables: IrqSafeSpinLock::new(0),
+        }
+    }
 }
 
 /// A consumer's handle to one resolved clock. Clones share the
@@ -190,12 +209,7 @@ impl Clock {
     /// phandle (an ACPI-described firmware clock, a test mock).
     pub fn from_provider(provider: Arc<dyn ClockProvider>, specifier: Vec<u32>) -> Self {
         Self {
-            inner: Arc::new(Inner {
-                phandle: None,
-                specifier,
-                provider,
-                counts: IrqSafeSpinLock::new(Counts::default()),
-            }),
+            inner: Arc::new(Inner::new(None, specifier, provider)),
         }
     }
 
@@ -229,53 +243,62 @@ impl Clock {
             .round_rate(&self.inner.specifier, rate_hz)
     }
 
-    /// Prepare this clock (Linux `clk_prepare`), refcounted.
+    /// Prepare this clock (Linux `clk_prepare`), refcounted. May
+    /// sleep.
     pub fn prepare(&self) -> Result<(), ClockError> {
-        let mut counts = self.inner.counts.lock();
-        if counts.prepare == 0 {
-            self.inner.provider.prepare(&self.inner.specifier)?;
+        let inner = &*self.inner;
+        // A parent's lock is taken with its child's held.
+        let _preparing = inner.preparing.lock_chained();
+        if inner.prepares.load(Ordering::Relaxed) == 0 {
+            inner.provider.prepare(&inner.specifier)?;
         }
-        counts.prepare += 1;
+        // Read by `enable`, which does not take `preparing`.
+        inner.prepares.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     /// Drop one prepare reference (Linux `clk_unprepare`). An
     /// unmatched unprepare is a no-op rather than an underflow:
-    /// teardown paths stay total.
+    /// teardown paths stay total. May sleep.
     pub fn unprepare(&self) {
-        let mut counts = self.inner.counts.lock();
-        if counts.prepare == 0 {
-            return;
+        let inner = &*self.inner;
+        let _preparing = inner.preparing.lock_chained();
+        match inner.prepares.load(Ordering::Relaxed) {
+            0 => return,
+            held => inner.prepares.store(held - 1, Ordering::Release),
         }
-        counts.prepare -= 1;
-        if counts.prepare == 0 {
-            self.inner.provider.unprepare(&self.inner.specifier);
+        if inner.prepares.load(Ordering::Relaxed) == 0 {
+            inner.provider.unprepare(&inner.specifier);
         }
     }
 
     /// Enable this clock's gate (Linux `clk_enable`),
-    /// refcounted. Requires a held prepare, as in Linux.
+    /// refcounted. Requires a held prepare, as in Linux. Does not
+    /// sleep: an interrupt handler may call it.
     pub fn enable(&self) -> Result<(), ClockError> {
-        let mut counts = self.inner.counts.lock();
-        if counts.prepare == 0 {
+        let inner = &*self.inner;
+        let mut enables = inner.enables.lock_chained();
+        if inner.prepares.load(Ordering::Acquire) == 0 {
             return Err(ClockError::NotPrepared);
         }
-        if counts.enable == 0 {
-            self.inner.provider.enable(&self.inner.specifier)?;
+        if *enables == 0 {
+            inner.provider.enable(&inner.specifier)?;
         }
-        counts.enable += 1;
+        *enables += 1;
         Ok(())
     }
 
-    /// Drop one enable reference (Linux `clk_disable`).
+    /// Drop one enable reference (Linux `clk_disable`). As
+    /// [`Self::enable`], it may be called in an interrupt handler.
     pub fn disable(&self) {
-        let mut counts = self.inner.counts.lock();
-        if counts.enable == 0 {
+        let inner = &*self.inner;
+        let mut enables = inner.enables.lock_chained();
+        if *enables == 0 {
             return;
         }
-        counts.enable -= 1;
-        if counts.enable == 0 {
-            self.inner.provider.disable(&self.inner.specifier);
+        *enables -= 1;
+        if *enables == 0 {
+            inner.provider.disable(&inner.specifier);
         }
     }
 
@@ -301,12 +324,12 @@ impl Clock {
 
     /// Whether any consumer currently holds this clock prepared.
     pub fn is_prepared(&self) -> bool {
-        self.inner.counts.lock().prepare > 0
+        self.inner.prepares.load(Ordering::Acquire) > 0
     }
 
     /// Whether any consumer currently holds this clock enabled.
     pub fn is_enabled(&self) -> bool {
-        self.inner.counts.lock().enable > 0
+        *self.inner.enables.lock() > 0
     }
 }
 
@@ -370,12 +393,7 @@ pub fn lookup(phandle: u32, specifier: &[u32]) -> Result<Clock, ClockError> {
         .map(|(_, provider)| provider.clone())
         .ok_or(ClockError::Deferred)?;
     let clock = Clock {
-        inner: Arc::new(Inner {
-            phandle: Some(phandle),
-            specifier: Vec::from(specifier),
-            provider,
-            counts: IrqSafeSpinLock::new(Counts::default()),
-        }),
+        inner: Arc::new(Inner::new(Some(phandle), Vec::from(specifier), provider)),
     };
     let mut handles = HANDLES.lock();
     // A racing resolution may have cached the same clock while

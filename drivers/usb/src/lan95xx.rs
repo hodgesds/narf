@@ -1177,7 +1177,7 @@ fn lan95xx_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Resul
     let controller = LAN95XX_DEVICES.lock().get(idx).ok_or(())?.controller;
     let seg = build_tx_segment(frame, meta)?;
     // The net stack's send hook is sync, and `usbnet::send` waits for the
-    // transfer. The TX paths are not inside an executor poll.
+    // transfer. The caller may be a task's poll.
     let n = usbnet::send(controller, slot_id, bulk_out_dci, &seg).map_err(|_| ())?;
     if n != seg.len() {
         return Err(());
@@ -1214,10 +1214,7 @@ pub fn lan95xx_offloads() -> narf_net::OffloadCapabilities {
 /// multicast hash filter + `MAC_CR` receive-mode bits from the
 /// stack's `DeviceConfig` (Linux `smsc95xx_set_multicast`).
 /// The trait is sync while the hardware path is async, so
-/// `configure` bridges via `block_on` (same contract as the
-/// send path: the caller is not inside an executor poll, and
-/// no lock is held across the `block_on` — AGENTS.md lock
-/// rule). The record's tracked `mac_cr` is updated only after
+/// `configure` bridges like the send path, with no lock held. The record's tracked `mac_cr` is updated only after
 /// all three writes succeed; a failed write leaves hardware
 /// partly programmed and the record unchanged, and the stack
 /// keeps its old metadata on `Err` (per the `DeviceConfig`
@@ -1268,8 +1265,8 @@ impl narf_net::iface::DeviceControl for Lan95xxDeviceControl {
         };
         let prog = lan95xx_multicast_program(mac_cr, config.promiscuous, config.all_multicast, &mc);
         let device = self.device.clone();
-        let ok =
-            narf_scheduler::block_on(async move { write_multicast(&device, &prog).await }).is_ok();
+        let ok = narf_scheduler::block_on_any(async move { write_multicast(&device, &prog).await })
+            .is_ok();
         if !ok {
             return Err(EIO);
         }

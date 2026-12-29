@@ -1941,7 +1941,7 @@ impl RtlNic {
         }
         if self.is_up() {
             let _stopped = self.poll_gate.stop();
-            run_sync(self.down());
+            narf_scheduler::block_on_any(self.down());
         }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
@@ -1967,7 +1967,7 @@ impl RtlNic {
         }
         let _ = self.set_wol_opts(self.wol_opts());
         self.suspended.store(false, Ordering::Release);
-        let r = run_sync(self.up_path());
+        let r = narf_scheduler::block_on_any(self.up_path());
         crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
         r
     }
@@ -2025,7 +2025,7 @@ impl RtlNic {
     pub fn shutdown(&self) {
         if self.is_up() {
             let _stopped = self.poll_gate.stop();
-            run_sync(self.down());
+            narf_scheduler::block_on_any(self.down());
         }
         let mut regs = crate::features::MmioRegs(&self.mmio);
         // SAFETY: this controller owns BAR2.
@@ -2277,18 +2277,6 @@ fn wol_regs_for(ver: u32) -> (crate::features::WolMagic, crate::features::WolPme
         _ => crate::features::WolPmeReg::None,
     };
     (magic, pme)
-}
-
-/// Drive a chip future to completion from a synchronous PM / shutdown
-/// callback: the halting bridge (`block_on`, idles between interrupts)
-/// outside an executor poll, the spinning one inside (AGENTS.md bridge
-/// rules: `block_on` must never run inside a poll).
-fn run_sync<F: core::future::Future>(fut: F) -> F::Output {
-    if narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE {
-        narf_scheduler::block_on(fut)
-    } else {
-        narf_scheduler::block_on_spin(fut)
-    }
 }
 
 /// `rtl_shutdown` for every bound controller (reboot / power-off hook).

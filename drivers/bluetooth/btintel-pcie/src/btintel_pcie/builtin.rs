@@ -622,7 +622,10 @@ pub fn is_probed() -> bool {
 
 /// Run `f` against the probed controller, if any.
 pub fn with_controller<R>(f: impl FnOnce(&BtIntelPcie) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(|a| f(a))
+    // Cloned out: `f` may wait for the device, which nobody may do under the
+    // lock.
+    let a = CONTROLLER.lock().clone();
+    a.map(|a| f(&a))
 }
 
 #[doc(hidden)]

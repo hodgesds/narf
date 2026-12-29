@@ -75,6 +75,9 @@ const ST_STOPPED: u32 = 8;
 const ST_FAILED: u32 = 0xff;
 
 unsafe extern "C" {
+    fn narf_monotonic_ns() -> u64;
+    fn narf_preempt_disable();
+    fn narf_preempt_enable();
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
     fn narf_kmalloc(size: usize, align: usize) -> *mut u8;
     fn narf_kfree(ptr: *mut u8, size: usize, align: usize);
@@ -161,6 +164,28 @@ struct Device {
     drops: AtomicU64,
 }
 
+/// Take a lock word. Its holder is not preempted: a task that the timer put in
+/// its place on the same CPU would wait for a holder that cannot go on.
+fn lock_word(word: &AtomicBool) {
+    // SAFETY: undone by `unlock_word`.
+    unsafe { narf_preempt_disable() };
+    while word
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        // SAFETY: reads a clock. The kernel answers the holder's TLB flush there
+        // for a waiter with interrupts masked.
+        unsafe { narf_monotonic_ns() };
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_word(word: &AtomicBool) {
+    word.store(false, Ordering::Release);
+    // SAFETY: pairs with `lock_word`.
+    unsafe { narf_preempt_enable() };
+}
+
 impl Device {
     const fn new() -> Self {
         Self {
@@ -197,16 +222,10 @@ impl Device {
         }
     }
     fn lock(&self) {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        lock_word(&self.busy);
     }
     fn unlock(&self) {
-        self.busy.store(false, Ordering::Release);
+        unlock_word(&self.busy);
     }
     fn mac_bytes(&self) -> [u8; 6] {
         let lo = self.mac[0].load(Ordering::Acquire).to_le_bytes();
@@ -584,11 +603,20 @@ fn publish(dev: &Device, slot: usize) {
     let token = dev.token.load(Ordering::Acquire);
     let mac = dev.mac_bytes();
     let mut ifindex = 0u32;
+    // Registration waits for other tasks that configure interfaces, which no
+    // holder of a spin lock may do. The device is not running yet, so nothing
+    // but its removal, which changes the generation, happens meanwhile.
+    let generation = dev.generation.load(Ordering::Acquire);
+    dev.unlock();
     // SAFETY: mac readable; ifindex writable; tx_c stays mapped
     // until unload withdraws the netif.
     let rc = unsafe {
         narf_usb_netif_register_with_context(token, mac.as_ptr(), tx_c as usize, &mut ifindex)
     };
+    dev.lock();
+    if dev.generation.load(Ordering::Acquire) != generation {
+        return;
+    }
     if rc != 0 {
         fail(dev, ST_RUNNING);
         log(b"cdc_ecm: netif registration failed\n");
@@ -664,7 +692,13 @@ fn on_rx(dev: &Device, slot: usize) {
         return;
     }
     if status == 0 && n > 0 && n <= rx_len {
-        // Exactly one raw Ethernet frame per transfer.
+        // Exactly one raw Ethernet frame per transfer. Deliver it with
+        // the slot lock dropped: the stack may answer it at once, and
+        // `tx_c` takes the same lock. The RX buffer stays ours
+        // meanwhile: no request has it, and only the end of this
+        // function posts the next.
+        let generation = dev.generation.load(Ordering::Acquire);
+        dev.unlock();
         // SAFETY: buf[..n] readable/writable for the call.
         let rc = unsafe {
             narf_usb_netif_rx(
@@ -678,6 +712,11 @@ fn on_rx(dev: &Device, slot: usize) {
             dev.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
         } else {
             dev.drops.fetch_add(1, Ordering::Relaxed);
+        }
+        dev.lock();
+        // The lock was free meanwhile: the module may have been stopped.
+        if dev.generation.load(Ordering::Acquire) != generation {
+            return;
         }
     }
     if dev.stage.load(Ordering::Acquire) == ST_RUNNING {

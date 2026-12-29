@@ -310,68 +310,15 @@ pub mod registry {
     use super::SpiBus;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
     use narf_lib::sync::IrqSafeSpinLock;
 
     pub static REGISTERED_COUNT: AtomicU32 = AtomicU32::new(0);
 
     /// Serialises the devices of one bus (`ctlr->bus_lock_mutex`): held
-    /// from selecting a device to the end of its transfer. A spin lock
-    /// that leaves interrupts as they are, because a slow transfer takes
-    /// milliseconds, but turns preemption off: a task spinning in a system call
-    /// would keep a preempted holder off its CPU for good. Never take it
-    /// from an interrupt handler.
-    #[derive(Debug, Default)]
-    pub struct BusLock(AtomicBool);
-
-    /// Holds a [`BusLock`].
-    #[derive(Debug)]
-    pub struct BusGuard<'a> {
-        lock: &'a BusLock,
-        _on_cpu: narf_scheduler::PreemptGuard,
-    }
-
-    impl BusLock {
-        /// The bus, unless somebody holds it.
-        pub fn try_lock(&self) -> Option<BusGuard<'_>> {
-            let on_cpu = narf_scheduler::preempt_disable();
-            self.0
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .ok()?;
-            Some(BusGuard {
-                lock: self,
-                _on_cpu: on_cpu,
-            })
-        }
-
-        pub fn lock(&self) -> BusGuard<'_> {
-            let on_cpu = narf_scheduler::preempt_disable();
-            let mut spins: u32 = 0;
-            while self
-                .0
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
-                core::hint::spin_loop();
-                spins = spins.wrapping_add(1);
-                // A caller with interrupts masked cannot take a TLB
-                // shootdown; drain it here, as `IrqSafeSpinLock` does.
-                if spins & 0xff == 0 {
-                    narf_lib::sync::service_masked_spin();
-                }
-            }
-            BusGuard {
-                lock: self,
-                _on_cpu: on_cpu,
-            }
-        }
-    }
-
-    impl Drop for BusGuard<'_> {
-        fn drop(&mut self) {
-            self.lock.0.store(false, Ordering::Release);
-        }
-    }
+    /// from selecting a device to the end of its transfer, which may take
+    /// milliseconds. Never take it from an interrupt handler.
+    pub type BusLock = narf_scheduler::device_lock::DeviceGate;
 
     #[derive(Debug)]
     struct Entry {

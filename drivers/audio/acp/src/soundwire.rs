@@ -1004,7 +1004,8 @@ impl<T: Transport> PcmHardware for SdwPcm<T> {
         }
         self.prepare_port()?;
         if let Some(engine) = &self.engine {
-            if let Err(e) = engine.lock().prepare() {
+            let prepared = engine.lock().prepare();
+            if let Err(e) = prepared {
                 let _ = self.bus_op(|bus| bus.port_deprepare(self.card.dev_num, self.port));
                 self.prepared = false;
                 return Err(e);
@@ -1024,7 +1025,8 @@ impl<T: Transport> PcmHardware for SdwPcm<T> {
         let mask = self.ch_mask();
         self.bus_op(|bus| bus.port_enable(self.card.dev_num, self.port, mask))?;
         if let Some(engine) = &self.engine {
-            if let Err(e) = engine.lock().start() {
+            let started = engine.lock().start();
+            if let Err(e) = started {
                 // Roll the wire back: never leave a port enabled with
                 // dead DMA behind it.
                 let _ = self.bus_op(|bus| bus.port_disable(self.card.dev_num, self.port));

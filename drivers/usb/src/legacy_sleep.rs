@@ -334,7 +334,7 @@ impl LegacyController {
             if let Some(round) = self.sleep.try_round() {
                 return Poll::Ready(round);
             }
-            self.register_waker(cx.waker().clone());
+            self.register_waker(cx.waker());
             // The release may have come before the waker.
             self.sleep.try_round().map_or(Poll::Pending, Poll::Ready)
         })

@@ -433,7 +433,7 @@ fn ax_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Result<(),
     let (controller, slot_id, bulk_out_dci, out_max_packet) = tx_target(idx).ok_or(())?;
     let seg = build_tx_segment(frame, out_max_packet);
     // The net stack's send hook is sync, and `usbnet::send` waits for the
-    // transfer. The TX paths are not inside an executor poll.
+    // transfer. The caller may be a task's poll.
     usbnet::send(controller, slot_id, bulk_out_dci, &seg)
         .map(|_| ())
         .map_err(|_| ())
@@ -482,10 +482,8 @@ async fn sample_link(dev: &USBDevice, idx: usize) {
 /// multicast filter + RX control from the stack's `DeviceConfig`
 /// (Linux `ax88179_set_multicast`). This is the first in-tree
 /// `DeviceControl` implementation; the trait is sync while the
-/// hardware path is async, so `configure` bridges via `block_on`
-/// (same contract as `ax_send_frame`: the caller is not inside
-/// an executor poll, and no lock is held across the `block_on` —
-/// AGENTS.md lock rule). The record's tracked `rxctl` is updated
+/// hardware path is async, so `configure` bridges like
+/// `ax_send_segment`, with no lock held. The record's tracked `rxctl` is updated
 /// only after both writes succeed; a failed write leaves
 /// hardware and record unchanged, and the stack keeps its old
 /// metadata on `Err` (per the `DeviceConfig` contract: "an error
@@ -533,7 +531,7 @@ impl narf_net::iface::DeviceControl for AxDeviceControl {
             }
         }
         let device = self.device.clone();
-        let ok = narf_scheduler::block_on(async move {
+        let ok = narf_scheduler::block_on_any(async move {
             if let Some(f) = filter {
                 ax_write(
                     &device,

@@ -63,7 +63,8 @@ fn host_poll(
         return (-105, 2);
     }
     if REVOKE_IN_POLL.load(Ordering::Acquire) {
-        if let Some(cap) = *CAP.lock() {
+        let cap = *CAP.lock();
+        if let Some(cap) = cap {
             cap.revoke();
         }
     }

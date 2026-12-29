@@ -804,6 +804,118 @@ under a non-blocking inbox lock and admit it locally instead (§3.3). A task
 enqueued across CPUs is therefore not held until its target next reaches an
 executor boundary.
 
+#### 3.1.0 Locks to hold while a device works (`device_lock`)
+
+```rust
+/// Drive a future from synchronous code anywhere, also inside a poll.
+pub fn block_on_any<F: Future>(fut: F) -> F::Output;
+
+pub struct device_lock::DeviceLock<T: ?Sized>;   // DeviceGate = DeviceLock<()>
+impl<T: ?Sized> DeviceLock<T> {
+    pub fn lock(&self) -> DeviceGuard<'_, T>;
+    pub fn lock_unless_here(&self) -> Option<DeviceGuard<'_, T>>;
+    pub fn try_lock(&self) -> Option<DeviceGuard<'_, T>>;
+    pub async fn lock_async(&self) -> DeviceGuard<'_, T>;
+    pub fn is_locked(&self) -> bool;
+}
+pub struct device_lock::SleepingLock<T: ?Sized>;
+impl<T: ?Sized> SleepingLock<T> {
+    pub fn lock(&self) -> SleepingGuard<'_, T>;
+    pub fn lock_chained(&self) -> SleepingGuard<'_, T>;      // child, then parent
+    pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>>;
+    pub fn lock_until(&self, deadline: Deadline) -> Option<SleepingGuard<'_, T>>;
+}
+pub struct device_lock::KeepCpu;                 // what a DeviceGuard holds
+pub fn device_lock::give_way() -> bool;
+pub fn device_lock::wait_for_holder();
+pub struct device_lock::HolderMark;
+pub struct sleep_pumps::NestedBlock;             // from block_nested()
+
+pub mod lock_order {                             // for narf_lib::lockdep
+    pub fn before(map: &LockMap, nest: u8);
+    pub fn chained(map: &LockMap) -> u8;
+    pub fn taken(map: &LockMap, nest: u8, waited: bool) -> HeldSleeping<'_>;
+}
+```
+
+- A `DeviceLock` leaves interrupts as they are, for its holder and for those who
+  wait. Its holder keeps the CPU: it is not preempted, and no task is polled on
+  top of its waits. So the holder always runs, and whoever spins for the lock is
+  on another CPU. It may be taken in a system call, in a poll and in a wait
+  nested in either. The holder must not yield; the guard is not `Send`.
+- `lock` panics when its own CPU has the lock, because it would wait for ever.
+  Sleep pumps and timer callbacks, which may run on top of the holder, use
+  `lock_unless_here`. Interrupt handlers use `try_lock`.
+- A `SleepingLock` is for synchronous holders that may sleep. Who waits gives
+  its CPU to other tasks, so no caller that keeps the CPU may take it.
+- A `NestedBlock` counts for the stack it is taken on: for a task with a stack of
+  its own it is a field of the task and goes with it to another CPU, through every
+  switch and direct handoff; for the executor's stack it is the CPU's. While one is
+  live on a stack, no task is polled on top of that stack's waits.
+- A waiter with a stack of its own is switched out. One that is polled on the
+  executor's stack cannot be, so `wait_for_holder` polls the tasks of its CPU that
+  are off the CPU with a lock (`NestedBlock` or `HolderMark`), a user program's
+  task included, and no others. The holder is therefore reached wherever it is.
+- `HolderMark` is for a lock whose holder waits for work of other tasks: it is
+  found by waiters as the holder of a `SleepingLock` is, and tasks are still polled
+  on top of its waits.
+- The state of a loadable module's callback (`callback_state`: the module that
+  runs, its preemption pins, its sleeping locks) is kept in the same way, by stack.
+  What a callback leaves behind when it faults is given back.
+- `lock_order` keeps the list of sleeping locks that a stack holds, for the check
+  of the order in which they are taken (`lib/specification/spec.md` §3.1.1).
+  `SleepingLock` and `rtnl_lock` use it. It is empty in a kernel that does not
+  check.
+- `block_on_any` gives way to the CPU's other tasks between polls where the
+  caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
+  Its future must poll its device or be completed by an interrupt or a timer.
+
+#### 3.1.0.1 Callbacks (`callback_gate`, `notifier`)
+
+```rust
+pub struct callback_gate::CallbackGate;
+impl CallbackGate {
+    pub const fn new() -> Self;
+    pub fn run<R>(&self, callback: impl FnOnce() -> R) -> Option<R>;  // None if closed
+    pub fn close(&self);
+    pub fn close_and_wait(&self) -> bool;            // whether no other run is left
+}
+pub fn callback_gate::may_wait() -> bool;            // whether that waits here
+
+pub struct notifier::NotifierId(u64);
+pub struct notifier::NotifierChain<E: 'static>(…);
+impl<E: 'static> NotifierChain<E> {
+    pub const fn new() -> Self;
+    pub fn register<F>(&self, call: F) -> NotifierId
+        where F: Fn(&E) + Send + Sync + 'static;
+    pub fn unregister(&self, id: NotifierId) -> bool;
+    pub fn call(&self, event: &E);
+    pub fn clear(&self);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+```
+
+- A `CallbackGate` counts the runs of one callback. Once `close` returns, no run
+  begins. `close_and_wait` also waits for the runs in progress, on whatever stack
+  they are, as `wait_for_holder` does for the holder of a lock.
+- It does not wait for a run on the caller's own stack, so that a callback may
+  take itself off. Runs that wait in it do not wait for each other.
+- It does not wait if the caller may not sleep (interrupts masked or served,
+  preemption off, an RCU read section, a spin lock) or has a `DeviceLock`, a
+  `SleepingLock` or the rtnl lock, which a run may want. The owner of the callback
+  then keeps what it uses alive until the last run is over.
+- The caller must not have an async `Mutex` that a run waits for: nothing notices
+  that. The wait then ends after 30 seconds, with a line on the console.
+- The runs of a stack are listed in its task, or its CPU for the executor's stack.
+  A task that is killed while it sleeps in a callback takes its runs off the count.
+- The callbacks of a `NotifierChain` run in the order they were registered, and
+  **no lock is held around one**: it may sleep if the caller of `call` may, and may
+  use the chain. A callback that is registered during a `call` gets the next event.
+  `unregister` and `clear` close the gate of a callback and wait as above. What its
+  closure owns lives until the last run is over. The list and the closures are in
+  the shared arena, so any domain may register or call.
+
 #### 3.1.1 Pluggable scheduling policy
 
 Scheduling policy may be implemented in a separate `no_std` crate using only

@@ -215,11 +215,11 @@ impl Adapter {
         &self.device
     }
 
-    /// Do `work` with the device for a caller outside of the executor. `None`
-    /// while the adapter sleeps, or once it is gone.
+    /// Do `work` with the device for a caller that cannot await. `None` while
+    /// the adapter sleeps, or once it is gone.
     pub(crate) fn run<F: Future>(&self, work: F) -> Option<F::Output> {
         let _turn = self.gate.try_turn()?;
-        Some(narf_scheduler::block_on(work))
+        Some(narf_scheduler::block_on_any(work))
     }
 
     fn is(&self, controller: u8, slot: u8) -> bool {
@@ -306,12 +306,11 @@ pub(crate) fn unpark(controller: u8, slot: u8) {
 }
 
 /// `usbnet_start_xmit`: hand `data` to the endpoint `dci` of the adapter in
-/// `(controller, slot)`. Not while it sleeps, and not from a task that the
-/// executor polls.
+/// `(controller, slot)`. Not while it sleeps. The caller may be a task's poll.
 pub(crate) fn send(controller: u8, slot: u8, dci: u8, data: &[u8]) -> Result<usize, UsbError> {
     let adapter = of(controller, slot).ok_or(UsbError::StaleSlot)?;
     let _turn = adapter.gate.try_turn().ok_or(UsbError::NotConfigured)?;
-    narf_scheduler::block_on(async {
+    narf_scheduler::block_on_any(async {
         match adapter.device.controller() {
             Some(xhci) => xhci
                 .bulk_out_by(slot, dci, data, Deadline::after_ms(TX_MS))

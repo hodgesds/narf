@@ -33,12 +33,13 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
 use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError, HeldBack};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::{DeviceGate, DeviceGuard};
 
 /// Module request callback. Runs in the module's domain, performs the whole
 /// request, and returns 0 or a negative errno.
@@ -88,7 +89,9 @@ struct Disk {
     request: RequestFn,
     cookie: u64,
     alive: AtomicBool,
-    busy: AtomicBool,
+    /// Held for each request: a module serves one at a time. Whoever waits for
+    /// it is on another CPU, since the holder keeps its own.
+    running: DeviceGate,
     /// A system sleep holds new requests back.
     held: AtomicBool,
 }
@@ -208,7 +211,7 @@ pub(crate) fn register_unchecked(owner: u64, token: u64, name: &[u8], spec: Disk
             request: spec.request,
             cookie: spec.cookie,
             alive: AtomicBool::new(true),
-            busy: AtomicBool::new(false),
+            running: DeviceGate::new(()),
             held: AtomicBool::new(false),
         });
         disks.push(disk.clone());
@@ -332,7 +335,7 @@ fn retire_where(matches: impl Fn(&Disk) -> bool, why: &str) {
     release(&retired);
     for disk in &retired {
         let idle = narf_scheduler::responsive_spin_until(
-            || !disk.busy.load(Ordering::Acquire),
+            || !disk.running.is_locked(),
             narf_time::Deadline::after_ns(RETIRE_WAIT_NS),
         );
         if !idle {
@@ -367,8 +370,9 @@ pub async fn hold_token(owner: u64, token: u64) -> bool {
     for disk in &disks {
         disk.held.store(true, Ordering::SeqCst);
     }
+    fence(Ordering::SeqCst);
     let deadline = narf_time::Deadline::after_ms(HOLD_MS);
-    while disks.iter().any(|d| d.busy.load(Ordering::SeqCst)) {
+    while disks.iter().any(|d| d.running.is_locked()) {
         if deadline.expired() {
             release(&disks);
             return false;
@@ -479,26 +483,20 @@ impl ModuleDisk {
     /// Take the disk for one request, once no other runs and no system sleep
     /// holds it. A caller that the sleep itself waits for fails at once, and one
     /// that cannot leave its CPU after a while.
-    fn take(&self) -> Result<(), BlockIoError> {
+    fn take(&self) -> Result<DeviceGuard<'_, ()>, BlockIoError> {
         let disk = &self.0;
         let deadline = narf_time::Deadline::after_ms(HELD_WAIT_MS);
         loop {
-            while disk
-                .busy
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-                .is_err()
-            {
-                narf_lib::sync::service_masked_spin();
-                core::hint::spin_loop();
-            }
-            let alive = disk.alive.load(Ordering::Acquire);
-            if alive && !disk.held.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            disk.busy.store(false, Ordering::Release);
-            if !alive {
+            let running = disk.running.lock();
+            // Either this sees `held`, or [`hold_token`] sees the lock taken.
+            fence(Ordering::SeqCst);
+            if !disk.alive.load(Ordering::Acquire) {
                 return Err(BlockIoError::DeviceRemoved);
             }
+            if !disk.held.load(Ordering::SeqCst) {
+                return Ok(running);
+            }
+            drop(running);
             while disk.held.load(Ordering::SeqCst) {
                 if narf_power::device_pm::in_transition() {
                     return Err(BlockIoError::DriverError);
@@ -530,14 +528,8 @@ impl ModuleDisk {
         // per-disk slot: no export a request callback can reach reads a disk,
         // so the slot is never held by the same call chain.
         let nested = crate::symbols::current_execution_id().0 == disk.owner;
-        self.take()?;
-        let awake = match Awake::new(disk) {
-            Ok(awake) => awake,
-            Err(e) => {
-                disk.busy.store(false, Ordering::Release);
-                return Err(e);
-            }
-        };
+        let running = self.take()?;
+        let awake = Awake::new(disk)?;
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         ACTIVE.lock().push(Active {
             id,
@@ -556,7 +548,7 @@ impl ModuleDisk {
         };
         ACTIVE.lock().retain(|a| a.id != id);
         drop(awake);
-        disk.busy.store(false, Ordering::Release);
+        drop(running);
         if rc == 0 {
             Ok(())
         } else {

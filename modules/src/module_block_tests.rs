@@ -432,11 +432,11 @@ fn held_requests(disk: &ModuleDisk, other: &ModuleDisk) -> Result<(), &'static s
     if disk.held_back().is_some() {
         return Err("a disk holds requests back without a sleep");
     }
-    disk.0.busy.store(true, Ordering::SeqCst);
+    let running = disk.0.running.lock();
     let mut hold = Box::pin(hold_token(OWNER, TOKEN));
     let early = hold.as_mut().poll(&mut cx).is_ready();
     drop(hold);
-    disk.0.busy.store(false, Ordering::SeqCst);
+    drop(running);
     if early {
         return Err("the sleep did not wait for the running request");
     }

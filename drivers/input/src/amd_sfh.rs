@@ -125,7 +125,7 @@
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::hid_sensor::{self, HidSensorKind, HidSensorProfile, SensorEvent};
 
@@ -1448,9 +1448,11 @@ fn centi_ms2_to_milli_g(centi: i32) -> i32 {
 // ── Production glue ──────────────────────────────────────────────
 
 /// The bound hub (one MP2 function per machine in practice).
-static HUB: IrqSafeSpinLock<Option<ProdHub>> = IrqSafeSpinLock::new(None);
-
-type ProdHub = SfhHub<MmioBus, ProdWindow, DmaReportBuffers>;
+///
+/// A pass talks to the firmware and waits for its answers (a command
+/// takes up to seconds), so interrupts stay on while one has it.
+static HUB: DeviceLock<Option<SfhHub<MmioBus, ProdWindow, DmaReportBuffers>>> =
+    DeviceLock::new(None);
 
 /// Whether an SFH hub was probed and discovered sensors.
 pub fn is_probed() -> bool {
@@ -1467,24 +1469,20 @@ pub fn is_probed() -> bool {
 /// resume bookkeeping. (A blanket Busy here is what #1028 was
 /// filed against; this handler answers from actual state.)
 fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    with_hub(SfhHub::suspend);
+    let mut hub = HUB.lock();
+    if let Some(hub) = hub.as_mut() {
+        hub.suspend();
+    }
     Ok(())
 }
 
 /// device_pm resume hook: restart what suspend stopped.
 fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    with_hub(SfhHub::resume);
-    Ok(())
-}
-
-/// Run `f` on the hub without the lock, since `f` waits for the firmware.
-/// Meanwhile the pump finds no hub.
-fn with_hub(f: impl FnOnce(&mut ProdHub)) {
-    let hub = HUB.lock().take();
-    if let Some(mut hub) = hub {
-        f(&mut hub);
-        *HUB.lock() = Some(hub);
+    let mut hub = HUB.lock();
+    if let Some(hub) = hub.as_mut() {
+        hub.resume();
     }
+    Ok(())
 }
 
 /// How long the pump sleeps between two passes.
@@ -1496,9 +1494,13 @@ const PUMP_INTERVAL_MS: u64 = 5;
 /// programmed period, so a 5 ms poll cadence loses nothing.
 async fn pump_task() {
     loop {
-        let now = narf_time::monotonic_ns();
-        if let Some(hub) = HUB.lock().as_mut() {
-            hub.poll_all(now);
+        {
+            let mut hub = HUB.lock_async().await;
+            // Read with the hub in hand: the wait for it may have been long.
+            let now = narf_time::monotonic_ns();
+            if let Some(hub) = hub.as_mut() {
+                hub.poll_all(now);
+            }
         }
         // Sleep, as Linux `amd_sfh_work_buffer` does by queueing itself again
         // with a delay: a pump that only yields keeps its CPU busy.

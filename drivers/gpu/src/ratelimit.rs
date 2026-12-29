@@ -23,6 +23,7 @@ struct Window {
 }
 
 impl RateLimit {
+    #[track_caller]
     pub(crate) const fn new() -> Self {
         Self(SharedRegistryLock::new(Window {
             start_ns: None,

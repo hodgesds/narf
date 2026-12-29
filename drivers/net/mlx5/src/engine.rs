@@ -562,7 +562,8 @@ impl Mlx5 {
 
     fn remaining_budget(&self, ms: u64) -> Deadline {
         let deadline = Deadline::after_ms(ms);
-        match *self.bringup_deadline.lock() {
+        let bringup_deadline = *self.bringup_deadline.lock();
+        match bringup_deadline {
             Some(budget) => core::cmp::min(deadline, budget),
             None => deadline,
         }

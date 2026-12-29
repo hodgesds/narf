@@ -315,9 +315,9 @@ impl ZoneCounters {
 }
 
 /// One buddy zone behind its lock, with the lock-free counter copy readers
-/// use instead of the lock. The zone is reachable only through [`Self::lock`]
-/// / [`Self::try_lock`], whose guard republishes the counters on release, so
-/// no path can change a zone and leave the copy stale.
+/// use instead of the lock. The zone is reachable only through [`Self::lock`],
+/// [`Self::lock_nested`] and [`Self::try_lock`], whose guard republishes the
+/// counters on release, so no path can change a zone and leave the copy stale.
 #[repr(C, align(64))]
 struct BuddyZoneLock {
     zone: IrqSafeSpinLock<BuddyZone>,
@@ -336,9 +336,18 @@ impl BuddyZoneLock {
     }
 
     #[inline]
+    #[track_caller]
     fn lock(&self) -> ZoneLockGuard<'_> {
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] with another zone's lock held. See
+    /// [`IrqSafeSpinLock::lock_nested`].
+    #[inline]
+    #[track_caller]
+    fn lock_nested(&self, nest: u8) -> ZoneLockGuard<'_> {
         ZoneLockGuard {
-            zone: self.zone.lock(),
+            zone: self.zone.lock_nested(nest),
             counters: &self.counters,
         }
     }
@@ -1664,7 +1673,7 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
     // later carve-out: every donated range is split at the 4 GiB
     // boundary and each half goes to its own zone.
     let mut zone0_dma = ZONES[0][buddy::Zone::Dma32.index()].lock();
-    let mut zone0_normal = ZONES[0][buddy::Zone::Normal.index()].lock();
+    let mut zone0_normal = ZONES[0][buddy::Zone::Normal.index()].lock_nested(1);
     // First pass: count total + reserved frames for stats.
     for r in usable {
         let start = r.start.raw();
@@ -2250,7 +2259,7 @@ pub unsafe fn online_memory_range(
     loop {
         let (dma_deficits, normal_deficits) = {
             let zone_dma = ZONES[node][buddy::Zone::Dma32.index()].lock();
-            let zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock();
+            let zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock_nested(1);
             let deficits = |zone: &buddy::BuddyZone, frames: u64| {
                 if frames == 0 {
                     [[0usize; buddy::NUM_ORDERS]; buddy::NUM_MIGRATE_TYPES]
@@ -2283,7 +2292,7 @@ pub unsafe fn online_memory_range(
 
         let mut ranges = HOTPLUG_RANGES.lock();
         let mut zone_dma = ZONES[node][buddy::Zone::Dma32.index()].lock();
-        let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock();
+        let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock_nested(1);
         let retired_dma = zone_dma.install_growth_capacity(prepared_dma);
         let retired_normal = zone_normal.install_growth_capacity(prepared_normal);
         let capacity_ready = (dma_frames == 0
@@ -2408,8 +2417,12 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
         removed_dma = true;
     }
     if normal_start < end_frame {
-        let mut zone = ZONES[range.node][buddy::Zone::Normal.index()].lock();
-        if !zone.remove_free_range(normal_start, end_frame - normal_start) {
+        // Let go before the lower zone's is taken again: `online_memory_range`
+        // takes that one first and this one with it.
+        let removed_normal = ZONES[range.node][buddy::Zone::Normal.index()]
+            .lock()
+            .remove_free_range(normal_start, end_frame - normal_start);
+        if !removed_normal {
             if removed_dma {
                 let mut zone = ZONES[range.node][buddy::Zone::Dma32.index()].lock();
                 zone.donate(first_frame, dma_end - first_frame);

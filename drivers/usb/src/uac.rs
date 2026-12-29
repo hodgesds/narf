@@ -2873,12 +2873,12 @@ pub fn playback_one_packet(idx: usize, data: &[u8]) -> Result<usize, UacError> {
         (dev.slot_id, dev.iso_out_dci)
     };
     // Sync entry-point on the UAC playback path; bridge to async
-    // isoch_out via block_on. Called from non-executor contexts.
+    // isoch_out.
     let c = match controller_of(idx) {
         Some(c) => c,
         None => return Err(UacError::SetConfigFailed),
     };
-    let outcome = narf_scheduler::block_on(async { c.isoch_out(slot_id, dci, data).await });
+    let outcome = narf_scheduler::block_on_any(async { c.isoch_out(slot_id, dci, data).await });
     match outcome {
         Ok(n) => Ok(n),
         Err(_) => Err(UacError::SetConfigFailed),
@@ -2897,12 +2897,12 @@ pub fn capture_one_packet(idx: usize, out: &mut [u8]) -> Result<usize, UacError>
         (dev.slot_id, dev.iso_in_dci)
     };
     // Sync entry-point on the UAC capture path; bridge to async
-    // isoch_in via block_on.
+    // isoch_in.
     let c = match controller_of(idx) {
         Some(c) => c,
         None => return Err(UacError::SetConfigFailed),
     };
-    let outcome = narf_scheduler::block_on(async { c.isoch_in(slot_id, dci, out).await });
+    let outcome = narf_scheduler::block_on_any(async { c.isoch_in(slot_id, dci, out).await });
     match outcome {
         Ok(n) => Ok(n),
         Err(_) => Err(UacError::SetConfigFailed),
