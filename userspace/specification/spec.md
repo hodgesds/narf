@@ -199,6 +199,10 @@ sockets. Of two concurrent calls on one operation socket the second sleeps
 until the first is done (`lock_sock`). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
+`net.core.optmem_max` and `net.unix.max_dgram_qlen` are of the network namespace: a
+socket goes by that of its own, a new namespace begins with 131072 and 10 whatever the
+others have (`preinit_net_sysctl`, `unix_net_init`), and the root of the user namespace
+that owns it sets them (`procfs::net_values::NetValue`).
 
 `AF_KEY` (15, `SOCK_RAW`, protocol `PF_KEY_V2` = 2) is PF_KEY v2
 (`socket/pfkey.rs` over `narf_net::key`). `pfkey_create`'s order holds:
@@ -671,6 +675,21 @@ over the owner that the type names (`FileSystemType::owner`, `mount_capable`):
 a type that is not made for user namespaces is EPERM for anyone but the host's
 administrator, before its constructor runs. A context that `fsconfig` refuses
 this way stays as it was.
+A context has the user, network, PID, IPC and cgroup namespace of its maker
+(`alloc_fs_context`, `proc_init_fs_context`, `mqueue_init_fs_context`,
+`cgroup_init_fs_context`; `ContextNamespaces`), whatever `setns(2)` or `unshare(2)`
+follows, and keeps them until it is closed. An mqueue filesystem shows that IPC
+namespace, and a cgroup filesystem begins at the root of that cgroup namespace. `fsopen` and `fspick` of a sysfs are EPERM without
+CAP_SYS_ADMIN over the caller's network namespace. Every mount of sysfs for one network
+namespace has the same superblock; a new one leaves its flags alone, and
+`FSCONFIG_CMD_CREATE_EXCL` is EBUSY while it is mounted.
+`mount(2)` of a filesystem is EBUSY where the same superblock is the topmost mount at the
+same place (`do_add_mount`): sysfs, devtmpfs, cgroup2, debugfs, tracefs, securityfs,
+configfs, fusectl, pstore, efivarfs or the mqueue of one IPC namespace over itself
+(`FsInstance::superblock_identity`).
+proc has a superblock for each mount. The mounts that the kernel makes before init (/proc,
+/sys, /dev, /sys/fs/cgroup) do not count, so an init that mounts them itself succeeds once,
+as on Linux, where nothing is there yet.
 Bind, move, remount and propagation operate on existing mount objects.
 Filesystem-context and detached-mount state lives until the final shared
 file reference closes, including dup/fork aliases and process exit. Final
@@ -1007,7 +1026,9 @@ one's VMA transaction. The owner rows stay, so the next access asks the object
 again; its refusal is SIGBUS.
 
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
-`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. With
+`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Pages that KSM
+merged are copied before private memory moves (`prep_move_vma`), with the locks let go
+of; without memory for that it is `ENOMEM`. With
 `MREMAP_FIXED` and one length for both it moves every mapping of the range
 (`remap_move`) and keeps the gaps between them; the range may not begin with
 one. All move under one hold of the locks, up to 64; a range of more lets go of
@@ -1219,7 +1240,8 @@ no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
 its splits, moves and fork copies, and are asked under the locks the change is
 published under. `mincore(2)` samples
 the complete range under one coherent
-address-space metadata snapshot, reports lazy pages as nonresident and
+address-space metadata snapshot, reports lazy pages as nonresident, swapped-out
+ones as resident if the swap cache has them, and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
 per queried page.
@@ -1356,7 +1378,8 @@ membership/options/statistics and `PACKET_AUXDATA` follow Linux
 `recvmsg` control output. `PACKET_RX_RING`/`PACKET_TX_RING`, fanout and
 non-zero virtio-net headers fail explicitly because packet mmap/GSO is not
 implemented. Interface promiscuity/all-multicast memberships are
-reference-counted and visible through both `SIOCGIFFLAGS` and net sysfs.
+reference-counted and visible through net sysfs; `SIOCGIFFLAGS` and rtnetlink
+report `IFF_PROMISC` and `IFF_ALLMULTI` as programs set them on the device.
 Pathname AF_UNIX `bind` uses the bytes up to the first NUL within the supplied
 `sun_path` for both inode creation and endpoint lookup. It creates its
 socket marker with the caller's filesystem
@@ -2645,7 +2668,7 @@ NARF implements the bounded diagnostic itself, without copying Linux code.
 Every new inode, symlinks included, belongs to the creator as Linux's
 `inode_init_owner` assigns it: the filesystem UID, and the filesystem GID or
 the parent directory's group when that directory is setgid. A filesystem that
-keeps no per-inode owners (devtmpfs links, sysfs) leaves its own. A symlink has
+keeps no per-inode owners (devtmpfs links) leaves its own. A symlink has
 its owner from the moment it has a name (`DirOps::symlink_with_owner`); if it
 cannot have it there is no link, and the error is reported.
 Legacy `fchmodat` always uses zero flags; `fchmodat2` supports
@@ -3067,7 +3090,8 @@ reports physical placement, and can replace resident private backing on
 another node. What is wrong with one page is its status (`-EFAULT` without a
 mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
 `MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
-failure of the call. A node without memory ends it with `ENODEV`, one outside
+failure of the call. A page that KSM merged counts as one that others map; with
+`MPOL_MF_MOVE_ALL` it moves for all who have it. A node without memory ends it with `ENODEV`, one outside
 `cpuset.mems` with `EACCES`, and a page that found no memory there with the
 number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
 between node masks. `set_mempolicy(2)` and `mbind(2)` placement
@@ -5065,9 +5089,9 @@ and the reserved ports govern every port the kernel picks for a TCP, UDP, SCTP,
 DCCP or MPTCP socket of either family (`narf_net::local_ports`), and
 `IP_LOCAL_PORT_RANGE` narrows it for one socket.
 
-`/proc/sys/net/ipv4/tcp_*`, `/proc/sys/net/core/somaxconn` and
-`/proc/sys/net/core/txrehash`, which is what `SO_TXREHASH` of a new TCP socket is
-(`tcp_sysctl.rs`), are such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
+`/proc/sys/net/ipv4/tcp_*` and `somaxconn`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `/proc/sys/net/core` (`tcp_sysctl.rs`) are
+such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
 which the machine has once. Each takes what Linux's `proc_handler` for it takes, by
 `proc_get_long`; anything else is `EINVAL`. `tcp_congestion_control` is `ENOENT` for
 an algorithm that there is not. `tcp_available_congestion_control`,
@@ -5075,7 +5099,8 @@ an algorithm that there is not. `tcp_available_congestion_control`,
 `tcp_allowed_congestion_control` are 0444, for root too
 (`net_sysctl::Writers`, `EACCES`). An algorithm that the latter does not name takes
 `CAP_NET_ADMIN` over the socket's network namespace (`TCP_CONGESTION`, `EPERM`). A
-TCP socket starts with the buffers and the congestion control of its namespace, and
+TCP socket starts with the buffers, the congestion control and the `SO_TXREHASH`
+(also for -1) of its namespace, and
 `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_SYNCNT`, `TCP_LINGER2`,
 `TCP_RTO_MAX_MS` and `TCP_RTO_MIN_US` read as its sysctls until they are set.
 
@@ -5600,6 +5625,13 @@ netfilter and user messages are covered, and the kernel's uevents: one about som
 no network namespace comes once for each namespace that the initial user namespace
 owns.
 
+A message to the kernel on a NETLINK_KOBJECT_UEVENT socket is a uevent for the group-1
+members of its network namespace (`uevent_net_rcv`). The sender needs CAP_SYS_ADMIN
+over that namespace, and so does the socket's opener unless the message has an address
+(`EPERM`); one that is too long is `EINVAL`. It comes from port id 0 with the ids of
+its sender. A uevent of the kernel about a device of a namespace has the ids of root in
+the user namespace that the namespace belongs to, and any other those of the host's.
+
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
 `SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
@@ -5618,7 +5650,8 @@ require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
-return `EINVAL`.
+return `EINVAL`. `SIOCSIFFLAGS` sets all the flags of `iface::flags` to those of
+`ifr_flags`, and the listeners of `RTNLGRP_LINK` hear of those that changed.
 
 The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
 netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
@@ -6458,10 +6491,11 @@ areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
 once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
 `swapoff(path)` stops new pages, then reads every page back into the address
-spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
-(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
-Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
-dropped with it.
+spaces that own it, and takes those that have a slot only for the swap cache out of
+that. A signal that would be acted on (`EINTR`) or a lack of memory (`ENOMEM`) puts
+the area back into use. A page that the device cannot read does not: whoever has it gets
+`SIGBUS` for it from then on. The pages of a process that exits meanwhile are
+dropped with it. There can be 31 areas at a time.
 
 ### 3.12 Keys and keyrings (`add_key`, `request_key`, `keyctl`)
 

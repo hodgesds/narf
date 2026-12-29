@@ -38,7 +38,6 @@ use narf_lib::sync::{lock_with_spare_in, IrqSafeSpinLock};
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
 use crate::rtnl::rtnl_lock;
 
 pub(crate) mod filter;
@@ -586,7 +585,6 @@ fn macvlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             for name in names_on(&port) {
                 if let Some(vlan) = iface::lookup(&name) {
                     nn::call_netdevice_notifiers(event, &vlan);
-                    crate::netlink_route::rtnetlink_event(event, &vlan);
                 }
             }
         }
@@ -614,9 +612,6 @@ fn unregistered(dev: &NetIfaceSnapshot) {
         return;
     };
     for name in names_on(&port) {
-        if let Some(net_ns_id) = iface::net_ns_of(&name) {
-            rtmsg_ifinfo(net_ns_id, &name, RTM_DELLINK);
-        }
         let _ = macvlan_dellink(&name);
     }
 }

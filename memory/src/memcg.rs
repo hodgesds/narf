@@ -70,6 +70,9 @@ pub struct MemcgOps {
     pub swap_uncharge: fn(id: u32, pages: u64),
     /// Pages of swap `id` may still take; `u64::MAX` without a limit.
     pub swap_room: fn(id: u32) -> u64,
+    /// Whether `id`, or a cgroup above it, has used half of its `memory.swap.max` or
+    /// `memory.swap.high` (`mem_cgroup_swap_full`). For any context.
+    pub swap_full: fn(id: u32) -> bool,
     /// `pages` pages of `id` found no free swap slot (`MEMCG_SWAP_FAIL`).
     pub swap_failed: fn(id: u32, pages: u64),
     /// The cgroup that a socket of process `pid` is charged to; 0 for the root
@@ -124,6 +127,10 @@ pub enum FileUse {
     Dirty,
     /// `NR_WRITEBACK`: it is being written.
     Writeback,
+    /// `NR_SWAPCACHE`, which is no page of a file: it is in the swap cache.
+    SwapCached,
+    /// The same, and nobody has it mapped.
+    SwapCacheOnly,
 }
 
 static OPS: AtomicPtr<MemcgOps> = AtomicPtr::new(core::ptr::null_mut());
@@ -206,6 +213,11 @@ pub(crate) fn swap_failed(id: u32, pages: u64) {
     if let Some(ops) = ops().filter(|_| id != 0 && pages != 0) {
         (ops.swap_failed)(id, pages);
     }
+}
+
+/// `mem_cgroup_swap_full`, without that of the swap areas.
+pub(crate) fn swap_full(id: u32) -> bool {
+    ops().is_some_and(|ops| id != 0 && (ops.swap_full)(id))
 }
 
 /// `mem_cgroup_get_nr_swap_pages`, without the limit of the swap areas.

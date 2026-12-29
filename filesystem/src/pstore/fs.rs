@@ -172,6 +172,11 @@ impl FsInstance for PstoreFs {
         "pstore"
     }
 
+    /// `pstore_get_tree`.
+    fn superblock_identity(&self) -> (usize, u64) {
+        crate::single_superblock::PSTORE
+    }
+
     fn always_read_only(&self) -> bool {
         self.inner.read_only
     }

@@ -23,8 +23,7 @@ use super::{
     IFLA_BR_NF_CALL_IP6TABLES, IFLA_BR_NF_CALL_IPTABLES, IFLA_BR_PRIORITY, IFLA_BR_STP_STATE,
     IFLA_BR_VLAN_DEFAULT_PVID, IFLA_BR_VLAN_FILTERING, NO_LL_LEARN,
 };
-use crate::netdev_notifier as nn;
-use crate::netlink_route::{link_ops, rtmsg_ifinfo, RTM_NEWLINK};
+use crate::netlink_route::link_ops;
 
 /// `bridge_attrs`, each with its mode.
 pub const BRIDGE_SYSFS_ATTRS: &[(&str, u16)] = &[
@@ -307,9 +306,6 @@ pub fn bridge_sysfs_store(name: &str, attr: &str, buf: &[u8]) -> Result<(), i32>
         bridge_changelink(name, Some(&data))?;
     }
     // `netdev_state_change`.
-    if let Some(dev) = crate::iface::lookup(name).filter(|dev| dev.link_up) {
-        nn::call_netdevice_notifiers(nn::NETDEV_CHANGE, &dev);
-        rtmsg_ifinfo(dev.net_ns_id, name, RTM_NEWLINK);
-    }
+    crate::iface::netdev_state_change(name);
     Ok(())
 }

@@ -299,6 +299,11 @@ impl FsInstance for EfivarFs {
         "efivarfs"
     }
 
+    /// `efivarfs_get_tree`.
+    fn superblock_identity(&self) -> (usize, u64) {
+        crate::single_superblock::EFIVARFS
+    }
+
     /// A read-only instance is mounted `ro` whatever was asked, so the VFS
     /// answers EROFS before any file operation runs.
     fn always_read_only(&self) -> bool {

@@ -57,7 +57,7 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
     if sock.filter_header(level, name).is_some() {
         // `ipv6_set_mcast_msfilter` and the like for IPv4 take all that the option
         // memory of a socket could hold, and do not look at more.
-        if val_len > narf_filesystem::procfs::sys_net::optmem_max() {
+        if val_len > narf_filesystem::procfs::sys_net::optmem_max(sock.net_ns_id()) {
             ctx.set_return(errno_ret(ENOBUFS));
             return;
         }

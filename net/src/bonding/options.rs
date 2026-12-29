@@ -811,6 +811,6 @@ fn slaves_set(bond: &TcbArc<BondDev>, text: &str) -> Result<(), i32> {
     if add {
         bond_enslave(bond, &dev.name)
     } else {
-        bond_release_one(bond, dev.uid, None, None, false, false)
+        bond_release_one(bond, dev.uid, None, None, false)
     }
 }

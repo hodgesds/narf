@@ -1815,6 +1815,8 @@ impl FilePage {
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr().add(within), src.len());
         }
+        // `shmem_write_end`, `flush_dcache_folio`: the bytes may be instructions.
+        narf_memory::icache::flush_dcache_page(self.frame.start_address());
     }
 
     /// Zero `[within, within + len)` of the page.
@@ -1824,6 +1826,7 @@ impl FilePage {
         unsafe {
             core::ptr::write_bytes(self.ptr().add(within), 0, len);
         }
+        narf_memory::icache::flush_dcache_page(self.frame.start_address());
     }
 }
 
@@ -5161,6 +5164,15 @@ impl FsInstance for MemFs {
             "tmpfs"
         } else {
             self.name
+        }
+    }
+
+    /// `configfs_get_tree`, `fuse_ctl_get_tree`: one for the type.
+    fn superblock_identity(&self) -> (usize, u64) {
+        match self.name {
+            "configfs" => crate::single_superblock::CONFIGFS,
+            "fusectl" => crate::single_superblock::FUSECTL,
+            _ => (self.inode_identity(), 0),
         }
     }
 

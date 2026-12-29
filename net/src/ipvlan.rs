@@ -31,12 +31,14 @@ use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::{lock_with_spare_in, IrqSafeSpinLock};
 
+pub use crate::iface::flags::is_noarp;
+use crate::iface::flags::LinkFlags;
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::macvlan::filter::{OwnMode, RxMode};
 use crate::macvlan::{attr, put, transfer_features, transfer_operstate, validate_mtu};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkNets, LinkReq, NetNsRef, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, rtnetlink_event, RTM_DELLINK, RTM_NEWLINK};
+use crate::netlink_route::IFF_NOARP;
 use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
 use crate::rx_mode;
 
@@ -105,18 +107,6 @@ pub fn is_ipvlan(name: &str) -> bool {
 /// `ipvlan->phy_dev`.
 fn lower_uid(name: &str) -> Option<DevUid> {
     by_name(name).map(|(_, dev)| dev.port.dev)
-}
-
-/// `IFF_NOARP` for the neighbour layers: the address that every neighbour of the
-/// device `name` has if that is an ipvlan device which resolves none.
-pub(crate) fn noarp_ha(name: &str) -> Option<[u8; 6]> {
-    is_noarp(name).then(|| iface::lookup(name).map(|dev| dev.mac))?
-}
-
-/// `IFF_NOARP`: whether the device `name` is an ipvlan device in a mode where the
-/// lower device's namespace routes.
-pub fn is_noarp(name: &str) -> bool {
-    by_name(name).is_some_and(|(_, dev)| dev.port.mode().0 != IPVLAN_MODE_L2)
 }
 
 /// `ipvlan_addr4_validator_event`: whether an ipvlan device on the lower device
@@ -277,14 +267,25 @@ fn ipvlan_xmit_ctx(id: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()>
 /// `ipvlan_set_port_mode`: with the mode, `IFF_NOARP` changes on every device.
 fn ipvlan_set_port_mode(port: &Port, mode: u16) {
     let old = core::mem::replace(&mut port.state.lock().mode, mode);
-    if (old == IPVLAN_MODE_L2) == (mode == IPVLAN_MODE_L2) {
+    if old == mode {
         return;
     }
     for name in port.names() {
-        if let Some(net_ns_id) = iface::net_ns_of(&name) {
-            rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK);
+        let noarp = LinkFlags::one(IFF_NOARP, mode != IPVLAN_MODE_L2);
+        if let Some(admin) = crate::stack::kernel_admin(&name) {
+            let _ = iface::flags::change(&admin, noarp);
         }
     }
+}
+
+/// `ipvlan_open`: whatever a program made of `IFF_NOARP`, it is as the mode of
+/// the device `name` has it.
+fn noarp_by_mode(name: &str, port: &Port) {
+    let (set, clear) = match port.mode().0 {
+        IPVLAN_MODE_L2 => (0, IFF_NOARP),
+        _ => (IFF_NOARP, 0),
+    };
+    iface::flags::setup(name, set, clear);
 }
 
 /// `ipvlan_nl_changelink`, after [`may_change`].
@@ -358,6 +359,7 @@ fn ipvlan_open_stop(name: &str, up: bool) -> Result<(), i32> {
         slave.up = true;
         slave.net_ns_id = net_ns_id;
     }
+    noarp_by_mode(name, &dev.port);
     set_rx_mode(&dev, id, &own);
     Ok(())
 }
@@ -488,7 +490,6 @@ fn address_changed(name: &str, mac: [u8; 6]) {
     let _ = iface::with_features(name, |entry| entry.mac = mac);
     if let Some(dev) = iface::lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_CHANGEADDR, &dev);
-        rtnetlink_event(nn::NETDEV_CHANGEADDR, &dev);
     }
 }
 
@@ -511,9 +512,6 @@ fn unregistered(dev: &NetIfaceSnapshot) {
         return;
     };
     for name in port.names() {
-        if let Some(net_ns_id) = iface::net_ns_of(&name) {
-            rtmsg_ifinfo(net_ns_id, &name, RTM_DELLINK);
-        }
         let _ = ipvlan_link_delete(&name);
     }
 }

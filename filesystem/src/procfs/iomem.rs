@@ -128,7 +128,11 @@ impl ProcFile for ResourceNode {
             space: self.0,
             show_addresses: crate::caller_capable(CAP_SYS_ADMIN),
         });
-        Ok(Some(TcbArc::new(ProcDynFile { file, ino })))
+        Ok(Some(TcbArc::new(ProcDynFile {
+            file,
+            ino,
+            sysctl: None,
+        })))
     }
 }
 

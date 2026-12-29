@@ -191,7 +191,7 @@ impl SocketFile {
                 if value.len() < FILTER_HEADER {
                     return Some(EINVAL_R);
                 }
-                if value.len() > narf_filesystem::procfs::sys_net::optmem_max() {
+                if value.len() > narf_filesystem::procfs::sys_net::optmem_max(self.net_ns_id()) {
                     return Some(errno_err(errno::ENOBUFS));
                 }
                 self.set_group_filter(value)

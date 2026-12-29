@@ -142,9 +142,13 @@ const FILES: &[&str] = &[
 /// `memory_stats[]`).
 const STAT_ZERO_MID: &[&str] = &["zswap", "zswapped", "zswap_incomp"];
 
-/// What is done with the pages of files ([`MemoryState::file_uses`]), in the order of
-/// [`FileUse`], for `memory.stat` and `memory.numa_stat`.
-const FILE_USES: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
+/// What is done with the pages of files, and what the swap cache has
+/// ([`MemoryState::file_uses`]), in the order of [`FileUse`], for `memory.stat` and
+/// `memory.numa_stat`.
+const FILE_USES: [&str; 4] = ["file_mapped", "file_dirty", "file_writeback", "swapcached"];
+/// [`FileUse`] has one more, which has no row of its own: pages of the swap cache that
+/// nobody has mapped are not `anon` (`NR_ANON_MAPPED`).
+const FILE_USES_COUNTED: usize = FileUse::SwapCacheOnly as usize + 1;
 
 /// Memory of the kernel ([`MemoryState::kernel`]), in the order of [`KernelItem`].
 const KERNEL_ROWS: [&str; KernelItem::COUNT] = [
@@ -160,9 +164,8 @@ const KERNEL_ROWS: [&str; KernelItem::COUNT] = [
 /// The bytes that mlock(2) keeps in memory, by node: anonymous ones, and those of files.
 type LockedOnNodes = [[u64; 2]; MAX_NUMA_NODES];
 
-/// The keys after these, before the LRU lists. There is no swap cache, and no huge page
-/// of a program.
-const NO_SUCH_PAGES: &[&str] = &["swapcached", "anon_thp", "file_thp", "shmem_thp"];
+/// The keys after these, before the LRU lists. There is no huge page of a program.
+const NO_SUCH_PAGES: &[&str] = &["anon_thp", "file_thp", "shmem_thp"];
 
 /// A counter of what happened to pages: its key, and the event that counts there. `None`
 /// is not tracked.
@@ -770,6 +773,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     swap_charge: charge_swap,
     swap_uncharge: uncharge_swap,
     swap_room,
+    swap_full,
     swap_failed,
     sock_get,
     sock_put,
@@ -957,6 +961,23 @@ fn swap_room(id: u32) -> u64 {
         room != 0
     });
     room
+}
+
+/// `mem_cgroup_swap_full`: whether cgroup `id`, or one above it, has used half of the swap
+/// that it may.
+fn swap_full(id: u32) -> bool {
+    let mut full = false;
+    walk_levels(id, |m| {
+        let used = m.swap_current.load(Ordering::Acquire);
+        let high = *m.swap_high.lock();
+        let max = *m.swap_max.lock();
+        full = [high, max]
+            .into_iter()
+            .flatten()
+            .any(|limit| used.saturating_mul(2) >= limit);
+        !full
+    });
+    full
 }
 
 fn swap_failed(id: u32, pages: u64) {
@@ -1525,7 +1546,7 @@ pub struct MemoryState {
     active: [[AtomicU64; 2]; MAX_NUMA_NODES],
     /// Bytes of `pages` by what is done with them, by node and by the row of
     /// [`FILE_USES`].
-    file_uses: TcbVec<[AtomicU64; FILE_USES.len()]>,
+    file_uses: TcbVec<[AtomicU64; FILE_USES_COUNTED]>,
     /// Bytes of memory of the kernel charged here and below, by node and by the row of
     /// [`KERNEL_ROWS`].
     kernel: TcbVec<[AtomicU64; KERNEL_ROWS.len()]>,
@@ -2073,7 +2094,10 @@ impl MemoryState {
             s.push(' ');
             s.push_str(&format!("{value}\n"));
         };
-        line("anon", anon);
+        let cache_only: u64 = (0..MAX_NUMA_NODES)
+            .map(|nid| self.swap_cache_only(nid))
+            .sum();
+        line("anon", anon.saturating_sub(cache_only));
         line("file", file);
         line("kernel", kernel);
         for item in [
@@ -2134,6 +2158,11 @@ impl MemoryState {
         (bytes as i64).max(0) as u64
     }
 
+    /// The bytes of the swap cache on `node` that nobody has mapped.
+    fn swap_cache_only(&self, node: usize) -> u64 {
+        self.file_use(node, FileUse::SwapCacheOnly as usize)
+    }
+
     /// The bytes of memory of the kernel, by node and by the row of [`KERNEL_ROWS`], with
     /// what the CPUs have not told `kernel` yet, and how many bytes they keep ready.
     fn kernel_on_nodes(&self) -> (Vec<[i64; KERNEL_ROWS.len()]>, u64) {
@@ -2180,7 +2209,9 @@ impl MemoryState {
         let shmem = |nid| self.node_pages(nid, MemcgPageKind::Shmem);
         let (kernel_on, _) = self.kernel_on_nodes();
         let of_kernel = |nid: usize, item: KernelItem| kernel_on[nid][item as usize].max(0) as u64;
-        line("anon", &anon);
+        line("anon", &|nid| {
+            anon(nid).saturating_sub(self.swap_cache_only(nid))
+        });
         line("file", &|nid| file_only(nid) + shmem(nid));
         for item in [
             KernelItem::Stack,

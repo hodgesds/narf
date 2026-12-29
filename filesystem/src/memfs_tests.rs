@@ -678,6 +678,41 @@ kernel_test_in!(
     smoke_memfs_mmap_fault_aliases_the_file_page
 );
 
+/// What `write(2)` or a truncate puts into a page of the file may be instructions: the
+/// next mapping that can run it makes them known to the instruction caches.
+#[cfg(target_arch = "aarch64")]
+fn smoke_memfs_store_forgets_icache_sync() -> TestResult {
+    use narf_memory::icache::{__is_synced_for_test, __sync_for_test};
+
+    let fs = MemFs::new("memfs-icache");
+    let file = match poll_once(fs.root().create("code")) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create failed"),
+    };
+    if poll_once(file.write(0, &[0xd5; 64])).map(|r| r.is_ok()) != Some(true) {
+        return TestResult::Fail("write failed");
+    }
+    let Ok(phys) = file.mmap_fault(0).map(narf_memory::PhysAddr::new) else {
+        return TestResult::Fail("mmap_fault failed");
+    };
+    if __is_synced_for_test(phys) {
+        return TestResult::Fail("a page is known before it can be run");
+    }
+    __sync_for_test(phys);
+    if poll_once(file.write(4, &[0xd6; 4])).map(|r| r.is_ok()) != Some(true)
+        || __is_synced_for_test(phys)
+    {
+        return TestResult::Fail("write failed, or left the page known");
+    }
+    __sync_for_test(phys);
+    if poll_once(file.truncate(32)).map(|r| r.is_ok()) != Some(true) || __is_synced_for_test(phys) {
+        return TestResult::Fail("truncate failed, or left the page known");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("filesystem/memfs", smoke_memfs_store_forgets_icache_sync);
+
 /// A mapped page survives being truncated away, and keeps its charge.
 ///
 /// Linux would `unmap_mapping_range` the inode and let further accesses

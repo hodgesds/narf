@@ -88,6 +88,7 @@ pub use stack_growth::{set_stack_guard_gap, stack_guard_gap};
 pub use swap_shared::SharedSwapOut;
 pub use vma_advice::VmaAdvice;
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
+pub(crate) use vma_lock::{pause as swap_pause, NO_TASK_SPINS as SWAP_PAUSES_WITHOUT_TASK};
 
 /// Serializes creation and replacement of externally-owned shared aliases.
 ///
@@ -1454,6 +1455,9 @@ struct RegionTable {
     /// Kept under the same lock as `Region::phys` so the two authorities can
     /// never disagree at a visible transaction boundary.
     swap_pages: BTreeMap<u64, SwapPageState>,
+    /// How many of these could not be read when their area went away
+    /// ([`crate::swap::POISONED`]).
+    swap_poisoned: usize,
     /// The user pages carrying an `MADV_GUARD_INSTALL` marker — the
     /// analogue of Linux's guard PTE marker. A guarded page has no backing
     /// (private) or no leaf (shared) and every fault on it is `GuardPage`.
@@ -1502,6 +1506,10 @@ struct RegionTable {
     /// not look for them in all of the address space.
     #[cfg(target_arch = "x86_64")]
     lazyfree: Cell<bool>,
+    /// For each mapping that had a page read back from swap, by its base, what
+    /// [`crate::swap_cache::addresses_around`] remembers (`vma->swap_readahead_info`).
+    #[cfg(target_arch = "x86_64")]
+    swap_readahead: BTreeMap<u64, u64>,
 }
 
 #[derive(Debug)]
@@ -1819,6 +1827,7 @@ impl RegionTable {
             demand_pages: DemandClaims::try_new()?,
             cow_pages: BTreeMap::new(),
             swap_pages: BTreeMap::new(),
+            swap_poisoned: 0,
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             commit: Committed::new(),
@@ -1832,6 +1841,8 @@ impl RegionTable {
             shared_reclaim_cursor: Cell::new(0),
             #[cfg(target_arch = "x86_64")]
             lazyfree: Cell::new(false),
+            #[cfg(target_arch = "x86_64")]
+            swap_readahead: BTreeMap::new(),
         })
     }
 
@@ -1864,6 +1875,7 @@ impl RegionTable {
             demand_pages: DemandClaims::empty_placeholder(),
             cow_pages: BTreeMap::new(),
             swap_pages: BTreeMap::new(),
+            swap_poisoned: 0,
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             commit: Committed::new(),
@@ -1877,6 +1889,8 @@ impl RegionTable {
             shared_reclaim_cursor: Cell::new(0),
             #[cfg(target_arch = "x86_64")]
             lazyfree: Cell::new(false),
+            #[cfg(target_arch = "x86_64")]
+            swap_readahead: BTreeMap::new(),
         }
     }
 
@@ -3009,11 +3023,14 @@ fn install_demand_range(
 
 /// Whether swap-out from one address space has to leave a resident private frame
 /// where it is: it is pinned (Linux `folio_maybe_dma_pinned`), or it has another
-/// owner and evicting it here would free nothing. A page that a fork shares goes
-/// for all its owners at once ([`SharedSwapOut`]); a KSM page stays.
+/// owner and evicting it here would free nothing. A page that a fork or KSM shares
+/// goes for all its owners at once ([`SharedSwapOut`]), and so does a KSM page that
+/// one mapping has left, since ksmd can find another one for it at any time.
 #[cfg(target_arch = "x86_64")]
 fn swap_must_keep(phys: PhysAddr) -> bool {
-    crate::frame::cow::is_pinned(phys) || crate::frame::cow::count(phys) > 1
+    crate::frame::cow::is_pinned(phys)
+        || crate::frame::cow::count_beside_cache(phys) > 1
+        || crate::ksm::is_merged(phys)
 }
 
 /// Translate a region's permissions into the leaf flags for one USER page.
@@ -3091,9 +3108,10 @@ fn user_leaf_flags(
     } else {
         PtFlags::AP_RO_EL0
     };
-    // No user page is executable at EL1, whatever EL0 may do with it: Linux's
-    // user protections all carry `PTE_PXN` (`asm/pgtable-prot.h`).
-    flags = flags | PtFlags::PXN;
+    // No user page is executable at EL1, whatever EL0 may do with it, and none is
+    // global, so that it is known by the ASID of its address space alone: Linux's
+    // user protections all carry `PTE_PXN` and `PTE_NG` (`asm/pgtable-prot.h`).
+    flags = flags | PtFlags::PXN | PtFlags::NOT_GLOBAL;
     if !perms.contains(RegionPerms::EXEC) {
         flags = flags | PtFlags::UXN;
     } else if perms.contains(RegionPerms::GUARDED) {
@@ -3391,10 +3409,14 @@ pub struct AddressSpace {
     /// for binding opaque mapping receipts to this exact address space.
     /// Const-created empty spaces allocate it lazily on first observation.
     address_space_id: core::sync::atomic::AtomicU64,
-    /// Lifetime-scoped process PCID/ASID. Tag 0 is the safe fallback and
+    /// Lifetime-scoped process PCID. Tag 0 is the safe fallback and
     /// selects the flushing context-switch path.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     context_tag: crate::asid_alloc::DomainTag,
+    /// `mm_context_t.id`: the ASID and its generation, 0 before this address
+    /// space first runs (`crate::aarch64::context`).
+    #[cfg(target_arch = "aarch64")]
+    context_id: core::sync::atomic::AtomicU64,
     regions: IrqSafeSpinLock<RegionTable>,
     /// [`Self::total_vm_hint`]; written with the lock of `regions` held.
     total_vm_pages: core::sync::atomic::AtomicU64,
@@ -3582,9 +3604,10 @@ impl Drop for MmUser {
 // placements add a lock and a Vec header, 32 bytes; the intervals
 // themselves live on the heap. 1248: the peak RSS and size, and the shmem,
 // stack and code counters of `/proc/<pid>/status`. 1264: what a memory cgroup
-// is charged for it.) A kernel that checks its
-// lock orders keeps a few words more in each lock.
-const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1264);
+// is charged for it. 1296: the header of the map with what swap readahead
+// remembers for each mapping, and the count of the pages that swap lost.) A
+// kernel that checks its lock orders keeps a few words more in each lock.
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1296);
 
 /// How many address spaces give their memory back right now.
 static EXITS_UNDERWAY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -3793,8 +3816,10 @@ impl AddressSpace {
             root: PhysAddr::new(0),
             _memory: crate::KernelCharge::NONE,
             address_space_id: core::sync::atomic::AtomicU64::new(0),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
             context_tag: crate::asid_alloc::DomainTag::RESERVED,
+            #[cfg(target_arch = "aarch64")]
+            context_id: core::sync::atomic::AtomicU64::new(0),
             regions: RegionTable::new().into_lock(),
             total_vm_pages: core::sync::atomic::AtomicU64::new(0),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
@@ -4219,13 +4244,19 @@ impl AddressSpace {
         ordinary_mutation_needs_remote_tlb(self.translation_tag(), self.is_vm_shared())
     }
 
-    /// Lifetime PCID/ASID allocated to this address space, or zero on the
-    /// flushing fallback. The tag remains owned until final `Drop` retires it.
+    /// The PCID or ASID of this address space, or zero. A PCID is owned until
+    /// final `Drop` retires it, and zero is the flushing fallback. An ASID can
+    /// change whenever the address space is activated, and zero means that it
+    /// never was.
     #[inline]
     pub fn translation_tag(&self) -> u16 {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.context_tag.tag
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::aarch64::context::asid_of(&self.context_id)
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
@@ -4233,7 +4264,7 @@ impl AddressSpace {
         }
     }
 
-    /// Test-only: give up this address space's lifetime PCID/ASID and run it
+    /// Test-only: give up this address space's lifetime PCID and run it
     /// on the tag-0 flushing fallback, the context `allocate_process_context`
     /// hands out on tag exhaustion and to every address space on a machine
     /// without PCIDE+INVPCID. Lets SMP cases cover that path where process
@@ -4241,13 +4272,11 @@ impl AddressSpace {
     ///
     /// # Safety
     /// No CPU may have activated this address space yet.
+    #[cfg(target_arch = "x86_64")]
     #[doc(hidden)]
     pub unsafe fn __test_use_flushing_context(&mut self) {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            crate::asid_alloc::release_process_context(self.context_tag);
-            self.context_tag = crate::asid_alloc::DomainTag::RESERVED;
-        }
+        crate::asid_alloc::release_process_context(self.context_tag);
+        self.context_tag = crate::asid_alloc::DomainTag::RESERVED;
     }
 
     /// `membarrier(2)` registration state for this address space — Linux's
@@ -5146,7 +5175,7 @@ impl AddressSpace {
             root: phys,
             _memory: crate::KernelCharge::current_anyway(core::mem::size_of::<Self>() as u64),
             address_space_id: core::sync::atomic::AtomicU64::new(0),
-            context_tag: crate::asid_alloc::allocate_process_context(),
+            context_id: core::sync::atomic::AtomicU64::new(0),
             regions: regions.into_lock(),
             total_vm_pages: core::sync::atomic::AtomicU64::new(0),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
@@ -6269,6 +6298,14 @@ impl AddressSpace {
         region: &HugeRegion,
         page_size: u64,
     ) -> Result<(), (usize, AddressSpaceError)> {
+        for (i, frame) in region.frames.iter().enumerate() {
+            let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
+            let phys = PhysAddr::new(frame.phys());
+            let writable = region.perms.contains(RegionPerms::WRITE);
+            let flags = user_huge_leaf_flags(region.perms, writable, phys);
+            // SAFETY: the region owns its aligned huge frames.
+            unsafe { crate::aarch64::paging::sync_user_exec(va, phys, page_size, flags) };
+        }
         let _pt_guard = crate::aarch64::paging::pt_lock_for(self.root).lock();
         for (i, frame) in region.frames.iter().enumerate() {
             let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
@@ -10795,7 +10832,8 @@ impl AddressSpace {
     /// Hardware huge leaves are resident for every base-page equivalent.
     /// Ordinary non-PROT_NONE VMAs consult the actual leaf as well as backing
     /// metadata so a retained MREMAP_DONTUNMAP source reports nonresident until
-    /// its shared backing faults back in. Any unmapped page rejects the whole
+    /// its shared backing faults back in. A page that is swapped out is resident if
+    /// the swap cache has it (`mincore_swap`). Any unmapped page rejects the whole
     /// request without exposing a partial vector.
     pub fn residency_range(&self, base: VirtAddr, len: u64) -> Result<Vec<u8>, AddressSpaceError> {
         let lo = base.as_u64();
@@ -10837,7 +10875,7 @@ impl AddressSpace {
                 let phys = region.phys.get(index).copied().unwrap_or(PhysAddr::new(0));
                 let va = VirtAddr::new(rb + index as u64 * 4096);
                 let resident = if phys.raw() == 0 {
-                    false
+                    self.is_in_swap_cache(&regular, va)
                 } else if self.root.as_u64() == 0 || region.perms.prot_only().0 == 0 {
                     // Metadata-only construction and NARF's PROT_NONE
                     // representation have no leaf to consult.
@@ -11629,8 +11667,9 @@ impl AddressSpace {
     ///   `folio_maybe_dma_pinned`);
     /// - a page that a pin or a kernel write (`access_remote`) reached while
     ///   it was `Evicting`, even if the pin is already gone;
-    /// - a page whose frame another address space still maps after a fork, or
-    ///   KSM shares: evicting it here would free nothing;
+    /// - a page whose frame another address space still maps after a fork:
+    ///   evicting it here would free nothing;
+    /// - a page that KSM merged, which goes for all who have it at once;
     /// - a page whose leaf does not map its frame (yet);
     /// - the end of the run, if swap space is too fragmented to hold it all.
     ///
@@ -11955,7 +11994,7 @@ impl AddressSpace {
     #[cfg(target_arch = "x86_64")]
     pub unsafe fn demand_alloc_page(&self, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, false, 0) }
+        unsafe { self.demand_page_in(vaddr, false, false, 0) }
     }
 
     /// The fault-serving twin of [`Self::demand_alloc_page`]: identical,
@@ -11964,6 +12003,7 @@ impl AddressSpace {
     /// `demand_page_in`'s `fault_task`). Used only by the trap paths, via
     /// `frame::reclaim_wait::try_demand_page`; every other caller (mlock,
     /// GUP, tests) is not a fault and keeps the unattributed entry point.
+    /// `write`: the access was a store.
     ///
     /// # Safety
     /// As [`Self::demand_alloc_page`].
@@ -11971,10 +12011,11 @@ impl AddressSpace {
     pub unsafe fn demand_alloc_page_for_fault(
         &self,
         vaddr: VirtAddr,
+        write: bool,
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, false, fault_task) }
+        unsafe { self.demand_page_in(vaddr, false, write, fault_task) }
     }
 
     /// Count a fault that was resolved. `task` is 0 if the kernel fills the
@@ -12000,6 +12041,10 @@ impl AddressSpace {
     /// `PROT_NONE` forbids — exactly as `mprotect(PROT_NONE)` leaves resident
     /// pages backed but unmapped.
     ///
+    /// `write`: the page is needed for a store. One that comes back from swap is then
+    /// this mapping's alone, if there is memory for a copy; else the store faults again.
+    /// Without it a page that nobody else needs is writable too, though its slot is kept.
+    ///
     /// # Safety
     /// As [`Self::demand_alloc_page`].
     #[cfg(target_arch = "x86_64")]
@@ -12007,6 +12052,7 @@ impl AddressSpace {
         &self,
         vaddr: VirtAddr,
         force: bool,
+        write: bool,
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         use crate::x86_64::paging::{map_4kb_demand, MapError};
@@ -12015,7 +12061,7 @@ impl AddressSpace {
         let mut wait = vma_lock::SwapWait::new(&self.vma_transaction);
         let claim = loop {
             loop {
-                match self.claim_swap_in(v, force, None)? {
+                match self.claim_swap_in(v, force, write, None)? {
                     SwapInClaim::Resident => break,
                     // Wait here rather than by retrying the access: a fault of
                     // the kernel's own access has interrupts masked, and the
@@ -12028,18 +12074,14 @@ impl AddressSpace {
                     SwapInClaim::Busy if wait.gave_up() => return Err(AddressSpaceError::InSwap),
                     SwapInClaim::Busy => {}
                     SwapInClaim::Batch(batch) => {
-                        self.load_swapped_pages(&batch)
-                            .map_err(|error| match error {
-                                crate::swap::SwapError::ReclaimPressure(ticket) => {
-                                    AddressSpaceError::ReclaimPressure(ticket)
-                                }
-                                _ => AddressSpaceError::OutOfRange,
-                            })?;
-                        // A swap-in resolves the fault with I/O: a major fault.
-                        // The batch may have read ahead, but this counts the one
-                        // faulting page only.
-                        Self::note_fault(fault_task, true);
-                        return Ok(());
+                        // SAFETY: forwarded caller contract.
+                        let served = unsafe { self.serve_swap_fault(v, batch, write, fault_task) };
+                        match served {
+                            // The swap cache has another page for it by now: look anew.
+                            // Who is no task has waited for as long as it may.
+                            Err(AddressSpaceError::InSwap) if wait.pause() => {}
+                            served => return served,
+                        }
                     }
                 }
             }
@@ -12661,7 +12703,7 @@ impl AddressSpace {
     #[cfg(target_arch = "aarch64")]
     pub unsafe fn demand_alloc_page(&self, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, false, 0) }
+        unsafe { self.demand_page_in(vaddr, false, false, 0) }
     }
 
     /// aarch64 twin of [`Self::demand_alloc_page_for_fault`]; see its
@@ -12673,10 +12715,11 @@ impl AddressSpace {
     pub unsafe fn demand_alloc_page_for_fault(
         &self,
         vaddr: VirtAddr,
+        write: bool,
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, false, fault_task) }
+        unsafe { self.demand_page_in(vaddr, false, write, fault_task) }
     }
 
     /// aarch64 twin of the x86_64 `demand_page_in`; see its documentation.
@@ -12688,6 +12731,7 @@ impl AddressSpace {
         &self,
         vaddr: VirtAddr,
         force: bool,
+        _write: bool,
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         use crate::aarch64::paging::{map_4kb_demand, MapError};
@@ -12886,6 +12930,7 @@ impl AddressSpace {
         &self,
         _vaddr: VirtAddr,
         _force: bool,
+        _write: bool,
         _fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         Err(AddressSpaceError::NotImplemented)
@@ -14637,6 +14682,9 @@ impl AddressSpace {
                             // instead). Pins are taken under the region lock
                             // held here.
                             let pinned = pinned_slots_mask(run);
+                            for &phys in run {
+                                crate::swap_cache::before_lazy_free(phys);
+                            }
                             // SAFETY: identity-mapped; the run lies in a
                             // bookkept region of this AS and the region lock
                             // keeps it stable through the batched walk.
@@ -15173,6 +15221,7 @@ impl AddressSpace {
             let phys = if vma_advice::wiped_on_fork(region.perms) {
                 Ok(crate::region_backing::RegionBacking::new())
             } else {
+                region.phys.share_area();
                 region.phys.try_clone()
             };
             let mut phys = match phys {
@@ -15397,7 +15446,8 @@ impl AddressSpace {
             stats.shmem_resident_pages = regions.acct.shmem_resident_pages;
             stats.stack_bytes = regions.acct.stack_bytes;
             stats.exec_bytes = stats.exec_bytes.saturating_add(regions.acct.exec_bytes);
-            stats.swapped_pages = regions.swap_pages.len() as u64;
+            let swapped = regions.swap_pages.len();
+            stats.swapped_pages = swapped.saturating_sub(regions.swap_poisoned) as u64;
             stats.writable_nonexec_bytes = stats
                 .writable_nonexec_bytes
                 .saturating_add(regions.acct.wnx_bytes);
@@ -16448,6 +16498,12 @@ impl AddressSpace {
             if regions.swap_pages.contains_key(&v) {
                 return Err(AddressSpaceError::InSwap);
             }
+            // Nobody but this mapping and the swap cache has it. It leaves that, since it
+            // will no longer be as it is in its slot.
+            if crate::swap_cache::reuse(old_phys) {
+                crate::vmstat::count_event(crate::vmstat::VmEvent::Pgreuse, 1);
+                return Ok(());
+            }
             if regions.cow_pages.contains_key(&v) {
                 // A peer owns this exact copy. The trap path retries the
                 // still-read-only leaf while unrelated pages keep progressing.
@@ -16635,11 +16691,30 @@ impl AddressSpace {
         if in_swap_transition {
             return Err(AddressSpaceError::Pinned);
         }
+        // `folio_trylock`: ksmd must not map a page that is about to move.
+        let Some(_ksm) = crate::ksm_pages::try_lock(old_phys) else {
+            return Err(AddressSpaceError::Pinned);
+        };
+        let merged = crate::ksm::is_merged(old_phys);
+        if merged {
+            if crate::rmap::owner_count(old_phys) > 1 {
+                return Err(AddressSpaceError::SharedMapping);
+            }
+            if crate::frame::cow::count_beside_cache(old_phys) > 1 {
+                return Err(AddressSpaceError::Pinned);
+            }
+        }
 
         let new_frame = crate::frame::alloc_user_frame_on_strict(target_node)
             .map_err(|_| AddressSpaceError::OutOfRange)?;
         let new_phys = new_frame.start_address();
         let perms = region.perms;
+        let moving = Self::start_move_in_cache(old_phys, new_phys);
+        if merged && moving.is_none() && crate::frame::cow::count(old_phys) > 1 {
+            // Somebody found it in the swap cache just now, and is about to map it.
+            crate::frame::free_frame(new_frame);
+            return Err(AddressSpaceError::Pinned);
+        }
         // Invalidate-everywhere → copy → install, via the shared relocation
         // core (see `relocate_leaf` for why the order is load-bearing).
         // SAFETY: live root; `page_va` maps `old_phys` in this private region;
@@ -16649,6 +16724,9 @@ impl AddressSpace {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let relocated: Result<(), ()> = Err(());
         if relocated.is_err() {
+            if let Some(moving) = moving {
+                moving.failed();
+            }
             crate::frame::free_frame(new_frame);
             return Err(AddressSpaceError::NotImplemented);
         }
@@ -16656,6 +16734,9 @@ impl AddressSpace {
         // (Linux `mem_cgroup_migrate`); the source's final free then
         // uncharges nothing.
         crate::frame::transfer_frame_memcg(old_phys, new_phys);
+        if let Some(moving) = moving {
+            moving.done();
+        }
         region.phys[page_idx] = new_phys;
         // The page has a fresh frame on the target node: its rmap entry goes
         // along, so a later reverse-map walk finds the live frame. Before the
@@ -16666,6 +16747,17 @@ impl AddressSpace {
         drop(regions);
         crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
         Ok(old_node)
+    }
+
+    /// The page at `from`, which one mapping has, is about to move to the new frame at `to`.
+    /// If the swap cache has it, it stays there with its slot, or, if it cannot, leaves it.
+    /// The region lock is held.
+    fn start_move_in_cache(from: PhysAddr, to: PhysAddr) -> Option<crate::swap_cache::Moving> {
+        let moving = crate::swap_cache::start_move(from, to, 1);
+        if moving.is_none() {
+            crate::swap_cache::give_up(from);
+        }
+        moving
     }
 
     /// The page at `page_va` moved from frame `old` to `new`: so does its
@@ -16751,21 +16843,14 @@ impl AddressSpace {
                 crate::frame::PAGE_SIZE as usize,
             );
         }
-        // The caches for instructions do not see what was stored (`__sync_icache_dcache`).
-        // A page that is not run now can be later: a program that writes code tells the
-        // caches of it before mprotect(2) lets it run, and that was for the old frame.
-        #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: the kernel's mapping of a live frame, which is one page.
-            unsafe {
-                narf_arch::aarch64::asm::flush_icache_range(
-                    new_phys.kernel_ptr::<u8>() as u64,
-                    crate::frame::PAGE_SIZE,
-                );
-            }
-        }
+        // `new_phys` is not known to the instruction caches of aarch64 yet, whatever was
+        // known of `old_phys`, so the next leaf that can run it deals with it: the one
+        // below, or a later one if the page cannot be run now (`crate::icache`).
         let map_result = if mapped {
-            let flags = user_leaf_flags(perms, user_page_writable(perms, new_phys), new_phys);
+            // A page that KSM merged is one at its new place too, once that has the word of
+            // its frame.
+            let writable = user_page_writable(perms, new_phys) && !crate::ksm::is_merged(old_phys);
+            let flags = user_leaf_flags(perms, writable, new_phys);
             // SAFETY: as above; the leaf slot is empty and the root is live.
             unsafe {
                 #[cfg(target_arch = "x86_64")]
@@ -16918,10 +17003,15 @@ impl AddressSpace {
         if crate::frame::cow::is_pinned(old_phys) {
             return Err(AddressSpaceError::Pinned);
         }
+        // ksmd has a page that it merged by its frame too, and must not map one that is
+        // about to move.
+        let Some(_ksm) = crate::ksm_pages::try_lock(old_phys) else {
+            return Err(AddressSpaceError::NotImplemented);
+        };
         // A COW-shared frame has other owners; relocating it here would leave
         // their PTEs pointing at the freed source. Refuse — multi-owner
         // migration (rmap-walk every owner) is a follow-up.
-        if crate::frame::cow::count(old_phys) > 1 {
+        if crate::frame::cow::count_beside_cache(old_phys) > 1 {
             return Err(AddressSpaceError::NotImplemented);
         }
         // Also refuse a page mid-swap-transition.
@@ -16945,8 +17035,14 @@ impl AddressSpace {
                 (Some(frame), phys)
             }
         };
+        let moving = Self::start_move_in_cache(old_phys, new_phys);
+        // Somebody found it in the swap cache just now, and is about to map it.
+        let shared = moving.is_none() && crate::frame::cow::count(old_phys) > 1;
         // SAFETY: live root; page_va maps old_phys; new_phys is a live frame.
-        if unsafe { self.relocate_leaf(page_va, perms, old_phys, new_phys) }.is_err() {
+        if shared || unsafe { self.relocate_leaf(page_va, perms, old_phys, new_phys) }.is_err() {
+            if let Some(moving) = moving {
+                moving.failed();
+            }
             // Free only a frame WE allocated; a caller-provided `dst` is left for
             // the caller to release.
             if let Some(frame) = new_frame {
@@ -16958,6 +17054,9 @@ impl AddressSpace {
         // (Linux `mem_cgroup_migrate`); the source's final free then
         // uncharges nothing.
         crate::frame::transfer_frame_memcg(old_phys, new_phys);
+        if let Some(moving) = moving {
+            moving.done();
+        }
         region.phys[page_idx] = new_phys;
         // Move the reverse mapping to the live frame before the region lock
         // goes, or an unmap could release that frame in between. Then release
@@ -17937,9 +18036,10 @@ impl AddressSpace {
     }
 
     /// Make this address-space the active one. On x86_64, a nonzero lifetime
-    /// PCID uses CR3.NOFLUSH; on aarch64 the lifetime ASID is encoded in TTBR0.
-    /// Tag-0 exhaustion and unsupported-hardware fallbacks flush on root
-    /// changes.
+    /// PCID uses CR3.NOFLUSH; tag-0 exhaustion and unsupported-hardware
+    /// fallbacks flush on root changes. On aarch64 the root is loaded with an
+    /// ASID of the current generation, which it gets here if it has none
+    /// (Linux `check_and_switch_context`).
     ///
     /// # Safety invariants (x86_64)
     /// - `self.root` must have been constructed via `new_for_user`,
@@ -18025,19 +18125,12 @@ impl AddressSpace {
             // before a kernel task or maintenance boundary; the kernel itself
             // executes and accesses physical memory through TTBR1's shared
             // high half.
-            // A lifetime-scoped nonzero ASID keeps this address space's cached
-            // translations across switches. Pool exhaustion falls back to
-            // ASID 0 and the local full-invalidation path.
-            // Interrupts stay off, as on x86_64: that invalidation is local, so
-            // it must run on the CPU whose TTBR0 was written.
-            narf_lib::sync::without_interrupts(|| {
-                // SAFETY: `new_for_user` created `self.root` as a live L0
-                // table; TTBR1 carries the executing kernel across this
-                // low-half switch.
-                unsafe {
-                    crate::aarch64::paging::write_ttbr0_el1_asid(self.root, self.context_tag.tag);
-                }
-            });
+            // The ASID keeps this address space's cached translations across
+            // switches.
+            // SAFETY: `new_for_user` created `self.root` as a live L0
+            // table; TTBR1 carries the executing kernel across this
+            // low-half switch.
+            unsafe { crate::aarch64::context::activate(self.root, &self.context_id) };
             Ok(())
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -18124,12 +18217,19 @@ impl AddressSpace {
             for page in &pages[..count] {
                 regions.swap_pages.remove(&page.as_u64());
             }
+            regions.swap_poisoned -= Self::count_poisoned(&entries[..count]);
             crate::swap::swap_discard_batch_noalloc(&mut entries[..count], &mut slots[..count]);
             // Interrupts stay off for the whole range, as they do while the
             // resident pages of a range are unmapped: answer the CPUs that
             // wait for this one to acknowledge a shootdown.
             narf_lib::sync::service_masked_work();
         }
+    }
+
+    /// How many of `entries` are of pages that could not be read.
+    fn count_poisoned(entries: &[crate::swap::SwapPte]) -> usize {
+        let poisoned = |entry: &&crate::swap::SwapPte| **entry == crate::swap::POISONED;
+        entries.iter().filter(poisoned).count()
     }
 
     /// See [`Self::discard_swap_batches`].
@@ -18258,8 +18358,8 @@ impl AddressSpace {
     /// Give a fork child this address space's swapped-out pages (the swap
     /// half of Linux `copy_nonpresent_pte`): each slot gains a reference and
     /// the child a leaf naming it. Whichever of the two touches the page
-    /// first reads its own copy back; the slot is freed when neither needs
-    /// it any more. Pages the child already received stay its own to release
+    /// first has it read into the swap cache, where the other finds it; the slot
+    /// is freed when neither needs it any more. Pages the child already received stay its own to release
     /// if this fails. `records` is [`Self::fork_swap_records`]'s.
     ///
     /// # Safety
@@ -18330,6 +18430,7 @@ impl AddressSpace {
                 crate::swap::swap_discard_batch_noalloc(&mut entries[..count], &mut slots[..count]);
                 return Err(AddressSpaceError::AllocationFailed);
             }
+            child_regions.swap_poisoned += Self::count_poisoned(&entries[..count]);
             for (page, _) in &leaves[..count] {
                 child_regions
                     .swap_pages
@@ -18339,8 +18440,7 @@ impl AddressSpace {
     }
 
     /// Look up the swap record of the page at `v` and, if the page is swapped
-    /// out, take it and the swapped pages after it out of the table to be
-    /// read back.
+    /// out, take it out of the table to be read back.
     ///
     /// Evicting/Loading means another CPU owns the transition, which ends
     /// when that bounded batch publishes a leaf. An Evicting page's leaf may
@@ -18354,13 +18454,19 @@ impl AddressSpace {
     /// must not be in transit under it (see `vma_lock`).
     ///
     /// The pages of a `PROT_NONE` region are readable only with `force`; they
-    /// come back resident without a leaf. `only_type` limits the batch to the
-    /// pages of one swap area.
+    /// come back resident without a leaf. A fault takes one page out of the table,
+    /// and has some around it read into the swap cache; `write` says that it is a
+    /// store. `only_type` is for swapoff, which takes a batch of pages, all from that
+    /// area.
+    ///
+    /// The region is marked COW: others may find the page in the swap cache, or have
+    /// it already, so a store has to look for them ([`Self::cow_split_mode`]).
     #[inline(never)]
     fn claim_swap_in(
         &self,
         v: u64,
         force: bool,
+        write: bool,
         only_type: Option<u8>,
     ) -> Result<SwapInClaim<'_>, AddressSpaceError> {
         let mut table = self.regions.lock();
@@ -18389,29 +18495,37 @@ impl AddressSpace {
         if region.phys.get(index).is_none_or(|phys| phys.raw() != 0) {
             return Err(AddressSpaceError::NotImplemented);
         }
-        // The swap backend picks the frame later, and it is always allocator
-        // RAM, so this leaf is write-back whatever the region requested. A
-        // zero frame makes `effective_memory_type` answer write-back without
-        // a RAM lookup; the request could only have been refused.
-        let flags = user_leaf_flags(
-            region.perms,
-            region.perms.contains(RegionPerms::WRITE),
-            PhysAddr::new(0),
-        );
-        // Read-ahead consecutive swapped leaves in this VMA. The faulting
-        // page is first, followed by increasing VAs, so a sequential workload
-        // consumes the complete contiguous slot run with one backend/PTE
-        // transaction.
-        let region_end = region.base.as_u64().saturating_add(region.len);
-        let batch = crate::swap::swap_batch_pages();
-        let mut requests = Vec::with_capacity(batch);
+        let perms = region.perms;
+        let place = region.phys.anon_place(index);
+        let base = region.base.as_u64();
+        let region_end = base.saturating_add(region.len);
+        // The page is always allocator RAM, so this leaf is write-back whatever
+        // the region requested. A zero frame makes `effective_memory_type` answer
+        // write-back without a RAM lookup; the request could only have been refused.
+        // One that is shared is mapped without the writable bit all the same.
+        let flags = user_leaf_flags(perms, perms.contains(RegionPerms::WRITE), PhysAddr::new(0));
+        let most = if only_type.is_some() {
+            crate::swap::swap_batch_pages()
+        } else {
+            1
+        };
+        let mut requests = Vec::with_capacity(most);
+        // The slots of a batch. KSM can have put two pages of one address space into one
+        // slot; the second then comes with the next batch.
+        let mut slots: Vec<u64> = Vec::new();
         let mut cursor = v;
-        while cursor < region_end && requests.len() < batch {
+        while cursor < region_end && requests.len() < most {
             let virt = VirtAddr::new(cursor);
-            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped)
-                || only_type.is_some_and(|ty| self.swapped_to(virt) != Some(ty))
-            {
+            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped) {
                 break;
+            }
+            if let Some(ty) = only_type {
+                match crate::swap::swap_entry_at(self.root, virt) {
+                    Some(entry) if entry.swap_type == ty && !slots.contains(&entry.offset) => {
+                        slots.push(entry.offset);
+                    }
+                    _ => break,
+                }
             }
             requests.push(crate::swap::SwapInRequest {
                 pml4_phys: self.root,
@@ -18419,6 +18533,16 @@ impl AddressSpace {
                 flags,
             });
             cursor = cursor.saturating_add(4096);
+        }
+        let ahead = if only_type.is_none() {
+            self.swap_readahead(&mut table, v, base..region_end)
+        } else {
+            SwapReadahead::default()
+        };
+        if !perms.contains(RegionPerms::COW) {
+            if let Some(region) = table.get_mut(base) {
+                region.perms = perms | RegionPerms::COW;
+            }
         }
         for request in &requests {
             table
@@ -18428,8 +18552,154 @@ impl AddressSpace {
         Ok(SwapInClaim::Batch(SwapInBatch {
             requests,
             map,
+            // `should_try_to_free_swap`.
+            free: write || only_type.is_some() || perms.contains(RegionPerms::LOCKED),
+            unuse: only_type.is_some(),
+            ahead,
+            owner: crate::swap::SwapInOwner {
+                space: self.identity(),
+                place,
+                for_swapoff: only_type.is_some(),
+            },
             _transition: transition,
         }))
+    }
+
+    /// What to read into the swap cache beside the swapped-out page at `v`, of the
+    /// mapping `vma` (`swapin_readahead`). Nothing if the cache has the page.
+    fn swap_readahead(
+        &self,
+        table: &mut RegionTable,
+        v: u64,
+        vma: core::ops::Range<u64>,
+    ) -> SwapReadahead {
+        use crate::swap_cache::{addresses_around, found_in_cache, slots_around};
+
+        let mut ahead = SwapReadahead::default();
+        let Some(entry) = crate::swap::swap_entry_at(self.root, VirtAddr::new(v)) else {
+            return ahead;
+        };
+        if crate::swap_cache::is_synchronous(entry.swap_type) {
+            return ahead;
+        }
+        let known = table.swap_readahead.get(&vma.start).copied();
+        let mut info = known.unwrap_or(0);
+        if !found_in_cache(entry, Some((&mut info, v))) {
+            if crate::swap_cache::uses_vma_readahead() {
+                let window = addresses_around(&mut info, v, vma.clone());
+                for va in window.into_iter().flat_map(|range| range.step_by(4096)) {
+                    if va != v && table.swap_pages.get(&va) == Some(&SwapPageState::Swapped) {
+                        ahead
+                            .entries
+                            .extend(crate::swap::swap_entry_at(self.root, VirtAddr::new(va)));
+                    }
+                }
+            } else {
+                ahead.slots = slots_around(entry);
+                if let Some(window) = &mut ahead.slots {
+                    ahead.entries = window.next_chunk(crate::swap::SWAP_BATCH_PAGES_MAX);
+                }
+            }
+        }
+        if Some(info) != known && info != 0 {
+            // Mappings that are gone leave their words behind.
+            if known.is_none() && table.swap_readahead.len() > table.by_base.len() {
+                let mut words = core::mem::take(&mut table.swap_readahead);
+                words.retain(|&base, _| {
+                    (table.containing(base)).is_some_and(|region| region.base.as_u64() == base)
+                });
+                table.swap_readahead = words;
+            }
+            table.swap_readahead.insert(vma.start, info);
+        }
+        ahead
+    }
+
+    /// Whether the page at `va` is swapped out, but in memory.
+    fn is_in_swap_cache(&self, table: &RegionTable, va: VirtAddr) -> bool {
+        table.swap_pages.get(&va.as_u64()) == Some(&SwapPageState::Swapped)
+            && crate::swap::swap_entry_at(self.root, va)
+                .is_some_and(crate::swap_cache::has_up_to_date)
+    }
+
+    /// `swapin_walk_pmd_entry`: have the swapped-out pages of `[base, base + len)` in the
+    /// swap cache, because the program will need them soon. Advice: it ends without an
+    /// error where there is no memory for more.
+    pub fn read_swapped_pages(&self, base: VirtAddr, len: u64) {
+        let hi = base.as_u64().saturating_add(len);
+        let mut cursor = base.as_u64();
+        while cursor < hi {
+            // Pages looked at under one hold of the lock.
+            const LOOK: usize = 64;
+            let mut entries = Vec::with_capacity(LOOK);
+            let mut looked = 0;
+            {
+                let table = self.regions.lock();
+                for (&va, state) in table.swap_pages.range(cursor..hi).take(LOOK) {
+                    looked += 1;
+                    cursor = va + 4096;
+                    if *state == SwapPageState::Swapped {
+                        entries.extend(crate::swap::swap_entry_at(self.root, VirtAddr::new(va)));
+                    }
+                }
+            }
+            let read = crate::swap_cache::read_in(&[], &entries, crate::swap_cache::Beside::Asked);
+            if looked < LOOK || read.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The rest of a fault on the swapped-out page at `v`, which `batch` has.
+    ///
+    /// # Safety
+    /// As [`Self::demand_alloc_page`].
+    #[inline(never)]
+    unsafe fn serve_swap_fault(
+        &self,
+        v: u64,
+        mut batch: SwapInBatch<'_>,
+        write: bool,
+        fault_task: u64,
+    ) -> Result<(), AddressSpaceError> {
+        use crate::swap::SwapError;
+
+        let loaded = self
+            .load_swapped_pages(&batch)
+            .map_err(|error| match error {
+                SwapError::ReclaimPressure(ticket) => AddressSpaceError::ReclaimPressure(ticket),
+                // `VM_FAULT_SIGBUS`: the page could not be read.
+                SwapError::Io => AddressSpaceError::Bus,
+                SwapError::Busy => AddressSpaceError::InSwap,
+                _ => AddressSpaceError::OutOfRange,
+            })?;
+        let more = batch.ahead.slots.take();
+        drop(batch);
+        // Only a page that had to be read makes the fault a major one, and not those that
+        // were read beside it.
+        Self::note_fault(fault_task, loaded.major);
+        if let Some(mut window) = more {
+            loop {
+                let chunk = window.next_chunk(crate::swap::SWAP_BATCH_PAGES_MAX);
+                let ahead = crate::swap_cache::Beside::Ahead;
+                if chunk.is_empty() || crate::swap_cache::read_in(&[], &chunk, ahead).is_err() {
+                    break;
+                }
+            }
+        }
+        // `do_wp_page` at the end of `do_swap_page`. Whatever stands in the way now, the
+        // store meets it again and deals with it.
+        let shared = |phys: &PhysAddr| crate::frame::cow::sharers(*phys) > 1;
+        if write && loaded.pages.first().is_some_and(shared) {
+            let page = VirtAddr::new(v);
+            // SAFETY: forwarded caller contract.
+            unsafe {
+                if self.cow_split_mode(page, false).is_ok() {
+                    let _ = self.remap_page(page);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The swap area the entry at `page` names.
@@ -18440,8 +18710,17 @@ impl AddressSpace {
     /// Read a claimed batch back. On failure its pages are swapped out as
     /// before; so are the last of them when there is no memory for all.
     #[inline(never)]
-    fn load_swapped_pages(&self, batch: &SwapInBatch<'_>) -> Result<(), crate::swap::SwapError> {
-        let loaded = crate::swap::swap_in_batch_owned(&batch.requests, batch.map, |frames| {
+    fn load_swapped_pages(
+        &self,
+        batch: &SwapInBatch<'_>,
+    ) -> Result<crate::swap::SwappedIn, crate::swap::SwapError> {
+        let how = crate::swap::SwapIn {
+            map: batch.map,
+            free: batch.free,
+            ahead: &batch.ahead.entries,
+            owner: Some(batch.owner),
+        };
+        let loaded = crate::swap::swap_in_batch_owned(&batch.requests, how, |frames| {
             let mut table = self.regions.lock();
             for (request, phys) in batch.requests.iter().zip(frames) {
                 let va = request.virt.as_u64();
@@ -18471,10 +18750,14 @@ impl AddressSpace {
                 table.swap_pages.remove(&va);
             }
         });
-        let loaded = loaded.map(|frames| frames.len());
-        if loaded == Ok(batch.requests.len()) {
-            return Ok(());
+        let count = loaded.as_ref().map_or(0, |loaded| loaded.pages.len());
+        if count == batch.requests.len() {
+            return loaded;
         }
+        // `unuse_pte`: the area can go all the same. Whoever needs the page gets `SIGBUS`.
+        let unreadable = batch.unuse
+            && matches!(loaded, Err(crate::swap::SwapError::Io))
+            && (batch.requests.first()).is_some_and(|request| crate::swap::poison(request).is_ok());
         let mut table = self.regions.lock();
         for request in &batch.requests {
             let va = request.virt.as_u64();
@@ -18482,7 +18765,11 @@ impl AddressSpace {
                 table.swap_pages.insert(va, SwapPageState::Swapped);
             }
         }
-        loaded.map(|_| ())
+        if unreadable {
+            table.swap_poisoned += 1;
+            return Ok(crate::swap::SwappedIn::default());
+        }
+        loaded
     }
 
     /// Read one batch of this address space's pages back from the swap area
@@ -18490,7 +18777,7 @@ impl AddressSpace {
     /// from, and is moved on; start at 0. Returns whether there is more to
     /// look at: `false` once the end was reached. A page that is in transit
     /// is passed over, so the caller repeats the walk until the area has no
-    /// slot in use.
+    /// slot in use. One that cannot be read is `SIGBUS` for its owner from now on.
     pub fn unuse_swap_area(
         &self,
         swap_type: u8,
@@ -18517,11 +18804,13 @@ impl AddressSpace {
                 None => return Ok(seen == SCAN),
             }
         };
-        match self.claim_swap_in(found, true, Some(swap_type)) {
+        match self.claim_swap_in(found, true, false, Some(swap_type)) {
             Ok(SwapInClaim::Batch(batch)) => {
-                if let Some(last) = batch.requests.last() {
+                if let (Some(first), Some(last)) = (batch.requests.first(), batch.requests.last()) {
                     *cursor = last.virt.as_u64() + 4096;
-                    self.load_swapped_pages(&batch)?;
+                    let loaded = self.load_swapped_pages(&batch)?;
+                    // Go on behind what came back, or behind the one that can't be read.
+                    *cursor = first.virt.as_u64() + loaded.pages.len().max(1) as u64 * 4096;
                 }
             }
             // The page moved on since the scan, or a VMA operation has the
@@ -18544,8 +18833,24 @@ struct SwapInBatch<'a> {
     requests: Vec<crate::swap::SwapInRequest>,
     /// Map the pages; clear for `PROT_NONE`.
     map: bool,
+    /// Free the slots that nobody else needs.
+    free: bool,
+    /// For swapoff.
+    unuse: bool,
+    ahead: SwapReadahead,
+    owner: crate::swap::SwapInOwner,
     /// Held until every record is settled again.
     _transition: vma_lock::SwapTransition<'a>,
+}
+
+/// What is to be read into the swap cache beside a page.
+#[cfg(target_arch = "x86_64")]
+#[derive(Default)]
+struct SwapReadahead {
+    /// With the page.
+    entries: Vec<crate::swap::SwapPte>,
+    /// After it: the rest of a window of slots.
+    slots: Option<crate::swap_cache::SlotWindow>,
 }
 
 /// What [`AddressSpace::claim_swap_in`] found.
@@ -18569,6 +18874,13 @@ impl AddressSpace {
     ) -> Result<bool, crate::swap::SwapError> {
         Ok(false)
     }
+
+    fn is_in_swap_cache(&self, _table: &RegionTable, _va: VirtAddr) -> bool {
+        false
+    }
+
+    /// Nothing to read.
+    pub fn read_swapped_pages(&self, _base: VirtAddr, _len: u64) {}
 
     fn discard_swap_range(&self, _regions: &mut RegionTable, _lo: u64, _hi: u64) {}
 
@@ -18621,9 +18933,9 @@ impl Drop for AddressSpace {
     /// absent child leaf first: no CPU can walk the root.
     ///
     /// Safety: the scheduler's active-mm handoff strongly owns every installed
-    /// root. Reaching Drop therefore proves every CPU has switched away. A
-    /// nonzero lifetime PCID/ASID is invalidated below before backing or the
-    /// allocator slot can be reused; tag-0 switches flush on root changes.
+    /// root. Reaching Drop therefore proves every CPU has switched away. Its
+    /// nonzero PCID or ASID is invalidated below before backing or the PCID
+    /// can be reused; tag-0 switches flush on root changes.
     /// Kernel-half PML4 entries on x86_64 are never reclaimed.
     fn drop(&mut self) {
         // Retire interval notifiers before any frame is released (Linux
@@ -18632,18 +18944,23 @@ impl Drop for AddressSpace {
         // Release any deferred-flush quarantine first: its regions own data
         // frames (and detached page tables) that the region-table walk below
         // will never see — without this drain they would leak at every
-        // process exit. The lifetime-tag retirement below already provides
+        // process exit. The tag retirement below already provides
         // the final invalidation ordering the quarantine's own drain also
         // performs.
         self.flush_deferred();
         // Nonzero process tags preserve translations across context switches.
         // Last-Arc ownership proves the root is inactive; retire the complete
-        // lifetime tag BEFORE any data or table frame can be reused. Releasing
+        // tag BEFORE any data or table frame can be reused. Releasing
         // the allocator bit here also prevents a second call at the end.
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             crate::asid_alloc::release_process_context(self.context_tag);
             self.context_tag = crate::asid_alloc::DomainTag::RESERVED;
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: last-Arc ownership, as above.
+        unsafe {
+            crate::aarch64::context::retire(&mut self.context_id);
         }
         {
             // Serialize externally owned aliases only through authoritative

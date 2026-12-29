@@ -2884,14 +2884,19 @@ pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
     if ctx.target_pages == 0 {
         return 0;
     }
+    // What nobody has mapped goes first: it is in swap already.
+    let unmapped = crate::swap_cache::reclaim(ctx);
+    if unmapped >= ctx.target_pages {
+        return unmapped;
+    }
     crate::active::look_at_lists(ctx.node);
     // `&'static dyn AnonReclaimer` is Copy, so drop the registry lock before
     // calling into the (possibly allocating) policy.
     let reclaimer = match *ANON_RECLAIMER.lock() {
         Some(r) => r,
-        None => return 0,
+        None => return unmapped,
     };
-    reclaimer.reclaim_anon(ctx)
+    unmapped + reclaimer.reclaim_anon(&ctx.with_target(ctx.target_pages - unmapped))
 }
 
 /// Worker-partitioned [`reclaim_anon_pages_ctx`] for parallel
@@ -2901,12 +2906,22 @@ pub fn reclaim_anon_pages_worker(ctx: &ReclaimCtx, worker: usize, workers: usize
     if ctx.target_pages == 0 || worker >= workers.max(1) {
         return 0;
     }
+    // One of them goes through the swap cache.
+    let unmapped = if worker == 0 {
+        crate::swap_cache::reclaim(ctx)
+    } else {
+        0
+    };
+    if unmapped >= ctx.target_pages {
+        return unmapped;
+    }
     crate::active::look_at_lists(ctx.node);
     let reclaimer = match *ANON_RECLAIMER.lock() {
         Some(r) => r,
-        None => return 0,
+        None => return unmapped,
     };
-    reclaimer.reclaim_anon_worker(ctx, worker, workers)
+    let rest = ctx.with_target(ctx.target_pages - unmapped);
+    unmapped + reclaimer.reclaim_anon_worker(&rest, worker, workers)
 }
 
 /// Test-only: clear the installed anon reclaimer so a test's mock never leaks

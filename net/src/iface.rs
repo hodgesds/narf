@@ -29,12 +29,20 @@ pub use crate::txq::TxSkbInfo;
 
 #[path = "iface_admin.rs"]
 pub(crate) mod admin;
+#[path = "iface_attrs.rs"]
+pub mod attrs;
 #[path = "iface_boot_names.rs"]
 mod boot_names;
 #[path = "iface_type.rs"]
 mod dev_type;
+#[path = "iface_driver_setup.rs"]
+mod driver_setup;
+#[path = "iface_flags.rs"]
+pub mod flags;
 #[path = "iface_index.rs"]
 mod index;
+#[path = "iface_link_settings.rs"]
+mod link_settings;
 #[path = "iface_monitor.rs"]
 mod monitor;
 #[path = "iface_names.rs"]
@@ -46,9 +54,11 @@ pub(crate) mod walk;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use dev_type::{
     change_dev_type, dev_change_carrier, set_change_carrier, set_dev_type, set_mac_address,
-    sysfs_change_carrier, ChangeCarrierFn, DevType, ARPHRD_NONE,
+    ChangeCarrierFn, DevType, ARPHRD_NONE,
 };
+pub use driver_setup::DriverSetup;
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
+pub use link_settings::{link_settings, LinkSettings};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
@@ -326,6 +336,7 @@ pub struct NetIfaceEntry {
     pub promiscuity: u32,
     /// `dev->allmulti`: references taken by `dev_set_allmulti`.
     pub allmulti: u32,
+    pub(crate) dev_flags: flags::DevFlags,
     /// `dev->mc` / `dev->uc`: hardware addresses added by `dev_mc_add` /
     /// `dev_uc_add`, each with its reference count.
     pub hw_addrs: TcbChunks<HwAddr>,
@@ -340,7 +351,8 @@ pub struct NetIfaceEntry {
     pub netdev_group: u32,
     pub dormant: bool,
     pub testing: bool,
-    pub ifalias: String,
+    /// `dev->ifalias`: any bytes but NUL.
+    pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,
     pub gro_flush_timeout_ns: u64,
     pub napi_defer_hard_irqs: u32,
@@ -1242,6 +1254,16 @@ pub(crate) fn swap_net_sysfs_hook(hook: usize) -> usize {
 
 pub(crate) fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
     let _stack = crate::crossing::into_stack();
+    match event {
+        // It gets the device once the driver is through with it.
+        NetSysfsEvent::Added(name) | NetSysfsEvent::Updated(name)
+            if driver_setup::is_pending(name) =>
+        {
+            return;
+        }
+        NetSysfsEvent::Removed(name) => driver_setup::forget(name),
+        _ => {}
+    }
     let v = NET_SYSFS_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return;
@@ -1760,7 +1782,7 @@ fn register_inner(
     let testing = old.as_ref().is_some_and(|old| old.testing);
     let ifalias = old
         .as_ref()
-        .map_or_else(String::new, |old| old.ifalias.clone());
+        .map_or_else(Vec::new, |old| old.ifalias.clone());
     let tx_queue_len = old.as_ref().map_or(1000, |old| old.tx_queue_len);
     let gro_flush_timeout_ns = old.as_ref().map_or(0, |old| old.gro_flush_timeout_ns);
     let napi_defer_hard_irqs = old.as_ref().map_or(0, |old| old.napi_defer_hard_irqs);
@@ -1785,6 +1807,9 @@ fn register_inner(
     );
     let promiscuity = old.as_ref().map_or(0, |old| old.promiscuity);
     let allmulti = old.as_ref().map_or(0, |old| old.allmulti);
+    let dev_flags = old
+        .as_ref()
+        .map_or_else(|| flags::DevFlags::new(&name), |old| old.dev_flags);
     let hw_addrs = old
         .as_ref()
         .map_or_else(TcbChunks::new, |old| old.hw_addrs.clone());
@@ -1837,6 +1862,7 @@ fn register_inner(
         change_carrier: None,
         promiscuity,
         allmulti,
+        dev_flags,
         hw_addrs,
         name_assign_type,
         addr_assign_type,
@@ -1920,6 +1946,7 @@ fn register_inner(
     // hook reaches into the procfs registry, which must not be entered under
     // this lock.
     dev_conf_event(&name, true);
+    driver_setup::holds_back(&name, registered.is_some());
     net_sysfs_notify(NetSysfsEvent::Added(&name));
     if let Some(dev) = registered {
         use crate::netdev_notifier as nn;
@@ -1929,6 +1956,11 @@ fn register_inner(
             // `unregister_netdevice_queue`, then the error.
             unregister(&name);
             return Err((name, -err));
+        }
+        // "Prevent userspace races by waiting until the network device is fully
+        // setup before sending notifications."
+        if !flags::is_quiet(&name) {
+            crate::netlink_route::rtmsg_ifinfo(net_ns_id, &name, crate::netlink_route::RTM_NEWLINK);
         }
     }
     Ok(name)
@@ -2005,13 +2037,16 @@ fn forget_queues(dev: DevUid) {
 }
 
 /// `unregister_netdevice_many_notify`: an up device is closed first
-/// (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
+/// (`dev_close_many`: NETDEV_GOING_DOWN, the link message of `link`, NETDEV_DOWN), then
 /// NETDEV_UNREGISTER.
 #[inline(never)]
-fn notify_unregister(dev: &NetIfaceSnapshot) {
+fn notify_unregister(dev: &NetIfaceSnapshot, link: Option<&crate::netlink_route::GoneLink>) {
     use crate::netdev_notifier as nn;
     if dev.link_up {
         nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
+        if let Some(link) = link {
+            link.tell_closed();
+        }
         nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
     }
     nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
@@ -2031,6 +2066,7 @@ pub fn unregister(name: &str) -> bool {
     let _stack = crate::crossing::into_stack();
     // While the device is still there: `del_nbp` tells about the port.
     crate::bridge::port_unregister(name);
+    let link = crate::netlink_route::GoneLink::of(name);
     let Some(old) = unlist(name) else {
         return false;
     };
@@ -2043,7 +2079,10 @@ pub fn unregister(name: &str) -> bool {
     crate::arp_cache::remove_interface(name);
     crate::tcp_stack::neigh_del_timers_on(name);
     net_sysfs_notify(NetSysfsEvent::Removed(name));
-    notify_unregister(&old);
+    notify_unregister(&old, link.as_ref());
+    if let Some(link) = &link {
+        link.tell_gone();
+    }
     true
 }
 
@@ -2768,19 +2807,13 @@ pub(crate) fn dev_change_net_namespace_as(
     let there = names::keep_in(net_ns_id, &dev, pat, new_ifindex)?;
     // "If device is running close it first."
     if dev.link_up {
-        let _ = admin::apply_name(name, admin::Change::Link(false));
+        let _ = try_set_link_state(name, false);
     }
     // "Notify protocols, that we are about to destroy this device."
     if let Some(closed) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
     }
-    let _ = configure_rx_mode(
-        |e| e.name == name,
-        |e| {
-            e.hw_addrs.clear();
-            Ok(())
-        },
-    );
+    flush_hw_addrs(name);
     if !move_net_ns(name, net_ns_id, &there) {
         return Err(19);
     }
@@ -3135,6 +3168,20 @@ pub enum LoopbackChange {
 /// `ENOBUFS` when the memory cgroup of the task has no room for an address;
 /// `Ok(false)` when nothing changed, e.g. an address already present.
 pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Result<bool, i32> {
+    let changed = change_loopback_entry(net_ns_id, change)?;
+    if let LoopbackChange::Link(up) = change {
+        if changed {
+            use crate::netlink_route::{rtmsg_ifinfo_change, IFF_RUNNING, IFF_UP};
+            rtmsg_ifinfo_change(net_ns_id, "lo", IFF_UP | IFF_RUNNING);
+        }
+        loopback_link_event(net_ns_id, up, changed);
+    }
+    Ok(changed)
+}
+
+/// [`change_namespace_loopback`], but for what follows when `lo` is up or down: the link
+/// message and [`loopback_link_event`].
+fn change_loopback_entry(net_ns_id: u64, change: LoopbackChange) -> Result<bool, i32> {
     let memory = match change {
         LoopbackChange::AddIpv4(..) | LoopbackChange::SetPrimaryIpv4(..) => {
             crate::ifaddr::addr_memory()?
@@ -3196,33 +3243,33 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
             }
         }
     };
-    if changed && !matches!(change, LoopbackChange::Mtu(_)) {
+    if changed && matches!(change, LoopbackChange::Mtu(_)) {
+        // `rtnetlink_event` of the NETDEV_CHANGEMTU.
+        crate::netlink_route::rtmsg_ifinfo_change(net_ns_id, "lo", 0);
+    } else if changed {
         walk::changed(net_ns_id, walk::Counted::Ipv4);
         walk::changed(net_ns_id, walk::Counted::Ipv6);
     }
-    match change {
-        LoopbackChange::Link(false) => {
-            crate::igmp::down(net_ns_id, "lo");
-            crate::ipv6::addrs::device_down(net_ns_id, "lo");
-            if changed {
-                crate::route::device_down(net_ns_id, "lo");
-                crate::nexthop::device_down(net_ns_id, "lo");
-            }
+    Ok(changed)
+}
+
+/// NETDEV_UP or NETDEV_DOWN of a namespace's own `lo`, which was not so before if
+/// `changed`.
+fn loopback_link_event(net_ns_id: u64, up: bool, changed: bool) {
+    if !up {
+        crate::igmp::down(net_ns_id, "lo");
+        crate::ipv6::addrs::device_down(net_ns_id, "lo");
+        if changed {
+            crate::route::device_down(net_ns_id, "lo");
+            crate::nexthop::device_down(net_ns_id, "lo");
         }
-        LoopbackChange::Link(true) if changed => {
-            crate::igmp::up(net_ns_id, "lo");
-            crate::ipv6::addrs::device_up(net_ns_id, "lo");
-        }
-        _ => {}
+    } else if changed {
+        crate::igmp::up(net_ns_id, "lo");
+        crate::ipv6::addrs::device_up(net_ns_id, "lo");
     }
-    let link = match change {
-        LoopbackChange::Link(up) if changed => Some(up),
-        _ => None,
-    };
-    if let Some(up) = link.filter(|_| !crate::ipv6::conf::is_disabled(net_ns_id, "lo")) {
+    if changed && !crate::ipv6::conf::is_disabled(net_ns_id, "lo") {
         crate::ipv6::addrs::loopback_came_or_went(net_ns_id, up);
     }
-    Ok(changed)
 }
 
 /// Whether two addresses with the lengths of their prefixes are in one.
@@ -3289,7 +3336,7 @@ impl NamespaceLoopbackEntry {
     }
 }
 
-fn namespace_loopback_snapshot(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
+pub(crate) fn namespace_loopback_snapshot(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
     NAMESPACE_LOOPBACKS
         .lock()
         .get(&net_ns_id)
@@ -3333,6 +3380,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         change_carrier: None,
         promiscuity: 0,
         allmulti: 0,
+        dev_flags: flags::DevFlags::new("lo"),
         hw_addrs: TcbChunks::new(),
         name_assign_type: 2, // NET_NAME_PREDICTABLE
         addr_assign_type: 0,
@@ -3342,7 +3390,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         netdev_group: 0,
         dormant: false,
         testing: false,
-        ifalias: String::new(),
+        ifalias: Vec::new(),
         tx_queue_len: 1000,
         gro_flush_timeout_ns: 0,
         napi_defer_hard_irqs: 0,
@@ -3555,6 +3603,7 @@ pub struct NetIfaceSnapshot {
     pub promisc: bool,
     /// `dev->allmulti != 0` (`IFF_ALLMULTI` in `dev->flags`).
     pub allmulti: bool,
+    dev_flags: flags::DevFlags,
     /// What kind of link it is ([`set_dev_type`]).
     pub dev_type: DevType,
     pub name_assign_type: u8,
@@ -3565,7 +3614,8 @@ pub struct NetIfaceSnapshot {
     pub netdev_group: u32,
     pub dormant: bool,
     pub testing: bool,
-    pub ifalias: String,
+    /// `dev->ifalias`: any bytes but NUL.
+    pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,
     pub gro_flush_timeout_ns: u64,
     pub napi_defer_hard_irqs: u32,
@@ -4805,6 +4855,7 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         uid: entry.uid,
         promisc: entry.promiscuity != 0,
         allmulti: entry.allmulti != 0,
+        dev_flags: entry.dev_flags,
         dev_type: entry.dev_type,
         name_assign_type: entry.name_assign_type,
         addr_assign_type: entry.addr_assign_type,
@@ -5137,6 +5188,18 @@ pub fn dev_set_allmulti(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i3
     )
 }
 
+/// `dev_uc_flush` and `dev_mc_flush` of the device `name`: whoever put an address there
+/// loses it.
+pub(crate) fn flush_hw_addrs(name: &str) {
+    let _ = configure_rx_mode(
+        |e| e.name == name,
+        |e| {
+            e.hw_addrs.clear();
+            Ok(())
+        },
+    );
+}
+
 /// `dev_mc_add` / `dev_uc_add`: take a reference on a hardware address.
 pub fn dev_hw_addr_add(
     net_ns_id: u64,
@@ -5281,15 +5344,18 @@ pub fn set_link_state(name: &str, up: bool) -> bool {
 
 /// [`set_link_state`] with Linux's result: `-ENODEV` (19) for an unknown
 /// device, else a `NETDEV_PRE_UP` veto or the fallible `ndo_open`'s errno
-/// (the device stays down).
+/// (the device stays down). `netif_open` and `netif_close`: listeners hear of a
+/// device that was not so already, and after them the notifiers.
 pub fn try_set_link_state(name: &str, up: bool) -> Result<(), i32> {
     let _stack = crate::crossing::into_stack();
     if up {
         admin::dev_pre_open(name)?;
     }
-    admin::apply_name(name, admin::Change::Link(up))
-        .then_some(())
-        .ok_or(19)
+    if admin::apply_name(name, admin::Change::Link(up)) {
+        Ok(())
+    } else {
+        Err(19)
+    }
 }
 
 /// Publish a driver's latest physical-link sample. Administrative IFF_UP is
@@ -5559,11 +5625,20 @@ fn notify_state_change(change: Option<CarrierChange>) {
             crate::netdev_notifier::NETDEV_CHANGE,
             &dev,
         );
-        crate::netlink_route::rtmsg_ifinfo(
-            dev.net_ns_id,
-            &dev.name,
-            crate::netlink_route::RTM_NEWLINK,
+        crate::netlink_route::rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, 0);
+    }
+}
+
+/// `netdev_state_change`: a change that has no event of its own is NETDEV_CHANGE and
+/// an `RTM_NEWLINK`, if the device `name` is up.
+#[inline(never)]
+pub(crate) fn netdev_state_change(name: &str) {
+    if let Some(dev) = lookup(name).filter(|dev| dev.link_up) {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_CHANGE,
+            &dev,
         );
+        crate::netlink_route::rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, 0);
     }
 }
 
@@ -5601,26 +5676,37 @@ fn update_link_media(
 
 /// `netif_change_tx_queue_len`: a new `tx_queue_len`, NETDEV_CHANGE_TX_QUEUE_LEN,
 /// then `dev_qdisc_change_tx_queue_len` (`pfifo_fast` rings resized).
+/// `ERANGE` for one above `S16_MAX`, and what a notifier refuses is as it was.
 pub fn change_tx_queue_len(name: &str, len: u32) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    const ERANGE: i32 = 34;
     let _stack = crate::crossing::into_stack();
+    if len > i16::MAX as u32 {
+        return Err(ERANGE);
+    }
     let old = lookup(name)
         .ok_or(crate::raw_sock::errno::ENODEV)?
         .tx_queue_len;
     if old == len {
         return Ok(());
     }
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            e.tx_queue_len = len;
-            Ok(())
-        },
-    )?;
+    let set = |len: u32| {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                e.tx_queue_len = len;
+                Ok(())
+            },
+        )
+    };
+    set(len)?;
     if let Some(dev) = lookup(name) {
-        crate::netdev_notifier::call_netdevice_notifiers(
-            crate::netdev_notifier::NETDEV_CHANGE_TX_QUEUE_LEN,
-            &dev,
-        );
+        let ret = nn::call_netdevice_notifiers(nn::NETDEV_CHANGE_TX_QUEUE_LEN, &dev);
+        let errno = nn::notifier_to_errno(ret);
+        if errno != 0 {
+            let _ = set(old);
+            return Err(-errno);
+        }
         crate::txq::dev_qdisc_change_tx_queue_len(&dev);
     }
     Ok(())

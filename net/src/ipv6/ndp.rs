@@ -677,16 +677,22 @@ pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8
     if let Some(ha) = crate::wireguard::device::noarp_ha(iface)
         .or_else(|| crate::xfrm::dev::noarp_ha(iface))
         .or_else(|| crate::tun_pi::noarp_ha(iface))
-        .or_else(|| crate::ipvlan::noarp_ha(iface))
     {
         return Some(ha);
     }
+    let noarp = crate::iface::flags::noarp_ha(iface);
     let now = now_ns();
     let (mac, due) = {
         let mut g = NEIGH.lock();
-        let e = g.iter_mut().find(|e| e.is(net_ns_id, iface, ip))?;
-        let mac = e.neigh.mac?;
+        let e = g.iter_mut().find(|e| e.is(net_ns_id, iface, ip));
+        let Some((e, mac)) = e.and_then(|e| e.neigh.mac.map(|mac| (e, mac))) else {
+            return noarp;
+        };
         e.used_ns = now;
+        if noarp.is_some() {
+            // A known neighbour keeps its address, and is not asked again.
+            return Some(mac);
+        }
         let stale =
             matches!(e.neigh.state, NeighState::Reachable | NeighState::Stale) && !e.connected(now);
         (mac, stale.then(|| e.delay(now)))
@@ -1590,7 +1596,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
 
 /// `neigh_changeaddr`, `neigh_carrier_down`: forget the neighbours of `iface`, those that
 /// were entered for ever too with `permanent`, and what waited for their answer.
-pub(super) fn forget_neighbours(net_ns_id: u64, iface: &str, permanent: bool) {
+pub(crate) fn forget_neighbours(net_ns_id: u64, iface: &str, permanent: bool) {
     forget_where(|e| {
         let is_here = e.net_ns_id == net_ns_id && e.neigh.iface == iface;
         is_here && (permanent || !e.is_permanent())

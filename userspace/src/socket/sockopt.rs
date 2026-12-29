@@ -212,8 +212,9 @@ const SOCK_RCVBUF_LOCK: i32 = 2;
 const SKF_AD_MAX: i32 = 64;
 /// `SK_MEMINFO_VARS` (`include/uapi/linux/sock_diag.h`).
 const SK_MEMINFO_VARS: usize = 9;
-/// `SOCK_TXREHASH_DEFAULT` and `SOCK_TXREHASH_ENABLED`.
+/// `SOCK_TXREHASH_DEFAULT`: what `net.core.txrehash` says.
 const SOCK_TXREHASH_DEFAULT: u8 = 255;
+/// `SOCK_TXREHASH_ENABLED`, of a socket that `net.core.txrehash` is not asked for.
 const SOCK_TXREHASH_ENABLED: u8 = 1;
 
 /// Option state beyond what `SockOptions` already models. Defaults are

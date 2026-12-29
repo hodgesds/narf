@@ -93,10 +93,27 @@ pub enum MigrateError {
 #[cfg(target_arch = "x86_64")]
 pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
-        0 => Err(MigrateError::NotMapped),
+        0 => migrate_frame_cached(src),
         1 => migrate_frame_single(src),
-        _ => migrate_frame_multi(src).inspect_err(|error| count_failed(*error)),
+        _ => {
+            // SAFETY: `src` is a live frame naming its node.
+            let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
+            migrate_shared_frame(src, node)
+        }
     }
+}
+
+/// Move a page that several mappings share after a fork or a merge to `node`, for all of
+/// them (`move_pages` with `MPOL_MF_MOVE_ALL`).
+#[cfg(target_arch = "x86_64")]
+pub fn migrate_shared_frame(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
+    migrate_frame_multi(src, node).inspect_err(|error| count_failed(*error))
+}
+
+/// Pages stay where they are if several mappings share them.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn migrate_shared_frame(_src: PhysAddr, _node: usize) -> Result<PhysAddr, MigrateError> {
+    Err(MigrateError::MultiOwner)
 }
 
 /// Count a page that was to move and did not (`PGMIGRATE_FAIL`). One that moves counts
@@ -108,6 +125,39 @@ fn count_failed(error: MigrateError) {
     }
 }
 
+/// Migrate a page that only the swap cache has.
+fn migrate_frame_cached(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
+    if !crate::swap_cache::is_cached(src) {
+        return Err(MigrateError::NotMapped);
+    }
+    // ksmd finds a page that it merged by its frame.
+    let Some(_ksm) = crate::ksm_pages::try_lock(src) else {
+        return Err(MigrateError::Raced);
+    };
+    // SAFETY: `src` is a live frame naming its node.
+    let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
+    let frame = crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
+    let dst = frame.start_address();
+    let Some(moving) = crate::swap_cache::start_move(src, dst, 0) else {
+        crate::frame::free_frame(frame);
+        return Err(MigrateError::Raced);
+    };
+    // SAFETY: the cache holds both frames, which are distinct 4 KiB direct-map ranges, and
+    // nobody else has either.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            src.kernel_ptr::<u8>(),
+            dst.kernel_mut_ptr::<u8>(),
+            crate::frame::PAGE_SIZE as usize,
+        );
+    }
+    crate::frame::transfer_frame_memcg(src, dst);
+    moving.done();
+    // Then the cache is the only one to have it, unless somebody found it there.
+    crate::frame::free_frame(frame);
+    Ok(dst)
+}
+
 /// Migrate only a single-owner frame, without allocating an owner snapshot.
 ///
 /// Direct compaction runs on the allocator-failure path and may call this with
@@ -117,7 +167,7 @@ fn count_failed(error: MigrateError) {
 /// non-compaction migration API.
 fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
-        0 => return Err(MigrateError::NotMapped),
+        0 => return migrate_frame_cached(src),
         1 => {}
         _ => return Err(MigrateError::MultiOwner),
     }
@@ -156,10 +206,15 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// test runs before any copy, and each owner rechecks under its own region
 /// lock, the lock its pins are taken under, before it is repointed.
 #[cfg(target_arch = "x86_64")]
-fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
+fn migrate_frame_multi(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
     }
+    // ksmd finds a page that it merged by its frame. While this has it locked ksmd maps it
+    // nowhere else, and a reference that ksmd has already counts below.
+    let Some(_ksm) = crate::ksm_pages::try_lock(src) else {
+        return Err(MigrateError::Raced);
+    };
     let mut owners: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
     crate::rmap::for_each_owner(src, |o| owners.push(o));
     let n = owners.len();
@@ -189,9 +244,13 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
         }
     }
 
-    // Allocate `dst` on `src`'s node and copy the contents.
-    // SAFETY: `src` is a live frame naming its node.
-    let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
+    // Somebody has the page who is neither in the reverse map nor the swap cache
+    // (`folio_migrate_mapping`).
+    if crate::frame::cow::count_beside_cache(src) as usize != n {
+        return Err(MigrateError::Raced);
+    }
+
+    // Copy the contents to `node`.
     let dst_frame =
         crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
     let dst = dst_frame.start_address();
@@ -209,6 +268,20 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     // owner, and one that keeps the frame until it has the charge of `src`.
     for _ in 0..n {
         crate::frame::cow::inc_ref(dst);
+    }
+
+    // The slot of a page of the swap cache goes with it, or, if it cannot, the page leaves.
+    let moving = crate::swap_cache::start_move(src, dst, n as u32);
+    if moving.is_none() {
+        crate::swap_cache::give_up(src);
+        if crate::frame::cow::count(src) as usize != n {
+            // Somebody found it in the cache just now, and is about to map it.
+            for _ in 0..n {
+                crate::frame::cow::dec_ref(dst);
+            }
+            crate::frame::free_frame(dst_frame);
+            return Err(MigrateError::Raced);
+        }
     }
 
     // Repoint each owner atomically under its region lock.
@@ -230,6 +303,9 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 
     if moved == 0 {
         // Nobody moved; `dst` has only our reference, and `src` keeps its charge.
+        if let Some(moving) = moving {
+            moving.failed();
+        }
         crate::frame::free_frame(dst_frame);
         return Err(if crate::frame::cow::is_pinned(src) {
             MigrateError::Pinned
@@ -242,6 +318,9 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     // the references of the owners that moved keep `src`. If all of them have let go of
     // `dst` meanwhile, it goes here and uncharges.
     crate::frame::transfer_frame_memcg(src, dst);
+    if let Some(moving) = moving {
+        moving.done();
+    }
     crate::frame::free_frame(dst_frame);
 
     // Release `src`: one `free_frame` per owner we moved off it (repoint did not
@@ -345,7 +424,7 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
         for i in 0..count {
             let phys = frame_at(i);
             count_event(VmEvent::CompactMigrateScanned, 1);
-            if crate::rmap::owner_count(phys) >= 1 {
+            if crate::rmap::owner_count(phys) >= 1 || crate::swap_cache::is_cached(phys) {
                 // Movable: evacuated in pass 2.
                 movable += 1;
             } else if crate::frame::reserve_frame_range(phys, 1) {
@@ -378,6 +457,14 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
                         reserved.release(base, count);
                         return Err(CompactError::Raced);
                     }
+                }
+                // No memory for another frame. A page that only the swap cache has can be
+                // read again.
+                Err(_)
+                    if crate::swap_cache::free_unmapped(phys)
+                        && crate::frame::reserve_frame_range(phys, 1) =>
+                {
+                    reserved.insert(i);
                 }
                 Err(_) => {
                     reserved.release(base, count);
@@ -1251,6 +1338,49 @@ mod tests {
     }
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_owner);
+
+    /// A page that KSM merged moves for all who have it. It is a merged page at its new
+    /// place, and ksmd merges others into it there.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_migrate_merged_page_for_all() -> TestResult {
+        use super::migrate_shared_frame;
+        use crate::frame::cow;
+        use crate::ksm::is_merged;
+        use crate::ksm_tests::{check, merge, space_with, with_ksm};
+
+        const ONE: u64 = 0x0000_0080_00B4_0000;
+        const OTHER: u64 = 0x0000_0080_00B8_0000;
+        const THIRD: u64 = 0x0000_0080_00BC_0000;
+        let result = with_ksm(|| {
+            let one = space_with(ONE, &[0x63])?;
+            let other = space_with(OTHER, &[0x63])?;
+            let from = merge(&[(&*one, ONE), (&*other, OTHER)])?;
+            __reset_resolver_for_test();
+            *TEST_AS_LIST.lock() = alloc::vec![one.clone(), other.clone()];
+            register_address_space_resolver(&LIST_AS_RESOLVER);
+            // SAFETY: a live frame naming its node.
+            let node = unsafe { crate::frame::narf_phys_node(from.raw()) };
+            let to = migrate_shared_frame(from, node)
+                .map_err(|_| TestResult::Fail("a merged page does not move"))?;
+            check(to != from, "it did not move")?;
+            check(
+                is_merged(to) && crate::rmap::owner_count(to) == 2 && cow::count(to) == 2,
+                "it is not the merged page of both at its new place",
+            )?;
+            check(
+                !is_merged(from) && cow::count(from) == 0,
+                "the old frame is a merged page still",
+            )?;
+            let third = space_with(THIRD, &[0x63])?;
+            let merged = merge(&[(&*one, ONE), (&*other, OTHER), (&*third, THIRD)])?;
+            check(merged == to, "ksmd does not find a page that moved")
+        });
+        TEST_AS_LIST.lock().clear();
+        __reset_resolver_for_test();
+        result
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("memory/migrate", smoke_migrate_merged_page_for_all);
 
     /// A COW-shared frame pinned for device access is not migrated: the
     /// frame-level refusal leaves both owners, the refcount and the leaves

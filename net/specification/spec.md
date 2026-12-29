@@ -520,12 +520,27 @@ group_mask, message)`. The socket layer installs its sink when a
 `NETLINK_ROUTE` socket is created, and queues the message on every route
 socket of `net_ns_id` subscribed to the group (Linux `rtnl_notify` →
 `netlink_broadcast`). `netlink_route::rtmsg_ifinfo(net_ns_id, name,
-msg_type)` builds the device's current ifinfo and publishes it to
-`RTNLGRP_LINK`. `iface` calls it for a driver's carrier change on an up
-device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
+msg_type)` builds the current ifinfo of a device that comes or goes and publishes
+it to `RTNLGRP_LINK`; `rtmsg_ifinfo_change(net_ns_id, name, changed)` does for one
+whose flags `changed`, or 0. `iface` calls that for a driver's carrier change on an
+up device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
 such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. A carrier change
 on a down device is not announced; it shows when the device opens.
 
+There is one message for each change, whoever makes it: `call_netdevice_notifiers`
+calls `rtnetlink_event` for every event (`rtnetlink_dev_notifier`), `register` and
+`unregister` tell that a device came (`ifi_change` ~0), closed and went,
+`try_set_link_state` tells of `IFF_UP` and `IFF_RUNNING` (`netif_open`,
+`netif_close_many`), `flags::change` of all the flags at once (`__dev_notify_flags`), and `iface::netdev_state_change` of what has no event. While
+`iface::flags::Setup` is held, which takes the RTNL, the devices that register are
+quiet (`rtnl_link_initializing`): the first message about one is the `rtmsg_ifinfo`
+of whoever makes it. A device that is up or down now is told of before NETDEV_UP or
+NETDEV_DOWN is raised (`admin::LinkNotice`), so before what the notifiers make of it: the
+addresses, and the devices on top. A driver registers its device
+first and sets it up by further calls; while an `iface::DriverSetup` of its task is held,
+nobody is told of the device, and dropping it sends the one uevent and the one
+`RTM_NEWLINK` (`register_netdev` at the end of a probe). The bus holds one around every
+probe; a driver that registers later holds its own.
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside
 queue-local recycling. `Frame::tx_timing` carries an optional hardware timestamp
@@ -658,12 +673,16 @@ unknown ifindex, then `__xdp_enqueue` — `-EOPNOTSUPP` without
 `NETDEV_XDP_ACT_NDO_XMIT` in the target's `xdp_features` (a device without an
 `XdpDevice` has none; its send hook is never used) or without
 `_NDO_XMIT_SG` for a multi-buffer frame, then `xdp_ok_fwd_dev` (`-ENETDOWN`,
-`-EMSGSIZE` past MTU + `ETH_HLEN` + `VLAN_HLEN`); `xdp_do_flush(target,
+`-EMSGSIZE` past MTU + `hard_header_len` + `VLAN_HLEN`); `xdp_do_flush(target,
 frames)` is `bq_xmit_all` (frames the driver did not take count as XDP send
 drops); `xdp_redirect` / `xdp_redirect_frame` do both; `xdp_do_redirect_multi`
 is `dev_map_enqueue_multi` (`is_valid_dst` ports only). The stack's own
 (generic XDP) redirect is `xdp_do_generic_redirect` (`-EINVAL`, `xdp_ok_fwd_dev`,
-then the target's ordinary transmit, as Linux's `generic_xdp_tx` does).
+then the target's ordinary transmit, as Linux's `generic_xdp_tx` does). A device of
+the type `ARPHRD_NONE` runs programs here alone (`run_xdp`), which have its packets
+without a header of the link (`mac_len` 0). Redirected to another device, and from an
+AF_XDP socket to such a device (`xsk_generic_xmit`), the data goes out as the program
+has it, with nothing taken off or put on.
  Packet timestamp requests remain bound to their sending socket and
 interface; completion/error reports wake its error queue.
 
@@ -1515,15 +1534,84 @@ operstate, carrier, address, MTU, queue metadata, and statistics), rather than
 echoing the caller's partial `RTM_SETLINK` request. Only sockets subscribed
 through `nl_groups` or `NETLINK_ADD_MEMBERSHIP` receive them.
 `build_replies_and_notifications_in(net_ns_id, datagram, admin, options) ->
-(replies, notifications)` builds the link ones while the mutation runs
-(`rtmsg_ifinfo`): a created device's RTM_NEWLINK names the device it made
-(also from a `"<kind>%d"` pattern), and an RTM_DELLINK is the deleted device's
+(replies, notifications)` builds the one of a create once the device is set up
+(`rtmsg_ifinfo`), which names the device it made (also from a `"<kind>%d"`
+pattern). With `IFLA_MASTER` that one goes to the event sink before the device gets its
+master, and the master is a change of its own (`rtnl_newlink_create`). Every other change of a link, and its end, goes to the event sink as it
+is made: a request with several changes sends a message for each, and
+`netif_state_change` at its end for a group, options of the device's kind,
+`IFLA_AF_SPEC` or `IFLA_XDP`, also where a later attribute was refused
+(`do_setlink`). An RTM_DELLINK is the deleted device's
 ifinfo, closed (`unregister_netdevice_many_notify`), not the request. The
 older `successful_mutation_notifications_in(net_ns_id, datagram, replies)`
-re-derives every notification from the requests. LINUX-GAP: only rtnetlink
-mutations multicast link messages; kernel-originated changes (carrier,
-driver MTU / feature changes, NETDEV_CHANGEUPPER, registrations by drivers)
-send none, and a SETLINK that changes nothing still sends one.
+re-derives every notification from the requests. What asks for the state that the
+device has already sends none.
+
+`iface::flags` has the flags of a device. An entry holds those that nothing else
+tells: which of `IFF_BROADCAST`, `IFF_LOOPBACK` and `IFF_POINTOPOINT` it was set up
+with (`flags::setup_as`), `IFF_MULTICAST`,
+`IFF_NOARP`, `IFF_DEBUG` and the others that `__dev_change_flags` takes over,
+and which of `IFF_PROMISC` and `IFF_ALLMULTI`
+programs have set (`dev->gflags`). `NetIfaceSnapshot::flags()` is `dev->flags`,
+where these two tell of any reference, and `get_flags()` is `netif_get_flags`,
+where they tell of programs only; `bonding::dev_flags` adds `IFF_MASTER` and
+`IFF_SLAVE`. `flags::change(admin, LinkFlags)` is `netif_change_flags` for
+RTM_SETLINK, RTM_NEWLINK and `SIOCSIFFLAGS` (`change_loopback` for the `lo` of a
+namespace): the noted flags, then `IFF_UP`, then one reference each on the
+receive mode. `ifi_change` names the flags a request is about, and 0 is all of
+them unless `ifi_flags` is 0 as well. It returns the flags that changed, which the
+RTM_NEWLINK that it sends has in `ifi_change`; replies have 0 there, and a message about a
+device that comes or goes has ~0. If the device does not open, its errno is the
+answer, the noted flags stay and nobody is told. A device with `IFF_NOARP`
+(`flags::is_noarp`) asks for no neighbours and detects no duplicate addresses: each
+neighbour has the device's own address, unless one was set by hand. A change of the
+flag forgets all neighbours of the device (`neigh_changeaddr`).
+
+Tun, WireGuard and xfrm devices have the flags of their Linux drivers and the type
+`ARPHRD_NONE` (`flags::setup_headerless`, `NetIfaceSnapshot::is_headerless`): no
+link-layer header and no address, which `NetIfaceSnapshot::dev_addr()`, link messages,
+`SIOCGIFHWADDR` and sysfs show; to set one is `EOPNOTSUPP`. `iface::DevType` holds the
+type, the length of the address and whether there is a header; `set_dev_type` gives a
+device the flags of its type as well. `TUNSETLINK` changes the type of a tun device but
+not that it has no header. In the stack a frame of such a device still begins with an
+Ethernet header, which the device takes off and puts on. Packet sockets see the
+packet without it: SOCK_RAW and SOCK_DGRAM get the same bytes, `sll_halen` is 0, a
+received packet is `PACKET_HOST`, a classic filter has both headers at the start of the
+packet, and `packet_snd` takes a packet as the device sends it, with the protocol of the
+sockaddr or, for SOCK_RAW without one, of the packet (`ip_tunnel_parse_protocol`).
+A bridge, macvlan, ipvlan and MACsec take only devices of the type `ARPHRD_ETHER`. A
+bond is of the type of its slaves (Bonding devices). The multicast groups of a device have
+hardware addresses, by which it filters, if it is of the type `ARPHRD_ETHER`, and are
+loaded again when its type changes (`ip_mc_remap`, `ipv6_mc_remap`); one without
+`IFF_MULTICAST` joins no group of the routers.
+
+`iface::attrs::store(key, attr, data, asks)` is a write to a file of
+`/sys/class/net/<dev>/` (`netdev_store`): `data` is a number as `kstrtoul` reads it, or
+the bytes of `ifalias` (`netif_set_alias`; at most 255, up to a NUL). `asks` says
+whether the writer has CAP_NET_ADMIN over the network namespace of the device, and,
+with `None`, over the host, which `tx_queue_len`, `gro_flush_timeout` and
+`napi_defer_hard_irqs` need as well. The rest runs under the RTNL. `flags` are taken as
+`dev_change_flags` takes them, `carrier` is for devices with `ndo_change_carrier`
+(`set_change_carrier`: dummy, tun and tap) and `proto_down` for macvlan and VXLAN devices; another device
+says `EOPNOTSUPP`. `gro_flush_timeout`, `napi_defer_hard_irqs` and `threaded` are set for
+the device and for each of its NAPI instances, and a new instance begins with them.
+`napi::CompletionDeferral::complete` is `napi_complete_done`: it hands the stack what GRO
+holds of the CPU, says whether the driver may enable the interrupt, and after how long the
+instance is to be polled again without one. After a poll that did something,
+`napi_defer_hard_irqs` completions leave the interrupt off for `gro_flush_timeout`
+nanoseconds each; with the timeout alone there is one such poll while GRO holds a flow. A
+timer to come leaves in GRO what is held since this jiffy (`gro_flush_normal`). The
+Atlantic driver, which registers its instances, completes them so; as in Linux it enables
+the interrupt whatever the answer is, and the timer's polls come on top.
+RTM_SETLINK takes `IFLA_IFALIAS`, `IFLA_CARRIER` and `IFLA_PROTO_DOWN` through the same
+functions, and a link message has the alias.
+
+`iface::link_settings(name)` is the speed and duplex that a device's driver tells
+(`netif_get_link_ksettings`), which `/sys/class/net/<dev>/speed` and `duplex` show. A
+network card has what its driver told last, veth and tun 10 Gbit/s, a bond the sum of its
+slaves, a bridge the speed of its fastest port that is up, and VLAN, macvlan, ipvlan and
+VXLAN devices those of the device below. `lo`, dummy, WireGuard, xfrm, MACsec and wireless
+devices have none (`None`, and `EINVAL` in sysfs).
 
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:
@@ -2943,7 +3031,8 @@ socket. Without one, or for a number that no socket has, a keyed hash of both en
 does, among the sockets of this CPU first if any has `SO_INCOMING_CPU`
 (`reuseport_select_sock`). While a group has a program, `reuseport::received` keeps the
 link, IP and transport headers of the packet that a CPU runs the protocol handlers for,
-so that the program reads the packet as it was received (`run_bpf_filter`); one that a
+so that the program reads the packet as it was received (`run_bpf_filter`), without a link
+header from a device of the type `ARPHRD_NONE`; one that a
 socket of this host sent has headers made from its addresses. The `SO_INCOMING_CPU` of a connection is the CPU of its
 last segment (`tcp::core::incoming_cpu`, `sk_incoming_cpu_update`). The listener owns the connection from its SYN until it
 is accepted. Connections are told apart by
@@ -3402,8 +3491,8 @@ The protocol-independent half of `SO_TIMESTAMPING` for every socket family
   `complete_tx_timestamp(name, event)` is `skb_tstamp_tx` with
   `skb_hwtstamps` by cookie; an `event.error` frees the request silently.
   Reports follow `__skb_tstamp_tx` / `__skb_complete_tx_timestamp`
-  (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` via
-  `set_tstamp_allow_data`) and reach the `ErrQueue` as `TstampSkb`.
+  (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` of the socket's
+  namespace) and reach the `ErrQueue` as `TstampSkb`.
 - `TcpTsMark` / `tcp_ack_tstamp(mark, ttl)` and `TcpOptStats::encode()`
   (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7). `Reported` has
   what the statistics say of the packets: when the segment was to leave, by
@@ -3712,7 +3801,7 @@ encapsulations).
   RX/TX packets and bytes are the interface's own
   (`iface::set_sw_netstats`). Neighbours resolve to the interface itself
   (`noarp_ha`). Deviations: the device is Ethernet-framed and reported
-  as `ARPHRD_ETHER` without `IFF_NOARP`, as a `wireguard` device is; no
+  as `ARPHRD_ETHER`, as a `wireguard` device is; no
   metadata dsts, so a collect-metadata interface receives but cannot
   transmit (Linux refuses a packet without `xfrm_md_info` the same way);
   no `IFLA_LINK_NETNSID`; no BPF kfuncs (`xfrm_interface_bpf.c`, needs
@@ -3915,8 +4004,12 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 
 ### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
 
-`net.ipv4.tcp_*`, `net.core.somaxconn` and `net.core.txrehash` have a value for each network namespace
-(`struct netns_ipv4`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
+`net.ipv4.tcp_*` and `somaxconn`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `net.core` have a value for each network
+namespace (`struct netns_ipv4`, `struct netns_core`). A connection chooses the transmit
+queue of its device again after `txq_reselection_ms` (`TxBinding`), and what a socket
+holds that began with `bypass_prot_mem` counts for its memory cgroup alone (`SkMem`).
+`narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
 a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
 what a namespace changes holds for its connections at once, save what a connection
 takes when it begins (`tcp::tunables::init_sock`: the bounds of its timeout,
@@ -3926,6 +4019,9 @@ reordering, buffers, congestion control). A new namespace has Linux's defaults
 (`narf_lib::sysctl::ipv4`). `tcp_fack`, `tcp_adv_win_scale` and `tcp_low_latency` are there and change
 nothing, as in Linux; `tcp_early_demux` is as well, since a segment's connection is
 looked up once either way. `tcp_ecn` is kept, and connections do without ECN.
+Of the other keys of `net.core` the network namespaces but the initial one have `rmem_max`,
+`wmem_max`, `rmem_default` and `wmem_default`, to read (0444), and none of those of Linux's
+`net_core_table`.
 
 `narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
 of the machine as `tcp_init` does. Linux's table of established connections has a
@@ -4098,7 +4194,7 @@ its priority (`xps::netdev_pick_tx`, `skb_tx_hash`), or among those that XPS nam
 connection keeps the queue (`Tcb::tx_bind`, `sk_tx_queue_mapping`) until its hash is another
 one, or XPS may name another queue for this CPU, and nothing of it is in the device or
 unacknowledged (`tcp::core::may_change_queue`, `skb->ooo_okay`): so no segment overtakes one
-on another queue. Answers without a socket go by the hash too. A driver without a
+on another queue. After `net.core.txq_reselection_ms` it chooses again whatever is on its way. Answers without a socket go by the hash too. A driver without a
 transmit-queue contract chooses by addresses and ports.
 
 What no socket sends has DF, no number and the default TTL or hop limit: a reset
@@ -4873,9 +4969,16 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
   device, -EBUSY for a device with another master, an `rx_handler` or a
-  macvlan on it,
-  -EOPNOTSUPP for another device that is not Ethernet, -EINVAL across
-  namespaces. The first slave gives the bond its address
+  macvlan on it, -EINVAL across namespaces. The slaves are all Ethernet
+  devices or all of the type `ARPHRD_NONE` (another type is -EOPNOTSUPP): the
+  first one gives the bond its type (`bond_take_type`: `NETDEV_PRE_TYPE_CHANGE`,
+  which macvlan, ipvlan and a bridge refuse, -EBUSY; then
+  `NETDEV_POST_TYPE_CHANGE`; the unicast and multicast addresses of the bond are
+  flushed between the two), one of the other type is -EINVAL, and so is the
+  type `ARPHRD_NONE` in 802.3ad mode. Devices of that type take no address:
+  active-backup sets `fail_over_mac` to `active` with the first one, the other
+  modes are -EOPNOTSUPP. When such a slave is unregistered as the last one, the
+  bond goes too. The first slave gives the bond its address
   (`NET_ADDR_STOLEN`) unless one was set. The slave gets the bond's MTU,
   address (by `fail_over_mac`), VLAN ids and receive mode, and is opened; a
   step that fails undoes the ones before it. A bond can be a slave of
@@ -5003,8 +5106,8 @@ link kind (`dummy::DUMMY_LINK_OPS`, default name `dummy%d`, driver info
 multicast/zero address is -EADDRNOTAVAIL, `eth_validate_addr`). There is
 no `IFLA_INFO_DATA` and no `changelink`. Transmit discards the frame and
 reports success, counted in the device statistics (`dummy_xmit`);
-nothing is ever received. `IFLA_CARRIER` sets the carrier. `RTM_DELLINK`
-unregisters the device. Not yet: `IFF_NOARP` / clearing `IFF_MULTICAST`, and
+nothing is ever received. It has `IFF_NOARP` and no `IFF_MULTICAST`.
+`IFLA_CARRIER` sets the carrier. `RTM_DELLINK` unregisters the device. Not yet:
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/vxlan kinds).
 
@@ -5051,7 +5154,7 @@ another one and is told apart by its IP addresses, as `drivers/net/ipvlan/`
 - An address that another ipvlan device of the lower device has is `EADDRINUSE`
   for `add_ipv4`, `set_primary_ipv4` and `add_ipv6`.
 - In `l2`, groups and broadcasts of both directions wait for a work in a queue of
-  1000 frames. In `l3` and `l3s` the device is `IFF_NOARP` (`ipvlan::is_noarp`),
+  1000 frames. In `l3` and `l3s` the device is `IFF_NOARP` once it is up (`iface::flags`),
   what it sends is routed by the rules and tables of the lower device's namespace,
   with that device as the output device, and passes LOCAL_OUT and POST_ROUTING
   there; a broadcast is dropped. In `l3s` what arrives passes PRE_ROUTING and
@@ -5271,8 +5374,8 @@ address, no link header): packet sockets see its packets from the IP header on.
 what a device says of itself: `SIOCGIFHWADDR` / `SIOCSIFHWADDR`, the link kind
 `tun` (`IFLA_TUN_*`, deletable, -EOPNOTSUPP to make), the sysfs files `tun_flags`,
 `owner` and `group`, and `tun_ethtool_ops` (message level, channels, `rx-frames`,
-link settings). `iface::dev_change_carrier` (`IFLA_CARRIER`, and the sysfs file
-`carrier` of a device that is up) reaches `ndo_change_carrier` of tun and dummy
+link settings). `iface::dev_change_carrier` (`IFLA_CARRIER`, and
+`iface::attrs::store` for the sysfs file `carrier` of a device that is up) reaches `ndo_change_carrier` of tun and dummy
 devices and is -EOPNOTSUPP for any other.
 
 A packet that software GRO merged is routed or bridged whole
@@ -5360,9 +5463,9 @@ own code with the driver's observable behaviour.
   `link_ops::ensure_builtin`): `ip link add <name> type wireguard` creates
   the device in the sender's namespace (`device::create(name, net_ns_id,
   mtu, ifindex)`), default MTU 1420, `MIN_MTU`..`MAX_MTU` (68..65475)
-  else -EINVAL; no `IFLA_INFO_DATA`. The device is Ethernet-framed in
-  NARF (the stack has no `ARPHRD_NONE` path), so `ip link` shows
-  `link/ether` with a random local address; `arp_cache::lookup` /
+  else -EINVAL; no `IFLA_INFO_DATA`. The device is of the type `ARPHRD_NONE`
+  (§ flags of a device) and Ethernet-framed in the stack, with a random local
+  address there that programs do not see; `arp_cache::lookup` /
   `ipv6::ndp::neigh_lookup_in` answer its neighbours at once
   (`device::noarp_ha`, Linux `IFF_NOARP`).
 - *Socket namespace* (`creating_net`): the namespace the device was

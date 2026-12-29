@@ -2406,6 +2406,8 @@ impl FolioPlace {
             FileUse::Mapped => NodeStat::FileMapped,
             FileUse::Dirty => NodeStat::FileDirty,
             FileUse::Writeback => NodeStat::Writeback,
+            // No page of a file is in the swap cache, which counts for itself.
+            FileUse::SwapCached | FileUse::SwapCacheOnly => return,
         };
         node_stat_mod(self.node, item, pages);
         narf_memory::memcg::count_file_use(self.first, file_use, pages);

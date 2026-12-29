@@ -162,12 +162,12 @@ pub fn generic(port: &Port, name: &str, q: usize, frame: &mut [u8]) -> Option<us
         XdpAction::Drop | XdpAction::Aborted => return None,
         XdpAction::Tx => port.send(bytes, &TxMeta::plain()).is_ok(),
         XdpAction::Redirect { ifindex } => {
-            classifier::xdp_do_generic_redirect(ifindex, bytes).is_ok()
+            classifier::xdp_do_generic_redirect(ifindex, name, bytes).is_ok()
         }
         XdpAction::RedirectXsk { id } => classifier::xsk_rcv(id, name, q as u32, bytes).is_ok(),
         XdpAction::Broadcast => {
             let (ports, n, ingress) = broadcast(name);
-            classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, bytes);
+            classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, name, bytes);
             true
         }
     };

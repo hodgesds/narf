@@ -66,9 +66,14 @@ pub enum NodeItem {
     Vmalloc,
     /// `NR_ZSPAGES`: pages that hold compressed pages, of swap or of a zram disk.
     ZsPages,
+    /// `NR_SWAPCACHE`: pages of the swap cache. They count in [`Self::AnonPages`] too.
+    SwapCached,
+    /// The part of these that nobody has mapped. Linux does not count such pages as
+    /// `NR_ANON_MAPPED`.
+    SwapCacheOnly,
 }
 
-const ITEMS: usize = NodeItem::ZsPages as usize + 1;
+const ITEMS: usize = NodeItem::SwapCacheOnly as usize + 1;
 
 /// The counters are kept this many times. CPUs with a different remainder share none.
 const SHARDS: usize = 64;
@@ -247,11 +252,18 @@ pub(crate) const REFERENCED: u32 = 1 << 27;
 /// `PG_readahead`: it came back from swap beside another one, and nobody has been seen
 /// to use it.
 pub(crate) const READAHEAD: u32 = 1 << 26;
-/// `folio_test_ksm`: KSM merged it, and it is in the stable tree.
+/// `folio_test_ksm`: KSM merged it. It stays as it is until it is freed.
 pub(crate) const KSM: u32 = 1 << 25;
 /// `PG_workingset`: it was active once ([`crate::workingset`]).
 pub(crate) const WORKINGSET: u32 = 1 << 24;
-const MEMCG_MASK: u32 = WORKINGSET - 1;
+/// `folio_test_swapcache`: it is in the swap cache ([`crate::swap_cache`]).
+pub(crate) const SWAPCACHE: u32 = 1 << 23;
+/// Nobody but the swap cache has it, so it is not one of a program's.
+pub(crate) const SWAPCACHE_ONLY: u32 = 1 << 22;
+/// It is in the swap cache, and its one mapping may write to it, so that it need not be as it
+/// is in its slot.
+pub(crate) const SWAPCACHE_WRITABLE: u32 = 1 << 21;
+const MEMCG_MASK: u32 = SWAPCACHE_WRITABLE - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
@@ -433,7 +445,7 @@ pub enum VmEvent {
     BalloonInflate,
     /// `BALLOON_DEFLATE`: those it got back.
     BalloonDeflate,
-    /// `SWAP_RA`: pages that came back from swap beside the one that was needed.
+    /// `SWAP_RA`: pages that were read from swap beside the one that was needed.
     SwapRa,
     /// `NRSWPIN`: transfers from swap devices.
     Nrswpin,
@@ -449,9 +461,11 @@ pub enum VmEvent {
     Pgfault,
     /// `PGMAJFAULT`: those for which a page had to be read.
     Pgmajfault,
-    /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that turned out to be used when reclaim
-    /// looked at them.
+    /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that a fault then found in memory.
     SwapRaHit,
+    /// `KSM_SWPIN_COPY`: pages that KSM had merged and that were copied when they came back
+    /// from swap.
+    KsmSwpinCopy,
     /// `COW_KSM`: writes to a page that KSM merged, for which it was copied.
     CowKsm,
     /// `PGREUSE`: writes to a page that was shared once and has one owner left, who

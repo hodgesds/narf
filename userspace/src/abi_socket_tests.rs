@@ -2926,7 +2926,7 @@ kernel_test_in!(
 fn smoke_abi_socket_sendmsg_control_is_bounded_by_optmem_max() -> TestResult {
     with_setup(|| {
         let (tx, rx) = socketpair_fds()?;
-        let optmem = narf_filesystem::procfs::sys_net::optmem_max();
+        let optmem = narf_filesystem::procfs::sys_net::optmem_max(0);
         // One record of a level AF_UNIX skips, as long as the buffer.
         let mut control = alloc::vec![0u8; optmem];
         control[8..12].copy_from_slice(&9999i32.to_ne_bytes());
@@ -7714,7 +7714,7 @@ kernel_test_in!(
 fn smoke_abi_netlink_pktinfo_without_passcred_fits_systemd_buffer() -> TestResult {
     with_setup(|| {
         const RTNLGRP_LINK: u32 = 1;
-        const IFF_UP: u32 = 1;
+        const IFF_DEBUG: u32 = 4;
         const MSG_CTRUNC: u32 = 0x8;
 
         let monitor = open_netlink(NETLINK_ROUTE)?;
@@ -7736,6 +7736,7 @@ fn smoke_abi_netlink_pktinfo_without_passcred_fits_systemd_buffer() -> TestResul
             }
         }
 
+        narf_net::iface::register_loopback_iface();
         let sender = open_netlink(NETLINK_ROUTE)?;
         let mut set_link = [0u8; 32];
         set_link[0..4].copy_from_slice(&32u32.to_ne_bytes());
@@ -7743,10 +7744,13 @@ fn smoke_abi_netlink_pktinfo_without_passcred_fits_systemd_buffer() -> TestResul
         set_link[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
         set_link[8..12].copy_from_slice(&92u32.to_ne_bytes());
         set_link[20..24].copy_from_slice(&1i32.to_ne_bytes()); // lo
-        set_link[24..28].copy_from_slice(&IFF_UP.to_ne_bytes());
-        set_link[28..32].copy_from_slice(&IFF_UP.to_ne_bytes());
-        if netlink_send(sender, &set_link) != Some(set_link.len() as i64) {
-            return Err("RTM_SETLINK did not send");
+        set_link[28..32].copy_from_slice(&IFF_DEBUG.to_ne_bytes());
+        // `lo` is up: a request for that alone changes nothing to tell of.
+        for flags in [IFF_DEBUG, 0] {
+            set_link[24..28].copy_from_slice(&flags.to_ne_bytes());
+            if netlink_send(sender, &set_link) != Some(set_link.len() as i64) {
+                return Err("RTM_SETLINK did not send");
+            }
         }
 
         let mut name = [0u8; 12];
@@ -12768,7 +12772,7 @@ fn smoke_abi_socket_ipv6_memberships_are_bounded() -> TestResult {
             ipv6_mreq(group, ifindex)
         };
         let set = |name, m: &[u8]| sockopt_set(u, so::IPPROTO_IPV6, name, m);
-        let most = (narf_filesystem::procfs::sys_net::optmem_max() - 1) / 56;
+        let most = (narf_filesystem::procfs::sys_net::optmem_max(0) - 1) / 56;
         for n in 0..most {
             if set(so::IPV6_ADD_MEMBERSHIP, &nth(n, 1))? != 0 {
                 return Err("a membership within optmem_max was refused");

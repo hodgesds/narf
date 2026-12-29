@@ -6,10 +6,8 @@
 //! `register_net_sysctl`, net/sysctl_net.c).
 //!
 //! A path lookup finds the key of the caller's namespace, and a descriptor
-//! stays with it, whoever uses it afterwards. The key belongs to root of the
-//! user namespace that owns the network namespace (`net_ctl_set_ownership`),
-//! and CAP_NET_ADMIN over it is as good as being its owner
-//! (`net_ctl_permissions`).
+//! stays with it, whoever uses it afterwards. Whose the key is and who may use it,
+//! procfs says for all of `/proc/sys/net` (`narf_filesystem::net_owner`).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -21,9 +19,35 @@ use narf_lib::tcb_arena::TcbArc;
 use narf_filesystem::procfs::{register_proc, ProcFile};
 use narf_filesystem::{FileOps, FsError};
 
-use crate::handlers::{current_task_id, CAP_NET_ADMIN};
+#[cfg(feature = "container")]
+use crate::handlers::current_task_id;
 #[cfg(feature = "container")]
 use crate::namespaces::NetNamespace;
+
+/// Install the numbers of [`narf_filesystem::procfs::net_values`].
+pub(crate) fn install() {
+    use narf_filesystem::procfs::net_values::NetValue::{self, OptmemMax, UnixMaxDgramQlen};
+    // `proc_dointvec_minmax` with `SYSCTL_ZERO`.
+    fn store(which: NetValue, ns: u64, text: &str) -> Result<(), FsError> {
+        let value = crate::tcp_sysctl::bounded(text, 0, crate::tcp_sysctl::INT_MAX)?;
+        which.set(ns, value as u32);
+        Ok(())
+    }
+    let optmem_max = NetSysctl {
+        path: "net/core/optmem_max",
+        read: |ns| alloc::format!("{}\n", OptmemMax.get(ns)),
+        write: |ns, text| store(OptmemMax, ns, text),
+        append: None,
+    };
+    let max_dgram_qlen = NetSysctl {
+        path: "net/unix/max_dgram_qlen",
+        read: |ns| alloc::format!("{}\n", UnixMaxDgramQlen.get(ns)),
+        write: |ns, text| store(UnixMaxDgramQlen, ns, text),
+        append: None,
+    };
+    optmem_max.register();
+    max_dgram_qlen.register();
+}
 
 /// How much of one write counts, `PAGE_SIZE - 1` (`do_proc_dointvec`).
 const WRITE_MAX: usize = 4095;
@@ -163,11 +187,6 @@ impl NamespaceKey {
         }
         Ok(f(0))
     }
-
-    #[cfg(feature = "container")]
-    fn owner(&self) -> Option<Arc<crate::namespaces::UserNamespace>> {
-        Some(self.namespace.as_ref()?.upgrade()?.owner_user_ns())
-    }
 }
 
 impl ProcFile for NamespaceKey {
@@ -213,26 +232,5 @@ impl ProcFile for NamespaceKey {
         let text = core::str::from_utf8(text).map_err(|_| FsError::InvalidData)?;
         self.with_namespace(|ns| store(ns, text.trim()))??;
         Ok(taken)
-    }
-
-    fn owners(&self) -> (u32, u32) {
-        // A user namespace without a root leaves the key to the host's.
-        #[cfg(feature = "container")]
-        if let Some(owner) = self.owner() {
-            return (
-                owner.translate_uid_range_to_host(0, 1).unwrap_or(0),
-                owner.translate_gid_range_to_host(0, 1).unwrap_or(0),
-            );
-        }
-        (0, 0)
-    }
-
-    fn grants_owner_mode(&self) -> bool {
-        let task = current_task_id();
-        #[cfg(feature = "container")]
-        if let Some(owner) = self.owner() {
-            return crate::handlers::task_ns_capable(task, &owner, CAP_NET_ADMIN);
-        }
-        crate::handlers::task_capable(task, CAP_NET_ADMIN)
     }
 }

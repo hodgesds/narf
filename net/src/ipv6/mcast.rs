@@ -30,7 +30,7 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{addrs, conf};
 use crate::iface;
-use crate::netlink_route::addr_groups;
+use crate::netlink_route::{addr_groups, IFF_MULTICAST};
 use crate::per_net::PerNet;
 use crate::raw_sock::ARPHRD_ETHER;
 use crate::tcb_map::TcbMap;
@@ -526,11 +526,9 @@ fn for_each_group(
 }
 
 /// `IFF_MULTICAST`.
-fn takes_multicast(name: &str) -> bool {
-    name != "lo"
-        && !crate::dummy::is_dummy(name)
-        && crate::wireguard::device::noarp_ha(name).is_none()
-        && crate::xfrm::dev::noarp_ha(name).is_none()
+#[inline(never)]
+fn takes_multicast(net_ns_id: u64, name: &str) -> bool {
+    iface::lookup_in(net_ns_id, name).is_some_and(|dev| dev.flags() & IFF_MULTICAST != 0)
 }
 
 /// What the registry says of a device that has IPv6: its number, whether groups have
@@ -565,7 +563,7 @@ pub(super) fn came(net_ns_id: u64, name: &str) -> bool {
         return false;
     }
     let forwards = sysctl::device_in(net_ns_id, name, Key::Forwarding) != 0;
-    let routers = (forwards && takes_multicast(name)).then_some(&ALL_ROUTERS[0]);
+    let routers = (forwards && takes_multicast(net_ns_id, name)).then_some(&ALL_ROUTERS[0]);
     for addr in ALL_NODES.iter().chain(routers) {
         // The device filters for them once it is up.
         change(net_ns_id, name, |dev, conf, then| {
@@ -576,6 +574,23 @@ pub(super) fn came(net_ns_id: u64, name: &str) -> bool {
         self::up(net_ns_id, name);
     }
     true
+}
+
+/// `ipv6_mc_remap`: the device is of another type. It filters for no group any more
+/// (`dev_mc_flush`), and the groups have other addresses, or none.
+pub(crate) fn retyped(net_ns_id: u64, name: &str) {
+    let Some((_, maps, _)) = registered(net_ns_id, name) else {
+        return;
+    };
+    change(net_ns_id, name, |dev, _, _| dev.maps = maps);
+    for_each_group(net_ns_id, name, |dev, addr, conf, then| {
+        if let Some(slot) = dev.groups.get_mut(addr) {
+            slot.group.mapped = false;
+        }
+        if dev.up {
+            dev.added(addr, true, false, conf, then);
+        }
+    });
 }
 
 /// `__in6_dev_get`.
@@ -677,7 +692,7 @@ pub fn hears(net_ns_id: u64, name: &str, group: &[u8; 16], source: Option<&[u8; 
 
 /// `dev_forward_change`: the device has become a router, or is one no longer.
 pub(super) fn routers_changed(net_ns_id: u64, name: &str, router: bool) {
-    if !takes_multicast(name) {
+    if !takes_multicast(net_ns_id, name) {
         return;
     }
     for group in &ALL_ROUTERS {

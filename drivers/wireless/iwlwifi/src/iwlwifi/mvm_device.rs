@@ -1858,6 +1858,7 @@ impl Device {
             *active = Some(self.clone());
             drop(state);
             drop(active);
+            let _setup = narf_net::iface::DriverSetup::begin();
             narf_net::iface::register(self.name(), self.mac, send_frame);
             super::mei::set_netdev(self.mac, send_frame);
             narf_net::iface::set_link_metadata(self.name(), false, None, None);

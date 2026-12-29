@@ -429,6 +429,14 @@ impl SwapBlockIo for SwapDevice {
         self.pages * SECTORS_PER_PAGE
     }
 
+    fn synchronous(&self) -> bool {
+        self.dev.is_ram_backed()
+    }
+
+    fn rotational(&self) -> bool {
+        self.dev.topology().rotational
+    }
+
     fn page_freed(&self, lba: u64) {
         let _ = self.for_each_piece(lba, PAGE, 1, |lba, blocks, _| {
             self.dev.swap_blocks_freed(lba, blocks);

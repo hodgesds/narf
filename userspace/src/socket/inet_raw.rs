@@ -293,7 +293,12 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
                 frame,
                 data_off: narf_net::pkt::ETH_HDR_LEN,
                 len: bytes.len(),
-                mac_off: 0,
+                // Without a link-layer header the packet begins where it would.
+                mac_off: if dev.addr_len() == 0 {
+                    narf_net::pkt::ETH_HDR_LEN
+                } else {
+                    0
+                },
                 net_off: narf_net::pkt::ETH_HDR_LEN,
                 protocol: eth.ethertype,
                 pkt_type: dev.pkt_type(frame),

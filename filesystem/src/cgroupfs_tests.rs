@@ -5398,6 +5398,119 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
 #[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
 kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_out_and_in);
 
+/// A page that comes back into the swap cache is charged to the cgroup that swapped it out,
+/// whoever has it read, and is `swapcached` there. It is `anon` once it is mapped.
+#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+fn smoke_memcg_counts_swap_cache() -> TestResult {
+    use narf_memory::swap::{SwapBackend, SwapError, SwapSlot};
+    use narf_memory::{
+        AddressSpace, PhysAddr, Region, RegionPerms, SwapAreaSpec, SwapTier, VirtAddr, ZramBackend,
+    };
+
+    const BASE: u64 = 0x0000_0080_3608_0000;
+    const PID: u64 = 4_200_000_123;
+
+    /// An area that is not of memory, as far as the kernel can tell.
+    struct Slow(ZramBackend);
+    impl SwapBackend for Slow {
+        fn name(&self) -> &'static str {
+            "test-slow"
+        }
+        fn write_batch(&self, slots: &[SwapSlot], pages: &[PhysAddr]) -> Result<(), SwapError> {
+            self.0.write_batch(slots, pages)
+        }
+        fn read(&self, slot: SwapSlot, out: &mut [u8; 4096]) -> Result<(), SwapError> {
+            self.0.read(slot, out)
+        }
+        fn discard(&self, slot: SwapSlot) {
+            self.0.discard(slot);
+        }
+    }
+
+    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let shows = |keys: [&str; 2]| {
+            let stat = read_attr(cg, "memory.stat").unwrap_or_default();
+            keys.map(|key| stat_value(&stat, key).map(|bytes| bytes / 4096))
+        };
+        set_test_pid(PID);
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let mut frames = alloc::vec::Vec::new();
+        for _ in 0..2 {
+            let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "no frame")?;
+            frames.push(frame.start_address());
+        }
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: 2 * 4096,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: frames.into(),
+            })
+            .map_err(|_| "fixture mapping")?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        unsafe { space.materialize() }.map_err(|_| "materialize")?;
+        // By no task in particular from here on.
+        set_test_pid(0);
+        // SAFETY: the fixture's live root and private resident run.
+        let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), 2) };
+        if out != Ok(2) || shows(["anon", "swapcached"]) != [Some(0), Some(0)] {
+            return Err("the pages were not swapped out");
+        }
+        space.read_swapped_pages(VirtAddr::new(BASE), 2 * 4096);
+        if read_current(cg) != 2 * 4096 {
+            return Err("a page of the cache is not charged to its cgroup");
+        }
+        if shows(["anon", "swapcached"]) != [Some(0), Some(2)] {
+            return Err("pages of the cache that nobody has mapped are miscounted");
+        }
+        // SAFETY: the fixture's live root; the ordinary fault path.
+        if unsafe { space.demand_alloc_page(VirtAddr::new(BASE)) }.is_err()
+            || shows(["anon", "swapcached"]) != [Some(1), Some(2)]
+        {
+            return Err("a page of the cache that is mapped is miscounted");
+        }
+        if shows(["pswpin", "pswpout"]).contains(&None) || read_current(cg) != 2 * 4096 {
+            return Err("mapping a page of the cache charged it again");
+        }
+        drop(space);
+        if read_current(cg) != 0 || shows(["anon", "swapcached"]) != [Some(0), Some(0)] {
+            return Err("the cache kept pages that nobody can ask for");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    let area = narf_memory::activate_swap_area(SwapAreaSpec {
+        backend: Arc::new(Slow(ZramBackend::new())),
+        priority: i32::MAX,
+        tier: SwapTier::CompressedRam,
+        capacity_pages: 64,
+        bad_slots: &[],
+        discard_clusters: false,
+    });
+    let Ok(swap_type) = area else {
+        return TestResult::Fail("no swap area");
+    };
+    let result = with_root_controller("memory", "t_memcg_swapcache", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("could not set the cgroup up");
+        }
+        let outcome = with_test_pid_provider(|| run(cg));
+        task_exited(PID);
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    });
+    if narf_memory::remove_swap_area(swap_type).is_err() {
+        return TestResult::Fail("the swap area is still in use");
+    }
+    result
+}
+#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_counts_swap_cache);
+
 /// `memory.stat` counts the page faults of a process in its cgroup and in those above, and
 /// what a program gives up with `MADV_FREE` in that which is charged for the page, once
 /// when it does and once when reclaim takes it.
@@ -5528,7 +5641,7 @@ fn smoke_memcg_counts_the_use_of_file_pages() -> TestResult {
             return TestResult::Fail("mkdir failed");
         };
         let bdi = BackingDevInfo::register("memcg-file-use");
-        let cache = Arc::new(PageCache::with_capacity(0));
+        let cache = TcbArc::new(PageCache::with_capacity(0));
         cache.attach_bdi(&bdi);
         let told = |expected: [u64; 3], otherwise: &'static str| {
             let same = counts(&child) == expected && counts(parent) == expected;
@@ -6051,7 +6164,7 @@ fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
     }
 
     crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
-    let cache = TcbArc::new(PageCache::new());
+    let cache = TcbTcbArc::new(PageCache::new());
     register_for_reclaim(&cache);
     with_root_controller("memory", "t_memcg_pagecache", |cg| {
         let pid: u64 = 4_200_000_124;

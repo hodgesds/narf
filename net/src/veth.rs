@@ -13,7 +13,7 @@
 //! `IFLA_INFO_DATA` (an `ifinfomsg` followed by link attributes);
 //! without it both ends take `veth%d` names. Of the peer's attributes
 //! its name, address, MTU and network namespace count, and of its
-//! `ifinfomsg` the index and `IFF_UP`.
+//! `ifinfomsg` the index and the flags.
 //!
 //! Not here: XDP/gro offload flags, and per-peer queue counts.
 //! Carrier follows the peer's administrative state at transmit
@@ -29,9 +29,8 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
-use crate::iface;
+use crate::iface::{self, flags::LinkFlags};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK, RTM_NEWLINK};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -45,7 +44,6 @@ const IFINFOMSG_LEN: usize = 16;
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
-const IFF_UP: u32 = 1;
 
 #[derive(Clone, Debug)]
 struct VethEnd {
@@ -101,7 +99,7 @@ struct PeerReq<'a> {
     address: Option<[u8; 6]>,
     mtu: Option<u32>,
     ifindex: u32,
-    up: bool,
+    flags: LinkFlags,
     /// Its link attributes, for the namespace they name.
     attrs: &'a [u8],
 }
@@ -120,9 +118,7 @@ fn parse_peer(data: Option<&[u8]>) -> Result<Option<PeerReq<'_>>, i32> {
     let word = |at: usize| {
         u32::from_ne_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
     };
-    let (ifindex, flags) = (word(4), word(8));
-    // `rtnl_dev_combine_flags`: an `ifi_change` of 0 is ~0.
-    let change = if word(12) == 0 { u32::MAX } else { word(12) };
+    let ifindex = word(4);
     if ifindex > i32::MAX as u32 {
         return Err(EINVAL);
     }
@@ -136,7 +132,7 @@ fn parse_peer(data: Option<&[u8]>) -> Result<Option<PeerReq<'_>>, i32> {
         address: address.and_then(|raw| raw.try_into().ok()),
         mtu: link_ops::find_u32(attrs, IFLA_MTU),
         ifindex,
-        up: flags & change & IFF_UP != 0,
+        flags: LinkFlags::of(header),
         attrs,
     }))
 }
@@ -200,7 +196,7 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         address: None,
         mtu: req.mtu,
         ifindex: 0,
-        up: false,
+        flags: LinkFlags::of(&[]),
         attrs: &[],
     });
     let peer_pattern = peer.name.unwrap_or("veth%d");
@@ -238,14 +234,10 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         });
         NR_ENDS.store(g.len(), Ordering::Release);
     }
-    if peer.up {
-        if let Err(e) = crate::netlink_route::configure_link_up(&name_b) {
-            let _ = veth_dellink(&name_a);
-            return Err(e);
-        }
+    if let Err(e) = crate::netlink_route::rtnl_configure_link(&name_b, peer.flags) {
+        let _ = veth_dellink(&name_a);
+        return Err(e);
     }
-    // The request's own notification is about the device.
-    rtmsg_ifinfo(peer_ns, &name_b, RTM_NEWLINK);
     Ok(name_a)
 }
 
@@ -292,9 +284,6 @@ fn veth_dellink(name: &str) -> Result<(), i32> {
         NR_ENDS.store(g.len(), Ordering::Release);
         peer
     };
-    if let Some(dev) = iface::lookup(&peer) {
-        rtmsg_ifinfo(dev.net_ns_id, &peer, RTM_DELLINK);
-    }
     iface::unregister(name);
     iface::unregister(&peer);
     Ok(())

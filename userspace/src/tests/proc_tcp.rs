@@ -206,7 +206,7 @@ fn smoke_proc_ipv6_headers_match_lsof() -> TestResult {
                 .split_whitespace()
                 .collect();
             // `IPV6_SEQ_DGRAM_HEADER` goes on with "ref pointer drops".
-            let columns = if name == "udp6" { 15 } else { 12 };
+            let columns = if name == "tcp6" { 12 } else { 15 };
             if header.len() != columns || header[2] != "remote_address" || header[11] != "inode" {
                 return Err("IPv6 table header rejected by lsof");
             }

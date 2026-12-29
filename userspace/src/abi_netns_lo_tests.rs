@@ -777,6 +777,56 @@ kernel_test_in!(
     smoke_abi_netns_lo_outer_devices_are_invisible
 );
 
+/// `netif_change_flags` on the `lo` of a namespace: `SIOCSIFFLAGS` sets all the
+/// flags that a program may set, and so does an `RTM_NEWLINK` whose
+/// `ifi_change` is 0, unless its `ifi_flags` are as well.
+fn smoke_abi_netns_lo_flags() -> TestResult {
+    const IFF_DEBUG: u32 = 0x4;
+    const IFF_PROMISC: u32 = 0x100;
+    const IFF_BROADCAST: u32 = 0x2;
+    with_setup(|| {
+        expect(
+            sys(Syscall::Unshare, a0(CLONE_NEWNET)) == Some(0),
+            "unshare(CLONE_NEWNET)",
+        )?;
+        let unix = open(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0)?;
+        let (route, pid) = open_route()?;
+        let up = IFF_LOOPBACK | IFF_UP | IFF_RUNNING;
+        expect(
+            set_ifflags(unix, "lo", IFF_UP | IFF_PROMISC | IFF_BROADCAST) == Some(0)
+                && ifflags(unix, "lo") == Ok(up | IFF_PROMISC),
+            "SIOCSIFFLAGS did not set exactly the flags that can be set",
+        )?;
+        for (seq, flags, change, then) in [
+            (31, 0, 0, up | IFF_PROMISC),
+            (32, IFF_DEBUG, IFF_DEBUG, up | IFF_PROMISC | IFF_DEBUG),
+            (33, IFF_UP, 0, up),
+            (34, IFF_BROADCAST, 0, IFF_LOOPBACK),
+        ] {
+            let mut link = alloc::vec![RTNL_AF_UNSPEC, 0, 0, 0];
+            link.extend_from_slice(&1i32.to_ne_bytes());
+            link.extend_from_slice(&u32::to_ne_bytes(flags));
+            link.extend_from_slice(&u32::to_ne_bytes(change));
+            let replies = exchange(
+                route,
+                &rtnl_request(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, seq, &link),
+            )?;
+            expect(
+                ack_error(&replies, seq, pid)? == 0,
+                "RTM_NEWLINK with flags for lo failed",
+            )?;
+            expect(
+                ifflags(unix, "lo") == Ok(then),
+                "RTM_NEWLINK did not combine ifi_flags and ifi_change as asked",
+            )?;
+        }
+        close(route);
+        close(unix);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/netns-lo", smoke_abi_netns_lo_flags);
+
 /// The shared device name `lo` never reaches across namespaces. In Linux,
 /// RTM_NEWROUTE `dev lo` (RTA_OIF 1) from a new namespace resolves to that
 /// namespace's own `lo` (`__dev_get_by_index(net, 1)`), and the route goes

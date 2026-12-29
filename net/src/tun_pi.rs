@@ -401,11 +401,18 @@ mod kernel_smoke {
             if seen() != [(0, RTM_NEWLINK)] || carrier() != Some(true) {
                 return Err("creation: not one RTM_NEWLINK, or no carrier");
             }
+            // `tun_net_initialize`: no Ethernet device, and nobody to ask.
+            let has = iface::lookup(NAME).map(|d| d.flags());
+            let neighbour = crate::arp_cache::lookup(NAME, [192, 0, 2, 1]);
+            if has != Some(iface::DevType::POINT_TO_POINT.flags) || neighbour.is_none() {
+                return Err("a tun device has the flags of an Ethernet device");
+            }
             if tun_set_persist(id, true).is_err() || !iface::set_link_state(NAME, true) {
                 return Err("the device could not be kept and opened");
             }
             let _ = seen();
             tun_detach(id);
+            // One for the carrier and one of `netdev_state_change`, here and below.
             if carrier() != Some(false) || seen() != [(0, RTM_NEWLINK); 2] {
                 return Err("a persistent device without a file kept its carrier");
             }
@@ -418,8 +425,9 @@ mod kernel_smoke {
                 return Err("TUNSETPERSIST did not tell of the change");
             }
             tun_detach(again);
-            if carrier().is_some() || seen() != [(0, RTM_DELLINK)] {
-                return Err("removal: not one RTM_DELLINK");
+            // The device was up, and is closed first.
+            if carrier().is_some() || seen() != [(0, RTM_NEWLINK), (0, RTM_DELLINK)] {
+                return Err("removal: not one message for the close and one for the end");
             }
             Ok(())
         };
@@ -817,6 +825,7 @@ use narf_lib::readiness::Readiness;
 use narf_lib::sync::{lock_with_spare, shared_arc, with_shared_alloc, SharedRegistryLock};
 
 use crate::gso::{self, Gso, Offload};
+use crate::iface::netdev_state_change;
 use crate::netdev_notifier as nn;
 use crate::raw_sock::{SkFilterProg, SkFilterSkb, TxTstamp, POLL_IN, POLL_OUT};
 use crate::tcb_map::TcbMap;
@@ -1511,6 +1520,7 @@ pub fn tun_set_iff(
         // Linux); the registry carries the zero address.
         TunKind::Tun => [0; 6],
     };
+    let _setup = iface::flags::Setup::begin();
     // `dev_get_valid_name`.
     let name = iface::try_register_with_context(
         caller.net_ns_id,
@@ -1726,22 +1736,6 @@ fn update_carrier(cookie: u64) {
     }
 }
 
-/// `netdev_state_change`: tell of a change of the device `name`, which is up.
-fn netdev_state_change(name: &str) {
-    if let Some(dev) = iface::lookup(name).filter(|dev| dev.link_up) {
-        nn::call_netdevice_notifiers(nn::NETDEV_CHANGE, &dev);
-        netlink_route::rtmsg_ifinfo(dev.net_ns_id, name, netlink_route::RTM_NEWLINK);
-    }
-}
-
-/// `unregister_netdevice`, with the `RTM_DELLINK` it sends.
-fn unregister_device(name: &str) {
-    if let Some(dev) = iface::lookup(name) {
-        netlink_route::rtmsg_ifinfo(dev.net_ns_id, name, netlink_route::RTM_DELLINK);
-    }
-    iface::unregister(name);
-}
-
 /// `tun_detach` for a file that attached with [`tun_set_iff`] and is closed:
 /// its queue goes, and with the last one the device, or the carrier of a
 /// persistent one.
@@ -1775,7 +1769,9 @@ pub fn tun_detach(id: u64) {
         txq.run_wakeups();
     }
     match gone {
-        Some(dev) => unregister_device(&dev.name),
+        Some(dev) => {
+            iface::unregister(&dev.name);
+        }
         None => {
             publish_queues(cookie);
             update_carrier(cookie);
@@ -1923,7 +1919,7 @@ fn forget(name: &str) -> Result<(), i32> {
 /// Delete a tun/tap device.
 pub fn tun_delete(name: &str) -> Result<(), i32> {
     forget(name)?;
-    unregister_device(name);
+    iface::unregister(name);
     Ok(())
 }
 

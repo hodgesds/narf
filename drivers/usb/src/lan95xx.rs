@@ -1402,6 +1402,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         let g = LAN95XX_DEVICES.lock();
         g[idx].iface_name.clone()
     };
+    let setup = narf_net::iface::DriverSetup::begin();
     let assigned =
         narf_net::iface::register_with_context(&requested, mac, idx as u64, lan95xx_send_ctx);
     // Advertise the TX offloads the send path honours.
@@ -1418,6 +1419,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         }),
     );
     narf_net::iface::set_link_metadata(&assigned, carrier, speed, duplex);
+    drop(setup);
     {
         let mut g = LAN95XX_DEVICES.lock();
         g[idx].iface_name = assigned.clone();

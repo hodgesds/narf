@@ -833,6 +833,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         let g = AX_DEVICES.lock();
         g[idx].iface_name.clone()
     };
+    let setup = narf_net::iface::DriverSetup::begin();
     let assigned = narf_net::iface::register_with_context(&requested, mac, idx as u64, ax_send_ctx);
     // Offload advertisement (audit item 2) + the multicast
     // control hook. The control install is best-effort: a
@@ -847,6 +848,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
             idx,
         }),
     );
+    drop(setup);
     {
         let mut g = AX_DEVICES.lock();
         g[idx].iface_name = assigned.clone();

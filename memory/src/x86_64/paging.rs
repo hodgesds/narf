@@ -2692,6 +2692,56 @@ pub unsafe fn lazyfree_cancel_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
     .unwrap_or(false)
 }
 
+/// Write-protect the 4 KiB leaf that maps `phys` at `virt`, if it is writable and nobody has
+/// written to the page through it. Returns whether that is so. If it is, nobody will: the
+/// processor looks at the leaf again before it sets the dirty bit, whatever it has cached.
+/// A leaf that is not writable now may have been, so it says nothing.
+///
+/// # Safety
+/// `pml4_phys` must be identity-reachable (same as `map_4kb`), and a write fault on the page
+/// must be able to make it writable again.
+pub(crate) unsafe fn protect_unwritten_4kb(
+    pml4_phys: PhysAddr,
+    virt: VirtAddr,
+    phys: PhysAddr,
+) -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    // MADV_FREE clears the dirty bit of a page that was written to.
+    let marks = PtFlags::WRITABLE | PtFlags::DIRTY | PtFlags::LAZYFREE;
+    let unwritten = |leaf: u64| leaf & marks.bits() == PtFlags::WRITABLE.bits();
+    // SAFETY: forwarded to the caller's identity-reachability guarantee.
+    unsafe {
+        with_leaf_mut(pml4_phys, virt, |leaf| {
+            if leaf.addr() != phys {
+                return false;
+            }
+            // As in lazyfree_cancel_4kb.
+            let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
+            unwritten(atomic.load(Ordering::Acquire))
+                && unwritten(atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel))
+        })
+    }
+    .unwrap_or(false)
+}
+
+/// Do to the leaf at `virt` what the processor does when a program writes to the page.
+/// Whether it could.
+///
+/// # Safety
+/// As [`protect_unwritten_4kb`].
+#[cfg(feature = "kernel-test")]
+pub(crate) unsafe fn __test_write_through_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        with_leaf_mut(pml4_phys, virt, |leaf| {
+            let flags = leaf.flags();
+            *leaf = PageTableEntry::new(leaf.addr(), flags | PtFlags::DIRTY | PtFlags::ACCESSED);
+            flags.contains(PtFlags::WRITABLE)
+        })
+    }
+    .unwrap_or(false)
+}
+
 /// Linux `clear_soft_dirty`: write-protect the present 4 KiB leaf mapping
 /// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. Returns whether it was writable.
 /// The caller then invalidates the translation on every CPU before it releases

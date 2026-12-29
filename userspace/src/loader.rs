@@ -1658,6 +1658,7 @@ pub unsafe fn apply_relocations<S: crate::elf::ExecBytes + ?Sized>(
                                 dst as *mut u64,
                                 cur.wrapping_add(vaddr_bias),
                             );
+                            narf_memory::icache::flush_written_user(addr_space.root, target_va, 8);
                         },
                         None => err = Err(LoadBytesError::RelocTargetUnmapped),
                     }
@@ -1847,6 +1848,8 @@ unsafe fn process_rela_array<S: crate::elf::ExecBytes + ?Sized>(
         // SAFETY: Valid memory or trusted environment
         unsafe {
             core::ptr::write_unaligned(dst as *mut u64, value);
+            // The slot can be in a segment that is run (`DT_TEXTREL`).
+            narf_memory::icache::flush_written_user(addr_space.root, target_va, 8);
         }
     }
 

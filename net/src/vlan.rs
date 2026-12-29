@@ -708,6 +708,8 @@ fn register_vlan_device_common(
         e.dev_id = real.dev_id;
         e.netdev_group = 0;
     });
+    // `vlan_dev_init`.
+    iface::flags::inherit(&name, real);
     // `vlan_ethtool_get_drvinfo`: driver, version, fw_version "N/A", no
     // bus info.
     iface::set_driver_info(&name, VLAN_DRIVER, Some(VLAN_DRIVER_VERSION), String::new());
@@ -1476,18 +1478,25 @@ pub(crate) fn real_dev_link_event(name: &str) {
     let Some(real) = iface::lookup(name) else {
         return;
     };
+    // `netif_change_flags`, with its link message.
+    let set = |name: &str, up: bool| {
+        let asked = iface::flags::LinkFlags::one(crate::netlink_route::IFF_UP, up);
+        if let Some(admin) = crate::stack::kernel_admin(name) {
+            let _ = iface::flags::change(&admin, asked);
+        }
+    };
     for v in on_real(real.uid) {
         let loose = v.flags & VLAN_FLAG_LOOSE_BINDING != 0;
         let up = iface::lookup(&v.name).is_some_and(|d| d.link_up);
         if real.link_up {
             if !up {
                 if !loose {
-                    let _ = crate::stack::kernel_admin(&v.name).map(|a| a.set_link(true));
+                    set(&v.name, true);
                 }
                 transfer_operstate(&v.name, &real);
             }
         } else if up && !loose {
-            let _ = crate::stack::kernel_admin(&v.name).map(|a| a.set_link(false));
+            set(&v.name, false);
             transfer_operstate(&v.name, &real);
         }
     }
@@ -1630,7 +1639,6 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             for v in on_real(info.dev.uid) {
                 if let Some(dev) = iface::lookup(&v.name) {
                     nn::call_netdevice_notifiers(event, &dev);
-                    crate::netlink_route::rtnetlink_event(event, &dev);
                 }
             }
         }

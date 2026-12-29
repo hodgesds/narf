@@ -1424,6 +1424,7 @@ pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> TcbAr
         bus,
     });
 
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name =
         publish::publish_netdev_with_context(chip.mac, port.cookie, send_copy, LinkSample::DOWN);
     port.ifname.set(name.clone());

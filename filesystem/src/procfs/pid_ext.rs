@@ -517,6 +517,9 @@ pub(super) fn parse_numbuf(buf: &[u8], base: u32) -> Result<(i32, usize), FsErro
 }
 
 impl FileOps for PidExtFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.task, self.ino)
     }
@@ -1353,6 +1356,9 @@ fn readdir_fds(pid: u64, file_type: FileType, pos: u64, max: usize) -> Vec<crate
 }
 
 impl DirOps for ProcFdDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -1427,6 +1433,9 @@ struct ProcFdInfoFile {
 }
 
 impl FileOps for ProcFdInfoFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.task, self.ino)
     }
@@ -1480,6 +1489,9 @@ impl FileOps for ProcFdInfoFile {
 }
 
 impl DirOps for ProcFdInfoDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.task, self.ino)
     }
@@ -1569,6 +1581,9 @@ struct ProcTaskTidComm {
 }
 
 impl FileOps for ProcTaskTidComm {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.pid, self.ino)
     }
@@ -1641,6 +1656,9 @@ struct ProcTaskTidStat {
 }
 
 impl FileOps for ProcTaskTidStat {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.pid, self.ino)
     }
@@ -1704,6 +1722,9 @@ struct ProcTaskTidSyscall {
 }
 
 impl FileOps for ProcTaskTidSyscall {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.task, self.ino)
     }
@@ -1763,6 +1784,9 @@ struct ProcTaskTidStack {
 }
 
 impl FileOps for ProcTaskTidStack {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.task, self.ino)
     }
@@ -1822,6 +1846,9 @@ impl FileOps for ProcTaskTidStack {
 }
 
 impl DirOps for ProcTaskTidDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.task, self.ino)
     }
@@ -1933,6 +1960,9 @@ impl ProcTaskDir {
 }
 
 impl DirOps for ProcTaskDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         super::process_inode_key(self.pid, self.ino())
     }

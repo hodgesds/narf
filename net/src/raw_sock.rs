@@ -162,6 +162,8 @@ pub struct NetDev {
     pub name: String,
     /// `dev->name`: the one that programs see.
     pub ifname: Arc<str>,
+    /// The address in the Ethernet headers that the stack has for the device;
+    /// `dev->dev_addr` has [`Self::addr_len`] bytes of it.
     pub dev_addr: [u8; 6],
     /// `dev->type`.
     pub hatype: u16,
@@ -175,6 +177,21 @@ pub struct NetDev {
     pub up: bool,
     pub mtu: u32,
     pub net_ns_id: u64,
+}
+
+/// `ip_tunnel_parse_protocol`: that of the IP packet `packet`, and 0 for one that is
+/// shorter than its header or none.
+fn ip_tunnel_parse_protocol(packet: &[u8]) -> u16 {
+    let whole = |protocol: &u16| {
+        let header = if *protocol == crate::pkt::ETHERTYPE_IPV4 {
+            20
+        } else {
+            40
+        };
+        packet.len() >= header
+    };
+    let protocol = crate::vnet_hdr::ip_ethertype(packet).filter(whole);
+    protocol.unwrap_or(0)
 }
 
 impl NetDev {
@@ -618,7 +635,11 @@ impl PacketSock {
                 num.to_be(),
                 dev.hatype,
                 dev.addr_len() as u8,
-                dev.dev_addr,
+                if dev.addr_len == 0 {
+                    [0; 6]
+                } else {
+                    dev.dev_addr
+                },
                 Some(String::from(&*dev.ifname)),
             ),
             None => (ifindex, num.to_be(), 0, 0, [0; 6], None),
@@ -1076,12 +1097,14 @@ impl PacketSock {
             return Err(errno::EMSGSIZE);
         }
         // `dev_hard_header` → `eth_header`, which only loopback lets go
-        // without a destination.
-        if self.sock_type == SOCK_DGRAM
-            && daddr.is_none()
-            && dev.has_header
-            && dev.hatype != ARPHRD_LOOPBACK
-        {
+        // without a destination. A device without a header has nothing to make,
+        // but takes no empty packet.
+        let refused = if dev.has_header {
+            self.sock_type == SOCK_DGRAM && daddr.is_none() && dev.hatype != ARPHRD_LOOPBACK
+        } else {
+            len == 0
+        };
+        if refused {
             return Err(errno::EINVAL);
         }
         Ok((dev, proto, daddr))
@@ -1114,14 +1137,15 @@ impl PacketSock {
             return self.sendmsg_spkt(data, name);
         }
         let len = data.len();
-        let (dev, proto, daddr) = self.snd_target(len, name)?;
+        let (dev, mut proto, daddr) = self.snd_target(len, name)?;
         let reserve = self.snd_reserve(&dev);
         let mtu = dev.mtu as usize;
         let frame = if !dev.has_header {
-            // `ip_tunnel_parse_protocol`, for a sender that names none.
-            let named = self.sock_type == SOCK_DGRAM || !matches!(proto, 0 | ETH_P_ALL);
-            let parsed = || crate::vnet_hdr::ip_ethertype(data).unwrap_or(0);
-            dev.with_header(data, if named { proto } else { parsed() })
+            // `packet_parse_headers`, for a sender that names no protocol.
+            if self.sock_type == SOCK_RAW && matches!(proto, 0 | ETH_P_ALL) {
+                proto = ip_tunnel_parse_protocol(data);
+            }
+            dev.with_header(data, proto)
         } else if self.sock_type == SOCK_DGRAM {
             // `dev_hard_header` → `eth_header`.
             let mut frame = Vec::with_capacity(ETH_HDR_LEN + len);
@@ -1264,7 +1288,7 @@ impl PacketSock {
     fn sendmsg_spkt(self: &TcbArc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
         let len = data.len();
         let (dev, proto) = self.spkt_target(len, name)?;
-        if len < dev.hard_header_len() {
+        if len < dev.hard_header_len().max(1) {
             return Err(errno::EINVAL);
         }
         if len > dev.mtu as usize + dev.hard_header_len() && !extra_vlan_len_allowed(&dev, data) {
@@ -1405,7 +1429,7 @@ pub fn eth_skb_pkt_type_for(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> u8 
 /// `hatype`.
 pub(crate) fn eth_skb_pkt_type(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> u8 {
     let dest = &frame[0..6];
-    if dest == dev_addr {
+    if hatype == crate::iface::ARPHRD_NONE || dest == dev_addr {
         PACKET_HOST
     } else if dest[0] & 1 != 0 {
         let broadcast = if hatype == ARPHRD_LOOPBACK {

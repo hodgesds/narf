@@ -42,7 +42,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::sysfs::{
     class_device_register, class_register, kobject_add_writable_attr, kobject_emit_uevent,
-    kobject_emit_uevent_from_write, uevent_action_from_write, uevent_synth_uuid_from_write,
+    kobject_synth_uevent, uevent_store,
 };
 use crate::uevent::{self, UeventAction, UeventReader};
 
@@ -597,17 +597,11 @@ fn smoke_uevent_e2e_sysfs_write_add_triggers_emit() -> TestResult {
     let kobj = class_device_register(class_input, "input99-e2e");
     // Mirror the parent-inputN production wiring: a WRITABLE `uevent` attr whose
     // store closure emits a netlink uevent for this kobject (weak ref, no cycle).
-    let weak = TcbArc::downgrade(&kobj);
     kobject_add_writable_attr(
         &kobj,
         "uevent",
         || "NAME=\"narf-input99\"\n".to_string(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent(&k, uevent_action_from_write(data));
-            }
-            Ok(())
-        },
+        uevent_store(&kobj),
     );
 
     // Start the monitor AFTER registration so only the write's ADD is in view.
@@ -837,17 +831,11 @@ fn smoke_uevent_e2e_coldplug_broadcasts_add() -> TestResult {
     let class_rtc = class_register("rtc");
     let kobj = class_device_register(class_rtc, "coldplug-rtc0");
     kobj.add_symlink("subsystem", "../../class/rtc");
-    let weak = TcbArc::downgrade(&kobj);
     kobject_add_writable_attr(
         &kobj,
         "uevent",
         || "MAJOR=254\nMINOR=0\nDEVNAME=coldplug-rtc0\n".to_string(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent(&k, uevent_action_from_write(data));
-            }
-            Ok(())
-        },
+        uevent_store(&kobj),
     );
 
     // Bind the monitor BEFORE coldplug so it sees the sweep.
@@ -1201,36 +1189,17 @@ kernel_test_in!(
 fn smoke_uevent_synth_uuid_round_trip() -> TestResult {
     reset();
 
-    // Parser: a bare 8-4-4-4-12 UUID after the verb is the SYNTH_UUID; the
-    // plain verb, or a KEY=VALUE tail, is not.
     let uuid = "ce60d5b4-1ff7-45d8-a6da-f20f1a996ee6";
     let write = alloc::format!("change {uuid}");
-    match uevent_synth_uuid_from_write(write.as_bytes()) {
-        Some(u) if u == uuid => {}
-        other => {
-            return TestResult::Fail(match other {
-                Some(_) => "parsed wrong SYNTH_UUID from 'change <uuid>'",
-                None => "failed to parse SYNTH_UUID from 'change <uuid>'",
-            })
-        }
-    }
-    if uevent_synth_uuid_from_write(b"change").is_some() {
-        return TestResult::Fail("a bare verb must not yield a SYNTH_UUID");
-    }
-    if uevent_synth_uuid_from_write(b"change KEY=value").is_some() {
-        return TestResult::Fail("a KEY=VALUE tail must not be treated as a SYNTH_UUID");
-    }
-    // Action still parses alongside the UUID.
-    if uevent_action_from_write(write.as_bytes()) != UeventAction::Change {
-        return TestResult::Fail("action parse regressed with a trailing UUID");
-    }
 
     // Round trip: writing "change <uuid>" to a device's uevent attr must
     // broadcast an event carrying SYNTH_UUID=<uuid>.
     let class = class_register("drm");
     let kobj = class_device_register(class, "card0");
     let mut reader = UeventReader::new();
-    kobject_emit_uevent_from_write(&kobj, write.as_bytes());
+    if kobject_synth_uevent(&kobj, write.as_bytes()).is_err() {
+        return TestResult::Fail("'change <uuid>' was refused");
+    }
 
     let evs = reader.drain(10);
     let ev = match evs
@@ -1253,22 +1222,111 @@ fn smoke_uevent_synth_uuid_round_trip() -> TestResult {
         return TestResult::Fail("netlink bytes lack SYNTH_UUID= record");
     }
 
-    // A plain `udevadm trigger` write ("change") carries no SYNTH_UUID.
-    let mut reader2 = UeventReader::new();
-    kobject_emit_uevent_from_write(&kobj, b"change");
-    if let Some(ev) = reader2
-        .drain(10)
-        .iter()
-        .find(|e| e.action == UeventAction::Change && e.devpath.contains("card0"))
-    {
-        if ev.to_text().contains("SYNTH_UUID=") {
-            return TestResult::Fail("a plain 'change' write must not synthesize a SYNTH_UUID");
-        }
-    }
-
     TestResult::Pass
 }
 kernel_test_in!("uevent_e2e", smoke_uevent_synth_uuid_round_trip);
+
+/// `kobject_synth_uevent`: what may be written to a `uevent` file, and the
+/// variables that it gives the event. Anything else is EINVAL and no event.
+fn smoke_uevent_synth_arguments() -> TestResult {
+    reset();
+    const UUID: &str = "ce60d5b4-1ff7-45d8-a6da-f20f1a996ee6";
+    let kobj = class_device_register(class_register("drm"), "card1");
+    let mut reader = UeventReader::new();
+    for (written, action, vars) in [
+        ("online\n", UeventAction::Online, "SYNTH_UUID=0\n"),
+        ("offline\0", UeventAction::Offline, "SYNTH_UUID=0\n"),
+        ("bind", UeventAction::Bind, "SYNTH_UUID=0\n"),
+        (
+            "remove UUID ONE=1 two=Zwei\n",
+            UeventAction::Remove,
+            "SYNTH_UUID=UUID\nSYNTH_ARG_ONE=1\nSYNTH_ARG_two=Zwei\n",
+        ),
+    ] {
+        let written = written.replace("UUID", UUID);
+        if kobject_synth_uevent(&kobj, written.as_bytes()).is_err() {
+            return TestResult::Fail("a valid write was refused");
+        }
+        let events = reader.drain(2);
+        let [event] = events.as_slice() else {
+            return TestResult::Fail("a write is not one event");
+        };
+        let vars = vars.replace("=UUID", &alloc::format!("={UUID}"));
+        if event.action != action || !event.to_text().contains(&vars) {
+            return TestResult::Fail("an event has not the action or the variables written");
+        }
+    }
+    for written in [
+        "",
+        "\n",
+        "chang",
+        "changed",
+        "add\n\n",
+        "add ",
+        "add  UUID",
+        "add KEY=value",
+        "add UUID ",
+        "add UUID KEY",
+        "add UUID KEY=",
+        "add UUID =value",
+        "add UUID KEY=a-b",
+        "add UUIDa",
+    ] {
+        let written = written.replace("UUID", UUID);
+        if kobject_synth_uevent(&kobj, written.as_bytes()) != Err(crate::FsError::InvalidData) {
+            return TestResult::Fail("an invalid write is not EINVAL");
+        }
+    }
+    if !reader.drain(1).is_empty() {
+        return TestResult::Fail("an invalid write sent an event");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("uevent_e2e", smoke_uevent_synth_arguments);
+
+/// `uevent_net_broadcast`: the listeners of the namespace get what a program sent
+/// with the number of the event after it, unless both are too long together.
+fn smoke_uevent_of_a_program() -> TestResult {
+    use crate::uevent::UeventScope;
+    reset();
+    const MESSAGE: &[u8] = b"add@/devices/x\0ACTION=add\0";
+    let mut initial = UeventReader::new();
+    let mut theirs = UeventReader::new();
+    theirs.set_scope(UeventScope::OwnDevices(7));
+    let number = uevent::next_seqnum();
+    if !uevent::send(7, MESSAGE, 16, (3, 1000, 1001)) || uevent::next_seqnum() != number + 1 {
+        return TestResult::Fail("the event of a program was refused, or has no number");
+    }
+    let expect = [MESSAGE, alloc::format!("SEQNUM={number}\0").as_bytes()].concat();
+    let events = theirs.drain(2);
+    let [event] = events.as_slice() else {
+        return TestResult::Fail("the namespace did not get the event of a program once");
+    };
+    if event.to_netlink_bytes() != expect
+        || event.sent.as_ref().map(|sent| sent.creds) != Some((3, 1000, 1001))
+    {
+        return TestResult::Fail("the event of a program is not what was sent, with its number");
+    }
+    // "SEQNUM=" and the NUL, and the digits of the number.
+    let digits = alloc::format!("{}", uevent::next_seqnum()).len();
+    let room = 2048 - 16 - 8 - digits;
+    let fits = uevent::send(7, &alloc::vec![1; room], 16, (0, 0, 0));
+    let digits_now = alloc::format!("{}", uevent::next_seqnum()).len();
+    let long = uevent::send(
+        7,
+        &alloc::vec![1; room + 1 + digits - digits_now],
+        16,
+        (0, 0, 0),
+    );
+    if !fits || long {
+        return TestResult::Fail("the limit of an event's size is not 2048");
+    }
+    if !initial.drain(1).is_empty() {
+        return TestResult::Fail("another namespace got the event of a program");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("uevent_e2e", smoke_uevent_of_a_program);
 
 /// The strings of an event are C strings: what stands after a NUL in one is no
 /// record of its own.
@@ -1285,9 +1343,10 @@ fn smoke_uevent_one_record_per_variable() -> TestResult {
         .into_iter()
         .collect(),
         net_ns: Some(0),
+        sent: None,
     };
     let expect: &[u8] = b"add@/devices/virtual/one\0ACTION=add\0DEVPATH=/devices/virtual/one\0\
-        SUBSYSTEM=net\0SEQNUM=7\0INTERFACE=one\0";
+        SUBSYSTEM=net\0INTERFACE=one\0SEQNUM=7\0";
     if env.to_netlink_bytes() != expect {
         return TestResult::Fail("a NUL in a value ended its record with another one after it");
     }
