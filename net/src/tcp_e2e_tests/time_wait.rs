@@ -104,3 +104,42 @@ fn smoke_tcp_e2e_maxseg_outlives_the_connection() -> TestResult {
     finish(segment_size_stays())
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_maxseg_outlives_the_connection);
+
+fn counts_what_passes() -> Result<(), &'static str> {
+    use crate::tcp::traffic::info;
+    reset();
+    let c = open()?;
+    settle();
+    expect(send_errno(c.client, b"count"), Ok(5), "client data")?;
+    settle();
+    let (Some(client), Some(server)) = (info(c.client), info(c.server)) else {
+        return Err("a connection has no counts");
+    };
+    // The SYN, the ACK of the SYN-ACK and the data. A listener took the SYN and sent the
+    // SYN-ACK, which counts for the request.
+    if (client.segs_out, client.data_segs_out, client.bytes_sent) != (3, 1, 5) {
+        return Err("the sender does not count what it sent");
+    }
+    if (
+        server.data_segs_in,
+        server.bytes_received,
+        server.bytes_sent,
+    ) != (1, 5, 0)
+    {
+        return Err("the receiver does not count what came in");
+    }
+    if client.bytes_received != 0 || client.bytes_retrans != 0 || client.min_rtt_us == u32::MAX {
+        return Err("the sender counts what did not happen, or has no round trip");
+    }
+    if server.segs_in < 3 || client.segs_in < 2 {
+        return Err("segments that came in are missing");
+    }
+    let _ = (close(c.client), close(c.server));
+    Ok(())
+}
+
+/// `tcp_get_info`: the segments and bytes that each end of a connection sent and received.
+fn smoke_tcp_e2e_info_counts_what_passes() -> TestResult {
+    finish(counts_what_passes())
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_info_counts_what_passes);

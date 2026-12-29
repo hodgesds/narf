@@ -81,6 +81,7 @@ pub(crate) mod snmp;
 pub mod socket_buf;
 pub mod state_machine;
 mod syncookies;
+pub mod traffic;
 mod ts_offset;
 pub mod tstamp;
 mod tunables;

@@ -246,6 +246,7 @@ pub struct Tcb {
     pub(super) dst: crate::route::metrics::Held,
     /// How far it fills its congestion window.
     pub(super) usage: rate::Usage,
+    pub(super) traffic: super::traffic::Traffic,
     /// What size of segment the path takes.
     pub(super) mtup: mtu_probe::Search,
     /// [`remove_tcb`] ran: the connection is in no table any more.
@@ -848,6 +849,8 @@ fn emit_tcb_frame_on(
         if queued.is_none() {
             let again = sending == Sending::Again;
             snmp::sending(&tcb, frame.bytes(), meta.tso_mss, again);
+            let len = segment_span(frame.bytes(), tcb.is_ipv6).map_or(0, |(_, _, len)| len);
+            super::traffic::sent(&mut tcb, len, meta.tso_mss, again);
         }
         // The `SO_TIMESTAMPING` request of the key this segment holds.
         let tstamp = if tcb.tstamp.is_some() {
@@ -1390,6 +1393,7 @@ impl Tcb {
             ctl: Namespace::Initial,
             dst: Default::default(),
             usage: Default::default(),
+            traffic: Default::default(),
             mtup: Default::default(),
             removed: false,
             is_ipv6: false,
@@ -7397,6 +7401,7 @@ fn send_data_queued(
         t.ctl
             .mib
             .add(TcpMib::OutSegs, snmp::segments(payload.len(), tso));
+        super::traffic::sent(&mut t, payload.len(), tso, false);
     }
     // Taken or dropped, the device does not keep the connection waiting.
     t.tx_wait_since_cycles = 0;
@@ -8353,6 +8358,7 @@ fn process_in_state(
     // A segment refused here changes nothing, `ts_recent` included.
     let verdict = {
         let mut t = arc.lock();
+        super::traffic::received(&mut t, payload.len());
         t.rcv_tos = rx.tos;
         // `sk_incoming_cpu_update`.
         t.incoming_cpu = narf_lib::percpu::current_cpu() as i32;

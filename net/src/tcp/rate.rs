@@ -36,6 +36,13 @@ pub struct Usage {
     sent_ns: u64,
 }
 
+impl Usage {
+    /// `lsndtime` in nanoseconds, 0 before data was sent.
+    pub(super) fn sent_ns(&self) -> u64 {
+        self.sent_ns
+    }
+}
+
 /// Data was sent (`tcp_event_data_sent`), with nothing else in flight if `first`.
 pub(super) fn sent(t: &mut Tcb, first: bool) {
     let now = monotonic_ns();

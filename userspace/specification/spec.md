@@ -5139,8 +5139,10 @@ The TCP socket-option compatibility surface validates and round-trips Linux
 zero for `TCP_IS_MPTCP`. Unknown protocol options return `ENOPROTOOPT` and are
 never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
-honors short-buffer truncation, and fills transport metrics from the live TCB;
-untracked statistics are zero. A listener has the number of connections that wait
+honors short-buffer truncation, and fills transport metrics from the live TCB,
+with the segments and bytes that it sent and received (`narf_net::tcp::traffic`).
+The delivery rate of a TCB, and the times for which it was busy or limited, are
+zero. A listener has the number of connections that wait
 for `accept` in `tcpi_unacked` and its backlog, as `listen` limited it, in
 `tcpi_sacked`. The ends of a connection within the host have what they counted
 (`narf_net::tcp::within_host::End::info`): the segments and bytes sent and received, the

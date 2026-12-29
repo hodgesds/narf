@@ -182,6 +182,39 @@ impl SocketFile {
         })
     }
 
+    /// `tcp_get_info` of the connection `id` with another host: what it has counted.
+    #[inline(never)]
+    pub(super) fn tcp_info_of_traffic(id: u32, info: &mut [u8; 288]) {
+        let Some(traffic) = narf_net::tcp::traffic::info(id) else {
+            return;
+        };
+        let mut put = |at: usize, value: &[u8]| info[at..at + value.len()].copy_from_slice(value);
+        for (at, value) in [
+            (44, traffic.last_data_sent_ms),
+            (52, traffic.last_data_recv_ms),
+            (56, traffic.last_ack_recv_ms),
+            (92, traffic.rcv_rtt_us),
+            (136, traffic.segs_out),
+            (140, traffic.segs_in),
+            (148, traffic.min_rtt_us),
+            (152, traffic.data_segs_in),
+            (156, traffic.data_segs_out),
+            (192, traffic.delivered),
+        ] {
+            put(at, &value.to_ne_bytes());
+        }
+        for (at, value) in [
+            (104, traffic.pacing_rate),
+            (112, traffic.max_pacing_rate),
+            (120, traffic.bytes_acked),
+            (128, traffic.bytes_received),
+            (200, traffic.bytes_sent),
+            (208, traffic.bytes_retrans),
+        ] {
+            put(at, &value.to_ne_bytes());
+        }
+    }
+
     /// `do_tcp_getsockopt` for TCP_MAXSEG, which this socket has set to `own` if that is
     /// not 0: what the segments of a connection hold, also of the last one that is over.
     /// Without a connection, what was asked for goes first.

@@ -11446,6 +11446,9 @@ impl SocketFile {
                 };
                 let within =
                     within.and_then(|(rx, tx)| self.tcp_info_within_host(&rx, &tx, &mut info));
+                if let Some(id) = wired.and_then(|_| self.kernel_tcb_id()) {
+                    Self::tcp_info_of_traffic(id, &mut info);
+                }
                 if let Some(t) = wired.or(within) {
                     info[0] = t.state;
                     info[1] = t.ca_state;
