@@ -795,9 +795,9 @@ async fn kswapd_kthread(node: usize) {
                 if !short(bound_to) {
                     bound_retries.restart();
                 }
-                if oom_requested && total_freed == 0 {
-                    // Refused without a shortage that shows: the waiters try again,
-                    // but not without a pause.
+                if (oom_requested || short(Constraint::None)) && total_freed == 0 {
+                    // Refused without a shortage that shows, or by one for whom nobody is
+                    // killed: the waiters try again, but not without a pause.
                     narf_time::sleep_ms(1).await;
                 }
             }

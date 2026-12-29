@@ -695,6 +695,40 @@ mod tests {
     }
     kernel_test_in!("memory/slowpath", smoke_slowpath_scopes_kill_nobody);
 
+    /// What a refused page asks kswapd for: to have somebody killed if nothing can be freed,
+    /// but not in a scope that forbids it.
+    fn smoke_slowpath_scopes_ask_for_no_kill() -> TestResult {
+        use crate::frame::{alloc_frame_on_inner_ctx, free_frame, reclaim_node, zone_total};
+        use crate::reclaim::take_reclaim_request;
+
+        const ZONES: [Zone; 2] = [Zone::Dma32, Zone::Normal];
+        let node = reclaim_node(crate::frame::current_cpu_node());
+        let asks = |ctx| {
+            let _ = take_reclaim_request(node);
+            // More than there is.
+            let marks = ZONES.map(|zone| swap_min(zone, zone_total(zone) as u64 * 4));
+            let refused = alloc_frame_on_inner_ctx(node, ctx).map(free_frame).is_err();
+            for (zone, mark) in ZONES.into_iter().zip(marks) {
+                swap_min(zone, mark);
+            }
+            let request = take_reclaim_request(node);
+            (refused && request.ticket.is_some()).then_some(request.oom_authorized)
+        };
+        let outside = asks(AllocContext::KernelWaits);
+        let inside = [MemallocScope::nofs, MemallocScope::noio].map(|scope| {
+            let _scope = scope();
+            asks(AllocContext::KernelWaits)
+        });
+        if outside != Some(true) {
+            return TestResult::Fail("a refused page asked for no kill");
+        }
+        if inside != [Some(false); 2] {
+            return TestResult::Fail("a refused page asked for a kill in a scope");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/slowpath", smoke_slowpath_scopes_ask_for_no_kill);
+
     /// A task that is killed gets the reserve after one round, so that it can end.
     fn smoke_slowpath_lets_the_dying_end() -> TestResult {
         let dying = Waiter {
