@@ -782,9 +782,10 @@ pub(crate) fn add_resident_shmem(space: &AddressSpace, start: u64, out: &mut [u8
     }
 }
 
-/// How far into `region` of `space` the shared memory that it maps has pages in swap, in
-/// bytes.
-pub(crate) fn swapped_shmem_len(space: &AddressSpace, region: &narf_memory::Region) -> u64 {
+/// How far into `region` of `space` the shared memory that it maps has pages, in bytes. This
+/// process need not have them mapped: reclaim unmaps a page, and somebody else may have
+/// brought it back.
+pub(crate) fn dumped_shmem_len(space: &AddressSpace, region: &narf_memory::Region) -> u64 {
     let pages = region.len >> 12;
     let base = region.base.as_u64();
     let segment = region.perms.contains(RegionPerms::SYSV_SHM);
@@ -795,12 +796,12 @@ pub(crate) fn swapped_shmem_len(space: &AddressSpace, region: &narf_memory::Regi
     let from = |page: u64| {
         if segment {
             let va = base + page * 4096;
-            return crate::handlers::shm_usage(space.identity(), va, pages - page).1 != 0;
+            return crate::handlers::shm_usage(space.identity(), va, pages - page) != (0, 0);
         }
         file.as_ref().is_some_and(|(ops, offset)| {
             let first = offset >> 12;
             ops.cachestat_range(first + page, first + pages - 1)
-                .is_some_and(|found| found.nr_evicted != 0)
+                .is_some_and(|found| found.nr_cache + found.nr_evicted != 0)
         })
     };
     // The last such page, by halves.
@@ -816,21 +817,21 @@ pub(crate) fn swapped_shmem_len(space: &AddressSpace, region: &narf_memory::Regi
     below * 4096
 }
 
-/// Fault in the page of shared memory at `va` of `space` if it is in swap, for a core dump
-/// (`get_dump_page`). Whether it was.
-pub(crate) fn fault_swapped_shmem(space: &AddressSpace, va: u64) -> bool {
-    let in_swap = match shared_file_at(space.identity(), va) {
+/// Fault in the page of shared memory at `va` of `space`, if there is one, for a core dump
+/// (`get_dump_page`). Whether there was.
+pub(crate) fn fault_dumped_shmem(space: &AddressSpace, va: u64) -> bool {
+    let there = match shared_file_at(space.identity(), va) {
         Some((ops, offset)) => {
             let index = offset >> 12;
             ops.is_shmem()
                 && ops
                     .cachestat_range(index, index)
-                    .is_some_and(|found| found.nr_evicted != 0)
+                    .is_some_and(|found| found.nr_cache + found.nr_evicted != 0)
         }
-        None => crate::handlers::shm_usage(space.identity(), va, 1).1 != 0,
+        None => crate::handlers::shm_usage(space.identity(), va, 1) != (0, 0),
     };
     // SAFETY: the dumping task's own space, whose tables are live.
-    in_swap && unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.is_ok()
+    there && unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.is_ok()
 }
 
 /// Copy both kinds of procfs metadata under the same owner-table lock. An
