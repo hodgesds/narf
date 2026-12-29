@@ -4,6 +4,7 @@
 
 //! Opt-in native scheduled-scan controls with terminal exact-source ACKs.
 use super::*;
+use alloc::sync::Arc;
 use alloc::boxed::Box;
 use core::future::Future;
 use narf_lib::tcb_arena::TcbArc;

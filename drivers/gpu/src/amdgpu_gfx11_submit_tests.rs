@@ -9,6 +9,7 @@
 //! the test says so.
 
 use super::*;
+use alloc::sync::Arc;
 use crate::amdgpu_gart::tests as gart;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32};

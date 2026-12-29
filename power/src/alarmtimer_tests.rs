@@ -7,7 +7,6 @@
 
 use super::*;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::rtc_class::RtcHardware;

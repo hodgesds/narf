@@ -8,7 +8,7 @@ use crate::handlers::{poll_blocking, resolve_from_pin, resolve_parent_dir_async}
 #[cfg(target_arch = "x86_64")]
 use crate::user_task::with_user_task_ctx;
 use crate::user_task::UserState;
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{
     future::Future,
     pin::Pin,

@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-#[allow(unused_imports)]
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 /// `pidfd_getfd(pidfd, targetfd, flags)` — clone an fd out of the

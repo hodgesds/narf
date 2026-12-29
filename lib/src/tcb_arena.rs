@@ -1569,10 +1569,16 @@ impl TcbArc<dyn core::any::Any + Send + Sync> {
         // the strong count transfers unchanged.
         let data = TcbArc::as_ptr(&self) as *const u8;
         let offset = core::mem::offset_of!(TcbArcInner<T>, data);
+        // SAFETY: `data` points into the live inner block at
+        // the payload offset, so subtracting that offset stays
+        // within the same allocation.
         let ptr = unsafe { data.sub(offset).cast::<TcbArcInner<T>>().cast_mut() };
         core::mem::forget(self);
+        // SAFETY: the inner block address derived above is
+        // non-null because `data` was a live payload pointer.
+        let ptr = unsafe { NonNull::new_unchecked(ptr) };
         Ok(TcbArc {
-            ptr: unsafe { NonNull::new_unchecked(ptr) },
+            ptr,
             _marker: PhantomData,
         })
     }

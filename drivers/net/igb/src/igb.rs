@@ -46,7 +46,7 @@
 //! | 0x5400  | RAL0   | Receive Address Low                    |
 //! | 0x5404  | RAH0   | Receive Address High + Address Valid   |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use alloc::{sync::Arc, vec::Vec};

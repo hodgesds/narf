@@ -62,10 +62,8 @@
 //! Bring-up sequence per §7 "Driver Programming Note": program C+CR
 //! first, then CR (TE|RE), then the rest. RST is self-clearing.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
-
-use alloc::sync::Arc;
 
 use crate::features::RegFile as _;
 use narf_driver_macros::barrier::{dma_rmb, dma_wmb};

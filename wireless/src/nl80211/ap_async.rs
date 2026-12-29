@@ -4,6 +4,7 @@
 
 //! Opt-in native AP controls with exact-socket terminal acknowledgements.
 use super::*;
+use alloc::sync::Arc;
 use alloc::{boxed::Box, vec};
 use core::future::Future;
 use narf_lib::tcb_arena::TcbArc;

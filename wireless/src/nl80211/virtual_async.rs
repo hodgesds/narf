@@ -4,6 +4,7 @@
 
 //! Exact source-bound control-only NEW/DEL with terminal publication leases.
 use super::*;
+use alloc::sync::Arc;
 use crate::ap_control::{RadioControlAuthority, RadioControlRetirement};
 use alloc::boxed::Box;
 use core::{

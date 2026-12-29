@@ -21,7 +21,6 @@ fn smoke_userspace_open_routes_through_vfs() -> TestResult {
         TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -438,7 +437,6 @@ fn smoke_userspace_read_write_routes_through_fd_table() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
@@ -626,7 +624,6 @@ fn smoke_userspace_fcntl_flags_round_trip() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext, FD_CLOEXEC,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
@@ -761,7 +758,6 @@ fn smoke_userspace_fcntl_status_flags() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
@@ -1176,7 +1172,6 @@ kernel_test_in!("userspace", smoke_userspace_pipe_round_trip);
 
 fn smoke_userspace_fd_table_roundtrip() -> TestResult {
     use crate::{fd, FdEntry};
-    use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
     // Tiny FileOps stub that returns a fixed buffer slice.
@@ -2903,7 +2898,6 @@ fn smoke_userspace_statx_known_file_reports_mode_size() -> TestResult {
         Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -3040,7 +3034,6 @@ fn smoke_userspace_statx_mask_zero_still_fills_basic_fields() -> TestResult {
         Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -3185,7 +3178,6 @@ fn smoke_userspace_statx_at_empty_path_uses_dirfd() -> TestResult {
         Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -3351,7 +3343,6 @@ fn smoke_userspace_statx_device_node_reports_rdev() -> TestResult {
         Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -3583,7 +3574,6 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
 
     struct StubIoCtx {
         args: SyscallArgs,
@@ -3749,7 +3739,6 @@ kernel_test_in!(
 /// but wrong pgrp hangs bash exactly as hard as a zero one.
 fn smoke_userspace_pty_tiocsctty_installs_foreground_pgrp() -> TestResult {
     let _kbuf = crate::handlers::kernel_buffers_guard();
-    use alloc::sync::Arc;
     use narf_filesystem::devfs_pty::{TIOCGPGRP, TIOCGSID, TIOCSCTTY, TIOCSPTLCK};
     use narf_filesystem::FileOps;
 
@@ -3849,7 +3838,6 @@ kernel_test_in!(
 fn smoke_userspace_pty_job_control_ioctl_errno_matrix() -> TestResult {
     let _kbuf = crate::handlers::kernel_buffers_guard();
     use crate::{fd, syscall::__test_clear_global, FdEntry};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::devfs_pty::{TIOCGPGRP, TIOCGSID, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK};
     use narf_filesystem::FileOps;
@@ -4059,7 +4047,6 @@ fn smoke_userspace_eventfd_nonblock_read_is_eagain_not_eof() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
 
     struct Ctx {
         args: SyscallArgs,

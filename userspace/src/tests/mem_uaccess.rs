@@ -135,7 +135,6 @@ fn smoke_smap_sys_write_kbuf_roundtrip() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
@@ -334,7 +333,6 @@ fn smoke_smap_sys_read_kbuf_roundtrip() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
     static FAKE_TASK_R: u64 = 0xF004;

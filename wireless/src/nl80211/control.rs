@@ -13,7 +13,7 @@
 //! the interface the request names ([`authority`]).
 
 use super::*;
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{publish_event, RequestContext};

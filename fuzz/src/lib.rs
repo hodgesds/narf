@@ -191,7 +191,6 @@ pub mod host {
 }
 
 pub mod fswalk {
-    use std::sync::Arc;
 
     use narf_filesystem::{DirOps, FileOps, FileType};
 

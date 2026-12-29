@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
+use alloc::sync::Arc;
 use alloc::boxed::Box;
 use narf_ipc::{Consumer, Producer};
 use narf_kernel_test::{kernel_test_in, TestResult};

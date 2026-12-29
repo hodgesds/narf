@@ -3230,6 +3230,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // from FADT), and a refused publication
                         // leaves the DT description authoritative.
                         #[cfg(target_arch = "aarch64")]
+                        // SAFETY: same RSDP, validated above.
                         match unsafe { narf_acpi::parse_madt_gic_tables(p) } {
                             Ok(d) => {
                                 let gicd =
@@ -7660,8 +7661,8 @@ fn boot_userspace_init() {
     // 16 MiB to bound the kernel-heap allocation in case the disk
     // returns a huge stat.
     async fn try_load_from_root(name: &'static str) -> Option<alloc::vec::Vec<u8>> {
-        use alloc::sync::Arc;
         use narf_filesystem::{registry, resolve_async, DirOps};
+        use narf_lib::tcb_arena::TcbArc;
 
         let abs = alloc::format!("/{}", name);
         // Pull `(root_dir, rel_path)` out under the registry lock so
