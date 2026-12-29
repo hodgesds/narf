@@ -1132,3 +1132,15 @@ kernel_test_in!(
     "syscall_abi/swap",
     smoke_abi_swap_takes_shared_anonymous_memory
 );
+
+/// "Turning off swap in unprivileged tmpfs mounts unsupported": `noswap` is `EINVAL` without
+/// `CAP_SYS_ADMIN`, by `fsconfig` as by `mount`.
+fn smoke_abi_swap_noswap_needs_privilege() -> TestResult {
+    with_setup(|| {
+        let with = crate::mount_api::may_turn_off_swap();
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let without = crate::mount_api::may_turn_off_swap();
+        check(with && !without, "who may mount a tmpfs without swap")
+    })
+}
+kernel_test_in!("syscall_abi/swap", smoke_abi_swap_noswap_needs_privilege);
