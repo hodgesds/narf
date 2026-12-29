@@ -5698,6 +5698,24 @@ snapshot. Counters saturate at `u64::MAX`. Failed and zero-byte calls still coun
 as attempts; a parked call reissued by the kernel adds only transferred bytes.
 Exec retains the task's counters, and the last task reference releases them.
 
+### 3.6.1 Memory that a task has the kernel make
+
+What Linux allocates with `SLAB_ACCOUNT` or `GFP_KERNEL_ACCOUNT` is charged here to
+the memory cgroup of the task that has it made (`narf_memory::KernelCharge`), until
+the last user is gone: tasks, credentials, mappings, open files and descriptor
+tables, namespaces, contexts of `fsopen`, pipes and their buffer arrays, queued
+signals, POSIX timers, semaphore sets and undo lists, message queues and messages,
+shared memory segments, and the marks of inotify and fanotify. An event that waits
+in a group of inotify or fanotify is charged to the cgroup of the group. When it
+has no room the queue overflows, except with `FAN_UNLIMITED_QUEUE`, whose events
+are charged past the limit.
+
+Room is made before a lock is taken: `kmem::charge_first` keeps it ready on the
+CPU, and the object is charged as it is made. Without room the call is `ENOMEM`,
+before anything has changed. A task that changes its CPU in between is charged
+past the limit instead. Keys, eventfd, timerfd, signalfd and epoll instances are
+charged to nobody by Linux; an epoll watch is charged.
+
 ### 3.7 IA-32 compat ABI (x86_64)
 
 NARF runs i386 Linux programs the way Linux does with `CONFIG_IA32_EMULATION`
