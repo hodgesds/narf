@@ -158,7 +158,7 @@ fn publish(client: &Arc<SpiClient>, identify: Identify) -> Result<(), ProbeError
         _ => refuse(client, "the SPI device cannot be claimed"),
     })?;
     let mem = SpiDeviceMem::new(dev, client.max_message_size());
-    let master = identify(client.name(), Box::new(mem)).map_err(|e| match e {
+    let master = identify(client.name(), narf_lib::sync::shared_box(mem)).map_err(|e| match e {
         MtdError::NoDevice => refuse(client, "no known flash chip answered"),
         _ => ProbeError::BadDevice,
     })?;

@@ -53,6 +53,7 @@ pub trait PwmDevice {
 ### 3.3 Controller Registry
 
 ```rust
+// `dev` is shared memory (`narf_lib::sync::shared_arc`).
 pub fn register_controller(phandle: u32, dev: Arc<dyn PwmDevice>);
 pub fn lookup_controller(phandle: u32) -> Option<Arc<dyn PwmDevice>>;
 pub fn unregister_controller(phandle: u32);

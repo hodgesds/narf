@@ -110,7 +110,8 @@ use narf_io::sg::PageList;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, OnceLock};
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{shared_box, with_shared_alloc, IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, WorkStruct, Workqueue};
 
@@ -889,6 +890,9 @@ impl Entry {
     /// Send this entry's request to the device with `tag`, which comes back
     /// if the request is over already.
     fn dispatch(&self, tag: Tag) -> Option<Tag> {
+        // Whoever finds the tag free issues the request, and others poll and
+        // drop it: what the driver allocates for it is shared.
+        let _shared = SharedAllocScope::enter();
         let req = {
             let mut st = self.st.lock();
             if !st.parts.iter().any(|p| p.alive) {
@@ -926,6 +930,7 @@ impl Entry {
     /// [`Phase::Running`], for part `by` if for one. If it is over, its tag
     /// comes back.
     fn drive(&self, mut inflight: Inflight, by: Option<usize>) -> Option<Tag> {
+        let _shared = SharedAllocScope::enter();
         let waker = Waker::from(self.wake.clone());
         // Once more if it is woken while it is out here, where nobody else can
         // poll it, unless that is what it always does.
@@ -1061,6 +1066,7 @@ impl Drop for PartFuture {
         if withdraw {
             self.entry.knobs.stage.withdraw(&self.entry);
         }
+        let _shared = SharedAllocScope::enter();
         drop(running);
     }
 }
@@ -1325,7 +1331,9 @@ static KBLOCKD_POLL: OnceLock<&'static Workqueue> = OnceLock::new();
 /// tagged) and the request payload pages the submitter handed over.
 /// Completions wake submitters; they do not poll them inline.
 /// Layered queues nest their own scope where they have one
-/// (dm-crypt enters KEYS inside this scope). No foreign tagged
+/// (dm-crypt enters KEYS inside this scope). What a driver allocates
+/// for a request, in its `submit` or a later poll, is shared
+/// ([`Entry::dispatch`], [`Entry::drive`]). No foreign tagged
 /// heap, private slot or confined BPF window is on the path; a
 /// poll returns `Pending` rather than sleeping, so the scope's
 /// preemption pin spans one bounded dispatch pass (`RUN_MAX`).
@@ -1578,7 +1586,7 @@ impl Stage {
     /// ones move over. `changed` runs under the
     /// stage's lock.
     pub(crate) fn set_scheduler(&self, on: bool, knobs: &QueueKnobs, changed: impl FnOnce()) {
-        let new = on.then(|| Box::new(Deadline::new()));
+        let new = on.then(|| shared_box(Deadline::new()));
         {
             let mut st = self.st.lock();
             if st.sched.is_some() == on {

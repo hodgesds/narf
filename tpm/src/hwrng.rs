@@ -40,7 +40,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_crypto::hwrng::{self as core_hwrng, HwRngError, HwRngRead};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, SharedRegistryLock};
 
 use crate::TpmDevice;
 
@@ -54,7 +54,7 @@ struct Chip {
     num: u32,
 }
 
-static CHIPS: IrqSafeSpinLock<Vec<Chip>> = IrqSafeSpinLock::new(Vec::new());
+static CHIPS: SharedRegistryLock<Vec<Chip>> = SharedRegistryLock::new(Vec::new());
 
 /// The hwrng source over one TPM.
 struct TpmRng {
@@ -104,6 +104,7 @@ pub fn source_name(num: u32) -> String {
 /// returns its source name. A device already registered keeps its
 /// name.
 pub fn add(dev: &Arc<dyn TpmDevice>) -> Result<String, HwRngError> {
+    narf_memory::debug_assert_shared(&**dev);
     let num = {
         let mut chips = CHIPS.lock();
         if let Some(c) = chips.iter().find(|c| Arc::ptr_eq(&c.dev, dev)) {
@@ -120,7 +121,7 @@ pub fn add(dev: &Arc<dyn TpmDevice>) -> Result<String, HwRngError> {
         num
     };
     let name = source_name(num);
-    if let Err(e) = core_hwrng::register(&name, 0, Arc::new(TpmRng { dev: dev.clone() })) {
+    if let Err(e) = core_hwrng::register(&name, 0, shared_arc(TpmRng { dev: dev.clone() })) {
         CHIPS.lock().retain(|c| !Arc::ptr_eq(&c.dev, dev));
         return Err(e);
     }

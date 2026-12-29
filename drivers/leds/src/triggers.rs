@@ -21,7 +21,7 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::device_lock::DeviceLock;
 
 use crate::class::led_devices;
@@ -148,7 +148,8 @@ impl EngineState {
 pub const TICK_MS: u32 = 100;
 
 /// Held while an LED is set, which on an I2C or EC LED waits for the device: so
-/// not a spin lock, which would mask interrupts meanwhile.
+/// not a spin lock, which would mask interrupts meanwhile. The rows are shared
+/// memory: whoever adds one does it in a shared-allocation window.
 static ENGINE: DeviceLock<alloc::vec::Vec<EngineState>> = DeviceLock::new(alloc::vec::Vec::new());
 
 /// Current audio-mute state, as reported by the sound subsystem.
@@ -257,8 +258,8 @@ pub type ModuleValidate = alloc::sync::Arc<dyn Fn(&str, &str) -> bool + Send + S
 /// practice. The registry is keyed by handle because the LED's
 /// `Trigger::Module(handle)` must survive a trigger-name lookup
 /// without holding the lock.
-static MODULE_TRIGGERS: IrqSafeSpinLock<alloc::vec::Vec<(u64, ModuleTrigger)>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static MODULE_TRIGGERS: SharedRegistryLock<alloc::vec::Vec<(u64, ModuleTrigger)>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 static NEXT_MODULE_TRIGGER_HANDLE: AtomicU64 = AtomicU64::new(1);
 
@@ -463,8 +464,8 @@ fn valid_trigger_attr_name(name: &str) -> bool {
 /// Interned attribute names. sysfs attribute names are `&'static
 /// str`; the set is bounded by the distinct names triggers declare
 /// (each name is leaked once and reused by every later trigger).
-static ATTR_NAMES: IrqSafeSpinLock<alloc::vec::Vec<&'static str>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static ATTR_NAMES: SharedRegistryLock<alloc::vec::Vec<&'static str>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 fn intern_attr(name: &str) -> &'static str {
     let mut g = ATTR_NAMES.lock();
@@ -501,8 +502,8 @@ pub fn trigger_attrs(trigger: &Trigger) -> alloc::vec::Vec<&'static str> {
 /// Stable per-LED identifier handed to module trigger computes
 /// (`led_id`), keyed on the LED name so it survives a same-name
 /// re-registration. Ids start at 1; `0` means "no LED".
-static LED_IDS: IrqSafeSpinLock<alloc::vec::Vec<(alloc::string::String, u64)>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static LED_IDS: SharedRegistryLock<alloc::vec::Vec<(alloc::string::String, u64)>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 static NEXT_LED_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -519,9 +520,9 @@ pub fn led_trigger_id(name: &str) -> u64 {
 }
 
 /// Stored trigger attribute values: (LED id, attribute, value).
-static TRIGGER_PARAMS: IrqSafeSpinLock<
+static TRIGGER_PARAMS: SharedRegistryLock<
     alloc::vec::Vec<(u64, &'static str, alloc::string::String)>,
-> = IrqSafeSpinLock::new(alloc::vec::Vec::new());
+> = SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Read the LED's value for trigger attribute `attr` (its declared
 /// default after an install; `None` when it has neither been written
@@ -735,9 +736,9 @@ pub fn trigger_from_name(name: &str) -> Option<Trigger> {
 /// pending and re-resolved when a trigger with that name registers
 /// — which is what lets the micmute LED get `audio-micmute` even
 /// if the trigger module loads after the LED driver.
-static DEFAULT_TRIGGERS: IrqSafeSpinLock<
+static DEFAULT_TRIGGERS: SharedRegistryLock<
     alloc::vec::Vec<(alloc::string::String, alloc::string::String)>,
-> = IrqSafeSpinLock::new(alloc::vec::Vec::new());
+> = SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Record a LED's default trigger and apply it now if it resolves.
 /// Called by the KABI LED registration (and the builtin driver)
@@ -824,11 +825,13 @@ pub fn tick() {
         let state = if let Some(s) = eng.iter_mut().find(|s| s.name == dev_name) {
             s
         } else {
-            eng.push(EngineState {
-                name: alloc::string::String::from(dev_name),
-                ticks: 0,
-                trigger: Trigger::None,
-                in_hardware: false,
+            narf_lib::sync::with_shared_alloc(|| {
+                eng.push(EngineState {
+                    name: alloc::string::String::from(dev_name),
+                    ticks: 0,
+                    trigger: Trigger::None,
+                    in_hardware: false,
+                });
             });
             eng.last_mut().unwrap()
         };

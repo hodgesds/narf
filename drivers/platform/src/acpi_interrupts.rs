@@ -36,7 +36,7 @@ use narf_filesystem::sysfs::{
     register_provider, SysfsProvider,
 };
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// The fixed-event file names, by `ACPI_EVENT_*`.
 const FIXED_NAMES: [&str; ACPI_NUM_FIXED_EVENTS as usize] = [
@@ -62,7 +62,7 @@ fn counters(num_gpes: u32) -> impl Iterator<Item = Counter> {
 
 /// The `gpe%02X` names, made once each.
 fn gpe_name(n: u32) -> &'static str {
-    static NAMES: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
+    static NAMES: SharedRegistryLock<Vec<&'static str>> = SharedRegistryLock::new(Vec::new());
     let mut names = NAMES.lock();
     while names.len() <= n as usize {
         let next = names.len();

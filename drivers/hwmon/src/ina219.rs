@@ -311,7 +311,7 @@ pub fn bind_clients() -> usize {
                     description: "TI INA219 I2C power monitor (voltage; shunt uncalibrated)",
                     bus_loc: "i2c",
                 });
-                crate::registry::register_device(Arc::new(dev));
+                crate::registry::register_device(narf_lib::sync::shared_arc(dev));
                 bound += 1;
             }
             Err(e) => {

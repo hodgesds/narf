@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 
 use narf_capabilities::{Cap, Read};
 use narf_crypto::{Ed25519Verify, Key};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::FirmwareError;
 
@@ -195,7 +195,8 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// In-kernel trusted-signers list. Populated by
 /// `register_trusted_signer`. The trusted bootstrap stages the
 /// fingerprints+pubkeys at boot.
-static TRUSTED_SIGNERS: IrqSafeSpinLock<Vec<TrustedSigner>> = IrqSafeSpinLock::new(Vec::new());
+static TRUSTED_SIGNERS: SharedRegistryLock<Vec<TrustedSigner>> =
+    SharedRegistryLock::new(Vec::new());
 
 include!(concat!(env!("OUT_DIR"), "/trusted_keys.rs"));
 

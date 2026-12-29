@@ -59,7 +59,8 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_lib::errno::{EEXIST, ENODEV};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::devices::TypecRole;
 use super::TypecConnector;
@@ -139,9 +140,9 @@ impl UsbPowerDeliveryCapabilities {
 }
 
 /// `pd_ida`: the numbers in use.
-static PD_IDA: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static PD_IDA: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 /// The registered objects, for a test reset.
-static PDS: IrqSafeSpinLock<Vec<Weak<UsbPowerDelivery>>> = IrqSafeSpinLock::new(Vec::new());
+static PDS: SharedRegistryLock<Vec<Weak<UsbPowerDelivery>>> = SharedRegistryLock::new(Vec::new());
 
 /// `/sys/class/usb_power_delivery`.
 fn class_dir() -> Arc<Kobject> {
@@ -171,6 +172,7 @@ pub fn usb_power_delivery_register(
     parent: Option<&Arc<Kobject>>,
     desc: UsbPowerDeliveryDesc,
 ) -> Arc<UsbPowerDelivery> {
+    let _shared = SharedAllocScope::enter();
     let id = {
         let mut ida = PD_IDA.lock();
         let id = (0..).find(|i| !ida.contains(i)).unwrap_or(0);
@@ -247,6 +249,7 @@ pub fn usb_power_delivery_register_capabilities(
     role: TypecRole,
     pdos: &[u32],
 ) -> Result<Arc<UsbPowerDeliveryCapabilities>, i64> {
+    let _shared = SharedAllocScope::enter();
     if !pd.registered.load(Ordering::Acquire) {
         return Err(ENODEV);
     }

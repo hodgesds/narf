@@ -43,7 +43,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_filesystem::sysfs::Kobject;
 use narf_lib::errno::{EEXIST, ENODEV, EOPNOTSUPP, EPROBE_DEFER};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::fwnode::{fwnode_connection_find_matches, fwnode_property_present, DevconMatch, Fwnode};
 use crate::typec::Orientation;
@@ -408,7 +409,7 @@ impl Member {
 
 /// The class's device list (`typec_mux_class`): switches and muxes share
 /// one namespace, as they share one class.
-static CLASS: IrqSafeSpinLock<Vec<Member>> = IrqSafeSpinLock::new(Vec::new());
+static CLASS: SharedRegistryLock<Vec<Member>> = SharedRegistryLock::new(Vec::new());
 
 fn class_add(member: Member) -> Result<(), i64> {
     let mut class = CLASS.lock();
@@ -434,6 +435,8 @@ pub(crate) fn publish(dev: &ClassDevice, parent: &SysfsParent) {
 /// deferred retry their last orientation, as class work started outside
 /// the caller ([`crate::typec::retry_deferred_typec_muxes`]).
 pub fn typec_switch_register(desc: TypecSwitchDesc) -> Result<Arc<TypecSwitchDev>, i64> {
+    let _shared = SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*desc.ops);
     let name = format!(
         "{}-switch",
         desc.name.as_deref().unwrap_or(desc.parent_name.as_str())
@@ -450,6 +453,8 @@ pub fn typec_switch_register(desc: TypecSwitchDesc) -> Result<Arc<TypecSwitchDev
 
 /// `typec_mux_register`: as [`typec_switch_register`], named `<name>-mux`.
 pub fn typec_mux_register(desc: TypecMuxDesc) -> Result<Arc<TypecMuxDev>, i64> {
+    let _shared = SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*desc.ops);
     let name = format!(
         "{}-mux",
         desc.name.as_deref().unwrap_or(desc.parent_name.as_str())

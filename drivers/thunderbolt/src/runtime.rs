@@ -13,14 +13,15 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocFuture;
+use narf_lib::sync::SharedRegistryLock;
 
 struct Pending {
     device: BusDevice,
     cap: Cap<BusDeviceCap, Write>,
     nhi: Nhi,
 }
-static PENDING: IrqSafeSpinLock<Vec<Pending>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: SharedRegistryLock<Vec<Pending>> = SharedRegistryLock::new(Vec::new());
 pub(crate) fn retain(device: BusDevice, cap: Cap<BusDeviceCap, Write>, nhi: Nhi) {
     PENDING.lock().push(Pending { device, cap, nhi });
 }
@@ -113,8 +114,10 @@ pub(crate) fn start() -> narf_init::InitResult {
         // programs router/tunnel config through it; downstream
         // PCIe/USB/DP devices bind in their own families, and
         // tbnet payload staging labels DRIVER_0 at its own seam.
+        // What it finds is shared memory: the routers and tunnels are
+        // read by sysfs and the sleep hooks, the peers by the network.
         narf_scheduler::spawn_in_domain(
-            async move {
+            SharedAllocFuture::new(async move {
                 let Pending { device, cap, nhi } = pending;
                 let Ok(dma) = narf_bus::dma::configure_masked(&device, u64::MAX) else {
                     return;
@@ -209,7 +212,7 @@ pub(crate) fn start() -> narf_init::InitResult {
                     narf_console::Writer,
                     "usb4: domain {domain} stopped: {result:?}"
                 );
-            },
+            }),
             narf_lib::id::DomainId::HOST,
         );
     }

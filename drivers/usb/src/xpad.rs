@@ -52,7 +52,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 
 // ── Mapping flags (xpad.c:80–86) ─────────────────────────────────────
 
@@ -1735,7 +1735,8 @@ pub struct XpadOutput {
     generation: u64,
     dci: u8,
     xtype: u8,
-    queue: IrqSafeSpinLock<OutQueue>,
+    /// Filled by whoever plays an effect, in its own domain.
+    queue: SharedRegistryLock<OutQueue>,
 }
 
 impl XpadOutput {
@@ -2734,13 +2735,13 @@ pub async fn try_bind_xpad_already_addressed(
                 XTYPE_XBOX360W => VecDeque::from([WIRELESS_INQUIRY]),
                 _ => VecDeque::new(),
             };
-            Some(Arc::new(XpadOutput {
+            Some(shared_arc(XpadOutput {
                 controller: xhci_dev.id(),
                 slot_id,
                 generation,
                 dci: (ep.ep_addr & 0x0F) * 2,
                 xtype,
-                queue: IrqSafeSpinLock::new(OutQueue::new(start)),
+                queue: SharedRegistryLock::new(OutQueue::new(start)),
             }))
         }
         _ => None,
