@@ -435,17 +435,24 @@ fn scrub_dead_stack() {
         return;
     }
 
-    let Some((bottom, top)) = narf_scheduler::stackful::current_stack_range() else {
-        // Not on a stackful task — the executor's own stack, or early boot.
-        // Bounds unknown, so erasing would be guessing where to stop.
+    // The task's stack, or the CPU's for received frames, which a module's
+    // handler of a packet runs on. The range must actually contain the live SP.
+    // Clamping to a bottom belonging to some other stack is not a clamp: it
+    // would authorise writing 8 KiB below an address the bound says nothing
+    // about.
+    let own = [
+        narf_scheduler::stackful::current_stack_range(),
+        narf_memory::softirq_stack::bounds(),
+    ];
+    let Some((bottom, _)) = own
+        .into_iter()
+        .flatten()
+        .find(|&(bottom, top)| here > bottom && here <= top)
+    else {
+        // The executor's own stack, an interrupt's, or early boot. Bounds
+        // unknown, so erasing would be guessing where to stop.
         return;
     };
-    // The reported range must actually contain the live SP. Clamping to a
-    // bottom belonging to some other stack is not a clamp: it would authorise
-    // writing 8 KiB below an address the bound says nothing about.
-    if here <= bottom || here > top {
-        return;
-    }
     // Rounded to a multiple of 8 for the aarch64 store loop.
     let len = core::cmp::min(SCRUB_BYTES, here - bottom) & !7;
     if len == 0 {
@@ -461,7 +468,7 @@ fn scrub_dead_stack() {
         // SAFETY: re-enabled below on every path out.
         unsafe { narf_arch::disable_interrupts() };
     }
-    // SAFETY: `[start, here)` is inside the current task's stack and strictly
+    // SAFETY: `[start, here)` is inside the stack that this runs on and strictly
     // below the live SP, and `erase_no_call` pushes nothing.
     unsafe { erase_no_call(start, len) };
     if irqs {
