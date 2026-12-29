@@ -379,10 +379,16 @@ pub async fn get_value<P: UvcControlPipe>(
         return Err(EACCES);
     }
     let data = read(pipe, GET_CUR, selector, unit, usize::from(len)).await?;
-    let raw = control.field().get(GET_CUR, &data).ok_or(EIO)?;
+    value_of(control, &data).ok_or(EIO)
+}
+
+/// What V4L2 calls the value of `control` in `data`, the whole UVC control that it
+/// is in. `None` if that is too short.
+pub(crate) fn value_of(control: ControlId, data: &[u8]) -> Option<i32> {
+    let raw = control.field().get(GET_CUR, data)?;
     // A mode with no menu item passes through raw, as on Linux.
     let value = control.uvc_to_v4l2(raw).unwrap_or(raw);
-    Ok(if control.kind() == ControlKind::Boolean {
+    Some(if control.kind() == ControlKind::Boolean {
         i32::from(value != 0)
     } else {
         value

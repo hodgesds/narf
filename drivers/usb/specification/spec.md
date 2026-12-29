@@ -1274,6 +1274,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   controls of `uvc_ctrl_is_privacy_control` are `EACCES` unless the parameter
   `allow_privacy_override` of uvcvideo is set. The parameter `quirks` takes the
   place of what is known of the cameras that are bound after it.
+- A camera with a status endpoint (`drivers/usb/src/uvc_status.rs`,
+  `uvc_status.c`) says there when a control has another value. The built-in
+  driver listens until the camera is gone, and while a node is open
+  `v4l2_ioctl::control_changed` sends the events of `uvc_ctrl_status_event`: for
+  controls that depend on it, then for the control itself, which the file that set
+  it does not get.
 - `UVCIOC_CTRL_MAP` gives a field of such a control a V4L2 id
   (`drivers/video/src/control_map.rs`, `uvc_ioctl_xu_ctrl_map`): an integer, a
   boolean, a button or a menu of up to 32 items, up to 1024 for one node. It is

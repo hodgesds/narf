@@ -133,6 +133,13 @@ impl Mapping {
         control.mapped && control.id == self.id
     }
 
+    /// Its id and value, if it is a field of control `selector` of `unit`, which has
+    /// `data` now.
+    pub(super) fn event(&self, (unit, selector): (u8, u8), data: &[u8]) -> Option<(u32, i32)> {
+        let is_it = (self.unit, self.selector) == (unit, selector);
+        is_it.then(|| (self.id, self.value(data)))
+    }
+
     pub(super) fn name(&self) -> &str {
         &self.name
     }

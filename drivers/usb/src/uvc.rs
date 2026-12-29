@@ -1537,6 +1537,16 @@ pub async fn try_bind_video_already_addressed(
         narf_drivers_video::devfs_bridge::set_stream_ops(video_node, video_stream_ops());
         narf_drivers_video::devfs_bridge::set_control_ops(video_node, video_control_ops());
     }
+    let status = {
+        let devices = UVC_DEVICES.lock();
+        let device = devices.get(idx).filter(|device| !device.detached);
+        device.and_then(|d| crate::uvc_status::endpoint(cfg, d.vc_iface, d.quirks, d.high_speed))
+    };
+    if let Some(endpoint) = status {
+        // Before anybody streams, which configures endpoints too.
+        let _ = xhci_dev.configure_endpoints(slot_id, &[endpoint]).await;
+        narf_scheduler::spawn(crate::uvc_status::listen(idx, slot_id, endpoint));
+    }
     Ok(idx)
 }
 
@@ -2687,6 +2697,29 @@ fn uvc_errno(error: UvcError) -> i64 {
         UvcError::AlreadyStreaming => ERRNO_EBUSY,
         _ => ERRNO_EIO,
     }
+}
+
+/// The controls of the camera at registry index `idx`, each with its length, and
+/// the ids of its Processing Unit and its Camera Terminal.
+pub(crate) fn bound_controls(
+    idx: usize,
+) -> Option<(Vec<(narf_drivers_video::uvc::ControlId, u8)>, (u8, u8))> {
+    let devices = UVC_DEVICES.lock();
+    let device = devices.get(idx).filter(|device| !device.detached)?;
+    let controls = device.controls.iter().map(|c| (c.id, c.len)).collect();
+    Some((controls, (device.pu_unit_id, device.ct_unit_id)))
+}
+
+/// The node and the live controller of the camera at registry index `idx`.
+pub(crate) fn node_and_controller(
+    idx: usize,
+) -> Option<(usize, alloc::sync::Arc<crate::xhci::Xhci>)> {
+    let node = {
+        let devices = UVC_DEVICES.lock();
+        let device = devices.get(idx).filter(|device| !device.detached)?;
+        device.video_node
+    };
+    Some((node, controller_of(idx)?))
 }
 
 /// The live controller of the UVC device at registry index `idx`.

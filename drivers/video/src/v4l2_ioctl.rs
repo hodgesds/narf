@@ -3140,6 +3140,7 @@ async fn access_controls(
     }
     if commit {
         remember(dev, &committed.taken, wanted);
+        note_setter(dev, &committed.taken, events);
         send_ctrl_events(dev, &committed.taken, wanted, events).await;
     }
     match committed.failed {
@@ -3239,6 +3240,60 @@ async fn send_ctrl_events(
             changes |= V4L2_EVENT_CTRL_CH_FLAGS;
         }
         send_ctrl_event(dev, id, None, changes, Some(from));
+    }
+}
+
+/// `uvc_ctrl_set_handle`: the camera says later when it has set those of `taken`
+/// that take time, and `from` is the file that knows of the value.
+fn note_setter(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    taken: &[(u32, bool)],
+    from: &Arc<IrqSafeSpinLock<FdEvents>>,
+) {
+    let mut g = dev.lock();
+    let g = &mut *g;
+    for (id, _) in taken {
+        let mut controls = g.controls.iter();
+        if controls.any(|c| c.id == *id && c.info & INFO_ASYNCHRONOUS != 0) {
+            g.setters.retain(|(other, _)| other != id);
+            g.setters.push((*id, Arc::downgrade(from)));
+        }
+    }
+}
+
+/// `uvc_ctrl_status_event`: the camera of `/dev/video<node>` says that the control
+/// of `place`, a unit and a selector, has another value, `data`. `own` has the
+/// camera's own V4L2 controls that are fields of it, with their values; those that
+/// applications mapped are found here. All files that subscribed hear of it, but the
+/// one that set the control.
+pub async fn control_changed(node: usize, place: (u8, u8), data: &[u8], own: Vec<(u32, i32)>) {
+    let Some(dev) = crate::devfs_bridge::get_device(node) else {
+        return;
+    };
+    let turn = dev.lock().control_lock.clone();
+    let _turn = turn.lock().await;
+    let mut changed = own;
+    let from = {
+        let mut g = dev.lock();
+        let mapped = g.mappings.iter().filter_map(|m| m.event(place, data));
+        changed.extend(mapped);
+        let is_changed = |id: u32| changed.iter().any(|(other, _)| *other == id);
+        let set = g.setters.iter().find(|(id, _)| is_changed(*id));
+        let from = set.and_then(|(_, file)| file.upgrade());
+        g.setters.retain(|(id, _)| !is_changed(*id));
+        for (id, value) in &changed {
+            if let Some(control) = g.controls.iter_mut().find(|c| c.id == *id) {
+                control.value = *value;
+            }
+        }
+        from
+    };
+    for (id, value) in changed {
+        for slave in slaves_of(&dev, id) {
+            send_slave_event(&dev, slave, from.as_ref()).await;
+        }
+        let changes = V4L2_EVENT_CTRL_CH_VALUE;
+        send_ctrl_event(&dev, id, Some(value), changes, from.as_ref());
     }
 }
 

@@ -227,3 +227,64 @@ fn known_weaknesses_are_made_up_for() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/v4l2", known_weaknesses_are_made_up_for);
+
+/// `uvc_ctrl_status_event`: what the camera says of a control reaches the files that
+/// subscribed. The one that set it knows, once: the next value is news to it.
+fn the_camera_tells_what_changed() -> TestResult {
+    let dev = small();
+    let index = dev.lock().index;
+    let m = Mock::new(true);
+    let mut slow = ControlState::integer(BRIGHTNESS, "Brightness", 0, 100, 1, 1, 1);
+    slow.info = crate::v4l2_ioctl::INFO_ASYNCHRONOUS;
+    let mut mode = ControlState::integer(AE_MODE, "Auto Exposure", 0, 3, 1, 3, 3);
+    (mode.ctrl_type, mode.menu_mask) = (3, 0b1010);
+    let exposure = ControlState::integer(EXPOSURE, "Exposure Time, Absolute", 1, 100, 1, 1, 1);
+    set_controls(index, vec![slow, mode, exposure]);
+    let set = set_in_part;
+    set_control_ops(index, ControlOps { get, set });
+    let files = [0; 2].map(|_| Arc::new(IrqSafeSpinLock::new(FdEvents::new())));
+    for file in &files {
+        if ![BRIGHTNESS, EXPOSURE]
+            .iter()
+            .all(|id| subscribe(&dev, &m, file, *id))
+        {
+            return TestResult::Fail("SUBSCRIBE_EVENT should succeed");
+        }
+    }
+    m.put_u32(0, BRIGHTNESS);
+    m.put_u32(4, 5);
+    if ioctl_ev(&dev, &m, ioc(DIR_WR, 28, 8), &files[0]) != 0 || files[1].lock().has_events() {
+        return TestResult::Fail("S_CTRL should say nothing before the camera does");
+    }
+    let tell = |id: u32, value: i32| {
+        let own = vec![(id, value)];
+        let told = crate::v4l2_ioctl::control_changed(index, (2, 2), &[], own);
+        narf_scheduler::block_on(told);
+    };
+    tell(BRIGHTNESS, 5);
+    if files[0].lock().has_events() || heard(&dev, &m, &files[1]) != Some([BRIGHTNESS, 5, 1]) {
+        return TestResult::Fail("the others should hear that the control is set");
+    }
+    tell(BRIGHTNESS, 7);
+    if files
+        .iter()
+        .any(|file| heard(&dev, &m, file) != Some([BRIGHTNESS, 7, 1]))
+    {
+        return TestResult::Fail("all should hear what the camera does by itself");
+    }
+    tell(AE_MODE, 1);
+    if files
+        .iter()
+        .any(|file| heard(&dev, &m, file) != Some([EXPOSURE, 42, 3]))
+    {
+        return TestResult::Fail("a dependent control should be told with it");
+    }
+    // One that the node does not have.
+    tell(SATURATION, 1);
+    if files.iter().any(|file| file.lock().has_events()) {
+        return TestResult::Fail("nothing else should be told");
+    }
+    unregister_video(index);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", the_camera_tells_what_changed);

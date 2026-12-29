@@ -132,6 +132,9 @@ pub struct VideoDevice {
     pub(crate) extension_units: Option<Arc<dyn crate::v4l2_ioctl::ExtensionUnits>>,
     /// The controls of those that applications mapped (`UVCIOC_CTRL_MAP`).
     pub(crate) mappings: Vec<Arc<crate::v4l2_ioctl::Mapping>>,
+    /// The files that set a control which the camera is still at
+    /// ([`crate::v4l2_ioctl::INFO_ASYNCHRONOUS`], `uvc_control::handle`).
+    pub(crate) setters: Vec<(u32, Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>)>,
     /// The values that applications gave to controls of a camera that forgets them
     /// ([`CameraInfo::forgets_controls`]), one for each control.
     pub(crate) set_values: Vec<(u32, i32)>,
@@ -240,6 +243,7 @@ impl VideoDevice {
             control_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             extension_units: None,
             mappings: Vec::new(),
+            setters: Vec::new(),
             set_values: Vec::new(),
             streaming: false,
             stream_ops: None,
@@ -520,6 +524,12 @@ pub fn set_stream_ops(index: usize, ops: crate::v4l2_ioctl::StreamOps) -> bool {
         }
         None => false,
     }
+}
+
+/// Whether any file has the node, or the one of its metadata, open.
+pub fn is_open(index: usize) -> bool {
+    let opens = get_device(index).map(|dev| dev.lock().opens.clone());
+    opens.is_some_and(|opens| opens.lock().iter().any(|opens| *opens != 0))
 }
 
 /// Replace a registered video device's control list with the one
