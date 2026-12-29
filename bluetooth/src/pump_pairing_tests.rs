@@ -22,7 +22,7 @@ use super::{
     link_state, pump_once, smp_user_confirm, test_entropy, with_core, NarfSmpCrypto, SmpSession,
 };
 use crate::bond_store::{Bond, KeyRole};
-use crate::classic_security::{LinkKey, LK_UNAUTH_COMBINATION_P256};
+use crate::classic_security::{LinkKey, LK_UNAUTH_COMBINATION_P192, LK_UNAUTH_COMBINATION_P256};
 use crate::event::EventCode;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
 use crate::hci::Event;
@@ -454,6 +454,62 @@ kernel_test_in!(
     "bluetooth/pump",
     smoke_pump_bredr_link_gives_a_long_term_key
 );
+
+/// A controller without Secure Connections on BR/EDR has no Security Manager
+/// channel there. With `force_bredr_smp` it does, and its links give the keys
+/// of LE whatever they are encrypted with.
+fn smoke_pump_force_bredr_smp() -> TestResult {
+    run_fixture(|| {
+        test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let fake = Arc::new(ScriptedTransport::new());
+        classic_link(&fake)?;
+        set_bondable(true);
+        let mut address = [0u8; 6];
+        address.copy_from_slice(&SEC_PEER);
+        let key = LinkKey {
+            bd_addr: address,
+            key_type: LK_UNAUTH_COMBINATION_P192,
+            value: [0x3C; 16],
+            pin_len: 0,
+        };
+        let _ = crate::mgmt::store_link_key(0, key);
+        // Encrypted with E0.
+        fake.enqueue_event(smp888_encryption_change_event(SEC_HANDLE, 0, 1));
+        let _ = pump_once(0);
+        crate::mgmt::__test_set_capable(0, false);
+        // CT2, a full key, EncKey both ways.
+        let request = Pdu {
+            code: SMP_PAIRING_REQUEST,
+            payload: alloc::vec![0x00, 0x00, 0x20, 0x10, 0x01, 0x01],
+        };
+        // Whether the channel is offered, and the code of the answer.
+        let step = || {
+            let before = fake.sent_acl_frames().len();
+            let offered = with_core(0, |core| {
+                let conn_idx = core
+                    .connections
+                    .iter()
+                    .position(|c| c.handle == SEC_HANDLE)?;
+                core.route_bredr_smp(conn_idx, &request);
+                Some(core.offers_bredr_smp())
+            });
+            let _ = pump_once(0);
+            let sent = fake.sent_acl_frames().into_iter().skip(before);
+            let mut frames = sent.filter(|(_, f)| f.cid == CID_BREDR_SMP);
+            let code = frames.next().and_then(|(_, f)| f.payload.first().copied());
+            (offered.flatten(), code)
+        };
+        if step() != (Some(false), None) {
+            return Err("the channel is there without Secure Connections on BR/EDR");
+        }
+        crate::mgmt::force_bredr_smp(0, true);
+        if step() != (Some(true), Some(SMP_PAIRING_RESPONSE)) {
+            return Err("force_bredr_smp did not have the link give keys for LE");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_force_bredr_smp);
 
 /// The two sides of a BR/EDR link may switch roles. The one that is the
 /// central by then starts the pairing for the keys of LE.

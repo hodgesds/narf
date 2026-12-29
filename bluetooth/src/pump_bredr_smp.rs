@@ -43,24 +43,40 @@ pub(super) struct CrossTransport {
 
 impl PumpCore {
     /// Whether this side has the Security Manager channel on BR/EDR links
-    /// (Linux `l2cap_conn_add`).
+    /// (Linux `smp_register`, `smp_force_bredr`).
+    fn has_bredr_smp(&self) -> bool {
+        let index = self.index as u16;
+        crate::mgmt::forces_bredr_smp(index) || !crate::mgmt::lacks_bredr_secure(index)
+    }
+
+    /// Whether the peer is told of that channel (Linux `l2cap_conn_add`).
     pub(super) fn offers_bredr_smp(&self) -> bool {
         let index = self.index as u16;
         crate::mgmt::low_energy(index)
-            && crate::mgmt::secure_connections(index) != smp::SecureConnections::Off
+            && self.has_bredr_smp()
+            && (crate::mgmt::forces_bredr_smp(index)
+                || crate::mgmt::secure_connections(index) != smp::SecureConnections::Off)
+    }
+
+    /// Whether the link gives keys for LE: it is encrypted with AES-CCM, or
+    /// `force_bredr_smp` says that this does not matter.
+    fn gives_le_keys(&self, conn: &Connection) -> bool {
+        conn.cipher.uses_ccm() || crate::mgmt::forces_bredr_smp(self.index as u16)
     }
 
     /// Start a pairing over the BR/EDR link if there is reason to: it has a
-    /// new key and is encrypted with AES-CCM, this side is the central, and
-    /// both do LE (Linux `bredr_pairing`). The peer is asked first whether it
-    /// has the channel.
+    /// new key and is encrypted, with AES-CCM or with `force_bredr_smp` in any
+    /// way, this side is the central, and both do LE (Linux `bredr_pairing`).
+    /// The peer is asked first whether it has the channel.
     pub(super) fn start_cross_pairing(&mut self, conn_idx: usize) {
         let conn = &self.connections[conn_idx];
         let cross = &conn.cross;
         if conn.le
             || !(cross.new_link_key && cross.central && cross.le_host)
-            || !conn.cipher.uses_ccm()
+            || !conn.encrypted
+            || !self.gives_le_keys(conn)
             || !self.offers_bredr_smp()
+            || crate::mgmt::secure_connections(self.index as u16) == smp::SecureConnections::Off
             || cross.session.is_some()
         {
             return;
@@ -149,6 +165,10 @@ impl PumpCore {
 
     /// One PDU on the Security Manager channel of a BR/EDR link.
     pub(super) fn route_bredr_smp(&mut self, conn_idx: usize, pdu: &Pdu) {
+        if !self.has_bredr_smp() {
+            self.stats.frames_dropped_unrouted_cid += 1;
+            return;
+        }
         let handle = self.connections[conn_idx].handle;
         let level = self.cross_level(conn_idx);
         let mut session = self.connections[conn_idx].cross.session.take();
@@ -226,11 +246,11 @@ impl PumpCore {
         if only && request.auth_req & smp::AUTH_SC == 0 {
             return Err(PairingError::AuthRequirements);
         }
-        let cipher = &self.connections[conn_idx].cipher;
-        if !cipher.uses_ccm() {
+        let conn = &self.connections[conn_idx];
+        if !self.gives_le_keys(conn) {
             return Err(PairingError::CrossTransport);
         }
-        let size = cipher.key_octets().unwrap_or(FULL_KEY_SIZE);
+        let size = conn.cipher.key_octets().unwrap_or(FULL_KEY_SIZE);
         CrossPairing::respond(&NarfSmpCrypto, &self.key_offer(), size, level, &request)
     }
 

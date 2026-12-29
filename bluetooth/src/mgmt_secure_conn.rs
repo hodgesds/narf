@@ -27,6 +27,9 @@ static SECURE_CONN_ONLY: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(B
 /// See [`leaves_out_mitm`].
 static NO_MITM: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
 
+/// See [`forces_bredr_smp`].
+static BREDR_SMP: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+
 /// What is known of [`capable`].
 static CAPABLE: IrqSafeSpinLock<BTreeMap<u16, bool>> = IrqSafeSpinLock::new(BTreeMap::new());
 
@@ -58,6 +61,11 @@ pub(super) fn capable(index: u16) -> bool {
     let capable = page.is_ok_and(|p| p.get(1) == Some(&2) && p.get(4).is_some_and(|b| b & 1 != 0));
     CAPABLE.lock().insert(index, capable);
     capable
+}
+
+/// Whether controller `index` is known not to be [`capable`]. Asks it nothing.
+pub(crate) fn lacks_bredr_secure(index: u16) -> bool {
+    CAPABLE.lock().get(&index) == Some(&false)
 }
 
 /// Whether BR/EDR pairings of controller `index` use Secure Connections
@@ -151,11 +159,28 @@ pub(crate) fn leave_out_mitm(index: u16, on: bool) {
     }
 }
 
+/// Whether controller `index` has the Security Manager channel on BR/EDR
+/// links whatever these are encrypted with (Linux `HCI_FORCE_BREDR_SMP`,
+/// debugfs `force_bredr_smp`), for a controller that is not [`capable`].
+pub(crate) fn forces_bredr_smp(index: u16) -> bool {
+    BREDR_SMP.lock().contains(&index)
+}
+
+/// Set [`forces_bredr_smp`].
+pub(crate) fn force_bredr_smp(index: u16, on: bool) {
+    if on {
+        BREDR_SMP.lock().insert(index);
+    } else {
+        BREDR_SMP.lock().remove(&index);
+    }
+}
+
 /// Forget the controller.
 pub(super) fn forget(index: u16) {
     SECURE_CONN_ONLY.lock().remove(&index);
     CAPABLE.lock().remove(&index);
     NO_MITM.lock().remove(&index);
+    BREDR_SMP.lock().remove(&index);
 }
 
 /// Test-only: say whether controller `index` does Secure Connections on
@@ -170,6 +195,7 @@ pub(super) fn __test_reset() {
     SECURE_CONN_ONLY.lock().clear();
     CAPABLE.lock().clear();
     NO_MITM.lock().clear();
+    BREDR_SMP.lock().clear();
 }
 
 /// Test-only: have controller `index` pair with `mode`, as if userspace had

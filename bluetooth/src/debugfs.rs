@@ -33,6 +33,9 @@
 //!   this side is used, 30 to 86400 (EINVAL otherwise), from the next one on.
 //! - `force_no_mitm` (0644, `Y` or `N`): pairings that this side asks for
 //!   leave out the wish for protection against a middleman.
+//! - `force_bredr_smp` (0644, `Y` or `N`), for a controller that does no
+//!   Secure Connections on BR/EDR, which its first power-on shows: LE keys are
+//!   made over any encrypted BR/EDR link.
 //! - `min_key_size`, `max_key_size` (0644, `%llu`): the shortest and the
 //!   longest LE key, in octets, that the next pairing agrees to: 7 to 16, the
 //!   first not above the second (EINVAL otherwise).
@@ -193,14 +196,28 @@ fn store_rpa_timeout(index: u16, text: &[u8]) -> Result<(), FsError> {
         .ok_or(FsError::InvalidData)
 }
 
-/// `force_no_mitm_write`: a boolean as `kstrtobool` reads it, and EALREADY for
-/// what it is.
+/// A boolean as `kstrtobool` reads it.
+fn boolean(text: &[u8]) -> Result<bool, FsError> {
+    match text {
+        [b'1' | b'y' | b'Y' | b't' | b'T', ..] | [b'o' | b'O', b'n' | b'N', ..] => Ok(true),
+        [b'0' | b'n' | b'N' | b'f' | b'F', ..] | [b'o' | b'O', b'f' | b'F', ..] => Ok(false),
+        _ => Err(FsError::InvalidData),
+    }
+}
+
+/// `force_bredr_smp_write`: EALREADY for what it is.
+fn store_bredr_smp(index: u16, text: &[u8]) -> Result<(), FsError> {
+    let on = boolean(text)?;
+    if crate::mgmt::forces_bredr_smp(index) == on {
+        return Err(FsError::AlreadyStarted);
+    }
+    crate::mgmt::force_bredr_smp(index, on);
+    Ok(())
+}
+
+/// `force_no_mitm_write`: EALREADY for what it is.
 fn store_no_mitm(index: u16, text: &[u8]) -> Result<(), FsError> {
-    let on = match text {
-        [b'1' | b'y' | b'Y' | b't' | b'T', ..] | [b'o' | b'O', b'n' | b'N', ..] => true,
-        [b'0' | b'n' | b'N' | b'f' | b'F', ..] | [b'o' | b'O', b'f' | b'F', ..] => false,
-        _ => return Err(FsError::InvalidData),
-    };
+    let on = boolean(text)?;
     if crate::mgmt::leaves_out_mitm(index) == on {
         return Err(FsError::AlreadyStarted);
     }
@@ -346,6 +363,20 @@ fn refresh() {
                 store_no_mitm(index as u16, text)
             })
         });
+        if crate::mgmt::lacks_bredr_secure(index as u16) {
+            dir.ensure_file("force_bredr_smp", || {
+                DebugFile::show(0o644, move |out| {
+                    live(index)?;
+                    let on = crate::mgmt::forces_bredr_smp(index as u16);
+                    out.push_str(if on { "Y\n" } else { "N\n" });
+                    Ok(())
+                })
+                .store(move |text| {
+                    live(index)?;
+                    store_bredr_smp(index as u16, text)
+                })
+            });
+        }
         for (name, longest) in [("min_key_size", false), ("max_key_size", true)] {
             dir.ensure_file(name, || {
                 DebugFile::show(0o644, move |out| {
@@ -540,6 +571,7 @@ mod tests {
         };
         let index = controller::register_ready_transport(transport, info);
         note_hardware_error(index, 0x2a);
+        crate::mgmt::__test_set_capable(index as u16, false);
         init();
         let result = (|| {
             let dir = narf_filesystem::debugfs::DebugFs::new()
@@ -574,6 +606,11 @@ mod tests {
                     && read("force_no_mitm")? == "Y\n"
                     && store_no_mitm(index as u16, b"0\n").is_ok()
                     && read("force_no_mitm")? == "N\n"
+                    && read("force_bredr_smp")? == "N\n"
+                    && store_bredr_smp(index as u16, b"N\n") == Err(FsError::AlreadyStarted)
+                    && store_bredr_smp(index as u16, b"Y\n").is_ok()
+                    && read("force_bredr_smp")? == "Y\n"
+                    && mode("force_bredr_smp")? == 0o644
                     && read("min_key_size")? == "7\n"
                     && read("max_key_size")? == "16\n"
                     && store_key_size(index as u16, false, b"6\n").is_err()
