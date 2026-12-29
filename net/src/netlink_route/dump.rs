@@ -1698,7 +1698,7 @@ fn missing_loopback_route(net_ns_id: u64) -> Option<crate::route::FibAlias> {
         metric: 0,
         scope: crate::route::Scope::Host,
         table: crate::route::TABLE_LOCAL,
-        protocol: crate::route::super::RTPROT_KERNEL,
+        protocol: crate::route::RTPROT_KERNEL,
     };
     Some(route.into())
 }
