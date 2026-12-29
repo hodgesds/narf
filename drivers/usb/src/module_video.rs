@@ -417,9 +417,8 @@ async fn install_controls(node: u32, ids: (u16, u16), units: &[ControlUnit]) {
         return; // withdrawn
     };
     let pipe = RelayPipe::new(node);
-    let controls = crate::uvc_ctrl::query_controls(&pipe, streaming.uvc_version, units);
-    let mut controls = controls.await;
-    crate::uvc_ctrl::correct_flags(ids, &mut controls);
+    let version = streaming.uvc_version;
+    let controls = crate::uvc_ctrl::query_controls(&pipe, version, ids, units).await;
     devfs_bridge::set_controls(node as usize, controls);
 }
 

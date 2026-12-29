@@ -1481,9 +1481,9 @@ fn smoke_uvc_control_value_codec() -> TestResult {
         }
     }
     if get(ControlId::ExposureTimeAbsolute, &[0x10, 0x27, 0, 0]) != Some(10_000)
-        || get(ControlId::ExposureTimeAbsolute, &[0xff; 4]) != Some(i32::MAX)
+        || get(ControlId::ExposureTimeAbsolute, &[0xff; 4]) != Some(-1)
     {
-        return TestResult::Fail("the exposure time has 32 bits without a sign");
+        return TestResult::Fail("the exposure time is all of its 32 bits");
     }
     // Two values in one control.
     let mut place = [0x10u8, 0, 0, 0, 0xf0, 0xff, 0xff, 0xff];

@@ -15,10 +15,11 @@
 //! Each control is read the way Linux v7.4 reads it for its V4L2 type
 //! (`uvc_ctrl_mappings[]` / `uvc_ctrl_populate_cache()`):
 //!
-//! * **integer**: GET_MIN, GET_MAX, GET_DEF, GET_CUR, and GET_RES for the
-//!   step (a device that cannot answer GET_RES gets step 1);
+//! * **integer**: GET_DEF, GET_MIN, GET_MAX, and GET_RES for the step. They are
+//!   listed as the camera says them, even if the least value is above the
+//!   greatest;
 //! * **boolean** (the `*_AUTO` controls, auto-exposure priority, privacy):
-//!   GET_CUR, and GET_DEF except for auto-exposure priority and privacy,
+//!   GET_DEF except for auto-exposure priority and privacy,
 //!   where UVC makes it optional and Linux never asks (their default is
 //!   0). UVC defines no range for them;
 //! * **menu**: auto exposure reads its supported modes from GET_RES (UVC 1.5
@@ -27,11 +28,11 @@
 //!   flicker of the power line is what it lets be set
 //!   (`power_line_menu`).
 //!
-//! GET_INFO tells whether a control can be set.
+//! GET_INFO tells whether a control can be read and set, and whether it changes by
+//! itself.
 //!
 //! A UVC control may hold several V4L2 controls. Then each request goes to
-//! the camera once, and the V4L2 controls are fields of the one answer; a
-//! set reads the control first and leaves its other fields as they are. A
+//! the camera once, and the V4L2 controls are fields of the one answer. A
 //! control has the size that UVC gives it. An answer that is shorter goes on
 //! with zeroes (`uvc_query_ctrl`), and one with nothing in it is none.
 //!
@@ -213,12 +214,6 @@ impl<P: UvcControlPipe> Answers<'_, P> {
         self.known.push((request, answer));
         answer
     }
-
-    /// The field of `id` in the answer to `request`.
-    async fn value(&mut self, id: ControlId, request: u8) -> Option<i32> {
-        let data = self.data(request).await.ok()?;
-        id.field().get(request, &data)
-    }
 }
 
 /// The items of the power line menu that a camera has
@@ -242,15 +237,16 @@ async fn power_line_menu<P: UvcControlPipe>(
     Some(power_line_menu_mask(0, if auto { 3 } else { 2 }))
 }
 
-/// Query the hardware ranges for every control that `units` say they have, and build
-/// the V4L2 control list from them, in the order of the units and of their descriptors
-/// (`uvc_ctrl_init_chain`). Several of them may have one id, which is that of the first
-/// for a program (`uvc_find_control`). A control whose limits the camera
-/// does not tell is listed as [`disabled`], never with an invented range. One whose
-/// range is inverted, or whose menu is empty, is skipped.
+/// Query the hardware ranges for every control that `units` of the camera with the ids
+/// `ids` say they have, and build the V4L2 control list from them, in the order of the
+/// units and of their descriptors (`uvc_ctrl_init_chain`). Several of them may have one
+/// id, which is that of the first for a program (`uvc_find_control`). A control whose
+/// limits the camera does not tell is listed as [`disabled`], never with an invented
+/// range.
 pub async fn query_controls<P: UvcControlPipe>(
     pipe: &P,
     uvc_version: u16,
+    ids: (u16, u16),
     units: &[ControlUnit],
 ) -> Vec<ControlState> {
     let mut out: Vec<ControlState> = Vec::new();
@@ -269,9 +265,13 @@ pub async fn query_controls<P: UvcControlPipe>(
             }
             answers.selector = selector;
             answers.len = usize::from(id.spec_len());
+            // What the camera says wrongly is known.
+            let info = match known_info(ids, unit.id, selector) {
+                Some(info) => Some(info),
+                None => answers.data(GET_INFO).await.ok().map(|info| info[0]),
+            };
             if let Some(state) = query_one(&mut answers, id, uvc_version).await {
-                let state = with_flags(&mut answers, id, state).await;
-                out.push(state.of(unit.id, id));
+                out.push(with_flags(id, state, info).of(unit.id, id));
             }
         }
     }
@@ -290,46 +290,35 @@ impl ControlUnit {
     }
 }
 
-/// `state` with what GET_INFO says of the control.
-async fn with_flags<P: UvcControlPipe>(
-    answers: &mut Answers<'_, P>,
-    id: ControlId,
-    mut state: ControlState,
-) -> ControlState {
-    // `uvc_ctrl_get_flags`: D1 says that SET_CUR is supported. A camera
-    // that doesn't answer has all that UVC gives the control.
-    let info = answers.data(GET_INFO).await.ok();
-    if info.is_some_and(|info| info[0] & 2 == 0) {
-        state.flags |= V4L2_CTRL_FLAG_READ_ONLY;
+/// `uvc_ctrl_get_flags`: `state` with what GET_INFO says of the control, `info`. If the
+/// camera does not answer that, the control can do all that UVC gives it.
+fn with_flags(id: ControlId, mut state: ControlState, info: Option<u8>) -> ControlState {
+    const CAP_GET: u8 = 1 << 0;
+    const CAP_SET: u8 = 1 << 1;
+    let mut usual = CAP_SET;
+    if id.has_value() {
+        usual |= CAP_GET;
     }
-    if !id.has_value() {
+    if id.changes_by_itself() {
+        usual |= INFO_AUTO_UPDATE;
+    }
+    let info = info.unwrap_or(usual);
+    if info & CAP_GET == 0 {
         state.flags |= V4L2_CTRL_FLAG_WRITE_ONLY;
     }
-    if let Some([info, ..]) = info {
-        state.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
+    if info & CAP_SET == 0 {
+        state.flags |= V4L2_CTRL_FLAG_READ_ONLY;
     }
-    if id.kind() == ControlKind::Integer || id == ControlId::PowerLineFrequency {
+    state.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
+    // UVC has GET_MIN and GET_MAX for these alone.
+    if id.kind() == ControlKind::Integer && id != ControlId::IrisRelative {
         state.flags |= V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
     }
     state
 }
 
-/// Take what is known of `controls` in place of what the camera with the ids `ids`
-/// says of them (`uvc_ctrl_fixup_flags`).
-pub(crate) fn correct_flags(ids: (u16, u16), controls: &mut [ControlState]) {
-    for control in controls {
-        let known = control
-            .place
-            .and_then(|place| known_info(ids, place.unit, place.selector));
-        if let Some(info) = known {
-            control.flags &= !V4L2_CTRL_FLAG_READ_ONLY;
-            control.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
-        }
-    }
-}
-
 /// `__uvc_query_v4l2_ctrl`: a control whose limits the camera does not tell is there,
-/// but not for use.
+/// but marked. A request that needs them fails with `errno`.
 fn disabled(mut state: ControlState, errno: i64) -> ControlState {
     state.step = 0;
     state.flags |= V4L2_CTRL_FLAG_DISABLED;
@@ -337,92 +326,58 @@ fn disabled(mut state: ControlState, errno: i64) -> ControlState {
     state
 }
 
+/// `__uvc_queryctrl_boundaries`: what the camera says of the limits of control `id`.
+/// `None` for a power line filter that does not tell its setting.
 async fn query_one<P: UvcControlPipe>(
     camera: &mut Answers<'_, P>,
     id: ControlId,
     uvc_version: u16,
 ) -> Option<ControlState> {
     let kind = id.kind();
-    let mut state = ControlState::integer(id.v4l2_id(), id.name(), 0, 0, 1, 0, 0);
+    let mut state = ControlState::integer(id.v4l2_id(), id.name(), 0, 0, 0, 0, 0);
     state.ctrl_type = kind.v4l2_type();
+    state.menu = id.menu_names();
+    if id == ControlId::PowerLineFrequency {
+        let menu = power_line_menu(camera.pipe, camera.selector, camera.unit, uvc_version);
+        state.menu_mask = menu.await?;
+    }
+    // Which limits UVC gives the control (`uvc_ctrls`).
+    let requests: &[u8] = match kind {
+        ControlKind::Integer if id == ControlId::IrisRelative => &[],
+        ControlKind::Integer => &[GET_DEF, GET_MIN, GET_MAX, GET_RES],
+        ControlKind::Boolean if matches!(id, ControlId::AePriority | ControlId::Privacy) => &[],
+        ControlKind::Menu if id == ControlId::AeMode => &[GET_DEF, GET_RES],
+        ControlKind::Boolean | ControlKind::Menu => &[GET_DEF],
+    };
+    let mut answers = [0; 4];
+    for (answer, request) in answers.iter_mut().zip(requests) {
+        match limit(camera, id, *request).await {
+            Ok(value) => *answer = value,
+            Err(errno) => return Some(disabled(state, errno)),
+        }
+    }
+    let [def, ..] = answers;
+    // A mode with no menu item is as the camera says it.
+    state.default = id.uvc_to_v4l2(def).unwrap_or(def);
     match kind {
-        // UVC gives it neither a range nor a value.
-        ControlKind::Integer if id == ControlId::IrisRelative => state.step = 0,
         ControlKind::Integer => {
-            let mut limits = [0; 3];
-            for (limit_of, request) in limits.iter_mut().zip([GET_DEF, GET_MIN, GET_MAX]) {
-                match limit(camera, id, request).await {
-                    Ok(value) => *limit_of = value,
-                    Err(errno) => return Some(disabled(state, errno)),
-                }
-            }
-            let [def, mut min, max] = limits;
-            if id.is_speed() {
-                min = -max;
-            }
-            if min > max {
-                return None;
-            }
-            // GET_RES (step); a device that cannot answer it gets step 1.
-            let step = camera
-                .value(id, GET_RES)
-                .await
-                .filter(|&s| s > 0)
-                .unwrap_or(1);
-            state.min = min;
+            let [_, min, max, step] = answers;
+            state.min = if id.is_speed() { -max } else { min };
             state.max = max;
             state.step = step;
-            state.default = def;
         }
-        ControlKind::Boolean => {
-            state.max = 1;
-            // Linux `uvc_ctrls[]` gives auto-exposure priority and privacy
-            // no GET_DEF (UVC makes it optional for them) and reports a
-            // default of 0; the other booleans answer it.
-            let def = if matches!(id, ControlId::AePriority | ControlId::Privacy) {
-                0
-            } else {
-                match limit(camera, id, GET_DEF).await {
-                    Ok(def) => def,
-                    Err(_) => {
-                        // It can be set nevertheless (`uvc_ctrl_clamp`).
-                        state.flags |= V4L2_CTRL_FLAG_DISABLED;
-                        return Some(state);
-                    }
-                }
-            };
-            state.default = i32::from(def != 0);
-        }
+        ControlKind::Boolean => (state.max, state.step) = (1, 1),
         ControlKind::Menu => {
-            let mask = if id == ControlId::AeMode {
-                match limit(camera, id, GET_RES).await {
-                    Ok(modes) => ae_mode_menu_mask(modes),
-                    Err(errno) => return Some(disabled(state, errno)),
-                }
+            state.step = 1;
+            if id == ControlId::AeMode {
+                // The auto exposure has all four items, and those that the camera lacks
+                // are gaps.
+                state.menu_mask = ae_mode_menu_mask(answers[1]);
+                state.max = id.menu_names().len() as i32 - 1;
             } else {
-                power_line_menu(camera.pipe, camera.selector, camera.unit, uvc_version).await?
-            };
-            if mask == 0 {
-                return None;
+                state.min = state.menu_mask.trailing_zeros() as i32;
+                state.max = state.menu_mask.ilog2() as i32;
             }
-            // The least and the greatest item that UVC gives the menu. The
-            // auto exposure has all four, and those that the camera lacks are
-            // gaps.
-            let (min, max) = if id == ControlId::AeMode {
-                (0, id.menu_names().len() as i32 - 1)
-            } else {
-                (mask.trailing_zeros() as i32, mask.ilog2() as i32)
-            };
-            let offered =
-                |v: Option<i32>| v.filter(|&v| (min..=max).contains(&v) && mask & (1u64 << v) != 0);
-            let def_raw = camera.value(id, GET_DEF).await?;
-            // An unoffered default falls back to the first offered item.
-            let def = offered(id.uvc_to_v4l2(def_raw)).unwrap_or(mask.trailing_zeros() as i32);
-            state.min = min;
-            state.max = max;
-            state.default = def;
-            state.menu_mask = mask;
-            state.menu = id.menu_names();
         }
     }
     Some(state)
@@ -531,7 +486,7 @@ mod tests {
         let camera = Refusing(Some(7));
         let bits = 1 | 1 << 12;
         let units = [processing(2, bits)];
-        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, &units));
+        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, (0, 0), &units));
         let [control, switch] = controls.as_slice() else {
             return TestResult::Fail("the controls should be listed");
         };
@@ -622,7 +577,7 @@ mod tests {
             ..processing(1, 1 << 11)
         };
         let units = [processing(2, 1 << 9), terminal];
-        let controls = query_controls(&camera, 0x0100, &units);
+        let controls = query_controls(&camera, 0x0100, (0, 0), &units);
         let controls = narf_scheduler::block_on(controls);
         let found: Vec<(Option<Place>, i32, i32, i32)> = controls
             .iter()
@@ -649,6 +604,82 @@ mod tests {
     }
     kernel_test_in!("drivers/usb/uvc", smoke_uvc_fields_of_one_control);
 
+    /// A camera that answers each request for a control with the same value.
+    struct Limits([(u8, u32); 4]);
+
+    impl UvcControlPipe for Limits {
+        async fn get(&self, request: u8, _: u8, _: u8, buf: &mut [u8]) -> Result<usize, i64> {
+            let found = self.0.iter().find(|(asked, _)| *asked == request);
+            let value = found.ok_or(EPIPE)?.1.to_le_bytes();
+            let len = buf.len().min(value.len());
+            buf[..len].copy_from_slice(&value[..len]);
+            Ok(len)
+        }
+
+        async fn set(&self, _: u8, _: u8, _: &[u8]) -> Result<(), i64> {
+            Ok(())
+        }
+
+        async fn refusal(&self) -> Result<u8, i64> {
+            Ok(4)
+        }
+    }
+
+    /// `__uvc_queryctrl_boundaries` and `uvc_ctrl_clamp`: a control has the limits that
+    /// the camera says, whatever they are.
+    fn smoke_uvc_limits_are_as_the_camera_says_them() -> TestResult {
+        let gain = |limits: [(u8, u32); 4]| {
+            let units = [processing(2, 1 << 9)];
+            let camera = Limits(limits);
+            let controls = query_controls(&camera, 0x0100, (0, 0), &units);
+            narf_scheduler::block_on(controls).first().copied()
+        };
+        let inverted = [(GET_DEF, 7), (GET_MIN, 10), (GET_MAX, 5), (GET_RES, 0)];
+        let Some(control) = gain(inverted) else {
+            return TestResult::Fail("a control with an inverted range is listed");
+        };
+        let limits = (control.min, control.max, control.step, control.default);
+        if limits != (10, 5, 0, 7) || control.flags & V4L2_CTRL_FLAG_DISABLED != 0 {
+            return TestResult::Fail("the range should be the camera's");
+        }
+        // The camera does not answer to GET_INFO, so the control can do all.
+        if control.flags & (V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_WRITE_ONLY) != 0 {
+            return TestResult::Fail("without GET_INFO the control has what UVC gives it");
+        }
+        if [3, 5, 7, 12].map(|value| control.validate(value)) != [Ok(10), Ok(5), Ok(5), Ok(5)] {
+            return TestResult::Fail("a value should be held to that range as in Linux");
+        }
+        // The step is one of the limits.
+        let stepless = [(GET_DEF, 7), (GET_MIN, 1), (GET_MAX, 9), (GET_INFO, 3)];
+        let state = gain(stepless);
+        if state.is_none_or(|c| c.errno != ERANGE || c.flags & V4L2_CTRL_FLAG_DISABLED == 0) {
+            return TestResult::Fail("a control whose step is refused should be marked");
+        }
+        // All of the bits count without a sign.
+        let units = [ControlUnit {
+            terminal: true,
+            ..processing(1, 1 << 3)
+        }];
+        let wide = [
+            (GET_DEF, 7),
+            (GET_MIN, 1),
+            (GET_MAX, u32::MAX),
+            (GET_RES, 1),
+        ];
+        let camera = Limits(wide);
+        let controls = query_controls(&camera, 0x0100, (0, 0), &units);
+        let controls = narf_scheduler::block_on(controls);
+        let time = controls.first().map(|c| (c.max, c.validate(500)));
+        if time != Some((-1, Ok(500))) {
+            return TestResult::Fail("the greatest exposure time has no sign");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/uvc",
+        smoke_uvc_limits_are_as_the_camera_says_them
+    );
+
     /// A chain may have several Camera Terminals, whose controls are all there, and a
     /// unit two controls for one V4L2 id.
     fn smoke_uvc_every_unit_has_its_controls() -> TestResult {
@@ -660,7 +691,7 @@ mod tests {
         chain.extend(input(4));
         let units = crate::uvc::control_units(&chain);
         let camera = Camera::new(&[]);
-        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, &units));
+        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, (0, 0), &units));
         let places: Vec<Option<Place>> = controls.iter().map(|c| c.place).collect();
         let expected = [
             (2, WhiteBalanceAuto),
@@ -688,7 +719,8 @@ mod tests {
         for (filters, version, mask, min, max) in cases {
             let camera = Camera::new(filters);
             let units = [processing(2, 1 << 10)];
-            let controls = narf_scheduler::block_on(query_controls(&camera, version, &units));
+            let controls =
+                narf_scheduler::block_on(query_controls(&camera, version, (0, 0), &units));
             let [control] = controls.as_slice() else {
                 return TestResult::Fail("the power line filter must be there");
             };

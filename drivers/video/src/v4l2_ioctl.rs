@@ -619,31 +619,67 @@ impl ControlState {
         self
     }
 
-    /// Validate a value an application sets, as Linux `uvc_ctrl_clamp()`
-    /// does: integers go to the nearest step and booleans to 0 or 1, both
-    /// within the limits; a menu value outside `[min, max]` fails `ERANGE`
-    /// and one whose item the mask leaves out fails `EINVAL`. `Err`
-    /// carries the positive errno.
+    /// `uvc_ctrl_clamp`: the value that the control gets for `value`. An integer goes to
+    /// the nearest step and then into the limits, and a boolean is 0 or 1. An item that
+    /// UVC does not give the menu is `ERANGE`, and one that this camera lacks `EINVAL`.
+    /// `Err` carries the positive errno, which is that of the limits if they are needed
+    /// and the camera does not tell them.
     pub fn validate(&self, value: i32) -> Result<i32, i64> {
-        if self.errno != 0 {
-            return Err(self.errno);
-        }
+        let limits = if self.errno == 0 {
+            Ok(())
+        } else {
+            Err(self.errno)
+        };
         match self.ctrl_type {
             V4L2_CTRL_TYPE_MENU => {
-                if value < self.min || value > self.max {
+                // The camera says which modes of the auto exposure it has.
+                let told = standard_of(self) == Some(ControlId::AeMode);
+                let items = if told { 0b1111 } else { self.menu_mask };
+                let item = value as u32;
+                if value < 0
+                    || items == 0
+                    || !(items.trailing_zeros()..=items.ilog2()).contains(&item)
+                {
                     return Err(ERANGE);
                 }
-                if !(0..64).contains(&value) || self.menu_mask & (1u64 << value) == 0 {
+                if items & (1u64 << item) == 0 {
+                    return Err(EINVAL);
+                }
+                if told {
+                    limits?;
+                }
+                if self.menu_mask & (1u64 << item) == 0 {
                     return Err(EINVAL);
                 }
                 Ok(value)
             }
             V4L2_CTRL_TYPE_BOOLEAN => Ok(value.clamp(0, 1)),
             _ => {
-                let (min, step) = (i64::from(self.min), i64::from(self.step.max(1)));
-                let steps = (i64::from(value.clamp(self.min, self.max)) - min + step / 2) / step;
-                Ok((min + steps * step).min(i64::from(self.max)) as i32)
+                limits?;
+                let signed = standard_of(self).is_none_or(ControlId::is_signed);
+                Ok(self.nearest(signed, value))
             }
+        }
+    }
+
+    /// The nearest step to `value` within the limits. If these are the wrong way round,
+    /// a value goes to one of them as with Linux's `clamp()`.
+    fn nearest(&self, signed: bool, value: i32) -> i32 {
+        let (min, max) = (self.min, self.max);
+        let step = (self.step as u32).max(1);
+        // `DIV_ROUND_CLOSEST` of numbers without a sign.
+        let above = value.wrapping_sub(min) as u32;
+        let steps = above.wrapping_add(step / 2) / step;
+        let value = min.wrapping_add(steps.wrapping_mul(step) as i32);
+        let (over, under) = if signed {
+            (value >= max, value <= min)
+        } else {
+            (value as u32 >= max as u32, value as u32 <= min as u32)
+        };
+        match (over, under) {
+            (true, _) => max,
+            (false, true) => min,
+            _ => value,
         }
     }
 
@@ -3562,7 +3598,7 @@ async fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -
     write_name(dev, &c, b);
     wr_i64(b, 40, i64::from(c.min)); // minimum
     wr_i64(b, 48, i64::from(c.max)); // maximum
-    wr_u64(b, 56, c.step.max(0) as u64); // step
+    wr_i64(b, 56, i64::from(c.step)); // step
     wr_i64(b, 64, i64::from(c.default)); // default_value
     wr_u32(b, 72, c.flags); // flags
     wr_u32(b, 76, 4); // elem_size

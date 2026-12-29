@@ -1125,8 +1125,7 @@ pub fn find_video_streaming_interface(cfg: &[u8]) -> Option<u8> {
 // each advertised control's range from the hardware
 // (GET_MIN/GET_MAX/GET_RES/GET_DEF/GET_CUR) so the V4L2 surface
 // reports device values, never an invented table. A control whose
-// range the camera does not tell is listed as disabled, and one whose
-// device-reported range is inverted is skipped.
+// range the camera does not tell is listed as disabled.
 
 /// The units with controls of the standard in the class-specific descriptors
 /// `vc_cs_blob` of a VideoControl interface, in their order there. The blob is that of
@@ -1245,12 +1244,14 @@ fn transfer_errno(error: crate::xhci::XhciError) -> i64 {
 }
 
 /// The V4L2 controls of the units in `vc_cs_blob`, the descriptors of one chain, with
-/// what the camera says of each ([`crate::uvc_ctrl::query_controls`]).
+/// what the camera with the ids `ids` says of each
+/// ([`crate::uvc_ctrl::query_controls`]).
 pub async fn query_uvc_controls<T: UvcTransport>(
     transport: &T,
     slot_id: u8,
     vc_iface: u8,
     uvc_version: u16,
+    ids: (u16, u16),
     vc_cs_blob: &[u8],
 ) -> Vec<ControlState> {
     let pipe = UvcPipe {
@@ -1259,7 +1260,7 @@ pub async fn query_uvc_controls<T: UvcTransport>(
         interface: vc_iface,
     };
     let units = control_units(vc_cs_blob);
-    crate::uvc_ctrl::query_controls(&pipe, uvc_version, &units).await
+    crate::uvc_ctrl::query_controls(&pipe, uvc_version, ids, &units).await
 }
 
 /// What is known of the camera, by its device descriptor, whether it is a
@@ -1434,10 +1435,9 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
                 .any(|(chain, _)| chain[..] == stream.chain[..]);
             if !known {
                 let (transport, slot) = (self.transport, self.slot_id);
+                let (ids, chain) = (self.ids, &stream.chain);
                 let controls =
-                    query_uvc_controls(transport, slot, vc_iface, uvc_version, &stream.chain);
-                let mut controls = controls.await;
-                crate::uvc_ctrl::correct_flags(self.ids, &mut controls);
+                    query_uvc_controls(transport, slot, vc_iface, uvc_version, ids, chain).await;
                 chains.push((&stream.chain, controls));
             }
         }

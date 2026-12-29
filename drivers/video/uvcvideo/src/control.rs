@@ -272,7 +272,7 @@ impl Field {
                     .iter()
                     .rev()
                     .fold(0u32, |v, b| (v << 8) | u32::from(*b));
-                Some(i32::try_from(value).unwrap_or(i32::MAX))
+                Some(value as i32)
             }
             Codec::Signed(len) => {
                 let bytes = data.get(..usize::from(len))?;
@@ -624,10 +624,39 @@ impl ControlId {
         self.field().size
     }
 
-    /// Whether the camera tells what the control is (`UVC_CTRL_FLAG_GET_CUR`).
+    /// Whether the camera tells what the control is (`UVC_CTRL_FLAG_GET_CUR`), if it does
+    /// not answer to GET_INFO.
     /// What moves relative to where it is has no value.
     pub fn has_value(self) -> bool {
         !matches!(self, ControlId::IrisRelative | ControlId::ZoomContinuous)
+    }
+
+    /// Whether the camera changes the control by itself, if it does not answer to
+    /// GET_INFO (`UVC_CTRL_FLAG_AUTO_UPDATE` in `uvc_ctrls`).
+    pub fn changes_by_itself(self) -> bool {
+        matches!(
+            self,
+            ControlId::Hue
+                | ControlId::WhiteBalanceTemperature
+                | ControlId::BlueBalance
+                | ControlId::RedBalance
+                | ControlId::ExposureTimeAbsolute
+                | ControlId::Focus
+                | ControlId::IrisAbsolute
+                | ControlId::IrisRelative
+                | ControlId::Zoom
+                | ControlId::ZoomContinuous
+                | ControlId::PanAbsolute
+                | ControlId::TiltAbsolute
+                | ControlId::PanSpeed
+                | ControlId::TiltSpeed
+                | ControlId::Privacy
+        )
+    }
+
+    /// Whether the value has a sign (`uvc_control_mapping::data_type`).
+    pub fn is_signed(self) -> bool {
+        !matches!(self.field().codec, Codec::Unsigned(_))
     }
 
     /// Whether a camera that forgets its controls has this one set again

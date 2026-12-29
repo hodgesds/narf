@@ -144,9 +144,14 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
     for unit in units.units() {
         let fields = FIELDS.iter().filter(|field| field.guid == unit.guid);
         for field in fields.filter(|field| unit.has(field.index + 1)) {
-            let said = units.query(unit::GET_INFO, unit.id, field.selector, vec![0; 1]);
-            let said = said.await.ok().and_then(|info| info.first().copied());
-            let known = known_info(ids, unit.id, field.selector);
+            // What the camera says wrongly is known.
+            let info = match known_info(ids, unit.id, field.selector) {
+                Some(info) => Some(info),
+                None => {
+                    let said = units.query(unit::GET_INFO, unit.id, field.selector, vec![0; 1]);
+                    said.await.ok().and_then(|info| info.first().copied())
+                }
+            };
             let mut mapping = Mapping {
                 id: field.id,
                 name: names::control(field.id).unwrap_or_default().into(),
@@ -155,7 +160,7 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
                 unit: unit.id,
                 selector: field.selector,
                 len: field.len,
-                info: known.or(said).unwrap_or(field.info),
+                info: info.unwrap_or(field.info),
                 offset: field.offset,
                 bits: field.bits,
                 menu: if field.id == COLORFX {

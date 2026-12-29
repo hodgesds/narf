@@ -177,19 +177,7 @@ impl Mapping {
                 if let Some(errno) = self.broken {
                     return Err(errno);
                 }
-                let (min, max) = (limits.min, limits.max);
-                let step = (limits.step as u32).max(1);
-                let above = value.wrapping_sub(min) as u32;
-                let steps = above.wrapping_add(step / 2) / step;
-                let value = min.wrapping_add(steps.wrapping_mul(step) as i32);
-                // The greatest one wins, where a camera has them the wrong way.
-                Ok(if self.data_type == DATA_SIGNED {
-                    let value = value.max(min);
-                    value.min(max)
-                } else {
-                    let value = (value as u32).max(min as u32);
-                    value.min(max as u32) as i32
-                })
+                Ok(limits.nearest(self.data_type == DATA_SIGNED, value))
             }
             V4L2_CTRL_TYPE_BOOLEAN => Ok(value.clamp(0, 1)),
             V4L2_CTRL_TYPE_MENU => {
@@ -252,6 +240,7 @@ impl Mapping {
             }
             Err(errno) => {
                 self.broken = Some(errno);
+                (state.min, state.max, state.step) = (0, 0, 0);
                 state.flags |= V4L2_CTRL_FLAG_DISABLED;
             }
         }

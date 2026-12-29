@@ -1364,7 +1364,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
 - An integer control, or the exposure mode, whose limits the camera does not tell is
   listed with `V4L2_CTRL_FLAG_DISABLED`, and a request that needs them fails with the
   errno that the camera's refusal gives (`__uvc_query_v4l2_ctrl`, `uvc_ctrl_clamp`).
-  So is a switch whose default it does not tell, which can be set nevertheless.
+  So is a switch or a power line filter whose default it does not tell, which can be set
+  nevertheless. The step is one of the limits. They are listed as the camera says them,
+  a least value above the greatest too, and a value is held to them with the arithmetic
+  of `uvc_ctrl_clamp` (`ControlState::validate`).
 - Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
   request for several is checked whole before the camera is asked for
   anything and reports `error_idx`, and a control that an automatic one has
