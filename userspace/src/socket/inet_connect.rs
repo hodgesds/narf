@@ -188,6 +188,7 @@ impl SocketFile {
             local_addr,
             ..self.tcp_connect_options(bound)
         };
+        self.forget_error();
         // This sends the SYN and returns; the handshake is waited for (or not)
         // by the caller.
         match tcp_stack::connect_start_in(ns, ip.to_be_bytes(), port, options) {
@@ -256,6 +257,7 @@ impl SocketFile {
             route_by,
             ..self.tcp_connect_options(bound)
         };
+        self.forget_error();
         match tcp_stack::connect6_start_in(ns, ip, port, options) {
             Ok(tcb_id) => self.inet_connect_begun(tcb_id, self.wired_to(tcb_id, to)),
             Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
@@ -287,6 +289,7 @@ impl SocketFile {
     /// The answer to a connect to `to`, an address of this host, where nothing
     /// listens: a reset, if the netfilter hooks let it.
     fn tcp_refused(self: &Arc<Self>, to: SocketAddr) -> SocketOpResult {
+        self.forget_error();
         if tcp_stack::loopback_is_hooked(self.net_ns_id(), to.ip()) {
             let (from, claimed) = match self.tcp_loopback_source(to) {
                 Ok(source) => source,
@@ -329,6 +332,7 @@ impl SocketFile {
                 hook(listener);
             }
         }
+        self.forget_error();
         // The accepted child is the mirror image of the four-tuple of this end.
         let give_back = || {
             if claimed {

@@ -3663,6 +3663,30 @@ pub fn has_peer_name(id: u32) -> bool {
     })
 }
 
+/// Whether an abort in `state` sends a reset (`tcp_need_reset`), which with something
+/// `unsent` it does in two states more (`tcp_disconnect`).
+fn needs_reset(state: TcpState, unsent: bool) -> bool {
+    match state {
+        TcpState::Established
+        | TcpState::CloseWait
+        | TcpState::FinWait1
+        | TcpState::FinWait2
+        | TcpState::SynReceived => true,
+        TcpState::Closing | TcpState::LastAck => unsent,
+        _ => false,
+    }
+}
+
+/// `tcp_disconnect`: whether a socket that lets go of the connection `id` has an
+/// ECONNRESET then. It resets the connection, or gives up opening it.
+pub fn disconnect_is_an_error(id: u32) -> bool {
+    lookup_tcb(id).is_some_and(|arc| {
+        let t = arc.lock();
+        let unsent = t.send_buf.unsent_len() != 0;
+        t.state == TcpState::SynSent || needs_reset(t.state, unsent)
+    })
+}
+
 /// `tcp_poll`'s EPOLLERR / EPOLLHUP inputs: `(sk_err pending, TCP_CLOSE)`.
 /// A connection that is gone is TCP_CLOSE; its error is the tombstone's.
 pub fn poll_err_hup(id: u32) -> (bool, bool) {
@@ -4699,15 +4723,7 @@ pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
         let quiet = matches!(t.state, TcpState::Listen | TcpState::SynSent) || t.is_over();
         let unread = !quiet && t.recv_buf.has_data();
         let unsent = t.send_buf.unsent_len() != 0 || (t.fin_sent && seq_leq(t.snd_nxt, t.fin_seq));
-        let need_reset = match t.state {
-            TcpState::Established
-            | TcpState::CloseWait
-            | TcpState::FinWait1
-            | TcpState::FinWait2
-            | TcpState::SynReceived => true,
-            TcpState::Closing | TcpState::LastAck => unsent,
-            _ => false,
-        };
+        let need_reset = needs_reset(t.state, unsent);
         if unread {
             mib::count(&t, Mib::AbortOnClose, 1);
         } else if zero_linger && !t.is_over() && t.state != TcpState::Listen {

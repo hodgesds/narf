@@ -6806,6 +6806,10 @@ impl SocketFile {
         if self.kind == SOCK_DGRAM && shutdown & (SHUTDOWN_MASK as u8) == (SHUTDOWN_MASK as u8) {
             bits |= narf_filesystem::POLL_HUP;
         }
+        // Of a connection that was let go (`tcp_disconnect`).
+        if self.kind == SOCK_STREAM && self.pending_error.lock().is_some() {
+            bits |= narf_filesystem::POLL_ERR;
+        }
         bits
     }
 
@@ -13284,6 +13288,10 @@ impl SocketFile {
         match &*state {
             SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
+                // `tcp_need_reset`.
+                if !(tx.psock.fin() && rx.psock.fin()) {
+                    self.set_pending_error(SockError::Stack(errno::ECONNRESET as i32));
+                }
                 RingBuf::reset_peer(rx, tx);
                 tx.close();
                 rx.close();
@@ -13298,6 +13306,9 @@ impl SocketFile {
                 let id = *tcb_id;
                 *state = self.tcp_closed_state();
                 drop(state);
+                if narf_net::tcp::core::disconnect_is_an_error(id) {
+                    self.set_pending_error(SockError::Stack(errno::ECONNRESET as i32));
+                }
                 // `connect(AF_UNSPEC)` is `tcp_disconnect`: an abort (RST).
                 let _ = narf_net::tcp_stack::close_linger(id, true);
                 crate::handlers::clear_tcb_owner(id);
@@ -14579,7 +14590,8 @@ impl SocketFile {
             _ if self.kind == SOCK_STREAM
                 && (self.domain == AF_INET || self.domain == AF_INET6) =>
             {
-                return Err(SockError::Pipe);
+                // `sk_stream_wait_connect`: `sk_err` first.
+                return Err(self.take_pending_error().unwrap_or(SockError::Pipe));
             }
             _ => return Err(SockError::NotConnected),
         };
@@ -14742,7 +14754,8 @@ impl SocketFile {
                 return Err(if self.domain == AF_UNIX {
                     SockError::InvalidArg
                 } else {
-                    SockError::NotConnected
+                    // `tcp_recvmsg_locked`: `sk_err` first.
+                    self.take_pending_error().unwrap_or(SockError::NotConnected)
                 });
             }
         };

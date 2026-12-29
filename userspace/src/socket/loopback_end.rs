@@ -42,6 +42,11 @@ impl SocketFile {
         Some(len)
     }
 
+    /// `tcp_connect`: what the connection before this one ended with counts no more.
+    pub(super) fn forget_error(&self) {
+        let _ = self.take_pending_error();
+    }
+
     /// The other end has answered with a reset (`tcp_done`).
     pub(super) fn loopback_was_reset(&self) {
         if let Some((rx, tx)) = self.loopback_rings() {

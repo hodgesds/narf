@@ -321,3 +321,54 @@ kernel_test_in!(
     "syscall_abi/tcp-reset",
     smoke_abi_tcp_full_queue_within_the_host_is_counted
 );
+
+/// `tcp_disconnect`: a socket that lets go of its connection has an ECONNRESET itself,
+/// which the first call takes, or the next connect. One without a connection, or whose
+/// connection was over, has none.
+fn smoke_abi_tcp_disconnect_is_an_error_of_its_own() -> TestResult {
+    const PORT: u16 = 46_430;
+    const ENOTCONN: i64 = -107;
+    let unspec = [0u8; 16];
+    with_setup(|| {
+        for at in LOOPS {
+            let listener = listening(at, PORT)?;
+            let client = socket_for(at, SOCK_STREAM)?;
+            let mut conns = Vec::new();
+            let mut let_go = || -> Result<(), &'static str> {
+                if connect_at(client, at, PORT) != Some(0) || pending(client)? != 0 {
+                    return Err("connect failed, or kept the error of before");
+                }
+                conns.push(accept(listener)?.0);
+                match connect_to(client, &unspec) {
+                    Some(0) if events(client)? & POLLERR != 0 => Ok(()),
+                    _ => Err("connect to AF_UNSPEC left no error"),
+                }
+            };
+            let_go()?;
+            if (pending(client)?, pending(client)?) != (104, 0) {
+                return Err("SO_ERROR does not take the error of a disconnect");
+            }
+            let_go()?;
+            if (recv(client), recv(client)) != (Some(ECONNRESET), Some(ENOTCONN)) {
+                return Err("a receive does not take the error of a disconnect");
+            }
+            let_go()?;
+            if (send(client, b"x"), send(client, b"x")) != (Some(ECONNRESET), Some(EPIPE)) {
+                return Err("a send does not take the error of a disconnect");
+            }
+            let_go()?;
+            let_go()?;
+            let _ = pending(client)?;
+            if connect_to(client, &unspec) != Some(0) || pending(client)? != 0 {
+                return Err("a disconnect without a connection is an error");
+            }
+            sockopt_close(&[client, listener]);
+            sockopt_close(&conns);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tcp-reset",
+    smoke_abi_tcp_disconnect_is_an_error_of_its_own
+);

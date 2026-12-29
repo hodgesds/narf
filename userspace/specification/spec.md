@@ -5087,7 +5087,9 @@ hosts and those of this one together (`narf_net::tcp::backlog`). A blocking
 socket, it is `ETIMEDOUT`. The listener counts `ListenOverflows` and `ListenDrops`.
 The first send to an end that has closed the connection succeeds and brings a reset,
 which is `EPIPE` (`socket/loopback_end.rs`). Once both ends have sent a FIN, or one a
-reset, `getpeername` is `ENOTCONN`.
+reset, `getpeername` is `ENOTCONN`. A socket that lets go of its connection with
+connect(2) to AF_UNSPEC has an `ECONNRESET` itself (`tcp_disconnect`), until a call takes
+it or the next connect.
 With `TCP_DEFER_ACCEPT` the listener's end of such a connection is half-open at
 first (`socket/accept_queue.rs`), as with one from elsewhere (`narf_net::tcp::defer`):
 the client is connected, and `accept` returns the connection when data or a FIN has
