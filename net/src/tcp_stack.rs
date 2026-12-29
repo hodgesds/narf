@@ -34,6 +34,7 @@ use narf_lib::sync::SharedRegistryLock;
 use crate::arp_cache;
 use crate::arp_rules;
 use crate::iface;
+use crate::ip_srr::SourceRoute;
 use crate::pkt::{
     self, parse_arp, parse_ipv4, ARP_OP_REPLY, ARP_OP_REQUEST, ETHERTYPE_ARP, ETHERTYPE_IPV4,
     ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
@@ -1038,6 +1039,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     let (to_ns, to_dev) = l3s
         .as_ref()
         .map_or((net_ns_id, iface_in), |(ns, name)| (*ns, &**name));
+    let mut sent_to = None;
     {
         use crate::ip_local::{handle_martian, martian, Martian};
         let decided = ctx.packet();
@@ -1055,24 +1057,53 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                 handle_martian(Martian::Source, iface_in, eth, src, dst);
                 return;
             }
+            let mut source_route = SourceRoute::Nothing;
+            // `ip_rcv_options`.
+            if decided[0] & 0x0f > 5 {
+                let arrival = crate::ip_srr::Arrival {
+                    net_ns_id: to_ns,
+                    dev: to_dev,
+                    for_us: eth.dst[0] & 1 == 0,
+                    mark: ctx.mark,
+                    about: ctx.ct.as_ref(),
+                };
+                let Some((way, now)) = crate::ip_srr::receive(&arrival, decided) else {
+                    return;
+                };
+                source_route = way;
+                sent_to = Some(now).filter(|now| *now != dst);
+            }
             if !crate::ip_input_rules::takes(to_ns, to_dev, eth.dst, decided) {
                 return;
             }
-            if !crate::ip_local::deliver_locally_in(to_ns, ip.dst_ip)
-                && !is_dhcp_client_datagram(decided)
-            {
-                crate::ip_forward::try_forward_from(
-                    to_ns,
-                    to_dev,
-                    decided,
-                    ctx.mark,
-                    csum.rx_queue,
-                    ctx.frag_max_size,
-                    ctx.ct.clone(),
-                );
+            let to_all = crate::ip_input_rules::passes_on_to_all(to_ns, to_dev, dst);
+            if to_all && eth.dst[0] & 1 != 0 {
+                return; // `ip_forward`: not PACKET_HOST.
+            }
+            let for_us =
+                crate::ip_local::deliver_locally_in(to_ns, dst) || is_dhcp_client_datagram(decided);
+            if to_all || !for_us || matches!(source_route, SourceRoute::Onward { .. }) {
+                let passing = crate::ip_forward::Passing {
+                    mark: ctx.mark,
+                    rx_queue: csum.rx_queue,
+                    frag_max_size: ctx.frag_max_size,
+                    ct: ctx.ct.clone(),
+                    source_route,
+                    to_all,
+                };
+                crate::ip_forward::try_forward_from(to_ns, to_dev, decided, passing);
                 return;
             }
         }
+    }
+    if let Some(dst) = sent_to {
+        // The packet has been at every address of its source route that is of this host.
+        let packet = ctx.packet_mut();
+        packet[16..20].copy_from_slice(&dst);
+        let header = usize::from(packet[0] & 0x0f) * 4;
+        packet[10..12].fill(0);
+        let sum = pkt::ip_checksum(&packet[..header]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
     }
 
     // ── ip_local_deliver: reassembly ──
@@ -1143,7 +1174,7 @@ pub static RP_FILTER_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::
 /// back must exist. Loopback and the unspecified source (DHCP, which
 /// `ip_route_input_slow` sends to `brd_input` unvalidated) are not checked. The
 /// packet's `mark` counts where `src_valid_mark` says so (`IN_DEV_SRC_VMARK`).
-fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mark: u32) -> bool {
+pub(crate) fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mark: u32) -> bool {
     if iface_in.is_empty() || iface_in == "lo" || packet[12..16] == [0; 4] {
         return true;
     }
@@ -1508,7 +1539,7 @@ pub(crate) fn nf_tx_filter_ct_in(
     // IPsec output: a packet an outbound policy covers leaves transformed.
     if v == crate::netfilter::Verdict::Accept && crate::xfrm::active() {
         let mtu = iface::lookup_in(net_ns_id, iface_out).map_or(0, |d| d.mtu);
-        if crate::xfrm::output::local_out(net_ns_id, ipv4_packet, mtu)
+        if crate::xfrm::output::local_out4(net_ns_id, iface_out, ipv4_packet, mtu)
             == crate::xfrm::output::Out::Consumed
         {
             return crate::netfilter::Verdict::Stolen;

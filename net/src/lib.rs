@@ -153,6 +153,9 @@ pub mod ip_fragment;
 mod ip_input_rules;
 pub mod ip_local;
 pub mod ip_output;
+mod ip_srr;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ip_ways_tests;
 pub mod ipv4;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv4_conf_tests;

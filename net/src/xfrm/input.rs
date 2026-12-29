@@ -181,7 +181,22 @@ pub(crate) fn local_deliver4(
         }
         _ => {}
     }
+    // `IPSKB_NOPOLICY`: only the policy of the socket counts.
+    let of_its_socket = || {
+        let fl = flow4(pkt)?;
+        super::sock::sock_policy(net_ns_id, XFRM_POLICY_IN, &fl, decode_if_id(iface_in))
+    };
+    if disables_policy4(net_ns_id, iface_in) && of_its_socket().is_none() {
+        return false;
+    }
     !policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET, iface_in)
+}
+
+/// `net.ipv4.conf.{all,<dev>}.disable_policy`: packets that `iface` gets meet no policy.
+/// `lo` has it from the start.
+fn disables_policy4(net_ns_id: u64, iface: &str) -> bool {
+    use narf_lib::sysctl::ipv4_conf::{either_in, Key};
+    either_in(net_ns_id, iface, Key::NoPolicy)
 }
 
 /// The IPv6 hook in `dispatch_l4`: `Some(true)` when consumed, `None` to
@@ -818,13 +833,14 @@ pub(crate) fn has_sec_path() -> bool {
 }
 
 /// The forwarding check (`xfrm4_route_forward`'s `__xfrm_policy_check(…,
-/// XFRM_POLICY_FWD, …)`) for an IPv4 packet received on `iface_in`:
-/// `false` to drop.
+/// XFRM_POLICY_FWD, …)`) for an IPv4 packet received on `iface_in`, unless
+/// `disable_policy` is set: `false` to drop.
 pub(crate) fn forward_check4(net_ns_id: u64, iface_in: &str, pkt: &[u8]) -> bool {
     let Some(n) = super::net_if_exists(net_ns_id) else {
         return true;
     };
-    policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET, iface_in)
+    disables_policy4(net_ns_id, iface_in)
+        || policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET, iface_in)
 }
 
 /// The same of `ip6_forward` for an IPv6 packet, unless `disable_policy` is set for all

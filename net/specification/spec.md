@@ -2569,10 +2569,17 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
-After the source of an IPv4 packet is checked, `ip_input_rules::takes` drops one with a
-source route option unless `accept_source_route` is set in `net.ipv4.conf.all` and for
-the device (the option is not followed), and with `drop_unicast_in_l2_multicast` one
-that came for a single host in a frame for many. A better first hop is told
+After the source of an IPv4 packet is checked, `ip_srr` reads its options: a wrong length
+or a wrong source route is answered with a Parameter Problem, and a source route is taken
+only if `accept_source_route` is set in `net.ipv4.conf.all` and for the device. It is
+followed as by `ip_options_rcv_srr`: from one address of this host to the next, and on to
+the first that is of another, where forwarding is on, with the address of this host in its
+place. A strict one takes no gateway (Source Route Failed) and does not pass through a host
+that it does not name. `ip_input_rules::takes` drops with `drop_unicast_in_l2_multicast` a
+packet that came for a single host in a frame for many. With `bc_forwarding` for all and
+the device a packet to all hosts of a subnet of this host goes to that subnet. Packets that
+come in by a device with `disable_policy`, and those that leave by one with `disable_xfrm`,
+meet no IPsec policy but that of their socket; `lo` has both set. A better first hop is told
 (`ip_forward::maybe_send_redirect`) to a sender that no gateway leads to; without
 `shared_media` only if it is in a subnet of the device with that hop.
 A Redirect that comes in (`route::redirect`, `__ip_do_redirect`) changes the first hop of

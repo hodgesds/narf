@@ -114,6 +114,44 @@ pub(crate) fn local_out(net_ns_id: u64, pkt: &[u8], mtu: u32) -> Out {
     }
 }
 
+/// `DST_NOXFRM`: what becomes of an IPv4 packet that leaves by `iface_out` if that has
+/// `disable_xfrm`, as `lo` has from the start: no policy is looked for, and what counts is
+/// whether the namespace lets out what has none. `None` where policies are looked for.
+fn exempt(net_ns_id: u64, iface_out: &str) -> Option<Out> {
+    use narf_lib::sysctl::ipv4_conf::{either_in, Key};
+    if !either_in(net_ns_id, iface_out, Key::NoXfrm) {
+        return None;
+    }
+    let blocked = iface_out != "lo"
+        && super::net_if_exists(net_ns_id)
+            .is_some_and(|n| n.spd.lock().default_for(XFRM_POLICY_OUT) == XFRM_USERPOLICY_BLOCK);
+    Some(if blocked { Out::Consumed } else { Out::Pass })
+}
+
+/// [`local_out`] for an IPv4 packet that leaves by `iface_out`. The policy of its socket
+/// comes first.
+pub(crate) fn local_out4(net_ns_id: u64, iface_out: &str, pkt: &[u8], mtu: u32) -> Out {
+    if !in_guard() {
+        if let Some(out) = exempt(net_ns_id, iface_out) {
+            let fl = flow_of(pkt);
+            let own =
+                fl.and_then(|fl| super::sock::sock_policy(net_ns_id, XFRM_POLICY_OUT, &fl, 0));
+            if own.is_none() {
+                return out;
+            }
+        }
+    }
+    local_out(net_ns_id, pkt, mtu)
+}
+
+/// [`forward`] for an IPv4 packet that leaves by `iface_out`.
+pub(crate) fn forward4(net_ns_id: u64, iface_out: &str, pkt: &[u8]) -> Out {
+    match exempt(net_ns_id, iface_out) {
+        Some(out) if !in_guard() => out,
+        _ => forward(net_ns_id, pkt),
+    }
+}
+
 /// The forwarding hook (`xfrm_lookup` on a forwarded packet's route,
 /// after the FORWARD hook): the FWD policy check is [`super::input`]'s.
 pub(crate) fn forward(net_ns_id: u64, pkt: &[u8]) -> Out {

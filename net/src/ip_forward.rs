@@ -53,6 +53,7 @@ use narf_scheduler::narf_time;
 
 use crate::iface;
 use crate::ifaddr;
+use crate::ip_srr::SourceRoute;
 use crate::ipv4::Ipv4Addr;
 use crate::netfilter::conntrack::CtRef;
 use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IP_PROTO_ICMP};
@@ -61,6 +62,9 @@ use crate::pkt_icmp_extra::{
     DUR_NET_UNREACHABLE, ICMP_DEST_UNREACHABLE, TE_TTL_EXCEEDED_IN_TRANSIT,
 };
 use crate::route;
+
+/// `ICMP_SR_FAILED`.
+const DUR_SOURCE_ROUTE_FAILED: u8 = 5;
 
 /// IPv4 fragment-control bits, in the flags/offset word at byte 6.
 const IP_DF: u16 = 0x4000;
@@ -79,7 +83,23 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward_from(net_ns_id, iface_in, packet, 0, None, 0, None)
+    try_forward_from(net_ns_id, iface_in, packet, Passing::default())
+}
+
+/// What is known of a packet that is to be passed on.
+#[derive(Debug, Default)]
+pub(crate) struct Passing {
+    /// `skb->mark`, which the rules may ask for.
+    pub(crate) mark: u32,
+    pub(crate) rx_queue: Option<u16>,
+    /// The length of the largest fragment of a datagram that was reassembled here, for any
+    /// other 0.
+    pub(crate) frag_max_size: usize,
+    /// The flow that PRE_ROUTING found the packet to be of.
+    pub(crate) ct: Option<CtRef>,
+    pub(crate) source_route: SourceRoute,
+    /// For all hosts of a subnet of this host (`bc_forwarding`).
+    pub(crate) to_all: bool,
 }
 
 /// [`try_forward`] for a packet whose RX queue the driver recorded
@@ -87,23 +107,26 @@ pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
 /// queue follows it (`netdev_pick_tx` → `skb_tx_hash` →
 /// `skb_get_rx_queue`). Its `skb->priority` is the TOS's
 /// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
-/// `ip_forward_update_priority` default). `mark` is the packet's (`skb->mark`),
-/// which the rules may ask for. A datagram that was reassembled
-/// here has the length of its largest fragment as `frag_max_size`, any other
-/// 0. `ct` is the flow that PRE_ROUTING found the packet to be of.
+/// `ip_forward_update_priority` default).
 pub(crate) fn try_forward_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
-    mark: u32,
-    rx_queue: Option<u16>,
-    frag_max_size: usize,
-    ct: Option<CtRef>,
+    passing: Passing,
 ) -> bool {
+    let Passing {
+        mark,
+        rx_queue,
+        frag_max_size,
+        ct,
+        source_route,
+        to_all,
+    } = passing;
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
     // the global knob. `net.ipv4.ip_forward` reaches this only by having
     // been propagated into every interface when it was written.
-    if !sysctl::device_forwarding(iface_in) {
+    // A broadcast has asked `bc_forwarding` instead.
+    if !to_all && !sysctl::device_forwarding(iface_in) {
         return false;
     }
     if packet.len() < MIN_HDR {
@@ -165,7 +188,10 @@ pub(crate) fn try_forward_from(
     }
 
     // ── Route ──
-    let flow = route::Flow4::received(net_ns_id, iface_in, packet, mark);
+    let mut flow = route::Flow4::received(net_ns_id, iface_in, packet, mark);
+    if let SourceRoute::Onward { to, .. } = source_route {
+        flow.dst = Ipv4Addr(to);
+    }
     let route = match route::route_output(&flow) {
         Ok(route) => route,
         Err(why) => {
@@ -182,6 +208,15 @@ pub(crate) fn try_forward_from(
     };
     if !egress.link_up {
         return false;
+    }
+
+    // Strict routing permits no gateway.
+    if matches!(source_route, SourceRoute::Onward { strict: true, .. }) && route.gateway.is_some() {
+        if icmp_ok {
+            let error = build_error(ICMP_DEST_UNREACHABLE, DUR_SOURCE_ROUTE_FAILED, 0, packet);
+            send_icmp_error(&tell, error);
+        }
+        return true;
     }
 
     // Too big for the egress link. With DF set the packet must not be split,
@@ -224,7 +259,8 @@ pub(crate) fn try_forward_from(
     // the wrong first hop. Tell it — after the decrement and before the
     // FORWARD hook, where `ip_forward()` does it — and forward the packet
     // anyway, as Linux does.
-    if icmp_ok {
+    // Not to a sender that has chosen the way itself.
+    if icmp_ok && source_route == SourceRoute::Nothing && !to_all {
         maybe_send_redirect(&tell, &egress, route.nexthop, &owned);
     }
 
@@ -242,6 +278,9 @@ pub(crate) fn try_forward_from(
         }
         ctx.ct
     };
+    if owned.len() >= ihl {
+        crate::ip_srr::go_on(&mut owned, source_route, route.src.0);
+    }
     {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::PostRouting,
@@ -276,8 +315,14 @@ pub(crate) fn try_forward_from(
     // IPsec: a forwarded packet an outbound policy covers leaves
     // transformed (`xfrm_lookup` on the forward route).
     if crate::xfrm::active()
-        && crate::xfrm::output::forward(net_ns_id, &owned) == crate::xfrm::output::Out::Consumed
+        && crate::xfrm::output::forward4(net_ns_id, &egress.name, &owned)
+            == crate::xfrm::output::Out::Consumed
     {
+        return true;
+    }
+    if to_all {
+        // `arp_constructor`: RTN_BROADCAST.
+        send_ipv4(net_ns_id, &egress, [0xff; 6], &owned, info, frag_max_size);
         return true;
     }
 

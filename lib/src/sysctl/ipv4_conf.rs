@@ -288,6 +288,13 @@ pub fn either(iface: &str, key: Key) -> bool {
     all != 0 || own != 0
 }
 
+/// [`either`] for a device of namespace `net_ns_id`, which may be its own `lo`.
+pub fn either_in(net_ns_id: u64, iface: &str, key: Key) -> bool {
+    let state = STATE.lock();
+    let own = state.device(net_ns_id, iface).values[key.at()];
+    own != 0 || state.all(net_ns_id, key.at()) != 0
+}
+
 /// `IN_DEV_ANDCONF`: `key` is on for all devices and for `iface`.
 pub fn everywhere(iface: &str, key: Key) -> bool {
     let (all, own) = both(iface, key);

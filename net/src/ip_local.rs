@@ -145,6 +145,21 @@ pub(crate) fn handle_martian(
     );
 }
 
+/// `ip_rcv_options`: with `log_martians`, log that `dev` takes no packet from `src` to `dst`
+/// that has a source route.
+pub(crate) fn source_route_refused(dev: &str, src: [u8; 4], dst: [u8; 4]) {
+    use core::fmt::Write as _;
+    use core::net::Ipv4Addr;
+    if !narf_lib::sysctl::ipv4::log_martians(dev) || !net_ratelimit() {
+        return;
+    }
+    let (src, dst) = (Ipv4Addr::from(src), Ipv4Addr::from(dst));
+    let _ = writeln!(
+        narf_console::PriorityWriter::<6>,
+        "IPv4: source route option {src} -> {dst}"
+    );
+}
+
 /// `__ip_do_redirect`: with `log_martians`, log that a Redirect about a packet from `src` to
 /// `dst` is not taken.
 pub(crate) fn redirect_ignored(
