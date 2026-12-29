@@ -653,7 +653,10 @@ fn set_mode(index: u16, from: MgmtSocket, opcode: u16, params: &[u8], bit: u32) 
         } else {
             apply_single_setting(index, bit, on)
         };
-        if result.is_ok() && clear_advertising {
+        // A set may be on the air after a SET_ADVERTISING that was only
+        // recorded.
+        let has_sets = bit == SETTING_LE && !on && adv_sets::used(index);
+        if result.is_ok() && (clear_advertising || has_sets) {
             result = advertise::end(index);
         }
         // Connectable changes the advertising type of mode 0x01, and
