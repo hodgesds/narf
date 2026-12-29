@@ -880,7 +880,7 @@ These are the modern systemd API-filesystem mount probes.
 
 Linux `munmap(addr, len)` rejects an unaligned address or zero length and
 rounds a non-page-multiple length upward. An end inside a huge page of a hugetlb
-mapping is `EINVAL` (`hugetlb_vm_op_split`). It removes only the overlapping
+mapping is `EINVAL` (`hugetlb_vm_op_split`), for `MAP_FIXED` as well. It removes only the overlapping
 range, splitting VMAs as needed so a surviving prefix or suffix retains its
 backing, permissions, and file-mapping lifetime reference. This does not alter
 the v1 native `OpCode::Munmap` contract: that base-only ring operation still
