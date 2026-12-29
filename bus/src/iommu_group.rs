@@ -378,9 +378,10 @@ fn insert(list: &mut Vec<(u64, u64, ResvType)>, start: u64, end: u64, ty: ResvTy
 }
 
 /// `iommu_group_show_resv_regions`: `"0x%016llx 0x%016llx %s\n"` per
-/// region of the group's members — the backend's identity (unity / RMRR)
-/// ranges as "direct", the x86 interrupt window as "msi", and on AMD-Vi
-/// the HyperTransport window as "reserved".
+/// region of the group's members — the backend's identity (unity / RMRR / RMR)
+/// ranges as "direct", the page of the interrupt doorbell as "msi", what a virtio IOMMU says of its endpoints as "msi" or
+/// "reserved", the x86 interrupt window as "msi", and on AMD-Vi the
+/// HyperTransport window as "reserved".
 pub fn reserved_regions(members: &[BusDevice]) -> String {
     let mut list: Vec<(u64, u64, ResvType)> = Vec::new();
     if let Some(hw) = narf_io::iommu::backend() {
@@ -389,9 +390,27 @@ pub fn reserved_regions(members: &[BusDevice]) -> String {
                 continue;
             };
             for m in hw.direct_mappings(narf_io::iommu::Bdf(bdf)) {
+                // The doorbell of the interrupts is Linux's software-mapped
+                // window, which it calls "msi" too.
+                let ty = if narf_io::iommu::msi_page() == Some(m) {
+                    ResvType::Msi
+                } else {
+                    ResvType::Direct
+                };
                 if m.end > m.start {
-                    insert(&mut list, m.start, m.end - 1, ResvType::Direct);
+                    insert(&mut list, m.start, m.end - 1, ty);
                 }
+            }
+            for range in hw
+                .reserved_ranges(narf_io::iommu::Bdf(bdf))
+                .unwrap_or_default()
+            {
+                let ty = if range.msi {
+                    ResvType::Msi
+                } else {
+                    ResvType::Reserved
+                };
+                insert(&mut list, range.start, range.last, ty);
             }
             #[cfg(target_arch = "x86_64")]
             {

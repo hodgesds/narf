@@ -36,6 +36,7 @@ use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::percpu::current_cpu;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::alloc_lock::{AllocGuard, AllocLock};
 use crate::buddy::{self, BuddyZone, MAX_ORDER};
 use crate::vmstat::{count_event, NodeItem, PageKind, VmEvent};
 use crate::PhysAddr;
@@ -348,18 +349,19 @@ impl ZoneCounters {
 
 /// One buddy zone behind its lock, with the lock-free counter copy readers
 /// use instead of the lock. The zone is reachable only through [`Self::lock`],
-/// [`Self::lock_nested`] and [`Self::try_lock`], whose guard republishes the
-/// counters on release, so no path can change a zone and leave the copy stale.
+/// [`Self::lock_nested`], [`Self::lock_atomic`] and [`Self::try_lock`], whose
+/// guard republishes the counters on release, so no path can change a zone and
+/// leave the copy stale.
 #[repr(C, align(64))]
 struct BuddyZoneLock {
-    zone: IrqSafeSpinLock<BuddyZone>,
+    zone: AllocLock<BuddyZone>,
     counters: ZoneCounters,
 }
 
 impl BuddyZoneLock {
     const fn new_in_zone(zone: buddy::Zone) -> Self {
         Self {
-            zone: IrqSafeSpinLock::new(BuddyZone::live_in_zone(zone)),
+            zone: AllocLock::new(BuddyZone::live_in_zone(zone)),
             counters: ZoneCounters {
                 free: AtomicUsize::new(0),
                 total: AtomicUsize::new(0),
@@ -374,7 +376,7 @@ impl BuddyZoneLock {
     }
 
     /// [`Self::lock`] with another zone's lock held. See
-    /// [`IrqSafeSpinLock::lock_nested`].
+    /// [`AllocLock::lock_nested`].
     #[inline]
     #[track_caller]
     fn lock_nested(&self, nest: u8) -> ZoneLockGuard<'_> {
@@ -387,6 +389,16 @@ impl BuddyZoneLock {
     #[inline]
     fn try_lock(&self) -> Option<ZoneLockGuard<'_>> {
         self.zone.try_lock().map(|zone| ZoneLockGuard {
+            zone,
+            counters: &self.counters,
+        })
+    }
+
+    /// See [`AllocLock::lock_atomic`].
+    #[inline]
+    #[track_caller]
+    fn lock_atomic(&self) -> Option<ZoneLockGuard<'_>> {
+        self.zone.lock_atomic().map(|zone| ZoneLockGuard {
             zone,
             counters: &self.counters,
         })
@@ -410,7 +422,7 @@ impl BuddyZoneLock {
 /// A held buddy-zone lock. Republishes the zone's counters into its
 /// [`ZoneCounters`] before the lock is released.
 struct ZoneLockGuard<'a> {
-    zone: narf_lib::sync::IrqSafeSpinLockGuard<'a, BuddyZone>,
+    zone: AllocGuard<'a, BuddyZone>,
     counters: &'a ZoneCounters,
 }
 
@@ -502,10 +514,12 @@ impl Drop for ZoneGuard {
     }
 }
 
-/// Try-lock form of [`lock_zone`]: `None` on contention, never spins.
+/// [`lock_zone`] for an allocation that may come from anywhere: `None` only on
+/// top of a holder on this CPU, or in a panic ([`AllocLock::lock_atomic`]).
 #[inline]
-fn try_lock_zone(node: usize, zone: buddy::Zone) -> Option<ZoneGuard> {
-    let zone = ZONES[node][zone.index()].try_lock()?;
+#[track_caller]
+fn lock_zone_atomic(node: usize, zone: buddy::Zone) -> Option<ZoneGuard> {
+    let zone = ZONES[node][zone.index()].lock_atomic()?;
     Some(ZoneGuard {
         #[cfg(feature = "kernel-test")]
         entry: zone.op_stats(),
@@ -680,7 +694,7 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
         let reason = match last >> 8 {
             BLOCK_FAIL_CHARGE => "cgroup charge refused",
             BLOCK_FAIL_RESERVE => "it would have taken the atomic reserve",
-            BLOCK_FAIL_BUSY => "a zone's lock stayed taken, and the caller may not wait",
+            BLOCK_FAIL_BUSY => "a zone's lock was taken, in an NMI or a panic",
             _ => "no block in any zone",
         };
         write!(
@@ -4422,10 +4436,13 @@ pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocErr
     alloc_pages_on_ctx(node, order, AllocContext::Kernel)
 }
 
-/// GFP_ATOMIC page allocation: try-lock the preferred node's zone
-/// (then the other nodes', nearest first) for a moment, draw the atomic reserve
-/// headroom, never reclaim/compact/drain or wait without a bound.
-/// `None` on lasting contention or exhaustion.
+/// GFP_ATOMIC page allocation: ask the preferred node's zone and then the
+/// other nodes', nearest first, draw the atomic reserve headroom, and never
+/// sleep, reclaim, compact or drain. It waits for a zone's lock that another
+/// CPU holds, as Linux `rmqueue_buddy` does, since a zone that was passed over
+/// for being busy may be the one with memory. `None` when no zone has a block,
+/// and on top of a holder of a zone's lock on this CPU (an NMI) or in a panic
+/// when that lock is taken.
 /// This is the DMA-reachable atomic building block; coherent-pool
 /// refills that must not block should preallocate in sleepable
 /// context and draw this only as a bounded fallback.
@@ -4449,7 +4466,7 @@ pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<Phys
     let n = atomic_nodes(preferred, numa_aware, &mut nodes);
     let mut reason = BLOCK_FAIL_BUDDY;
     for &node in &nodes[..n] {
-        let Some(mut buddy_zone) = crate::context::try_briefly(|| try_lock_zone(node, zone)) else {
+        let Some(mut buddy_zone) = lock_zone_atomic(node, zone) else {
             reason = BLOCK_FAIL_BUSY;
             continue;
         };
@@ -4642,7 +4659,8 @@ pub fn alloc_pages_on_ctx_zoned(
 /// Why the most recent page allocation of the kernel failed, or one of
 /// `alloc_pages_on_ctx`: the cgroup charge was refused, no zone had a block
 /// after all that the caller may do for one, the block would have come out of
-/// the reserve for atomic callers, or an atomic caller did not get a zone lock.
+/// the reserve for atomic callers, or a zone's lock was taken where an atomic
+/// caller cannot wait for it.
 const BLOCK_FAIL_CHARGE: u64 = 1;
 const BLOCK_FAIL_BUDDY: u64 = 2;
 const BLOCK_FAIL_RESERVE: u64 = 3;
@@ -10720,6 +10738,33 @@ pub(crate) fn system_ram_intersects(start: u64, len: u64) -> bool {
         .any(|r| overlaps(r.start, r.len))
 }
 
+/// Whether `[start, start + len)` touches RAM the kernel uses: its image,
+/// a range donated to the allocator, or hotplugged memory. Unlike
+/// [`system_ram_intersects`], ACPI RAM the firmware kept does not count.
+pub(crate) fn kernel_ram_intersects(start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return true;
+    };
+    let (image_start, image_end) = crate::kaslr::image_phys_bounds();
+    if image_start < end && start < image_end {
+        return true;
+    }
+    let overlaps = |range_start: u64, range_len: u64| {
+        range_start < end && start < range_start.saturating_add(range_len)
+    };
+    if BOOT_MEMORY_RANGES
+        .lock()
+        .iter()
+        .any(|&(s, n)| overlaps(s, n))
+    {
+        return true;
+    }
+    HOTPLUG_RANGES
+        .lock()
+        .iter()
+        .any(|r| overlaps(r.start, r.len))
+}
+
 pub fn hotplug_node_for_phys(addr: u64) -> Option<usize> {
     HOTPLUG_RANGES
         .lock()
@@ -11176,6 +11221,30 @@ fn smoke_atomic_pages_come_from_the_own_node_first() -> narf_kernel_test::TestRe
 narf_kernel_test::kernel_test_in!(
     "memory/frame",
     smoke_atomic_pages_come_from_the_own_node_first
+);
+
+/// Regression: an allocation under a lock passed a zone over when its lock was
+/// taken for longer than 4096 looks, and failed with that zone's memory free.
+fn smoke_atomic_page_waits_for_a_zone_held_elsewhere() -> narf_kernel_test::TestResult {
+    use crate::alloc_lock::tests::{got_by_waiting, may_wait, ASK_AGAIN, REFUSED};
+    fn ask(node: u64) -> u64 {
+        if !may_wait() {
+            return ASK_AGAIN;
+        }
+        match lock_zone_atomic(node as usize, default_zone()) {
+            Some(_zone) => 1,
+            None => REFUSED,
+        }
+    }
+    let node = current_cpu_node().min(MAX_NUMA_NODES - 1);
+    match got_by_waiting(|| lock_zone(node, default_zone()), ask, node as u64) {
+        Ok(_) => narf_kernel_test::TestResult::Pass,
+        Err(result) => result,
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/frame",
+    smoke_atomic_page_waits_for_a_zone_held_elsewhere
 );
 
 fn smoke_hotplug_ranges_can_grow_under_their_lock() -> narf_kernel_test::TestResult {

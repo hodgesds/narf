@@ -616,16 +616,7 @@ pub fn send_frame(_frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
 
 /// Device ownership is outside ARM's inner-shareable CPU ordering domain.
 fn native_dma_barrier() {
-    use core::sync::atomic::{compiler_fence, Ordering};
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: orders normal-memory DMA ownership against device MMIO.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 impl Rtw89Device {

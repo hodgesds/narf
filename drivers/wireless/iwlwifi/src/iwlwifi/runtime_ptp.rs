@@ -50,16 +50,13 @@ impl Hardware {
         if prior == u32::MAX {
             return Err(5);
         }
-        compiler_fence(Ordering::SeqCst);
         self.mmio.write(control, prior | request);
-        compiler_fence(Ordering::SeqCst);
         let awake = (0..NIC_ACCESS_READS).any(|_| self.mmio.read(control) & ready_mask == ready);
         let value = awake.then(|| {
             self.mmio.write(
                 super::super::regs::HBUS_TARG_PRPH_RADDR,
                 (address & mask) | (3 << 24),
             );
-            compiler_fence(Ordering::SeqCst);
             self.mmio.read(super::super::regs::HBUS_TARG_PRPH_RDAT)
         });
         // iwl_trans_pcie_release_nic_access: drop only our own request.
@@ -67,7 +64,6 @@ impl Hardware {
             let current = self.mmio.read(control);
             self.mmio.write(control, current & !request);
         }
-        compiler_fence(Ordering::SeqCst);
         let gp2 = value.ok_or(16)?;
         if gp2 == super::super::ptp::GP2_INVALID {
             return Err(22);

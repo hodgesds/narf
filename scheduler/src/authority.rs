@@ -677,17 +677,18 @@ pub(crate) fn update_scope_domain(domain: u8) {
 
 /// Publish logical domain scope state before executing confined code. The
 /// existing architecture domain rights transition remains owned by its guard.
-pub fn enter_domain_scope(domain: u8) -> u8 {
+#[must_use = "exit_domain_scope needs what the scope displaced"]
+pub fn enter_domain_scope(domain: u8) -> narf_arch::AllocRouting {
     let _pin = crate::preempt_disable();
     let previous = narf_arch::enter_domain_scope(domain);
     update_scope_domain(domain);
     previous
 }
 
-pub fn exit_domain_scope(previous: u8) {
+pub fn exit_domain_scope(previous: narf_arch::AllocRouting) {
     let _pin = crate::preempt_disable();
     narf_arch::exit_domain_scope(previous);
-    update_scope_domain(previous);
+    update_scope_domain(previous.domain());
 }
 
 #[cfg(feature = "kernel-test")]

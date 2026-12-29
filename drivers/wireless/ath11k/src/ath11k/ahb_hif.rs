@@ -213,7 +213,12 @@ impl AhbIrq {
                     line: i,
                 })) as u64;
                 irq.0.cookies.lock().push((g.vector(), c));
-                g.install(HANDLER, c, ahb_line_irq);
+                g.install(narf_interrupts::IrqAction {
+                    name: HANDLER,
+                    cookie: c,
+                    handler: ahb_line_irq,
+                    domain: narf_lib::id::DomainId::DRIVER_0,
+                });
             }
         }
         Ok(irq)

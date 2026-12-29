@@ -121,7 +121,7 @@ mod tests {
     fn vram_queues_keep_gpu_addresses_visibility_and_quarantine() -> TestResult {
         let backing = crate::amdgpu_dma::alloc_coherent(2 << 20, DomainId::DRIVER_2).unwrap();
         let map = narf_bus::MmioRegion {
-            phys: narf_memory::PhysAddr::new(backing.dma_addr().raw()),
+            phys: backing.phys_addr(),
             virt: backing.cpu_ptr_at::<u8>(0) as u64,
             len: backing.len() as u64,
             kind: narf_bus::BarKind::Mmio64 { prefetchable: true },

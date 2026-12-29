@@ -14,9 +14,7 @@ use super::{
     dma_be as d, power,
 };
 use alloc::{collections::VecDeque, vec::Vec};
-#[cfg(not(target_arch = "aarch64"))]
-use core::sync::atomic::fence;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::Ordering;
 use narf_io::DmaBuffer;
 #[path = "checked_packet_8922a.rs"]
 pub(super) mod packet;
@@ -773,15 +771,7 @@ fn ring_readback(
 }
 
 fn dma_barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: source PCI DMA ownership barrier orders normal memory before MMIO.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags))
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 /// Native port for checked DMA and the following source FWDL CPU controls.

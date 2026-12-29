@@ -47,8 +47,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_kernel_test::kernel_test_in;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::alloc_lock::AllocLock;
 use crate::buddy::MAX_ORDER;
 use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, PhysFrame};
 use crate::vmstat::NodeItem;
@@ -1245,7 +1245,7 @@ unsafe impl Sync for Magazine {}
 /// weight: contention only matters when misses dominate, so
 /// the ratio is what tuning runs key on.
 struct SizeClass {
-    head: IrqSafeSpinLock<CentralList>,
+    head: AllocLock<CentralList>,
     /// Total blocks ever produced by this class (alloc-backed).
     grown: AtomicUsize,
     /// Free blocks on the central list. Updated only on batched slow paths;
@@ -1259,7 +1259,7 @@ struct SizeClass {
 impl SizeClass {
     const fn new(class: usize) -> Self {
         Self {
-            head: IrqSafeSpinLock::new(CentralList::new_for_class(class)),
+            head: AllocLock::new(CentralList::new_for_class(class)),
             grown: AtomicUsize::new(0),
             central_free: AtomicUsize::new(0),
             magazines: [const { Magazine::new() }; MAX_CPUS],
@@ -1293,7 +1293,7 @@ impl SizeClass {
     }
 }
 
-// SAFETY: the IrqSafeSpinLock guards the free list; the integer
+// SAFETY: the lock guards the free list; the integer
 // entries it holds reference frames the allocator owns for the
 // lifetime of the kernel.
 unsafe impl Sync for SizeClass {}
@@ -1403,8 +1403,8 @@ fn kasan_free(ptr: NonNull<u8>, c: usize) {
 
 pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     // GFP_ATOMIC backstop: an IRQ/spinlock-held caller that spelled
-    // no flags still never blocks — it draws the reserves under
-    // try-locks and fails fallibly on exhaustion.
+    // no flags still never sleeps — it draws the reserves and fails
+    // fallibly on exhaustion.
     if crate::context::is_atomic_context() {
         return try_alloc_atomic(layout).ok_or(SlabError::NoMemory);
     }
@@ -1586,8 +1586,8 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
 
 /// Atomic-context allocation: the per-CPU magazine, then the central
 /// list, then one fresh page from the buddy, as Linux serves
-/// `GFP_ATOMIC`. Never reclaims, compacts, maps or waits: every lock
-/// on the way is a bounded try. `None` when a lock stays contended or
+/// `GFP_ATOMIC`. Never reclaims, compacts, maps or sleeps; for a lock
+/// that another CPU holds it waits ([`crate::alloc_lock`]). `None` when
 /// the buddy has nothing left.
 ///
 /// Targeted at IRQ handlers and other sections that hold an
@@ -1611,8 +1611,7 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     // is the atomic path there: one reserve page per class is
     // pre-grown at ready and refilled by the maintenance drain, so a
     // cold domain's first IRQ/spinlock-held allocation pops the
-    // reserve under a try-lock instead of failing on a grow it may
-    // not perform.
+    // reserve instead of failing on a grow it may not perform.
     if domain::enabled() && domain::has_own_slab(narf_lib::assert::current_domain()) {
         return domain::try_alloc_atomic(layout, narf_lib::assert::current_domain());
     }
@@ -1842,7 +1841,7 @@ fn try_alloc_shared_atomic_inner(layout: Layout) -> Option<NonNull<u8>> {
 /// allocations may not draw it (Linux atomic-reserve headroom); only
 /// the atomic path pops, and the maintenance drain refills.
 const LARGE_RESERVE_TARGET: [usize; 4] = [4, 2, 1, 1];
-static LARGE_RESERVE: IrqSafeSpinLock<[[usize; 4]; 4]> = IrqSafeSpinLock::new([[0; 4]; 4]);
+static LARGE_RESERVE: AllocLock<[[usize; 4]; 4]> = AllocLock::new([[0; 4]; 4]);
 
 fn try_alloc_large_atomic(layout: Layout) -> Option<NonNull<u8>> {
     if layout.align() > PAGE_SIZE_USIZE {
@@ -1867,7 +1866,7 @@ fn pop_large_reserve(order: u8) -> Option<NonNull<u8>> {
     if row >= LARGE_RESERVE_TARGET.len() {
         return None;
     }
-    let mut slots = LARGE_RESERVE.try_lock()?;
+    let mut slots = LARGE_RESERVE.lock_atomic()?;
     let slot = slots[row].iter_mut().find(|s| **s != 0)?;
     let ptr = *slot;
     *slot = 0;
@@ -1880,14 +1879,18 @@ fn pop_large_reserve(order: u8) -> Option<NonNull<u8>> {
 /// buddy (Linux `new_slab` for `GFP_ATOMIC`), so what a lock holder can
 /// allocate does not depend on when the reserve was last refilled.
 ///
-/// The zone lock is only tried, so holding the class lock around it cannot
-/// deadlock whatever its holder does. IRQs are masked by the caller.
+/// It waits for the class lock and a zone's while another CPU holds them (see
+/// [`crate::alloc_lock`]), one at a time, as Linux takes a new slab's page with
+/// no `list_lock` held. IRQs are masked by the caller.
 fn central_alloc_atomic(c: usize) -> Option<NonNull<FreeBlock>> {
     let class = &CLASSES[c];
-    let mut g = crate::context::try_briefly(|| class.head.try_lock())?;
+    let mut g = class.head.lock_atomic()?;
     // SAFETY: class lock held; `front` validates the entry.
     if unsafe { g.front() }.is_none() {
+        drop(g);
         let frame = crate::frame::try_alloc_pages_atomic(0)?;
+        // This CPU has just had the lock, so it is not what an NMI interrupted.
+        g = class.head.lock();
         // SAFETY: a fresh frame, exclusively owned; class lock held.
         unsafe { carve_central_page(&mut g, c, frame) };
     }
@@ -1898,6 +1901,40 @@ fn central_alloc_atomic(c: usize) -> Option<NonNull<FreeBlock>> {
     class.central_free.fetch_sub(1, Ordering::Relaxed);
     Some(blk)
 }
+
+/// Regression: an allocation under a lock failed when its class's lock was
+/// taken for longer than 4096 looks, whatever memory was free.
+fn smoke_atomic_block_waits_for_a_class_held_elsewhere() -> narf_kernel_test::TestResult {
+    use crate::alloc_lock::tests::{got_by_waiting, may_wait, ASK_AGAIN, REFUSED};
+    fn ask(c: u64) -> u64 {
+        if !may_wait() {
+            return ASK_AGAIN;
+        }
+        let c = c as usize;
+        central_alloc_atomic(c).map_or(REFUSED, |blk| {
+            #[cfg(feature = "kasan")]
+            kasan_alloc(blk.cast(), c);
+            blk.as_ptr() as u64
+        })
+    }
+    let c = 6usize;
+    let Ok(layout) = Layout::from_size_align(class_size(c), 16) else {
+        return narf_kernel_test::TestResult::Fail("bad layout");
+    };
+    match got_by_waiting(|| CLASSES[c].head.lock(), ask, c as u64) {
+        Ok(blk) => {
+            let blk = NonNull::new(blk as *mut u8).expect("REFUSED is null");
+            // SAFETY: `ask` took this block of class `c` and gave it to us.
+            unsafe { dealloc_shared(blk, layout) };
+            narf_kernel_test::TestResult::Pass
+        }
+        Err(result) => result,
+    }
+}
+kernel_test_in!(
+    "memory",
+    smoke_atomic_block_waits_for_a_class_held_elsewhere
+);
 
 fn try_park_large_atomic(ptr: NonNull<u8>, layout: Layout) -> bool {
     if crate::vmalloc::is_valloc_ptr(ptr.as_ptr()) || (ptr.as_ptr() as usize) % PAGE_SIZE_USIZE != 0

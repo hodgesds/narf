@@ -200,6 +200,8 @@ fn dispatch_irq(frame: &mut TrapFrame) {
         if (frame.spsr & 0xF) == 0 {
             narf_scheduler::rcu_user_tick();
         }
+        // The kernel's own work, not the interrupted domain's.
+        let _routing = narf_arch::NeutralRouting::enter();
         narf_userspace::perf_event::on_timer_tick();
         narf_userspace::handlers::realtime_watchdog_tick();
         // In EL1 too: nothing else samples the CPU-clock itimers.
@@ -253,6 +255,10 @@ extern "C" fn aarch64_irq_dispatch_body(frame: *mut TrapFrame) -> u64 {
     // SAFETY: `frame` is the live trap frame on the interrupted
     // stack (shim contract); the outer dispatch waits for this call.
     let frame = unsafe { &mut *frame };
+    // The handlers allocate as the kernel or as the domain that each declared,
+    // not as whatever they interrupted. Back in force before the reschedule
+    // tail in `dispatch_irq`, which switches away with the task's own.
+    let _routing = narf_arch::NeutralRouting::enter();
     // An interrupt on an idle CPU rejoins the RCU census before any handler
     // runs (Linux `rcu_irq_enter`); the guard drops at the end of the
     // body, before the outer dispatch's preemption switch can carry
@@ -860,6 +866,12 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
     let dfsc = iss & DFSC_MASK;
     let is_perm_fault = (dfsc & 0b11_1100) == DFSC_PERMISSION_FAULT_TOP;
     let is_translation_fault = abort_is_translation_fault(dfsc);
+
+    // The kernel took the abort, on a user page that a copy touched. What the
+    // address space needs to serve it (page tables, regions, a file's pages) is
+    // not the memory of the domain that copied. The service can sleep: the
+    // routing goes with the task.
+    let _routing = (!from_el0).then(narf_arch::NeutralRouting::enter);
 
     // Stack auto-extension + demand paging on translation fault (no PTE
     // installed). mmap's deferred-back path surfaces here; if the next mapping

@@ -25,6 +25,8 @@
 //! children, [`crate::registry::append_devices`]) are not sized: the
 //! append runs inside that driver's probe, and they report no ROM.
 
+use alloc::vec::Vec;
+
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
@@ -206,8 +208,53 @@ pub fn rom_read(device: &BusDevice, offset: u64, buf: &mut [u8]) -> Result<usize
     if st.size == 0 {
         return Err(PciOpError::Io);
     }
-    let reg = rom_reg(device).ok_or(PciOpError::Io)?;
     let _lock = crate::pci_driver_core::device_lock(device.addr)?;
+    with_rom(device, &st, |size, read| {
+        if offset >= size {
+            return 0;
+        }
+        let n = buf.len().min((size - offset) as usize);
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            *b = read(offset + i as u64, 1) as u8;
+        }
+        n
+    })
+}
+
+/// The function's whole ROM image chain, for the driver that owns it
+/// (`pci_map_rom`, `memcpy_fromio`, `pci_unmap_rom`): no more than `max`
+/// bytes. `-EIO` without a valid image.
+///
+/// # Safety
+/// The caller must hold the function's configuration space: it is the
+/// bound driver, or probing. This takes no device lock, since a probe
+/// already runs under it.
+pub unsafe fn read_image(device: &BusDevice, max: usize) -> Result<Vec<u8>, PciOpError> {
+    let st = state(device);
+    if st.size == 0 {
+        return Err(PciOpError::Io);
+    }
+    with_rom(device, &st, |size, read| {
+        let n = max.min(size as usize);
+        let mut image = Vec::with_capacity(n);
+        // `memcpy_fromio`: the window is 32-bit aligned.
+        while image.len() < n {
+            let word = (read(image.len() as u64, 4) as u32).to_le_bytes();
+            let take = (n - image.len()).min(word.len());
+            image.extend_from_slice(&word[..take]);
+        }
+        image
+    })
+}
+
+/// Decode the ROM, map it, hand `f` the image chain's size and a reader,
+/// and put the decoder back. The caller serialises the function.
+fn with_rom<R>(
+    device: &BusDevice,
+    st: &RomState,
+    f: impl FnOnce(u64, &dyn Fn(u64, u8) -> u64) -> R,
+) -> Result<R, PciOpError> {
+    let reg = rom_reg(device).ok_or(PciOpError::Io)?;
     let orig = pci_cfg::read32(device, reg).ok_or(PciOpError::Io)?;
     let mut base = u64::from(orig & ROM_ADDRESS_MASK);
     if base == 0 {
@@ -225,10 +272,18 @@ pub fn rom_read(device: &BusDevice, offset: u64, buf: &mut [u8]) -> Result<usize
     // SAFETY: the function's own ROM window, decoded now; Device memory
     // type, unmapped again below.
     let map = unsafe {
-        narf_memory::ioremap::ioremap(base, st.size, narf_memory::ioremap::MmioAttrs::Device)
+        narf_memory::ioremap_cap::claim_device_window(base, st.size)
+            .ok()
+            .and_then(|window| {
+                narf_memory::ioremap::ioremap_window(
+                    &window,
+                    narf_memory::ioremap::MmioAttrs::Device,
+                )
+                .ok()
+            })
     };
     let result = match map {
-        Ok(m) => {
+        Some(m) => {
             let va = m.va();
             let read = |off: u64, width: u8| -> u64 {
                 if off + u64::from(width) > st.size {
@@ -246,20 +301,14 @@ pub fn rom_read(device: &BusDevice, offset: u64, buf: &mut [u8]) -> Result<usize
             let size = image_chain_size(&read, st.size);
             let r = if size == 0 {
                 Err(PciOpError::Io)
-            } else if offset >= size {
-                Ok(0)
             } else {
-                let n = buf.len().min((size - offset) as usize);
-                for (i, b) in buf[..n].iter_mut().enumerate() {
-                    *b = read(offset + i as u64, 1) as u8;
-                }
-                Ok(n)
+                Ok(f(size, &read))
             };
             // SAFETY: the mapping made above, no longer referenced.
             unsafe { narf_memory::ioremap::iounmap(m) };
             r
         }
-        Err(_) => Err(PciOpError::Io),
+        None => Err(PciOpError::Io),
     };
     // pci_unmap_rom → pci_disable_rom unless firmware enabled it.
     let keep = if st.enabled_at_probe {

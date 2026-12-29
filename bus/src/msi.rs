@@ -30,7 +30,7 @@
 //!
 //! For 32-bit MSI (no 64-bit address), `Message Data` is at +8.
 
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::Ordering;
 
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_memory::PhysAddr;
@@ -246,12 +246,10 @@ fn msi_retarget(cookie: u64, _vector: u8, cpu: usize) -> bool {
         return false;
     }
     let (addr, _) = msi_message(apic, 0);
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: `activate_one` registered the ECAM VA of this function's
     // 4-byte-aligned Message Address register, which stays mapped; one
     // aligned store, so the device never sees half an address.
-    unsafe { core::ptr::write_volatile(cookie as *mut u32, addr as u32) };
-    compiler_fence(Ordering::SeqCst);
+    unsafe { narf_arch::mmio::write32(cookie, addr as u32) };
     true
 }
 
@@ -562,15 +560,12 @@ fn msi_maskbit(cookie: u64, masked: bool) {
         return;
     }
     let bit = 1u32 << MSI_MASK_BIT[vector].load(Ordering::Relaxed);
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: `register_maskbits` stored the ECAM VA of this function's
     // 4-byte-aligned Mask Bits register, which stays mapped.
     unsafe {
-        let p = va as *mut u32;
-        let cur = core::ptr::read_volatile(p);
-        core::ptr::write_volatile(p, if masked { cur | bit } else { cur & !bit });
+        let cur = narf_arch::mmio::read32(va);
+        narf_arch::mmio::write32(va, if masked { cur | bit } else { cur & !bit });
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// Flip the MSI Enable bit (Message Control bit 0). Also writes the
@@ -748,52 +743,42 @@ pub fn restore_msi(
 
 #[inline]
 unsafe fn cfg_read16(cfg: PhysAddr, off: u64) -> u16 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is readable + 2-byte aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u16),
+            Some(p) => narf_arch::mmio::read16(p as u64),
             None => u16::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 #[inline]
 unsafe fn cfg_write16(cfg: PhysAddr, off: u64, value: u16) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is writable + 2-byte aligned.
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p as *mut u16, value);
+            narf_arch::mmio::write16(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 #[inline]
 unsafe fn cfg_write32(cfg: PhysAddr, off: u64, value: u32) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is writable + 4-byte aligned.
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p as *mut u32, value);
+            narf_arch::mmio::write32(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 #[inline]
 unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is readable + 4-byte aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u32),
+            Some(p) => narf_arch::mmio::read32(p as u64),
             None => u32::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }

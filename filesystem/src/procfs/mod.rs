@@ -83,6 +83,7 @@ pub(crate) use x86_cpuinfo::{cpu_modalias, vulnerability_facts};
 
 pub mod aggregate;
 pub mod bus;
+mod iomem;
 pub mod irq;
 pub mod kallsyms;
 pub mod keys;

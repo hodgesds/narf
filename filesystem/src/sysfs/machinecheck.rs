@@ -126,7 +126,7 @@ fn populate_device(dev: &Arc<Kobject>, cpu: usize) {
         });
         dev.store_attrs.lock().insert(
             name,
-            Arc::new(move |buf: &[u8]| {
+            crate::published::store(move |buf: &[u8]| {
                 let v = kstrtou64(utf8(buf)?, 0).ok_or(FsError::InvalidData)?;
                 mce::set_bank_ctl(cpu, bank, v).map_err(bank_err)
             }),

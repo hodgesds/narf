@@ -114,8 +114,9 @@ the matching registration, including while passive owners retain storage.
 with logical domain, publication/retirement state and execution generation.
 Image exhaustion retires permanently. Scope restoration changes only the
 domain bits, preserving retirement and generation. `enter_domain_scope` and
-`exit_domain_scope` couple the architecture's logical scope transition with
-this task-owned state; hardware rights/fences remain architecture-owned.
+`exit_domain_scope` couple the architecture's logical scope transition
+(`arch::AllocRouting`: the reported domain and the open shared-allocation
+windows) with this task-owned state; hardware rights/fences remain architecture-owned.
 The current KernelTask and its slot share that domain state across preemption,
 migration and direct transfer. Executor/trap FRAME entry is separate.
 
@@ -2716,9 +2717,29 @@ contract.
   the same boundary without exposing register details to scheduler policy:
   entry neutralises before Rust/outgoing stores, and restore occurs after the
   last incoming-context load and before the resumed continuation.
+- A task that was never polled starts with the kernel's neutral rights
+  (`memory::DomainSavedState::neutral`), also when its first poll is in a
+  nested round inside somebody's domain scope. The executor adds the key of
+  the stack it polls on for the poll alone.
+- **Shared-allocation windows are task context too.** A window that a guard
+  holds open across an `.await` belongs to the code inside the poll. The slot
+  of a plain task and `KernelTask` carry it between runs, and a future that
+  enters a domain scope per poll (`DomainTask`, asynchronous work, device-file
+  futures, sleepable BPF) keeps the windows of its inside in
+  `domain_scope::CarriedWindows`.
+- **A waiter runs foreign work as the kernel, or not at all.** Sleep pumps,
+  due soft timers and nested executor rounds run from a wait
+  (`sleep_pumps::run`, `responsive_spin_until`, `block_on`,
+  `poll_one_round_nested`) go through `domain_scope::run_kernel_work`: neutral
+  rights, FRAME routing, and the waiter's own back afterwards. With a spin lock
+  held, or in an interrupt, the wait runs none of it and only answers other
+  CPUs (`lib::sync::service_masked_spin`), since the work could want the
+  waiter's lock. A masked interrupt flag alone does not count as a lock:
+  aarch64 system calls and early boot run that way.
 - The synchronous-wake and `sched_yield` direct-transfer paths restore the
   callee's saved
-  architecture domain state and reported domain byte before its first
+  architecture domain state, reported domain byte, shared-allocation
+  windows and module context before its first
   instruction, and captures both before returning to the exact root task or
   its executor continuation. A direct root return requires that root's own
   runnable flag and refuses any urgent publication naming a different task;

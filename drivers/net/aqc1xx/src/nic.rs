@@ -61,6 +61,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use narf_driver_macros::barrier::dma_wmb;
 use narf_driver_runtime::Lock as IrqSafeSpinLock;
 use narf_lib::sync::IrqSafeSpinLockGuard;
 
@@ -2525,7 +2526,7 @@ fn aq_tx_copy(
     unsafe {
         core::ptr::copy_nonoverlapping(frame.as_ptr(), buf.cpu_mut_ptr::<u8>(), frame.len());
     }
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     Some(buf)
 }
 

@@ -315,10 +315,10 @@ pub fn retimer_attrs(
 
 use alloc::sync::Arc;
 use narf_filesystem::sysfs::{
-    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
-    kobject_remove_attr, Kobject,
+    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr, Kobject,
+    SettleRemovals,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::security::{self, AuthorizeWrite};
 use super::topology::Domain;
@@ -326,7 +326,7 @@ use super::topology::Domain;
 /// Names currently published per domain, so a router that leaves
 /// the topology is withdrawn instead of lingering as a stale
 /// `authorized` target at a route a replacement may reuse.
-static PUBLISHED: IrqSafeSpinLock<Vec<(u32, Vec<String>)>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<(u32, Vec<String>)>> = SharedRegistryLock::new(Vec::new());
 
 fn devices_dir() -> Arc<Kobject> {
     let root = get_root();
@@ -337,17 +337,6 @@ fn devices_dir() -> Arc<Kobject> {
 
 fn const_attr(node: &Kobject, name: &'static str, value: String) {
     kobject_add_attr(node, name, move || value.clone());
-}
-
-/// Remove a published directory. An open file or directory keeps its
-/// node, so the attributes that act on the route are removed first: they
-/// must not reach the device that is at the route next.
-fn withdraw(devices: &Kobject, name: &str) {
-    if let Some(node) = devices.get_child(name) {
-        kobject_remove_attr(&node, "authorized");
-        kobject_remove_attr(&node, "key");
-    }
-    devices.remove_child(name);
 }
 
 /// Publish (or refresh) domain `domain`'s sysfs directories from
@@ -511,10 +500,13 @@ pub fn publish_domain(domain: &Domain) {
 
     // Withdraw names this domain published before that are gone
     // from the snapshot (unplug, subtree detach).
+    // The files act on a route, and must not reach the device that is at the
+    // route next: their removal waits for who is in them.
+    let _settle = SettleRemovals::after_unlock();
     let mut published = PUBLISHED.lock();
     if let Some((_, old)) = published.iter_mut().find(|(d, _)| *d == id) {
         for stale in old.iter().filter(|n| !names.contains(n)) {
-            withdraw(&devices, stale);
+            devices.remove_child(stale);
         }
         *old = names;
     } else {
@@ -525,11 +517,12 @@ pub fn publish_domain(domain: &Domain) {
 /// Withdraw every directory published for domain `id` (CM exit).
 pub fn unpublish_domain(id: u32) {
     let devices = devices_dir();
+    let _settle = SettleRemovals::after_unlock();
     let mut published = PUBLISHED.lock();
     if let Some(pos) = published.iter().position(|(d, _)| *d == id) {
         let (_, names) = published.remove(pos);
         for name in &names {
-            withdraw(&devices, name);
+            devices.remove_child(name);
         }
     }
 }
