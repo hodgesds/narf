@@ -2191,7 +2191,7 @@ fn smoke_domain_heap_frees_below_a_neighbour_in_transit() -> TestResult {
     let before = blocks_in_use(d);
     let mut held = [core::ptr::null_mut(); 8];
     for ptr in &mut held {
-        *ptr = alloc(layout, d).unwrap_or(core::ptr::null_mut());
+        *ptr = alloc(layout, d).unwrap_or_default();
     }
     let start = |ptr: *mut u8| ((canonical(ptr as u64) - base) / BLOCK) as usize;
     let pair = (1..held.len()).find(|&at| {
