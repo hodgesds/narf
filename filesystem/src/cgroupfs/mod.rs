@@ -969,7 +969,10 @@ fn forget_process_of(tid: u64) {
 /// The recorded thread of `tgid` with the lowest tid above `after`.
 fn next_thread(tgid: u64, after: u64) -> Option<u64> {
     let threads = THREADS.lock();
-    let above = (Bound::Excluded((tgid, after)), Bound::Included((tgid, u64::MAX)));
+    let above = (
+        Bound::Excluded((tgid, after)),
+        Bound::Included((tgid, u64::MAX)),
+    );
     let next = threads.by_process.range(above).next();
     next.map(|&(_, tid)| tid)
 }
