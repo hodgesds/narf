@@ -5,16 +5,16 @@
 //   ehci_bus_resume, ehci_adjust_port_wakeup_flags,
 //   ehci_handover_companion_ports, persist_enabled_on_companion.
 // - drivers/usb/host/ehci-hcd.c (GPL-2.0+): ehci_suspend, ehci_resume,
-//   ehci_zx_wakeup_clear.
+//   ehci_zx_wakeup_clear, ehci_shutdown.
 // - drivers/usb/host/ohci-hub.c (GPL-1.0+): ohci_rh_suspend, ohci_rh_resume.
 // - drivers/usb/host/ohci-hcd.c (GPL-1.0+): ohci_suspend, ohci_resume,
-//   ohci_restart.
+//   ohci_restart, ohci_shutdown.
 // - drivers/usb/host/ohci-pci.c (GPL-1.0+): ohci_pci_quirks.
 // - drivers/usb/host/uhci-hcd.c (GPL-2.0): suspend_rh, wakeup_rh,
 //   finish_reset.
 // - drivers/usb/host/uhci-pci.c (GPL-2.0): uhci_pci_suspend,
 //   uhci_pci_resume, uhci_pci_resume_detect_interrupts_are_broken,
-//   uhci_pci_global_suspend_mode_is_broken.
+//   uhci_pci_global_suspend_mode_is_broken, uhci_shutdown.
 // - drivers/usb/host/pci-quirks.c (GPL-2.0): uhci_check_and_reset_hc,
 //   uhci_reset_hc.
 //   Original authors: David Brownell; Alan Stern; Roman Weissgaerber
@@ -65,6 +65,8 @@ use crate::{attach, control, hub, usb_power, usbdev};
 const WORK_MS: u64 = 10_000; // linux: n/a (Linux freezes hub_wq, 20 s)
 /// How long a controller may take to stop, to start, or to leave a schedule.
 const STATE_MS: u64 = 100;
+/// `ehci_halt`: how long an EHCI controller may take to stop in a shutdown.
+const EHCI_HALT_MS: u64 = 2;
 /// `USB_RESUME_TIMEOUT`: resume signalling on an EHCI port.
 const RESUME_SIGNAL_MS: u64 = 40;
 /// TRSMRCY, before the first transfer after a resume.
@@ -81,6 +83,8 @@ const UHCI_RESUME_MS: u64 = 20;
 const OHCI_FIT: u32 = 1 << 31;
 /// `HcCommandStatus`: ControlListFilled and BulkListFilled.
 const OHCI_LISTS_FILLED: u32 = 1 << 1 | 1 << 2;
+/// `OHCI_HCR`: HostControllerReset, there too.
+const OHCI_HCR: u32 = 1 << 0;
 /// `UHCI_USBLEGSUP`, its R/WC bits, and its read-only and reserved ones.
 const USBLEGSUP: u16 = 0xC0;
 const USBLEGSUP_RWC: u16 = 0x8F00;
@@ -702,7 +706,38 @@ impl LegacyController {
         true
     }
 
+    /// `ehci_silence_controller`: all ports go off, as some firmware takes an armed
+    /// one for a wakeup, and then to the companions, for the firmware.
+    fn ehci_silence(&self) {
+        use ehci::{PortSc, UsbCmd};
+        self.regs.write32(self.op(op_regs::USBINTR), 0);
+        let on = UsbCmd::RUN_STOP | UsbCmd::INTERRUPT_ON_ASYNC_ADVANCE_DOORBELL;
+        let command = self.regs.read32(self.op(op_regs::USBCMD));
+        self.regs.write32(self.op(op_regs::USBCMD), command & !on);
+        let _ = wait_until(EHCI_HALT_MS, || self.halted());
+        for port in (1..=self.n_ports).rev() {
+            let status = self.port_status(port).1;
+            self.write_port(port, status & !(PortSc::RWC_MASK | PortSc::PORT_POWER));
+            self.write_port(port, PortSc::RWC_MASK);
+        }
+        self.regs.write32(self.op(op_regs::CONFIGFLAG), 0);
+        // The write has to arrive.
+        let _ = self.regs.read32(self.op(op_regs::CONFIGFLAG));
+    }
+
     // ── OHCI ────────────────────────────────────────────────────────
+
+    /// `ohci_shutdown`: a reset, after which the controller is suspended.
+    fn ohci_shut_down(&self) {
+        use ohci::regs;
+        self.ohci_write(regs::HC_INTERRUPT_DISABLE, u32::MAX);
+        let interval = self.regs.read32(regs::HC_FM_INTERVAL as u64);
+        self.ohci_write(regs::HC_COMMAND_STATUS, OHCI_HCR);
+        // The write has to arrive.
+        let _ = self.regs.read32(regs::HC_COMMAND_STATUS as u64);
+        narf_scheduler::responsive_spin_until(|| false, Deadline::after_us(10));
+        self.ohci_write(regs::HC_FM_INTERVAL, interval);
+    }
 
     fn ohci_write(&self, register: usize, value: u32) {
         self.regs.write32(register as u64, value);
@@ -971,11 +1006,39 @@ impl LegacyController {
             self.resume_controller();
             return Err(DevicePmError::Busy);
         }
+        self.put_out_of_reach();
+        Ok(())
+    }
+
+    fn put_out_of_reach(&self) {
         self.regs.asleep.store(true, Ordering::SeqCst);
         // Whoever was at the registers holds one of these (`synchronize_irq`).
         drop(CONTROLLERS.lock());
         drop(self.inner.lock());
-        Ok(())
+    }
+
+    /// `usb_hcd_pci_shutdown`, or `uhci_shutdown`, before a reboot, a power-off or
+    /// a kexec. The controller does no DMA from here on, and nothing uses it again.
+    pub(crate) fn shut_down(&self) {
+        if self.regs.asleep() {
+            return;
+        }
+        self.hold_supervisor();
+        let _ = wait_until(STATE_MS, || self.sleep.users.load(Ordering::SeqCst) == HELD);
+        match self.kind {
+            Kind::Ehci => self.ehci_silence(),
+            Kind::Ohci => self.ohci_shut_down(),
+            // uhci_hc_died.
+            Kind::Uhci => self.uhci_reset(),
+        }
+        self.put_out_of_reach();
+        if self.kind != Kind::Uhci {
+            // pci_disable_device.
+            if let Some((device, cap)) = &self.function {
+                let bus_master = narf_bus::pci::cmd::BUS_MASTER;
+                let _ = narf_bus::pci::clear_command(cap, device, bus_master);
+            }
+        }
     }
 
     /// `resume_common`. Starting a controller that lost its state is left to

@@ -3471,24 +3471,46 @@ fn io_claim<'a>(xhci: &'a Xhci, dev: &MscDevice) -> Option<IoClaim<'a>> {
 pub(crate) async fn flush_for_sleep(xhci: &Xhci) -> bool {
     let count = MSC_DEVICES.lock().len();
     for idx in 0..count {
-        if with_device(idx, |dev| dev.controller == xhci.id()) != Some(true) {
-            continue;
-        }
-        let Some(disk) = UsbMscBlockDevice::from_index(idx) else {
-            continue;
-        };
-        // One that is gone has nothing to write.
-        let Ok((_, dev)) = disk.transport_snapshot() else {
-            continue;
-        };
-        let Some(_claim) = io_claim(xhci, &dev) else {
-            return false;
-        };
-        if !dev.flush_for_sleep(xhci, &disk.ways).await {
+        if !flush_disk(xhci, idx).await {
             return false;
         }
     }
     true
+}
+
+/// The disk `idx`, if it is on `xhci`.
+async fn flush_disk(xhci: &Xhci, idx: usize) -> bool {
+    if with_device(idx, |dev| dev.controller == xhci.id()) != Some(true) {
+        return true;
+    }
+    let Some(disk) = UsbMscBlockDevice::from_index(idx) else {
+        return true;
+    };
+    // One that is gone has nothing to write.
+    let Ok((_, dev)) = disk.transport_snapshot() else {
+        return true;
+    };
+    let Some(_claim) = io_claim(xhci, &dev) else {
+        return false;
+    };
+    dev.flush_for_sleep(xhci, &disk.ways).await
+}
+
+/// `sd_shutdown` for every disk of `xhci`. One that fails does not keep the others
+/// from it, and none may take longer than one SYNCHRONIZE CACHE does at most.
+pub(crate) async fn flush_for_shutdown(xhci: &Xhci) {
+    let count = MSC_DEVICES.lock().len();
+    for idx in 0..count {
+        let limit = narf_time::Deadline::after_ms(u64::from(SD_FLUSH_TIMEOUT_MS));
+        let flush = alloc::boxed::Box::pin(flush_disk(xhci, idx));
+        if narf_time::timeout(limit, flush).await != Ok(true) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  usb-msc: disk {idx} may not have written its cache"
+            );
+        }
+    }
 }
 
 /// The disks on the device in `slot_id`, one for each logical unit, and whether

@@ -28,7 +28,7 @@ use super::sleep::{Reg, Regs, USBCMD, USBSTS};
 use super::{INTEL_VENDOR, IR_ERDP_HI, IR_ERDP_LO, IR_ERSTBA_HI, IR_ERSTBA_LO, IR_STRIDE};
 
 /// `XHCI_MAX_HALT_USEC`.
-const MAX_HALT_MS: u64 = 32;
+pub(super) const MAX_HALT_MS: u64 = 32;
 
 /// `PMCTRL`: writing 1 to the flag clears the internal PME.
 const PMCTRL: Reg = Reg::Window(0x80a4);
@@ -91,6 +91,11 @@ pub(super) struct Quirks {
     /// `XHCI_RESET_TO_DEFAULT`: the firmware is slow to boot with a port in
     /// U3.
     pub(super) no_u3_at_boot: bool,
+    /// `XHCI_SPURIOUS_REBOOT`: some boards turn on again after a power-off,
+    /// unless the EHCI controller has the ports.
+    pub(super) spurious_reboot: bool,
+    /// `XHCI_SPURIOUS_WAKEUP`: the controller wakes a machine that is off.
+    pub(super) spurious_wakeup: bool,
     /// `XHCI_ASMEDIA_MODIFY_FLOWCONTROL`: each reset undoes the setting.
     pub(super) asmedia_flow_control: bool,
     /// `XHCI_ZERO_64B_REGS`: a reset keeps the upper half of old addresses.
@@ -138,6 +143,9 @@ impl Quirks {
             ),
             // Tiger Lake, Alder Lake and Alder Lake-N PCH.
             no_u3_at_boot: matches!(id, (INTEL_VENDOR, 0xa0ed | 0x51ed | 0x54ed)),
+            // Panther Point, Lynx Point-LP and Wildcat Point-LP.
+            spurious_reboot: matches!(id, (INTEL_VENDOR, 0x1e31 | 0x9c31 | 0x9cb1)),
+            spurious_wakeup: matches!(id, (INTEL_VENDOR, 0x9c31 | 0x9cb1)),
             asmedia_flow_control: id == (0x1b21, 0x1142),
             zero_64bit_registers: matches!(id, (0x1912, 0x0014 | 0x0015)),
             compliance_timer: false,
@@ -282,6 +290,12 @@ pub(super) fn take_shared_ports<C: Config>(config: &C) {
     config.write32(INTEL_XUSB2PR, config.read32(INTEL_USB2PRM));
 }
 
+/// `usb_disable_xhci_ports`: the EHCI controller gets them all.
+pub(super) fn give_ports_back<C: Config>(config: &C) {
+    config.write32(INTEL_USB3_PSSEN, 0);
+    config.write32(INTEL_XUSB2PR, 0);
+}
+
 /// `usb_asmedia_wait_write`.
 fn asmedia_ready<C: Config>(config: &C) -> bool {
     let mut control = 0;
@@ -322,6 +336,16 @@ impl Function {
             cap,
             device,
             rtd3_enabled: AtomicBool::new(false),
+        }
+    }
+
+    /// `pci_disable_device`, and D3hot if `sleeps`. Nobody uses the function
+    /// any more.
+    pub(super) fn turn_off(&self, sleeps: bool) {
+        use narf_bus::pci::{self, PciPowerState};
+        let _ = pci::clear_command(&self.cap, &self.device, pci::cmd::BUS_MASTER);
+        if sleeps && pci::set_power_state(&self.cap, &self.device, PciPowerState::D3Hot).is_ok() {
+            self.wait(pci::PM_D3HOT_DELAY_MS, || false);
         }
     }
 

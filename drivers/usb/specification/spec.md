@@ -2007,6 +2007,16 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
     to U3 in a suspend. Before a reboot or power-off, U1, U2 and L1 go off for
     every device that is not suspended (`usb_port_shutdown`, a shutdown hook of at
     most about 10 s).
+  - **Shutdown (`host_shutdown`):** before a reboot, a power-off or a kexec the
+    disks write their caches (`sd_shutdown`, up to 60 s for each), the ports leave
+    link power management, and then every host controller stops
+    (`usb_hcd_pci_shutdown`), and does no DMA and signals nothing afterwards.
+    An xHCI halts (`xhci_shutdown`). Lynx Point-LP, Wildcat Point-LP and the PCHs of
+    Tiger Lake and Alder Lake are reset too, the first two go to D3hot, and they and
+    Panther Point give the shared ports back to the EHCI controller. An EHCI halts
+    with all ports off and gives them to the companions, an OHCI and a UHCI are
+    reset. The controller is out of reach from then on: its supervisor and the
+    drivers wait, and nobody resets or starts it again.
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,

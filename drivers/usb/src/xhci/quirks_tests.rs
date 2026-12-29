@@ -90,6 +90,14 @@ fn smoke_xhci_quirks_follow_the_controller() -> TestResult {
     if !Quirks::of(0x1b73, 0x1000, 4).slow_halt || Quirks::of(0x1b73, 0x1000, 3).slow_halt {
         return TestResult::Fail("the slow halt does not follow the revision");
     }
+    // Panther Point, Lynx Point-LP, Wildcat Point-LP and Lynx Point.
+    let at_power_off = [0x1e31, 0x9c31, 0x9cb1, 0x8c31].map(|device| {
+        let quirks = intel(device);
+        (quirks.spurious_reboot, quirks.spurious_wakeup)
+    });
+    if at_power_off != [(true, false), (true, true), (true, true), (false, false)] {
+        return TestResult::Fail("the wrong models get the workarounds of a power-off");
+    }
     if Quirks::of(0x1022, 0x15b9, 0) != Quirks::default() || intel(0x461e) != plain_intel {
         return TestResult::Fail("a controller without quirks got one");
     }
@@ -315,6 +323,11 @@ fn smoke_xhci_takes_the_ports_from_ehci() -> TestResult {
     take_shared_ports(&space);
     if *space.writes.borrow() != [(INTEL_USB3_PSSEN, 0xf), (INTEL_XUSB2PR, 0x3fff)] {
         return TestResult::Fail("the shared ports were not switched in order");
+    }
+    let space = Space::default();
+    give_ports_back(&space);
+    if *space.writes.borrow() != [(INTEL_USB3_PSSEN, 0), (INTEL_XUSB2PR, 0)] {
+        return TestResult::Fail("the EHCI controller did not get the ports back");
     }
     TestResult::Pass
 }

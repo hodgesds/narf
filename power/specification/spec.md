@@ -1300,6 +1300,15 @@ CPUs out of deep idle states, as entering one would need the P-Unit to use the b
 `pmic_bus()` is the bus of this machine, if it has the mailbox
 (`narf_bus::iosf_mbi`).
 
+`lpss_iosf` lets the two DMA controllers of the LPSS in a Bay Trail or Cherry Trail
+sleep, which the firmware cannot (`lpss_iosf_enter_d3_state` and `_exit_d3_state` of
+`drivers/acpi/x86/lpss.c`). A driver calls `enter_d3_state()` after its LPSS device
+went to sleep. The DMA controllers follow if the PMC (`pmc_atom_read`) says that no
+other device of the LPSS or the storage controllers runs. `exit_d3_state()`, before
+a device wakes, wakes them first. The I2C and SPI drivers do this, at run time and
+in a suspend-to-idle. `init()` maps the PMC and keeps the LPC clock and the GPIOs
+from ending S0ix (`pmc_hw_reg_setup`).
+
 `can_reach_deepest_state()` says whether the hardware can reach its deepest state
 in this sleep: every CPU has such an idle state within the latency limit, and the graphics driver has said
 in its suspend that the display engine is off (`suspend::set_display_engine_off`). Each
