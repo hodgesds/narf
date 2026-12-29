@@ -3376,7 +3376,6 @@ fn kind_is_shmem(phys: PhysAddr) -> bool {
 
 /// The page at `phys`, which was read back from swap, is one of shared memory from now on,
 /// and may go to swap again (`shmem_update_stats`). Nobody else has it.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn turn_into_shmem(phys: PhysAddr) {
     use crate::vmstat::{frame_word, split_frame_word};
     fn turn(word: u32) -> Option<u32> {

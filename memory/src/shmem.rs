@@ -72,6 +72,7 @@ const CLEAN: u64 = 1 << 4;
 const FLAGS: u64 = PAGE_SIZE - 1;
 /// The page could not be read back (`make_poisoned_swp_entry`). Neither a page nor an entry.
 const LOST: u64 = 1 << 2;
+const _: () = assert!(LOST & IN_MEMORY == 0 && SwapPte::decode(LOST).is_none());
 
 /// Why a page cannot be used at once. [`bring_back`] sees to it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
