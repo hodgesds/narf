@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sysctl::neigh::{Gc, Var, PACKET_BYTES};
+use narf_lib::sysctl::neigh::{Gc, Stat, Var, PACKET_BYTES};
 use narf_lib::sysctl::{neigh4::ARP, neigh6::ND};
 
 use super::dump::ERANGE;
@@ -137,3 +137,35 @@ fn ntable_shows_and_sets_the_tables() -> TestResult {
     })
 }
 kernel_test_in!("net/arp_neigh", ntable_shows_and_sets_the_tables);
+
+/// `neigh_stat_seq_show`: `/proc/net/stat/arp_cache` and `ndisc_cache` have a column for each
+/// thing that a table counts.
+fn the_files_show_what_is_counted() -> TestResult {
+    const NET: u64 = 0x7636_00ce;
+    with_net4(NET, &["rtnl-nstat"], || {
+        let shown = |family: u8| -> Option<Vec<u32>> {
+            let text = proc_stat(NET, family);
+            let mut lines = text.lines();
+            let names = lines.next()?.split_whitespace().count();
+            let counts = lines.next()?.split_whitespace();
+            let counts: Vec<u32> = counts
+                .filter_map(|n| u32::from_str_radix(n, 16).ok())
+                .collect();
+            (names == 13 && counts.len() == 13).then_some(counts)
+        };
+        let (arp, nd) = (shown(2), shown(AF_INET6));
+        ARP.add_stat(NET, Stat::Hits, 4);
+        ARP.add_stat(NET, Stat::TableFulls, 2);
+        ND.add_stat(NET, Stat::UnresDiscards, 3);
+        // By how much the counts in the `columns` are more now.
+        let more = |before: Option<Vec<u32>>, family: u8, columns: [usize; 2]| {
+            let (before, now) = (before?, shown(family)?);
+            Some(columns.map(|column| now[column].wrapping_sub(before[column])))
+        };
+        if more(arp, 2, [5, 12]) != Some([4, 2]) || more(nd, AF_INET6, [11, 12]) != Some([3, 0]) {
+            return Err("the files do not show what is counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", the_files_show_what_is_counted);

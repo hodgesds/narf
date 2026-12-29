@@ -60,9 +60,10 @@ pub enum Stat {
     PeriodicGcRuns,
     ForcedGcRuns,
     TableFulls,
+    UnresDiscards,
 }
 
-pub const STATS: usize = Stat::TableFulls as usize + 1;
+pub const STATS: usize = Stat::UnresDiscards as usize + 1;
 
 /// What a file has its value in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

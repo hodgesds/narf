@@ -128,6 +128,7 @@ pub const IFLA_STATS64: u16 = 23;
 /// `struct rtnl_link_stats`: the same in 32 bits each.
 pub const IFLA_STATS: u16 = 7;
 pub const IFLA_GROUP: u16 = 27;
+const IFLA_PERM_ADDRESS: u16 = 54;
 pub const IFLA_AF_SPEC: u16 = 26;
 /// In `IFLA_EXT_MASK`: a link message is to be without statistics.
 const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
@@ -503,6 +504,11 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool, ext_mask:
     // kind: IFLA_LINK_NETNSID, IFLA_LINK and IFLA_LINKINFO.
     let info = link_ops::fill_link(&link.name, link.ifindex, link.nets, net_admin);
     body.extend_from_slice(&info);
+    // `dev->perm_addr`, for a device whose driver tells it.
+    let permanent = crate::nic::with_control(&link.name, |nic| nic.permanent_mac()).ok();
+    if let Some(mac) = permanent.filter(|mac| *mac != [0; 6]) {
+        push_rtattr(&mut body, IFLA_PERM_ADDRESS, &mac);
+    }
     push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
     let af_spec = af_spec::fill(link, ext_mask);
     if !af_spec.is_empty() {
@@ -4815,6 +4821,7 @@ mod multipath;
 #[path = "netlink_route/nduseropt.rs"]
 pub(crate) mod nduseropt;
 mod neightbl;
+pub use neightbl::proc_stat as neigh_proc_stat;
 #[path = "netlink_route/netconf.rs"]
 pub mod netconf;
 #[path = "netlink_route/netconf4.rs"]

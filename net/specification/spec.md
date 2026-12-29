@@ -5899,11 +5899,13 @@ References (public-only, all IETF documents):
   packets for the address leave by another one, with the delay of `proxy_arp`.
 - Every link message has the limits of the device (`netlink_route::link_limits`: MTU 68 to
   65535, GSO, GRO and TSO, queues), its promiscuity and allmulti counts and how often its
-  carrier changed, up and down.
+  carrier changed, up and down. With a driver that knows the permanent address
+  (`NicControl::permanent_mac`) it has IFLA_PERM_ADDRESS.
 - `netlink_route::neightbl` shows both tables (RTM_GETNEIGHTBL, `ip ntable`), with
   `struct ndt_config` (a table is a list, so that what is said of a hash is 0) and
   `struct ndt_stats`, and changes them (RTM_SETNEIGHTBL): the values of a device, or of
-  `default`, which the devices do not follow then.
+  `default`, which the devices do not follow then. `/proc/net/stat/arp_cache` and
+  `ndisc_cache` show the same counts (`neightbl::proc_stat`).
 - `ipv6::pneigh` has the addresses that this host answers solicitations for although
   they are another node's (NTF_PROXY entries of RTM_NEWNEIGH, of a device or of all):
   where `net.ipv6.conf.{all,<dev>}.proxy_ndp` is on and the device forwards, at once for

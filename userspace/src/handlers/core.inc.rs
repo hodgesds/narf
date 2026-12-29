@@ -1752,6 +1752,13 @@ pub fn init_per_task_state() {
     // `/proc/net/icmp` (`ping_proc_init`), `/proc/net/icmp6` (`pingv6_init`).
     narf_filesystem::procfs::net::register_table("net/icmp", crate::socket::ping::render_icmp);
     narf_filesystem::procfs::net::register_table("net/icmp6", crate::socket::ping::render_icmp6);
+    // `/proc/net/stat/arp_cache`, `ndisc_cache` (`neigh_table_init`).
+    narf_filesystem::procfs::net::register_table("net/stat/arp_cache", |net_ns_id| {
+        narf_net::netlink_route::neigh_proc_stat(net_ns_id, 2).into_bytes()
+    });
+    narf_filesystem::procfs::net::register_table("net/stat/ndisc_cache", |net_ns_id| {
+        narf_net::netlink_route::neigh_proc_stat(net_ns_id, 10).into_bytes()
+    });
     // `/proc/net/tls_stat` (`tls_proc_init`).
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
     // `/proc/net/xfrm_stat` (`xfrm_proc_init`).

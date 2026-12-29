@@ -1024,6 +1024,9 @@ pub fn queue_pending(
         ARP.threshold(net_ns_id, Gc::Thresh3),
     );
     let (dropped, overflowed) = PENDING.lock().push_within(most, key, len, cont);
+    if !dropped.is_empty() {
+        ARP.add_stat(net_ns_id, Stat::UnresDiscards, dropped.len());
+    }
     drop(dropped);
     overflowed
 }

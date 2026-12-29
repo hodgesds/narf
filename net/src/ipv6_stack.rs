@@ -858,6 +858,10 @@ fn queue_pending6(net_ns_id: u64, iface: &str, neighbor: [u8; 16], len: usize, p
         neigh6::ND.threshold(net_ns_id, neigh6::Gc::Thresh3),
     );
     let (dropped, overflowed) = PENDING6.lock().push_within(most, key, len, packet);
+    if !dropped.is_empty() {
+        let stat = narf_lib::sysctl::neigh::Stat::UnresDiscards;
+        neigh6::ND.add_stat(net_ns_id, stat, dropped.len());
+    }
     drop(dropped);
     if let Some((ns, name, ip)) = overflowed {
         ndp::neigh_forget_incomplete_in(ns, &name, &ip);

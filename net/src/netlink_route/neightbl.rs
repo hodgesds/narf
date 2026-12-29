@@ -6,7 +6,9 @@
 //! namespace and the values that they have for each device (`neightbl_fill_info`,
 //! `neightbl_set`, net/core/neighbour.c of Linux v7.4).
 
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use narf_lib::sysctl::neigh::{Gc, Stat, Table, Var, PACKET_BYTES, PROBE_MS};
 use narf_lib::sysctl::{neigh4::ARP, neigh6::ND};
@@ -199,20 +201,61 @@ fn config(net_ns_id: u64, family: u8) -> Vec<u8> {
     out
 }
 
-/// `struct ndt_stats`.
-fn stats(net_ns_id: u64, family: u8) -> Vec<u8> {
-    let counted = table(family).1.stats(net_ns_id);
-    let count = |stat: Stat| counted[stat as usize];
+/// `neigh_table_entries`.
+fn entries_of(net_ns_id: u64, family: u8) -> u32 {
     let entries = if family == AF_INET {
         arp_cache::entries_in(net_ns_id)
     } else {
         ndp::entries_in(net_ns_id)
     };
+    entries as u32
+}
+
+/// `/proc/net/stat/arp_cache` for AF_INET and `/proc/net/stat/ndisc_cache` for AF_INET6
+/// (`neigh_stat_seq_show`): a line for each CPU, of which programs take the sum. What a
+/// namespace has counted is in the first.
+pub fn proc_stat(net_ns_id: u64, family: u8) -> String {
+    let entries = entries_of(net_ns_id, family);
+    let counted = table(family).1.stats(net_ns_id);
+    let mut out = String::from(
+        "entries  allocs   destroys hash_grows lookups  hits     res_failed rcv_probes_mcast \
+         rcv_probes_ucast periodic_gc_runs forced_gc_runs unresolved_discards table_fulls\n",
+    );
+    for cpu in 0..crate::rps::nr_cpu_ids() {
+        let count = |stat: Stat| if cpu == 0 { counted[stat as usize] } else { 0 };
+        let allocs = count(Stat::Allocs);
+        // Those that are no more.
+        let destroys = allocs.saturating_sub(entries);
+        // A table is a list here.
+        let hash_grows = 0u32;
+        let _ = writeln!(
+            out,
+            "{entries:08x} {allocs:08x} {destroys:08x} {hash_grows:08x}   {:08x} {:08x} {:08x}   \
+             {:08x}         {:08x}         {:08x}         {:08x}       {:08x}            {:08x}",
+            count(Stat::Lookups),
+            count(Stat::Hits),
+            count(Stat::ResFailed),
+            count(Stat::RcvProbesMcast),
+            count(Stat::RcvProbesUcast),
+            count(Stat::PeriodicGcRuns),
+            count(Stat::ForcedGcRuns),
+            count(Stat::UnresDiscards),
+            count(Stat::TableFulls),
+        );
+    }
+    out
+}
+
+/// `struct ndt_stats`.
+fn stats(net_ns_id: u64, family: u8) -> Vec<u8> {
+    let counted = table(family).1.stats(net_ns_id);
+    let count = |stat: Stat| counted[stat as usize];
+    let entries = entries_of(net_ns_id, family);
     let mut out = Vec::new();
     for v in [
         count(Stat::Allocs),
         // Those that are no more.
-        count(Stat::Allocs).saturating_sub(entries as u32),
+        count(Stat::Allocs).saturating_sub(entries),
         // `ndts_hash_grows`.
         0,
         count(Stat::ResFailed),
