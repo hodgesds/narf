@@ -831,7 +831,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `hci_update_scan_sync`).
   Known limits: an extended scan by `pump::ext_central_start_scan` holds the
   passive one up.
-  Power-off ends every link (Disconnect with reason 0x15) with its
+  Power-off ends the advertising instances that have a timeout, each with an
+  ADVERTISING_REMOVED, and every link (Disconnect with reason 0x15) with its
   DEVICE_DISCONNECTED and completes the pairings that wait for one.
 
 ## Scope

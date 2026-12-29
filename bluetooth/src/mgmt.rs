@@ -212,6 +212,9 @@ pub(crate) const DISCOV_TYPE_INTERLEAVED: u8 = 0x07;
 /// LE feature bit 6 (Vol 6 Part B §4.6), LL Privacy: the controller
 /// resolves private addresses itself (Linux `HCI_LE_LL_PRIVACY`).
 pub(crate) const LE_LL_PRIVACY: u8 = 0x40;
+/// LE feature bit 12, in the second octet: LE Extended Advertising (Linux
+/// `HCI_LE_EXT_ADV`).
+const LE_EXTENDED_ADVERTISING: u8 = 0x10;
 /// LE feature bit 7, Extended Scanning Filter Policies (Linux
 /// `HCI_LE_EXT_SCAN_POLICY`).
 pub(crate) const LE_EXTENDED_SCAN_POLICIES: u8 = 0x80;
@@ -912,6 +915,7 @@ fn set_powered_inner(index: u16, from: MgmtSocket, on: bool) -> Result<u32, u8> 
         publish_but(from, &new_settings(index, settings));
         Ok(settings)
     } else {
+        drop_timed_instances(index);
         stop_discovery_quiet(index);
         // Nothing is scanned for or called while the host considers the
         // controller off, and no link stays.
@@ -2703,6 +2707,37 @@ fn remove_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         publish_but(from, &frame(EV_ADVERTISING_REMOVED, index, &[removed_id]));
     }
     cmd_complete(index, OP_REMOVE_ADVERTISING, STATUS_SUCCESS, &[id])
+}
+
+/// Power-off ends the advertising instances that have a timeout, and tells
+/// every mgmt socket; the others are advertised again after the next power-on
+/// (Linux `hci_power_off_sync`, `hci_clear_adv_sync`). A controller with LE
+/// Extended Advertising loses its sets there, and the host no instance.
+fn drop_timed_instances(index: u16) {
+    if controller(index).is_some_and(|c| c.info().le_features[1] & LE_EXTENDED_ADVERTISING != 0) {
+        return;
+    }
+    let ended: Vec<u8> = {
+        let mut table = ADV_INSTANCE.lock();
+        let Some(list) = table.get_mut(&index) else {
+            return;
+        };
+        let timed = list.iter().filter(|i| i.timeout_s != 0).map(|i| i.id);
+        let ended = timed.collect();
+        list.retain(|i| i.timeout_s == 0);
+        if list.is_empty() {
+            table.remove(&index);
+        }
+        ended
+    };
+    if ended.is_empty() {
+        return;
+    }
+    let _ = set_setting_bit(index, SETTING_ADVERTISING, advertising_active(index));
+    for id in ended {
+        let event = frame(EV_ADVERTISING_REMOVED, index, &[id]);
+        narf_filesystem::bluetooth::publish_mgmt_event(&event);
+    }
 }
 
 /// Advance advertising-instance clocks by `seconds` (#4064):
@@ -6858,6 +6893,40 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_io_capability_and_user_replies);
+
+    /// Power-off ends the advertising instances that have a timeout, and no
+    /// others.
+    fn smoke_mgmt_power_off_ends_timed_instances() -> TestResult {
+        let (lt, index, previous, mut ok) = bredr_fixture(false, false);
+        for (id, timeout_s) in [(1u8, 0u16), (2, 30)] {
+            let inst = AdvInstance {
+                id,
+                flags: 0,
+                adv_data: Vec::new(),
+                scan_rsp: Vec::new(),
+                duration_s: 0,
+                timeout_s,
+                elapsed_s: 0,
+            };
+            ADV_INSTANCE.lock().entry(index).or_default().push(inst);
+        }
+        enqueue_power_off_cc(&lt);
+        let off = handle(&mgmt_cmd(OP_SET_POWERED, index, &[0]));
+        ok &= is_cmd_complete(&off, OP_SET_POWERED, STATUS_SUCCESS);
+        let left = adv_instance_ids(index);
+        let told: Vec<u8> = CAPTURED
+            .lock()
+            .iter()
+            .filter(|e| e[..2] == EV_ADVERTISING_REMOVED.to_le_bytes())
+            .map(|e| e[6])
+            .collect();
+        bredr_teardown(previous);
+        if !ok || left != [1] || told != [2] {
+            return TestResult::Fail("power-off did not end the timed instance alone");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_power_off_ends_timed_instances);
 
     /// ADD_REMOTE_OOB_DATA and REMOVE_REMOTE_OOB_DATA take and refuse what
     /// Linux `add_remote_oob_data` and `remove_remote_oob_data` do, and the
