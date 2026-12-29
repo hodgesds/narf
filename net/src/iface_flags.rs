@@ -384,27 +384,35 @@ impl Held {
 /// of the flags that changed, which it returns, and the notifiers. A device that
 /// does not open keeps the other flags, and nobody is told.
 pub fn change(admin: &AdminHandle, asked: LinkFlags) -> Result<u32, AdminError> {
-    change_and_tell(admin, asked, false)
+    change_and_tell(admin, asked, None)
 }
 
 /// `rtnl_configure_link`: [`change`] of a device that is new and set up. The link
-/// message is there whatever the flags are, and is that of a new device.
-pub(crate) fn configure(admin: &AdminHandle, asked: LinkFlags) -> Result<(), AdminError> {
-    change_and_tell(admin, asked, true).map(|_| ())
+/// message is there whatever the flags are, and is that of a new device: `tell` sends
+/// it, with the namespace and the name of the device.
+pub(crate) fn configure(
+    admin: &AdminHandle,
+    asked: LinkFlags,
+    tell: &mut dyn FnMut(u64, &str),
+) -> Result<(), AdminError> {
+    change_and_tell(admin, asked, Some(tell)).map(|_| ())
 }
 
-/// The link message of `__dev_notify_flags`.
-fn tell_flags(net_ns_id: u64, name: &str, changes: u32, is_new: bool) {
-    use crate::netlink_route::{rtmsg_ifinfo, rtmsg_ifinfo_change, RTM_NEWLINK};
-    if is_new {
-        rtmsg_ifinfo(net_ns_id, name, RTM_NEWLINK);
+/// The link message of `__dev_notify_flags`, or that of `tell` for a new device.
+fn tell_flags(net_ns_id: u64, name: &str, changes: u32, tell: Option<&mut dyn FnMut(u64, &str)>) {
+    if let Some(tell) = tell {
+        tell(net_ns_id, name);
     } else if changes != 0 {
-        rtmsg_ifinfo_change(net_ns_id, name, changes);
+        crate::netlink_route::rtmsg_ifinfo_change(net_ns_id, name, changes);
     }
 }
 
 #[inline(never)]
-fn change_and_tell(admin: &AdminHandle, asked: LinkFlags, is_new: bool) -> Result<u32, AdminError> {
+fn change_and_tell(
+    admin: &AdminHandle,
+    asked: LinkFlags,
+    tell: Option<&mut dyn FnMut(u64, &str)>,
+) -> Result<u32, AdminError> {
     let _rtnl = rtnl_lock();
     let name = admin.iface_name();
     let held = || with_features(name, |entry| Held::of(entry));
@@ -418,7 +426,7 @@ fn change_and_tell(admin: &AdminHandle, asked: LinkFlags, is_new: bool) -> Resul
         });
     };
     let Some(flags) = asked.combine(old.seen()) else {
-        tell_flags(old.net_ns_id, name, 0, is_new);
+        tell_flags(old.net_ns_id, name, 0, tell);
         return Ok(0);
     };
     admin.authorize_interface(name, admin.net_ns_id()?)?;
@@ -441,7 +449,7 @@ fn change_and_tell(admin: &AdminHandle, asked: LinkFlags, is_new: bool) -> Resul
     let notice = opened?;
     let new = held().map_err(|_| AdminError::NoIface)?;
     let changes = new.changes(&old);
-    tell_flags(new.net_ns_id, name, changes, is_new);
+    tell_flags(new.net_ns_id, name, changes, tell);
     if let Some(notice) = notice {
         notice.call_notifiers();
     }
@@ -480,7 +488,7 @@ pub fn change_loopback(net_ns_id: u64, asked: LinkFlags) -> Result<u32, i32> {
         }
         Held::of(entry).changes(&old)
     })?;
-    tell_flags(net_ns_id, "lo", changes, false);
+    tell_flags(net_ns_id, "lo", changes, None);
     if switched {
         loopback_link_event(net_ns_id, up, true);
     }

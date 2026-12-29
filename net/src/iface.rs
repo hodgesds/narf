@@ -3261,6 +3261,7 @@ fn loopback_link_event(net_ns_id: u64, up: bool, changed: bool) {
         crate::ipv6::addrs::device_down(net_ns_id, "lo");
         if changed {
             crate::route::device_down(net_ns_id, "lo");
+            crate::nexthop::device_down(net_ns_id, "lo");
         }
     } else if changed {
         crate::igmp::up(net_ns_id, "lo");
@@ -3466,7 +3467,7 @@ pub fn for_dst_in(net_ns_id: u64, dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
 /// IPv4 output parameters selected by a single route lookup.
 pub(crate) struct Ipv4Egress {
     pub dev: NetIfaceSnapshot,
-    pub nexthop: [u8; 4],
+    pub nexthop: crate::route::Gateway,
     pub src: [u8; 4],
     /// What the route says of the MTU and the TTL.
     pub metrics: PacketMetrics,
@@ -3481,7 +3482,7 @@ impl Ipv4Egress {
         };
         Self {
             dev,
-            nexthop: route.nexthop.0,
+            nexthop: route.nexthop,
             src,
             metrics: route.metrics,
         }
@@ -3527,7 +3528,7 @@ pub(crate) fn ethernet_route_for(
     Ok(Ipv4Egress {
         src: dev.ipv4,
         dev,
-        nexthop: dst,
+        nexthop: dst.into(),
         metrics: Default::default(),
     })
 }
@@ -6118,7 +6119,7 @@ pub fn set_gateway(iface_name: &str, gateway: [u8; 4]) {
             addr: Ipv4Addr([0, 0, 0, 0]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr(gateway)),
+        gateway: Some(gateway.into()),
         iface: alloc::string::String::from(iface_name),
         src_hint: None,
         metric: 100,

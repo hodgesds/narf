@@ -703,6 +703,42 @@ pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8
     Some(mac)
 }
 
+/// The state of the neighbour `ip`, `None` if it is not known.
+pub(crate) fn state_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<NeighState> {
+    let held = NEIGH.lock();
+    let known = held.iter().find(|e| e.is(net_ns_id, iface, ip));
+    known.map(|e| e.neigh.state)
+}
+
+/// The neighbours whose state `of` picks, in their order.
+pub(crate) fn in_state(of: impl Fn(NeighState) -> bool) -> Vec<FailedNeigh> {
+    picked(|e| of(e.neigh.state))
+}
+
+/// The neighbours that left all questions unanswered longer ago than the
+/// `router_probe_interval` of their device, in their order (`rt6_probe`).
+pub(super) fn to_ask_again() -> Vec<FailedNeigh> {
+    let now = now_ns();
+    picked(|e| {
+        e.neigh.state == NeighState::Failed
+            && now.saturating_sub(e.updated_ns)
+                > route::router_probe_ns(e.net_ns_id, &e.neigh.iface)
+    })
+}
+
+fn picked(of: impl Fn(&NamespacedNeigh) -> bool) -> Vec<FailedNeigh> {
+    let mut picked: Vec<FailedNeigh> = narf_lib::sync::snapshot_pre_reserved(
+        || NEIGH.lock(),
+        |held| held.iter().filter(|e| of(e)).count(),
+        |held, picked| {
+            let those = held.iter().filter(|e| of(e));
+            picked.extend(those.map(|e| (e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip)));
+        },
+    );
+    picked.sort_unstable();
+    picked
+}
+
 /// `neigh_confirm`: somebody who sends to the neighbour `ip` knows that it is there. One that
 /// is reachable is so for another reachable time from now on, and one that waits to be asked
 /// is not asked ([`timer_pass`]).

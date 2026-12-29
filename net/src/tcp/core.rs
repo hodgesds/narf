@@ -64,6 +64,7 @@ use narf_memory::SockMemcg;
 use crate::iface;
 use crate::ipv6::addrs::AddrScope;
 use crate::local_ports::{LocalPorts, PortSet};
+use crate::nexthop::Gateway;
 use crate::pkt::{
     self, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN,
     IP_PROTO_TCP,
@@ -284,9 +285,9 @@ pub struct Tcb {
     /// The next hop's MAC; all-zero until the neighbour resolves, in which
     /// case `emit_tcb_frame` queues frames on it (`neigh_output`).
     pub remote_mac: [u8; 6],
-    /// IPv4 next hop `remote_mac` belongs to (the route's gateway, or the
-    /// peer itself on-link — `rt_nexthop`).
-    pub nexthop: [u8; 4],
+    /// The next hop of an IPv4 connection that `remote_mac` belongs to (the
+    /// route's gateway, or the peer itself on-link — `ip_neigh_for_gw`).
+    pub nexthop: Gateway,
     /// What the table of neighbours is told of the next hop, and when.
     pub(super) neigh: super::neigh::Neighbour,
     /// What the routes were like when it looked for its way.
@@ -1526,7 +1527,7 @@ impl Tcb {
             srcprefs6: 0,
             remote_port,
             remote_mac,
-            nexthop: remote_addr,
+            nexthop: remote_addr.into(),
             neigh: Default::default(),
             way: Default::default(),
             oif: 0,
@@ -10662,8 +10663,8 @@ pub(crate) fn redirected(
         return true;
     };
     let mut t = arc.lock();
-    if t.nexthop == said.from {
-        t.nexthop = gateway;
+    if t.nexthop == Gateway::from(said.from) {
+        t.nexthop = gateway.into();
         t.remote_mac = [0; 6];
         t.egress = None;
         t.tx_bind = None;

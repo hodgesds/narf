@@ -12,9 +12,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     build_replies_with_options, clear_event_sink, find_attr, frame_message, install_event_sink,
-    link_ops, push_rtattr, ReplyOptions, IFF_RUNNING, IFF_UP, IFLA_EVENT, IFLA_GROUP, IFLA_IFNAME,
-    IFLA_MASTER, IFLA_MTU, IFLA_TXQLEN, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST,
-    RTM_DELLINK, RTM_NEWLINK, RTM_SETLINK,
+    link_ops, parse_hdr, push_rtattr, ReplyOptions, IFF_RUNNING, IFF_UP, IFLA_EVENT, IFLA_GROUP,
+    IFLA_IFNAME, IFLA_MASTER, IFLA_MTU, IFLA_TXQLEN, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE,
+    NLM_F_ECHO, NLM_F_EXCL, NLM_F_REQUEST, RTM_DELLINK, RTM_NEWLINK, RTM_SETLINK,
 };
 use crate::iface;
 
@@ -75,6 +75,11 @@ fn told(f: impl FnOnce()) -> Vec<Told> {
 }
 
 fn send(msg_type: u16, flags: u16, ifindex: u32, up: bool, attrs: &[(u16, &[u8])]) {
+    let _ = ask(msg_type, flags, ifindex, up, attrs);
+}
+
+/// [`send`], with the answers.
+fn ask(msg_type: u16, flags: u16, ifindex: u32, up: bool, attrs: &[(u16, &[u8])]) -> Vec<Vec<u8>> {
     let mut body = alloc::vec![0u8; 4];
     body.extend_from_slice(&ifindex.to_ne_bytes());
     let up = if up { IFF_UP } else { 0 };
@@ -86,10 +91,57 @@ fn send(msg_type: u16, flags: u16, ifindex: u32, up: bool, attrs: &[(u16, &[u8])
     let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 5, 0, &body);
     let options = ReplyOptions {
         net_admin: true,
+        portid: PORT,
         ..ReplyOptions::default()
     };
-    let _ = build_replies_with_options(&request, None, options);
+    build_replies_with_options(&request, None, options).unwrap_or_default()
 }
+
+/// The port of whoever sends the requests.
+const PORT: u32 = 0x4c45;
+
+/// `rtnl_configure_link` and `rtnl_delete_link` with NLM_F_ECHO: the sender is told of
+/// the new device and of its end by one answer before the ACK, with its port and the
+/// number of the request. Without the flag there is the ACK alone.
+fn smoke_link_events_answer_a_sender_that_asks() -> TestResult {
+    const NAME: &str = "lnevecho0";
+    let about = |flags: u16, msg_type: u16| -> Vec<(u16, u32, u32)> {
+        let index = if msg_type == RTM_DELLINK {
+            iface::ifindex_of(NAME).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut info = Vec::new();
+        push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"dummy\0");
+        let attrs = [
+            (IFLA_IFNAME, NAME.as_bytes()),
+            (link_ops::IFLA_LINKINFO, &info[..]),
+        ];
+        let attrs = if index == 0 { &attrs[..] } else { &[] };
+        let (answers, _) = heard_all(|| ask(msg_type, flags, index, false, attrs));
+        let heads = answers.iter().filter_map(|message| parse_hdr(message));
+        let heads = heads.map(|hdr| (hdr.msg_type, hdr.seq, hdr.pid));
+        heads.collect()
+    };
+    let new = NLM_F_CREATE | NLM_F_EXCL;
+    let echoed = [
+        about(new | NLM_F_ECHO, RTM_NEWLINK),
+        about(NLM_F_ECHO, RTM_DELLINK),
+    ];
+    let plain = [about(new, RTM_NEWLINK), about(0, RTM_DELLINK)];
+    let ack = (NLMSG_ERROR, 5, 0);
+    if echoed != [RTM_NEWLINK, RTM_DELLINK].map(|kind| alloc::vec![(kind, 5, PORT), ack]) {
+        return TestResult::Fail("a sender with NLM_F_ECHO is not told of a device once");
+    }
+    if plain != [alloc::vec![ack], alloc::vec![ack]] {
+        return TestResult::Fail("a sender is told what it did not ask for");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/link_events",
+    smoke_link_events_answer_a_sender_that_asks
+);
 
 fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
     Ok(())

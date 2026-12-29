@@ -36,6 +36,7 @@ use crate::arp_rules;
 use crate::iface;
 use crate::ip_mib::{self, Ip};
 use crate::ip_srr::SourceRoute;
+use crate::nexthop::Gateway;
 use crate::pkt::{
     self, parse_arp, parse_ipv4, ARP_OP_REPLY, ARP_OP_REQUEST, ETHERTYPE_ARP, ETHERTYPE_IPV4,
     ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
@@ -108,7 +109,7 @@ fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Resu
     let src = if arp_rules::announces(iface.net_ns_id, &iface.name, target_ip, asked_for) {
         asked_for
     } else {
-        match crate::route::iface_src_for(&iface.name, crate::ipv4::Ipv4Addr(target_ip)) {
+        match crate::route::iface_src_for(&iface.name, target_ip.into()) {
             crate::ipv4::Ipv4Addr::UNSPECIFIED => iface.ipv4,
             src => src.0,
         }
@@ -139,20 +140,69 @@ pub fn neigh_output_in(net_ns_id: u64, nexthop: [u8; 4], len: usize, cont: arp_c
 
 /// [`neigh_output_in`] for a next hop in `iface_name`'s neighbour table (a
 /// route with `flowi4_oif`): only that device's entry answers, and the
-/// request goes out that device.
+/// request goes out that device. A router with an IPv6 address is one of its IPv6
+/// neighbours (`ip_neigh_for_gw`).
+///
+/// Inlined, as [`neigh_output_for`] is.
+#[inline(always)]
 pub fn neigh_output_on(
     net_ns_id: u64,
     iface_name: &str,
-    nexthop: [u8; 4],
+    next_hop: impl Into<Gateway>,
     len: usize,
     cont: arp_cache::NeighCont,
 ) {
-    neigh_output_for(net_ns_id, iface_name, nexthop, [0; 4], (len, cont));
+    neigh_output_for(net_ns_id, iface_name, next_hop, [0; 4], (len, cont));
 }
 
 /// [`neigh_output_on`] for a packet whose source is `source`: a request for the next hop
 /// may have it (`arp_announce`). `packet` is its length and what sends it.
+///
+/// Inlined, as it only tells the two families apart: what a neighbour's answer sends is
+/// received below this on a loopback device, where every frame on the way counts.
+#[inline(always)]
 pub(crate) fn neigh_output_for(
+    net_ns_id: u64,
+    iface_name: &str,
+    next_hop: impl Into<Gateway>,
+    source: [u8; 4],
+    packet: (usize, arp_cache::NeighCont),
+) {
+    let (len, cont) = packet;
+    match next_hop.into() {
+        Gateway::V4(ip) => neigh_output4(net_ns_id, iface_name, ip.0, source, (len, cont)),
+        Gateway::V6(router) => match router6(net_ns_id, iface_name, &router) {
+            Router6::Known(mac) => cont(Some(mac)),
+            Router6::AskFrom(source) => {
+                crate::ipv6_stack::neigh_output6(net_ns_id, iface_name, source, router, len, cont);
+            }
+            Router6::OutOfReach => cont(None),
+        },
+    }
+}
+
+/// What is known of a router with an IPv6 address that an IPv4 packet goes to.
+enum Router6 {
+    /// Its link-layer address.
+    Known([u8; 6]),
+    /// The address of the link to ask for that from.
+    AskFrom([u8; 16]),
+    /// The link has no address to ask from.
+    OutOfReach,
+}
+
+/// `ip_neigh_gw6`, but for the question and the wait for its answer.
+#[inline(never)]
+fn router6(net_ns_id: u64, iface_name: &str, router: &[u8; 16]) -> Router6 {
+    if let Some(mac) = arp_cache::lookup(iface_name, Gateway::V6(*router)) {
+        return Router6::Known(mac);
+    }
+    crate::ipv6::addrs::pick_source_in(net_ns_id, iface_name, router)
+        .map_or(Router6::OutOfReach, Router6::AskFrom)
+}
+
+/// [`neigh_output_for`] for a next hop with an IPv4 address.
+fn neigh_output4(
     net_ns_id: u64,
     iface_name: &str,
     nexthop: [u8; 4],

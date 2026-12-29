@@ -105,6 +105,7 @@ mod task_mmu;
 mod task_ops;
 pub use task_ops::{install_proc_task_ops, ProcPriority, ProcTaskOps};
 pub mod timer_list;
+mod vmstat;
 
 // ── Inode identity ───────────────────────────────────────────────
 //
@@ -4037,9 +4038,9 @@ fn page_cache_stats() -> PageCacheStats {
 
 /// Where every allocator-managed page is, in kB: Linux's `/proc/meminfo`
 /// split, with NARF lines for what Linux has no field for. The disjoint
-/// parts (`Reserved`, `Cached`, `AnonPages`, `Slab`, `KernelStack`,
-/// `NarfStackCache`, `PageTables`, `NarfUnaccounted`) sum to
-/// `MemTotal - MemFree`;
+/// parts (`Reserved`, `Cached`, `AnonPages`, `Slab`, `NarfHeapVmalloc`,
+/// `KernelStack`, `NarfStackCache`, `PageTables`, `SecPageTables`, `nr_zspages`
+/// of `/proc/vmstat`, `NarfUnaccounted`) sum to `MemTotal - MemFree`;
 /// `NarfUnaccounted` is the remainder no counter claims yet, so a growing
 /// value names a missing counter instead of hiding it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -4047,17 +4048,22 @@ pub struct MemBreakdown {
     pub total_kb: u64,
     pub free_kb: u64,
     pub reserved_kb: u64,
+    /// The page cache, with the shared memory in it.
     pub cached_kb: u64,
-    /// User pages charged to memory cgroups that are not page cache.
     pub anon_kb: u64,
     /// Kernel heap. Kernel stacks are vmapped frames, not heap (`KernelStack`).
     pub slab_kb: u64,
+    /// Blocks of the kernel heap in scattered pages.
+    pub heap_vmalloc_kb: u64,
     pub kernel_stack_kb: u64,
     pub stack_cache_kb: u64,
     pub page_tables_kb: u64,
+    pub sec_page_tables_kb: u64,
     /// hugetlb pool pages taken from the buddy (boot-carved ones are in
     /// `reserved_kb`).
     pub hugetlb_kb: u64,
+    /// Pages that hold compressed pages.
+    pub zspages_kb: u64,
     pub unaccounted_kb: u64,
     /// Heap and page-cache pages the registered shrinkers can release.
     pub shrinkable_kb: u64,
@@ -4070,10 +4076,13 @@ impl MemBreakdown {
         self.cached_kb
             + self.anon_kb
             + self.slab_kb
+            + self.heap_vmalloc_kb
             + self.kernel_stack_kb
             + self.stack_cache_kb
             + self.page_tables_kb
+            + self.sec_page_tables_kb
             + self.hugetlb_kb
+            + self.zspages_kb
     }
 }
 
@@ -4083,26 +4092,26 @@ pub fn mem_breakdown() -> MemBreakdown {
     let stats = narf_memory::frame::stats();
     let total_kb = stats.total as u64 * 4;
     let free_kb = stats.free as u64 * 4;
-    let heap_kb = narf_memory::slab::frames_held() as u64 * 4;
-    let (stack_live, stack_cached) = narf_scheduler::stackful::kernel_stack_bytes();
-    let kernel_stack_kb = stack_live as u64 / 1024;
-    let stack_cache_kb = stack_cached as u64 / 1024;
-    let cached_kb = page_cache_stats().pages as u64 * 4;
-    let user_charged_kb = narf_memory::frame::user_charged_bytes() / 1024;
+    let used = crate::node_stat::NodeUse::of(None);
+    let (_, stack_cached) = narf_scheduler::stackful::kernel_stack_bytes();
     let mut m = MemBreakdown {
         total_kb,
         free_kb,
         reserved_kb: stats.reserved as u64 * 4,
-        cached_kb,
-        anon_kb: user_charged_kb.saturating_sub(cached_kb),
-        slab_kb: heap_kb,
-        kernel_stack_kb,
-        stack_cache_kb,
-        page_tables_kb: narf_memory::frame::page_table_frames() as u64 * 4,
+        cached_kb: used.file() * 4,
+        anon_kb: used.anon * 4,
+        slab_kb: used.slab * 4,
+        heap_vmalloc_kb: narf_memory::slab::large_detail().vmalloc_frames as u64 * 4,
+        kernel_stack_kb: used.kernel_stack * 4,
+        stack_cache_kb: stack_cached as u64 / 1024,
+        page_tables_kb: used.page_tables * 4,
+        sec_page_tables_kb: used.sec_page_tables * 4,
         hugetlb_kb: narf_memory::hugetlb::buddy_backed_frames() * 4,
+        zspages_kb: narf_memory::vmstat::node_pages(None, narf_memory::vmstat::NodeItem::ZsPages)
+            * 4,
         unaccounted_kb: 0,
         shrinkable_kb: narf_memory::reclaim::shrinkable_pages() as u64 * 4,
-        user_charged_kb,
+        user_charged_kb: narf_memory::frame::user_charged_bytes() / 1024,
     };
     // `MemTotal` counts boot-reserved frames (kernel image, firmware and
     // excluded ranges) that the buddy never manages; they are a part of
@@ -4117,44 +4126,86 @@ pub fn mem_breakdown() -> MemBreakdown {
 pub(crate) fn gen_meminfo() -> String {
     use core::fmt::Write as _;
     let m = mem_breakdown();
+    let used = crate::node_stat::NodeUse::of(None);
     let cache = page_cache_stats();
     let mut s = String::new();
     let _ = writeln!(s, "MemTotal:     {:>10} kB", m.total_kb);
     let _ = writeln!(s, "MemFree:      {:>10} kB", m.free_kb);
-    // Without page-cache + slab accounting separated out we can't
-    // distinguish "available" from "free"; report the same value
-    // so the standard `free` math (`available = MemAvailable`)
-    // still produces a meaningful number.
-    let _ = writeln!(s, "MemAvailable: {:>10} kB", m.free_kb);
+    let available = crate::node_stat::available_pages() * 4;
+    let _ = writeln!(s, "MemAvailable: {available:>10} kB");
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
     let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
+    let lists = used.lists;
+    let (anon, file) = (lists.inactive_anon * 4, lists.inactive_file * 4);
+    let (active_anon, active_file) = (lists.active_anon * 4, lists.active_file * 4);
+    for (name, kb) in [
+        ("Active:", active_anon + active_file),
+        ("Inactive:", anon + file),
+        ("Active(anon):", active_anon),
+        ("Inactive(anon):", anon),
+        ("Active(file):", active_file),
+        ("Inactive(file):", file),
+        ("Unevictable:", lists.unevictable * 4),
+        ("Mlocked:", lists.mlocked * 4),
+    ] {
+        let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+    }
     // Linux prints both lines even without swap, and systemd-oomd requires
     // them.
     let (swap_total, swap_free) = crate::swapfile::totals();
     let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total * 4);
     let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free * 4);
-    // The filesystem page cache's dirty and in-flight pages
-    // (`NR_FILE_DIRTY`, `NR_WRITEBACK`).
-    let dirty = crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::FileDirty);
-    let under_writeback =
-        crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::Writeback);
-    let _ = writeln!(s, "Dirty:        {:>10} kB", dirty * 4);
-    let _ = writeln!(s, "Writeback:    {:>10} kB", under_writeback * 4);
+    let _ = writeln!(s, "Dirty:        {:>10} kB", used.dirty * 4);
+    let _ = writeln!(s, "Writeback:    {:>10} kB", used.writeback * 4);
     let _ = writeln!(s, "AnonPages:    {:>10} kB", m.anon_kb);
+    let _ = writeln!(s, "Mapped:       {:>10} kB", used.mapped * 4);
+    let _ = writeln!(s, "Shmem:        {:>10} kB", used.shmem * 4);
+    let reclaimable_kb = (used.slab_reclaimable * 4).min(m.slab_kb);
+    let _ = writeln!(s, "KReclaimable: {reclaimable_kb:>10} kB");
     let _ = writeln!(s, "Slab:         {:>10} kB", m.slab_kb);
-    let _ = writeln!(s, "SReclaimable: {:>10} kB", 0);
-    let _ = writeln!(s, "SUnreclaim:   {:>10} kB", m.slab_kb);
+    let _ = writeln!(s, "SReclaimable: {reclaimable_kb:>10} kB");
+    let _ = writeln!(s, "SUnreclaim:   {:>10} kB", m.slab_kb - reclaimable_kb);
     let _ = writeln!(s, "KernelStack:  {:>10} kB", m.kernel_stack_kb);
     let _ = writeln!(s, "PageTables:   {:>10} kB", m.page_tables_kb);
+    let _ = writeln!(s, "SecPageTables:{:>10} kB", m.sec_page_tables_kb);
+    for name in ["NFS_Unstable:", "Bounce:", "WritebackTmp:"] {
+        let _ = writeln!(s, "{name:<15} {:>8} kB", 0);
+    }
     // `vm_commit_limit()` and `vm_memory_committed()`.
     let commit_limit = narf_memory::commit::commit_limit() * 4;
     let committed = narf_memory::commit::memory_committed() * 4;
     let _ = writeln!(s, "CommitLimit:  {commit_limit:>10} kB");
     let _ = writeln!(s, "Committed_AS: {committed:>10} kB");
-    let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
+    // What each CPU has of its own is part of the kernel image (`Percpu`).
+    for (name, kb) in [
+        ("VmallocTotal:", narf_memory::vmalloc::total_bytes() / 1024),
+        ("VmallocUsed:", used.vmalloc * 4),
+        ("VmallocChunk:", 0),
+        ("Percpu:", 0),
+        ("AnonHugePages:", 0),
+        ("ShmemHugePages:", 0),
+        ("ShmemPmdMapped:", 0),
+        ("FileHugePages:", 0),
+        ("FilePmdMapped:", 0),
+        ("Balloon:", used.balloon * 4),
+        ("GPUActive:", 0),
+        ("GPUReclaim:", 0),
+    ] {
+        let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+    }
     hugetlb_report_meminfo(&mut s);
+    // `arch_report_meminfo`, which aarch64 does not have. There is no line for pages lost
+    // to memory errors, as without `CONFIG_MEMORY_FAILURE`.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let names = ["DirectMap4k:", "DirectMap2M:", "DirectMap1G:"];
+        for (name, kb) in names.into_iter().zip(narf_memory::paging::direct_map_kib()) {
+            let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+        }
+    }
     // NARF-specific (tools skip lines they do not know).
+    let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
     // The mapped-file cache's own heap, inside `Slab` above, and its
     // unmapped pages still waiting for writeback.
     let _ = writeln!(s, "NarfCacheRecords: {:>6} kB", cache.record_bytes / 1024);
@@ -4163,6 +4214,8 @@ pub(crate) fn gen_meminfo() -> String {
         "NarfCacheUnwritten: {:>4} kB",
         cache.unwritten_unmapped * 4
     );
+    // Blocks of the kernel heap in scattered pages, which `Slab` does not count.
+    let _ = writeln!(s, "NarfHeapVmalloc: {:>7} kB", m.heap_vmalloc_kb);
     // Zeroed, still-mapped kernel stacks parked for reuse.
     let _ = writeln!(s, "NarfStackCache: {:>8} kB", m.stack_cache_kb);
     // User memory charged to memory cgroups (`AnonPages` + charged cache).
@@ -5379,9 +5432,8 @@ fn smoke_register_proc_then_read() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_register_proc_then_read);
 
-/// Linux exposes all three slab totals in `/proc/meminfo`. Keep the fields
-/// present and internally consistent even though NARF conservatively reports
-/// all heap-owned pages as unreclaimable for now.
+/// Linux exposes all three slab totals in `/proc/meminfo`, and the two parts add up.
+/// `MemAvailable` is there and no more than there is.
 fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     let text = gen_meminfo();
     let value = |name: &str| {
@@ -5394,13 +5446,49 @@ fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     let slab = value("Slab:");
     let reclaimable = value("SReclaimable:");
     let unreclaimable = value("SUnreclaim:");
-    if slab.is_some() && reclaimable == Some(0) && slab == unreclaimable {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("meminfo slab fields are missing or inconsistent")
+    if slab.is_none_or(|kb| kb == 0)
+        || slab != (reclaimable.zip(unreclaimable)).map(|(back, kept)| back + kept)
+    {
+        return TestResult::Fail("meminfo slab fields are missing or inconsistent");
     }
+    let (Some(available), Some(total), Some(_)) =
+        (value("MemAvailable:"), value("MemTotal:"), value("Shmem:"))
+    else {
+        return TestResult::Fail("meminfo lacks MemAvailable or Shmem");
+    };
+    if available == 0 || available > total {
+        return TestResult::Fail("MemAvailable is out of range");
+    }
+    TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs", smoke_meminfo_has_linux_slab_fields);
+
+/// The direct map has all memory that the allocator does, in one of the three sizes.
+#[cfg(target_arch = "x86_64")]
+fn smoke_meminfo_direct_map_has_all_memory() -> TestResult {
+    let text = gen_meminfo();
+    let lines = text.lines().filter_map(|line| {
+        let (size, rest) = line.strip_prefix("DirectMap")?.split_once(':')?;
+        let kb = rest.trim().strip_suffix(" kB")?.trim();
+        Some((size, kb.parse::<u64>().ok()?))
+    });
+    let sizes: Vec<(&str, u64)> = lines.collect();
+    let names = sizes.iter().map(|(size, _)| *size);
+    if !names.eq(["4k", "2M", "1G"]) {
+        return TestResult::Fail("meminfo lacks a DirectMap line");
+    }
+    if sizes[0].1 % 2048 != 0 || sizes[1].1 % 2048 != 0 || sizes[2].1 % (1 << 20) != 0 {
+        return TestResult::Fail("a part of a table counts");
+    }
+    let all: u64 = sizes.iter().map(|(_, kb)| kb).sum();
+    let managed = narf_memory::frame::stats().total as u64 * 4;
+    if all < managed {
+        return TestResult::Fail("memory is missing from the direct map");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("filesystem/procfs", smoke_meminfo_direct_map_has_all_memory);
 
 /// meminfo SwapTotal/SwapFree parse with total >= free (wired to
 /// bounded swap areas, #3697; both zero when none are bounded).
@@ -5455,7 +5543,9 @@ fn smoke_meminfo_breakdown_accounts_every_page() -> TestResult {
     }
     drop(heap);
     let after = mem_breakdown();
-    if (delta(before.slab_kb, mid.slab_kb) - 4096).abs() > SLACK_KB {
+    // Where the frame allocator had no block of four pages, they are scattered.
+    let heap = |m: &MemBreakdown| m.slab_kb + m.heap_vmalloc_kb;
+    if (delta(heap(&before), heap(&mid)) - 4096).abs() > SLACK_KB {
         return TestResult::Fail("4 MiB of heap did not show in Slab");
     }
     if (delta(before.page_tables_kb, mid.page_tables_kb) - tables_kb).abs() > SLACK_KB {
@@ -5465,7 +5555,7 @@ fn smoke_meminfo_breakdown_accounts_every_page() -> TestResult {
         return TestResult::Fail("the workload's pages fell into NarfUnaccounted");
     }
     if delta(before.page_tables_kb, after.page_tables_kb).abs() > SLACK_KB
-        || delta(before.slab_kb, after.slab_kb) > SLACK_KB
+        || delta(heap(&before), heap(&after)) > SLACK_KB
     {
         return TestResult::Fail("freeing did not return the pages");
     }
@@ -6425,6 +6515,7 @@ fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
             no_split: true,
             io: true,
             pfn_map: true,
+            own_address: false,
         },
         advice: 0b0101, // VM_SEQ_READ | VM_HUGEPAGE
         ..ProcVma::default()

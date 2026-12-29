@@ -21,6 +21,7 @@ use crate::ip_sysctl::{self, Key};
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::exception::ExceptionTable;
 use crate::pkt::IP_PROTO_TCP;
+use crate::prefix_trie::Prefixes;
 use crate::route::metrics::PacketMetrics;
 use crate::route::Ipv4Net;
 use crate::tcb_map::TcbMap;
@@ -226,6 +227,11 @@ pub fn update(net_ns_id: u64, destination: [u8; 4], mtu: u32) {
 /// others. Nothing is known of them yet.
 pub(crate) fn forget(net_ns_id: u64, net: Ipv4Net) {
     forget_where(|ns, dst, _| ns == net_ns_id && net.contains(Ipv4Addr(dst)));
+}
+
+/// The same for the routes to `nets`.
+pub(crate) fn forget_within(net_ns_id: u64, nets: &Prefixes) {
+    forget_where(|ns, dst, _| ns == net_ns_id && nets.cover(crate::route::key(Ipv4Addr(dst))));
 }
 
 /// The same for the ways of any namespace that begin with the device `iface`.

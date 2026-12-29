@@ -122,6 +122,8 @@ fn release_protocols(net_ns_id: u64) {
     narf_lib::sysctl::ipv4_conf::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);
+    nexthop::remove_namespace(net_ns_id);
+    narf_lib::sysctl::multipath::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace_reassemblies(net_ns_id);
@@ -276,6 +278,7 @@ pub mod netlink_nft;
 #[cfg(any(test, feature = "kernel-test"))]
 mod netlink_nft_tests;
 pub mod netlink_route;
+mod nexthop;
 pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;

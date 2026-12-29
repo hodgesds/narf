@@ -1236,6 +1236,8 @@ pub struct BuddyZone {
     index: Option<&'static FrameStateIndex>,
     /// Node tag this zone writes into its block words (see the index notes).
     index_node: u8,
+    /// It has memory of the machine, not made-up page numbers as in a test.
+    live: bool,
 }
 
 /// Free-list buffers prepared for a zone whose `total_frames` is about to
@@ -1297,6 +1299,7 @@ impl BuddyZone {
             zone,
             index: None,
             index_node: 0,
+            live: false,
             free_lists: [NEW_ORDERS; NUM_MIGRATE_TYPES],
             #[cfg(feature = "frame-alloc-audit")]
             audit: false,
@@ -1308,6 +1311,22 @@ impl BuddyZone {
             },
             total_frames: 0,
             free_frames: 0,
+        }
+    }
+
+    /// [`Self::new_in_zone`] for the memory of the machine.
+    pub(crate) const fn live_in_zone(zone: Zone) -> Self {
+        let mut made = Self::new_in_zone(zone);
+        made.live = true;
+        made
+    }
+
+    /// The free block at `frame` goes from the lists of one type to those of `to`
+    /// ([`crate::page_blocks`]).
+    #[inline]
+    fn note_claim(&self, frame: u64, order: u8, from: MigrateType, to: MigrateType) {
+        if self.live && from != to {
+            crate::page_blocks::claimed(frame, order, to);
         }
     }
 
@@ -2139,6 +2158,7 @@ impl BuddyZone {
                     .saturating_sub(order_frames(found_order) as usize);
                 continue;
             }
+            self.note_claim(frame, found_order, src_mt, dst_mt);
             // Split down to the requested order. Each split halves a block:
             // keep the lower half for the caller, push the upper half onto the
             // DESTINATION partition's lower-order free list so the entire
@@ -2191,6 +2211,7 @@ impl BuddyZone {
                     continue;
                 };
                 self.free_frames = self.free_frames.saturating_sub(need as usize);
+                self.note_claim(frame, order, src_mt, mt);
                 self.note_alloc(frame, order);
                 #[cfg(feature = "kernel-test")]
                 {
@@ -2207,6 +2228,7 @@ impl BuddyZone {
                     else {
                         continue;
                     };
+                    self.note_claim(frame, src, src_mt, mt);
                     let mut cur = src;
                     while cur > order {
                         cur -= 1;

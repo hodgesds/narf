@@ -26,8 +26,13 @@ fn create_eventfd(ctx: &mut dyn TrapContext, initval: u64, flags: u32) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    let efd = crate::io_mux::EventFd::new(initval, flags);
     let task = current_task_id();
+    // `anon_inode_getfile`.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
+    let efd = crate::io_mux::EventFd::new(initval, flags);
     let new_fd = fd::install(
         task,
         crate::fd::FdEntry {

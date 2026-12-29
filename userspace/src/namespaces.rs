@@ -758,6 +758,28 @@ pub const CLONE_NEWPID: u64 = 0x2000_0000;
 /// `CLONE_NEWNET` (Linux) — fresh network namespace.
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
 
+/// Whether the memory cgroup of the current task has room for the namespaces that a clone(2)
+/// or unshare(2) with `flags` makes: -ENOMEM if not. They are charged as they are made, with
+/// locks held. The one of the network has a charge of its own ([`NetNamespace::memory`]).
+pub fn room_for(flags: u64) -> bool {
+    const OTHERS: u64 = CLONE_NEWCGROUP
+        | CLONE_NEWUTS
+        | CLONE_NEWIPC
+        | CLONE_NEWUSER
+        | CLONE_NEWPID
+        | crate::time_ns::CLONE_NEWTIME;
+    let mut size = 0;
+    if flags & OTHERS != 0 {
+        size += narf_memory::PAGE_SIZE;
+    }
+    if flags & CLONE_NEWNS != 0 {
+        let from = crate::handlers::current_mount_namespace()
+            .unwrap_or_else(narf_filesystem::initial_mount_ns);
+        size += narf_memory::PAGE_SIZE + from.copy_bytes();
+    }
+    size == 0 || narf_memory::kmem::charge_first(size)
+}
+
 // ── UTS namespace ────────────────────────────────────────────────
 
 /// Bound matches Linux's `__NEW_UTS_LEN = 64`. NARF's POSIX
@@ -784,6 +806,8 @@ pub struct UtsNamespace {
     /// any `unshare(CLONE_NEWUSER)`. Keeping it an Option lets the boot-time
     /// constructors run before the initial user namespace is materialised.
     owner: Option<Arc<UserNamespace>>,
+    /// `uts_ns_cache` is SLAB_ACCOUNT.
+    _memory: KernelCharge,
     inner: IrqSafeSpinLock<UtsInner>,
 }
 
@@ -807,6 +831,7 @@ impl UtsNamespace {
         let ns = Arc::new(Self {
             id,
             owner: None,
+            _memory: KernelCharge::NONE,
             inner: IrqSafeSpinLock::new(UtsInner {
                 hostname: String::from(DEFAULT_HOSTNAME),
                 domainname: String::from("(none)"),
@@ -841,6 +866,7 @@ impl UtsNamespace {
         let ns = Arc::new(Self {
             id: alloc_ns_id(),
             owner,
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
             inner: IrqSafeSpinLock::new(UtsInner {
                 hostname: g.hostname.clone(),
                 domainname: g.domainname.clone(),
@@ -1028,6 +1054,8 @@ pub struct IpcNamespace {
     next_shm_id: AtomicU32,
     next_sem_id: AtomicU32,
     next_msg_id: AtomicU32,
+    /// `create_ipc_ns` allocates it with GFP_KERNEL_ACCOUNT.
+    _memory: KernelCharge,
     inner: IrqSafeSpinLock<IpcInner>,
 }
 
@@ -1069,6 +1097,7 @@ impl IpcNamespace {
             next_shm_id: AtomicU32::new(1),
             next_sem_id: AtomicU32::new(1),
             next_msg_id: AtomicU32::new(1),
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
             inner: IrqSafeSpinLock::new(IpcInner::default()),
         });
         register_ns(&ns, ns_type::IPC, owner_id);
@@ -1480,6 +1509,8 @@ pub struct UserNamespace {
     _held: Option<crate::ucounts::Holding>,
     /// The keyrings that it keeps for its users.
     keyrings: crate::keyring::NsKeyrings,
+    /// `user_ns_cachep` is SLAB_ACCOUNT.
+    _memory: KernelCharge,
     inner: IrqSafeSpinLock<UserInner>,
 }
 
@@ -1532,6 +1563,7 @@ impl UserNamespace {
             above: None,
             _held: None,
             keyrings: crate::keyring::NsKeyrings::new(),
+            _memory: KernelCharge::NONE,
             inner: IrqSafeSpinLock::new(UserInner {
                 uid_map: alloc::vec![IdMapEntry {
                     inner_start: 0,
@@ -1598,6 +1630,7 @@ impl UserNamespace {
             above: Some(Arc::new(above)),
             _held: held,
             keyrings: crate::keyring::NsKeyrings::new(),
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
             inner: IrqSafeSpinLock::new(UserInner {
                 setgroups_allowed,
                 ..UserInner::default()

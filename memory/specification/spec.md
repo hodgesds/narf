@@ -244,12 +244,13 @@ pub fn install_page_charge_hooks(
     uncharge: fn(MemcgId, u64),
     oom: fn(MemcgId, u64) -> bool,
 );
-/// (feature `cgroup`) Kernel memory charged to the current task's memory
-/// cgroup by its owner; None = refused at memory.max. Drop uncharges that
-/// cgroup.
+/// Kernel memory charged to the current task's memory cgroup by its owner, by
+/// bytes from the stock of the CPU; None = refused at memory.max. Drop uncharges that
+/// cgroup. memory.stat has it as slab_unreclaimable, or as what `of` names.
 pub struct KernelCharge { .. }
 impl KernelCharge {
     pub fn current(bytes: u64) -> Option<Self>;
+    pub fn of(item: KernelItem, bytes: u64) -> Option<Self>;
     pub fn current_anyway(bytes: u64) -> Self;
 }
 /// The memory cgroup that the buffers of a socket are charged to, by whole
@@ -271,6 +272,40 @@ impl SockMemcg {
 /// (feature `cgroup`) Give back what the CPUs keep for the sockets of cgroup
 /// `root` and below; how many pages that is.
 pub fn sock_memcg::drain(root: u32) -> bool;
+/// The rows of memory.stat for memory of the kernel; `Other` has none of its own.
+pub enum kmem::KernelItem {
+    Stack, PageTables, SecPageTables, Percpu, Vmalloc,
+    SlabReclaimable, SlabUnreclaimable, Other,
+}
+/// More ways to have a `KernelCharge`. At memory.max `waiting` reclaims, waits,
+/// and has the OOM killer asked; `None` is a refusal after that. Who may not wait
+/// is let through, and so is `anyway`, for what is made with locks held.
+impl KernelCharge {
+    pub const NONE: Self;
+    pub fn of(item: KernelItem, bytes: u64) -> Option<Self>;
+    pub fn waiting(item: KernelItem, bytes: u64) -> Option<Self>;
+    pub fn waiting_on(item: KernelItem, node: usize, bytes: u64) -> Option<Self>;
+    pub fn anyway(item: KernelItem, bytes: u64) -> Self;
+    /// For the cgroup that is charged for `self`, whichever task asks.
+    pub fn more(&self, bytes: u64) -> Option<Self>;
+    pub fn more_anyway(&self, bytes: u64) -> Self;
+}
+/// Have up to 64 pages ready on this CPU for what is charged `anyway` next, as
+/// `waiting` has room made. With no lock held. `false`: fail with ENOMEM.
+pub fn kmem::charge_first(size: u64) -> bool;
+/// (feature `cgroup`) A process may be in another memory cgroup than before.
+pub fn kmem::tasks_moved();
+/// The same for a frame just allocated, until that is freed.
+pub fn kmem::charge_frame(frame: PhysFrame, item: KernelItem) -> bool;
+/// The same for a block that is allocated with locks held, whatever the limit.
+/// `charge_first` makes the room before they are taken.
+pub fn kmem::charge_block_anyway(frame: PhysFrame, order: u8, item: KernelItem);
+/// Reclaim and wait for room if page tables that the current task made took a
+/// cgroup past its memory.max; whether there is room. With no lock held.
+pub fn kmem::make_up_for_tables() -> bool;
+/// (feature `cgroup`) Bytes that the CPUs keep charged for `root` and below, and
+/// what they have not told `memory.stat` yet: node, row and bytes.
+pub fn kmem::stocked(root: u32, uncounted: impl FnMut(usize, KernelItem, i64)) -> u64;
 pub fn sock_memcg::stocked(root: u32) -> u64;
 pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// Contiguous kernel block with every byte at or below `limit_phys`
@@ -340,6 +375,8 @@ pub fn drain_compaction_gated() -> u64;
 /// concurrent allocators cannot pass the check together and drain past the
 /// floor. A claim refusal wakes/requests reclaim (OOM-authorized only for a
 /// sleepable kernel allocation; a ticket for a user allocation).
+/// A block of several pages claims in the zone that it comes from alone, and is refused
+/// there without a ticket. An ordinary one asks Dma32 next, before its caller reclaims.
 /// A single page that may come from any node comes last from the nodes that are
 /// down to their share of `min` (`get_page_from_freelist`).
 /// A masked allocation that could be
@@ -399,8 +436,8 @@ pub fn frame::alloc_frame_above_min() -> Result<PhysFrame, FrameAllocError>;
 pub fn frame::alloc_pages_above_min(order: u8) -> Result<PhysFrame, FrameAllocError>;
 /// `cow::is_pinned`, for the owner of a file's pages.
 pub fn frame::frame_is_held(frame: PhysFrame) -> bool;
-/// After a refused allocation of user memory, with no lock held: wait for the
-/// reclaim cycle it asked for. `false`: do not try again.
+/// After a refused allocation of user memory, with no lock held: reclaim, or wait
+/// for the reclaim cycle it asked for. `false`: do not try again.
 pub fn reclaim::wait_to_retry(error: FrameAllocError, waits: u32) -> bool;
 /// The waits of a system call for a page that something else takes: `again`
 /// waits when `probe` found none, and gives up once others took it 16 times in a
@@ -670,29 +707,112 @@ pub const DEFAULT_OVERCOMMIT_MODE: OvercommitMode;
 pub fn set_overcommit_mode(raw: u8);
 pub fn overcommit_mode() -> OvercommitMode;
 /// `vm_committed_as`, the limit of mode 2 (`vm_commit_limit`), both in pages, and
-/// the settings behind it: `vm.overcommit_ratio`, `vm.overcommit_kbytes`,
+/// the settings behind it: `vm.overcommit_ratio` (any int), `vm.overcommit_kbytes`,
 /// `vm.admin_reserve_kbytes`, `vm.user_reserve_kbytes`.
+/// The two reserves follow memory that is added or removed (`reserve_mem_notifier`).
 pub fn commit::memory_committed() -> u64;
 pub fn commit::commit_limit() -> u64;
+/// What the kernel above answers for the current task: whether it has
+/// `CAP_SYS_ADMIN`, how large its address space is, and how a line for the kernel
+/// log is written. Set once; without it nobody is an administrator and nothing is
+/// logged.
+pub struct commit::CurrentTask { pub is_admin, pub total_vm, pub log }
+pub fn commit::install_current_task(current: CurrentTask);
 /// A holder's part of `vm_committed_as`, which goes when the holder does. `charge`
-/// is `security_vm_enough_memory_mm`.
+/// is `security_vm_enough_memory_mm`: a refusal is logged, that of `try_charge` is
+/// not, its caller having another way.
 pub struct commit::Committed { .. }
 impl commit::Committed {
     pub fn charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
+    pub fn try_charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough>;
+    /// Pages that an object without a reservation (`VM_NORESERVE`: a graphics buffer
+    /// of a driver with shmem objects) gets at once for the current task.
+    pub fn of_shared_pages(pages: u64) -> Result<Self, NotEnough>;
     pub fn settle(&mut self, pages: u64);
 }
-/// The same for shared memory: its size, or its pages one by one.
+/// The same for shared memory: its size, or its pages one by one, for which mode 2
+/// looks at the address space of the current task (`shmem_acct_blocks`).
 pub struct commit::SharedCommit { .. }
 pub struct commit::CommittedPage(..);
 
 /// Cache reclaim is denominated exclusively in 4 KiB base pages. `count`
 /// returns an upper bound; `scan(n)` may free fewer pages but must neither free
-/// nor report more than `n`.
+/// nor report more than `n`. A context with a node is for what lies there: the
+/// caches of the heap count their blocks by `slab::node_of`, or take the share that
+/// the node has of the heap.
 pub struct Shrinker {
     pub name: &'static str,
-    pub count: fn() -> usize,
-    pub scan: fn(usize) -> usize,
+    pub holds: Holds,
+    pub count: fn(&ReclaimCtx) -> usize,
+    pub scan: fn(&ReclaimCtx, usize) -> usize,
 }
+/// Cached pages of files, memory of the kernel heap, or neither.
+pub enum Holds { File, Heap, Other }
+pub fn shrinkable_pages_of(ctx: &ReclaimCtx, holds: Holds) -> usize;
+pub fn slab::node_of(block: *const u8) -> usize;
+pub fn slab::is_on_node(ctx: &ReclaimCtx, block: *const u8) -> bool;
+pub fn slab::share_of_node(ctx: &ReclaimCtx, pages: usize) -> usize;
+/// What the pages of each node are used for (`pgdat->vm_stat`), in pages. A page
+/// counts on the node and in the zone it lies in, from when it is taken for the use until it goes
+/// back to the frame allocator, whoever frees it. The frame of a program remembers
+/// what it holds beside its memory cgroup. Kernel stacks count while a task has them,
+/// the heap without its scattered blocks.
+pub enum vmstat::NodeItem {
+    AnonPages, File, Shmem, Slab, KernelStack, PageTables, SecPageTables, IommuPages,
+    /// Pages of `Shmem` that programs have mapped: from the first owner that `rmap`
+    /// knows of the frame to the last, without those of graphics buffers.
+    ShmemMapped,
+    /// Pages of files that are dirty or being written, pages in a balloon, pages of the
+    /// vmalloc area, and pages with what swap and zram disks have compressed.
+    WritePending, Balloon, Vmalloc, ZsPages,
+}
+pub fn vmstat::node_pages(node: Option<usize>, item: NodeItem) -> u64;
+pub fn vmstat::zone_pages(node: Option<usize>, zone: Option<Zone>, item: NodeItem) -> u64;
+pub fn vmstat::count_write_pending(phys: PhysAddr, pages: i64);
+pub fn vmstat::count_balloon(phys: PhysAddr, pages: i64);
+/// For `/proc/zoneinfo`: the NUMA events of a zone, a CPU's cache of its free frames, and
+/// where it lies; and the pages that hold what is known of each frame.
+pub fn frame::numa_zone_stats(node: usize, zone: Zone) -> NumaNodeStats;
+pub fn frame::page_set(cpu: usize, node: usize, zone: Zone) -> PageSet;
+pub fn frame::zone_span(node: usize, zone: Zone) -> ZoneSpan;
+pub fn frame::memmap_pages() -> (u64, u64);
+pub fn vmalloc::total_bytes() -> u64;
+/// What the frame of a program holds; `None` for one of the kernel.
+pub fn vmstat::kind_of(phys: PhysAddr) -> Option<PageKind>;
+/// The part of `Slab` that the caches in the heap could give back.
+pub fn vmstat::slab_reclaimable_pages(node: Option<usize>) -> u64;
+/// Tables that a guest or a device goes by, and pages of a graphics buffer that is
+/// a file in tmpfs on Linux.
+pub fn vmstat::count_secondary_tables(phys: PhysAddr, pages: i64, iommu: bool);
+pub fn frame::count_as_shmem(frame: PhysFrame, order: u8);
+/// What reclaim did since boot (`enum vm_event_item`): stalls of allocations, pages
+/// looked at (`pgscan`) and taken (`pgsteal`) by kswapd, by tasks that need memory
+/// and by request, and of files and anonymous ones; what caches of the kernel were
+/// told to look at, runs of kswapd, writes to `vm.drop_caches`, and OOM kills; what the
+/// allocator gave out and got back, pages that moved, compaction, swap transfers and the
+/// balloon; copies of KSM pages, pages given up with `MADV_FREE`, and pages that are
+/// locked in memory or not any more. Those of scans count by node.
+///
+/// The reverse map marks each entry whose mapping is locked (`rmap::set_locked`): the
+/// first such entry of a page and the end of the last one count. The mark is made where
+/// an entry is recorded for a page of a locked region, also when the page was there
+/// before without one or goes to another frame, under the same hold of the region lock,
+/// and by mlock and munlock for the pages that are there; it goes with the entry, to
+/// another address too.
+pub enum vmstat::VmEvent { .. }
+pub fn vmstat::count_event(event: VmEvent, n: u64);
+pub fn vmstat::count_node_event(node: usize, event: VmEvent, n: u64);
+pub fn vmstat::node_events(node: usize, event: VmEvent) -> u64;
+pub fn vmstat::events(event: VmEvent) -> u64;
+/// Counts the pages of one pass, for `/proc/vmstat` and, through
+/// `MemcgOps::count_event`, for `memory.stat` of the cgroups they are charged to. Pages
+/// that become active or inactive (with `MemcgOps::count_active`, how many are), that come
+/// back after reclaim took them, that go to swap or come from there, and that are given up
+/// with `MADV_FREE` count there too, and page faults through `MemcgOps::count_task_event`.
+/// Who reclaims goes by the flags of the pass (`KSWAPD`, `DIRECT`, `PROACTIVE`); a
+/// pass with none of them, or with `DROP_CACHES`, is not counted. A pass for a cgroup
+/// counts in `/proc/vmstat` only as `pgscan_anon`, `pgscan_file` and their like.
+pub struct vmstat::ReclaimTally { .. }
 pub fn register_shrinker(shrinker: Shrinker);
 /// The per-shrinker scan token guards `scan` only, never `count`
 /// or another shrinker's scan; a busy shrinker is excluded from
@@ -731,9 +851,171 @@ pub fn wake_flushers();
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
 pub fn drain_pending_kswapd_wakes();
-/// `vm.zone_reclaim_mode`: before an allocation leaves a node that is below its
-/// low mark, take clean cache there. For callers that hold no lock.
-pub fn node_reclaim(node: usize, zone: Zone) -> usize;
+/// `vm.zone_reclaim_mode` (`get_page_from_freelist`, `node_reclaim`). An allocation of
+/// frames or blocks goes through the nodes that it may use, by its policy and cpuset,
+/// the nearest first, and takes the first above its low mark. With the mode set it makes
+/// room on each one that is not before it goes on, 32 pages or the block, if the node is
+/// that of the CPU or has none, is at most `node_reclaim_distance` (30, 32 on Zen) from
+/// the first one, and has more pages of files than `vm.min_unmapped_ratio` (1), clean
+/// and, without the value 4, neither mapped nor shared memory, or more reclaimable slab
+/// than `vm.min_slab_ratio` (5) leaves it. The value 1 takes clean pages that nobody has
+/// mapped and the kernel's caches; 4 unmaps mapped ones too, and 4 with 2 swaps out.
+/// Dirty pages of files are left to the flusher, which is woken. Not for callers that
+/// hold a spinlock or may not reclaim. The heap grows with its own locks held and makes
+/// room as soon as it has let go of them; the kswapd of the node swaps out for it.
+pub fn zone_reclaim_mode() -> u32;
+pub fn set_node_reclaim_distance(distance: u32);
+/// All of it, by the task itself, before it allocates: the allocation itself holds locks.
+/// A page fault has it done, also when a system call finds a page of its buffer missing,
+/// each allocation of pages for the cache of a file, `mlock` and whatever else brings a
+/// program's pages in, `MAP_POPULATE`, `execve`, pipes and the buffers of devices. The
+/// caller may hold locks that sleep, but none that the device under a swap area needs for a
+/// request, since a page it touches can have to come back from there too. The hook looks
+/// whether the task may sleep and has the stack for it, and calls `make_room_outside` with
+/// interrupts on. `may_swap` is false for a thread of the kernel, which the swap device may
+/// wait for: that has pages unmapped only.
+pub fn node_reclaim_unmaps() -> bool;
+pub enum RoomFor { Page { space: u64, va: u64 }, Task, Cache { order: u8 } }
+pub fn make_room_first(what: RoomFor);
+pub fn set_make_room_hook(hook: fn(RoomFor)) -> Option<fn(RoomFor)>;
+pub fn make_room_outside(what: RoomFor, may_swap: bool);
+/// Users of an address space that reclaim takes (`mmput_async`). One that turns out to be
+/// the last is left to a worker, which the hook has call `put_last_users`: closing the
+/// files that were mapped may need locks that the task which reclaims holds.
+impl LateUser { pub fn of(space: &Arc<AddressSpace>) -> Option<LateUser>; }
+pub fn set_last_user_hook(hook: fn());
+pub fn put_last_users();
+/// What it asks of the caches: the mapped and the dirty pages of a node in those of the
+/// filesystems, and to unmap clean pages of files for a pass.
+pub fn set_node_files_hook(hook: fn(usize) -> NodeFiles);
+pub fn set_unmap_files_hook(hook: fn(&ReclaimCtx) -> usize);
+/// Active pages (`folio_mark_accessed`, `folio_check_references`, `shrink_active_list`).
+/// There are no lists: two bits in the word of a frame say that it was used once, and
+/// that it was used again and so is active. Reclaim passes over an active page, and makes
+/// it inactive if the inactive ones of its kind are few on the node.
+pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
+pub fn active::passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool;
+pub fn active::is_active(phys: PhysAddr) -> bool;
+
+/// What each page block of 2 MiB is used for (`/proc/pagetypeinfo`): it goes to another
+/// migratetype when the allocator takes at least half of it from the lists of one for the
+/// other. The allocator goes by its lists alone.
+pub const page_blocks::PAGE_BLOCK_ORDER: u8;
+pub fn frame::page_block_counts(node: usize, zone: Zone) -> [u64; NUM_MIGRATE_TYPES];
+/// KiB of memory in the direct map by 4 KiB, 2 MiB and 1 GiB pages. x86_64 only.
+pub fn paging::direct_map_kib() -> [u64; 3];
+
+/// Pages that come back soon after reclaim took them (`mm/workingset.c`). A page that is
+/// taken leaves the time of its node's clock behind, an anonymous one beside its swap
+/// slot, one of a file in a table with a place for each page of memory. The clock goes on
+/// by one for each page taken or activated. If no more went by than there are pages in
+/// use, the page is active from the start. The table is made at the first cache that
+/// registers for reclaim and never grows; a page is found by a hash of cache, filesystem,
+/// inode and index, so a wrong match (1 in 2^29) costs an activation, never data.
+pub fn workingset::init();
+pub struct workingset::File(..);
+pub fn workingset::File::new(cache: u64, fs_id: u32, inode: u64) -> File;
+pub fn workingset::File::evicted(self, first: u64, phys: PhysAddr, pages: usize);
+pub fn workingset::File::refault(self, first: u64, phys: PhysAddr, pages: usize);
+pub fn workingset::File::forget(self, first: u64, end: u64);
+/// `nr_mapped`, `nr_dirty` and `nr_writeback` of pages that only mappings of a file
+/// brought in, and the same rows of `memory.stat`.
+pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse);
+/// `file_mapped`, `file_dirty` and `file_writeback` of `memory.stat` for the cgroup that the
+/// folio at `phys` is charged to, before it is freed (`MemcgOps::count_file_use`). The
+/// filesystems' caches call it, and the reverse map for shared memory.
+pub enum memcg::FileUse { Mapped, Dirty, Writeback }
+pub fn memcg::count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64);
+/// Reclaim by a task whose allocation of user memory was refused with `ticket`
+/// (`try_to_free_pages`, `try_charge_memcg`): 32 pages from the nodes that the
+/// allocation can use, or from the memory cgroup that is full. Returns the pages
+/// freed; 0: wait for kswapd to complete the ticket. Does nothing under a spinlock, in
+/// IRQ or in a scope whose `AllocFlags` forbid it, reclaim itself among them. A task,
+/// but not a thread of the kernel, is held up (0) once half of the node's `min` reserve
+/// is used (`throttle_direct_reclaim`). `may_swap: false` writes nothing and takes
+/// caches alone.
+pub struct direct_reclaim::Caller { pub may_swap: bool, pub kernel_thread: bool }
+pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize;
+/// Memory of the kernel whose amount a program decides (`AllocContext::KernelAboveMin`)
+/// never comes out of the reserve. A single page is waited for in a task that may sleep
+/// (`slowpath`). Otherwise it,
+/// once refused, takes 32 clean pages of files that nobody has mapped back in place and
+/// asks again, where the caller may sleep and has stack enough left, by this hook, and
+/// holds no spinlock. So does an allocation of the kernel heap before it fails, up to four
+/// times, but only on a task's own stack, and not for memory from the slab of a driver's
+/// domain, whose limit is not that of the machine. Shared memory (`alloc_shared`, or any
+/// allocation in a `with_shared_alloc` window) is the kernel's in every domain, and is
+/// reclaimed for. Not from within a shrinker, and only from the caches of files, which
+/// wait for no lock of theirs. The hook runs reclaim with the rights and the allocation
+/// routing of the kernel, whatever domain's code needs the memory.
+/// Pages that may use the reserve are not reclaimed for in place. Returns the hook before.
+pub enum direct_reclaim::InPlaceFor { Pages, Heap }
+pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
+    -> Option<fn(InPlaceFor, &mut dyn FnMut())>;
+/// What an allocation of the kernel does when memory is short (`__alloc_pages_slowpath`).
+/// `GlobalAlloc` has no place for flags, so the context stands for them: the scopes
+/// (`context`), the spinlocks held, and what the hook says of the stack. A task that may
+/// sleep stops at the `min` mark, takes pages back itself, waits up to 1 ms, or 100 ms
+/// while pages of files are written, for others to get on, and after 16 rounds that freed
+/// nothing asks the OOM killer. A block of up to `1 << COSTLY_ORDER` pages does not fail
+/// as long as any of that helps; a larger one, or one for the heap that `vmalloc` can do,
+/// has one round. With nobody left to kill the kernel panics (`out_of_memory`). Where
+/// somebody who was killed has not ended in `oom::VICTIM_NS`, or there is no OOM killer, it
+/// is a page below the `min` mark, or none. A task
+/// that is killed or exits has those pages after one round.
+/// Who may not sleep does not come here and has the pages below the mark at once: an
+/// interrupt, the holder of a spinlock or of the CPU, a poll on the executor's stack, work
+/// on top of a waiting task (`AllocFlags::NO_WAIT`), and reclaim itself, down to the last.
+/// In a scope with `NO_FS` or `NO_IO` nobody is killed: such a task goes on until others
+/// have made room. A process that was killed may be waiting for what it holds, and gives
+/// its memory back only when its tasks have ended; so after `oom::VICTIM_NS` the task has a
+/// page below the mark.
+/// A task with a real-time or a deadline policy that may sleep has a page above half of the
+/// `min` mark before it waits or is refused, for the kernel and for programs
+/// (`ALLOC_MIN_RESERVE`, `alloc_flags_slowpath`).
+/// Where not even half of the `min` reserve is left, the task waits for kswapd in one round
+/// and reclaims in the next all the same.
+/// After 10 seconds in one allocation the log says so, and it hears of one that fails, at
+/// most once in 10 seconds each (`check_alloc_stall_warn`, `warn_alloc`): size, restrictions,
+/// stack and the state of memory. `report` also ends the kernel where nobody is left.
+pub const slowpath::COSTLY_ORDER: u8 = 3;
+pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, is_realtime, reclaim, pause,
+                                 resched, writes, kill, now, report */ }
+pub struct slowpath::Request { pub order: u8, pub flags: AllocFlags, pub low: bool,
+                               /* 0: the task that runs */ pub task: u64 }
+pub enum slowpath::Trouble { Stall(u64), Failure, Deadlock }
+pub fn slowpath::install_waiter(waiter: Option<&'static Waiter>) -> Option<&'static Waiter>;
+/// The lock class of reclaim (`fs_reclaim_acquire`, `might_alloc`), in a kernel that checks
+/// the order of locks. A pass that may enter a filesystem holds it, and an allocation of
+/// the heap or of pages that could begin one takes it for a moment.
+pub struct slowpath::ReclaimClass { pub hold: fn(&mut dyn FnMut()), pub touch: fn() }
+pub fn slowpath::install_reclaim_class(class: &'static ReclaimClass);
+pub fn slowpath::might_reclaim();
+pub fn slowpath::as_reclaim<R>(enters_fs: bool, pass: impl FnOnce() -> R) -> R;
+/// A victim for such an allocation, chosen with no lock held (`__alloc_pages_may_oom`).
+/// `Underway`: there is memory, or some is about to come back. `Overdue`: nobody is left,
+/// but one who was killed still has memory, or an `exit_mmap` is under way. `Disabled`: no
+/// OOM killer is installed. `NoVictim`, with which the kernel ends, is the answer only when
+/// neither was so at any time of the choice, and memory is short after it too.
+pub enum oom::Relief { Killed(u64), Underway, Overdue, NoVictim, Disabled }
+pub const oom::VICTIM_NS: u64 = 2_000_000_000;
+pub fn oom::kill_for_kernel(request: Request) -> Relief;
+/// What the choice that is made now is for, for the report of an [`OomKiller`].
+pub fn oom::request() -> Request;
+/// A scope around a future: its flags are on the CPU while it is polled, and only then.
+/// `nofs` (`memalloc_nofs_save`): reclaim takes clean pages and may swap, but enters no
+/// filesystem: `ReclaimFlags::NO_FS` tells a shrinker, and there is no OOM kill. `noio`
+/// (`memalloc_noio_save`): it writes nothing either.
+pub fn context::scoped<F: Future>(flags: AllocFlags, future: F) -> Scoped<F>;
+pub fn context::nofs<F: Future>(future: F) -> Scoped<F>;
+pub fn context::noio<F: Future>(future: F) -> Scoped<F>;
+/// One pass over a node because a program asked for it (`user_proactive_reclaim`), by
+/// its own swappiness if it gave one. `None`: another task reclaims there.
+pub fn direct_reclaim::reclaim_proactively(
+    node: usize, pages: usize, swappiness: Option<u64>) -> Option<usize>;
+/// `vm.drop_caches`: 1 the clean pages of files, 2 what the kernel's caches can give
+/// back, 3 both; 4 ends the lines about it in the kernel log.
+pub fn reclaim::drop_caches(what: u64) -> usize;
 /// The memory that lies on `node`, for a walk over its frames.
 pub fn node_ranges(node: usize) -> Vec<(u64, u64)>;
 /// Publish bounded allocation-failure work. Concurrent requests for one node
@@ -771,7 +1053,8 @@ impl oom::ReclaimRetries {
 /// Serialize global victim selection, re-check viability, and stage one victim
 /// for the dedicated reaper before another node may select. With a `constraint` it
 /// is a task that can have memory on those nodes (`OomKiller::select_victim_on`).
-pub fn request_oom_relief_and_reap_if(constraint: Constraint, still_needed: fn(Constraint) -> bool) -> Option<u64>;
+pub fn out_of_memory(constraint: Constraint, request: Request, short: impl Fn() -> bool)
+    -> Relief;
 /// Install the allocation-free wake seam for a boot-preallocated reaper task.
 pub fn oom::set_reaper_wake_hook(hook: fn());
 /// Process one bounded snapshot of the O(1)-ended victim deque.
@@ -815,6 +1098,10 @@ pub trait SwapBackend: Send + Sync {
     fn discard_batch(&self, slots: &[SwapSlot]);
     /// The storage of these free slots may be discarded.
     fn discard_range(&self, base: SwapSlot, slots: u64);
+    /// For an area whose pages are compressed in memory: how many pages moving them
+    /// together could free, and to do that. 0 for others.
+    fn compactable_pages(&self) -> usize;
+    fn compact(&self, max_pages: usize) -> usize;
 }
 /// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
 pub fn memcg::install_memcg_ops(ops: &'static MemcgOps);
@@ -826,9 +1113,15 @@ pub fn install_default_swap_if_unset();
 /// zram's table and pool (`memory/src/zram.rs`), without the disk around it:
 /// pages by number, compressed with LZ4 under no lock, looked up and
 /// decompressed under a lock per group of pages. `read` allocates nothing. A
-/// page that repeats a word takes no pool memory; one that compresses to more
-/// than 3/4 is kept as it is. `limit_pages` (0: none) bounds the pool's
-/// memory at each write.
+/// page that repeats a word takes no pool memory; one that compresses to 3625
+/// bytes or more (`zs_huge_class_size`) is kept as it is. `limit_pages` (0:
+/// none) bounds the pool's memory at each write. The pool has pages of its own
+/// (`memory/src/zspages.rs`, `NR_ZSPAGES`) in the size classes of zsmalloc:
+/// zspages of one to eight pages, in which an object can go over the end of a
+/// page. A zspage goes back to the allocator with its last object. `compact`
+/// (`zs_compact`) moves objects out of nearly empty zspages, never one that is
+/// being read, and the shrinker "zsmalloc" does it for all stores and swap
+/// areas in memory when memory is short.
 pub struct ZramStore { /* … */ }
 impl ZramStore {
     pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError>;
@@ -839,6 +1132,7 @@ impl ZramStore {
     pub fn stats(&self) -> ZramStats;
     pub fn reset_max_used(&self);
     pub fn pages(&self) -> u64;
+    pub fn compact(&self);
 }
 pub enum ZramError { OutOfRange, NoMemory, Corrupt }
 /// zswap-first: a bounded compressed cache fronts a block swap tier.
@@ -1088,7 +1382,9 @@ impl UserPagePin {
 ///     leaf is restored, its slot discarded and uncharged, its frame kept,
 ///     no Clear fires for it, and the count excludes it (try_to_unmap_one's
 ///     anon-exclusive back-off). An access_remote write does the same.
-///   - madvise_free does not mark it; pin_user_page drops an existing
+///   - madvise_free does not mark it (the address space remembers that there are
+///     marked pages, so a pass need not look for them where there are none; a pass
+///     for one node leaves the marks on others); pin_user_page drops an existing
 ///     LAZYFREE mark (follow_page_pte's FOLL_TOUCH folio_mark_dirty); and
 ///     discard_lazyfree_pages keeps a pinned page and clears its mark
 ///     (try_to_unmap_one's MADV_FREE reference test). Device writes never
@@ -1145,7 +1441,8 @@ pub fn registered_intervals() -> usize;
 /// Firing operations, each called while the lock that serializes the change
 /// is held and before any frame it retires is released:
 ///   Unmap         punch_fixed* (munmap, MAP_FIXED, brk shrink, mremap
-///                 target), unmap_region, unmap_huge_region, the mremap and
+///                 target), unmap_region, unmap_huge_region,
+///                 move_huge_mapping_locked, the mremap and
 ///                 MREMAP_DONTUNMAP source (relocate_*, dontunmap_*), the
 ///                 OOM reaper;
 ///   Clear         zap_mapping_range* (truncate), madvise_dontneed,
@@ -1280,13 +1577,17 @@ impl RegionPerms {
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
     /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
     /// when the mapping is published; asked by mprotect_range under the region
-    /// locks it publishes the change under, ahead of a later hole's Unmapped.
+    /// locks it publishes the change under, when it comes to the mapping.
     pub const NO_MAY_WRITE: RegionPerms;
     pub const NO_MAY_EXEC: RegionPerms;
+    /// `vma_has_anon_rmap` where the pages do not show it: an ACCOUNT mapping that
+    /// gave pages back, or was cut from one with pages. It keeps ACCOUNT when
+    /// mprotect makes it read-only.
+    pub const HAD_PAGES: RegionPerms;
     pub const fn may(self, prot: RegionPerms) -> bool;
     /// Linux VM_SPECIAL analogue; never memory-lock eligible.
     pub const LOCK_EXEMPT: RegionPerms;
-    /// Provenance for growable user-stack fragments.
+    /// `VM_GROWSDOWN`: a stack, which grows down to an access below it.
     pub const STACK_SEGMENT: RegionPerms;
     /// Provenance for ordinary private anonymous mappings eligible for
     /// exact-adjacent metadata coalescing.
@@ -1328,8 +1629,14 @@ pub mod pkeys {
     impl Protection {
         pub fn with_keys(self, key: Option<u8>, execute_only: Option<u8>) -> Self;
         /// `RLIMIT_DATA` for what the call turns into private writable memory;
-        /// past it the call is refused with MappingLimit and changes nothing.
+        /// a mapping past it ends the call with MappingLimit.
         pub fn with_data_limit(self, soft: u64, hard: u64) -> Self;
+        /// `READ_IMPLIES_EXEC`: each mapping that may be executed becomes so.
+        pub fn with_implied_exec(self, implied: bool) -> Self;
+        /// The access that a mapping with `old` gets.
+        pub fn prot_for(&self, old: RegionPerms) -> RegionPerms;
+        /// `RLIMIT_AS`: past it `RLIMIT_DATA` is not asked (`mprotect_fixup`).
+        pub fn with_address_space_limit(self, bytes: u64) -> Self;
     }
 }
 
@@ -1458,7 +1765,7 @@ impl AddressSpace {
     pub const USER_HALF_END: u64;
     pub const COMPAT32_TASK_SIZE: u64;       // 0xFFFF_E000
     pub const COMPAT32_MMAP_BASE: u64;       // PAGE_ALIGN(TASK_SIZE_32 / 3)
-    pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below the 8 MiB stack reservation
+    pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below 8 MiB of stack, wherever it is
     pub const COMPAT32_MMAP_MIN_ADDR: u64;   // default vm.mmap_min_addr, 64 KiB
     /// Lifetime process PCID/ASID, or zero for the flushing fallback.
     pub fn translation_tag(&self) -> u16;
@@ -1490,6 +1797,7 @@ impl AddressSpace {
     pub unsafe fn swap_out_reclaim_plan(
         &self,
         plan: &ReclaimBatchPlan,
+        ctx: &ReclaimCtx, // for whom the pages count
     ) -> SwapBatchReport;
     /// Read one batch of this address space's pages back from an area, for
     /// swapoff; `Ok(false)` at the end of the walk. Pages in transit are
@@ -1515,6 +1823,9 @@ impl AddressSpace {
     /// Ordinary child leaves may remain absent and fault in from retained
     /// Region backing; huge mappings are copied and installed eagerly.
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
+    /// What a memory cgroup is charged at least for that copy; `fork` has as much
+    /// ready before (`kmem::charge_first`).
+    pub fn fork_bytes(&self) -> u64;
     /// Back one anonymous/file-demand page. An already-backed not-present
     /// fault fallibly reserves the rmap hash row and any alias capacity before
     /// attempting one root-locked leaf install. Success consumes that reservation
@@ -1680,19 +1991,27 @@ impl AddressSpace {
     pub fn rollback_mapping(
         &self, receipt: MappingReceipt,
     ) -> Result<(), AddressSpaceError>;
-    /// Atomically changes a completely-covered rounded range across ordinary
-    /// and hardware-huge VMAs. Base-page index capacity, sparse-backing
-    /// boundary windows, and swap state are preflighted before any permission
-    /// or huge-leaf change; allocation failure leaves the VMA tree unchanged,
-    /// and internal VMA flags survive a successful split. A page in the range
+    /// Changes the mappings of a rounded range, ordinary and hardware-huge ones,
+    /// in address order under one hold of the table locks (`do_mprotect_pkey`).
+    /// The first error ends the call: a hole (Unmapped), an access that the
+    /// mapping may not have, a limit, `vm.overcommit_memory`, no memory for a split.
+    /// The mappings before it have changed, and it and those after it have not:
+    /// every fallible step for a mapping comes before its change. The leaves of
+    /// all that changed are rewritten before the locks are dropped,
+    /// and internal VMA flags survive a split. A page in the range
     /// that a swap-in or swap-out batch holds (`Loading`/`Evicting`) refuses
-    /// the call with `NotImplemented` (as `change_perms_range` does): the
+    /// the call with `NotImplemented` before anything changes: the
     /// batch has captured leaf flags it may republish. Given permissions
     /// alone it leaves every mapping its protection key (`pkeys::Protection`).
     /// A mapping that has the permissions and the key already is not split.
     pub fn mprotect_range(
         &self, base: VirtAddr, len: u64, new_perms: impl Into<pkeys::Protection>,
     ) -> Result<(), AddressSpaceError>;
+    /// Whether the mappings count in `vm_committed_as`. Without that only a program
+    /// that ends may run in the space.
+    pub fn count_committed(&self, counts: bool);
+    /// Whether what is mapped stays within `RLIMIT_AS` and `RLIMIT_DATA`.
+    pub fn is_within(&self, limits: MremapLimits) -> bool;
     /// The protection keys that the program has allocated. `clone_for_fork`
     /// copies them to the child.
     pub fn protection_keys(&self) -> &pkeys::ProtectionKeys;
@@ -1705,6 +2024,15 @@ impl AddressSpace {
         &self,
         region: HugeRegion,
     ) -> Result<(), AddressSpaceError>;
+    /// The page size of the hugetlb mapping at an address.
+    pub fn huge_page_size_at(&self, at: VirtAddr) -> Option<u64>;
+    /// Move a part of a hugetlb mapping, or all of it, to where nothing is mapped, with
+    /// its pages (`move_hugetlb_page_tables`). An error leaves everything mapped where it
+    /// was: AlignmentMismatch inside a huge page, Unmapped past the mapping's end. The
+    /// new leaves are there before the old ones go, so nothing can fail half-way.
+    pub unsafe fn move_huge_mapping_locked(&self, old: VirtAddr, len: u64, new: VirtAddr)
+        -> Result<(), AddressSpaceError>;
+    pub unsafe fn huge_mapping_covers_locked(&self, base: VirtAddr, len: u64) -> bool;
     /// Remove an exact huge mapping and return its backing to the pool.
     pub fn unmap_huge_region(&self, base: VirtAddr)
         -> Result<(), AddressSpaceError>;
@@ -1746,6 +2074,10 @@ impl AddressSpace {
     pub fn page_views(&self, start: VirtAddr, out: &mut [PageView]);
     /// `struct mem_size_stats` of one mapping.
     pub fn mem_size_stats(&self, region: &RegionMetadata) -> MemSizeStats;
+    /// The pages that mlock(2) keeps in memory, from `at` on, into the room of `out`.
+    /// Where to go on, or `None` at the end. Holds the region lock for a bounded number
+    /// of slots.
+    pub fn locked_pages(&self, at: u64, out: &mut Vec<LockedPage>) -> Option<u64>;
     /// `/proc/<pid>/clear_refs`: forget which pages were touched (all,
     /// anonymous, file), which were written (soft-dirty), or the peak RSS.
     pub fn clear_refs(&self, what: ClearRefs);
@@ -1758,6 +2090,8 @@ impl AddressSpace {
     /// The base-page mappings that `[base, base+len)` touches, in order.
     pub fn regions_metadata_intersecting(&self, base: VirtAddr, len: u64)
         -> Vec<RegionMetadata>;
+    /// The first mapping there, of base pages or huge ones, without an allocation.
+    pub fn first_mapping_in(&self, base: VirtAddr, len: u64) -> Option<RegionMetadata>;
     /// Length of the base-page or hardware-huge region starting at `base`.
     pub fn region_len_at_base(&self, base: VirtAddr) -> Option<u64>;
     /// Read resident, readable user RAM through the direct map from interrupt
@@ -1870,6 +2204,11 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError>;
     /// Clear current and future memory locking atomically.
     pub fn munlock_all(&self) -> Result<(), AddressSpaceError>;
+    /// Parts of `[lo, hi)` that are locked, private and not writable.
+    pub fn locked_read_only_parts(&self, lo: u64, hi: u64) -> Vec<(u64, u64)>;
+    /// `populate_vma_page_range` once they are writable: each page is there, and no other
+    /// address space has it too.
+    pub fn populate_to_write(&self, lo: u64, hi: u64, should_abort: impl FnMut() -> bool);
     /// Publish an ordinary VMA with atomic future-lock/rlimit admission.
     pub fn map_region_limited(
         &self, region: Region, explicit_lock: bool,
@@ -1942,7 +2281,10 @@ impl AddressSpace {
     /// publication rather than only its reusable base/length coordinates.
     pub fn map_region_limited_receipt(/* ... */)
         -> Result<MappingReceipt, AddressSpaceError>;
-    /// MAP_FIXED counterpart: admission precedes target retirement.
+    /// MAP_FIXED counterpart: admission precedes target retirement. What the new
+    /// mapping counts for in `vm_committed_as` beyond what it replaces is held from
+    /// before the target goes until it is there (`__mmap_setup`); a refusal leaves
+    /// the target. So does every `replace_*` method.
     pub fn replace_region_limited(
         &self, region: Region, explicit_lock: bool,
         limit_bytes: u64, bypass_limit: bool,
@@ -2053,7 +2395,7 @@ impl AddressSpace {
         -> Result<Option<(u64, u64)>, AddressSpaceError>;
     /// Private relocation may select one interval contained in one Region;
     /// unselected head/tail fragments retain their original backing offsets.
-    /// Linux's cross-VMA move-only extension remains unsupported. Fixed
+    /// A move over several mappings (`remap_move`) is one call for each. Fixed
     /// relocation reports target_punched and source_shrunk independently
     /// after a later failure, so external file/SysV ownership mirrors Linux's
     /// target-retire, source-truncate, move ordering for the supported shape.
@@ -2098,22 +2440,21 @@ impl AddressSpace {
         -> Result<(), FixedRelocationError>;
     pub unsafe fn alias_shared_region_fixed_locked_limited(/* ... */)
         -> Result<Option<(u64, u64)>, FixedRelocationError>;
-    /// Fault-time stack growth checks all task-specific memory limits, then
-    /// publishes Linux-style lazy coverage for the gap and backs only the
-    /// faulting page. Eagerly VM_LOCKED growth best-effort populates the gap;
-    /// VM_LOCKONFAULT remains lazy. Pre-publication rejection changes nothing,
-    /// while post-publication backing failure retains the admitted VMA.
+    /// The stack above `fault`, which is in no mapping, begins at `fault` from now
+    /// on if `limits` allow it, and has a page there. A refusal changes nothing;
+    /// without memory for the page (`ReclaimPressure`) the stack has grown.
     pub unsafe fn try_grow_stack_limited(
         &self, fault: VirtAddr, limits: StackGrowthLimits,
     ) -> Result<(), AddressSpaceError>;
-    /// Reject non-stack faults before resolving task credentials or limits.
-    /// The provider runs once outside VMA locks for a nearby real guard.
-    /// Candidate discovery grants no admission: preflight and final mutation
-    /// still revalidate topology, all returned limits, and PTE ownership.
+    /// The same with limits that are asked for only if there is a stack above
+    /// `fault`, once and with no lock held.
     pub unsafe fn try_grow_stack_with_limits(
         &self, fault: VirtAddr, limits: impl FnOnce() -> StackGrowthLimits,
     ) -> Result<(), AddressSpaceError>;
 }
+/// `stack_guard_gap`, in bytes; set in pages.
+pub fn stack_guard_gap() -> u64;
+pub fn set_stack_guard_gap(pages: u64);
 
 /// Install the external shared-page owner's per-alias lifetime hooks.
 /// Every SHARED|EXTERNAL_REFS map retains each non-zero backing frame; unmap,
@@ -2152,6 +2493,8 @@ pub fn install_address_space_fork_hook(
 /// backing is released: at the end of exit_mmap, when the last user has gone and
 /// every region with it, and again with the last reference.
 pub fn install_address_space_drop_hook(drop: fn(address_space_id: u64));
+/// Whether the memory of a program that has ended comes back right now (exit_mmap).
+pub fn address_space::exits_underway() -> bool;
 // Runs when the last user (`mm_users`) of an address space goes, or an exec leaves
 // it: AddressSpace::release_unused.
 // `true`: the last user must run exit_mmap itself, before it goes on.
@@ -2167,7 +2510,8 @@ impl AddressSpace {
         -> Result<Region, AddressSpaceError>;
     /// Remove a base-page range while preserving non-overlapping fragments.
     /// A hole inside one mapping is MappingLimit at `vm.max_map_count`, and
-    /// nothing is removed.
+    /// nothing is removed. A hugetlb mapping is cut between two of its pages; an end of
+    /// the range inside one is AlignmentMismatch, and nothing is removed.
     pub fn punch_fixed(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
     /// Transaction-held syscall form for a SHARED range. The caller supplies
@@ -2772,15 +3116,30 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   locked fallback; reinstalling the buddy publishes its lock-free kind only
   after the pointer is authoritative. Allocator replacement still requires the
   caller's documented ownership quiescence.
-- Memory-cgroup charging (feature `cgroup`) covers user memory only. A
+- Memory-cgroup charging (feature `cgroup`) covers user memory, and that of the
+  kernel for which someone asks. A
   `User`/`UserReserve` allocation, and a page-cache or shmem frame passed to
   `charge_frame_to_current`, is charged to the current task's memory cgroup
   before it is handed out; `Kernel` allocations (`alloc_frame`,
   `alloc_pages_on`, `alloc_pages_below`, the heap) are never charged, so no
-  kernel allocation can fail on a cgroup limit. An object whose number or size
-  a task chooses is charged by its owner instead, with a `KernelCharge` that
-  lives as long as the object (Linux `GFP_KERNEL_ACCOUNT`); its bytes count in
-  `memory.current` and are not user memory. The buffers of a socket are charged
+  kernel allocation can fail on a cgroup limit. Some are charged afterwards by
+  who made them (`kmem`): the kernel stack of a new task and a page of a pipe,
+  which are refused at `memory.max` as a user page is, and the page tables of a
+  program. A page fault past the limit is refused its page table
+  (`MapError::TableRefused`), gives back what it has, waits and is tried again.
+  Another call that makes page tables does so with locks held and gets them; it
+  reclaims and waits before it returns (`make_up_for_tables`). The word of such a
+  frame has the cgroup and what the frame holds, and its free gives the charge
+  back like that of a user page. An object whose number or size a task chooses is
+  charged by bytes, with a `KernelCharge` that lives as long as the object
+  (Linux `SLAB_ACCOUNT`, `GFP_KERNEL_ACCOUNT`). All these charges go through a
+  stock of each CPU, which has up to 64 pages for each of four cgroups and what
+  their objects add to `memory.stat`, under a lock of that CPU alone. What is in
+  it counts in `memory.current` and goes back at a limit, when the CPU serves a
+  fifth cgroup, and when the cgroup is removed. Each CPU remembers the cgroup of
+  the process that it charged for last, until any process moves
+  (`tasks_moved`). An address space and each of its mappings are such objects
+  (`VMA_BYTES`). The buffers of a socket are charged
   to the cgroup of the task that made it, with a `SockMemcg`. The charged `MemcgId` is
   recorded per frame (a 4-byte word per boot-managed frame beside the flat COW
   table, a sharded map for hot-plugged RAM; Linux `folio->memcg_data`) and the
@@ -2966,7 +3325,7 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   separate. Merge preparation reserves by source block counts, and preserves
   every frame's page offset without allocating the gap. Reserve failure leaves
   the VMAs separate.
-  File, shared, heap, stack, guard, and special mappings never carry ordinary
+  File, shared, heap, stack, and special mappings never carry ordinary
   anonymous provenance. A region-wide COW marker is ignored only for
   compatibility and ORed into a complete-logical-prefix merge; virtual addresses, PTEs,
   backing order, per-page COW refcounts, and lock accounting are unchanged.
@@ -3076,29 +3435,30 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   The periodic NUMA sampler seeks to the VMA containing or succeeding its
   page-aligned cursor and stops at the first eligible resident slot, rather
   than rescanning all preceding VMAs/pages under the IRQ-safe region lock.
-- Down-growing user stacks admit the complete page-aligned interval against
-  RLIMIT_STACK, RLIMIT_AS, and inherited RLIMIT_MEMLOCK before moving the
-  synthetic guard. As in Linux `expand_downwards`, ordinary and
-  VM_LOCKONFAULT expansion publishes lazy VMA coverage and demand-backs only
-  touched pages; eagerly VM_LOCKED expansion best-effort populates the new
-  interval. The VMA transaction revalidates CLONE_VM topology and limits, VMA
-  index capacity is reserved before guard removal, and every hardware leaf in
-  the gap and replacement guard must be absent before metadata may claim it.
-  The mapped-byte and contiguous-stack totals are cached under the region
-  lock: insertion, removal, or structural/permission mutation invalidates the
-  relevant value, backing-only publication cannot change it, and successful
-  monotonic growth advances both totals by the admitted interval. A cache miss
-  recomputes from the authoritative ordered VMA index before any limit decision.
+- A stack (`STACK_SEGMENT`, `VM_GROWSDOWN`) is one mapping that is as large as the
+  program has used it. An access to an address without a mapping, whose next mapping
+  above is a stack, moves the start of that one down to the page accessed, as
+  `expand_downwards` does: within RLIMIT_STACK, RLIMIT_AS and, for a locked one,
+  RLIMIT_MEMLOCK of the task, if `vm.overcommit_memory` allows the pages, which then
+  count in `vm_committed_as`, and no closer than `stack_guard_gap` (256 pages; the
+  boot parameter of that name) to an accessible mapping below that is no stack. An
+  address that the kernel chooses for a mapping keeps the same distance from a stack
+  above it. The skipped pages stay lazy; an eagerly locked stack gets what it can of
+  them. All of it is checked and done under the VMA transaction and the lock of the
+  region table, after the limits were read with neither held, and nothing is changed
+  before everything is known to succeed: the index node is reserved, the pages are
+  committed, and no page of the interval may have a translation. The backing of the
+  mapping keeps its slots in place (`RegionBacking::prepend`), so growth page by page
+  costs the same however large the stack is. The page accessed is backed by the normal
+  demand-page ticket transaction; if that finds no memory the stack has grown all the
+  same, and the access is made again.
   VMA splits for locking or protection retain logical fragment lengths even
-  when their physical-backing prefixes are shorter. The faulting page is
-  zero-filled and gains rmap/PTE ownership only through the normal demand-page
-  ticket transaction. A backing failure after publication leaves the admitted
-  stack VMA in place, matching Linux fault semantics.
+  when their physical-backing prefixes are shorter.
 - An address space has at most `vm.max_map_count` mappings, give or take the one
   that `do_mmap`'s `>` lets through. Each Linux call that adds or splits a
   base-page region, and `Bootstrap`, asks under the VMA transaction, before it
   changes anything, and is refused whole with `MappingLimit`. Base-page and
-  hugetlb regions count; the stack guard and the pieces of a grown stack do not.
+  hugetlb regions count.
   Regions that Linux would have merged (compatible private anonymous neighbours,
   which are kept apart while they are sparse) are joined when the table reaches
   the limit, before anything is refused. A pass over the table stops joining once it has moved a bounded
@@ -3333,8 +3693,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   boundary, but the shrinker treats the result only as a hint; reclaim safety
   continues to require every block of a frame to be present on the locked
   central list before detachment.
-- Synchronous direct compaction is permitted only for higher-order allocations
-  made with local interrupts enabled. An allocation reached while an IRQ-safe
+- Synchronous direct compaction, on both architectures, is permitted only for
+  higher-order allocations made with no spinlock held, and on x86_64 with local
+  interrupts enabled. An allocation reached while an IRQ-safe
   metadata lock is held skips compaction and follows its existing scattered or
   failure path, so migration cannot recursively acquire reverse-map or other
   allocator-adjacent metadata locks. Order-0 allocation remains non-compacting.
@@ -3360,15 +3721,26 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   without a lock and frees nothing to the backend, since a stopped CPU may hold
   the backend's locks. The reserve is a stack: freeing its newest block makes
   room again. A request that does not fit goes to the backend.
-- `GlobalAlloc` invokes its selected backend exactly once. On failure it
-  publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
-  it never invokes a shrinker, sleeps, or retries while its caller may hold an
-  arbitrary kernel lock.
+- `GlobalAlloc` invokes its selected backend exactly once. The pages behind it
+  are waited for where the caller may sleep (`slowpath`). For any other caller a
+  failure publishes a bounded per-node reclaim request, wakes kswapd, and returns
+  null; with a spinlock held it never invokes a shrinker, sleeps, or retries.
+- **A sleeping lock that reclaim, writeback or the exit of an OOM victim takes is
+  not held in an allocation that could wait for one of them.** Whoever holds one
+  is in a scope: `NO_FS` in the transactions of ext2 and btrfs, in the operations of
+  FAT and exFAT and in calls to a 9P server, `NO_IO` below a block device and in the
+  work of a loop device, `MEMALLOC` in the threads of nbd. The class of reclaim
+  (`slowpath`) finds the others. The async `Mutex` is not in the classes: its guard
+  belongs to a future, of which a stack may poll several and which may end on another
+  one, and the list of held locks belongs to a stack.
 - **GFP_ATOMIC equivalent (non-blocking allocation).** Flags are
   `context::Gfp` (= `AllocFlags`): `KERNEL` (sleepable, may reclaim),
   `NOFS`/`NOIO` (ambient `MemallocScope` restrictions), `ATOMIC`
   (never blocks), composable via `union`; `MemallocScope::atomic()`
-  installs the atomic restriction for a synchronous section. Entry
+  installs the atomic restriction for a synchronous section. A scope is its
+  task's: when the task gives up the CPU or the timer takes it, the scheduler
+  takes the scope off the CPU (`context::leave_scopes`) and puts it back where
+  the task goes on, and so for tasks that are polled on top of it. Entry
   points: `slab::alloc_gfp` / `alloc_shared_gfp` (fallible),
   `slab::try_alloc_atomic` / `try_alloc_shared_atomic`,
   `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.
@@ -3513,9 +3885,14 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `mprotect` that made it writable; a fork child holds as much as its parent.
   Shared anonymous and SysV memory holds its size, tmpfs and memfd each page they
   have. Hugetlb has its own reservations. A refusal is `ENOMEM` (`ENOSPC` for a
-  page of tmpfs, SIGSEGV for the stack) and changes nothing. The part of an address
+  page of tmpfs, SIGSEGV for the stack) and changes nothing but what the call has
+  done before it asks: the earlier mappings of an `mprotect`, the destination that
+  `MREMAP_FIXED` unmapped. The part of an address
   space is held by its region table and equals `account_bytes` whenever the region
-  lock is free, so it goes with the mappings on every path.
+  lock is free, so it goes with the mappings on every path. It is that of the new
+  mapping already while one takes the place of others, and nothing for the
+  program that an execve past its point of no return replaces
+  (`AddressSpace::count_committed`), unless another process runs in its memory.
 - OOM victim execution liveness is independent of allocation lifetime. Each
   scheduler slot increments its address space's atomic live-task count before
   publication, exec attaches the replacement before exposing it and detaches
@@ -3543,9 +3920,11 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   node-local direct-compaction path before giving up, matching Linux's
   separation between kswapd and order-aware kcompactd work.
 - The zram backend owns one encoder scratch buffer under its existing pool
-  lock and reuses it across a batch. Each successful page-out fallibly allocates
-  only the exact compressed payload; encoder scratch is never charged as
-  persistent swap storage and an allocation failure leaves the batch resident.
+  lock and reuses it across a batch. Each successful page-out takes a place in a
+  page of the pool (`memory/src/zspages.rs`), and a new page only when none has a
+  free place of that size; the page is freed with its last place. Encoder scratch
+  is never charged as persistent swap storage and an allocation failure leaves the
+  batch resident.
   The zpool slot directory and zram slot-to-handle index grow in fallible
   page-sized chunks, so sustained reclaim never depends on geometrically
   doubling a multi-megabyte physically contiguous metadata vector.
@@ -3656,8 +4035,21 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   collects consecutive leaves ahead of the fault for one vector read/PTE
   commit. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Fork gives the child a reference to each slot.
-  Shared, file-backed and locked pages, and pages another address space still
-  shares copy-on-write, stay resident.
+  Shared, file-backed and locked pages stay resident.
+- **A page that a fork shares leaves memory for all its owners or for none**
+  (`SharedSwapOut`, `swap_shared`; Linux `folio_check_references` and
+  `try_to_unmap` over every mapping). The reverse map names the owners. Each
+  address space registers a swap batch and marks its page `Evicting`; a page
+  that one of them has locked, pinned or used since the last look, or that has
+  more references than owners (a KSM page), stays for all of them. With every
+  owner's page marked the owners are settled: fork, mremap, munmap and mprotect
+  wait, migration refuses the page, and a COW break of it is made again later.
+  Then `swap_out_shared_owned` puts the same swap entry, one slot with a
+  reference for each owner, into every leaf, retires all translations, writes
+  the frame once, and asks again whether a pin or a kernel write reached it: if
+  so, every leaf comes back. Each owner then lets go under its region lock, and
+  the references to the frame are dropped after the last one. The slot counts
+  once in the swap of the cgroup that the frame is charged to.
 - A COW break removes a leaf that still maps the shared frame, and retires its
   translations, before it drops this owner's reference (`ptep_clear_flush`);
   `remap_page` or a fault then installs the private copy.

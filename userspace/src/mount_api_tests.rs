@@ -55,6 +55,7 @@ fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
                 gid: 0,
                 phase: CtxPhase::AwaitingMount,
                 made_in,
+                _memory: narf_memory::KernelCharge::NONE,
             },
         )
     });
@@ -346,6 +347,7 @@ fn smoke_fscontext_keeps_its_superblock() -> TestResult {
                 gid: 0,
                 phase: CtxPhase::AwaitingMount,
                 made_in,
+                _memory: narf_memory::KernelCharge::NONE,
             },
         )
     });

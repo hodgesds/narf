@@ -35,6 +35,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::leaf_lock::LeafLock;
 
+use crate::vmstat::{mod_node_of, NodeItem};
 use crate::{PhysAddr, PhysFrame, VirtAddr};
 
 #[cfg(target_arch = "x86_64")]
@@ -96,6 +97,11 @@ fn valloc_base() -> u64 {
 #[inline]
 fn valloc_limit() -> u64 {
     vmalloc_base() + VMALLOC_SPAN
+}
+
+/// `VMALLOC_TOTAL`: how much address space the vmalloc area has.
+pub const fn total_bytes() -> u64 {
+    VMALLOC_SPAN
 }
 
 /// Allocate aligned VA for large-leaf ioremap ranges.
@@ -509,7 +515,10 @@ unsafe fn unmap_and_free(base: u64, count: usize) {
                 root,
                 VirtAddr::new(base),
                 count as u64,
-                &mut |phys| crate::frame::free_frame(PhysFrame::new(phys)),
+                &mut |phys| {
+                    mod_node_of(phys, NodeItem::Vmalloc, -1);
+                    crate::frame::free_frame(PhysFrame::new(phys));
+                },
             )
         };
     }
@@ -610,7 +619,13 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
     let mut done = 0usize;
     while done < n {
         let va = VirtAddr::new(base + (done as u64) * 4096);
-        let frame = if keep_reserve && crate::frame::frames_above_high_watermark() == 0 {
+        // Each page is waited for by itself ([`crate::slowpath`]). A task that was killed
+        // goes no further than the first (`vm_area_alloc_pages`).
+        let gives_up = done != 0
+            && crate::reclaim::zone_is_short(crate::frame::default_zone())
+            && crate::slowpath::is_dying();
+        let short = keep_reserve && crate::frame::frames_above_high_watermark() == 0;
+        let frame = if short || gives_up {
             None
         } else {
             crate::frame::alloc_frame().ok()
@@ -629,6 +644,7 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
             VALLOC_MAP.lock().free_run(base_page, n);
             return None;
         }
+        mod_node_of(frame.start_address(), NodeItem::Vmalloc, 1);
         done += 1;
     }
     NonNull::new(base as *mut u8)

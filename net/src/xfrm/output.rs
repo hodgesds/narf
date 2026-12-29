@@ -1005,7 +1005,7 @@ fn xmit(
         let route = if crate::iface::is_local_addr_in(ns, dst) {
             crate::iface::lookup_in(ns, "lo").map(|dev| crate::iface::Ipv4Egress {
                 dev,
-                nexthop: dst,
+                nexthop: dst.into(),
                 src: dst,
                 metrics: Default::default(),
             })
