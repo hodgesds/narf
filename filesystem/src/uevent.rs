@@ -684,6 +684,8 @@ impl UeventReader {
                 queue.overrun = true;
             }
             let queue = IrqSafeSpinLock::new(queue);
+            // Every emitter, in whatever domain, calls it.
+            narf_memory::debug_assert_shared(&*ear);
             let hearing = shared_arc(Hearing { ear, queue });
             ring.hearers.push(Arc::downgrade(&hearing));
             self.hearing = Some(hearing);

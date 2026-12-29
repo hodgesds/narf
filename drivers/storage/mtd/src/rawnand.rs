@@ -1584,6 +1584,8 @@ pub fn new_device_with_chip(
     mut ctrl: Box<dyn NandController>,
     ecc: EccMode,
 ) -> Result<(Arc<MtdInfo>, Arc<RawNand>), MtdError> {
+    // Every domain reads and writes the flash: its buffers and tables are shared.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let probe = probe(&mut *ctrl)?;
     let m = probe.memorg;
     let ecc = EccSetup::new(ecc, m.pagesize, m.oobsize)?;
@@ -1620,7 +1622,7 @@ pub fn new_device_with_chip(
         // DIV_ROUND_UP(ecc_strength * 3, 4)
         bitflip_threshold: (ecc.strength * 3).div_ceil(4),
     };
-    let nand = Arc::new(RawNand {
+    let nand = narf_lib::sync::shared_arc(RawNand {
         chip: DeviceLock::new(ChipState {
             ctrl,
             buf: vec![0xff; (writesize + m.oobsize) as usize],

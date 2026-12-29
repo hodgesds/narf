@@ -32,7 +32,8 @@ use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::{shared_clone, SharedAllocScope};
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 use crate::disk_policy::DevId;
 use crate::partition::PartitionError;
@@ -572,7 +573,9 @@ pub fn register_block_device_with_identity(
     dev: Arc<dyn BlockDeviceSync>,
     identity: DiskIdentity,
 ) {
-    let _ = register_entry(name, None, dev, None, Some(Arc::new(identity)), None);
+    // The driver made the strings where it probed.
+    let identity = shared_arc(shared_clone(&identity));
+    let _ = register_entry(name, None, dev, None, Some(identity), None);
 }
 
 /// Register partition `name` of the already-registered disk `parent_name`.
@@ -641,6 +644,10 @@ fn free_minor(registered: &[RegisteredBlockDevice]) -> u32 {
 
 /// The entry for `dev` under `name`, guarded and tied to its parent among
 /// the devices `registered`.
+///
+/// Every domain finds and uses the entry, and the last user may be in any, so
+/// all of it is shared memory: the caller has a [`SharedAllocScope`] open, and
+/// `dev`, which the driver made, must be shared already.
 fn build_entry(
     registered: &[RegisteredBlockDevice],
     name: &'static str,
@@ -650,7 +657,11 @@ fn build_entry(
     identity: Option<Arc<DiskIdentity>>,
     write_parent: Option<DevId>,
 ) -> Result<RegisteredBlockDevice, BlockIoError> {
+    narf_memory::debug_assert_shared(&*dev);
+    narf_memory::debug_assert_shared(name);
     let g = registered;
+    // The caller's strings, in memory of our own.
+    let partition = partition.as_ref().map(shared_clone);
     let backing_id = dev.partition_backing_id();
     let raw = dev.clone();
     let minor = g
@@ -771,6 +782,7 @@ fn enter(
         );
         return Err(BlockIoError::DriverError);
     }
+    let _shared = SharedAllocScope::enter();
     let mut g = REGISTRY.lock();
     let entry = build_entry(
         &g,
@@ -909,6 +921,7 @@ fn list_partitions(
     disk: &str,
     new: Vec<NewPartition>,
 ) -> Vec<(RegisteredBlockDevice, Option<DevId>)> {
+    let _shared = SharedAllocScope::enter();
     let mut listed = Vec::with_capacity(new.len());
     for partition in new {
         let dev = partition.window.clone() as Arc<dyn BlockDeviceSync>;

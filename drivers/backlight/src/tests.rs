@@ -147,13 +147,12 @@ mod smokes {
         if led_device("platform::power").is_none() {
             return TestResult::Fail("LED not found after register");
         }
-        // Update (replace) with a new device of same name.
+        // A new device of the same name gets a name of its own.
         let led2 = Arc::new(SimpleLed::brightness_led("platform::power"));
         register_led(led2.clone() as Arc<dyn LedDevice>);
-        // Still only one entry.
         let count = crate::leds::led_devices().len();
-        if count != 1 {
-            return TestResult::Fail("duplicate name should replace, not duplicate");
+        if count != 2 || led_device("platform::power_1").is_none() {
+            return TestResult::Fail("a second LED of a name should be there beside the first");
         }
         // Unregister.
         unregister_led("platform::power");

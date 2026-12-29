@@ -27,7 +27,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_crypto::api::CryptoError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_crypto::sha256::Sha256;
+use narf_lib::sync::{shared_arc, SharedRegistryLock};
 use zeroize::Zeroizing;
 
 use super::proto::{
@@ -139,10 +140,12 @@ impl EngError {
 /// (another guest driver instance after a re-probe) are not starved.
 pub const MAX_CACHED_SESSIONS: usize = 32;
 
-/// One device session.
+/// One device session. Shared memory, because the next user of the same key
+/// may be in another protection domain; so it knows its key only by
+/// [`Engine::key_id`], and the key stays with its owner.
 struct Session {
     para: SessionPara,
-    key: Zeroizing<Vec<u8>>,
+    key_id: [u8; 32],
     id: u64,
     last_use: AtomicU64,
 }
@@ -161,7 +164,9 @@ pub struct Engine {
     xport: Arc<dyn Transport>,
     pub cfg: Config,
     pub fmt: Format,
-    sessions: IrqSafeSpinLock<Vec<Arc<Session>>>,
+    sessions: SharedRegistryLock<Vec<Arc<Session>>>,
+    /// Random prefix of what [`Engine::key_id`] hashes.
+    salt: [u8; 32],
     next_queue: AtomicUsize,
     clock: AtomicU64,
     pub stats: Stats,
@@ -179,11 +184,17 @@ impl core::fmt::Debug for Engine {
 
 impl Engine {
     pub fn new(xport: Arc<dyn Transport>, cfg: Config, fmt: Format) -> Arc<Self> {
-        Arc::new(Engine {
+        let mut salt = [0u8; 32];
+        // Without an entropy source the salt stays zero: the digest is still
+        // one-way, only equal for equal keys across devices.
+        let _ = narf_crypto::try_fill_random_bytes(&mut salt);
+        narf_memory::debug_assert_shared(&*xport);
+        shared_arc(Engine {
             xport,
             cfg,
             fmt,
-            sessions: IrqSafeSpinLock::new(Vec::new()),
+            sessions: SharedRegistryLock::new(Vec::new()),
+            salt,
             next_queue: AtomicUsize::new(0),
             clock: AtomicU64::new(0),
             stats: Stats::default(),
@@ -244,12 +255,19 @@ impl Engine {
         Ok(())
     }
 
-    fn cached(&self, para: &SessionPara, key: &[u8]) -> Option<Arc<Session>> {
+    /// What the session cache keeps of a key: a salted digest, enough to
+    /// recognise the key when it comes back.
+    fn key_id(&self, key: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(&self.salt);
+        h.update(key);
+        h.finalize()
+    }
+
+    fn cached(&self, para: &SessionPara, key_id: &[u8; 32]) -> Option<Arc<Session>> {
         let now = self.clock.fetch_add(1, Ordering::Relaxed);
         let g = self.sessions.lock();
-        let s = g
-            .iter()
-            .find(|s| s.para == *para && s.key.as_slice() == key)?;
+        let s = g.iter().find(|s| s.para == *para && s.key_id == *key_id)?;
         s.last_use.store(now, Ordering::Relaxed);
         Some(Arc::clone(s))
     }
@@ -299,7 +317,8 @@ impl Engine {
     }
 
     async fn session(&self, para: &SessionPara, key: &[u8]) -> Result<Arc<Session>, EngError> {
-        if let Some(s) = self.cached(para, key) {
+        let key_id = self.key_id(key);
+        if let Some(s) = self.cached(para, &key_id) {
             return Ok(s);
         }
         let id = match self.create_session(para, key).await {
@@ -310,9 +329,9 @@ impl Engine {
             }
             r => r?,
         };
-        let s = Arc::new(Session {
+        let s = shared_arc(Session {
             para: *para,
-            key: Zeroizing::new(key.to_vec()),
+            key_id,
             id,
             last_use: AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed)),
         });

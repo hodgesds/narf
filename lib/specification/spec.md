@@ -157,7 +157,7 @@ moment, in one piece, and none beyond a small reserve in a driver's domain. So
 nothing whose length a program chooses is allocated there: a list is made with
 `snapshot_pre_reserved` or `lock_with_room`, and where that is not possible the
 allocation is a fallible one with the errno or the drop that Linux has. A table
-that grows there lies in blocks (§3.20), or gets its room before
+that grows there lies in blocks (§3.21), or gets its room before
 (`lock_with_spare`). User memory is not touched there either: snapshot, unlock,
 copy.
 
@@ -919,7 +919,25 @@ has to be done after an emission is raised as a `deferred_wake::Work`.
 `SpinLock`, `IrqSafeSpinLock`, the ticket locks and `Mutex` report the waits of
 their slow paths as `lock:contention_begin` and `lock:contention_end`.
 
-### 3.20 Tables as long as programs make them
+### 3.20 Shared allocation over a scope (`shared_alloc`)
+
+`sync::with_shared_alloc` makes what a closure allocates shared memory. This
+module has the forms that a closure cannot take:
+
+- `SharedAllocScope::enter()` is a guard: allocations are shared until it is
+  dropped. It is not `Send`, so a future cannot hold it over an `.await`.
+- `SharedAllocFuture::new(future)` opens the window around every poll and
+  around the drop. `shared_future(future)` boxes one in shared memory: for a
+  request that one domain submits and another polls or drops.
+- `shared_clone(&value)` copies strings and lists that a registry takes over
+  from a caller. `shared_static_str(text)` is a name for the life of the kernel.
+
+They change where memory comes from, never which domains the CPU may access. A
+layer uses them where its objects belong to every domain, as the block layer
+and the device classes do. Key material below such a layer closes the window
+again with `narf_memory::OwnAllocScope`.
+
+### 3.21 Tables as long as programs make them
 
 ```rust
 pub struct TcbMap<K, V>;    // tcb_map: a `BTreeMap` in the TCB arena

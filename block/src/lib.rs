@@ -57,6 +57,7 @@ pub(crate) mod tcb_map;
 pub mod topology;
 pub mod volume_key_slot;
 
+mod domain_tests;
 mod e2e_tests;
 mod knobs_tests;
 mod scsi_device_tests;

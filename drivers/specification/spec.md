@@ -766,7 +766,9 @@ slots are rejected as `InvalidPin` even when below the MMIO-derived pin count.
 
 `register_device(Arc<dyn HwmonDevice>) -> HwmonId` is Linux
 `hwmon_device_register_with_info`: the device takes the lowest free id
-(`hwmon_ida`), which is the `N` of `/sys/class/hwmon/hwmon<N>`. Channels are
+(`hwmon_ida`), which is the `N` of `/sys/class/hwmon/hwmon<N>`. The device is
+shared memory (`narf_lib::sync::shared_arc`): sysfs and the thermal governor
+call it, each in its own domain. Channels are
 numbered as Linux's `hwmon_attr_base`: `in<N>` from 0, `temp<N>` / `fan<N>`
 / `pwm<N>` from 1.
 `hwmon_device_register_with_info(RegisteredSensor, dev)` also records the

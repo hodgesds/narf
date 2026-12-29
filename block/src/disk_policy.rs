@@ -81,7 +81,8 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::{shared_future, SharedAllocScope};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 use crate::partition::{format_uuid_bytes, parse_uuid};
 use crate::registry::{BlockDeviceSync, BlockIoError, RegisteredBlockDevice};
@@ -995,6 +996,12 @@ pub fn refused_writes() -> u64 {
 }
 
 /// Registry-side wrapper enforcing [`policy`] on one device.
+///
+/// It is also where a caller's domain ends: every user of a registered device
+/// comes through here, and what a driver allocates while it serves one, for
+/// the request or for itself, is used by the next, by the block workers and by
+/// its interrupt handler. So the driver runs with the caller's rights but
+/// allocates shared memory ([`SharedAllocScope`]).
 pub struct PolicyGuard {
     name: &'static str,
     disk: DiskId,
@@ -1260,7 +1267,7 @@ impl crate::BlockQueue for PolicyQueue {
         let io = self
             .accounting
             .start(req.op.into(), u64::from(req.blocks) * self.bytes_per_block);
-        io.completion(self.inner.submit(req))
+        io.completion(with_shared_alloc(|| self.inner.submit(req)))
     }
     /// Forwarded even when writes are refused, as the sync `flush` is.
     /// Sequenced behind the dispatch stage (Linux `REQ_PREFLUSH`): the
@@ -1273,7 +1280,7 @@ impl crate::BlockQueue for PolicyQueue {
             return Box::pin(core::future::ready(Ok(())));
         }
         if !self.real_flush {
-            return self.inner.flush();
+            return shared_future(with_shared_alloc(|| self.inner.flush()));
         }
         let io = self.accounting.start(Operation::Flush, 0);
         // A queue that does not stage forwards to the layer that does.
@@ -1285,19 +1292,19 @@ impl crate::BlockQueue for PolicyQueue {
         match barrier {
             Some(barrier) if !barrier.dispatched() => {
                 let inner = self.inner.clone();
-                Box::pin(async move {
+                shared_future(async move {
                     barrier.await;
                     io.finish(inner.flush().await)
                 })
             }
             _ => {
-                let future = self.inner.flush();
-                Box::pin(async move { io.finish(future.await) })
+                let future = with_shared_alloc(|| self.inner.flush());
+                shared_future(async move { io.finish(future.await) })
             }
         }
     }
     fn cancel(&self, tag: u64) -> crate::BoxedCancel {
-        self.inner.cancel(tag)
+        shared_future(with_shared_alloc(|| self.inner.cancel(tag)))
     }
     fn in_flight(&self) -> usize {
         self.inner.in_flight()
@@ -1320,7 +1327,7 @@ impl crate::BlockQueue for PolicyQueue {
         let io = self
             .accounting
             .start(req.op.into(), u64::from(req.blocks) * self.bytes_per_block);
-        io.completion(self.inner.submit_sg(req))
+        io.completion(with_shared_alloc(|| self.inner.submit_sg(req)))
     }
     fn supports_sg(&self) -> bool {
         self.inner.supports_sg()
@@ -1354,7 +1361,7 @@ impl crate::BlockQueue for PolicyQueue {
         let inner = self.inner.clone();
         let accounting = self.accounting.clone();
         let bytes_per_block = self.bytes_per_block;
-        Box::pin(async move {
+        shared_future(async move {
             let mut at = range.start;
             for blocks in pieces {
                 let io = accounting.start(Operation::Discard, blocks * bytes_per_block);
@@ -1410,6 +1417,7 @@ impl BlockDeviceSync for PolicyGuard {
         self.inner.capacity()
     }
     fn read(&self, lba: u64, n_blocks: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
+        let _shared = SharedAllocScope::enter();
         #[cfg(feature = "cgroup")]
         self.throttle(crate::cgroup::IoDir::Read, n_blocks.into());
         let Some(k) = self.enforcing() else {
@@ -1429,6 +1437,7 @@ impl BlockDeviceSync for PolicyGuard {
         !self.permits_write() || self.inner.is_read_only()
     }
     fn open(&self) -> Option<crate::Opener> {
+        let _shared = SharedAllocScope::enter();
         self.inner.open()
     }
     /// Forwarded even when writes are refused: a flush carries no data and
@@ -1437,6 +1446,7 @@ impl BlockDeviceSync for PolicyGuard {
     /// it cannot overtake writes still plugged or waiting on tags; a
     /// guard that does not stage forwards to the layer that does.
     fn flush(&self) -> Result<(), BlockIoError> {
+        let _shared = SharedAllocScope::enter();
         if self.ready_knobs().is_some_and(|k| k.cache_disabled()) {
             // Declared write-through: the flush completes at once
             // (`submit_bio_noacct`).
@@ -1457,6 +1467,7 @@ impl BlockDeviceSync for PolicyGuard {
     }
     /// The device's below.
     fn held_back(&self) -> Option<crate::registry::HeldBack> {
+        let _shared = SharedAllocScope::enter();
         self.inner.held_back()
     }
     fn is_suspended(&self) -> bool {
@@ -1482,6 +1493,7 @@ impl BlockDeviceSync for PolicyGuard {
         topology
     }
     fn write_fua(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), BlockIoError> {
+        let _shared = SharedAllocScope::enter();
         if !self.permits_write() {
             return self.refuse(lba, n_blocks);
         }
@@ -1505,6 +1517,7 @@ impl BlockDeviceSync for PolicyGuard {
         })
     }
     fn write(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), BlockIoError> {
+        let _shared = SharedAllocScope::enter();
         if !self.permits_write() {
             return self.refuse(lba, n_blocks);
         }
@@ -1540,6 +1553,7 @@ impl BlockDeviceSync for PolicyGuard {
         data: &mut [u8],
         crypt: &crate::blk_crypto::InlineCrypt,
     ) -> Result<(), BlockIoError> {
+        let _shared = SharedAllocScope::enter();
         if write && !self.permits_write() {
             return self.refuse(lba, n_blocks);
         }
@@ -1553,6 +1567,7 @@ impl BlockDeviceSync for PolicyGuard {
     /// exactly like a write when the policy denies writes — unlike
     /// `flush`, which carries no data and is forwarded regardless.
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), BlockIoError> {
+        let _shared = SharedAllocScope::enter();
         if self.permits_write() {
             #[cfg(feature = "cgroup")]
             self.throttle(crate::cgroup::IoDir::Discard, n_blocks);
@@ -1590,6 +1605,7 @@ impl BlockDeviceSync for PolicyGuard {
     }
     /// The inner device's queue behind the same write gate.
     fn queue(&self) -> Option<Arc<dyn crate::BlockQueue>> {
+        let _shared = SharedAllocScope::enter();
         let inner = self.inner.queue()?;
         let (knobs, staged, start_sector) = self.queue_stage();
         let queue = Arc::new(PolicyQueue {

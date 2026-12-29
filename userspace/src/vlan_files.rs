@@ -40,6 +40,7 @@ fn render_config(net_ns_id: u64) -> Vec<u8> {
 }
 
 fn add_dev(name: &str) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     narf_filesystem::procfs::register_proc(
         &format!("net/vlan/{name}"),
         Arc::new(VlanDevFile {

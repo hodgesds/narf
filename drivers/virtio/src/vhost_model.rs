@@ -300,7 +300,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_map::TcbMap;
 
 /// Which vhost backend an open file is.
@@ -577,7 +577,8 @@ mod device_tests {
     }
 }
 
-static VHOST_OPEN: IrqSafeSpinLock<TcbMap<u64, VhostDevice>> = IrqSafeSpinLock::new(TcbMap::new());
+static VHOST_OPEN: SharedRegistryLock<TcbMap<u64, VhostDevice>> =
+    SharedRegistryLock::new(TcbMap::new());
 static NEXT_VHOST_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 /// Open a vhost device (chardev open): kind 0=net 1=vsock 2=scsi.

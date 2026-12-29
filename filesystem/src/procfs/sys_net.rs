@@ -1831,6 +1831,8 @@ pub fn dev_conf_event(iface: &str, present: bool) {
 /// Publish `/proc/sys/net/ipv4/conf/<iface>/*` and seed the interface's
 /// settings from the matching `conf.default` keys.
 pub fn register_dev_conf(iface: &str) {
+    // The interface's driver may register from its own domain.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     narf_lib::sysctl::ipv4::init_device_conf(iface);
     // `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default. Its `mtu`
     // starts at the Ethernet default until the stack sets it.

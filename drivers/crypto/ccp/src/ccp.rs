@@ -98,7 +98,7 @@ use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, ProbeEr
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_map::TcbQueue;
 
 use crate::amd_ccp::{
@@ -1148,7 +1148,7 @@ pub fn register_dma(dev: &Arc<CcpDevice>, name: &str) -> Result<Arc<DmaDevice>, 
             max_segment: u64::from(u32::MAX),
             phandle: None,
         },
-        Arc::new(CcpDma { dev: dev.clone() }),
+        narf_lib::sync::shared_arc(CcpDma { dev: dev.clone() }),
     )
 }
 
@@ -1263,7 +1263,7 @@ struct Bound {
     _irq: Option<IrqRoute>,
 }
 
-static PROBED: IrqSafeSpinLock<Vec<Bound>> = IrqSafeSpinLock::new(Vec::new());
+static PROBED: SharedRegistryLock<Vec<Bound>> = SharedRegistryLock::new(Vec::new());
 
 /// CCPs bound so far.
 pub fn probed() -> Vec<Arc<CcpDevice>> {

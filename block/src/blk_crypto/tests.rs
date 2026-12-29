@@ -68,7 +68,7 @@ fn run<F: Future>(fut: F) -> Option<F::Output> {
 fn xts_key(key_type: KeyType, bytes: &[u8]) -> Option<Arc<BlkCryptoKey>> {
     BlkCryptoKey::new(bytes, key_type, CryptoMode::Aes256Xts, 8, 512, CFG_ALLOW_HW)
         .ok()
-        .map(Arc::new)
+        .map(narf_lib::sync::shared_arc)
 }
 
 /// A registered DMA buffer of `len` bytes holding `data`.
@@ -276,6 +276,40 @@ fn smoke_blk_crypto_keyslot_management() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("block/crypto", smoke_blk_crypto_keyslot_management);
+
+/// A file's key is made in the domain that adds it, from a buffer of its own,
+/// and used and dropped by the requests of a system call: the fallback's
+/// transforms hold it in KEYS memory.
+fn smoke_blk_crypto_key_of_another_domain() -> TestResult {
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    if !fallback::mode_available(CryptoMode::Aes256Xts) {
+        return TestResult::Skip("xts(aes) is not registered");
+    }
+    let key = {
+        let _owner = BuiltinDomainScope::enter(DomainId::DRIVER_2);
+        xts_key(KeyType::Raw, &hex(XTS_KEY))
+    };
+    let _task = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let Some(key) = key else {
+        return TestResult::Fail("key");
+    };
+    let ctx = BioCryptContext {
+        key,
+        dun: [0xff, 0, 0, 0],
+    };
+    let ram = RamBlockDevice::new(512, 16);
+    let pt = plaintext();
+    let back = write_read(&*ram, 4, &pt, Some(&ctx));
+    drop(ctx);
+    match back {
+        Ok(back) if back == pt && ram.snapshot()[2048..2064] == hex(XTS_CT_HEAD)[..] => {
+            TestResult::Pass
+        }
+        Ok(_) => TestResult::Fail("the key of another domain gives other bytes"),
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("block/crypto", smoke_blk_crypto_key_of_another_domain);
 
 /// The same key and DUN give the same medium bytes natively (the model
 /// engine) and through the fallback (a RAM disk without a profile), equal

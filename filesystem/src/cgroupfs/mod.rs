@@ -2132,6 +2132,7 @@ pub fn cgroup_namespace_of(pid: u64) -> Arc<CgroupNamespace> {
 
 /// Join an existing cgroup namespace through `setns(2)`.
 pub fn install_cgroup_namespace(pid: u64, ns: Arc<CgroupNamespace>) {
+    narf_memory::debug_assert_shared(&*ns);
     TASK_NS_ROOT.lock().insert(pid, ns);
 }
 

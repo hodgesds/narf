@@ -236,6 +236,7 @@ pub fn rng_reseed(r: &mut Rng, cap: &Cap<Rng, Reseed>);
 
   ```rust
   pub trait HwRng: Send + Sync { /* read(buf, wait), read_sleeping, killable, init, cleanup */ }
+  // `rng` is shared memory (`narf_lib::sync::shared_arc`).
   pub fn register(name: &str, quality: u16, rng: Arc<dyn HwRng>) -> Result<(), HwRngError>;
   pub fn unregister(name: &str) -> bool;
   pub trait Interrupt: Send { /* pending, sleep, killed: the reader's signals */ }
@@ -359,6 +360,7 @@ The mechanism is the by-name algorithm registry in `narf_crypto::api`
 (the Linux crypto API's shape):
 
 ```rust
+// What `imp` holds is shared memory (`narf_lib::sync::shared_arc`).
 pub fn register(info: AlgInfo, imp: Imp) -> Result<(), CryptoError>;
 pub fn unregister(driver: &str) -> bool;
 pub fn alloc_hash(name: &str) -> Result<HashTfm, CryptoError>;      // "sha256", "hmac(sha256)", "cmac(aes)"

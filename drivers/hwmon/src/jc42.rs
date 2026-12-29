@@ -27,7 +27,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -285,7 +284,7 @@ pub fn register_initcalls() {
                 description: "JEDEC JC-42.4 DIMM thermal sensor",
                 bus_loc: "smbus",
             });
-            crate::registry::register_device(Arc::new(Jc42::new(addr)));
+            crate::registry::register_device(narf_lib::sync::shared_arc(Jc42::new(addr)));
         }
 
         if found == 0 {

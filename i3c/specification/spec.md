@@ -56,6 +56,13 @@ pub enum I3cRight {
 pub type Cap<I3cDevice, R> = ...;
 ```
 
+### 3.3 Bus registry
+
+`registry::register(Arc<dyn I3cBus>)` adds a bus, `registry::list()` returns the
+registered ones and `registry::unregister(&bus) -> bool` takes one off the list
+(references handed out before stay valid). A bus is used in every domain, so it
+is shared memory (`narf_lib::sync::shared_arc`).
+
 ## 4. Operation: In-Band Interrupts (IBI)
 
 I3C allows target devices to pull the SDA line low to request service.

@@ -1710,7 +1710,8 @@ pub(super) fn check_hw_wrapped_keys() -> Verdict {
             return Verdict::Fail("wrapped file has no inline context");
         };
         ensure!(
-            c.key.config().key_type == KeyType::HwWrapped && c.key.bytes() == &eph[..],
+            c.key.config().key_type == KeyType::HwWrapped
+                && c.key.with_bytes(|bytes| bytes == &eph[..]),
             "a regular file's inline key is the wrapped key"
         );
         let Ok(dir) = unlock(&kr, policy, InodeKind::Directory) else {

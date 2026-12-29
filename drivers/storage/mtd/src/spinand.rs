@@ -1843,6 +1843,8 @@ pub fn new_device_with_chip(
     name: &str,
     mut mem: Box<dyn SpiMem>,
 ) -> Result<(Arc<MtdInfo>, Arc<SpiNand>), MtdError> {
+    // Every domain reads and writes the flash: its buffers and tables are shared.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let (id, manufacturer, info) = detect(&mut *mem)?;
     let m = info.memorg;
     let mut st = ChipState {
@@ -1885,7 +1887,7 @@ pub fn new_device_with_chip(
         // DIV_ROUND_UP(ecc_strength * 3, 4)
         bitflip_threshold: (strength * 3).div_ceil(4),
     };
-    let nand = Arc::new(SpiNand {
+    let nand = narf_lib::sync::shared_arc(SpiNand {
         chip: DeviceLock::new(st),
         id,
         manufacturer,

@@ -35,7 +35,7 @@ use core::task::{Poll, Waker};
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 use super::{BlkCryptoError, BlkCryptoKey, CryptoMode, KeyType, ENCRYPTION_MODE_MAX};
 use super::{MAX_HW_WRAPPED_KEY_SIZE, SW_SECRET_SIZE};
@@ -163,8 +163,10 @@ impl CryptoProfile {
     /// `blk_crypto_profile_init` with `num_slots` keyslots (0: the device
     /// takes the key with each request) and the driver's capabilities.
     pub fn new(ll_ops: Arc<dyn CryptoLlOps>, num_slots: u32, caps: CryptoCaps) -> Arc<Self> {
+        // Reached through the disk by whoever submits to it.
+        narf_memory::debug_assert_shared(&*ll_ops);
         let slots: TcbVec<Slot> = (0..num_slots).map(|_| Slot::default()).collect();
-        Arc::new(Self {
+        shared_arc(Self {
             caps,
             num_slots,
             ll_ops,
