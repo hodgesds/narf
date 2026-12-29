@@ -29,7 +29,7 @@ jobs:
           (cd r; find . | cpio --quiet -o -H newc -R 0:0) >i.cpio
           objcopy --strip-all k/narf-frame k/s
 
-          for shift in 5 6; do
+          for shift in 5; do
             MON=/tmp/m$shift timeout 700 python3 -u demo-probe/tick.py k/s i.cpio "console=ttyS0 init=/bin/busybox sh /init.sh nokaslr" $shift k/narf-frame || true &
           done
           wait

@@ -53,23 +53,38 @@ for shift in shifts.split(","):
     a = time.monotonic(); send("sleep 1; echo S-$((1+1))\n"); print(label, "sleep 1", bool(until(rb"S-2", 60)), f"{time.monotonic() - a:.1f} s of the host", flush=True)
     if syms:
         send("while :; do :; done &\n"); time.sleep(1)
-        leaf, inside, kernel_n, n = collections.Counter(), collections.Counter(), 0, 0
-        end = time.monotonic() + 240
+        stacks, n = [], 0
+        end = time.monotonic() + 200
         while time.monotonic() < end and n < 4000:
             mon("stop"); r = mon("info registers"); n += 1
             rip = int(re.search(r"RIP=([0-9a-f]+)", r)[1], 16); rbp = int(re.search(r"RBP=([0-9a-f]+)", r)[1], 16)
             if int(re.search(r"CPL=(\d)", r)[1]) == 0:
-                kernel_n += 1; seen = {name(rip)}; leaf[name(rip)] += 1
+                stack = [rip]
                 for _ in range(24):
                     if rbp < 0xffff800000000000 or rbp & 7: break
                     m = re.search(r": (0x[0-9a-f]+) (0x[0-9a-f]+)", mon(f"x /2gx 0x{rbp:x}"))
                     if not m: break
-                    nxt, ret = int(m[1], 16), int(m[2], 16); seen.add(name(ret))
+                    nxt, ret = int(m[1], 16), int(m[2], 16); stack.append(ret)
                     if nxt <= rbp: break
                     rbp = nxt
-                inside.update(seen)
+                stacks.append(stack)
             mon("cont"); time.sleep(0.003)
-        print(label, f"busy loop: {n} samples, {100 * kernel_n / n:.0f} % in the kernel")
+        # The kernel is loaded at a random multiple of 2 MiB: the one that puts a call before every return address.
+        elf = open(sys.argv[5], "rb").read(); segments = []
+        off, size, count = int.from_bytes(elf[32:40], "little"), int.from_bytes(elf[54:56], "little"), int.from_bytes(elf[56:58], "little")
+        for k in range(count):
+            p = elf[off + k * size:]; segments.append(tuple(int.from_bytes(p[x:x + 8], "little") for x in (16, 8, 32)))
+        def called(a):
+            for v, o, z in segments:
+                if v + 8 <= a < v + z: b = elf[o + a - v - 7:o + a - v]; return b[2] == 0xe8 or b[1] == 0xff or b[5] == 0xff or b[4] == 0xff or b[0] == 0xff
+            return False
+        returns = list({a for st in stacks for a in st[1:] if a >= 0xffffffff80000000})[:400]
+        slide = max((k << 21 for k in range(512)), key=lambda d: sum(called(a - d) for a in returns))
+        print("slide", hex(slide), sum(called(a - slide) for a in returns), "of", len(returns))
+        leaf, inside = collections.Counter(), collections.Counter()
+        for st in stacks:
+            names = [name(a - slide) for a in st]; leaf[names[0]] += 1; inside.update(set(names))
+        print(label, f"busy loop: {n} samples, {100 * len(stacks) / n:.0f} % in the kernel")
         for title, c in (("self", leaf), ("with callees", inside)):
             print("  --", title)
             for f, k in c.most_common(60): print(f"  {100 * k / n:5.1f} %  {f[-130:]}")
