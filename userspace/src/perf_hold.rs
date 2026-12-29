@@ -145,7 +145,7 @@ pub(crate) fn counted_around_throttle_for_test(
     happens: impl Fn(),
 ) -> Option<(u64, u64)> {
     let file = fd::with_table(current_task_id(), |table| {
-        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd_num).map(|entry| TcbArc::clone(&entry.ops))
     })
     .flatten()?;
     let event = as_perf_event(&file)?;

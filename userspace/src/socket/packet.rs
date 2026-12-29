@@ -147,7 +147,7 @@ impl SocketFile {
     }
 
     /// `packet_ops` / `packet_ops_spkt`.
-    pub(super) fn dispatch_packet(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_packet(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         let Some(sock) = self.packet_sock() else {
             return SocketOpResult::Err(SockError::BadFd);
         };

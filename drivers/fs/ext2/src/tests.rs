@@ -7431,7 +7431,6 @@ kernel_test_in!(
 /// inode's page cache be shared. ext2 used to build a fresh node per
 /// lookup, so two names of one file were two unrelated in-memory inodes.
 fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
-    use alloc::sync::Arc;
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
     use narf_lib::id::DomainId;

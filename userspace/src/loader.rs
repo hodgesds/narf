@@ -523,7 +523,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     // of the image, so it takes the same publication pin as a file
     // mapping (`FileOps::mmap_pinned_file`): an overlay executable must
     // not switch layers under a running image.
-    let pinned_file = file.map(|ops| ops.mmap_pinned_file(alloc::sync::Arc::clone(ops)));
+    let pinned_file = file.map(|ops| ops.mmap_pinned_file(narf_lib::tcb_arena::TcbArc::clone(ops)));
 
     for (index, (seg, &(file_pages, memory_pages))) in
         image.segments.iter().zip(page_counts.iter()).enumerate()
@@ -558,7 +558,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 base: region_base,
                                 len,
                                 file_offset: seg.file_off & !0xFFF,
-                                ops: alloc::sync::Arc::clone(ops),
+                                ops: narf_lib::tcb_arena::TcbArc::clone(ops),
                                 lifetime: None,
                                 writeback_phys: None,
                                 futex_identity: None,

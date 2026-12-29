@@ -1406,7 +1406,7 @@ fn lookup(identity: SharedFileIdentity) -> Option<(Arc<CachedFile>, TcbArc<dyn F
 fn writer_of(slot: &FileSlot) -> (Arc<CachedFile>, TcbArc<dyn FileOps>) {
     (
         Arc::clone(&slot.file),
-        Arc::clone(slot.writer.as_ref().unwrap_or(&slot.ops)),
+        TcbArc::clone(slot.writer.as_ref().unwrap_or(&slot.ops)),
     )
 }
 
@@ -1425,11 +1425,11 @@ pub(super) fn note_writer(ops: &TcbArc<dyn FileOps>) {
         if slot
             .writer
             .as_ref()
-            .is_some_and(|writer| Arc::ptr_eq(writer, ops))
+            .is_some_and(|writer| TcbArc::ptr_eq(writer, ops))
         {
             return;
         }
-        slot.writer.replace(Arc::clone(ops))
+        slot.writer.replace(TcbArc::clone(ops))
     };
     // Outside the cache lock: this may be the last reference to that open.
     drop(previous);
@@ -1912,7 +1912,7 @@ fn acquire(ops: &TcbArc<dyn FileOps>) -> (Arc<CachedFile>, TcbArc<dyn FileOps>) 
     let identity = shared_file_identity(ops.as_ref());
     let mut pages = SHARED_FILE_PAGES.lock();
     let slot = pages
-        .ensure_slot(identity, || Some(Arc::clone(ops)))
+        .ensure_slot(identity, || Some(TcbArc::clone(ops)))
         .expect("an entry was just ensured");
     writer_of(slot)
 }
@@ -1939,7 +1939,7 @@ pub(super) fn slot_is_unused(slot: &FileSlot) -> bool {
     slot.held == 0
         && slot.idle_dirty == 0
         && Arc::strong_count(&slot.file) == 1
-        && (!slot.file.has_error() || Arc::strong_count(&slot.ops) == 1)
+        && (!slot.file.has_error() || TcbArc::strong_count(&slot.ops) == 1)
 }
 
 /// Run a size-changing filesystem operation on `ops`'s file — `ftruncate`,

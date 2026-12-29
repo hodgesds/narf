@@ -344,7 +344,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// shrinker. The fill protocol (miss coalescing, per-page invalidation of
     /// in-flight fills) lives in the cache itself; see
     /// `narf_filesystem::page_cache`.
-    page_cache: Arc<PageCache>,
+    page_cache: TcbArc<PageCache>,
     /// Linux's `bdev` inode mapping over `page_cache`. Device writes
     /// (`write_byte_range`) invalidate exactly the device pages they cover.
     bdev_mapping: BlockMapping,
@@ -1087,7 +1087,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             Some(dummy) => dummy,
         };
         let block_size = superblock.block_size() as usize;
-        let page_cache = Arc::new(PageCache::new());
+        let page_cache = TcbArc::new(PageCache::new());
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
         let bdi = BackingDevInfo::register(&alloc::format!("ext2-{dev}"));
         page_cache.attach_bdi(&bdi);

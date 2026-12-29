@@ -10,12 +10,12 @@ use super::*;
 use narf_net::netlink_diag::{UdpDiagRecord, UserUdpPlace, UserUdpSockets, AF_INET, AF_INET6};
 
 /// Bound sockets, each with the place behind it.
-pub(super) type Bound = Vec<(UserUdpPlace, Arc<SocketFile>)>;
+pub(super) type Bound = Vec<(UserUdpPlace, TcbArc<SocketFile>)>;
 
 /// The next few sockets of namespace `net_ns_id` behind `from` in the table `map`,
 /// in the order of their ports; none when there are no more.
 pub(super) fn next_of(
-    map: &BTreeMap<(u64, u16), Vec<Arc<SocketFile>>>,
+    map: &BTreeMap<(u64, u16), Vec<TcbArc<SocketFile>>>,
     net_ns_id: u64,
     from: UserUdpPlace,
 ) -> Bound {
@@ -41,7 +41,10 @@ pub(super) fn next_of(
 }
 
 /// All sockets that `next` gives.
-pub(super) fn all_of(net_ns_id: u64, next: fn(u64, UserUdpPlace) -> Bound) -> Vec<Arc<SocketFile>> {
+pub(super) fn all_of(
+    net_ns_id: u64,
+    next: fn(u64, UserUdpPlace) -> Bound,
+) -> Vec<TcbArc<SocketFile>> {
     let mut all = Vec::new();
     let mut place = UserUdpPlace::default();
     loop {

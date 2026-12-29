@@ -345,7 +345,7 @@ fn open_process(task: u64, header: &Header, from: u64, flags: u64) -> Result<u32
     if !is_there || report_pid_to(task, state.pid) == 0 {
         return Err(ESTALE);
     }
-    let file = Arc::new(PidFdFile::new(state));
+    let file = TcbArc::new(PidFdFile::new(state));
     install(task, file, flags, fd::O_NONBLOCK | PIDFD_THREAD)
 }
 

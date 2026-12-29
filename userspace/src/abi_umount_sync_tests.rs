@@ -50,7 +50,7 @@ impl DirOps for CountDir {
 
 #[derive(Debug, Default)]
 struct CountFs {
-    root: Arc<CountDir>,
+    root: TcbArc<CountDir>,
 }
 
 impl FsInstance for CountFs {
@@ -223,7 +223,7 @@ impl DirOps for CountFilesDir {
 }
 
 struct CountFilesFs {
-    root: Arc<CountFilesDir>,
+    root: TcbArc<CountFilesDir>,
 }
 
 impl core::fmt::Debug for CountFilesFs {
@@ -258,7 +258,7 @@ fn with_count_files_fs(
         let at = path.to_str().map_err(|_| "fixture path is not UTF-8")?;
         let files = MemFs::with_seeds("umount-sync-files", &[("f", &ONE_PAGE[..])]);
         let fs = TcbArc::new(CountFilesFs {
-            root: Arc::new(CountFilesDir {
+            root: TcbArc::new(CountFilesDir {
                 files: FsInstance::root(&files),
                 syncs: AtomicUsize::new(0),
             }),

@@ -149,7 +149,7 @@ impl narf_filesystem::FileOps for Provider {
 fn only_unnotified_providers_keep_a_rescan() -> TestResult {
     let fixture = Fixture::new();
     for cell in [false, true] {
-        let fds = [fixture.install(Arc::new(Provider {
+        let fds = [fixture.install(TcbArc::new(Provider {
             cell: cell.then(|| narf_lib::readiness::Readiness::new(0)),
             rescan: false,
             deadline: None,
@@ -171,7 +171,7 @@ fn only_unnotified_providers_keep_a_rescan() -> TestResult {
     if poll_wake_deadline(TASK, &fds, u64::MAX, NOW, arms) != u64::MAX {
         return TestResult::Fail("negative-only poll acquired a polling deadline");
     }
-    let fds = [fixture.install(Arc::new(Provider {
+    let fds = [fixture.install(TcbArc::new(Provider {
         cell: None,
         rescan: true,
         deadline: None,
@@ -190,17 +190,17 @@ kernel_test_in!(
 
 fn mixed_poll_preserves_timer_and_unnotified_deadlines() -> TestResult {
     let fixture = Fixture::new();
-    let unnotified = fixture.install(Arc::new(Provider {
+    let unnotified = fixture.install(TcbArc::new(Provider {
         cell: None,
         rescan: true,
         deadline: None,
     }));
-    let cell = fixture.install(Arc::new(Provider {
+    let cell = fixture.install(TcbArc::new(Provider {
         cell: Some(narf_lib::readiness::Readiness::new(0)),
         rescan: false,
         deadline: None,
     }));
-    let timer = fixture.install(Arc::new(Provider {
+    let timer = fixture.install(TcbArc::new(Provider {
         cell: None,
         rescan: false,
         deadline: Some(NOW + 5_000_000),
@@ -282,7 +282,7 @@ impl narf_filesystem::FileOps for RacingQueue {
 
 fn poll_rechecks_after_registering() -> TestResult {
     let fixture = Fixture::new();
-    let racing = Arc::new(RacingQueue {
+    let racing = TcbArc::new(RacingQueue {
         queue: narf_lib::readiness::WaitQueue::new(),
         published: AtomicBool::new(false),
     });

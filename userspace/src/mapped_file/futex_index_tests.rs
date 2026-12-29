@@ -78,7 +78,7 @@ impl Drop for Spaces {
 }
 
 fn file(inode: u64, observed: &Arc<Observed>) -> TcbArc<dyn FileOps> {
-    Arc::new(File {
+    TcbArc::new(File {
         inode,
         observed: Arc::clone(observed),
     })
@@ -96,7 +96,15 @@ fn smoke_futex_key_warm_lookup_avoids_owner_locks_and_callbacks() -> TestResult 
     let _spaces = Spaces(&[SPACE]);
     let observed = Arc::new(Observed::default());
     let ops = file(91, &observed);
-    register(SPACE, 0x1000, 0x3000, 0x8000, Arc::clone(&ops), None, None);
+    register(
+        SPACE,
+        0x1000,
+        0x3000,
+        0x8000,
+        TcbArc::clone(&ops),
+        None,
+        None,
+    );
     let calls = observed.identity_calls.load(Ordering::Relaxed);
     if shared_futex_key_at(SPACE, 0x2010) != key(91, 0x9010) {
         return TestResult::Fail("cold shared-futex lookup returned wrong file offset");
@@ -117,7 +125,7 @@ fn smoke_futex_key_warm_lookup_avoids_owner_locks_and_callbacks() -> TestResult 
         }
     }
     if observed.identity_calls.load(Ordering::Relaxed) != calls
-        || Arc::strong_count(&ops) != 2
+        || TcbArc::strong_count(&ops) != 2
         || narf_rcu::reader_nesting() != 0
     {
         return TestResult::Fail("lookup invoked FileOps or leaked an owner/pin");

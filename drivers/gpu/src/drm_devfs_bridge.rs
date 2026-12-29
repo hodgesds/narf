@@ -2070,7 +2070,7 @@ impl FileOps for AmdgpuDmaBufFile {
 pub(crate) fn test_virtgpu_dma_buf_file(
     resource: Arc<crate::drm_ioctl_bridge::VirtGpuResource>,
 ) -> TcbArc<dyn FileOps> {
-    Arc::new(VirtGpuPrimeDmaBufFile {
+    TcbArc::new(VirtGpuPrimeDmaBufFile {
         resource,
         inode: dma_buf_inode(),
     })
@@ -2781,7 +2781,7 @@ struct DriNode {
 impl DriNode {
     fn find(index: u32, render: bool) -> Option<TcbArc<dyn FileOps>> {
         let metadata = crate::drm_registry::node_metadata(index, render)?;
-        Some(Arc::new(Self {
+        Some(TcbArc::new(Self {
             index,
             render,
             metadata,
@@ -2791,9 +2791,9 @@ impl DriNode {
     /// A new `drm_file` of the node; `None` while the driver refuses clients.
     fn new_file(&self) -> Option<TcbArc<dyn FileOps>> {
         if self.render {
-            DriRenderFile::new(self.index).map(|file| Arc::new(file) as TcbArc<dyn FileOps>)
+            DriRenderFile::new(self.index).map(|file| TcbArc::new(file) as TcbArc<dyn FileOps>)
         } else {
-            DriCardFile::new(self.index).map(|file| Arc::new(file) as TcbArc<dyn FileOps>)
+            DriCardFile::new(self.index).map(|file| TcbArc::new(file) as TcbArc<dyn FileOps>)
         }
     }
 }
@@ -3480,7 +3480,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
 pub fn install_dri_dir() {
-    narf_filesystem::devfs::register_dri_dir(Arc::new(DriDir));
+    narf_filesystem::devfs::register_dri_dir(TcbArc::new(DriDir));
 }
 // ── IntelGpuCard ──────────────────────────────────────────────────────────
 

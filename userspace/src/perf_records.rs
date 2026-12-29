@@ -23,7 +23,6 @@ use super::{
     SAMPLE_CPU_SLOTS,
 };
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::procfs::ProcVma;
@@ -299,11 +298,11 @@ fn side_band_events(
     task: u64,
     cpu: usize,
     wants: impl Fn(&PerfEventAttr) -> bool,
-) -> Vec<Arc<PerfEventFile>> {
+) -> Vec<TcbArc<PerfEventFile>> {
     PERF_EVENT_REGISTRY
         .lock()
         .visible_to(task, cpu)
-        .filter_map(Weak::upgrade)
+        .filter_map(narf_lib::tcb_arena::TcbWeak::upgrade)
         .filter(|event| wants(&event.attr) && event.takes_sideband(task, cpu))
         .collect()
 }
@@ -732,7 +731,7 @@ pub(super) fn output_bpf_notes() -> bool {
     for note in &notes {
         for event in registry
             .visible_to(note.task, cpu)
-            .filter_map(Weak::upgrade)
+            .filter_map(narf_lib::tcb_arena::TcbWeak::upgrade)
         {
             if event.attr.flags & WANTED != 0 && event.takes_sideband(note.task, cpu) {
                 event.bpf_records(note);

@@ -22,8 +22,6 @@ extern crate alloc;
 
 use crate::class;
 use crate::typec_class;
-use narf_lib::tcb_arena::TcbArc;
-
 // ── Extcon class ──────────────────────────────────────────────────────
 
 /// Make sure `/sys/class/extcon` exists and every registered extcon device

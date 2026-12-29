@@ -22,7 +22,6 @@
 //! reads the offsets from a page of the namespace's own
 //! ([`crate::vdso::join_time_ns`]).
 
-use narf_lib::tcb_arena::TcbArc;
 use narf_scheduler::narf_time::hrtimer::ClockId;
 
 #[cfg(feature = "container")]
@@ -549,7 +548,7 @@ mod imp {
     /// Open `/proc/<pid>/timens_offsets`, with the inode number and the owners
     /// the path has.
     pub fn proc_offsets_open(pid: u64, ino: u64, owners: (u32, u32)) -> TcbArc<dyn FileOps> {
-        Arc::new(TimensOffsets {
+        TcbArc::new(TimensOffsets {
             pid,
             ino,
             owners,

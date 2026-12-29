@@ -213,5 +213,8 @@ impl FileOps for IterFile {
 /// caller's `link_fd`. `None` if that fd is not an iterator link.
 pub(crate) fn iter_from_link(link_ops: &TcbArc<dyn FileOps>) -> Option<TcbArc<dyn FileOps>> {
     let link = link_ops.as_any()?.downcast_ref::<IterLinkFile>()?;
-    Some(Arc::new(IterFile::new(Arc::clone(&link.prog), link.kind)))
+    Some(TcbArc::new(IterFile::new(
+        Arc::clone(&link.prog),
+        link.kind,
+    )))
 }

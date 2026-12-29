@@ -12,7 +12,7 @@
 //! who write, and new times are sent in the background unless somebody syncs.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::Ordering;
 
 use super::open::caller_keeps_suidgid;
@@ -228,7 +228,7 @@ impl FuseHandle {
 
     /// `generic_perform_write`.
     pub(super) async fn write_delayed(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         offset: u64,
         buf: &[u8],
     ) -> Result<usize, FsError> {
@@ -250,7 +250,7 @@ impl FuseHandle {
 
     /// `fuse_write_begin` and `fuse_write_end`: `piece` goes to `offset`, within
     /// one page. The rest of the page is the server's, or zeroes past the end.
-    async fn write_page(self: &Arc<Self>, offset: u64, piece: &[u8]) -> Result<(), FsError> {
+    async fn write_page(self: &TcbArc<Self>, offset: u64, piece: &[u8]) -> Result<(), FsError> {
         let inode = &self.inode;
         let pages = inode.mapping();
         let page = offset / PAGE;

@@ -25,6 +25,7 @@ use alloc::sync::Arc;
 use alloc::{format, vec, vec::Vec};
 use narf_filesystem::{FileOps, FsError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const CRTC: u32 = 0x4170;
 const PRIMARY: u32 = crate::drm_native_planes::PRIMARY_PLANE_ID_BASE;

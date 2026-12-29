@@ -31,7 +31,7 @@
 use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::future::Future;
@@ -220,7 +220,7 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// `struct fuse_inode`: a node that something here refers to. There is one for
 /// each such node of a connection ([`FuseConnection::ilookup`]).
 struct FuseInode {
-    conn: Arc<FuseConnection>,
+    conn: TcbArc<FuseConnection>,
     nodeid: u64,
     /// With the type below: whether the server still means this inode by
     /// `nodeid` (`fuse_stale_inode`).
@@ -244,7 +244,7 @@ struct FuseInode {
     /// Itself, for the writeback of the pages.
     weak: TcbWeak<FuseInode>,
     /// `fi->write_files`: the files open for writing.
-    writers: IrqSafeSpinLock<TcbVec<Weak<FuseHandle>>>,
+    writers: IrqSafeSpinLock<TcbVec<TcbWeak<FuseHandle>>>,
     page_writes: IrqSafeSpinLock<PageWrites>,
     /// `fi->page_waitq`: a write of pages ended.
     page_wait: narf_lib::readiness::WaitQueue,
@@ -544,7 +544,7 @@ impl FuseInode {
             let (cache, bdi) = self.conn.page_cache();
             let ops: TcbWeak<dyn InodeWritebackOps> = self.weak.clone();
             let number = self.conn.alloc_unique();
-            FileMapping::with_host(WbInode::new(bdi, Arc::clone(cache), 0, number, ops))
+            FileMapping::with_host(WbInode::new(bdi, TcbArc::clone(cache), 0, number, ops))
         })
     }
 
@@ -1137,7 +1137,7 @@ pub struct FuseConnection {
     no_create: AtomicBool,
     no_tmpfile: AtomicBool,
     next_backing_id: AtomicU32,
-    backing_files: IrqSafeSpinLock<TcbMap<i32, Arc<FuseBacking>>>,
+    backing_files: IrqSafeSpinLock<TcbMap<i32, TcbArc<FuseBacking>>>,
     /// `fuse_conn::max_stack_depth`: every backing file is on a filesystem
     /// stacked less deep than this, and this connection's files count as
     /// stacked this deep. 0 without passthrough. The first FUSE_INIT decides
@@ -1152,12 +1152,12 @@ pub struct FuseConnection {
     /// The nodes that something here refers to.
     inodes: IrqSafeSpinLock<TcbMap<u64, TcbWeak<FuseInode>>>,
     /// The names that the server said for how long they hold.
-    entries: Arc<IrqSafeSpinLock<entry::EntryCache>>,
+    entries: TcbArc<IrqSafeSpinLock<entry::EntryCache>>,
     /// `st_dev` of the filesystem.
     dev: crate::inode_id::LazyAnonDev,
     /// The pages of all of them, once there are any, and where they are written
     /// back to (`sb->s_bdi`).
-    page_cache: OnceLock<(Arc<PageCache>, TcbArc<BackingDevInfo>)>,
+    page_cache: OnceLock<(TcbArc<PageCache>, TcbArc<BackingDevInfo>)>,
     /// Bytes of the FUSE_NOTIFY_REPLY messages in `pending`. Changes under its
     /// lock.
     notify_replies: AtomicUsize,
@@ -1182,7 +1182,7 @@ impl Default for FuseConnection {
 
 impl FuseConnection {
     pub fn new() -> Self {
-        let entries = Arc::new(IrqSafeSpinLock::new(entry::EntryCache::default()));
+        let entries = TcbArc::new(IrqSafeSpinLock::new(entry::EntryCache::default()));
         entry::register(&entries);
         FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
@@ -1269,7 +1269,7 @@ impl FuseConnection {
 
     /// `fuse_iget`: the inode of a node that the server names, with its
     /// attributes. `version` as for [`FuseInode::set_attr`].
-    fn iget(self: &Arc<Self>, entry: &FuseEntryOut, version: u64) -> TcbArc<FuseInode> {
+    fn iget(self: &TcbArc<Self>, entry: &FuseEntryOut, version: u64) -> TcbArc<FuseInode> {
         let format = entry.attr.mode & S_IFMT;
         let same = |inode: &TcbArc<FuseInode>| {
             inode.generation == entry.generation && inode.format == format && !inode.is_bad()
@@ -1283,7 +1283,7 @@ impl FuseConnection {
                 other => {
                     stale = other;
                     let fresh = TcbArc::new_cyclic(|weak| FuseInode {
-                        conn: Arc::clone(self),
+                        conn: TcbArc::clone(self),
                         nodeid: entry.nodeid,
                         generation: entry.generation,
                         format,
@@ -1319,9 +1319,9 @@ impl FuseConnection {
         inode
     }
 
-    fn page_cache(&self) -> &(Arc<PageCache>, TcbArc<BackingDevInfo>) {
+    fn page_cache(&self) -> &(TcbArc<PageCache>, TcbArc<BackingDevInfo>) {
         self.page_cache.get_or_init(|| {
-            let cache = Arc::new(PageCache::new());
+            let cache = TcbArc::new(PageCache::new());
             let bdi = BackingDevInfo::register(&alloc::format!("fuse-{}", self.connection_id));
             cache.attach_bdi(&bdi);
             register_for_reclaim(&cache);
@@ -1332,7 +1332,7 @@ impl FuseConnection {
     /// [`Self::iget`] for an answer that must name a node, and one of `format`
     /// if there is one asked for (`fuse_lookup_name`, `create_new_entry`).
     fn accept(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         entry: &FuseEntryOut,
         format: Option<u32>,
         version: u64,
@@ -1475,7 +1475,7 @@ impl FuseConnection {
         threshold != 0 && self.background_requests() >= threshold as usize
     }
 
-    fn ensure_sysfs(self: &Arc<Self>) {
+    fn ensure_sysfs(self: &TcbArc<Self>) {
         if self.sysfs_registered.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1486,14 +1486,14 @@ impl FuseConnection {
         let node =
             crate::sysfs::Kobject::new_child(connections, alloc::format!("{}", self.connection_id));
 
-        let waiting = Arc::downgrade(self);
+        let waiting = TcbArc::downgrade(self);
         crate::sysfs::kobject_add_attr(&node, "waiting", move || {
             waiting
                 .upgrade()
                 .map(|conn| alloc::format!("{}\n", conn.waiting_requests()))
                 .unwrap_or_else(|| "0\n".into())
         });
-        let abort = Arc::downgrade(self);
+        let abort = TcbArc::downgrade(self);
         crate::sysfs::kobject_add_writable_attr(&node, "abort", String::new, move |_data| {
             let conn = abort.upgrade().ok_or(FsError::NotFound)?;
             // `fuse_conn_abort_write`.
@@ -1503,8 +1503,8 @@ impl FuseConnection {
             conn.disconnect();
             Ok(())
         });
-        let max_background_show = Arc::downgrade(self);
-        let max_background_store = Arc::downgrade(self);
+        let max_background_show = TcbArc::downgrade(self);
+        let max_background_store = TcbArc::downgrade(self);
         crate::sysfs::kobject_add_writable_attr(
             &node,
             "max_background",
@@ -1521,8 +1521,8 @@ impl FuseConnection {
                 Ok(())
             },
         );
-        let congestion_show = Arc::downgrade(self);
-        let congestion_store = Arc::downgrade(self);
+        let congestion_show = TcbArc::downgrade(self);
+        let congestion_store = TcbArc::downgrade(self);
         crate::sysfs::kobject_add_writable_attr(
             &node,
             "congestion_threshold",
@@ -1647,7 +1647,7 @@ impl FuseConnection {
             writable,
             _description: description,
         };
-        let backing = Arc::new(backing);
+        let backing = TcbArc::new(backing);
         self.backing_files.lock().insert(id as i32, backing);
         Ok(id as i32)
     }
@@ -1661,14 +1661,14 @@ impl FuseConnection {
         removed.map(|_| ()).ok_or(FsError::NotFound)
     }
 
-    fn backing(&self, id: i32) -> Option<Arc<FuseBacking>> {
+    fn backing(&self, id: i32) -> Option<TcbArc<FuseBacking>> {
         self.backing_files.lock().get(&id).cloned()
     }
 
     pub(crate) fn backing_for_open(
         &self,
         reply: &FuseOpenOut,
-    ) -> Result<Option<Arc<FuseBacking>>, FsError> {
+    ) -> Result<Option<TcbArc<FuseBacking>>, FsError> {
         if reply.open_flags & FOPEN_PASSTHROUGH == 0 {
             return Ok(None);
         }
@@ -2431,7 +2431,7 @@ impl FuseConnection {
     /// Submit a request and await its reply. On success returns the reply
     /// body bytes; a negative `error` becomes an [`FsError`].
     async fn request(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         body: Vec<u8>,
@@ -2441,7 +2441,7 @@ impl FuseConnection {
 
     /// [`Self::request`] with the server's error as it is.
     async fn exchange(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         body: &[u8],
@@ -2460,7 +2460,7 @@ impl FuseConnection {
     /// `-ENOSYS` as success and does not send the opcode again on this
     /// connection, which `missing` (`fc->no_flush`, `fc->no_syncfs`) records.
     async fn request_optional(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         context: FuseRequestContext,
         missing: &AtomicBool,
         opcode: FuseOpcode,
@@ -2490,7 +2490,7 @@ impl FuseConnection {
     /// `fuse_priv_ioctl`: an ioctl of the kernel's own on the open file `fh`,
     /// with the server's answer unchanged.
     async fn priv_ioctl(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         nodeid: u64,
         (fh, flags): (u64, u32),
         cmd: u32,
@@ -2534,7 +2534,7 @@ impl FuseConnection {
 
     /// `fuse_fileattr_get`.
     async fn fileattr_get(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         nodeid: u64,
         file: (u64, u32),
         fsx: bool,
@@ -2562,7 +2562,7 @@ impl FuseConnection {
 
     /// `fuse_fileattr_set`.
     async fn fileattr_set(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         nodeid: u64,
         file: (u64, u32),
         attr: FileAttr,
@@ -2595,7 +2595,7 @@ impl FuseConnection {
     /// `default_permissions`. With `real_ids` the server is asked about the
     /// caller's real ids (`access_override_creds`).
     async fn request_access(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         nodeid: u64,
         mask: u32,
         real_ids: bool,
@@ -2616,7 +2616,7 @@ impl FuseConnection {
 
     /// `fuse_setxattr`, of a file or a directory as those below.
     async fn set_xattr(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         nodeid: u64,
         name: &str,
         value: &[u8],
@@ -2640,19 +2640,19 @@ impl FuseConnection {
     }
 
     /// `fuse_getxattr`: the size first, then as much.
-    async fn get_xattr(self: &Arc<Self>, nodeid: u64, name: &str) -> Result<Vec<u8>, FsError> {
+    async fn get_xattr(self: &TcbArc<Self>, nodeid: u64, name: &str) -> Result<Vec<u8>, FsError> {
         self.sized_xattr_request(FuseOpcode::Getxattr, nodeid, Some(name))
             .await
     }
 
     /// `fuse_listxattr`.
-    async fn list_xattr(self: &Arc<Self>, nodeid: u64) -> Result<Vec<u8>, FsError> {
+    async fn list_xattr(self: &TcbArc<Self>, nodeid: u64) -> Result<Vec<u8>, FsError> {
         self.sized_xattr_request(FuseOpcode::Listxattr, nodeid, None)
             .await
     }
 
     async fn sized_xattr_request(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         name: Option<&str>,
@@ -2676,7 +2676,7 @@ impl FuseConnection {
     }
 
     /// `fuse_removexattr`.
-    async fn remove_xattr(self: &Arc<Self>, nodeid: u64, name: &str) -> Result<(), FsError> {
+    async fn remove_xattr(self: &TcbArc<Self>, nodeid: u64, name: &str) -> Result<(), FsError> {
         let mut body = name.as_bytes().to_vec();
         body.push(0);
         self.request_if_there(FuseOpcode::Removexattr, nodeid, body)
@@ -2686,7 +2686,7 @@ impl FuseConnection {
 
     /// `fuse_sync_fs`. A `/dev/fuse` mount sends nothing (`fc->sync_fs` is not
     /// set for it): whoever serves it must not hold sync(2) up with this.
-    pub(crate) async fn request_syncfs(self: &Arc<Self>) -> Result<(), FsError> {
+    pub(crate) async fn request_syncfs(self: &TcbArc<Self>) -> Result<(), FsError> {
         if let Some((_, bdi)) = self.page_cache.get() {
             // Nor with the answers to the writes of this.
             crate::writeback::writeback_inodes_sb(bdi, crate::writeback::WbReason::Sync).await;
@@ -2710,12 +2710,12 @@ impl FuseConnection {
     }
 
     async fn await_reply(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         unique: u64,
     ) -> Result<FuseReply, FsError> {
         let future = ReplyFuture {
-            conn: Arc::clone(self),
+            conn: TcbArc::clone(self),
             unique,
             forced: matches!(
                 opcode,
@@ -2765,7 +2765,7 @@ fn parse_connection_limit(data: &[u8]) -> Result<u32, FsError> {
 /// `EINTR`. A fatal one takes the request back if the daemon has not read it
 /// (`request_wait_answer`).
 struct ReplyFuture {
-    conn: Arc<FuseConnection>,
+    conn: TcbArc<FuseConnection>,
     unique: u64,
     /// The daemon gets this one even if its caller is killed (`FR_FORCE`).
     forced: bool,
@@ -2914,7 +2914,7 @@ pub(crate) fn errno_to_fs_error(neg_errno: i32) -> FsError {
 /// daemon and writes push replies back.
 #[derive(Debug)]
 pub struct DevFuse {
-    conn: Arc<FuseConnection>,
+    conn: TcbArc<FuseConnection>,
 }
 
 impl DevFuse {
@@ -2927,7 +2927,7 @@ impl DevFuse {
     /// caller's fd table; the mount path later recovers the connection via
     /// [`DevFuse::connection_of`].
     pub fn open_new() -> TcbArc<dyn FileOps> {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         conn.ensure_sysfs();
         TcbArc::new(DevFuse { conn })
     }
@@ -2942,14 +2942,14 @@ impl DevFuse {
     }
 
     /// The connection this device fd owns.
-    pub fn connection(&self) -> Arc<FuseConnection> {
-        Arc::clone(&self.conn)
+    pub fn connection(&self) -> TcbArc<FuseConnection> {
+        TcbArc::clone(&self.conn)
     }
 
     /// Recover the [`FuseConnection`] from an `TcbArc<dyn FileOps>` that is a
     /// `/dev/fuse` node (used by `sys_mount` to bind `fd=N`). Returns
     /// `None` if the fd is not a `/dev/fuse` device.
-    pub fn connection_of(ops: &TcbArc<dyn FileOps>) -> Option<Arc<FuseConnection>> {
+    pub fn connection_of(ops: &TcbArc<dyn FileOps>) -> Option<TcbArc<FuseConnection>> {
         ops.as_any()
             .and_then(|a| a.downcast_ref::<DevFuse>())
             .map(|d| d.connection())
@@ -2970,12 +2970,12 @@ impl DevFuse {
             .as_any()
             .and_then(|a| a.downcast_ref::<DevFuse>())
             .ok_or(FsError::InvalidData)?;
-        if !target.conn.is_fresh_endpoint() || Arc::ptr_eq(&target.conn, &source.conn) {
+        if !target.conn.is_fresh_endpoint() || TcbArc::ptr_eq(&target.conn, &source.conn) {
             return Err(FsError::InvalidData);
         }
         source.conn.add_daemon_endpoint();
         Ok(TcbArc::new(DevFuse {
-            conn: Arc::clone(&source.conn),
+            conn: TcbArc::clone(&source.conn),
         }))
     }
 }
@@ -3111,10 +3111,10 @@ impl FileOps for DevFuse {
 /// Lazily opens (obtaining a daemon `fh`) on first read; drops (RELEASE)
 /// when the last handle disappears.
 pub struct FuseFile {
-    conn: Arc<FuseConnection>,
+    conn: TcbArc<FuseConnection>,
     inode: TcbArc<FuseInode>,
     /// The open file, or what the kernel opened for itself on the first use.
-    handle: IrqSafeSpinLock<Option<Arc<FuseHandle>>>,
+    handle: IrqSafeSpinLock<Option<TcbArc<FuseHandle>>>,
     poll_kh: u64,
     poll_registered: Arc<AtomicBool>,
     readiness: Arc<AtomicU32>,
@@ -3130,9 +3130,9 @@ impl core::fmt::Debug for FuseFile {
 }
 
 impl FuseFile {
-    fn new(inode: TcbArc<FuseInode>, handle: Option<Arc<FuseHandle>>) -> Self {
+    fn new(inode: TcbArc<FuseInode>, handle: Option<TcbArc<FuseHandle>>) -> Self {
         FuseFile {
-            conn: Arc::clone(&inode.conn),
+            conn: TcbArc::clone(&inode.conn),
             poll_kh: inode.conn.alloc_unique(),
             inode,
             handle: IrqSafeSpinLock::new(handle),
@@ -3143,7 +3143,7 @@ impl FuseFile {
 
     /// The file on the server. One that nobody opened, as a lower file of an
     /// overlay, is opened now, for writing where that is asked for.
-    async fn opened(&self, write: bool) -> Result<Arc<FuseHandle>, FsError> {
+    async fn opened(&self, write: bool) -> Result<TcbArc<FuseHandle>, FsError> {
         let known = self.known_handle();
         if let Some(handle) = known.filter(|handle| !write || handle.writable()) {
             self.inode.check_good()?;
@@ -3151,7 +3151,7 @@ impl FuseFile {
         }
         let flags = O_LARGEFILE | if write { O_RDWR } else { 0 };
         let handle = self.inode.open(flags).await?;
-        let old = self.handle.lock().replace(Arc::clone(&handle));
+        let old = self.handle.lock().replace(TcbArc::clone(&handle));
         drop(old);
         Ok(handle)
     }
@@ -3160,7 +3160,7 @@ impl FuseFile {
         Ok(self.opened(false).await?.fh)
     }
 
-    fn known_handle(&self) -> Option<Arc<FuseHandle>> {
+    fn known_handle(&self) -> Option<TcbArc<FuseHandle>> {
         self.handle.lock().clone()
     }
 
@@ -3778,7 +3778,7 @@ impl FileOps for FuseFile {
                 .as_any()
                 .and_then(|any| any.downcast_ref::<FuseFile>())
                 .ok_or(FsError::Unsupported)?;
-            if !Arc::ptr_eq(&self.conn, &target.conn) {
+            if !TcbArc::ptr_eq(&self.conn, &target.conn) {
                 return Err(FsError::Unsupported);
             }
             let from = self.opened(false).await?;
@@ -3985,11 +3985,11 @@ impl FileOps for FuseFile {
 
 /// A directory node in a FUSE filesystem.
 pub struct FuseDir {
-    conn: Arc<FuseConnection>,
+    conn: TcbArc<FuseConnection>,
     nodeid: u64,
     inode: TcbArc<FuseInode>,
     /// The directory was opened as this.
-    open: Option<Arc<FuseDirHandle>>,
+    open: Option<TcbArc<FuseDirHandle>>,
 }
 
 impl core::fmt::Debug for FuseDir {
@@ -4003,7 +4003,7 @@ impl core::fmt::Debug for FuseDir {
 impl FuseDir {
     fn dir_of(&self, inode: TcbArc<FuseInode>) -> TcbArc<dyn DirOps> {
         TcbArc::new(FuseDir {
-            conn: Arc::clone(&self.conn),
+            conn: TcbArc::clone(&self.conn),
             nodeid: inode.nodeid,
             inode,
             open: None,
@@ -4610,8 +4610,8 @@ impl DirOps for FuseDir {
         Box::pin(async move {
             // `fuse_dir_fsync`.
             let open = match &self.open {
-                Some(open) => Arc::clone(open),
-                None => Arc::new(self.open_handle(O_LARGEFILE).await?),
+                Some(open) => TcbArc::clone(open),
+                None => TcbArc::new(self.open_handle(O_LARGEFILE).await?),
             };
             let body = pod_as_bytes(&FuseFsyncIn {
                 fh: open.fh(),
@@ -4676,10 +4676,10 @@ impl DirOps for FuseDir {
         Some(Box::pin(async move {
             let open = self.open_handle(flags).await?;
             Ok(TcbArc::new(FuseDir {
-                conn: Arc::clone(&self.conn),
+                conn: TcbArc::clone(&self.conn),
                 nodeid: self.nodeid,
                 inode: TcbArc::clone(&self.inode),
-                open: Some(Arc::new(open)),
+                open: Some(TcbArc::new(open)),
             }) as TcbArc<dyn DirOps>)
         }))
     }
@@ -4707,10 +4707,10 @@ impl DirOps for FuseDir {
     ) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
         Box::pin(async move {
             let handle = match (&self.open, stream.get::<FuseDirHandle>()) {
-                (Some(open), _) => Arc::clone(open),
+                (Some(open), _) => TcbArc::clone(open),
                 (None, Some(handle)) => handle,
                 (None, None) => {
-                    let handle = Arc::new(self.open_handle(O_LARGEFILE).await?);
+                    let handle = TcbArc::new(self.open_handle(O_LARGEFILE).await?);
                     stream.set(Some(handle.clone()));
                     handle
                 }
@@ -4878,7 +4878,7 @@ impl DirOps for FuseDir {
                 .as_any()
                 .and_then(|any| any.downcast_ref::<FuseDir>())
                 .ok_or(FsError::Unsupported)?;
-            if !Arc::ptr_eq(&self.conn, &target.conn) {
+            if !TcbArc::ptr_eq(&self.conn, &target.conn) {
                 return Err(FsError::Unsupported);
             }
             self.rename_entry(old_name, target, new_name, flags).await
@@ -4903,7 +4903,7 @@ impl DirOps for FuseDir {
                 .as_any()
                 .and_then(|any| any.downcast_ref::<FuseDir>())
                 .ok_or(FsError::Unsupported)?;
-            if !Arc::ptr_eq(&self.conn, &target.conn) {
+            if !TcbArc::ptr_eq(&self.conn, &target.conn) {
                 return Err(FsError::Unsupported);
             }
             let old = self.find(old_name).await?;
@@ -4924,7 +4924,7 @@ impl DirOps for FuseDir {
                 .as_any()
                 .and_then(|any| any.downcast_ref::<FuseFile>())
                 .ok_or(FsError::CrossDevice)?;
-            if !Arc::ptr_eq(&self.conn, &source.conn) {
+            if !TcbArc::ptr_eq(&self.conn, &source.conn) {
                 return Err(FsError::CrossDevice);
             }
             if source.inode.unlinkable.load(Ordering::Relaxed) {
@@ -4979,7 +4979,7 @@ pub struct FuseFs {
     name: String,
     /// `fuse`, or `fuse.<subtype>` (`show_type` appends `sb->s_subtype`).
     fs_type: String,
-    conn: Arc<FuseConnection>,
+    conn: TcbArc<FuseConnection>,
     root: TcbArc<FuseDir>,
     /// This superblock has left the connection's mount count, at its
     /// shutdown ([`FsInstance::kill_sb`]) or, never shut down, at drop.
@@ -5002,7 +5002,7 @@ impl FuseFs {
     ///
     /// `name` is the subtype (`portal` for a `fuse.portal` mount), or `fuse`
     /// / `fuseblk` for a mount without one; the listed type follows from it.
-    pub fn new(name: impl Into<String>, conn: Arc<FuseConnection>) -> Self {
+    pub fn new(name: impl Into<String>, conn: TcbArc<FuseConnection>) -> Self {
         conn.ensure_sysfs();
         let name = name.into();
         let fs_type = match name.as_str() {
@@ -5021,7 +5021,7 @@ impl FuseFs {
         };
         let root = TcbArc::new(FuseDir {
             inode: conn.iget(&entry, 0),
-            conn: Arc::clone(&conn),
+            conn: TcbArc::clone(&conn),
             nodeid: FUSE_ROOT_ID,
             open: None,
         });
@@ -5044,8 +5044,8 @@ impl FuseFs {
     }
 
     /// The shared connection, e.g. so a caller can drive the daemon side.
-    pub fn connection(&self) -> Arc<FuseConnection> {
-        Arc::clone(&self.conn)
+    pub fn connection(&self) -> TcbArc<FuseConnection> {
+        TcbArc::clone(&self.conn)
     }
 
     /// Drive the FUSE_INIT handshake: send our version + feature flags and

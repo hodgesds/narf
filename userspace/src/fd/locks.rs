@@ -22,7 +22,6 @@
 
 use super::FileOps;
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::task::Waker;
@@ -91,7 +90,7 @@ impl FileKey {
     /// on a filesystem with an `st_dev` (tmpfs) a lock through the overlay meets
     /// one in the layer.
     pub fn of(ops: &TcbArc<dyn FileOps>, active: Option<&TcbArc<SuperActive>>) -> Self {
-        let object = Arc::as_ptr(ops) as *const () as usize;
+        let object = TcbArc::as_ptr(ops) as *const () as usize;
         let (dev, ino) = (ops.inode_attrs().dev, ops.ino());
         let mut key = ops.inode_key();
         let mut inodes = active.map_or(0, |active| active.inode_identity());

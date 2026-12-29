@@ -11,7 +11,6 @@
 //! not wait for it, and a wait for the server ends with a fatal signal.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 
@@ -29,7 +28,7 @@ use crate::{FsError, FsFuture, PAGE_SIZE};
 /// (`struct fuse_writepage_args`).
 struct PagesWrite {
     /// Stays open until the answer.
-    handle: Arc<FuseHandle>,
+    handle: TcbArc<FuseHandle>,
     folios: Vec<WritebackFolio>,
     /// Empty, with room for the request: once the pages are taken on nothing can
     /// fail here any more.
@@ -105,12 +104,12 @@ pub(super) struct LastWrites {
 
 /// One of them. It ends with the answer to the FUSE_RELEASE of the file that it
 /// goes through (`FuseHandle::last`): some servers keep what they got no sooner.
-pub(super) struct LastWrite(Arc<FuseConnection>);
+pub(super) struct LastWrite(TcbArc<FuseConnection>);
 
 impl LastWrite {
-    pub(super) fn new(conn: &Arc<FuseConnection>) -> Self {
+    pub(super) fn new(conn: &TcbArc<FuseConnection>) -> Self {
         conn.last_writes.lock().going_on += 1;
-        Self(Arc::clone(conn))
+        Self(TcbArc::clone(conn))
     }
 }
 
@@ -161,7 +160,7 @@ impl FuseInode {
     }
 
     /// `fuse_write_file_get`: a file that is open for writing.
-    pub(super) fn writer(&self) -> Option<Arc<FuseHandle>> {
+    pub(super) fn writer(&self) -> Option<TcbArc<FuseHandle>> {
         let mut writers = self.writers.lock();
         writers.retain(|writer| writer.strong_count() != 0);
         writers.iter().find_map(|writer| writer.upgrade())
@@ -174,7 +173,7 @@ impl FuseInode {
     /// once.
     fn send_pages(
         &self,
-        handle: &Arc<FuseHandle>,
+        handle: &TcbArc<FuseHandle>,
         mut folios: Vec<WritebackFolio>,
         wbc: &mut WritebackControl,
     ) -> Result<(), FsError> {
@@ -199,7 +198,7 @@ impl FuseInode {
             }
             rest.extend(folios.drain(pages..));
             let write = PagesWrite {
-                handle: Arc::clone(handle),
+                handle: TcbArc::clone(handle),
                 folios: core::mem::replace(&mut folios, rest),
                 message,
             };
@@ -474,7 +473,7 @@ impl FuseHandle {
     /// `filemap_fault`: the page at `offset`, for a mapping of `anchor`, with
     /// some around it.
     pub(super) async fn fault(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         offset: u64,
         anchor: usize,
     ) -> Result<u64, FsError> {
@@ -508,7 +507,7 @@ impl FuseHandle {
     /// the file went, and what was stored through a mapping of it is still here, or
     /// on its way to the server, from where the end of the connection would take it
     /// back.
-    pub(super) fn last_use(self: Arc<Self>) {
+    pub(super) fn last_use(self: TcbArc<Self>) {
         let owes = |host: &&TcbArc<WbInode>| {
             host.state() & I_DIRTY != 0 || host.mapping_tagged_writeback()
         };

@@ -685,7 +685,7 @@ impl IoctlContext for Files {
     }
     fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         if (200..300).contains(&fd) {
-            return Ok(Arc::new(Plain(None)));
+            return Ok(TcbArc::new(Plain(None)));
         }
         self.files
             .lock()
@@ -980,7 +980,7 @@ fn sync_eventfd() -> TestResult {
     let files = Files::default();
     let table = narf_lib::sync::SharedRegistryLock::new(SyncObjTable::new());
     let h = table.lock().create(0).unwrap();
-    let not_eventfd = files.install_file(Arc::new(Plain(None)), true).unwrap();
+    let not_eventfd = files.install_file(TcbArc::new(Plain(None)), true).unwrap();
     let req = |handle: u32, flags: u32, fd: i32, pad: u32| {
         let mut b = [0u8; 24];
         b[0..4].copy_from_slice(&handle.to_le_bytes());
@@ -1002,7 +1002,7 @@ fn sync_eventfd() -> TestResult {
         return TestResult::Fail("EVENTFD errnos");
     }
     let core = table.lock().get(h).unwrap().core().clone();
-    let ev = Arc::new(Plain(Some(AtomicU32::new(0))));
+    let ev = TcbArc::new(Plain(Some(AtomicU32::new(0))));
     let fd = files.install_file(ev.clone(), true).unwrap();
     let count = || ev.0.as_ref().unwrap().load(Ordering::SeqCst);
     let register = |handle, point: u64, available| {
@@ -1044,9 +1044,9 @@ fn sync_eventfd() -> TestResult {
     assert_eq!(count(), 5);
     let other = table.lock().create(0).unwrap();
     assert_eq!(register(other, 9, true), Ok(0));
-    let with_registration = Arc::strong_count(&ev);
+    let with_registration = TcbArc::strong_count(&ev);
     table.lock().destroy(other).unwrap();
-    assert_eq!(Arc::strong_count(&ev) + 1, with_registration);
+    assert_eq!(TcbArc::strong_count(&ev) + 1, with_registration);
     assert_eq!(count(), 5);
     TestResult::Pass
 }
@@ -1061,7 +1061,7 @@ fn sync_eventfd_is_signalled_without_the_boot_cpu() -> TestResult {
     let core = table.lock().get(handle).unwrap().core().clone();
     let gate = fence();
     core.replace_fence(Some(gate.clone()));
-    let eventfd = Arc::new(Plain(Some(AtomicU32::new(0))));
+    let eventfd = TcbArc::new(Plain(Some(AtomicU32::new(0))));
     let fd = files.install_file(eventfd.clone(), true).unwrap();
     let count = || eventfd.0.as_ref().unwrap().load(Ordering::SeqCst);
     let mut request = [0u8; 24];

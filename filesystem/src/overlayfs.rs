@@ -2403,7 +2403,7 @@ impl DirOps for OverlayDir {
                 // the start keeps the one its earlier positions came from.
                 Some(cache) if first > crate::DIR_POS_FIRST => cache,
                 _ => {
-                    let cache = Arc::new(OverlayDirCache {
+                    let cache = TcbArc::new(OverlayDirCache {
                         entries: self.merged_entries().await?,
                     });
                     stream.set(Some(cache.clone()));

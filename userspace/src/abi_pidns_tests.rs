@@ -2306,7 +2306,7 @@ fn smoke_abi_nsfs_inode_is_ns_inum_pos() -> TestResult {
     const OTHER: u64 = 0x7f_5e11;
     with_setup(|| {
         use crate::namespaces::{ns_fd_for, ns_inum, NsFlavour};
-        let install = |f: alloc::sync::Arc<crate::namespaces::NsFd>| {
+        let install = |f: narf_lib::tcb_arena::TcbArc<crate::namespaces::NsFd>| {
             crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {

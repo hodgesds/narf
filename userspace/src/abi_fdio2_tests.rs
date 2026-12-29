@@ -1141,9 +1141,9 @@ fn smoke_abi_inode_pidfd_one_inode_per_process_pos() -> TestResult {
     const PID_B: u64 = 0x7f_1d02;
     with_setup(|| {
         let open = |pid: u64| {
-            install_ops(alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(
-                crate::pidfd::mint_for(pid, 0, true),
-            )))
+            install_ops(narf_lib::tcb_arena::TcbArc::new(
+                crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(pid, 0, true)),
+            ))
         };
         let a_first = fstat_id(open(PID_A)?)?;
         let a_second = fstat_id(open(PID_A)?)?;

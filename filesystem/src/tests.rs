@@ -3872,7 +3872,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_struct_sizes);
 fn smoke_fs_fuse_syncfs_enosys_is_cached() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
     use crate::fuse_conn::FuseConnection;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -3881,8 +3880,8 @@ fn smoke_fs_fuse_syncfs_enosys_is_cached() -> TestResult {
     REQUESTS.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
 
-    let conn = Arc::new(FuseConnection::new());
-    let daemon_conn = Arc::clone(&conn);
+    let conn = TcbArc::new(FuseConnection::new());
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         for _ in 0..1024 {
             if let Some(request) = daemon_conn.dequeue_request() {
@@ -3906,7 +3905,7 @@ fn smoke_fs_fuse_syncfs_enosys_is_cached() -> TestResult {
         OUTCOME.store(5, Ordering::Relaxed);
     });
 
-    let client_conn = Arc::clone(&conn);
+    let client_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         let result = client_conn.request_syncfs().await;
         let cached = client_conn.request_syncfs().await;
@@ -3944,11 +3943,10 @@ kernel_test_in!("filesystem", smoke_fs_fuse_syncfs_enosys_is_cached);
 fn smoke_fs_fuse_shutdown_does_not_wait_on_the_daemon() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
 
     let auth = crate::bootstrap_mount_authority();
-    let conn = Arc::new(FuseConnection::new());
-    let fs: TcbArc<dyn FsInstance> = TcbArc::new(FuseFs::new("fuse", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(FuseFs::new("fuse", TcbArc::clone(&conn)));
     let path = "/__narf_fuse_shutdown";
     let Ok(handle) = crate::registry().mount_arc(&auth, path, TcbArc::clone(&fs)) else {
         return TestResult::Fail("mounting the FUSE superblock failed");
@@ -3980,7 +3978,6 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader};
     use crate::fuse_conn::FuseConnection;
     use crate::FsError;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
 
@@ -3988,7 +3985,7 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
         (-7, FsError::ArgumentListTooLong),
         (-22, FsError::InvalidData),
     ] {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let mut future = alloc::boxed::Box::pin(conn.request_syncfs());
         let mut cx = Context::from_waker(Waker::noop());
         if !matches!(future.as_mut().poll(&mut cx), Poll::Pending) {
@@ -4026,13 +4023,12 @@ fn smoke_fs_fuse_makes_socket_nodes() -> TestResult {
     };
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileType, FsInstance};
-    use alloc::sync::Arc;
     use core::mem::size_of;
     use core::task::{Context, Poll, Waker};
 
     const FUSE_MKNOD: u32 = 8;
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-socket", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-socket", TcbArc::clone(&conn));
     let root = fs.root();
     let mut made = root.create_socket_with_attrs("s", 0o750, 1000, 1000);
     let mut cx = Context::from_waker(Waker::noop());
@@ -4090,12 +4086,11 @@ fn smoke_fs_fuse_checks_the_node_it_is_given() -> TestResult {
     };
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use core::task::{Context, Poll, Waker};
 
     for (nodeid, node_type) in [(0, S_IFSOCK), (FUSE_ROOT_ID, S_IFSOCK), (2, S_IFREG)] {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-node", Arc::clone(&conn));
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-node", TcbArc::clone(&conn));
         let root = fs.root();
         let mut made = root.create_socket("s", 0o755);
         let mut cx = Context::from_waker(Waker::noop());
@@ -4153,8 +4148,8 @@ fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
 
     static WAKES: AtomicUsize = AtomicUsize::new(0);
     WAKES.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-waker", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-waker", TcbArc::clone(&conn));
     let mut future = alloc::boxed::Box::pin(fs.init());
     let waker = Waker::from(Arc::new(CountWake(&WAKES)));
     let mut cx = Context::from_waker(&waker);
@@ -4193,10 +4188,9 @@ kernel_test_in!("filesystem", smoke_fs_fuse_reply_wakes_exact_waiter);
 fn smoke_fs_fuse_init_is_the_first_request() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-init-first", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-init-first", TcbArc::clone(&conn));
     let Ok(unique) = fs.send_init() else {
         return TestResult::Fail("a live connection refused FUSE_INIT");
     };
@@ -4223,15 +4217,14 @@ kernel_test_in!("filesystem", smoke_fs_fuse_init_is_the_first_request);
 
 fn smoke_fs_fuse_request_timeout_aborts_connection() -> TestResult {
     use crate::fuse_conn::FuseConnection;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
+    let conn = TcbArc::new(FuseConnection::new());
     conn.__test_set_request_timeout_secs(1);
     narf_scheduler::__reset_queues_for_test();
-    let client = Arc::clone(&conn);
+    let client = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         OUTCOME.store(
             if client.request_syncfs().await.is_err() && !client.is_connected() {
@@ -4259,10 +4252,9 @@ kernel_test_in!(
 fn smoke_fs_fuse_background_delivery_is_bounded() -> TestResult {
     use crate::fuse::{pod_as_bytes, pod_from_bytes, FuseInHeader, FuseOpcode, FuseReleaseIn};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
 
-    let conn = Arc::new(FuseConnection::new());
-    let _fs = FuseFs::new("fuse-background", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let _fs = FuseFs::new("fuse-background", TcbArc::clone(&conn));
     conn.__test_set_background_limits(1, 2);
 
     let body = pod_as_bytes(&FuseReleaseIn::default());
@@ -4308,7 +4300,7 @@ fn smoke_fs_fuse_rejects_stray_answers() -> TestResult {
     const EIO: i32 = 5;
     const INTERRUPT: u64 = 1;
 
-    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let conn = TcbArc::new(FuseConnection::new());
     let mut cx = Context::from_waker(Waker::noop());
     // A request that the daemon has, and its id.
     let read = |conn: &FuseConnection| {
@@ -4532,7 +4524,7 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsError;
 
-    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let conn = TcbArc::new(FuseConnection::new());
     let send = |message: &[u8]| conn.complete_reply(message).map(|_| ());
     let entry = |parent: u64, name: &[u8], namelen: u32| {
         let mut body = pod_as_bytes(&FuseNotifyInvalEntryOut {
@@ -4566,7 +4558,7 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
     if send(&fuse_store(FUSE_ROOT_ID, 0, b"data")) != Err(FsError::NotFound) {
         return TestResult::Fail("a store for a node of no filesystem was not ENOENT");
     }
-    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&conn));
+    let fs = FuseFs::new("fuse-notify", TcbArc::clone(&conn));
     for (message, expected, why) in [
         (
             fuse_store(3, 0, b"data"),
@@ -4656,7 +4648,6 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
     use crate::fuse::*;
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
     use core::task::{Context, Waker};
@@ -4669,8 +4660,8 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
     const SERVED: u8 = 0xa5;
 
     fn run() -> Result<(), &'static str> {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-store", Arc::clone(&conn));
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-store", TcbArc::clone(&conn));
         // The server's file, which holds `SERVED` bytes, and the READ requests
         // it got: offset and size.
         let size = Cell::new(SIZE);
@@ -4901,7 +4892,7 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
 
     /// Invalidates the node when its server is woken for a request.
     struct Server {
-        conn: Arc<FuseConnection>,
+        conn: TcbArc<FuseConnection>,
         said: IrqSafeSpinLock<Option<Result<usize, FsError>>>,
     }
     impl Wake for Server {
@@ -4915,7 +4906,7 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
     fn run(flag: u32, after_time: usize, after_size: usize) -> Result<(), &'static str> {
         let dev = DevFuse::open_new();
         let conn = DevFuse::connection_of(&dev).ok_or("no connection")?;
-        let fs = FuseFs::new("fuse-attr", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-attr", TcbArc::clone(&conn));
         let node = Cell::new(NODE);
         let generation = Cell::new(1);
         let size = Cell::new(2 * PAGE);
@@ -5017,7 +5008,7 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
         drop(file);
         while conn.dequeue_request().is_some() {}
         let server = Arc::new(Server {
-            conn: Arc::clone(&conn),
+            conn: TcbArc::clone(&conn),
             said: IrqSafeSpinLock::new(None),
         });
         let waker = Waker::from(Arc::clone(&server));
@@ -5053,8 +5044,8 @@ fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
     let page = alloc::vec![0x5au8; 4096];
     let store = fuse_store(FUSE_ROOT_ID, 0, &page);
     let retrieve = fuse_retrieve(FUSE_ROOT_ID, 0, 4096);
-    let conn = alloc::sync::Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-notify", TcbArc::clone(&conn));
     if conn.complete_reply(&store).is_err()
         || fuse_retrieved(&conn, FUSE_ROOT_ID, 0, 4096).as_deref() != Ok(&page[..])
     {
@@ -5098,7 +5089,7 @@ fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
     let Some(mounted) = DevFuse::connection_of(&dev) else {
         return TestResult::Fail("/dev/fuse has no connection");
     };
-    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&mounted));
+    let fs = FuseFs::new("fuse-notify", TcbArc::clone(&mounted));
     if write() != Ok(store.len())
         || read() != Err(FsError::WouldBlock)
         || dev.poll_readiness() != POLL_OUT
@@ -5702,7 +5693,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 /// client sets `done != 0` or a generous iteration cap is hit (bounding
 /// `run_until_empty`).
 fn spawn_fuse_daemon(
-    conn: alloc::sync::Arc<crate::fuse_conn::FuseConnection>,
+    conn: TcbArc<crate::fuse_conn::FuseConnection>,
     done: &'static core::sync::atomic::AtomicU8,
 ) {
     spawn_fuse_daemon_with(conn, done, fuse_daemon_answer);
@@ -5710,7 +5701,7 @@ fn spawn_fuse_daemon(
 
 /// [`spawn_fuse_daemon`] answering with `answer`.
 fn spawn_fuse_daemon_with(
-    conn: alloc::sync::Arc<crate::fuse_conn::FuseConnection>,
+    conn: TcbArc<crate::fuse_conn::FuseConnection>,
     done: &'static core::sync::atomic::AtomicU8,
     answer: fn(&[u8]) -> Option<alloc::vec::Vec<u8>>,
 ) {
@@ -5736,7 +5727,6 @@ fn spawn_fuse_daemon_with(
 fn smoke_fs_fuse_end_to_end() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{bootstrap_mount_authority, registry, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -5744,8 +5734,8 @@ fn smoke_fs_fuse_end_to_end() -> TestResult {
     OUTCOME.store(0, Ordering::Relaxed);
     GOT.store(0, Ordering::Relaxed);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-test", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-test", TcbArc::clone(&conn)));
 
     // Mount the FuseFs so resolution goes through the real registry path.
     let auth = bootstrap_mount_authority();
@@ -5756,7 +5746,7 @@ fn smoke_fs_fuse_end_to_end() -> TestResult {
     };
 
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
     // Client task: INIT handshake, then resolve+read "hello".
     let cfs = TcbArc::clone(&fs);
@@ -5816,7 +5806,6 @@ fn smoke_fs_fuse_caches_no_open_support() -> TestResult {
     use crate::fuse::{FuseInitFlag, FUSE_SUPPORTED_INIT_FLAGS};
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -5832,10 +5821,10 @@ fn smoke_fs_fuse_caches_no_open_support() -> TestResult {
         return TestResult::Fail("FUSE_INIT did not advertise no-open support");
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-no-open", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-no-open", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
     let client = TcbArc::clone(&fs);
     narf_scheduler::spawn(async move {
@@ -5923,16 +5912,15 @@ fn fuse_daemon_open_noflush(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 fn fuse_flush_requests(answer: fn(&[u8]) -> Option<alloc::vec::Vec<u8>>) -> Option<usize> {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
     FUSE_FLUSH_COUNT.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-flush", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-flush", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, answer);
     narf_scheduler::spawn(async move {
         let mut ok = fs.init().await.is_ok();
         for _ in 0..2 {
@@ -5973,17 +5961,16 @@ kernel_test_in!("filesystem", smoke_fs_fuse_flush_is_optional);
 fn smoke_fs_fuse_readdir_getattr() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileType, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-rd", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-rd", TcbArc::clone(&conn)));
 
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
     let cfs = TcbArc::clone(&fs);
     narf_scheduler::spawn(async move {
@@ -6127,7 +6114,6 @@ fn fuse_offset_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 fn smoke_fs_fuse_readdir_passes_server_offsets() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6141,11 +6127,11 @@ fn smoke_fs_fuse_readdir_passes_server_offsets() -> TestResult {
         counter.store(0, Ordering::Relaxed);
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-offsets", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-offsets", TcbArc::clone(&conn)));
 
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, fuse_offset_daemon_answer);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, fuse_offset_daemon_answer);
 
     let cfs = TcbArc::clone(&fs);
     narf_scheduler::spawn(async move {
@@ -6229,16 +6215,15 @@ kernel_test_in!(
 fn smoke_fs_fuse_metadata_queries() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-meta", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-meta", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
     narf_scheduler::spawn(async move {
         if fs.init().await.is_err() {
@@ -6299,12 +6284,11 @@ static FUSE_CHATTR_FLAGS: core::sync::atomic::AtomicU32 = core::sync::atomic::At
 fn smoke_fs_fuse_chattr_asks_the_server() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileAttr, FsInstance, FS_IMMUTABLE_FL, FS_NODUMP_FL};
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-chattr", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-chattr", TcbArc::clone(&conn)));
     let mut asks = core::pin::pin!(async {
         if fs.init().await.is_err() {
             return Err("FUSE_INIT failed");
@@ -6364,7 +6348,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_chattr_asks_the_server);
 fn smoke_fs_fuse_mutations() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileType, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6373,10 +6356,10 @@ fn smoke_fs_fuse_mutations() -> TestResult {
     FUSE_FSYNCDIR_FLAGS.store(0, Ordering::Relaxed);
     FUSE_SYNCFS_COUNT.store(0, Ordering::Relaxed);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-rw", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-rw", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
     narf_scheduler::spawn(async move {
         if fs.init().await.is_err() {
@@ -6561,7 +6544,6 @@ fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
     };
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6604,8 +6586,8 @@ fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
         Some(fuse_reply(header.unique, 0, &out))
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-create", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-create", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(conn, &OUTCOME, answer);
     narf_scheduler::spawn(async move {
@@ -6643,7 +6625,6 @@ fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
     };
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6676,8 +6657,8 @@ fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
         Some(fuse_reply(header.unique, 0, &out))
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-mknod", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-mknod", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(conn, &OUTCOME, answer);
     narf_scheduler::spawn(async move {
@@ -6709,7 +6690,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_server_without_create_gets_mknod);
 fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {
     use crate::fuse_conn::{DevFuse, FuseFs};
     use crate::{FileOps, FsError};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6717,11 +6697,11 @@ fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {
 
     let dev: TcbArc<dyn FileOps> = DevFuse::open_new();
     let conn = DevFuse::connection_of(&dev).unwrap();
-    let fs = TcbArc::new(FuseFs::new("fuse-short", Arc::clone(&conn)));
+    let fs = TcbArc::new(FuseFs::new("fuse-short", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
     let daemon_dev = TcbArc::clone(&dev);
-    let daemon_conn = Arc::clone(&conn);
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         while !daemon_conn.has_request() {
             narf_scheduler::yield_now().await;
@@ -6776,7 +6756,6 @@ fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
     use crate::fuse_conn::{DevFuse, FuseFs};
     use crate::{FsError, FsInstance};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
 
@@ -6787,7 +6766,7 @@ fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
     let Some(device) = dev.message_ops() else {
         return TestResult::Fail("/dev/fuse does not pass whole messages");
     };
-    let fs = FuseFs::new("fuse-undeliverable", Arc::clone(&conn));
+    let fs = FuseFs::new("fuse-undeliverable", TcbArc::clone(&conn));
     let root = fs.root();
     let mut cx = Context::from_waker(Waker::noop());
 
@@ -6829,7 +6808,6 @@ fn smoke_fs_fuse_answers_are_as_long_as_asked() -> TestResult {
     };
     use crate::fuse_conn::{DevFuse, FuseFs};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use core::task::{Context, Poll, Waker};
     const EIO: Result<alloc::vec::Vec<u8>, FsError> =
         Err(FsError::Io(narf_block::BlockError::IOError));
@@ -6841,7 +6819,7 @@ fn smoke_fs_fuse_answers_are_as_long_as_asked() -> TestResult {
     let Some(device) = dev.message_ops() else {
         return TestResult::Fail("/dev/fuse does not pass whole messages");
     };
-    let fs = FuseFs::new("fuse-answers", Arc::clone(&conn));
+    let fs = FuseFs::new("fuse-answers", TcbArc::clone(&conn));
     let root = fs.root();
     let mut cx = Context::from_waker(Waker::noop());
     let next = || {
@@ -6965,7 +6943,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_one_read_takes_a_bounded_batch);
 fn smoke_fs_fuse_delivered_cancel_interrupts() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseInterruptIn, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::pin::Pin;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -6976,8 +6953,8 @@ fn smoke_fs_fuse_delivered_cancel_interrupts() -> TestResult {
     fn noop(_: *const ()) {}
     static VT: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-cancel", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-cancel", TcbArc::clone(&conn));
     let mut future = alloc::boxed::Box::pin(fs.init());
     // SAFETY: the static vtable never dereferences its null data pointer.
     let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VT)) };
@@ -7025,7 +7002,6 @@ fn smoke_fs_fuse_signals_interrupt_requests() -> TestResult {
     use crate::fuse_conn::FuseConnection;
     use crate::killable::{replace_kill_hooks, KillHooks};
     use crate::FsError;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::SeqCst};
     use core::task::{Context, Poll, Waker};
@@ -7083,7 +7059,7 @@ fn smoke_fs_fuse_signals_interrupt_requests() -> TestResult {
     let previous = replace_kill_hooks(Some(&HOOKS));
     let result = (|| -> Result<(), &'static str> {
         let check = |ok: bool, msg: &'static str| ok.then_some(()).ok_or(msg);
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         // The daemon has the request when the signal comes.
         let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
         check(
@@ -7194,7 +7170,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_signals_interrupt_requests);
 fn smoke_fs_fuse_dev_node() -> TestResult {
     use crate::fuse_conn::DevFuse;
     use crate::{FileOps, FsInstance};
-    use alloc::sync::Arc;
 
     // The devfs root must expose "fuse".
     let devfs = crate::devfs::DevFs::new();
@@ -7221,7 +7196,7 @@ fn smoke_fs_fuse_dev_node() -> TestResult {
     // Each open() mints a *distinct* connection (Linux clones per-open).
     let node2 = node.open_instance().unwrap();
     let conn2 = DevFuse::connection_of(&node2).unwrap();
-    if Arc::ptr_eq(&conn, &conn2) {
+    if TcbArc::ptr_eq(&conn, &conn2) {
         return TestResult::Fail("two opens shared one connection");
     }
     TestResult::Pass
@@ -7231,7 +7206,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_dev_node);
 fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
     use crate::fuse_conn::DevFuse;
     use crate::FileOps;
-    use alloc::sync::Arc;
 
     let source: TcbArc<dyn FileOps> = DevFuse::open_new();
     let target: TcbArc<dyn FileOps> = DevFuse::open_new();
@@ -7242,10 +7216,10 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
         Err(_) => return TestResult::Fail("fresh FUSE endpoint clone failed"),
     };
     let cloned_conn = DevFuse::connection_of(&cloned).unwrap();
-    if !Arc::ptr_eq(&source_conn, &cloned_conn) {
+    if !TcbArc::ptr_eq(&source_conn, &cloned_conn) {
         return TestResult::Fail("cloned endpoint did not share source connection");
     }
-    if Arc::ptr_eq(&target_conn, &cloned_conn) {
+    if TcbArc::ptr_eq(&target_conn, &cloned_conn) {
         return TestResult::Fail("clone retained the target's fresh connection");
     }
     drop(target);
@@ -7281,7 +7255,6 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     #[derive(Debug)]
@@ -7310,12 +7283,12 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
 
     static DONE: AtomicU8 = AtomicU8::new(0);
     DONE.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-passthrough", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-passthrough", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &DONE);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &DONE);
 
-    let client_conn = Arc::clone(&conn);
+    let client_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         if fs.init().await.is_err() {
             DONE.store(2, Ordering::Relaxed);
@@ -7372,7 +7345,6 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::overlayfs::OverlayFs;
     use crate::{FileOps, FsError, FsInstance, MemFs};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static DONE: AtomicU8 = AtomicU8::new(0);
@@ -7381,7 +7353,7 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
         let store = MemFs::with_seeds("fuse-backing", &[("f", b"back")]);
         let backing: TcbArc<dyn FileOps> = store.root().lookup("f").ok_or(2)?;
         // No connection may be a backing's before its depth is known.
-        let early = FuseFs::new("fuse-early", Arc::new(FuseConnection::new()));
+        let early = FuseFs::new("fuse-early", TcbArc::new(FuseConnection::new()));
         if early.root().fs_stack_depth() != 2 {
             return Err(3);
         }
@@ -7428,10 +7400,10 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
     }
 
     DONE.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-passthrough", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-passthrough", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &DONE);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &DONE);
     narf_scheduler::spawn(async move {
         let outcome = check(&conn, &fs).await.err().unwrap_or(1);
         DONE.store(outcome, Ordering::Relaxed);
@@ -7459,16 +7431,15 @@ kernel_test_in!("filesystem", smoke_fs_fuse_passthrough_access_and_depth);
 fn smoke_fs_fuse_destroy_after_init() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-destroy", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-destroy", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
-    let daemon_conn = Arc::clone(&conn);
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         for _ in 0..100_000usize {
             if let Some(request) = daemon_conn.dequeue_request() {
@@ -7529,7 +7500,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_destroy_after_init);
 fn smoke_fs_fuse_init_offers_atomic_o_trunc() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseInitIn, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
     const FUSE_ATOMIC_O_TRUNC: u32 = 1 << 3;
@@ -7537,11 +7507,11 @@ fn smoke_fs_fuse_init_offers_atomic_o_trunc() -> TestResult {
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     FLAGS.store(0, Ordering::Relaxed);
     OUTCOME.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-init-flags", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-init-flags", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
-    let daemon_conn = Arc::clone(&conn);
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         for _ in 0..100_000usize {
             if let Some(request) = daemon_conn.dequeue_request() {
@@ -7585,17 +7555,16 @@ fn smoke_fs_fuse_statfs_errors_are_the_daemons_or_enotconn() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     // A daemon that fails STATFS with ENOTCONN, then with ENOMEM.
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = TcbArc::new(FuseFs::new("fuse-statfs-errors", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-statfs-errors", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
-    let daemon_conn = Arc::clone(&conn);
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         let mut errors = [-107i32, -12].into_iter();
         for _ in 0..100_000usize {
@@ -7697,7 +7666,6 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         __test_swap_caller_provider,
     };
     use crate::{FsError, FsInstance, FsStat, NsOwner};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
     static UID: AtomicU32 = AtomicU32::new(0);
@@ -7730,8 +7698,8 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         GID.store(gid, Ordering::Relaxed);
     }
     let mounted = |allow_other| {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-access", Arc::clone(&conn)).with_access(FuseAccess {
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-access", TcbArc::clone(&conn)).with_access(FuseAccess {
             user_id: 1000,
             group_id: 100,
             options: FuseMountOptions {
@@ -7787,7 +7755,7 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         // The mounter gets through.
         become_ids(1000, 1000, 100);
         narf_scheduler::__reset_queues_for_test();
-        spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+        spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
         let client = TcbArc::clone(&fs);
         narf_scheduler::spawn(async move {
             let found = client.init().await.is_ok()
@@ -7848,7 +7816,6 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     };
     use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
     use crate::{FsError, FsInstance, ModeCheck};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -7888,8 +7855,8 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
         Some(fuse_reply(header.unique, 0, &pod_as_bytes(&out)))
     }
     let mounted = |options: FuseMountOptions| {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-modes", Arc::clone(&conn)).with_access(FuseAccess {
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-modes", TcbArc::clone(&conn)).with_access(FuseAccess {
             user_id: 1000,
             group_id: 100,
             options,
@@ -7906,7 +7873,7 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
         allow_other: false,
         max_read: None,
     };
-    let bare = FuseFs::new("fuse-modes", Arc::new(FuseConnection::new()));
+    let bare = FuseFs::new("fuse-modes", TcbArc::new(FuseConnection::new()));
     if bare.root().mode_check() != ModeCheck::Vfs || !bare.show_options().is_empty() {
         return TestResult::Fail("a filesystem that nobody mounted has the options of one");
     }
@@ -7929,7 +7896,7 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     // A server without FUSE_ACCESS allows everything, and is asked once.
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, answer);
     let dir = TcbArc::clone(&root);
     narf_scheduler::spawn(async move {
         let allowed = dir.dir_access(2, true).await == Ok(());
@@ -7969,7 +7936,7 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     }
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, answer);
     let dir = TcbArc::clone(&root);
     narf_scheduler::spawn(async move {
         let fetched = dir.refresh_mode().await == Ok(())
@@ -8021,7 +7988,6 @@ fn smoke_fs_fuse_walks_through_directories() -> TestResult {
     };
     use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -8054,8 +8020,8 @@ fn smoke_fs_fuse_walks_through_directories() -> TestResult {
         Some(fuse_reply(header.unique, 0, &pod_as_bytes(&entry)))
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-nested", Arc::clone(&conn)).with_access(FuseAccess {
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-nested", TcbArc::clone(&conn)).with_access(FuseAccess {
         user_id: 1000,
         group_id: 100,
         options: FuseMountOptions {
@@ -8073,7 +8039,7 @@ fn smoke_fs_fuse_walks_through_directories() -> TestResult {
     }
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, answer);
     let root = fs.root();
     narf_scheduler::spawn(async move {
         let as_file = matches!(root.lookup_async("sub").await, Err(FsError::NotFound));

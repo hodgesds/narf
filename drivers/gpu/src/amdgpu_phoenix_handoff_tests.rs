@@ -7,7 +7,6 @@
 //! linux-firmware (`lib -> usr/lib`, `.bin.zst` files, per-file aliases).
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 

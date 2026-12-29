@@ -23,7 +23,7 @@ impl narf_filesystem::DirOps for EmptyDir {
 struct ReleaseProbe(Arc<AtomicUsize>);
 impl FsInstance for ReleaseProbe {
     fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
-        Arc::new(EmptyDir)
+        TcbArc::new(EmptyDir)
     }
     fn name(&self) -> &str {
         "mount-release-probe"
@@ -57,7 +57,7 @@ fn context_file(released: &Arc<AtomicUsize>) -> TcbArc<dyn FileOps> {
             },
         )
     });
-    Arc::new(FsContextFile { id })
+    TcbArc::new(FsContextFile { id })
 }
 
 fn entry(ops: TcbArc<dyn FileOps>) -> fd::FdEntry {
@@ -146,7 +146,7 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
             },
         )
     });
-    let first = Arc::new(MountObjectFile::new(id, root));
+    let first = TcbArc::new(MountObjectFile::new(id, root));
     let alias = first.clone();
     drop(first);
     if !with_mounts(|mounts| mounts.contains_key(&id)) {
@@ -228,7 +228,7 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
         )
     });
     let fd_no = fd::with_table(TASK, |table| {
-        table.open(entry(Arc::new(MountObjectFile::new(id, root))))
+        table.open(entry(TcbArc::new(MountObjectFile::new(id, root))))
     })
     .flatten()
     .unwrap();

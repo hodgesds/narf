@@ -156,7 +156,7 @@ fn create_ruleset(attr: u64, size: u64, flags: u32) -> Result<u64, i64> {
         rules: IrqSafeSpinLock::new(Arc::new(Rules::default())),
     });
     let entry = crate::fd::FdEntry {
-        ops: Arc::new(RulesetFile { ruleset }),
+        ops: TcbArc::new(RulesetFile { ruleset }),
         offset: 0,
         flags: crate::fd::FD_CLOEXEC,
         status_flags: crate::fd::O_RDWR,
@@ -315,7 +315,7 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Object, bool), i64> {
         None if kind != FileType::File => {
             path::in_filesystem(&name.path, &*file).map(HeldInode::File)
         }
-        _ => Some(HeldInode::of_file(Arc::clone(&file))),
+        _ => Some(HeldInode::of_file(TcbArc::clone(&file))),
     };
     let found = match &inode {
         Some(HeldInode::Dir(dir)) => Found::Dir(&**dir),

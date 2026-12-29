@@ -61,7 +61,7 @@ fn smoke_userspace_open_routes_through_vfs() -> TestResult {
     impl DirOps for StubDir {
         fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "hello" {
-                Some(Arc::new(StubFile))
+                Some(TcbArc::new(StubFile))
             } else {
                 None
             }
@@ -73,7 +73,7 @@ fn smoke_userspace_open_routes_through_vfs() -> TestResult {
     struct StubFs;
     impl FsInstance for StubFs {
         fn root(&self) -> TcbArc<dyn DirOps> {
-            Arc::new(StubDir)
+            TcbArc::new(StubDir)
         }
         fn name(&self) -> &str {
             "stub"
@@ -486,7 +486,7 @@ fn smoke_userspace_read_write_routes_through_fd_table() -> TestResult {
     let fd_n = fd::install(
         7,
         FdEntry {
-            ops: Arc::new(CountingFile),
+            ops: TcbArc::new(CountingFile),
             offset: 0,
             flags: 0,
             // The smoke exercises both read(2) and write(2) through one open
@@ -660,7 +660,7 @@ fn smoke_userspace_fcntl_flags_round_trip() -> TestResult {
     let target = fd::install(
         task,
         FdEntry {
-            ops: Arc::new(Sink),
+            ops: TcbArc::new(Sink),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -794,7 +794,7 @@ fn smoke_userspace_fcntl_status_flags() -> TestResult {
     let fd_n = fd::install(
         task,
         FdEntry {
-            ops: Arc::new(S),
+            ops: TcbArc::new(S),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -1208,7 +1208,7 @@ fn smoke_userspace_fd_table_roundtrip() -> TestResult {
     let fd_a = fd::install(
         task_a,
         FdEntry {
-            ops: Arc::new(FixedFile),
+            ops: TcbArc::new(FixedFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -1222,7 +1222,7 @@ fn smoke_userspace_fd_table_roundtrip() -> TestResult {
     let fd_b = fd::install(
         task_b,
         FdEntry {
-            ops: Arc::new(FixedFile),
+            ops: TcbArc::new(FixedFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -1270,7 +1270,7 @@ fn smoke_userspace_fd_table_roundtrip() -> TestResult {
     let reused = fd::install(
         task_a,
         FdEntry {
-            ops: Arc::new(FixedFile),
+            ops: TcbArc::new(FixedFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -2465,7 +2465,7 @@ fn smoke_userspace_pipe_empty_read_is_would_block_until_writer_closes() -> TestR
     // pipe read end whose buffer is empty but whose writer is still open
     // must report `WouldBlock` (so sys_read parks and waits for data) — and
     // must return EOF once the last writer drops. The
-    // writer drops here via the `Arc<PipeWrite>` going out of scope,
+    // writer drops here via the `TcbArc<PipeWrite>` going out of scope,
     // mirroring what `fd::detach` does when a writer task exits.
     use narf_filesystem::FileOps;
     let (r, w) = crate::pipe::pipe_pair();
@@ -2933,7 +2933,7 @@ fn smoke_userspace_statx_known_file_reports_mode_size() -> TestResult {
     impl DirOps for StatxKnownDir {
         fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "probe" {
-                Some(Arc::new(StatxKnownFile))
+                Some(TcbArc::new(StatxKnownFile))
             } else {
                 None
             }
@@ -2945,7 +2945,7 @@ fn smoke_userspace_statx_known_file_reports_mode_size() -> TestResult {
     struct StatxKnownFs;
     impl FsInstance for StatxKnownFs {
         fn root(&self) -> TcbArc<dyn DirOps> {
-            Arc::new(StatxKnownDir)
+            TcbArc::new(StatxKnownDir)
         }
         fn name(&self) -> &str {
             "statx-known"
@@ -3075,7 +3075,7 @@ fn smoke_userspace_statx_mask_zero_still_fills_basic_fields() -> TestResult {
     impl DirOps for StatxM0Dir {
         fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "m0" {
-                Some(Arc::new(StatxM0File))
+                Some(TcbArc::new(StatxM0File))
             } else {
                 None
             }
@@ -3087,7 +3087,7 @@ fn smoke_userspace_statx_mask_zero_still_fills_basic_fields() -> TestResult {
     struct StatxM0Fs;
     impl FsInstance for StatxM0Fs {
         fn root(&self) -> TcbArc<dyn DirOps> {
-            Arc::new(StatxM0Dir)
+            TcbArc::new(StatxM0Dir)
         }
         fn name(&self) -> &str {
             "statx-m0"
@@ -3215,7 +3215,7 @@ fn smoke_userspace_statx_at_empty_path_uses_dirfd() -> TestResult {
     impl DirOps for StatxEpDir {
         fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "ep" {
-                Some(Arc::new(StatxEpFile))
+                Some(TcbArc::new(StatxEpFile))
             } else {
                 None
             }
@@ -3227,7 +3227,7 @@ fn smoke_userspace_statx_at_empty_path_uses_dirfd() -> TestResult {
     struct StatxEpFs;
     impl FsInstance for StatxEpFs {
         fn root(&self) -> TcbArc<dyn DirOps> {
-            Arc::new(StatxEpDir)
+            TcbArc::new(StatxEpDir)
         }
         fn name(&self) -> &str {
             "statx-ep"
@@ -3389,7 +3389,7 @@ fn smoke_userspace_statx_device_node_reports_rdev() -> TestResult {
     impl DirOps for RdevDir {
         fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "evdev" {
-                Some(Arc::new(RdevFile))
+                Some(TcbArc::new(RdevFile))
             } else {
                 None
             }
@@ -3401,7 +3401,7 @@ fn smoke_userspace_statx_device_node_reports_rdev() -> TestResult {
     struct RdevFs;
     impl FsInstance for RdevFs {
         fn root(&self) -> TcbArc<dyn DirOps> {
-            Arc::new(RdevDir)
+            TcbArc::new(RdevDir)
         }
         fn name(&self) -> &str {
             "statx-rdev"
@@ -3631,7 +3631,7 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
         __test_clear_global();
         return TestResult::Fail("TIOCSPTLCK(0) (unlockpt) failed on a fresh master");
     }
-    let master: TcbArc<dyn narf_filesystem::FileOps> = Arc::new(master_obj);
+    let master: TcbArc<dyn narf_filesystem::FileOps> = TcbArc::new(master_obj);
     let slave = match narf_filesystem::devfs_pty::pts_open_peer(idx) {
         Some(Ok(s)) => s,
         _ => {
@@ -3921,7 +3921,7 @@ fn smoke_userspace_pty_job_control_ioctl_errno_matrix() -> TestResult {
     let Some(Ok(slave_obj)) = narf_filesystem::devfs_pty::pts_open_peer(idx) else {
         return TestResult::Fail("could not open PTY slave fixture");
     };
-    let master: TcbArc<dyn FileOps> = Arc::new(master_obj);
+    let master: TcbArc<dyn FileOps> = TcbArc::new(master_obj);
     let slave: TcbArc<dyn FileOps> = slave_obj;
 
     let install = |task, ops: TcbArc<dyn FileOps>, status_flags| {

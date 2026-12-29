@@ -9,7 +9,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::TcbArc;
 
 use crate::usb_sysfs::{
     self, interface_modalias, minor, publish_device_at, publish_interfaces, publish_root_hub_at,

@@ -640,7 +640,7 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
         Err(e) => return errno(e),
     };
 
-    let ops: TcbArc<dyn narf_filesystem::FileOps> = Arc::new(LinkFile::new(bpf_link));
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = TcbArc::new(LinkFile::new(bpf_link));
     match fd::install(
         current_task_id(),
         crate::fd::FdEntry {
@@ -799,7 +799,7 @@ pub(crate) fn bpf_raw_tracepoint_open(attr_uptr: u64, size: usize) -> i64 {
         Ok(link) => link,
         Err(e) => return errno(e),
     };
-    open_cloexec_fd(Arc::new(LinkFile::new(link)))
+    open_cloexec_fd(TcbArc::new(LinkFile::new(link)))
 }
 
 // `struct { … } iter_create` field offsets.
@@ -849,7 +849,7 @@ fn create_iter_link(attr: &[u8; ATTR_BUF]) -> i64 {
         if !generic_attach_type_matches(&prog) {
             return -EINVAL;
         }
-        open_cloexec_fd(Arc::new(crate::bpf_iter::IterLinkFile::new(prog, kind)))
+        open_cloexec_fd(TcbArc::new(crate::bpf_iter::IterLinkFile::new(prog, kind)))
     }
 }
 

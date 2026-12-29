@@ -9,6 +9,7 @@ use crate::drm_devfs_bridge::{open_node, BochsCard, DriCardFile, DriDir, IntelGp
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DirOps, FileOps};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn register(device: u16) -> u32 {
     crate::drm_registry::register_drm_card(Arc::new(IntelGpuCard::new(

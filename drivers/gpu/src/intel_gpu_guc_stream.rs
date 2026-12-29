@@ -1029,7 +1029,7 @@ impl FileOps for Node {
         if write {
             return Err(FsError::ReadOnly);
         }
-        Ok(Some(Arc::new(File {
+        Ok(Some(TcbArc::new(File {
             session: StreamSession::open(self.index)?,
             gate: self.gate,
         })))
@@ -1179,7 +1179,7 @@ pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     if name != alloc::format!("guc-log-stream{index}") || !visible(index) {
         return None;
     }
-    Some(Arc::new(Node {
+    Some(TcbArc::new(Node {
         index,
         gate: Gate::PHYSICAL,
     }))

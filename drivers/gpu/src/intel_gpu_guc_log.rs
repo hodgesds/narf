@@ -400,7 +400,7 @@ impl FileOps for Node {
         if write {
             return Err(FsError::ReadOnly);
         }
-        Ok(Some(Arc::new(File {
+        Ok(Some(TcbArc::new(File {
             index: self.index,
             backend: self.backend.clone(),
             gate: self.gate,
@@ -482,7 +482,7 @@ pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
         return None;
     }
     let backend = crate::drm_registry::card(index)?.intel_user_backend()?;
-    Some(Arc::new(Node {
+    Some(TcbArc::new(Node {
         index,
         backend,
         gate: Gate::PHYSICAL,

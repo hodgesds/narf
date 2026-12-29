@@ -6323,7 +6323,8 @@ fn smoke_fp_ctrl_transfer_ioctl() -> TestResult {
             return TestResult::Fail("test device should be in the registry");
         }
     };
-    let transport = alloc::sync::Arc::new(FakeFpTransport::new(0, alloc::vec![0xAA, 0xBB]));
+    let transport =
+        alloc::sync::Arc::new(FakeFpTransport::new(0, alloc::vec![0xAA, 0xBB]));
     let node = __test_fp_node(dev, transport.clone());
     let ctx = MemCtx::new();
     let mut fail: Option<&str> = None;

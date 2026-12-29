@@ -97,7 +97,7 @@ fn with_file(
             let fd = crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::clone(&ops),
+                    ops: TcbArc::clone(&ops),
                     offset: 0,
                     flags: 0,
                     status_flags: O_RDWR,

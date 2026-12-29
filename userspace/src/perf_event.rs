@@ -234,7 +234,7 @@ enum EventList {
 /// of [`context`], which this one keeps the same. Walks allocate nothing and
 /// follow creation order.
 struct EventRegistry {
-    lists: BTreeMap<(EventList, u64), Weak<PerfEventFile>>,
+    lists: BTreeMap<(EventList, u64), TcbWeak<PerfEventFile>>,
 }
 
 impl EventRegistry {
@@ -244,7 +244,7 @@ impl EventRegistry {
         }
     }
 
-    fn list(&self, list: EventList) -> impl Iterator<Item = &Weak<PerfEventFile>> + '_ {
+    fn list(&self, list: EventList) -> impl Iterator<Item = &TcbWeak<PerfEventFile>> + '_ {
         self.lists
             .range((list, 0)..=(list, u64::MAX))
             .map(|(_, event)| event)
@@ -256,7 +256,7 @@ impl EventRegistry {
         &self,
         cpu: usize,
         task: Option<u64>,
-    ) -> impl Iterator<Item = &Weak<PerfEventFile>> + '_ {
+    ) -> impl Iterator<Item = &TcbWeak<PerfEventFile>> + '_ {
         let (own, borrowed) = match task {
             None => (EventList::Cpu(cpu), None),
             Some(task) => (EventList::Task(task), Some(EventList::Cgroup(cpu))),
@@ -266,34 +266,38 @@ impl EventRegistry {
     }
 
     /// Every event that something `task` does on `cpu` can concern.
-    fn visible_to(&self, task: u64, cpu: usize) -> impl Iterator<Item = &Weak<PerfEventFile>> + '_ {
+    fn visible_to(
+        &self,
+        task: u64,
+        cpu: usize,
+    ) -> impl Iterator<Item = &TcbWeak<PerfEventFile>> + '_ {
         self.context(cpu, None).chain(self.context(cpu, Some(task)))
     }
 
     /// The cgroup events of every CPU.
-    fn cgroup_events(&self) -> impl Iterator<Item = &Weak<PerfEventFile>> + '_ {
+    fn cgroup_events(&self) -> impl Iterator<Item = &TcbWeak<PerfEventFile>> + '_ {
         self.lists
             .range((EventList::Cgroup(0), 0)..(EventList::Process(0), 0))
             .map(|(_, event)| event)
     }
 
     /// Every event, once.
-    fn all(&self) -> impl Iterator<Item = &Weak<PerfEventFile>> + '_ {
+    fn all(&self) -> impl Iterator<Item = &TcbWeak<PerfEventFile>> + '_ {
         self.lists
             .range(..(EventList::Task(0), 0))
             .map(|(_, event)| event)
     }
 
     /// The event `id`, in whatever context it is.
-    fn find(&self, id: u64) -> Option<Arc<PerfEventFile>> {
+    fn find(&self, id: u64) -> Option<TcbArc<PerfEventFile>> {
         self.lists
             .range(..(EventList::Task(0), 0))
             .find(|((_, event), _)| *event == id)
             .and_then(|(_, event)| event.upgrade())
     }
 
-    fn insert(&mut self, file: &Arc<PerfEventFile>) {
-        let event = Arc::downgrade(file);
+    fn insert(&mut self, file: &TcbArc<PerfEventFile>) {
+        let event = TcbArc::downgrade(file);
         let context = if file.is_cgroup_event() {
             context::add_to_cgroups(file.target_cpu() as usize, file);
             EventList::Cgroup(file.target_cpu() as usize)
@@ -313,9 +317,9 @@ impl EventRegistry {
     }
 
     /// `task` tracks the event `file` from now on.
-    fn track(&mut self, task: u64, file: &Arc<PerfEventFile>) {
+    fn track(&mut self, task: u64, file: &TcbArc<PerfEventFile>) {
         self.lists
-            .insert((EventList::Task(task), file.id), Arc::downgrade(file));
+            .insert((EventList::Task(task), file.id), TcbArc::downgrade(file));
         trace::track(task, file);
         context::add_to_task(task, file);
     }
@@ -831,7 +835,7 @@ pub(crate) fn pmu_open_errno(error: ArchPmuError) -> i64 {
     }
 }
 
-fn publish_perf_event(registry: &mut EventRegistry, file: &Arc<PerfEventFile>) {
+fn publish_perf_event(registry: &mut EventRegistry, file: &TcbArc<PerfEventFile>) {
     if PERF_REGISTRY_STALE.swap(false, Ordering::AcqRel) {
         registry.lists.retain(|_, event| event.strong_count() != 0);
     }
@@ -1927,7 +1931,7 @@ struct Sibling {
 }
 
 // SAFETY: the event behind the pointer is shared between CPUs like any
-// `Arc<PerfEventFile>`, and is used only as `event` allows.
+// `TcbArc<PerfEventFile>`, and is used only as `event` allows.
 unsafe impl Send for Sibling {}
 
 impl Sibling {
@@ -4403,9 +4407,9 @@ impl PerfEventFile {
     }
 
     /// `event`, which the open file `file` is, joins this leader's group.
-    fn add_group_member(&self, file: &TcbArc<dyn FileOps>, event: &Arc<PerfEventFile>) {
+    fn add_group_member(&self, file: &TcbArc<dyn FileOps>, event: &TcbArc<PerfEventFile>) {
         self.group_members.lock().push(Sibling {
-            file: Arc::downgrade(file),
+            file: TcbArc::downgrade(file),
             event: core::ptr::NonNull::from(&**event),
         });
     }
@@ -4430,7 +4434,7 @@ impl PerfEventFile {
         // bpf_prog_get: EBADF for no descriptor, EINVAL for one of something
         // else. The descriptor is cut to an unsigned int.
         let ops = fd::with_table(current_task_id(), |table| {
-            table.get(fd as u32).map(|entry| Arc::clone(&entry.ops))
+            table.get(fd as u32).map(|entry| TcbArc::clone(&entry.ops))
         })
         .flatten()
         .ok_or(FsError::BadFd)?;
@@ -4642,13 +4646,13 @@ pub(crate) fn on_exec(
     // of the exec is made.
     let own: Vec<_> = registry
         .list(EventList::Task(task))
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
         .collect();
     for event in &own {
         event.enable_for_exec();
     }
     let removed =
-        |event: &&Arc<PerfEventFile>| event.attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0;
+        |event: &&TcbArc<PerfEventFile>| event.attr.flags & PERF_ATTR_FLAG_REMOVE_ON_EXEC != 0;
     if own.iter().any(|event| removed(&event)) {
         on_task_switch_tracked(task, false, cpu);
         for event in own.iter().filter(removed) {
@@ -4666,7 +4670,7 @@ pub(crate) fn on_exec(
         on_task_switch_tracked(task, true, cpu);
     }
     // perf_event_comm, from `__set_task_comm`.
-    for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
+    for event in registry.visible_to(task, cpu).filter_map(TcbWeak::upgrade) {
         if event.takes_sideband(task, cpu) && event.attr.flags & PERF_ATTR_FLAG_COMM != 0 {
             if let Some(comm) = comm.as_deref() {
                 let _ = event.comm_record(pid, tid, comm, true);
@@ -4679,7 +4683,7 @@ pub(crate) fn on_exec(
         end_task_ctx(&mut registry, task, parent_pid);
     }
     // The new image is mapped after `begin_new_exec`.
-    for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
+    for event in registry.visible_to(task, cpu).filter_map(TcbWeak::upgrade) {
         if !event.takes_sideband(task, cpu) {
             continue;
         }
@@ -4715,14 +4719,14 @@ fn end_task_ctx(registry: &mut EventRegistry, task: u64, parent_pid: u32) {
     let cpu = narf_lib::percpu::current_cpu();
     let (pid, tid) = perf_task_identity(task);
     on_task_switch_tracked(task, false, cpu);
-    for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
+    for event in registry.visible_to(task, cpu).filter_map(TcbWeak::upgrade) {
         if event.takes_sideband(task, cpu) && event.takes_task_records() {
             let _ = event.task_record(PERF_RECORD_EXIT, pid, parent_pid, tid, parent_pid);
         }
     }
     let own: Vec<_> = registry
         .list(EventList::Task(task))
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
         .collect();
     for event in &own {
         event.leave_task(registry, task);
@@ -4921,7 +4925,7 @@ pub(crate) fn on_comm(task: u64, comm: &str) {
     let (pid, tid) = perf_task_identity(task);
     let registry = PERF_EVENT_REGISTRY.lock();
     let cpu = narf_lib::percpu::current_cpu();
-    for event in registry.visible_to(task, cpu).filter_map(Weak::upgrade) {
+    for event in registry.visible_to(task, cpu).filter_map(TcbWeak::upgrade) {
         if event.takes_sideband(task, cpu) && event.attr.flags & PERF_ATTR_FLAG_COMM != 0 {
             let _ = event.comm_record(pid, tid, comm, false);
         }
@@ -4951,7 +4955,7 @@ pub(crate) fn on_clone(
     let cpu = narf_lib::percpu::current_cpu();
     let inheriting: Vec<_> = registry
         .list(EventList::Task(parent_tid))
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
         .filter(|event| event.owns_task_ctx(parent_tid) && event.is_inherited_by(clone_flags))
         .collect();
     for event in &inheriting {
@@ -4979,7 +4983,7 @@ pub(crate) fn on_clone(
     }
     for event in registry
         .visible_to(parent_tid, cpu)
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
     {
         // perf_event_fork: made in the parent, after the child has inherited.
         if event.takes_sideband(parent_tid, cpu) && event.takes_task_records() {
@@ -5023,10 +5027,10 @@ pub(crate) fn exec_transfer(task: u64, leader: u64) {
     // counters are folded now, and start again when `leader` is switched in.
     on_task_switch_tracked(task, false, narf_lib::percpu::current_cpu());
     // One that both threads track is here once.
-    let tracked: BTreeMap<u64, Arc<PerfEventFile>> = [task, leader]
+    let tracked: BTreeMap<u64, TcbArc<PerfEventFile>> = [task, leader]
         .into_iter()
         .flat_map(|tid| registry.list(EventList::Task(tid)))
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
         .map(|event| (event.id, event))
         .collect();
     for event in tracked.values() {
@@ -5187,7 +5191,7 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
             break (registry, cpu);
         }
     };
-    for event in registry.visible_to(tid, cpu).filter_map(Weak::upgrade) {
+    for event in registry.visible_to(tid, cpu).filter_map(TcbWeak::upgrade) {
         if !goes_on && event.takes_sideband(tid, cpu) && event.takes_task_records() {
             let _ = event.task_record(
                 PERF_RECORD_EXIT,
@@ -5203,7 +5207,7 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
     for event in registry
         .list(EventList::Task(tid))
         .chain(registry.cgroup_events())
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
     {
         if let Some(clock) = &event.software_clock {
             clock.retire(tid);
@@ -5936,7 +5940,7 @@ fn ensure_pmi_handlers() {
 /// whenever an event was published after it was taken, so a sample from a new
 /// event still finds its owner.
 struct DrainSnapshot {
-    events: Vec<Arc<PerfEventFile>>,
+    events: Vec<TcbArc<PerfEventFile>>,
     /// The registry generation and the CPU and task of the samples, `None`
     /// for all events.
     taken: Option<(u64, Option<(usize, u64)>)>,
@@ -5951,19 +5955,19 @@ impl DrainSnapshot {
     }
 
     /// The events a sample taken on a CPU while a task ran there can concern.
-    fn events_of(&mut self, cpu: usize, task: u64) -> &[Arc<PerfEventFile>] {
+    fn events_of(&mut self, cpu: usize, task: u64) -> &[TcbArc<PerfEventFile>] {
         self.refresh(Some((cpu, task)))
     }
 
     /// Every event.
-    fn all(&mut self) -> &[Arc<PerfEventFile>] {
+    fn all(&mut self) -> &[TcbArc<PerfEventFile>] {
         self.refresh(None)
     }
 
     /// The event `id`, a sample of which was taken on `cpu` while `task` ran
     /// there. The task may have exited since, and so be out of the event's
     /// context.
-    fn find(&mut self, cpu: usize, task: u64, id: u64) -> Option<Arc<PerfEventFile>> {
+    fn find(&mut self, cpu: usize, task: u64, id: u64) -> Option<TcbArc<PerfEventFile>> {
         if id == 0 {
             return None;
         }
@@ -5972,12 +5976,12 @@ impl DrainSnapshot {
             .iter()
             .find(|event| event.id == id);
         if let Some(event) = visible {
-            return Some(Arc::clone(event));
+            return Some(TcbArc::clone(event));
         }
         PERF_EVENT_REGISTRY.lock().find(id)
     }
 
-    fn refresh(&mut self, source: Option<(usize, u64)>) -> &[Arc<PerfEventFile>] {
+    fn refresh(&mut self, source: Option<(usize, u64)>) -> &[TcbArc<PerfEventFile>] {
         let current = PERF_REGISTRY_GENERATION.load(Ordering::Acquire);
         if self.taken != Some((current, source)) {
             let registry = PERF_EVENT_REGISTRY.lock();
@@ -5986,9 +5990,9 @@ impl DrainSnapshot {
             let events: Vec<_> = match source {
                 Some((cpu, task)) => registry
                     .visible_to(task, cpu)
-                    .filter_map(Weak::upgrade)
+                    .filter_map(TcbWeak::upgrade)
                     .collect(),
-                None => registry.all().filter_map(Weak::upgrade).collect(),
+                None => registry.all().filter_map(TcbWeak::upgrade).collect(),
             };
             drop(registry);
             // The previous snapshot's references drop outside the lock.
@@ -6314,7 +6318,7 @@ pub(crate) fn install_waits_for_test(task: u64) -> bool {
 pub(crate) fn group_entries_for_test(fd_num: u32) -> Option<usize> {
     let owner = crate::handlers::current_task_id();
     let file = fd::with_table(owner, |table| {
-        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd_num).map(|entry| TcbArc::clone(&entry.ops))
     })??;
     let entries = as_perf_event(&file)?.group_members.lock().len();
     Some(entries)
@@ -6325,7 +6329,7 @@ pub(crate) fn group_entries_for_test(fd_num: u32) -> Option<usize> {
 pub(crate) fn locked_event_is_left_alone_for_test(fd_num: u32) -> Option<bool> {
     let owner = crate::handlers::current_task_id();
     let file = fd::with_table(owner, |table| {
-        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd_num).map(|entry| TcbArc::clone(&entry.ops))
     })??;
     as_perf_event(&file).map(cross_cpu::locked_event_is_left_alone)
 }
@@ -6381,7 +6385,7 @@ pub(crate) fn event_refresh_state_for_test(fd_num: u32) -> Option<(bool, u32, bo
 #[cfg(feature = "kernel-test")]
 pub(crate) fn software_clock_left_for_test(fd_num: u32) -> Option<u64> {
     let file = fd::with_table(current_task_id(), |table| {
-        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd_num).map(|entry| TcbArc::clone(&entry.ops))
     })??;
     let clock = as_perf_event(&file)?.software_clock.as_ref()?;
     clock.left_for_test(narf_lib::percpu::current_cpu())
@@ -7040,7 +7044,7 @@ impl FileOps for PerfEventFile {
                 }
                 // The descriptor is `arg` cut to an int, as `fdget` takes it.
                 let output = fd::with_table(current_task_id(), |table| {
-                    table.get(arg as u32).map(|entry| Arc::clone(&entry.ops))
+                    table.get(arg as u32).map(|entry| TcbArc::clone(&entry.ops))
                 })
                 .flatten()
                 .filter(|file| as_perf_event(file).is_some())
@@ -7354,8 +7358,10 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     // PERF_FLAG_FD_NO_GROUP; with PERF_FLAG_FD_OUTPUT this event's records go
     // to its ring as if by PERF_EVENT_IOC_SET_OUTPUT.
     let group_file = if group_fd != -1 {
-        let file =
-            fd::with_table(task, |t| t.get(group_fd as u32).map(|e| Arc::clone(&e.ops))).flatten();
+        let file = fd::with_table(task, |t| {
+            t.get(group_fd as u32).map(|e| TcbArc::clone(&e.ops))
+        })
+        .flatten();
         let left = file
             .as_ref()
             .and_then(as_perf_event)
@@ -7408,7 +7414,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let output_event = group_file
         .as_ref()
         .filter(|_| flags & PERF_FLAG_FD_OUTPUT != 0)
-        .map(Arc::clone);
+        .map(TcbArc::clone);
     let group_file = group_file.filter(|_| flags & PERF_FLAG_FD_NO_GROUP == 0);
     // "if (task && group_leader && group_leader->attr.inherit != attr.inherit)"
     if has_task
@@ -7786,7 +7792,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     } else {
         None
     };
-    let file = Arc::try_new(PerfEventFile {
+    let file = TcbArc::try_new(PerfEventFile {
         attr,
         _charge: charge,
         callchain_user,

@@ -2246,7 +2246,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             }
         };
         let ops_dyn: TcbArc<dyn narf_filesystem::FileOps> = slave;
-        let peer = Arc::clone(&ops_dyn);
+        let peer = TcbArc::clone(&ops_dyn);
         // `FD_ADD(flags, dentry_open(slave, flags))`: O_CLOEXEC becomes the
         // new descriptor's FD_CLOEXEC, and the open file description keeps
         // the access mode and the F_SETFL bits (O_NONBLOCK, O_APPEND, ...)

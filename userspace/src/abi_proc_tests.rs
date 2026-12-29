@@ -1642,7 +1642,7 @@ fn smoke_abi_proc_pidfd_send_signal_missing_target() -> TestResult {
         const MISSING_PID: u64 = 0xDEAD_1000;
         let state = crate::pidfd::mint_for(MISSING_PID, 0, false);
         let file: TcbArc<dyn narf_filesystem::FileOps> =
-            alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
+            narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(state));
         let pidfd = crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
@@ -1753,7 +1753,7 @@ fn smoke_abi_proc_pidfd_getfd_eperm() -> TestResult {
             // Mint a pidfd pointing to TARGET_PID.
             let state = crate::pidfd::mint_for(TARGET_PID, TARGET_TASK, true);
             let file: TcbArc<dyn narf_filesystem::FileOps> =
-                alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
+                narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(state));
             let pidfd = match fd::install(
                 CALLER_TASK,
                 crate::fd::FdEntry {
@@ -3423,7 +3423,7 @@ fn smoke_abi_proc_fdinfo_read_no_deadlock() -> TestResult {
         let fd = crate::fd::install(
             task,
             crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(ReentrantFdTableFile),
+                ops: narf_lib::tcb_arena::TcbArc::new(ReentrantFdTableFile),
                 offset: 0,
                 flags: 0,
                 status_flags: 0,
@@ -4892,7 +4892,7 @@ fn smoke_abi_proc_exe_fd_image_pins_source_before_fd_reuse() -> TestResult {
             let replacement_ino = replacement_ops.ino();
             let mut bytes = [0u8; 96];
             let read = crate::elf::ExecBytes::read_exact_at(&image.source, 0, &mut bytes);
-            let same = alloc::sync::Arc::ptr_eq(&original, &image.file.ops)
+            let same = narf_lib::tcb_arena::TcbArc::ptr_eq(&original, &image.file.ops)
                 && read.is_ok()
                 && bytes == original_bytes
                 && image.file.ops.ino() != replacement_ino

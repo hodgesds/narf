@@ -426,7 +426,7 @@ pub(crate) fn btf_load(attr_uptr: u64, size: usize) -> i64 {
         btf.header().str_len
     ));
 
-    let ops: TcbArc<dyn narf_filesystem::FileOps> = Arc::new(BtfFile::load(btf));
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = TcbArc::new(BtfFile::load(btf));
     let task = current_task_id();
     match fd::install(
         task,

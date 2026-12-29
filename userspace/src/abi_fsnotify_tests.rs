@@ -329,9 +329,9 @@ kernel_test_in!(
 fn smoke_abi_fanotify_evictable_mark_without_an_inode_number() -> TestResult {
     use crate::fsnotify::hooks::Target;
     use crate::fsnotify::object::directory_key;
-    let dir: TcbArc<dyn DirOps> = Arc::new(Unnumbered { _kept: 1 });
+    let dir: TcbArc<dyn DirOps> = TcbArc::new(Unnumbered { _kept: 1 });
     let mut target = Target::new(
-        crate::handlers::directory_file(Arc::clone(&dir)),
+        crate::handlers::directory_file(TcbArc::clone(&dir)),
         None,
         None,
     );
@@ -350,7 +350,7 @@ fn smoke_abi_fanotify_evictable_mark_without_an_inode_number() -> TestResult {
     if !lifetime.is_over() {
         return TestResult::Fail("an evictable mark keeps its inode");
     }
-    let next = Arc::new(Unnumbered { _kept: 2 });
+    let next = TcbArc::new(Unnumbered { _kept: 2 });
     if directory_key(&*next) == key {
         return TestResult::Fail("another inode was taken for the one that a mark was on");
     }

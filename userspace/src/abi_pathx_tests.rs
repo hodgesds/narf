@@ -4262,7 +4262,7 @@ struct OnDiskDotsFs;
 
 impl narf_filesystem::FsInstance for OnDiskDotsFs {
     fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
-        alloc::sync::Arc::new(OnDiskDotsDir)
+        narf_lib::tcb_arena::TcbArc::new(OnDiskDotsDir)
     }
     fn name(&self) -> &str {
         "ext2"
@@ -4936,7 +4936,7 @@ fn smoke_abi_pathx_utimensat_reports_errors() -> TestResult {
             (FsError::Unsupported, 0),
         ] {
             let entry = crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(TimesAnswer(answer)),
+                ops: narf_lib::tcb_arena::TcbArc::new(TimesAnswer(answer)),
                 offset: 0,
                 flags: 0,
                 status_flags: 0,
@@ -5040,7 +5040,6 @@ fn call_statx(dirfd: u64, path: u64, flags: u64, mask: u64, buf: u64) -> Option<
 // short budget, so this pins the stat path to the I/O completion driver.
 fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use narf_filesystem::{
         DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat,
     };
@@ -5097,7 +5096,7 @@ fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
     }
 
     struct SlowStatDir {
-        file: Arc<SlowStatFile>,
+        file: TcbArc<SlowStatFile>,
     }
     impl DirOps for SlowStatDir {
         fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
@@ -5121,7 +5120,7 @@ fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
     }
 
     struct SlowStatFs {
-        root: Arc<SlowStatDir>,
+        root: TcbArc<SlowStatDir>,
     }
     impl FsInstance for SlowStatFs {
         fn root(&self) -> TcbArc<dyn DirOps> {
@@ -5141,8 +5140,8 @@ fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
                 &auth,
                 MOUNT,
                 SlowStatFs {
-                    root: Arc::new(SlowStatDir {
-                        file: Arc::new(SlowStatFile),
+                    root: TcbArc::new(SlowStatDir {
+                        file: TcbArc::new(SlowStatFile),
                     }),
                 },
             )
@@ -5187,7 +5186,6 @@ kernel_test_in!(
 /// removed either.
 fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_filesystem::{DirEntry, DirOps, FileOps, FsError, FsFuture, FsInstance, ModeCheck};
 
@@ -5232,7 +5230,7 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
                     "mine" => 2000,
                     _ => return Err(FsError::NotFound),
                 };
-                Ok(Arc::new(Sub { owner }) as TcbArc<dyn DirOps>)
+                Ok(TcbArc::new(Sub { owner }) as TcbArc<dyn DirOps>)
             })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -5262,7 +5260,7 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
     }
 
     struct Fs {
-        root: Arc<Top>,
+        root: TcbArc<Top>,
     }
     impl FsInstance for Fs {
         fn root(&self) -> TcbArc<dyn DirOps> {
@@ -5277,20 +5275,20 @@ fn smoke_abi_pathx_rmdir_checks_a_directory_it_waits_for() -> TestResult {
         const MOUNT: &str = "/rmdir-waits";
         const SERVED: &str = "/rmdir-served";
         const EINTR: i64 = -4;
-        let top = Arc::new(Top {
+        let top = TcbArc::new(Top {
             removed: AtomicUsize::new(0),
             served: false,
         });
-        let server = Arc::new(Top {
+        let server = TcbArc::new(Top {
             removed: AtomicUsize::new(0),
             served: true,
         });
         let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
-        let root = Arc::clone(&top);
+        let root = TcbArc::clone(&top);
         let handle = registry()
             .mount(&auth, MOUNT, Fs { root })
             .map_err(|_| "could not mount the test filesystem")?;
-        let root = Arc::clone(&server);
+        let root = TcbArc::clone(&server);
         let Ok(served) = registry().mount(&auth, SERVED, Fs { root }) else {
             let _ = registry().unmount(&handle, MOUNT);
             return Err("could not mount the second test filesystem");
@@ -5342,7 +5340,6 @@ kernel_test_in!(
 /// same way: its symlinks report 0:0 until their owners are set.
 fn smoke_abi_pathx_symlink_belongs_to_its_creator() -> TestResult {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use narf_filesystem::{
         DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat,
     };
@@ -5384,7 +5381,7 @@ fn smoke_abi_pathx_symlink_belongs_to_its_creator() -> TestResult {
     struct Dir {
         mode: u16,
         owners: (u32, u32),
-        link: IrqSafeSpinLock<Option<Arc<Link>>>,
+        link: IrqSafeSpinLock<Option<TcbArc<Link>>>,
     }
     impl DirOps for Dir {
         fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
@@ -5410,11 +5407,11 @@ fn smoke_abi_pathx_symlink_belongs_to_its_creator() -> TestResult {
             name: &'a str,
             _target: &'a str,
         ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
-            let link = Arc::new(Link {
+            let link = TcbArc::new(Link {
                 owners: IrqSafeSpinLock::new((0, 0)),
             });
             let created = (name == "link").then(|| {
-                *self.link.lock() = Some(Arc::clone(&link));
+                *self.link.lock() = Some(TcbArc::clone(&link));
                 link as TcbArc<dyn FileOps>
             });
             Box::pin(async move { created.ok_or(FsError::Unsupported) })
@@ -5422,7 +5419,7 @@ fn smoke_abi_pathx_symlink_belongs_to_its_creator() -> TestResult {
     }
 
     struct Fs {
-        root: Arc<Dir>,
+        root: TcbArc<Dir>,
     }
     impl FsInstance for Fs {
         fn root(&self) -> TcbArc<dyn DirOps> {
@@ -5482,7 +5479,7 @@ fn smoke_abi_pathx_symlink_belongs_to_its_creator() -> TestResult {
                     &auth,
                     mount,
                     Fs {
-                        root: Arc::new(Dir {
+                        root: TcbArc::new(Dir {
                             mode,
                             owners,
                             link: IrqSafeSpinLock::new(None),

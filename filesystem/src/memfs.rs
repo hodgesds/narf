@@ -692,7 +692,7 @@ struct MemSuper {
 }
 
 impl MemSuper {
-    fn new(kind: MemFsKind, max_blocks: Option<u64>, max_inodes: Option<u64>) -> Arc<Self> {
+    fn new(kind: MemFsKind, max_blocks: Option<u64>, max_inodes: Option<u64>) -> TcbArc<Self> {
         Self::with_quota(
             kind,
             max_blocks,
@@ -705,7 +705,7 @@ impl MemSuper {
 
     /// A superblock for a standalone inode that belongs to no mount.
     /// Set before the `Arc` is shared, and never cleared.
-    fn new_anonymous() -> Arc<Self> {
+    fn new_anonymous() -> TcbArc<Self> {
         let sb = Self::new(MemFsKind::Generic, None, None);
         sb.anonymous
             .store(true, core::sync::atomic::Ordering::Release);
@@ -724,7 +724,7 @@ impl MemSuper {
         usrquota: bool,
         grpquota: bool,
         limits: QuotaDefaults,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let mut usr = QuotaTable::new();
         usr.on = usrquota;
         usr.default_space_hard = limits.usrquota_bhardlimit;
@@ -733,7 +733,7 @@ impl MemSuper {
         grp.on = grpquota;
         grp.default_space_hard = limits.grpquota_bhardlimit;
         grp.default_inodes_hard = limits.grpquota_ihardlimit;
-        Arc::new(Self {
+        TcbArc::new(Self {
             anonymous: core::sync::atomic::AtomicBool::new(false),
             kind,
             dev: alloc_anon_dev(),
@@ -845,7 +845,7 @@ impl MemSuper {
 
     /// `shmem_reserve_inode` then `dquot_alloc_inode`: ENOSPC when the
     /// mount's inode space is exhausted, EDQUOT when the owner's is.
-    fn reserve_inode(self: &Arc<Self>, uid: u32, gid: u32) -> Result<InodeLease, FsError> {
+    fn reserve_inode(self: &TcbArc<Self>, uid: u32, gid: u32) -> Result<InodeLease, FsError> {
         self.reserve_ispace(BOGO_INODE_SIZE)?;
         if self.quota_active.load(Ordering::Acquire) {
             let mut quotas = self.quotas.lock();
@@ -856,7 +856,7 @@ impl MemSuper {
             }
         }
         Ok(InodeLease {
-            superblock: Arc::clone(self),
+            superblock: TcbArc::clone(self),
             uid: AtomicU32::new(uid),
             gid: AtomicU32::new(gid),
             xattr_space: AtomicU64::new(0),
@@ -1181,7 +1181,7 @@ fn dq_to_fsdqblk(dq: &Dquot) -> FsDqBlk {
 
 #[derive(Debug)]
 struct InodeLease {
-    superblock: Arc<MemSuper>,
+    superblock: TcbArc<MemSuper>,
     /// Owner the inode is currently charged to for quota; updated by
     /// `set_owners` (chown transfers the inode + block charge to the new owner).
     uid: AtomicU32,
@@ -1997,16 +1997,16 @@ impl MemFile {
     /// Mint a `MemFile` with default perms (0o666) and owner (0, 0).
     /// The filesystem instance this inode belongs to — NARF's `inode->i_sb`.
     /// Compared by `Arc` identity, never dereferenced for the comparison.
-    fn superblock(&self) -> &Arc<MemSuper> {
+    fn superblock(&self) -> &TcbArc<MemSuper> {
         &self._inode_lease.superblock
     }
 
-    fn new(superblock: &Arc<MemSuper>, bytes: &[u8]) -> Result<Self, FsError> {
+    fn new(superblock: &TcbArc<MemSuper>, bytes: &[u8]) -> Result<Self, FsError> {
         Self::new_with_attrs(superblock, bytes, DEFAULT_PERMS, 0, 0)
     }
 
     fn new_with_attrs(
-        superblock: &Arc<MemSuper>,
+        superblock: &TcbArc<MemSuper>,
         bytes: &[u8],
         perms: u16,
         uid: u32,
@@ -2075,7 +2075,7 @@ impl MemFile {
 
     /// Mint a pathname-AF_UNIX-socket node (S_IFSOCK) with the given perms.
     fn new_socket(
-        superblock: &Arc<MemSuper>,
+        superblock: &TcbArc<MemSuper>,
         perms: u16,
         uid: u32,
         gid: u32,
@@ -2460,7 +2460,7 @@ pub fn new_anon_file() -> TcbArc<dyn FileOps> {
 /// limit: a page is charged to the memory cgroup of the task that first writes,
 /// maps or preallocates it, and a hole takes none.
 pub fn new_shmem_file() -> TcbArc<dyn FileOps> {
-    static SHM_MNT: OnceLock<Arc<MemSuper>> = OnceLock::new();
+    static SHM_MNT: OnceLock<TcbArc<MemSuper>> = OnceLock::new();
     let superblock = SHM_MNT.get_or_init(|| MemSuper::new(MemFsKind::Tmpfs, None, None));
     TcbArc::new(MemFile::new(superblock, &[]).expect("shm_mnt has no inode limit"))
 }
@@ -3685,7 +3685,7 @@ struct MemDir {
     /// directory from its parent so systemd's `rm_rf` root-guard doesn't
     /// mistake a `mkdir`-created temp dir for the filesystem root.
     ino: u64,
-    superblock: Arc<MemSuper>,
+    superblock: TcbArc<MemSuper>,
     _inode_lease: InodeLease,
     entries: IrqSafeSpinLock<DirMap>,
     /// This directory, for the [`Self::parent`] of its children.
@@ -3918,7 +3918,7 @@ impl MemDir {
         {
             return Err(FsError::Unsupported);
         }
-        if !Arc::ptr_eq(&self.superblock, &destination.superblock) {
+        if !TcbArc::ptr_eq(&self.superblock, &destination.superblock) {
             return Err(FsError::InvalidPath);
         }
         if core::ptr::eq(self, destination) && old_name == new_name {
@@ -4092,7 +4092,7 @@ impl DirOps for MemDir {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.superblock) as *const () as usize,
+            TcbArc::as_ptr(&self.superblock) as *const () as usize,
             0,
             self.ino,
         )
@@ -4359,7 +4359,7 @@ impl DirOps for MemDir {
             let lease = self.superblock.reserve_inode(uid, gid)?;
             let d = TcbArc::new_cyclic(|this| MemDir {
                 ino: alloc_ino(),
-                superblock: Arc::clone(&self.superblock),
+                superblock: TcbArc::clone(&self.superblock),
                 _inode_lease: lease,
                 entries: IrqSafeSpinLock::new(DirMap::new()),
                 this: TcbWeak::clone(this),
@@ -4597,7 +4597,7 @@ impl DirOps for MemDir {
                 .as_any()
                 .and_then(|value| value.downcast_ref::<MemDir>())
                 .ok_or(FsError::InvalidPath)?;
-            if !Arc::ptr_eq(&self.superblock, &destination.superblock) {
+            if !TcbArc::ptr_eq(&self.superblock, &destination.superblock) {
                 return Err(FsError::InvalidPath);
             }
             let _path_mutation = crate::begin_path_mutation(destination, &[new_name]);
@@ -4676,7 +4676,7 @@ impl DirOps for MemDir {
             // An anonymous inode belongs to no mount, so filing it here is an
             // adoption rather than a crossing — see `MemSuper::anonymous`.
             let source_sb = source.superblock();
-            if !source_sb.is_anonymous() && !Arc::ptr_eq(&self.superblock, source_sb) {
+            if !source_sb.is_anonymous() && !TcbArc::ptr_eq(&self.superblock, source_sb) {
                 return Err(FsError::CrossDevice);
             }
             let mut g = self.entries.lock();
@@ -4803,7 +4803,7 @@ impl DirOps for MemDir {
 pub struct MemFs {
     name: &'static str,
     root: TcbArc<MemDir>,
-    superblock: Arc<MemSuper>,
+    superblock: TcbArc<MemSuper>,
 }
 
 impl fmt::Debug for MemFs {
@@ -4864,7 +4864,7 @@ impl MemFs {
         let lease = superblock.reserve_inode(0, 0)?;
         let root = TcbArc::new_cyclic(|this| MemDir {
             ino: alloc_ino(),
-            superblock: Arc::clone(&superblock),
+            superblock: TcbArc::clone(&superblock),
             _inode_lease: lease,
             entries: IrqSafeSpinLock::new(DirMap::new()),
             this: TcbWeak::clone(this),

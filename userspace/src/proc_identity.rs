@@ -291,7 +291,7 @@ mod tests {
                     return Err("clone copied immutable bytes instead of sharing them");
                 }
             }
-            if !Arc::ptr_eq(
+            if !TcbArc::ptr_eq(
                 &inherited
                     .exe_file
                     .as_ref()

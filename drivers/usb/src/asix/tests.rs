@@ -16,7 +16,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_net::iface::{self, DeviceConfig, DeviceControl, HwAddr, LinkDuplex};

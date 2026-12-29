@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use narf_block::BlockDeviceSync;
 use narf_filesystem::{FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     file_data_extent, mount_through_boot_only_guard, mount_writable, mount_writable_devices,

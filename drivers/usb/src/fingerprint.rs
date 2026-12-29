@@ -702,7 +702,7 @@ pub fn __test_fp_node(
     dev: Arc<FingerprintDevice>,
     transport: Arc<dyn FpTransport>,
 ) -> TcbArc<dyn narf_filesystem::FileOps> {
-    Arc::new(FpFileNode { dev, transport })
+    TcbArc::new(FpFileNode { dev, transport })
 }
 
 // ── Controller transport seam ────────────────────────────────────────
@@ -1229,7 +1229,7 @@ fn transport_for(dev: &FingerprintDevice) -> Arc<dyn FpTransport> {
     if let Some(t) = FP_TEST_TRANSPORT.lock().as_ref() {
         return t.clone();
     }
-    TcbArc::new(XhciFpTransport(dev.controller))
+    Arc::new(XhciFpTransport(dev.controller))
 }
 
 /// Devfs provider lookup: `/dev/fp<N>` resolves to the bound

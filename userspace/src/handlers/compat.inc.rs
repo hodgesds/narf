@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc};
 
 // ── Per-task cwd state ────────────────────────────────────────────
 //
@@ -3701,7 +3701,7 @@ pub(crate) fn looked_up_object(
     let path = resolve_vfs_symlink_path(&found.path, found.path.follows(follow))?;
     let file: TcbArc<dyn narf_filesystem::FileOps> =
         if found.stat.mode.file_type == narf_filesystem::FileType::Dir {
-            alloc::sync::Arc::new(DirFdFile {
+            narf_lib::tcb_arena::TcbArc::new(DirFdFile {
                 dir: resolve_dir_absolute(&path)?,
             })
         } else {
@@ -4244,7 +4244,7 @@ struct DirFdFile {
 pub(crate) fn directory_file(
     dir: TcbArc<dyn narf_filesystem::DirOps>,
 ) -> TcbArc<dyn narf_filesystem::FileOps> {
-    alloc::sync::Arc::new(DirFdFile { dir })
+    narf_lib::tcb_arena::TcbArc::new(DirFdFile { dir })
 }
 
 impl narf_filesystem::FileOps for DirFdFile {
@@ -4622,7 +4622,7 @@ pub fn __test_open_dir_fd(task: u64, path: &str) -> Option<u32> {
     fd::install(
         task,
         crate::fd::FdEntry {
-            ops: alloc::sync::Arc::new(DirFdFile { dir: dirops }),
+            ops: narf_lib::tcb_arena::TcbArc::new(DirFdFile { dir: dirops }),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -5173,7 +5173,7 @@ fn do_execve_resolved(
         // still the one covering its path.
         let active = crate::mqueue::mount_reference(current_task_id(), ep, Some(mount.0))
             .map(|(_, active)| active);
-        let file = opened_executable(alloc::sync::Arc::clone(&ops), ep, Some(mount), active, run);
+        let file = opened_executable(narf_lib::tcb_arena::TcbArc::clone(&ops), ep, Some(mount), active, run);
         file.opened_to_run();
         // `bprm_execve`: `if (retval || bprm->is_check) goto out;`.
         if check {
@@ -5354,7 +5354,7 @@ fn do_execve_resolved(
                 return;
             }
             exec_src = ExecSource::File {
-                ops: alloc::sync::Arc::clone(&resolved_ops),
+                ops: narf_lib::tcb_arena::TcbArc::clone(&resolved_ops),
                 size: file_size,
             };
             exe_identity = Some(file);
@@ -8060,7 +8060,7 @@ pub fn mount_namespace_of(task: u64) -> Option<alloc::sync::Arc<narf_filesystem:
 pub fn namespace_fd_for_task(
     task: u64,
     flavour: crate::namespaces::NsFlavour,
-) -> Option<alloc::sync::Arc<crate::namespaces::NsFd>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<crate::namespaces::NsFd>> {
     use crate::namespaces::{HeldNs, NsFd, NsFlavour};
     // Exit marks the task before it gives up its namespaces, so the test
     // comes after the reference is taken.
@@ -8402,7 +8402,7 @@ pub fn proc_ns_idmap_open(
         return Err(narf_filesystem::FsError::PermissionDenied);
     }
     let ids = read_uidgid(task);
-    Ok(Arc::new(ProcNsIdMap {
+    Ok(TcbArc::new(ProcNsIdMap {
         target,
         opener_ns: crate::namespaces::current_user_ns(opener),
         opener_ids: read_uidgid(opener),
@@ -19769,23 +19769,26 @@ narf_kernel_test::kernel_test_in!(
 
 fn socket_from_file_ops(
     ops: TcbArc<dyn narf_filesystem::FileOps>,
-) -> Option<alloc::sync::Arc<crate::socket::SocketFile>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>> {
     if !ops
         .as_any()
         .is_some_and(|ops| ops.is::<crate::socket::SocketFile>())
     {
         return None;
     }
-    let raw = alloc::sync::Arc::into_raw(ops);
+    let raw = narf_lib::tcb_arena::TcbArc::as_ptr(&ops) as *const ();
+    core::mem::forget(ops);
     // SAFETY: `as_any().is::<SocketFile>()` above proves the erased allocation
-    // contains a `SocketFile`. `Arc::into_raw` transfers exactly one strong
+    // contains a `SocketFile`. Forgetting `ops` transfers exactly one strong
     // reference; casting away the now-validated trait metadata recovers the
     // original concrete data pointer, and `from_raw` takes ownership of that
     // same reference count.
-    Some(unsafe { alloc::sync::Arc::from_raw(raw as *const crate::socket::SocketFile) })
+    Some(unsafe {
+        narf_lib::tcb_arena::TcbArc::from_raw(raw as *const crate::socket::SocketFile)
+    })
 }
 
-fn current_socket(fd: u32) -> Option<alloc::sync::Arc<crate::socket::SocketFile>> {
+fn current_socket(fd: u32) -> Option<narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>> {
     let task = current_task_id();
     fd::with_table(task, |t| t.get(fd).map(|entry| entry.ops.clone()))
         .flatten()
@@ -19798,7 +19801,7 @@ fn current_socket(fd: u32) -> Option<alloc::sync::Arc<crate::socket::SocketFile>
 /// syscalls must distinguish those as `EBADF` and `ENOTSOCK` respectively.
 pub(crate) fn current_socket_result(
     fd: u32,
-) -> Result<alloc::sync::Arc<crate::socket::SocketFile>, i64> {
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>, i64> {
     let task = current_task_id();
     let file = fd::lookup(task, fd).ok_or(EBADF)?;
     socket_from_file_ops(file.ops).ok_or(ENOTSOCK)
@@ -19875,7 +19878,7 @@ const ARC_SHARDS: usize = 64;
 #[repr(align(64))]
 struct ArcShard<T> {
     map: narf_lib::sync::IrqSafeSpinLock<
-        Option<alloc::collections::BTreeMap<usize, alloc::sync::Weak<T>>>,
+        Option<alloc::collections::BTreeMap<usize, narf_lib::tcb_arena::TcbWeak<T>>>,
     >,
 }
 
@@ -19896,17 +19899,17 @@ fn arc_shard_idx(key: usize) -> usize {
     (key >> 4) & (ARC_SHARDS - 1)
 }
 
-fn arc_shard_register<T>(table: &ArcShardTable<T>, arc: &alloc::sync::Arc<T>) {
-    let key = alloc::sync::Arc::as_ptr(arc) as usize;
+fn arc_shard_register<T>(table: &ArcShardTable<T>, arc: &narf_lib::tcb_arena::TcbArc<T>) {
+    let key = narf_lib::tcb_arena::TcbArc::as_ptr(arc) as usize;
     let mut g = table[arc_shard_idx(key)].map.lock();
     g.get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(key, alloc::sync::Arc::downgrade(arc));
+        .insert(key, narf_lib::tcb_arena::TcbArc::downgrade(arc));
 }
 
 /// Resolve a pointer key back to its live `Arc<T>`, pruning a dead `Weak`
 /// entry (the last fd dropped, the allocation may be freed/reused) so the map
 /// can't grow unbounded and a reused address can't resolve to a stale object.
-fn arc_shard_get<T>(table: &ArcShardTable<T>, key: usize) -> Option<alloc::sync::Arc<T>> {
+fn arc_shard_get<T>(table: &ArcShardTable<T>, key: usize) -> Option<narf_lib::tcb_arena::TcbArc<T>> {
     let mut g = table[arc_shard_idx(key)].map.lock();
     let map = g.as_mut()?;
     match map.get(&key)?.upgrade() {
@@ -21102,7 +21105,7 @@ pub fn maybe_deliver_signal_for_input(byte: u8) -> bool {
 static TIMERFD_ARCS: ArcShardTable<crate::io_mux::TimerFd> =
     [const { ArcShard::new() }; ARC_SHARDS];
 
-fn timerfd_arc_register(arc: &alloc::sync::Arc<crate::io_mux::TimerFd>) {
+fn timerfd_arc_register(arc: &narf_lib::tcb_arena::TcbArc<crate::io_mux::TimerFd>) {
     arc_shard_register(&TIMERFD_ARCS, arc);
 }
 
@@ -21122,11 +21125,11 @@ fn timerfd_arc_register(arc: &alloc::sync::Arc<crate::io_mux::TimerFd>) {
 pub(crate) fn timerfd_arc_from_fd_checked(
     task: u64,
     fd: u32,
-) -> Result<alloc::sync::Arc<crate::io_mux::TimerFd>, i64> {
+) -> Result<narf_lib::tcb_arena::TcbArc<crate::io_mux::TimerFd>, i64> {
     let arc_ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone()))
         .flatten()
         .ok_or(EBADF)?;
-    let raw = alloc::sync::Arc::as_ptr(&arc_ops) as *const () as usize;
+    let raw = narf_lib::tcb_arena::TcbArc::as_ptr(&arc_ops) as *const () as usize;
     arc_shard_get(&TIMERFD_ARCS, raw).ok_or(EINVAL)
 }
 
@@ -21137,16 +21140,16 @@ pub(crate) fn timerfd_arc_from_fd_checked(
 static SIGNALFD_ARCS: ArcShardTable<crate::linux_compat::SignalFdFile> =
     [const { ArcShard::new() }; ARC_SHARDS];
 
-fn signalfd_arc_register(arc: &alloc::sync::Arc<crate::linux_compat::SignalFdFile>) {
+fn signalfd_arc_register(arc: &narf_lib::tcb_arena::TcbArc<crate::linux_compat::SignalFdFile>) {
     arc_shard_register(&SIGNALFD_ARCS, arc);
 }
 
 pub(crate) fn signalfd_arc_from_fd(
     task: u64,
     fd: u32,
-) -> Option<alloc::sync::Arc<crate::linux_compat::SignalFdFile>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<crate::linux_compat::SignalFdFile>> {
     let arc_ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone())).flatten()?;
-    let raw = alloc::sync::Arc::as_ptr(&arc_ops) as *const () as usize;
+    let raw = narf_lib::tcb_arena::TcbArc::as_ptr(&arc_ops) as *const () as usize;
     arc_shard_get(&SIGNALFD_ARCS, raw)
 }
 
@@ -22547,7 +22550,6 @@ mod aio {
         MMAP_CURSOR,
     };
     use alloc::collections::{BTreeMap, VecDeque};
-    use alloc::sync::Arc;
     use alloc::vec::Vec;
     use narf_filesystem::FileOps;
     use narf_lib::sync::IrqSafeSpinLock;
@@ -23038,7 +23040,7 @@ mod aio {
     /// `eventfd_ctx_fdget(aio_resfd)`: only an eventfd can be told of a
     /// completion. -EBADF for a descriptor that is not open, -EINVAL for one
     /// that is anything else.
-    fn completion_eventfd(tid: u64, fd_no: u32) -> Result<TcbArc<dyn FileOps>, i64> {
+    fn completion_eventfd(tid: u64, fd_no: u32) -> Result<narf_lib::tcb_arena::TcbArc<dyn FileOps>, i64> {
         let file = super::copy_fd_endpoint(tid, fd_no).ok_or(EBADF)?;
         let is_eventfd = file
             .ops

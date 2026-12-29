@@ -723,7 +723,7 @@ impl FileOps for Node {
             self.gate.check_admin()?;
         }
         let dump = snapshot(self.index).ok_or(FsError::WouldBlock)?;
-        Ok(Some(Arc::new(File {
+        Ok(Some(TcbArc::new(File {
             dump,
             gate: self.gate,
             writable: write,
@@ -788,7 +788,7 @@ pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     if name != alloc::format!("devcoredump{index}") || !visible(index) {
         return None;
     }
-    Some(Arc::new(Node {
+    Some(TcbArc::new(Node {
         index,
         gate: Gate::PHYSICAL,
     }))

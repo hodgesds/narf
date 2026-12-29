@@ -674,13 +674,13 @@ impl core::fmt::Debug for PipeWrite {
 /// Allocate a new pipe pair. Both halves share a single
 /// `Arc<PipeShared>`; dropping either flips the corresponding
 /// `*_closed` flag for the peer to observe.
-pub fn pipe_pair() -> (Arc<PipeRead>, Arc<PipeWrite>) {
+pub fn pipe_pair() -> (TcbArc<PipeRead>, TcbArc<PipeWrite>) {
     pipe_pair_flags(false)
 }
 
 /// Allocate a pipe pair whose write end is in packet mode when `packetized`
 /// (`pipe2(O_DIRECT)`).
-pub fn pipe_pair_flags(packetized: bool) -> (Arc<PipeRead>, Arc<PipeWrite>) {
+pub fn pipe_pair_flags(packetized: bool) -> (TcbArc<PipeRead>, TcbArc<PipeWrite>) {
     let shared = Arc::new(PipeShared {
         id: narf_filesystem::inode_id::PseudoFs::Pipe.new_inode(),
         queue: queue::Queue::new(PipeBufs::new()),
@@ -693,10 +693,10 @@ pub fn pipe_pair_flags(packetized: bool) -> (Arc<PipeRead>, Arc<PipeWrite>) {
         poll_usage: AtomicBool::new(false),
     });
     (
-        Arc::new(PipeRead {
+        TcbArc::new(PipeRead {
             shared: shared.clone(),
         }),
-        Arc::new(PipeWrite {
+        TcbArc::new(PipeWrite {
             shared,
             packetized: AtomicBool::new(packetized),
         }),
@@ -942,7 +942,7 @@ impl PipeRead {
 impl Drop for PipeRead {
     fn drop(&mut self) {
         // The fd-table holds an `TcbArc<dyn FileOps>` per slot, so this
-        // Drop only fires when the *last* `Arc<PipeRead>` (across
+        // Drop only fires when the *last* `TcbArc<PipeRead>` (across
         // every dup'd fd in every task) goes away — at that point
         // there are no readers left and the writer should observe
         // EOF on its side.

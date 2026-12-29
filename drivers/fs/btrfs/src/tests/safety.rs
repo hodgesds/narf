@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::{FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     mount_recording, mount_writable, poll_once, read_all, read_super_at, recording,

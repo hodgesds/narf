@@ -101,8 +101,8 @@ impl Opened {
     /// `None` for what is no file and no directory.
     fn new(name: &FileName) -> Option<Self> {
         let ops = match name.held.as_ref()? {
-            HeldInode::File(file) => Arc::clone(file),
-            HeldInode::Dir(dir) => handlers::directory_file(Arc::clone(dir)),
+            HeldInode::File(file) => TcbArc::clone(file),
+            HeldInode::Dir(dir) => handlers::directory_file(TcbArc::clone(dir)),
         };
         let place = crate::fd::open_without_descriptor(&ops, None, crate::fd::O_PATH);
         names::bind_name(&place, name.clone(), name.superblock());

@@ -2274,7 +2274,7 @@ fn smoke_fileops_ioctl_default_returns_unsupported() -> TestResult {
             }
         }
     }
-    let f: TcbArc<dyn FileOps> = alloc::sync::Arc::new(PlainFile);
+    let f: TcbArc<dyn FileOps> = TcbArc::new(PlainFile);
     match f.ioctl(DRM_IOCTL_VERSION, 0) {
         Err(FsError::Unsupported) => TestResult::Pass,
         _ => TestResult::Fail("default FileOps::ioctl should return Unsupported"),

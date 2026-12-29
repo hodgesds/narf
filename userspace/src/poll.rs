@@ -23,8 +23,8 @@
 //! `sys_poll` is called from `handlers.rs`; `do_poll` is the shared
 //! body re-used by `sys_select` / `sys_pselect6`.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FileOps;
 

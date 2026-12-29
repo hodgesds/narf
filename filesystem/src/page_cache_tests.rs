@@ -12,6 +12,7 @@
 extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::page_cache::{
     default_capacity_pages, set_default_capacity_pages, set_free_pages_hook,
@@ -203,7 +204,7 @@ kernel_test_in!(
 /// Reclaim may evict it only after the last PTE releases that hold.
 fn smoke_page_cache_mapped_folio_is_pinned_until_unmap() -> TestResult {
     reset_globals();
-    let cache = alloc::sync::Arc::new(PageCache::with_capacity(0));
+    let cache = TcbArc::new(PageCache::with_capacity(0));
     let mapping = FileMapping::new(cache.clone(), 7, 42);
     cache.__insert_folio_for_test(
         PageKey {
@@ -238,7 +239,7 @@ kernel_test_in!(
 /// stay; the mapped one becomes droppable once unmapped.
 fn smoke_page_cache_drop_clean_range_spares_dirty_mapped_and_held() -> TestResult {
     reset_globals();
-    let cache = alloc::sync::Arc::new(PageCache::with_capacity(0));
+    let cache = TcbArc::new(PageCache::with_capacity(0));
     let mapping = FileMapping::new(cache.clone(), 7, 42);
     for page in 0..5 {
         cache.__insert_folio_for_test(
@@ -593,7 +594,6 @@ kernel_test_in!(
 mod fill_protocol {
     use super::*;
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -799,7 +799,7 @@ mod fill_protocol {
     /// Reclaim never touches a fill ticket (it owns no frame yet) and the
     /// later publication accounts the folio exactly once.
     fn smoke_page_cache_reclaim_skips_fill_tickets() -> TestResult {
-        let cache = Arc::new(PageCache::with_capacity(0));
+        let cache = TcbArc::new(PageCache::with_capacity(0));
         let gate = AtomicBool::new(false);
         let runs = AtomicUsize::new(0);
         let mut fill = gated_fill(&cache, 7, &gate, &runs, 0x77, false);

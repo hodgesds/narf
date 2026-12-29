@@ -263,7 +263,7 @@ pub use uevent::{
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
@@ -1959,7 +1959,7 @@ pub fn entries_from_ordinal(ordinal: usize, entries: Vec<(String, FileType)>) ->
 /// another read of the same open.
 #[derive(Clone)]
 pub struct DirStream {
-    state: Arc<IrqSafeSpinLock<Option<Arc<dyn core::any::Any + Send + Sync>>>>,
+    state: TcbArc<IrqSafeSpinLock<Option<TcbArc<dyn core::any::Any + Send + Sync>>>>,
 }
 
 impl Default for DirStream {
@@ -1979,19 +1979,19 @@ impl fmt::Debug for DirStream {
 impl DirStream {
     pub fn new() -> Self {
         Self {
-            state: Arc::new(IrqSafeSpinLock::new(None)),
+            state: TcbArc::new(IrqSafeSpinLock::new(None)),
         }
     }
 
     /// The state the directory stored, if it is a `T`.
-    pub fn get<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+    pub fn get<T: core::any::Any + Send + Sync>(&self) -> Option<TcbArc<T>> {
         let state = self.state.lock().clone()?;
         state.downcast::<T>().ok()
     }
 
     /// Replace the stored state (`None` empties it).
-    pub fn set<T: core::any::Any + Send + Sync>(&self, state: Option<Arc<T>>) {
-        let state = state.map(|state| state as Arc<dyn core::any::Any + Send + Sync>);
+    pub fn set<T: core::any::Any + Send + Sync>(&self, state: Option<TcbArc<T>>) {
+        let state = state.map(|state| state as TcbArc<dyn core::any::Any + Send + Sync>);
         *self.state.lock() = state;
     }
 }
@@ -8511,7 +8511,7 @@ pub struct Mount {
     /// `path_mount` derives from the caller's `MS_*`. An atomic because
     /// `mount -o remount` changes them in place on a live mount. Shared with the
     /// [`MountView`]s, which still have them when the mount is gone.
-    flags: Arc<core::sync::atomic::AtomicU64>,
+    flags: TcbArc<core::sync::atomic::AtomicU64>,
     /// Peer group, master and `MNT_UNBINDABLE` — Linux's `mnt_group_id`,
     /// `mnt_share`, `mnt_master` and `mnt_slave` (see [`propagation`]).
     /// Changed under the table's lock, through `&mut`.
@@ -8873,7 +8873,7 @@ impl Mount {
             handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
                 .expect("creator-gated mint (#1538)"),
             id: alloc_mount_id(),
-            flags: Arc::new(core::sync::atomic::AtomicU64::new(
+            flags: TcbArc::new(core::sync::atomic::AtomicU64::new(
                 self.flags() & !mnt_flags::PIVOTED,
             )),
             propagation: self.propagation.clone(),
@@ -9297,7 +9297,7 @@ pub struct MountView {
     fs: TcbWeak<dyn FsInstance>,
     superblock: TcbWeak<super_active::SuperActive>,
     /// The `MNT_*` flags of the mount, which a remount changes here as well.
-    flags: Arc<core::sync::atomic::AtomicU64>,
+    flags: TcbArc<core::sync::atomic::AtomicU64>,
     /// The length of the mountpoint's path.
     at: usize,
 }
@@ -9322,7 +9322,7 @@ impl MountView {
             root: mount.root.upgrade()?,
             fs: TcbWeak::clone(&mount.fs),
             superblock: TcbWeak::clone(&mount.active),
-            flags: Arc::clone(&mount.flags),
+            flags: TcbArc::clone(&mount.flags),
             at: mount.path.len(),
         })
     }
@@ -9379,7 +9379,7 @@ impl MountView {
         WeakMountView {
             root: TcbArc::downgrade(&self.root),
             superblock: TcbWeak::clone(&self.superblock),
-            flags: Arc::downgrade(&self.flags),
+            flags: TcbArc::downgrade(&self.flags),
             at: self.at,
         }
     }
@@ -9391,7 +9391,7 @@ pub struct WeakMountView {
     root: TcbWeak<Dentry>,
     superblock: TcbWeak<super_active::SuperActive>,
     /// The mount has it, and whoever has a view of it.
-    flags: Weak<core::sync::atomic::AtomicU64>,
+    flags: TcbWeak<core::sync::atomic::AtomicU64>,
     at: usize,
 }
 
@@ -9435,7 +9435,7 @@ struct MountLookup {
     id: u64,
     devname: Option<Arc<str>>,
     active: TcbWeak<super_active::SuperActive>,
-    flags: Arc<core::sync::atomic::AtomicU64>,
+    flags: TcbArc<core::sync::atomic::AtomicU64>,
 }
 
 struct MountLookupTable {
@@ -9463,7 +9463,7 @@ impl MountLookupTable {
                     id: mount.id,
                     devname: mount.devname.clone(),
                     active: TcbArc::downgrade(&mount.active),
-                    flags: Arc::clone(&mount.flags),
+                    flags: TcbArc::clone(&mount.flags),
                 })
                 .collect(),
         }
@@ -10180,7 +10180,7 @@ impl MountNamespace {
                 // In another user namespace they are locked, and so is each
                 // mount to the one it is on (`lock_mnt_tree`). The first one
                 // too: on Linux it is on the rootfs, which this table has not.
-                flags: Arc::new(core::sync::atomic::AtomicU64::new(if same_user_ns {
+                flags: TcbArc::new(core::sync::atomic::AtomicU64::new(if same_user_ns {
                     m.flags()
                 } else {
                     mnt_flags::locked(m.flags(), true)
@@ -11815,7 +11815,7 @@ impl VfsRegistry {
         let rel = String::from(&path[source_mount.rel_start..]);
         let lower = build_bind_fs(&source_mount.fs, source_mount.root, &rel)?.root();
         // `upper.root()` (a `MemDir` Arc) owns the tmpfs tree AND its superblock
-        // (`MemDir.superblock: Arc<MemSuper>`), so the `upper` FsInstance wrapper
+        // (`MemDir.superblock: TcbArc<MemSuper>`), so the `upper` FsInstance wrapper
         // may drop here without losing the tree or its quota accounting.
         let overlay = OverlayFs::new(name, upper.root(), alloc::vec![lower]);
         self.mount_arc(authority, path, TcbArc::new(overlay))
@@ -12100,7 +12100,7 @@ impl VfsRegistry {
                 handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
                     .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
-                flags: Arc::new(core::sync::atomic::AtomicU64::new(
+                flags: TcbArc::new(core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root)
                         .map_or(0, |mount| mount.flags() & !mnt_flags::PIVOTED),
                 )),

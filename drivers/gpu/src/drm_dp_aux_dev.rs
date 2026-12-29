@@ -118,7 +118,7 @@ impl AuxDev {
 }
 
 struct Published {
-    dev: Arc<AuxDev>,
+    dev: TcbArc<AuxDev>,
     /// The device directory, the class directory it sits in and the
     /// directory that holds that.
     dir: TcbArc<Kobject>,
@@ -185,7 +185,7 @@ pub fn register_devnode(aux: &Arc<DpAux>, parent: Option<&str>) -> Option<u32> {
             return Some(p.dev.index);
         }
         let index = (0..DRM_AUX_MINORS).find(|i| !published.iter().any(|p| p.dev.index == *i))?;
-        let dev = Arc::new(AuxDev {
+        let dev = TcbArc::new(AuxDev {
             index,
             aux: aux.clone(),
             live: AtomicBool::new(true),
@@ -268,7 +268,7 @@ pub fn unregister_devnode(aux: &Arc<DpAux>) {
 }
 
 /// The device of channel `aux`, while registered.
-pub fn devnode_of(aux: &Arc<DpAux>) -> Option<Arc<AuxDev>> {
+pub fn devnode_of(aux: &Arc<DpAux>) -> Option<TcbArc<AuxDev>> {
     PUBLISHED
         .lock()
         .iter()
@@ -277,7 +277,7 @@ pub fn devnode_of(aux: &Arc<DpAux>) -> Option<Arc<AuxDev>> {
 }
 
 /// The device of minor `index` (`drm_dp_aux_dev_get_by_minor`).
-pub fn get_by_minor(index: u32) -> Option<Arc<AuxDev>> {
+pub fn get_by_minor(index: u32) -> Option<TcbArc<AuxDev>> {
     PUBLISHED
         .lock()
         .iter()

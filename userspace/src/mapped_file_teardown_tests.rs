@@ -50,8 +50,8 @@ struct SlowFile {
 }
 
 impl SlowFile {
-    fn new(anchor: usize, size: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(anchor: usize, size: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             anchor,
             size,
             device_ready: AtomicBool::new(false),
@@ -151,7 +151,7 @@ fn map_page(space: u64, ops: &TcbArc<dyn FileOps>, offset: u64) -> Option<PhysAd
         0x4000_0000 + offset,
         4096,
         offset,
-        Arc::clone(ops),
+        TcbArc::clone(ops),
         None,
         Some(FileWriteback {
             offset,

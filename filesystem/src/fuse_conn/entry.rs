@@ -8,12 +8,11 @@
 //! ([`crate::DirOps::rcu_walkable`]).
 
 use crate::tcb_map::{ArenaString, TcbMap};
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_arena::TcbVec;
 
 use super::{FuseConnection, FuseInode};
@@ -235,8 +234,8 @@ impl FuseInode {
     }
 }
 
-type SharedCache = Arc<IrqSafeSpinLock<EntryCache>>;
-static REGISTRY: IrqSafeSpinLock<TcbVec<Weak<IrqSafeSpinLock<EntryCache>>>> =
+type SharedCache = TcbArc<IrqSafeSpinLock<EntryCache>>;
+static REGISTRY: IrqSafeSpinLock<TcbVec<TcbWeak<IrqSafeSpinLock<EntryCache>>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -244,7 +243,7 @@ pub(super) fn register(cache: &SharedCache) {
     {
         let mut registry = REGISTRY.lock();
         registry.retain(|weak| weak.strong_count() > 0);
-        registry.push(Arc::downgrade(cache));
+        registry.push(TcbArc::downgrade(cache));
     }
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
@@ -259,7 +258,7 @@ fn shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     let registry = REGISTRY.lock();
     registry
         .iter()
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
         .map(|cache| cache.lock().bytes / 4096)
         .sum()
 }
@@ -268,7 +267,7 @@ fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     let mut freed_bytes = 0usize;
     let want = nr.saturating_mul(4096);
     while freed_bytes < want {
-        let caches: Vec<SharedCache> = REGISTRY.lock().iter().filter_map(Weak::upgrade).collect();
+        let caches: Vec<SharedCache> = REGISTRY.lock().iter().filter_map(TcbWeak::upgrade).collect();
         let mut progressed = false;
         for cache in caches {
             if freed_bytes >= want {

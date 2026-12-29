@@ -2316,7 +2316,7 @@ pub fn pty_vhangup(id: u32) {
 /// `TIOCGPTPEER` (`ptm_open_peer`): open a fresh slave of the master whose
 /// pty id is `id`. Returns `None` if the master is gone, or `Some(Err(()))`
 /// if the slave is still locked (or exclusive).
-pub fn pts_open_peer(id: u32) -> Option<Result<Arc<PtySlave>, ()>> {
+pub fn pts_open_peer(id: u32) -> Option<Result<TcbArc<PtySlave>, ()>> {
     let pty = pty_by_id(id)?;
     if pty.locked.load(Ordering::Acquire) {
         return Some(Err(()));
@@ -2326,7 +2326,7 @@ pub fn pts_open_peer(id: u32) -> Option<Result<Arc<PtySlave>, ()>> {
     if pty.exclusive.load(Ordering::Acquire) && !caller_capable(CAP_SYS_ADMIN) {
         return Some(Err(()));
     }
-    Some(Ok(Arc::new(PtySlave::new(pty))))
+    Some(Ok(TcbArc::new(PtySlave::new(pty))))
 }
 
 /// The pts index of pty `id` if `dir` is the root of the devpts instance it

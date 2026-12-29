@@ -33,7 +33,6 @@
 //! bounded at 5 s) sleeps within the call. [`dispatch_sync`] is the
 //! kernel-caller form, with no descriptor operations.
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -658,7 +657,7 @@ fn signal_file(file: TcbArc<dyn FileOps>) {
 
 pub(crate) async fn signal_eventfd(fence: TcbArc<dyn so::DmaFence>, file: TcbArc<dyn FileOps>) {
     while !fence.is_signalled() {
-        if Arc::strong_count(&file) == 1 {
+        if TcbArc::strong_count(&file) == 1 {
             return;
         }
         let until = narf_time::monotonic_ns().saturating_add(1_000_000);

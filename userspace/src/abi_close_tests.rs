@@ -76,7 +76,7 @@ impl Files {
         status_flags: u32,
         answer: Result<(), FsError>,
     ) -> Result<u64, &'static str> {
-        let ops = Arc::new(Told {
+        let ops = narf_lib::tcb_arena::TcbArc::new(Told {
             log: self.log.clone(),
             answer,
         });

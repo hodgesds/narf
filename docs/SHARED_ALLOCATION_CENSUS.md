@@ -362,9 +362,12 @@ waker with the list locked.
   arena volumes and arena inode nodes (ext2/FUSE) alike, the
   plain-`Weak` variant deleted — and `WbInode` itself is
   `TcbArc` on the superblock dirty lists. Interior shared
-  objects a node retains (superblock/volume, page cache,
-  mmap anchors) keep their own censused ownership; the node
-  payload and header are arena.
+  objects a node retains moved with it: the FUSE connection
+  (with its handles, backing files, entry cache and reply
+  slots), the page cache and its folios, the memfs
+  superblock, and the `DirStream` state a directory open
+  keeps (`TcbArc<dyn Any>`, recovered with
+  `TcbArc::downcast`).
 ## Timers and waits
 
 A task that sleeps, waits or defers a free enters something into a structure

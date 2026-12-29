@@ -324,7 +324,7 @@ static PROGRAM_BUCKETS: [Bucket<Program>; PROGRAM_BUCKET_COUNT] =
 /// A published event.
 struct Entry {
     trace: Arc<TraceEvent>,
-    file: Weak<PerfEventFile>,
+    file: TcbWeak<PerfEventFile>,
     /// Where hits find it, and what each place has counted ([`Node::hits`]). A
     /// task is credited with its part when it leaves the event ([`untrack`]).
     places: Vec<(Scope, Arc<AtomicU64>)>,
@@ -405,7 +405,7 @@ fn quiesce() {
 }
 
 /// Have hits find `file` where its context is.
-pub(super) fn publish(file: &Arc<PerfEventFile>) {
+pub(super) fn publish(file: &TcbArc<PerfEventFile>) {
     let target = file.target_task();
     let scope = if file.is_cgroup_event() || target == u64::MAX {
         Scope::Cpu(file.target_cpu() as usize)
@@ -416,18 +416,18 @@ pub(super) fn publish(file: &Arc<PerfEventFile>) {
 }
 
 /// `task` has the event `file` in its context from now on.
-pub(super) fn track(task: u64, file: &Arc<PerfEventFile>) {
+pub(super) fn track(task: u64, file: &TcbArc<PerfEventFile>) {
     add(file, Scope::Task(task));
 }
 
-fn add(file: &Arc<PerfEventFile>, scope: Scope) {
+fn add(file: &TcbArc<PerfEventFile>, scope: Scope) {
     let Some(trace) = &file.trace else {
         return;
     };
     let mut events = EVENTS.lock();
     let entry = events.entry(file.id).or_insert_with(|| Entry {
         trace: Arc::clone(trace),
-        file: Arc::downgrade(file),
+        file: TcbArc::downgrade(file),
         places: Vec::new(),
     });
     if entry.place(scope).is_some() {
@@ -1601,10 +1601,10 @@ fn drain_cpus(cpus: core::ops::Range<usize>) {
 }
 
 /// The events of the samples at hand, `None` for one that is gone.
-struct Files(BTreeMap<u64, Option<Arc<PerfEventFile>>>);
+struct Files(BTreeMap<u64, Option<TcbArc<PerfEventFile>>>);
 
 impl Files {
-    fn find(&mut self, id: u64) -> Option<Arc<PerfEventFile>> {
+    fn find(&mut self, id: u64) -> Option<TcbArc<PerfEventFile>> {
         self.0
             .entry(id)
             .or_insert_with(|| {

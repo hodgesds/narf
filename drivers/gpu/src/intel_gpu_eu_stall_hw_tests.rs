@@ -20,6 +20,7 @@ use core::{
 };
 use narf_filesystem::{FileOps, FsError, FsFuture, IoctlContext, ReadOptions};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 fn lnl_gt(did: u16) -> (EuStallWindow, Arena, GuCGt<EuStallWindow, Arena>, u32) {
     let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);

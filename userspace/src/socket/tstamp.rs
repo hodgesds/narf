@@ -22,10 +22,10 @@ use narf_net::sock_tstamp::{
 /// Arena-backed `ErrQueue` handle for a socket: the timestamping state
 /// holds a `TcbWeak` to this, and this holds the socket weakly, so
 /// neither side keeps the other alive.
-pub(crate) struct SocketErrSink(Weak<SocketFile>);
+pub(crate) struct SocketErrSink(TcbWeak<SocketFile>);
 
 impl SocketErrSink {
-    pub(crate) fn new(socket: Weak<SocketFile>) -> Self {
+    pub(crate) fn new(socket: TcbWeak<SocketFile>) -> Self {
         Self(socket)
     }
 }

@@ -993,6 +993,7 @@ impl<T: ?Sized> Drop for TcbBox<T> {
 /// The weak count while `TcbArc::is_unique` looks at the strong one.
 const WEAK_LOCKED: usize = usize::MAX;
 
+#[repr(C)]
 struct TcbArcInner<T: ?Sized> {
     strong: AtomicUsize,
     weak: AtomicUsize,
@@ -1013,11 +1014,14 @@ struct TcbArcInner<T: ?Sized> {
 /// registry payloads no longer need a caller-keyed `Arc`.
 pub struct TcbArc<T: ?Sized> {
     ptr: NonNull<TcbArcInner<T>>,
-    _marker: PhantomData<T>,
+    // `PhantomData<NonNull<T>>`, not `PhantomData<T>`: like
+    // `Arc`, a `TcbArc<dyn Trait>` stays `Unpin` (futures hold
+    // registry payloads across polls).
+    _marker: PhantomData<NonNull<T>>,
 }
 pub struct TcbWeak<T: ?Sized> {
     ptr: NonNull<TcbArcInner<T>>,
-    _marker: PhantomData<T>,
+    _marker: PhantomData<NonNull<T>>,
 }
 // SAFETY: like Arc, the payload is shared immutably across
 // threads and dropped on whichever thread releases the last
@@ -1496,6 +1500,26 @@ impl<T: ?Sized> Drop for TcbArc<T> {
             unsafe { core::ptr::drop_in_place(core::ptr::addr_of_mut!((*self.ptr.as_ptr()).data)) };
             drop_weak(self.ptr);
         }
+    }
+}
+impl TcbArc<dyn core::any::Any + Send + Sync> {
+    /// `Arc::downcast`: recover the concrete payload type.
+    pub fn downcast<T: core::any::Any + Send + Sync>(self) -> Result<TcbArc<T>, Self> {
+        if (*self).type_id() != core::any::TypeId::of::<T>() {
+            return Err(self);
+        }
+        // SAFETY: TypeId match proves the payload is `T`. The
+        // inner block is repr(C), so the header sits at the
+        // `data` offset of `TcbArcInner<T>` before the payload;
+        // the strong count transfers unchanged.
+        let data = TcbArc::as_ptr(&self) as *const u8;
+        let offset = core::mem::offset_of!(TcbArcInner<T>, data);
+        let ptr = unsafe { data.sub(offset).cast::<TcbArcInner<T>>().cast_mut() };
+        core::mem::forget(self);
+        Ok(TcbArc {
+            ptr: unsafe { NonNull::new_unchecked(ptr) },
+            _marker: PhantomData,
+        })
     }
 }
 fn drop_weak<T: ?Sized>(ptr: NonNull<TcbArcInner<T>>) {

@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::procfs::kallsyms::{kallsyms_show_value, CAP_SYSLOG};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::loader::Module;
 
@@ -111,7 +112,7 @@ impl narf_filesystem::procfs::ProcFile for ProcModulesFile {
         // ? NULL : (void *)8ul`. This runs in the opener's context, so
         // `caller_capable` is the opener's credential.
         let show_value = kallsyms_show_value(|| narf_filesystem::caller_capable(CAP_SYSLOG));
-        Ok(Some(Arc::new(ProcModulesOpenFile {
+        Ok(Some(TcbArc::new(ProcModulesOpenFile {
             ino,
             snapshot: self.snapshot,
             show_value,

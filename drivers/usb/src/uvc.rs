@@ -53,7 +53,6 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::TcbArc;
 
 // ── Class triple ───────────────────────────────────────────────────
 

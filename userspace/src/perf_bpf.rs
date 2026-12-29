@@ -196,7 +196,7 @@ pub(crate) fn install() {
 struct EventRef(core::ptr::NonNull<PerfEventFile>);
 
 // SAFETY: the event behind the pointer is shared between CPUs like any
-// `Arc<PerfEventFile>`, and is used only as `EventRef::get` allows.
+// `TcbArc<PerfEventFile>`, and is used only as `EventRef::get` allows.
 unsafe impl Send for EventRef {}
 // SAFETY: as above.
 unsafe impl Sync for EventRef {}

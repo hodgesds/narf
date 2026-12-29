@@ -17,7 +17,7 @@ use super::*;
 /// Every datagram socket of a family bound to a port, per `(net_ns_id, port)`,
 /// newest first. Newest-first is the order `udp_lib_get_port` leaves the hash
 /// chain in (`hlist_add_head_rcu`), and it decides score ties.
-pub(super) type DgramMap = BTreeMap<(u64, u16), Vec<Arc<SocketFile>>>;
+pub(super) type DgramMap = BTreeMap<(u64, u16), Vec<TcbArc<SocketFile>>>;
 
 type DgramTable = IrqSafeSpinLock<Option<DgramMap>>;
 
@@ -75,7 +75,7 @@ fn best_of<A: Copy + PartialEq + Default>(
     table: &DgramTable,
     packet: &Arrival<A>,
     view: fn(&SocketFile) -> Option<BindView<A>>,
-) -> Option<(u32, Vec<Arc<SocketFile>>)> {
+) -> Option<(u32, Vec<TcbArc<SocketFile>>)> {
     let table = table.lock();
     let sockets = table.as_ref()?.get(&(packet.ns, packet.to.1))?;
     let scored: Vec<_> = sockets
@@ -99,7 +99,7 @@ fn best_of<A: Copy + PartialEq + Default>(
 
 /// `reuseport_select_sock`: the socket of `group` for a flow from `src` and
 /// `sport`, the same for all of its datagrams.
-fn pick(mut group: Vec<Arc<SocketFile>>, src: u32, sport: u16) -> Option<Arc<SocketFile>> {
+fn pick(mut group: Vec<TcbArc<SocketFile>>, src: u32, sport: u16) -> Option<TcbArc<SocketFile>> {
     if group.is_empty() {
         return None;
     }
@@ -113,7 +113,7 @@ fn copies_of<A: Copy + PartialEq + Default>(
     table: &DgramTable,
     packet: &Arrival<A>,
     view: fn(&SocketFile) -> Option<BindView<A>>,
-    found: &mut Vec<Arc<SocketFile>>,
+    found: &mut Vec<TcbArc<SocketFile>>,
 ) {
     let table = table.lock();
     let sockets = table
@@ -127,7 +127,7 @@ fn copies_of<A: Copy + PartialEq + Default>(
 }
 
 /// `__udp4_lib_lookup`: the socket that an IPv4 datagram is for.
-pub(super) fn lookup4(packet: &Arrival<u32>) -> Option<Arc<SocketFile>> {
+pub(super) fn lookup4(packet: &Arrival<u32>) -> Option<TcbArc<SocketFile>> {
     let inet = best_of(&INET_DGRAM_BOUND, packet, inet_dgram::view_of);
     let inet6 = best_of(&INET6_DGRAM_BOUND, packet, inet6_dgram::view4_of);
     let (_, group) = [inet, inet6]
@@ -139,7 +139,7 @@ pub(super) fn lookup4(packet: &Arrival<u32>) -> Option<Arc<SocketFile>> {
 
 /// The sockets that get a copy of an IPv4 datagram to a group or a broadcast
 /// address (`__udp4_lib_mcast_deliver`, `ip_mc_sf_allow`).
-pub(super) fn copies4(packet: &Arrival<u32>) -> Vec<Arc<SocketFile>> {
+pub(super) fn copies4(packet: &Arrival<u32>) -> Vec<TcbArc<SocketFile>> {
     let mut found = Vec::new();
     copies_of(&INET_DGRAM_BOUND, packet, inet_dgram::view_of, &mut found);
     copies_of(
@@ -153,7 +153,7 @@ pub(super) fn copies4(packet: &Arrival<u32>) -> Vec<Arc<SocketFile>> {
 }
 
 /// `__udp6_lib_lookup`: the socket that an IPv6 datagram is for.
-pub(super) fn lookup6(packet: &Arrival<[u8; 16]>) -> Option<Arc<SocketFile>> {
+pub(super) fn lookup6(packet: &Arrival<[u8; 16]>) -> Option<TcbArc<SocketFile>> {
     let (_, group) = best_of(&INET6_DGRAM_BOUND, packet, inet6_dgram::view_of)?;
     let src = packet.from.0.chunks_exact(4).fold(0u32, |hash, word| {
         hash.rotate_left(5) ^ u32::from_be_bytes([word[0], word[1], word[2], word[3]])
@@ -163,7 +163,7 @@ pub(super) fn lookup6(packet: &Arrival<[u8; 16]>) -> Option<Arc<SocketFile>> {
 
 /// The sockets that get a copy of an IPv6 datagram to a group
 /// (`__udp6_lib_mcast_deliver`, `inet6_mc_check`).
-pub(super) fn copies6(packet: &Arrival<[u8; 16]>) -> Vec<Arc<SocketFile>> {
+pub(super) fn copies6(packet: &Arrival<[u8; 16]>) -> Vec<TcbArc<SocketFile>> {
     let mut found = Vec::new();
     copies_of(&INET6_DGRAM_BOUND, packet, inet6_dgram::view_of, &mut found);
     found.retain(|socket| sockopt::inet6_mc_check(socket, &packet.to.0));

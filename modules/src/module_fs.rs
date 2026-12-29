@@ -92,7 +92,6 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
@@ -850,7 +849,7 @@ struct ModuleFsNode {
     /// Root wrappers share the instance's one root reference and
     /// must not release it; lookup children own theirs.
     release_on_drop: bool,
-    self_weak: IrqSafeSpinLock<Option<alloc::sync::Weak<ModuleFsNode>>>,
+    self_weak: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbWeak<ModuleFsNode>>>,
 }
 
 impl core::fmt::Debug for ModuleFsNode {
@@ -869,19 +868,19 @@ impl ModuleFsNode {
         instance: u64,
         info: Option<NodeInfo>,
         release_on_drop: bool,
-    ) -> Arc<Self> {
-        let node = Arc::new(Self {
+    ) -> TcbArc<Self> {
+        let node = TcbArc::new(Self {
             entry,
             instance,
             info,
             release_on_drop,
             self_weak: IrqSafeSpinLock::new(None),
         });
-        *node.self_weak.lock() = Some(Arc::downgrade(&node));
+        *node.self_weak.lock() = Some(TcbArc::downgrade(&node));
         node
     }
 
-    fn child(&self, name: &str) -> Result<Arc<Self>, FsError> {
+    fn child(&self, name: &str) -> Result<TcbArc<Self>, FsError> {
         let (Some(info), Some(nodes)) = (self.info, self.entry.ops.nodes) else {
             return Err(FsError::NotFound);
         };

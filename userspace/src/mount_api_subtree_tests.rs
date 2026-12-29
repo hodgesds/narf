@@ -284,7 +284,7 @@ fn smoke_open_tree_detached_dirfd_preserves_selected_file() -> TestResult {
         let root = MountRoot::of(&base.fs);
         let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         with_mounts(|m| m.insert(mid, base));
-        let fd = install_fd(Arc::new(MountObjectFile::new(mid, root)), false)
+        let fd = install_fd(TcbArc::new(MountObjectFile::new(mid, root)), false)
             .ok_or("source fd installation failed")?;
         let open = |dirfd: u32, path: &[u8], recursive| -> Result<u32, &'static str> {
             let mut ctx = Ctx {

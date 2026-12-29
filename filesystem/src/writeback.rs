@@ -82,7 +82,6 @@
 pub mod dirty_throttle;
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
@@ -545,7 +544,7 @@ struct InodeLocked {
 /// See the module docs.
 pub struct WbInode {
     bdi: TcbArc<BackingDevInfo>,
-    cache: Arc<PageCache>,
+    cache: TcbArc<PageCache>,
     fs_id: u32,
     ino: u64,
     ops: WritebackOpsRef,
@@ -580,7 +579,7 @@ impl WbInode {
     /// ([`PageCache::attach_bdi`]).
     pub fn new(
         bdi: &TcbArc<BackingDevInfo>,
-        cache: Arc<PageCache>,
+        cache: TcbArc<PageCache>,
         fs_id: u32,
         ino: u64,
         ops: impl Into<WritebackOpsRef>,
@@ -614,7 +613,7 @@ impl WbInode {
         &self.bdi
     }
 
-    pub(crate) fn cache(&self) -> &Arc<PageCache> {
+    pub(crate) fn cache(&self) -> &TcbArc<PageCache> {
         &self.cache
     }
 
@@ -985,7 +984,7 @@ pub struct BackingDevInfo {
     /// `balance_dirty_pages` for this device.
     pub(crate) last_bdp_sleep: AtomicU64,
     /// The page cache whose folios this device writes.
-    cache: OnceLock<Weak<PageCache>>,
+    cache: OnceLock<TcbWeak<PageCache>>,
     /// `sb->s_wb_err`: the first data write that failed on this superblock
     /// since `syncfs` last reported one.
     wb_err: IrqSafeSpinLock<Option<FsError>>,
@@ -1184,12 +1183,12 @@ impl BackingDevInfo {
         }
     }
 
-    pub(crate) fn set_cache(&self, cache: &Arc<PageCache>) -> bool {
-        self.cache.set(Arc::downgrade(cache)).is_ok()
+    pub(crate) fn set_cache(&self, cache: &TcbArc<PageCache>) -> bool {
+        self.cache.set(TcbArc::downgrade(cache)).is_ok()
     }
 
-    fn cache(&self) -> Option<Arc<PageCache>> {
-        self.cache.get().and_then(Weak::upgrade)
+    fn cache(&self) -> Option<TcbArc<PageCache>> {
+        self.cache.get().and_then(TcbWeak::upgrade)
     }
 
     fn registered(&self) -> bool {
@@ -2203,7 +2202,7 @@ impl LateInodes {
     /// written, or [`BackingDevInfo::unregister_and_wait`] lets it go.
     pub fn new(name: &str, ops: impl Into<WritebackOpsRef>) -> Self {
         let bdi = BackingDevInfo::register(name);
-        let cache = Arc::new(PageCache::new());
+        let cache = TcbArc::new(PageCache::new());
         cache.attach_bdi(&bdi);
         let wb = WbInode::new(&bdi, cache, 0, 0, ops);
         Self { bdi, wb }

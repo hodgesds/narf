@@ -11,7 +11,6 @@
 //! ([`mark::interested`]).
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbWeak;
 
@@ -47,7 +46,7 @@ impl Target {
     pub(crate) fn of(file: &ResolvedFd) -> Self {
         let superblock = file.description.mount_reference();
         let mount = file.description.name().and_then(|name| mount_of(&name));
-        Self::new(Arc::clone(&file.ops), superblock, mount)
+        Self::new(TcbArc::clone(&file.ops), superblock, mount)
     }
 
     pub(crate) fn new(
@@ -70,13 +69,13 @@ impl Target {
     /// `ihold`: keep the inode for as long as the mark lives.
     pub(crate) fn hold(&self) -> Option<InodeHold> {
         let superblock = self.superblock.as_ref()?;
-        Some(superblock.hold_inode(HeldInode::of_file(Arc::clone(&self.file))))
+        Some(superblock.hold_inode(HeldInode::of_file(TcbArc::clone(&self.file))))
     }
 
     pub(crate) fn lifetime(&self) -> Lifetime {
         match self.superblock {
             Some(_) => Lifetime::Told,
-            None => Lifetime::File(Arc::downgrade(&self.file)),
+            None => Lifetime::File(TcbArc::downgrade(&self.file)),
         }
     }
 
@@ -87,9 +86,9 @@ impl Target {
         if self.inode.is_numbered() {
             return self.lifetime();
         }
-        match HeldInode::of_file(Arc::clone(&self.file)) {
-            HeldInode::Dir(dir) => Lifetime::Directory(Arc::downgrade(&dir)),
-            HeldInode::File(file) => Lifetime::File(Arc::downgrade(&file)),
+        match HeldInode::of_file(TcbArc::clone(&self.file)) {
+            HeldInode::Dir(dir) => Lifetime::Directory(TcbArc::downgrade(&dir)),
+            HeldInode::File(file) => Lifetime::File(TcbArc::downgrade(&file)),
         }
     }
 }

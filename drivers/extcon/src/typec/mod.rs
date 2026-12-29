@@ -55,7 +55,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use narf_lib::tcb_arena::TcbWeak;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_usbpd::tcpc::{CcState, CcStatus};

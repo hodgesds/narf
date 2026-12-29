@@ -8,7 +8,7 @@
 //! answer in time (`fs/fuse/dev.c`, `fs/fuse/dev_uring.c`'s callers aside).
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
@@ -34,7 +34,7 @@ pub(super) type BackgroundEnd = Box<dyn FnOnce(Result<Vec<u8>, i32>) + Send>;
 
 /// Answer slots of the parallel requests in flight, in request order: `None`
 /// until that request's answer (or error) has come in.
-type ReplySlots = Arc<IrqSafeSpinLock<Vec<Option<Result<Vec<u8>, FsError>>>>>;
+type ReplySlots = TcbArc<IrqSafeSpinLock<Vec<Option<Result<Vec<u8>, FsError>>>>>;
 
 /// A request that nobody waits for in a [`super::ReplyFuture`].
 pub(super) struct Background {
@@ -176,7 +176,7 @@ impl FuseConnection {
 
     /// [`Self::exchange`] with extensions behind the body (`args->is_ext`).
     pub(super) async fn exchange_extended(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         body: &[u8],
@@ -197,7 +197,7 @@ impl FuseConnection {
     /// `-ENOSYS` is EOPNOTSUPP for this and all later ones (`fc->no_fallocate`,
     /// `fc->no_setxattr` and so on).
     pub(super) async fn request_if_there(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         body: Vec<u8>,
@@ -285,20 +285,20 @@ impl FuseConnection {
     /// (`fuse_async_req_send` for FUSE_ASYNC_DIO), bounded by the
     /// background queue. Answers in request order.
     pub(super) async fn parallel_requests(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         bodies: Vec<Vec<u8>>,
     ) -> Vec<Result<Vec<u8>, FsError>> {
         self.admit().await.ok();
-        let slots: ReplySlots = Arc::new(IrqSafeSpinLock::new(
+        let slots: ReplySlots = TcbArc::new(IrqSafeSpinLock::new(
             core::iter::repeat_with(|| None)
                 .take(bodies.len())
                 .collect(),
         ));
         for (index, body) in bodies.into_iter().enumerate() {
-            let slots = Arc::clone(&slots);
-            let conn = Arc::clone(self);
+            let slots = TcbArc::clone(&slots);
+            let conn = TcbArc::clone(self);
             let end: BackgroundEnd = Box::new(move |answer| {
                 slots.lock()[index] = Some(answer.map_err(errno_to_fs_error));
                 conn.request_wait.wake(POLL_IN);
@@ -377,8 +377,8 @@ impl FuseConnection {
     }
 
     /// `set_request_timeout`: from here on `conn` is looked at regularly.
-    pub(super) fn watch_background(self: &Arc<Self>) {
-        TIMED.lock().push(Arc::downgrade(self));
+    pub(super) fn watch_background(self: &TcbArc<Self>) {
+        TIMED.lock().push(TcbArc::downgrade(self));
         queue_timeout_check();
     }
 
@@ -390,7 +390,7 @@ impl FuseConnection {
 }
 
 /// The connections whose server set a timeout.
-static TIMED: IrqSafeSpinLock<TcbVec<Weak<FuseConnection>>> = IrqSafeSpinLock::new(TcbVec::new());
+static TIMED: IrqSafeSpinLock<TcbVec<TcbWeak<FuseConnection>>> = IrqSafeSpinLock::new(TcbVec::new());
 static TIMEOUT_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(check_timeouts), false);
 
 /// `FUSE_TIMEOUT_TIMER_FREQ`.
@@ -410,14 +410,14 @@ fn queue_timeout_check() {
 /// `fuse_check_timeout`: a server that holds a request for longer than it said
 /// it would loses its connection.
 fn check_timeouts(_: WorkRef) {
-    let conns: Vec<Arc<FuseConnection>> = {
+    let conns: Vec<TcbArc<FuseConnection>> = {
         let mut timed = TIMED.lock();
         let conns: Vec<_> = timed
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(TcbWeak::upgrade)
             .filter(|conn| conn.is_connected())
             .collect();
-        *timed = conns.iter().map(Arc::downgrade).collect();
+        *timed = conns.iter().map(TcbArc::downgrade).collect();
         conns
     };
     let now = narf_time::monotonic_ns();

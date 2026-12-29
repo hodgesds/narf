@@ -10,7 +10,7 @@
 //! by a fill ticket of the page cache in place of a locked folio, and a wait for
 //! another writer ends with a fatal signal.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 
 use narf_lib::mutex::MutexGuard;
@@ -105,7 +105,7 @@ impl FuseHandle {
 
     /// `fuse_file_write_iter`.
     pub(super) async fn write(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         offset: u64,
         buf: &[u8],
         sync_flags: u32,

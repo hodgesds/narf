@@ -11,7 +11,7 @@
 //! by a ticket of the page cache in place of a locked folio.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 
 use super::open::{caller_lock_owner, O_DIRECT};
@@ -52,7 +52,7 @@ impl FuseHandle {
 
     /// `fuse_file_read_iter`.
     pub(super) async fn read(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, FsError> {
@@ -104,7 +104,7 @@ impl FuseHandle {
     }
 
     /// `filemap_read`.
-    async fn read_cached(self: &Arc<Self>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    async fn read_cached(self: &TcbArc<Self>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let inode = &self.inode;
         let end = offset + buf.len() as u64;
         let mut done = 0;
@@ -135,7 +135,7 @@ impl FuseHandle {
 
     /// `filemap_get_pages`: the page `page`, which the server is asked for if it
     /// is not here, with the others missing that a read up to `end` needs.
-    pub(super) async fn page(self: &Arc<Self>, page: u64, end: u64) -> Result<FileFolio, FsError> {
+    pub(super) async fn page(self: &TcbArc<Self>, page: u64, end: u64) -> Result<FileFolio, FsError> {
         let pages = self.inode.mapping();
         if let Some(folio) = pages.lookup(page) {
             return Ok(folio);
@@ -171,7 +171,7 @@ impl FuseHandle {
     /// needs those before `needed`; the others are left out while the server has
     /// much to do.
     pub(super) async fn read_ahead(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         offset: u64,
         len: u64,
         needed: u64,
@@ -199,7 +199,7 @@ impl FuseHandle {
             let version = conn.attr_version();
             if conn.has(FuseInitFlag::AsyncRead) {
                 // The file stays open until the answer.
-                let handle = Arc::clone(self);
+                let handle = TcbArc::clone(self);
                 conn.submit_background(
                     request_context(),
                     FuseOpcode::Read,

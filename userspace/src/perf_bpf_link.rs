@@ -76,7 +76,7 @@ pub(crate) fn create(
         cookie,
     });
     LINKS.insert(link.id, &link);
-    Ok(Arc::new(PerfEventLinkFile::new(link)))
+    Ok(TcbArc::new(PerfEventLinkFile::new(link)))
 }
 
 impl PerfEventLink {

@@ -5,17 +5,18 @@
 //! Steam identifies its webhelper by joining /proc/net/tcp with sockfs inodes.
 //! Exercise the production procfs hooks, including connections that use rings.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use narf_filesystem::procfs::{net, poll_once, ProcFs};
 use narf_filesystem::{FileOps, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::socket::{
     make_sockaddr_in, make_sockaddr_in6, SockAddr, SocketFile, SocketOp, SocketOpResult, AF_INET,
     AF_INET6, SOCK_STREAM,
 };
 
-struct Socket(Arc<SocketFile>);
+struct Socket(TcbArc<SocketFile>);
 
 impl Socket {
     fn new(family: u16) -> Self {

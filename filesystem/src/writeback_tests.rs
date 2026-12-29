@@ -157,7 +157,7 @@ impl Disk {
 /// disk. Dropping it unmounts, and puts the dirty knobs back.
 struct Fixture {
     bdi: TcbArc<BackingDevInfo>,
-    cache: Arc<PageCache>,
+    cache: TcbArc<PageCache>,
     disk: TcbArc<Disk>,
     knobs: KnobSnapshot,
     /// Dirty and writeback pages in the system when the fixture was made:
@@ -171,7 +171,7 @@ impl Fixture {
         let knobs = dirty_throttle::__knobs_for_test();
         dirty_throttle::__reset_current_task_throttle();
         let bdi = BackingDevInfo::register(name);
-        let cache = Arc::new(PageCache::with_capacity(4096));
+        let cache = TcbArc::new(PageCache::with_capacity(4096));
         cache.attach_bdi(&bdi);
         let base = writeback::node_page_state_snapshot(NodeStat::FileDirty)
             + writeback::node_page_state_snapshot(NodeStat::Writeback);

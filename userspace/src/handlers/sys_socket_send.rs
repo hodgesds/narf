@@ -462,7 +462,7 @@ fn import_sendto_addr(ptr: u64, raw_len: u64) -> Result<Option<crate::socket::So
 pub(super) fn message_write(
     ctx: &mut dyn TrapContext,
     fd: u32,
-    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    sock: &narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>,
     payload: &[u8],
 ) {
     let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, sock);

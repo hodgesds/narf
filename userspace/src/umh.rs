@@ -361,7 +361,6 @@ pub fn call_usermodehelper_exec(argv: &[&str], envp: &[&str]) -> Result<(), i32>
 #[cfg(feature = "kernel-test")]
 mod tests {
     use crate::abi_test_support::with_memfs;
-    use alloc::sync::Arc;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// A minimal static executable: `exit_group(0)`.
@@ -541,11 +540,12 @@ mod tests {
             &[("coredump-helper", &elf)],
             || {
                 let (rd, _wr) = crate::pipe::pipe_pair();
-                let pidfd = Arc::new(crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(
-                    4242, 0, true,
-                )));
-                let rd_dyn: TcbArc<dyn narf_filesystem::FileOps> = rd.clone();
-                let pidfd_dyn: TcbArc<dyn narf_filesystem::FileOps> = pidfd.clone();
+                let pidfd = narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(
+                    crate::pidfd::mint_for(4242, 0, true),
+                ));
+                let rd_dyn: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps> = rd.clone();
+                let pidfd_dyn: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps> =
+                    pidfd.clone();
                 let helper = match super::prepare_helper(
                     &["/umh-root/coredump-helper"],
                     &[],
@@ -558,11 +558,11 @@ mod tests {
                 };
                 let tid = helper.task_id().raw();
                 let fd0 = crate::fd::lookup(tid, 0).ok_or("fd 0 was not installed")?;
-                if !Arc::ptr_eq(&fd0.ops, &rd_dyn) {
+                if !narf_lib::tcb_arena::TcbArc::ptr_eq(&fd0.ops, &rd_dyn) {
                     return Err("fd 0 is not the pipe read end");
                 }
                 let fd3 = crate::fd::lookup(tid, 3).ok_or("fd 3 was not installed")?;
-                if !Arc::ptr_eq(&fd3.ops, &pidfd_dyn) {
+                if !narf_lib::tcb_arena::TcbArc::ptr_eq(&fd3.ops, &pidfd_dyn) {
                     return Err("fd 3 is not the pidfd");
                 }
                 if crate::fd::lookup(tid, 1).is_some() || crate::fd::lookup(tid, 2).is_some() {

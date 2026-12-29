@@ -111,6 +111,6 @@ pub(super) fn force_readahead(endpoint: &super::CopyFdEndpoint, offset: u64, len
     }
     let pinned = endpoint
         .ops
-        .mmap_pinned_file(alloc::sync::Arc::clone(&endpoint.ops));
+        .mmap_pinned_file(narf_lib::tcb_arena::TcbArc::clone(&endpoint.ops));
     crate::mapped_file::populate_file_cache(&pinned, first, count);
 }

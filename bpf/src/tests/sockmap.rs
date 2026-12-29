@@ -10,12 +10,13 @@
 //! map's shape rules, and its program slots and links
 //! (`sock_map_prog_update`, `sock_map_link_update_prog`).
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bpf_isa::{Insn, Size};
 use narf_bpf_verifier::kfunc::Context;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_net::skmsg::{Psock, PsockProg, PsockSocket, SkMeta, SkMsg, SkSkb, SK_DROP, SK_PASS};
 
 use super::{
@@ -99,9 +100,9 @@ impl PsockSocket for Sink {
     fn psock_detach(&self, _psock: &Psock) {}
 }
 
-fn sink_psock(sock: &Arc<Sink>, cookie: u64) -> Arc<Psock> {
-    let w: Weak<Sink> = Arc::downgrade(sock);
-    let w: Weak<dyn PsockSocket> = w;
+fn sink_psock(sock: &TcbArc<Sink>, cookie: u64) -> Arc<Psock> {
+    let w: TcbWeak<Sink> = TcbArc::downgrade(sock);
+    let w: TcbWeak<dyn PsockSocket> = w;
     Psock::new(w, cookie, false)
 }
 
@@ -343,7 +344,7 @@ fn smoke_sockmap_msg_program_runs() -> TestResult {
     let Some(sm) = map.sockmap() else {
         return TestResult::Fail("a SockMap map has no sockmap");
     };
-    let sock = Arc::new(Sink);
+    let sock = TcbArc::new(Sink);
     let psock = sink_psock(&sock, 1);
     if sm.update(&1u32.to_le_bytes(), &psock, 0).is_err() {
         return TestResult::Fail("adding a psock to the sockmap failed");
@@ -444,7 +445,7 @@ fn smoke_sockmap_map_slots_and_links() -> TestResult {
         return TestResult::Fail("no sockmap behind the maps");
     };
     // Element flags and bounds (sock_map_update_common / sock_hash_update_common).
-    let sock = Arc::new(Sink);
+    let sock = TcbArc::new(Sink);
     let a = sink_psock(&sock, 0xa);
     let b = sink_psock(&sock, 0xb);
     if sh.update(b"key-01", &a, 0).is_err()
