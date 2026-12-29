@@ -57,7 +57,7 @@ be heap-allocated (chicken/egg), so it must be a `static`. In-tree impls:
 `memory/src/frame.rs:1049`
 
 ```rust
-pub trait FrameAlloc: Send + Sync {
+pub trait FrameAlloc: Any + Send + Sync {
     fn name(&self) -> &'static str;
     fn alloc_frame_on(&self, node: usize) -> Result<PhysFrame, FrameAllocError>;
     fn alloc_frame_anywhere(&self) -> Result<PhysFrame, FrameAllocError>;
