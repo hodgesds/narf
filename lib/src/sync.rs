@@ -196,6 +196,11 @@ impl<T> SpinLock<T> {
     pub fn into_inner(self) -> T {
         self.data.into_inner()
     }
+
+    /// The value of a lock that nobody else can reach, without taking it.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
 }
 
 /// The wait for a taken spinlock as `lock:contention_begin` and
@@ -420,6 +425,11 @@ impl<T> IrqSafeSpinLock<T> {
 
     pub fn into_inner(self) -> T {
         self.inner.into_inner()
+    }
+
+    /// The value of a lock that nobody else can reach, without taking it.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
     }
 }
 

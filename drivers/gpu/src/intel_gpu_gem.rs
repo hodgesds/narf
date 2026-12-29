@@ -1842,7 +1842,9 @@ impl GemObject {
         staging: &GemObject,
         ccs_backup: Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
     ) -> Released {
-        let mut staging_backing = staging.backing.lock();
+        // `staging` was made for this move, so nobody holds its lock and wants
+        // this object's.
+        let mut staging_backing = staging.backing.lock_nested(1);
         let new_frames = core::mem::take(&mut staging_backing.frames);
         drop(staging_backing);
         let vram = backing.vram.take();

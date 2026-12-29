@@ -1461,13 +1461,18 @@ impl FuseConnection {
     }
 
     pub fn waiting_requests(&self) -> usize {
-        self.pending.lock().len()
-            + self.delivered.lock().len()
-            + self.background_deferred.lock().len()
+        // One queue at a time: a lock taken within an expression is held to its
+        // end, and `promote_background` takes these in another order.
+        let pending = self.pending.lock().len();
+        let delivered = self.delivered.lock().len();
+        let deferred = self.background_deferred.lock().len();
+        pending + delivered + deferred
     }
 
     pub fn background_requests(&self) -> usize {
-        self.background_active.lock().len() + self.background_deferred.lock().len()
+        let active = self.background_active.lock().len();
+        let deferred = self.background_deferred.lock().len();
+        active + deferred
     }
 
     pub fn is_congested(&self) -> bool {
