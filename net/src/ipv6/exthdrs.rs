@@ -14,10 +14,11 @@ use narf_lib::sysctl::ipv6::{self as conf6, Key};
 use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 
 use super::addrs;
-use super::forward::{forward, Transit};
+use super::forward::{forward, Fate, Transit};
 use super::mib::{self, Ip6};
 use super::{anycast, ioam6, rpl, seg6};
 use crate::ipv6_stack::{self, Icmp6ErrorKind, L2Dst};
+use crate::netfilter::{self, HookPoint};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::xfrm::{self, input::SecPath};
 
@@ -365,7 +366,7 @@ impl<'a> Chain<'a> {
                 care_of,
             },
         );
-        self.sec_path = Some(sec_path.ok_or(None)?);
+        self.sec_path = Some(sec_path.ok_or(Refused::None)?);
         Ok(())
     }
 
@@ -455,10 +456,16 @@ impl<'a> Chain<'a> {
     }
 
     /// `ip6_route_input` for a packet whose destination a routing header has changed.
-    /// Returns whether it is for this host again, with one hop less; else it is on its way,
-    /// or dropped.
+    /// Returns whether it is for this host again, with one hop less, or for a node that this
+    /// host answers for; else it is on its way, or dropped.
     pub(super) fn go_on(&mut self) -> bool {
         let dst = self.dst();
+        // `::1` is no address that a packet from a link comes to, whatever the table of
+        // addresses has.
+        if dst == addrs::LOOPBACK {
+            self.count(Ip6::InAddrErrors);
+            return false;
+        }
         if addrs::is_local_in(self.net_ns_id, &dst)
             || anycast::is_for(self.net_ns_id, self.iface, &dst)
         {
@@ -470,11 +477,6 @@ impl<'a> Chain<'a> {
             self.packet.to_mut()[7] -= 1;
             return true;
         }
-        // `::1` is no address that a packet from a link comes to.
-        if dst == addrs::LOOPBACK {
-            self.count(Ip6::InAddrErrors);
-            return false;
-        }
         let transit = Transit {
             net_ns_id: self.net_ns_id,
             iface_in: self.iface,
@@ -483,8 +485,17 @@ impl<'a> Chain<'a> {
             mark: self.mark,
             source_routed: self.routed,
         };
-        Self::within_sec_path(self.sec_path.take(), || forward(transit));
-        false
+        let fate = Self::within_sec_path(self.sec_path.clone(), || forward(transit));
+        fate == Fate::Input && self.comes_in()
+    }
+
+    /// `ip6_input` for a packet that a routing header has brought to a node that this host
+    /// answers for: it goes on with that header, with as many hops as before. Returns
+    /// whether the hook lets it in.
+    fn comes_in(&self) -> bool {
+        let hook = [HookPoint::LocalIn];
+        let (net_ns_id, iface, packet) = (self.net_ns_id, self.iface, &self.packet);
+        netfilter::ipv6_hooks(net_ns_id, &hook, iface, "", packet, false, None).is_some()
     }
 }
 

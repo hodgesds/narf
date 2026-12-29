@@ -85,6 +85,15 @@ fn source_routes_are_followed() -> TestResult {
                 return Err("a wrong route is not answered with its place");
             }
         }
+        // A route has 127 addresses at most.
+        for (len, goes_on) in [(127, true), (128, false)] {
+            let mut segments = alloc::vec![other; len - 1];
+            segments.push(far);
+            let packets = send(&routed(ours, far, &route(58, 1, &segments)));
+            if matches!(&packets[..], [p] if p[24..40] == far) != goes_on {
+                return Err("a route has not as many addresses as it may");
+            }
+        }
         // The addresses do not fill the header, and one is a group.
         let mut uneven = route(58, 1, &[other, far]);
         uneven[5] = 0x50;

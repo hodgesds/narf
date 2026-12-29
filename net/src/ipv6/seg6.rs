@@ -34,6 +34,10 @@ const FIRST_SEGMENT: usize = 4;
 const FLAGS: usize = 5;
 const SEGMENTS: usize = 8;
 
+/// `NEXTHDR_IPV4`, `NEXTHDR_IPV6`: a packet is behind the header.
+const IPV4: u8 = 4;
+const IPV6: u8 = 41;
+
 /// `SR6_FLAG1_HMAC`: the last of its options signs it.
 const SIGNED: u8 = 1 << 3;
 /// `struct sr6_tlv_hmac`: its type and length, how long it is, and what of it is the
@@ -44,8 +48,6 @@ const HMAC_LEN: usize = 32;
 
 /// `ipv6_srh_rcv`: the segment routing header of `len` bytes is next in `chain`.
 pub(super) fn receive(chain: &mut Chain<'_>, len: usize) -> Step {
-    const IPV6: u8 = 41;
-    const IPV4: u8 = 4;
     let at = chain.at;
     let taken = least(chain.net_ns_id, chain.iface, Key::Seg6Enabled) != 0;
     if !taken || !is_signed_well(chain, len) {
@@ -77,11 +79,13 @@ pub(super) fn receive(chain: &mut Chain<'_>, len: usize) -> Step {
 }
 
 /// The end of a route takes the packet out that is behind its header of `len` bytes, which
-/// then comes in on the same device.
+/// then comes in on the same device, as a packet of the protocol that the header names.
 pub(super) fn take_out(chain: &Chain<'_>, len: usize) -> Step {
+    let version = if chain.packet[chain.at] == IPV4 { 4 } else { 6 };
     let inner = chain.packet.get(chain.at + len..).unwrap_or_default();
+    let is_one = inner.first().is_some_and(|first| first >> 4 == version);
     let dev = iface::lookup_in(chain.net_ns_id, chain.iface);
-    if let Some(dev) = dev.filter(|_| !inner.is_empty()) {
+    if let Some(dev) = dev.filter(|_| is_one) {
         let entry = softnet::Entry::Decapsulated {
             csum_unnecessary: false,
         };

@@ -5445,6 +5445,8 @@ References (public-only, all IETF documents):
   and echo replies (4) that of the packet they answer. `IPV6_FLOWLABEL_MGR` has a socket
   hold labels alone or with a process, a user or all (`flowlabel::Held`), for as long as
   it is open and for their linger time after that; `/proc/net/ip6_flowlabel` lists them.
+  Without CAP_NET_ADMIN over the host a socket holds 32, one that it has asked for twice
+  counting twice, and a network namespace gets no new one once it has 3072 (`ENOBUFS`).
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
   current first hop of its destination, to another router on the link or to the
   destination itself, while the interface does not forward and

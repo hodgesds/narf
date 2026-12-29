@@ -932,6 +932,7 @@ pub(crate) fn try_forward6_csum(
     packet: &[u8],
     csum_unnecessary: bool,
 ) -> bool {
+    use crate::ipv6::forward::{forward, Fate, Transit};
     use crate::ipv6::mib::{self, Ip6};
 
     if packet.len() < 40 || packet[0] >> 4 != 6 {
@@ -976,14 +977,19 @@ pub(crate) fn try_forward6_csum(
     ) else {
         return false;
     };
-    crate::ipv6::forward::forward(crate::ipv6::forward::Transit {
+    let transit = Transit {
         net_ns_id,
         iface_in,
         packet,
         ct: passed.ct,
         mark: passed.mark,
         source_routed: false,
-    })
+    };
+    match forward(transit) {
+        Fate::Handled => true,
+        Fate::Dropped => false,
+        Fate::Input => crate::ipv6_stack::input(net_ns_id, iface_in, packet),
+    }
 }
 
 /// `ip6_finish_output2` for a transit packet whose next hop is not known:

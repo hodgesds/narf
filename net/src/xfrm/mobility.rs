@@ -58,6 +58,8 @@ fn place(pkt: &[u8], proto: u8) -> Option<(usize, usize)> {
             _ => return Some((nhoff, at)),
         }
         let len = (usize::from(*pkt.get(at + 1)?) + 1) * 8;
+        // The new header goes behind one that is there.
+        pkt.get(at..at + len)?;
         (nhoff, at) = (at, at + len);
     }
 }

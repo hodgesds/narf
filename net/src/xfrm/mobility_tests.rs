@@ -98,6 +98,14 @@ fn mobile_nodes_are_known_by_their_home_address() -> TestResult {
         if hears(&packet) != answered(ours, their_home) {
             return Err("a mobile node is not answered at its home address");
         }
+        // No option goes behind a header that is longer than the packet.
+        for (len, is_there) in [(0, true), (1, false), (255, false)] {
+            let cut = [59, len, 1, 4, 0, 0, 0, 0];
+            let cut = crate::ipv6_net_tests::packet(their_home, ours, IPPROTO_DSTOPTS, &cut);
+            if output(&by_option, cut).is_ok() != is_there {
+                return Err("an option goes behind a header that is cut, or behind none");
+            }
+        }
         // From another care-of address than that of the state.
         let mut other = packet;
         other[8..24].copy_from_slice(&global(0, 3));

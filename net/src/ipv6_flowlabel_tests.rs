@@ -9,7 +9,9 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sysctl::ipv6_net::{self as sysctl, NetKey};
 
-use crate::ipv6::flowlabel::{list, Auto, Caller, Held, Request, FLAG_REFLECT, STATELESS};
+use crate::ipv6::flowlabel::{
+    list, Auto, Caller, Held, Request, FLAG_REFLECT, MAX_IN_NAMESPACE, STATELESS,
+};
 use crate::ipv6::icmp_limit;
 use crate::ipv6_net_tests::{echo, global, icmp_type, packet, sent, with_net};
 use crate::ipv6_stack::{self, Udp6TxOpts};
@@ -253,6 +255,65 @@ fn labels_are_held_by_sockets() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_flowlabel", labels_are_held_by_sockets);
+
+/// `mem_check`, `fl_sock_at_lease_limit`: a socket has 32 labels, of which each counts as
+/// often as it has asked for it, and a namespace 3072, unless an administrator of the host
+/// asks for more. That leaves the labels of other namespaces alone.
+fn a_socket_and_a_namespace_have_so_many_labels() -> TestResult {
+    const OTHER: u64 = 0x7636_009a;
+    let admin = Caller {
+        is_host_admin: true,
+        ..Caller::default()
+    };
+    let user = Caller::default();
+    let ask = |label: u32| Request {
+        dst: global(0, 2),
+        label,
+        share: 255,
+        flags: 1,
+        ..Request::default()
+    };
+    with_net(0x7636_0099, &[], |net| {
+        let mut socket = Held::default();
+        if (0..32).any(|_| socket.get(net, &ask(1), &user) != Ok(1)) {
+            return Err("a socket has not 32 labels");
+        }
+        if socket.get(net, &ask(1), &user) != Err(105) {
+            return Err("a socket has more than 32 labels");
+        }
+        if !matches!(&list(net)[..], [one] if one.users == 32) {
+            return Err("a label that is refused has one more user");
+        }
+        if socket.put(1) != Ok(()) || socket.get(net, &ask(1), &user) != Ok(1) {
+            return Err("a socket that has given a label back has no other one");
+        }
+        let most = MAX_IN_NAMESPACE as u32;
+        let mut many = Held::default();
+        if (2..=most).any(|label| many.get(net, &ask(label), &admin) != Ok(label)) {
+            return Err("an administrator has not as many labels as wanted");
+        }
+        let mut next = Held::default();
+        if next.get(net, &ask(most + 1), &user) != Err(105)
+            || next.get(net, &ask(1), &user) != Ok(1)
+        {
+            return Err("a namespace has more labels than its share, or shares none");
+        }
+        if next.get(net, &ask(most + 1), &admin) != Ok(most + 1) {
+            return Err("the share of a namespace is one for administrators");
+        }
+        crate::create_network_namespace(OTHER);
+        let elsewhere = Held::default().get(OTHER, &ask(1), &user);
+        crate::release_network_namespace(OTHER);
+        if elsewhere != Ok(1) {
+            return Err("the labels of a namespace are missing in another");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_flowlabel",
+    a_socket_and_a_namespace_have_so_many_labels
+);
 
 /// `struct in6_flowlabel_req`.
 fn requests_have_their_layout() -> TestResult {

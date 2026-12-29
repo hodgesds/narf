@@ -248,3 +248,42 @@ fn headers_are_followed_to_the_protocol() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_exthdrs", headers_are_followed_to_the_protocol);
+
+/// `nf_ct_frag6_gather`: with connections tracked, a datagram of fragments is put together
+/// before anything looks at it. One that begins with options for every hop, or with less
+/// than their header, is for a protocol that nobody has, as it is without tracking.
+fn datagrams_do_not_begin_with_options_for_every_hop() -> TestResult {
+    const NAME: &str = "v6ext-track";
+    with_net(0x7636_0097, &[NAME], |net| {
+        let (from, ours) = (global(0, 2), global(0, 1));
+        let whole = |id: u8, payload: &[u8]| {
+            let mut body = alloc::vec![0, 0, 0, 0, 0, 0, 0, id];
+            body.extend_from_slice(payload);
+            packet(from, ours, 44, &body)
+        };
+        let options = [58, 0, 1, 4, 0, 0, 0, 0];
+        if answer(net, NAME, &whole(1, &options)) != Some((4, 1, 40)) {
+            return Err("options for every hop are taken behind a Fragment header");
+        }
+        if !crate::netlink_nft_tests::read_state(net) {
+            return Err("no rule reads the state of connections");
+        }
+        for (id, payload) in [(2, &options[..]), (3, &options[..1]), (4, &options[..0])] {
+            // Without its Fragment header, it is the IPv6 one that names the protocol.
+            if answer(net, NAME, &whole(id, payload)) != Some((4, 1, 6)) {
+                return Err("a datagram that begins with options for every hop is taken");
+            }
+        }
+        // Those in front of the Fragment header stay what they are.
+        let mut first = alloc::vec![44, 0, 1, 4, 0, 0, 0, 0, 58, 0, 0, 0, 0, 0, 0, 5];
+        first.extend_from_slice(&echo(from, ours)[40..]);
+        if answer(net, NAME, &packet(from, ours, 0, &first)) != ANSWERED {
+            return Err("options for every hop in front of a fragment are not passed over");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_exthdrs",
+    datagrams_do_not_begin_with_options_for_every_hop
+);

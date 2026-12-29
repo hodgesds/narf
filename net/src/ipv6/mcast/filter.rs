@@ -23,6 +23,10 @@ pub enum Mode {
 const EXCLUDE: usize = Mode::Exclude as usize;
 const INCLUDE: usize = Mode::Include as usize;
 
+/// Of how many sources that are gone a group keeps that routers have yet to be told so. They
+/// ask before they forget the others, as where Linux finds no memory (`mld_add_delrec`).
+const MOST_GONE: usize = 1024;
+
 /// `struct ip6_sf_list`.
 #[derive(Clone, Debug)]
 pub(super) struct Source {
@@ -140,10 +144,14 @@ impl Filter {
                 continue;
             }
             source.changes = 0;
-            let known = known.unwrap_or_else(|| {
-                self.gone.push(source.clone());
-                self.gone.len() - 1
-            });
+            let known = match known {
+                Some(known) => known,
+                None if self.gone.len() < MOST_GONE => {
+                    self.gone.push(source.clone());
+                    self.gone.len() - 1
+                }
+                None => continue,
+            };
             self.gone.as_mut_slice()[known].changes = robustness;
         }
         changed
@@ -241,9 +249,11 @@ impl Filter {
             }
             let mut source = self.sources.remove(at);
             if source.was_heard && reported {
-                source.changes = robustness;
-                self.gone.push(source);
                 told = true;
+                if self.gone.len() < MOST_GONE {
+                    source.changes = robustness;
+                    self.gone.push(source);
+                }
             }
         }
         if self.mode == Mode::Exclude && self.counts[EXCLUDE] == 0 && self.counts[INCLUDE] != 0 {
