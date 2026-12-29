@@ -7,12 +7,12 @@
 //! Linux's: the first one that fails gives the error.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::FileType;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use super::read::FanotifyFile;
 use super::{init, Listener, EVENTS, EVENT_FLAGS, FD_EVENTS};
@@ -104,6 +104,7 @@ fn make_group(flags: u32, file_flags: u32) -> Result<(FanotifyFile, u32), i64> {
     if has(init::ENABLE_AUDIT) && !handlers::capable(handlers::CAP_AUDIT_WRITE) {
         return Err(EPERM);
     }
+    let memory = Group::memory().ok_or(ENOMEM)?;
     let listener = Listener {
         held,
         flags,
@@ -111,8 +112,8 @@ fn make_group(flags: u32, file_flags: u32) -> Result<(FanotifyFile, u32), i64> {
         unprivileged,
         #[cfg(feature = "container")]
         user_ns: crate::namespaces::current_user_ns(current_task_id()),
-        queue: Queue::new(max),
-        unanswered: IrqSafeSpinLock::new(Vec::new()),
+        queue: Queue::new(max, memory),
+        unanswered: IrqSafeSpinLock::new(TcbChunks::new()),
     };
     let group = Group::new(priority, Kind::Fanotify(listener));
     let mut status = 0;
@@ -563,6 +564,9 @@ fn add(
     } else {
         Some(listener.held.another(Held::FanotifyMarks).ok_or(ENOSPC)?)
     };
+    if !narf_memory::kmem::charge_first(Mark::BYTES) {
+        return Err(ENOMEM);
+    }
     if listener.flags & init::FID_BITS != 0 {
         check_fsid(group, fsid)?;
     }
@@ -595,6 +599,7 @@ fn add(
         hold: IrqSafeSpinLock::new(if holds { target.hold() } else { None }),
         _held: held,
         attached: AtomicBool::new(true),
+        _memory: narf_memory::KernelCharge::current_anyway(Mark::BYTES),
     });
     mark::attach(&mark);
     if matches!(on.object, Object::Inode(_)) {

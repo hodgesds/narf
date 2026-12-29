@@ -211,6 +211,7 @@ mod tests {
         }
         // Unregistered region: write refused, no inert row.
         let state = DmemState {
+            css: CssRef::new(),
             limits: IrqSafeSpinLock::new(TcbMap::new()),
         };
         if state.write("dmem.max", b"no_such_gpu0 1\n").is_ok() {

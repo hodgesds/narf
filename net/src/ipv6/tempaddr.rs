@@ -8,9 +8,9 @@
 //! connections, and another one before that is deprecated.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
+use narf_lib::tcb_map::TcbChunks;
 
 use super::addrs::{
     self, AddrState, Dad, Ipv6IfAddr, NamespacedAddr, ADDRS, FOREVER_NS, IFA_F_OPTIMISTIC,
@@ -59,7 +59,7 @@ pub(super) fn manage(
     let desync = u64::from(conf::get(net_ns_id, iface).desync_s) * SECOND_NS;
     let longest_preferred = seconds(net_ns_id, iface, Key::TempPreferedLft).saturating_sub(desync);
     let mut has_one = false;
-    let mut refreshed = Vec::new();
+    let mut refreshed = TcbChunks::new();
     for e in ADDRS
         .of(net_ns_id)
         .lock()

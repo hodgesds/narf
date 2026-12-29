@@ -73,11 +73,11 @@ pub(super) fn publish(pid: u64, cg: Option<&Arc<super::Cgroup>>) {
 /// changed, so their stalls stop (or start) counting there
 /// (`psi_cgroup_restart`).
 pub(super) fn republish_subtree(cg: &Arc<super::Cgroup>) {
-    let members: Vec<(u64, Arc<super::Cgroup>)> = super::TASK_CGROUP
-        .lock()
-        .iter()
-        .map(|(pid, c)| (*pid, Arc::clone(c)))
-        .collect();
+    let members: Vec<(u64, Arc<super::Cgroup>)> = narf_lib::sync::snapshot_pre_reserved(
+        || super::TASK_CGROUP.lock(),
+        |tasks| tasks.len(),
+        |tasks, members| members.extend(tasks.iter().map(|(pid, c)| (*pid, Arc::clone(c)))),
+    );
     for (pid, member) in members {
         let mut cur = Some(&member);
         while let Some(c) = cur {

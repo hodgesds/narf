@@ -37,7 +37,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
 use super::syncobj::{self as so, SyncObjCore, SyncObjTable, WaitPoll};
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
@@ -127,7 +127,23 @@ fn find_array(
     count: usize,
 ) -> Result<Vec<narf_lib::tcb_arena::TcbArc<SyncObjCore>>, FsError> {
     let ids = read_handles(ptr, count)?;
-    table.lock().find_all(&ids).map_err(|_| FsError::NotFound)
+    let mut found = Vec::new();
+    found
+        .try_reserve_exact(ids.len())
+        .map_err(|_| FsError::OutOfMemory)?;
+    table
+        .lock()
+        .find_into(&ids, &mut found)
+        .map_err(|_| FsError::NotFound)?;
+    Ok(found)
+}
+
+/// Lock an open's table with room for one more syncobj.
+pub(crate) fn lock_with_room(
+    table: &IrqSafeSpinLock<SyncObjTable>,
+) -> Result<IrqSafeSpinLockGuard<'_, SyncObjTable>, FsError> {
+    super::objects::lock_with_room(table, |table| &mut table.objs)
+        .map_err(|()| FsError::OutOfMemory)
 }
 
 fn lookup(
@@ -200,8 +216,7 @@ fn step_inner(
             if le32(&b, 4) & !so::SYNCOBJ_CREATE_SIGNALED != 0 {
                 return Err(FsError::InvalidData);
             }
-            let handle = table
-                .lock()
+            let handle = lock_with_room(table)?
                 .create(le32(&b, 4))
                 .map_err(|_| FsError::OutOfMemory)?;
             // SAFETY: as above.
@@ -309,8 +324,7 @@ fn step_inner(
                 .and_then(|a| a.downcast_ref::<SyncobjFile>())
                 .map(|f| f.core.clone())
                 .ok_or(FsError::InvalidData)?;
-            let handle = table
-                .lock()
+            let handle = lock_with_room(table)?
                 .insert(core)
                 .map_err(|_| FsError::OutOfMemory)?;
             // SAFETY: the `handle` field at offset 0.
@@ -575,15 +589,18 @@ impl EventFds {
         self.0.is_empty()
     }
     pub fn insert(&mut self, event: EventFd) -> Result<(), FsError> {
-        // The arena has no fallible reserve; allocation failure is fatal
-        // there, as for the other arena registries.
-        if self.0.get_mut(&event.point).is_none() {
-            self.0
-                .insert(event.point, narf_lib::tcb_arena::TcbVec::new());
-        }
+        // Under the syncobj's lock, and a program decides how many there are.
+        self.0.try_reserve(1).map_err(|()| FsError::OutOfMemory)?;
         if let Some(group) = self.0.get_mut(&event.point) {
+            group.try_reserve(1).map_err(|()| FsError::OutOfMemory)?;
             group.push(event);
+            return Ok(());
         }
+        let mut group = narf_lib::tcb_arena::TcbVec::new();
+        group.try_reserve(1).map_err(|()| FsError::OutOfMemory)?;
+        let point = event.point;
+        group.push(event);
+        self.0.insert(point, group);
         Ok(())
     }
 

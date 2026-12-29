@@ -45,10 +45,10 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::task::{Poll, Waker};
+use core::task::Poll;
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::waker_list::WakerList;
 
 /// `BTRFS_DEV_STAT_*` indices (`include/uapi/linux/btrfs.h`).
 pub(crate) const DEV_STAT_WRITE_ERRS: usize = 0;
@@ -66,8 +66,6 @@ struct RangesInner {
     writes: BTreeMap<u64, (u64, u64)>,
     /// In-flight repairs: id → `[start, end)`.
     repairs: BTreeMap<u64, (u64, u64)>,
-    /// Writers parked behind a repair.
-    waiters: TcbVec<Waker>,
 }
 
 fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
@@ -79,12 +77,15 @@ fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
 /// repair of an overlapping range; a repair never waits at all.
 pub(crate) struct IoRanges {
     inner: IrqSafeSpinLock<RangesInner>,
+    /// Writers parked behind a repair.
+    waiters: WakerList,
 }
 
 impl Default for IoRanges {
     fn default() -> Self {
         Self {
             inner: IrqSafeSpinLock::new(RangesInner::default()),
+            waiters: WakerList::new(),
         }
     }
 }
@@ -119,14 +120,8 @@ pub(crate) struct RepairRange<'a> {
 
 impl Drop for RepairRange<'_> {
     fn drop(&mut self) {
-        let waiters = {
-            let mut g = self.ranges.inner.lock();
-            g.repairs.remove(&self.id);
-            core::mem::take(&mut g.waiters)
-        };
-        for waker in waiters {
-            waker.wake();
-        }
+        self.ranges.inner.lock().repairs.remove(&self.id);
+        self.ranges.waiters.wake_all();
     }
 }
 
@@ -135,18 +130,22 @@ impl IoRanges {
     /// repair of an overlapping range.
     pub(crate) async fn begin_write(&self, logical: u64, len: u64) -> WriteRange<'_> {
         let range = (logical, logical.saturating_add(len));
-        core::future::poll_fn(|cx| {
+        let begin = || {
             let mut g = self.inner.lock();
             if g.repairs.values().any(|r| overlaps(*r, range)) {
-                if !g.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                    g.waiters.push(cx.waker().clone());
-                }
                 return Poll::Pending;
             }
             g.next += 1;
             let id = g.next;
             g.writes.insert(id, range);
             Poll::Ready(WriteRange { ranges: self, id })
+        };
+        core::future::poll_fn(|cx| {
+            if let Poll::Ready(writing) = begin() {
+                return Poll::Ready(writing);
+            }
+            self.waiters.add(cx.waker());
+            begin()
         })
         .await
     }

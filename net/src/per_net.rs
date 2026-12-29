@@ -80,8 +80,11 @@ impl<T: Default> PerNet<T> {
     /// Run `f` on that of every namespace, one after another.
     pub(crate) fn for_each(&self, mut f: impl FnMut(&mut T)) {
         f(&mut self.initial.lock());
-        let others: Vec<TcbArc<IrqSafeSpinLock<T>>> =
-            self.others.lock().values().cloned().collect();
+        let others: Vec<TcbArc<IrqSafeSpinLock<T>>> = narf_lib::sync::snapshot_pre_reserved(
+            || self.others.lock(),
+            |others| others.len(),
+            |others, tables| tables.extend(others.values().cloned()),
+        );
         for table in others {
             f(&mut table.lock());
         }

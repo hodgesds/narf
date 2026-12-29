@@ -199,8 +199,10 @@ pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> Result<TaskId, F>;
-/// The kernel stack of a thread to be made, charged to the memory cgroup of the
-/// task that calls `new` until the thread is gone. `None`: ENOMEM.
+/// The kernel stack of a thread to be made, charged with the objects that the
+/// scheduler has for it to the memory cgroup of the task that calls `new`, until
+/// the thread is gone. `None`: ENOMEM. The room for what `userspace/` keeps of a
+/// task is made here too, since that is charged with locks held.
 pub struct stackful::UserStack { .. }
 impl stackful::UserStack { pub fn new() -> Option<Self>; }
 /// `spawn_user` on a stack that is there already; `None` makes one that nobody

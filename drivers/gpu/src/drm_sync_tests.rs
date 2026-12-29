@@ -674,9 +674,11 @@ impl IoctlContext for Files {
     }
 
     fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn nonblocking(&self) -> bool {
@@ -1751,7 +1753,7 @@ fn sync_bo_list_ioctl() -> TestResult {
             crate::amdgpu_bo_list::MAX_ENTRIES + 1,
             8,
             ptr,
-        )) != Err(FsError::InvalidData)
+        )) != Ok(0)
         || list_ioctl(&mut req(9, 0, 0, 8, 0)) != Err(FsError::InvalidData)
         || list_ioctl(&mut req(u::AMDGPU_BO_LIST_OP_UPDATE, 77, 1, 8, ptr))
             != Err(FsError::NotFound)
@@ -1760,27 +1762,34 @@ fn sync_bo_list_ioctl() -> TestResult {
     {
         return TestResult::Fail("BO_LIST errnos");
     }
-    // A 4-byte entry size: handles only, priorities zero; a 16-byte one
-    // reads the leading 8 bytes of each.
-    let wide = [[a, 0, 0xffff, 0xffff], [b, 2, 0, 0]];
-    if list_ioctl(&mut req(
-        u::AMDGPU_BO_LIST_OP_CREATE,
-        0,
-        2,
-        16,
-        wide.as_ptr() as u64,
-    )) != Ok(2)
-        || list_ioctl(&mut req(
+    // An entry has 8 bytes and no other size.
+    let make = |size: u32| {
+        list_ioctl(&mut req(
             u::AMDGPU_BO_LIST_OP_CREATE,
             0,
-            1,
-            4,
-            [a].as_ptr() as u64,
-        )) != Ok(3)
+            2,
+            size,
+            entries.as_ptr() as u64,
+        ))
+    };
+    if make(4) != Err(FsError::InvalidData)
+        || make(16) != Err(FsError::InvalidData)
+        || make(8) != Ok(2)
+        || make(8) != Ok(3)
         || rig.bo_lists.get(2).map(|l| l.len()) != Ok(2)
         || rig.bo_lists.get(l1).map(|l| l.len()) != Ok(1)
     {
         return TestResult::Fail("BO_LIST entry sizes");
+    }
+    // The lowest free handle is the next.
+    for handle in [3, 2] {
+        let gone = list_ioctl(&mut req(u::AMDGPU_BO_LIST_OP_DESTROY, handle, 0, 8, 0));
+        if gone != Ok(0) {
+            return TestResult::Fail("BO_LIST destroy");
+        }
+    }
+    if [make(8), make(8), make(8)] != [Ok(2), Ok(3), Ok(4)] {
+        return TestResult::Fail("BO_LIST handles are not used again");
     }
     crate::amdgpu_cs::register_submitter(card, engine.clone());
     let result = (|| -> Option<&'static str> {
@@ -2020,3 +2029,38 @@ fn gem_va_timeline_syncobj_signals() -> TestResult {
     }
 }
 kernel_test_in!("drivers/gpu/drm-sync", gem_va_timeline_syncobj_signals);
+
+/// `drm_syncobj_get_handle` and `drm_syncobj_array_find`: a program may have as
+/// many syncobjs as there is memory for, and name them all in one call.
+fn smoke_syncobj_table_has_no_fixed_size() -> TestResult {
+    const MANY: usize = 5000;
+    const CREATE: u32 = 0xbf;
+    const SIGNAL: u32 = 0xc5;
+    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
+    let mut handles = Vec::with_capacity(MANY);
+    for _ in 0..MANY {
+        let mut create = [0u8; 8];
+        if ioctl(CREATE, &mut create, &table, true) != Ok(0) {
+            return TestResult::Fail("a syncobj was refused");
+        }
+        handles.push(u32::from_le_bytes([
+            create[0], create[1], create[2], create[3],
+        ]));
+    }
+    let mut signal = [0u8; 16];
+    signal[..8].copy_from_slice(&(handles.as_ptr() as u64).to_le_bytes());
+    signal[8..12].copy_from_slice(&(MANY as u32).to_le_bytes());
+    if ioctl(SIGNAL, &mut signal, &table, true) != Ok(0) {
+        return TestResult::Fail("a call that names them all was refused");
+    }
+    let table = table.lock();
+    let is_signalled = |handle: &u32| table.get(*handle).is_ok_and(|obj| obj.is_signalled());
+    if table.len() != MANY || !handles.iter().all(is_signalled) {
+        return TestResult::Fail("not every syncobj was signalled");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_sync",
+    smoke_syncobj_table_has_no_fixed_size
+);

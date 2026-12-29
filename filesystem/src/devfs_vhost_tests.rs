@@ -44,6 +44,7 @@ impl UserTable {
 
 impl IoctlContext for UserTable {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut bytes = self.bytes.lock();
         let start = address as usize;
         let source = bytes
@@ -54,6 +55,7 @@ impl IoctlContext for UserTable {
         Ok(())
     }
     fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn nonblocking(&self) -> bool {

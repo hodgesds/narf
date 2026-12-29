@@ -979,71 +979,9 @@ pub fn enumerate_block_devices() -> Vec<(alloc::string::String, FileType)> {
 
 use crate::{DirEntry, DirOps};
 
-// ── writable symlink overlays for /dev/disk/by-* ──────────────────────
-//
-// The `by-uuid` / `by-partuuid` / `by-label` directories synthesise their
-// entries from block-registry partition metadata, so they are re-created fresh
-// on every `lookup_dir` and hold no writable state of their own. But udev's
-// coldplug computes the FILESYSTEM uuid/label (by probing partition contents,
-// which the partition scanner never does) and creates the canonical
-// `/dev/disk/by-uuid/<fs-uuid> -> ../../<dev>` symlink itself. Without a
-// writable backing, that `symlinkat` fails and `udevadm settle` never
-// completes. Give each directory a global symlink overlay (reusing the
-// devtmpfs dynamic-node machinery) that outlives the transient dir object, so
-// udev-created aliases persist, resolve on lookup, and appear in readdir
-// alongside the synthesised entries.
-static BY_UUID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-static BY_PARTUUID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-static BY_LABEL_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-static BY_ID_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-static BY_PATH_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-
-/// Drop all udev-created by-* symlinks (test isolation).
-#[doc(hidden)]
-pub fn __reset_disk_links_for_test() {
-    BY_UUID_LINKS.lock().clear();
-    BY_PARTUUID_LINKS.lock().clear();
-    BY_LABEL_LINKS.lock().clear();
-    BY_ID_LINKS.lock().clear();
-    BY_PATH_LINKS.lock().clear();
-}
-
-/// Create a udev symlink in a by-* overlay. A generated entry already exists
-/// for symlink(2), just like an overlay entry; either reports EEXIST. Atomic
-/// replacement uses a temporary overlay name followed by rename(2).
-fn disk_symlink<'a>(
-    overlay: &'static IrqSafeSpinLock<crate::devfs::DynamicMap>,
-    generated_exists: bool,
-    name: &'a str,
-    target: &'a str,
-) -> FsFuture<'a, Arc<dyn FileOps>> {
-    let result = if generated_exists {
-        Err(FsError::Busy)
-    } else {
-        crate::devfs::dynamic_symlink(overlay, name, target)
-    };
-    Box::pin(async move { result })
-}
-
-/// `enumerate` for a by-* dir: the synthesised entries followed by any
-/// udev-created overlay symlinks, then paginated by `cursor`/`max`.
-fn disk_enumerate(
-    mut generated: Vec<(String, FileType)>,
-    overlay: &IrqSafeSpinLock<crate::devfs::DynamicMap>,
-    cursor: usize,
-    max: usize,
-) -> Vec<(String, FileType)> {
-    for entry in crate::devfs::dynamic_enumerate(overlay) {
-        generated.retain(|(name, _)| name != &entry.0);
-        generated.push(entry);
-    }
-    generated.into_iter().skip(cursor).take(max).collect()
-}
+// Programs see these directories through devtmpfs's own (`devfs/tree.rs`), which
+// takes the aliases that udev makes itself: it probes the partitions for the
+// UUID and the label of the filesystem, which the partition scanner never does.
 
 /// `/dev/disk/` — a virtual directory with five subdirectories:
 /// `by-label`, `by-uuid` (filesystem UUID), `by-partuuid`, and the
@@ -1126,9 +1064,6 @@ impl DirOps for DevDiskByLabel {
     }
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_LABEL_LINKS, name) {
-            return Some(file);
-        }
         crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
@@ -1140,21 +1075,6 @@ impl DirOps for DevDiskByLabel {
             .map(|r| crate::devfs::symlink_file(name, alloc::format!("../../{}", r.name)))
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let generated_exists = self.lookup_generated(name);
-        disk_symlink(&BY_LABEL_LINKS, generated_exists, name, target)
-    }
-
-    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_unlink(&BY_LABEL_LINKS, name);
-        Box::pin(async move { result })
-    }
-
-    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_rename(&BY_LABEL_LINKS, old_name, new_name);
-        Box::pin(async move { result })
-    }
-
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         // Dynamic names can't satisfy `&'static str`; return empty
         // and rely on `enumerate()` for readdir.
@@ -1162,7 +1082,7 @@ impl DirOps for DevDiskByLabel {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(alloc::string::String, FileType)> {
-        let generated = narf_block::block_devices()
+        narf_block::block_devices()
             .into_iter()
             .filter_map(|r| {
                 r.partition.and_then(|p| {
@@ -1173,8 +1093,9 @@ impl DirOps for DevDiskByLabel {
                     }
                 })
             })
-            .collect();
-        disk_enumerate(generated, &BY_LABEL_LINKS, cursor, max)
+            .skip(cursor)
+            .take(max)
+            .collect()
     }
 
     fn enumerate_async<'a>(
@@ -1187,25 +1108,11 @@ impl DirOps for DevDiskByLabel {
     }
 }
 
-impl DevDiskByLabel {
-    /// Whether a synthesised (partition-derived) label entry named `name`
-    /// exists — the shadow guard for `symlink`.
-    fn lookup_generated(&self, name: &str) -> bool {
-        narf_block::block_devices().into_iter().any(|r| {
-            r.partition
-                .as_ref()
-                .map(|p| p.partlabel == name)
-                .unwrap_or(false)
-        })
-    }
-}
-
 // ── by-uuid ───────────────────────────────────────────────────────────
 
 /// `/dev/disk/by-uuid/` — filesystem UUID.
 ///
-/// Synthesised from each partition's filesystem UUID, plus any
-/// udev-created aliases in the writable overlay.
+/// Synthesised from each partition's filesystem UUID.
 pub struct DevDiskByUuid;
 
 impl core::fmt::Debug for DevDiskByUuid {
@@ -1219,9 +1126,6 @@ impl DirOps for DevDiskByUuid {
         12
     }
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_UUID_LINKS, name) {
-            return Some(file);
-        }
         crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
@@ -1233,27 +1137,12 @@ impl DirOps for DevDiskByUuid {
             .map(|r| crate::devfs::symlink_file(name, alloc::format!("../../{}", r.name)))
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let generated_exists = self.lookup_generated(name);
-        disk_symlink(&BY_UUID_LINKS, generated_exists, name, target)
-    }
-
-    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_unlink(&BY_UUID_LINKS, name);
-        Box::pin(async move { result })
-    }
-
-    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_rename(&BY_UUID_LINKS, old_name, new_name);
-        Box::pin(async move { result })
-    }
-
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(core::iter::empty())
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(alloc::string::String, FileType)> {
-        let generated = narf_block::block_devices()
+        narf_block::block_devices()
             .into_iter()
             .filter_map(|r| {
                 r.partition.and_then(|p| {
@@ -1264,8 +1153,9 @@ impl DirOps for DevDiskByUuid {
                     }
                 })
             })
-            .collect();
-        disk_enumerate(generated, &BY_UUID_LINKS, cursor, max)
+            .skip(cursor)
+            .take(max)
+            .collect()
     }
 
     fn enumerate_async<'a>(
@@ -1275,19 +1165,6 @@ impl DirOps for DevDiskByUuid {
     ) -> crate::FsFuture<'a, Vec<(alloc::string::String, FileType)>> {
         let v = self.enumerate(cursor, max);
         Box::pin(async move { Ok(v) })
-    }
-}
-
-impl DevDiskByUuid {
-    /// Whether a synthesised (partition-derived) uuid entry named `name`
-    /// exists — the shadow guard for `symlink`.
-    fn lookup_generated(&self, name: &str) -> bool {
-        narf_block::block_devices().into_iter().any(|r| {
-            r.partition
-                .as_ref()
-                .map(|p| !p.fs_uuid.is_empty() && p.fs_uuid.eq_ignore_ascii_case(name))
-                .unwrap_or(false)
-        })
     }
 }
 
@@ -1308,9 +1185,6 @@ impl DirOps for DevDiskByPartUuid {
     }
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        if let Some(file) = crate::devfs::dynamic_lookup_file(&BY_PARTUUID_LINKS, name) {
-            return Some(file);
-        }
         crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
@@ -1322,27 +1196,12 @@ impl DirOps for DevDiskByPartUuid {
             .map(|r| crate::devfs::symlink_file(name, alloc::format!("../../{}", r.name)))
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let generated_exists = self.lookup_generated(name);
-        disk_symlink(&BY_PARTUUID_LINKS, generated_exists, name, target)
-    }
-
-    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_unlink(&BY_PARTUUID_LINKS, name);
-        Box::pin(async move { result })
-    }
-
-    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_rename(&BY_PARTUUID_LINKS, old_name, new_name);
-        Box::pin(async move { result })
-    }
-
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(core::iter::empty())
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(alloc::string::String, FileType)> {
-        let generated = narf_block::block_devices()
+        narf_block::block_devices()
             .into_iter()
             .filter_map(|r| {
                 r.partition.and_then(|p| {
@@ -1353,8 +1212,9 @@ impl DirOps for DevDiskByPartUuid {
                     }
                 })
             })
-            .collect();
-        disk_enumerate(generated, &BY_PARTUUID_LINKS, cursor, max)
+            .skip(cursor)
+            .take(max)
+            .collect()
     }
 
     fn enumerate_async<'a>(
@@ -1364,19 +1224,6 @@ impl DirOps for DevDiskByPartUuid {
     ) -> crate::FsFuture<'a, Vec<(alloc::string::String, FileType)>> {
         let v = self.enumerate(cursor, max);
         Box::pin(async move { Ok(v) })
-    }
-}
-
-impl DevDiskByPartUuid {
-    /// Whether a synthesised (partition-derived) partuuid entry named `name`
-    /// exists — the shadow guard for `symlink`.
-    fn lookup_generated(&self, name: &str) -> bool {
-        narf_block::block_devices().into_iter().any(|r| {
-            r.partition
-                .as_ref()
-                .map(|p| p.partuuid == name)
-                .unwrap_or(false)
-        })
     }
 }
 
@@ -1392,7 +1239,6 @@ impl DevDiskByPartUuid {
 pub struct DevDiskByIdentity {
     ino: u64,
     names: fn(&narf_block::DiskIdentity) -> Vec<String>,
-    overlay: &'static IrqSafeSpinLock<crate::devfs::DynamicMap>,
 }
 
 impl core::fmt::Debug for DevDiskByIdentity {
@@ -1412,13 +1258,11 @@ impl DevDiskByIdentity {
     pub const BY_ID: Self = Self {
         ino: 14,
         names: narf_block::DiskIdentity::by_id_names,
-        overlay: &BY_ID_LINKS,
     };
     /// `/dev/disk/by-path/`.
     pub const BY_PATH: Self = Self {
         ino: 15,
         names: by_path_names,
-        overlay: &BY_PATH_LINKS,
     };
 
     /// Every synthesised `(link name, registry name)` pair.
@@ -1449,28 +1293,10 @@ impl DirOps for DevDiskByIdentity {
     }
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        if let Some(file) = crate::devfs::dynamic_lookup_file(self.overlay, name) {
-            return Some(file);
-        }
         self.generated()
             .into_iter()
             .find(|(link, _)| link == name)
             .map(|(_, dev)| crate::devfs::symlink_file(name, alloc::format!("../../{dev}")))
-    }
-
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let generated_exists = self.generated().iter().any(|(link, _)| link == name);
-        disk_symlink(self.overlay, generated_exists, name, target)
-    }
-
-    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_unlink(self.overlay, name);
-        Box::pin(async move { result })
-    }
-
-    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_rename(self.overlay, old_name, new_name);
-        Box::pin(async move { result })
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -1478,12 +1304,12 @@ impl DirOps for DevDiskByIdentity {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(alloc::string::String, FileType)> {
-        let generated = self
-            .generated()
+        self.generated()
             .into_iter()
             .map(|(link, _)| (link, FileType::Symlink))
-            .collect();
-        disk_enumerate(generated, self.overlay, cursor, max)
+            .skip(cursor)
+            .take(max)
+            .collect()
     }
 
     fn enumerate_async<'a>(
@@ -1569,10 +1395,12 @@ struct CaptureCtx {
 }
 impl IoctlContext for CaptureCtx {
     fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         destination.fill(0);
         Ok(())
     }
     fn write(&self, _address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         *self.buf.lock() = source.to_vec();
         Ok(())
     }
@@ -1691,6 +1519,7 @@ const USER_BASE: u64 = 0x4000;
 
 impl IoctlContext for UserMem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
         let m = self.0.lock();
         let src = m
@@ -1700,6 +1529,7 @@ impl IoctlContext for UserMem {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
         let mut m = self.0.lock();
         let dst = m
@@ -1813,9 +1643,11 @@ struct WriterMem(UserMem);
 
 impl IoctlContext for WriterMem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.read(address, destination)
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.write(address, source)
     }
     fn nonblocking(&self) -> bool {
