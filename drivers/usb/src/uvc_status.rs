@@ -116,6 +116,36 @@ fn button_state(status: &[u8]) -> Option<bool> {
     }
 }
 
+/// What `trace` has the log say of an event (`uvc_status_complete`).
+pub(crate) fn tell(status: &[u8]) {
+    use narf_drivers_video::uvc_dbg;
+    const ATTRIBUTES: [&str; 5] = ["value", "info", "failure", "min", "max"];
+    let len = status.len();
+    let Some(kind) = status.first().map(|kind| kind & 0x0f) else {
+        return;
+    };
+    match (kind, status) {
+        (TYPE_CONTROL, &[_, unit, 0, selector, attribute, _, ..])
+            if usize::from(attribute) < ATTRIBUTES.len() =>
+        {
+            let what = ATTRIBUTES[usize::from(attribute)];
+            uvc_dbg!(Status, "Control {unit}/{selector} {what} change len {len}");
+        }
+        (TYPE_CONTROL, _) => uvc_dbg!(Status, "Invalid control status event received"),
+        (TYPE_STREAMING, &[_, stream, 0, down, ..]) => {
+            let what = if down != 0 { "pressed" } else { "released" };
+            uvc_dbg!(Status, "Button (intf {stream}) {what} len {len}");
+        }
+        // It does not say which way the button went.
+        (TYPE_STREAMING, &[_, _, 0]) => {}
+        (TYPE_STREAMING, &[_, stream, event, ..]) => {
+            uvc_dbg!(Status, "Stream {stream} error event {event:02x} len {len}");
+        }
+        (TYPE_STREAMING, _) => uvc_dbg!(Status, "Invalid streaming status event received"),
+        _ => uvc_dbg!(Status, "Unknown status event type {}", status[0]),
+    }
+}
+
 /// A camera as [`listen`] reaches it. The built-in driver has it at its controller,
 /// and a module's camera is there as the USB device that the module was offered.
 pub(crate) trait Camera: Send + Sync {
@@ -151,6 +181,11 @@ fn uses(nodes: &[usize]) -> (bool, u32) {
 /// The `button` of the camera, if it has one, is an input device as long as the
 /// camera is there.
 pub(crate) async fn listen<C: Camera>(camera: C, endpoint: EndpointConfig, button: Option<Button>) {
+    narf_drivers_video::uvc_dbg!(
+        Descr,
+        "Found a Status endpoint (addr {:02x})",
+        endpoint.ep_addr
+    );
     let mut transfer: Option<C::Transfer> = None;
     let (mut failed, mut seen) = (false, 0);
     while let Some(nodes) = camera.nodes() {
@@ -171,6 +206,7 @@ pub(crate) async fn listen<C: Camera>(camera: C, endpoint: EndpointConfig, butto
         if let Ok(Some(len)) = heard {
             transfer = None;
             let status = &status[..len.min(STATUS_LEN)];
+            tell(status);
             if let (Some(button), Some(down)) = (&button, button_state(status)) {
                 button.report(down);
             }

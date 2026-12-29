@@ -14,6 +14,7 @@ use alloc::string::String;
 use narf_filesystem::sysfs::param_set_bool;
 
 use super::*;
+use crate::trace::Guid;
 
 pub(super) const UVCIOC_CTRL_QUERY: u32 = 0xC010_7521;
 pub(super) const UVCIOC_CTRL_QUERY32: u32 = 0xC00C_7521;
@@ -154,10 +155,20 @@ pub(super) async fn ctrl_query(
         return Ok(Some(errno(ENOENT)));
     };
     let found = units.units().into_iter().find(|entity| entity.id == unit);
-    let Some(entity) = found.filter(|entity| entity.has(selector)) else {
+    let Some(entity) = found else {
+        crate::uvc_dbg!(Control, "Extension unit {unit} not found");
         return Ok(Some(errno(ENOENT)));
     };
+    let guid = Guid(&entity.guid);
+    if !entity.has(selector) {
+        crate::uvc_dbg!(Control, "Control {guid}/{selector} not found");
+        return Ok(Some(errno(ENOENT)));
+    }
     if is_refused(&entity.guid, selector) {
+        crate::uvc_dbg!(
+            Control,
+            "Blocking access to privacy related Control {guid}/{selector}"
+        );
         return Ok(Some(errno(EACCES)));
     }
     let turn = dev.lock().control_lock.clone();

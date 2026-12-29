@@ -807,7 +807,10 @@ impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
         use narf_drivers_video::uvc::control::{GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL};
         let answer = self.relay(GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL, VC_INTERFACE, 1, &[]);
         match answer.await?[..] {
-            [code] => Ok(code),
+            [code] => {
+                narf_drivers_video::uvc_dbg!(Control, "Control error {code}");
+                Ok(code)
+            }
             _ => Err(i64::from(-EPIPE)),
         }
     }

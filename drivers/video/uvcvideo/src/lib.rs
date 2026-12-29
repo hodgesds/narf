@@ -94,13 +94,13 @@ narf_driver! {
     exit: module_probe::exit,
 }
 
-/// The parameters of [`decode`], and three that the kernel reads, as the built-in
+/// The parameters of [`decode`], and four that the kernel reads, as the built-in
 /// driver has them.
 #[cfg(feature = "module")]
 #[used]
 #[link_section = ".narf_kparams"]
-static KPARAMS: [u8; 102] = *b"clock=CLOCK_MONOTONIC\nhwtimestamps=0\nnodrop=1\n\
-allow_privacy_override=N\nquirks=4294967295\ntimeout=5000\n";
+static KPARAMS: [u8; 110] = *b"clock=CLOCK_MONOTONIC\nhwtimestamps=0\nnodrop=1\n\
+allow_privacy_override=N\nquirks=4294967295\ntimeout=5000\ntrace=0\n";
 
 /// Built-in: the USB attach cascade binds cameras (`narf-drivers-usb`).
 #[cfg(feature = "builtin")]

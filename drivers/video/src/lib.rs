@@ -63,6 +63,9 @@ mod creator;
 // ── devfs / sysfs bridge ────────────────────────────────────────────
 pub mod devfs_bridge;
 
+/// What the camera drivers tell the log.
+pub mod trace;
+
 // ── V4L2 VIDIOC_* ioctl surface + MMAP streaming ────────────────────
 pub mod v4l2_ioctl;
 

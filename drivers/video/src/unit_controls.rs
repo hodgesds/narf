@@ -242,6 +242,7 @@ pub(super) async fn restore_unit(dev: &IrqSafeSpinLock<VideoDevice>, unit: u8) -
     let mut taken = true;
     for (selector, data) in values {
         if taken {
+            crate::uvc_dbg!(Control, "restoring control {unit}/{selector}");
             let sent = units.query(SET_CUR, unit, selector, data).await;
             taken = sent.is_ok();
         }

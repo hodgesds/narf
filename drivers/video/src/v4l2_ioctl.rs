@@ -2187,6 +2187,14 @@ async fn try_format(
 /// while there are buffers, which is looked at once the camera has answered.
 async fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) -> u64 {
     let request = (rd_u32(b, 16), rd_u32(b, 8), rd_u32(b, 12));
+    crate::uvc_dbg!(
+        Format,
+        "Trying format 0x{:08x} ({}): {}x{}",
+        request.0,
+        request.0.to_le_bytes().escape_ascii(),
+        request.1,
+        request.2
+    );
     let (format, control) = match try_format(dev, request).await {
         Ok(answer) => answer,
         Err(e) => return errno(e),
@@ -2886,6 +2894,12 @@ fn g_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
 async fn s_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     // capture.timeperframe sits at offset 12 (capability, capturemode).
     let wanted = fraction_to_interval(rd_u32(b, 12), rd_u32(b, 16));
+    crate::uvc_dbg!(
+        Format,
+        "Setting frame interval to {}/{} ({wanted})",
+        rd_u32(b, 12),
+        rd_u32(b, 16)
+    );
     let wish = {
         let g = dev.lock();
         if g.streaming {
@@ -3745,6 +3759,9 @@ async fn find_ctrl(
             listed(&g.controls, id)
         }
     };
+    if found.is_none() && !next && !compound {
+        crate::uvc_dbg!(Control, "Control 0x{id:08x} not found");
+    }
     queried(dev, found.ok_or(EINVAL)?).await
 }
 

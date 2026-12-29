@@ -1455,9 +1455,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   Packets that an isochronous endpoint loses do not end the stream; eight
   failed bulk transfers in a row do, and fail the queue. The loadable driver
   says the same of each frame that it delivers with `narf_usb_video_frame`.
-  Both have the parameters `clock`, `hwtimestamps`, `nodrop` and `timeout`
+  Both have the parameters `clock`, `hwtimestamps`, `nodrop`, `trace` and `timeout`
   (`/sys/module/uvcvideo/parameters`, `uvcvideo.<name>=` on the command line);
-  with `nodrop=0` damaged frames are left out.
+  with `nodrop=0` damaged frames are left out. `trace` has the bits of `UVC_DBG_*`:
+  the log is told, at `KERN_DEBUG` and in the words of `uvc_dbg`, of a camera that is
+  bound, of requests for controls, formats and nodes, of what a status endpoint says and
+  of the setting of a stream (`narf_drivers_video::trace`). The bits for frames, their
+  statistics and clocks (`FRAME`, `STATS`, `CLOCK`, `CAPTURE`) have no messages.
 - UVC payload headers (1.5 §2.4.3.3) are decoded by
   `uvc::UvcPayloadHeader::parse` (mirrored by `narf-drivers-video`'s
   `PayloadHeader::decode`) for every format class: frame-based

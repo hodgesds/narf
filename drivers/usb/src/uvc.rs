@@ -1357,7 +1357,10 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
             .transport
             .control_in_within(self.slot_id, request, &mut code, limit);
         match got.await.map_err(transfer_errno)? {
-            1 => Ok(code[0]),
+            1 => {
+                narf_drivers_video::uvc_dbg!(Control, "Control error {}", code[0]);
+                Ok(code[0])
+            }
             _ => Err(ERRNO_EPIPE),
         }
     }
@@ -1487,7 +1490,10 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
     }
     match failed {
         Some(error) if bound.is_empty() => Err(error),
-        _ => Ok(bound),
+        _ => {
+            narf_drivers_video::uvc_dbg!(Probe, "UVC device initialized");
+            Ok(bound)
+        }
     }
 }
 
@@ -1997,6 +2003,18 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
         (device.slot_id, selected, device.quirks)
     };
 
+    if endpoint.transport == UvcStreamingTransport::Isochronous {
+        narf_drivers_video::uvc_dbg!(
+            Video,
+            "Device requested {required_payload} B/frame bandwidth"
+        );
+        narf_drivers_video::uvc_dbg!(
+            Video,
+            "Selecting alternate setting {} ({} B/frame bandwidth)",
+            endpoint.alternate_setting,
+            endpoint.max_payload_size
+        );
+    }
     let endpoint_config = crate::xhci::EndpointConfig {
         ep_addr: endpoint.endpoint_address,
         max_packet: endpoint.raw_max_packet,

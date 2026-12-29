@@ -775,6 +775,9 @@ impl Drop for VideoOpen {
             opens[priority] = opens[priority].saturating_sub(1);
         }
         crate::v4l2_ioctl::release(&self.dev, &self.events);
+        if self.counted {
+            crate::uvc_dbg!(Calls, "uvc_v4l2_release");
+        }
     }
 }
 
@@ -981,6 +984,7 @@ impl FileOps for VideoFile {
     ///
     /// Linux ref: `v4l2_open` → `v4l2_fh_init` per `struct file`.
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        crate::uvc_dbg!(Calls, "uvc_v4l2_open");
         Ok(Some(
             Arc::new(VideoFile::with(self.dev.clone(), true)) as Arc<dyn FileOps>
         ))

@@ -14,7 +14,8 @@
 //! - `quirks`: what to take for known of every camera that is bound from then
 //!   on, unless it is `u32::MAX`;
 //! - `timeout`: how many milliseconds a camera has to answer what it would stream
-//!   (PROBE and COMMIT), 0 for no limit.
+//!   (PROBE and COMMIT), 0 for no limit;
+//! - `trace`: which steps the log is told of (`narf_drivers_video::trace`).
 //!
 //! The loadable driver declares the same ones.
 
@@ -32,6 +33,7 @@ use narf_filesystem::FsError;
 static ALLOW_PRIVACY_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static QUIRKS: AtomicU32 = AtomicU32::new(u32::MAX);
 static TIMEOUT: AtomicU32 = AtomicU32::new(STREAMING_TIMEOUT_MS);
+static TRACE: AtomicU32 = AtomicU32::new(0);
 
 /// `UVC_CTRL_CONTROL_TIMEOUT` and `UVC_CTRL_STREAMING_TIMEOUT`
 pub(crate) const CONTROL_TIMEOUT_MS: u32 = 5_000;
@@ -133,6 +135,17 @@ pub(crate) fn register() {
             Ok(())
         },
     );
+    add_builtin_param_rw(
+        "uvcvideo",
+        "trace",
+        0o644,
+        || format!("{}\n", TRACE.load(Ordering::Relaxed)),
+        |buf| {
+            let trace = u32::try_from(param_set_ulong(buf)?);
+            TRACE.store(trace.map_err(|_| FsError::OutOfRange)?, Ordering::Relaxed);
+            Ok(())
+        },
+    );
 }
 
 #[cfg(feature = "kernel-test")]
@@ -198,6 +211,46 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/uvc", smoke_uvc_timeout_is_a_choice);
+
+    /// `uvc_dbg_param`: the log is told of the steps that the parameter names, and of
+    /// none by default.
+    fn smoke_uvc_trace_tells_what_is_chosen() -> TestResult {
+        use crate::uvc_status::tell;
+        register();
+        let Some(params) = narf_filesystem::sysfs::find_module_kobject("uvcvideo")
+            .and_then(|kobject| kobject.get_child("parameters"))
+        else {
+            return TestResult::Fail("no /sys/module/uvcvideo/parameters");
+        };
+        let was = TRACE.swap(0, Ordering::Relaxed);
+        let default = params.attr_show("trace");
+        // Interface numbers that no camera has say which of these the log has.
+        tell(&[2, 0xE1, 0, 1]);
+        let others = params.attr_store("trace", b"0x1ff\n");
+        tell(&[2, 0xE2, 0, 1]);
+        let status = params.attr_store("trace", b"512\n");
+        tell(&[2, 0xE3, 0, 1]);
+        tell(&[1, 0xE4, 0, 7, 1, 0]);
+        TRACE.store(was, Ordering::Relaxed);
+        let log = narf_console::klog::snapshot();
+        let has = |line: &str| {
+            let line = line.as_bytes();
+            log.windows(line.len()).any(|part| part == line)
+        };
+        if default.as_deref() != Some("0\n") || (others, status) != (Some(Ok(())), Some(Ok(()))) {
+            return TestResult::Fail("the parameter does not keep what is written to it");
+        }
+        if has("Button (intf 225)") || has("Button (intf 226)") {
+            return TestResult::Fail("the log was told of a step that was not chosen");
+        }
+        if !has("uvcvideo: Button (intf 227) pressed len 4")
+            || !has("uvcvideo: Control 228/7 info change len 6")
+        {
+            return TestResult::Fail("the log was not told of an event");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uvc", smoke_uvc_trace_tells_what_is_chosen);
 
     /// The controls that show that a camera is on are for applications only with
     /// `allow_privacy_override`, and `quirks` takes the place of what is known.
