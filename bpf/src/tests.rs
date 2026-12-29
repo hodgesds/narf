@@ -1839,7 +1839,12 @@ fn smoke_bpf_uses_the_real_percpu_region() -> TestResult {
         return TestResult::Fail("bpf-percpu-stack initcall did not run");
     }
     use crate::mem::BpfStack;
-    let Some(frame) = crate::mem::PerCpuRegion.acquire(64) else {
+    let acquired = {
+        // The stack is cleared, which takes a program's rights.
+        let _scope = narf_memory::bpf_scope::enter();
+        crate::mem::PerCpuRegion.acquire(64)
+    };
+    let Some(frame) = acquired else {
         return TestResult::Fail("the real per-CPU region declined a 64-byte frame");
     };
     if frame.cpu().is_none() {
@@ -1888,7 +1893,12 @@ fn smoke_bpf_counts_only_recursion_refusals() -> TestResult {
     let provider = crate::mem::PerCpuRegion;
     let mut occupied = Vec::new();
     for _ in 0..narf_memory::bpf_stack::MAX_NEST {
-        let Some(frame) = provider.acquire(64) else {
+        let acquired = {
+            // The stack is cleared, which takes a program's rights.
+            let _scope = narf_memory::bpf_scope::enter();
+            provider.acquire(64)
+        };
+        let Some(frame) = acquired else {
             return TestResult::Fail("could not occupy every per-CPU nesting level");
         };
         occupied.push(frame);
@@ -1926,6 +1936,8 @@ fn smoke_bpf_fresh_frame_is_zeroed() -> TestResult {
         if provider_is_region && !crate::mem::region_ready() {
             continue;
         }
+        // Only a program's rights reach the region.
+        let _scope = narf_memory::bpf_scope::enter();
         let dirty: u8 = 0xA5;
         {
             let acquired = if provider_is_region {
