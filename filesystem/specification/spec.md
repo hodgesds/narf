@@ -5438,7 +5438,7 @@ read ahead from swap, and how much (`narf_memory::swap_cache`).
 `general_profit`) and the tunables, validated as Linux does (`run` 0..=2,
 `max_page_sharing` >= 2 and `merge_across_nodes` refused with `EBUSY` while
 pages are shared, `advisor_mode` owning `pages_to_scan`). Writing 1 to `run`
-starts ksmd, a kernel task that scans `pages_to_scan` pages per
+starts ksmd, a kernel task of nice value 5 that scans `pages_to_scan` pages per
 `sleep_millisecs`, a change of which it notices at once; 2 unshares every KSM
 page. A number that does not fit is `ERANGE` for `max_page_sharing` and
 `merge_across_nodes`, and `EINVAL` for the others. `/proc/<pid>/ksm_stat` and

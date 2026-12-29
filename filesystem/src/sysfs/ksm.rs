@@ -145,7 +145,11 @@ fn ksmd_wake() {
                 }
             }
         },
-        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::TaskSpec {
+            // `set_user_nice(current, 5)`
+            priority: narf_scheduler::Priority(5),
+            ..narf_scheduler::TaskSpec::kernel_any()
+        },
     );
 }
 
