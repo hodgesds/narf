@@ -370,3 +370,25 @@ fn smoke_pump_one_set_is_shared() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_one_set_is_shared);
+
+/// A set changes during a discovery as well: it has a random address of its
+/// own, which a scan does not hold (Linux `hci_update_connectable_sync`).
+fn smoke_pump_sets_change_during_a_discovery() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(EXTENDED)?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        radio.set(START_DISCOVERY, &[0x06])?;
+        let _ = told(&radio)?;
+        radio.set(SET_CONNECTABLE, &[1])?;
+        let (letters, params) = told(&radio)?;
+        // ADV_IND.
+        let changed = letters
+            .find('P')
+            .and_then(|at| params.get(at)?.get(1).copied());
+        if changed != Some(0x13) || !letters.ends_with('E') {
+            return Err("SET_CONNECTABLE did not reach the air during the discovery");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_sets_change_during_a_discovery);

@@ -665,7 +665,7 @@ fn set_mode(index: u16, from: MgmtSocket, opcode: u16, params: &[u8], bit: u32) 
                 // Limited privacy looks at it (Linux `set_bondable`).
                 || (bit == SETTING_BONDABLE && privacy_mode(index) == PRIVACY_LIMITED))
             && advertising_active(index)
-            && !DISCOVERING.lock().contains_key(&index)
+            && advertisement_may_begin(index)
         {
             result = if !adv_sets::used(index) {
                 apply_advertising_with(index, new)
@@ -1899,6 +1899,12 @@ fn adv_data_param(data: &[u8]) -> Vec<u8> {
     params
 }
 
+/// Whether an advertisement may begin anew now: during a discovery its random
+/// address cannot change (§7.8.4), but that of a set can.
+fn advertisement_may_begin(index: u16) -> bool {
+    adv_sets::used(index) || !DISCOVERING.lock().contains_key(&index)
+}
+
 /// Generate a fresh non-resolvable private address (Vol 6 Part B
 /// §1.3.2.1): the two most significant bits `0b00`, at least one
 /// 0 and one 1 among the rest. Randomness comes from HCI LE Rand.
@@ -2482,7 +2488,7 @@ fn set_bredr(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         &[u8::from(new & SETTING_FAST_CONNECTABLE != 0)],
     )
     .map(|_| ());
-    if result.is_ok() && advertising_active(index) && !DISCOVERING.lock().contains_key(&index) {
+    if result.is_ok() && advertising_active(index) && advertisement_may_begin(index) {
         result = if adv_sets::used(index) {
             adv_sets::show_flags(index, new, false)
         } else {
