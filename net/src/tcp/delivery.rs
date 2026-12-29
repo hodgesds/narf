@@ -11,7 +11,7 @@
 //! how long it had something to send, and how long the peer's window or the send buffer kept
 //! it from sending more.
 
-use narf_scheduler::narf_time::{cycles_to_ns, monotonic_ns};
+use narf_scheduler::narf_time::{cycles_to_ns, monotonic_ns, now_cycles};
 
 use super::core::{send_mss, Tcb};
 use super::recovery::{self, CaState};
@@ -186,6 +186,13 @@ pub(super) fn acked(t: &mut Tcb, newest: Option<(u64, u32, Mark)>, before: u32, 
         known.interval_us = interval_us;
         known.is_full = !mark.is_app_limited;
     }
+}
+
+/// The same for the SYN of the connection, which went at `sent_at` with `mark`.
+pub(super) fn syn_acked(t: &mut Tcb, sent_at: u64, mark: Mark) {
+    // It counts in `delivered` from the start.
+    let before = t.loss.delivered.wrapping_sub(1);
+    acked(t, Some((sent_at, before, mark)), before, now_cycles());
 }
 
 /// `tcp_timeout_mark_lost`: the peer has taken a SACK back.

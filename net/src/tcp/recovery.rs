@@ -2258,6 +2258,10 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
         super::rate::measured(t, rtt, false);
         t.rtt.sample_acked(rtt, una, high);
     }
+    // A SYN-ACK is one of the request, and in no queue of the connection.
+    if let Some(syn) = syn.filter(|syn| syn.flags & crate::pkt_tcp::FLAG_ACK == 0) {
+        super::delivery::syn_acked(t, syn.sent_at_cycles, syn.mark);
+    }
     t.loss.marked = false;
     clear_xmit_timer(t);
     // `tcp_try_undo_spurious_syn`: the timeout was for nothing if the peer

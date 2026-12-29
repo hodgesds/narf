@@ -150,6 +150,13 @@ fn counts_what_passes() -> Result<(), &'static str> {
     reset();
     let c = open()?;
     settle();
+    let rates = [c.client, c.server].map(|id| {
+        let seen = info(id)?;
+        Some((seen.delivery_rate != 0, seen.is_app_limited))
+    });
+    if rates != [Some((true, true)), Some((false, true))] {
+        return Err("the SYN has no delivery rate, or the SYN-ACK of a listener has one");
+    }
     expect(send_errno(c.client, b"count"), Ok(5), "client data")?;
     settle();
     let (Some(client), Some(server)) = (info(c.client), info(c.server)) else {
