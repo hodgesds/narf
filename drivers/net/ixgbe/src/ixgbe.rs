@@ -2231,13 +2231,12 @@ impl Ixgbe {
             return 0;
         };
         let len = (desc.length as usize).min(out.len()).min(RX_BUF_LEN);
-        {
-            let slots = queue.rx_slots.lock();
-            for (i, b) in out[..len].iter_mut().enumerate() {
-                // SAFETY: the slot's DMA buffer, which the device has
-                // filled, and `i < len <= RX_BUF_LEN`.
-                *b = unsafe { core::ptr::read_volatile(slots[head].cpu_ptr_at::<u8>(i as u64)) };
-            }
+        // The slot keeps its buffer while `head_g` is held.
+        let buf = queue.rx_slots.lock()[head].cpu_ptr_at::<u8>(0);
+        for (i, b) in out[..len].iter_mut().enumerate() {
+            // SAFETY: `buf` is the CPU's mapping of the slot's buffer of
+            // `RX_BUF_LEN` bytes, and `i < len <= RX_BUF_LEN`.
+            *b = unsafe { core::ptr::read_volatile(buf.add(i)) };
         }
         self.rx_rearm(q, queue, head);
         *head_g = ((head + 1) % ring_len) as u32;

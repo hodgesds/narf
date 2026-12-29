@@ -297,7 +297,7 @@ pub(super) fn instantiate(
         None => None,
     };
     // `key` is no keyring (`construct`), so its lock comes after that one's.
-    key.instantiate(&mut key.body.lock(), payload)?;
+    key.instantiate(&mut key.body.lock_nested(1), payload)?;
     let displaced = edit.map(|edit| edit.finish(key.clone()));
     drop(displaced);
     authority.invalidate();
@@ -322,7 +322,8 @@ pub(super) fn reject(
     if let Ok(Some(edit)) = &edit {
         edit.check_seal()?;
     }
-    key.reject(&mut key.body.lock(), timeout, error)?;
+    // As in `instantiate`.
+    key.reject(&mut key.body.lock_nested(1), timeout, error)?;
     let linked = edit.map(|edit| edit.map(|edit| edit.finish(key.clone())));
     let linked = linked.map(drop);
     if let Some(authority) = authority {

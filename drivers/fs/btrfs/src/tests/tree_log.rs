@@ -113,8 +113,46 @@ fn holds(vol: &Vol, file: &Arc<dyn FileOps>, want: &[u8]) -> Result<(), &'static
         file.ino(),
     )) {
         Some(Ok(true)) => Ok(()),
-        _ => Err("the file's data does not match its committed checksums"),
+        _ => Err(poll_once(csum_fault(vol, csum_root, file.ino()))
+            .and_then(|fault| fault.ok())
+            .unwrap_or("the file's checksums could not be read")),
     }
+}
+
+/// What is wrong with the first sector of inode `ino`'s extents that fails its
+/// checksum, and whether the file still has that sector.
+async fn csum_fault(vol: &Vol, csum_root: u64, ino: u64) -> Result<&'static str, FsError> {
+    let vol = &**vol;
+    let sector = u64::from(vol.sectorsize());
+    let (fs_root, _) = vol.fs_tree_root();
+    for (_, body) in btree::collect_for(vol, fs_root, ino, format::EXTENT_DATA_KEY).await? {
+        if body.len() < 53 || body[20] != format::FILE_EXTENT_REG {
+            continue;
+        }
+        let (start, len) = (format::le64(&body, 21)?, format::le64(&body, 29)?);
+        let (skip, has) = (format::le64(&body, 37)?, format::le64(&body, 45)?);
+        if start == 0 {
+            continue;
+        }
+        for off in (0..len).step_by(sector as usize) {
+            let kept = off >= skip && off - skip < has;
+            let at = start + off;
+            let Some(stored) = crate::csum::find_csum(vol, csum_root, at, sector).await? else {
+                return Ok(match kept {
+                    true => "a sector of the file has no checksum",
+                    false => "a sector cut out of the file has no checksum",
+                });
+            };
+            let read = vol.read_logical_checked(at, sector as usize, &stored, None);
+            if read.await.is_err() {
+                return Ok(match kept {
+                    true => "a sector of the file does not match its checksum",
+                    false => "a sector cut out of the file does not match its checksum",
+                });
+            }
+        }
+    }
+    Ok("the checksums match when they are read again")
 }
 
 /// One field of inode `ino`'s item in the mounted tree.
@@ -947,8 +985,7 @@ fn log_a_directory_index(
         .and_then(|r| r.ok())
         .flatten()
         .ok_or("inode item missing")?;
-    // In key order: the directory's inode number is below the file's.
-    match poll_once(crate::write::write_log(vol, &[index, (key, inode)])) {
+    match poll_once(crate::write::write_log(vol, &[(key, inode), index])) {
         Some(Ok(())) => Ok(()),
         _ => Err("write_log failed"),
     }

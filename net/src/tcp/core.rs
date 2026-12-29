@@ -2699,7 +2699,9 @@ fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Opti
     release(id);
 }
 
-/// The connections of one part of [`TCB_TABLE`], in the order of their ids.
+/// The connections of one part of [`TCB_TABLE`], in the order of their ids. Whoever
+/// goes through the table looks at them with the part's lock free: `accept` has a
+/// listener's lock when it looks up a child, so a connection's lock comes first.
 fn connections_of(shard: &TcbShard) -> Vec<Arc<IrqSafeSpinLock<Tcb>>> {
     narf_lib::sync::snapshot_pre_reserved(
         || shard.lock(),
@@ -3226,12 +3228,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
     let mut out = TcbChunks::new();
     let now = narf_scheduler::narf_time::now_cycles();
     for shard in TCB_TABLE.iter() {
-        let g = shard.lock();
-        let m = match g.as_ref() {
-            Some(m) => m,
-            None => continue,
-        };
-        for (&id, arc) in m.iter() {
+        for arc in connections_of(shard) {
             let t = arc.lock();
             if t.net_ns_id != net_ns_id || t.is_inet6() {
                 continue;
@@ -3254,7 +3251,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
             };
             let mss = t.cong.mss.max(1);
             out.push(TcbSnapshot {
-                id,
+                id: t.id,
                 local_addr: t.local_addr,
                 local_port: t.local_port,
                 remote_addr: t.remote_addr,
@@ -3305,9 +3302,8 @@ pub fn established_in(net_ns_id: u64) -> usize {
     };
     let mut count = 0;
     for shard in TCB_TABLE.iter() {
-        if let Some(table) = shard.lock().as_ref() {
-            count += table.values().filter(|tcb| open(tcb)).count();
-        }
+        let connections = connections_of(shard);
+        count += connections.iter().filter(|tcb| open(tcb)).count();
     }
     count
 }

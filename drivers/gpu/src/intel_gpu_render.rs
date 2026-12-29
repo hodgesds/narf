@@ -4044,9 +4044,9 @@ pub(crate) mod tests {
                     return Err("unbound address resolved");
                 }
             }
-            // Both page tables retain the leaf objects independently of the fd,
-            // each as an owner and, until a job reserves them, as the pin that
-            // keeps their pages in place.
+            // Both page tables retain the leaf objects independently of the fd:
+            // each holds them once to map them and once to keep their pages in
+            // place.
             if narf_lib::tcb_arena::TcbArc::strong_count(&data) != 5
                 || narf_lib::tcb_arena::TcbArc::strong_count(&batch) != 5
             {

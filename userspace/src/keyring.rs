@@ -267,7 +267,7 @@ fn create_or_update(
         if existing.is_none() {
             // Nobody else knows the key yet, so its lock may come second even
             // if it is a keyring.
-            key.instantiate(&mut key.body.lock(), payload)?;
+            key.instantiate(&mut key.body.lock_nested(1), payload)?;
             if key.is_ring() {
                 ring::publish_name(&key, process::ns_id(&caller.cred));
             }

@@ -4857,7 +4857,10 @@ fn smoke_userspace_hung_task_reports_blocked_kernel_task() -> TestResult {
     if disabled != 0 {
         return TestResult::Fail("hung_task_timeout_secs=0 must disable the kernel check");
     }
-    if !TOOK.load(Ordering::Acquire) || has(&after, mine.as_bytes()) {
+    if !TOOK.load(Ordering::Acquire) {
+        return TestResult::Fail("the task did not get the mutex that was let go");
+    }
+    if has(&after, mine.as_bytes()) {
         return TestResult::Fail("a wait that ended was still reported");
     }
     TestResult::Pass

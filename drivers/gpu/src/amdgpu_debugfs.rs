@@ -470,7 +470,8 @@ mod tests {
                 return TestResult::Fail("scratch dir");
             };
             let _ = dir.create_file("amdgpu_vbios", vbios_file(want.len()));
-            let Some(file) = dir.dir_ops().lookup("amdgpu_vbios") else {
+            let file = dir.dir_ops().lookup("amdgpu_vbios");
+            let Some(file) = file else {
                 return TestResult::Fail("amdgpu_vbios missing");
             };
             if file.stat().mode.perms != 0o444 || file.stat().size != want.len() as u64 {
@@ -494,7 +495,7 @@ mod tests {
             }
             TestResult::Pass
         })();
-        // An open file of a removed directory is not read any more.
+        // Not before the reads: a file that was removed answers none.
         narf_filesystem::debugfs::DebugDir::root().remove("amdgpu-vbios-kt");
         crate::amdgpu::__test_swap_controller(prior);
         result

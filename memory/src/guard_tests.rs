@@ -374,8 +374,8 @@ fn smoke_memory_guard_over_a_large_reservation() -> TestResult {
     const BASE: u64 = 0x0000_0100_0000_0000;
     const LEN: u64 = 1 << 40;
     let a = AddressSpace::empty();
-    // More than there is memory, so not without NORESERVE. As mmap makes them:
-    // only such a mapping may have fewer slots than pages.
+    // More than there is memory, so not without NORESERVE; and as mmap makes
+    // them, since only such a mapping may have fewer slots than pages.
     let lazy = |base: u64, len: u64| Region {
         base: VirtAddr::new(base),
         len,

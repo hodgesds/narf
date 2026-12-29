@@ -10826,8 +10826,7 @@ async fn write_owned_tree<B: BlockDevice + 'static>(
 /// superblock at it **without** committing them to the fs tree — the fsync fast
 /// path a subsequent mount replays ([`log_replay::replay_log`]). `items` are fs-tree items
 /// (keyed the same) to merge into the fs tree on replay, plus optional standard
-/// `DIR_LOG_INDEX` authoritative ranges used to represent directory deletions,
-/// all in key order.
+/// `DIR_LOG_INDEX` authoritative ranges used to represent directory deletions.
 ///
 /// The log's blocks come from currently-free space (like real btrfs's pinned log
 /// extents) and are deliberately *not* recorded in the extent/free-space trees, so
@@ -10847,9 +10846,13 @@ pub async fn write_log<B: BlockDevice + 'static>(
     let gen = vol.superblock().generation + 1;
     let mut alloc = Allocator::build(vol).await?;
 
+    // A leaf holds its items in key order, whatever order they came in.
+    let mut items = items.to_vec();
+    items.sort_by_key(|(key, _)| *key);
+
     // The subvolume's log tree, then the log-root tree mapping its root id to it.
     let (log_root, log_level) =
-        write_owned_tree(vol, &mut alloc, gen, format::TREE_LOG_OBJECTID, items).await?;
+        write_owned_tree(vol, &mut alloc, gen, format::TREE_LOG_OBJECTID, &items).await?;
     let root_key = BtrfsKey::new(
         format::TREE_LOG_OBJECTID,
         format::ROOT_ITEM_KEY,
