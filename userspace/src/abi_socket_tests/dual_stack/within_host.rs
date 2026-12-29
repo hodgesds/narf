@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source: net/ipv4/tcp.c (tcp_poll) of v7.4.
+// Related Linux source: net/ipv4/tcp.c (tcp_poll, do_tcp_getsockopt, tcp_get_info),
+// net/ipv4/tcp_output.c (tcp_sync_mss, tcp_bound_to_half_wnd, tcp_connect_init) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What a TCP connection within the host shows of itself, where a connection with another
@@ -50,4 +51,60 @@ fn smoke_abi_tcp_hangup_is_of_both_ways() -> TestResult {
 kernel_test_in!(
     "syscall_abi/tcp-within-host",
     smoke_abi_tcp_hangup_is_of_both_ways
+);
+
+/// `mss_cache` of both ends goes by what each of them has announced and by half of the
+/// window, `advmss` by what the end itself has; both without the 12 bytes of timestamps.
+fn smoke_abi_tcp_maxseg_within_the_host() -> TestResult {
+    const PORT: u16 = 46_464;
+    const TCP_MAXSEG: u64 = 2;
+    const TCP_INFO: u64 = 11;
+    const HALF_WINDOW: u32 = 32_768;
+    let shown = |fd: u64| -> Result<[u32; 3], &'static str> {
+        let read = sockopt_get_int(fd, IPPROTO_TCP, TCP_MAXSEG)? as u32;
+        let mut info = [0u8; 104];
+        if sockopt_get(fd, IPPROTO_TCP, TCP_INFO, &mut info)? != (0, 104) {
+            return Err("TCP_INFO failed");
+        }
+        let at =
+            |at: usize| u32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
+        // `tcpi_snd_mss`, `tcpi_advmss`.
+        Ok([read, at(16), at(84)])
+    };
+    with_setup(|| {
+        for (at, of_lo) in [(LOOPS[0], 65_483), (LOOPS[1], 65_464)] {
+            for (ours, theirs) in [(0, 0), (1000, 0), (0, 900), (1000, 900)] {
+                let listener = bound(at, SOCK_STREAM, PORT)?;
+                let client = socket_for(at, SOCK_STREAM)?;
+                for (fd, own) in [(client, ours), (listener, theirs)] {
+                    if own != 0 && sockopt_set_int(fd, IPPROTO_TCP, TCP_MAXSEG, own)? != 0 {
+                        return Err("TCP_MAXSEG was refused");
+                    }
+                }
+                if call(Syscall::SocketListen.raw(), a1(listener, 1)) != Some(0)
+                    || connect_at(client, at, PORT) != Some(0)
+                {
+                    return Err("connect within the host failed");
+                }
+                let (conn, _) = accept(listener)?;
+                let announced = [ours, theirs].map(|own| match own {
+                    0 => of_lo,
+                    own => own as u32 - 12,
+                });
+                let mss = announced[0].min(announced[1]).min(HALF_WINDOW);
+                if shown(client)? != [mss, mss, announced[0]] {
+                    return Err("the end that connects shows another MSS");
+                }
+                if shown(conn)? != [mss, mss, announced[1]] {
+                    return Err("the end that was accepted shows another MSS");
+                }
+                sockopt_close(&[client, conn, listener]);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tcp-within-host",
+    smoke_abi_tcp_maxseg_within_the_host
 );

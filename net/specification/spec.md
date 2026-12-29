@@ -4172,7 +4172,8 @@ ACK or reset that it is (`tcp_v4_send_ack`).
 
 A connection between two sockets of the host counts the segments that it takes on `lo`
 (`tcp::within_host`), each as sent and as received: a SYN, a SYN-ACK and an ACK, or the
-reset that refuses it; a write in segments of the MSS that the MTU of `lo` leaves; an ACK
+reset that refuses it; a write in segments of the MSS that the MTU of `lo`, `TCP_MAXSEG`
+of both ends and half of the window (`tcp_bound_to_half_wnd`) leave; an ACK
 once the reader has taken all, or more than one segment, or half a window waits for it,
 unless the reader answers, whose data acknowledges then; a FIN and its ACK where an end
 shuts down or closes. A reset, with `OutRsts` and `EstabResets`, is what a close with

@@ -63,6 +63,9 @@ struct Side {
     finished: AtomicBool,
     /// A program has the socket; before that a listener has it.
     held: AtomicBool,
+    /// `tp->advmss`: what its segments may hold as it has announced it, less the option of
+    /// timestamps.
+    advmss: u32,
     /// What there is in place of a socket: `TCP_DEFER_ACCEPT` waits for data.
     request: AtomicU8,
     /// `keepalive_time_when` in seconds, 0 without SO_KEEPALIVE.
@@ -131,6 +134,12 @@ fn options_len(timestamps: bool) -> u32 {
     }
 }
 
+/// `tcp_bound_to_half_wnd`: `mss`, or half of the largest `window` of the other side, which
+/// is never one of the few bytes that Linux takes whole.
+fn bound_to_half(window: u32, mss: u32) -> u32 {
+    mss.min(window / 2)
+}
+
 /// `tcp_probe0_when`: how many probes for room there are in `ns`, the first after
 /// `TCP_RTO_MIN`, each next one after twice the time, up to `most_ms` (`tcp_rto_max`).
 fn window_probes(ns: u64, most_ms: u64) -> u32 {
@@ -149,7 +158,8 @@ impl Connection {
         if self.mtu_changes.load(Relaxed) != changes {
             // `tcp_current_mss`: the route has another MTU.
             let mss = mss_of_lo(self.net_ns_id, self.is_ipv6, self.mss_clamp);
-            self.mss.store(mss - options_len(self.timestamps), Relaxed);
+            let mss = mss - options_len(self.timestamps);
+            self.mss.store(bound_to_half(self.window, mss), Relaxed);
             self.mtu_changes.store(changes, Relaxed);
         }
         self.mss.load(Relaxed)
@@ -252,31 +262,37 @@ pub struct End {
 
 impl End {
     /// The two ends of a connection to the address `to` of this host, that which
-    /// connects first. Each takes up to `window` bytes before they are read, in segments
-    /// of at most `maxseg` bytes (TCP_MAXSEG) unless that is 0. Nothing counts before
-    /// [`Self::opened`].
-    pub fn pair(net_ns_id: u64, to: IpAddr, window: usize, maxseg: u32) -> [Self; 2] {
+    /// connects first. Each takes up to `window` bytes before they are read, and announces
+    /// its `maxseg` (TCP_MAXSEG) if that is not 0. Nothing counts before [`Self::opened`].
+    pub fn pair(net_ns_id: u64, to: IpAddr, window: usize, maxseg: [u32; 2]) -> [Self; 2] {
         let ctl = of(net_ns_id);
         let is_ipv6 = to.to_canonical().is_ipv6();
         let timestamps = ctl.timestamps.is_on();
         let mtu_changes = iface::mtu_changes();
-        let mss_clamp = match maxseg {
-            0 => u32::MAX,
-            maxseg => maxseg,
-        };
-        let mss_clamp = mss_of_lo(net_ns_id, is_ipv6, mss_clamp);
+        // `tcp_mss_clamp`, at both ends and for what the other one has announced.
+        let of_lo = mss_of_lo(net_ns_id, is_ipv6, u32::MAX);
+        let announced = maxseg.map(|own| match own {
+            0 => of_lo,
+            own => own.min(of_lo),
+        });
+        let mss_clamp = announced[0].min(announced[1]);
+        let window = u32::try_from(window).unwrap_or(u32::MAX);
+        let mss = bound_to_half(window, mss_clamp - options_len(timestamps));
         let connection = TcbArc::new(Connection {
             ctl,
             net_ns_id,
             is_ipv6,
             timestamps,
-            window: u32::try_from(window).unwrap_or(u32::MAX),
+            window,
             mss_clamp,
-            mss: AtomicU32::new(mss_clamp - options_len(timestamps)),
+            mss: AtomicU32::new(mss),
             mtu_changes: AtomicU32::new(mtu_changes),
             active_ns: AtomicU64::new(0),
             open: AtomicBool::new(false),
-            sides: Default::default(),
+            sides: announced.map(|mss| Side {
+                advmss: mss - options_len(timestamps),
+                ..Side::default()
+            }),
         });
         [0, 1].map(|at| Self {
             connection: connection.clone(),
@@ -321,6 +337,16 @@ impl End {
     pub fn repeated(&self) {
         self.connection.pass(2);
         self.connection.ctl.mib.count(TcpMib::RetransSegs);
+    }
+
+    /// `tp->mss_cache`: what the segments of this end hold.
+    pub fn mss(&self) -> u32 {
+        self.connection.mss()
+    }
+
+    /// `tp->advmss`: what those of the other end may hold.
+    pub fn advmss(&self) -> u32 {
+        self.side().advmss
     }
 
     /// `inet_csk_accept`: a program has the socket of this end.
@@ -527,7 +553,7 @@ mod tests {
     fn an_idle_connection_is_probed() -> TestResult {
         // A namespace that is not there has counters of its own.
         const NET: u64 = 0x7769_7468;
-        let [end, other] = End::pair(NET, Ipv4Addr::LOCALHOST.into(), 65_536, 0);
+        let [end, other] = End::pair(NET, Ipv4Addr::LOCALHOST.into(), 65_536, [0; 2]);
         let connection = &*end.connection;
         let segments = || connection.ctl.mib.get(TcpMib::OutSegs);
         end.opened();

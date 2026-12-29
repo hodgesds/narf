@@ -398,7 +398,7 @@ fn segments_within_host(family: u16) -> Result<(), &'static str> {
     receive(&client, 5, 0)?;
     // The client answered too. What waits now goes with the segment that comes next.
     counted(0, 0, 0, "the other end acknowledged by itself")?;
-    // Two segments of 65483 or 65464 bytes, and more than half a window.
+    // Two segments of half a window each, and more than that waits.
     send(&client, 65_536)?;
     counted(3, 0, 0, "a full window is not two segments and an ACK")?;
     receive(&server, 65_536, 0)?;

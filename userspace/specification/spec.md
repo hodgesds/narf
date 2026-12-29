@@ -5130,7 +5130,10 @@ never accepted without effect.
 honors short-buffer truncation, and fills transport metrics from the live TCB;
 untracked statistics are zero. A listener has the number of connections that wait
 for `accept` in `tcpi_unacked` and its backlog, as `listen` limited it, in
-`tcpi_sacked`.
+`tcpi_sacked`. The ends of a connection within the host have `tcpi_snd_mss`, which is
+what `TCP_MAXSEG` reads there too, and `tcpi_advmss`
+(`narf_net::tcp::within_host::End::mss`): the least of the MTU of `lo` and the
+`TCP_MAXSEG` of both sockets, at most half of the window.
 TCP options configured before a wired `connect` or `listen` are applied when
 the TCB is created. Accepted sockets inherit the listener's option state and
 apply the transport-effective values to the accepted child TCB.

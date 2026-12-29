@@ -18,7 +18,7 @@ use narf_net::netlink_diag::{
 const ESTABLISHED: u8 = 1;
 const SYN_RECV: u8 = 3;
 const FIN_WAIT2: u8 = 5;
-const CLOSE: u8 = 7;
+pub(super) const CLOSE: u8 = 7;
 const CLOSE_WAIT: u8 = 8;
 const LISTEN: u8 = 10;
 

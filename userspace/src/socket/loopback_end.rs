@@ -89,21 +89,18 @@ impl SocketFile {
     pub(super) fn tcp_mss(&self, own: u32) -> u32 {
         /// `TCP_MSS_DEFAULT`.
         const DEFAULT: u32 = 536;
-        /// `tcp_bound_to_half_wnd`: half of the first window that `lo` leaves room for.
-        const HALF_WINDOW: u32 = 32_768;
         if let Some(mss) = self.tcb_int_option(narf_net::tcp_stack::TCP_MAXSEG) {
             return mss as u32;
         }
-        let within = matches!(
-            *self.state.lock(),
-            SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. }
-        );
-        match (within, own) {
-            (true, 0) => HALF_WINDOW,
-            // `TCPOLEN_TSTAMP_ALIGNED`.
-            (true, own) if self.tcp_sysctls().timestamps.is_on() => own - 12,
-            (false, 0) => DEFAULT,
-            (_, own) => own,
+        // Once a connection is over the socket is in TCP_CLOSE.
+        let of_end = self
+            .loopback_rings()
+            .filter(|(rx, tx)| tcp_diag::state_of(rx, tx) != tcp_diag::CLOSE)
+            .and_then(|(_, tx)| Some(tx.writer.as_ref()?.mss()));
+        match (of_end, own) {
+            (Some(mss), _) => mss,
+            (None, 0) => DEFAULT,
+            (None, own) => own,
         }
     }
 }

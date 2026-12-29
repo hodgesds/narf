@@ -345,10 +345,8 @@ impl SocketFile {
             give_back();
             return result;
         }
-        // `tcp_mss_clamp` at both ends.
         let maxseg = [self, listener].map(|socket| socket.options.lock().tcp_maxseg);
-        let maxseg = maxseg.into_iter().filter(|mss| *mss != 0).min();
-        let ends = End::pair(ns, to.ip(), RING_CAP, maxseg.unwrap_or(0));
+        let ends = End::pair(ns, to.ip(), RING_CAP, maxseg);
         // `rskq_defer_accept`.
         let defers = listener.options.lock().tcp_defer_accept != 0;
         let half_open = defers.then(|| HalfOpen::new(listener, ends[1].clone()));

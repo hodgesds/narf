@@ -11322,6 +11322,10 @@ impl SocketFile {
                     SocketState::InetConnected { rx, tx, .. }
                     | SocketState::Inet6Connected { rx, tx, .. } => {
                         info[0] = tcp_diag::state_of(rx, tx);
+                        if let Some(end) = &tx.writer {
+                            put32(&mut info, 16, end.mss());
+                            put32(&mut info, 84, end.advmss());
+                        }
                         None
                     }
                     _ => {
