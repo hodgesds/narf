@@ -1349,7 +1349,8 @@ pub fn registered_intervals() -> usize;
 /// Firing operations, each called while the lock that serializes the change
 /// is held and before any frame it retires is released:
 ///   Unmap         punch_fixed* (munmap, MAP_FIXED, brk shrink, mremap
-///                 target), unmap_region, unmap_huge_region, the mremap and
+///                 target), unmap_region, unmap_huge_region,
+///                 move_huge_mapping_locked, the mremap and
 ///                 MREMAP_DONTUNMAP source (relocate_*, dontunmap_*), the
 ///                 OOM reaper;
 ///   Clear         zap_mapping_range* (truncate), madvise_dontneed,
@@ -1919,6 +1920,15 @@ impl AddressSpace {
         &self,
         region: HugeRegion,
     ) -> Result<(), AddressSpaceError>;
+    /// The page size of the hugetlb mapping at an address.
+    pub fn huge_page_size_at(&self, at: VirtAddr) -> Option<u64>;
+    /// Move a part of a hugetlb mapping, or all of it, to where nothing is mapped, with
+    /// its pages (`move_hugetlb_page_tables`). An error leaves everything mapped where it
+    /// was: AlignmentMismatch inside a huge page, Unmapped past the mapping's end. The
+    /// new leaves are there before the old ones go, so nothing can fail half-way.
+    pub unsafe fn move_huge_mapping_locked(&self, old: VirtAddr, len: u64, new: VirtAddr)
+        -> Result<(), AddressSpaceError>;
+    pub unsafe fn huge_mapping_covers_locked(&self, base: VirtAddr, len: u64) -> bool;
     /// Remove an exact huge mapping and return its backing to the pool.
     pub fn unmap_huge_region(&self, base: VirtAddr)
         -> Result<(), AddressSpaceError>;
@@ -1976,7 +1986,7 @@ impl AddressSpace {
     /// The base-page mappings that `[base, base+len)` touches, in order.
     pub fn regions_metadata_intersecting(&self, base: VirtAddr, len: u64)
         -> Vec<RegionMetadata>;
-    /// The first of them, without an allocation.
+    /// The first mapping there, of base pages or huge ones, without an allocation.
     pub fn first_mapping_in(&self, base: VirtAddr, len: u64) -> Option<RegionMetadata>;
     /// Length of the base-page or hardware-huge region starting at `base`.
     pub fn region_len_at_base(&self, base: VirtAddr) -> Option<u64>;
@@ -2384,7 +2394,8 @@ impl AddressSpace {
         -> Result<Region, AddressSpaceError>;
     /// Remove a base-page range while preserving non-overlapping fragments.
     /// A hole inside one mapping is MappingLimit at `vm.max_map_count`, and
-    /// nothing is removed.
+    /// nothing is removed. A hugetlb mapping is cut between two of its pages; an end of
+    /// the range inside one is AlignmentMismatch, and nothing is removed.
     pub fn punch_fixed(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
     /// Transaction-held syscall form for a SHARED range. The caller supplies

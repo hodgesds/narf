@@ -879,7 +879,8 @@ mount root; descriptor queries use the retained open-description identity.
 These are the modern systemd API-filesystem mount probes.
 
 Linux `munmap(addr, len)` rejects an unaligned address or zero length and
-rounds a non-page-multiple length upward. It removes only the overlapping
+rounds a non-page-multiple length upward. An end inside a huge page of a hugetlb
+mapping is `EINVAL` (`hugetlb_vm_op_split`). It removes only the overlapping
 range, splitting VMAs as needed so a surviving prefix or suffix retains its
 backing, permissions, and file-mapping lifetime reference. This does not alter
 the v1 native `OpCode::Munmap` contract: that base-only ring operation still
@@ -1002,7 +1003,13 @@ them after each 64, since they keep interrupts out. The first error, `EPERM` for
 a sealed page among them, ends it with the mappings before it moved. A mapping of a
 file that chooses its own addresses (`FileOps::chooses_mmap_address`,
 `vma_multi_allowed`: BPF maps, ramfs, DRM devices with `DRM_GEM_FOPS`) moves alone, and
-is `EFAULT` in a range with others. Private
+is `EFAULT` in a range with others. What is sealed at the destination is not replaced
+(`EPERM`).
+A hugetlb mapping moves with `MREMAP_FIXED` and shrinks, in place or as it moves, by whole
+huge pages: lengths are rounded up to them, an address inside one is `EINVAL`, the new
+address also where nothing moves, and so are growing and `MREMAP_DONTUNMAP`
+(`align_hugetlb`, `VM_DONTEXPAND`). Its pages go along, those it gives up go back to the pool.
+Private
 relocation may select an interval contained in one VMA, preserves unselected
 head/tail fragments with their exact backing offsets, and transfers selected
 resident backing without copying it; DONTUNMAP retains its exact-private-VMA

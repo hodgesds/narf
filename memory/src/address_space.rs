@@ -33,6 +33,8 @@ mod device_revoke;
 pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageWaitHook};
 #[path = "guard_ranges.rs"]
 mod guard_ranges;
+#[path = "huge_remap.rs"]
+mod huge_remap;
 #[path = "ksm_vm.rs"]
 mod ksm_vm;
 #[path = "map_count.rs"]
@@ -8882,17 +8884,9 @@ impl AddressSpace {
             return Err(AddressSpaceError::NotImplemented);
         }
 
-        // A hardware huge leaf cannot be split into a differently-sized
-        // mapping without first manufacturing replacement backing. Permit
-        // MAP_FIXED to remove whole huge regions, but reject a partial cut.
-        if huge.iter().any(|region| {
-            let rb = region.base.as_u64();
-            let re = rb + region.len;
-            let overlaps = re > lo && rb < hi;
-            overlaps && !(lo <= rb && hi >= re)
-        }) {
-            return Err(AddressSpaceError::AlignmentMismatch);
-        }
+        // `vms_gather_munmap_vmas` asks `hugetlb_vm_op_split` before anything is
+        // unmapped: a huge page goes whole or not at all.
+        let huge_cuts = huge_remap::cuts(&huge, lo, hi)?;
 
         // `munmap(addr, vma_len)` is overwhelmingly the common case (glibc
         // malloc arenas and short-lived file mappings both use it). Once the
@@ -9010,7 +9004,12 @@ impl AddressSpace {
             return Ok(());
         }
 
-        regions.admit_hole(huge.len(), lo, hi)?;
+        regions.admit_hole(&huge, lo, hi)?;
+        if huge_cuts != 0 {
+            // What is left of a mapping that the range cuts is a mapping of its own from
+            // here on.
+            huge_remap::cut(&mut huge, lo, hi)?;
+        }
 
         // Build the complete proportional scratch plan before retiring a huge
         // leaf, removing a VMA, or touching a PTE. GlobalAlloc cannot recover
@@ -13578,20 +13577,6 @@ impl AddressSpace {
                 kernel_page_kb: 4,
             })
             .collect()
-    }
-
-    /// The first mapping of base pages that `[base, base+len)` touches.
-    pub fn first_mapping_in(&self, base: VirtAddr, len: u64) -> Option<RegionMetadata> {
-        let lo = base.as_u64();
-        let hi = lo.checked_add(len)?;
-        let regions = self.regions.lock();
-        let first = regions.overlapping(lo, hi).next()?;
-        Some(RegionMetadata {
-            base: first.base,
-            len: first.len,
-            perms: first.perms,
-            kernel_page_kb: 4,
-        })
     }
 
     /// `mprotect_range` **without** the W^X end-state rejection.

@@ -62,8 +62,13 @@ fn validate_munmap_range(base: u64, requested_len: u64) -> Result<(VirtAddr, u64
 /// `vms_gather_munmap_vmas` splits the first and last VMA of the range before
 /// anything is unmapped, and a driver's `vm_ops->may_split` can refuse:
 /// `perf_mmap_may_split` always does, so a range that cuts a perf ring is
-/// `EINVAL` and unmaps nothing.
-fn munmap_current_locked(as_ref: &AddressSpace, base: VirtAddr, len: u64) -> Result<(), i64> {
+/// `EINVAL` and unmaps nothing. `hugetlb_vm_op_split` refuses a cut inside a huge page the
+/// same way.
+pub(super) fn munmap_current_locked(
+    as_ref: &AddressSpace,
+    base: VirtAddr,
+    len: u64,
+) -> Result<(), i64> {
     if crate::mapped_file::split_refused(as_ref.identity(), base.as_u64(), base.as_u64() + len) {
         return Err(EINVAL);
     }
@@ -71,7 +76,10 @@ fn munmap_current_locked(as_ref: &AddressSpace, base: VirtAddr, len: u64) -> Res
         // SAFETY: every caller holds `as_ref.with_vma_transaction()`.
         unsafe { as_ref.punch_fixed_locked_for_syscall(base, len) }
     })
-    .map_err(|_| ENOMEM)?;
+    .map_err(|error| match error {
+        narf_memory::AddressSpaceError::AlignmentMismatch => EINVAL,
+        _ => ENOMEM,
+    })?;
     // The closed VMAs' policies go with them.
     drop_mbind_range(as_ref.identity(), base.as_u64(), len);
     Ok(())
