@@ -6641,6 +6641,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     {
         narf_scheduler::release_boot_tasks();
         narf_lib::sysctl::tcp::configure_for_tests();
+        // IPv6 hears of devices from here on. `install_all_hooks`, which does
+        // this on other boots, is behind this block.
+        narf_lib::sysctl::ipv6::configure_for_tests();
+        narf_net::ipv6::conf::init();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.

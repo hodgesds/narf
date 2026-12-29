@@ -81,6 +81,8 @@ pub const RTM_GETQDISC: u16 = 38;
 pub const RTM_GETTCLASS: u16 = 42;
 pub const RTM_GETTFILTER: u16 = 46;
 pub const RTM_GETACTION: u16 = 50;
+pub const RTM_NEWADDRLABEL: u16 = 72;
+pub const RTM_DELADDRLABEL: u16 = 73;
 pub const RTM_GETADDRLABEL: u16 = 74;
 pub const RTM_GETMDB: u16 = 86;
 pub const RTM_NEWNSID: u16 = 88;
@@ -4130,13 +4132,13 @@ fn apply_mutation(
             }
         }
         RTM_NEWRULE | RTM_DELRULE => rule::apply(request, &hdr, authority, msg, events),
-        // RTM_NEWADDRLABEL / RTM_DELADDRLABEL, RTM_NEWMDB / RTM_DELMDB.
-        72 | 73 => {
+        RTM_NEWADDRLABEL | RTM_DELADDRLABEL => {
             if !authority.net_admin {
                 return Err(EPERM);
             }
-            dump::addrlabel_apply(authority.net_ns_id, request, hdr.msg_type == 72)
+            dump::addrlabel_apply(authority.net_ns_id, request, &hdr)
         }
+        // RTM_NEWMDB / RTM_DELMDB.
         84 | 85 => {
             if !authority.net_admin {
                 return Err(EPERM);
@@ -4170,6 +4172,8 @@ fn is_mutation(msg_type: u16) -> bool {
             | RTM_DELRULE
             | RTM_NEWNSID
             | RTM_DELNSID
+            | RTM_NEWADDRLABEL
+            | RTM_DELADDRLABEL
     )
 }
 

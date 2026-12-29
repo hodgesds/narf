@@ -37,11 +37,12 @@ use super::{
     append_attr, build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink,
     build_newneigh, build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
     builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
-    Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
-    EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
-    NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
-    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
-    RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
+    Hop6, LinkInfo, NeighInfo, NlMsgHdr, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EEXIST, EINVAL,
+    ENODEV, ENOENT, EOPNOTSUPP, ESRCH, NLMSG_HDRLEN, NLM_F_MULTI, NLM_F_REPLACE, NTF_ROUTER,
+    NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR,
+    RTM_GETADDRLABEL, RTM_GETLINK, RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID,
+    RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTM_NEWADDRLABEL,
+    RTN_UNICAST,
 };
 
 use super::netconf::{self, RTM_GETNETCONF};
@@ -2236,7 +2237,7 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
             body.extend_from_slice(&0u32.to_ne_bytes());
             push_rtattr(&mut body, 1, &prefix); // IFAL_ADDRESS
             push_rtattr(&mut body, 2, &label.to_ne_bytes()); // IFAL_LABEL
-            frame_message(72, NLM_F_MULTI, d.seq, 0, &body) // RTM_NEWADDRLABEL
+            frame_message(RTM_NEWADDRLABEL, NLM_F_MULTI, d.seq, 0, &body)
         })
         .collect();
     d.push_rest(messages.into_iter(), 0)
@@ -2318,36 +2319,53 @@ fn addrlabel_table(net_ns_id: u64) -> Vec<AddrLabel> {
 /// source looks through them, with interrupts off.
 const MAX_ADDRLABELS: usize = 64;
 
-/// `ip6addrlbl_add` / `ip6addrlbl_del`: one entry of the table.
-pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
+/// `ip6addrlbl_newdel`: add an entry to the table, or with `NLM_F_REPLACE` in the
+/// place of the one with its prefix, or delete it.
+pub(super) fn addrlabel_apply(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Result<(), i32> {
     const ENOBUFS: i32 = 105;
-    if !has_payload(request, IFADDRLBLMSG_LEN) || request[NLMSG_HDRLEN] != AF_INET6 {
+    /// `::ffff:0:0/96`, the prefix of IPv4 addresses.
+    const MAPPED: u128 = 0xffff_0000_0000;
+    const NO_LABEL: u32 = u32::MAX;
+    // Other families have no labels.
+    if request.get(NLMSG_HDRLEN) != Some(&AF_INET6) {
+        return Err(EOPNOTSUPP);
+    }
+    if !has_payload(request, IFADDRLBLMSG_LEN) {
         return Err(EINVAL);
     }
+    let (mut prefix, mut label) = (None, None);
+    for (kind, value) in request_attrs(request, IFADDRLBLMSG_LEN) {
+        match kind {
+            // IFAL_ADDRESS, IFAL_LABEL.
+            1 => prefix = Some(*value.first_chunk::<16>().ok_or(ERANGE)?),
+            2 => label = Some(u32::from_ne_bytes(*value.first_chunk().ok_or(ERANGE)?)),
+            _ => {}
+        }
+    }
     let prefixlen = request[NLMSG_HDRLEN + 2];
+    let prefix = u128::from_be_bytes(prefix.ok_or(EINVAL)?);
+    let label = label.filter(|label| *label != NO_LABEL).ok_or(EINVAL)?;
     if prefixlen > 128 {
         return Err(EINVAL);
     }
-    let mut prefix = None;
-    let mut label = None;
-    let mut at = NLMSG_HDRLEN + IFADDRLBLMSG_LEN;
-    while at + 4 <= request.len() {
-        let len = usize::from(u16::from_ne_bytes([request[at], request[at + 1]]));
-        let kind = u16::from_ne_bytes([request[at + 2], request[at + 3]]);
-        if len < 4 || at + len > request.len() {
-            return Err(EINVAL);
-        }
-        let payload = &request[at + 4..at + len];
-        match kind {
-            1 if payload.len() == 16 => prefix = <[u8; 16]>::try_from(payload).ok(),
-            2 if payload.len() == 4 => {
-                label = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
-            }
-            _ => {}
-        }
-        at += len.next_multiple_of(4);
+    let add = hdr.msg_type == RTM_NEWADDRLABEL;
+    // LINUX-GAP: a label for one device alone.
+    let ifindex = read_u32(request, NLMSG_HDRLEN + 4);
+    if ifindex != 0 {
+        let is_there = crate::iface::by_index_in(net_ns_id, ifindex).is_some();
+        return Err(match (add, is_there) {
+            (true, true) => EOPNOTSUPP,
+            (true, false) => EINVAL,
+            (false, _) => ESRCH,
+        });
     }
-    let prefix = prefix.ok_or(EINVAL)?;
+    // `ip6addrlbl_alloc`.
+    if add && prefix >> 32 == MAPPED >> 32 && prefixlen > 96 {
+        return Err(EINVAL);
+    }
+    let unused = 128 - u32::from(prefixlen);
+    let mask = u128::MAX.checked_shl(unused).unwrap_or(0);
+    let prefix = (prefix & mask).to_be_bytes();
     // The initial namespace may have any number.
     let mut tables = narf_lib::sync::lock_with_spare_in(
         || ADDRLABELS.lock(),
@@ -2355,27 +2373,20 @@ pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), 
         1,
     );
     let entries = tables.get_or_insert_with(net_ns_id, addrlabel_defaults);
-    if add {
-        let label = label.ok_or(EINVAL)?;
-        let full = net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS;
-        match entries
-            .iter_mut()
-            .find(|(p, len, _)| *p == prefix && *len == prefixlen)
-        {
-            Some(entry) => entry.2 = label,
-            None if full => return Err(ENOBUFS),
-            None => entries.push((prefix, prefixlen, label)),
+    let known = entries
+        .iter()
+        .position(|(p, len, _)| *p == prefix && *len == prefixlen);
+    match known {
+        Some(at) if !add => {
+            entries.remove(at);
         }
-        Ok(())
-    } else {
-        let before = entries.len();
-        entries.retain(|(p, len, _)| !(*p == prefix && *len == prefixlen));
-        if entries.len() == before {
-            Err(ENOENT)
-        } else {
-            Ok(())
-        }
+        None if !add => return Err(ESRCH),
+        Some(at) if hdr.flags & NLM_F_REPLACE != 0 => entries[at].2 = label,
+        Some(_) => return Err(EEXIST),
+        None if net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS => return Err(ENOBUFS),
+        None => entries.push((prefix, prefixlen, label)),
     }
+    Ok(())
 }
 
 /// `rtnl_mdb_dump` / `rtnl_mdb_valid_dump_req` (net/core/rtnetlink.c):

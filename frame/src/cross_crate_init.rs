@@ -288,9 +288,6 @@ fn install_net_stack() {
     );
     narf_net::tcp_stack::init();
 
-    // The kernel's own tests count the frames and routes of their devices.
-    #[cfg(feature = "kernel-test")]
-    narf_lib::sysctl::ipv6::configure_for_tests();
     narf_net::ipv6::conf::init();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed

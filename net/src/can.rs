@@ -5901,6 +5901,8 @@ mod kernel_smoke {
         const BLOCK: u8 = 5;
         let total = ISOTP_MAX_PAYLOAD;
         let mut state = isotp_sender(isotp::FORCE_TXSTMIN, total);
+        // No time for the frame itself either, or a timer sends the next.
+        state.frame_txtime_ns = 0;
         let mut sent = 6;
         let mut sn = 1;
         while sent < total {
@@ -6027,6 +6029,7 @@ mod kernel_smoke {
             sender
                 .set_isotp_options(IsotpOptions {
                     flags: isotp::FORCE_TXSTMIN | isotp::WAIT_TX_DONE,
+                    frame_txtime: isotp::FRAME_TXTIME_ZERO,
                     ..IsotpOptions::default()
                 })
                 .map_err(|_| "options refused")?;

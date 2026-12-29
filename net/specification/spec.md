@@ -1911,8 +1911,9 @@ Traffic-class dumps report an `mq` root's classes, one a queue;
 bridge-family neighbor dumps report bridge and vxlan forwarding
 tables; multicast-database dumps report a bridge's snooped and
 permanent groups by group address; address-label dumps report the
-namespace's label table, seeded with Linux's defaults. The matching
-add/delete requests work. Filters, actions, and nexthop objects do
+namespace's label table, seeded with Linux's defaults. Requests add and
+delete forwarding entries and labels, though not a label for one device
+alone, nor the groups of a bridge. Filters, actions, and nexthop objects do
 not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
 A dump's first datagram is sized by the table's largest message
 (`min_dump_alloc`), a namespace's devices are kept together so its

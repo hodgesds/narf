@@ -582,14 +582,16 @@ narf_kernel_test::kernel_test_in!(
 /// `inet6_fill_ifaddr`: a SLAAC address with finite lifetimes is not
 /// IFA_F_PERMANENT and reports its remaining lifetimes.
 fn ipv6_address_message_with_lifetimes_is_not_permanent() -> narf_kernel_test::TestResult {
+    const SECOND_NS: u64 = 1_000_000_000;
+    let now = narf_scheduler::narf_time::monotonic_ns();
     let addr = crate::ipv6::addrs::Ipv6IfAddr {
         iface: "eth0".into(),
         addr: [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
         prefix_len: 64,
         state: crate::ipv6::addrs::AddrState::Tentative,
         scope: crate::ipv6::addrs::AddrScope::Global,
-        preferred_deadline_ns: u64::MAX - 1,
-        valid_deadline_ns: u64::MAX - 1,
+        preferred_deadline_ns: now + 1800 * SECOND_NS,
+        valid_deadline_ns: now + 3600 * SECOND_NS,
         temporary: true,
     };
     let msg = build_newaddr_v6(&addr, 2, 1, 0);
@@ -598,7 +600,10 @@ fn ipv6_address_message_with_lifetimes_is_not_permanent() -> narf_kernel_test::T
     narf_kernel_test::kt_assert_eq!(flags, IFA_F_TENTATIVE | IFA_F_TEMPORARY);
     narf_kernel_test::kt_assert_eq!(u32::from(msg[NLMSG_HDRLEN + 2]), flags);
     let ci = find_rtattr(&msg, 8, IFA_CACHEINFO).expect("IFA_CACHEINFO present");
-    narf_kernel_test::kt_assert_ne!(&ci[4..8], &u32::MAX.to_ne_bytes());
+    let seconds = |at: usize| u32::from_ne_bytes(ci[at..at + 4].try_into().unwrap());
+    // `ifa_prefered`, `ifa_valid`.
+    narf_kernel_test::kt_assert!((1700..=1800).contains(&seconds(0)));
+    narf_kernel_test::kt_assert!((3500..=3600).contains(&seconds(4)));
     narf_kernel_test::TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!(
@@ -1168,8 +1173,23 @@ fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestRes
         push_rtattr(&mut body, 2, &99u32.to_ne_bytes());
         request_in(NET, 72, NLM_F_CREATE, &body)
     };
+    let change = |kind: u16, flags: u16, label: u32| {
+        // Only the first 32 bits of the address count.
+        let mut body = vec![AF_INET6, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        push_rtattr(&mut body, 1, &address("fd00:77:1::"));
+        push_rtattr(&mut body, 2, &label.to_ne_bytes());
+        request_in(NET, kind, flags, &body)
+    };
     let answer = add(address("fd00:77::"));
     let (there, elsewhere) = (addrlabel_of(NET, &own), addrlabel_of(0, &own));
+    let again = change(72, NLM_F_CREATE, 98);
+    let replaced = (change(72, NLM_F_REPLACE, 98), addrlabel_of(NET, &own));
+    let gone = (
+        change(73, 0, 98),
+        addrlabel_of(NET, &own),
+        change(73, 0, 98),
+    );
+    let none = change(72, NLM_F_CREATE, u32::MAX);
     let mut prefix = address("fd01::");
     let full = (0..=u8::MAX).find_map(|n| {
         prefix[3] = n;
@@ -1177,6 +1197,8 @@ fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestRes
     });
     addrlabel_remove_namespace(NET);
     narf_kernel_test::kt_assert_eq!((answer, there, elsewhere), (0, 99, 5));
+    narf_kernel_test::kt_assert_eq!((again, replaced), (-EEXIST, (0, 98)));
+    narf_kernel_test::kt_assert_eq!((gone, none), ((0, 5, -ESRCH), -EINVAL));
     // ENOBUFS.
     narf_kernel_test::kt_assert_eq!(full.map(i32::abs), Some(105));
     narf_kernel_test::kt_assert_eq!(addrlabel_of(NET, &own), 5);
@@ -2920,10 +2942,12 @@ fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
         if held() != (vec![true], vec![true]) {
             return Err("the routes are not out of the gateway's device");
         }
-        // RTA_MULTIPATH with one `struct rtnexthop`.
+        // RTA_MULTIPATH with one `struct rtnexthop`, out of `lo`, which is down in a
+        // new namespace and not the device of the route that is there.
         let mut several = body(AF_INET, 0, None, None);
         push_rtattr(&mut several, 9, &[8, 0, 0, 0, 1, 0, 0, 0]);
-        if [add(&several), del(&several)] != [-EOPNOTSUPP; 2] || held() != (vec![true], vec![true])
+        if [add(&several), del(&several)] != [-ENETDOWN, -ESRCH]
+            || held() != (vec![true], vec![true])
         {
             return Err("a request with several next hops was taken for one with none");
         }
