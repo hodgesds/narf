@@ -28,6 +28,7 @@
 //! `#[no_mangle]` definitions calling into narf-acpi at boot.
 
 use core::alloc::Layout;
+use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -10698,7 +10699,7 @@ pub fn local_node() -> usize {
 /// A pluggable frame allocator. Owns the single-frame allocation
 /// surface; multi-frame buddy ops (`alloc_pages_on`, `free_pages`)
 /// stay on the concrete buddy and are not part of the trait.
-pub trait FrameAlloc: Send + Sync {
+pub trait FrameAlloc: Any + Send + Sync {
     /// Stable identifier (e.g. `"buddy"`, `"bump"`).
     fn name(&self) -> &'static str;
     /// Allocate one 4 KiB frame, preferring `node`'s zone.
@@ -10867,7 +10868,10 @@ static FRAME_ALLOC_KIND: AtomicU8 = AtomicU8::new(FRAME_ALLOC_NONE);
 
 #[inline]
 fn is_default_buddy(alloc: &'static dyn FrameAlloc) -> bool {
-    core::ptr::eq(alloc, &BUDDY_FRAME_ALLOC as &dyn FrameAlloc)
+    // By type. The buddy has no size, so it may share its address with
+    // another allocator, and its vtable may exist more than once.
+    let alloc: &dyn Any = alloc;
+    alloc.is::<BuddyFrameAlloc>()
 }
 
 /// Install a `FrameAlloc` impl. Cap-gated on `Cap<MemAlloc, Grant>`.

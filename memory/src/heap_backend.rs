@@ -29,6 +29,7 @@
 //! 0x0201` (Wave 0).
 
 use core::alloc::Layout;
+use core::any::Any;
 use core::ptr::NonNull;
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
@@ -37,8 +38,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 /// A pluggable global-heap backend. Implementations cover the
 /// `GlobalAlloc` surface plus an atomic-context try-allocate hook
 /// (so IRQ-safe code paths can shop for memory without taking the
-/// central lock).
-pub trait HeapBackend: Send + Sync + 'static {
+/// central lock). `Any` lets an install recognise the shipped backends
+/// by type.
+pub trait HeapBackend: Any + Send + Sync {
     /// Stable identifier (e.g. `"bump"`, `"slab"`).
     fn name(&self) -> &'static str;
 
@@ -247,15 +249,18 @@ pub(crate) fn is_slab_backend() -> bool {
     HEAP_BACKEND_KIND.load(core::sync::atomic::Ordering::Acquire) == K_SLAB
 }
 
-/// Which dispatch kind `backend` installs as, by identity, not by
+/// Which dispatch kind `backend` installs as, by type, not by
 /// `name()`: a custom backend that happens to call itself "slab"
 /// must not silently install the shipped slab backend in its
-/// place (or vice versa).
+/// place (or vice versa). Not by address either: the shipped backends
+/// have no size, and the linker may give both statics the same address.
+/// The promotion to the slab then installed the bump arena again, and the
+/// kernel ran on the bootstrap arena until that was full.
 fn backend_kind(backend: &'static dyn HeapBackend) -> u8 {
-    let data = backend as *const dyn HeapBackend as *const ();
-    if data == &BUMP_BACKEND as *const BumpBackend as *const () {
+    let backend: &dyn Any = backend;
+    if backend.is::<BumpBackend>() {
         K_BUMP
-    } else if data == &SLAB_BACKEND as *const SlabBackend as *const () {
+    } else if backend.is::<SlabBackend>() {
         K_SLAB
     } else {
         K_CUSTOM
@@ -668,6 +673,22 @@ mod tests {
         assert_eq!(backend_kind(&SLAB_BACKEND), K_SLAB);
         // A custom backend calling itself "slab" stays custom.
         assert_eq!(backend_kind(&IMPOSTOR), K_CUSTOM);
+    }
+
+    /// A type without a size has no address of its own.
+    #[test]
+    fn backend_kind_does_not_depend_on_the_address() {
+        fn at<T>(address: *const ()) -> &'static T {
+            assert_eq!(core::mem::size_of::<T>(), 0);
+            assert_eq!(core::mem::align_of::<T>(), 1);
+            // SAFETY: `T` has no size and no alignment to keep, and is a unit
+            // struct: any non-null address is a valid reference to one.
+            unsafe { &*address.cast::<T>() }
+        }
+        let shared = core::ptr::from_ref(&BUMP_BACKEND).cast::<()>();
+        assert_eq!(backend_kind(at::<BumpBackend>(shared)), K_BUMP);
+        assert_eq!(backend_kind(at::<SlabBackend>(shared)), K_SLAB);
+        assert_eq!(backend_kind(at::<Impostor>(shared)), K_CUSTOM);
     }
 
     #[test]
