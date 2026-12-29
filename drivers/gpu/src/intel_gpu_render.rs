@@ -1307,11 +1307,13 @@ impl RenderFile {
             return Err(FsError::WouldBlock);
         }
         object.wait_idle(write, None).await?;
-        // i915_gem_set_domain_ioctl pins the pages, except for the domain that a
-        // new object and a purged one are in anyway: the CPU's.
-        if cmd == abi::GEM_SET_DOMAIN && u32_at(&request, 4) & 0xc0 != 0 {
+        // i915_gem_set_domain_ioctl pins the pages, whatever the domain. Mesa asks
+        // for them that way, to learn early that there is no memory.
+        if cmd == abi::GEM_SET_DOMAIN && u32_at(&request, 4) != 0 {
             object.populate().await?;
-            object.range(0, 1)?;
+            if object.is_purged() {
+                return Err(FsError::BadAddress);
+            }
         }
         Ok(())
     }
@@ -3206,8 +3208,8 @@ pub(crate) mod tests {
                 return Err("a mapping did not get its pages once");
             }
 
-            // The CPU domain is the one that a new object is in.
-            for (domain, expected) in [(1, 0), (0x80, 2)] {
+            // Any domain needs the pages, and no domain at all is no use.
+            for (domain, expected) in [(0, 0), (1, 2), (0x80, 2)] {
                 let object = new()?;
                 let handle = u32_at(&user.load(64, 16), 8);
                 let mut request = [0; 12];
@@ -3233,6 +3235,12 @@ pub(crate) mod tests {
                 || pages(&object) != 0
             {
                 return Err("an unused object survived DONTNEED");
+            }
+            user.store(64, &request);
+            if narf_scheduler::block_on_spin(file.domain_ioctl(abi::GEM_SET_DOMAIN, 64, &user))
+                != Err(FsError::BadAddress)
+            {
+                return Err("SET_DOMAIN of a purged object");
             }
 
             let machine = narf_memory::frame::stats().total as u64 * 4096;
