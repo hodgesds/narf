@@ -185,7 +185,8 @@ conservative disabled table. On aarch64 `boot.S` (BSP) and `smp_entry.S` (each A
 access flag of a page that it uses (Linux `__cpu_setup`). On other CPUs the use takes
 an access flag fault, which `try_heal_user_abort` serves with
 `AddressSpace::serve_present_leaf`, as it does the first store after `MADV_FREE`:
-both are minor faults.
+both are minor faults. An abort is served for its address without the tag in the top
+byte (`untagged_addr`), and one of cache maintenance is no store (`is_write_abort`).
 Before allocator donation, BSP initialization separately registers usable,
 kernel-image and ACPI reclaimable/NVS RAM for cache-alias checks. Generic
 Reserved ranges remain ambiguous and are not treated as RAM. Early and late
