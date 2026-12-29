@@ -356,7 +356,10 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
         // SAFETY: the VMA transaction is held.
         unsafe { aspace.carve_exact_private_region_locked(VirtAddr::new(base + 4096), 2 * 4096) }
     });
-    if carved != Ok(perms) {
+    // As Linux's `__split_vma` leaves `VM_ACCOUNT`: every part still counts in
+    // `vm_committed_as`.
+    let counted = perms | RegionPerms::ACCOUNT;
+    if carved != Ok(counted) {
         return TestResult::Fail("interior carve failed");
     }
     let regions = aspace.regions_snapshot();
@@ -369,7 +372,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
     if head.base.as_u64() != base
         || head.len != 4096
         || head.phys.iter().copied().collect::<alloc::vec::Vec<_>>() != [PhysAddr::new(0x10_000)]
-        || head.perms != perms | RegionPerms::ACCOUNT
+        || head.perms != counted
     {
         return TestResult::Fail("carve head lost shape or backing");
     }
@@ -377,7 +380,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
         || mid.len != 2 * 4096
         || mid.phys.iter().copied().collect::<alloc::vec::Vec<_>>()
             != [PhysAddr::new(0x11_000), PhysAddr::new(0x12_000)]
-        || mid.perms != perms | RegionPerms::ACCOUNT
+        || mid.perms != counted
     {
         return TestResult::Fail("carved interval lost shape or backing");
     }
@@ -392,7 +395,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
         // SAFETY: the VMA transaction is held.
         unsafe { aspace.carve_exact_private_region_locked(VirtAddr::new(base + 4096), 2 * 4096) }
     });
-    if exact != Ok(perms) || aspace.regions_snapshot().len() != 3 {
+    if exact != Ok(counted) || aspace.regions_snapshot().len() != 3 {
         return TestResult::Fail("exact-fit carve must not split again");
     }
     // A covering VMA without anonymous-merge provenance keeps the exact-fit
@@ -17398,6 +17401,8 @@ fn smoke_memory_eager_locked_grow_populates_tail() -> TestResult {
 kernel_test_in!("memory", smoke_memory_eager_locked_grow_populates_tail);
 
 /// Even the largest valid lazy grow changes only logical backing length.
+/// The mapping is `MAP_NORESERVE`: a counted one of that size is more than the
+/// machine has, which `__vm_enough_memory` refuses in every mode but 1.
 fn smoke_memory_grow_metadata_stays_sparse() -> TestResult {
     use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
     let address_space = AddressSpace::empty();
@@ -17406,7 +17411,7 @@ fn smoke_memory_grow_metadata_stays_sparse() -> TestResult {
         .map_region(Region {
             base,
             len: 0x1000,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
+            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::NORESERVE,
             phys: alloc::vec![PhysAddr::new(0)].into(),
         })
         .is_err()
@@ -19697,7 +19702,9 @@ fn smoke_memory_sparse_backing_fork_split_move_discard() -> TestResult {
                 Region {
                     base,
                     len: PAGES as u64 * 4096,
-                    perms: RegionPerms::READ | RegionPerms::WRITE,
+                    // 4 GiB may be more than the machine has, and then a
+                    // mapping that counts is refused (`__vm_enough_memory`).
+                    perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::NORESERVE,
                     phys: RegionBacking::new(),
                 },
                 false,
