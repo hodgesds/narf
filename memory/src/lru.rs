@@ -130,7 +130,8 @@ pub type FileKey = [u64; 3];
 #[repr(C)]
 pub(crate) struct PageLinks {
     /// The frame number of the neighbour that came later, and of the one that came before;
-    /// 0 for none. Under the lock of the lists.
+    /// 0 for none. Under the lock of the lists. While a pass has the page off its list, `older`
+    /// is the cgroup that the pass is for ([`taken_for`]).
     newer: AtomicU32,
     older: AtomicU32,
     /// How many pages the folio has.
@@ -1194,17 +1195,27 @@ impl Cluster {
 /// the lock. Those that come then are taken, whether they are of use or not.
 const MAX_SKIPPED: usize = CLUSTER << 10;
 
-/// `isolate_lru_folios`: take folios with up to `wanted` pages, all in `zone` or below, from
-/// the old end of list `lru` of cgroup `id` on `node`, and put them into `taken`, which is
-/// empty. Those of a higher zone go to the new end. Returns how many pages were looked at,
-/// with those.
-pub(crate) fn isolate(
-    (id, node): (u32, usize),
-    lru: Lru,
-    zone: Zone,
-    wanted: usize,
-    taken: &mut Cluster,
-) -> u64 {
+/// What pages a pass takes off a list.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scan {
+    /// The highest zone (`reclaim_idx`).
+    pub zone: Zone,
+    /// The cgroup that the pass is for, 0 for none (`target_mem_cgroup`).
+    pub target: u32,
+    /// How many.
+    pub wanted: usize,
+}
+
+/// `isolate_lru_folios`: take folios with as many pages as `scan` says, or a cluster if that
+/// is less, from the old end of list `lru` of cgroup `id` on `node`, and put them into `taken`,
+/// which is empty. Those of a higher zone go to the new end. Returns how many pages were
+/// looked at, with those.
+pub(crate) fn isolate((id, node): (u32, usize), lru: Lru, scan: Scan, taken: &mut Cluster) -> u64 {
+    let Scan {
+        zone,
+        target,
+        wanted,
+    } = scan;
     let mut held = Held::lock(id, node);
     let Held { lists, guard, .. } = &mut held;
     let mut scanned = 0u64;
@@ -1235,6 +1246,7 @@ pub(crate) fn isolate(
         let word = cow::frame_memcg_word(phys);
         lists.unlink(guard, lru, pfn, links);
         if word & LRU != 0 && cow::replace_frame_word(phys, word, word & !LRU) {
+            links.older.store(target, Ordering::Relaxed);
             taken.push(Isolated {
                 phys,
                 pages,
@@ -1251,6 +1263,15 @@ pub(crate) fn isolate(
         count_event(VmEvent::PgskipNormal, skipped_pages);
     }
     scanned + skipped_pages
+}
+
+/// The cgroup that the pass is for which has the page at `phys` off its list just now; 0 if
+/// that is for all, or if there is none.
+pub(crate) fn taken_for(phys: PhysAddr) -> u32 {
+    let word = cow::frame_memcg_word(phys);
+    links_of(phys)
+        .filter(|_| word & KIND_BITS != 0 && word & (LRU | PENDING) == 0)
+        .map_or(0, |(_, links)| links.older.load(Ordering::Relaxed))
 }
 
 /// `folio_isolate_lru`: take the page at `phys` off its list. `None` if it is on none. The

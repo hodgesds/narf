@@ -467,7 +467,7 @@ enum Look {
     /// Nothing. The page was charged to this cgroup, and left this behind.
     Absent {
         memcg: u32,
-        shadow: u32,
+        shadow: u64,
     },
     /// The slot is being written.
     Busy,
@@ -965,7 +965,7 @@ pub(crate) fn evict(entry: SwapPte, phys: PhysAddr, freeing: impl FnOnce()) -> b
         let mut swap = SWAP.lock();
         match state_of(&mut swap, phys) {
             Some((there, _)) if there == entry && cow::count(phys) <= 1 => {
-                swap.remember(entry, crate::workingset::evicted(phys, 1));
+                swap.remember(entry, crate::workingset::evicted(phys, 1, false));
                 leave(&mut swap, entry)
             }
             _ => None,

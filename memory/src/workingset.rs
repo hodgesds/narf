@@ -8,8 +8,10 @@
 //! Pages that come back soon after reclaim took them (`workingset_*` in `/proc/vmstat`).
 //!
 //! The lists of each cgroup on each node have a clock ([`crate::lru`]) that goes on by one for
-//! every page that reclaim takes there or that becomes active, there or below. A page that is
-//! taken leaves its time behind. If it comes back before as many others went by as there are
+//! every page that reclaim takes for it or that becomes active, there or below. A page that is
+//! taken leaves the time of the cgroup behind that reclaim ran for: the root, if the machine
+//! was short of memory, and else the one that was at its limit. The order in which its pages
+//! went is that of all lists below it. If it comes back before as many others went by as there are
 //! pages in use, it would have stayed with a little more room: so it is active from the start,
 //! and the pages that nobody uses twice make way for it. One that was active once before counts
 //! as restored.
@@ -22,8 +24,10 @@
 //! What leaves a file by truncation or invalidation leaves no time, and takes those of its
 //! range along.
 //!
-//! A time has 32 bits, with the node and the cgroup in it. So it goes in steps of some pages,
-//! more where there is more memory, as on Linux where a time has that size (`bucket_order`).
+//! The node and the cgroup are kept with a time. For a page in swap it has [`TIME_BITS`] bits.
+//! In the table there is a part of the hash beside it, which leaves [`FILE_TIME_BITS`]. So with
+//! more than 512 MiB of memory it goes in steps of some pages, as on Linux where the bits do
+//! not suffice (`bucket_order`).
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -34,25 +38,36 @@ use crate::PhysAddr;
 
 /// When a page was taken, and from where (`pack_shadow`): the time in the bits from
 /// [`TIME_SHIFT`] on, the cgroup, the node, whether it was active once, and a 1.
-const WAS_ACTIVE: u32 = 1 << 1;
+const WAS_ACTIVE: u64 = 1 << 1;
 const NODE_SHIFT: u32 = 2;
 const NODE_BITS: u32 = 4;
 const _: () = assert!(MAX_NUMA_NODES <= 1 << NODE_BITS);
 const MEMCG_SHIFT: u32 = NODE_SHIFT + NODE_BITS;
 const MEMCG_BITS: u32 = 16;
 const TIME_SHIFT: u32 = MEMCG_SHIFT + MEMCG_BITS;
-const TIME_BITS: u32 = 32 - TIME_SHIFT;
-const TIME_MASK: u32 = (1 << TIME_BITS) - 1;
+const TIME_BITS: u32 = u64::BITS - TIME_SHIFT;
+/// A place of the table has so many bits for all that, and the others for the hash.
+const PLACE_BITS: u32 = 40;
+const FILE_TIME_BITS: u32 = PLACE_BITS - TIME_SHIFT;
+
+/// `EVICTION_MASK`, `EVICTION_MASK_ANON`: the bits of a time.
+const fn time_mask(file: bool) -> u64 {
+    let bits = if file { FILE_TIME_BITS } else { TIME_BITS };
+    (1 << bits) - 1
+}
 
 /// `bucket_order`: a step of the time is 2 to this of pages, so that all of memory can go by
 /// before it starts anew.
-fn step_order() -> u32 {
+fn step_order(file: bool) -> u32 {
+    if !file {
+        return 0;
+    }
     /// One more than that, or 0 before it is known.
     static ORDER: AtomicU32 = AtomicU32::new(0);
     match ORDER.load(Ordering::Relaxed) {
         0 => {
             let pages = crate::frame::stats().total.max(1);
-            let order = (pages.ilog2() + 1).saturating_sub(TIME_BITS);
+            let order = (pages.ilog2() + 1).saturating_sub(FILE_TIME_BITS);
             ORDER.store(order + 1, Ordering::Relaxed);
             order
         }
@@ -61,36 +76,41 @@ fn step_order() -> u32 {
 }
 
 /// The time now for cgroup `id` on `node`.
-fn time_of(id: u32, node: usize) -> u32 {
-    (lru::now(id, node) >> step_order()) as u32 & TIME_MASK
+fn time_of(id: u32, node: usize, file: bool) -> u64 {
+    (lru::now(id, node) >> step_order(file)) & time_mask(file)
 }
 
-/// `workingset_eviction`: reclaim takes the `pages` pages at `phys`, one folio. What to
-/// remember of it; never 0.
-pub(crate) fn evicted(phys: PhysAddr, pages: usize) -> u32 {
+/// `workingset_eviction`: reclaim takes the `pages` pages at `phys`, one folio, which is of a
+/// file or not. What to remember of it; never 0.
+pub(crate) fn evicted(phys: PhysAddr, pages: usize, file: bool) -> u64 {
     let node = node_for_phys(phys.raw()).min(MAX_NUMA_NODES - 1);
     let word = cow::frame_memcg_word(phys);
-    let id = lru::nearest_online(split_frame_word(word).map_or(0, |(id, _)| id));
-    let now = time_of(id, node);
+    // `target_memcg`
+    let id = lru::nearest_online(lru::taken_for(phys));
+    let now = time_of(id, node, file);
     lru::age(id, node, pages);
     let was_active = if word & WORKINGSET != 0 {
         WAS_ACTIVE
     } else {
         0
     };
-    (now << TIME_SHIFT) | (id << MEMCG_SHIFT) | ((node as u32) << NODE_SHIFT) | was_active | 1
+    (now << TIME_SHIFT)
+        | (u64::from(id) << MEMCG_SHIFT)
+        | ((node as u64) << NODE_SHIFT)
+        | was_active
+        | 1
 }
 
 /// `workingset_test_recent`: whether the page of `shadow` was taken so lately that it would
 /// still be there if the pages in use had been its.
-pub(crate) fn is_recent(shadow: u32, file: bool) -> bool {
+pub(crate) fn is_recent(shadow: u64, file: bool) -> bool {
     let node = (shadow >> NODE_SHIFT) as usize & (MAX_NUMA_NODES - 1);
-    let id = (shadow >> MEMCG_SHIFT) & ((1 << MEMCG_BITS) - 1);
+    let id = (shadow >> MEMCG_SHIFT) as u32 & ((1 << MEMCG_BITS) - 1);
     if !lru::is_online(id) {
         return false;
     }
-    let steps = time_of(id, node).wrapping_sub(shadow >> TIME_SHIFT) & TIME_MASK;
-    let distance = u64::from(steps) << step_order();
+    let steps = time_of(id, node, file).wrapping_sub(shadow >> TIME_SHIFT) & time_mask(file);
+    let distance = steps << step_order(file);
     let pages = |lru| lru::pages_within(id, node, lru);
     // The list that a page competes with, then the others that could make way for it.
     let mut in_use = pages(Lru::ActiveFile);
@@ -108,7 +128,7 @@ pub(crate) fn is_recent(shadow: u32, file: bool) -> bool {
 
 /// `workingset_refault`: a page that left `shadow` behind is back, in the `pages` pages at
 /// `phys`, a folio that nobody else has yet.
-pub(crate) fn refault(phys: PhysAddr, pages: usize, shadow: u32, file: bool) {
+pub(crate) fn refault(phys: PhysAddr, pages: usize, shadow: u64, file: bool) {
     if shadow == 0 {
         return;
     }
@@ -148,8 +168,8 @@ pub(crate) fn refault(phys: PhysAddr, pages: usize, shadow: u32, file: bool) {
 /// How many places a page of a file can be at.
 const WAYS: usize = 8;
 
-/// The table: what [`evicted`] says in the lower half, and in the upper one a part of the
-/// hash of the page. 0 is a free place.
+/// The table: what [`evicted`] says in the lower [`PLACE_BITS`] bits, and above them a part of
+/// the hash of the page. 0 is a free place.
 static TABLE: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
 /// How many places the table has, and any that is made. It is set once.
 static PLACES: AtomicUsize = AtomicUsize::new(0);
@@ -184,7 +204,7 @@ pub fn init() {
 }
 
 /// The places where the page with this hash can be, and what to look for there.
-fn places_of(hash: u64) -> Option<(&'static [AtomicU64], u32)> {
+fn places_of(hash: u64) -> Option<(&'static [AtomicU64], u64)> {
     let table = TABLE.load(Ordering::Acquire);
     if table.is_null() {
         return None;
@@ -194,7 +214,7 @@ fn places_of(hash: u64) -> Option<(&'static [AtomicU64], u32)> {
     // SAFETY: the table is never freed once it is published, and has `PLACES` places, a
     // power of two that is at least `WAYS` and was there before it.
     let places = unsafe { core::slice::from_raw_parts(table.add(first), WAYS) };
-    Some((places, (hash >> 32) as u32))
+    Some((places, hash >> PLACE_BITS))
 }
 
 fn mix(value: u64) -> u64 {
@@ -219,6 +239,12 @@ impl File {
         Self(mix(volume.wrapping_add(inode)))
     }
 
+    /// One that is in no such cache, and that `name` is unique for.
+    pub fn named(name: [u64; 3]) -> Self {
+        let hash = |hash: u64, part: u64| mix(hash.wrapping_add(part));
+        Self(name.into_iter().fold(0x9e37_79b9_7f4a_7c15, hash))
+    }
+
     fn generation(self) -> &'static AtomicU32 {
         &GENERATIONS[self.0 as usize % GENERATIONS.len()]
     }
@@ -231,7 +257,7 @@ impl File {
     /// Reclaim takes the `pages` pages at `phys`, one folio, which are those of the file
     /// from `first` on. For any context; allocates nothing.
     pub fn evicted(self, first: u64, phys: PhysAddr, pages: usize) {
-        let shadow = evicted(phys, pages);
+        let shadow = evicted(phys, pages, true);
         self.generation().fetch_or(1, Ordering::Relaxed);
         for page in first..first.saturating_add(pages as u64) {
             let Some((places, tag)) = places_of(self.hash(page)) else {
@@ -241,31 +267,30 @@ impl File {
             let mut longest = 0;
             for (index, place) in places.iter().enumerate() {
                 let there = place.load(Ordering::Relaxed);
-                if there == 0 || (there >> 32) as u32 == tag {
+                if there == 0 || there >> PLACE_BITS == tag {
                     at = index;
                     break;
                 }
-                let since = (shadow >> TIME_SHIFT).wrapping_sub((there as u32) >> TIME_SHIFT);
-                let ago = since & TIME_MASK;
+                let since = (shadow >> TIME_SHIFT).wrapping_sub(there >> TIME_SHIFT);
+                let ago = since & time_mask(true);
                 if ago >= longest {
                     (at, longest) = (index, ago);
                 }
             }
-            let entry = (u64::from(tag) << 32) | u64::from(shadow);
-            places[at].store(entry, Ordering::Relaxed);
+            places[at].store((tag << PLACE_BITS) | shadow, Ordering::Relaxed);
         }
     }
 
     /// What `page` left behind, which is forgotten with that; 0 if nothing.
-    fn take(self, page: u64) -> u32 {
+    fn take(self, page: u64) -> u64 {
         let Some((places, tag)) = places_of(self.hash(page)) else {
             return 0;
         };
         for place in places {
             let there = place.load(Ordering::Relaxed);
-            if there != 0 && (there >> 32) as u32 == tag {
+            if there != 0 && there >> PLACE_BITS == tag {
                 let taken = place.compare_exchange(there, 0, Ordering::Relaxed, Ordering::Relaxed);
-                return taken.map_or(0, |there| there as u32);
+                return taken.map_or(0, |there| there & ((1 << PLACE_BITS) - 1));
             }
         }
         0
@@ -308,7 +333,9 @@ impl File {
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
+    use crate::buddy::Zone;
     use crate::frame::free_frame;
+    use crate::lru::tests::{charge_to, check, Check, Groups};
     use crate::vmstat::events;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -370,8 +397,8 @@ mod tests {
             set(rest);
             file.evicted(PAGE, phys, 1);
             // As if half of what the time can tell of had gone by.
-            let long = (TIME_MASK as usize / 2) << step_order();
-            lru::age(crate::memcg::of_frame(phys), node, long);
+            let long = (time_mask(true) as usize / 2) << step_order(true);
+            lru::age(0, node, long);
             file.refault(PAGE, phys, 1);
             if since() != [1, 0, 0] || crate::active::is_active(phys) {
                 return Err("a page that comes back late is active");
@@ -393,5 +420,54 @@ mod tests {
     kernel_test_in!(
         "memory/workingset",
         smoke_workingset_page_back_soon_is_active
+    );
+
+    /// The time of a page is that of the cgroup which was short of memory: when the one above
+    /// its own was at its limit, only that one's goes on.
+    fn smoke_workingset_time_is_of_the_cgroup_that_was_short() -> TestResult {
+        let run = |phys: PhysAddr| -> Check {
+            let groups = Groups::new(&[None, Some(0)])?;
+            let (above, own) = (groups.id(0), groups.id(1));
+            let node = node_for_phys(phys.raw());
+            charge_to(phys, own)?;
+            for (target, goes_on) in [(above, [1, 0]), (own, [1, 1])] {
+                let times = || [above, own].map(|id| lru::now(id, node));
+                let before = times();
+                let scan = lru::Scan {
+                    zone: Zone::Normal,
+                    target,
+                    wanted: lru::CLUSTER,
+                };
+                let mut taken = lru::Cluster::new();
+                lru::isolate((own, node), Lru::InactiveFile, scan, &mut taken);
+                let shadow = evicted(phys, 1, true);
+                let after = times();
+                lru::put_back(taken.pages(), 0, 0, |_| false);
+                check(taken.count() == 1, "the page was on no list")?;
+                check(
+                    (shadow >> MEMCG_SHIFT) as u32 & ((1 << MEMCG_BITS) - 1) == target,
+                    "the time is not that of the cgroup which reclaim ran for",
+                )?;
+                check(
+                    (0..2).all(|at| after[at] - before[at] == goes_on[at]),
+                    "the time went on in the wrong cgroups",
+                )?;
+                check(
+                    evicted(phys, 1, false) != shadow && lru::taken_for(phys) == 0,
+                    "a page on its list is still one of a pass",
+                )?;
+            }
+            Ok(())
+        };
+        let Ok(frame) = crate::alloc_cache_frame() else {
+            return TestResult::Skip("no memory");
+        };
+        let outcome = run(frame.start_address());
+        free_frame(frame);
+        outcome.err().unwrap_or(TestResult::Pass)
+    }
+    kernel_test_in!(
+        "memory/workingset",
+        smoke_workingset_time_is_of_the_cgroup_that_was_short
     );
 }

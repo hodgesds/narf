@@ -898,6 +898,15 @@ impl<'a> Pass<'a> {
         0
     }
 
+    /// What a look at `wanted` pages of a list may take.
+    fn scan(&self, wanted: usize) -> lru::Scan {
+        lru::Scan {
+            zone: self.ctx.zone,
+            target: self.memcg,
+            wanted,
+        }
+    }
+
     /// `too_many_isolated`: whether others have more pages of the kind off the lists than are
     /// left there.
     fn too_many_isolated(&self, node: usize, file: bool) -> bool {
@@ -921,7 +930,7 @@ impl<'a> Pass<'a> {
         }
         lru::drain();
         let mut taken = Cluster::new();
-        let scanned = lru::isolate((id, node), lru, self.ctx.zone, scan, &mut taken);
+        let scanned = lru::isolate((id, node), lru, self.scan(scan), &mut taken);
         let count = taken.count();
         let by = Reclaimer::of(self.ctx).map(Reclaimer::events);
         if let Some((scan, _)) = by {
@@ -966,7 +975,7 @@ impl<'a> Pass<'a> {
         let file = lru.is_file();
         lru::drain();
         let mut taken = Cluster::new();
-        let scanned = lru::isolate((id, node), lru, self.ctx.zone, scan, &mut taken);
+        let scanned = lru::isolate((id, node), lru, self.scan(scan), &mut taken);
         lru::count_state(id, node, VmEvent::Pgrefill, scanned);
         let count = taken.count();
         if count == 0 {

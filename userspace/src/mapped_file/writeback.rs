@@ -1019,9 +1019,7 @@ fn finish_batch(batch: Vec<Pinned>, generation: Option<u64>, mut free: Vec<PhysA
                     free.push(frame);
                 }
             } else if settled {
-                if let Some(frame) = pages.keep_idle_clean(phys.raw()) {
-                    free.push(frame);
-                }
+                pages.keep_idle_clean(phys.raw());
             }
         }
     }
@@ -1783,6 +1781,7 @@ fn zero_cached(page: &mut SharedFilePage, at: usize, len: usize) {
 /// `truncate_inode_partial_folio`).
 fn invalidate_past(identity: SharedFileIdentity, size: u64) {
     note_content_change(identity.anchor);
+    shadows_of(identity).forget(size.div_ceil(4096), u64::MAX);
     if page_bucket(identity.anchor).load(Ordering::Acquire) == 0 {
         return;
     }
@@ -2057,6 +2056,7 @@ pub(crate) fn fallocate_serialized<R>(
             if super::truncate_file_mappings(ops.as_ref(), first).is_err() {
                 file.record_error(FsError::OutOfMemory);
             }
+            shadows_of(file.identity).forget(first / 4096, u64::MAX);
             let mut cursor = first;
             while let Some(next) = invalidate_step(file.identity, cursor, u64::MAX) {
                 cursor = next;
@@ -2240,6 +2240,7 @@ pub(crate) fn forget_device(device: u64) {
             break;
         }
     }
+    DEVICE_EPOCHS[device as usize % DEVICE_EPOCHS.len()].fetch_add(1, Ordering::Relaxed);
     drop(take_slots(|identity, slot| {
         identity.device == device && slot.held == 0
     }));
@@ -2700,6 +2701,18 @@ pub(crate) fn shrink_all_for_test() -> usize {
 /// by its frame, so the name says no more than whose it is.
 pub(super) const PAGE_KEY: FileKey = FileCache::Mapped.key(0, [0; 2]);
 
+/// How often a filesystem was unmounted, for the devices that share a place. The number is
+/// in the name of a file for [`shadows_of`], so that nothing is remembered of files whose
+/// device number and anchors come back.
+static DEVICE_EPOCHS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// What reclaim remembers of the pages of a file that it took from this cache.
+pub(super) fn shadows_of(file: SharedFileIdentity) -> narf_memory::workingset::File {
+    let epoch = &DEVICE_EPOCHS[file.device as usize % DEVICE_EPOCHS.len()];
+    let epoch = epoch.load(Ordering::Relaxed);
+    narf_memory::workingset::File::named([file.device, file.anchor as u64, epoch])
+}
+
 /// What this cache does for reclaim. A page is found and freed with the cache's lock held,
 /// so one that left the frame meanwhile is not taken for the one that is there now.
 static FILE_OWNER: FileOwner = FileOwner {
@@ -2746,17 +2759,21 @@ fn unmap_for_reclaim(wanted: &[(FileKey, PhysAddr)]) {
 }
 
 /// [`FileOwner::free`].
-fn free_for_reclaim(_: FileKey, phys: PhysAddr, _: bool) -> bool {
+fn free_for_reclaim(_: FileKey, phys: PhysAddr, for_room: bool) -> bool {
     let frame = {
         let Some(mut pages) = SHARED_FILE_PAGES.try_lock() else {
             return false;
         };
-        let free = pages.by_phys.get(&phys.raw()).is_some_and(|page| {
+        let free = pages.by_phys.get(&phys.raw()).filter(|page| {
             let owes = page.dirty || page.idle_dirty || page.wb_pins != 0;
             !owes && page.mappings == 0 && page.pending == 0
         });
-        if !free {
+        let Some(page) = free else {
             return false;
+        };
+        // Without a generation the anchor can be that of another file next time.
+        if for_room && page.cache_generation.is_some() {
+            shadows_of(page.identity).evicted(page.offset >> 12, page.phys, 1);
         }
         EVICTIONS.fetch_add(1, Ordering::Relaxed);
         pages.retire_phys(phys.raw())
@@ -2793,6 +2810,7 @@ pub(crate) fn register_shrinker() {
     if REGISTERED.swap(true, Ordering::AcqRel) {
         return;
     }
+    narf_memory::workingset::init();
     narf_memory::install_shared_page_write_hooks(
         super::shared_page_write_enabled,
         super::shared_page_write_fault,

@@ -945,15 +945,18 @@ pub fn frame::page_block_counts(node: usize, zone: Zone) -> [u64; NUM_MIGRATE_TY
 pub fn paging::direct_map_kib() -> [u64; 3];
 
 /// Pages that come back soon after reclaim took them (`mm/workingset.c`). A page that is
-/// taken leaves its cgroup and the time of the clock of its lists behind, an anonymous one beside its swap
-/// slot, one of a file in a table with a place for each page of memory. The clock goes on
-/// by one for each page taken or activated. If no more went by than there are pages in
-/// use, the page is active from the start. The table is made at the first cache that
+/// taken leaves the cgroup behind that reclaim ran for (the root if the machine was short of
+/// memory) and the time of its clock, an anonymous one beside its swap slot, one of a file in
+/// a table with a place for each page of memory. The clock goes on by one for each page taken
+/// for the cgroup or one below it, or activated there. If no more went by than there are pages
+/// in use, the page is active from the start. The table is made at the first cache that
 /// registers for reclaim and never grows; a page is found by a hash of cache, filesystem,
-/// inode and index, so a wrong match (1 in 2^29) costs an activation, never data.
+/// inode and index, or of the device and the anchor of a mapped file, so a wrong match
+/// (1 in 2^21) costs an activation, never data.
 pub fn workingset::init();
 pub struct workingset::File(..);
 pub fn workingset::File::new(cache: u64, fs_id: u32, inode: u64) -> File;
+pub fn workingset::File::named(name: [u64; 3]) -> File;
 pub fn workingset::File::evicted(self, first: u64, phys: PhysAddr, pages: usize);
 pub fn workingset::File::refault(self, first: u64, phys: PhysAddr, pages: usize);
 pub fn workingset::File::forget(self, first: u64, end: u64);

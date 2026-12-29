@@ -124,6 +124,15 @@ pub(crate) fn on_list(id: u32, node: usize, lru: Lru) -> Vec<PhysAddr> {
     pages
 }
 
+/// A look at `wanted` pages, wherever they are, for the whole machine.
+const fn all(wanted: usize) -> Scan {
+    Scan {
+        zone: Zone::Normal,
+        target: 0,
+        wanted,
+    }
+}
+
 fn result(outcome: Check) -> TestResult {
     outcome.err().unwrap_or(TestResult::Pass)
 }
@@ -252,13 +261,7 @@ fn smoke_lru_locked_page_is_out_of_the_way() -> TestResult {
             "a locked page is among those that can go",
         )?;
         let mut taken = Cluster::new();
-        isolate(
-            (id, node),
-            Lru::InactiveFile,
-            Zone::Normal,
-            CLUSTER,
-            &mut taken,
-        );
+        isolate((id, node), Lru::InactiveFile, all(CLUSTER), &mut taken);
         let found = taken.pages().iter().map(|page| page.phys);
         let only_other = found.eq([other]);
         put_back(taken.pages(), 0, 0, |_| false);
@@ -295,8 +298,11 @@ fn smoke_lru_pass_for_low_memory_skips_the_rest() -> TestResult {
         }
         let skipped = events(VmEvent::PgskipNormal);
         let mut taken = Cluster::new();
-        let mine = (id, node);
-        let looked = isolate(mine, Lru::InactiveFile, Zone::Dma32, CLUSTER, &mut taken);
+        let scan = Scan {
+            zone: Zone::Dma32,
+            ..all(CLUSTER)
+        };
+        let looked = isolate((id, node), Lru::InactiveFile, scan, &mut taken);
         let only_low = taken.pages().iter().map(|page| page.phys).eq([low]);
         put_back(taken.pages(), 0, 0, |_| false);
         check(only_low, "not just the page below 4 GiB was taken")?;

@@ -721,7 +721,7 @@ struct SlotCluster {
     memcgs: TcbVec<u16>,
     /// What each page left behind when reclaim took it ([`crate::workingset`]), 0 for
     /// nothing.
-    shadows: TcbVec<u32>,
+    shadows: TcbVec<u64>,
     /// What the swap cache has for each slot: a word of [`crate::swap_cache`], 0 for
     /// nothing.
     pages: TcbVec<u64>,
@@ -1055,7 +1055,7 @@ impl SlotAllocator {
     }
 
     /// What the page of `slot` left behind ([`SlotCluster::shadows`]).
-    fn shadow_mut(&mut self, slot: u64) -> Option<&mut u32> {
+    fn shadow_mut(&mut self, slot: u64) -> Option<&mut u64> {
         let index = usize::try_from(slot / SLOTS_PER_CLUSTER as u64).ok()?;
         self.clusters
             .get_mut(index)?
@@ -1498,7 +1498,7 @@ impl SwapAreas {
     }
 
     /// The memory cgroup that the page of `entry` was charged to, and what it left behind.
-    pub(crate) fn left_behind(&mut self, entry: SwapPte) -> (u32, u32) {
+    pub(crate) fn left_behind(&mut self, entry: SwapPte) -> (u32, u64) {
         let Some(area) = self.area_mut(entry.swap_type) else {
             return (0, 0);
         };
@@ -1517,7 +1517,7 @@ impl SwapAreas {
     }
 
     /// The page of `entry` leaves `shadow` behind.
-    pub(crate) fn remember(&mut self, entry: SwapPte, shadow: u32) {
+    pub(crate) fn remember(&mut self, entry: SwapPte, shadow: u64) {
         let area = self.area_mut(entry.swap_type);
         if let Some(at) = area.and_then(|area| area.slots.shadow_mut(entry.offset)) {
             *at = shadow;
@@ -2031,7 +2031,7 @@ fn remember_pages(ty: u8, base: u64, frames: &[PhysAddr]) {
     };
     for (slot, phys) in (base..).zip(frames) {
         if let Some(shadow) = area.slots.shadow_mut(slot) {
-            *shadow = crate::workingset::evicted(*phys, 1);
+            *shadow = crate::workingset::evicted(*phys, 1, false);
         }
     }
 }
