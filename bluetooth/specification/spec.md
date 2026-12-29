@@ -282,8 +282,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   unregister the transport (`transport::unregister`, by pointer
   identity, so a later `bring_up_all` cannot re-bring-up the dead
   transport), remove the sysfs node
-  (`sysfs_bridge::unregister_hci_controller`), forget the mgmt
-  settings (`mgmt::forget_settings`), and publish mgmt
+  (`sysfs_bridge::unregister_hci_controller`), answer the mgmt commands
+  that still wait with INVALID_INDEX and forget the settings and keys
+  (`mgmt::forget_settings`), and publish mgmt
   `INDEX_REMOVED` last. Idempotent: a second detach returns `false`.
   Ordinals are index-stable — detaching never shifts a live
   controller's ordinal; a later registration reuses the first
@@ -853,7 +854,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   passive one up.
   Power-off ends the advertising instances that have a timeout, each with an
   ADVERTISING_REMOVED, and every link (Disconnect with reason 0x15) with its
-  DEVICE_DISCONNECTED and completes the pairings that wait for one.
+  DEVICE_DISCONNECTED and completes the pairings that wait for one. A
+  DISCONNECT or PAIR_DEVICE that has no end by then is NOT_POWERED.
 
 ## Scope
 

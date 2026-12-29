@@ -950,8 +950,40 @@ fn set_powered_inner(index: u16, from: MgmtSocket, on: bool) -> Result<u32, u8> 
         oob::forget_local(index);
         identity::set_advertised(index, None);
         identity::set_programmed(index, None);
+        end_pending(index, STATUS_NOT_POWERED);
         publish_but(from, &new_settings(index, settings));
         Ok(settings)
+    }
+}
+
+/// Answer the commands that still wait for their end with `status`:
+/// controller `index` is off, or has gone (Linux `__mgmt_power_off`,
+/// `mgmt_index_removed`).
+fn end_pending(index: u16, status: u8) {
+    let mut ended: Vec<(MgmtSocket, Vec<u8>)> = Vec::new();
+    PENDING_DISCONNECT.lock().retain(|d| {
+        if d.index == index {
+            let reply = cmd_complete(index, OP_DISCONNECT, status, &d.addr_info);
+            ended.push((d.from, reply));
+        }
+        d.index != index
+    });
+    PENDING_PAIR.lock().retain(|(i, peer), from| {
+        if *i == index {
+            let reply = cmd_complete(index, OP_PAIR_DEVICE, status, &le_addr_info(peer));
+            ended.push((*from, reply));
+        }
+        *i != index
+    });
+    PENDING_PAIR_BREDR.lock().retain(|(i, bd), from| {
+        if *i == index {
+            let reply = cmd_complete(index, OP_PAIR_DEVICE, status, &bredr_addr(bd));
+            ended.push((*from, reply));
+        }
+        *i != index
+    });
+    for (from, reply) in ended {
+        answer(from, &reply);
     }
 }
 
@@ -1282,21 +1314,32 @@ fn disconnect_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<Vec<u8>
     let Some(handle) = connection_handle(index, &peer, addr_type != ADDR_BREDR) else {
         return echo(STATUS_DISCONNECTED);
     };
+    // It waits before the link can end.
+    PENDING_DISCONNECT.lock().push(PendingDisconnect {
+        index,
+        handle,
+        addr_info,
+        from,
+    });
     use crate::pump::DisconnectError;
-    match crate::pump::disconnect(index as usize, handle) {
-        Some(Ok(()) | Err(DisconnectError::AlreadyDisconnecting)) => {
-            PENDING_DISCONNECT.lock().push(PendingDisconnect {
-                index,
-                handle,
-                addr_info,
-                from,
-            });
-            Vec::new()
-        }
+    let refused = match crate::pump::disconnect(index as usize, handle) {
+        Some(Ok(()) | Err(DisconnectError::AlreadyDisconnecting)) => return Vec::new(),
         // The link has gone since it was looked up.
-        Some(Err(DisconnectError::UnknownHandle)) => echo(STATUS_DISCONNECTED),
+        Some(Err(DisconnectError::UnknownHandle)) => STATUS_DISCONNECTED,
         // The disconnect could not be issued.
-        Some(Err(DisconnectError::Transport)) | None => echo(STATUS_FAILED),
+        Some(Err(DisconnectError::Transport)) | None => STATUS_FAILED,
+    };
+    // The end of the link may have answered it.
+    let mut pending = PENDING_DISCONNECT.lock();
+    let own = pending
+        .iter()
+        .rposition(|d| (d.index, d.handle, d.from) == (index, handle, from));
+    match own {
+        Some(pos) => {
+            pending.remove(pos);
+            echo(refused)
+        }
+        None => Vec::new(),
     }
 }
 
@@ -1349,37 +1392,42 @@ fn pair_device_start(index: u16, from: MgmtSocket, params: &[u8]) -> Result<(), 
     if current_settings(index) & SETTING_LE == 0 {
         return Err(STATUS_REJECTED);
     }
+    // It waits before the pairing can end.
+    match PENDING_PAIR.lock().entry((index, peer)) {
+        Entry::Vacant(slot) => {
+            slot.insert(from);
+        }
+        Entry::Occupied(_) => return Err(STATUS_BUSY),
+    }
+    use crate::pump::SmpInitiateError;
     // The link to the peer over LE: one over BR/EDR to the same public
     // address is another.
-    let Some(handle) = connection_handle(index, &peer, true) else {
-        // It is called first.
-        match PENDING_PAIR.lock().entry((index, peer)) {
-            Entry::Vacant(slot) => {
-                slot.insert(from);
+    let refused = match connection_handle(index, &peer, true) {
+        // The peer is called first.
+        None if crate::pump::call_and_pair(index as usize, peer, io_cap) => return Ok(()),
+        None => STATUS_FAILED,
+        Some(handle) => {
+            match crate::pump::smp_initiate_pairing_with_io(index as usize, handle, io_cap) {
+                Some(Ok(())) => return Ok(()),
+                Some(Err(SmpInitiateError::AlreadyPairing)) => STATUS_BUSY,
+                // Raced: the connection dropped between the snapshot and the
+                // initiation.
+                Some(Err(SmpInitiateError::UnknownHandle)) => STATUS_NOT_CONNECTED,
+                Some(Err(SmpInitiateError::NotLe)) => STATUS_NOT_SUPPORTED,
+                // Unreachable from here: io_cap was validated against
+                // `IoCapability::from_u8` above, but the pump refuses
+                // out-of-range bytes with this error.
+                Some(Err(SmpInitiateError::InvalidIoCap)) => STATUS_INVALID_PARAMS,
+                None => STATUS_FAILED,
             }
-            Entry::Occupied(_) => return Err(STATUS_BUSY),
         }
-        if crate::pump::call_and_pair(index as usize, peer, io_cap) {
-            return Ok(());
-        }
-        PENDING_PAIR.lock().remove(&(index, peer));
-        return Err(STATUS_FAILED);
     };
-    match crate::pump::smp_initiate_pairing_with_io(index as usize, handle, io_cap) {
-        Some(Ok(())) => {
-            PENDING_PAIR.lock().insert((index, peer), from);
-            Ok(())
-        }
-        Some(Err(crate::pump::SmpInitiateError::AlreadyPairing)) => Err(STATUS_BUSY),
-        // Raced: the connection dropped between the snapshot and the
-        // initiation.
-        Some(Err(crate::pump::SmpInitiateError::UnknownHandle)) => Err(STATUS_NOT_CONNECTED),
-        Some(Err(crate::pump::SmpInitiateError::NotLe)) => Err(STATUS_NOT_SUPPORTED),
-        // Unreachable from here: io_cap was validated against
-        // `IoCapability::from_u8` above, but the pump refuses
-        // out-of-range bytes with this error.
-        Some(Err(crate::pump::SmpInitiateError::InvalidIoCap)) => Err(STATUS_INVALID_PARAMS),
-        None => Err(STATUS_FAILED),
+    // The end of another pairing with the peer may have answered it.
+    let waits = PENDING_PAIR.lock().remove(&(index, peer)).is_some();
+    if waits {
+        Err(refused)
+    } else {
+        Ok(())
     }
 }
 
@@ -4776,8 +4824,18 @@ pub fn set_powered(index: u16, on: bool) -> bool {
 /// of inheriting the detached controller's POWERED / discoverable
 /// state. Called by [`controller::unregister_controller`].
 pub fn forget_settings(index: u16) {
+    end_pending(index, STATUS_INVALID_INDEX);
     crate::coex::clear_bt_activity(index as usize);
     SETTINGS.lock().remove(&index);
+    DISCOVERING.lock().remove(&index);
+    SCAN_PARAMS.lock().remove(&index);
+    LINK_KEYS.lock().remove(&index);
+    IO_CAPABILITY.lock().remove(&index);
+    NAME_SET.lock().remove(&index);
+    CLASS_SET.lock().remove(&index);
+    DISCOV_TIMEOUT.lock().remove(&index);
+    ADV_INSTANCE.lock().remove(&index);
+    EXTERNAL_CONFIG.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
     APPEARANCE.lock().remove(&index);
     SELECTED_PHY.lock().remove(&index);
