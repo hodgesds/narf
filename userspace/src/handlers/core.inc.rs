@@ -15202,8 +15202,9 @@ pub struct ShmemSyscallVtable {
     /// creator reference which the caller releases after VMA publication.
     pub create_anonymous: fn(len: u64, out: &mut alloc::vec::Vec<u64>) -> bool,
     /// The backing of a System V segment, which no process owns: its pages come at their
-    /// first touch. 0 on failure.
-    pub create_segment: fn(len: u64) -> u64,
+    /// first touch. With `by_page` each of them counts in `vm_committed_as` from then on, else
+    /// the caller has all of it there. 0 on failure.
+    pub create_segment: fn(len: u64, by_page: bool) -> u64,
     /// The page at `offset` of a segment, with a reference for the mapping that faults
     /// there. It may sleep.
     pub fault: fn(handle: u64, offset: u64) -> Result<u64, narf_memory::shmem::ShmemError>,
@@ -15217,7 +15218,7 @@ pub struct ShmemSyscallVtable {
     pub begin_move: fn(phys: u64) -> bool,
     /// It stays where it is.
     pub end_move: fn(phys: u64),
-    /// Largest supported handle, used for SysV SHMMAX/SHMALL reporting.
+    /// The longest segment that [`Self::create_segment`] makes.
     pub max_len: fn() -> u64,
     pub len_of: fn(handle: u64) -> u64,
     pub frames: fn(handle: u64, out: &mut alloc::vec::Vec<u64>) -> bool,
@@ -15301,13 +15302,6 @@ pub fn __test_swap_shmem_vtable(
         // `install_shmem_syscall_vtable` or this function.
         Some(unsafe { &*prev })
     }
-}
-
-/// The largest segment the shmem backing can hold — `shm_ctlmax`'s default
-/// and its hard ceiling, since a tuned `shmmax` above it cannot be honoured
-/// by the allocator. `0` before the shmem registry is installed.
-pub fn shm_backing_max_len() -> u64 {
-    shmem_vtable().map_or(0, |v| (v.max_len)())
 }
 
 pub(crate) fn shmem_vtable() -> Option<&'static ShmemSyscallVtable> {
@@ -26712,6 +26706,14 @@ pub(crate) fn shm_fault(
 ) -> Option<Result<u64, narf_memory::shmem::ShmemError>> {
     let (handle, offset) = shm_object_at(as_key, va)?;
     Some((shmem_vtable()?.fault)(handle, offset))
+}
+
+/// Test-only: the handle of the segment `shmid` in the caller's namespace.
+#[doc(hidden)]
+pub(crate) fn __test_shm_handle(shmid: u64) -> Option<u64> {
+    let object = (current_shm_ipc_ns_id(), shmid);
+    let segments = SHM_SEGMENTS.lock();
+    segments.as_ref()?.get(&object).map(|segment| segment.handle)
 }
 
 /// How many of the `pages` pages from `va` on, of the segment that the address space `as_key`

@@ -5184,6 +5184,40 @@ kernel_test_in!(
     smoke_abi_ipc_shm_pages_come_at_first_touch
 );
 
+/// `newseg`: nothing but `kernel.shmmax` bounds a segment. A page past the first gigabyte is
+/// one page, for who maps that part, and with `SHM_NORESERVE` the size of the segment counts
+/// nowhere before that.
+fn smoke_abi_ipc_long_segment_takes_what_is_touched() -> TestResult {
+    const LEN: u64 = 1 << 40;
+    with_setup(|| {
+        let flags = IPC_CREAT | SHM_NORESERVE | 0o600;
+        let id = call(Syscall::Shmget.raw(), a2(0, LEN, flags))
+            .filter(|id| *id > 0)
+            .ok_or("a segment of a terabyte was refused")? as u64;
+        let verdict = (|| {
+            let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+            let handle = crate::handlers::__test_shm_handle(id).ok_or("setup: no segment")?;
+            let usage = || (vtable.usage)(handle, 0, u64::MAX);
+            if (vtable.len_of)(handle) != LEN || usage() != (0, 0) {
+                return Err("the segment is not as long as asked, or has pages");
+            }
+            let phys = (vtable.fault)(handle, LEN - 4096).map_err(|_| "no last page")?;
+            let known = (vtable.owns_frame)(phys) && usage() == (1, 0);
+            narf_memory::shmem::release_mapping(phys);
+            if !known || (vtable.fault)(handle, LEN).is_ok() {
+                return Err("the last page is not the only one");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_long_segment_takes_what_is_touched
+);
+
 /// `get_futex_key` of a word in a segment: the segment and the offset in it. It is
 /// one futex through every attachment, and it stays the same one when the page
 /// moves.
@@ -5683,8 +5717,11 @@ kernel_test_in!(
 
 fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
     with_setup(|| {
-        if call(Syscall::Shmget.raw(), a2(0, 1024 * 1024 + 1, IPC_CREAT)) != Some(EINVAL) {
-            return Err("shmget above configured SHMMAX must return EINVAL");
+        // Above `SHMMAX`, and longer than a file can be.
+        for size in [u64::MAX, 1 << 63] {
+            if call(Syscall::Shmget.raw(), a2(0, size, IPC_CREAT)) != Some(EINVAL) {
+                return Err("shmget above configured SHMMAX must return EINVAL");
+            }
         }
         let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
             .filter(|id| *id > 0)
@@ -5699,11 +5736,11 @@ fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
             u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap())
         };
         if ipc_info.value < id
-            || read_u64(&limits, 0) != 1024 * 1024
+            || read_u64(&limits, 0) != crate::sysvipc::SHMMAX
             || read_u64(&limits, 8) != 1
             || read_u64(&limits, 16) != 4096
             || read_u64(&limits, 24) != 4096
-            || read_u64(&limits, 32) != 4096 * 256
+            || read_u64(&limits, 32) != crate::sysvipc::SHMALL
         {
             return Err("shmctl IPC_INFO did not expose configured shared-memory limits");
         }
@@ -5739,6 +5776,11 @@ fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
             return Err("extended shmctl lookup/copyout errno ordering diverged from Linux");
         }
 
+        // One page in memory, which SHM_UNLOCK is to look at.
+        let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+        let handle = crate::handlers::__test_shm_handle(id).ok_or("setup: no segment")?;
+        let phys = (vtable.fault)(handle, 0).map_err(|_| "setup: no page")?;
+        narf_memory::shmem::release_mapping(phys);
         if call(Syscall::Shmctl.raw(), a2(id, SHM_LOCK, 0)) != Some(0) {
             return Err("owner shmctl SHM_LOCK failed");
         }

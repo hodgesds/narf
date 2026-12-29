@@ -160,21 +160,18 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
 
     match cmd {
         IPC_INFO => {
-            let Some(vtable) = shmem_vtable() else {
+            if shmem_vtable().is_none() {
                 // No shmem backend — as in `shmget`/`shmat`. `invalid_op()`
                 // here returned 0, which IPC_INFO's caller reads as "the
                 // struct shminfo you asked for is filled in", over a buffer
                 // nothing wrote.
                 ctx.set_return(errno_ret(ENOSYS));
                 return;
-            };
+            }
             // `shminfo64` reports the namespace's live limits
-            // (`/proc/sys/kernel/shm{max,all,mni}`), bounded by what the
-            // backing can actually hold.
+            // (`/proc/sys/kernel/shm{max,all,mni}`).
             let limits = crate::sysvipc::current_limits();
-            let shmmax = crate::sysvipc::effective_shmmax(&limits).min((vtable.max_len)());
             let shmmni = limits.shmmni as u64;
-            let shmall = crate::sysvipc::effective_shmall(&limits);
             let max_index = {
                 let segments = SHM_SEGMENTS.lock();
                 segments
@@ -187,11 +184,11 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
                     .unwrap_or(0)
             };
             let mut out = [0u8; SHMINFO64_SIZE];
-            shm_put_u64(&mut out, 0, shmmax);
+            shm_put_u64(&mut out, 0, limits.shmmax);
             shm_put_u64(&mut out, 8, 1);
             shm_put_u64(&mut out, 16, shmmni);
             shm_put_u64(&mut out, 24, shmmni);
-            shm_put_u64(&mut out, 32, shmall);
+            shm_put_u64(&mut out, 32, limits.shmall);
             // Linux snapshots limits/index before validating copyout; an i386
             // caller gets `struct compat_shminfo64`.
             if crate::sysvipc::ipc_ds_to_user(ctx, a.arg2, &out, crate::sysvipc::IpcDs::ShmInfo)

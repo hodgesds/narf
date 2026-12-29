@@ -2169,7 +2169,9 @@ defers backing destruction until the final attachment closes. Native
 resolves and permission-checks `IPC_STAT` before copyout, and reports owner,
 mode, size, creator/last-operation pids, attach count, and timestamps at their
 architecture ABI offsets. `IPC_INFO` reports the configured
-SHMMAX/SHMMNI/SHMALL limits; `SHM_INFO` aggregates namespace-local live ids and
+SHMMAX/SHMMNI/SHMALL limits, by default Linux's. A segment can be as long as `shmmax` and
+`MAX_LFS_FILESIZE` allow, and takes memory for the pages that were touched; with
+`SHM_NORESERVE` only these count in `vm_committed_as`. `SHM_INFO` aggregates namespace-local live ids and
 the pages that are in memory and in swap, which `/proc/sysvipc/shm` shows for each segment; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
 alone bypasses the read-mode check. `SHM_LOCK` and `SHM_UNLOCK` enforce Linux's
 owner/creator rule and `RLIMIT_MEMLOCK` error classes, retain per-user charges

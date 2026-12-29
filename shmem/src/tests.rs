@@ -549,7 +549,7 @@ fn smoke_shmem_segment_pages_come_at_first_touch_and_go_to_swap() -> TestResult 
     }
     narf_memory::install_swap_backend(narf_memory::ZramBackend::new());
     let vtable = syscall_vtable();
-    let handle = (vtable.create_segment)(3 * PAGE);
+    let handle = (vtable.create_segment)(3 * PAGE, true);
     let Some(object) = object_of(handle) else {
         return TestResult::Fail("no segment");
     };
@@ -624,7 +624,7 @@ fn smoke_shmem_segment_page_moves() -> TestResult {
     use narf_memory::{PhysAddr, PhysFrame};
 
     let vtable = syscall_vtable();
-    let handle = (vtable.create_segment)(4096);
+    let handle = (vtable.create_segment)(4096, true);
     let Some(object) = object_of(handle) else {
         return TestResult::Fail("no segment");
     };
