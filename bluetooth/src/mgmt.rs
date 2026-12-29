@@ -788,15 +788,12 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     let Some(ctrl) = controller(index) else {
         return Err(STATUS_INVALID_INDEX);
     };
-    // Identity: re-write what userspace set (and re-announce it),
-    // else re-read what the reset left and refresh the stored copy
-    // (announcing only a change).
+    // Identity: re-write what userspace set, which has been told of the
+    // name when it was set, else re-read what the reset left and refresh
+    // the stored copy (announcing only a change).
     if NAME_SET.lock().contains(&index) {
         let info = ctrl.info();
         issue(index, op::HCI_WRITE_LOCAL_NAME, &info.local_name)?;
-        let mut name249 = [0u8; 249];
-        name249[..248].copy_from_slice(&info.local_name);
-        narf_filesystem::bluetooth::publish_mgmt_event(&local_name_changed(index, &name249));
     } else {
         let ret = issue(index, op::HCI_READ_LOCAL_NAME, &[])?;
         if ret.len() < 249 {
@@ -807,9 +804,8 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
         let old = ctrl.info();
         let short = old.short_name;
         if old.local_name != name {
-            let mut name249 = [0u8; 249];
-            name249[..248].copy_from_slice(&name);
-            narf_filesystem::bluetooth::publish_mgmt_event(&local_name_changed(index, &name249));
+            let told = local_name_changed(index, &name, &short);
+            narf_filesystem::bluetooth::publish_mgmt_event(&told);
         }
         ctrl.set_local_name(name, short);
     }
@@ -984,9 +980,10 @@ fn set_dev_class(index: u16, params: &[u8]) -> Vec<u8> {
 
 /// SET_LOCAL_NAME (0x000f): 249-byte name + 11-byte short name.
 /// Both must be NUL-terminated (mgmt(7)) or the command is
-/// INVALID_PARAMS. Powered: write to the controller, store,
-/// announce, echo both. Unpowered: store only, echo both, no
-/// HCI/event — the name is announced on power-on.
+/// INVALID_PARAMS. Powered: written to the controller, stored and
+/// echoed. Unpowered: stored and echoed, and the controller gets it at
+/// power-on. The other mgmt sockets are told either way, and not when the
+/// names are what they were (Linux `set_local_name`).
 fn set_local_name(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_LOCAL_NAME, STATUS_INVALID_INDEX);
@@ -994,8 +991,9 @@ fn set_local_name(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if params.len() < MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH {
         return cmd_status(index, OP_SET_LOCAL_NAME, STATUS_INVALID_PARAMS);
     }
-    let name = &params[..MGMT_MAX_NAME_LENGTH];
-    let short = &params[MGMT_MAX_NAME_LENGTH..MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH];
+    // Echo: name (249) + short name (11), exactly as sent.
+    let echo = &params[..MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH];
+    let (name, short) = echo.split_at(MGMT_MAX_NAME_LENGTH);
     if name[MGMT_MAX_NAME_LENGTH - 1] != 0 || short[MGMT_MAX_SHORT_NAME_LENGTH - 1] != 0 {
         return cmd_status(index, OP_SET_LOCAL_NAME, STATUS_INVALID_PARAMS);
     }
@@ -1006,24 +1004,19 @@ fn set_local_name(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     name248.copy_from_slice(&name[..248]);
     let mut short10 = [0u8; 10];
     short10.copy_from_slice(&short[..10]);
+    let known = ctrl.info();
+    if known.local_name == name248 && known.short_name == short10 {
+        return cmd_complete(index, OP_SET_LOCAL_NAME, STATUS_SUCCESS, echo);
+    }
     if current_settings(index) & SETTING_POWERED != 0 {
         if let Err(status) = issue(index, op::HCI_WRITE_LOCAL_NAME, &name248) {
             return cmd_status(index, OP_SET_LOCAL_NAME, status);
         }
-        ctrl.set_local_name(name248, short10);
-        NAME_SET.lock().insert(index);
-        let mut name249 = [0u8; 249];
-        name249.copy_from_slice(name);
-        publish_but(from, &local_name_changed(index, &name249));
-    } else {
-        ctrl.set_local_name(name248, short10);
-        NAME_SET.lock().insert(index);
     }
-    // Echo: name (249) + short name (11), exactly as sent.
-    let mut echo = Vec::with_capacity(MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH);
-    echo.extend_from_slice(name);
-    echo.extend_from_slice(short);
-    cmd_complete(index, OP_SET_LOCAL_NAME, STATUS_SUCCESS, &echo)
+    ctrl.set_local_name(name248, short10);
+    NAME_SET.lock().insert(index);
+    publish_but(from, &local_name_changed(index, &name248, &short10));
+    cmd_complete(index, OP_SET_LOCAL_NAME, STATUS_SUCCESS, echo)
 }
 
 /// SET_SCAN_PARAMS (0x002c): `interval, window` (LE, 0.625 ms
@@ -3506,10 +3499,13 @@ pub fn class_of_dev_changed(index: u16, class: [u8; 3]) -> Vec<u8> {
     frame(EV_CLASS_OF_DEV_CHANGED, index, &class)
 }
 
-/// `MGMT_EV_LOCAL_NAME_CHANGED` carrying the 249-byte (NUL-ended)
-/// name.
-pub fn local_name_changed(index: u16, name: &[u8; 249]) -> Vec<u8> {
-    frame(EV_LOCAL_NAME_CHANGED, index, name)
+/// `MGMT_EV_LOCAL_NAME_CHANGED`: the name (249) and the short name (11),
+/// each with a NUL at its end (`mgmt_ev_local_name_changed`).
+pub fn local_name_changed(index: u16, name: &[u8; 248], short_name: &[u8; 10]) -> Vec<u8> {
+    let mut names = [0u8; MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH];
+    names[..name.len()].copy_from_slice(name);
+    names[MGMT_MAX_NAME_LENGTH..][..short_name.len()].copy_from_slice(short_name);
+    frame(EV_LOCAL_NAME_CHANGED, index, &names)
 }
 
 /// `MGMT_EV_DEVICE_UNPAIRED` for `addr` (mgmt_addr_info).
@@ -5925,6 +5921,53 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_set_dev_class_and_local_name);
+
+    /// The other mgmt sockets are told of a new name with the short name,
+    /// powered or not, once: not for the names there are, nor at the
+    /// power-on that gives them to the controller (Linux `set_local_name`,
+    /// `mgmt_set_local_name_complete`).
+    fn smoke_mgmt_local_name_is_told_once() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let mut names = [0u8; 260];
+        names[..4].copy_from_slice(b"narf");
+        names[249..251].copy_from_slice(b"nf");
+        let set = || {
+            let r = handle(&mgmt_cmd(OP_SET_LOCAL_NAME, index, &names));
+            is_cmd_complete(&r, OP_SET_LOCAL_NAME, STATUS_SUCCESS) && r[0][9..] == names
+        };
+        let told = || {
+            let captured = CAPTURED.lock();
+            let changes = captured
+                .iter()
+                .filter(|e| e[..2] == EV_LOCAL_NAME_CHANGED.to_le_bytes());
+            let bodies: Vec<bool> = changes.map(|e| e[6..] == names).collect();
+            bodies
+        };
+        CAPTURED.lock().clear();
+        let sent = lt.sent_commands().len();
+        let mut ok = set();
+        let unpowered = told() == [true] && lt.sent_commands().len() == sent;
+        ok &= set();
+        let once = told() == [true];
+        ok &= power_on(&lt, index, &[0u8; 248], &[0u8; 3], true, false);
+        let quiet = told() == [true];
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("SET_LOCAL_NAME or the power-on failed");
+        }
+        if !unpowered {
+            return TestResult::Fail("a name set while unpowered was not told of");
+        }
+        if !once || !quiet {
+            return TestResult::Fail("a name was told of that had not changed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_local_name_is_told_once);
 
     /// #815: START_DISCOVERY drives the GAP central scan
     /// (parameters → enable → reports → disable), with

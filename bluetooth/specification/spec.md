@@ -406,7 +406,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   name/class and otherwise re-reads the controller's. READ_INFO
   reports the real dev_class / local name / short name (the
   bring-up reads them from the controller; the short name stays
-  empty until SET_LOCAL_NAME sets one). START_DISCOVERY,
+  empty until SET_LOCAL_NAME sets one, of which the other sockets are told
+  with LOCAL_NAME_CHANGED at once, powered or not). START_DISCOVERY,
   START_LIMITED_DISCOVERY, START_SERVICE_DISCOVERY and STOP_DISCOVERY
   (`pump_discovery.rs`) take the types Linux takes: 0x06 (LE), an active
   scan of 10.24 s; 0x01 (BR/EDR), an inquiry of 10.24 s; 0x07
