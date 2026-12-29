@@ -42,6 +42,8 @@ pub const HCI_READ_LOCAL_SUPPORTED_COMMANDS: u16 = opcode(OGF_INFORMATIONAL, 0x0
 
 /// HCI_Read_Local_Supported_Features (§7.4.3). 8-byte bitmap.
 pub const HCI_READ_LOCAL_SUPPORTED_FEATURES: u16 = opcode(OGF_INFORMATIONAL, 0x0003);
+/// HCI_Read_Local_Extended_Features (§7.4.4): page(1).
+pub const HCI_READ_LOCAL_EXTENDED_FEATURES: u16 = opcode(OGF_INFORMATIONAL, 0x0004);
 
 /// HCI_Read_BD_ADDR (§7.4.6). Returns the 6-byte BD_ADDR.
 pub const HCI_READ_BD_ADDR: u16 = opcode(OGF_INFORMATIONAL, 0x0009);
@@ -76,6 +78,13 @@ pub const HCI_LE_SET_DEFAULT_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0031);
 /// TX_PHYS (1) + RX_PHYS (1) + PHY_options (2, Coded S=2/S=8).
 pub const HCI_LE_SET_PHY: u16 = opcode(OGF_LE_CONTROLLER, 0x0032);
 pub const HCI_LE_READ_LOCAL_SUPPORTED_FEATURES: u16 = opcode(OGF_LE_CONTROLLER, 0x0003);
+/// Switch Role (§7.2.8, Linux `HCI_OP_SWITCH_ROLE 0x080B`).
+pub const HCI_SWITCH_ROLE: u16 = opcode(OGF_LINK_POLICY, 0x000B);
+/// Role Discovery (§7.2.7): which side is the central of a BR/EDR link.
+pub const HCI_ROLE_DISCOVERY: u16 = opcode(OGF_LINK_POLICY, 0x0009);
+/// LE Read Supported States (§7.8.27): what the controller does at the same
+/// time.
+pub const HCI_LE_READ_SUPPORTED_STATES: u16 = opcode(OGF_LE_CONTROLLER, 0x001C);
 pub const HCI_LE_SET_EVENT_MASK: u16 = opcode(OGF_LE_CONTROLLER, 0x0001);
 
 // ── LE Central GAP (§7.8) — scan + connect ────────────────────────
@@ -134,11 +143,15 @@ mod selftest {
 pub const HCI_INQUIRY: u16 = opcode(OGF_LINK_CONTROL, 0x0001);
 pub const HCI_INQUIRY_CANCEL: u16 = opcode(OGF_LINK_CONTROL, 0x0002);
 pub const HCI_CREATE_CONNECTION: u16 = opcode(OGF_LINK_CONTROL, 0x0005);
+/// HCI_Create_Connection_Cancel (§7.1.7): BD_ADDR(6).
+pub const HCI_CREATE_CONNECTION_CANCEL: u16 = opcode(OGF_LINK_CONTROL, 0x0008);
 /// HCI_Remote_Name_Request (§7.1.19). 10-byte parameter:
 /// BD_ADDR (6) + Page_Scan_Repetition_Mode (1) + Reserved (1) +
 /// Clock_Offset (2 LE). Returns Command Status; the name arrives
 /// in a Remote Name Request Complete event (§7.7.7, code 0x07).
 pub const HCI_REMOTE_NAME_REQUEST: u16 = opcode(OGF_LINK_CONTROL, 0x0019);
+/// HCI_Remote_Name_Request_Cancel (§7.1.20). 6-byte param: BD_ADDR.
+pub const HCI_REMOTE_NAME_REQUEST_CANCEL: u16 = opcode(OGF_LINK_CONTROL, 0x001A);
 pub const HCI_ACCEPT_CONNECTION_REQUEST: u16 = opcode(OGF_LINK_CONTROL, 0x0009);
 pub const HCI_REJECT_CONNECTION_REQUEST: u16 = opcode(OGF_LINK_CONTROL, 0x000A);
 pub const HCI_AUTHENTICATION_REQUESTED: u16 = opcode(OGF_LINK_CONTROL, 0x0011);
@@ -170,6 +183,13 @@ pub const HCI_PIN_CODE_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x000D);
 pub const HCI_PIN_CODE_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x000E);
 /// HCI_User_Passkey_Request_Negative_Reply (§7.1.33): BD_ADDR(6).
 pub const HCI_USER_PASSKEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x002F);
+/// HCI_Remote_OOB_Extended_Data_Request_Reply (§7.1.53): BD_ADDR(6), then
+/// hash and randomizer (16 each) for P-192 and for P-256.
+pub const HCI_REMOTE_OOB_EXTENDED_DATA_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x0045);
+/// HCI_Read_Local_OOB_Data (§7.3.60).
+pub const HCI_READ_LOCAL_OOB_DATA: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0057);
+/// HCI_Read_Local_OOB_Extended_Data (§7.3.95).
+pub const HCI_READ_LOCAL_OOB_EXTENDED_DATA: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x007D);
 /// HCI_Remote_OOB_Data_Request_Negative_Reply (§7.1.35): BD_ADDR(6).
 pub const HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x0033);
 /// HCI_IO_Capability_Request_Negative_Reply (§7.1.36): BD_ADDR(6) +
@@ -188,6 +208,11 @@ pub const HCI_WRITE_SIMPLE_PAIRING_DEBUG_MODE: u16 = opcode(OGF_TESTING, 0x0004)
 pub const HCI_WRITE_INQUIRY_MODE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0045);
 pub const HCI_WRITE_PAGE_TIMEOUT: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0018);
 pub const HCI_WRITE_SCAN_ENABLE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x001A);
+/// HCI_Read_Number_Of_Supported_IAC (§7.3.43): Status + Num_Supported_IAC.
+pub const HCI_READ_NUMBER_OF_SUPPORTED_IAC: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0038);
+/// HCI_Write_Current_IAC_LAP (§7.3.45): the number of inquiry access codes
+/// that are answered, and three octets for each.
+pub const HCI_WRITE_CURRENT_IAC_LAP: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x003A);
 pub const HCI_WRITE_CLASS_OF_DEVICE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0024);
 pub const HCI_WRITE_LOCAL_NAME: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0013);
 /// HCI_Write_Page_Scan_Type (§7.3.44). 1-byte parameter: 0x00 =
@@ -206,6 +231,8 @@ pub const HCI_WRITE_SECURE_CONNECTIONS_HOST_SUPPORT: u16 = opcode(OGF_CONTROLLER
 // ── LE Advertising (§7.8.5..7.8.9) ────────────────────────────────
 /// HCI_LE_Set_Advertising_Parameters (§7.8.5).
 pub const HCI_LE_SET_ADVERTISING_PARAMETERS: u16 = opcode(OGF_LE_CONTROLLER, 0x0006);
+/// LE Read Advertising Physical Channel Tx Power (§7.8.6).
+pub const HCI_LE_READ_ADVERTISING_CHANNEL_TX_POWER: u16 = opcode(OGF_LE_CONTROLLER, 0x0007);
 /// HCI_LE_Set_Advertising_Data (§7.8.7). 32-byte param: length + 31-byte data.
 pub const HCI_LE_SET_ADVERTISING_DATA: u16 = opcode(OGF_LE_CONTROLLER, 0x0008);
 /// HCI_LE_Set_Scan_Response_Data (§7.8.8).
@@ -362,6 +389,12 @@ pub const HCI_LE_CLEAR_FILTER_ACCEPT_LIST: u16 = opcode(OGF_LE_CONTROLLER, 0x001
 /// peer identity address type (1) + peer identity address (6) +
 /// peer IRK (16) + local IRK (16).
 pub const HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST: u16 = opcode(OGF_LE_CONTROLLER, 0x0027);
+/// HCI_LE_Remove_Device_From_Resolving_List (§7.8.39). 7-byte param: peer
+/// identity address type (1) + peer identity address (6).
+pub const HCI_LE_REMOVE_DEVICE_FROM_RESOLVING_LIST: u16 = opcode(OGF_LE_CONTROLLER, 0x0028);
+/// HCI_LE_Set_Privacy_Mode (§7.8.77). 8-byte param: the same + mode (1),
+/// 0x00 network privacy, 0x01 device privacy.
+pub const HCI_LE_SET_PRIVACY_MODE: u16 = opcode(OGF_LE_CONTROLLER, 0x004E);
 /// HCI_LE_Clear_Resolving_List (§7.8.40). No params.
 pub const HCI_LE_CLEAR_RESOLVING_LIST: u16 = opcode(OGF_LE_CONTROLLER, 0x0029);
 /// HCI_LE_Set_Address_Resolution_Enable (§7.8.44). 1-byte param.
@@ -404,6 +437,8 @@ mod selftest_ext {
     // §7.8.38: OGF=0x08 OCF=0x0027 → 0x2027.
     const _: () = assert!(HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST == 0x2027);
     // §7.8.40: OGF=0x08 OCF=0x0029 → 0x2029.
+    const _: () = assert!(HCI_LE_REMOVE_DEVICE_FROM_RESOLVING_LIST == 0x2028);
+    const _: () = assert!(HCI_LE_SET_PRIVACY_MODE == 0x204E);
     const _: () = assert!(HCI_LE_CLEAR_RESOLVING_LIST == 0x2029);
     // §7.8.44: OGF=0x08 OCF=0x002D → 0x202D.
     const _: () = assert!(HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE == 0x202D);
@@ -450,6 +485,7 @@ mod selftest_ext {
     const _: () = assert!(HCI_IO_CAPABILITY_REQUEST_NEGATIVE_REPLY == 0x0434);
     // §7.1.19: OGF=0x01 OCF=0x0019 → 0x0419.
     const _: () = assert!(HCI_REMOTE_NAME_REQUEST == 0x0419);
+    const _: () = assert!(HCI_REMOTE_NAME_REQUEST_CANCEL == 0x041A);
     // §7.3.45: OGF=0x03 OCF=0x0045 → 0x0C45.
     const _: () = assert!(HCI_WRITE_INQUIRY_MODE == 0x0C45);
     // §7.4.5: OGF=0x04 OCF=0x0005 → 0x1005.

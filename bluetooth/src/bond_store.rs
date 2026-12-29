@@ -43,10 +43,11 @@
 //!   match SC reconnects. A mismatch negative-replies — the store
 //!   never hands out an LTK for a diversifier it did not record.
 //! - Storing a bond for an already-bonded peer replaces the old
-//!   one (re-pairing overwrites). The store holds at most
-//!   [`MAX_BONDS`] bonds; a full one takes no further peer, so a
-//!   pairing neither grows it without bound nor costs another peer
-//!   its bond.
+//!   one (re-pairing overwrites) and costs no other peer its bond.
+//!   Linux limits the keys of one load command alone, and so does this.
+//! - The key of a pairing without bonding is held like any other, until
+//!   it is replaced or removed or the controller goes, but it is in no
+//!   image and userspace is told not to keep it.
 
 use alloc::vec::Vec;
 
@@ -56,10 +57,6 @@ use zeroize::Zeroize;
 
 use crate::identity::{is_identity, rebuild};
 use crate::smp::cut_to_size;
-
-/// Maximum bonds held: as many keys as one LOAD_LONG_TERM_KEYS can
-/// carry (Linux `load_long_term_keys`, `max_key_count`).
-pub const MAX_BONDS: usize = (u16::MAX as usize - 2) / 36;
 
 /// Length in bytes of a full encryption key (Linux
 /// `HCI_LINK_KEY_SIZE`): every key a pairing here derives has it.
@@ -119,6 +116,9 @@ pub struct Bond {
     /// `SMP_LTK_P256_DEBUG`). Such a bond lasts as long as the store: no
     /// image holds one.
     pub debug: bool,
+    /// The two sides agreed to bond, so that the keys are to be kept for
+    /// good. Others last as long as the store does.
+    pub bonding: bool,
     /// Peer's IRK from Identity Information, if distributed.
     pub peer_irk: Option<[u8; 16]>,
     /// Peer's identity address from Identity Address Information,
@@ -300,6 +300,7 @@ impl Bond {
                 rand,
                 authenticated,
                 debug: false,
+                bonding: true,
                 peer_irk,
                 peer_identity_addr,
                 peer_csrk,
@@ -326,23 +327,15 @@ impl BondStore {
     }
 
     /// Store a bond, replacing what is held for the same peer and the
-    /// same side of a link. False when there is no room for another peer's.
+    /// same side of a link (Linux `hci_add_ltk`). True when there was one.
     pub fn store(&mut self, bond: Bond) -> bool {
         let same = |b: &Bond| b.peer_addr == bond.peer_addr && b.role.overlaps(bond.role);
         let held = self.bonds.iter().any(same);
-        if self.bonds.len() >= MAX_BONDS && !held {
-            return false;
-        }
         if held || self.bonds.len() == self.bonds.capacity() {
             rebuild(&mut self.bonds, |b| !same(b));
         }
         self.bonds.push(bond);
-        true
-    }
-
-    /// Whether a bond with `peer_addr` would find room.
-    pub fn has_room_for(&self, peer_addr: &[u8; 7]) -> bool {
-        self.bonds.len() < MAX_BONDS || self.lookup(peer_addr, KeyRole::Both).is_some()
+        held
     }
 
     /// Look up the bond with `peer_addr` whose key is for `role`; any with
@@ -402,11 +395,16 @@ impl BondStore {
     }
 
     /// Encode every bond but those of debug keys, which need a new
-    /// pairing (Linux `load_long_term_keys`), as one versioned image (the
+    /// pairing (Linux `load_long_term_keys`), and those that were not to be
+    /// kept, as one versioned image (the
     /// on-disk format): magic + version + count + one record per bond.
     /// Decoding is strict — see [`BondStore::decode`].
     pub fn encode(&self) -> Vec<u8> {
-        let lasting = || self.bonds.iter().filter(|b| !b.debug);
+        // As many as the count can say.
+        let lasting = || {
+            let kept = self.bonds.iter().filter(|b| b.bonding && !b.debug);
+            kept.take(usize::from(u16::MAX))
+        };
         let mut out = Vec::with_capacity(11 + self.bonds.len() * 61);
         out.extend_from_slice(BOND_IMAGE_MAGIC);
         out.push(BOND_IMAGE_VERSION);
@@ -420,20 +418,21 @@ impl BondStore {
     /// Decode an image produced by [`BondStore::encode`]. Fails
     /// closed (`None`) on a bad magic, an unknown version, a
     /// count that does not match the bytes, a malformed record,
-    /// trailing bytes, or more than [`MAX_BONDS`] bonds — a
+    /// or trailing bytes — a
     /// truncated or tampered image never yields a partial store.
     pub fn decode(image: &[u8]) -> Option<Self> {
         if image.len() < 11 || &image[..8] != BOND_IMAGE_MAGIC || image[8] != BOND_IMAGE_VERSION {
             return None;
         }
         let count = u16::from_le_bytes([image[9], image[10]]) as usize;
-        if count > MAX_BONDS {
+        let mut rest = &image[11..];
+        // A record takes 35 bytes at least.
+        if count > rest.len() / 35 {
             return None;
         }
         let mut store = Self {
             bonds: Vec::with_capacity(count),
         };
-        let mut rest = &image[11..];
         for _ in 0..count {
             let (bond, used) = Bond::decode(rest)?;
             store.bonds.push(bond);

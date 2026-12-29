@@ -31,10 +31,6 @@ use zeroize::Zeroize;
 
 use crate::smp::{SmpCrypto, MAX_ENC_KEY_SIZE, MIN_ENC_KEY_SIZE};
 
-/// How many IRKs a controller keeps: as many as one LOAD_IRKS can carry
-/// (Linux `load_irks`, `max_irk_count`).
-pub(crate) const MAX_IRKS: usize = (u16::MAX as usize - 2) / 23;
-
 /// For how many seconds a resolvable private address of this side is used
 /// (Linux `DEFAULT_RPA_TIMEOUT`), and the bounds of another setting (Linux
 /// `rpa_timeout_set`).
@@ -93,6 +89,9 @@ struct Controller {
     resolving: bool,
     /// This side's resolvable private address, and when it has run out.
     own_rpa: Option<([u8; 6], Deadline)>,
+    /// When what SET_ADVERTISING advertises is to begin anew for another one,
+    /// once for each address (Linux `rpa_expired`).
+    rpa_timer: Option<Deadline>,
     rpa_timeout: u32,
     /// The shortest and the longest LE key a pairing agrees to.
     key_sizes: (u8, u8),
@@ -125,6 +124,7 @@ fn with<R>(index: u16, f: impl FnOnce(&mut Controller) -> R) -> R {
                 blocked: TcbChunks::new(),
                 resolving: false,
                 own_rpa: None,
+                rpa_timer: None,
                 rpa_timeout: DEFAULT_RPA_TIMEOUT,
                 key_sizes: (MIN_ENC_KEY_SIZE, MAX_ENC_KEY_SIZE),
                 programmed: None,
@@ -173,7 +173,7 @@ pub(crate) fn irk_matches(irk: &[u8; 16], rpa: &[u8; 6]) -> bool {
 
 /// A resolvable private address made with `irk` (Linux
 /// `smp_generate_rpa`), or `None` without entropy.
-fn generate_rpa(irk: &[u8; 16]) -> Option<[u8; 6]> {
+pub(crate) fn generate_rpa(irk: &[u8; 16]) -> Option<[u8; 6]> {
     let random = crate::pump::NarfSmpCrypto.rand128()?;
     // The random part is neither all zeros nor all ones (Vol 6 Part B
     // §1.3.2.2).
@@ -194,8 +194,35 @@ pub(crate) fn own_rpa(index: u16, irk: &[u8; 16]) -> Option<[u8; 6]> {
         return Some(rpa);
     }
     let rpa = generate_rpa(irk)?;
-    with(index, |c| c.own_rpa = Some((rpa, c.rpa_until())));
+    with(index, |c| {
+        c.own_rpa = Some((rpa, c.rpa_until()));
+        c.rpa_timer = Some(c.rpa_until());
+    });
     Some(rpa)
+}
+
+/// When the time that began with the last new address of [`own_rpa`] is over,
+/// until that has been seen to. [`expire_own_rpa`] does not change it.
+pub(crate) fn rpa_timer(index: u16) -> Option<Deadline> {
+    with(index, |c| c.rpa_timer)
+}
+
+/// [`rpa_timer`] has been seen to.
+pub(crate) fn clear_rpa_timer(index: u16) {
+    with(index, |c| c.rpa_timer = None);
+}
+
+/// Test-only: that time is over.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn __test_end_rpa_timer(index: u16) {
+    with(index, |c| {
+        c.rpa_timer = c.rpa_timer.map(|_| Deadline::after_ns(0))
+    });
+}
+
+/// When a resolvable private address that is used from now on has run out.
+pub(crate) fn rpa_until(index: u16) -> Deadline {
+    with(index, |c| c.rpa_until())
 }
 
 /// The address [`own_rpa`] gave last, and when it runs out.
@@ -205,7 +232,10 @@ pub(crate) fn last_own_rpa(index: u16) -> Option<([u8; 6], Deadline)> {
 
 /// Have the next [`own_rpa`] give a new address.
 pub(crate) fn drop_own_rpa(index: u16) {
-    with(index, |c| c.own_rpa = None);
+    with(index, |c| {
+        c.own_rpa = None;
+        c.rpa_timer = None;
+    });
 }
 
 /// The time of [`own_rpa`]'s address has run out (Linux `HCI_RPA_EXPIRED`).
@@ -221,6 +251,7 @@ pub(crate) fn expire_own_rpa(index: u16) {
 pub(crate) fn keep_own_rpa(index: u16) {
     with(index, |c| {
         c.own_rpa = c.own_rpa.map(|(rpa, _)| (rpa, c.rpa_until()));
+        c.rpa_timer = c.own_rpa.map(|_| c.rpa_until());
     });
 }
 
@@ -339,6 +370,33 @@ pub(crate) fn resolve(index: u16, addr: &[u8; 7]) -> [u8; 7] {
     find_by_rpa(index, addr).map_or(*addr, |irk| irk.identity)
 }
 
+/// [`resolve`] for an address that has just been heard. One that is a
+/// peer's identity shows that whatever private address it was known under
+/// is no longer in use: it is called at its identity address from here on
+/// (Linux `process_adv_report`).
+pub(crate) fn heard(index: u16, addr: &[u8; 7]) -> [u8; 7] {
+    let peer = resolve(index, addr);
+    if peer == *addr {
+        with(index, |c| {
+            if let Some(held) = c.irks.iter_mut().find(|i| i.identity == *addr) {
+                held.rpa = [0; 6];
+            }
+        });
+    }
+    peer
+}
+
+/// A new non-resolvable private address (Vol 6 Part B §1.3.2.2), other than
+/// the public address `own`. `None` without entropy.
+pub(crate) fn non_resolvable(own: &[u8; 6]) -> Option<[u8; 6]> {
+    let random = crate::pump::NarfSmpCrypto.rand128()?;
+    let mut address = [0u8; 6];
+    address.copy_from_slice(&random[..6]);
+    address[5] &= 0x3F;
+    let usable = address != *own && address != [0; 6] && address != [255, 255, 255, 255, 255, 63];
+    usable.then_some(address)
+}
+
 /// The IRK that made `addr`, which the peer is then known to be using.
 /// The address seen last needs no computation (Linux
 /// `hci_find_irk_by_rpa`).
@@ -346,18 +404,23 @@ fn find_by_rpa(index: u16, addr: &[u8; 7]) -> Option<Irk> {
     let mut rpa = [0u8; 6];
     rpa.copy_from_slice(&addr[1..]);
     let known = with(index, |c| {
-        let known = c.irks.iter().find(|i| i.rpa == rpa);
+        let known = c.irks.iter().rfind(|i| i.rpa == rpa);
         known.map(|irk| Irk::clone(irk))
     });
     let found = known.or_else(|| search(index, &rpa))?;
     (!is_blocked(index, KeyKind::Identity, &found.key)).then_some(found)
 }
 
-/// The IRK that made `rpa`, which is remembered with it.
+/// The IRK that made `rpa`, which is remembered with it. Of two peers with
+/// one key it is the one whose key came last (Linux `hci_add_irk` puts a new
+/// one first).
 fn search(index: u16, rpa: &[u8; 6]) -> Option<Irk> {
     // One key at a time, so that the lock is free during the computations.
-    let mut pos = 0;
-    while let Some(irk) = with(index, |c| c.irks.get(pos).map(|irk| Irk::clone(irk))) {
+    let mut left = with(index, |c| c.irks.len());
+    while let Some(irk) = left
+        .checked_sub(1)
+        .and_then(|pos| with(index, |c| c.irks.get(pos).map(|irk| Irk::clone(irk))))
+    {
         if irk_matches(&irk.key, rpa) {
             with(index, |c| {
                 let held = c.irks.iter_mut().find(|i| i.identity == irk.identity);
@@ -367,7 +430,7 @@ fn search(index: u16, rpa: &[u8; 6]) -> Option<Irk> {
             });
             return Some(irk);
         }
-        pos += 1;
+        left -= 1;
     }
     None
 }
@@ -395,20 +458,16 @@ pub(crate) fn address_to_call(index: u16, peer: &[u8; 7]) -> [u8; 7] {
     }
 }
 
-/// Keep `irk`, in place of the one its identity had (Linux `hci_add_irk`).
-/// False when there is no room for another peer's.
-pub(crate) fn add(index: u16, irk: Irk) -> bool {
+/// Keep `irk`, in place of the one its identity had (Linux `hci_add_irk`,
+/// which has no limit; one LOAD_IRKS has).
+pub(crate) fn add(index: u16, irk: Irk) {
     with(index, |c| {
         if let Some(held) = c.irks.iter_mut().find(|i| i.identity == irk.identity) {
             **held = irk;
-            return true;
-        }
-        if c.irks.len() >= MAX_IRKS {
-            return false;
+            return;
         }
         c.irks.push(Box::new_in(irk, SharedAlloc));
-        true
-    })
+    });
 }
 
 /// Replace all of controller `index`'s IRKs (Linux `load_irks`). Blocked
@@ -420,7 +479,7 @@ pub(crate) fn load(index: u16, irks: &[Irk]) {
     });
     for irk in irks {
         if !is_blocked(index, KeyKind::Identity, &irk.key) {
-            let _ = add(index, irk.clone());
+            add(index, irk.clone());
         }
     }
 }
@@ -504,9 +563,8 @@ mod tests {
         if resolve(INDEX, &on_air) != on_air {
             return Err("an address resolved without a key");
         }
-        if !add(INDEX, irk(BOB, [7; 16])) || !add(INDEX, irk(ALICE, KEY)) {
-            return Err("there was no room for two keys");
-        }
+        add(INDEX, irk(BOB, [7; 16]));
+        add(INDEX, irk(ALICE, KEY));
         if address_to_call(INDEX, &ALICE) != ALICE {
             return Err("a peer not seen yet is reached at its identity address");
         }
@@ -517,8 +575,14 @@ mod tests {
         {
             return Err("a resolvable private address did not give its peer's identity");
         }
+        // Heard under its identity address, a peer is called there again.
+        let at_rest = heard(INDEX, &BOB) == BOB && address_to_call(INDEX, &ALICE) == on_air;
+        if !at_rest || heard(INDEX, &ALICE) != ALICE || address_to_call(INDEX, &ALICE) != ALICE {
+            return Err("an address that a peer has left was kept");
+        }
         // The same key under another identity does not take the address over.
-        if !add(INDEX, irk(BOB, KEY)) || irks(INDEX).len() != 2 {
+        add(INDEX, irk(BOB, KEY));
+        if irks(INDEX).len() != 2 || irks(INDEX).iter().any(|i| i.key != KEY) {
             return Err("a peer's new key did not replace its old one");
         }
         load(INDEX, &[irk(ALICE, KEY), irk(BOB, KEY)]);
@@ -588,35 +652,34 @@ mod tests {
     }
     kernel_test_in!("bluetooth/identity", smoke_identity_resolves_known_peers);
 
-    /// A full table takes no further peer, and still a new key for one it
-    /// holds.
-    fn smoke_identity_table_is_bounded() -> TestResult {
+    /// A peer has one key, which a new one takes the place of, however many
+    /// peers there are, and of two peers with the same key an address stands
+    /// for the one that came last.
+    fn smoke_identity_newest_key_counts() -> TestResult {
         forget(INDEX);
-        let peer = |n: usize| {
-            let mut identity = [0u8; 7];
-            identity[1..3].copy_from_slice(&(n as u16).to_le_bytes());
-            Irk {
-                identity,
-                key: [n as u8; 16],
-                rpa: [0; 6],
-            }
+        let on_air = random(RPA);
+        let irk = |identity, key| Irk {
+            identity,
+            key,
+            rpa: [0; 6],
         };
-        let filled = (0..MAX_IRKS).all(|n| add(INDEX, peer(n)));
-        let refused = !add(INDEX, peer(MAX_IRKS));
-        let renewed = add(
-            INDEX,
-            Irk {
-                key: [0xEE; 16],
-                ..peer(0)
-            },
-        );
-        let held = by_address(INDEX, &peer(0).identity).map(|i| i.key);
+        add(INDEX, irk(BOB, KEY));
+        add(INDEX, irk(ALICE, KEY));
+        let both = resolve(INDEX, &on_air);
+        // The address seen last is looked up without the key.
+        let again = resolve(INDEX, &on_air);
+        add(INDEX, irk(ALICE, [0xEE; 16]));
+        let renewed = by_address(INDEX, &ALICE).map(|i| i.key);
+        let left = resolve(INDEX, &on_air);
         let len = irks(INDEX).len();
         forget(INDEX);
-        if !filled || !refused || !renewed || held != Some([0xEE; 16]) || len != MAX_IRKS {
-            return TestResult::Fail("the table did not stop at its limit");
+        if [both, again] != [ALICE, ALICE] || left != BOB {
+            return TestResult::Fail("an address does not stand for the peer whose key came last");
+        }
+        if renewed != Some([0xEE; 16]) || len != 2 {
+            return TestResult::Fail("a new key did not take the place of the old one");
         }
         TestResult::Pass
     }
-    kernel_test_in!("bluetooth/identity", smoke_identity_table_is_bounded);
+    kernel_test_in!("bluetooth/identity", smoke_identity_newest_key_counts);
 }
