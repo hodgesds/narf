@@ -826,6 +826,105 @@ fn smoke_timer_pump_resume_restarts_hpet() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("interrupts/timer", smoke_timer_pump_resume_restarts_hpet);
 
+/// Comparator 0's IOAPIC pin is quiet when only another device drives it. On
+/// PCs with the HPET on pin 2 that device is the PIT: with the pin open and
+/// level-triggered, a running PIT interrupted for as long as its output was
+/// high, tens of thousands of times a second, whether or not the broadcast
+/// was in use. Linux `pit_timer_init` stops an unused PIT and runs the pin
+/// edge-triggered.
+#[cfg(target_arch = "x86_64")]
+fn smoke_hpet_line_is_quiet_under_a_running_pit() -> TestResult {
+    use crate::x86_64::timer_pump;
+    use narf_acpi::ioapic;
+    use narf_arch::x86_64::pit;
+
+    // Two PIT periods of 55 ms, so the output is high for half of the window.
+    const WINDOW_NS: u64 = 110_000_000;
+    // Far above the timer events and PIT edges of one window, far below one
+    // level-triggered high phase.
+    const STORM: u64 = 2_000;
+
+    fn quiet(vector: u8, limit: u64, what: &str) -> Result<(), TestResult> {
+        let before = crate::fire_count(vector);
+        // SAFETY: the vector's handler is installed.
+        unsafe { narf_arch::enable_interrupts() };
+        let start = narf_time::Instant::now();
+        while narf_time::Instant::now().cycles_since(start) < narf_time::ns_to_cycles(WINDOW_NS) {
+            core::hint::spin_loop();
+        }
+        // SAFETY: back to the runner's state.
+        unsafe { narf_arch::disable_interrupts() };
+        let fires = crate::fire_count(vector) - before;
+        if fires <= limit {
+            return Ok(());
+        }
+        let msg = alloc::format!("{what}: {fires} interrupts in 110 ms");
+        Err(TestResult::Fail(alloc::boxed::Box::leak(
+            msg.into_boxed_str(),
+        )))
+    }
+
+    if let Err(result) = ensure_timer_pump_for_test() {
+        return result;
+    }
+    // SAFETY: CPL=0; nothing uses PIT channel 0.
+    match unsafe { pit::ch0_mode() } {
+        None => return TestResult::Skip("no PIT"),
+        Some(mode) if mode != pit::Mode::OneShot as u8 => {
+            return TestResult::Fail("boot left the PIT running")
+        }
+        Some(_) => {}
+    }
+    let Some(gsi) = timer_pump::__gsi_for_test() else {
+        return TestResult::Skip("HPET comparator 0 delivers MSIs");
+    };
+    let vector = timer_pump::__vector_for_test();
+    let masked = || {
+        // SAFETY: the MADT IOAPICs are live.
+        unsafe { ioapic::gsi_route(u32::from(gsi)) }
+            .map(|(v, _, low)| (v == vector, low & ioapic::MASKED != 0))
+    };
+
+    let was = timer_pump::__set_broadcast_for_test(false);
+    // The square wave firmware leaves on channel 0.
+    // SAFETY: CPL=0; stopped again below.
+    unsafe { pit::program(pit::Channel::Ch0, pit::Mode::SquareWave, 0) };
+    let result = (|| {
+        if masked() != Some((true, true)) {
+            return TestResult::Fail("the idle broadcast's pin is not masked");
+        }
+        if let Err(e) = quiet(vector, 0, "the idle broadcast's pin still interrupts") {
+            return e;
+        }
+        timer_pump::__set_broadcast_for_test(true);
+        if masked() != Some((true, false)) {
+            return TestResult::Fail("the broadcast's pin is not open while it is in use");
+        }
+        if let Err(e) = quiet(vector, STORM, "a running PIT storms the broadcast's pin") {
+            return e;
+        }
+        // SAFETY: as above.
+        unsafe { pit::stop_ch0() };
+        // QEMU's PIT ends the stop with its output high for good.
+        if let Err(e) = quiet(vector, STORM, "a stopped PIT storms the broadcast's pin") {
+            return e;
+        }
+        match smoke_timer_pump_drives_wheel_sleep() {
+            TestResult::Fail(e) => TestResult::Fail(e),
+            _ => TestResult::Pass,
+        }
+    })();
+    // SAFETY: as above.
+    unsafe { pit::stop_ch0() };
+    timer_pump::__set_broadcast_for_test(was);
+    result
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "interrupts/timer",
+    smoke_hpet_line_is_quiet_under_a_running_pit
+);
+
 fn smoke_vector_alloc_block_contiguous() -> TestResult {
     // alloc_block(4) returns a contiguous run of 4 vectors.
     use crate::vector::{alloc_block, free, is_allocated};

@@ -67,6 +67,8 @@ struct ArmState {
     /// Comparator index to clear on IRQ. We only use 0 in this pass
     /// but the field keeps the IRQ stub generic.
     comparator: AtomicU8,
+    /// IDT vector the IOAPIC pin delivers.
+    vector: AtomicU8,
     /// User handler. Accessed via `usize` because `fn()` is not
     /// `Atomic`-compatible directly; the IRQ stub round-trips
     /// through `transmute` after a non-zero load.
@@ -82,6 +84,7 @@ impl ArmState {
     const fn new() -> Self {
         Self {
             comparator: AtomicU8::new(0),
+            vector: AtomicU8::new(0),
             handler: AtomicU32::new(0),
             handler_high: AtomicU32::new(0),
             armed: AtomicBool::new(false),
@@ -115,6 +118,9 @@ fn slot0_irq() {
     // SAFETY: Valid memory or trusted environment
     unsafe {
         let _ = narf_time::hpet::disarm(comp);
+        // Another device can drive the pin; with the comparator off nothing
+        // would quieten it. The next arm routes the pin afresh.
+        let _ = ioapic::mask_entries_for_vector(SLOT0.vector.load(Ordering::Acquire));
     }
     SLOT0.armed.store(false, Ordering::Release);
 
@@ -145,7 +151,8 @@ fn pick_gsi(mask: u32, min_gsi: u8) -> Option<u8> {
     // Fallback: scan low GSIs skipping the well-known legacy
     // assignments. GSI 0 = PIT, GSI 1 = i8042 kbd, GSI 8 = RTC,
     // GSI 13 = FPU. GSI 2 (historically PIC cascade) is allowed
-    // because the PIT is masked on systems running HPET — on
+    // because the PIT that also drives it is stopped at boot and the
+    // pin is edge-triggered (`narf_time::hpet::gsi_is_level`) — on
     // QEMU, HPET timer 0 route_cap is 0x4 (GSI 2 only), so
     // without this allowance hpet_oneshot returns NoSafeGsi.
     const LEGACY_RESERVED: u32 = (1 << 0) | (1 << 1) | (1 << 8) | (1 << 13);
@@ -223,6 +230,7 @@ pub unsafe fn arm_oneshot(deadline_ticks: u64, handler: fn()) -> Result<(), Hpet
             return Err(HpetOneshotError::NoVector);
         }
     };
+    SLOT0.vector.store(vector, Ordering::Release);
     crate::install_handler(vector, slot0_irq);
 
     // Pick the destination CPU. Use the BSP — logical CPU 0. A local
@@ -257,9 +265,9 @@ pub unsafe fn arm_oneshot(deadline_ticks: u64, handler: fn()) -> Result<(), Hpet
     };
 
     // Route the line through the IOAPIC. HPET drives the line
-    // level-active-high in level mode (HPET spec §2.3.5; ACPI
-    // doesn't define an MADT override for HPET so this is the
-    // hardware default).
+    // active-high (HPET spec §2.3.5; ACPI doesn't define an MADT
+    // override for HPET so this is the hardware default), level or
+    // edge by GSI.
     // SAFETY: vector freshly allocated; handler installed above;
     // dest_apic from a checksummed MADT entry.
     // SAFETY: Valid memory or trusted environment
@@ -268,7 +276,7 @@ pub unsafe fn arm_oneshot(deadline_ticks: u64, handler: fn()) -> Result<(), Hpet
             gsi as u32,
             vector,
             dest_apic,
-            ioapic::POLARITY_HIGH | ioapic::TRIGGER_LEVEL,
+            super::timer_pump::route_flags(gsi),
         )
     };
     if !routed {
@@ -297,7 +305,7 @@ pub unsafe fn arm_oneshot(deadline_ticks: u64, handler: fn()) -> Result<(), Hpet
                 gsi as u32,
                 vector,
                 dest_apic,
-                ioapic::POLARITY_HIGH | ioapic::TRIGGER_LEVEL | ioapic::MASKED,
+                super::timer_pump::route_flags(gsi) | ioapic::MASKED,
             )
         };
         let _ = crate::vector::free(vector);
