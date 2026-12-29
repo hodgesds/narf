@@ -10,6 +10,7 @@
 import argparse
 import gzip
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -168,6 +169,17 @@ def initramfs(busybox, root, output):
                        stdout=archive, check=True)
 
 
+def hide_home(path, home):
+    """Panic messages name source files, those of downloaded crates by their
+    full path. Put dashes in place of the builder's home directory, whose
+    length stays the same so that nothing in the image moves."""
+    if home == Path("/"):
+        return
+    name = os.fsencode(home)
+    data = path.read_bytes()
+    path.write_bytes(data.replace(name + b"/", b"/" + b"-" * (len(name) - 1) + b"/"))
+
+
 def prepare(args):
     if args.output.exists():
         raise ValueError(f"choose a fresh output directory, {args.output} exists")
@@ -189,6 +201,7 @@ def prepare(args):
         subprocess.run(["objcopy", "--strip-all", args.kernel, kernel], check=True)
         if b"Xen" not in subprocess.check_output(["readelf", "-n", kernel]):
             raise ValueError("objcopy dropped the Xen boot note")
+        hide_home(kernel, Path.home())
         with kernel.open("rb") as src, gzip.open(public / "kernel.gz", "wb", compresslevel=3) as dst:
             shutil.copyfileobj(src, dst)
         root = work / "root"

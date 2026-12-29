@@ -14,6 +14,8 @@ import sys
 from urllib.parse import urljoin, urlsplit
 
 ISOLATION = {"cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp"}
+PROTECTION = {"x-content-type-options": "nosniff", "x-frame-options": "DENY",
+              "referrer-policy": "strict-origin-when-cross-origin"}
 
 
 def get(url, address):
@@ -27,7 +29,7 @@ def get(url, address):
         if parts.scheme == "https":
             connection.sock = ssl.create_default_context().wrap_socket(connection.sock, server_hostname=parts.hostname)
     try:
-        connection.request("GET", parts.path or "/", headers={
+        connection.request("GET", (parts.path or "/") + (parts.query and "?" + parts.query), headers={
             "Accept-Encoding": "gzip, br", "User-Agent": "narf-demo-check"})
         response = connection.getresponse()
         return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
@@ -54,8 +56,10 @@ def check(url, address=None):
     want(status == 200 and found, f"{root} is the demo's page (HTTP {status})")
     if not found:
         return problems
-    for name, value in ISOLATION.items():
+    for name, value in (ISOLATION | PROTECTION).items():
         want(headers.get(name) == value, f"{name}: {value} on the page")
+    policy = headers.get("content-security-policy", "")
+    want("default-src 'none'" in policy and "'wasm-unsafe-eval'" in policy, "the page loads its own files only")
     want("no-cache" in headers.get("cache-control", ""), "the page is checked for updates on each visit")
     want(len(re.findall(r"<script", page)) == 1, "nothing on the way added a script to the page")
 
@@ -77,6 +81,8 @@ def check(url, address=None):
         if "cf-cache-status" in headers:
             print(f"        Cloudflare's cache: {headers['cf-cache-status']}")
     print(f"        a first visit downloads about {total / 2**20:.0f} MiB")
+    status, _, _ = get(build + "kernel.br?made=up", address)
+    want(status == 404, f"a made-up query string does not fetch the kernel again (HTTP {status})")
     status, headers, _ = get(urljoin(root, "/"), address)
     want(not any(name in headers for name in ISOLATION), "the rest of the site does not have the isolation headers")
     return problems

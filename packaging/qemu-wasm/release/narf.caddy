@@ -10,6 +10,21 @@ handle_path /narf/* {
 	header Cross-Origin-Opener-Policy same-origin
 	header Cross-Origin-Embedder-Policy require-corp
 
+	# The page runs and loads its own files only, and no other site can
+	# frame it. Styles in the page and an icon as data: are its own too.
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy strict-origin-when-cross-origin
+	header X-Frame-Options DENY
+	header Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+	# No link has a query string. A made-up one would get past a cache in
+	# front of the server and fetch the large files from here each time.
+	@busted {
+		path *.wasm *.gz *.br *.cpio *.bin *.data *.js *.css
+		not query ""
+	}
+	error @busted 404
+
 	# Everything but the page itself is in a directory named after its
 	# contents. no-transform keeps a proxy, such as Cloudflare, from adding
 	# scripts to the page, which would not load there.
