@@ -495,14 +495,12 @@ fn eth_random_addr() -> [u8; 6] {
     mac
 }
 
-/// `call_netdevice_notifiers(event, dev)`, with the `RTM_NEWLINK` that
-/// `rtnetlink_event` makes of it.
+/// `call_netdevice_notifiers(event, dev)`.
 fn netdev_event(name: &str, event: u32) {
     let Some(dev) = iface::lookup(name) else {
         return;
     };
     nn::call_netdevice_notifiers(event, &dev);
-    crate::netlink_route::rtnetlink_event(event, &dev);
 }
 
 /// `bond_newlink` / `bond_create`: `register_netdevice`, `bond_init`, then
@@ -625,7 +623,7 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
         let Some(uid) = bond.state.lock().slaves.last().map(|s| s.uid) else {
             break;
         };
-        if main::bond_release_one(bond, uid, None, gone, true, false).is_err() {
+        if main::bond_release_one(bond, uid, None, gone, true).is_err() {
             break;
         }
     }
@@ -728,7 +726,12 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             }
             if let Some(bond) = bond_of_uid(dev.uid) {
                 let _rtnl = rtnl_lock();
-                let _ = main::bond_release_one(&bond, dev.uid, Some(dev), None, false, true);
+                let released = main::bond_release_one(&bond, dev.uid, Some(dev), None, false);
+                // `bond_release_and_destroy`.
+                let empty = bond.state.lock().slaves.is_empty();
+                if released.is_ok() && empty && iface::flags::is_headerless(&bond.name) {
+                    bond_destroy(&bond);
+                }
             }
         }
         _ => {}

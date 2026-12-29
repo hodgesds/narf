@@ -207,7 +207,11 @@ fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
             continue;
         }
         for m in claimants {
-            match (m.probe)(blob, &path) {
+            // A network device is told of when its driver has set it up.
+            let setup = narf_net::iface::DriverSetup::begin();
+            let probed = (m.probe)(blob, &path);
+            drop(setup);
+            match probed {
                 Ok(()) => {
                     BOUND
                         .lock()

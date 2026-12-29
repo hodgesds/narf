@@ -1842,6 +1842,7 @@ pub(crate) fn register_scan_iface_profile(
         Some(narf_bus::BusAddr::Pcie(pci)) => alloc::format!("{pci:?}"),
         _ => alloc::string::String::new(),
     };
+    let _setup = narf_net::iface::DriverSetup::begin();
     iface.name = narf_net::iface::register_with_driver(
         "wlan%d",
         info.capabilities.mac,

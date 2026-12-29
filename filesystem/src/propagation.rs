@@ -51,8 +51,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
     alloc_mount_id, attach_child_dentry, attach_index, build_bind_fs, build_clone_fs,
-    covering_index, mnt_flags, mount_covers_path, mount_module_pins, move_mount_tree,
-    note_mnt_flags, notify_mount_change, path_is_proper_descendant, pathwalk,
+    covering_index, is_same_on_top, mnt_flags, mount_covers_path, mount_module_pins,
+    move_mount_tree, note_mnt_flags, notify_mount_change, path_is_proper_descendant, pathwalk,
     private_mount_namespaces, sb_flags, super_active, super_owner, Dentry, FsError, FsInstance,
     MntPropagation, Mount, MountNamespace, MountPoint, Placement, VfsRegistry, REGISTRY,
 };
@@ -1330,7 +1330,8 @@ impl VfsRegistry {
 
     /// `attach_recursive_mnt` of a new tree: attach `tree`, root first, at
     /// `path` and, when the mount there is shared, a copy of it at the same
-    /// place in every mount that receives from it.
+    /// place in every mount that receives from it. `Busy` for [`Placement::New`] where
+    /// the same superblock is on top.
     pub(crate) fn attach_new_tree(
         &self,
         path: &str,
@@ -1420,6 +1421,14 @@ impl VfsRegistry {
             let mut copies = plan.copies(&source.iter().collect::<Vec<_>>(), &paths, &states);
             let topology = topology();
             let now = self.survey(path, graft)?;
+            // Both locks go before what was made for the tree does.
+            let is_same = placement == Placement::New
+                && source
+                    .first()
+                    .is_some_and(|mount| is_same_on_top(&self.table(), path, mount.fs.as_ref()));
+            if is_same {
+                return Err(FsError::Busy);
+            }
             if now.full || (surveys < SURVEYS && !now.matches(&plan)) {
                 drop(topology);
                 plan = now;

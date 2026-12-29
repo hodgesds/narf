@@ -109,6 +109,7 @@ narf_modules::kabi_platform::encode_aml_node # AML term/object nesting from firm
 narf_modules::kabi_platform::encode_aml_result::count_nodes # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encoded_aml_len::nodes::{{closure}} # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_net::bonding::arp::device_path # both callers start at zero, each upper device adds one and level > MAX_NEST_DEV (8) stops descent, at most ten frames
+narf_net::iface::link_settings::of_nested # link settings of a stacked device are those of the devices below; the caller starts at zero, each level adds one and depth > MAX_NEST_DEV (8) stops descent, at most ten frames
 narf_net::tcp::within_host::Connection::transmit # one side's segment lets the other send; each level first takes all that its side has unsent (Side::unsent, swapped with 0), which only a write to that side puts back, so three levels at most without one (the held-back rest of a write is the third)
 narf_net::wireguard::allowedips::remove_peer_at # allowed-ips trie descent; depth bounded by address key length (32/128 bits)
 narf_power::runtime_pm_pci::bridge_node # PCI bridge chain walk; depth is bridge nesting in the topology

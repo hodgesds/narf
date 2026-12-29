@@ -271,6 +271,10 @@ mod abi_mq_descriptor_tests;
 mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
+mod abi_net_owner_tests;
+#[cfg(feature = "container")]
+mod abi_net_values_tests;
+#[cfg(feature = "container")]
 mod abi_netns_lo_tests;
 mod abi_new_inode_tests;
 mod abi_nft_tests;

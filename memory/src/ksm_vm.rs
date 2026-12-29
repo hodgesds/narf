@@ -6,13 +6,13 @@
 //! `ksm_madvise` VMA update, `write_protect_page`, `replace_page` and
 //! `break_ksm`, written against the region table.
 //!
-//! A merged page is an ordinary COW-shared frame: every mapping holds one
-//! frame reference and the KSM stable tree holds one more, so the frame
-//! never drops to a single owner while it is a KSM page and every write
-//! to it takes the COW split (`cow_split_mode`), as Linux never reuses a
-//! KSM folio in place. A region gets the `COW` marker the first time one
-//! of its pages is write-protected for merging, the state fork leaves
-//! every private region in.
+//! A merged page is an ordinary COW-shared frame, of which every mapping holds
+//! one reference. It is marked as merged for as long as it lives, and
+//! [`crate::frame::cow::sharers`] never takes such a page for a mapping's own.
+//! So every write to it takes the COW split (`cow_split_mode`), also when a
+//! single mapping is left, as Linux never reuses a KSM folio in place. A region
+//! gets the `COW` marker the first time one of its pages is write-protected for
+//! merging, the state fork leaves every private region in.
 
 use alloc::vec::Vec;
 
@@ -56,8 +56,8 @@ pub(crate) enum KsmCursor {
     End,
 }
 
-/// Backing slots one [`AddressSpace::ksm_next_page`] call examines with the
-/// region lock held.
+/// Backing slots that [`AddressSpace::ksm_next_page`] and
+/// [`AddressSpace::ksm_count_pages`] examine under one hold of the region lock.
 const SLOT_BUDGET: usize = 4096;
 
 impl AddressSpace {
@@ -104,19 +104,59 @@ impl AddressSpace {
             .any(|r| r.perms.contains(RegionPerms::MERGEABLE))
     }
 
-    /// `[base, end)` of every region, for the whole-space flag updates of
-    /// `PR_SET_MEMORY_MERGE`.
-    pub(crate) fn ksm_region_spans(&self) -> Vec<(u64, u64)> {
+    /// The parts of `[lo, hi)` that `VM_MERGEABLE` regions cover, in order.
+    pub(crate) fn ksm_mergeable_spans(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
         narf_lib::sync::snapshot_pre_reserved(
             || self.regions.lock(),
-            |regions| regions.len(),
+            |regions| regions.overlapping(lo, hi).count(),
             |regions, spans| {
-                let spans_of = regions
-                    .iter()
-                    .map(|r| (r.base.as_u64(), r.base.as_u64().saturating_add(r.len)));
-                spans.extend(spans_of);
+                let mergeable = regions
+                    .overlapping(lo, hi)
+                    .filter(|r| r.perms.contains(RegionPerms::MERGEABLE));
+                spans.extend(mergeable.map(|r| {
+                    let base = r.base.as_u64();
+                    (base.max(lo), base.saturating_add(r.len).min(hi))
+                }));
             },
         )
+    }
+
+    /// Whether a private page in `[lo, hi)` is one that `is_ksm` names.
+    pub(crate) fn ksm_has_page(&self, lo: u64, hi: u64, is_ksm: impl Fn(PhysAddr) -> bool) -> bool {
+        self.regions.lock().overlapping_any(lo, hi, |r| {
+            let base = r.base.as_u64();
+            let first = (lo.saturating_sub(base) >> 12) as usize;
+            let end = ((hi.min(base.saturating_add(r.len)) - base) >> 12) as usize;
+            !r.perms.contains(RegionPerms::SHARED)
+                && (r.phys.indexed_range(first, end))
+                    .any(|(_, phys)| phys.raw() != 0 && is_ksm(*phys))
+        })
+    }
+
+    /// How many private pages are ones that `is_ksm` names, whether they have a leaf or not.
+    pub(crate) fn ksm_count_pages(&self, is_ksm: impl Fn(PhysAddr) -> bool) -> u64 {
+        let mut pages = 0;
+        let mut from = 0;
+        'look: loop {
+            let g = self.regions.lock();
+            let mut budget = SLOT_BUDGET;
+            for r in g.overlapping(from, u64::MAX) {
+                if r.perms.contains(RegionPerms::SHARED) {
+                    continue;
+                }
+                let base = r.base.as_u64();
+                let first = (from.saturating_sub(base) >> 12) as usize;
+                for (i, phys) in r.phys.indexed_range(first, (r.len >> 12) as usize) {
+                    if budget == 0 {
+                        from = base + ((i as u64) << 12);
+                        continue 'look;
+                    }
+                    budget -= 1;
+                    pages += u64::from(is_ksm(*phys));
+                }
+            }
+            return pages;
+        }
     }
 
     /// The first resident page at or after `from` in a mergeable region.
@@ -137,6 +177,10 @@ impl AddressSpace {
                 }
                 budget -= 1;
                 if phys.raw() == 0 || g.swap_pages.contains_key(&va) || g.guard_pages.contains(va) {
+                    continue;
+                }
+                // It is no anonymous page (`vm_normal_page`).
+                if crate::ksm::is_zero_page(*phys) {
                     continue;
                 }
                 return KsmCursor::Page(va, *phys);
@@ -231,6 +275,10 @@ impl AddressSpace {
             }
         }
         self.notify_invalidate(va, va + 4096, MmuNotifierEvent::Clear);
+        // The swap cache may have the page and keep it, if it is as it is in its slot: that it
+        // does not change is what both of them need. One that may have been written to since
+        // it was read leaves the cache.
+        crate::swap_cache::before_sharing(expected);
         crate::frame::cow::inc_ref(expected);
         // SAFETY: caller contract; the region lock is held.
         if unsafe { self.ksm_reinstall(va, perms, expected) } {
@@ -244,7 +292,9 @@ impl AddressSpace {
     /// `replace_page`: point `va`, write-protected on `old` by
     /// [`Self::ksm_write_protect`], at `kpage` instead, which holds the same
     /// bytes. Takes the mapping's reference on `kpage`; the caller drops
-    /// `old`'s two (the mapping's and the write-protect one) on success.
+    /// `old`'s two (the mapping's and the write-protect one) on success. A page
+    /// that a fork child has not touched has neither a leaf nor an owner in the
+    /// reverse map, and gets none here.
     ///
     /// # Safety
     /// As [`Self::ksm_write_protect`]; `kpage` is a live frame whose
@@ -273,6 +323,7 @@ impl AddressSpace {
             return false;
         };
         r.store_backing(idx, kpage);
+        crate::swap_cache::mapped(kpage);
         self.hand_on_owner(perms, VirtAddr::new(va), old, kpage);
         // SAFETY: caller contract; the region lock is held. A failed
         // install leaves the page unmapped (and invalidated): its next

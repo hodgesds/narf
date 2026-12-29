@@ -4153,6 +4153,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // `dev_alloc_name` picks it. The primary controller is the legacy L3
     // registry's device (the TCP stack sends through `vnet0_send_fn`); the
     // others are frame-ring devices only and reserve their name.
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name: alloc::string::String = if idx == 0 {
         let name = narf_net::iface::register_static("eth%d", mac, vnet0_send_fn);
         // `virtnet_get_drvinfo`: driver "virtio_net", VIRTNET_DRIVER_VERSION.

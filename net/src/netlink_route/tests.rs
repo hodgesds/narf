@@ -2234,9 +2234,13 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         body.extend_from_slice(&change.to_ne_bytes());
         body
     };
-    let send = |msg_type: u16, flags: u16, body: &[u8]| {
+    let ask = |msg_type: u16, flags: u16, body: &[u8]| {
         let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 3, 0, body);
         build_replies_and_notifications_in(0, &request, None, options).unwrap_or_default()
+    };
+    // What the listeners of a device that exists hear.
+    let hear = |name: &str, msg_type: u16, body: &[u8]| {
+        super::link_event_tests::heard(name, || ask(msg_type, 0, body)).1
     };
     let index_of = |m: &[u8]| i32::from_ne_bytes(m[20..24].try_into().unwrap()) as u32;
     let mut created = None;
@@ -2249,8 +2253,10 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"vlan\0");
         push_rtattr(&mut info, link_ops::IFLA_INFO_DATA, &data);
         push_rtattr(&mut body, IFLA_LINKINFO, &info);
-        let (_, notes) = send(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body);
-        let [(group, note)] = notes.as_slice() else {
+        let (_, notes) = super::link_event_tests::heard_all(|| {
+            ask(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
+        });
+        let [note] = notes.as_slice() else {
             return Err("create: not one notification");
         };
         let name = find_rtattr(note, 16, IFLA_IFNAME)
@@ -2260,8 +2266,7 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
             .ok_or("create: no IFLA_IFNAME")?;
         created = Some(name.clone());
         let ifindex = crate::iface::ifindex_of(&name).ok_or("create: device")?;
-        if *group != 1
-            || parse_hdr(note).map(|h| h.msg_type) != Some(RTM_NEWLINK)
+        if parse_hdr(note).map(|h| h.msg_type) != Some(RTM_NEWLINK)
             || !name.starts_with("vlan")
             || index_of(note) != ifindex
         {
@@ -2269,14 +2274,14 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         }
         let mut body = ifinfo(ifindex, 0, 0);
         push_rtattr(&mut body, IFLA_MTU, &1400u32.to_ne_bytes());
-        let (_, notes) = send(RTM_SETLINK, 0, &body);
+        let notes = hear(&name, RTM_SETLINK, &body);
         if notes.len() != 1
-            || find_rtattr(&notes[0].1, 16, IFLA_MTU) != Some(1400u32.to_ne_bytes().to_vec())
+            || find_rtattr(&notes[0], 16, IFLA_MTU) != Some(1400u32.to_ne_bytes().to_vec())
         {
             return Err("change notification not the device's new state");
         }
-        let (_, notes) = send(RTM_DELLINK, 0, &ifinfo(ifindex, 0, 0));
-        let [(_, note)] = notes.as_slice() else {
+        let notes = hear(&name, RTM_DELLINK, &ifinfo(ifindex, 0, 0));
+        let [note] = notes.as_slice() else {
             return Err("delete: not one notification");
         };
         let flags = u32::from_ne_bytes(note[24..28].try_into().unwrap());

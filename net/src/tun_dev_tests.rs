@@ -441,6 +441,10 @@ fn smoke_tun_carrier_by_link_message_and_sysfs() -> TestResult {
     let result = with(&[NAME], || {
         let file = attach(NAME, IFF_TAP | IFF_NO_PI | IFF_MULTI_QUEUE)?;
         let carrier = || iface::lookup(NAME).map(|dev| dev.carrier);
+        let store = |name: &str, up: bool| {
+            let text: &[u8] = if up { b"1\n" } else { b"0\n" };
+            iface::attrs::store(name, "carrier", text, &|_| true)
+        };
         for up in [false, true] {
             if setlink(NAME, &attribute(IFLA_CARRIER, &[u8::from(up)])) != Some(0)
                 || carrier() != Some(up)
@@ -448,14 +452,14 @@ fn smoke_tun_carrier_by_link_message_and_sysfs() -> TestResult {
                 return Err("IFLA_CARRIER did not set the carrier");
             }
         }
-        if iface::sysfs_change_carrier(NAME, false) != Err(EINVAL) {
+        if store(NAME, false) != Err(EINVAL) {
             return Err("sysfs set the carrier of a device that is down");
         }
         if !iface::set_link_state(NAME, true) {
             return Err("the device did not come up");
         }
         for up in [false, true] {
-            if iface::sysfs_change_carrier(NAME, up) != Ok(()) || carrier() != Some(up) {
+            if store(NAME, up) != Ok(()) || carrier() != Some(up) {
                 return Err("sysfs did not set the carrier");
             }
         }
@@ -467,7 +471,7 @@ fn smoke_tun_carrier_by_link_message_and_sysfs() -> TestResult {
         }
         iface::register(OTHER, FROM, discard);
         if setlink(OTHER, &attribute(IFLA_CARRIER, &[0])) != Some(EOPNOTSUPP)
-            || iface::sysfs_change_carrier(OTHER, false) != Err(EOPNOTSUPP)
+            || store(OTHER, false) != Err(EOPNOTSUPP)
         {
             return Err("the carrier of a device whose driver does not let it be set");
         }

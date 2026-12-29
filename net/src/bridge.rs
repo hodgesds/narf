@@ -824,7 +824,6 @@ fn adopt_address(name: &str, mac: [u8; 6]) {
         return;
     };
     nn::call_netdevice_notifiers(nn::NETDEV_CHANGEADDR, &dev);
-    crate::netlink_route::rtnetlink_event(nn::NETDEV_CHANGEADDR, &dev);
 }
 
 /// The references on a device's receive mode that a bridge port holds.

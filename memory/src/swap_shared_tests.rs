@@ -15,7 +15,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::{swap_out_of_all, AddressSpace, LateUser, SharedSwapOut};
 use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
 use crate::reclaim::AnonScan;
-use crate::x86_64::paging::{__set_accessed_for_test, translate};
+use crate::x86_64::paging::{__set_accessed_for_test, translate, PtFlags};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
@@ -129,7 +129,7 @@ fn swap_out(
 }
 
 /// One slot serves both, neither maps the frame any more, and both read back
-/// what they had into frames of their own.
+/// what they had, and share it again.
 fn smoke_swap_shared_page_leaves_every_owner() -> TestResult {
     const BASE: u64 = 0x0000_0080_3400_0000;
     run(|| {
@@ -149,9 +149,17 @@ fn smoke_swap_shared_page_leaves_every_owner() -> TestResult {
         check(crate::swap_stats().resident == 1, "the parent's slot went")?;
         check(reads(&parent, at, 0x61), "the parent's contents")?;
         check(
-            frame(&parent, at) != frame(&child, at),
-            "swap-in shared a writable frame",
+            both_have(both, at, frame(&parent, at)),
+            "swap-in shares no page",
         )?;
+        for space in both {
+            // SAFETY: the fixture's live root.
+            let flags = unsafe { crate::x86_64::paging::flags_at(space.root, at) };
+            check(
+                flags.is_some_and(|flags| !flags.contains(PtFlags::WRITABLE)),
+                "swap-in shared a writable frame",
+            )?;
+        }
         let other = page(BASE, 1);
         check(
             both_have(both, other, frame(&parent, other)),

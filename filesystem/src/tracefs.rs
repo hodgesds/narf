@@ -384,6 +384,9 @@ impl crate::FsInstance for TraceFs {
     fn name(&self) -> &str {
         "tracefs"
     }
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::TRACEFS
+    }
 }
 
 /// The root directory, for `trace_automount` in debugfs too.

@@ -74,6 +74,7 @@ mod netlink_groups;
 mod netlink_nsid;
 mod netlink_port;
 mod netlink_queue;
+mod netlink_uevent;
 mod optmem;
 mod original_dst;
 mod pkt_options;
@@ -3398,8 +3399,8 @@ impl SocketFile {
             state: IrqSafeSpinLock::new(state),
             options: IrqSafeSpinLock::new(options),
             // `unix_create1`.
-            dgram_backlog: narf_filesystem::procfs::sys_net::UNIX_MAX_DGRAM_QLEN
-                .load(Ordering::Relaxed),
+            dgram_backlog: narf_filesystem::procfs::net_values::NetValue::UnixMaxDgramQlen
+                .get(proc_sockets::current_net_ns_id()),
             nonblock: AtomicBool::new(false),
             inet_connecting: AtomicBool::new(false),
             connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
@@ -3411,11 +3412,15 @@ impl SocketFile {
             err_rmem: core::sync::atomic::AtomicUsize::new(0),
             // `sk_is_tcp`; `skb_may_tx_timestamp` asks for the opener's
             // CAP_NET_RAW.
-            tstamp: Arc::new(narf_net::sock_tstamp::SockTstamp::new(
-                matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
-                crate::handlers::capable(crate::handlers::CAP_NET_RAW),
-                self_weak.clone() as Weak<dyn narf_net::sock_tstamp::ErrQueue>,
-            )),
+            tstamp: {
+                let tstamp = narf_net::sock_tstamp::SockTstamp::new(
+                    matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
+                    crate::handlers::capable(crate::handlers::CAP_NET_RAW),
+                    self_weak.clone() as Weak<dyn narf_net::sock_tstamp::ErrQueue>,
+                );
+                tstamp.set_net_ns(net_ns_id);
+                Arc::new(tstamp)
+            },
             send_tscmsg: IrqSafeSpinLock::new(BTreeMap::new()),
             loopback_tx_seq: AtomicU32::new(0),
             packets_within_host: IrqSafeSpinLock::new(None),
@@ -4271,6 +4276,9 @@ impl SocketFile {
     ) -> SocketOpResult {
         if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), Some(cred)) {
             result
+        } else if self.protocol == NETLINK_KOBJECT_UEVENT {
+            self.uevent_net_rcv(buf, cred, addr.is_some());
+            SocketOpResult::Ok(buf.len() as u64)
         } else {
             // What is left is for the kernel; a group has it already.
             let addr = Some(Self::netlink_sockaddr(0, 0));
@@ -4648,6 +4656,7 @@ impl SocketFile {
         };
         if let Some(retired) = retired {
             retired.notify();
+            self.tstamp.set_net_ns(id);
             // A socket gets its namespace when it is made, before anyone sets an
             // option on it.
             if has_tcp_options(self.domain, self.kind, self.protocol) {
@@ -6108,35 +6117,9 @@ impl FileOps for SocketFile {
             let name = iface.name.clone();
             match cmd {
                 SIOCGIFFLAGS => {
-                    const IFF_UP: i16 = 0x1;
-                    const IFF_LOOPBACK: i16 = 0x8;
-                    const IFF_RUNNING: i16 = 0x40;
-                    const IFF_NOARP: i16 = 0x80;
-                    const IFF_PROMISC: i16 = 0x100;
-                    const IFF_ALLMULTI: i16 = 0x200;
-                    // `gen_lo_setup`: `dev->flags = IFF_LOOPBACK`, no
-                    // IFF_MULTICAST; `ether_setup` gives every Ethernet
-                    // device IFF_BROADCAST | IFF_MULTICAST.
-                    let mut flags = if name == "lo" {
-                        IFF_LOOPBACK
-                    } else {
-                        iface.dev_type.flags as i16
-                    };
-                    if iface.link_up {
-                        flags |= IFF_UP | IFF_RUNNING;
-                    }
-                    if iface.promisc {
-                        flags |= IFF_PROMISC;
-                    }
-                    if iface.allmulti {
-                        flags |= IFF_ALLMULTI;
-                    }
-                    if narf_net::ipvlan::is_noarp(&iface.name) {
-                        flags |= IFF_NOARP;
-                    }
-                    // IFF_MASTER and IFF_SLAVE.
-                    flags |= narf_net::bonding::dev_flags(&name, iface.uid) as i16;
-                    ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
+                    // `netif_get_flags`, of which `ifr_flags` has the lower half.
+                    let flags = iface.get_flags() | narf_net::bonding::dev_flags(&name, iface.uid);
+                    ifreq[16..18].copy_from_slice(&(flags as u16).to_ne_bytes());
                 }
                 SIOCSIFADDR | SIOCSIFNETMASK => {
                     // Linux devinet_ioctl: sin_addr is in network byte order.
@@ -6214,20 +6197,34 @@ impl FileOps for SocketFile {
                     // is its ifindex 1.
                     ifreq[16..20].copy_from_slice(&(iface.ifindex as i32).to_ne_bytes());
                 }
-                SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR
+                SIOCSIFFLAGS => {
+                    // `dev_change_flags`: these flags and no others.
+                    let flags = i16::from_ne_bytes(ifreq[16..18].try_into().unwrap());
+                    let asked = narf_net::iface::flags::LinkFlags::of_ifreq(flags);
+                    let net_ns_id = self.net_ns_id();
+                    let own_lo =
+                        net_ns_id != 0 && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX;
+                    if own_lo {
+                        narf_net::iface::flags::change_loopback(net_ns_id, asked)
+                            .map_err(narf_net::AdminError::DeviceError)
+                    } else {
+                        let admin = delegated
+                            .or_else(|| narf_net::kernel_admin(&name))
+                            .ok_or(FsError::NotFound)?;
+                        narf_net::iface::flags::change(&admin, asked)
+                    }
+                    .map_err(map_admin_ioctl_error)?;
+                    return Ok(0);
+                }
+                SIOCSIFMTU | SIOCSIFHWADDR
                     if self.net_ns_id() != 0
                         && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX =>
                 {
                     // The namespace's own `lo` (`loopback_net_init`): its
-                    // flags and MTU change in place. A loopback device has
+                    // MTU changes in place. A loopback device has
                     // no `ndo_set_mac_address` (-EOPNOTSUPP), and
                     // `dev_validate_mtu` refuses only a negative MTU.
                     let change = match cmd {
-                        SIOCSIFFLAGS => {
-                            const IFF_UP: i16 = 0x1;
-                            let flags = i16::from_ne_bytes(ifreq[16..18].try_into().unwrap());
-                            narf_net::iface::LoopbackChange::Link(flags & IFF_UP != 0)
-                        }
                         SIOCSIFMTU => {
                             let mtu = i32::from_ne_bytes(ifreq[16..20].try_into().unwrap());
                             let mtu = u32::try_from(mtu).map_err(|_| FsError::InvalidPath)?;
@@ -6239,19 +6236,12 @@ impl FileOps for SocketFile {
                         .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
                     return Ok(0);
                 }
-                SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFHWADDR => {
+                SIOCSIFMTU | SIOCSIFHWADDR => {
                     let admin = match delegated {
                         Some(admin) => admin,
                         None => narf_net::kernel_admin(&name).ok_or(FsError::NotFound)?,
                     };
                     match cmd {
-                        SIOCSIFFLAGS => {
-                            const IFF_UP: i16 = 0x1;
-                            let flags = i16::from_ne_bytes(ifreq[16..18].try_into().unwrap());
-                            admin
-                                .set_link(flags & IFF_UP != 0)
-                                .map_err(map_admin_ioctl_error)?;
-                        }
                         SIOCSIFMTU => {
                             let mtu = i32::from_ne_bytes(ifreq[16..20].try_into().unwrap());
                             let mtu = u32::try_from(mtu).map_err(|_| FsError::InvalidPath)?;
@@ -10520,8 +10510,8 @@ impl SocketFile {
         }
     }
 
-    /// `AF_NETLINK` / `NETLINK_KOBJECT_UEVENT` dispatcher. The monitor only
-    /// ever binds (to a group mask we ignore) and receives; `recv` drains one
+    /// `AF_NETLINK` / `NETLINK_KOBJECT_UEVENT` dispatcher. What a program sends
+    /// goes to the listeners of its namespace; `recv` drains one
     /// uevent message from the ring per call (libudev reads one message per
     /// recv/recvmsg). Empty ring → WouldBlock so the caller blocks or gets
     /// EAGAIN, exactly like a quiet hardware monitor.
@@ -10530,12 +10520,12 @@ impl SocketFile {
             // bind(sockaddr_nl{family=16, pid, groups}).
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),
-            // udev clients never send on the monitor; accept + discard.
             SocketOp::Send { buf, addr, .. } => {
                 if let Some(result) = self.send_netlink_user(buf, addr.as_ref(), None) {
                     return result;
                 }
-                self.ensure_netlink_portid();
+                let cred = crate::handlers::current_scm_ucred();
+                self.uevent_net_rcv(buf, cred, addr.is_some());
                 SocketOpResult::Ok(buf.len() as u64)
             }
             SocketOp::Recv { buf, flags } => {
@@ -10619,6 +10609,7 @@ impl SocketFile {
                             }
                         }
                         self.record_kernel_netlink_group(1);
+                        self.record_uevent_sender(&env);
                         self.record_netlink_nsid(nsid);
                         // Kernel netlink uevent wire format (NUL-separated,
                         // `action@devpath` header) so libudev/udevd parse it.

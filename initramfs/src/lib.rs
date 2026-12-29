@@ -208,6 +208,9 @@ impl narf_filesystem::FsInstance for MountProxy {
     fn inode_identity(&self) -> usize {
         self.fs.inode_identity()
     }
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.fs.superblock_identity()
+    }
 }
 
 /// Stage::Early `initramfs-stage` initcall reports whether

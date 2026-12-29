@@ -585,6 +585,7 @@ pub fn register_netdev(nic: &Arc<AqNic>) -> AqResult {
         return Err(NicError::Invalid);
     }
     let mac = nic.lock().ndev.dev_addr;
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = crate::publish::publish_netdev_with_context(
         mac,
         cookie as u64,

@@ -9,6 +9,8 @@
 
 use super::{SocketFile, SocketState, NETLINK_LISTEN_ALL_NSID};
 use crate::handlers::current_task_id;
+#[cfg(feature = "container")]
+use crate::namespaces::net_ns_owner;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -47,7 +49,7 @@ impl Ear {
 
     #[cfg(feature = "container")]
     fn may_hear(&self, net_ns_id: u64) -> bool {
-        let owner = owner_of(net_ns_id);
+        let owner = net_ns_owner(net_ns_id);
         owner.is_some_and(|owner| self.opener.ns_capable(&owner, CAP_NET_BROADCAST))
     }
 
@@ -58,26 +60,11 @@ impl Ear {
     }
 }
 
-/// The user namespace that the network namespace `net_ns_id` belongs to.
-#[cfg(feature = "container")]
-fn owner_of(net_ns_id: u64) -> Option<Arc<crate::namespaces::UserNamespace>> {
-    use crate::namespaces::{initial_net_ns, ns_tree_lookup, user_ns_by_id};
-    // Not the namespace itself: its end is not for one who sends here.
-    let owner = match net_ns_id {
-        0 => 0,
-        _ => ns_tree_lookup(net_ns_id)?.owner_user_ns,
-    };
-    match owner {
-        0 => Some(initial_net_ns().owner_user_ns()),
-        owner => user_ns_by_id(owner),
-    }
-}
-
 /// Whether uevents that have no network namespace go to `net_ns_id`
 /// (`uevent_net_init`): to those that the initial user namespace owns.
 #[cfg(feature = "container")]
 fn has_common_uevents(net_ns_id: u64) -> bool {
-    owner_of(net_ns_id).is_some_and(|owner| owner.is_initial())
+    net_ns_owner(net_ns_id).is_some_and(|owner| owner.is_initial())
 }
 
 /// A build without namespaces has the initial one only.

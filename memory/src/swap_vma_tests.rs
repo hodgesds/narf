@@ -126,8 +126,8 @@ mod x86_64 {
 
     // ── fork ─────────────────────────────────────────────────────────────
 
-    /// Parent and child each read a swapped page back into a frame of their
-    /// own, whichever comes first, and the slot lives until both have.
+    /// Parent and child each read a swapped page back, whichever comes first, and
+    /// the slot lives until both have. What one writes to it the other does not see.
     fn smoke_swap_fork_shares_slots() -> TestResult {
         const BASE: u64 = 0x0000_0080_3300_0000;
         run(|| {
@@ -151,7 +151,9 @@ mod x86_64 {
                 check(reads(&child, va(BASE, page), byte), "child contents")?;
             }
             check(resident() == 3, "the child freed the parent's slots")?;
-            // The two copies are separate frames.
+            // SAFETY: the fixture's live root.
+            unsafe { child.cow_split_on_write(va(BASE, 0)) }
+                .map_err(|_| TestResult::Fail("the child's store"))?;
             let (_, frame) = child
                 .page_backing(va(BASE, 0))
                 .ok_or(TestResult::Fail("child page has no backing"))?;

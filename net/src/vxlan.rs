@@ -436,7 +436,7 @@ use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::macvlan::port::completed;
 use crate::netdev_notifier::{self, NetdevNotifierInfo};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, vxlan_fdb_notify, FdbChange, FdbDst, RTM_DELLINK};
+use crate::netlink_route::{vxlan_fdb_notify, FdbChange, FdbDst};
 use crate::nexthop::Gateway;
 
 const EPERM: i32 = 1;
@@ -891,9 +891,6 @@ fn vxlan_netdevice_event(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
             },
         );
         for name in names {
-            if let Some(dev) = iface::lookup(&name) {
-                rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
-            }
             let _ = vxlan_dellink(&name);
         }
     }
@@ -941,9 +938,6 @@ pub(crate) fn netns_exit(net_ns_id: u64) {
         },
     );
     for name in names {
-        if let Some(dev) = iface::lookup(&name) {
-            rtmsg_ifinfo(dev.net_ns_id, &name, RTM_DELLINK);
-        }
         let _ = vxlan_dellink(&name);
     }
 }

@@ -194,9 +194,10 @@ impl<T: ?Sized> SpinLock<T> {
 impl<T: ?Sized> IrqSafeSpinLock<T> {
     pub fn lock_nested(&self, nest: u8) -> IrqSafeSpinLockGuard<'_, T>;
     pub fn lock_chained(&self) -> IrqSafeSpinLockGuard<'_, T>;   // child, then parent
+    pub fn chain_level(&self) -> u8;    // for the other locks of a member of the chain
     pub fn lock_in_set(&self) -> IrqSafeSpinLockGuard<'_, T>;    // one of many
     pub const fn new_like<U: ?Sized>(other: &IrqSafeSpinLock<U>, data: T) -> Self;
-}                                     // SharedRegistryLock::lock_nested as well
+}                                     // SharedRegistryLock::lock_nested and IrqSafeTicketSpinLock::lock_nested as well
 pub fn lock_all<T, const N: usize>(locks: [&IrqSafeSpinLock<T>; N]) -> AllLocked<'_, T, N>;
 pub fn lockdep::take_report() -> Option<Report>;
 pub fn lockdep::set_report_hook(hook: fn(&Report));

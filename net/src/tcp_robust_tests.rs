@@ -6086,6 +6086,52 @@ kernel_test_in!(
     smoke_smaller_path_mtu_resends_only_what_is_too_long
 );
 
+/// `sk_tx_queue_get`: a connection keeps its transmit queue for
+/// `net.core.txq_reselection_ms` and then chooses again, or never with 0. The same choice
+/// keeps the account of what is in the queue.
+fn smoke_transmit_queue_is_chosen_again() -> TestResult {
+    let (_nic, id, _) = backpressure_conn("txbp18", [10, 109, 2, 1], 7_939);
+    let chosen = |id| {
+        let bind = __with_tcb(id, |t| t.tx_bind.clone()).flatten();
+        bind.map(|bind| (bind.chosen_ns, Arc::as_ptr(&bind.account) as usize))
+    };
+    if send(id, &pattern(100)) != Ok(100) {
+        return TestResult::Fail("setup: the data was not sent");
+    }
+    let Some((first, account)) = chosen(id).filter(|(at, _)| *at != 0) else {
+        return TestResult::Fail("setup: the connection is not bound to its queue");
+    };
+    let sysctls = &narf_lib::sysctl::tcp::INITIAL;
+    // The device keeps what it gets, and a short write would wait for that.
+    sysctls.autocorking.set(0);
+    let after_ms = &sysctls.txq_reselection_ms;
+    let before = after_ms.get();
+    let long_ago = || {
+        __with_tcb_mut(id, |t| {
+            if let Some(bind) = t.tx_bind.as_mut() {
+                bind.chosen_ns = 1;
+            }
+        });
+    };
+    after_ms.set(0);
+    long_ago();
+    let kept = send(id, &pattern(100)) == Ok(100) && chosen(id) == Some((1, account));
+    after_ms.set(1);
+    long_ago();
+    let sent = send(id, &pattern(100)) == Ok(100);
+    let again = chosen(id);
+    after_ms.set(before);
+    sysctls.autocorking.set(1);
+    if !kept {
+        return TestResult::Fail("0 does not have a connection keep its queue");
+    }
+    if !sent || again.is_none_or(|(at, now)| at < first || now != account) {
+        return TestResult::Fail("the queue was not chosen again, or lost its account");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_transmit_queue_is_chosen_again);
+
 /// `__sk_dst_reset` forgets the transmit queue along with the route
 /// (`sk_tx_queue_clear`): the new route may lead to another device, whose
 /// queues have nothing to do with the old one. IPv6 kept it.

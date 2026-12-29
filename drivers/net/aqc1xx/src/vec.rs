@@ -17,7 +17,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -77,6 +77,10 @@ pub struct AqNapi {
     deferral_waker: IrqSafeSpinLock<Option<Waker>>,
     /// The softirq / `ksoftirqd` hand-over of the instance.
     pub handoff: narf_net::napi::SoftirqHandoff,
+    /// What `napi_defer_hard_irqs` has left (`napi->defer_hard_irqs_count`).
+    deferral: narf_net::napi::CompletionDeferral,
+    /// `napi->timer` for the pump to wait by, in nanoseconds; 0: none.
+    pub(crate) timer_ns: AtomicU64,
     /// `napi->napi_id` (`napi_hash_add` at enable; 0 while disabled).
     pub napi_id: AtomicU32,
 }
@@ -105,6 +109,8 @@ impl AqNapi {
             waker: IrqSafeSpinLock::new(None),
             deferral_waker: IrqSafeSpinLock::new(None),
             handoff: narf_net::napi::SoftirqHandoff::new(),
+            deferral: narf_net::napi::CompletionDeferral::new(),
+            timer_ns: AtomicU64::new(0),
             napi_id: AtomicU32::new(0),
         }
     }
@@ -112,6 +118,8 @@ impl AqNapi {
     /// `napi_enable`: clears `SCHED` / `DISABLE`; returns the generation a
     /// poll task serves.
     pub fn napi_enable(&self) -> u32 {
+        // `napi_disable` cancelled the timer.
+        self.timer_ns.store(0, Ordering::Release);
         self.state.store(0, Ordering::Release);
         self.gen.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -226,6 +234,27 @@ impl AqNapi {
         }
     }
 
+    /// The rest of `napi_complete_done`. The poll completed the instance with the NIC lock
+    /// held, and here the stack gets frames, so the pass does this after the poll. As with
+    /// `aq_vec_poll` the interrupt is on whatever the settings say; `napi_defer_hard_irqs`
+    /// has the instance polled again at each `gro_flush_timeout`.
+    fn completed(&self, work_done: i32) {
+        let done = self
+            .deferral
+            .complete(self.napi_id.load(Ordering::Acquire), work_done > 0);
+        self.timer_ns.store(done.timeout_ns, Ordering::Release);
+    }
+
+    /// `napi_watchdog`: schedule the instance without `NAPI_STATE_MISSED`, as this is no
+    /// interrupt of the device.
+    fn napi_watchdog(&self) {
+        let _ = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                (v & NAPI_STATE_DISABLE == 0).then_some(v | NAPI_STATE_SCHED)
+            });
+    }
+
     /// `NAPI_STATE_SCHED`.
     pub fn is_scheduled(&self) -> bool {
         self.state.load(Ordering::Acquire) & NAPI_STATE_SCHED != 0
@@ -272,10 +301,21 @@ impl AqNapi {
         .await
     }
 
-    /// Resolves `true` once the instance is scheduled for generation `gen`,
-    /// `false` once that generation ended.
-    fn scheduled(&self, gen: u32) -> impl core::future::Future<Output = bool> + '_ {
-        core::future::poll_fn(move |cx| {
+    /// Resolves `true` once the instance is scheduled for generation `gen`, which the
+    /// timer of its last completion does too, `false` once that generation ended.
+    pub(crate) async fn scheduled(&self, gen: u32) -> bool {
+        let timeout = self.timer_ns.swap(0, Ordering::AcqRel);
+        let mut timer = (timeout != 0).then(|| {
+            narf_time::schedule_hrtimeout_range(narf_time::Deadline::after_ns(timeout), 0)
+        });
+        core::future::poll_fn(|cx| {
+            let fired = timer.as_mut().is_some_and(|timer| {
+                core::future::Future::poll(core::pin::Pin::new(timer), cx).is_ready()
+            });
+            if fired {
+                timer = None;
+                self.napi_watchdog();
+            }
             let ready = |n: &Self| {
                 if n.gen.load(Ordering::Acquire) != gen {
                     Some(false)
@@ -296,6 +336,7 @@ impl AqNapi {
                 None => core::task::Poll::Pending,
             }
         })
+        .await
     }
 }
 
@@ -308,6 +349,9 @@ fn napi_pass(napi: &AqNapi, gen: u32, poll: &mut impl FnMut() -> i32) -> (u32, b
         return (0, false);
     }
     let w = poll();
+    if w < crate::nic::AQ_NAPI_BUDGET {
+        napi.completed(w);
+    }
     napi.poll_end();
     (w.max(0) as u32, napi.is_scheduled())
 }
