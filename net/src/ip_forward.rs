@@ -48,7 +48,7 @@
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::sysctl::ipv4 as sysctl;
+use narf_lib::sysctl::{ipv4 as sysctl, ipv4_conf};
 use narf_scheduler::narf_time;
 
 use crate::iface;
@@ -677,11 +677,9 @@ fn same_link(iface: &str, a: [u8; 4], b: [u8; 4]) -> bool {
 /// `ip_forward()` when `__mkroute_input` flagged IPSKB_DOREDIRECT.
 ///
 /// The conditions there are: the packet leaves by the interface it arrived
-/// on, `send_redirects` allows it, and the sender is on the same link as the
-/// next hop. NARF does not model `conf.<dev>.shared_media`, which in Linux
-/// defaults to 1 and short-circuits that last test, so NARF sends strictly
-/// fewer redirects than a stock Linux would — never a redirect Linux would
-/// not have sent.
+/// on, `send_redirects` allows it, and no gateway leads to the sender
+/// (`fib_validate_source`). Without `shared_media` the sender also has to be
+/// in a subnet of the device with the next hop.
 fn maybe_send_redirect(
     tell: &Tell<'_>,
     egress: &iface::NetIfaceSnapshot,
@@ -695,7 +693,15 @@ fn maybe_send_redirect(
     if !sysctl::device_send_redirects(&egress.name) {
         return;
     }
-    if !same_link(&egress.name, src.0, nexthop.0) {
+    let to_sender = route::Flow4 {
+        oif: Some(egress.name.as_str()),
+        ..route::Flow4::to(tell.net_ns_id, src)
+    };
+    if !route::fib_lookup(&to_sender).is_ok_and(|found| found.route.gateway.is_none()) {
+        return;
+    }
+    let shared = ipv4_conf::either(&egress.name, ipv4_conf::Key::SharedMedia);
+    if !shared && !same_link(&egress.name, src.0, nexthop.0) {
         return;
     }
     let translated = |ct| crate::netfilter::nat::may_translate(tell.net_ns_id, ct);

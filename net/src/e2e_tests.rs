@@ -2972,6 +2972,46 @@ kernel_test_in!(
     smoke_ipv4_redirect_offlink_suppressed_and_rate_limited
 );
 
+// With `shared_media` a sender without a gateway in between is told of a next hop that is
+// in another subnet of the device; without it, only of one in its own.
+fn smoke_ipv4_redirect_to_another_subnet_on_shared_media() -> TestResult {
+    use narf_lib::sysctl::ipv4_conf::{self as conf, Key, Target};
+    const OTHER_IP: [u8; 4] = [10, 0, 8, 15];
+    const OTHER_GW: [u8; 4] = [10, 0, 8, 2];
+    full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);
+    iface::add_addr(RT_IFACE, OTHER_IP, 24);
+    iface::set_gateway(RT_IFACE, OTHER_GW);
+    seed_transit_src();
+    narf_lib::sysctl::ipv4::set_all_forwarding(true);
+
+    let told = || {
+        crate::ip_forward::__reset_redirect_log_for_test();
+        inject_onlink(RT_FOREIGN_IP);
+        let sent = captured_ipv4();
+        sent.iter()
+            .any(|p| p[9] == IP_PROTO_ICMP && p[IPV4_HDR_LEN] == 5)
+    };
+    let shared = told();
+    let _ = conf::write(0, Target::All, Key::SharedMedia, 0);
+    let one_is_enough = told();
+    conf::set_device(RT_IFACE, Key::SharedMedia, 0);
+    let apart = told();
+
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    iface::del_addr(RT_IFACE, OTHER_IP, 24);
+    if !shared || !one_is_enough {
+        return TestResult::Fail("no redirect to a next hop on the shared medium");
+    }
+    if apart {
+        return TestResult::Fail("redirect to another subnet without shared_media");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/e2e",
+    smoke_ipv4_redirect_to_another_subnet_on_shared_media
+);
+
 // ── Off-link output resolves the gateway, not the destination ──────────────
 //
 // Linux `ip_neigh_for_gw()` (include/net/route.h) resolves the route's gateway
