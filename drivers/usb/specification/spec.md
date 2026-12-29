@@ -1336,6 +1336,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   then one of the node's controls, for all who have the node open. A control has
   the name of `v4l2_ctrl_get_name` if it is a standard one
   (`drivers/video/src/v4l2_names.rs`).
+- The controls of Logitech's motors and of ChromeOS's unit that `uvc_ctrl_mappings`
+  lists have their V4L2 ids from the start (`drivers/video/src/standard_units.rs`,
+  `v4l2_ioctl::map_standard`), and come ahead of a control of the Camera Terminal with
+  the same id. For three of Logitech's cameras the table of `uvc_ctrl_fixup_flags`
+  stands in for GET_INFO (`quirks::known_info`).
 - A camera's second node (`drivers/video/src/meta_node.rs`, `uvc_metadata.c`)
   is of `V4L2_BUF_TYPE_META_CAPTURE` with a queue of its own. The capture
   pump, or the module with `narf_usb_video_header`, calls

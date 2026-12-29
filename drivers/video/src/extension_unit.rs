@@ -27,7 +27,7 @@ pub(super) const GET_MIN: u8 = 0x82;
 pub(super) const GET_MAX: u8 = 0x83;
 pub(super) const GET_RES: u8 = 0x84;
 const GET_LEN: u8 = 0x85;
-const GET_INFO: u8 = 0x86;
+pub(super) const GET_INFO: u8 = 0x86;
 pub(super) const GET_DEF: u8 = 0x87;
 
 /// `UVC_CONTROL_CAP_GET` and `UVC_CONTROL_CAP_SET`

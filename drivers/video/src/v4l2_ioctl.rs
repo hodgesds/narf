@@ -100,7 +100,7 @@ mod meta;
 #[path = "v4l2_names.rs"]
 mod names;
 
-pub use control_map::Mapping;
+pub use control_map::{map_standard, Mapping};
 pub use extension_unit::{is_refused, parameter, ExtensionUnit, ExtensionUnits, UnitHookFuture};
 pub(crate) use meta::complete as complete_metadata;
 pub use meta::{deliver_header, MetaStream, V4L2_META_FMT_D4XX, V4L2_META_FMT_UVC_MSXU_1_5};

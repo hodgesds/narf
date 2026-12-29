@@ -355,6 +355,7 @@ pub(crate) fn register(
         let pipe = RelayPipe::new(node);
         let msxu = crate::uvc_xu::has_msxu_metadata(&pipe, &own_units).await;
         crate::uvc_xu::add_metadata_formats(node as usize, d4xx, msxu);
+        narf_drivers_video::v4l2_ioctl::map_standard(node as usize, device.ids).await;
         if query {
             let (pu, ct) = ((pu_unit_id, pu_bitmap), (ct_unit_id, ct_bitmap));
             install_controls(node, device.ids, pu, ct).await;

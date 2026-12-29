@@ -1608,7 +1608,11 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
             let first = &mut firsts[stream.chain];
             self.publish(vc_iface, clock_frequency, stream, controls, first, msxu)
         });
-        Ok(nodes.collect())
+        let nodes = nodes.collect();
+        for node in firsts.into_iter().flatten() {
+            narf_drivers_video::v4l2_ioctl::map_standard(node, self.ids).await;
+        }
+        Ok(nodes)
     }
 
     /// `uvc_register_video`: give `stream` its nodes and its registry entry. `first` is

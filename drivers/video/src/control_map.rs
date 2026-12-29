@@ -13,6 +13,10 @@
 
 use alloc::string::String;
 
+#[path = "standard_units.rs"]
+mod standard;
+pub use standard::map_standard;
+
 use super::extension_unit::{self as unit, CAP_GET, CAP_SET, GET_CUR, SET_CUR};
 use super::extension_unit::{GET_DEF, GET_MAX, GET_MIN, GET_RES};
 use super::*;
@@ -57,6 +61,8 @@ pub struct Mapping {
     bits: usize,
     /// What the items of a menu are for the camera, with their names.
     menu: Vec<(u32, Option<String>)>,
+    /// Whether the camera may be asked for GET_RES.
+    has_resolution: bool,
     /// GET_RES, by which a menu of `DATA_BITMASK` says what it has.
     resolution: i32,
     /// Why the camera does not tell the limits.
@@ -112,9 +118,13 @@ impl Mapping {
 
     /// Whether the camera has item `item` of the menu.
     fn has_item(&self, item: u32) -> bool {
-        let Some((value, _)) = self.menu.get(item as usize) else {
+        let Some((value, name)) = self.menu.get(item as usize) else {
             return false;
         };
+        // A gap in one of V4L2's own menus.
+        if *value == u32::MAX && name.is_none() {
+            return false;
+        }
         self.data_type != DATA_BITMASK || self.resolution as u32 & value != 0
     }
 
@@ -202,6 +212,11 @@ impl Mapping {
                 state.max = self.menu.len() as i32 - 1;
                 state.step = 1;
                 state.menu_mask = (1u64 << self.menu.len()) - 1;
+                for (at, (value, name)) in self.menu.iter().enumerate() {
+                    if *value == u32::MAX && name.is_none() {
+                        state.menu_mask &= !(1 << at);
+                    }
+                }
             }
             V4L2_CTRL_TYPE_BOOLEAN => (state.max, state.step) = (1, 1),
             _ => {}
@@ -233,7 +248,11 @@ impl Mapping {
         let min = ask(GET_MIN).await?;
         let max = ask(GET_MAX).await?;
         // Some cameras choke on this one, and do without.
-        let resolution = ask(GET_RES).await.unwrap_or_default();
+        let resolution = if self.has_resolution {
+            ask(GET_RES).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Ok([default, min, max, resolution])
     }
 
@@ -480,6 +499,7 @@ async fn add(
         offset,
         bits,
         menu,
+        has_resolution: true,
         resolution: 0,
         broken: None,
     };

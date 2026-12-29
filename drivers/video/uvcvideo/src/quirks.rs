@@ -183,6 +183,10 @@ pub fn known_info(ids: (u16, u16), unit: u8, selector: u8) -> Option<u8> {
         CT_PANTILT_RELATIVE_CONTROL,
         CT_ZOOM_ABSOLUTE_CONTROL,
     ];
+    // The motors of Logitech's cameras move by themselves, and tell no place.
+    if matches!(ids, (0x046d, 0x08c2 | 0x08cc | 0x0994)) && (unit, selector) == (9, 1) {
+        return Some(0b1010);
+    }
     let known = matches!(ids, (0x3564, 0xfef8 | 0xfefc)) && unit == 1;
     (known && moved.contains(&selector)).then_some(GET_SET_AUTO_UPDATE)
 }

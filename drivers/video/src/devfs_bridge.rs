@@ -632,8 +632,12 @@ pub fn set_controls(index: usize, controls: Vec<crate::v4l2_ioctl::ControlState>
         Some(dev) => {
             let mut g = dev.lock();
             // Those that applications mapped stay.
-            let old = core::mem::replace(&mut g.controls, controls);
-            g.controls.extend(old.into_iter().filter(|c| c.mapped));
+            // The units that have them come first.
+            let mut old = core::mem::replace(&mut g.controls, controls);
+            old.retain(|c| c.mapped);
+            g.controls
+                .retain(|c| old.iter().all(|other| other.id != c.id));
+            g.controls.extend(old);
             g.controls_pending = false;
             true
         }
