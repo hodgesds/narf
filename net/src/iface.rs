@@ -2926,6 +2926,8 @@ struct NamespaceLoopbackEntry {
 #[derive(Debug)]
 struct LoopbackAddr {
     addr: ([u8; 4], u8),
+    /// `IFA_F_SECONDARY`. The primary ones come first.
+    secondary: bool,
     /// As for the addresses of other devices ([`crate::ifaddr`]).
     _memory: ObjMemory,
 }
@@ -2942,6 +2944,8 @@ pub struct NamespaceLoopback {
     pub up: bool,
     /// The IPv4 addresses, `(address, prefix length)`, in list order.
     pub ipv4: Vec<([u8; 4], u8)>,
+    /// Of each of them whether it is a secondary one.
+    pub(crate) secondary: Vec<bool>,
     pub mtu: u32,
     pub stats: IfaceCounterSnapshot,
 }
@@ -3003,6 +3007,7 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
         ifname: lo.entry.ifname.clone(),
         up: lo.entry.link_up,
         ipv4: lo.ipv4.iter().map(|a| a.addr).collect(),
+        secondary: lo.ipv4.iter().map(|a| a.secondary).collect(),
         mtu: lo.entry.mtu,
         stats: stats_of(&lo.entry),
     })
@@ -3065,12 +3070,8 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
                 if !lo.ipv4.is_empty() {
                     lo.delete_ipv4(0, promote);
                 }
-                lo.ipv4.retain(|a| a.addr != new);
-                let first = LoopbackAddr {
-                    addr: new,
-                    _memory: memory,
-                };
-                lo.place_ipv4(first);
+                // It may be there as one of the others.
+                let _ = lo.insert_ipv4(addr, prefix_len, memory);
                 lo.entry.ipv4 = lo.ipv4.first().map_or(addr, |a| a.addr.0);
                 true
             }
@@ -3115,14 +3116,6 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
     Ok(changed)
 }
 
-impl NamespaceLoopback {
-    /// `IFA_F_SECONDARY`: whether an address before the one at `at` is in its prefix.
-    pub(crate) fn is_secondary(&self, at: usize) -> bool {
-        let own = self.ipv4[at];
-        self.ipv4[..at].iter().any(|a| same_prefix(*a, own))
-    }
-}
-
 /// Whether two addresses with the lengths of their prefixes are in one.
 fn same_prefix(a: ([u8; 4], u8), b: ([u8; 4], u8)) -> bool {
     let mask = crate::ifaddr::prefix_to_mask(a.1);
@@ -3130,29 +3123,46 @@ fn same_prefix(a: ([u8; 4], u8), b: ([u8; 4], u8)) -> bool {
 }
 
 impl NamespaceLoopbackEntry {
-    /// A secondary address goes to the end, a primary one behind the last primary one.
-    fn place_ipv4(&mut self, own: LoopbackAddr) {
-        let in_one = |at: usize, addr| {
-            let before = &self.ipv4[..at];
-            before.iter().any(|a| same_prefix(a.addr, addr))
-        };
-        let len = self.ipv4.len();
-        let at = if in_one(len, own.addr) {
-            len
+    /// Where a primary address goes: behind the last primary one.
+    fn behind_primary(&self) -> usize {
+        let last = self.ipv4.iter().rposition(|a| !a.secondary);
+        last.map_or(0, |at| at + 1)
+    }
+
+    /// A secondary address goes to the end.
+    fn place_ipv4(&mut self, addr: ([u8; 4], u8), memory: ObjMemory) {
+        let secondary = self.ipv4.iter().any(|a| same_prefix(a.addr, addr));
+        let at = if secondary {
+            self.ipv4.len()
         } else {
-            let mut primary = (0..len).rev().filter(|&at| !in_one(at, self.ipv4[at].addr));
-            primary.next().map_or(0, |at| at + 1)
+            self.behind_primary()
+        };
+        let own = LoopbackAddr {
+            addr,
+            secondary,
+            _memory: memory,
         };
         self.ipv4.insert(at, own);
     }
 
-    /// `__inet_del_ifa`: the address at `at` goes, and unless `promote` is set the
-    /// secondary ones of its prefix with it.
+    /// `__inet_del_ifa`: the address at `at` goes. With a primary one go the secondary ones of
+    /// its prefix, or with `promote` the first of these takes its place.
     fn delete_ipv4(&mut self, at: usize, promote: bool) {
-        let own = self.ipv4.remove(at).addr;
-        let primary = !self.ipv4[..at].iter().any(|a| same_prefix(a.addr, own));
-        if primary && !promote {
-            self.ipv4.retain(|a| !same_prefix(a.addr, own));
+        let gone = self.ipv4.remove(at);
+        if gone.secondary {
+            return;
+        }
+        if !promote {
+            self.ipv4.retain(|a| !same_prefix(a.addr, gone.addr));
+            return;
+        }
+        let mut others = self.ipv4.iter();
+        let next = others.position(|a| same_prefix(a.addr, gone.addr));
+        if let Some(at) = next {
+            let mut next = self.ipv4.remove(at);
+            next.secondary = false;
+            let to = self.behind_primary();
+            self.ipv4.insert(to, next);
         }
     }
 
@@ -3161,10 +3171,7 @@ impl NamespaceLoopbackEntry {
         if self.ipv4.iter().any(|a| a.addr == (addr, prefix_len)) {
             return false;
         }
-        self.place_ipv4(LoopbackAddr {
-            addr: (addr, prefix_len),
-            _memory: memory,
-        });
+        self.place_ipv4((addr, prefix_len), memory);
         if self.entry.ipv4 == [0; 4] {
             self.entry.ipv4 = addr;
         }

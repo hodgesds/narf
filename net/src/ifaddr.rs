@@ -86,6 +86,9 @@ struct Binding {
     /// prefix goes; the address itself where there is none.
     peer: Ipv4Addr,
     prefix_route: bool,
+    /// `IFA_F_SECONDARY`: another address is the primary one of the prefix. The primary ones
+    /// come first.
+    secondary: bool,
     /// `inet_alloc_ifa` allocates with GFP_KERNEL_ACCOUNT. Empty for an address
     /// that no program asked for.
     _memory: ObjMemory,
@@ -118,25 +121,23 @@ impl Binding {
     }
 }
 
-/// `IFA_F_SECONDARY`: whether an address before the one at `at` is in its prefix. The
-/// primary ones come first.
-fn is_secondary_at(addrs: &[Binding], at: usize) -> bool {
-    let prefix = addrs[at].prefix();
-    addrs[..at].iter().any(|b| b.is_in(prefix))
+/// `last_primary` of `__inet_insert_ifa`: where a primary address of `scope` goes, behind the
+/// last primary one whose scope is not smaller.
+fn behind_primary(addrs: &[Binding], scope: u8) -> usize {
+    let last = addrs
+        .iter()
+        .rposition(|b| !b.secondary && scope <= b.scope());
+    last.map_or(0, |at| at + 1)
 }
 
-/// `__inet_insert_ifa`: a secondary address goes to the end, a primary one behind the last
-/// primary one whose scope is not smaller.
-fn insert(addrs: &mut TcbVec<Binding>, own: Binding) {
+/// `__inet_insert_ifa`: a secondary address goes to the end.
+fn insert(addrs: &mut TcbVec<Binding>, mut own: Binding) {
     let prefix = own.prefix();
-    let at = if addrs.iter().any(|b| b.is_in(prefix)) {
+    own.secondary = addrs.iter().any(|b| b.is_in(prefix));
+    let at = if own.secondary {
         addrs.len()
     } else {
-        let scope = own.scope();
-        (0..addrs.len())
-            .rev()
-            .find(|&at| scope <= addrs[at].scope() && !is_secondary_at(addrs, at))
-            .map_or(0, |at| at + 1)
+        behind_primary(addrs, own.scope())
     };
     addrs.insert(at, own);
 }
@@ -144,20 +145,15 @@ fn insert(addrs: &mut TcbVec<Binding>, own: Binding) {
 /// `__inet_del_ifa`: the address at `at` goes. With a primary one go the secondary ones of
 /// its prefix, or with `promote` the first of these takes its place.
 fn take_away(ns: u64, iface_name: &str, addrs: &mut TcbVec<Binding>, at: usize, promote: bool) {
-    let primary = !is_secondary_at(addrs, at);
+    let primary = !addrs[at].secondary;
     let prefix = addrs[at].prefix();
     let old = prefix_source(addrs, prefix);
     addrs.remove(at);
     if primary && promote {
         if let Some(next) = addrs.iter().position(|b| b.is_in(prefix)) {
-            let next = addrs.remove(next);
-            // The others of the prefix are behind the last primary one.
-            let first = addrs.iter().position(|b| b.is_in(prefix));
-            let scope = next.scope();
-            let to = (0..first.unwrap_or(addrs.len()))
-                .rev()
-                .find(|&at| scope <= addrs[at].scope() && !is_secondary_at(addrs, at))
-                .map_or(0, |at| at + 1);
+            let mut next = addrs.remove(next);
+            next.secondary = false;
+            let to = behind_primary(addrs, next.scope());
             addrs.insert(to, next);
         }
     } else if primary {
@@ -227,6 +223,7 @@ pub(crate) fn iface_add_peer(
         address,
         peer: at.map_or(peer, |at| addrs[at].peer),
         prefix_route,
+        secondary: at.is_some_and(|at| addrs[at].secondary),
         _memory: memory,
     };
     let prefix = own.prefix();
@@ -290,6 +287,7 @@ pub(crate) fn replace_primary(
             address,
             peer: address.addr,
             prefix_route,
+            secondary: false,
             _memory: memory,
         };
         insert(addrs, own);
@@ -329,10 +327,10 @@ pub(crate) fn held(iface_name: &str) -> Vec<Held> {
     let Some(addrs) = g.get(iface_name) else {
         return Vec::new();
     };
-    let held = addrs.iter().enumerate().map(|(at, b)| Held {
+    let held = addrs.iter().map(|b| Held {
         address: b.address,
         peer: b.peer,
-        secondary: is_secondary_at(addrs, at),
+        secondary: b.secondary,
     });
     held.collect()
 }

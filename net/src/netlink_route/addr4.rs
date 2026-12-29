@@ -5,6 +5,7 @@
 //! What rtnetlink tells of the IPv4 addresses of a device when one of them comes or goes
 //! (`rtmsg_ifa`, net/ipv4/devinet.c of Linux v7.4).
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -30,9 +31,9 @@ pub(super) fn held(net_ns_id: u64, iface: &str, ifindex: u32, ifname: &str) -> V
     };
     let own_lo = Some(net_ns_id).filter(|ns| *ns != 0 && iface == "lo");
     if let Some(lo) = own_lo.and_then(crate::iface::namespace_loopback) {
-        let addrs = lo.ipv4.iter().enumerate();
+        let addrs = lo.ipv4.iter().zip(&lo.secondary);
         return addrs
-            .map(|(at, &(addr, prefix_len))| info(addr, addr, prefix_len, lo.is_secondary(at)))
+            .map(|(&(addr, prefix_len), &secondary)| info(addr, addr, prefix_len, secondary))
             .collect();
     }
     let addrs = crate::ifaddr::held(iface).into_iter();
@@ -52,6 +53,11 @@ fn place(a: &AddrInfo) -> ([u8; 4], u8) {
     (a.addr, a.prefix_len)
 }
 
+/// Those of `addrs` that `pick` takes, to be looked up: a device may have thousands.
+fn places(addrs: &[AddrInfo], pick: impl Fn(&AddrInfo) -> bool) -> BTreeSet<([u8; 4], u8)> {
+    addrs.iter().filter(|a| pick(a)).map(place).collect()
+}
+
 fn message(info: &AddrInfo, msg_type: u16) -> (u32, Vec<u8>) {
     let mut message = build_newaddr(info, 0, 0);
     message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
@@ -67,16 +73,16 @@ pub(super) fn told(
     left: &[AddrInfo],
     deleted: ([u8; 4], u8),
 ) -> Vec<(u32, Vec<u8>)> {
-    let gone = |a: &&AddrInfo| !left.iter().any(|b| place(b) == place(a));
+    let still = places(left, |_| true);
+    let gone = |a: &&AddrInfo| !still.contains(&place(a));
     let (own, others): (Vec<_>, Vec<_>) = before
         .iter()
         .filter(gone)
         .partition(|a| place(a) == deleted);
-    let was_secondary = |a: &AddrInfo| {
-        let old = before.iter().find(|b| place(b) == place(a));
-        old.is_some_and(|old| old.secondary)
-    };
-    let promoted = left.iter().filter(|a| !a.secondary && was_secondary(a));
+    let secondary = places(before, |a| a.secondary);
+    let promoted = left
+        .iter()
+        .filter(|a| !a.secondary && secondary.contains(&place(a)));
     let went = others.into_iter().chain(own);
     let mut messages: Vec<_> = went.map(|a| message(a, RTM_DELADDR)).collect();
     messages.extend(promoted.map(|a| message(a, RTM_NEWADDR)));
@@ -125,7 +131,8 @@ pub(crate) fn replaced(dev: &crate::iface::NetIfaceSnapshot, before: &Snapshot) 
     let left = held(dev.net_ns_id, &dev.name, dev.ifindex, &dev.ifname);
     let deleted = before.first.unwrap_or(([0; 4], 0));
     let mut messages = told(&before.held, &left, deleted);
-    let new = |a: &&AddrInfo| !before.held.iter().any(|b| place(b) == place(a));
+    let old = places(&before.held, |_| true);
+    let new = |a: &&AddrInfo| !old.contains(&place(a));
     let new = left.iter().filter(new);
     messages.extend(new.map(|a| message(a, RTM_NEWADDR)));
     for (group, message) in messages {
