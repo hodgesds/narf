@@ -562,6 +562,7 @@ pub(super) fn receive(
         way,
         reply,
     } = judged;
+    let way = way.of_answer(flow.peer.0.is_ipv6(), &rx);
     let payload_len = segment.len().saturating_sub(usize::from(hdr.header_len));
     match verdict {
         Verdict::Drop => {}

@@ -56,6 +56,7 @@ use narf_lib::errno;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::sysctl::tcp::{Namespace, Tunables};
 use narf_lib::sysctl::tcp_mib::TcpMib;
+use narf_lib::sysctl::{ipv4_net, ipv6_net};
 use narf_memory::SockMemcg;
 
 use crate::iface;
@@ -662,6 +663,19 @@ impl Way {
             AddrScope::LinkLocal if self.oif == 0 => self.dif,
             _ => self.oif,
         }
+    }
+
+    /// `IP4_REPLY_MARK`, `IP6_REPLY_MARK`: the way of an answer to the segment that arrived as
+    /// `rx` says, over IPv6 with `v6`. It goes by the mark of that if `fwmark_reflect` says so.
+    pub(super) fn of_answer(mut self, v6: bool, rx: &Arrived) -> Self {
+        let reflects = || match v6 {
+            true => ipv6_net::is_on(self.net_ns_id, ipv6_net::NetKey::FwmarkReflect),
+            false => ipv4_net::is_on(self.net_ns_id, ipv4_net::NetKey::FwmarkReflect),
+        };
+        if rx.mark != 0 && reflects() {
+            self.by.mark = rx.mark;
+        }
+        self
     }
 }
 
@@ -7617,6 +7631,7 @@ fn handle_unconnected(
         tos: rx.tos,
         ..Way::default()
     };
+    let way = way.of_answer(false, &rx);
     send_stateless_rst(&way, src, dst, hdr, payload_len);
 }
 
@@ -7697,6 +7712,7 @@ fn handle_unconnected6(
         flow_label: flow_label::of_reset(net_ns_id, rx.flow_label),
         ..Way::default()
     };
+    let way = way.of_answer(true, &rx);
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
     send_stateless_rst6(&way, src, dst, hdr, payload_len);
 }
@@ -8115,7 +8131,8 @@ fn accept_into_listen(
                 }
             }
             let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-            send_stateless_rst(&listener.way, src, dst, hdr, payload_len);
+            let way = listener.way.of_answer(false, &rx);
+            send_stateless_rst(&way, src, dst, hdr, payload_len);
         }
     }
 }
@@ -8291,7 +8308,8 @@ fn accept_into_listen6(
                 }
             }
             let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-            send_stateless_rst6(&listener.way, src, dst, hdr, payload_len);
+            let way = listener.way.of_answer(true, &rx);
+            send_stateless_rst6(&way, src, dst, hdr, payload_len);
         }
     }
 }

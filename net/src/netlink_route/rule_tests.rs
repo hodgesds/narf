@@ -479,6 +479,81 @@ fn answers_have_the_mark_of_the_question() -> TestResult {
 }
 kernel_test_in!("net/netlink_route", answers_have_the_mark_of_the_question);
 
+/// `ip_send_unicast_reply`, `tcp_v6_send_response`: the same for the reset that a segment gets
+/// from a closed port, and from a listener that knows no connection of it.
+fn resets_have_the_mark_of_the_segment() -> TestResult {
+    use crate::ipv6_net_tests::{global, sent, sent4, with_net, PEER_MAC};
+    use crate::pkt_tcp::{TcpHeader, FLAG_ACK, FLAG_SYN};
+    use crate::tcp::core as tcp;
+    use crate::tcp::ip_fields::Arrived;
+    use narf_lib::sysctl::{ipv4_net, ipv6_net};
+    const NET: u64 = 0x7636_01f5;
+    const NAME: &str = "v6net-rstmark";
+    const OWN: [u8; 4] = [10, 79, 1, 1];
+    const PEER: [u8; 4] = [10, 79, 1, 2];
+    const CLOSED: u16 = 80;
+    const LISTENS: u16 = 81;
+    with_net(NET, &[NAME], |net| {
+        crate::iface::add_addr(NAME, OWN, 24);
+        crate::arp_cache::insert(NAME, PEER, PEER_MAC);
+        let mark = 7u32.to_ne_bytes();
+        for family in [AF_INET, AF_INET6] {
+            let prohibit = body(family, ACT_PROHIBIT, 0, 0, &[(FRA_FWMARK, &mark)]);
+            if request_in(net, RTM_NEWRULE, CREATE, &prohibit) != 0 {
+                return Err("a rule was refused");
+            }
+        }
+        let (own6, peer6) = (global(0, 1), global(0, 2));
+        if tcp::listen_in(net, OWN, LISTENS, 1).is_err()
+            || tcp::listen6_in(net, own6, LISTENS, 1).is_err()
+        {
+            return Err("nobody listens");
+        }
+        let segment = |port: u16, flags: u8| {
+            let header = TcpHeader {
+                src_port: 40_000,
+                dst_port: port,
+                sequence: 1,
+                acknowledgement: 1,
+                header_len: 20,
+                flags,
+                window: 1000,
+                checksum: 0,
+                urgent_ptr: 0,
+                options: Vec::new(),
+            };
+            header.encode()
+        };
+        // How many resets each segment gets, over IPv4 and IPv6.
+        let resets = |mark| {
+            let rx = Arrived {
+                mark,
+                ..Arrived::on(0)
+            };
+            [(CLOSED, FLAG_SYN), (LISTENS, FLAG_ACK)].map(|(port, flags)| {
+                let segment = segment(port, flags);
+                tcp::handle_segment_from(net, PEER, OWN, &segment, rx);
+                let over4 = sent4(crate::pkt::IP_PROTO_TCP);
+                tcp::handle_segment6_from(net, peer6, own6, &segment, rx);
+                (over4, sent().len())
+            })
+        };
+        if (resets(0), resets(7)) != ([(1, 1); 2], [(1, 1); 2]) {
+            return Err("a reset goes by a mark although fwmark_reflect is off");
+        }
+        ipv4_net::set(net, ipv4_net::NetKey::FwmarkReflect, 1);
+        if resets(7) != [(0, 1); 2] {
+            return Err("fwmark_reflect of IPv4 is not for its resets alone");
+        }
+        ipv6_net::set(net, ipv6_net::NetKey::FwmarkReflect, 1);
+        if (resets(0), resets(7)) != ([(1, 1); 2], [(0, 0); 2]) {
+            return Err("a reset does not go by the mark of the segment");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/netlink_route", resets_have_the_mark_of_the_segment);
+
 /// A connection is refused with the errno of the rule for its user or its port
 /// (`tcp_v4_connect`), and datagrams likewise.
 fn a_rule_refuses_the_sockets_it_names() -> TestResult {

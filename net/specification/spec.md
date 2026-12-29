@@ -5768,7 +5768,9 @@ References (public-only, all IETF documents):
   namespace, by their type too, for the lines `Icmp` and `IcmpMsg` of
   `/proc/net/snmp`.
   With `fwmark_reflect` of its family an error or echo reply is routed by the
-  mark that the hooks left the packet with. RX answers Echo Requests
+  mark that the hooks left the packet with, and so is a TCP segment that no connection
+  sends: a reset for a segment of none, and what answers for one that is over
+  (`Way::of_answer`). RX answers Echo Requests
   (RFC 4443 §2.2 source rules) and solicited NS→NA replies (RFC 4861
   §7.2.4, including the DAD-probe multicast reply) through the same
   surface; `ndp::on_ns` returns the reply body plus its IPv6

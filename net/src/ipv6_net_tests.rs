@@ -76,11 +76,15 @@ pub(crate) fn link_local(last: u8) -> [u8; 16] {
 
 /// How many IPv4 packets with the protocol ICMP were sent since the last look.
 pub(crate) fn icmp4_sent() -> usize {
+    sent4(crate::pkt::IP_PROTO_ICMP)
+}
+
+/// How many IPv4 packets with the protocol `protocol` were sent since the last look.
+pub(crate) fn sent4(protocol: u8) -> usize {
     let frames = core::mem::take(&mut *SENT.lock());
-    let icmp = |frame: &&Vec<u8>| {
-        frame[12..14] == [8, 0] && frame.get(ETH_HDR_LEN + 9) == Some(&crate::pkt::IP_PROTO_ICMP)
-    };
-    frames.iter().filter(icmp).count()
+    let is_one =
+        |frame: &&Vec<u8>| frame[12..14] == [8, 0] && frame.get(ETH_HDR_LEN + 9) == Some(&protocol);
+    frames.iter().filter(is_one).count()
 }
 
 /// Run `body` with a new namespace `net` that has the devices `names`, each up, with an
