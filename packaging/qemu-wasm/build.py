@@ -82,10 +82,10 @@ def patch(path, before, after):
     path.write_text(source.replace(before, after))
 
 
-def check_busybox(busybox):
+def check_busybox(busybox, copy):
     """Refuse a BusyBox that QEMU's CPU cannot run. A distribution that builds
     for x86-64-v4 has AVX-512 in it, and init would die of an illegal
-    instruction, which panics the kernel."""
+    instruction, which panics the kernel. `copy` is the executable copy."""
     advice = "use one built for baseline x86-64, such as Debian's busybox-static"
     notes = subprocess.check_output(["readelf", "-hlnW", busybox], text=True)
     if "X86-64" not in notes or "INTERP" in notes:
@@ -97,7 +97,7 @@ def check_busybox(busybox):
     if not emulator:
         print("Install qemu-user to have BusyBox tried on the CPU that QEMU emulates.")
         return
-    result = subprocess.run([emulator, "-cpu", "max", busybox, "sh", "-c", "echo $((6*7))"],
+    result = subprocess.run([emulator, "-cpu", "max", copy, "sh", "-c", "echo $((6*7))"],
                             capture_output=True, text=True, timeout=60)
     if result.returncode or result.stdout.strip() != "42":
         raise ValueError(f"{busybox} does not run on the CPU that QEMU emulates "
@@ -105,12 +105,11 @@ def check_busybox(busybox):
 
 
 def initramfs(busybox, root, output):
-    for directory in ["bin", "dev", "proc", "sys", "tmp"]:
+    for directory in ["bin", "dev", "proc", "run", "sys", "tmp"]:
         (root / directory).mkdir()
     shutil.copyfile(busybox, root / "bin/busybox")
     (root / "bin/busybox").chmod(0o755)
-    for name in "cat date dmesg echo free grep head ls mkdir mount ps pwd sh tail uname uptime".split():
-        (root / "bin" / name).symlink_to("busybox")
+    check_busybox(busybox, root / "bin/busybox")
     shutil.copyfile(HERE / "init.sh", root / "init.sh")
     entries = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
     with (output / "initramfs.cpio").open("wb") as archive:
@@ -126,7 +125,6 @@ def prepare(args):
         header = src.read(20)
     if header[:6] != b"\x7fELF\x02\x01" or header[18:] != b"\x3e\x00":
         raise ValueError("expected a little endian x86_64 ELF")
-    check_busybox(args.busybox)
     notes = subprocess.check_output(["readelf", "-n", args.kernel])
     if b"Xen" not in notes:
         raise ValueError("expected an x86_64 NARF ELF with a Xen PVH note")

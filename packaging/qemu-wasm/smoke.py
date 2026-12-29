@@ -10,9 +10,33 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import shutil
+import statistics
 from threading import Thread
+import time
 
 from playwright.sync_api import expect, sync_playwright
+
+# Milliseconds from a key to its echo. With the serial line on the guest's
+# slowed clock it is about 200.
+ECHO_LIMIT = 100
+
+
+def check_input(page, terminal):
+    """Time from a key to its echo, which the guest's serial line sets."""
+    times = []
+    for key in "abcdefghij":
+        before = terminal.inner_text()
+        started = time.monotonic()
+        page.keyboard.press(key)
+        page.wait_for_function("before => document.querySelector('.xterm-rows').innerText !== before",
+                               arg=before, polling=5, timeout=60000)
+        times.append(1000 * (time.monotonic() - started))
+        page.wait_for_timeout(100)
+    page.keyboard.press("Control+u")
+    typical = statistics.median(times)
+    print(f"a key's echo takes {typical:.0f} ms", flush=True)
+    if typical > ECHO_LIMIT:
+        raise RuntimeError(f"typing lags, {typical:.0f} ms to an echo")
 
 
 def smoke(site, chromium, timeout):
@@ -37,6 +61,7 @@ def smoke(site, chromium, timeout):
                 page.locator(".xterm-helper-textarea").focus()
                 # Let xterm answer ash's initial cursor-position query.
                 page.wait_for_timeout(2000)
+                check_input(page, terminal)
                 page.keyboard.type("echo NARF-$((6*7)); uname -r", delay=55)
                 page.keyboard.press("Enter")
                 expect(terminal).to_contain_text("NARF-42", timeout=timeout)
@@ -56,7 +81,18 @@ def smoke(site, chromium, timeout):
                 page.keyboard.press("Enter")
                 expect(terminal).to_contain_text("AGAIN-42", timeout=timeout)
                 expect(terminal).to_contain_text("narf /tmp #", timeout=timeout)
-                print("PASS: NARF BusyBox returned uname -r and accepted a second command")
+                # A program that the shell starts through its link, after Ctrl+C has thrown
+                # away a line.
+                page.wait_for_timeout(3000)
+                page.keyboard.type("echo dropped", delay=55)
+                page.keyboard.press("Control+c")
+                expect(terminal).to_contain_text("dropped^C", timeout=timeout)
+                page.keyboard.type("echo RAN-$(/run/uname -s)", delay=55)
+                page.keyboard.press("Enter")
+                started = time.monotonic()
+                expect(terminal).to_contain_text("RAN-Linux", timeout=timeout)
+                print(f"a program ran in {time.monotonic() - started:.1f} s", flush=True)
+                print("PASS: NARF's shell took commands, Ctrl+C and a program")
                 browser.close()
         finally:
             server.shutdown()

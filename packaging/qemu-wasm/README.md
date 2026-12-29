@@ -44,7 +44,9 @@ With Python Playwright and Chromium installed, run the following smoke
 test. It starts a temporary server on loopback, boots a fresh tab and
 checks shell arithmetic and the kernel release over the terminal. It then
 waits for the input queue to drain and types a second command to verify
-the guest can still read keystrokes and change directories.
+the guest can still read keystrokes and change directories. It also fails
+if a key takes more than 100 ms to appear, if Ctrl+C does not drop a line, or
+if a program does not run through its link in `/run`.
 
 ```sh
 python3 packaging/qemu-wasm/smoke.py target/qemu-wasm
@@ -62,6 +64,10 @@ python3 packaging/qemu-wasm/smoke.py target/qemu-wasm
   for emulated userspace. The packager adapts the pinned Emscripten glue
   and shares the time of the rate change across QEMU workers. Guest
   timestamps, timeouts and sleeps are unsuitable for performance tests.
+  The emulated serial line is faster by the same factor. Otherwise each key
+  waits about 0.2 seconds in the UART, which reports input once the line has
+  been idle for four characters.
+* `init.sh` puts links to all of BusyBox's programs on a tmpfs at `/run`.
 * Serve the entire output at a dedicated path on localhost or HTTPS with
   `.wasm` served as `application/wasm`. All URLs are relative. Hosts can set
   `Cross-Origin-Opener-Policy: same-origin` and

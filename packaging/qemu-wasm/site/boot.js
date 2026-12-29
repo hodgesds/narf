@@ -78,7 +78,12 @@ async function boot() {
     mod.mainScriptUrlOrBlob = new URL("./out.js", location.href).href;
     mod.locateFile = name => new URL(name, location.href).href;
     mod.arguments = [
-        "-nographic", "-monitor", "none", "-no-reboot", "-M", "pc",
+        "-display", "none", "-monitor", "none", "-no-reboot", "-M", "pc",
+        // The UART hands over a key after its line has been idle for four
+        // characters. The guest's clock is 512 times slower, so the line is
+        // 512 times faster. Ctrl+C goes to the guest and does not end QEMU.
+        "-chardev", "stdio,id=tty,signal=off",
+        "-device", "isa-serial,chardev=tty,baudbase=" + 115200 * 512,
         "-m", "1024M", "-cpu", "max", "-accel", "tcg,tb-size=128",
         "-L", "/", "-L", "/pack-rom", "-nic", "none",
         "-kernel", "/kernel", "-initrd", "/initramfs.cpio",
