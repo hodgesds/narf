@@ -2726,10 +2726,6 @@ pub(crate) fn settle_absent(count: usize, pages: impl Iterator<Item = VirtAddr>)
     }
 }
 
-/// Nothing: instruction caches see what is stored to memory here.
-#[inline]
-pub(crate) fn sync_code(_phys: PhysAddr, _flags: PtFlags) {}
-
 /// Nothing: the accessed bit is a hint, and Linux flushes nothing for it on x86
 /// (`ptep_clear_flush_young`).
 #[inline]

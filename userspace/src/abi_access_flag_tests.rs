@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 
 use narf_arch::aarch64::sysreg;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::aarch64::context;
 use narf_memory::aarch64::paging::{flags_at, PtFlags};
 use narf_memory::{AddressSpace, ClearRefs, PhysAddr, Region, RegionPerms, VirtAddr};
 
@@ -60,8 +61,8 @@ fn with_page(body: impl FnOnce(&AddressSpace) -> Result<(), &'static str>) -> Te
 /// cached, and which sets access flags itself or, if not `by_cpu`, does not.
 fn through_page_tables<R>(space: &AddressSpace, by_cpu: bool, access: impl FnOnce() -> R) -> R {
     narf_lib::sync::without_interrupts(|| {
-        // SAFETY: both registers can always be read at EL1.
-        let (root, control) = unsafe { (sysreg::read_ttbr0_el1(), sysreg::read_tcr_el1()) };
+        // SAFETY: EL1, and this stays on its CPU, as interrupts are off.
+        let (root, control) = unsafe { (context::save(), sysreg::read_tcr_el1()) };
         let during = if by_cpu { control } else { control & !TCR_HA };
         // SAFETY: only `HA` changes. Every leaf that the kernel uses itself has its access flag
         // set. A TLB may cache the field, so this CPU starts without one.
@@ -75,7 +76,7 @@ fn through_page_tables<R>(space: &AddressSpace, by_cpu: bool, access: impl FnOnc
         let result = access();
         switch(control);
         // SAFETY: what this CPU ran on before; interrupts were off in between.
-        unsafe { sysreg::write_ttbr0_el1(root) };
+        unsafe { context::restore(root) };
         result
     })
 }

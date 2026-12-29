@@ -24,7 +24,7 @@ fn smoke_pipe_linux_abi_userspace() -> TestResult {
     let original_root = unsafe { narf_arch::x86_64::cr::read_cr3() };
     #[cfg(target_arch = "aarch64")]
     // SAFETY: the harness runs at EL1 and retains this root throughout the test.
-    let original_root = unsafe { narf_arch::aarch64::sysreg::read_ttbr0_el1() };
+    let original_root = unsafe { narf_memory::aarch64::context::save() };
     narf_userspace::syscall::__test_clear_global();
     narf_userspace::user_task::__test_clear_hooks();
     narf_userspace::user_task::__test_clear_execve_hook();
@@ -103,7 +103,7 @@ fn smoke_pipe_linux_abi_userspace() -> TestResult {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: restore the live harness root before releasing user mappings.
     unsafe {
-        narf_arch::aarch64::sysreg::write_ttbr0_el1(original_root);
+        narf_memory::aarch64::context::restore(original_root);
     }
     let exited = narf_userspace::task::task_has_exited(id.raw());
     let result = address_space

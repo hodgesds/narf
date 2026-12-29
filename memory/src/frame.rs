@@ -945,6 +945,21 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
     console_write(&buf.bytes[..buf.len]);
 }
 
+/// Whether the instruction caches are known to hold what the frame at `phys`
+/// contains (`PG_dcache_clean`). See [`crate::icache`].
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn icache_synced(phys: PhysAddr) -> bool {
+    FRAME_INDEX.icache_synced(phys.raw() >> PAGE_SHIFT)
+}
+
+/// Say of the frame at `phys`, which the caller holds, what [`icache_synced`] tells.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn set_icache_synced(phys: PhysAddr, synced: bool) {
+    FRAME_INDEX.set_icache_synced(phys.raw() >> PAGE_SHIFT, synced);
+}
+
 /// Turn a live order-`order` block into `2^order` order-0 frames that may be
 /// freed one at a time (Linux `split_page`). `false`, changing nothing, when
 /// `frame` does not head a live block of that order.
@@ -3031,7 +3046,11 @@ pub fn user_charged_bytes() -> u64 {
 /// original cgroup.
 pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
     count_event(VmEvent::PgmigrateSuccess, 1);
-    let word = cow::transfer_frame_memcg(old, new);
+    let word = if crate::ksm::is_merged(old) {
+        crate::ksm_pages::migrate(old, new)
+    } else {
+        cow::transfer_frame_memcg(old, new)
+    };
     let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
         return;
     };
@@ -7294,6 +7313,31 @@ pub mod cow {
         map.increment(key).wrapping_add(1)
     }
 
+    /// [`inc_ref`] for a caller that has no reference and does not know whether anybody
+    /// has: `false` if the frame has no count, as one that is free (`folio_try_get`). It
+    /// may be somebody else's by then, so the caller looks what it is after this.
+    pub(crate) fn inc_ref_if_counted(phys: PhysAddr) -> bool {
+        let key = phys.raw();
+        if let Some(slot) = flat_slot(key) {
+            let more = |state: u64| {
+                let count = state as u32;
+                (count != 0)
+                    .then(|| (state & !FLAT_COUNT_MASK) | u64::from(count.saturating_add(1)))
+            };
+            return slot
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, more)
+                .is_ok();
+        }
+        let mut guard = REFCOUNTS[ref_shard(key)].map.lock();
+        match guard.as_mut() {
+            Some(map) if map.count(key) != 0 => {
+                map.increment(key);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Increment the COW reference for every non-zero frame in `frames`.
     ///
     /// Frames are grouped by refcount shard before any lock is taken, so a
@@ -7463,7 +7507,8 @@ pub mod cow {
     /// Fork uses this only for private frames whose child VMAs
     /// were never published.  The original owner is therefore still live: a
     /// count that falls from two to one is removed from the table, restoring
-    /// the implicit sole-owner representation, and no frame is released.
+    /// the implicit sole-owner representation, and no frame is released. A page that KSM
+    /// merged keeps its count of one, by which ksmd knows that it is there.
     /// Duplicate inputs remain distinct retains and are rolled back in full.
     /// This path allocates nothing and takes each touched shard at most once.
     pub(crate) fn rollback_inc_ref_batch(frames: &[PhysAddr]) {
@@ -7474,8 +7519,9 @@ pub mod cow {
                 if key == 0 || ref_shard(key) != shard {
                     continue;
                 }
+                let implicit = !crate::ksm::is_merged(phys);
                 if let Some(slot) = flat_slot(key) {
-                    let (previous, _) = flat_decrement(slot, true)
+                    let (previous, _) = flat_decrement(slot, implicit)
                         .expect("speculative COW retain must remain registered");
                     assert!(previous > 1, "cannot roll back the original COW owner");
                     continue;
@@ -7485,7 +7531,7 @@ pub mod cow {
                     .as_mut()
                     .expect("speculative COW retain must have a refcount table");
                 let (previous, _) = map
-                    .decrement(key, true)
+                    .decrement(key, implicit)
                     .expect("speculative COW retain must remain registered");
                 assert!(previous > 1, "cannot roll back the original COW owner");
             }
@@ -7759,15 +7805,18 @@ pub mod cow {
     ///
     /// The caller holds the region lock of the mapping, which excludes a new
     /// pin of its page. A pin that ends meanwhile may cost a needless copy.
+    ///
+    /// A page that KSM merged always has more than one, also when a single mapping is
+    /// left: it stays as it is until it is freed (`folio_test_ksm` there).
     pub(crate) fn sharers(phys: PhysAddr) -> u32 {
-        exclusive_if_pinned(phys, count(phys))
+        sharers_of(phys, count(phys))
     }
 
     /// [`sharers`] for every frame of `frames`, in the same order.
     pub(crate) fn sharers_batch(frames: &[PhysAddr]) -> Vec<u32> {
         let mut counts = count_batch(frames);
         for (count, phys) in counts.iter_mut().zip(frames) {
-            *count = exclusive_if_pinned(*phys, *count);
+            *count = sharers_of(*phys, *count);
         }
         counts
     }
@@ -7775,8 +7824,10 @@ pub mod cow {
     /// Looks for a pin only at more than one owner: a page that is not shared
     /// needs no second look, nor the lock of a hot-plugged frame's marker.
     #[inline]
-    fn exclusive_if_pinned(phys: PhysAddr, count: u32) -> u32 {
-        if count > 1 && is_dma_pinned(phys) {
+    fn sharers_of(phys: PhysAddr, count: u32) -> u32 {
+        if crate::ksm::is_merged(phys) {
+            count.max(2)
+        } else if count > 1 && is_dma_pinned(phys) {
             1
         } else {
             count

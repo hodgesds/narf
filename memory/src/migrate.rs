@@ -94,8 +94,18 @@ pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => migrate_frame_cached(src),
         1 => migrate_frame_single(src),
-        _ => migrate_frame_multi(src).inspect_err(|error| count_failed(*error)),
+        _ => {
+            // SAFETY: `src` is a live frame naming its node.
+            let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
+            migrate_shared_frame(src, node)
+        }
     }
+}
+
+/// Move a page that several mappings share after a fork or a merge to `node`, for all of
+/// them (`move_pages` with `MPOL_MF_MOVE_ALL`).
+pub fn migrate_shared_frame(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
+    migrate_frame_multi(src, node).inspect_err(|error| count_failed(*error))
 }
 
 /// Count a page that was to move and did not (`PGMIGRATE_FAIL`). One that moves counts
@@ -112,6 +122,10 @@ fn migrate_frame_cached(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     if !crate::swap_cache::is_cached(src) {
         return Err(MigrateError::NotMapped);
     }
+    // ksmd finds a page that it merged by its frame.
+    let Some(_ksm) = crate::ksm_pages::try_lock(src) else {
+        return Err(MigrateError::Raced);
+    };
     // SAFETY: `src` is a live frame naming its node.
     let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
     let frame = crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
@@ -183,10 +197,15 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// `folio_migrate_mapping`'s expected-refcount test. Here the frame-level
 /// test runs before any copy, and each owner rechecks under its own region
 /// lock, the lock its pins are taken under, before it is repointed.
-fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
+fn migrate_frame_multi(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
     }
+    // ksmd finds a page that it merged by its frame. While this has it locked ksmd maps it
+    // nowhere else, and a reference that ksmd has already counts below.
+    let Some(_ksm) = crate::ksm_pages::try_lock(src) else {
+        return Err(MigrateError::Raced);
+    };
     let mut owners: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
     crate::rmap::for_each_owner(src, |o| owners.push(o));
     let n = owners.len();
@@ -216,9 +235,13 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
         }
     }
 
-    // Allocate `dst` on `src`'s node and copy the contents.
-    // SAFETY: `src` is a live frame naming its node.
-    let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
+    // Somebody has the page who is neither in the reverse map nor the swap cache
+    // (`folio_migrate_mapping`).
+    if crate::frame::cow::count_beside_cache(src) as usize != n {
+        return Err(MigrateError::Raced);
+    }
+
+    // Copy the contents to `node`.
     let dst_frame =
         crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
     let dst = dst_frame.start_address();
@@ -242,6 +265,14 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     let moving = crate::swap_cache::start_move(src, dst, n as u32);
     if moving.is_none() {
         crate::swap_cache::give_up(src);
+        if crate::frame::cow::count(src) as usize != n {
+            // Somebody found it in the cache just now, and is about to map it.
+            for _ in 0..n {
+                crate::frame::cow::dec_ref(dst);
+            }
+            crate::frame::free_frame(dst_frame);
+            return Err(MigrateError::Raced);
+        }
     }
 
     // Repoint each owner atomically under its region lock.
@@ -1279,6 +1310,47 @@ mod tests {
         result
     }
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_owner);
+
+    /// A page that KSM merged moves for all who have it. It is a merged page at its new
+    /// place, and ksmd merges others into it there.
+    fn smoke_migrate_merged_page_for_all() -> TestResult {
+        use super::migrate_shared_frame;
+        use crate::frame::cow;
+        use crate::ksm::is_merged;
+        use crate::ksm_tests::{check, merge, space_with, with_ksm};
+
+        const ONE: u64 = 0x0000_0080_00B4_0000;
+        const OTHER: u64 = 0x0000_0080_00B8_0000;
+        const THIRD: u64 = 0x0000_0080_00BC_0000;
+        let result = with_ksm(|| {
+            let one = space_with(ONE, &[0x63])?;
+            let other = space_with(OTHER, &[0x63])?;
+            let from = merge(&[(&*one, ONE), (&*other, OTHER)])?;
+            __reset_resolver_for_test();
+            *TEST_AS_LIST.lock() = alloc::vec![one.clone(), other.clone()];
+            register_address_space_resolver(&LIST_AS_RESOLVER);
+            // SAFETY: a live frame naming its node.
+            let node = unsafe { crate::frame::narf_phys_node(from.raw()) };
+            let to = migrate_shared_frame(from, node)
+                .map_err(|_| TestResult::Fail("a merged page does not move"))?;
+            check(to != from, "it did not move")?;
+            check(
+                is_merged(to) && crate::rmap::owner_count(to) == 2 && cow::count(to) == 2,
+                "it is not the merged page of both at its new place",
+            )?;
+            check(
+                !is_merged(from) && cow::count(from) == 0,
+                "the old frame is a merged page still",
+            )?;
+            let third = space_with(THIRD, &[0x63])?;
+            let merged = merge(&[(&*one, ONE), (&*other, OTHER), (&*third, THIRD)])?;
+            check(merged == to, "ksmd does not find a page that moved")
+        });
+        TEST_AS_LIST.lock().clear();
+        __reset_resolver_for_test();
+        result
+    }
+    kernel_test_in!("memory/migrate", smoke_migrate_merged_page_for_all);
 
     /// A COW-shared frame pinned for device access is not migrated: the
     /// frame-level refusal leaves both owners, the refcount and the leaves

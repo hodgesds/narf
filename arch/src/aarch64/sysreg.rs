@@ -466,6 +466,26 @@ pub unsafe fn write_ttbr0_el1(value: u64) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Read the complete `TTBR1_EL1` value, including CnP.
+///
+/// # Safety
+/// Issues a privileged `MRS` on `TTBR1_EL1`; the caller must execute at EL1.
+#[inline]
+pub unsafe fn read_ttbr1_el1() -> u64 {
+    compiler_fence(Ordering::SeqCst);
+    let value: u64;
+    // SAFETY: caller establishes EL1 and `value` is the sole output.
+    unsafe {
+        asm!(
+            "mrs {value}, ttbr1_el1",
+            value = out(reg) value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+    value
+}
+
 /// Write `TTBR1_EL1` — Translation Table Base Register 1.
 ///
 /// # Safety
@@ -544,6 +564,27 @@ pub unsafe fn tlbi_all_inner_shareable() {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Invalidate every EL1&0 TLB entry of every ASID on this CPU (Linux
+/// `local_flush_tlb_all`).
+///
+/// # Safety
+/// EL1. Callers must sequence it after the page-table edits it covers.
+#[inline]
+pub unsafe fn tlbi_all_local() {
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: TLBI VMALLE1 is legal at EL1.
+    unsafe {
+        asm!(
+            "dsb nshst",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            options(nostack, preserves_flags),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 /// Invalidate every TLB entry tagged with `asid` across all CPUs in
 /// the inner-shareable domain.
 ///
@@ -601,6 +642,10 @@ pub fn hw_access_flag() -> bool {
     unsafe { read_tcr_el1() & TCR_HA != 0 }
 }
 
+/// `TCR_EL1.AS`: ASIDs have 16 bits. boot.S and smp_entry.S set it on every CPU, as
+/// Linux's `__cpu_setup` does. A CPU with 8-bit ASIDs ignores it.
+pub const TCR_EL1_AS: u64 = 1 << 36;
+
 /// Number of ASID bits the CPU implements (8 or 16). Read from
 /// `ID_AA64MMFR0_EL1.ASIDBits` (bits[7:4]); 0 = 8-bit ASIDs,
 /// 2 = 16-bit ASIDs.
@@ -618,6 +663,20 @@ pub fn asid_bits() -> u8 {
     }
 }
 
+/// `TTBRn_EL1.CnP` (Linux `TTBRx_EL1_CnP`): not part of the address of the table.
+pub const TTBR_EL1_CNP: u64 = 1;
+
+/// `ID_AA64MMFR2_EL1` of this CPU.
+#[inline]
+pub fn id_aa64mmfr2_el1() -> u64 {
+    let v: u64;
+    // SAFETY: ID_AA64MMFR2_EL1 is always readable at EL1.
+    unsafe {
+        asm!("mrs {}, id_aa64mmfr2_el1", out(reg) v, options(nomem, nostack));
+    }
+    v
+}
+
 /// Read the current TTBR0_EL1 ASID field (bits[63:48]).
 #[inline]
 pub fn read_ttbr0_asid() -> u16 {
@@ -627,27 +686,4 @@ pub fn read_ttbr0_asid() -> u16 {
         asm!("mrs {}, ttbr0_el1", out(reg) v, options(nomem, nostack));
     }
     ((v >> 48) & 0xFFFF) as u16
-}
-
-/// Write `TTBR0_EL1` with `(root_phys, asid)`. The root phys is
-/// kept in BADDR (bits[47:1]); the ASID lives in bits[63:48].
-///
-/// # Safety
-/// EL1; `root_phys` is a valid translation-table base; `asid` ≤
-/// the architectural max.
-#[inline]
-pub unsafe fn write_ttbr0_el1_with_asid(root_phys: u64, asid: u16) {
-    compiler_fence(Ordering::SeqCst);
-    let v = (root_phys & 0x0000_FFFF_FFFF_FFFE) | ((asid as u64) << 48);
-    // SAFETY: caller-asserted EL1 + valid root.
-    unsafe {
-        asm!(
-            "msr ttbr0_el1, {v}",
-            "dsb ish",
-            "isb",
-            v = in(reg) v,
-            options(nostack, preserves_flags),
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
 }

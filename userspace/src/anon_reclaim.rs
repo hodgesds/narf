@@ -128,7 +128,7 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
     let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut found: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    // Frames that several address spaces share after a fork.
+    // Frames that several mappings share after a fork, or because KSM merged them.
     let mut shared: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut of_all = SharedSwapOut::new();
     if found.try_reserve_exact(LOOK).is_err()
@@ -146,9 +146,13 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
         for phys in frames.by_ref().take(LOOK) {
             looked += 1;
             last = Some(phys);
-            if let Some(owner) = narf_memory::rmap::sole_owner(PhysAddr::new(phys)) {
+            let page = PhysAddr::new(phys);
+            // A page that KSM merged goes with those that are shared, also with one owner.
+            let merged = narf_memory::ksm::is_merged(page);
+            let owner = narf_memory::rmap::sole_owner(page).filter(|_| !merged);
+            if let Some(owner) = owner {
                 found.push((owner.root.as_u64(), owner.va.as_u64()));
-            } else if swap && narf_memory::rmap::owner_count(PhysAddr::new(phys)) > 1 {
+            } else if swap && (merged || narf_memory::rmap::owner_count(page) > 1) {
                 shared.push(phys);
             }
         }

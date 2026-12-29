@@ -183,7 +183,12 @@ conservative disabled table. On aarch64 `boot.S` (BSP) and `smp_entry.S` (each A
 0..=2 are unchanged and 3/4 add Normal-NC and Device-nGnRnE. Both also set
 `TCR_EL1.AS`, so that all bits of a 16-bit ASID count, and `TCR_EL1.HA` where
 `ID_AA64MMFR1_EL1.HAFDBS` is not zero, so that the CPU sets the access flag of a page
-that it uses (Linux `__cpu_setup`). On other CPUs the use takes
+that it uses, and invalidate the CPU's TLB before the MMU is turned on (Linux
+`__cpu_setup`). An AP whose ASIDs have fewer bits than the
+BSP's, for which no ASID is left, whose caches need more maintenance than those of the
+CPUs that were started at boot, or which has no CnP where those use it, does not come
+online. When all APs have started, the BSP settles both (`cache::settle_system_ctr`,
+`narf_memory::aarch64::cnp::settle`). On a CPU that does not set access flags the use takes
 an access flag fault, which `try_heal_user_abort` serves with
 `AddressSpace::serve_present_leaf`, as it does the first store after `MADV_FREE`:
 both are minor faults. An abort is served for its address without the tag in the top

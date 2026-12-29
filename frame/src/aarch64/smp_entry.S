@@ -100,6 +100,11 @@ _ap_start:
     dsb  sy
     isb
 
+    /* This CPU's TLB starts out UNKNOWN (Linux `__cpu_setup`). */
+    tlbi vmalle1
+    dsb  nsh
+    isb
+
     /* Enable MMU. */
     mrs  x0, sctlr_el1
     orr  x0, x0, #0x1

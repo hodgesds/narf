@@ -5,6 +5,7 @@
 
 //! What only the leaves of aarch64 have: the access flag, which the first use of a page sets
 //! by a fault if the CPU does not, no dirty bit, and swap entries laid out as in Linux.
+//! That they belong to an ASID is tested in `asid_tests.rs`.
 //!
 //! The fixtures are address spaces that no CPU has loaded. The accesses themselves are tested
 //! in `userspace/src/abi_access_flag_tests.rs`.
@@ -109,48 +110,6 @@ kernel_test_in!(
     "memory/leaf",
     smoke_aarch64_swap_entry_has_the_layout_of_linux
 );
-
-/// Every page of a program belongs to the ASID of its address space, whatever it may do with
-/// it, and after its rights changed, too.
-fn smoke_aarch64_user_pages_are_not_global() -> TestResult {
-    const BASE: u64 = 0x0000_0080_3b00_0000;
-    const CODE: u64 = BASE + 0x10_0000;
-    with_space(|space| {
-        map(space, BASE, 3, RW)?;
-        map(space, CODE, 1, RegionPerms::READ | RegionPerms::EXEC)?;
-        touch(space, BASE, 3)?;
-        touch(space, CODE, 1)?;
-        let own = |space: &AddressSpace| {
-            [va(BASE, 0), va(BASE, 1), va(BASE, 2), va(CODE, 0)]
-                .into_iter()
-                .all(|at| flags(space, at).contains(PtFlags::NOT_GLOBAL))
-        };
-        check(own(space), "a new page is global")?;
-        space
-            .mprotect_range(va(BASE, 1), PAGE, RegionPerms::READ)
-            .map_err(|_| "mprotect")?;
-        check(own(space), "mprotect made a page global")?;
-        // SAFETY: the parent is a live, inactive address space.
-        let child = unsafe { space.clone_for_fork() }.map_err(|_| "fork")?;
-        // SAFETY: the child owns its new root.
-        unsafe { child.materialize() }.map_err(|_| "materialize")?;
-        check(own(space) && own(&child), "fork made a page global")
-    })
-}
-kernel_test_in!("memory/leaf", smoke_aarch64_user_pages_are_not_global);
-
-/// The CPU looks at as many bits of an ASID as address spaces get (`TCR_EL1.AS`), so no two of
-/// them share translations, and `TLBI ASIDE1IS` names the ones that it is to retire.
-fn smoke_aarch64_whole_asid_is_used() -> TestResult {
-    const TCR_AS: u64 = 1 << 36;
-    // SAFETY: TCR_EL1 can always be read at EL1.
-    let control = unsafe { narf_arch::aarch64::sysreg::read_tcr_el1() };
-    verdict(check(
-        narf_arch::aarch64::sysreg::asid_bits() == 8 || control & TCR_AS != 0,
-        "the CPU takes 8 bits of a 16-bit ASID",
-    ))
-}
-kernel_test_in!("memory/leaf", smoke_aarch64_whole_asid_is_used);
 
 /// The fault of the first use sets the access flag of the page, and gives nothing else. A
 /// store is let through only where the mapping allows it and has the page alone.
