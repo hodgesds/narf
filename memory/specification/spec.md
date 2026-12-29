@@ -3790,7 +3790,12 @@ breakdown. Modules in tree:
   magazines + central per-class lists, `try_alloc_atomic` /
   `try_dealloc_atomic` for IRQ-context callers.
 - `heap.rs` — hybrid bootstrap-bump → slab `#[global_allocator]`,
-  `BOOTSTRAP_CAPACITY = 8 << 20`.
+  `BOOTSTRAP_CAPACITY = 12 << 20`. The arena lies where the linker puts it, and
+  its blocks are aligned by their address.
+- `heap_backend.rs`, `frame.rs` — the slots of the heap and frame allocators. A
+  shipped implementation is known by a method that no other crate can override
+  (`sealed.rs`), never by the address of its static, which has no size and may
+  share its address with another.
 - `hugepage.rs` — boot-reserved, protected-range-aware, per-NUMA-node 2 MiB /
   1 GiB pools (cmdline `hugepages_2m=N` / `hugepages_1g=N`) with hstate
   accounting; `hugetlb.rs` resizes them at runtime (buddy-backed growth,
