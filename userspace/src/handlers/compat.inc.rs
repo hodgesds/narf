@@ -16838,13 +16838,13 @@ pub(crate) fn futex_requeue_waiters_keyed(
         // A total bucket order makes opposite-direction concurrent requeues
         // deadlock-free.
         let mut source = FUTEX_WAITERS[source_bucket].values.lock();
-        let mut destination = FUTEX_WAITERS[destination_bucket].values.lock();
+        let mut destination = FUTEX_WAITERS[destination_bucket].values.lock_nested(1);
         let (movers, pi) = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
         let (moved, retarget) = futex_insert_waiters(&mut destination, key2, movers);
         (moved, retarget, pi)
     } else {
         let mut destination = FUTEX_WAITERS[destination_bucket].values.lock();
-        let mut source = FUTEX_WAITERS[source_bucket].values.lock();
+        let mut source = FUTEX_WAITERS[source_bucket].values.lock_nested(1);
         let (movers, pi) = futex_take_waiters(&mut source, key, n_move, FUTEX_BITSET_MATCH_ANY);
         let (moved, retarget) = futex_insert_waiters(&mut destination, key2, movers);
         (moved, retarget, pi)

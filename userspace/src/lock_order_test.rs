@@ -52,7 +52,10 @@ pub(crate) fn on_lock_wait<R>(mut step: impl FnMut(), path: impl FnOnce() -> R) 
         STEP.store(ptr::from_mut(&mut step).cast(), Ordering::Release);
         let previous = narf_lib::sync::__test_swap_lock_spin_hook(Some(hook));
         PREVIOUS.store(previous.map_or(0, |f| f as usize), Ordering::Release);
+        // The path waits for a lock that this CPU holds until `step` lets it go.
+        narf_lib::lockdep::pause();
         let result = path();
+        narf_lib::lockdep::resume();
         let _ = narf_lib::sync::__test_swap_lock_spin_hook(previous);
         STEP.store(ptr::null_mut(), Ordering::Release);
         result

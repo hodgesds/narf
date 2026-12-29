@@ -38,7 +38,6 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use core::task::{Context as TaskContext, Poll, Waker};
 
 use narf_block::scsi_device::ResetScope;
-use narf_drivers_storage_core::req_gate::{give_way, KeepCpu, ReqGate};
 use narf_drivers_storage_core::scsi_cmd::{
     DataDir, HostStatus, Payload, ScsiCmd, ScsiResult, UnitChange,
 };
@@ -46,6 +45,7 @@ use narf_drivers_storage_core::scsi_disk::{Attachment, BoxedScsi, HostLimits, Sc
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::{give_way, DeviceGate, DeviceGuard};
 
 use crate::ioc::{Ioc, IocError, Model, Regs};
 use crate::mpi::{
@@ -400,7 +400,7 @@ impl Memory {
 #[derive(Debug)]
 pub struct Chip {
     /// Serialises error recovery: a reset of one is a reset of both.
-    recovery: AtomicBool,
+    recovery: DeviceGate,
     /// Firmware for a controller that has no flash of its own.
     firmware: IrqSafeSpinLock<Option<Arc<DmaBuffer>>>,
 }
@@ -408,20 +408,13 @@ pub struct Chip {
 impl Chip {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            recovery: AtomicBool::new(false),
+            recovery: DeviceGate::new(()),
             firmware: IrqSafeSpinLock::new(None),
         })
     }
     pub(crate) fn firmware(&self) -> Option<Arc<DmaBuffer>> {
         self.firmware.lock().clone()
     }
-}
-
-/// Exclusive use of something others spin for ([`Adapter::exclusive`]).
-#[derive(Debug)]
-pub(crate) struct Exclusive<'a> {
-    _gate: ReqGate<'a>,
-    _cpu: KeepCpu,
 }
 
 /// One adapter. Never freed once probed: its interrupt handler holds a
@@ -446,7 +439,7 @@ pub struct Adapter {
     /// be on its way.
     drained: AtomicBool,
     /// Owner of the base frame and of `page`.
-    base: AtomicBool,
+    base: DeviceGate,
     page: DmaBuffer,
     pub(crate) drain_ms: AtomicU64,
     /// How often the controller was reset.
@@ -500,7 +493,7 @@ impl Adapter {
         }
         ioc.quiet();
         let shared = Arc::clone(&chip);
-        let gate = Self::exclusive(&shared.recovery);
+        let gate = shared.recovery.lock();
         Self::ready_chip(&ioc, &chip, peer.as_deref(), false)?;
         let facts = ioc.retry_facts()?;
         let port = ioc.read_port()?;
@@ -551,7 +544,7 @@ impl Adapter {
             }),
             irq_mode: AtomicU8::new(IrqMode::Polled as u8),
             drained: AtomicBool::new(false),
-            base: AtomicBool::new(false),
+            base: DeviceGate::new(()),
             page: narf_io::dma_alloc_coherent(&dma, PAGE, DomainId::DRIVER_1)
                 .map_err(|_| IocError::NoMemory)?,
             drain_ms: AtomicU64::new(crate::recovery::DRAIN_MS),
@@ -840,35 +833,14 @@ impl Adapter {
 
     // ── the driver's own requests ─────────────────────────────────
 
-    /// Exclusive use of `flag`, which others spin for: its holder is not
-    /// taken off the CPU.
-    pub(crate) fn exclusive(flag: &AtomicBool) -> Exclusive<'_> {
-        loop {
-            let cpu = KeepCpu::new();
-            if let Some(gate) = ReqGate::try_acquire(flag) {
-                return Exclusive {
-                    _gate: gate,
-                    _cpu: cpu,
-                };
-            }
-            drop(cpu);
-            if !give_way() {
-                let _ = narf_scheduler::responsive_spin_until(
-                    || !flag.load(Ordering::Acquire),
-                    narf_time::Deadline::after_ms(1),
-                );
-            }
-        }
-    }
-
     /// The right to recover commands and to reset the adapter.
-    pub(crate) fn recovery(&self) -> Exclusive<'_> {
-        Self::exclusive(&self.chip.recovery)
+    pub(crate) fn recovery(&self) -> DeviceGuard<'_, ()> {
+        self.chip.recovery.lock()
     }
 
     /// The right to use the base frame and the page buffer.
-    pub(crate) fn base(&self) -> Exclusive<'_> {
-        Self::exclusive(&self.base)
+    pub(crate) fn base(&self) -> DeviceGuard<'_, ()> {
+        self.base.lock()
     }
 
     /// The page buffer. The base frame's owner only.

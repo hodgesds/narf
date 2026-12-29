@@ -532,7 +532,7 @@ impl CpuSetState {
         self.members.lock().iter().any(|pid| {
             !children
                 .iter()
-                .any(|child| child.members.lock().contains(pid))
+                .any(|child| child.members.lock_nested(1).contains(pid))
         })
     }
 

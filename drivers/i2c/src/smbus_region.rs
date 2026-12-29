@@ -126,7 +126,7 @@ fn transact(
 ) -> (u8, u8) {
     let run = |op: SmbusOp<'_>| -> Result<(), I2cError> {
         let bus = bus.clone();
-        narf_scheduler::block_on(async move { bus.smbus_xfer(addr, op).await })
+        narf_scheduler::block_on_any(async move { bus.smbus_xfer(addr, op).await })
     };
     let result = match (protocol, write) {
         (attrib::QUICK, w) => run(SmbusOp::Quick { read: !w }).map(|()| 0),

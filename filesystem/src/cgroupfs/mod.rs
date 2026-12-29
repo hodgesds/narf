@@ -2422,7 +2422,8 @@ pub fn proc_pid_cgroup(pid: u64, reader_pid: u64) -> Vec<u8> {
     // One lock at a time.
     let zombie = || ZOMBIES.lock().get(&pid).map(|zombie| zombie.cgroup.clone());
     let cg = task_cgroup(pid).or_else(zombie).unwrap_or_else(root);
-    let path = match TASK_NS_ROOT.lock().get(&reader_pid).cloned() {
+    let namespace = TASK_NS_ROOT.lock().get(&reader_pid).cloned();
+    let path = match namespace {
         Some(namespace) => cgroup_path_relative(&cg, &namespace.root),
         None => cgroup_path(&cg),
     };
@@ -3122,7 +3123,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                 && enabled.contains(name)
                 && children
                     .values()
-                    .any(|child| child.enabled.lock().contains(name))
+                    .any(|child| child.enabled.lock_nested(1).contains(name))
             {
                 return Err(FsError::Busy);
             }
@@ -3958,7 +3959,8 @@ fn check_limits_for_new_child(parent: &Arc<Cgroup>) -> Result<(), FsError> {
                 return Err(FsError::TryAgain);
             }
         }
-        if let Some(maxn) = *c.max_descendants.lock() {
+        let maxn = *c.max_descendants.lock();
+        if let Some(maxn) = maxn {
             if c.nr_descendants() + 1 > maxn {
                 return Err(FsError::TryAgain);
             }

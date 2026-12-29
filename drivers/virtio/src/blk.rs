@@ -422,14 +422,35 @@ impl VirtioBlkDevice {
 
     /// Poll for completions.
     pub fn poll(&self) {
+        // Woken with the device unlocked, a few at a time.
+        const BATCH: usize = 16;
+        loop {
+            let mut wakers = [const { None::<Waker> }; BATCH];
+            let taken = self.take_completions(&mut wakers);
+            for waker in wakers.into_iter().flatten() {
+                waker.wake();
+            }
+            if taken < BATCH {
+                return;
+            }
+        }
+    }
+
+    /// Finish as many completed requests as `wakers` has room for, and put the
+    /// wakers of their owners there. How many there were.
+    fn take_completions(&self, wakers: &mut [Option<Waker>]) -> usize {
         let mut inner_guard = self.inner.lock();
         let inner = if let Some(ref mut i) = *inner_guard {
             i
         } else {
-            return;
+            return 0;
         };
 
-        while let Some((id, _len)) = inner.queue.poll_used() {
+        let mut taken = 0;
+        while taken < wakers.len() {
+            let Some((id, _len)) = inner.queue.poll_used() else {
+                break;
+            };
             if let Some(mut req) = inner.requests.remove(&(id as u16)) {
                 // SAFETY: `inner_guard` (the IrqSafeSpinLock on `self.inner`)
                 // is held for this whole function, serialising every path that
@@ -441,12 +462,12 @@ impl VirtioBlkDevice {
                     pool.free(req.pool_idx);
                 }
 
-                if let Some(waker) = req.waker.take() {
-                    waker.wake();
-                }
+                wakers[taken] = req.waker.take();
                 inner.queue.free_chain(id);
             }
+            taken += 1;
         }
+        taken
     }
 
     /// Submit a request and await completion via MSI-X. The

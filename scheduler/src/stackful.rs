@@ -274,7 +274,9 @@ fn try_acquire_kernel_stack(
             mag.pop()
         });
         // Tier 2: global depot.
-        if let Some(stack) = local.or_else(|| STACK_DEPOT.lock().pop()) {
+        // The depot's lock is let go before the stack is counted.
+        let depot = || STACK_DEPOT.lock().pop();
+        if let Some(stack) = local.or_else(depot) {
             count_spare_stack(&stack, false);
             return Ok(stack);
         }
@@ -736,6 +738,69 @@ pub fn preempt_count() -> u32 {
 #[inline]
 fn preempt_enabled() -> bool {
     preempt_count() == 0
+}
+
+/// A part of the task that has the stack this runs on, or `None` on the
+/// executor's own. It goes where the task goes: every switch, a direct transfer
+/// included, changes the current task of the CPU.
+///
+/// Call it with interrupts masked, or the caller may leave the CPU whose
+/// current task is read. The part stays valid for as long as the task's stack
+/// has a frame on it.
+fn current_part<T>(part: impl FnOnce(&KernelTask) -> &T) -> Option<core::ptr::NonNull<T>> {
+    let task = CURRENT_STACKFUL_TASK.inner[this_cpu()].load(Ordering::Acquire);
+    if task.is_null() {
+        return None;
+    }
+    // SAFETY: CURRENT names the running task, and its in-flight poll keeps it
+    // alive.
+    Some(core::ptr::NonNull::from(part(unsafe { &*task })))
+}
+
+/// [`current_part`]: how many live
+/// [`NestedBlock`](crate::sleep_pumps::NestedBlock)s it has.
+pub(crate) fn current_nested_blocks() -> Option<core::ptr::NonNull<AtomicU32>> {
+    current_part(|task| &task.nested_blocks)
+}
+
+/// [`current_part`]: how many live
+/// [`HolderMark`](crate::device_lock::HolderMark)s it has.
+pub(crate) fn current_lock_holds() -> Option<core::ptr::NonNull<AtomicU32>> {
+    current_part(|task| &task.lock_holds)
+}
+
+/// [`current_part`]: the sleeping locks it holds.
+pub(crate) fn current_sleeping_locks(
+) -> Option<core::ptr::NonNull<narf_lib::lockdep::SleepingStack>> {
+    current_part(|task| &task.sleeping_locks)
+}
+
+/// [`current_part`]: what is kept for a module's callback.
+pub(crate) fn current_callback_state(
+) -> Option<core::ptr::NonNull<crate::callback_state::CallbackState>> {
+    current_part(|task| &task.callback)
+}
+
+/// [`current_part`]: the callbacks that run on it.
+pub(crate) fn current_callback_runs() -> Option<core::ptr::NonNull<crate::callback_gate::StackRuns>>
+{
+    current_part(|task| &task.callback_runs)
+}
+
+/// Whether the task of `cell` has a stack of its own, is not running, and has a
+/// lock there that others may wait for: one that it took with a
+/// [`NestedBlock`](crate::sleep_pumps::NestedBlock) or a
+/// [`HolderMark`](crate::device_lock::HolderMark). The caller owns the task's
+/// slot.
+pub(crate) fn off_cpu_lock_holder(cell: &crate::WakeCell) -> bool {
+    let task = cell.stackful.load(Ordering::Acquire);
+    if task.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's slot owns the task, and the cell's pointer to it is
+    // cleared before that lets it go.
+    let task = unsafe { &*task };
+    task.nested_blocks.load(Ordering::Acquire) != 0 || task.lock_holds.load(Ordering::Acquire) != 0
 }
 
 /// Whether the timer may switch the caller out in the kernel: a task with a
@@ -3337,6 +3402,18 @@ pub struct KernelTask {
     /// The CPU a kernel task last ran on, `u32::MAX` before it first did. A user
     /// task has it in `user_scheduling`.
     last_cpu: AtomicU32,
+    /// Live [`NestedBlock`](crate::sleep_pumps::NestedBlock)s taken on this
+    /// stack. Here and not on the CPU: a holder that sleeps can go on elsewhere,
+    /// and its waits there are the ones that must poll no task.
+    nested_blocks: AtomicU32,
+    /// Live [`HolderMark`](crate::device_lock::HolderMark)s of this stack.
+    lock_holds: AtomicU32,
+    /// The sleeping locks held on this stack, in a kernel that checks their order.
+    sleeping_locks: narf_lib::lockdep::SleepingStack,
+    /// The callbacks that run on this stack, for who waits until they are over.
+    callback_runs: crate::callback_gate::StackRuns,
+    /// What is kept for a module's callback that runs on this stack.
+    callback: crate::callback_state::CallbackState,
     /// The future being driven. Pinned in a Box so its address is
     /// stable across poll calls.
     future: crate::tcb::ArenaFuture,
@@ -3675,6 +3752,11 @@ impl KernelTask {
             user_scheduling: None,
             slice_irq_start: AtomicU64::new(0),
             last_cpu: AtomicU32::new(u32::MAX),
+            nested_blocks: AtomicU32::new(0),
+            lock_holds: AtomicU32::new(0),
+            sleeping_locks: narf_lib::lockdep::SleepingStack::new(),
+            callback_runs: crate::callback_gate::StackRuns::new(),
+            callback: crate::callback_state::CallbackState::new(),
             future: crate::tcb::ArenaFuture::new(future),
             stack,
             // Default: free the stack to the buddy on drop. Set true only on
@@ -4650,9 +4732,11 @@ pub fn record_stack_wait(_wait: Pin<&StackWait>) -> Option<StackWaitRecord<'_>> 
 }
 
 impl KernelTask {
-    /// Unlink a wait entry still linked from this task's stack. Runs only
-    /// once the task has stopped running for good, before the stack goes.
-    fn detach_stack_wait(&self) {
+    /// Unlink what is still linked from this task's stack: a wait entry, and
+    /// the callbacks it was in. Runs only once the task has stopped running
+    /// for good, before the stack goes.
+    fn detach_from_stack(&self) {
+        self.callback_runs.abandon();
         let wait = self
             .stack_wait
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
@@ -4671,7 +4755,7 @@ impl Drop for KernelTask {
     /// RCU, so by the time this runs the slots are already clear; re-clear
     /// here in case a `KernelTask` is ever freed by some other path.
     fn drop(&mut self) {
-        self.detach_stack_wait();
+        self.detach_from_stack();
         self.unbind_wake_cell();
         self.drop_active_poll_waker();
         self.clear_current_slots();
@@ -5813,7 +5897,7 @@ unsafe fn yield_current_stackful_from(
 /// should fall back to a plain spin — there is nothing to yield to).
 ///
 /// The right primitive for a CONTENDED in-kernel spin-wait whose lock holder
-/// may be a DESCHEDULED task homed on THIS CPU (virtio-blk's `ReqGate`): a pure
+/// may be a DESCHEDULED task homed on THIS CPU (a `SleepingLock`'s): a pure
 /// `spin_loop` there monopolizes the CPU the holder needs to run on and
 /// livelocks (the `no_park_backstop` thundering-herd convoy). Yielding hands the
 /// CPU to the executor so it can run the holder, which then releases the lock;
@@ -6660,8 +6744,8 @@ impl Drop for StackfulAdapter {
         // (the field's own drop glue is a no-op under `ManuallyDrop`).
         let task = unsafe { core::mem::ManuallyDrop::take(&mut self.inner) };
         // A task dropped mid-park (budget kill, revoked cap) never unwinds:
-        // unlink its on-stack wait entry while the stack is still mapped.
-        task.detach_stack_wait();
+        // unlink what is on its stack while that is still mapped.
+        task.detach_from_stack();
         task.unbind_wake_cell();
         task.clear_current_slots();
         // This is the RCU-deferred reclaim: after the grace period below the
@@ -8014,7 +8098,8 @@ pub mod tests {
         }
         let lost = !DONE.load(Ordering::Acquire);
         STOP.store(true, Ordering::Release);
-        if let Some(w) = RESCUE.lock().take() {
+        let w = RESCUE.lock().take();
+        if let Some(w) = w {
             w.wake_by_ref();
         }
         for _ in 0..8 {
@@ -10658,7 +10743,8 @@ pub mod tests {
         impl Future for Revoker {
             type Output = ();
             fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-                if let Some(c) = self.slot.lock().take() {
+                let c = self.slot.lock().take();
+                if let Some(c) = c {
                     c.revoke();
                 }
                 DONE_REV.store(true, Ordering::Release);
@@ -13279,6 +13365,62 @@ pub mod tests {
         smoke_preempt_disable_nests_and_unwinds
     );
 
+    /// A `NestedBlock` belongs to the task that took it, not to the CPU it was
+    /// on: it holds wherever that task goes on, and does not hold for the next
+    /// task of the CPU it left.
+    fn smoke_nested_block_goes_with_its_task() -> TestResult {
+        use crate::sleep_pumps::{block_nested, nested_blocked};
+        let slot = &CURRENT_STACKFUL_TASK.inner[this_cpu()];
+        let saved = slot.load(Ordering::Acquire);
+        let holder = KernelTask::new(core::future::pending());
+        let other = KernelTask::new(core::future::pending());
+        let holder_ptr = &*holder as *const KernelTask as *mut KernelTask;
+        let other_ptr = &*other as *const KernelTask as *mut KernelTask;
+        slot.store(core::ptr::null_mut(), Ordering::Release);
+        let clean = !nested_blocked();
+
+        slot.store(holder_ptr, Ordering::Release);
+        let block = block_nested();
+        let held = nested_blocked();
+        // The holder sleeps. Another task runs, and then the executor.
+        slot.store(other_ptr, Ordering::Release);
+        let other_blocked = nested_blocked();
+        slot.store(core::ptr::null_mut(), Ordering::Release);
+        let executor_blocked = nested_blocked();
+        // It goes on, as it would on any CPU: the count is not looked up by one.
+        slot.store(holder_ptr, Ordering::Release);
+        let still_held = nested_blocked();
+        drop(block);
+        let released = !nested_blocked() && holder.nested_blocks.load(Ordering::Acquire) == 0;
+        // The executor's own count, which stays with its CPU, holds for a task
+        // that is polled on top of it.
+        slot.store(core::ptr::null_mut(), Ordering::Release);
+        let block = block_nested();
+        slot.store(other_ptr, Ordering::Release);
+        let below = nested_blocked();
+        slot.store(core::ptr::null_mut(), Ordering::Release);
+        drop(block);
+        slot.store(saved, Ordering::Release);
+
+        if !clean {
+            return TestResult::Fail("a NestedBlock was already live on this CPU");
+        }
+        if !held || !still_held {
+            return TestResult::Fail("the holder's waits may poll tasks");
+        }
+        if other_blocked || executor_blocked {
+            return TestResult::Fail("the block stayed on the CPU the holder left");
+        }
+        if !released {
+            return TestResult::Fail("the release did not reach the holder's count");
+        }
+        if !below {
+            return TestResult::Fail("a block of the executor does not hold on top of it");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/stackful", smoke_nested_block_goes_with_its_task);
+
     /// A held plain spinlock pins its holder: preemption is off for
     /// the guard's whole life, so the per-CPU held-lock count the
     /// allocator consults cannot be stranded by migration.
@@ -13297,6 +13439,16 @@ pub mod tests {
         drop(guard);
         if preempt_count() != depth_before {
             return TestResult::Fail("plain lock leaked its preemption pin");
+        }
+        // The same pin for a lock word of a crate below: the holder stays, and
+        // is no spin lock holder to the allocator.
+        let pin = narf_lib::sync::pin_holder();
+        if preempt_count() != depth_before + 1 || plain_spinlocks_held() != held_before {
+            return TestResult::Fail("a holder's pin did not only disable preemption");
+        }
+        drop(pin);
+        if preempt_count() != depth_before {
+            return TestResult::Fail("a holder's pin was not taken back");
         }
         TestResult::Pass
     }

@@ -131,10 +131,13 @@ impl ControllerState for PidsState {
         match file {
             "pids.current" => format!("{}\n", self.current.load(Ordering::Acquire).max(0)),
             "pids.peak" => format!("{}\n", self.peak.load(Ordering::Acquire)),
-            "pids.max" => match *self.limit.lock() {
-                None => "max\n".into(),
-                Some(n) => format!("{n}\n"),
-            },
+            "pids.max" => {
+                let limit = *self.limit.lock();
+                match limit {
+                    None => "max\n".into(),
+                    Some(n) => format!("{n}\n"),
+                }
+            }
             "pids.events" => format!("max {}\n", self.events_max.load(Ordering::Acquire)),
             "pids.events.local" => {
                 format!("max {}\n", self.events_local_max.load(Ordering::Acquire))

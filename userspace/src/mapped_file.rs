@@ -5260,7 +5260,8 @@ static FORK_DONT_COPY: IrqSafeSpinLock<BTreeMap<u64, Vec<(u64, u64)>>> =
 pub(crate) fn finish_fork_address_space(
     child: &narf_memory::AddressSpace,
 ) -> Result<(), AddressSpaceError> {
-    if let Some(ranges) = FORK_DONT_COPY.lock().remove(&child.identity()) {
+    let ranges = FORK_DONT_COPY.lock().remove(&child.identity());
+    if let Some(ranges) = ranges {
         for (base, len) in ranges {
             child.punch_fixed(narf_memory::VirtAddr::new(base), len)?;
         }
@@ -6371,7 +6372,8 @@ mod tests {
                 // produces.
                 self.generation.fetch_add(1, Ordering::Release);
                 self.size.store(4096, Ordering::Release);
-                if let Some(aspace) = self.zap_as.lock().clone() {
+                let aspace = self.zap_as.lock().clone();
+                if let Some(aspace) = aspace {
                     let id = aspace.identity();
                     let base = self.zap_base.load(Ordering::Acquire);
                     let outcome = aspace.with_vma_transaction(|| {

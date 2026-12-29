@@ -1736,7 +1736,10 @@ pub fn kind() -> Option<TpmKind> {
 }
 
 pub fn with_tpm<R>(f: impl FnOnce(&Tpm) -> R) -> Option<R> {
-    TPM.lock().as_ref().map(|t| f(t.as_ref()))
+    // Cloned out: `f` may wait for the device, which nobody may do under the
+    // lock.
+    let t = TPM.lock().clone();
+    t.map(|t| f(&t))
 }
 
 /// Test-only: drop the singleton handle. The `narf_tpm::registry`

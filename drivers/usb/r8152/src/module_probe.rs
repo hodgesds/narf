@@ -71,6 +71,9 @@ const ST_STOPPED: u32 = 19;
 const ST_FAILED: u32 = 0xff;
 
 unsafe extern "C" {
+    fn narf_monotonic_ns() -> u64;
+    fn narf_preempt_disable();
+    fn narf_preempt_enable();
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
     fn narf_kmalloc(size: usize, align: usize) -> *mut u8;
     fn narf_kfree(ptr: *mut u8, size: usize, align: usize);
@@ -153,6 +156,28 @@ struct Device {
     drops: AtomicU64,
 }
 
+/// Take a lock word. Its holder is not preempted: a task that the timer put in
+/// its place on the same CPU would wait for a holder that cannot go on.
+fn lock_word(word: &AtomicBool) {
+    // SAFETY: undone by `unlock_word`.
+    unsafe { narf_preempt_disable() };
+    while word
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        // SAFETY: reads a clock. The kernel answers the holder's TLB flush there
+        // for a waiter with interrupts masked.
+        unsafe { narf_monotonic_ns() };
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_word(word: &AtomicBool) {
+    word.store(false, Ordering::Release);
+    // SAFETY: pairs with `lock_word`, or with a `try_lock` that took the lock.
+    unsafe { narf_preempt_enable() };
+}
+
 impl Device {
     const fn new() -> Self {
         Self {
@@ -184,21 +209,23 @@ impl Device {
         }
     }
     fn lock(&self) {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        lock_word(&self.busy);
     }
     fn try_lock(&self) -> bool {
-        self.busy
+        // SAFETY: undone here, or by `unlock`.
+        unsafe { narf_preempt_disable() };
+        let taken = self
+            .busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
+            .is_ok();
+        if !taken {
+            // SAFETY: pairs with the call above.
+            unsafe { narf_preempt_enable() };
+        }
+        taken
     }
     fn unlock(&self) {
-        self.busy.store(false, Ordering::Release);
+        unlock_word(&self.busy);
     }
     fn mac_bytes(&self) -> [u8; 6] {
         let lo = self.mac[0].load(Ordering::Acquire).to_le_bytes();
@@ -712,10 +739,19 @@ fn publish(dev: &Device, slot: usize) {
     let token = dev.token.load(Ordering::Acquire);
     let mac = dev.mac_bytes();
     let mut ifindex = 0u32;
+    // Registration waits for other tasks that configure interfaces, which no
+    // holder of a spin lock may do. The device is not running yet, so nothing
+    // but its removal, which changes the generation, happens meanwhile.
+    let generation = dev.generation.load(Ordering::Acquire);
+    dev.unlock();
     // SAFETY: mac readable; ifindex writable; tx_c mapped.
     let rc = unsafe {
         narf_usb_netif_register_with_context(token, mac.as_ptr(), tx_c as usize, &mut ifindex)
     };
+    dev.lock();
+    if dev.generation.load(Ordering::Acquire) != generation {
+        return;
+    }
     if rc != 0 {
         fail(dev, ST_RUNNING);
         log(b"r8152: netif registration failed\n");
@@ -772,9 +808,8 @@ fn on_rx(dev: &Device, slot: usize) {
     if status == 0 && n > 0 && n <= codec::RX_BUF_LEN {
         let ifindex = dev.ifindex.load(Ordering::Acquire);
         let v2 = codec::uses_rx_desc_v2(dev.rtl_version());
-        // Collect segments first: delivery may splice a VLAN
-        // tag through tx_buf, never mutating the RX buffer
-        // mid-walk.
+        // Collect segments first: putting a VLAN tag back
+        // overwrites the descriptor in front of its frame.
         let mut segs = [codec::RxSegment {
             offset: 0,
             len: 0,
@@ -790,34 +825,40 @@ fn on_rx(dev: &Device, slot: usize) {
             segs[count] = seg;
             count += 1;
         }
+        // Deliver with the slot lock dropped: the stack may answer
+        // a frame at once, and `tx_c` takes the same lock. The RX
+        // buffer stays ours meanwhile: no request has it, and only
+        // the end of this function posts the next.
+        let generation = dev.generation.load(Ordering::Acquire);
+        dev.unlock();
         for seg in &segs[..count] {
             let frame = &buf[seg.offset..seg.offset + seg.len];
             if !codec::rx_segment_deliverable(seg.csum, frame) {
                 dev.drops.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let rc = match seg.vlan_tag {
-                Some(tag) => match buf_slice(&dev.tx_buf, TX_BUF)
-                    .and_then(|out| codec::insert_vlan_tag(frame, tag, out).map(|len| (out, len)))
-                {
-                    Some((out, len)) => {
-                        // SAFETY: out[..len] is the spliced frame.
-                        unsafe { narf_usb_netif_rx(token, ifindex, out.as_mut_ptr(), len) }
-                    }
-                    None => EINVAL,
+            let span = match seg.vlan_tag {
+                Some(tag) => codec::push_vlan_tag(buf, seg.offset, seg.len, tag)
+                    .map(|start| (start, seg.len + 4)),
+                None => Some((seg.offset, seg.len)),
+            };
+            let rc = match span {
+                // SAFETY: the span lies inside buf[..n].
+                Some((start, len)) => unsafe {
+                    narf_usb_netif_rx(token, ifindex, buf.as_mut_ptr().add(start), len)
                 },
-                None => {
-                    // SAFETY: frame lies inside buf[..n].
-                    unsafe {
-                        narf_usb_netif_rx(token, ifindex, buf.as_mut_ptr().add(seg.offset), seg.len)
-                    }
-                }
+                None => EINVAL,
             };
             if rc == 0 {
                 dev.rx_bytes.fetch_add(seg.len as u64, Ordering::Relaxed);
             } else {
                 dev.drops.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        dev.lock();
+        // The lock was free meanwhile: the module may have been stopped.
+        if dev.generation.load(Ordering::Acquire) != generation {
+            return;
         }
     }
     if dev.stage.load(Ordering::Acquire) == ST_RUNNING {

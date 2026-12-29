@@ -102,7 +102,8 @@ pub struct SmmResult {
 pub unsafe fn smm_call(cmd: u32, arg: u32) -> SmmResult {
     #[cfg(any(test, feature = "kernel-test"))]
     {
-        if let Some(mock) = *SMM_MOCK.lock() {
+        let mock = *SMM_MOCK.lock();
+        if let Some(mock) = mock {
             return mock(cmd, arg);
         }
     }

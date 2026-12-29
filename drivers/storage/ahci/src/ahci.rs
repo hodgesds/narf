@@ -73,13 +73,13 @@
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use crate::req_gate::ReqGate;
 use crate::satl::{self, AtaEnd, AtaFailure, AtaPort, Taskfile};
 
 use narf_block::scsi_device::{ScsiData, ScsiInfo};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
+use narf_scheduler::device_lock::{DeviceGate, DeviceGuard};
 
 pub use narf_drivers_storage_core::ata_id::*;
 
@@ -443,9 +443,9 @@ pub struct Ahci {
     /// Serialises synchronous transfers (and this controller's
     /// scratch / transfer-buffer contents) across callers. Spun on
     /// WITHOUT masking interrupts — see
-    /// [`crate::req_gate::ReqGate`] for why this replaces holding
+    /// [`DeviceGate`] for why this replaces holding
     /// the controller lock across a 30-second-budget CI/D2H poll.
-    req_gate: AtomicBool,
+    req_gate: DeviceGate,
     /// This controller's persistent 4 KiB command scratch
     /// (cmd_list@0x000, fis_recv@0x400, cmd_tbl@0x500,
     /// data@0x600), allocated lazily by [`Self::scratch_phys`].
@@ -1084,7 +1084,7 @@ impl Ahci {
             block_port: 0,
             capacity: 0,
             _init_dma: None,
-            req_gate: AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             scratch: IrqSafeSpinLock::new(None),
             xfer: IrqSafeSpinLock::new(None),
             disks: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
@@ -4022,7 +4022,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         self.check_live()?;
         // Interrupts stay enabled for the whole transfer: hold the
         // device's request gate, not an IRQ-masking lock. See
-        // `crate::req_gate::ReqGate`.
+        // `DeviceGate`.
         let _gate = self.ahci.port_gate(self.port);
         self.check_live()?;
         let stage = DmaStage {
@@ -4325,8 +4325,8 @@ impl Drop for Waiting<'_> {
 
 /// Let others run while waiting for what somebody else has.
 fn give_way() {
-    if !narf_scheduler::cooperative_yield() {
-        // As in `ReqGate::acquire`.
+    if !narf_scheduler::device_lock::give_way() {
+        // As in `DeviceLock::lock`.
         narf_lib::sync::service_masked_spin();
         for _ in 0..64 {
             core::hint::spin_loop();
@@ -4374,7 +4374,7 @@ impl AhciPort {
             if self.ahci.is_suspended() {
                 return Err(AtaFailure::Gone);
             }
-            if let Some(_gate) = ReqGate::try_acquire(&self.ahci.req_gate) {
+            if let Some(_gate) = self.ahci.req_gate.try_lock() {
                 if self.ahci.is_suspended() {
                     return Err(AtaFailure::Gone);
                 }
@@ -4393,7 +4393,7 @@ impl AhciPort {
             give_way();
         }
         loop {
-            if let Some(_gate) = ReqGate::try_acquire(&self.ahci.req_gate) {
+            if let Some(_gate) = self.ahci.req_gate.try_lock() {
                 self.ahci.look_at_guest(self.port);
                 let mut guest = guest.lock();
                 match core::mem::replace(&mut *guest, Guest::None) {
@@ -4465,10 +4465,10 @@ pub(crate) fn command_progress(regs: &impl AhciRegs, off: u64, old_error: bool) 
 impl Ahci {
     /// The request gate for a block request to `port`, once no command of
     /// someone else's is on it.
-    fn port_gate(&self, port: u8) -> ReqGate<'_> {
+    fn port_gate(&self, port: u8) -> DeviceGuard<'_, ()> {
         let mut waiting = None;
         loop {
-            let gate = ReqGate::acquire(&self.req_gate);
+            let gate = self.req_gate.lock();
             self.look_at_guest(port);
             if !self.has_guest(port) {
                 self.wake_port(port);
@@ -4483,9 +4483,9 @@ impl Ahci {
     /// The request gate once no port has a command on it. Those that have
     /// one at `patience` are given up. With a `patience` this is for suspend,
     /// where no other task may run.
-    fn quiet_gate(&self, patience: Option<narf_time::Deadline>) -> ReqGate<'_> {
+    fn quiet_gate(&self, patience: Option<narf_time::Deadline>) -> DeviceGuard<'_, ()> {
         loop {
-            let gate = ReqGate::acquire(&self.req_gate);
+            let gate = self.req_gate.lock();
             let give_up = patience.is_some_and(|p| p.expired());
             for port in 0..32 {
                 self.look_at_guest(port);
@@ -4519,7 +4519,7 @@ impl Ahci {
         if !self.has_guest(port) {
             return false;
         }
-        if let Some(_gate) = ReqGate::try_acquire(&self.req_gate) {
+        if let Some(_gate) = self.req_gate.try_lock() {
             self.look_at_guest(port);
         }
         self.has_guest(port)
@@ -4918,8 +4918,7 @@ fn publish_atapi(ctrl: &'static Ahci, first_host_no: u32, first_print_id: u32) {
 /// AHCI function installs, not just the first). Held only long
 /// enough to read an installed device's address — NEVER across a
 /// device round-trip, which busy-polls CI-clear/D2H with a
-/// 30-second budget. See [`crate::req_gate`] for the livelock this
-/// prevents.
+/// 30-second budget. See [`narf_scheduler::device_lock`].
 ///
 /// Each controller is individually boxed: growing the `Vec` never
 /// moves an installed `Ahci`, and entries are never removed, so
@@ -5306,7 +5305,7 @@ fn ahci_resume_all() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
 
 fn ahci_resume_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
-    let _gate = ReqGate::acquire(&ctrl.req_gate);
+    let _gate = ctrl.req_gate.lock();
     ctrl.asleep.store(0, Ordering::Relaxed);
     // Re-run the probe init sequence against the SAME mapped BAR
     // and the SAME init DMA areas (the mapping and the areas

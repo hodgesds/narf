@@ -212,7 +212,8 @@ pub fn set_free_pages_hook(hook: Option<fn() -> usize>) {
 /// Free frames available, per the injected hook or the real frame
 /// allocator. `None` means "unknown" (no reclaim decision is made).
 fn free_pages_available() -> Option<usize> {
-    if let Some(f) = *FREE_PAGES_HOOK.lock() {
+    let f = *FREE_PAGES_HOOK.lock();
+    if let Some(f) = f {
         return Some(f());
     }
     Some(narf_memory::frame_stats().free)

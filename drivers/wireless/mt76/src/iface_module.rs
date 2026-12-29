@@ -847,7 +847,8 @@ impl ModuleNetdev {
     /// sniffer stop is the poll path's job (async); this only retires the
     /// kernel-side token, so a stale setup can never publish again.
     fn close_monitor(&self) {
-        if let Some(token) = self.monitor_token.lock().take() {
+        let token = self.monitor_token.lock().take();
+        if let Some(token) = token {
             // SAFETY: `token` is a handle this module's begin call returned.
             let _ = unsafe { ffi::narf_netif_monitor_end(platform::device(), token) };
         }
@@ -2221,7 +2222,8 @@ pub fn register(info: RadioInfo) -> Result<(), WirelessError> {
 /// the session (reporting the disconnect and the interface removal) and
 /// unregisters the netdev.
 pub fn withdraw() {
-    if let Some(dev) = NETDEV.lock().take() {
+    let dev = NETDEV.lock().take();
+    if let Some(dev) = dev {
         dev.dead.store(true, Ordering::Release);
         // Retire AF_PACKET publication first: the netdev goes away with the
         // device, and a live token must never outlive it. The firmware

@@ -550,7 +550,8 @@ pub fn __reset_for_test() {
             .collect()
     };
     for shard in &ANONYMOUS_PAGES {
-        if let Some(refs) = core::mem::take(&mut *shard.refs.lock()) {
+        let refs = core::mem::take(&mut *shard.refs.lock());
+        if let Some(refs) = refs {
             frames.extend(refs.into_keys());
         }
     }
@@ -794,7 +795,7 @@ fn vt_replace_frame(old_phys: u64, new_phys: u64) -> bool {
             .as_ref()
             .is_some_and(|refs| refs.contains_key(&old_phys))
         {
-            let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock();
+            let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock_nested(1);
             let count = old_guard
                 .as_mut()
                 .and_then(|refs| refs.remove(&old_phys))
@@ -810,7 +811,7 @@ fn vt_replace_frame(old_phys: u64, new_phys: u64) -> bool {
         }
     } else {
         let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock();
-        let mut old_guard = ANONYMOUS_PAGES[old_shard].refs.lock();
+        let mut old_guard = ANONYMOUS_PAGES[old_shard].refs.lock_nested(1);
         if let Some(count) = old_guard.as_mut().and_then(|refs| refs.remove(&old_phys)) {
             assert!(
                 new_guard

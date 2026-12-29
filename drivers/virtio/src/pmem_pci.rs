@@ -27,13 +27,13 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
     bring_up, discover, driver_ok, fail, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
-use crate::req_gate::ReqGate;
 
 pub const VIRTIO_PMEM_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_PMEM_PCI_DEVICE: u16 = 0x105B;
@@ -75,7 +75,7 @@ pub struct VirtioPmemPci {
     queue: IrqSafeSpinLock<Option<Virtqueue>>,
     _queue_buf: DmaBuffer,
     queue_notify_off: u16,
-    req_gate: AtomicBool,
+    req_gate: DeviceGate,
     /// Region from config space; `None` when the device uses the
     /// shared-memory-region form (recorded as such, not invented).
     region: Option<(u64, u64)>,
@@ -173,7 +173,7 @@ impl VirtioPmemPci {
             queue: IrqSafeSpinLock::new(Some(queue)),
             _queue_buf: queue_buf,
             queue_notify_off,
-            req_gate: AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             region,
             shmem_region,
             ready: AtomicBool::new(true),
@@ -193,7 +193,7 @@ impl VirtioPmemPci {
         if !self.ready.load(Ordering::Acquire) {
             return Err(VirtioPciError::NoQueues);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let scratch = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let base = scratch.dma_addr().raw();

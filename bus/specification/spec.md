@@ -611,13 +611,19 @@ As implemented today, hot-plug events flow as `HotplugEvent` via
 `probe_all` on attach and routes detach to the bound driver's
 remove hook (§9.6). The bridge-ISR event source is
 `pcie_port` (Linux `pcieport`): a class-06:04 match that wires
-one MSI vector per root/downstream port to `pcie_aer::aer_isr`
-+ `hotplug::hotplug_isr`, enables AER root-error reporting on
-root ports and Slot Control `HPIE|PDC` on hot-plug-capable
-slots. The hot-plug and AER workers run on any CPU and hold
-`PORT_SERVICE_WORK` while they call drivers, so a driver is never
-probed or removed in the middle of a recovery that they drive.
-PME/DPC port services and INTx fallback remain unwired.
+one MSI vector per root/downstream port to
+`pcie_aer::service_root_ports`, `hotplug::hotplug_isr` and the DPC
+service, enables AER root-error reporting on root ports and Slot
+Control `HPIE|PDC` on hot-plug-capable slots. The interrupt handler
+notes and clears what the AER root ports received
+(`pcie_aer_source::latch`, Linux `aer_irq`), since a port names the
+requester of its first error only, and queues one work item. The
+work runs on any CPU and holds `PORT_SERVICE_WORK` while it calls
+drivers, so a driver is never probed or removed in the middle of a
+recovery. When a port had several errors at once, the functions
+below it with an error on record are all recovered (Linux
+`find_source_device`).
+The PME port service and INTx fallback remain unwired.
 Error recovery is `pcie_recovery::do_recovery` (Linux
 `pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
 slot-reset → `resume`); `do_recovery_with_flr` backs its reset arm

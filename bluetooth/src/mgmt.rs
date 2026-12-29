@@ -706,7 +706,8 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
         // The instance goes with the global mode (see
         // ADV_INSTANCE): LE off drops recorded advertising, and
         // userspace is told the instance is gone.
-        if let Some(instances) = ADV_INSTANCE.lock().remove(&index) {
+        let instances = ADV_INSTANCE.lock().remove(&index);
+        if let Some(instances) = instances {
             for inst in instances {
                 narf_filesystem::bluetooth::publish_mgmt_event(&frame(
                     EV_ADVERTISING_REMOVED,
@@ -825,7 +826,8 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     // means the controller default, so the common power-on issues
     // no extra command.
     if settings & SETTING_LE != 0 {
-        if let Some(selected) = SELECTED_PHY.lock().get(&index).copied() {
+        let selected = SELECTED_PHY.lock().get(&index).copied();
+        if let Some(selected) = selected {
             issue(
                 index,
                 op::HCI_LE_SET_DEFAULT_PHY,
@@ -844,7 +846,8 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
 /// may already be stopped (a connect is in flight, or the pump is
 /// gone); the mgmt state is cleared either way.
 fn stop_discovery_quiet(index: u16) {
-    if let Some(disc_type) = DISCOVERING.lock().remove(&index) {
+    let disc_type = DISCOVERING.lock().remove(&index);
+    if let Some(disc_type) = disc_type {
         LIMITED_DISCOVERY.lock().remove(&index);
         let _ = crate::pump::central_stop_scan(index as usize);
         narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, disc_type, false));
