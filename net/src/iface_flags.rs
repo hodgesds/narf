@@ -387,19 +387,22 @@ pub fn change(admin: &AdminHandle, asked: LinkFlags) -> Result<u32, AdminError> 
     change_and_tell(admin, asked, None)
 }
 
+/// Sends the link message of a new device, by its namespace and name.
+type Tell<'a> = &'a mut dyn FnMut(u64, &str);
+
 /// `rtnl_configure_link`: [`change`] of a device that is new and set up. The link
 /// message is there whatever the flags are, and is that of a new device: `tell` sends
 /// it, with the namespace and the name of the device.
 pub(crate) fn configure(
     admin: &AdminHandle,
     asked: LinkFlags,
-    tell: &mut dyn FnMut(u64, &str),
+    tell: Tell<'_>,
 ) -> Result<(), AdminError> {
     change_and_tell(admin, asked, Some(tell)).map(|_| ())
 }
 
 /// The link message of `__dev_notify_flags`, or that of `tell` for a new device.
-fn tell_flags(net_ns_id: u64, name: &str, changes: u32, tell: Option<&mut dyn FnMut(u64, &str)>) {
+fn tell_flags(net_ns_id: u64, name: &str, changes: u32, tell: Option<Tell<'_>>) {
     if let Some(tell) = tell {
         tell(net_ns_id, name);
     } else if changes != 0 {
@@ -411,7 +414,7 @@ fn tell_flags(net_ns_id: u64, name: &str, changes: u32, tell: Option<&mut dyn Fn
 fn change_and_tell(
     admin: &AdminHandle,
     asked: LinkFlags,
-    tell: Option<&mut dyn FnMut(u64, &str)>,
+    tell: Option<Tell<'_>>,
 ) -> Result<u32, AdminError> {
     let _rtnl = rtnl_lock();
     let name = admin.iface_name();
