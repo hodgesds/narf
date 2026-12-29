@@ -677,13 +677,9 @@ fn time_wait_within_host(family: u16) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn smoke_proc_tcp_time_wait_within_the_host() -> TestResult {
+pub fn __test_proc_tcp_time_wait_within_the_host() -> TestResult {
     crate::abi_test_support::with_setup(|| {
         time_wait_within_host(AF_INET)?;
         time_wait_within_host(AF_INET6)
     })
 }
-kernel_test_in!(
-    "userspace/proc_tcp",
-    smoke_proc_tcp_time_wait_within_the_host
-);

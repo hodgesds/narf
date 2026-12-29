@@ -1058,6 +1058,20 @@ fn smoke_proc_tcp_loopback_identity() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("userspace/proc_tcp", smoke_proc_tcp_loopback_identity);
 
+#[cfg(feature = "kernel-test")]
+fn smoke_proc_tcp_time_wait_within_the_host() -> narf_kernel_test::TestResult {
+    narf_filesystem::procfs::net::__test_with_tcp_hooks(
+        tcp_adapter,
+        tcp6_adapter,
+        narf_userspace::__test_proc_tcp_time_wait_within_the_host,
+    )
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "userspace/proc_tcp",
+    smoke_proc_tcp_time_wait_within_the_host
+);
+
 fn udp6_adapter(
     net_ns_id: u64,
 ) -> alloc::vec::Vec<narf_filesystem::procfs::net::Udp6SocketSnapshot> {
