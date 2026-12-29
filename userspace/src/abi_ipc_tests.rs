@@ -4697,8 +4697,10 @@ fn smoke_abi_sysvipc_objects_end_with_their_namespace() -> TestResult {
         use crate::namespaces::{
             current_ipc_ns, release_task, setns_ipc, unshare_ipc, IpcNamespace,
         };
+        /// How a task leaves its namespace, where it may go to another one.
+        type Leave = fn(u64, &Arc<IpcNamespace>);
         let other = IpcNamespace::new();
-        let ways: [(fn(u64, &Arc<IpcNamespace>), &'static str); 3] = [
+        let ways: [(Leave, &'static str); 3] = [
             (
                 |task, _| unshare_ipc(task),
                 "a namespace outlasts the unshare of its only task",

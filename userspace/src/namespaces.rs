@@ -1238,8 +1238,8 @@ fn ipc_task_shard(task: u64) -> &'static IpcTaskShard {
 
 fn install_ipc_ns(task: u64, ns: Arc<IpcNamespace>) {
     // Dropped after the table's lock is released: with its last reference a namespace takes
-    // the tables of the System V objects, and those are locked when a task's namespace is
-    // looked up here.
+    // the tables of semaphores and message queues, and with these locked a task's namespace
+    // is looked up here.
     let old = ipc_task_shard(task)
         .namespaces
         .lock()
