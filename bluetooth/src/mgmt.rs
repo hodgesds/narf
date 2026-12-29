@@ -841,7 +841,10 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
             )?;
         }
     }
-    if settings & SETTING_LE != 0 && advertising_active(index) {
+    // With both, nothing is advertised until something changes (Linux
+    // `hci_powered_update_adv_sync`).
+    let both = advertising_mode(index) != 0 && instances::any(index);
+    if settings & SETTING_LE != 0 && advertising_active(index) && !both {
         apply_advertising_with(index, settings)?;
     }
     Ok(())

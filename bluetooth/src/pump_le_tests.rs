@@ -535,6 +535,35 @@ fn smoke_pump_set_advertising_comes_first() -> TestResult {
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_set_advertising_comes_first);
 
+/// Power-on puts SET_ADVERTISING or an instance on the air, and nothing where
+/// there are both, until one of them changes (Linux
+/// `hci_powered_update_adv_sync`).
+fn smoke_pump_power_on_advertises_one_kind() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        let after_power_on = || {
+            radio.set(SET_POWERED, &[0])?;
+            radio.set(SET_POWERED, &[1])?;
+            Ok::<bool, &'static str>(identity::advertised(0).is_some())
+        };
+        radio.set(SET_ADVERTISING, &[2])?;
+        if !after_power_on()? {
+            return Err("SET_ADVERTISING was not on the air after power-on");
+        }
+        // Instance 1, connectable, without a duration, timeout or data.
+        radio.set(ADD_ADVERTISING, &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+        if after_power_on()? {
+            return Err("one of the two was on the air after power-on");
+        }
+        radio.set(SET_ADVERTISING, &[0])?;
+        if identity::advertised(0).is_none() || !after_power_on()? {
+            return Err("the instance was not on the air");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_power_on_advertises_one_kind);
+
 /// The reply of mgmt to `opcode`, from the status of a Command Complete on.
 fn answer(opcode: u16, params: &[u8]) -> Vec<u8> {
     let mut frame = opcode.to_le_bytes().to_vec();
