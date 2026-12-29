@@ -430,8 +430,7 @@ fn compose(
             channel_mask,
         )
     }?;
-    let native = alloc::boxed::Box::new(native);
-    mac::prepare_chip(&*native, &o.image, mac, profile)?;
+    mac::prepare_chip(&native, &o.image, mac, profile)?;
     let _ = native.arm_msi();
     // SAFETY: complete parked MAC/key-cache/queue preparation succeeded on
     // this same non-cloneable native adapter; prepare does not start DMA.
