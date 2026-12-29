@@ -797,7 +797,7 @@ pub fn vmstat::node_events(node: usize, event: VmEvent) -> u64;
 pub fn vmstat::events(event: VmEvent) -> u64;
 /// Counts the pages of one pass, for `/proc/vmstat` and, through
 /// `MemcgOps::count_event`, for `memory.stat` of the cgroups they are charged to. Pages
-/// that become active or inactive (with `MemcgOps::count_active`, how many are), that come
+/// that become active or inactive, that come
 /// back after reclaim took them, that go to swap or come from there, and that are given up
 /// with `MADV_FREE` count there too, and page faults through `MemcgOps::count_task_event`.
 /// Who reclaims goes by the flags of the pass (`KSWAPD`, `DIRECT`, `PROACTIVE`); a
@@ -807,23 +807,24 @@ pub struct vmstat::ReclaimTally { .. }
 pub fn register_shrinker(shrinker: Shrinker);
 /// The per-shrinker scan token guards `scan` only, never `count`
 /// or another shrinker's scan; a busy shrinker is excluded from
-/// the proportional shares by peeking the token. Frame-LRU
-/// `register_page` growth is preallocated outside the shard lock
-/// (spare buffers swapped in), and both LRU lists stay at least
-/// as capacious as the slot count so transfers never allocate
-/// under the lock.
+/// the proportional shares by peeking the token. Those that hold pages of files run for
+/// `vm.drop_caches` alone: reclaim takes such pages from the lists (`vmscan`).
+/// What could be freed without swap: pages of files on the lists, and objects.
 pub fn shrinkable_pages() -> usize;
 /// Compatibility alias with the same base-page unit.
 pub fn shrinkable_objects() -> usize;
-/// Allocation-free; returns a value in `0..=target_pages`.
+/// `try_to_free` by its older name.
 pub fn shrink_all(target_pages: usize) -> usize;
-/// Frame LRU first, then shrinkers for the remaining page deficit. A pass
+/// The objects in the caches of the kernel and the pages on the lists each give their part,
+/// by how much there is of either; nothing is unmapped or swapped out. `try_to_free_ctx`
+/// does the same as far as the flags of its pass allow. A pass
 /// that frees less than its target calls `wake_flushers`: what it could not
 /// free of the page cache is dirty (Linux `shrink_inactive_list` →
 /// `wakeup_flusher_threads(WB_REASON_VMSCAN)`).
 pub fn try_to_free(target_pages: usize) -> usize;
 /// Install/run the dirty page-cache writeback wake without a filesystem
-/// dependency in this crate (`narf_filesystem::writeback` installs it). The
+/// dependency in this crate (`narf_filesystem::writeback` installs one, and the cache of
+/// mapped files another). A
 /// hook runs on the reclaim path: allocation-free, never waits, and takes no
 /// lock reclaim's caller may hold.
 pub fn set_flusher_wake_hook(hook: fn());
@@ -877,16 +878,63 @@ impl LateUser { pub fn of(space: &Arc<AddressSpace>) -> Option<LateUser>; }
 pub fn set_last_user_hook(hook: fn());
 pub fn put_last_users();
 /// What it asks of the caches: the mapped and the dirty pages of a node in those of the
-/// filesystems, and to unmap clean pages of files for a pass.
+/// filesystems.
 pub fn set_node_files_hook(hook: fn(usize) -> NodeFiles);
-pub fn set_unmap_files_hook(hook: fn(&ReclaimCtx) -> usize);
-/// Active pages (`folio_mark_accessed`, `folio_check_references`, `shrink_active_list`).
-/// There are no lists: two bits in the word of a frame say that it was used once, and
-/// that it was used again and so is active. Reclaim passes over an active page, and makes
-/// it inactive if the inactive ones of its kind are few on the node.
+/// The pages of programs and of files by age (`mm/folio.c`, `include/linux/mm_inline.h`).
+/// Each node has five lists for each memory cgroup: `InactiveAnon`, `ActiveAnon`,
+/// `InactiveFile`, `ActiveFile` and `Unevictable`, the newest page first; the last one is
+/// only counted. A page is on one of them from its allocation until it is freed, whoever has
+/// it: a mapping, several, a file, shared memory or the swap cache. What a program gave up
+/// with `MADV_FREE` is among those of files. The neighbours of a page and the name that its
+/// file gave it lie in the unused part of the descriptor of its frame (40 bytes); memory
+/// that is added while the system runs has a table for them, 10 MiB for each GiB. New pages
+/// and those that move wait in batches of 31 for each CPU (`folio_batch`), which kswapd makes
+/// (`make_batches`) and `drain_all` empties.
+pub enum lru::Lru { InactiveAnon, ActiveAnon, InactiveFile, ActiveFile, Unevictable }
+pub fn lru::pages_within(root: u32, node: usize, lru: Lru) -> u64;
+pub fn lru::make_batches();
+pub fn lru::drain();
+pub fn lru::drain_all();
+/// The lists of a cgroup, made with it and never freed: the next cgroup with that number has
+/// them. When it is removed its pages become the oldest ones of the cgroup above it
+/// (`lru_reparent_memcg`).
+pub fn lru::memcg_online(id: u32, parent: u32) -> bool;
+pub fn lru::memcg_offline(id: u32);
+/// The name by which the cache of a file finds a page again. It is given before anybody
+/// else can find the page there, and goes with the page when that is migrated.
+pub type lru::FileKey = [u64; 3];
+pub fn lru::set_file_key(phys: PhysAddr, key: FileKey);
+/// Use of a page through a file (`folio_mark_accessed`): the first one marks it, the second
+/// one makes it active.
 pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
-pub fn active::passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool;
 pub fn active::is_active(phys: PhysAddr) -> bool;
+/// Reclaim from the lists (`mm/vmscan.c`). A pass goes through the cgroups that it is for,
+/// and looks at 1/4096 of each list at first and at all of it in the end. How much of that
+/// is anonymous and how much of files says `get_scan_count`: `vm.swappiness`, and what
+/// either kind cost lately in pages that were used again, read again or written. Pages leave
+/// their list in clusters of 32. An active one becomes inactive when the inactive ones are
+/// few (`inactive_is_low`) or came back too often; one of a file that a program runs and used
+/// stays once more. An inactive one that was used stays, and is active if that happened
+/// twice. `memory.min` and `memory.low` spare their part of a cgroup's pages.
+/// The caches of files register what a pass needs of them: how a page is, to unmap pages, and
+/// to free one that is clean and that nobody else has. Each finds the page by its name with
+/// its own lock held, and does nothing if another page has the frame by then.
+pub struct vmscan::FileOwner {
+    pub look: fn(FileKey, PhysAddr) -> Option<FilePageState>,
+    pub unmap: fn(&[(FileKey, PhysAddr)]),
+    pub free: fn(FileKey, PhysAddr, bool) -> bool,
+}
+pub enum vmscan::FileCache { Filesystems, Mapped }
+pub fn vmscan::register_file_owner(cache: FileCache, owner: &'static FileOwner);
+/// A page that reclaim met while it was dirty or being written goes next once it is written.
+pub fn vmscan::end_writeback(phys: PhysAddr);
+/// `zone_reclaimable_pages` for the scope of a pass.
+pub fn vmscan::reclaimable_pages(ctx: &ReclaimCtx) -> usize;
+/// `MADV_COLD` and `MADV_PAGEOUT` for pages that nobody else has mapped.
+impl AddressSpace {
+    pub fn madvise_cold(&self, base: VirtAddr, len: u64, page_out: bool)
+        -> Result<(), AddressSpaceError>;
+}
 
 /// What each page block of 2 MiB is used for (`/proc/pagetypeinfo`): it goes to another
 /// migratetype when the allocator takes at least half of it from the lists of one for the
@@ -897,7 +945,7 @@ pub fn frame::page_block_counts(node: usize, zone: Zone) -> [u64; NUM_MIGRATE_TY
 pub fn paging::direct_map_kib() -> [u64; 3];
 
 /// Pages that come back soon after reclaim took them (`mm/workingset.c`). A page that is
-/// taken leaves the time of its node's clock behind, an anonymous one beside its swap
+/// taken leaves its cgroup and the time of the clock of its lists behind, an anonymous one beside its swap
 /// slot, one of a file in a table with a place for each page of memory. The clock goes on
 /// by one for each page taken or activated. If no more went by than there are pages in
 /// use, the page is active from the start. The table is made at the first cache that
@@ -1477,11 +1525,9 @@ impl UserPagePin {
 ///     leaf is restored, its slot discarded and uncharged, its frame kept,
 ///     no Clear fires for it, and the count excludes it (try_to_unmap_one's
 ///     anon-exclusive back-off). An access_remote write does the same.
-///   - madvise_free does not mark it (the address space remembers that there are
-///     marked pages, so a pass need not look for them where there are none; a pass
-///     for one node leaves the marks on others); pin_user_page drops an existing
+///   - madvise_free does not mark it; pin_user_page drops an existing
 ///     LAZYFREE mark (follow_page_pte's FOLL_TOUCH folio_mark_dirty); and
-///     discard_lazyfree_pages keeps a pinned page and clears its mark
+///     reclaim keeps a pinned page and clears its mark
 ///     (try_to_unmap_one's MADV_FREE reference test). Device writes never
 ///     set DIRTY and pins carry no dirty mark, so a marked page is never
 ///     pinned under the region lock.
@@ -1916,14 +1962,13 @@ impl AddressSpace {
     /// stays without contents: each access to it is `Bus`.
     pub fn unuse_swap_area(&self, swap_type: u8, cursor: &mut u64)
         -> Result<bool, SwapError>;
-    /// Select bounded private-anonymous resident runs with CLOCK ageing.
-    /// A region-lock-protected virtual cursor resumes after the last inspected
-    /// page and wraps through the address space, so successive bounded passes
-    /// do not repeatedly walk an already-swapped low-address prefix.
-    pub fn collect_anon_reclaim_candidates(
+    /// Runs of private resident pages among those at `pages`, in ascending order, that `scan`
+    /// takes, for `plan_reclaim_ranges`. Reclaim has the addresses from the reverse map.
+    pub fn collect_anon_reclaim_candidates_at(
         &self,
         out: &mut Vec<ReclaimRangeCandidate>,
-        max_pages: usize,
+        pages: &[u64],
+        scan: AnonScan,
     );
     /// Materialize every recorded base-page region; used for exec build and
     /// callers that explicitly require eager population. No memory for a page
@@ -3242,12 +3287,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - Memory-cgroup reclaim runs with no lock held: in the kswapd of the node, which
   works off a node's requests side by side (`memcg::take_requests`) before it
   completes the ticket of the refused charge, or in a task that writes a limit
-  (`memcg::ReclaimRounds`). It takes only pages whose recorded cgroup is the one
-  being reclaimed or below it: private anonymous pages through swap, clean
-  unmapped page cache through `memcg::register_file_reclaimer`. The memcg OOM is
+  (`memcg::ReclaimRounds`). It takes pages from the lists of the cgroup being
+  reclaimed and of those below it, by the balance that `memory.reclaim` or
+  `vm.swappiness` says. The memcg OOM is
   queued only after several rounds in a row, some milliseconds apart, freed
   nothing, and does nothing when there is room by then. The last of these rounds
-  also takes pages in active use, and those of processes that left the cgroup.
+  also looks at every page of these lists.
   A fault retries at a cgroup's limit (`ReclaimTicket::memcg`) until there is
   room or its task is killed; `reclaim::retry_at_limit` does the same for pages
   that the kernel brings in without a fault. Such a wait asks the kswapd for a
@@ -3913,11 +3958,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   request nor a failure arriving during a pass can mismatch completion with
   another cycle. Once a node enters the low band, kswapd keeps
   balancing against the live deficit to high rather than treating gross page
-  eviction as net watermark progress; one zero-yield CLOCK ageing pass is
+  eviction as net watermark progress; one pass without a page freed is
   retried before declaring no progress. It takes pages of its own node alone,
-  as Linux's does from its `pglist_data`: a cache that knows the node of its
-  pages looks at those, and the pages of programs are found by a walk over the
-  frames of the node with the reverse map. An allocation that may use any node
+  from the lists of that node, which its workers share. An allocation that may use any node
   wakes the kswapd of each. A `brk` extension
   reserves virtual address space only; physical user frames are allocated
   lazily by the demand-fault path and inherit the same watermark policy.
@@ -3952,11 +3995,17 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - PSS is a range-selection weight, never evidence that physical memory was
   released. Watermark progress advances only by conservative reverse-map
   `expected_free_pages`; locked, malformed, and zero-yield ranges are skipped.
-  Private-anonymous CLOCK selection retains an approximate virtual scan cursor
-  under the authoritative region lock. A bounded pass resumes after its last
-  inspected page and wraps once; VMA mutation may leave the cursor in a hole,
-  which is handled by seeking to the next ordered region. Candidate execution
-  still revalidates residency, eligibility, and ownership independently.
+  Candidate execution revalidates residency, eligibility, and ownership
+  independently of who chose the page.
+- A page whose word says that it is on a list stays there, and keeps the marks
+  that name the list, unless the lock of the lists is held. Who frees a page takes
+  its word away first, and then takes it off its list. So a frame number in a batch
+  or in a cluster of a pass may be out of date: whoever uses it looks at the word,
+  and the owner of the page checks by name that the page is still there. The lock of
+  the lists is taken below those of the owners (reverse map, regions, swap, files,
+  KSM); nothing is allocated and no other lock but that of the cgroup records is
+  taken under it. The lists of a cgroup that is removed are locked before those of
+  the one above it.
 - Order-0 watermark reclaim does not trigger compaction. Higher-order allocator
   failure remains the compaction admission signal and invokes the bounded
   node-local direct-compaction path before giving up, matching Linux's

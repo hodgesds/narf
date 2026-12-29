@@ -1255,6 +1255,11 @@ file's EOF, a guard page) `EFAULT`; a killed task leaves with `EINTR`. A page in
 swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
+`MADV_COLD` makes the pages of the range inactive that no other mapping has, and
+`MADV_PAGEOUT` has them go to swap or back to their file at once, a shared page of a
+file only through a mapping that may write to it. Both are `EINVAL` from the first
+mapping on that is locked in memory or a device's, and `ENOMEM` for a hole after the
+rest is done (`AddressSpace::madvise_cold`); `process_madvise` takes them too.
 `madvise(2)` accepts unimplemented performance-only hints
 as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 `MADV_WIPEONFORK` and `MADV_DONTDUMP` (and `MADV_DOFORK`, `MADV_KEEPONFORK`,
@@ -4786,7 +4791,7 @@ whoever's job that is.
   the descriptor's device), an unmount and the forced power-off's emergency sync write every
   file's, including files nothing has open any more. The flusher is an
   ordinary task that may run on any CPU; it exists from the first writable
-  shared file mapping, or from the first time reclaim wants mapped pages back,
+  shared file mapping, or from the first time reclaim meets dirty pages,
   until no user task is left and nothing unmapped is
   waiting for writeback, and teardown restarts it when pages were left.
   Oldest unwritten store with no sync: an unmapped page is written by the
@@ -4794,10 +4799,9 @@ whoever's job that is.
   has been seen dirty for 30 s (about 40 s from the store, Linux about 35 s,
   because the clock starts when a pass first sees the page, not at the
   store), longer when more writable mapped pages exist than one pass's
-  16,384-page sweep covers. When memory is short, on one node too, and there are
-  not enough clean pages, a mapped page does not wait for its 30 s. Clean mapped pages are
-  unmapped for reclaim, here and in a filesystem's own cache, except those of a
-  locked mapping.
+  16,384-page sweep covers. When reclaim meets dirty pages alone, a mapped page does
+  not wait for its 30 s. Reclaim unmaps the oldest pages itself, here and in a
+  filesystem's own cache, except those of a locked mapping, and frees the clean ones.
 - *One batch.* Every writer runs the same engine. Per batch it takes the
   file's writeback lock; pins up to 256 pages (1 MiB) under the cache lock
   without comparing or copying anything; with the cache lock released
