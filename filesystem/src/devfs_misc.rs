@@ -300,6 +300,12 @@ impl core::fmt::Debug for TunIffCaller<'_> {
 pub type TunSetIffFn =
     fn(&str, u16, &TunIffCaller<'_>) -> Result<(u64, alloc::string::String), i32>;
 
+/// `TUNATTACHFILTER`: the file's id, the `struct sock_fprog` and the
+/// instructions that it names.
+pub type TunAttachFilterFn = fn(u64, [u8; 16], &[u8]) -> Result<(), i32>;
+/// A write: the file's id, the packet and the lengths of its buffers.
+pub type TunWriteFn = fn(u64, &[u8], &[usize]) -> Result<usize, i32>;
+
 /// Hooks frame installs for `/dev/net/tun`. The functions but `set_iff` take
 /// the id `set_iff` returned, which is that of the attached file.
 #[derive(Clone, Copy, Debug)]
@@ -318,7 +324,7 @@ pub struct TunHooks {
     pub set_tx_filter: fn(u64, u16, &[u8]) -> Result<u64, i32>,
     /// `TUNATTACHFILTER` with the `struct sock_fprog` and the instructions
     /// that it names.
-    pub attach_filter: fn(u64, [u8; 16], &[u8]) -> Result<(), i32>,
+    pub attach_filter: TunAttachFilterFn,
     /// `TUNDETACHFILTER`.
     pub detach_filter: fn(u64) -> Result<(), i32>,
     /// `TUNGETFILTER`.
@@ -329,7 +335,7 @@ pub struct TunHooks {
     /// shared memory (EAGAIN when there is none).
     pub read: fn(u64, usize) -> Result<alloc::vec::Vec<u8>, i32>,
     /// Take a packet that came in buffers of the given lengths.
-    pub write: fn(u64, &[u8], &[usize]) -> Result<usize, i32>,
+    pub write: TunWriteFn,
     /// No packet is longer than this with what stands before it.
     pub max_write: usize,
     /// `tun_set_persist(id, on)`.

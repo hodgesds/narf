@@ -835,7 +835,7 @@ fn smoke_tun_queues_detach_and_attach() -> TestResult {
         if tun_set_queue(second, IFF_DETACH_QUEUE) != Ok(())
             || tun_set_queue(second, IFF_DETACH_QUEUE) != Err(EINVAL)
             || before != 4
-            || !tun_flags(second).is_some_and(|flags| flags & IFF_DETACH_QUEUE != 0)
+            || tun_flags(second).is_none_or(|flags| flags & IFF_DETACH_QUEUE == 0)
             || tun_flags(first).is_none_or(|flags| flags & IFF_DETACH_QUEUE != 0)
         {
             return Err("IFF_DETACH_QUEUE");
