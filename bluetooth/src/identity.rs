@@ -288,6 +288,33 @@ pub(crate) fn resolve(index: u16, addr: &[u8; 7]) -> [u8; 7] {
     find_by_rpa(index, addr).map_or(*addr, |irk| irk.identity)
 }
 
+/// [`resolve`] for an address that has just been heard. One that is a
+/// peer's identity shows that whatever private address it was known under
+/// is no longer in use: it is called at its identity address from here on
+/// (Linux `process_adv_report`).
+pub(crate) fn heard(index: u16, addr: &[u8; 7]) -> [u8; 7] {
+    let peer = resolve(index, addr);
+    if peer == *addr {
+        with(index, |c| {
+            if let Some(held) = c.irks.iter_mut().find(|i| i.identity == *addr) {
+                held.rpa = [0; 6];
+            }
+        });
+    }
+    peer
+}
+
+/// A new non-resolvable private address (Vol 6 Part B §1.3.2.2), other than
+/// the public address `own`. `None` without entropy.
+pub(crate) fn non_resolvable(own: &[u8; 6]) -> Option<[u8; 6]> {
+    let random = crate::pump::NarfSmpCrypto.rand128()?;
+    let mut address = [0u8; 6];
+    address.copy_from_slice(&random[..6]);
+    address[5] &= 0x3F;
+    let usable = address != *own && address != [0; 6] && address != [255, 255, 255, 255, 255, 63];
+    usable.then_some(address)
+}
+
 /// The IRK that made `addr`, which the peer is then known to be using.
 /// The address seen last needs no computation (Linux
 /// `hci_find_irk_by_rpa`).
@@ -464,6 +491,11 @@ mod tests {
             || address_to_call(INDEX, &BOB) != BOB
         {
             return Err("a resolvable private address did not give its peer's identity");
+        }
+        // Heard under its identity address, a peer is called there again.
+        let at_rest = heard(INDEX, &BOB) == BOB && address_to_call(INDEX, &ALICE) == on_air;
+        if !at_rest || heard(INDEX, &ALICE) != ALICE || address_to_call(INDEX, &ALICE) != ALICE {
+            return Err("an address that a peer has left was kept");
         }
         // The same key under another identity does not take the address over.
         if !add(INDEX, irk(BOB, KEY)) || irks(INDEX).len() != 2 {

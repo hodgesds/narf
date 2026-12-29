@@ -139,6 +139,8 @@ pub const HCI_CREATE_CONNECTION: u16 = opcode(OGF_LINK_CONTROL, 0x0005);
 /// Clock_Offset (2 LE). Returns Command Status; the name arrives
 /// in a Remote Name Request Complete event (§7.7.7, code 0x07).
 pub const HCI_REMOTE_NAME_REQUEST: u16 = opcode(OGF_LINK_CONTROL, 0x0019);
+/// HCI_Remote_Name_Request_Cancel (§7.1.20). 6-byte param: BD_ADDR.
+pub const HCI_REMOTE_NAME_REQUEST_CANCEL: u16 = opcode(OGF_LINK_CONTROL, 0x001A);
 pub const HCI_ACCEPT_CONNECTION_REQUEST: u16 = opcode(OGF_LINK_CONTROL, 0x0009);
 pub const HCI_REJECT_CONNECTION_REQUEST: u16 = opcode(OGF_LINK_CONTROL, 0x000A);
 pub const HCI_AUTHENTICATION_REQUESTED: u16 = opcode(OGF_LINK_CONTROL, 0x0011);
@@ -362,6 +364,12 @@ pub const HCI_LE_CLEAR_FILTER_ACCEPT_LIST: u16 = opcode(OGF_LE_CONTROLLER, 0x001
 /// peer identity address type (1) + peer identity address (6) +
 /// peer IRK (16) + local IRK (16).
 pub const HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST: u16 = opcode(OGF_LE_CONTROLLER, 0x0027);
+/// HCI_LE_Remove_Device_From_Resolving_List (§7.8.39). 7-byte param: peer
+/// identity address type (1) + peer identity address (6).
+pub const HCI_LE_REMOVE_DEVICE_FROM_RESOLVING_LIST: u16 = opcode(OGF_LE_CONTROLLER, 0x0028);
+/// HCI_LE_Set_Privacy_Mode (§7.8.77). 8-byte param: the same + mode (1),
+/// 0x00 network privacy, 0x01 device privacy.
+pub const HCI_LE_SET_PRIVACY_MODE: u16 = opcode(OGF_LE_CONTROLLER, 0x004E);
 /// HCI_LE_Clear_Resolving_List (§7.8.40). No params.
 pub const HCI_LE_CLEAR_RESOLVING_LIST: u16 = opcode(OGF_LE_CONTROLLER, 0x0029);
 /// HCI_LE_Set_Address_Resolution_Enable (§7.8.44). 1-byte param.
@@ -404,6 +412,8 @@ mod selftest_ext {
     // §7.8.38: OGF=0x08 OCF=0x0027 → 0x2027.
     const _: () = assert!(HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST == 0x2027);
     // §7.8.40: OGF=0x08 OCF=0x0029 → 0x2029.
+    const _: () = assert!(HCI_LE_REMOVE_DEVICE_FROM_RESOLVING_LIST == 0x2028);
+    const _: () = assert!(HCI_LE_SET_PRIVACY_MODE == 0x204E);
     const _: () = assert!(HCI_LE_CLEAR_RESOLVING_LIST == 0x2029);
     // §7.8.44: OGF=0x08 OCF=0x002D → 0x202D.
     const _: () = assert!(HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE == 0x202D);
@@ -450,6 +460,7 @@ mod selftest_ext {
     const _: () = assert!(HCI_IO_CAPABILITY_REQUEST_NEGATIVE_REPLY == 0x0434);
     // §7.1.19: OGF=0x01 OCF=0x0019 → 0x0419.
     const _: () = assert!(HCI_REMOTE_NAME_REQUEST == 0x0419);
+    const _: () = assert!(HCI_REMOTE_NAME_REQUEST_CANCEL == 0x041A);
     // §7.3.45: OGF=0x03 OCF=0x0045 → 0x0C45.
     const _: () = assert!(HCI_WRITE_INQUIRY_MODE == 0x0C45);
     // §7.4.5: OGF=0x04 OCF=0x0005 → 0x1005.

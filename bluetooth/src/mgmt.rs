@@ -86,6 +86,7 @@ const OP_ADD_REMOTE_OOB_DATA: u16 = 0x0021;
 const OP_REMOVE_REMOTE_OOB_DATA: u16 = 0x0022;
 const OP_START_DISCOVERY: u16 = 0x0023;
 const OP_STOP_DISCOVERY: u16 = 0x0024;
+const OP_CONFIRM_NAME: u16 = 0x0025;
 const OP_BLOCK_DEVICE: u16 = 0x0026;
 const OP_UNBLOCK_DEVICE: u16 = 0x0027;
 const OP_SET_DEVICE_ID: u16 = 0x0028;
@@ -120,6 +121,8 @@ const OP_GET_PHY_CONFIGURATION: u16 = 0x0044;
 const OP_SET_PHY_CONFIGURATION: u16 = 0x0045;
 const OP_SET_BLOCKED_KEYS: u16 = 0x0046;
 const OP_SET_WIDEBAND_SPEECH: u16 = 0x0047;
+const OP_GET_DEVICE_FLAGS: u16 = 0x004f;
+const OP_SET_DEVICE_FLAGS: u16 = 0x0050;
 
 // Events (mgmt.h MGMT_EV_*).
 const EV_CMD_COMPLETE: u16 = 0x0001;
@@ -148,6 +151,7 @@ const EV_DEVICE_ADDED: u16 = 0x001a;
 const EV_DEVICE_REMOVED: u16 = 0x001b;
 const EV_ADVERTISING_ADDED: u16 = 0x0023;
 const EV_ADVERTISING_REMOVED: u16 = 0x0024;
+const EV_DEVICE_FLAGS_CHANGED: u16 = 0x002a;
 const EV_SECURITY_LEVEL_CHANGED: u16 = 0x0034;
 
 // Status codes (mgmt.h MGMT_STATUS_*). The three the pump's
@@ -185,16 +189,20 @@ const ADDR_LE_RANDOM: u8 = 0x02;
 // Discovery types (mgmt(7) Start Discovery): one bit for each address
 // type, bit 0 BR/EDR, bit 1 LE public, bit 2 LE random. Of their
 // combinations Linux takes three (`DISCOV_TYPE_*`).
-const DISCOV_TYPE_BREDR: u8 = 0x01;
-const DISCOV_TYPE_LE: u8 = 0x06;
-const DISCOV_TYPE_INTERLEAVED: u8 = 0x07;
+pub(crate) const DISCOV_TYPE_BREDR: u8 = 0x01;
+pub(crate) const DISCOV_TYPE_LE: u8 = 0x06;
+pub(crate) const DISCOV_TYPE_INTERLEAVED: u8 = 0x07;
 
 /// LE feature bit 6 (Vol 6 Part B §4.6), LL Privacy: the controller
 /// resolves private addresses itself (Linux `HCI_LE_LL_PRIVACY`).
-const LE_LL_PRIVACY: u8 = 0x40;
+pub(crate) const LE_LL_PRIVACY: u8 = 0x40;
+/// LE feature bit 7, Extended Scanning Filter Policies (Linux
+/// `HCI_LE_EXT_SCAN_POLICY`).
+pub(crate) const LE_EXTENDED_SCAN_POLICIES: u8 = 0x80;
 
 // Device Found flags (mgmt.h MGMT_DEV_FOUND_*).
-const DEV_FOUND_NOT_CONNECTABLE: u32 = 0x04;
+pub(crate) const DEV_FOUND_NOT_CONNECTABLE: u32 = 0x04;
+const DEV_FOUND_NAME_REQUEST_FAILED: u32 = 0x20;
 
 // Controller settings bitmap (mgmt.h MGMT_SETTING_*).
 const SETTING_POWERED: u32 = 1 << 0;
@@ -225,13 +233,6 @@ const DEFAULT_SETTINGS: u32 = SETTING_BREDR | SETTING_LE;
 /// mechanism; this map is the mgmt-level record (it gates
 /// DEVICE_FOUND publication and validates STOP_DISCOVERY).
 static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
-
-/// Controllers whose active discovery is START_LIMITED_DISCOVERY
-/// (0x0041): DEVICE_FOUND is published only for reports whose
-/// Flags AD carries LE Limited Discoverable (Linux
-/// `hci_discovery_filter` / `mgmt_start_limited_discovery`).
-static LIMITED_DISCOVERY: IrqSafeSpinLock<BTreeMap<u16, ()>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
 
 /// Blocked peers per controller (BLOCK_DEVICE 0x0026 /
 /// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
@@ -528,7 +529,6 @@ pub fn __test_reset() {
     crate::coex::__test_reset();
     SETTINGS.lock().clear();
     DISCOVERING.lock().clear();
-    LIMITED_DISCOVERY.lock().clear();
     BLOCKED.lock().clear();
     DEVICE_ID.lock().clear();
     SCAN_PARAMS.lock().clear();
@@ -838,6 +838,7 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     // enabled, and a recorded advertisement is re-started last.
     // Each step is a no-op (no HCI) unless its feature is on, so
     // the default power-on issues no extra commands.
+    apply_le_event_mask(index)?;
     let _ = program_random_address(index, settings, privacy_mode(index) != 0)?;
     apply_resolving_list(index)?;
     // A recorded PHY selection survives the reset only if it is
@@ -865,8 +866,7 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
 /// gone); the mgmt state is cleared either way.
 fn stop_discovery_quiet(index: u16) {
     if let Some(disc_type) = DISCOVERING.lock().remove(&index) {
-        LIMITED_DISCOVERY.lock().remove(&index);
-        let _ = crate::pump::central_stop_scan(index as usize);
+        let _ = crate::pump::discovery_stop(index as usize);
         narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, disc_type, false));
     }
 }
@@ -901,9 +901,9 @@ fn set_powered_inner(index: u16, on: bool) -> Result<u32, u8> {
         Ok(settings)
     } else {
         stop_discovery_quiet(index);
-        // No background LE connection while the host considers the
+        // Nothing is scanned for or called while the host considers the
         // controller off.
-        crate::pump::autoconnect_quiesce(index as usize);
+        crate::pump::quiesce_background(index as usize);
         // Quiesce BR/EDR scans; best-effort — there is no HCI
         // power-off command in Core 5.3, and power-off must succeed
         // even against a wedged controller.
@@ -1026,146 +1026,167 @@ fn set_scan_params(index: u16, params: &[u8]) -> Vec<u8> {
         return cmd_status(index, OP_SET_SCAN_PARAMS, STATUS_INVALID_PARAMS);
     }
     SCAN_PARAMS.lock().insert(index, (interval, window));
+    crate::pump::kick(index as usize);
     cmd_complete(index, OP_SET_SCAN_PARAMS, STATUS_SUCCESS, &[])
 }
 
 /// Whether a discovery of type `kind` can run (Linux
-/// `discovery_type_is_valid`). Classic inquiry is not driven from
-/// here yet (#1315): one for BR/EDR alone is NOT_SUPPORTED, an
-/// interleaved one finds the LE devices.
+/// `discovery_type_is_valid`).
 fn check_discovery_type(index: u16, kind: u8) -> Result<(), u8> {
     let settings = current_settings(index);
-    match kind {
-        DISCOV_TYPE_BREDR => Err(STATUS_NOT_SUPPORTED),
-        DISCOV_TYPE_LE | DISCOV_TYPE_INTERLEAVED if settings & SETTING_LE == 0 => {
-            Err(STATUS_REJECTED)
-        }
-        DISCOV_TYPE_INTERLEAVED if settings & SETTING_BREDR == 0 => Err(STATUS_REJECTED),
-        DISCOV_TYPE_LE | DISCOV_TYPE_INTERLEAVED => Ok(()),
-        _ => Err(STATUS_INVALID_PARAMS),
+    let needs = match kind {
+        DISCOV_TYPE_BREDR => SETTING_BREDR,
+        DISCOV_TYPE_LE => SETTING_LE,
+        DISCOV_TYPE_INTERLEAVED => SETTING_BREDR | SETTING_LE,
+        _ => return Err(STATUS_INVALID_PARAMS),
+    };
+    if settings & needs == needs {
+        Ok(())
+    } else {
+        Err(STATUS_REJECTED)
     }
 }
 
-/// START_DISCOVERY (0x0023): `type (1)`, one of `DISCOV_TYPE_*`
-/// (see [`check_discovery_type`]). Powered-only. The scan is the GAP
-/// central's (#1312) with the stored scan parameters; a second start
-/// while discovering is BUSY.
+/// START_DISCOVERY (0x0023) and START_LIMITED_DISCOVERY (0x0041, only
+/// devices that are discoverable for a limited time): `type (1)`, one of
+/// `DISCOV_TYPE_*` (see [`check_discovery_type`]). Powered-only; a second
+/// start while discovering is BUSY. Every answer echoes the type (Linux
+/// `start_discovery_internal`). The discovery ends by itself, which
+/// [`discovery_ended`] tells of.
 fn start_discovery(index: u16, params: &[u8], opcode: u16, limited: bool) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
-    if params.is_empty() {
+    let [kind] = *params else {
         return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
-    }
-    let disc_type = params[0];
+    };
     if current_settings(index) & SETTING_POWERED == 0 {
-        return cmd_status(index, opcode, STATUS_NOT_POWERED);
+        return cmd_complete(index, opcode, STATUS_NOT_POWERED, &[kind]);
     }
     if DISCOVERING.lock().contains_key(&index) {
-        return cmd_status(index, opcode, STATUS_BUSY);
+        return cmd_complete(index, opcode, STATUS_BUSY, &[kind]);
     }
-    if let Err(status) = check_discovery_type(index, disc_type) {
-        return cmd_status(index, opcode, status);
+    if let Err(status) = check_discovery_type(index, kind) {
+        return cmd_complete(index, opcode, status, &[kind]);
     }
-    let mut scan_params = crate::gap::ScanParameters::default();
-    if let Some((interval, window)) = SCAN_PARAMS.lock().get(&index).copied() {
-        scan_params.scan_interval = interval;
-        scan_params.scan_window = window;
-    }
-    match crate::pump::central_start_scan(index as usize, scan_params) {
-        Ok(()) => {
-            DISCOVERING.lock().insert(index, disc_type);
-            if limited {
-                LIMITED_DISCOVERY.lock().insert(index, ());
-            }
-            narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, disc_type, true));
-            cmd_complete(index, opcode, STATUS_SUCCESS, &[disc_type])
-        }
-        Err(crate::pump::CentralError::NoPump) | Err(crate::pump::CentralError::Transport) => {
-            cmd_status(index, opcode, STATUS_FAILED)
-        }
-        Err(crate::pump::CentralError::WrongPhase) => cmd_status(index, opcode, STATUS_BUSY),
-        Err(crate::pump::CentralError::Busy) => cmd_status(index, opcode, STATUS_BUSY),
-        // BadParams is only produced by `central_connect_ext` — unreachable here.
-        Err(crate::pump::CentralError::BadParams) => {
-            cmd_status(index, opcode, STATUS_INVALID_PARAMS)
-        }
-        // BadData is only produced by `ext_adv_start` — unreachable here.
-        Err(crate::pump::CentralError::BadData) => cmd_status(index, opcode, STATUS_INVALID_PARAMS),
-    }
+    run_discovery(index, opcode, kind, limited, None)
 }
 
-/// STOP_DISCOVERY (0x0024): `type` must match the active
-/// discovery. Powered-only. A pump that already stopped the scan
-/// (e.g. a connect is in flight) counts as stopped: the state is
-/// cleared and the reply is still success.
-fn stop_discovery(index: u16, params: &[u8]) -> Vec<u8> {
+/// START_SERVICE_DISCOVERY (0x003a, Linux `start_service_discovery`):
+/// `type (1) + rssi (1) + uuid_count (2) + uuids (16 each)`. Only devices
+/// with at least that RSSI (127 for any) that name one of the services are
+/// reported, all of them without a UUID.
+fn start_service_discovery(index: u16, params: &[u8]) -> Vec<u8> {
+    let opcode = OP_START_SERVICE_DISCOVERY;
     if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_STOP_DISCOVERY, STATUS_INVALID_INDEX);
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
-    if params.is_empty() {
-        return cmd_status(index, OP_STOP_DISCOVERY, STATUS_INVALID_PARAMS);
-    }
-    let disc_type = params[0];
+    let [kind, rssi, lo, hi, uuids @ ..] = params else {
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+    };
+    let answer = |status| cmd_complete(index, opcode, status, &[*kind]);
     if current_settings(index) & SETTING_POWERED == 0 {
-        return cmd_status(index, OP_STOP_DISCOVERY, STATUS_NOT_POWERED);
+        return answer(STATUS_NOT_POWERED);
     }
-    // Copy the record out first: the arms below take DISCOVERING again,
-    // and a scrutinee guard would still be held there.
-    let active_discovery = DISCOVERING.lock().get(&index).copied();
-    match active_discovery {
-        None => cmd_status(index, OP_STOP_DISCOVERY, STATUS_REJECTED),
-        Some(active) if active != disc_type => {
-            cmd_status(index, OP_STOP_DISCOVERY, STATUS_INVALID_PARAMS)
+    if DISCOVERING.lock().contains_key(&index) {
+        return answer(STATUS_BUSY);
+    }
+    let count = usize::from(u16::from_le_bytes([*lo, *hi]));
+    if uuids.len() != count * 16 {
+        return answer(STATUS_INVALID_PARAMS);
+    }
+    if let Err(status) = check_discovery_type(index, *kind) {
+        return answer(status);
+    }
+    let filter = crate::pump::ServiceFilter {
+        rssi: *rssi as i8,
+        uuids: uuids
+            .chunks_exact(16)
+            .filter_map(|uuid| uuid.first_chunk().copied())
+            .collect(),
+    };
+    run_discovery(index, opcode, *kind, false, Some(filter))
+}
+
+/// Start the discovery that `opcode` asked for, and answer.
+fn run_discovery(
+    index: u16,
+    opcode: u16,
+    kind: u8,
+    limited: bool,
+    filter: Option<crate::pump::ServiceFilter>,
+) -> Vec<u8> {
+    use crate::pump::CentralError;
+    DISCOVERING.lock().insert(index, kind);
+    let status = match crate::pump::discovery_start(index as usize, kind, limited, filter) {
+        Ok(()) => {
+            narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, kind, true));
+            return cmd_complete(index, opcode, STATUS_SUCCESS, &[kind]);
         }
-        Some(active) => {
-            // WrongPhase here usually means the central is no
-            // longer scanning (a connect took over, or power-off
-            // already stopped it) — treat as already stopped. The
-            // exception is a scan still starting (parameters sent,
-            // enable pending): the disable cannot be issued yet, so
-            // the stop is BUSY and the DISCOVERING record stays —
-            // a retry lands once the scan is up (or fails, and the
-            // phase returns to Idle).
-            match crate::pump::central_stop_scan(index as usize) {
-                Ok(()) | Err(crate::pump::CentralError::NoPump) => {
-                    DISCOVERING.lock().remove(&index);
-                    LIMITED_DISCOVERY.lock().remove(&index);
-                    narf_filesystem::bluetooth::publish_mgmt_event(&discovering(
-                        index, active, false,
-                    ));
-                    cmd_complete(index, OP_STOP_DISCOVERY, STATUS_SUCCESS, &[disc_type])
+        Err(CentralError::WrongPhase | CentralError::Busy) => STATUS_BUSY,
+        Err(_) => STATUS_FAILED,
+    };
+    DISCOVERING.lock().remove(&index);
+    cmd_complete(index, opcode, status, &[kind])
+}
+
+/// STOP_DISCOVERY (0x0024, Linux `stop_discovery`): `type`, which must be
+/// that of the active discovery. BUSY while its scan is being started: a
+/// retry lands once the scan is up.
+fn stop_discovery(index: u16, params: &[u8]) -> Vec<u8> {
+    let opcode = OP_STOP_DISCOVERY;
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
+    }
+    let [kind] = *params else {
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+    };
+    let active = DISCOVERING.lock().get(&index).copied();
+    let status = match active {
+        None => STATUS_REJECTED,
+        Some(active) if active != kind => STATUS_INVALID_PARAMS,
+        Some(_) => match crate::pump::discovery_stop(index as usize) {
+            Ok(()) | Err(crate::pump::CentralError::NoPump) => {
+                if DISCOVERING.lock().remove(&index).is_some() {
+                    let ended = discovering(index, kind, false);
+                    narf_filesystem::bluetooth::publish_mgmt_event(&ended);
                 }
-                Err(crate::pump::CentralError::Busy) => {
-                    cmd_status(index, OP_STOP_DISCOVERY, STATUS_BUSY)
-                }
-                Err(crate::pump::CentralError::Transport) => {
-                    cmd_status(index, OP_STOP_DISCOVERY, STATUS_FAILED)
-                }
-                // BadParams is only produced by `central_connect_ext` — unreachable here.
-                Err(crate::pump::CentralError::BadParams) => {
-                    cmd_status(index, OP_STOP_DISCOVERY, STATUS_INVALID_PARAMS)
-                }
-                // BadData is only produced by `ext_adv_start` — unreachable here.
-                Err(crate::pump::CentralError::BadData) => {
-                    cmd_status(index, OP_STOP_DISCOVERY, STATUS_INVALID_PARAMS)
-                }
-                Err(crate::pump::CentralError::WrongPhase) => {
-                    if crate::pump::central_phase(index as usize)
-                        == Some(crate::gap::CentralPhase::ParametersSent)
-                    {
-                        cmd_status(index, OP_STOP_DISCOVERY, STATUS_BUSY)
-                    } else {
-                        DISCOVERING.lock().remove(&index);
-                        LIMITED_DISCOVERY.lock().remove(&index);
-                        narf_filesystem::bluetooth::publish_mgmt_event(&discovering(
-                            index, active, false,
-                        ));
-                        cmd_complete(index, OP_STOP_DISCOVERY, STATUS_SUCCESS, &[disc_type])
-                    }
-                }
+                STATUS_SUCCESS
             }
-        }
+            Err(crate::pump::CentralError::Transport) => STATUS_FAILED,
+            Err(_) => STATUS_BUSY,
+        },
+    };
+    cmd_complete(index, opcode, status, &[kind])
+}
+
+/// CONFIRM_NAME (0x0025, Linux `confirm_name`): `addr (6) + type (1) +
+/// name_known (1)`. Userspace says of a device that was reported with the
+/// CONFIRM_NAME flag whether it knows its name. One whose name it does not
+/// know is asked for it after the inquiry.
+fn confirm_name(index: u16, params: &[u8]) -> Vec<u8> {
+    let opcode = OP_CONFIRM_NAME;
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
+    }
+    let (Some(bd), Some(known)) = (params.first_chunk::<6>(), params.get(7)) else {
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+    };
+    let status = match crate::pump::discovery_confirm_name(index as usize, bd, *known != 0) {
+        Some(Some(true)) => STATUS_SUCCESS,
+        Some(Some(false)) => STATUS_INVALID_PARAMS,
+        Some(None) | None => STATUS_FAILED,
+    };
+    cmd_complete(index, opcode, status, &params[..7])
+}
+
+/// The discovery of controller `index` has ended by itself (Linux
+/// `hci_discovery_set_state` with `DISCOVERY_STOPPED`).
+pub(crate) fn discovery_ended(index: usize) {
+    let ended = DISCOVERING.lock().remove(&(index as u16));
+    if let Some(kind) = ended {
+        let event = discovering(index as u16, kind, false);
+        narf_filesystem::bluetooth::publish_mgmt_event(&event);
     }
 }
 
@@ -2258,36 +2279,52 @@ pub(crate) fn renew_advertised_address(index: u16) -> Option<[u8; 6]> {
     Some(rpa)
 }
 
-/// Program the controller's resolving list from the loaded IRKs
-/// (LE Add Device To Resolving List §7.8.38, Clear §7.8.40,
-/// Address Resolution Enable §7.8.44). Only when privacy is on:
-/// without privacy the list is never consulted, and no HCI is
-/// issued. The list is cleared first so a reload replaces the
-/// controller copy exactly like it replaces the host copy. The host
-/// resolves addresses itself, so a controller without address
-/// resolution (Linux `ll_privacy_capable`) is told nothing, and one
-/// whose list is full keeps what fits.
+/// Tell a controller that resolves private addresses which one is this
+/// side's own identity and key, with privacy (Linux
+/// `hci_le_add_resolve_list_sync` without a peer). The peers are added when
+/// they are scanned for (`pump_background.rs`), and one that is not in the
+/// list is resolved by the host.
 fn apply_resolving_list(index: u16) -> Result<(), u8> {
-    let resolves = controller(index).is_some_and(|c| c.info().le_features[0] & LE_LL_PRIVACY != 0);
-    if privacy_mode(index) == 0 || !resolves {
+    let Some(ctrl) = controller(index) else {
+        return Err(STATUS_INVALID_INDEX);
+    };
+    let info = ctrl.info();
+    let Some(irk) = local_irk(index).filter(|_| info.le_features[0] & LE_LL_PRIVACY != 0) else {
+        return Ok(());
+    };
+    let mut params = [0u8; 39];
+    match static_identity(index) {
+        Some(address) => {
+            params[0] = 1;
+            params[1..7].copy_from_slice(&address);
+        }
+        None => params[1..7].copy_from_slice(&info.bd_addr),
+    }
+    params[7..23].copy_from_slice(&irk);
+    params[23..].copy_from_slice(&irk);
+    issue(index, op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST, &params).map(|_| ())
+}
+
+/// Have the controller tell of what its LE features bring beyond the events
+/// it sends by default (§7.8.1): connections with resolved addresses,
+/// directed advertising to private ones, and extended advertising (Linux
+/// `hci_le_set_event_mask_sync`).
+fn apply_le_event_mask(index: u16) -> Result<(), u8> {
+    let features = controller(index).map_or([0; 8], |c| c.info().le_features);
+    let mut mask = 0x1Fu64;
+    if features[0] & LE_LL_PRIVACY != 0 {
+        mask |= 1 << 9;
+    }
+    if features[0] & LE_EXTENDED_SCAN_POLICIES != 0 {
+        mask |= 1 << 10;
+    }
+    if crate::gap::supports_extended_advertising(&features) {
+        mask |= 1 << 9 | 1 << 12 | 0x0F << 16;
+    }
+    if mask == 0x1F {
         return Ok(());
     }
-    let Some(irk) = local_irk(index) else {
-        return Err(STATUS_FAILED);
-    };
-    issue(index, op::HCI_LE_CLEAR_RESOLVING_LIST, &[])?;
-    for entry in &identity::irks(index) {
-        let mut params = Vec::with_capacity(39);
-        // Peer identity address type: the stored 0/1 shape is
-        // already the HCI LE address type (0 public / 1 random).
-        params.extend_from_slice(&entry.identity);
-        params.extend_from_slice(&entry.key);
-        params.extend_from_slice(&irk);
-        if issue(index, op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST, &params).is_err() {
-            break;
-        }
-    }
-    issue(index, op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE, &[1]).map(|_| ())
+    issue(index, op::HCI_LE_SET_EVENT_MASK, &mask.to_le_bytes()).map(|_| ())
 }
 
 /// (Re-)program legacy advertising for the recorded mode, using
@@ -2354,14 +2391,21 @@ fn apply_advertising_with(index: u16, settings: u32) -> Result<(), u8> {
         PRIVACY_LIMITED => !(discoverable && settings & SETTING_BONDABLE != 0),
         _ => true,
     };
+    // One that nobody can connect to needs no address of this side's own
+    // (Linux `hci_update_random_address_sync` with `require_privacy`).
     let own_random = private || static_in_use(index, settings) || !connectable;
     let mut on_air = [u8::from(own_random); 7];
     if own_random {
-        let addr = match program_random_address(index, settings, private)? {
+        let own = if private || connectable {
+            program_random_address(index, settings, private)?
+        } else {
+            None
+        };
+        let addr = match own {
             Some(addr) => addr,
             None => {
-                // Non-connectable without privacy or a static address:
-                // a fresh non-resolvable random address per apply.
+                // Non-connectable without privacy: a fresh non-resolvable
+                // random address per apply.
                 let addr = generate_non_resolvable(index)?;
                 issue(index, op::HCI_LE_SET_RANDOM_ADDRESS, &addr)?;
                 identity::set_programmed(index, Some(addr));
@@ -2377,7 +2421,14 @@ fn apply_advertising_with(index: u16, settings: u32) -> Result<(), u8> {
     params.extend_from_slice(&0x0800u16.to_le_bytes());
     params.extend_from_slice(&0x0800u16.to_le_bytes());
     params.push(adv_type);
-    params.push(u8::from(own_random));
+    let resolves = controller(index).is_some_and(|c| c.info().le_features[0] & LE_LL_PRIVACY != 0);
+    params.push(match (own_random, private && resolves) {
+        (false, _) => 0x00,
+        (true, false) => 0x01,
+        // The controller makes the address of its own identity's key, or
+        // sends the programmed one where it cannot.
+        (true, true) => 0x03,
+    });
     params.push(0); // peer address type: undirected
     params.extend_from_slice(&[0; 6]);
     params.push(0x07); // all advertising channels
@@ -3525,9 +3576,7 @@ fn load_irks(index: u16, params: &[u8]) -> Vec<u8> {
     for entry in &identity::irks(index) {
         let _ = crate::pump::set_peer_irk(index as usize, &entry.identity, entry.key);
     }
-    if current_settings(index) & SETTING_POWERED != 0 && privacy_mode(index) != 0 {
-        let _ = apply_resolving_list(index);
-    }
+    crate::pump::kick(index as usize);
     cmd_complete(index, OP_LOAD_IRKS, STATUS_SUCCESS, &[])
 }
 
@@ -3585,73 +3634,131 @@ pub fn device_unpaired(index: u16, addr: &[u8; 7]) -> Vec<u8> {
     frame(EV_DEVICE_UNPAIRED, index, addr)
 }
 
-/// Whether controller `index` has an active mgmt discovery, and its
-/// type byte. The pump consults this before publishing
-/// DEVICE_FOUND for a scan report.
-pub fn discovery_active(index: usize) -> Option<u8> {
-    DISCOVERING.lock().get(&(index as u16)).copied()
-}
-
-/// Whether an EIR/AD payload carries a Flags record (type 0x01)
-/// with LE Limited Discoverable set — the limited-discovery
-/// filter. Malformed/truncated records end the walk (no match).
-fn eir_has_limited_discoverable(eir: &[u8]) -> bool {
-    let mut rest = eir;
-    while rest.len() >= 2 {
-        let len = usize::from(rest[0]);
-        if len == 0 || rest.len() < 1 + len {
-            return false;
-        }
-        if rest[1] == 0x01 && len >= 2 {
-            return rest[2] & crate::gap::FLAGS_LE_LIMITED_DISCOVERABLE != 0;
-        }
-        rest = &rest[1 + len..];
-    }
-    false
-}
-
-/// Publish a `MGMT_EV_DEVICE_FOUND` for one LE advertising report,
-/// when (and only when) an mgmt discovery is active on this
-/// controller. `address_type` / `event_type` are the HCI LE report
-/// values; the frame carries the mgmt addr_info + rssi + flags +
-/// EIR (the report's advertising data, already EIR-formatted).
-pub fn publish_device_found(
-    index: usize,
-    address_type: u8,
-    address: [u8; 6],
-    rssi: i8,
-    event_type: u8,
-    eir: &[u8],
-) {
-    if DISCOVERING.lock().get(&(index as u16)).is_none() {
-        return;
-    }
-    if LIMITED_DISCOVERY.lock().contains_key(&(index as u16)) && !eir_has_limited_discoverable(eir)
-    {
-        return;
-    }
-    // HCI LE report address type (0 public / 1 random) → mgmt.
-    let mgmt_type = match address_type {
-        0 => ADDR_LE_PUBLIC,
-        _ => ADDR_LE_RANDOM,
-    };
-    // LE Advertising Report event types (§7.7.65.2): 0x00 ADV_IND,
-    // 0x01 ADV_DIRECT_IND, 0x02 ADV_SCAN_IND, 0x03 ADV_NONCONN_IND,
-    // 0x04 SCAN_RSP. Scan-ind and non-connectable reports are the
-    // not-connectable ones.
-    let flags = if event_type == 0x02 || event_type == 0x03 {
-        DEV_FOUND_NOT_CONNECTABLE
-    } else {
-        0
-    };
-    let mut body = Vec::with_capacity(6 + 1 + 1 + 4 + 2 + eir.len());
-    body.extend_from_slice(&address);
-    body.push(mgmt_type);
+/// DEVICE_FOUND event (0x0012, Linux `mgmt_device_found`): address and type
+/// + rssi (1) + flags (4, LE) + `eir_len (2, LE)` + advertising data or EIR.
+fn device_found(index: usize, addr: &[u8; 7], rssi: i8, flags: u32, eir: &[u8]) {
+    let mut body = Vec::with_capacity(14 + eir.len());
+    body.extend_from_slice(addr);
     body.push(rssi as u8);
     body.extend_from_slice(&flags.to_le_bytes());
     body.extend_from_slice(&(eir.len() as u16).to_le_bytes());
     body.extend_from_slice(eir);
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_DEVICE_FOUND, index as u16, &body));
+}
+
+/// The LE device `peer` was heard, and is one that userspace wants to know
+/// of.
+pub(crate) fn device_heard(index: usize, peer: &[u8; 7], rssi: i8, flags: u32, data: &[u8]) {
+    device_found(index, &le_addr_info(peer), rssi, flags, data);
+}
+
+/// The BR/EDR device `bd` answered an inquiry.
+pub(crate) fn classic_device_found(index: usize, bd: &[u8; 6], rssi: i8, flags: u32, eir: &[u8]) {
+    let mut addr = [ADDR_BREDR; 7];
+    addr[..6].copy_from_slice(bd);
+    device_found(index, &addr, rssi, flags, eir);
+}
+
+/// The BR/EDR device `bd` said its name, or, when that is empty, did not
+/// (Linux `mgmt_remote_name`).
+pub(crate) fn remote_name(index: usize, bd: &[u8; 6], rssi: i8, name: &[u8]) {
+    let mut eir = Vec::with_capacity(2 + name.len());
+    let mut flags = DEV_FOUND_NAME_REQUEST_FAILED;
+    if !name.is_empty() {
+        flags = 0;
+        crate::gap::append_record(&mut eir, crate::gap::AD_COMPLETE_LOCAL_NAME, name);
+    }
+    classic_device_found(index, bd, rssi, flags, &eir);
+}
+
+/// Whether LE is enabled on controller `index`.
+pub(crate) fn le_enabled(index: u16) -> bool {
+    current_settings(index) & SETTING_LE != 0
+}
+
+/// Whether controller `index` goes out under private addresses (Linux
+/// `HCI_PRIVACY`).
+pub(crate) fn is_private(index: u16) -> bool {
+    privacy_mode(index) != 0
+}
+
+/// Interval and window of the passive scan: what SET_SCAN_PARAMS set, or
+/// Linux's `DISCOV_LE_SCAN_INT_FAST` and `DISCOV_LE_SCAN_WIN_FAST`.
+pub(crate) fn background_scan(index: u16) -> (u16, u16) {
+    let set = SCAN_PARAMS.lock().get(&index).copied();
+    set.unwrap_or((0x0060, 0x0030))
+}
+
+/// Whether an extended scan of controller `index` listens on the uncoded
+/// PHYs, and on LE Coded: SET_PHY_CONFIGURATION says so, and without it
+/// only the first.
+pub(crate) fn scan_phys(index: u16) -> (bool, bool) {
+    let selected = SELECTED_PHY.lock().get(&index).copied();
+    selected.map_or((true, false), |phys| (phys & 0x03 != 0, phys & 0x04 != 0))
+}
+
+/// The flags SET_DEVICE_FLAGS takes on controller `index` (Linux
+/// `hdev->conn_flags`).
+fn supported_device_flags(index: u16) -> u32 {
+    use crate::autoconnect::{FLAG_ADDRESS_RESOLUTION, FLAG_DEVICE_PRIVACY};
+    if controller(index).is_some_and(|c| c.info().le_features[0] & LE_LL_PRIVACY != 0) {
+        FLAG_ADDRESS_RESOLUTION | FLAG_DEVICE_PRIVACY
+    } else {
+        0
+    }
+}
+
+/// GET_DEVICE_FLAGS (0x004f, Linux `get_device_flags`): `addr (6) + type
+/// (1)` in, the same + supported flags (4, LE) + current flags (4, LE) out,
+/// all zero for a device there is no record of.
+fn get_device_flags(index: u16, params: &[u8]) -> Vec<u8> {
+    let opcode = OP_GET_DEVICE_FLAGS;
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
+    }
+    if params.len() != 7 {
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+    }
+    let peer = le_peer_key(params[6], &params[..6]);
+    let known = params[6] != ADDR_BREDR && crate::autoconnect::is_known(index as usize, &peer);
+    if !known {
+        return cmd_complete(index, opcode, STATUS_INVALID_PARAMS, &[0; 15]);
+    }
+    let mut data = params.to_vec();
+    data.extend_from_slice(&supported_device_flags(index).to_le_bytes());
+    data.extend_from_slice(&crate::autoconnect::flags(index as usize, &peer).to_le_bytes());
+    cmd_complete(index, opcode, STATUS_SUCCESS, &data)
+}
+
+/// SET_DEVICE_FLAGS (0x0050, Linux `set_device_flags`): `addr (6) + type (1)
+/// + flags (4, LE)`, of which none may be set that is not supported.
+fn set_device_flags(index: u16, params: &[u8]) -> Vec<u8> {
+    let opcode = OP_SET_DEVICE_FLAGS;
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, opcode, STATUS_INVALID_INDEX);
+    }
+    let Some(flags) = params.get(7..11).and_then(|f| f.first_chunk::<4>()) else {
+        return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
+    };
+    let flags = u32::from_le_bytes(*flags);
+    let mut addr = [0u8; 7];
+    addr.copy_from_slice(&params[..7]);
+    if flags & !supported_device_flags(index) != 0 || addr[6] == ADDR_BREDR {
+        return cmd_complete(index, opcode, STATUS_INVALID_PARAMS, &addr);
+    }
+    crate::autoconnect::set_flags(index as usize, &le_peer_key(addr[6], &addr[..6]), flags);
+    crate::pump::kick(index as usize);
+    device_flags_changed(index, &addr, flags);
+    cmd_complete(index, opcode, STATUS_SUCCESS, &addr)
+}
+
+/// DEVICE_FLAGS_CHANGED event (0x002a, Linux `device_flags_changed`).
+fn device_flags_changed(index: u16, addr: &[u8; 7], flags: u32) {
+    let mut data = addr.to_vec();
+    data.extend_from_slice(&supported_device_flags(index).to_le_bytes());
+    data.extend_from_slice(&flags.to_le_bytes());
+    let event = frame(EV_DEVICE_FLAGS_CHANGED, index, &data);
+    narf_filesystem::bluetooth::publish_mgmt_event(&event);
 }
 
 /// Complete a mgmt-initiated disconnect: called by the pump
@@ -4204,19 +4311,16 @@ fn le_addr_info(key: &[u8; 7]) -> [u8; 7] {
     info
 }
 
-/// ADD_DEVICE (0x0033): `mgmt_addr_info (7) + action (1)`. LE
-/// identity addresses with action 0x02 (auto-connect) are stored
-/// in [`crate::autoconnect`]; the pump then reconnects the peer
-/// whenever it advertises and is not connected, as Linux does.
+/// ADD_DEVICE (0x0033, Linux `add_device`): `mgmt_addr_info (7) + action
+/// (1)`. LE identity addresses are stored in [`crate::autoconnect`]: the
+/// pump then reports the peer when it advertises (0x00), connects to it
+/// when it advertises to this side (0x01), or whenever it does (0x02).
 /// Replies echo the address (`mgmt_rp_add_device`), errors
-/// included. Validation follows Linux `add_device`: an all-zero
+/// included. An all-zero
 /// address, an unknown type or action, BR/EDR with an action other
 /// than 0x01, and an LE private address are INVALID_PARAMS. BR/EDR
-/// action 0x01 (accept incoming while not connectable) and LE
-/// actions 0x00 (report only) and 0x01 (connect on directed
-/// advertising) need a background passive scan NARF does not run
-/// yet, so they are NOT_SUPPORTED rather than silently stored.
-/// Not powered is fine: the peer is connected once powered.
+/// action 0x01 (accept incoming while not connectable) is NOT_SUPPORTED.
+/// Not powered is fine: the peer is looked for once powered.
 fn add_device(index: u16, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_ADD_DEVICE, STATUS_INVALID_INDEX);
@@ -4242,20 +4346,23 @@ fn add_device(index: u16, params: &[u8]) -> Vec<u8> {
     if !is_le_identity(addr_type, &params[..6]) {
         return reply(STATUS_INVALID_PARAMS);
     }
-    if action != crate::autoconnect::ACTION_ALWAYS {
-        return reply(STATUS_NOT_SUPPORTED);
-    }
-    crate::autoconnect::add(index as usize, le_peer_key(addr_type, &params[..6]));
+    let peer = le_peer_key(addr_type, &params[..6]);
+    crate::autoconnect::add(index as usize, peer, action);
+    crate::pump::kick(index as usize);
     let mut ev = [0u8; 8];
     ev[..7].copy_from_slice(addr);
     ev[7] = action;
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_DEVICE_ADDED, index, &ev));
+    let mut info = [0u8; 7];
+    info.copy_from_slice(addr);
+    let flags = crate::autoconnect::flags(index as usize, &peer);
+    device_flags_changed(index, &info, flags);
     reply(STATUS_SUCCESS)
 }
 
 /// REMOVE_DEVICE (0x0034): one `mgmt_addr_info`, echoed in every
-/// reply. A specific LE identity stops being auto-connected (its
-/// LOAD_CONN_PARAM parameters stay); a peer that was not added is
+/// reply. A specific LE identity is forgotten with its LOAD_CONN_PARAM
+/// parameters (Linux `hci_conn_params_free`); a peer that was not added is
 /// INVALID_PARAMS, like Linux. The all-zero address with type 0x00
 /// removes every added device, one DEVICE_REMOVED each; the zero
 /// address with any other type is INVALID_PARAMS. An established
@@ -4275,6 +4382,7 @@ fn remove_device(index: u16, params: &[u8]) -> Vec<u8> {
             return reply(STATUS_INVALID_PARAMS);
         }
         for key in crate::autoconnect::remove_all(index as usize) {
+            crate::autoconnect::forget_peer(index as usize, &key);
             narf_filesystem::bluetooth::publish_mgmt_event(&frame(
                 EV_DEVICE_REMOVED,
                 index,
@@ -4290,6 +4398,8 @@ fn remove_device(index: u16, params: &[u8]) -> Vec<u8> {
     {
         return reply(STATUS_INVALID_PARAMS);
     }
+    crate::autoconnect::forget_peer(index as usize, &le_peer_key(addr_type, &params[..6]));
+    crate::pump::kick(index as usize);
     narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_DEVICE_REMOVED, index, addr));
     reply(STATUS_SUCCESS)
 }
@@ -4433,6 +4543,7 @@ const COMMANDS: &[u16] = &[
     OP_START_LIMITED_DISCOVERY,
     OP_READ_EXT_INFO,
     OP_STOP_DISCOVERY,
+    OP_CONFIRM_NAME,
     OP_BLOCK_DEVICE,
     OP_UNBLOCK_DEVICE,
     OP_SET_DEVICE_ID,
@@ -4457,6 +4568,8 @@ const COMMANDS: &[u16] = &[
     OP_SET_PHY_CONFIGURATION,
     OP_SET_BLOCKED_KEYS,
     OP_SET_WIDEBAND_SPEECH,
+    OP_GET_DEVICE_FLAGS,
+    OP_SET_DEVICE_FLAGS,
     OP_GET_CLOCK_INFO,
     OP_READ_UNCONF_INDEX_LIST,
     OP_READ_CONFIG_INFO,
@@ -4506,6 +4619,7 @@ const EVENTS: &[u16] = &[
     EV_DEVICE_REMOVED,
     EV_ADVERTISING_ADDED,
     EV_ADVERTISING_REMOVED,
+    EV_DEVICE_FLAGS_CHANGED,
     EV_SECURITY_LEVEL_CHANGED,
 ];
 
@@ -4689,7 +4803,11 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
             OP_START_LIMITED_DISCOVERY,
             true,
         )],
+        OP_START_SERVICE_DISCOVERY => alloc::vec![start_service_discovery(index, params)],
         OP_STOP_DISCOVERY => alloc::vec![stop_discovery(index, params)],
+        OP_CONFIRM_NAME => alloc::vec![confirm_name(index, params)],
+        OP_GET_DEVICE_FLAGS => alloc::vec![get_device_flags(index, params)],
+        OP_SET_DEVICE_FLAGS => alloc::vec![set_device_flags(index, params)],
         OP_BLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, true)],
         OP_SET_DEVICE_ID => alloc::vec![set_device_id(index, params)],
         OP_GET_CONN_INFO => alloc::vec![get_conn_info(index, params)],
@@ -4716,11 +4834,11 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
         OP_READ_CONFIG_INFO => alloc::vec![read_config_info(index)],
         OP_SET_EXTERNAL_CONFIG => alloc::vec![set_external_config(index, params)],
         OP_READ_EXT_INDEX_LIST => alloc::vec![read_ext_index_list(index)],
-        // No public-address programming, service-discovery UUID
-        // filter, or extended OOB data in tree: refuse by name
+        // No public-address programming or extended OOB data in tree:
+        // refuse by name
         // (NOT_SUPPORTED) instead of UNKNOWN_COMMAND so userspace
         // can tell the op exists but the controller cannot.
-        OP_SET_PUBLIC_ADDRESS | OP_START_SERVICE_DISCOVERY | OP_READ_LOCAL_OOB_EXT_DATA => {
+        OP_SET_PUBLIC_ADDRESS | OP_READ_LOCAL_OOB_EXT_DATA => {
             alloc::vec![cmd_status(index, opcode, STATUS_NOT_SUPPORTED)]
         }
         OP_GET_PHY_CONFIGURATION => alloc::vec![get_phy_configuration(index)],
@@ -5823,27 +5941,30 @@ mod tests {
         let (lt, index) = setup_controller(controller::ControllerInfo::default());
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
         let np = handle(&mgmt_cmd(OP_START_DISCOVERY, index, &[DISCOV_TYPE_LE]));
-        let not_powered = is_cmd_status(&np, OP_START_DISCOVERY, STATUS_NOT_POWERED);
+        let not_powered = is_cmd_complete(&np, OP_START_DISCOVERY, STATUS_NOT_POWERED);
         let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         let bad0 = handle(&mgmt_cmd(OP_START_DISCOVERY, index, &[0x00]));
-        let bad0_ok = is_cmd_status(&bad0, OP_START_DISCOVERY, STATUS_INVALID_PARAMS);
-        let bredr = handle(&mgmt_cmd(OP_START_DISCOVERY, index, &[0x01]));
-        let bredr_ok = is_cmd_status(&bredr, OP_START_DISCOVERY, STATUS_NOT_SUPPORTED);
+        let bad0_ok = is_cmd_complete(&bad0, OP_START_DISCOVERY, STATUS_INVALID_PARAMS);
+        // A refusal says for which type it is.
+        let echoes_ok = np[0][9] == DISCOV_TYPE_LE && bad0[0][9] == 0x00;
         // One LE address type alone is no type that Linux takes.
         let half_ok = [0x02, 0x04].iter().all(|kind| {
             let r = handle(&mgmt_cmd(OP_START_DISCOVERY, index, &[*kind]));
-            is_cmd_status(&r, OP_START_DISCOVERY, STATUS_INVALID_PARAMS)
+            is_cmd_complete(&r, OP_START_DISCOVERY, STATUS_INVALID_PARAMS)
         });
         CAPTURED.lock().clear();
         let start = handle(&mgmt_cmd(OP_START_DISCOVERY, index, &[DISCOV_TYPE_LE]));
         let start_ok = is_cmd_complete(&start, OP_START_DISCOVERY, STATUS_SUCCESS)
             && start[0][9] == DISCOV_TYPE_LE;
-        // Default scan parameters: passive, 0x0030/0x0030, public,
-        // accept-all (ScanParameters::encode: type, interval LE,
+        // Active, 0x0012/0x0012, under a random address where one can be
+        // made, accept-all (ScanParameters::encode: type, interval LE,
         // window LE, own type, filter policy).
         let params_sent = lt.sent_commands().iter().any(|c| {
             c.opcode == op::HCI_LE_SET_SCAN_PARAMETERS
-                && c.params == [0x00, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00]
+                && c.params.len() == 7
+                && c.params[..5] == [0x01, 0x12, 0x00, 0x12, 0x00]
+                && c.params[5] <= 0x01
+                && c.params[6] == 0x00
         });
         let discovering_on = CAPTURED.lock().iter().any(|e| {
             e.len() >= 8
@@ -5854,7 +5975,7 @@ mod tests {
         let phase_starting = crate::pump::central_phase(index as usize)
             == Some(crate::gap::CentralPhase::ParametersSent);
         let busy = handle(&mgmt_cmd(OP_STOP_DISCOVERY, index, &[DISCOV_TYPE_LE]));
-        let busy_ok = is_cmd_status(&busy, OP_STOP_DISCOVERY, STATUS_BUSY);
+        let busy_ok = is_cmd_complete(&busy, OP_STOP_DISCOVERY, STATUS_BUSY);
         lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
         let _ = crate::pump::pump_once(index as usize);
         let phase_scanning =
@@ -5862,22 +5983,30 @@ mod tests {
         let enable_sent = lt
             .sent_commands()
             .iter()
-            .any(|c| c.opcode == op::HCI_LE_SET_SCAN_ENABLE && c.params == [0x01, 0x00]);
+            .any(|c| c.opcode == op::HCI_LE_SET_SCAN_ENABLE && c.params == [0x01, 0x01]);
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
+        let _ = crate::pump::pump_once(index as usize);
         CAPTURED.lock().clear();
         let peer = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
         let ad = [0x02, 0x01, 0x06];
         lt.enqueue_event(le_advertising_report_event(peer, &ad, -50));
         let _ = crate::pump::pump_once(index as usize);
-        let found = CAPTURED.lock().iter().any(|e| {
-            e.len() >= 23
-                && u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_FOUND
-                && e[6..12] == peer[..]
-                && e[12] == 0x01
-                && e[13] == (-50i8) as u8
-                && u32::from_le_bytes([e[14], e[15], e[16], e[17]]) == 0
-                && u16::from_le_bytes([e[18], e[19]]) == 3
-                && e[20..23] == ad[..]
-        });
+        // It may yet answer the scan request: it is reported when another
+        // one is heard.
+        let waits = CAPTURED.lock().is_empty();
+        lt.enqueue_event(le_advertising_report_event([0x67; 6], &ad, -50));
+        let _ = crate::pump::pump_once(index as usize);
+        let found = waits
+            && CAPTURED.lock().iter().any(|e| {
+                e.len() >= 23
+                    && u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_FOUND
+                    && e[6..12] == peer[..]
+                    && e[12] == 0x01
+                    && e[13] == (-50i8) as u8
+                    && u32::from_le_bytes([e[14], e[15], e[16], e[17]]) == 0
+                    && u16::from_le_bytes([e[18], e[19]]) == 3
+                    && e[20..23] == ad[..]
+            });
         let stop = handle(&mgmt_cmd(OP_STOP_DISCOVERY, index, &[DISCOV_TYPE_LE]));
         let stop_ok = is_cmd_complete(&stop, OP_STOP_DISCOVERY, STATUS_SUCCESS);
         let disable_sent = lt
@@ -5917,7 +6046,7 @@ mod tests {
         if !both_ok {
             return TestResult::Fail("an interleaved START_DISCOVERY did not scan");
         }
-        if !bad0_ok || !bredr_ok || !half_ok {
+        if !bad0_ok || !echoes_ok || !half_ok {
             return TestResult::Fail("START_DISCOVERY type validation failed");
         }
         if !start_ok || !params_sent || !discovering_on || !phase_starting {
@@ -5945,6 +6074,177 @@ mod tests {
     /// #4064: START_LIMITED_DISCOVERY (0x0041) runs the same LE
     /// scan, but DEVICE_FOUND only for limited-discoverable
     /// reports; STOP_DISCOVERY ends it and clears the filter.
+    /// Have the scan of a discovery that was just started go on the air.
+    fn run_discovery_scan(lt: &LoopbackTransport, index: u16) {
+        for opcode in [op::HCI_LE_SET_SCAN_PARAMETERS, op::HCI_LE_SET_SCAN_ENABLE] {
+            lt.enqueue_event(cc(opcode, 0, &[]));
+            let _ = crate::pump::pump_once(index as usize);
+        }
+    }
+
+    /// The DEVICE_FOUND events that were captured: address, RSSI and data.
+    fn devices_found() -> Vec<([u8; 6], i8, Vec<u8>)> {
+        CAPTURED
+            .lock()
+            .iter()
+            .filter(|e| e.len() >= 20 && u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_FOUND)
+            .filter_map(|e| {
+                let addr = e[6..].first_chunk::<6>()?;
+                Some((*addr, e[13] as i8, e[20..].to_vec()))
+            })
+            .collect()
+    }
+
+    fn smoke_mgmt_service_discovery() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        // Heart Rate (0x180D) at -60 dBm or more.
+        let mut params = alloc::vec![DISCOV_TYPE_LE, (-60i8) as u8, 0x01, 0x00];
+        params.extend_from_slice(&[
+            0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0x0D, 0x18,
+            0x00, 0x00,
+        ]);
+        let opcode = OP_START_SERVICE_DISCOVERY;
+        let short = handle(&mgmt_cmd(opcode, index, &params[..19]));
+        ok &=
+            is_cmd_complete(&short, opcode, STATUS_INVALID_PARAMS) && short[0][9] == DISCOV_TYPE_LE;
+        let start = handle(&mgmt_cmd(opcode, index, &params));
+        ok &= is_cmd_complete(&start, opcode, STATUS_SUCCESS);
+        run_discovery_scan(&lt, index);
+        CAPTURED.lock().clear();
+        let heart = [0x03, 0x03, 0x0D, 0x18];
+        let other = [0x03, 0x03, 0x0F, 0x18];
+        let flags = [0x02, 0x01, 0x06];
+        for (peer, data, rssi) in [
+            ([0x61; 6], &heart[..], -50),
+            ([0x62; 6], &heart[..], -70),
+            ([0x63; 6], &other[..], -50),
+            ([0x64; 6], &flags[..], -50),
+        ] {
+            lt.enqueue_event(le_advertising_report_event(peer, data, rssi));
+            let _ = crate::pump::pump_once(index as usize);
+        }
+        // The last one names the service in its scan response.
+        let mut response = le_advertising_report_event([0x64; 6], &heart, -50);
+        response.params[2] = 0x04;
+        lt.enqueue_event(response);
+        let _ = crate::pump::pump_once(index as usize);
+        let found = devices_found();
+        let mut both = flags.to_vec();
+        both.extend_from_slice(&heart);
+        let expected = [([0x61; 6], -50, heart.to_vec()), ([0x64; 6], -50, both)];
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("START_SERVICE_DISCOVERY did not start");
+        }
+        if found != expected {
+            return TestResult::Fail("other devices were reported than those with the service");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_service_discovery);
+
+    /// A BR/EDR discovery is an inquiry, asks for the names that userspace
+    /// needs, and then ends by itself.
+    fn smoke_mgmt_bredr_discovery_ends() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let i = index as usize;
+        let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let start = handle(&mgmt_cmd(OP_START_DISCOVERY, index, &[DISCOV_TYPE_BREDR]));
+        ok &= is_cmd_complete(&start, OP_START_DISCOVERY, STATUS_SUCCESS);
+        ok &= last_sent(&lt) == Some((op::HCI_INQUIRY, alloc::vec![0x33, 0x8B, 0x9E, 0x08, 0x00]));
+        CAPTURED.lock().clear();
+        let bd = [0x71, 0x72, 0x73, 0x74, 0x75, 0x76];
+        let mut params = alloc::vec![0x01];
+        params.extend_from_slice(&bd);
+        params.extend_from_slice(&[0x01, 0x00, 0x00, 0x0C, 0x01, 0x5A, 0x34, 0x12]);
+        lt.enqueue_event(Event {
+            code: EventCode::InquiryResult as u8,
+            params,
+        });
+        let _ = crate::pump::pump_once(i);
+        // No RSSI, its name is asked about, legacy pairing, its class.
+        let mut body = bd.to_vec();
+        body.extend_from_slice(&[ADDR_BREDR, 0x00, 0x03, 0x00, 0x00, 0x00, 0x05, 0x00]);
+        body.extend_from_slice(&[0x04, 0x0D, 0x0C, 0x01, 0x5A]);
+        ok &= captured(EV_DEVICE_FOUND, index, &body);
+        let mut confirm = bd.to_vec();
+        confirm.extend_from_slice(&[ADDR_BREDR, 0x00]);
+        let answer = handle(&mgmt_cmd(OP_CONFIRM_NAME, index, &confirm));
+        ok &= is_cmd_complete(&answer, OP_CONFIRM_NAME, STATUS_SUCCESS);
+        let again = handle(&mgmt_cmd(OP_CONFIRM_NAME, index, &confirm));
+        ok &= is_cmd_complete(&again, OP_CONFIRM_NAME, STATUS_INVALID_PARAMS);
+        lt.enqueue_event(Event {
+            code: EventCode::InquiryComplete as u8,
+            params: alloc::vec![0x00],
+        });
+        let _ = crate::pump::pump_once(i);
+        let asked = last_sent(&lt)
+            .is_some_and(|(o, p)| o == op::HCI_REMOTE_NAME_REQUEST && p[..6] == bd)
+            && !captured(EV_DISCOVERING, index, &[DISCOV_TYPE_BREDR, 0]);
+        let mut named = alloc::vec![0x00];
+        named.extend_from_slice(&bd);
+        named.extend_from_slice(b"pad");
+        named.resize(7 + 248, 0);
+        lt.enqueue_event(Event {
+            code: EventCode::RemoteNameRequestComplete as u8,
+            params: named,
+        });
+        let _ = crate::pump::pump_once(i);
+        let mut body = bd.to_vec();
+        body.extend_from_slice(&[ADDR_BREDR, 127, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00]);
+        body.extend_from_slice(&[0x04, 0x09, b'p', b'a', b'd']);
+        let ends = captured(EV_DEVICE_FOUND, index, &body)
+            && captured(EV_DISCOVERING, index, &[DISCOV_TYPE_BREDR, 0]);
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("a BR/EDR discovery did not report what it found");
+        }
+        if !asked || !ends {
+            return TestResult::Fail("a BR/EDR discovery did not end with the names");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_discovery_ends);
+
+    fn smoke_mgmt_device_flags() -> TestResult {
+        let (_lt, index) = setup_controller(resolving_controller());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let addr = [0x81, 0x82, 0x83, 0x84, 0x85, 0x86, ADDR_LE_PUBLIC];
+        let set = |flags: u8| {
+            let mut params = addr.to_vec();
+            params.extend_from_slice(&[flags, 0x00, 0x00, 0x00]);
+            handle(&mgmt_cmd(OP_SET_DEVICE_FLAGS, index, &params))
+        };
+        let unknown = handle(&mgmt_cmd(OP_GET_DEVICE_FLAGS, index, &addr));
+        let mut ok = is_cmd_complete(&unknown, OP_GET_DEVICE_FLAGS, STATUS_INVALID_PARAMS);
+        ok &= is_cmd_complete(&set(0x01), OP_SET_DEVICE_FLAGS, STATUS_INVALID_PARAMS);
+        let done = set(0x06);
+        ok &= is_cmd_complete(&done, OP_SET_DEVICE_FLAGS, STATUS_SUCCESS) && done[0][9..] == addr;
+        let mut body = addr.to_vec();
+        body.extend_from_slice(&[0x06, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]);
+        ok &= captured(EV_DEVICE_FLAGS_CHANGED, index, &body);
+        let known = handle(&mgmt_cmd(OP_GET_DEVICE_FLAGS, index, &addr));
+        ok &= is_cmd_complete(&known, OP_GET_DEVICE_FLAGS, STATUS_SUCCESS) && known[0][9..] == body;
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("SET_DEVICE_FLAGS or GET_DEVICE_FLAGS answered wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_device_flags);
+
     fn smoke_mgmt_limited_discovery_filters_found() -> TestResult {
         let (lt, index) = setup_controller(controller::ControllerInfo::default());
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
@@ -5958,10 +6258,15 @@ mod tests {
             && start[0][9] == DISCOV_TYPE_LE;
         lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
         let _ = crate::pump::pump_once(index as usize);
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
+        let _ = crate::pump::pump_once(index as usize);
+        let other = [0x67; 6];
         let peer = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
         CAPTURED.lock().clear();
-        // General-discoverable Flags (0x06): filtered out.
+        // General-discoverable Flags (0x06): filtered out. An advertisement
+        // is looked at when the next device is heard.
         lt.enqueue_event(le_advertising_report_event(peer, &[0x02, 0x01, 0x06], -50));
+        lt.enqueue_event(le_advertising_report_event(other, &[0x02, 0x01, 0x06], -50));
         let _ = crate::pump::pump_once(index as usize);
         let general_dropped = !CAPTURED
             .lock()
@@ -5969,6 +6274,7 @@ mod tests {
             .any(|e| e.len() >= 2 && u16::from_le_bytes([e[0], e[1]]) == EV_DEVICE_FOUND);
         // Limited-discoverable Flags (0x05): published.
         lt.enqueue_event(le_advertising_report_event(peer, &[0x02, 0x01, 0x05], -50));
+        lt.enqueue_event(le_advertising_report_event(other, &[0x02, 0x01, 0x06], -50));
         let _ = crate::pump::pump_once(index as usize);
         let limited_found = CAPTURED
             .lock()
@@ -6091,19 +6397,20 @@ mod tests {
             rpa,
             2,
         );
-        ok &= echoes(
-            &add(peer, 1, 0),
-            OP_ADD_DEVICE,
-            STATUS_NOT_SUPPORTED,
-            peer,
-            1,
-        );
-        ok &= echoes(
-            &add(peer, 1, 1),
-            OP_ADD_DEVICE,
-            STATUS_NOT_SUPPORTED,
-            peer,
-            1,
+        ok &= echoes(&add(peer, 1, 0), OP_ADD_DEVICE, STATUS_SUCCESS, peer, 1);
+        ok &= echoes(&add(peer, 1, 1), OP_ADD_DEVICE, STATUS_SUCCESS, peer, 1);
+        let actions: Vec<u8> = crate::autoconnect::targets(index as usize)
+            .1
+            .iter()
+            .map(|t| t.action)
+            .collect();
+        ok &= actions == [crate::autoconnect::ACTION_DIRECT];
+        let mut gone = peer.to_vec();
+        gone.push(1);
+        ok &= is_cmd_complete(
+            &handle(&mgmt_cmd(OP_REMOVE_DEVICE, index, &gone)),
+            OP_REMOVE_DEVICE,
+            STATUS_SUCCESS,
         );
         ok &= is_cmd_status(
             &handle(&mgmt_cmd(OP_ADD_DEVICE, index, &peer)),
@@ -6218,64 +6525,70 @@ mod tests {
 
         let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         let _ = crate::pump::pump_once(i);
-        let cleared = last_sent(&lt) == Some((op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, alloc::vec![]));
-        lt.enqueue_event(cc(op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, 0, &[]));
-        let _ = crate::pump::pump_once(i);
-        let mut add_params = alloc::vec![0x00];
-        add_params.extend_from_slice(&peer);
+        let mut entry = alloc::vec![0x00];
+        entry.extend_from_slice(&peer);
+        let step = |event: Event| {
+            lt.enqueue_event(event);
+            let _ = crate::pump::pump_once(i);
+        };
+        // The peer goes into the accept list, and a passive scan by that
+        // list looks for it.
         let listed =
-            last_sent(&lt) == Some((op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, add_params));
-        lt.enqueue_event(cc(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, 0, &[]));
-        let _ = crate::pump::pump_once(i);
-        // §7.8.12 with Initiator_Filter_Policy 0x01: the peer
-        // address is ignored (zero), default intervals.
-        let accept_list_create: [u8; 25] = [
-            0x30, 0x00, 0x30, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0x00, 0x18, 0x00, 0x28, 0x00,
-            0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let created = last_sent(&lt)
-            == Some((op::HCI_LE_CREATE_CONNECTION, accept_list_create.to_vec()))
-            && crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Connecting);
-        lt.enqueue_event(command_status_event(op::HCI_LE_CREATE_CONNECTION, 0));
-        let before = lt.sent_commands().len();
-        let _ = crate::pump::pump_once(i);
-        let waits = lt.sent_commands().len() == before;
+            last_sent(&lt) == Some((op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, entry.clone()));
+        step(cc(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, 0, &[]));
+        let passive = alloc::vec![0x00, 0x60, 0x00, 0x30, 0x00, 0x00, 0x01];
+        let set_up = last_sent(&lt) == Some((op::HCI_LE_SET_SCAN_PARAMETERS, passive.clone()));
+        step(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
+        let enable = (op::HCI_LE_SET_SCAN_ENABLE, alloc::vec![0x01, 0x01]);
+        let disable = (op::HCI_LE_SET_SCAN_ENABLE, alloc::vec![0x00, 0x00]);
+        let scans = last_sent(&lt) == Some(enable.clone());
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
 
-        // The peer advertises: the controller connects.
-        lt.enqueue_event(le_conn_complete_status(0, 0x0040, peer));
-        let _ = crate::pump::pump_once(i);
+        // The peer is heard: the scan ends and it is called.
+        step(le_advertising_report_event(peer, &[], -50));
+        let heard = last_sent(&lt) == Some(disable.clone());
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
+        // §7.8.12: 0x0060/0x0060, no accept list, the peer, own address
+        // public, Linux's default connection parameters.
+        let mut create = alloc::vec![0x60, 0x00, 0x60, 0x00, 0x00];
+        create.extend_from_slice(&entry);
+        create.extend_from_slice(&[
+            0x00, 0x18, 0x00, 0x28, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        let called = last_sent(&lt) == Some((op::HCI_LE_CREATE_CONNECTION, create))
+            && crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Connecting);
+        step(command_status_event(op::HCI_LE_CREATE_CONNECTION, 0));
+        let before = lt.sent_commands().len();
+        step(le_conn_complete_status(0, 0x0040, peer));
         let connected = crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Connected)
             && crate::pump::connections(i).map(|c| c.len()) == Some(1)
-            && lt.sent_commands().len() == before;
+            && !lt.sent_commands()[before..]
+                .iter()
+                .any(|c| c.opcode == op::HCI_LE_SET_SCAN_ENABLE);
 
-        // Link loss: the create is re-armed straight away (the
-        // accept list already holds the peer).
-        lt.enqueue_event(disconnection_complete_event(0x0040));
-        let _ = crate::pump::pump_once(i);
-        let rearmed = last_sent(&lt)
-            == Some((op::HCI_LE_CREATE_CONNECTION, accept_list_create.to_vec()))
-            && lt.sent_commands().len() == before + 1
-            && crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Connecting);
+        // Link loss: it is looked for again. The accept list still has it.
+        step(disconnection_complete_event(0x0040));
+        let again = last_sent(&lt) == Some((op::HCI_LE_SET_SCAN_PARAMETERS, passive.clone()));
+        step(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
 
-        // User discovery while the background create is pending:
-        // cancel first, scan after the cancel completes.
+        // A discovery gets the scanner, and gives it back.
         let start = handle(&mgmt_cmd(OP_START_DISCOVERY, index, &[DISCOV_TYPE_LE]));
-        let cancel_sent = is_cmd_complete(&start, OP_START_DISCOVERY, STATUS_SUCCESS)
-            && last_sent(&lt) == Some((op::HCI_LE_CREATE_CONNECTION_CANCEL, alloc::vec![]));
-        lt.enqueue_event(cc(op::HCI_LE_CREATE_CONNECTION_CANCEL, 0, &[]));
-        lt.enqueue_event(le_conn_complete_status(0x02, 0, [0; 6]));
-        let _ = crate::pump::pump_once(i);
-        let scan_started = last_sent(&lt).map(|(o, _)| o) == Some(op::HCI_LE_SET_SCAN_PARAMETERS)
-            && crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::ParametersSent);
-        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
-        let _ = crate::pump::pump_once(i);
+        let interrupts = is_cmd_complete(&start, OP_START_DISCOVERY, STATUS_SUCCESS)
+            && last_sent(&lt) == Some(disable.clone());
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
+        let active = last_sent(&lt)
+            .is_some_and(|(o, p)| o == op::HCI_LE_SET_SCAN_PARAMETERS && p[0] == 0x01);
+        step(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
         let stop = handle(&mgmt_cmd(OP_STOP_DISCOVERY, index, &[DISCOV_TYPE_LE]));
-        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
-        let _ = crate::pump::pump_once(i);
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
         let back = is_cmd_complete(&stop, OP_STOP_DISCOVERY, STATUS_SUCCESS)
-            && last_sent(&lt) == Some((op::HCI_LE_CREATE_CONNECTION, accept_list_create.to_vec()));
+            && last_sent(&lt) == Some((op::HCI_LE_SET_SCAN_PARAMETERS, passive));
+        step(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
 
-        // REMOVE_DEVICE: the create is cancelled and not re-armed.
+        // REMOVE_DEVICE: nobody is looked for any more.
         CAPTURED.lock().clear();
         let removed = is_cmd_complete(
             &handle(&mgmt_cmd(OP_REMOVE_DEVICE, index, &add[..7])),
@@ -6283,12 +6596,9 @@ mod tests {
             STATUS_SUCCESS,
         ) && captured(EV_DEVICE_REMOVED, index, &add[..7]);
         let _ = crate::pump::pump_once(i);
-        let cancelled =
-            last_sent(&lt) == Some((op::HCI_LE_CREATE_CONNECTION_CANCEL, alloc::vec![]));
-        lt.enqueue_event(cc(op::HCI_LE_CREATE_CONNECTION_CANCEL, 0, &[]));
-        lt.enqueue_event(le_conn_complete_status(0x02, 0, [0; 6]));
+        let ended = last_sent(&lt) == Some(disable);
         let before = lt.sent_commands().len();
-        let _ = crate::pump::pump_once(i);
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
         let idle = crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Idle)
             && lt.sent_commands().len() == before;
 
@@ -6299,17 +6609,20 @@ mod tests {
         if !added || !quiet_unpowered || !powered {
             return TestResult::Fail("ADD_DEVICE while unpowered was not stored quietly");
         }
-        if !cleared || !listed || !created || !waits {
-            return TestResult::Fail("power-on did not program the accept list and create");
+        if !listed || !set_up || !scans {
+            return TestResult::Fail("power-on did not start a scan by the accept list");
         }
-        if !connected || !rearmed {
-            return TestResult::Fail("auto-connect did not connect and re-arm on link loss");
+        if !heard || !called || !connected {
+            return TestResult::Fail("the peer was not called when it was heard");
         }
-        if !cancel_sent || !scan_started || !back {
-            return TestResult::Fail("user discovery did not pre-empt the background create");
+        if !again {
+            return TestResult::Fail("the peer was not looked for after its link was lost");
         }
-        if !removed || !cancelled || !idle {
-            return TestResult::Fail("REMOVE_DEVICE did not cancel the background create");
+        if !interrupts || !active || !back {
+            return TestResult::Fail("a discovery did not get the scanner or give it back");
+        }
+        if !removed || !ended || !idle {
+            return TestResult::Fail("REMOVE_DEVICE did not end the scan");
         }
         TestResult::Pass
     }
@@ -6364,19 +6677,27 @@ mod tests {
         );
         ok &= power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         let _ = crate::pump::pump_once(i);
-        lt.enqueue_event(cc(op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, 0, &[]));
+        for opcode in [
+            op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST,
+            op::HCI_LE_SET_SCAN_PARAMETERS,
+            op::HCI_LE_SET_SCAN_ENABLE,
+        ] {
+            ok &= last_sent(&lt).map(|(o, _)| o) == Some(opcode);
+            lt.enqueue_event(cc(opcode, 0, &[]));
+            let _ = crate::pump::pump_once(i);
+        }
+        lt.enqueue_event(le_advertising_report_event(peer, &[], -50));
         let _ = crate::pump::pump_once(i);
-        lt.enqueue_event(cc(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
         let _ = crate::pump::pump_once(i);
         let create = last_sent(&lt);
         ok &= create.as_ref().is_some_and(|(o, p)| {
             *o == op::HCI_LE_CREATE_CONNECTION
                 && p.len() == 25
-                && p[4] == 0x01
                 && p[13..21] == [0x0C, 0x00, 0x18, 0x00, 0x02, 0x00, 0xC8, 0x00]
         });
 
-        // Power-off cancels; power-on starts over with a Clear.
+        // Power-off cancels; power-on fills the accept list anew.
         enqueue_power_off_cc(&lt);
         ok &= is_cmd_complete(
             &handle(&mgmt_cmd(OP_SET_POWERED, index, &[0])),
@@ -6391,7 +6712,7 @@ mod tests {
             .any(|c| c.opcode == op::HCI_LE_CREATE_CONNECTION_CANCEL);
         ok &= power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         let _ = crate::pump::pump_once(i);
-        ok &= last_sent(&lt) == Some((op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, alloc::vec![]));
+        ok &= last_sent(&lt).map(|(o, _)| o) == Some(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST);
         ok &= crate::pump::central_phase(i) == Some(crate::gap::CentralPhase::Idle);
         cleanup_mgmt();
         if !ok {
@@ -7706,24 +8027,23 @@ mod tests {
             ]) & SETTING_PRIVACY
                 != 0;
         // Power-on programs the RPA (privacy wins over static),
-        // then the resolving list (empty: clear + enable).
+        // then this side's identity in the resolving list.
         crate::pump::test_entropy::install_stream(0x0123_4567_89AB_CDEF);
         enqueue_power_on_ccs(&lt, &[0u8; 248], &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_EVENT_MASK, 0, &[]));
         lt.enqueue_event(cc(op::HCI_LE_SET_RANDOM_ADDRESS, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_CLEAR_RESOLVING_LIST, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST, 0, &[]));
         // Power-on's base sequence comes first; the checks below are
         // about what follows it.
-        let sent_len = lt.sent_commands().len() + POWER_ON_BASE_COMMANDS;
+        let sent_len = lt.sent_commands().len() + POWER_ON_BASE_COMMANDS + 1;
         let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
         let powered = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS);
         crate::pump::test_entropy::clear();
         let sent = lt.sent_commands();
-        let priv_seq = sent.len() == sent_len + 3
+        let priv_seq = sent.len() == sent_len + 2
             && sets_private_address(&sent[sent_len], &[0xAA; 16])
-            && sent[sent_len + 1].opcode == op::HCI_LE_CLEAR_RESOLVING_LIST
-            && sent[sent_len + 2].opcode == op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE
-            && sent[sent_len + 2].params == [0x01];
+            && sent[sent_len + 1].opcode == op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST
+            && sent[sent_len + 1].params[7..] == [0xAA; 32];
         // READ_INFO shows both bits while powered.
         let info = handle(&mgmt_cmd(OP_READ_INFO, index, &[]));
         let bits = u32::from_le_bytes([info[0][22], info[0][23], info[0][24], info[0][25]]);
@@ -7744,10 +8064,11 @@ mod tests {
             && u32::from_le_bytes([po[0][9], po[0][10], po[0][11], po[0][12]]) & SETTING_PRIVACY
                 == 0;
         enqueue_power_on_ccs(&lt, &[0u8; 248], &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_EVENT_MASK, 0, &[]));
         lt.enqueue_event(cc(op::HCI_LE_SET_RANDOM_ADDRESS, 0, &[]));
         // Power-on's base sequence comes first; the checks below are
         // about what follows it.
-        let sent_len = lt.sent_commands().len() + POWER_ON_BASE_COMMANDS;
+        let sent_len = lt.sent_commands().len() + POWER_ON_BASE_COMMANDS + 1;
         let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
         let powered2 = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS);
         let sent = lt.sent_commands();
@@ -7935,7 +8256,10 @@ mod tests {
         let replaced = sides && crate::pump::bond_count(index as usize) == Some(1);
         // The loaded bond is a real bond: UNPAIR_DEVICE forgets it
         // (UNPAIR needs power).
-        let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        enqueue_power_on_ccs(&lt, &[0u8; 248], &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_EVENT_MASK, 0, &[]));
+        let on = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
+        let powered = is_cmd_complete(&on, OP_SET_POWERED, STATUS_SUCCESS);
         let mut unpair_params = [0u8; 8];
         unpair_params[..6].copy_from_slice(&peer6);
         unpair_params[6] = 0x01;
@@ -7964,9 +8288,8 @@ mod tests {
         let ir = handle(&mgmt_cmd(OP_LOAD_IRKS, index, &irks));
         let ir_ok = is_cmd_complete(&ir, OP_LOAD_IRKS, STATUS_SUCCESS)
             && lt.sent_commands().len() == sent_len;
-        // Power off, privacy on, power on: the resolving list is
-        // programmed from the loaded IRKs (clear + add x2 + enable,
-        // after the RPA: Set Random Address).
+        // Power off, privacy on, power on: this side's own identity goes
+        // into the resolving list after the RPA (Set Random Address).
         enqueue_power_off_cc(&lt);
         let _ = handle(&mgmt_cmd(OP_SET_POWERED, index, &[0]));
         let mut priv_params = [0u8; 17];
@@ -7975,62 +8298,32 @@ mod tests {
         let _ = handle(&mgmt_cmd(OP_SET_PRIVACY, index, &priv_params));
         crate::pump::test_entropy::install_stream(0x0123_4567_89AB_CDEF);
         enqueue_power_on_ccs(&lt, &[0u8; 248], &[0u8; 3], false, false);
+        lt.enqueue_event(cc(op::HCI_LE_SET_EVENT_MASK, 0, &[]));
         lt.enqueue_event(cc(op::HCI_LE_SET_RANDOM_ADDRESS, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_CLEAR_RESOLVING_LIST, 0, &[]));
-        let mut add1 = [0u8; 39];
-        add1[0] = 0x00; // peer identity type: public
-        add1[1..7].copy_from_slice(&peer6);
-        add1[7..23].copy_from_slice(&[0x11; 16]);
-        add1[23..39].copy_from_slice(&[0xAA; 16]);
         lt.enqueue_event(cc(op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST, 0, &[]));
-        let mut add2 = [0u8; 39];
-        add2[0] = 0x01; // peer identity type: random
-        add2[1..7].copy_from_slice(&[0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5]);
-        add2[7..23].copy_from_slice(&[0x22; 16]);
-        add2[23..39].copy_from_slice(&[0xAA; 16]);
-        lt.enqueue_event(cc(op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE, 0, &[]));
         // Power-on's base sequence comes first; the checks below are
         // about what follows it.
-        let sent_len = lt.sent_commands().len() + POWER_ON_BASE_COMMANDS;
+        let sent_len = lt.sent_commands().len() + POWER_ON_BASE_COMMANDS + 1;
         let r = handle(&mgmt_cmd(OP_SET_POWERED, index, &[1]));
         crate::pump::test_entropy::clear();
         let powered2 = is_cmd_complete(&r, OP_SET_POWERED, STATUS_SUCCESS);
         let sent = lt.sent_commands();
-        let list_seq = sent.len() == sent_len + 5
+        // The peers' keys go in when the peers are scanned for.
+        let list_seq = sent.len() == sent_len + 2
             && sets_private_address(&sent[sent_len], &[0xAA; 16])
-            && sent[sent_len + 1].opcode == op::HCI_LE_CLEAR_RESOLVING_LIST
-            && sent[sent_len + 2].opcode == op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST
-            && sent[sent_len + 2].params.as_slice() == add1
-            && sent[sent_len + 3].opcode == op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST
-            && sent[sent_len + 3].params.as_slice() == add2
-            && sent[sent_len + 4].opcode == op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE
-            && sent[sent_len + 4].params == [0x01];
-        // While powered with privacy on, a LOAD_IRKS re-programs
-        // the controller copy immediately (clear + add x1 + enable).
+            && sent[sent_len + 1].opcode == op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST
+            && sent[sent_len + 1].params[7..] == [0xAA; 32];
+        // While powered with privacy on, a LOAD_IRKS leaves the controller
+        // alone too.
         let mut one_irk = [0u8; 2 + 23];
         one_irk[0] = 1;
         one_irk[2..8].copy_from_slice(&peer6);
         one_irk[2 + 6] = 0x01;
         one_irk[2 + 7..2 + 23].copy_from_slice(&[0x33; 16]);
-        lt.enqueue_event(cc(op::HCI_LE_CLEAR_RESOLVING_LIST, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE, 0, &[]));
         let sent_len = lt.sent_commands().len();
         let one = handle(&mgmt_cmd(OP_LOAD_IRKS, index, &one_irk));
-        let mut add_one = [0u8; 39];
-        add_one[0] = 0x00;
-        add_one[1..7].copy_from_slice(&peer6);
-        add_one[7..23].copy_from_slice(&[0x33; 16]);
-        add_one[23..39].copy_from_slice(&[0xAA; 16]);
-        let sent = lt.sent_commands();
         let live_ok = is_cmd_complete(&one, OP_LOAD_IRKS, STATUS_SUCCESS)
-            && sent.len() == sent_len + 3
-            && sent[sent_len].opcode == op::HCI_LE_CLEAR_RESOLVING_LIST
-            && sent[sent_len + 1].opcode == op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST
-            && sent[sent_len + 1].params.as_slice() == add_one
-            && sent[sent_len + 2].opcode == op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE
-            && sent[sent_len + 2].params == [0x01];
+            && lt.sent_commands().len() == sent_len;
         cleanup_mgmt();
         if !short_ok || !bad_ok {
             return TestResult::Fail("LOAD_LONG_TERM_KEYS length / entry validation failed");
@@ -8052,11 +8345,13 @@ mod tests {
         }
         if !powered2 || !list_seq {
             return TestResult::Fail(
-                "power-on did not program the resolving list from loaded IRKs",
+                "power-on did not program the resolving list with this side's identity",
             );
         }
         if !live_ok {
-            return TestResult::Fail("LOAD_IRKS while powered+privacy did not re-program the list");
+            return TestResult::Fail(
+                "LOAD_IRKS while powered+privacy issued HCI instead of storing",
+            );
         }
         TestResult::Pass
     }

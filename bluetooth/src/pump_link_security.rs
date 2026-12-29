@@ -665,6 +665,8 @@ impl PumpCore {
     pub(super) fn on_controller_reset(&mut self) {
         self.key_size_reads.clear();
         self.security_commands.clear();
+        self.name_requests.clear();
+        self.forget_lists();
     }
 
     /// Remember which link a command that secures one is for: its Command
@@ -826,6 +828,8 @@ impl PumpCore {
             })
             .flatten()
             .chain(self.next_address_change())
+            .chain(self.connect_until)
+            .chain(self.discovery.next_timeout())
             .min()
     }
 
@@ -834,6 +838,8 @@ impl PumpCore {
     /// encryption for too long (`l2cap_chan_timeout`).
     pub(super) fn run_link_timeouts(&mut self) {
         self.change_address();
+        self.run_connect_timeout();
+        self.run_discovery_timeouts();
         for conn_idx in 0..self.connections.len() {
             let conn = &mut self.connections[conn_idx];
             let handle = conn.handle;

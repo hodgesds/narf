@@ -194,6 +194,29 @@ impl PumpCore {
         if let Some(conn_idx) = waiting {
             self.tell_classic_link(conn_idx, name);
         }
+        self.discovery_name_done(&bd_addr, name);
+    }
+
+    /// The link that PAIR_DEVICE waited for is up: pair over it (Linux
+    /// `le_pairing_complete_cb` stays on the link for the end of that).
+    pub(super) fn pair_on_link(&mut self, handle: u16, peer: &[u8; 7]) {
+        let Some(pos) = self.pair_calls.iter().position(|(p, _)| p == peer) else {
+            return;
+        };
+        let (_, io_cap) = self.pair_calls.remove(pos);
+        if self.smp_initiate_pairing_with_io(handle, io_cap).is_err() {
+            crate::mgmt::pairing_complete(self.index, *peer, crate::mgmt::STATUS_FAILED);
+        }
+    }
+
+    /// The link that PAIR_DEVICE waited for did not come up, for the HCI
+    /// reason `status`.
+    pub(super) fn pair_call_failed(&mut self, peer: &[u8; 7], status: u8) {
+        let before = self.pair_calls.len();
+        self.pair_calls.retain(|(p, _)| p != peer);
+        if self.pair_calls.len() != before {
+            crate::mgmt::pairing_complete(self.index, *peer, mgmt_status_for(status));
+        }
     }
 
     /// The security of the link `handle`, which userspace knows of, has

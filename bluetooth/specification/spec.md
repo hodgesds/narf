@@ -396,13 +396,21 @@ identity and complete firmware/protocol enable before generic HCI commands.
   name/class and otherwise re-reads the controller's. READ_INFO
   reports the real dev_class / local name / short name (the
   bring-up reads them from the controller; the short name stays
-  empty until SET_LOCAL_NAME sets one). START/STOP_DISCOVERY
-  drive the GAP central initiator above with the types Linux takes:
-  0x06 (LE) and 0x07 (interleaved) scan for LE devices, 0x01 (BR/EDR
-  alone) is NOT_SUPPORTED pending #1315, every other one INVALID_PARAMS.
-  They publish DISCOVERING / DEVICE_FOUND per report;
-  SET_SCAN_PARAMS stores the LE scan parameters (HCI §7.8.10
-  bounds). PAIR_DEVICE (LE, existing connection required,
+  empty until SET_LOCAL_NAME sets one). START_DISCOVERY,
+  START_LIMITED_DISCOVERY, START_SERVICE_DISCOVERY and STOP_DISCOVERY
+  (`pump_discovery.rs`) take the types Linux takes: 0x06 (LE), an active
+  scan of 10.24 s; 0x01 (BR/EDR), an inquiry of 10.24 s; 0x07
+  (interleaved), 5.12 s of the first and then 5.12 s of the second.
+  Everything else is INVALID_PARAMS, and every refusal echoes the type.
+  After an inquiry the devices are asked for their names that CONFIRM_NAME
+  says userspace does not know, and then the discovery ends by itself with
+  DISCOVERING 0. An advertisement and its scan response are one
+  DEVICE_FOUND. A service discovery reports only devices that have the RSSI
+  asked for and name one of the UUIDs. SET_SCAN_PARAMS stores the
+  parameters of the passive scan (HCI §7.8.10 bounds).
+  GET_DEVICE_FLAGS and SET_DEVICE_FLAGS keep per LE peer whether a
+  controller that resolves private addresses does so for it, and whether in
+  device privacy mode. PAIR_DEVICE (LE, existing connection required,
   per-pairing IO capability — any of the five §3.5.1 values, so
   MITM methods are reachable) returns Command Status now and
   Command Complete when the initiator session ends (SUCCESS /
@@ -471,9 +479,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   SET_PRIVACY records mode + local IRK (powered is REJECTED);
   power-on programs the random address — an RPA when privacy is
   on, else the static address — and, in a controller with address
-  resolution (LE feature LL Privacy), the resolving list from the
-  loaded IRKs (Clear + Add per entry + Address Resolution
-  Enable). LOAD_LONG_TERM_KEYS replaces all bonds with the
+  resolution (LE feature LL Privacy), puts this side's own identity and
+  key into the resolving list; the peers follow when they are scanned for.
+  LOAD_LONG_TERM_KEYS replaces all bonds with the
   accepted LTKs (invalid entries, keys of more than 16 bytes, the debug
   key type and blocked keys skipped; of a shorter key the rest goes to the
   controller as zeroes); LOAD_IRKS replaces the peers' IRKs (one invalid
@@ -766,42 +774,39 @@ identity and complete firmware/protocol enable before generic HCI commands.
   discoverable and bondable (Linux `adv_use_rpa`). The address is replaced
   after `rpa_timeout` seconds (900 unless debugfs says otherwise) or a link
   that could not be encrypted: with the next scan or connect, in place for
-  an advertisement on the air or a background create, and never under a scan
-  or connect that is in flight. Without a private address to be had, nothing
+  an advertisement on the air, for which the passive scan is interrupted, and
+  never under another scan or a connect that is in flight. A discovery
+  without privacy scans under a non-resolvable private address. Without a private address to be had, nothing
   goes out in its place.
   A pairing offers IdKey (own IRK and identity address) only with privacy,
   and asks for the peer's once LOAD_IRKS or SET_PRIVACY has been used, as
   Linux `build_pairing_cmd` does (`smp::KeyOffer`).
-- **LE auto-connect** (`autoconnect`, `pump`): mgmt ADD_DEVICE with action
-  0x02 marks an LE identity address (public or static random) for
-  auto-connect, REMOVE_DEVICE clears one peer or (zero address, type 0)
-  all of them, each announced with DEVICE_ADDED / DEVICE_REMOVED, and
-  LOAD_CONN_PARAM stores per-peer connection parameters (exact-length
-  framing; non-LE and out-of-range entries skipped; a multi-entry load
-  first drops the parameters of peers that are not auto-connected), as
-  Linux `add_device` / `remove_device` / `load_conn_param`. While powered,
-  the pump keeps the LE Filter Accept List equal to the auto-connect peers
-  that are neither connected nor blocked (BLOCK_DEVICE) and leaves one LE
-  Create Connection with the accept-list initiator filter pending, so the
-  controller connects to whichever peer advertises first; a link loss
-  re-arms it. The create carries the peer's loaded parameters when exactly
-  one peer is wanted, else the defaults; any user LE connect also uses a
-  peer's loaded parameters. A user connect or discovery cancels the
-  background create (LE Create Connection Cancel) and runs once the cancel
-  completes; the create returns when the user operation ends. Power-off
-  cancels it, and power-on (a controller reset) reprograms the list from a
-  Clear. A refused create, a failed list command, or three failed
-  connections in a row stop the engine until the wanted set changes. The
-  LE central tracks several central-role links at once (`Connected` until
-  the last one drops), so auto-connected devices do not block discovery or
-  another connect.
-  Known limits: BR/EDR action 0x01 and LE actions 0x00 / 0x01 need a
-  background passive scan and are `NOT_SUPPORTED`; DEVICE_ADDED /
+- **Finding and calling LE peers** (`autoconnect`, `pump_background.rs`; Linux
+  v7.4 `hci_update_passive_scan_sync`, `check_pending_le_conn`): a peer that
+  a socket connects to, or that ADD_DEVICE named, is looked for with a
+  passive scan and called when it is heard, at the address it advertises from
+  at that moment. ADD_DEVICE's action says what for: 0x00 reports it, 0x01
+  calls it when it advertises to this side, 0x02 whenever it does.
+  REMOVE_DEVICE forgets one peer with its parameters, or (zero address, type
+  0) all of them, each announced with DEVICE_ADDED (and DEVICE_FLAGS_CHANGED)
+  or DEVICE_REMOVED. LOAD_CONN_PARAM stores per-peer connection parameters
+  (exact-length framing; non-LE and out-of-range entries skipped; a
+  multi-entry load first drops the parameters of peers that were not added).
+  The scan goes by the controller's accept list, which holds the peers that
+  are looked for, unless the host has to resolve the address of one of them,
+  or the list has no room. A controller with LL Privacy resolves the
+  addresses of the peers that SET_DEVICE_FLAGS says so of. While somebody
+  waits for a peer the scan is continuous (0x0060/0x0060), else it is
+  SET_SCAN_PARAMS' or 0x0060/0x0030. Discovery interrupts it, and it goes on
+  afterwards. A controller with LE Extended Advertising is driven with the
+  extended scan and connect commands. A call that takes longer than 20 s is
+  given up. A blocked peer is not called.
+  Known limits: BR/EDR action 0x01 is `NOT_SUPPORTED`; DEVICE_ADDED /
   DEVICE_REMOVED reach every mgmt socket, the caller included (Linux skips
-  the caller); the engine waits while extended scanning is active; and a
-  power cycle does not yet flush the pump's connection table, so a peer
-  still listed as connected after power-on is not reconnected until its
-  stale entry goes.
+  the caller); an extended scan by `pump::ext_central_start_scan` holds the
+  passive one up; and a power cycle does not yet flush the pump's connection
+  table, so a peer still listed as connected after power-on is not
+  reconnected until its stale entry goes.
 
 ## Scope
 
