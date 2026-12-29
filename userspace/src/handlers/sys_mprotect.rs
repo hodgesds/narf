@@ -105,7 +105,7 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
     };
     let len = end - start;
     let became_writable = match prot & PROT_WRITE {
-        0 => Vec::new(),
+        0 => alloc::vec::Vec::new(),
         _ => as_ref.locked_read_only_parts(start, end),
     };
     let watched = crate::perf_event::ProtectionChange::begin(&as_ref, start, len);
