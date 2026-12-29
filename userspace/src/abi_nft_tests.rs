@@ -593,6 +593,8 @@ mod memory {
     }
 
     fn current() -> Result<u64, &'static str> {
+        // The CPUs keep some for the next charge.
+        narf_memory::kmem::__drain_for_test();
         let fd = call_open(CURRENT.as_ptr() as u64, crate::fd::O_RDONLY as u64)
             .filter(|fd| *fd >= 0)
             .ok_or("opening memory.current failed")? as u64;

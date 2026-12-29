@@ -2460,24 +2460,23 @@ them. Kernel memory — the heap, driver and filesystem buffers —
 is charged to no cgroup when it is allocated, as in Linux without
 `__GFP_ACCOUNT`, so no kernel allocation can be
 refused by a cgroup limit. What a task has the kernel make for it is charged by who
-makes it: kernel stacks, page tables and the pages of a pipe in whole pages
-(`narf_memory::kmem`), and other objects by their owner
-(`narf_memory::KernelCharge`: perf events, queued AF_UNIX
+makes it (`narf_memory::kmem`): kernel stacks, page tables and the pages of a pipe in
+whole pages, and objects by bytes with a `narf_memory::KernelCharge` in them (perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
 socket, sockets, epoll watches, and what the network keeps). All that is `kernel` in
 `memory.stat`, which tells it apart as `kernel_stack`, `pagetables`, `percpu`,
 `vmalloc` and `slab_unreclaimable`; `memory.numa_stat` has all of these but
 `percpu` by node. `sec_pagetables` and `slab_reclaimable` are 0: no guest's page
 tables are charged, and no inode or dentry. A `fork` whose kernel stack or page tables
-find no room below `memory.max` is `ENOMEM`; a page fault that made page tables past it
-waits for room before the program goes on. Every memory cgroup has a
+find no room below `memory.max` is `ENOMEM`; a page fault past it gets no page table,
+waits for room and is tried again. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
 charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory and the
-charged objects that a cgroup's tasks allocated and still hold, and up to 64 pages for
-each CPU that charged kernel stacks, page tables or pipe pages last for it
-(`MEMCG_CHARGE_BATCH`), which it gives back at a limit. A cgroup removed (rmdir, or `memory`
+charged objects that a cgroup's tasks allocated and still hold, in whole pages, and up to
+64 pages for each CPU that charges memory of the kernel for it (`MEMCG_CHARGE_BATCH`),
+which it gives back at a limit. A cgroup removed (rmdir, or `memory`
 disabled in its parent's `subtree_control`) while pages are charged to it goes
 offline but keeps its id and counters until `memory.current` and
 `memory.swap.current` reach 0, so

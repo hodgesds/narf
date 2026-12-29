@@ -180,28 +180,10 @@ pub use domain_state::{restore_domain_state, save_domain_state, DomainSavedState
 pub use cgroup_charge::{
     __charge_pid_for_test, install_cgroup_charge_hook, install_cgroup_pid_provider,
     install_hugetlb_charge_hooks, install_page_charge_hooks, install_page_stat_hook,
-    memcg_oom_requests, KernelCharge, MemcgId, MemcgPageKind,
+    memcg_oom_requests, MemcgId, MemcgPageKind,
 };
+pub use kmem::KernelCharge;
 pub use sock_memcg::SockMemcg;
-
-/// Kernel memory charged to the memory cgroup of the task that had it
-/// allocated, see `cgroup_charge`. Nothing is charged without memory cgroups.
-#[cfg(not(feature = "cgroup"))]
-#[derive(Debug, Default)]
-pub struct KernelCharge(());
-
-#[cfg(not(feature = "cgroup"))]
-impl KernelCharge {
-    #[must_use]
-    pub fn current(_bytes: u64) -> Option<Self> {
-        Some(Self(()))
-    }
-
-    #[must_use]
-    pub fn current_anyway(_bytes: u64) -> Self {
-        Self(())
-    }
-}
 
 /// Per-arch offset that maps a physical RAM address to its
 /// **kernel** virtual address. The kernel uses this to access

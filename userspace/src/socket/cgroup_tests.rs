@@ -47,8 +47,9 @@ fn write_file(path: &[u8], text: &[u8]) -> Result<(), &'static str> {
     )
 }
 
-/// `memory.current` of the test cgroup.
+/// `memory.current` of the test cgroup, without what the CPUs keep of it.
 fn current() -> Result<usize, &'static str> {
+    narf_memory::kmem::__drain_for_test();
     let fd = call_open(CURRENT.as_ptr() as u64, u64::from(crate::fd::O_RDONLY))
         .filter(|fd| *fd >= 0)
         .ok_or("opening memory.current failed")?;

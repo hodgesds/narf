@@ -64,7 +64,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 use core::task::{Context, Poll, Waker};
 use narf_lib::tcb_arena::{TcbArc, TcbBox};
 
-use narf_memory::kmem::{KernelItem, KernelPages};
+use narf_memory::kmem::{KernelCharge, KernelItem};
 use narf_memory::kstack::KernelStack;
 
 #[cfg(target_arch = "aarch64")]
@@ -371,7 +371,7 @@ pub(crate) fn user_task_options() -> crate::StackfulOptions {
 #[derive(Debug)]
 pub struct UserStack {
     stack: KernelStack,
-    memory: KernelPages,
+    memory: KernelCharge,
 }
 
 impl UserStack {
@@ -380,8 +380,10 @@ impl UserStack {
     pub fn new() -> Option<Self> {
         let opts = user_task_options();
         let stack = try_acquire_kernel_stack_in_domain(opts.stack_bytes, opts.domain).ok()?;
-        let pages = stack.len().div_ceil(narf_memory::PAGE_SIZE as usize) as u32;
-        let memory = KernelPages::charge(KernelItem::Stack, stack.node(), pages)?;
+        let bytes = stack
+            .len()
+            .next_multiple_of(narf_memory::PAGE_SIZE as usize) as u64;
+        let memory = KernelCharge::waiting_on(KernelItem::Stack, stack.node(), bytes)?;
         Some(Self { stack, memory })
     }
 }
@@ -3478,7 +3480,7 @@ pub struct KernelTask {
     /// below and above). Size captured at `new()` time; stacks don't grow.
     stack: KernelStack,
     /// Who is charged for the stack, until the task is gone (`exit_task_stack_account`).
-    stack_memory: KernelPages,
+    stack_memory: KernelCharge,
     /// Set only on the RCU-confirmed-dead reclaim path
     /// (`StackfulAdapter::drop`). When set, `Drop` returns `stack` to the
     /// per-CPU stack cache for reuse; when clear (a `KernelTask` freed by any
@@ -3830,7 +3832,7 @@ impl KernelTask {
             callback: crate::callback_state::CallbackState::new(),
             future: crate::tcb::ArenaFuture::new(future),
             stack,
-            stack_memory: KernelPages::NONE,
+            stack_memory: KernelCharge::NONE,
             // Default: free the stack to the buddy on drop. Set true only on
             // the RCU reclaim path, which is the sole point the stack is
             // provably unreferenced and thus safe to recycle.

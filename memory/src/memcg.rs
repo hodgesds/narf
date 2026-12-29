@@ -313,14 +313,6 @@ pub fn count_faults(major: bool, count: u64) {
 #[cfg(not(feature = "cgroup"))]
 pub fn count_faults(_major: bool, _count: u64) {}
 
-/// `bytes` bytes that cgroup `id` is charged for hold `item` on `node`, or not any more.
-#[cfg(feature = "cgroup")]
-pub(crate) fn count_kernel(id: u32, node: usize, item: KernelItem, bytes: i64) {
-    if let Some(ops) = ops().filter(|_| id != 0 && bytes != 0) {
-        (ops.count_kernel)(id, node, item, bytes);
-    }
-}
-
 /// What [`crate::active`] counted for the pages of cgroup `id`.
 pub(crate) fn count_active(id: u32, node: usize, kind: PageKind, pages: i64) {
     if let Some(ops) = ops().filter(|_| id != 0) {

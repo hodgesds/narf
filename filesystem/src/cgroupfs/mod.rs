@@ -1018,7 +1018,10 @@ fn mutate_task_cgroup<R>(f: impl FnOnce(&mut TcbMap<u64, Arc<Cgroup>>) -> R) -> 
     let mut membership = TASK_CGROUP.lock();
     #[cfg(feature = "cgroup-memory")]
     let _charge_bypass = memory::bypass_charge();
-    f(&mut membership)
+    let done = f(&mut membership);
+    #[cfg(feature = "cgroup-memory")]
+    narf_memory::kmem::tasks_moved();
+    done
 }
 
 /// What is placed: a process, by its leader, or another thread of one.
@@ -1149,7 +1152,11 @@ fn mutate_ctrl_state<R>(
     let mut states = cg.ctrl_state.lock();
     #[cfg(feature = "cgroup-memory")]
     let _charge_bypass = memory::bypass_charge();
-    f(&mut states)
+    let done = f(&mut states);
+    // What a CPU knows of whose memory cgroup is which is out of date.
+    #[cfg(feature = "cgroup-memory")]
+    narf_memory::kmem::tasks_moved();
+    done
 }
 
 /// Clone the small controller-state set under its lock, then release the lock

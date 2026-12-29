@@ -6242,8 +6242,8 @@ kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_page_tables);
 /// not wait. They go back to it when it is gone, too.
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_kernel_pages() -> TestResult {
-    use narf_memory::kmem::{charge_frame, KernelItem, KernelPages, BATCH};
-    use narf_memory::PAGE_SIZE;
+    use narf_memory::kmem::{charge_frame, KernelItem, BATCH};
+    use narf_memory::{KernelCharge, PAGE_SIZE};
     use narf_scheduler::stackful::UserStack;
 
     const PID: u64 = 4_200_000_141;
@@ -6270,7 +6270,7 @@ fn smoke_memcg_kernel_pages() -> TestResult {
         let refused = UserStack::new().is_none();
         let lock = narf_lib::sync::IrqSafeSpinLock::new(());
         let guard = lock.lock();
-        let forced = KernelPages::charge(KernelItem::Vmalloc, 0, 1);
+        let forced = KernelCharge::waiting(KernelItem::Vmalloc, PAGE_SIZE);
         drop(guard);
         let over = read_current(leaf);
         let vmalloc = shows("vmalloc", PAGE_SIZE);
@@ -6358,7 +6358,8 @@ fn smoke_memcg_kernel_charge_has_a_row() -> TestResult {
         drop(charges);
         let after = rows();
         task_exited(PID);
-        if held != [100, 8192, 24, 24, 8316] {
+        // `kernel` has whole pages.
+        if held != [100, 8192, 24, 24, 3 * 4096] {
             return TestResult::Fail("memory.stat does not tell the memory of the kernel apart");
         }
         if after != [0; 5] {
@@ -6371,6 +6372,191 @@ fn smoke_memcg_kernel_charge_has_a_row() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs/memcg",
     smoke_memcg_kernel_charge_has_a_row
+);
+
+/// Objects of the kernel are charged by bytes, from what a CPU has charged for its cgroup by
+/// pages: `memory.stat` has every byte, `memory.current` whole pages. A CPU that serves more
+/// cgroups than it has room for gives back what it kept for the first, and one that finds
+/// its task in another cgroup charges that one.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_objects_are_charged_by_bytes() -> TestResult {
+    use narf_memory::kmem::{charge_first, KernelItem, BATCH};
+    use narf_memory::{KernelCharge, PAGE_SIZE};
+
+    const PID: u64 = 4_200_000_143;
+    // A CPU keeps something for four.
+    const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+    fn object(item: KernelItem, bytes: u64) -> Result<KernelCharge, &'static str> {
+        KernelCharge::waiting(item, bytes).ok_or("an object below memory.max was refused")
+    }
+
+    fn run(cgs: &[Arc<dyn DirOps>]) -> Result<(), &'static str> {
+        const BATCH_BYTES: u64 = BATCH as u64 * PAGE_SIZE;
+        let first = &cgs[0];
+        let rows = |cg: &Arc<dyn DirOps>| {
+            ["slab_reclaimable", "slab_unreclaimable", "slab", "kernel"]
+                .map(|key| memory_stat(cg, key).unwrap_or(u64::MAX))
+        };
+        set_test_pid(PID);
+        let inode = object(KernelItem::SlabReclaimable, 600)?;
+        let files: Vec<KernelCharge> = (0..10)
+            .map(|_| object(KernelItem::SlabUnreclaimable, 200))
+            .collect::<Result<_, _>>()?;
+        if read_current(first) != BATCH_BYTES {
+            return Err("a CPU charges for an object by itself");
+        }
+        if rows(first) != [600, 2000, 2600, PAGE_SIZE] {
+            return Err("memory.stat does not have the bytes of the objects");
+        }
+        let numa = read_attr(first, "memory.numa_stat").unwrap_or_default();
+        if numa_stat_value(&numa, "slab_unreclaimable").map(|(total, _)| total) != Some(2000) {
+            return Err("memory.numa_stat does not have the bytes of the objects");
+        }
+        drop(files);
+        if read_current(first) != BATCH_BYTES || rows(first) != [600, 0, 600, PAGE_SIZE] {
+            return Err("objects that are gone are still in memory.stat");
+        }
+
+        // One object in each of the others. The task takes its charges along to none.
+        let mut held = Vec::new();
+        for cg in &cgs[1..] {
+            attach_pid(cg, PID).map_err(|()| "moving the task failed")?;
+            held.push(object(KernelItem::SlabUnreclaimable, 100)?);
+            if rows(cg)[2] != 100 || rows(first)[2] != 600 {
+                return Err("an object is charged to the cgroup its task was in before");
+            }
+        }
+        if read_current(first) != PAGE_SIZE {
+            return Err("a CPU keeps something for any number of cgroups");
+        }
+
+        // The rest of the page is there for other objects of the cgroup, below its limit.
+        attach_pid(first, PID).map_err(|()| "moving the task back failed")?;
+        write_attr(first, "memory.max", b"8192").map_err(|()| "set memory.max failed")?;
+        let second = object(KernelItem::SlabUnreclaimable, PAGE_SIZE)?;
+        let refused = KernelCharge::current(PAGE_SIZE).is_none();
+        let first_too = !charge_first(2 * PAGE_SIZE);
+        let forced = KernelCharge::current_anyway(PAGE_SIZE);
+        let over = read_current(first);
+        write_attr(first, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        if !refused || !first_too {
+            return Err("an object past memory.max was not refused");
+        }
+        if over != 3 * PAGE_SIZE {
+            return Err("an object that has to be was not charged past memory.max");
+        }
+        if !charge_first(2 * PAGE_SIZE) || rows(first)[2] != 600 + 2 * PAGE_SIZE {
+            return Err("bytes are not made ready for an object");
+        }
+
+        // By no task of the cgroup.
+        set_test_pid(0);
+        drop((inode, second, forced, held));
+        narf_memory::kmem::__drain_for_test();
+        if cgs
+            .iter()
+            .any(|cg| rows(cg) != [0; 4] || read_current(cg) != 0)
+        {
+            return Err("objects that are gone are still charged");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_objects", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enabling memory below the test cgroup failed");
+        }
+        let cgs: Vec<Arc<dyn DirOps>> = NAMES
+            .iter()
+            .filter_map(|name| poll_once(parent.mkdir(name))?.ok())
+            .collect();
+        let outcome = if cgs.len() == NAMES.len() && attach_pid(&cgs[0], PID).is_ok() {
+            with_test_pid_provider(|| run(&cgs))
+        } else {
+            Err("could not set the cgroups up")
+        };
+        task_exited(PID);
+        for name in NAMES {
+            let _ = poll_once(parent.rmdir(name));
+        }
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_objects_are_charged_by_bytes
+);
+
+/// A page fault that needs a page table past `memory.max` is refused, keeps nothing, and
+/// waits for room as for the page itself. It gets both once there is room.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_refuses_a_fault_its_page_table() -> TestResult {
+    use narf_memory::{AddressSpace, AddressSpaceError, Region, RegionPerms, VirtAddr, PAGE_SIZE};
+
+    const PID: u64 = 4_200_000_144;
+    const BASE: u64 = 0x0000_0080_3900_0000;
+
+    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let tables = || memory_stat(cg, "pagetables").ok_or("memory.stat has no pagetables");
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let region = Region {
+            base: VirtAddr::new(BASE),
+            len: PAGE_SIZE,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
+        };
+        space.map_region(region).map_err(|_| "fixture mapping")?;
+        // SAFETY: as above, and no CPU loads this address space.
+        let fault = || unsafe { space.demand_alloc_page(VirtAddr::new(BASE)) };
+        let room_for = |pages: u64| {
+            write_attr(cg, "memory.max", (pages * PAGE_SIZE).to_string().as_bytes())
+                .map_err(|()| "set memory.max failed")
+        };
+
+        set_test_pid(PID);
+        // For the page, and for none of its tables.
+        room_for(1)?;
+        let refused = fault();
+        let left = (tables()?, read_current(cg));
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        if !matches!(refused, Err(AddressSpaceError::ReclaimPressure(ticket)) if ticket.memcg) {
+            return Err("a page fault past memory.max got its page table");
+        }
+        if left != (0, 0) {
+            return Err("a refused page fault keeps what it was charged for");
+        }
+        if fault().is_err() {
+            return Err("a page fault is not resolved once there is room");
+        }
+        if tables()? == 0 || memory_stat(cg, "anon") != Some(PAGE_SIZE) {
+            return Err("a page fault is not charged for what it got");
+        }
+        set_test_pid(0);
+        drop(space);
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_fault", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| run(cg));
+        task_exited(PID);
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_refuses_a_fault_its_page_table
 );
 
 /// Page-cache and shmem pages are user memory: charged to the task that

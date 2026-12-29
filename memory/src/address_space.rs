@@ -2814,6 +2814,8 @@ fn demand_map_error(error: crate::x86_64::paging::MapError) -> AddressSpaceError
         // No frame for an intermediate table — the same shape as any other
         // metadata allocation failure, and `ENOMEM` at the syscall boundary.
         MapError::FrameExhausted => AddressSpaceError::AllocationFailed,
+        // As for the page itself: wait for room below `memory.max`, and try again.
+        MapError::TableRefused(ticket) => AddressSpaceError::ReclaimPressure(ticket),
         // A 4 KiB leaf under a live 1 GiB/2 MiB page needs an explicit demote,
         // which this path does not do.
         MapError::EncounteredHugePage => AddressSpaceError::NotImplemented,
@@ -2833,6 +2835,7 @@ fn demand_map_error(error: crate::aarch64::paging::MapError) -> AddressSpaceErro
     use crate::aarch64::paging::MapError;
     match error {
         MapError::NoFrame => AddressSpaceError::AllocationFailed,
+        MapError::TableRefused(ticket) => AddressSpaceError::ReclaimPressure(ticket),
         MapError::EncounteredBlock => AddressSpaceError::NotImplemented,
         MapError::NonCanonical | MapError::UnalignedVirt | MapError::UnalignedPhys => {
             AddressSpaceError::OutOfRange
@@ -10340,6 +10343,8 @@ impl AddressSpace {
 
         match error {
             MapError::FrameExhausted => AddressSpaceError::AllocationFailed,
+            // For a page fault alone.
+            MapError::TableRefused(ticket) => AddressSpaceError::ReclaimPressure(ticket),
             MapError::NonCanonical => AddressSpaceError::OutOfRange,
             MapError::UnalignedVirt | MapError::UnalignedPhys => {
                 AddressSpaceError::AlignmentMismatch
@@ -10360,6 +10365,7 @@ impl AddressSpace {
 
         match error {
             MapError::NoFrame => AddressSpaceError::AllocationFailed,
+            MapError::TableRefused(ticket) => AddressSpaceError::ReclaimPressure(ticket),
             MapError::NonCanonical => AddressSpaceError::OutOfRange,
             MapError::UnalignedVirt | MapError::UnalignedPhys => {
                 AddressSpaceError::AlignmentMismatch
@@ -12507,7 +12513,7 @@ impl AddressSpace {
         force: bool,
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
-        use crate::aarch64::paging::{map_4kb, MapError};
+        use crate::aarch64::paging::{map_4kb_demand, MapError};
         let v = vaddr.as_u64() & !0xFFFu64;
         let claim = self.claim_demand_page_mode(v, force, |phys, perms| {
             // Forced PROT_NONE backing: frame only (see the x86_64 twin).
@@ -12525,7 +12531,7 @@ impl AddressSpace {
             let flags = user_leaf_flags(perms, user_page_writable(perms, phys), phys);
             // SAFETY: root valid + frame owned by this region (same
             // contract as the fresh-allocation path below).
-            match unsafe { map_4kb(self.root, va, phys, flags) } {
+            match unsafe { map_4kb_demand(self.root, va, phys, flags) } {
                 Ok(()) => {
                     // As the x86_64 twin: add a surviving owner only once.
                     if !crate::rmap::contains_owner(phys, self.root, va) {
@@ -12624,7 +12630,7 @@ impl AddressSpace {
             let flags = user_leaf_flags(perms, user_page_writable(perms, phys), phys);
             // SAFETY: as on x86_64, publication and leaf installation are one
             // region-lock transaction against this live TTBR0 root.
-            match unsafe { map_4kb(self.root, VirtAddr::new(v), phys, flags) } {
+            match unsafe { map_4kb_demand(self.root, VirtAddr::new(v), phys, flags) } {
                 Ok(()) => Ok(()),
                 Err(error) => Err(demand_map_error(error)),
             }
@@ -12668,7 +12674,7 @@ impl AddressSpace {
     /// As [`Self::demand_alloc_page`].
     #[cfg(target_arch = "aarch64")]
     pub unsafe fn demand_alloc_range(&self, vaddr: VirtAddr, pages: u64) -> usize {
-        use crate::aarch64::paging::map_4kb;
+        use crate::aarch64::paging::map_4kb_demand;
         // SAFETY: forwarded caller contract.
         unsafe {
             self.demand_range_in(vaddr.as_u64() & !0xFFF, pages, |phys, perms, va| {
@@ -12680,7 +12686,7 @@ impl AddressSpace {
                 // are one region-lock transaction against this live
                 // TTBR0 root. The enclosing unsafe block covers this
                 // closure body, which is defined inside it.
-                match map_4kb(self.root, VirtAddr::new(va), phys, flags) {
+                match map_4kb_demand(self.root, VirtAddr::new(va), phys, flags) {
                     Ok(()) => Ok(()),
                     Err(error) => Err(demand_map_error(error)),
                 }
