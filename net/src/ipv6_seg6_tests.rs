@@ -13,7 +13,9 @@ use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
 use crate::ipv6::seg6::push;
 use crate::ipv6::{conf, icmp_limit};
 use crate::ipv6_conf_tests::attr;
-use crate::ipv6_net_tests::{echo, global, icmp_type, packet, sent, with_net};
+use crate::ipv6_net_tests::{
+    echo, global, icmp4_sent, icmp_type, packet, sent, with_net, PEER_MAC,
+};
 use crate::ipv6_stack;
 use crate::netlink_generic::{self as genl, RequestContext};
 
@@ -127,6 +129,27 @@ fn segments_are_followed() -> TestResult {
         body.extend_from_slice(&echo(global(0, 2), other));
         if !from(&send(&packet(far, ours, 43, &body)), other) {
             return Err("the last segment does not take out the packet inside");
+        }
+        // One of IPv4, an echo request, only if that is what the header names.
+        const OWN: [u8; 4] = [10, 79, 1, 1];
+        const PEER: [u8; 4] = [10, 79, 1, 2];
+        crate::iface::add_addr(IN, OWN, 24);
+        crate::arp_cache::insert(IN, PEER, PEER_MAC);
+        let mut inner = alloc::vec![0; 28];
+        crate::pkt::write_ipv4_header(&mut inner, 28, crate::pkt::IP_PROTO_ICMP, PEER, OWN);
+        crate::pkt::set_ipv4_checksum(&mut inner);
+        inner[20..].copy_from_slice(&[8, 0, 0, 0, 0, 1, 0, 1]);
+        let sum = crate::pkt::ip_checksum(&inner[20..]);
+        inner[22..24].copy_from_slice(&sum.to_be_bytes());
+        for (named, answers) in [(4, 1), (41, 0)] {
+            let mut body = route(named, 0, &[ours], false);
+            body.extend_from_slice(&inner);
+            let packet = packet(far, ours, 43, &body);
+            let _ = icmp4_sent();
+            let _ = ipv6_stack::rx_frame_csum(net, IN, &packet, false);
+            if icmp4_sent() != answers {
+                return Err("the packet inside is not of the protocol that the header names");
+            }
         }
         Ok(())
     })
