@@ -100,7 +100,11 @@ pub(crate) fn refault(phys: PhysAddr, pages: usize, shadow: u32, file: bool) {
             VmEvent::WorkingsetRestoreAnon,
         ]
     };
-    count_node_event(node, back, pages as u64);
+    let count = |event| {
+        count_node_event(node, event, pages as u64);
+        crate::memcg::count_event_at(phys, event, pages as u64);
+    };
+    count(back);
     if !is_recent(shadow, file) {
         return;
     }
@@ -109,10 +113,10 @@ pub(crate) fn refault(phys: PhysAddr, pages: usize, shadow: u32, file: bool) {
         crate::active::count_word(phys, word, pages as i64);
     }
     age(node, pages);
-    count_node_event(node, active, pages as u64);
+    count(active);
     if shadow & WAS_ACTIVE != 0 {
         cow::change_frame_word(phys, |word| (word != 0).then_some(word | WORKINGSET));
-        count_node_event(node, restored, pages as u64);
+        count(restored);
     }
 }
 

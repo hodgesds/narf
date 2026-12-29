@@ -1684,11 +1684,14 @@ fn charge_victims(victims: &mut Vec<(SwapVictim, PhysAddr)>) -> Vec<u32> {
     charged
 }
 
-/// The pages in `frames` are about to go, to the slots from `base` on: keep what tells
+/// The pages in `frames` are about to go, and are in the slots from `base` on: keep what tells
 /// whether they come back soon (`__remove_mapping`). A slot that is not used after all
 /// is made anew before its next use.
 #[cfg(target_arch = "x86_64")]
 fn remember_pages(ty: u8, base: u64, frames: &[PhysAddr]) {
+    for phys in frames {
+        crate::memcg::count_event_at(*phys, VmEvent::Pswpout, 1);
+    }
     let mut swap = SWAP.lock();
     let Some(area) = swap.area_mut(ty) else {
         return;
@@ -2590,6 +2593,7 @@ pub(crate) fn swap_in_batch_owned(
 
     // While nobody else has them.
     for (phys, (_, shadow)) in phys.iter().zip(&kept) {
+        crate::memcg::count_event_at(*phys, VmEvent::Pswpin, 1);
         crate::workingset::refault(*phys, 1, *shadow, false);
     }
     // The leaves below come without an accessed bit.

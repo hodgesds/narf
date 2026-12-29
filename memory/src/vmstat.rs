@@ -379,6 +379,11 @@ pub enum VmEvent {
     Nrswpin,
     /// `NRSWPOUT`: transfers to them.
     Nrswpout,
+    /// `PSWPIN`: pages that were read from swap. This one and the next count for memory
+    /// cgroups only; the swap areas count for all together.
+    Pswpin,
+    /// `PSWPOUT`: pages that were written to it.
+    Pswpout,
     /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that turned out to be used when reclaim
     /// looked at them.
     SwapRaHit,
@@ -479,7 +484,6 @@ pub fn events(event: VmEvent) -> u64 {
 
 /// Whose pass of reclaim it is (`reclaimer_offset`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
 pub enum Reclaimer {
     /// kswapd, and who works for it.
     Kswapd,
@@ -490,9 +494,6 @@ pub enum Reclaimer {
 }
 
 impl Reclaimer {
-    /// How many there are.
-    pub const COUNT: usize = Self::Proactive as usize + 1;
-
     /// Who makes the pass of `ctx`. `None`: one that is no reclaim for want of memory,
     /// as `vm.drop_caches`.
     fn of(ctx: &ReclaimCtx) -> Option<Self> {
@@ -603,11 +604,13 @@ impl ReclaimTally {
         let Some(by) = self.by.filter(|_| scanned != 0 || stolen != 0) else {
             return;
         };
+        let (scan, steal) = by.events();
         if !self.of_memcg {
-            let (scan, steal) = by.events();
             count_node_event(self.node, scan, scanned);
             count_node_event(self.node, steal, stolen);
         }
+        crate::memcg::count_event(self.memcg, self.node, scan, scanned);
+        crate::memcg::count_event(self.memcg, self.node, steal, stolen);
         let (scan, steal) = if self.file {
             (VmEvent::PgscanFile, VmEvent::PgstealFile)
         } else {
@@ -615,7 +618,6 @@ impl ReclaimTally {
         };
         count_node_event(self.node, scan, scanned);
         count_node_event(self.node, steal, stolen);
-        crate::memcg::count_reclaim(self.memcg, by, scanned, stolen);
     }
 }
 
