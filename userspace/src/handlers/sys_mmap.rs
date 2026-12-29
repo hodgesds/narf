@@ -992,6 +992,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         match error {
             narf_memory::AddressSpaceError::LockLimit => EAGAIN,
             narf_memory::AddressSpaceError::Overlap if fixed_noreplace => EEXIST,
+            // `hugetlb_vm_op_split`, for what the mapping replaces.
+            narf_memory::AddressSpaceError::AlignmentMismatch => EINVAL,
             _ => ENOMEM,
         }
     };
@@ -3258,6 +3260,102 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace", smoke_sys_mmap_does_not_revisit_unrelated_vmas);
+
+    /// A mapping replaces whole pages of a hugetlb mapping, and leaves the others.
+    fn smoke_mmap_over_a_part_of_a_hugetlb_mapping() -> TestResult {
+        use narf_memory::hugepage::{alloc_hugepage_2m, HugeSize, HUGEPAGE_2M_BYTES as PAGE};
+        use narf_memory::hugetlb::{hstate_stats, memory_nodes, set_max_huge_pages};
+
+        const BASE: u64 = 0x0000_3300_0000_0000;
+
+        fn over(base: u64, len: u64) -> Option<u64> {
+            let mut mmap = TestCtx {
+                args: SyscallArgs {
+                    arg0: base,
+                    arg1: len,
+                    arg2: 3,    // PROT_READ | PROT_WRITE
+                    arg3: 0x32, // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS
+                    arg4: u64::MAX,
+                    ..SyscallArgs::default()
+                },
+                ret: None,
+            };
+            sys_mmap(&mut mmap);
+            mmap.ret.map(|ret| ret.value)
+        }
+        fn checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
+            let mut frames = alloc::vec::Vec::new();
+            for _ in 0..2 {
+                frames.push(alloc_hugepage_2m().map_err(|_| "the grown pool had no page")?);
+            }
+            // SAFETY: fresh root, aligned address and owned pages, which the call takes over
+            // whether or not it succeeds.
+            unsafe {
+                aspace.map_huge_region(HugeRegion {
+                    base: VirtAddr::new(BASE),
+                    index: 0,
+                    len: 2 * PAGE,
+                    perms: RegionPerms::READ | RegionPerms::WRITE,
+                    size: HugeSize::M2,
+                    frames,
+                })
+            }
+            .map_err(|_| "mapping the huge pages failed")?;
+            let is_huge = |at: u64| aspace.huge_page_size_at(VirtAddr::new(at)).is_some();
+            let refused = Some(errno_ret(EINVAL).value);
+            if over(BASE + 4096, 4096) != refused || over(BASE + PAGE, 4096) != refused {
+                return Err("a mapping over a part of a huge page is not EINVAL");
+            }
+            let unmapped = aspace.with_vma_transaction(|| {
+                super::super::handler_sys_munmap::munmap_current_locked(
+                    aspace,
+                    VirtAddr::new(BASE + PAGE),
+                    4096,
+                )
+            });
+            if unmapped != Err(EINVAL) || !is_huge(BASE) || !is_huge(BASE + PAGE) {
+                return Err("munmap of a part of a huge page is not EINVAL");
+            }
+            if over(BASE + PAGE, PAGE) != Some(BASE + PAGE) || is_huge(BASE + PAGE) {
+                return Err("a mapping did not replace one page of two");
+            }
+            if !is_huge(BASE) || hstate_stats(HugeSize::M2).free != 1 {
+                return Err("another huge page went than the one replaced");
+            }
+            Ok(())
+        }
+
+        let before = hstate_stats(HugeSize::M2);
+        if before.free != 0 || before.resv != 0 || before.surplus != 0 || before.overcommit != 0 {
+            return TestResult::Skip("2 MiB pool has free, reserved or surplus pages");
+        }
+        // SAFETY: paging is active; the root remains owned by this test.
+        let aspace = match unsafe { AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return TestResult::Fail("new_for_user failed"),
+        };
+        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+        let resize = |pages: usize| {
+            let _ = set_max_huge_pages(HugeSize::M2, pages as u64, None, memory_nodes());
+        };
+        resize(before.nr + 2);
+        let verdict = if hstate_stats(HugeSize::M2).free == 2 {
+            match checks(&aspace) {
+                Ok(()) => TestResult::Pass,
+                Err(why) => TestResult::Fail(why),
+            }
+        } else {
+            TestResult::Skip("no free 2 MiB buddy blocks to grow the pool")
+        };
+        *USER_AS.lock() = None;
+        drop(aspace);
+        resize(before.nr);
+        verdict
+    }
+    kernel_test_in!("userspace", smoke_mmap_over_a_part_of_a_hugetlb_mapping);
 
     /// Linux MAP_POPULATE prefaults accessible anonymous pages, while
     /// MAP_NONBLOCK deliberately turns that request into a no-op. Pin both

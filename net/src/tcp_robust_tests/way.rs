@@ -49,7 +49,7 @@ fn to_the_peer(peer: [u8; 4]) -> FibAlias {
             addr: Ipv4Addr(peer),
             prefix_len: 32,
         },
-        gateway: Some(Ipv4Addr(GATEWAY)),
+        gateway: Some(Ipv4Addr(GATEWAY).into()),
         iface: IFACE.into(),
         src_hint: None,
         metric: 0,

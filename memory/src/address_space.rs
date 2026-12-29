@@ -34,6 +34,8 @@ mod device_revoke;
 pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageWaitHook};
 #[path = "guard_ranges.rs"]
 mod guard_ranges;
+#[path = "huge_remap.rs"]
+mod huge_remap;
 #[path = "ksm_vm.rs"]
 mod ksm_vm;
 #[path = "late_put.rs"]
@@ -3609,9 +3611,36 @@ impl Drop for MmUser {
 // placements add a lock and a Vec header, 32 bytes; the intervals
 // themselves live on the heap. 1248: the peak RSS and size, and the shmem,
 // stack and code counters of `/proc/<pid>/status`. 1264: what a memory cgroup
-// is charged for it.) A kernel that checks its
-// lock orders keeps a few words more in each lock.
-const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1264);
+// is charged for it. 1296: the header of the map with what swap readahead
+// remembers for each mapping, and the count of the pages that swap lost.) A
+// kernel that checks its lock orders keeps a few words more in each lock.
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1296);
+
+/// How many address spaces give their memory back right now.
+static EXITS_UNDERWAY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the memory of some program that has ended comes back right now
+/// ([`AddressSpace::exit_mmap`]). Its mappings leave the tables that
+/// [`AddressSpace::memory_stats`] counts in before their pages are free.
+pub fn exits_underway() -> bool {
+    EXITS_UNDERWAY.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// One of the [`exits_underway`], while it lives.
+pub(crate) struct ExitUnderway;
+
+impl ExitUnderway {
+    pub(crate) fn begin() -> Self {
+        EXITS_UNDERWAY.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ExitUnderway {
+    fn drop(&mut self) {
+        EXITS_UNDERWAY.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;
@@ -8854,6 +8883,7 @@ impl AddressSpace {
             return 0;
         }
         debug_assert!(self.user_tasks_quiesced());
+        let _underway = ExitUnderway::begin();
         let pages = self.unmap_all_regions();
         #[cfg(target_arch = "x86_64")]
         if self.regions.lock().iter().next().is_none() && self.huge_regions.lock().is_empty() {
@@ -9046,17 +9076,9 @@ impl AddressSpace {
             return Err(AddressSpaceError::NotImplemented);
         }
 
-        // A hardware huge leaf cannot be split into a differently-sized
-        // mapping without first manufacturing replacement backing. Permit
-        // MAP_FIXED to remove whole huge regions, but reject a partial cut.
-        if huge.iter().any(|region| {
-            let rb = region.base.as_u64();
-            let re = rb + region.len;
-            let overlaps = re > lo && rb < hi;
-            overlaps && !(lo <= rb && hi >= re)
-        }) {
-            return Err(AddressSpaceError::AlignmentMismatch);
-        }
+        // `vms_gather_munmap_vmas` asks `hugetlb_vm_op_split` before anything is
+        // unmapped: a huge page goes whole or not at all.
+        let huge_cuts = huge_remap::cuts(&huge, lo, hi)?;
 
         // `munmap(addr, vma_len)` is overwhelmingly the common case (glibc
         // malloc arenas and short-lived file mappings both use it). Once the
@@ -9176,7 +9198,12 @@ impl AddressSpace {
             return Ok(());
         }
 
-        regions.admit_hole(huge.len(), lo, hi)?;
+        regions.admit_hole(&huge, lo, hi)?;
+        if huge_cuts != 0 {
+            // What is left of a mapping that the range cuts is a mapping of its own from
+            // here on.
+            huge_remap::cut(&mut huge, lo, hi)?;
+        }
 
         // Build the complete proportional scratch plan before retiring a huge
         // leaf, removing a VMA, or touching a PTE. GlobalAlloc cannot recover
@@ -13881,20 +13908,6 @@ impl AddressSpace {
         )
     }
 
-    /// The first mapping of base pages that `[base, base+len)` touches.
-    pub fn first_mapping_in(&self, base: VirtAddr, len: u64) -> Option<RegionMetadata> {
-        let lo = base.as_u64();
-        let hi = lo.checked_add(len)?;
-        let regions = self.regions.lock();
-        let first = regions.overlapping(lo, hi).next()?;
-        Some(RegionMetadata {
-            base: first.base,
-            len: first.len,
-            perms: first.perms,
-            kernel_page_kb: 4,
-        })
-    }
-
     /// `mprotect_range` **without** the W^X end-state rejection.
     ///
     /// Not public: the only caller is `wx::jit_mprotect`, which has already
@@ -16923,6 +16936,19 @@ impl AddressSpace {
                 crate::frame::PAGE_SIZE as usize,
             );
         }
+        // The caches for instructions do not see what was stored (`__sync_icache_dcache`).
+        // A page that is not run now can be later: a program that writes code tells the
+        // caches of it before mprotect(2) lets it run, and that was for the old frame.
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: the kernel's mapping of a live frame, which is one page.
+            unsafe {
+                narf_arch::aarch64::asm::flush_icache_range(
+                    new_phys.kernel_ptr::<u8>() as u64,
+                    crate::frame::PAGE_SIZE,
+                );
+            }
+        }
         let map_result = if mapped {
             let flags = user_leaf_flags(perms, user_page_writable(perms, new_phys), new_phys);
             // SAFETY: as above; the leaf slot is empty and the root is live.
@@ -17029,7 +17055,6 @@ impl AddressSpace {
     ///
     /// # Safety
     /// Same prerequisites as [`Self::relocate_page`].
-    #[cfg(target_arch = "x86_64")]
     pub unsafe fn relocate_frame_at(
         &self,
         vaddr: VirtAddr,
@@ -17039,7 +17064,6 @@ impl AddressSpace {
         unsafe { self.relocate_page_inner(vaddr, Some(expected_src), None) }
     }
 
-    #[cfg(target_arch = "x86_64")]
     unsafe fn relocate_page_inner(
         &self,
         vaddr: VirtAddr,

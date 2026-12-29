@@ -1823,6 +1823,8 @@ from the caller's table; process_id supplies its Linux thread-group ID.
 with whether the description is open for writing (default `false`). A loop
 device is read-only unless its node and its backing file both are, and
 `BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
+The work of a loop device allocates in a `NO_IO` scope (`loop_process_work`'s
+`PF_MEMALLOC_NOIO`). The names that FUSE caches are not given up in a `NO_FS` one.
 Any number of loop devices may stand on one another: a request goes on in a
 task of its own where the stack of its submitter runs low, charged to the same
 process, and is an I/O error when there is no memory for a stack or when it has
@@ -2632,6 +2634,12 @@ What programs, files and mlock(2) have counts by zone too, and so do the pages w
 swap and zram disks have compressed (`nr_zspages`). A block counts once in the NUMA
 events, and with all its pages in `pgalloc_*` and `pgfree`. `pgscan_*`, `pgsteal_*` and
 `nr_vmscan_write` are counted by node.
+`show_mem::show_mem(out, nodes, lowmem)` writes the same numbers in the lines of Linux's
+`__show_mem`, for the kernel log when memory has run out, and `show_mem::show_stack(out)`
+the call chain of the caller by name. `show_mem::show_slab_if_large(out)` adds what the
+kernel heap holds, by the size of its objects, if more of it is unreclaimable than programs
+and files have (`dump_unreclaimable_slab`). None allocates. `show_mem::note_present()` is
+called at boot, while the size of the zones can still be found out.
 The counters of `enum node_stat_item` are kept for each node: file pages (shared
 memory among them), dirty, written and mapped ones, anonymous memory, shared
 memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in

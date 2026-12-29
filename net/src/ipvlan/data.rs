@@ -527,7 +527,8 @@ fn ipvlan_process_v4_outbound(
         .iter()
         .any(|a| a.addr.0 == dst);
     let (dev, nexthop) = if local {
-        (iface::lookup_in(ns, "lo").ok_or(())?, dst)
+        let own = crate::route::Gateway::from(dst);
+        (iface::lookup_in(ns, "lo").ok_or(())?, own)
     } else {
         let flow = crate::route::Flow4 {
             src: Ipv4Addr([packet[12], packet[13], packet[14], packet[15]]),

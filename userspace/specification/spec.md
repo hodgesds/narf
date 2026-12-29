@@ -881,7 +881,8 @@ mount root; descriptor queries use the retained open-description identity.
 These are the modern systemd API-filesystem mount probes.
 
 Linux `munmap(addr, len)` rejects an unaligned address or zero length and
-rounds a non-page-multiple length upward. It removes only the overlapping
+rounds a non-page-multiple length upward. An end inside a huge page of a hugetlb
+mapping is `EINVAL` (`hugetlb_vm_op_split`), for `MAP_FIXED` as well. It removes only the overlapping
 range, splitting VMAs as needed so a surviving prefix or suffix retains its
 backing, permissions, and file-mapping lifetime reference. This does not alter
 the v1 native `OpCode::Munmap` contract: that base-only ring operation still
@@ -1014,7 +1015,13 @@ them after each 64, since they keep interrupts out. The first error, `EPERM` for
 a sealed page among them, ends it with the mappings before it moved. A mapping of a
 file that chooses its own addresses (`FileOps::chooses_mmap_address`,
 `vma_multi_allowed`: BPF maps, ramfs, DRM devices with `DRM_GEM_FOPS`) moves alone, and
-is `EFAULT` in a range with others. Private
+is `EFAULT` in a range with others. What is sealed at the destination is not replaced
+(`EPERM`).
+A hugetlb mapping moves with `MREMAP_FIXED` and shrinks, in place or as it moves, by whole
+huge pages: lengths are rounded up to them, an address inside one is `EINVAL`, the new
+address also where nothing moves, and so are growing and `MREMAP_DONTUNMAP`
+(`align_hugetlb`, `VM_DONTEXPAND`). Its pages go along, those it gives up go back to the pool.
+Private
 relocation may select an interval contained in one VMA, preserves unselected
 head/tail fragments with their exact backing offsets, and transfers selected
 resident backing without copying it; DONTUNMAP retains its exact-private-VMA
@@ -6872,9 +6879,17 @@ that its threads share, and a fork copies it:
 
 `oom_score` is the number by which the OOM killer picks (`oom::oom_badness`):
 resident, swapped and page-table pages, plus `oom_score_adj` thousandths of all
-memory, shown in Linux's range of 0 to 2000. `vm.panic_on_oom` asks for a panic
+memory, shown in Linux's range of 0 to 2000. With `vm.oom_kill_allocating_task` it
+takes the process that asked for the memory instead, if that may be killed. `vm.panic_on_oom` asks for a panic
 instead: with 1 when the machine is out of memory, with 2 at a memory cgroup's
-limit too, and when only the nodes of a policy or a cpuset are full.
+limit too, and when only the nodes of a policy or a cpuset are full. With nobody left
+to kill, for a task that waits for memory of the machine, the kernel panics whatever it
+says (`out_of_memory`), but not while a process that was killed still has memory.
+Before each of these, and with up to ten kills in five seconds, the log has who asked
+for what, the stack and the state of memory (`dump_header`), in the lines of Linux
+(`alloc_report`), and with `vm.oom_dump_tasks`, on at first, a table of the processes that
+can be chosen (`dump_tasks`). It has all but that table of an allocation of the kernel
+that fails or takes long.
 
 A login (`loginuid`, `sessionid`) belongs to the task and is inherited. The
 first write is free, and to change it needs `CAP_AUDIT_CONTROL`; each login gets

@@ -398,13 +398,7 @@ pub(crate) fn try_forward_from(
             send_ipv4(net_ns_id, &egress, mac, &owned, info, sizes, rx);
         }
     });
-    crate::tcp_stack::neigh_output_for(
-        net_ns_id,
-        &route.iface,
-        route.nexthop.0,
-        source,
-        (len, send),
-    );
+    crate::tcp_stack::neigh_output_for(net_ns_id, &route.iface, route.nexthop, source, (len, send));
     true
 }
 
@@ -651,7 +645,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
         Err(None) => match iface::for_dst_in(net_ns_id, dst.0) {
             Some(e) => {
                 let src = e.ipv4;
-                (e, dst, src, Default::default())
+                (e, route::Gateway::V4(dst), src, Default::default())
             }
             None => return,
         },
@@ -701,7 +695,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
     let name = egress.name.clone();
     let source = crate::pkt::source_of(&frame);
     // Whether one that waits for its neighbour leaves in the end is not told.
-    let at_once = crate::arp_cache::lookup(&name, nexthop.0).is_some();
+    let at_once = crate::arp_cache::lookup(&name, nexthop).is_some();
     let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
         if let Some(mac) = mac {
             frame[..6].copy_from_slice(&mac);
@@ -710,7 +704,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
             }
         }
     });
-    crate::tcp_stack::neigh_output_for(net_ns_id, &name, nexthop.0, source, (len, send));
+    crate::tcp_stack::neigh_output_for(net_ns_id, &name, nexthop, source, (len, send));
 }
 
 // ── ICMP Redirect ───────────────────────────────────────────────────────────
@@ -841,7 +835,7 @@ fn same_link(iface: &str, a: [u8; 4], b: [u8; 4]) -> bool {
 fn maybe_send_redirect(
     tell: &Tell<'_>,
     egress: &iface::NetIfaceSnapshot,
-    nexthop: Ipv4Addr,
+    nexthop: route::Gateway,
     packet: &[u8],
 ) {
     let src = tell.to;
@@ -855,13 +849,17 @@ fn maybe_send_redirect(
         oif: Some(egress.name.as_str()),
         ..route::Flow4::to(tell.net_ns_id, src)
     };
-    if !route::fib_lookup(&to_sender).is_ok_and(|found| found.route.gateway.is_none()) {
+    if !route::find(&to_sender).is_ok_and(|found| found.is_direct()) {
         return;
     }
+    // `__mkroute_input`, `rt_nexthop`: where the router has an IPv6 address the sender
+    // is on this link, and the message names the destination itself.
+    let nexthop = nexthop.v4();
     let shared = ipv4_conf::either(&egress.name, ipv4_conf::Key::SharedMedia);
-    if !shared && !same_link(&egress.name, src.0, nexthop.0) {
+    if !shared && !same_link(&egress.name, src.0, nexthop.unwrap_or(src.0)) {
         return;
     }
+    let nexthop = nexthop.unwrap_or([packet[16], packet[17], packet[18], packet[19]]);
     let translated = |ct| crate::netfilter::nat::may_translate(tell.net_ns_id, ct);
     if tell.about.is_some_and(translated) {
         return;
@@ -869,7 +867,7 @@ fn maybe_send_redirect(
     if !redirect_budget(src.0) {
         return;
     }
-    send_icmp_error(tell, build_redirect(ICMP_REDIR_HOST, nexthop.0, packet));
+    send_icmp_error(tell, build_redirect(ICMP_REDIR_HOST, nexthop, packet));
 }
 
 // ── IPv6 forwarding (#2034) ─────────────────────────────────────────

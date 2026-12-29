@@ -202,6 +202,7 @@ pub fn lockdep::take_report() -> Option<Report>;
 pub fn lockdep::set_report_hook(hook: fn(&Report));
 pub fn lockdep::pause();              // on this CPU, until resume()
 pub fn lockdep::resume();
+pub fn lockdep::any_sleeping(stack: &SleepingStack) -> bool;  // holds one of these locks
 ```
 
 A checked kernel notes in which order spin locks, `DeviceLock`s and sleeping locks
@@ -226,6 +227,9 @@ first time it is seen, whether or not another CPU was there to deadlock with.
   a lock held that keeps the CPU.
 - `try_lock` waits for nothing, so nothing is checked before it. What is taken with
   its lock held is ordered after it.
+- Reclaim of memory is a class among the sleeping locks (`scheduler/`'s
+  `lock_order::RECLAIM_CLASS`): an allocation that may enter a filesystem, made with a
+  sleeping lock held that reclaim takes, is reported while there is memory enough.
 - The kernel test harness fails the test in which a report was made and prints it.
   A debug kernel prints `WARNING: lock order: …`, and `cargo narf test boot-smoke`
   fails on that line.
