@@ -82,6 +82,7 @@ mod rtnl_net;
 mod scm;
 mod send_ctl;
 mod send_room;
+mod sk_cgroup;
 mod sockmap;
 #[cfg(feature = "kernel-test")]
 mod sockmap_tests;
@@ -1398,6 +1399,8 @@ pub struct SocketFile {
     /// `sk->sk_memcg`: the memory cgroup of the task that made or accepted the
     /// socket, to which its buffers are charged. Only TCP and UDP have it.
     memcg: IrqSafeSpinLock<SockMemcg>,
+    /// `sk->sk_cgrp_data`, see [`sk_cgroup`].
+    sk_cgroup: AtomicU64,
     /// The socket itself, see [`Self::memory`].
     own_memory: IrqSafeSpinLock<narf_memory::KernelCharge>,
     /// The Landlock domain that the socket was made in
@@ -3232,6 +3235,7 @@ impl SocketFile {
                     .then(SockMemcg::current)
                     .unwrap_or_default(),
             ),
+            sk_cgroup: sk_cgroup::of_new_socket(),
             own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
@@ -13027,6 +13031,7 @@ impl SocketFile {
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.take_from_syn(child_id);
                         child.inherit_tstamp(self);
+                        child.inherit_cgroup(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
@@ -14467,6 +14472,7 @@ impl SocketFile {
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.take_from_syn(child_id);
                         child.inherit_tstamp(self);
+                        child.inherit_cgroup(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]

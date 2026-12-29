@@ -2239,6 +2239,9 @@ without a socket has its mark alone. A dump lists the states in `idiag_states` a
 others; with the bit of `TCP_BOUND_INACTIVE` it lists TCP sockets that are only bound. A
 request for one socket with the cookie of another is `ENOENT`, for UDP `ESTALE`.
 
+`INET_DIAG_CGROUP_ID` is the cgroup that the maker of a socket was in, of an
+accepted one that of its listener (`DiagTraits::cgroup`, `cgroup_sk_alloc`), and
+`INET_DIAG_BC_CGROUP_COND` picks sockets by it.
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and
 families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a

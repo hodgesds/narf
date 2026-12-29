@@ -58,6 +58,8 @@ fn length(kind: u8, code: &[u8], net_admin: bool) -> Result<usize, i32> {
         S_GE | S_LE | D_GE | D_LE | S_EQ | D_EQ => 2 * OP,
         DEV_COND => OP + 4,
         MARK_COND if !net_admin => return Err(EPERM),
+        // `CONFIG_SOCK_CGROUP_DATA`.
+        CGROUP_COND if !cfg!(feature = "cgroup") => return Err(EINVAL),
         MARK_COND | CGROUP_COND => OP + 8,
         S_COND | D_COND => {
             let (family, prefix) = match code.get(OP..OP + HOST) {
@@ -168,7 +170,8 @@ fn holds(kind: u8, code: &[u8], record: &DiagRecord, traits: DiagTraits) -> bool
             let (mark, mask) = (word(code, OP), word(code, OP + 4));
             mark.is_some() && mark == mask.map(|mask| traits.mark & mask)
         }
-        // JMP, and CGROUP_COND: no socket here has a cgroup of the unified hierarchy.
+        CGROUP_COND => code.get(OP..OP + 8) == Some(&traits.cgroup.to_ne_bytes()[..]),
+        // JMP.
         _ => false,
     }
 }
@@ -248,6 +251,7 @@ mod tests {
     const TRAITS: DiagTraits = DiagTraits {
         port_named: true,
         mark: 0x123,
+        cgroup: 0x4_0000_0021,
     };
 
     fn takes(program: &[u8], family: u8) -> Option<bool> {
@@ -302,6 +306,12 @@ mod tests {
             let mark = [step(MARK_COND, 12, 16), mark.to_ne_bytes().to_vec(), mask].concat();
             kt_assert_eq!(takes(&mark, AF_INET), Some(holds));
             kt_assert!(matches!(Filter::new(&mark, false), Err(EPERM)));
+        }
+        // `ss cgroup`: all 64 bits of the id count.
+        for (id, holds) in [(0x4_0000_0021u64, true), (0x21, false), (0, false)] {
+            let cgroup = [step(CGROUP_COND, 12, 16), id.to_ne_bytes().to_vec()].concat();
+            let holds = cfg!(feature = "cgroup").then_some(holds);
+            kt_assert_eq!(takes(&cgroup, AF_INET), holds);
         }
         // bind(2) named the port.
         kt_assert_eq!(takes(&step(AUTO, 4, 8), AF_INET), Some(false));

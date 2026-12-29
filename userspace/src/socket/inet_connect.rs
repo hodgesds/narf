@@ -413,6 +413,7 @@ impl SocketFile {
             Self::with_protocol_in(self.domain, SOCK_STREAM, 0, self.net_ns_id(), true, None);
         child.child_uid.store(self.sk_uid(), Ordering::Release);
         child.inherit_tstamp(self);
+        child.inherit_cgroup(self);
         let (syn, mark) = {
             let client = client.options.lock();
             (client.ip_fields(), client.ext.mark)

@@ -383,8 +383,8 @@ fn smoke_abi_sock_diag_tells_what_is_asked() -> TestResult {
             return Err("the answer does not have the cookie of the socket");
         }
         let mut told = attributes(&answer[0]);
-        // INET_DIAG_MARK, for who may know it.
-        told.retain(|(kind, _)| *kind != 15);
+        // INET_DIAG_MARK, for who may know it, and INET_DIAG_CGROUP_ID.
+        told.retain(|(kind, _)| !matches!(kind, 15 | 21));
         let expected = [
             // SEND_SHUTDOWN.
             (8, Vec::from([2])),
@@ -401,7 +401,7 @@ fn smoke_abi_sock_diag_tells_what_is_asked() -> TestResult {
             return Err("the attributes are not those that were asked for");
         }
         let few = one(0, NO_COOKIE).map(|answer| attributes(&answer[0]).len());
-        if !matches!(few, Ok(2 | 3)) {
+        if !matches!(few, Ok(2..=4)) {
             return Err("an answer has attributes that were not asked for");
         }
         let mut other = cookie;
@@ -440,4 +440,80 @@ fn smoke_abi_sock_diag_tells_what_is_asked() -> TestResult {
 kernel_test_in!(
     "syscall_abi/dual-stack",
     smoke_abi_sock_diag_tells_what_is_asked
+);
+
+/// `cgroup_sk_alloc`, `cgroup_sk_clone`: INET_DIAG_CGROUP_ID is the cgroup that the maker of
+/// the socket was in, for an accepted one that of its listener, and a filter may ask for it.
+#[cfg(feature = "cgroup")]
+fn smoke_abi_sock_diag_tells_the_cgroup() -> TestResult {
+    use narf_filesystem::cgroupfs::{attach_by_path, cgroup_by_path, task_exited};
+    const PORT: u16 = 46_276;
+    const DIR: &[u8] = b"/sys/fs/cgroup/t_sockcg\0";
+    const INET_DIAG_CGROUP_ID: u16 = 21;
+    const INET_DIAG_BC_CGROUP_COND: u8 = 13;
+    with_setup(|| {
+        task_exited(FAKE_TASK);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        if call_mkdir(DIR.as_ptr() as u64, 0o755) != Some(0) {
+            return Err("mkdir of the test cgroup failed");
+        }
+        let outcome = (|| {
+            let id_of = |path: &str| {
+                let cgroup = cgroup_by_path(path).ok_or("a cgroup is gone")?;
+                Ok::<_, &'static str>(cgroup.cgroup_id())
+            };
+            let (ours, root) = (id_of("/t_sockcg")?, id_of("/")?);
+            let moved = |path: &str| attach_by_path(path, FAKE_TASK).map_err(|_| "a move failed");
+            moved("/t_sockcg")?;
+            let listener = listening(At::Inet(LOOP4), PORT)?;
+            moved("/")?;
+            let client = socket_for(At::Inet(LOOP4), SOCK_STREAM)?;
+            if connect_at(client, At::Inet(LOOP4), PORT) != Some(0) {
+                return Err("connect failed");
+            }
+            let (server, _) = accept(listener)?;
+            // The states of the sockets with these ports, which are in the cgroup `id`.
+            let within = |id: u64, ports: [u8; 4]| {
+                let mut filter = Vec::from([INET_DIAG_BC_CGROUP_COND, 12, 0, 0]);
+                filter[2..].copy_from_slice(&16u16.to_ne_bytes());
+                filter.extend_from_slice(&id.to_ne_bytes());
+                let asked = Asked {
+                    ext: 0,
+                    states: u32::MAX,
+                    id: &ports,
+                    cookie: NO_COOKIE,
+                    filter: &filter,
+                };
+                let found = answers(AF_INET, NLM_F_DUMP, &asked).map_err(|_| "a dump failed")?;
+                let told = Vec::from(id.to_ne_bytes());
+                let is_told = |message: &Vec<u8>| {
+                    attributes(message).contains(&(INET_DIAG_CGROUP_ID, told.clone()))
+                };
+                if !found.iter().all(is_told) {
+                    return Err("a socket does not tell the cgroup that it was found by");
+                }
+                let mut states: Vec<u8> = found.iter().map(|one| read(one).state).collect();
+                states.sort_unstable();
+                Ok(states)
+            };
+            if within(ours, ports(PORT, 0))? != [ESTABLISHED, LISTEN] {
+                return Err("a listener or its connection is not in the cgroup of its maker");
+            }
+            if within(root, ports(0, PORT))? != [ESTABLISHED]
+                || !within(ours, ports(0, PORT))?.is_empty()
+            {
+                return Err("a socket is not in the cgroup its maker moved to before");
+            }
+            sockopt_close(&[server, client, listener]);
+            Ok(())
+        })();
+        task_exited(FAKE_TASK);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        outcome
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_sock_diag_tells_the_cgroup
 );

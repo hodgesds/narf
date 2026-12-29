@@ -162,6 +162,8 @@ pub struct DiagTraits {
     pub port_named: bool,
     /// `sk_mark`.
     pub mark: u32,
+    /// The id of `sock_cgroup_ptr(&sk->sk_cgrp_data)`, 0 for what is no whole socket.
+    pub cgroup: u64,
 }
 
 /// One TCP socket that the network stack does not know: an end of a connection within
@@ -276,6 +278,7 @@ impl UserSockets {
         tcp_traits: |_, _| DiagTraits {
             port_named: false,
             mark: 0,
+            cgroup: 0,
         },
         tcp_identity: |_| None,
         tcp_ulp_info: |_| None,

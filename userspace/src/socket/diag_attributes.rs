@@ -5,8 +5,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! What `sock_diag` says of an AF_INET or AF_INET6 socket beside its addresses and queues:
-//! its cookie, and as attributes its options, its memory, `TCP_INFO` and the name of its
-//! congestion control.
+//! its cookie, and as attributes its options, its cgroup, its memory, `TCP_INFO` and the
+//! name of its congestion control.
 
 use narf_net::netlink_diag::{put_attribute, Description, DiagQuestion};
 
@@ -26,6 +26,7 @@ const INET_DIAG_SKV6ONLY: u16 = 11;
 const INET_DIAG_MARK: u16 = 15;
 const INET_DIAG_BBRINFO: u16 = 16;
 const INET_DIAG_CLASS_ID: u16 = 17;
+const INET_DIAG_CGROUP_ID: u16 = 21;
 const INET_DIAG_SOCKOPT: u16 = 22;
 
 const FIN_WAIT1: u8 = 4;
@@ -101,6 +102,9 @@ pub(super) fn describe(question: &DiagQuestion) -> Option<Description> {
         }
         if asks(INET_DIAG_TCLASS) {
             put(INET_DIAG_CLASS_ID, &options.ext.priority.to_ne_bytes());
+        }
+        if cfg!(feature = "cgroup") {
+            put(INET_DIAG_CGROUP_ID, &socket.cgroup_id().to_ne_bytes());
         }
         put(INET_DIAG_SOCKOPT, &flags(&options, tcp));
         let mut name = Vec::from(options.tcp_congestion.as_bytes());
