@@ -549,12 +549,18 @@ impl Drop for Attachment {
 #[derive(Debug)]
 pub(crate) struct Import {
     card: u32,
+    /// `import_attach->dmabuf`, which lives as long as the import.
+    _export: crate::intel_gpu_gem::ExportRef,
     attachment: Attachment,
 }
 
 impl Import {
     pub(crate) fn new(card: u32, attachment: Attachment) -> Self {
-        Self { card, attachment }
+        Self {
+            card,
+            _export: crate::intel_gpu_gem::ExportRef::new(attachment.object().clone()),
+            attachment,
+        }
     }
     pub(crate) fn card(&self) -> u32 {
         self.card

@@ -61,10 +61,6 @@
 //!   stay in system memory on Battlemage too, and a PREFETCH to VRAM or an
 //!   atomic fault collects system pages (`xe_svm_range_needs_migrate_to_vram`
 //!   is false without a pagemap).
-//! - **Budget.** Populated ranges count against the job tables' 512 MiB
-//!   (`ResidentBatch::from_vm`); a fault past it is ENOMEM.
-//!   PREFETCH probes CPU holes page by page, so one mirror PREFETCH spans at
-//!   most 512 MiB.
 //! - **Admission.** A mirror bind with a compressed PAT index, or with
 //!   `DRM_XE_VM_BIND_FLAG_NULL`, is refused (Linux admits both). There is no
 //!   `DRM_IOCTL_XE_MADVISE`, so `MADVISE_AUTORESET` is admitted and has
@@ -123,8 +119,6 @@ pub(crate) const QUERY_CONFIG_HAS_CPU_ADDR_MIRROR: u64 = 1 << 2;
 const PAGE: u64 = 4096;
 /// `fault_chunk_sizes` (`xe_svm.c`), largest first.
 pub(crate) const CHUNK_SIZES: [u64; 3] = [2 << 20, 64 << 10, PAGE];
-/// The job tables' byte budget (`ResidentBatch::from_vm`, `State::prepare`).
-const TABLE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// `drm_pagemap`: a device-memory home for mirrored pages. NARF builds as
 /// Linux does without `CONFIG_DRM_XE_PAGEMAP` (`xe_vma_resolve_pagemap` and
@@ -388,6 +382,7 @@ impl Range {
             writable: self.writable,
             pat: self.pat,
             dumpable: false,
+            dontneed: false,
         })
     }
 
@@ -652,7 +647,7 @@ impl Svm {
     pub(crate) fn fault(
         &self,
         vm: &Vm,
-        state: &State,
+        _held: &State,
         vma: &MirrorVma,
         address: u64,
         user: Collector<'_>,
@@ -660,7 +655,7 @@ impl Svm {
         if user.identity() != Some(self.space) {
             return Err(FsError::NotImplemented);
         }
-        self.with(|ranges| fault_locked(ranges, vm, state, vma, address, user))
+        self.with(|ranges| fault_locked(ranges, vm, vma, address, user))
     }
 
     /// The creator's grabbed address space, for the GPU page-fault service:
@@ -683,11 +678,12 @@ impl Svm {
     }
 
     /// `prefetch_ranges` for the mirror VMAs over `[start, start + length)`:
-    /// every chunk with CPU pages is faulted in, CPU holes are skipped
-    /// (`xe_svm_find_vma_start`, page by page here), and any other error
-    /// fails the bind. A PREFETCH to `region` 1 (VRAM) collects system pages,
-    /// there being no pagemap to migrate to.
-    pub(crate) fn prefetch(
+    /// every chunk with CPU pages is faulted in and CPU holes are skipped
+    /// (`xe_svm_find_vma_start`). Where the CPU has a mapping and no page to give
+    /// the PREFETCH ends, and the bind succeeds (`prefetch_thread_func`'s
+    /// -ENODATA); any other error fails it. A PREFETCH to `region` 1 (VRAM)
+    /// collects system pages, there being no pagemap to migrate to.
+    pub(crate) async fn prefetch(
         &self,
         vm: &Vm,
         state: &State,
@@ -702,20 +698,20 @@ impl Svm {
         let end = start + length;
         let mut vmas = self.vmas(state);
         vmas.retain(|vma| vma.overlaps(start, end));
-        let span = vmas.iter().try_fold(0u64, |sum, vma| {
-            sum.checked_add(vma.end.min(end) - vma.start.max(start))
-        });
-        if span.is_none_or(|span| span > TABLE_BYTES) {
-            return Err(FsError::OutOfMemory);
-        }
         for vma in &vmas {
             let (mut address, stop) = (vma.start.max(start), vma.end.min(end));
             while address < stop {
                 address = match self.fault(vm, state, vma, address, Collector::Syscall(user)) {
                     Ok((_, range_end)) => range_end,
-                    Err(FsError::NotFound) => address + PAGE,
+                    Err(FsError::NotFound) => match user.next_mapped(address, stop) {
+                        Some(next) if next == address => return Ok(()),
+                        Some(next) => next,
+                        None => break,
+                    },
                     Err(error) => return Err(error),
                 };
+                // The program chooses how much there is.
+                narf_scheduler::yield_now().await;
             }
         }
         Ok(())
@@ -726,7 +722,6 @@ impl Svm {
 fn fault_locked(
     ranges: &mut narf_lib::tcb_arena::TcbVec<Range>,
     vm: &Vm,
-    state: &State,
     vma: &MirrorVma,
     address: u64,
     user: Collector<'_>,
@@ -743,7 +738,6 @@ fn fault_locked(
         }
         return Ok((range.start, range.end));
     }
-    let bytes = budget(state, vm.scratch, ranges);
     // drm_gpusvm_range_chunk_size: the largest chunk around the fault inside
     // the mirror VMA that overlaps no range (a 4 KiB chunk always qualifies)
     // and whose pages the CPU maps.
@@ -754,12 +748,6 @@ fn fault_locked(
             continue;
         }
         if size != PAGE && ranges.iter().any(|range| range.overlaps(start, end)) {
-            continue;
-        }
-        if size > bytes {
-            if size == PAGE {
-                return Err(FsError::OutOfMemory);
-            }
             continue;
         }
         match Range::insert(vm, user, start, end, vma) {
@@ -774,20 +762,6 @@ fn fault_locked(
     }
     // chunk_size == LONG_MAX: -EINVAL.
     Err(FsError::InvalidData)
-}
-
-/// The job tables' remaining bytes (`ResidentBatch::from_vm` caps them)
-/// after the published mappings and every SVM range. There is no entry
-/// cap, as in Linux: ranges are VA- and allocation-bound.
-fn budget(state: &State, scratch: bool, ranges: &[Range]) -> u64 {
-    let mapped = state
-        .mappings
-        .iter()
-        .filter(|m| m.object.is_some() || !scratch)
-        .map(|m| m.length)
-        .chain(ranges.iter().map(|range| range.end - range.start))
-        .fold(0u64, u64::saturating_add);
-    TABLE_BYTES.saturating_sub(mapped)
 }
 
 /// GPU page-fault reports (`xe_guc_pagefault.c`, `xe_pagefault.c`), decoded
@@ -955,6 +929,16 @@ pub(crate) mod guc {
             .ok_or(FsError::InvalidData)?;
         if !mapping.writable && !read {
             return Err(FsError::OperationNotPermitted);
+        }
+        // xe_pagefault_begin: an object that is DONTNEED or purged gets no pages
+        // for a fault. Without scratch pages there is nothing else to answer.
+        if !vm.scratch
+            && mapping
+                .object
+                .as_ref()
+                .is_some_and(|object| object.check_purgeable().is_err())
+        {
+            return Err(FsError::PermissionDenied);
         }
         Ok((
             mapping.va,

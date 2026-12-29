@@ -4147,6 +4147,7 @@ pub mod tests {
                 length: 4096,
                 writable: true,
                 dumpable: false,
+                dontneed: false,
                 pat: 3,
             }]
             .into(),
@@ -4188,6 +4189,7 @@ pub mod tests {
                 length: 4096,
                 writable: true,
                 dumpable: false,
+                dontneed: false,
                 pat: 3,
             }]
             .into(),
