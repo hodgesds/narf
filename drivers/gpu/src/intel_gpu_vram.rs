@@ -565,9 +565,6 @@ impl VramAllocation {
     pub(crate) fn pool(&self) -> &narf_lib::tcb_arena::TcbArc<Vram> {
         &self.vram
     }
-    pub(crate) fn page_size(&self) -> u64 {
-        self.vram.page_size()
-    }
     pub(crate) fn requires_ccs_clear(&self) -> bool {
         self.vram.requires_ccs_clear()
     }

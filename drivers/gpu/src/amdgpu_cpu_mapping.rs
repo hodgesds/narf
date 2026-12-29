@@ -26,7 +26,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 #[derive(Debug)]
 struct CpuBacking {
-    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    /// Keeps the object, whose address is the key in [`BACKINGS`], alive.
+    _object: narf_lib::tcb_arena::TcbArc<GemObject>,
     placement: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<GemPlacement>>>,
     frames: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u64>>,
     owners: AtomicUsize,
@@ -290,7 +291,7 @@ pub(crate) fn backing(
             .map_err(|()| FsError::OutOfMemory)?;
         keys.extend_from_slice(&whole);
         let fresh = narf_lib::tcb_arena::TcbArc::new(CpuBacking {
-            object: object.clone(),
+            _object: object.clone(),
             placement: IrqSafeSpinLock::new(Some(placement.clone())),
             frames: IrqSafeSpinLock::new(keys),
             owners: AtomicUsize::new(0),

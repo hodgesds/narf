@@ -484,7 +484,6 @@ pub struct DumbBacking {
 /// created from it contributes another, matching Linux GEM ownership.
 #[derive(Debug)]
 pub(crate) struct VirtGpuImport {
-    pub(crate) gem_handle: u32,
     pub(crate) resource: Arc<crate::drm_ioctl_bridge::VirtGpuResource>,
     /// The open that holds the handle; `None` once it closed it.
     pub(crate) open: Option<u64>,
@@ -2431,7 +2430,6 @@ impl Card {
             .alloc_at(handle, 0, resource.len())
             .map_err(|_| CardError::BadGemHandle)?;
         let import = VirtGpuImport {
-            gem_handle: handle,
             resource,
             open: Some(open),
             refcount: 1,
