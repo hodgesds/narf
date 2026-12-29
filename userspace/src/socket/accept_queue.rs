@@ -83,11 +83,20 @@ pub(super) struct HalfOpen {
 }
 
 /// Those of [`HalfOpen::orphan`] whose client has sent something: it is reset, as with every
-/// connection that is closed before `accept` returned it.
+/// connection that is closed before `accept` returned it. And the listeners that a timer has
+/// looked at.
 static TO_RESET: IrqSafeSpinLock<Vec<Arc<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
 /// Those which have been reset: they leave the queue of their listener.
 static TO_FORGET: IrqSafeSpinLock<Vec<Arc<HalfOpen>>> = IrqSafeSpinLock::new(Vec::new());
 static RESET_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(reset_work));
+
+/// Let go of `socket` in a work. The last reference to a socket ends it, and its network
+/// namespace may end with it, which is not for a timer to do.
+fn end_in_work(socket: Arc<SocketFile>) {
+    TO_RESET.lock().push(socket);
+    // SAFETY: a static work, which is never freed. One that is pending finds this socket too.
+    let _ = unsafe { schedule_work(&RESET_WORK) };
+}
 
 fn reset_work(_: WorkRef) {
     let sockets = core::mem::take(&mut *TO_RESET.lock());
@@ -249,10 +258,7 @@ impl HalfOpen {
         let Some(socket) = self.orphan.lock().take() else {
             return;
         };
-        TO_RESET.lock().push(socket);
-        // SAFETY: a static work, which is never freed. One that is pending finds this
-        // socket too.
-        let _ = unsafe { schedule_work(&RESET_WORK) };
+        end_in_work(socket);
     }
 
     /// `inet_csk_reqsk_queue_drop`: a reset ends the half-open connection, which nobody has
@@ -287,6 +293,7 @@ impl HalfOpen {
             let options = listener.options.lock();
             (options.tcp_defer_accept, options.tcp_syncnt as u8)
         };
+        end_in_work(listener);
         let defer = secs_to_retrans(seconds.min(i32::MAX as u32) as i32);
         let ctl = narf_lib::sysctl::tcp::of(self.net_ns_id);
         let timer = self.within.synack_timer(syncnt, &ctl, defer);

@@ -118,9 +118,10 @@ pub enum ReplyIp {
 }
 
 impl EchoReply {
-    /// `skb->truesize`: the ICMP message and the buffer's own cost.
+    /// `skb->truesize`: the ICMP message, the headers that are kept with it and the
+    /// buffer's own cost.
     fn truesize(&self) -> usize {
-        self.message.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD
+        self.message.len() + self.headers.size() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD
     }
 
     fn seq(&self) -> u16 {
@@ -347,8 +348,6 @@ impl IcmpEchoSocket {
 /// How many bytes of `reply` the filter keeps (`sk_filter`). It sees the ICMP message,
 /// and the IP header at `SKF_NET_OFF`.
 fn kept_by(filter: &crate::raw_sock::SkFilter, net_ns_id: u64, reply: &EchoReply) -> usize {
-    use crate::raw_sock::{SkFilter, SkFilterSkb};
-    const ARPHRD_ETHER: u16 = 1;
     let message = &reply.message;
     let (packet, protocol, ifindex) = match &reply.ip {
         ReplyIp::V4(src, rx) => {
@@ -360,8 +359,25 @@ fn kept_by(filter: &crate::raw_sock::SkFilter, net_ns_id: u64, reply: &EchoReply
             packet[IPV4_HDR_LEN..].copy_from_slice(message);
             (packet, ETHERTYPE_IPV4, rx.ifindex)
         }
-        ReplyIp::V6(rx) => (rx.packet(message), crate::pkt::ETHERTYPE_IPV6, rx.ifindex),
+        ReplyIp::V6(rx) => {
+            let protocol = crate::pkt_ipv6::NEXT_HEADER_ICMPV6;
+            return rx.kept_by(filter, net_ns_id, protocol, message);
+        }
     };
+    kept_of(filter, net_ns_id, (&packet, message), protocol, ifindex)
+}
+
+/// How many bytes of `message`, with which the IP `packet` of `protocol` (`ETH_P_*`) ends,
+/// the filter keeps.
+pub(crate) fn kept_of(
+    filter: &crate::raw_sock::SkFilter,
+    net_ns_id: u64,
+    (packet, message): (&[u8], &[u8]),
+    protocol: u16,
+    ifindex: u32,
+) -> usize {
+    use crate::raw_sock::{SkFilter, SkFilterSkb};
+    const ARPHRD_ETHER: u16 = 1;
     let kept = match filter {
         SkFilter::Ebpf(prog) => prog.run(&SkFilterSkb {
             data: message,
@@ -372,7 +388,7 @@ fn kept_by(filter: &crate::raw_sock::SkFilter, net_ns_id: u64, reply: &EchoReply
         SkFilter::Classic(prog) => crate::cbpf::run(
             prog,
             &crate::cbpf::SkbView {
-                frame: &packet,
+                frame: packet,
                 data_off: packet.len() - message.len(),
                 len: message.len(),
                 mac_off: 0,

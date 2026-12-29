@@ -8,7 +8,7 @@
 use core::net::{IpAddr, SocketAddr};
 
 use narf_net::ipv6::echo::Within;
-use narf_net::ipv6::icmp6_sock::{self, Raw6Place};
+use narf_net::ipv6::icmp6_sock::{self, Icmp6Rx, Raw6Place};
 use narf_net::ipv6::raw::Received;
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::ipv6_stack::Icmp6SendError;
@@ -20,10 +20,13 @@ use super::*;
 const ANY6: [u8; 16] = [0; 16];
 
 impl SocketFile {
-    /// The addresses or the device of this socket are other ones: what the network stack
-    /// gives it (`raw_v6_match`) follows.
+    /// The addresses, the device or the filter of this socket are other ones: what the
+    /// network stack gives it (`raw_v6_match`, `sk_filter`) follows.
     pub(super) fn raw6_moved(&self) {
-        let ifindex = self.options.lock().bindtodevice_index;
+        let (ifindex, filter) = {
+            let options = self.options.lock();
+            (options.bindtodevice_index, options.sk_filter())
+        };
         let (id, local, peer) = match &*self.state.lock() {
             SocketState::Inet6Raw {
                 icmp6_sock_id: Some(id),
@@ -39,6 +42,7 @@ impl SocketFile {
             ifindex,
         };
         icmp6_sock::set_place(id, place);
+        icmp6_sock::set_sk_filter(id, filter);
     }
 
     /// `rawv6_bind`.
@@ -197,7 +201,7 @@ impl SocketFile {
                 make_sockaddr_in6_scoped(packet.peer_addr, packet.peer_port, packet.scope_id);
             let result = received(&packet.payload, buf, peer);
             if !peek {
-                *rx_bytes -= packet.payload.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
+                *rx_bytes -= packet.truesize();
                 inbox.pop_front();
             }
             return result;
@@ -247,11 +251,19 @@ impl SocketFile {
 pub(super) fn deliver(packet: &Received<'_>) -> bool {
     let ns = packet.net_ns_id;
     let ifindex = narf_net::iface::ifindex_of_in(ns, packet.iface).unwrap_or(0);
+    let headers = narf_net::rx_headers::current();
+    let arrived = Icmp6Rx {
+        ifindex,
+        hop_limit: packet.hop_limit,
+        flowinfo: u32::from(packet.traffic_class) << 20 | headers.flow_label(),
+        ..Icmp6Rx::between(packet.source, packet.destination)
+    };
     let mut matched = false;
     for socket in proc_sockets::raw6_sockets_in(ns, u32::from(packet.protocol)) {
-        let (limit, dev) = {
+        let (limit, dev, filter) = {
             let options = socket.options.lock();
-            (options.rcvbuf as usize, options.bindtodevice_index)
+            let limit = options.rcvbuf as usize;
+            (limit, options.bindtodevice_index, options.sk_filter())
         };
         let mut state = socket.state.lock();
         let SocketState::Inet6Raw {
@@ -275,8 +287,14 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
         if *rx_bytes >= limit {
             continue;
         }
-        *rx_bytes += packet.body.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
-        inbox.push_back(DgramPacket6 {
+        let kept = match filter {
+            Some(filter) => match arrived.kept_by(&filter, ns, packet.protocol, packet.body) {
+                0 => continue,
+                kept => &packet.body[..kept],
+            },
+            None => packet.body,
+        };
+        let received = DgramPacket6 {
             peer_addr: packet.source,
             // `rawv6_recvmsg`.
             peer_port: 0,
@@ -289,14 +307,16 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
             destination: packet.destination,
             hop_limit: i32::from(packet.hop_limit),
             traffic_class: packet.traffic_class,
-            payload: packet.body.to_vec(),
+            payload: kept.to_vec(),
             gso_size: 0,
-            tstamp_ns: rx_tstamp_now_ns(),
+            tstamp_ns: arrived.tstamp_ns,
             hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
             pkt_len: 0,
             inet4_rx: None,
-            headers: narf_net::rx_headers::current(),
-        });
+            headers: headers.clone(),
+        };
+        *rx_bytes += received.truesize();
+        inbox.push_back(received);
         drop(state);
         socket.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
         socket.dgram_readiness.notify(narf_filesystem::POLL_IN);

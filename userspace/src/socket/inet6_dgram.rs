@@ -8,7 +8,7 @@
 //! does not encode IPv4-mapped addresses as IPv4 entries: `IPV6_V6ONLY` and
 //! dual-stack wildcard arbitration are policy layered over this table.
 
-use super::inet_dgram::{sin_of, Inet4Send, DGRAM_TRUESIZE_OVERHEAD};
+use super::inet_dgram::{sin_of, Inet4Send};
 use super::send_ctl::Ipc6;
 use super::udp_demux::{copies6, lookup6, Arrival, BindView, DgramMap};
 use super::*;
@@ -143,8 +143,7 @@ fn enqueue6(target: &SocketFile, pkt: DgramPacket6) {
     let rcvbuf = target.options.lock().rcvbuf as usize;
     let mut state = target.state.lock();
     if let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
-        let charge = pkt.payload.len() + DGRAM_TRUESIZE_OVERHEAD;
-        if rmem.queue(charge, rcvbuf, true) {
+        if rmem.queue(pkt.truesize(), rcvbuf, true) {
             inbox.push_back(pkt);
             drop(state);
             target.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -1346,7 +1345,7 @@ impl SocketFile {
         let mut state = self.state.lock();
         if let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
             if let Some(packet) = inbox.front() {
-                let full_len = packet.payload.len();
+                let (full_len, charge) = (packet.payload.len(), packet.truesize());
                 let n = buf.len().min(full_len);
                 buf[..n].copy_from_slice(&packet.payload[..n]);
                 let peer = Some(make_sockaddr_in6_scoped(
@@ -1369,7 +1368,7 @@ impl SocketFile {
                 });
                 if !peek {
                     inbox.pop_front();
-                    rmem.release(full_len + DGRAM_TRUESIZE_OVERHEAD);
+                    rmem.release(charge);
                     // See `inet_dgram_recv`: emptied under the state lock.
                     if inbox.is_empty() {
                         self.dgram_readiness.set(0, narf_filesystem::POLL_IN);

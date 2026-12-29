@@ -82,21 +82,8 @@ impl Flow {
     }
 
     fn shard(&self) -> &'static Shard {
-        // FNV-1a.
-        let mut hash: u32 = 0x811c_9dc5;
-        let mut mix = |bytes: &[u8]| {
-            for byte in bytes {
-                hash = (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193);
-            }
-        };
-        mix(&self.net_ns_id.to_le_bytes());
-        for (addr, port) in [self.peer, self.local] {
-            match addr {
-                IpAddr::V4(addr) => mix(&addr.octets()),
-                IpAddr::V6(addr) => mix(&addr.octets()),
-            }
-            mix(&port.to_le_bytes());
-        }
+        // By a key of this boot, so that nobody outside chooses the shard.
+        let hash = crate::reuseport::flow_hash(self.net_ns_id, self.peer, self.local);
         &SHARDS[hash as usize % SHARDS.len()]
     }
 }

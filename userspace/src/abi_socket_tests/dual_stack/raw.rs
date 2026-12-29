@@ -212,7 +212,29 @@ fn any_protocol_over_ipv6() -> Result<(), &'static str> {
             return Err("a message within the host is not for every socket of its protocol");
         }
     }
-    sockopt_close(&[fd, other]);
+    // `sk_filter`: `ret #2` keeps two bytes, `ret #0` nothing.
+    const SO_ATTACH_FILTER: u64 = 26;
+    let icmp = raw(AF_INET6, IPPROTO_ICMPV6)?;
+    for (socket, kept) in [(other, 2u8), (icmp, 0)] {
+        let program = [6u8, 0, 0, 0, kept, 0, 0, 0];
+        let mut fprog = [0u8; 16];
+        fprog[..2].copy_from_slice(&1u16.to_ne_bytes());
+        fprog[8..].copy_from_slice(&(program.as_ptr() as u64).to_ne_bytes());
+        if sockopt_set(socket, SOL_SOCKET, SO_ATTACH_FILTER, &fprog)? != 0 {
+            return Err("SO_ATTACH_FILTER was refused");
+        }
+    }
+    if send_raw(fd, b"here", At::Inet6(LOOP6)) != Some(4)
+        || received(fd)? != b"here"
+        || received(other)? != b"he"
+    {
+        return Err("a filter does not say how much of a packet its socket keeps");
+    }
+    arrives(128, &[0; 4], 64);
+    if received(icmp).is_ok() {
+        return Err("a raw ICMPv6 socket got what its filter drops");
+    }
+    sockopt_close(&[fd, other, icmp]);
     Ok(())
 }
 

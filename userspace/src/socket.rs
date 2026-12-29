@@ -2600,6 +2600,13 @@ struct DgramPacket6 {
     headers: narf_net::rx_headers::RxHeaders,
 }
 
+impl DgramPacket6 {
+    /// `skb->truesize`: the payload, the extension headers and the buffer's own cost.
+    fn truesize(&self) -> usize {
+        self.payload.len() + self.headers.size() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Inet6RecvAncillary {
     pub destination: [u8; 16],
@@ -6416,12 +6423,12 @@ impl SocketFile {
         {
             return None;
         }
+        // `SocketFile::report_error` tells of an error on these cells too.
+        const IN_OUT_OR_ERROR: u32 =
+            narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
         if self.is_ping() {
             let echo = self.ping_socket();
-            let ready = arm_one(
-                echo.readiness(),
-                interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
-            );
+            let ready = arm_one(echo.readiness(), interest & IN_OUT_OR_ERROR);
             if ready != 0 {
                 if let Some(id) = one_shot_id {
                     echo.readiness().disarm(id);
@@ -6435,10 +6442,7 @@ impl SocketFile {
         } = &*self.state.lock()
         {
             if let Some(r) = narf_net::ipv6::icmp6_sock::readiness(*id) {
-                let ready = arm_one(
-                    &r,
-                    interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
-                );
+                let ready = arm_one(&r, interest & IN_OUT_OR_ERROR);
                 if ready != 0 {
                     if let Some(one_id) = one_shot_id {
                         r.disarm(one_id);
@@ -7745,6 +7749,8 @@ impl SocketFile {
                 let result = self.handle_setsockopt(level, name, value);
                 if level == SOL_SOCKET && self.is_ping() {
                     self.ping_changed();
+                } else if level == SOL_SOCKET && (self.domain, self.kind) == (AF_INET6, SOCK_RAW) {
+                    self.raw6_moved();
                 }
                 return result;
             }

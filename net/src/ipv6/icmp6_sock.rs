@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::pkt_ipv6::{Icmpv6Header, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST};
+use crate::pkt_ipv6::{Icmpv6Header, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, NEXT_HEADER_ICMPV6};
 use crate::rx_headers::RxHeaders;
 
 /// One inbound ICMPv6 message captured by a raw socket.
@@ -79,20 +79,31 @@ impl Icmp6Rx {
         }
     }
 
-    /// The packet that `message` came in, without extension headers.
-    pub(crate) fn packet(&self, message: &[u8]) -> Vec<u8> {
+    /// How many bytes of `message` of `protocol`, which arrived so, the filter of a socket
+    /// keeps (`sk_filter`). At `SKF_NET_OFF` it sees the IPv6 header.
+    #[must_use]
+    pub fn kept_by(
+        &self,
+        filter: &crate::raw_sock::SkFilter,
+        net_ns_id: u64,
+        protocol: u8,
+        message: &[u8],
+    ) -> usize {
         let headers = super::tx_headers::TxHeaders {
             flow_label: self.flowinfo & 0xf_ffff,
             ..Default::default()
         };
-        headers.whole(
+        let class = (self.flowinfo >> 20) as u8;
+        let packet = headers.whole(
             &self.src,
             &self.dst,
-            crate::pkt_ipv6::NEXT_HEADER_ICMPV6,
+            protocol,
             self.hop_limit,
-            (self.flowinfo >> 20) as u8,
+            class,
             message,
-        )
+        );
+        let kind = crate::pkt::ETHERTYPE_IPV6;
+        crate::icmp_sock::kept_of(filter, net_ns_id, (&packet, message), kind, self.ifindex)
     }
 }
 
@@ -127,6 +138,8 @@ struct Sock {
     /// Echo session id used to match Echo Replies to Echo Requests.
     echo_id: u16,
     place: Raw6Place,
+    /// `sk->sk_filter`.
+    sk_filter: Option<crate::raw_sock::SkFilter>,
     readiness: Arc<Readiness>,
 }
 
@@ -148,6 +161,7 @@ pub fn open_in(net_ns_id: u64, echo_id: u16) -> u32 {
         queue: VecDeque::new(),
         echo_id,
         place: Raw6Place::default(),
+        sk_filter: None,
         readiness: Arc::new(Readiness::new(crate::raw_sock::POLL_OUT)),
     };
     SOCKS.lock().insert(id, Arc::new(IrqSafeSpinLock::new(s)));
@@ -167,6 +181,14 @@ pub fn set_place(id: u32, place: Raw6Place) {
     let sock = SOCKS.lock().get(&id).cloned();
     if let Some(sock) = sock {
         sock.lock().place = place;
+    }
+}
+
+/// `sk->sk_filter`: what sees each message for the socket before it is queued.
+pub fn set_sk_filter(id: u32, filter: Option<crate::raw_sock::SkFilter>) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        let _before = core::mem::replace(&mut sock.lock().sk_filter, filter);
     }
 }
 
@@ -289,11 +311,21 @@ fn deliver_as(net_ns_id: u64, rx: &Icmp6Rx, typ: u8, code: u8, body: &[u8]) {
                 continue;
             }
         }
+        let mut msg = msg.clone();
+        if let Some(filter) = g.sk_filter.clone() {
+            // The program runs without the lock.
+            drop(g);
+            match rx.kept_by(&filter, net_ns_id, NEXT_HEADER_ICMPV6, body) {
+                0 => continue,
+                kept => msg.body.truncate(kept),
+            }
+            g = arc.lock();
+        }
         // Cap the queue to 64 messages; oldest drops.
         if g.queue.len() >= 64 {
             g.queue.pop_front();
         }
-        g.queue.push_back(msg.clone());
+        g.queue.push_back(msg);
         g.readiness.set(crate::raw_sock::POLL_IN, 0);
         g.readiness.notify(crate::raw_sock::POLL_IN);
     }

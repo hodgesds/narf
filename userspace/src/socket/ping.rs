@@ -286,9 +286,10 @@ impl SocketFile {
             return Ok(());
         }
         self.ping_autobind()?;
+        let bound = octets_of(self.ping.lock().local);
         let (local, peer) = match self.domain {
             AF_INET => self.ping_connect4(addr)?,
-            _ => self.icmp6_connect(addr, octets_of(self.ping.lock().local))?,
+            _ => self.icmp6_connect(addr, bound)?,
         };
         {
             let mut ping = self.ping.lock();

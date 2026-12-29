@@ -27,13 +27,32 @@ use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 use super::inet_listen::{listener4, listener6, Arriving};
 use super::{errno, RingBuf, SockError, SocketFile, SocketOpResult, SocketState};
 
-/// The sockets that wait, by their connection in the stack. One that is gone stays here
-/// until the next one comes.
-static WAITING: IrqSafeSpinLock<BTreeMap<u32, Weak<SocketFile>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+/// The sockets that wait, by their connection in the stack.
+static WAITING: IrqSafeSpinLock<Waiting> = IrqSafeSpinLock::new(Waiting {
+    sockets: BTreeMap::new(),
+    sweep_at: 0,
+});
 /// Those whose SYN has gone out again, or whose connect has failed.
 static ARRIVED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
 static WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(answer_syns));
+
+struct Waiting {
+    sockets: BTreeMap<u32, Weak<SocketFile>>,
+    /// With so many, those that are gone are taken out before one is added.
+    sweep_at: usize,
+}
+
+impl Waiting {
+    fn add(&mut self, id: u32, socket: Weak<SocketFile>) {
+        if self.sockets.len() >= self.sweep_at {
+            self.sockets.retain(|_, socket| socket.strong_count() != 0);
+            // At twice of what is left, so that one that is added costs the same however
+            // many wait.
+            self.sweep_at = self.sockets.len().max(32) * 2;
+        }
+        self.sockets.insert(id, socket);
+    }
+}
 
 /// [`ConnectOptions::on_syn`]: from the timer of the connection, so the listener is looked
 /// for in a work.
@@ -47,7 +66,7 @@ fn syn_arrived(id: u32) {
 fn answer_syns(_: WorkRef) {
     let arrived = core::mem::take(&mut *ARRIVED.lock());
     for id in arrived {
-        let socket = WAITING.lock().get(&id).and_then(Weak::upgrade);
+        let socket = WAITING.lock().sockets.get(&id).and_then(Weak::upgrade);
         if let Some(socket) = socket {
             socket.tcp_answer_syn(id);
         }
@@ -65,11 +84,7 @@ impl SocketFile {
         let begun = match tcp_stack::connect_unheard_in(conn.ns, conn.from, conn.to, options) {
             Ok(id) => {
                 *self.syn_wait.lock() = Some(conn);
-                {
-                    let mut waiting = WAITING.lock();
-                    waiting.retain(|_, socket| socket.strong_count() != 0);
-                    waiting.insert(id, Arc::downgrade(self));
-                }
+                WAITING.lock().add(id, Arc::downgrade(self));
                 within_host::syn_dropped(conn.ns);
                 self.inet_connect_begun(id, self.wired_to(id, conn.to))
             }
@@ -85,7 +100,7 @@ impl SocketFile {
     fn tcp_answer_syn(self: &Arc<Self>, id: u32) {
         let conn = *self.syn_wait.lock();
         let Some(conn) = conn.filter(|_| self.kernel_tcb_id() == Some(id)) else {
-            WAITING.lock().remove(&id);
+            WAITING.lock().sockets.remove(&id);
             return;
         };
         if !within_host::connect_waits(id) {
@@ -120,7 +135,7 @@ impl SocketFile {
     /// `tcp_set_state` to TCP_CLOSE, `inet_put_port`: a port that the connect chose is free
     /// at once, though the socket has the error yet. One that was bound stays.
     fn tcp_connect_failed(&self, id: u32, conn: Arriving) {
-        WAITING.lock().remove(&id);
+        WAITING.lock().sockets.remove(&id);
         let state = self.state.lock();
         // Another connect of this socket may have the same port.
         if matches!(
@@ -134,7 +149,7 @@ impl SocketFile {
 
     /// `tcp_finish_connect`: the listener has the other end of the rings `tx` and `rx`.
     fn tcp_connect_finished(&self, id: u32, conn: Arriving, tx: Arc<RingBuf>, rx: Arc<RingBuf>) {
-        WAITING.lock().remove(&id);
+        WAITING.lock().sockets.remove(&id);
         let mut state = self.state.lock();
         let waits = matches!(
             &*state,

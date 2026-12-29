@@ -6847,7 +6847,10 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     break;
                 }
             } else {
-                let mut remaining = unsent.min(cut.room);
+                // What is beyond so many segments goes out in the next round, so that
+                // the lock is not held for a whole window of small ones.
+                let most = cut.piece.saturating_mul(MAX_OUTSTANDING as u32);
+                let mut remaining = unsent.min(cut.room).min(most);
                 // Pre-reserved to the segment count: the pushes
                 // below run under the TCB lock and must not grow
                 // the vec there.

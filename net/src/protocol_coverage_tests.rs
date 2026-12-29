@@ -1577,11 +1577,13 @@ fn smoke_cov_ipv6_ext_header_chain_rejects_malformed() -> TestResult {
     {
         return TestResult::Fail("truncated extension header accepted");
     }
-    // Unknown next header / No Next Header (59).
-    if skip_extension_headers(59, &chain).is_some()
-        || skip_extension_headers(0xFD, &chain).is_some()
-    {
-        return TestResult::Fail("unknown next-header value accepted as L4");
+    // Another protocol and No Next Header (59) end the chain, as what they are.
+    for protocol in [59, 0xFD] {
+        chain[8] = protocol;
+        match skip_extension_headers(NEXT_HEADER_HBH, &chain) {
+            Some(l4) if l4.proto == protocol && l4.offset == 24 => {}
+            _ => return TestResult::Fail("a protocol without a handler does not end the chain"),
+        }
     }
     TestResult::Pass
 }

@@ -5452,7 +5452,9 @@ The port in the local name of a raw socket is its protocol (`inet_create`).
 Those of other protocols than ICMPv6 send their payload in an IPv6 packet of the protocol,
 without a checksum of the kernel's, and get what comes in for it from other hosts
 (`narf_net::ipv6::raw`) and from this one, each matching socket its copy
-(`inet6_raw::deliver`).
+(`inet6_raw::deliver`). A socket filter of a raw socket sees each packet, ICMPv6 too,
+from its transport header on before it is queued, and says how much of it is kept
+(`Icmp6Rx::kept_by`).
 Native IPv6 raw sockets retain 128-bit local and peer addresses, link-local /
 scope-id routing, and Linux RFC 3542 input filtering via `setsockopt`/`getsockopt`
 with `IPPROTO_ICMPV6` level and `ICMP6_FILTER` (256-bit type mask where bit 0
