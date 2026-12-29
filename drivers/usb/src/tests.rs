@@ -10018,7 +10018,7 @@ struct FixtureControl {
 impl FixtureControl {
     /// Encode `value` at this control's wire length (1 byte, LE i16,
     /// or LE u32 — the same codec the production
-    /// `decode_control_value` / `encode_control_value` use).
+    /// `ControlId::field` has).
     fn encode(&self, value: i32) -> Vec<u8> {
         match self.len {
             1 => alloc::vec![value.clamp(0, u8::MAX as i32) as u8],
@@ -11793,17 +11793,18 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
         return TestResult::Fail("node must advertise exactly the descriptor controls + ranges");
     }
     // The bind-time query must have asked the device for every
-    // advertised control's length and value — 7 queries per integer
-    // control (GET_LEN + GET_MIN + GET_MAX + GET_RES + GET_DEF +
-    // GET_CUR + GET_INFO) and 4 for the boolean focus-auto (GET_LEN +
-    // GET_DEF + GET_CUR + GET_INFO: UVC defines no range for it).
+    // advertised control's value: 6 queries per integer control (GET_MIN +
+    // GET_MAX + GET_RES + GET_DEF + GET_CUR + GET_INFO), 3 for the boolean
+    // focus-auto (GET_DEF + GET_CUR + GET_INFO: UVC defines no range for it)
+    // and one each for the white balance components and for pan and tilt,
+    // which the camera doesn't answer, though each has two values.
     let log = transport.log();
     let get_ctls = log
         .iter()
         .filter(|x| matches!(x, FixtureXfer::GetControl { unit, .. } if *unit != 0))
         .count();
-    if get_ctls != 8 * 7 + 4 {
-        return TestResult::Fail("bind must query 7 requests per integer control, 4 per boolean");
+    if get_ctls != 8 * 6 + 3 + 2 {
+        return TestResult::Fail("bind must ask each control once for each part of its state");
     }
     // Drive the real dispatch.
     let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(

@@ -1217,6 +1217,7 @@ pub async fn query_uvc_controls<T: UvcTransport>(
     transport: &T,
     slot_id: u8,
     vc_iface: u8,
+    uvc_version: u16,
     vc_cs_blob: &[u8],
 ) -> (Vec<BoundUvcControl>, u8, u8) {
     let (ct, pu) = parse_vc_control_units(vc_cs_blob);
@@ -1227,8 +1228,15 @@ pub async fn query_uvc_controls<T: UvcTransport>(
         slot_id,
         interface: vc_iface,
     };
-    let bound =
-        crate::uvc_ctrl::query_controls(&pipe, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+    let bound = crate::uvc_ctrl::query_controls(
+        &pipe,
+        uvc_version,
+        pu_unit_id,
+        pu_bitmap,
+        ct_unit_id,
+        ct_bitmap,
+    )
+    .await;
     (bound, pu_unit_id, ct_unit_id)
 }
 
@@ -1238,7 +1246,6 @@ fn bound_control_for(
     node: usize,
     id: u32,
 ) -> Result<(narf_drivers_video::uvc::ControlId, u8, u8, u8, u8, u8), i64> {
-    let control_id = narf_drivers_video::uvc::ControlId::from_v4l2_id(id).ok_or(ERRNO_ENODEV)?;
     let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
     let devices = UVC_DEVICES.lock();
     let device = devices
@@ -1248,10 +1255,10 @@ fn bound_control_for(
     let entry = device
         .controls
         .iter()
-        .find(|c| c.id == control_id)
+        .find(|c| c.state.id == id)
         .ok_or(ERRNO_ENODEV)?;
     Ok((
-        control_id,
+        entry.id,
         entry.len,
         device.slot_id,
         device.vc_iface,
@@ -1384,7 +1391,9 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
     // and first Processing Unit are retained — multi-PU/multi-CT
     // topologies are a known remainder, not modelled here.
     let (bound_controls, pu_unit_id, ct_unit_id) = match &probe {
-        Some(p) => query_uvc_controls(transport, slot_id, vc_iface, &p.vc_cs_blob).await,
+        Some(p) => {
+            query_uvc_controls(transport, slot_id, vc_iface, uvc_version, &p.vc_cs_blob).await
+        }
         None => (Vec::new(), 0, 0),
     };
     let vs = StreamingInterface {

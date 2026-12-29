@@ -618,7 +618,7 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
             .collect();
         let expect: Vec<(u32, u32, i32, i32, i32, u64)> = alloc::vec![
             (BRIGHTNESS, 1, -10, 10, 3, 0),
-            (POWER_LINE, 3, 0, 3, 2, 0b111),
+            (POWER_LINE, 3, 0, 2, 2, 0b111),
             // Auto (bit D1) is item 0, manual (D0) item 1.
             (AE_MODE, 3, 0, 3, 0, 0b11),
         ];

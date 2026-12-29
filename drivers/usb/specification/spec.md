@@ -1250,6 +1250,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   its buffer has, or an uncompressed one that is not as long as its picture. One `VIDIOC_DQBUF` at a time waits, which a signal
   or `VIDIOC_STREAMOFF` ends. `poll` reports `POLLERR` while nothing streams
   or no buffer was queued yet.
+- Every standard control that is one number in `uvc_ctrl_mappings` of Linux v7.4
+  is one of the node's, with its data type (`ControlId::field`). Several may be
+  fields of one UVC control (pan and tilt, the components of the white balance):
+  each request goes to the camera once for all of them, and a set leaves the
+  others. The items of the power line menu are those that the camera takes
+  (`uvc_ctrl_filter_plf_mapping`).
 - Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
   request for several is checked whole before the camera is asked for
   anything and reports `error_idx`, and a control that an automatic one has

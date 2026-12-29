@@ -298,9 +298,20 @@ async fn install_controls(
     ct_unit_id: u8,
     ct_bitmap: u32,
 ) {
+    let Ok(streaming) = streaming_of(node as usize) else {
+        return; // withdrawn
+    };
+    let uvc_version = streaming.uvc_version;
     let pipe = RelayPipe::new(node);
-    let bound =
-        crate::uvc_ctrl::query_controls(&pipe, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+    let bound = crate::uvc_ctrl::query_controls(
+        &pipe,
+        uvc_version,
+        pu_unit_id,
+        pu_bitmap,
+        ct_unit_id,
+        ct_bitmap,
+    )
+    .await;
     {
         let mut ports = PORTS.lock();
         let Some(port) = ports.iter_mut().find(|p| p.node == node) else {
@@ -636,16 +647,15 @@ impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
 
 /// The bound control `id` on `node`: `(control, len, pu_unit, ct_unit)`.
 fn bound_control(node: usize, id: u32) -> Result<(ControlId, u8, u8, u8), i64> {
-    let control = ControlId::from_v4l2_id(id).ok_or(i64::from(-ENODEV))?;
     let ports = PORTS.lock();
     let port = ports
         .iter()
         .find(|p| p.node as usize == node)
         .ok_or(i64::from(-ENODEV))?;
-    let &(_, len) = port
+    let &(control, len) = port
         .controls
         .iter()
-        .find(|(c, _)| *c == control)
+        .find(|(control, _)| control.v4l2_id() == id)
         .ok_or(i64::from(-ENODEV))?;
     Ok((control, len, port.pu_unit_id, port.ct_unit_id))
 }

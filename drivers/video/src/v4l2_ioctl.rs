@@ -248,7 +248,7 @@ const V4L2_CTRL_FLAG_NEXT_COMPOUND: u32 = 0x4000_0000;
 pub const V4L2_CTRL_FLAG_READ_ONLY: u32 = 0x0004;
 /// Another control has it, so setting it does nothing.
 const V4L2_CTRL_FLAG_INACTIVE: u32 = 0x0010;
-const V4L2_CTRL_FLAG_WRITE_ONLY: u32 = 0x0040;
+pub const V4L2_CTRL_FLAG_WRITE_ONLY: u32 = 0x0040;
 /// `v4l2_queryctrl.flags`: the camera says itself what the limits are.
 pub const V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX: u32 = 0x1000;
 /// `v4l2_ext_controls.which`, where it is no class of controls.
@@ -2574,7 +2574,9 @@ fn master_of(id: u32) -> Option<(u32, i32)> {
     const MANUAL: i32 = 1;
     let (master, manual) = match ControlId::from_v4l2_id(id)? {
         ControlId::Hue => (ControlId::HueAuto, 0),
-        ControlId::WhiteBalanceTemperature => (ControlId::WhiteBalanceAuto, 0),
+        ControlId::WhiteBalanceTemperature | ControlId::BlueBalance | ControlId::RedBalance => {
+            (ControlId::WhiteBalanceAuto, 0)
+        }
         ControlId::ExposureTimeAbsolute => (ControlId::AeMode, MANUAL),
         ControlId::Focus => (ControlId::AutoFocus, 0),
         _ => return None,
