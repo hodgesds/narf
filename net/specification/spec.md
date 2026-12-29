@@ -5648,7 +5648,9 @@ References (public-only, all IETF documents):
   the sources that all of them together want to hear. A packet for a group that the
   device is not in, or from a source that nobody in it wants, goes no further
   (`ip_check_mc_rcu`); a message of IGMP itself is for all of the group. The groups
-  outlast the device's being down, and end with it or with a MTU below 68.
+  outlast the device's being down, and end with it or with a MTU below 68. An address
+  that comes over rtnetlink with `IFA_F_MCAUTOJOIN` is a group that the device joins
+  (`igmp::add_address`), and leaves with the address.
 - The Internet Group Management Protocol (RFC 1112, RFC 2236, RFC 3376) tells the link
   of them. In version 3 what is joined, left or filtered in another way is reported to
   224.0.0.22 as often as the robustness says, at random times within

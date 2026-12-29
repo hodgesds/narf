@@ -18,6 +18,8 @@ use narf_lib::sysctl::ipv4_net::{self as settings, NetKey};
 
 use crate::iface;
 use crate::igmp::{self, Mode, ALL_HOSTS};
+use crate::ipv6::addrs::IFA_F_MCAUTOJOIN;
+use crate::ipv6_addr_tests::{change, put};
 use crate::ipv6_mcast_tests::{answer, request};
 use crate::netlink_route::{self as rt, addr_groups as ag, mcaddr4};
 use crate::pkt::ip_checksum;
@@ -760,3 +762,33 @@ fn groups_are_listed_and_told_over_netlink() -> TestResult {
     })
 }
 kernel_test_in!("net/igmp", groups_are_listed_and_told_over_netlink);
+
+/// `ip_mc_autojoin_config`: with IFA_F_MCAUTOJOIN a device joins the group that it is given
+/// as an address, once, and leaves it with the address.
+fn an_address_may_be_a_group() -> TestResult {
+    const EINVAL: i32 = 22;
+    with_device("igmpt-auto", |name| {
+        let group = group(15);
+        let ifindex = iface::ifindex_of(name).ok_or("no device")?;
+        let request = |msg_type: u16, addr: Addr, flags: u32| {
+            let mut body = alloc::vec![rt::AF_INET, 32, 0, 0];
+            body.extend_from_slice(&ifindex.to_ne_bytes());
+            put(&mut body, rt::IFA_LOCAL, &addr);
+            put(&mut body, rt::IFA_ADDRESS, &addr);
+            put(&mut body, rt::IFA_FLAGS, &flags.to_ne_bytes());
+            change(0, msg_type, 0, &body)
+        };
+        let is_in = || igmp::is_member(0, name, &group, &ANY, false) == Some(true);
+        if request(rt::RTM_NEWADDR, source(1), IFA_F_MCAUTOJOIN) != EINVAL {
+            return Err("an address that is no group is joined");
+        }
+        if request(rt::RTM_NEWADDR, group, IFA_F_MCAUTOJOIN) != 0 || !is_in() {
+            return Err("the device has not joined the group that is its address");
+        }
+        if request(rt::RTM_DELADDR, group, 0) != 0 || is_in() {
+            return Err("the group outlasts the address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/igmp", an_address_may_be_a_group);

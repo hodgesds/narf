@@ -7,7 +7,8 @@
 //! RFC 3376).
 //!
 //! A device that is up is in 224.0.0.1 (`ip_mc_up`). The sockets join the other groups, with
-//! the sources that they want to hear there. What changes is reported, a few times over, and what routers ask for is
+//! the sources that they want to hear there, or an address of the device is one
+//! ([`autojoin`]). What changes is reported, a few times over, and what routers ask for is
 //! answered ([`report`], [`query`]) in the version that the oldest router on the link speaks:
 //! at a random time, as [`crate::ipv6::timer`] has it. What the members of a group want
 //! together is worked out as for IPv6 ([`crate::ipv6::mcast::filter`]).
@@ -39,10 +40,12 @@ use crate::raw_sock::ARPHRD_ETHER;
 use crate::tcb_map::TcbMap;
 use crate::udp_sock::ip_eth_mc_map;
 
+mod autojoin;
 mod message;
 mod query;
 mod report;
 
+pub(crate) use autojoin::{add_address, end_address};
 pub use mcast::Mode;
 pub(crate) use query::receive;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -656,6 +659,7 @@ pub(crate) fn down(net_ns_id: u64, name: &str) {
 /// `ip_mc_destroy_dev`: the device is gone, or has no IPv4 any more. Only of the end of
 /// 224.0.0.1 the listeners are told.
 fn remove_device(net_ns_id: u64, name: &str) {
+    autojoin::remove_device(net_ns_id, name);
     down(net_ns_id, name);
     let gone = DEVICES.of(net_ns_id).lock().remove(name);
     // Freed without the lock.
@@ -664,6 +668,7 @@ fn remove_device(net_ns_id: u64, name: &str) {
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     DEVICES.remove(net_ns_id);
+    autojoin::remove_namespace(net_ns_id);
 }
 
 /// `ip_mc_rejoin_groups`: the device sends through another one now, whose switches do not

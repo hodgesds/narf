@@ -3536,27 +3536,6 @@ fn apply_mutation(
                         *msg = Some("ipv4: Device not found");
                         return Err(ENODEV);
                     };
-                    if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
-                        let exists = crate::iface::namespace_loopback(net_ns_id)
-                            .is_some_and(|lo| lo.ipv4.contains(&(addr, prefix_len)));
-                        if let Err(errno) = validate_new_addr_flags(exists, hdr.flags) {
-                            *msg = Some("ipv4: Address already assigned");
-                            return Err(errno);
-                        }
-                        return crate::iface::change_namespace_loopback(
-                            net_ns_id,
-                            crate::iface::LoopbackChange::AddIpv4(addr, prefix_len),
-                        )
-                        .map(|_| ());
-                    }
-                    let admin = authority.for_iface(&iface_name)?;
-                    let exists = ipv4_addrs_of(admin.iface_name())
-                        .iter()
-                        .any(|(existing, prefix)| *existing == addr && *prefix == prefix_len);
-                    if let Err(errno) = validate_new_addr_flags(exists, hdr.flags) {
-                        *msg = Some("ipv4: Address already assigned");
-                        return Err(errno);
-                    }
                     // `inet_rtm_to_ifa`: `ifa_flags` from the header, replaced
                     // by the full 32-bit IFA_FLAGS attribute when present.
                     let ifa_flags = find_attr(request, 8, IFA_FLAGS)
@@ -3570,9 +3549,40 @@ fn apply_mutation(
                             .ok_or(EINVAL)?,
                         None => addr,
                     };
-                    return admin
-                        .add_ipv4_flags(addr, peer, prefix_len, ifa_flags)
-                        .map_err(admin_errno);
+                    if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
+                        let exists = crate::iface::namespace_loopback(net_ns_id)
+                            .is_some_and(|lo| lo.ipv4.contains(&(addr, prefix_len)));
+                        if let Err(errno) = validate_new_addr_flags(exists, hdr.flags) {
+                            *msg = Some("ipv4: Address already assigned");
+                            return Err(errno);
+                        }
+                        let new = crate::iface::LoopbackChange::AddIpv4(addr, prefix_len);
+                        let add =
+                            || crate::iface::change_namespace_loopback(net_ns_id, new).map(|_| ());
+                        if exists {
+                            return add();
+                        }
+                        let group = (&peer, ifa_flags);
+                        return crate::igmp::add_address(net_ns_id, "lo", group, msg, add);
+                    }
+                    let admin = authority.for_iface(&iface_name)?;
+                    let exists = ipv4_addrs_of(admin.iface_name())
+                        .iter()
+                        .any(|(existing, prefix)| *existing == addr && *prefix == prefix_len);
+                    if let Err(errno) = validate_new_addr_flags(exists, hdr.flags) {
+                        *msg = Some("ipv4: Address already assigned");
+                        return Err(errno);
+                    }
+                    let add = || {
+                        admin
+                            .add_ipv4_flags(addr, peer, prefix_len, ifa_flags)
+                            .map_err(admin_errno)
+                    };
+                    if exists {
+                        return add();
+                    }
+                    let (net_ns_id, group) = (authority.net_ns_id, (&peer, ifa_flags));
+                    return crate::igmp::add_address(net_ns_id, &iface_name, group, msg, add);
                 }
                 // `inet_rtm_deladdr`: find the device, then delete the first
                 // address every supplied selector matches.
@@ -3627,6 +3637,7 @@ fn apply_mutation(
                     return Err(EADDRNOTAVAIL);
                 };
                 let before = addr4::held(authority.net_ns_id, &iface_name, ifindex, &ifname);
+                let group = peer_of(&iface_name, addr, prefix);
                 match (own_loopback, admin) {
                     (Some(net_ns_id), _) => {
                         crate::iface::change_namespace_loopback(
@@ -3638,6 +3649,9 @@ fn apply_mutation(
                         admin.del_ipv4(addr, prefix).map_err(admin_errno)?;
                     }
                     (None, None) => return Err(ENODEV),
+                }
+                if crate::ip_local::is_multicast(group) {
+                    crate::igmp::end_address(authority.net_ns_id, &iface_name, &group);
                 }
                 let left = addr4::held(authority.net_ns_id, &iface_name, ifindex, &ifname);
                 events.extend(addr4::told(&before, &left, (addr, prefix)));
