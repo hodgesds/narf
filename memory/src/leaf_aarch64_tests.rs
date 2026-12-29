@@ -139,6 +139,19 @@ fn smoke_aarch64_user_pages_are_not_global() -> TestResult {
 }
 kernel_test_in!("memory/leaf", smoke_aarch64_user_pages_are_not_global);
 
+/// The CPU looks at as many bits of an ASID as address spaces get (`TCR_EL1.AS`), so no two of
+/// them share translations, and `TLBI ASIDE1IS` names the ones that it is to retire.
+fn smoke_aarch64_whole_asid_is_used() -> TestResult {
+    const TCR_AS: u64 = 1 << 36;
+    // SAFETY: TCR_EL1 can always be read at EL1.
+    let control = unsafe { narf_arch::aarch64::sysreg::read_tcr_el1() };
+    verdict(check(
+        narf_arch::aarch64::sysreg::asid_bits() == 8 || control & TCR_AS != 0,
+        "the CPU takes 8 bits of a 16-bit ASID",
+    ))
+}
+kernel_test_in!("memory/leaf", smoke_aarch64_whole_asid_is_used);
+
 /// The fault of the first use sets the access flag of the page, and gives nothing else. A
 /// store is let through only where the mapping allows it and has the page alone.
 fn smoke_aarch64_access_flag_fault_is_served_in_place() -> TestResult {
