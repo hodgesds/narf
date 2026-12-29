@@ -655,6 +655,9 @@ pub enum MapError {
     AlreadyMapped,
     EncounteredBlock,
     NoFrame,
+    /// The memory cgroup of the task has no room for a page table: its `memory.max`. Only
+    /// [`map_4kb_demand`] says so. The ticket is that of the reclaim to wait for.
+    TableRefused(crate::reclaim::ReclaimTicket),
     /// No valid leaf covers the target virtual address. Raised by
     /// [`protect_4kb`], which rewrites an existing leaf rather than
     /// installing one.
@@ -684,7 +687,8 @@ pub unsafe fn new_user_ttbr0() -> Result<PhysAddr, PageTableAllocError> {
             core::mem::size_of::<PageTable>(),
         );
     }
-    crate::kmem::charge_table(phys);
+    // Never refused, and the caller makes up for it.
+    let _ = crate::kmem::charge_table(phys, false);
     Ok(phys)
 }
 
@@ -895,6 +899,20 @@ unsafe fn ensure_next_table(
     entry: &mut PageTableEntry,
     virt: VirtAddr,
 ) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe { next_table(entry, virt, false) }
+}
+
+/// [`ensure_next_table`]. With `refusable` a new table of a program that takes a memory
+/// cgroup past its `memory.max` is [`MapError::TableRefused`].
+///
+/// # Safety
+/// As [`ensure_next_table`].
+unsafe fn next_table(
+    entry: &mut PageTableEntry,
+    virt: VirtAddr,
+    refusable: bool,
+) -> Result<PhysAddr, MapError> {
     if entry.is_valid() {
         // Must be a TABLE (bit 1 = 1) — BLOCK entries stop the walk.
         if (entry.0 & 0b11) != 0b11 {
@@ -904,6 +922,12 @@ unsafe fn ensure_next_table(
     }
     let frame = crate::frame::alloc_frame().map_err(|_| MapError::NoFrame)?;
     let next = frame.start_address();
+    if virt.as_u64() >> 48 == 0 {
+        if let Err(ticket) = crate::kmem::charge_table(next, refusable) {
+            crate::frame::free_frame(frame);
+            return Err(MapError::TableRefused(ticket));
+        }
+    }
     // Zero the new table.
     // SAFETY: identity-mapped frame.
     unsafe {
@@ -912,9 +936,6 @@ unsafe fn ensure_next_table(
             0,
             core::mem::size_of::<PageTable>(),
         );
-    }
-    if virt.as_u64() >> 48 == 0 {
-        crate::kmem::charge_table(next);
     }
     // Table descriptor: low bits 0b11 = valid + table.
     *entry = PageTableEntry(next.raw() | 0b11);
@@ -1130,7 +1151,23 @@ pub unsafe fn map_4kb(
 ) -> Result<(), MapError> {
     let _guard = pt_lock_for(root).lock();
     // SAFETY: the public contract is forwarded while the root lock is held.
-    unsafe { map_4kb_locked(root, virt, phys, flags, true) }
+    unsafe { map_4kb_locked(root, virt, phys, flags, true, false) }
+}
+
+/// [`map_4kb`] for a page fault, which is tried again: if a page table that it needs takes
+/// a memory cgroup past its `memory.max`, it is [`MapError::TableRefused`].
+///
+/// # Safety
+/// As [`map_4kb`].
+pub(crate) unsafe fn map_4kb_demand(
+    root: PhysAddr,
+    virt: VirtAddr,
+    phys: PhysAddr,
+    flags: PtFlags,
+) -> Result<(), MapError> {
+    let _guard = pt_lock_for(root).lock();
+    // SAFETY: the public contract is forwarded while the root lock is held.
+    unsafe { map_4kb_locked(root, virt, phys, flags, true, true) }
 }
 
 /// Install one leaf with this root's mutation lock already held.
@@ -1143,6 +1180,7 @@ unsafe fn map_4kb_locked(
     phys: PhysAddr,
     flags: PtFlags,
     publish: bool,
+    refusable: bool,
 ) -> Result<(), MapError> {
     if !is_canonical(virt) {
         return Err(MapError::NonCanonical);
@@ -1162,21 +1200,21 @@ unsafe fn map_4kb_locked(
     // table just dereferenced; `ensure_next_table` only allocates an
     // identity-mapped frame and writes a table descriptor through it.
     // SAFETY: Valid memory or trusted environment
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt)? };
+    let l1_phys = unsafe { next_table(&mut l0.entries[idx.l0], virt, refusable)? };
 
     // SAFETY: `l1_phys` is the L1 table phys addr `ensure_next_table`
     // just returned — an identity-mapped, page-aligned `PageTable`.
     // SAFETY: Valid memory or trusted environment
     let l1 = unsafe { &mut *(l1_phys.kernel_mut_ptr::<PageTable>()) };
     // SAFETY: as above; borrows a live entry of the L1 table.
-    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1], virt)? };
+    let l2_phys = unsafe { next_table(&mut l1.entries[idx.l1], virt, refusable)? };
 
     // SAFETY: `l2_phys` is the identity-mapped L2 table phys addr
     // returned by `ensure_next_table`.
     // SAFETY: Valid memory or trusted environment
     let l2 = unsafe { &mut *(l2_phys.kernel_mut_ptr::<PageTable>()) };
     // SAFETY: as above; borrows a live entry of the L2 table.
-    let l3_phys = unsafe { ensure_next_table(&mut l2.entries[idx.l2], virt)? };
+    let l3_phys = unsafe { next_table(&mut l2.entries[idx.l2], virt, refusable)? };
 
     // SAFETY: `l3_phys` is the identity-mapped L3 table phys addr
     // returned by `ensure_next_table`.
@@ -1619,21 +1657,6 @@ pub(crate) fn forget_accessed(virt: VirtAddr) {
 pub(crate) fn forget_absent(virt: VirtAddr) {
     // SAFETY: an invalidation drops cached translations and nothing else.
     unsafe { tlb_invalidate_va_all_asids_inner_shareable(virt) };
-}
-
-/// [`map_4kb`] for the fault on a page of a program, by the name x86_64 has for it, where
-/// it leaves something out.
-///
-/// # Safety
-/// As [`map_4kb`].
-pub(crate) unsafe fn map_4kb_demand(
-    root: PhysAddr,
-    virt: VirtAddr,
-    phys: PhysAddr,
-    flags: PtFlags,
-) -> Result<(), MapError> {
-    // SAFETY: forwarded.
-    unsafe { map_4kb(root, virt, phys, flags) }
 }
 
 /// `__ptep_set_access_flags`: the page at `virt` is used. Its leaf gets the access flag, and if

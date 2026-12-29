@@ -156,14 +156,20 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    let bytes = size_of::<ShmSegment>() as u64;
+    let unreclaimable = narf_memory::kmem::KernelItem::SlabUnreclaimable;
+    let Some(memory) = narf_memory::KernelCharge::waiting(unreclaimable, bytes) else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
+    let memory = alloc::sync::Arc::new(memory);
     // `newseg`: the pages count in `vm_committed_as` from now on. With SHM_NORESERVE
     // they do when the segment gets them, which is now too, so it is not asked for
     // all of them at once: "Do not allow no accounting for OVERCOMMIT_NEVER".
     let pages = size.div_ceil(4096);
     let mut commit = narf_memory::commit::Committed::new();
     if flg & SHM_NORESERVE != 0
-        && narf_memory::reclaim::overcommit_mode()
-            != narf_memory::reclaim::OvercommitMode::Never
+        && narf_memory::reclaim::overcommit_mode() != narf_memory::reclaim::OvercommitMode::Never
     {
         commit.settle(pages);
     } else {
@@ -209,6 +215,7 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
             cgid: cred.gid,
             mode: (flg as u32) & 0o777,
             cpid,
+            creator: Some(creator),
             lpid: 0,
             atime: 0,
             dtime: 0,
@@ -217,7 +224,14 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
             locked: false,
             removed: false,
             _commit: commit,
+            _memory: memory,
         },
     );
+    SHM_CREATED
+        .lock()
+        .entry(creator)
+        .or_default()
+        .insert((ipc_ns, shmid));
+    drop(g);
     ctx.set_return(SyscallReturn::ok(shmid));
 }

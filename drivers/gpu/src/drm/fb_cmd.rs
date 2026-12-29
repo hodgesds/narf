@@ -215,30 +215,70 @@ pub const DAMAGE_RECT_BYTES: usize = 16;
 
 /// A plane's frame damage for one commit (`drm_plane_state.fb_damage_clips`),
 /// in framebuffer coordinates.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub enum Damage {
     /// No FB_DAMAGE_CLIPS blob: `drm_atomic_helper_damage_iter_init`'s full
     /// update (the whole plane source is damaged).
     #[default]
     Full,
-    /// The blob's clips, unclamped. An empty list damages nothing.
+    /// Clips, unclamped. An empty list damages nothing.
     Clips(alloc::vec::Vec<Rect>),
+    /// The same as the bytes of an FB_DAMAGE_CLIPS blob, which a program makes as
+    /// long as it likes: the reference of `drm_plane_state.fb_damage_clips`.
+    Blob(narf_lib::tcb_arena::TcbArc<narf_lib::tcb_arena::TcbVec<u8>>),
 }
+
+/// The `struct drm_mode_rect`s in `bytes`.
+fn rects(bytes: &[u8]) -> impl Iterator<Item = Rect> + '_ {
+    let w = |c: &[u8], at: usize| i32::from_le_bytes(c[at..at + 4].try_into().unwrap());
+    bytes
+        .chunks_exact(DAMAGE_RECT_BYTES)
+        .map(move |c| Rect::new(w(c, 0), w(c, 4), w(c, 8), w(c, 12)))
+}
+
+/// The same clips in the same order, however they are kept.
+impl PartialEq for Damage {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Full, Self::Full) => true,
+            (Self::Full, _) | (_, Self::Full) => false,
+            _ => self.clips().eq(other.clips()),
+        }
+    }
+}
+impl Eq for Damage {}
+
 impl Damage {
+    /// The clips of an update that is not a full one.
+    fn clips(&self) -> impl Iterator<Item = Rect> + '_ {
+        let (list, blob): (&[Rect], &[u8]) = match self {
+            Self::Full => (&[], &[]),
+            Self::Clips(clips) => (clips.as_slice(), &[]),
+            Self::Blob(blob) => (&[], blob.as_slice()),
+        };
+        list.iter().copied().chain(rects(blob))
+    }
+
     /// An FB_DAMAGE_CLIPS blob: `drm_property_replace_blob_from_id` with
     /// `expected_elem_size = sizeof(struct drm_mode_rect)` refuses (`-EINVAL`)
-    /// a length that is not a whole number of rectangles.
+    /// a length that is not a whole number of rectangles. Allocates nothing, for
+    /// the card's lock is held.
+    pub fn from_shared(
+        blob: narf_lib::tcb_arena::TcbArc<narf_lib::tcb_arena::TcbVec<u8>>,
+    ) -> Result<Self, ()> {
+        if blob.len() % DAMAGE_RECT_BYTES != 0 {
+            return Err(());
+        }
+        Ok(Self::Blob(blob))
+    }
+
+    /// [`Self::from_shared`] of a copy of `bytes`, as a list.
+    #[cfg(any(test, feature = "kernel-test"))]
     pub fn from_blob(bytes: &[u8]) -> Result<Self, ()> {
         if bytes.len() % DAMAGE_RECT_BYTES != 0 {
             return Err(());
         }
-        let w = |c: &[u8], at: usize| i32::from_le_bytes(c[at..at + 4].try_into().unwrap());
-        Ok(Self::Clips(
-            bytes
-                .chunks_exact(DAMAGE_RECT_BYTES)
-                .map(|c| Rect::new(w(c, 0), w(c, 4), w(c, 8), w(c, 12)))
-                .collect(),
-        ))
+        Ok(Self::Clips(rects(bytes).collect()))
     }
     /// `drm_atomic_helper_damage_merged` for a visible plane with framebuffer
     /// source `src` (integer; the 16.16 rounding is the identity) whose old
@@ -246,14 +286,12 @@ impl Damage {
     /// the source, clamped to it, or the whole source when there is no blob
     /// or the source moved. `None` when nothing is damaged.
     pub fn merged(&self, old_src: &Rect, src: &Rect) -> Option<Rect> {
-        let clips = match self {
-            Self::Clips(clips) if old_src == src => clips,
-            _ => return Some(*src),
-        };
+        if old_src != src || matches!(self, Self::Full) {
+            return Some(*src);
+        }
         let mut rect = Rect::new(i32::MAX, i32::MAX, 0, 0);
         let mut valid = false;
-        for clip in clips {
-            let mut clip = *clip;
+        for mut clip in self.clips() {
             if !clip.intersect(src) {
                 continue;
             }

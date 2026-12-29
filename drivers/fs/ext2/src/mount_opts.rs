@@ -95,6 +95,9 @@ pub struct PolicyOptions {
     /// block layer's inline encryption. Set only, never cleared, as
     /// Linux's `ctx_set_flags` leaves it.
     pub inlinecrypt: bool,
+    /// The mount names the type `ext2`, which Linux's `fs/ext2` serves. No
+    /// option says this: the constructor for the type does.
+    pub ext2_type: bool,
 }
 
 /// Extract the policies from an option string [`validate_remount`] has

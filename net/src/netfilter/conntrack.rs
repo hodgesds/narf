@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::conntrack::{self as sysctl, timeout_ns, Tunables};
+use narf_lib::tcb_map::TcbChunks;
 
 use super::filter::Filter;
 use super::namespace::NetfilterNamespace;
@@ -806,7 +807,7 @@ impl<A: Address> Conntrack<A> {
     /// the number of entries removed.
     pub fn reap_expired(&self, now_ns: u64) -> usize {
         let mut flows = self.flows.lock();
-        let stale: alloc::vec::Vec<u64> = flows
+        let stale: TcbChunks<u64> = flows
             .by_id
             .iter()
             .filter(|(_, e)| e.lock().expires_at_ns <= now_ns)

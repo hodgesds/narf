@@ -90,6 +90,7 @@ use narf_filesystem::{FileOps, FsError, MmapBacking, MmapLifetime};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
 use super::{
@@ -107,8 +108,8 @@ const PAGE_SHIFT: u32 = 12;
 const FREE_MASKED_PAGES: usize = 256;
 /// The frames of larger rings that lost their last reference where interrupts
 /// are masked, for [`RING_FREE_WORK`].
-static RINGS_TO_FREE: IrqSafeSpinLock<Vec<Vec<narf_memory::PhysFrame>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static RINGS_TO_FREE: IrqSafeSpinLock<TcbChunks<Vec<narf_memory::PhysFrame>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 static RING_FREE_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(ring_free_work));
 
 /// `rb_free`, for the frames of a ring nothing refers to. The last reference
@@ -1022,13 +1023,15 @@ impl PerfRing {
     /// `ring_buffer_wakeup`: `wake_up_all` on every event attached to this
     /// ring, which then poll `rb->poll`.
     pub(super) fn wake_waiters(&self) {
-        let waiters: Vec<Arc<Readiness>> = self
-            .waiters
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for cell in waiters {
+        // From the last on, so that one that leaves meanwhile, whose place those
+        // behind it take, hides none.
+        let mut at = self.waiters.lock().len();
+        while let Some(next) = at.checked_sub(1) {
+            at = next;
+            let cell = self.waiters.lock().get(at).and_then(Weak::upgrade);
+            let Some(cell) = cell else {
+                continue;
+            };
             let poll = self.poll.load(Ordering::Acquire);
             cell.set(poll, 0);
             cell.notify(

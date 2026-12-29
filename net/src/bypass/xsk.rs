@@ -24,7 +24,7 @@ use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::xdp::{UmemSlot, XdpSocket};
 
@@ -41,7 +41,7 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// The id an XSK map slot stores for `xs` (`rcu_assign_pointer(*map_entry,
 /// xs)`): the same socket always has the same id.
 pub fn xsk_map_id(xs: &Arc<XdpSocket>) -> u32 {
-    let mut g = XSKS.lock();
+    let mut g = lock_with_spare(|| XSKS.lock(), 1);
     g.retain(|(_, w)| w.strong_count() != 0);
     if let Some((id, _)) = g
         .iter()

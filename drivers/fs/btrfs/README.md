@@ -189,8 +189,9 @@ than mis-read:
   `btrfs_check_features`, a compat_ro flag the writer does not maintain (for
   example verity) allows a read-only mount and refuses a read-write one.
 - A symlink target larger than Linux's inline item bound (Btrfs has no regular-
-  extent symlink representation); a `rename`/`link` across subvolumes/volumes,
-  or a `rename` that overwrites a non-empty-directory target.
+  extent symlink representation); a `link` across
+  subvolumes/volumes, a `rename` across them of anything but a subvolume, or a
+  `rename` over a subvolume or a directory that is not empty.
 - A sectorsize outside 4–64 KiB, or a nodesize that is not a power-of-two in
   `[sectorsize, 64 KiB]`.
 

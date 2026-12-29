@@ -371,7 +371,8 @@ pub unsafe fn new_user_pml4_on(node: usize) -> Result<PhysAddr, PageTableAllocEr
         return Err(PageTableAllocError::NoFrame);
     }
     crate::frame::__pagetable_register(phys.raw());
-    crate::kmem::charge_table(phys);
+    // Never refused, and the caller makes up for it.
+    let _ = crate::kmem::charge_table(phys, false);
 
     // Build the new PML4 from scratch rather than copying the full
     // parent PML4 and only patching PML4[1]. The full-copy approach
@@ -461,7 +462,7 @@ pub unsafe fn new_user_pml4_on(node: usize) -> Result<PhysAddr, PageTableAllocEr
             );
         }
         crate::frame::__pagetable_register(user_pdpt_phys.raw());
-        crate::kmem::charge_table(user_pdpt_phys);
+        let _ = crate::kmem::charge_table(user_pdpt_phys, false);
         // Only PDPT[0] remains private/empty. Entries 1..512 are all
         // overwritten from the fixed-width kernel snapshot below, so a
         // whole-page zero first is redundant on every fork.
@@ -1193,6 +1194,9 @@ pub enum MapError {
     UnalignedPhys,
     /// Frame allocator couldn't provide a new intermediate page table.
     FrameExhausted,
+    /// The memory cgroup of the task has no room for one: its `memory.max`. Only
+    /// [`map_4kb_demand`] says so. The ticket is that of the reclaim to wait for.
+    TableRefused(crate::reclaim::ReclaimTicket),
     /// A higher-level entry on the walk is marked HUGE_PAGE — the caller
     /// asked to overlay a 4 KiB mapping on top of a 1 GiB or 2 MiB
     /// page. Callers must explicitly demote before remapping; Stage-2
@@ -1518,7 +1522,7 @@ pub unsafe fn map_4kb(
     let _pt_guard = pt_lock_for(pml4_phys).lock();
 
     // SAFETY: validation and lock acquisition are immediately above.
-    unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, true) }
+    unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, Leaf::Remapped) }
 }
 
 /// Install a leaf while resolving a user-mode not-present page fault.
@@ -1553,7 +1557,18 @@ pub(crate) unsafe fn map_4kb_demand(
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     // SAFETY: validation and the root mutation guard are immediately above;
     // the caller supplies the additional demand-fault/repair contract.
-    unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, false) }
+    unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, Leaf::Faulted) }
+}
+
+/// What a leaf is installed for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaf {
+    /// Any mapping: this CPU may have a translation of the address.
+    Remapped,
+    /// As above, but the caller invalidates the whole range.
+    InRange,
+    /// A page fault, which is tried again if there is no room for a page table.
+    Faulted,
 }
 
 /// Install one validated leaf with the per-root page-table lock held.
@@ -1562,8 +1577,9 @@ unsafe fn map_4kb_locked(
     virt: VirtAddr,
     phys: PhysAddr,
     flags: PtFlags,
-    invalidate_local: bool,
+    leaf: Leaf,
 ) -> Result<(), MapError> {
+    let refusable = leaf == Leaf::Faulted;
     let idx = WalkIndices::from_virt(virt);
     // Intermediate tables need `USER` whenever the leaf does — the
     // CPU AND's the USER bits across every level of the walk, so a
@@ -1578,7 +1594,7 @@ unsafe fn map_4kb_locked(
     // SAFETY: caller guarantees pml4_phys is identity-reachable.
     let pml4 = unsafe { &mut *pml4_phys.kernel_mut_ptr::<PageTable>() };
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let pdpt_phys = unsafe { ensure_next_table(&mut pml4.entries[idx.pml4], base_flags)? };
+    let pdpt_phys = unsafe { next_table(&mut pml4.entries[idx.pml4], base_flags, refusable)? };
 
     // SAFETY: pdpt_phys came either from an existing mapping we
     // validated, or from a freshly-allocated frame (identity-mapped).
@@ -1588,7 +1604,7 @@ unsafe fn map_4kb_locked(
         return Err(MapError::EncounteredHugePage);
     }
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let pd_phys = unsafe { ensure_next_table(&mut pdpt.entries[idx.pdpt], base_flags)? };
+    let pd_phys = unsafe { next_table(&mut pdpt.entries[idx.pdpt], base_flags, refusable)? };
 
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let pd = unsafe { &mut *pd_phys.kernel_mut_ptr::<PageTable>() };
@@ -1596,7 +1612,7 @@ unsafe fn map_4kb_locked(
         return Err(MapError::EncounteredHugePage);
     }
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let pt_phys = unsafe { ensure_next_table(&mut pd.entries[idx.pd], base_flags)? };
+    let pt_phys = unsafe { next_table(&mut pd.entries[idx.pd], base_flags, refusable)? };
 
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let pt = unsafe { &mut *pt_phys.kernel_mut_ptr::<PageTable>() };
@@ -1624,7 +1640,7 @@ unsafe fn map_4kb_locked(
     // Local INVLPG is sufficient for a fresh mapping — peer CPUs have
     // no entry to invalidate. Remap/unmap call sites broadcast via
     // `invlpg_global`.
-    if invalidate_local {
+    if leaf == Leaf::Remapped {
         // SAFETY: INVLPG is always safe.
         unsafe {
             invlpg(virt);
@@ -1898,7 +1914,9 @@ pub unsafe fn rewrite_4kb_scatter_range(
         let flags = flags_for(index, phys);
         if cached_pt.is_null() {
             // SAFETY: missing upper levels are created under the same guard.
-            if let Err(error) = unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, false) } {
+            if let Err(error) =
+                unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, Leaf::InRange) }
+            {
                 result = Err(error);
                 break;
             }
@@ -3282,6 +3300,20 @@ unsafe fn ensure_next_table(
     slot: &mut PageTableEntry,
     flags: PtFlags,
 ) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe { next_table(slot, flags, false) }
+}
+
+/// [`ensure_next_table`]. With `refusable` a new table of a program that takes a memory
+/// cgroup past its `memory.max` is [`MapError::TableRefused`].
+///
+/// # Safety
+/// As [`ensure_next_table`].
+unsafe fn next_table(
+    slot: &mut PageTableEntry,
+    flags: PtFlags,
+    refusable: bool,
+) -> Result<PhysAddr, MapError> {
     if slot.is_present() {
         if slot.flags().contains(PtFlags::HUGE_PAGE) {
             return Err(MapError::EncounteredHugePage);
@@ -3290,11 +3322,14 @@ unsafe fn ensure_next_table(
     }
     let frame = crate::alloc_frame().map_err(|_| MapError::FrameExhausted)?;
     let phys = frame.start_address();
-    crate::frame::__pagetable_register(phys.raw());
     // `GFP_PGTABLE_USER`, but not `GFP_PGTABLE_KERNEL`.
     if flags.contains(PtFlags::USER) {
-        crate::kmem::charge_table(phys);
+        if let Err(ticket) = crate::kmem::charge_table(phys, refusable) {
+            crate::frame::free_frame(frame);
+            return Err(MapError::TableRefused(ticket));
+        }
     }
+    crate::frame::__pagetable_register(phys.raw());
     // Caller promises identity-mapped reachability; the unsafe lives
     // inside PageTable::zero_at.
     PageTable::zero_at(phys.kernel_mut_ptr::<PageTable>());

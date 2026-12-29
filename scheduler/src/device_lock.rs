@@ -595,6 +595,7 @@ mod tests {
             let guard = LOCK.lock_until(narf_time::Deadline::after_ms(2_000));
             GOT.store(guard.map_or(u32::MAX, |value| *value), Ordering::Release);
         }
+        let _on = crate::tests::InterruptsOn::new();
         for user in [false, true] {
             HELD.store(0, Ordering::Release);
             WANTED.store(0, Ordering::Release);

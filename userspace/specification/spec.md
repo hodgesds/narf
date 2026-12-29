@@ -993,6 +993,16 @@ mutation, and a driver commit error is returned unchanged. External shared-frame
 retain/release consult the device alias registry first. Userspace does not
 depend on the GPU crate.
 
+A `MAP_SHARED` mapping of a file whose `FileOps::mmap_object` answers is a
+`FILE_DEMAND` mapping of that object: `mmap` asks for no page, the first access
+does (`mapped_file::demand_frame`), and `fault_around` then asks for the rest of
+the window that `mmap_fault_policy` names. `mapped_file::unmap_object`, which
+`sys_mmap` installs as the `mmap_relocation::unmap` hook before it publishes the
+mapping, finds the address spaces that map the object in the reverse map, and
+zaps at most 16 resident pages (`AddressSpace::next_resident`) per hold of each
+one's VMA transaction. The owner rows stay, so the next access asks the object
+again; its refusal is SIGBUS.
+
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
 `MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. With
 `MREMAP_FIXED` and one length for both it moves every mapping of the range
@@ -2149,7 +2159,11 @@ later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
 logical attachment. Fork duplicates each inherited attachment and its count,
 whereas `CLONE_VM` processes share one mm-level attachment; exec and final
 process exit close the old address space's attachments. Segment backing belongs
-to the IPC object rather than its creator process. `IPC_RMID` removes the public id and key immediately but
+to the IPC object rather than its creator process. A segment has a
+creator until that task exits (`shm_creator`): writing 1 to
+`shm_rmid_forced` destroys the unattached ones whose creator is gone
+(`shm_destroy_orphaned`), and while it is set a task's exit destroys those of
+its own that nobody has attached (`exit_shm`). `IPC_RMID` removes the public id and key immediately but
 defers backing destruction until the final attachment closes. Native
 `shmctl(2)` imports the complete `shmid64_ds` before an `IPC_SET` lookup,
 resolves and permission-checks `IPC_STAT` before copyout, and reports owner,
@@ -2551,7 +2565,10 @@ the filesystem, which decides under its own lock. An `O_CREAT` open without
 `renameat2(RENAME_NOREPLACE)` hands the flag to the filesystem's `rename_to`,
 whose refusal (`AlreadyExists`, or `Busy` from memfs, overlayfs and FUSE) is
 `EEXIST`; a filesystem without flags keeps the walk's check and a plain
-rename. `newfstatat(2)`
+rename. `RENAME_WHITEOUT` goes to `rename_whiteout`, with the owner that a file
+made in the old directory has, and is `EINVAL` where the filesystem has none.
+Making a whiteout, by a rename or by `mknod(2)` of the character device 0/0,
+takes no CAP_MKNOD, and in a Landlock domain `LANDLOCK_ACCESS_FS_MAKE_REG`. `newfstatat(2)`
 distinguishes `EFAULT`, `ENOENT`, `EBADF`,
 `ENOTDIR`, and invalid flag `EINVAL`.
 `execve(2)`/`execveat(2)` reject directory images (including the installed-root
@@ -4575,7 +4592,10 @@ after leaf invalidation. An operation only puts the owner rows it takes off
 aside while it holds its locks, and lets go of them (`remove_vma`: the file, a
 driver's buffer, a perf ring) after it released them and before it returns
 (`mapped_file::release_retired`). `munmap` and `mremap` make the room for them
-before they change memory (`ENOMEM`). An `exec` leaves the unmapping of the old
+before they change memory (`ENOMEM`). The rows of a bucket are in the order of
+their addresses and in blocks, since `vm.max_map_count` mappings may be files,
+and what looks at many of them takes the lock for one at a time or copies them
+into room made before (lib spec §3.1). An `exec` leaves the unmapping of the old
 image to a worker, unless it maps something that a driver takes back. This
 registry lives in userspace compatibility code so address-space regions do not
 gain a filesystem dependency.
@@ -5696,6 +5716,24 @@ the task and sample each counter atomically; the fields are not one transactiona
 snapshot. Counters saturate at `u64::MAX`. Failed and zero-byte calls still count
 as attempts; a parked call reissued by the kernel adds only transferred bytes.
 Exec retains the task's counters, and the last task reference releases them.
+
+### 3.6.1 Memory that a task has the kernel make
+
+What Linux allocates with `SLAB_ACCOUNT` or `GFP_KERNEL_ACCOUNT` is charged here to
+the memory cgroup of the task that has it made (`narf_memory::KernelCharge`), until
+the last user is gone: tasks, credentials, mappings, open files and descriptor
+tables, namespaces, contexts of `fsopen`, pipes and their buffer arrays, queued
+signals, POSIX timers, semaphore sets and undo lists, message queues and messages,
+shared memory segments, and the marks of inotify and fanotify. An event that waits
+in a group of inotify or fanotify is charged to the cgroup of the group. When it
+has no room the queue overflows, except with `FAN_UNLIMITED_QUEUE`, whose events
+are charged past the limit.
+
+Room is made before a lock is taken: `kmem::charge_first` keeps it ready on the
+CPU, and the object is charged as it is made. Without room the call is `ENOMEM`,
+before anything has changed. A task that changes its CPU in between is charged
+past the limit instead. Keys, eventfd, timerfd, signalfd and epoll instances are
+charged to nobody by Linux; an epoll watch is charged.
 
 ### 3.7 IA-32 compat ABI (x86_64)
 

@@ -273,7 +273,12 @@ pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
 /// The word of a frame of a graphics buffer, which is shared memory and charged to
 /// nobody.
 pub(crate) const fn graphics_word() -> u32 {
-    frame_word(0, PageKind::Shmem) | GRAPHICS
+    of_graphics(frame_word(0, PageKind::Shmem))
+}
+
+/// `word` for a frame of a graphics buffer.
+pub(crate) const fn of_graphics(word: u32) -> u32 {
+    word | GRAPHICS
 }
 
 /// What the frame of a program at `phys` holds. `None` for one of the kernel.

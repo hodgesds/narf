@@ -30,7 +30,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare_in, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
 use crate::iface::walk::{changed, Counted};
 use crate::ipv4::Ipv4Addr;
@@ -115,6 +115,18 @@ fn prefix_source(addrs: &[Binding], prefix: IfaceAddr) -> Option<Ipv4Addr> {
 static IFACE_ADDRS: IrqSafeSpinLock<TcbMap<String, TcbVec<Binding>>> =
     IrqSafeSpinLock::new(TcbMap::new());
 
+/// [`IFACE_ADDRS`] with room for one address more on `iface_name`: a program may
+/// give a device as many as it likes.
+fn addrs_with_spare(
+    iface_name: &str,
+) -> IrqSafeSpinLockGuard<'static, TcbMap<String, TcbVec<Binding>>> {
+    lock_with_spare_in(
+        || IFACE_ADDRS.lock(),
+        |table| table.get_or_insert_default(String::from(iface_name)),
+        1,
+    )
+}
+
 /// Memory for one address more, asked for by the current task (`ENOBUFS`).
 pub(crate) fn addr_memory() -> Result<ObjMemory, i32> {
     ObjMemory::take(Binding::MEMORY, narf_lib::errno::ENOBUFS as i32)
@@ -154,7 +166,7 @@ pub(crate) fn iface_add_peer(
     let dev = crate::iface::lookup(iface_name);
     let ns = dev.as_ref().map_or(0, |dev| dev.net_ns_id);
     let address = IfaceAddr { addr, prefix_len };
-    let mut g = IFACE_ADDRS.lock();
+    let mut g = addrs_with_spare(iface_name);
     changed(ns, Counted::Ipv4);
     let addrs = g.entry(String::from(iface_name)).or_default();
     let at = addrs.iter().position(|b| b.address == address);
@@ -209,7 +221,7 @@ pub(crate) fn replace_primary(
     address: IfaceAddr,
     memory: ObjMemory,
 ) {
-    let mut g = IFACE_ADDRS.lock();
+    let mut g = addrs_with_spare(name);
     changed(ns, Counted::Ipv4);
     let addrs = g.entry(String::from(name)).or_default();
     let old = addrs.iter().find(|b| b.address.addr == current);
@@ -282,19 +294,27 @@ pub(crate) fn held_by<'a>(names: impl Iterator<Item = &'a str>) -> usize {
 
 /// Return a snapshot of all IPv4 addresses on the named interface.
 pub fn iface_addrs(iface_name: &str) -> Vec<IfaceAddr> {
-    let g = IFACE_ADDRS.lock();
-    g.get(iface_name)
-        .map(|addrs| addrs.iter().map(|b| b.address).collect())
-        .unwrap_or_default()
+    narf_lib::sync::snapshot_pre_reserved(
+        || IFACE_ADDRS.lock(),
+        |table| table.get(iface_name).map_or(0, |addrs| addrs.len()),
+        |table, listed| {
+            let addrs = table.get(iface_name).into_iter().flatten();
+            listed.extend(addrs.map(|b| b.address));
+        },
+    )
 }
 
 /// The interfaces that have the address `addr`.
 pub(crate) fn holders(addr: Ipv4Addr) -> Vec<String> {
-    let g = IFACE_ADDRS.lock();
-    g.iter()
-        .filter(|(_, addrs)| addrs.iter().any(|b| b.address.addr == addr))
-        .map(|(name, _)| name.clone())
-        .collect()
+    let holds = |addrs: &TcbVec<Binding>| addrs.iter().any(|b| b.address.addr == addr);
+    narf_lib::sync::snapshot_pre_reserved(
+        || IFACE_ADDRS.lock(),
+        |table| table.values().filter(|addrs| holds(addrs)).count(),
+        |table, names| {
+            let holders = table.iter().filter(|(_, addrs)| holds(addrs));
+            names.extend(holders.map(|(name, _)| name.clone()));
+        },
+    )
 }
 
 /// Which of `names` is the first interface that has the address `addr`.
