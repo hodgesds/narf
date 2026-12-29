@@ -42,6 +42,7 @@ pub(super) fn register() {
 /// `ipv4_sysctl_init_net`: each namespace has its own values, starts with Linux's defaults,
 /// and takes nothing out of their bounds.
 fn net4_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
+    use super::super::ProcFile;
     use narf_kernel_test::TestResult;
     const NET: u64 = 0x7636_00b0;
     let file = |net_ns_id: u64, path: &str| {
