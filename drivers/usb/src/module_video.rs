@@ -108,10 +108,17 @@ pub const VIDEO_START_FIXED: u32 = 1 << 8;
 /// still bounds an ioctl whose module never answers.
 const ANSWER_TIMEOUT_NS: u64 = 5_000_000_000;
 
-/// How long one relayed control request may take, queueing behind another
-/// included. A control transfer completes in milliseconds; one second still
-/// bounds a `VIDIOC_G_CTRL` whose module never answers.
-const CTRL_TIMEOUT_NS: u64 = 1_000_000_000;
+/// How much longer than the camera a module has to answer a control request, in
+/// milliseconds. That still bounds a `VIDIOC_G_CTRL` whose module never answers.
+const CTRL_MARGIN_MS: u32 = 1_000;
+
+/// When a control request for `unit` that is made now has failed, whatever the module does.
+/// `None` if the camera may take as long as it wants, for which the module waits.
+fn ctrl_deadline(unit: u16) -> Option<narf_time::Deadline> {
+    let limit = crate::uvc_params::request_timeout(unit);
+    let limit = (limit != 0).then(|| limit.saturating_add(CTRL_MARGIN_MS));
+    limit.map(|limit| narf_time::Deadline::after_ms(u64::from(limit)))
+}
 
 /// Largest payload a relayed control request carries.
 pub const CTRL_MAX: usize = module_usb::MAX_VIDEO_CTRL;
@@ -645,7 +652,8 @@ async fn relay(
     data: &[u8],
 ) -> Result<Vec<u8>, RelayError> {
     let gone = RelayError::Relay(i64::from(-ENODEV));
-    let deadline = narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS);
+    let deadline = ctrl_deadline(unit);
+    let is_over = |deadline: Option<narf_time::Deadline>| deadline.is_some_and(|d| d.expired());
     // One request at a time per node: wait for the channel to be free, and for
     // the device to be reached at all.
     let (owner, event, seq) = loop {
@@ -672,15 +680,17 @@ async fn relay(
                 // Made under the lock, so it is shared memory.
                 port.ctrl.data = data.to_vec();
                 port.ctrl.pending = true;
-                port.ctrl.expires = Some(narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS));
+                port.ctrl.expires = ctrl_deadline(unit);
                 break (port.owner, port.event, seq);
             }
         }
-        if deadline.expired() {
+        if is_over(deadline) {
             return Err(RelayError::Relay(i64::from(-ETIMEDOUT)));
         }
         narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
     };
+    // The wait for the requests before it is not the camera's.
+    let deadline = ctrl_deadline(unit);
     if let Some(callback) = event.callback {
         if module_usb::call_module_usb_callback(owner, callback, event.cookie) == ENODEV {
             abandon_ctrl(node, seq);
@@ -700,7 +710,7 @@ async fn relay(
                         } else {
                             Err(RelayError::Device(i64::from(-status)))
                         }),
-                        None if deadline.expired() => {
+                        None if is_over(deadline) => {
                             if p.ctrl.pending && p.ctrl.seq == seq {
                                 p.ctrl.pending = false;
                                 p.ctrl.expires = None;

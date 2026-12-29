@@ -99,6 +99,7 @@ mod control_cancel;
 #[cfg(feature = "kernel-test")]
 #[path = "control_tests.rs"]
 mod control_tests;
+mod control_wait;
 #[cfg(feature = "kernel-test")]
 #[path = "demux_tests.rs"]
 mod demux_tests;
@@ -120,6 +121,7 @@ mod supervisor_wake_tests;
 pub use bulk_owner::{
     Direction as BulkDirection, Token as BulkToken, Token as IsochToken, ISOCH_PIPELINE_DEPTH,
 };
+pub use control_wait::ControlLimit;
 pub mod cap;
 pub mod cmd_ring;
 pub mod dcbaa;
@@ -5483,6 +5485,32 @@ impl Xhci {
         w_index: u16,
         out: &mut [u8],
     ) -> Result<usize, XhciError> {
+        self.control_in_limited(
+            slot_id,
+            generation,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            out,
+            ControlLimit::Stages,
+        )
+        .await
+    }
+
+    /// [`Self::control_in_generation`] that takes no longer than `limit` lets it.
+    #[allow(clippy::too_many_arguments)] // SETUP fields, slot generation and limit.
+    pub(crate) async fn control_in_limited(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        out: &mut [u8],
+        limit: ControlLimit,
+    ) -> Result<usize, XhciError> {
         let result = self
             .control_in_transfer(
                 slot_id,
@@ -5492,6 +5520,7 @@ impl Xhci {
                 w_value,
                 w_index,
                 out,
+                limit,
             )
             .await;
         if let Err(error) = result {
@@ -5502,7 +5531,7 @@ impl Xhci {
         result
     }
 
-    #[allow(clippy::too_many_arguments)] // SETUP fields plus retained slot generation.
+    #[allow(clippy::too_many_arguments)] // SETUP fields, slot generation and limit.
     async fn control_in_transfer(
         &self,
         slot_id: u8,
@@ -5512,6 +5541,7 @@ impl Xhci {
         w_value: u16,
         w_index: u16,
         out: &mut [u8],
+        limit: ControlLimit,
     ) -> Result<usize, XhciError> {
         if !control_request_is_in(bm_request_type) {
             // Internal call-site contract violation: a control-IN
@@ -5591,7 +5621,7 @@ impl Xhci {
 
         let data_ev = if let Some(data_trb) = data_trb {
             Some(
-                self.await_event(event_wait::Wait::ControlStage, |t| {
+                self.await_control_stage(slot_id, generation, limit, |t| {
                     Self::control_td_event_matches(t, slot_id, data_trb, setup_trb)
                 })
                 .await?,
@@ -5607,7 +5637,7 @@ impl Xhci {
             Self::control_stage_status(&ev, true)?;
         }
         let status_ev = self
-            .await_event(event_wait::Wait::ControlStage, |t| {
+            .await_control_stage(slot_id, generation, limit, |t| {
                 Self::control_td_event_matches(t, slot_id, status_trb, setup_trb)
             })
             .await?;
@@ -5676,6 +5706,32 @@ impl Xhci {
         w_index: u16,
         data: &[u8],
     ) -> Result<usize, XhciError> {
+        self.control_out_limited(
+            slot_id,
+            generation,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            data,
+            ControlLimit::Stages,
+        )
+        .await
+    }
+
+    /// [`Self::control_out_generation`] that takes no longer than `limit` lets it.
+    #[allow(clippy::too_many_arguments)] // SETUP fields, slot generation and limit.
+    pub(crate) async fn control_out_limited(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        data: &[u8],
+        limit: ControlLimit,
+    ) -> Result<usize, XhciError> {
         let result = self
             .control_out_transfer(
                 slot_id,
@@ -5685,6 +5741,7 @@ impl Xhci {
                 w_value,
                 w_index,
                 data,
+                limit,
             )
             .await;
         if let Err(error) = result {
@@ -5695,7 +5752,7 @@ impl Xhci {
         result
     }
 
-    #[allow(clippy::too_many_arguments)] // SETUP fields plus retained slot generation.
+    #[allow(clippy::too_many_arguments)] // SETUP fields, slot generation and limit.
     async fn control_out_transfer(
         &self,
         slot_id: u8,
@@ -5705,6 +5762,7 @@ impl Xhci {
         w_value: u16,
         w_index: u16,
         data: &[u8],
+        limit: ControlLimit,
     ) -> Result<usize, XhciError> {
         if control_request_is_in(bm_request_type) {
             // Internal call-site contract violation: a control-OUT
@@ -5770,7 +5828,7 @@ impl Xhci {
 
         let data_ev = if let Some(data_trb) = data_trb {
             Some(
-                self.await_event(event_wait::Wait::ControlStage, |t| {
+                self.await_control_stage(slot_id, generation, limit, |t| {
                     Self::control_td_event_matches(t, slot_id, data_trb, setup_trb)
                 })
                 .await?,
@@ -5782,7 +5840,7 @@ impl Xhci {
             Self::control_stage_status(&ev, false)?;
         }
         let status_ev = self
-            .await_event(event_wait::Wait::ControlStage, |t| {
+            .await_control_stage(slot_id, generation, limit, |t| {
                 Self::control_td_event_matches(t, slot_id, status_trb, setup_trb)
             })
             .await?;

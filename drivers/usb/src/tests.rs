@@ -10084,6 +10084,8 @@ struct FixtureState {
     controls: Vec<FixtureControl>,
     /// The endpoints that the controller has, by DCI.
     endpoints: Vec<u8>,
+    /// The unit and the selector of each request with a time limit, and that limit.
+    limited: Vec<(u16, u16, u32)>,
 }
 
 /// Modelled UVC device behind the [`crate::uvc::UvcTransport`] seam.
@@ -10119,6 +10121,7 @@ impl FixtureTransport {
                 isoch_max_in_flight: 0,
                 controls: Vec::new(),
                 endpoints: Vec::new(),
+                limited: Vec::new(),
             }),
         }
     }
@@ -10236,6 +10239,36 @@ impl Drop for IsochInFlightGuard<'_> {
 }
 
 impl crate::uvc::UvcTransport for FixtureTransport {
+    async fn control_out_within(
+        &self,
+        slot_id: u8,
+        request: crate::uvc::ControlRequest,
+        data: &[u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let (unit, selector) = (request.w_index >> 8, request.w_value >> 8);
+        let limited = (unit, selector, timeout_ms);
+        self.state.lock().limited.push(limited);
+        let (kind, code) = (request.bm_request_type, request.b_request);
+        self.control_out(slot_id, kind, code, request.w_value, request.w_index, data)
+            .await
+    }
+
+    async fn control_in_within(
+        &self,
+        slot_id: u8,
+        request: crate::uvc::ControlRequest,
+        out: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let (unit, selector) = (request.w_index >> 8, request.w_value >> 8);
+        let limited = (unit, selector, timeout_ms);
+        self.state.lock().limited.push(limited);
+        let (kind, code) = (request.bm_request_type, request.b_request);
+        self.control_in(slot_id, kind, code, request.w_value, request.w_index, out)
+            .await
+    }
+
     async fn control_out(
         &self,
         _slot_id: u8,
@@ -11921,6 +11954,41 @@ kernel_test_in!(
     "drivers/usb/uvc",
     smoke_uvc_v4l2_controls_from_descriptors_e2e
 );
+
+/// `uvc_query_ctrl` and `uvc_set_video_ctrl`: each class request has a limit of its own,
+/// that for the settings of a stream by the parameter `timeout`.
+fn smoke_uvc_requests_have_a_time_limit() -> TestResult {
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let transport = FixtureTransport::new(false, false, Vec::new());
+    transport.set_control_table(uvc_fixture_control_table());
+    let blob = uvc_fixture_config_blob_with_controls();
+    let bound = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    let Ok(idx) = narf_scheduler::block_on(bound) else {
+        return TestResult::Fail("bind against the modelled controls camera failed");
+    };
+    let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
+    let streaming = crate::uvc_params::request_timeout(0);
+    let limited = core::mem::take(&mut transport.state.lock().limited);
+    let (streams, units): (Vec<_>, Vec<_>) = limited.iter().partition(|(unit, ..)| *unit == 0);
+    if streams.is_empty() || streams.iter().any(|(.., limit)| *limit != streaming) {
+        return TestResult::Fail("PROBE has the time that the parameter says");
+    }
+    if units.is_empty() || units.iter().any(|(.., limit)| *limit != 5_000) {
+        return TestResult::Fail("a request to a unit has five seconds");
+    }
+    // The camera has no such control.
+    let query = crate::uvc::unit_query_with(&transport, node, 0x81, 2, 0x0f, alloc::vec![0; 2]);
+    let refused = narf_scheduler::block_on(query).is_err();
+    let limited = core::mem::take(&mut transport.state.lock().limited);
+    crate::uvc::__reset_uvc_for_test();
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    if !refused || limited.first() != Some(&(2, 0x0f, 5_000)) {
+        return TestResult::Fail("a request of a program has five seconds");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_uvc_requests_have_a_time_limit);
 
 /// Menu and boolean controls and the frame rate, end to end against the
 /// modelled camera: auto exposure is read through GET_RES (no GET_MIN/MAX,

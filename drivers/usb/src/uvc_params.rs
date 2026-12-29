@@ -12,7 +12,9 @@
 //! - `allow_privacy_override`: applications may use the controls that could turn
 //!   off what shows that the camera is on;
 //! - `quirks`: what to take for known of every camera that is bound from then
-//!   on, unless it is `u32::MAX`.
+//!   on, unless it is `u32::MAX`;
+//! - `timeout`: how many milliseconds a camera has to answer what it would stream
+//!   (PROBE and COMMIT), 0 for no limit.
 //!
 //! The loadable driver declares the same ones.
 
@@ -29,6 +31,22 @@ use narf_filesystem::FsError;
 
 static ALLOW_PRIVACY_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static QUIRKS: AtomicU32 = AtomicU32::new(u32::MAX);
+static TIMEOUT: AtomicU32 = AtomicU32::new(STREAMING_TIMEOUT_MS);
+
+/// `UVC_CTRL_CONTROL_TIMEOUT` and `UVC_CTRL_STREAMING_TIMEOUT`
+pub(crate) const CONTROL_TIMEOUT_MS: u32 = 5_000;
+const STREAMING_TIMEOUT_MS: u32 = 5_000;
+
+/// How many milliseconds a camera has to answer a class request for `unit`, 0 for no limit.
+/// Unit 0 is a VideoStreaming interface, for whose controls the parameter `timeout` of
+/// whichever driver there is holds (`uvc_timeout_param`).
+pub(crate) fn request_timeout(unit: u16) -> u32 {
+    if unit != 0 {
+        return CONTROL_TIMEOUT_MS;
+    }
+    let chosen = parameter("timeout").and_then(|text| text.trim_end().parse().ok());
+    chosen.unwrap_or(STREAMING_TIMEOUT_MS)
+}
 
 /// What is known of a camera, with the quirks that the parameter `quirks` of
 /// whichever driver there is puts in place (`uvc_probe`).
@@ -104,11 +122,23 @@ pub(crate) fn register() {
             Ok(())
         },
     );
+    add_builtin_param_rw(
+        "uvcvideo",
+        "timeout",
+        0o644,
+        || format!("{}\n", TIMEOUT.load(Ordering::Relaxed)),
+        |buf| {
+            let timeout = u32::try_from(param_set_ulong(buf)?);
+            TIMEOUT.store(timeout.map_err(|_| FsError::OutOfRange)?, Ordering::Relaxed);
+            Ok(())
+        },
+    );
 }
 
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// Each parameter can be read and written, and has Linux's default.
@@ -141,6 +171,33 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/uvc", smoke_uvc_params);
+
+    /// `uvc_timeout_param`: how long PROBE and COMMIT may take is a parameter, and the
+    /// requests for controls have five seconds.
+    fn smoke_uvc_timeout_is_a_choice() -> TestResult {
+        register();
+        let Some(params) = narf_filesystem::sysfs::find_module_kobject("uvcvideo")
+            .and_then(|kobject| kobject.get_child("parameters"))
+        else {
+            return TestResult::Fail("no /sys/module/uvcvideo/parameters");
+        };
+        let was = TIMEOUT.swap(STREAMING_TIMEOUT_MS, Ordering::Relaxed);
+        let usual = (request_timeout(0), request_timeout(2));
+        let mut chosen = Vec::new();
+        for text in ["700\n", "0\n", "4294967296\n"] {
+            let stored = params.attr_store("timeout", text.as_bytes()) == Some(Ok(()));
+            chosen.push((stored, request_timeout(0), request_timeout(2)));
+        }
+        TIMEOUT.store(was, Ordering::Relaxed);
+        if usual != (5_000, 5_000) {
+            return TestResult::Fail("each request has five seconds by default");
+        }
+        if chosen != [(true, 700, 5_000), (true, 0, 5_000), (false, 0, 5_000)] {
+            return TestResult::Fail("the parameter holds for the settings of a stream alone");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uvc", smoke_uvc_timeout_is_a_choice);
 
     /// The controls that show that a camera is on are for applications only with
     /// `allow_privacy_override`, and `quirks` takes the place of what is known.

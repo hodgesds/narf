@@ -238,6 +238,7 @@ narf_usb_cancel 01eabf0e
 narf_usb_config_descriptor e73cb56a
 narf_usb_configure 7e819c29
 narf_usb_control 79d4a1c6
+narf_usb_control_msg ea69f512
 narf_usb_frame_number 786fed5a
 narf_usb_netif_register_with_context bdd982ea
 narf_usb_netif_rx d9411d29

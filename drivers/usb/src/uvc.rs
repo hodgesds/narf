@@ -821,6 +821,9 @@ impl UvcDevice {
 /// fixture), so the trait requires `Sync`: the pipelined receive
 /// keeps several transfers in flight at once, each borrowing the
 /// transport, and the owned-buffer adapter below must be `Send`.
+///
+/// A request that has a limit of its own ([`UvcTransport::control_in_within`]) is a
+/// [`ControlRequest`].
 pub trait UvcTransport: Sync {
     /// Index of the controller this transport drives
     /// ([`crate::xhci::Xhci::id`]); fixtures are controller 0.
@@ -855,6 +858,44 @@ pub trait UvcTransport: Sync {
         w_index: u16,
         out: &'a mut [u8],
     ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a;
+    /// `usb_control_msg` to the device: `request` with the data stage `data`, which takes
+    /// no longer than `timeout_ms`, 0 without a limit. A transport that knows none sends it
+    /// as [`UvcTransport::control_out`].
+    fn control_out_within<'a>(
+        &'a self,
+        slot_id: u8,
+        request: ControlRequest,
+        data: &'a [u8],
+        _timeout_ms: u32,
+    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
+        let r = request;
+        self.control_out(
+            slot_id,
+            r.bm_request_type,
+            r.b_request,
+            r.w_value,
+            r.w_index,
+            data,
+        )
+    }
+    /// `usb_control_msg` from the device, as [`UvcTransport::control_out_within`].
+    fn control_in_within<'a>(
+        &'a self,
+        slot_id: u8,
+        request: ControlRequest,
+        out: &'a mut [u8],
+        _timeout_ms: u32,
+    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
+        let r = request;
+        self.control_in(
+            slot_id,
+            r.bm_request_type,
+            r.b_request,
+            r.w_value,
+            r.w_index,
+            out,
+        )
+    }
     /// Configure the given endpoints on the slot.
     fn configure_endpoints<'a>(
         &'a self,
@@ -935,6 +976,35 @@ pub trait UvcTransport: Sync {
     ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a;
 }
 
+/// What a control request says of itself, but for the length of its data stage.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ControlRequest {
+    pub bm_request_type: u8,
+    pub b_request: u8,
+    pub w_value: u16,
+    pub w_index: u16,
+}
+
+/// What becomes of a request for which the default pipe had no turn, `NotReady`, as long as
+/// `limit` lets it wait. `None` says to ask again.
+async fn next_turn(
+    result: Result<usize, crate::xhci::XhciError>,
+    limit: crate::xhci::ControlLimit,
+    patience: &narf_time::Deadline,
+) -> Option<Result<usize, crate::xhci::XhciError>> {
+    if !matches!(result, Err(crate::xhci::XhciError::NotReady)) {
+        return Some(result);
+    }
+    if limit.is_over() {
+        return Some(Err(crate::xhci::XhciError::CmdTimeout));
+    }
+    if patience.expired() {
+        return Some(result);
+    }
+    narf_time::sleep_ms(1).await;
+    None
+}
+
 impl UvcTransport for crate::xhci::Xhci {
     fn controller_id(&self) -> u8 {
         self.id()
@@ -1008,6 +1078,59 @@ impl UvcTransport for crate::xhci::Xhci {
         }
     }
 
+    async fn control_out_within(
+        &self,
+        slot_id: u8,
+        request: ControlRequest,
+        data: &[u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let limit = crate::xhci::ControlLimit::after_ms(timeout_ms);
+        let patience = pipe_patience(limit);
+        loop {
+            // The controller's own method of this name.
+            let sent = crate::xhci::Xhci::control_out_within(
+                self,
+                slot_id,
+                request.bm_request_type,
+                request.b_request,
+                request.w_value,
+                request.w_index,
+                data,
+                limit,
+            );
+            if let Some(result) = next_turn(sent.await, limit, &patience).await {
+                return result;
+            }
+        }
+    }
+
+    async fn control_in_within(
+        &self,
+        slot_id: u8,
+        request: ControlRequest,
+        out: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let limit = crate::xhci::ControlLimit::after_ms(timeout_ms);
+        let patience = pipe_patience(limit);
+        loop {
+            let read = crate::xhci::Xhci::control_in_within(
+                self,
+                slot_id,
+                request.bm_request_type,
+                request.b_request,
+                request.w_value,
+                request.w_index,
+                out,
+                limit,
+            );
+            if let Some(result) = next_turn(read.await, limit, &patience).await {
+                return result;
+            }
+        }
+    }
+
     async fn configure_endpoints(
         &self,
         slot_id: u8,
@@ -1071,6 +1194,12 @@ impl UvcTransport for crate::xhci::Xhci {
 /// How long a request waits for its turn on the default pipe: the nodes of a
 /// camera share it, and the controller takes one request at a time.
 const PIPE_PATIENCE_MS: u64 = 5_000;
+
+/// The same for a request with a limit of its own, which may be longer.
+fn pipe_patience(limit: crate::xhci::ControlLimit) -> narf_time::Deadline {
+    let patience = narf_time::Deadline::after_ms(PIPE_PATIENCE_MS);
+    limit.deadline().unwrap_or(patience)
+}
 
 /// Find the first VideoControl interface in `cfg`.
 pub fn find_video_control_interface(cfg: &[u8]) -> Option<u8> {
@@ -1170,6 +1299,20 @@ struct UvcPipe<'t, T: UvcTransport> {
     interface: u8,
 }
 
+impl<T: UvcTransport> UvcPipe<'_, T> {
+    /// The class request `request` for `selector` of `unit`, or of the interface if that
+    /// is 0.
+    fn request(&self, request: u8, selector: u8, unit: u8) -> ControlRequest {
+        use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value};
+        ControlRequest {
+            bm_request_type: bm_request_type(request),
+            b_request: request,
+            w_value: w_value(selector),
+            w_index: w_index(unit, self.interface),
+        }
+    }
+}
+
 impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
     fn get<'a>(
         &'a self,
@@ -1178,19 +1321,13 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
         unit: u8,
         buf: &'a mut [u8],
     ) -> impl Future<Output = Result<usize, i64>> + Send + 'a {
-        use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value};
+        let limit = crate::uvc_params::request_timeout(u16::from(unit));
+        let request = self.request(request, selector, unit);
         async move {
-            self.transport
-                .control_in(
-                    self.slot_id,
-                    bm_request_type(request),
-                    request,
-                    w_value(selector),
-                    w_index(unit, self.interface),
-                    buf,
-                )
-                .await
-                .map_err(transfer_errno)
+            let read = self
+                .transport
+                .control_in_within(self.slot_id, request, buf, limit);
+            read.await.map_err(transfer_errno)
         }
     }
 
@@ -1200,28 +1337,26 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
         unit: u8,
         data: &'a [u8],
     ) -> impl Future<Output = Result<(), i64>> + Send + 'a {
-        use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value, SET_CUR};
+        let limit = crate::uvc_params::request_timeout(u16::from(unit));
+        let request = narf_drivers_video::uvc::control::SET_CUR;
+        let request = self.request(request, selector, unit);
         async move {
-            self.transport
-                .control_out(
-                    self.slot_id,
-                    bm_request_type(SET_CUR),
-                    SET_CUR,
-                    w_value(selector),
-                    w_index(unit, self.interface),
-                    data,
-                )
-                .await
-                .map(|_| ())
-                .map_err(transfer_errno)
+            let sent = self
+                .transport
+                .control_out_within(self.slot_id, request, data, limit);
+            sent.await.map(|_| ()).map_err(transfer_errno)
         }
     }
 
     async fn refusal(&self) -> Result<u8, i64> {
         use narf_drivers_video::uvc::control::{GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL};
         let mut code = [0u8];
-        let got = self.get(GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL, 0, &mut code);
-        match got.await? {
+        let request = self.request(GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL, 0);
+        let limit = crate::uvc_params::CONTROL_TIMEOUT_MS;
+        let got = self
+            .transport
+            .control_in_within(self.slot_id, request, &mut code, limit);
+        match got.await.map_err(transfer_errno)? {
             1 => Ok(code[0]),
             _ => Err(ERRNO_EPIPE),
         }

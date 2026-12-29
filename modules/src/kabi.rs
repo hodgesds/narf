@@ -3707,6 +3707,37 @@ kernel_abi! {
         unsafe { usb_submitted(narf_bus::module_usb::control(owner, dev, packet, data, done), out_urb) }
     }
 
+    /// `usb_control_msg`: [`narf_usb_control`] with a limit of its own. The
+    /// request ends with `-ETIMEDOUT` if it takes longer than `timeout_ms`,
+    /// the wait for the requests before it included; 0 is no limit.
+    ///
+    /// # Safety
+    /// As `narf_usb_control`.
+    #[allow(clippy::too_many_arguments)]
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_control_msg(
+        dev: u64, setup: *const u8, data: *const u8, len: usize, timeout_ms: u32,
+        callback: usize, cookie: u64, out_urb: *mut u64,
+    ) -> i32 {
+        if setup.is_null() || out_urb.is_null() || len > narf_bus::module_usb::MAX_TRANSFER
+            || (len != 0 && data.is_null()) { return -22; }
+        let mut packet = [0u8; 8];
+        // SAFETY: the module promises eight readable bytes.
+        packet.copy_from_slice(unsafe { core::slice::from_raw_parts(setup, 8) });
+        let data = if len == 0 { &[] } else {
+            // SAFETY: non-null, bounded readable module storage; copied
+            // before this call returns.
+            unsafe { core::slice::from_raw_parts(data, len) }
+        };
+        // SAFETY: same callback contract as `narf_usb_configure`.
+        let done = unsafe { usb_completion(callback, cookie) };
+        let owner = crate::symbols::current_execution_id().0;
+        let submitted =
+            narf_bus::module_usb::control_msg(owner, dev, packet, data, timeout_ms, done);
+        // SAFETY: `out_urb` was checked non-null above.
+        unsafe { usb_submitted(submitted, out_urb) }
+    }
+
     /// Submit one bulk or interrupt transfer on a configured endpoint. For
     /// an IN endpoint pass `data = null` and `len` = receive capacity; for an
     /// OUT endpoint `data`/`len` is the payload, copied before return. An
@@ -7427,6 +7458,8 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_config_descriptor(UNKNOWN, buf.as_mut_ptr(), 1 << 20, &mut n) == -22
             && narf_usb_control(UNKNOWN, core::ptr::null(), core::ptr::null(), 0, 0, 0, &mut urb) == -22
             && narf_usb_control(UNKNOWN, setup.as_ptr(), core::ptr::null(), 4, 0, 0, &mut urb) == -22
+            && narf_usb_control_msg(UNKNOWN, core::ptr::null(), core::ptr::null(), 0, 9, 0, 0, &mut urb) == -22
+            && narf_usb_control_msg(UNKNOWN, setup.as_ptr(), core::ptr::null(), 4, 9, 0, 0, &mut urb) == -22
             // IN endpoint with a data pointer, OUT endpoint without one.
             && narf_usb_submit(UNKNOWN, 0x81, buf.as_ptr(), 8, 0, 0, &mut urb) == -22
             && narf_usb_submit(UNKNOWN, 0x02, core::ptr::null(), 8, 0, 0, &mut urb) == -22
@@ -7475,6 +7508,16 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
                 setup.as_ptr(),
                 core::ptr::null(),
                 0,
+                0,
+                0,
+                &mut urb,
+            ),
+            narf_usb_control_msg(
+                UNKNOWN,
+                setup.as_ptr(),
+                core::ptr::null(),
+                0,
+                5000,
                 0,
                 0,
                 &mut urb,

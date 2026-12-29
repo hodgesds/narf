@@ -206,9 +206,16 @@ pub struct Completion {
     pub cookie: u64,
 }
 
-/// `(owner, token, setup, data, done)` → request id. See [`control`].
-pub type ControlHook =
-    fn(owner: u64, token: u64, setup: [u8; 8], data: &[u8], done: Completion) -> Result<u64, i32>;
+/// `(owner, token, setup, data, timeout_ms, done)` → request id. See [`control`], which
+/// has no `timeout_ms`, and [`control_msg`].
+pub type ControlHook = fn(
+    owner: u64,
+    token: u64,
+    setup: [u8; 8],
+    data: &[u8],
+    timeout_ms: Option<u32>,
+    done: Completion,
+) -> Result<u64, i32>;
 
 /// `(owner, token, node, seq, out)`. See [`video_ctrl_data`].
 pub type VideoCtrlDataHook =
@@ -330,7 +337,24 @@ pub fn control(
     if data.len() > MAX_TRANSFER {
         return Err(-22);
     }
-    (datapath()?.control)(owner, token, setup, data, done)
+    (datapath()?.control)(owner, token, setup, data, None, done)
+}
+
+/// [`control`] with a limit of its own (`usb_control_msg` of Linux): the request ends with
+/// `-ETIMEDOUT` if it takes longer than `timeout_ms`, the wait for the requests before it
+/// included. 0 is no limit.
+pub fn control_msg(
+    owner: u64,
+    token: u64,
+    setup: [u8; 8],
+    data: &[u8],
+    timeout_ms: u32,
+    done: Completion,
+) -> Result<u64, i32> {
+    if data.len() > MAX_TRANSFER {
+        return Err(-22);
+    }
+    (datapath()?.control)(owner, token, setup, data, Some(timeout_ms), done)
 }
 
 /// Submit one bulk or interrupt transfer on a configured endpoint. For IN

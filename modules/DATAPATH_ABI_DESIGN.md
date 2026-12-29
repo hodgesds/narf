@@ -606,6 +606,7 @@ handle-table pattern above:
 narf_usb_config_descriptor(dev, buf, len, out_len) -> i32
 narf_usb_configure(dev, endpoints, count, callback, cookie, out_urb) -> i32
 narf_usb_control(dev, setup[8], data, len, callback, cookie, out_urb) -> i32
+narf_usb_control_msg(dev, setup[8], data, len, timeout_ms, callback, cookie, out_urb) -> i32
 narf_usb_submit(dev, endpoint, data, len, callback, cookie, out_urb) -> i32
 narf_usb_poll(dev, urb, buf, len, out_len) -> i32
 narf_usb_cancel(dev, urb) -> i32
@@ -649,6 +650,11 @@ All of them require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_u
   module callback gate, outside every lock, and the module collects it
   with `narf_usb_poll` (`-EAGAIN` pending; `-ENOBUFS` retains it; otherwise
   consumed, with a Linux URB status).
+- **Time.** `narf_usb_control_msg` is `usb_control_msg`: the module says how
+  long the request may take, its turn on the default pipe included, and 0 is
+  no limit. It ends with `-ETIMEDOUT`. Its kernel task sleeps until the
+  controller's interrupt. `narf_usb_control` has the short limit of the
+  controller for each stage.
 - **Attributes from the descriptor.** `narf_usb_configure` names endpoints
   by address; type, packet size and interval come from the configuration
   descriptor the device was matched with, so a module cannot program an

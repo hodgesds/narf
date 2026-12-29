@@ -134,11 +134,13 @@ unsafe extern "C" {
         probe: usize,
     ) -> i32;
     fn narf_usb_config_descriptor(dev: u64, buf: *mut u8, len: usize, out_len: *mut usize) -> i32;
-    fn narf_usb_control(
+    #[allow(clippy::too_many_arguments)]
+    fn narf_usb_control_msg(
         dev: u64,
         setup: *const u8,
         data: *const u8,
         len: usize,
+        timeout_ms: u32,
         callback: usize,
         cookie: u64,
         out_urb: *mut u64,
@@ -209,24 +211,37 @@ fn setup_packet(request_type: u8, request: u8, value: u16, index: u16, length: u
     [request_type, request, v0, v1, i0, i1, l0, l1]
 }
 
-/// Submit one EP0 request; `data` is the OUT data stage, `in_len` the IN
-/// length (0 for an OUT request).
-fn submit_control(token: u64, setup: [u8; 8], data: &[u8], in_len: usize) -> Result<u64, i32> {
+/// How many milliseconds the camera has for a request, but for one about the settings of a
+/// stream (`UVC_CTRL_CONTROL_TIMEOUT`, `USB_CTRL_SET_TIMEOUT`).
+const CONTROL_TIMEOUT_MS: u32 = 5_000;
+
+/// The same for the settings of a stream, 0 for no limit (`uvc_timeout_param`).
+fn streaming_timeout() -> u32 {
+    let chosen = narf_module_rt::param::get("timeout").ok();
+    let chosen = chosen.and_then(|text| text.trim_end().parse().ok());
+    chosen.unwrap_or(CONTROL_TIMEOUT_MS)
+}
+
+/// Submit one EP0 request, for which the camera has `timeout_ms`. `data` is the OUT data
+/// stage. How much an IN request reads is what `setup` says, and it is there when the
+/// request is collected.
+fn submit_control(token: u64, setup: [u8; 8], data: &[u8], timeout_ms: u32) -> Result<u64, i32> {
     let mut urb = 0u64;
     let (ptr, len) = if data.is_empty() {
-        (core::ptr::null(), in_len)
+        (core::ptr::null(), 0)
     } else {
         (data.as_ptr(), data.len())
     };
-    // SAFETY: `setup` names 8 bytes and `ptr` `len` readable bytes for an
-    // OUT stage (null for IN), both copied before return; `kick` is this
-    // module's callback; `urb` is a live local.
+    // SAFETY: `setup` names 8 bytes and `ptr` `len` readable bytes (null for
+    // none), both copied before return; `kick` is this module's callback;
+    // `urb` is a live local.
     let rc = unsafe {
-        narf_usb_control(
+        narf_usb_control_msg(
             token,
             setup.as_ptr(),
             ptr,
             len,
+            timeout_ms,
             kick as *const () as usize,
             token,
             &mut urb,
@@ -612,12 +627,13 @@ impl Device {
             ((unit as u16 & 0xff) << 8) | u16::from(interface),
             len as u16,
         );
-        let submitted = if out {
-            submit_control(self.token, setup, &bytes, 0)
+        let timeout = if unit == 0 {
+            streaming_timeout()
         } else {
-            submit_control(self.token, setup, &[], len)
+            CONTROL_TIMEOUT_MS
         };
-        match submitted {
+        // A GET has no `bytes`.
+        match submit_control(self.token, setup, &bytes, timeout) {
             Ok(urb) => {
                 state.ctrl_urb = urb;
                 state.ctrl_in = if out { 0 } else { len };
@@ -930,7 +946,7 @@ impl Device {
             Some(alt) if state.one_setting => {
                 let address = u16::from(alt.endpoint);
                 let setup = setup_packet(0x02, STD_REQ_CLEAR_FEATURE, 0, address, 0);
-                submit_control(self.token, setup, &[], 0)
+                submit_control(self.token, setup, &[], CONTROL_TIMEOUT_MS)
             }
             _ => set_interface(self.token, state.vs_iface, 0),
         };
@@ -1077,7 +1093,7 @@ fn probe(token: u64) -> Result<(), i32> {
     // locked state to the next pass of the poller.
     let submitted = {
         let mut state = device.state.lock();
-        submit_control(token, setup, &[], 0).map(|urb| state.config_urb = urb)
+        submit_control(token, setup, &[], CONTROL_TIMEOUT_MS).map(|urb| state.config_urb = urb)
     };
     let started = submitted.and_then(|()| {
         // SAFETY: `kick` is this module's poller callback; the token is

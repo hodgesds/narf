@@ -589,6 +589,7 @@ fn control(
     token: u64,
     setup: [u8; 8],
     data: &[u8],
+    timeout_ms: Option<u32>,
     done: Completion,
 ) -> Result<u64, i32> {
     let [bm_request_type, b_request, v0, v1, i0, i1, l0, l1] = setup;
@@ -636,10 +637,19 @@ fn control(
     narf_scheduler::spawn(async move {
         if is_in {
             let mut buf = vec![0u8; w_length];
-            match device
-                .control_in(bm_request_type, b_request, w_value, w_index, &mut buf)
-                .await
-            {
+            let (kind, buffer) = (bm_request_type, &mut buf);
+            let read = match timeout_ms {
+                Some(limit) => {
+                    let read =
+                        device.control_in_within(kind, b_request, w_value, w_index, buffer, limit);
+                    read.await
+                }
+                None => {
+                    let read = device.control_in(kind, b_request, w_value, w_index, buffer);
+                    read.await
+                }
+            };
+            match read {
                 Ok(n) => {
                     buf.truncate(n.min(w_length));
                     let actual = buf.len();
@@ -648,10 +658,19 @@ fn control(
                 Err(e) => finish(owner, token, id, errno(e), 0, Vec::new()).await,
             }
         } else {
-            match device
-                .control_out(bm_request_type, b_request, w_value, w_index, &out)
-                .await
-            {
+            let kind = bm_request_type;
+            let sent = match timeout_ms {
+                Some(limit) => {
+                    let sent =
+                        device.control_out_within(kind, b_request, w_value, w_index, &out, limit);
+                    sent.await
+                }
+                None => {
+                    let sent = device.control_out(kind, b_request, w_value, w_index, &out);
+                    sent.await
+                }
+            };
+            match sent {
                 Ok(n) => {
                     let restarted = match cleared {
                         Some(endpoint) => restart(&device, endpoint).await,

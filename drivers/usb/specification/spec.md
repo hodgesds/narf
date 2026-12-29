@@ -652,6 +652,17 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   re-poll on every executor round instead of sleeping, and a 5000 ms bound
   let one silent device stall a physical boot. The longer bounds return
   once the wait can block.
+- A control transfer whose caller names a limit (`Xhci::control_in_within`,
+  `USBDevice::control_in_within` and the same for OUT, `usb_control_msg` of
+  Linux) has that for all of its stages and for its turn on the pipe, and 0 is
+  no limit. Its caller sleeps: an event of endpoint 0 wakes it
+  (`drivers/usb/src/xhci/control_wait.rs`), a timer at the limit, and every
+  100 ms it looks whether the device is still there (every millisecond for
+  the event too, at a controller without an interrupt). The class requests of
+  both camera drivers are of this kind, five seconds for the controls of a
+  unit (`UVC_CTRL_CONTROL_TIMEOUT`), and what the parameter `timeout` of
+  uvcvideo says for PROBE and COMMIT (`uvc_timeout_param`). A module names
+  its limit with `narf_usb_control_msg`.
 - A control stage timeout (`CmdTimeout`) cancels the still-published TD
   before it is reported: under the slot's configuration claim the EP0 owner
   quarantines every DCI 1 Transfer Event for the slot, then Stop Endpoint
@@ -1439,7 +1450,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   Packets that an isochronous endpoint loses do not end the stream; eight
   failed bulk transfers in a row do, and fail the queue. The loadable driver
   says the same of each frame that it delivers with `narf_usb_video_frame`.
-  Both have the parameters `clock`, `hwtimestamps` and `nodrop`
+  Both have the parameters `clock`, `hwtimestamps`, `nodrop` and `timeout`
   (`/sys/module/uvcvideo/parameters`, `uvcvideo.<name>=` on the command line);
   with `nodrop=0` damaged frames are left out.
 - UVC payload headers (1.5 §2.4.3.3) are decoded by
