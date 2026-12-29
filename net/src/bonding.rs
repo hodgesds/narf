@@ -43,8 +43,8 @@
 //! The MTU and the address are set with rtnl taken before the transaction
 //! starts (`DeviceControl::configures_under_rtnl`).
 //!
-//! `resend_igmp` raises `NETDEV_RESEND_IGMP` as Linux does: the IPv6 groups of the
-//! bond are reported then. NARF's IPv4 stack sends no IGMP reports.
+//! `resend_igmp` raises `NETDEV_RESEND_IGMP` as Linux does: the groups of the bond are
+//! reported then.
 
 extern crate alloc;
 

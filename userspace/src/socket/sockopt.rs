@@ -13,15 +13,13 @@
 //!   `sock_bindtoindex_locked`, `__sock_set_rcvbuf`.
 //! - `net/ipv4/ip_sockglue.c` — `do_ip_setsockopt`, `do_ip_getsockopt`,
 //!   `ip_mcast_join_leave`, `ip_ra_control`.
-//! - `net/ipv4/igmp.c` — `ip_mc_find_dev`, `__ip_mc_join_group`,
-//!   `ip_mc_leave_group`, `ip_mc_sf_allow`.
+//! - `net/ipv4/igmp.c` — `ip_mc_find_dev`; the rest in `mcast4`.
 //! - `net/ipv6/ipv6_sockglue.c` — `do_ipv6_setsockopt`,
 //!   `do_ipv6_getsockopt`, `ipv6_mcast_join_leave`, `ip6_ra_control`.
 //! - `net/ipv6/mcast.c`, `net/ipv6/anycast.c` — in `mcast6`.
 //! - `include/net/ipv6.h` — `ip6_sock_set_addr_preferences`.
 //!
-//! Lock order: a socket's `options` → [`IP_MC_GROUPS`]. Nothing takes a socket
-//! lock while holding the group table.
+//! The lock of a socket's `options` is not held while a device is asked.
 
 use super::*;
 use narf_filesystem::procfs::sys_net::{RMEM_MAX, SOCK_MIN_RCVBUF, SOCK_MIN_SNDBUF, WMEM_MAX};
@@ -31,10 +29,13 @@ const ICMP_FILTER: u32 = 1;
 
 mod ip;
 mod ipv6;
+mod mcast4;
 mod mcast6;
 mod sol_socket;
 pub(crate) mod udp;
 
+pub use mcast4::IpMcMembership;
+pub(super) use mcast4::{host_joined_v4, ip_mc_sf_allow};
 pub use mcast6::Ip6McMembership;
 pub(crate) use mcast6::FILTER_HEADER;
 pub(super) use mcast6::{host_joined_v6, inet6_mc_check};
@@ -192,8 +193,6 @@ const SOCK_HZ: i64 = 100;
 const USEC_PER_SEC: i64 = 1_000_000;
 /// `MAX_SCHEDULE_TIMEOUT / HZ - 1`: a larger tv_sec means "forever".
 const TIMEO_MAX_SEC: i64 = i64::MAX / SOCK_HZ - 1;
-/// `sysctl_igmp_max_memberships` default.
-const IGMP_MAX_MEMBERSHIPS: usize = 20;
 /// `sizeof(struct group_req)` on LP64: u32 + pad + sockaddr_storage.
 const GROUP_REQ_LEN: usize = 136;
 /// `SOCK_BUF_LOCK_MASK` (`SOCK_SNDBUF_LOCK | SOCK_RCVBUF_LOCK`).
@@ -209,14 +208,6 @@ const SK_MEMINFO_VARS: usize = 9;
 /// (`SOCK_TXREHASH_ENABLED`).
 const SOCK_TXREHASH_DEFAULT: u8 = 255;
 const SYSCTL_TXREHASH: u8 = 1;
-
-/// One `struct ip_mc_socklist` entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IpMcMembership {
-    pub group: u32,
-    pub ifindex: u32,
-    pub addr: u32,
-}
 
 /// Option state beyond what `SockOptions` already models. Defaults are
 /// Linux's (`sock_init_data_uid`, `inet_create`, `inet6_create`).
@@ -442,64 +433,6 @@ impl Default for SockOptExt {
     }
 }
 
-// ── Host multicast membership (`in_device->mc_list` / `inet6_dev->mc_list`) ──
-
-/// Per-(netns, ifindex, group) join count: the device-level membership
-/// `____ip_mc_inc_group` / `ip_mc_dec_group` maintain, for as long as the device is
-/// there ([`mc_netdev_event`]). A group is "joined on the device" while any socket
-/// holds a membership there.
-type McGroupTable<G> = IrqSafeSpinLock<BTreeMap<(u64, u32, G), u32>>;
-static IP_MC_GROUPS: McGroupTable<u32> = IrqSafeSpinLock::new(BTreeMap::new());
-
-// Snapshot the device join counts under their lock, then combine them with
-// the implicit memberships that host_joined_v4/v6 use on each interface.
-fn multicast_groups<G: Ord + Copy>(
-    ns: u64,
-    joined: &McGroupTable<G>,
-    implicit: &[G],
-) -> Vec<(u32, String, G, u32)> {
-    let mut groups: BTreeMap<(u32, G), u32> = joined
-        .lock()
-        .iter()
-        .filter(|((owner, _, _), _)| *owner == ns)
-        .map(|(&(_, index, group), &users)| ((index, group), users))
-        .collect();
-    let mut devices: BTreeMap<u32, Arc<str>> = narf_net::iface::snapshot_all_in(ns)
-        .into_iter()
-        .map(|iface| (iface.ifindex, iface.ifname))
-        .collect();
-    if let Some(lo) = ifindex_ifname(ns, LOOPBACK_IFINDEX) {
-        devices.insert(LOOPBACK_IFINDEX, lo);
-    }
-    for &index in devices.keys() {
-        for &group in implicit {
-            *groups.entry((index, group)).or_default() += 1;
-        }
-    }
-    groups
-        .into_iter()
-        .filter_map(|((index, group), users)| {
-            Some((index, String::from(&**devices.get(&index)?), group, users))
-        })
-        .collect()
-}
-
-pub fn igmp_snapshot_in(ns: u64) -> Vec<narf_filesystem::procfs::net::IgmpSnapshot> {
-    multicast_groups(ns, &IP_MC_GROUPS, &[IGMP_ALL_HOSTS])
-        .into_iter()
-        .map(
-            |(ifindex, iface, group, users)| narf_filesystem::procfs::net::IgmpSnapshot {
-                ifindex,
-                iface,
-                group: group.to_be_bytes(),
-                users,
-                timer: 0,
-                reporter: 0,
-            },
-        )
-        .collect()
-}
-
 impl SockOptExt {
     /// `inet_csk_clone_lock`, `tcp_v6_syn_recv_sock`: the groups of a listener are not
     /// those of the connections that it accepts.
@@ -515,63 +448,12 @@ static NEXT_SOCK_COOKIE: AtomicU64 = AtomicU64::new(1);
 
 /// Loopback's fixed ifindex.
 pub(super) const LOOPBACK_IFINDEX: u32 = 1;
-/// 224.0.0.1 (all-hosts): every IPv4 device joins it at bring-up
-/// (`ip_mc_up` → `ip_mc_inc_group(IGMP_ALL_HOSTS)`).
-const IGMP_ALL_HOSTS: u32 = 0xE000_0001;
-
 pub(super) fn is_multicast_v4(addr: u32) -> bool {
     addr >> 28 == 0xE
 }
 
 pub(super) fn is_multicast_v6(addr: &[u8; 16]) -> bool {
     addr[0] == 0xff
-}
-
-/// Is `group` joined on device `ifindex` in `ns` (`ip_check_mc_rcv`'s
-/// membership half)?
-pub(super) fn host_joined_v4(ns: u64, ifindex: u32, group: u32) -> bool {
-    group == IGMP_ALL_HOSTS || IP_MC_GROUPS.lock().contains_key(&(ns, ifindex, group))
-}
-
-/// `ip_mc_destroy_dev`: a device that ends or moves to another network namespace has no
-/// groups any more, and another one may have its number next. Those of IPv6 are
-/// `narf_net`'s.
-fn mc_netdev_event(event: u32, info: &narf_net::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
-    if event == narf_net::netdev_notifier::NETDEV_UNREGISTER {
-        let gone = (info.dev.net_ns_id, info.dev.ifindex);
-        let stays = |ns: u64, ifindex: u32| (ns, ifindex) != gone;
-        IP_MC_GROUPS.lock().retain(|key, _| stays(key.0, key.1));
-    }
-    narf_net::netdev_notifier::NOTIFY_DONE
-}
-
-/// `register_netdevice_notifier(&ip_netdev_notifier)` (`devinet_init`) for the
-/// groups, done with the first one that is joined.
-fn mc_ensure_notifier() {
-    static NOTIFIER: narf_net::netdev_notifier::NotifierBlock =
-        narf_net::netdev_notifier::NotifierBlock {
-            notifier_call: mc_netdev_event,
-            priority: 0,
-        };
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
-    if !REGISTERED.swap(true, Ordering::AcqRel) {
-        let _ = narf_net::netdev_notifier::register_netdevice_notifier(&NOTIFIER);
-    }
-}
-
-fn mc_inc_v4(ns: u64, ifindex: u32, group: u32) {
-    mc_ensure_notifier();
-    *IP_MC_GROUPS.lock().entry((ns, ifindex, group)).or_insert(0) += 1;
-}
-
-fn mc_dec_v4(ns: u64, ifindex: u32, group: u32) {
-    let mut g = IP_MC_GROUPS.lock();
-    if let Some(n) = g.get_mut(&(ns, ifindex, group)) {
-        *n -= 1;
-        if *n == 0 {
-            g.remove(&(ns, ifindex, group));
-        }
-    }
 }
 
 // ── Device lookups by a number of the socket's network namespace ──
@@ -813,11 +695,7 @@ impl SocketFile {
     /// `ip_mc_drop_socket` / `ipv6_sock_mc_close`: leave every group on
     /// close.
     pub(super) fn release_multicast(&self) {
-        let ns = self.net_ns_id();
-        let groups = core::mem::take(&mut self.options.lock().ext.ip_mc_list);
-        for m in groups {
-            mc_dec_v4(ns, m.ifindex, m.group);
-        }
+        self.release_groups4();
         self.release_groups6();
     }
 
@@ -1009,21 +887,6 @@ fn addr_preferences(current: u32, val: u32) -> Option<u32> {
 
 // ── Multicast delivery ──
 
-/// `ip_mc_sf_allow` without source filters: a socket takes a datagram for
-/// `group` arriving on `dif` when it joined that group on that device, or,
-/// having not, while IP_MULTICAST_ALL is set.
-pub(super) fn ip_mc_sf_allow(sock: &SocketFile, group: u32, dif: u32) -> bool {
-    if !is_multicast_v4(group) {
-        return true;
-    }
-    let o = sock.options.lock();
-    o.ext
-        .ip_mc_list
-        .iter()
-        .any(|m| m.group == group && m.ifindex == dif)
-        || o.ext.ip_mc_all
-}
-
 /// Where a multicast datagram from an AF_INET socket leaves:
 /// `IP_MULTICAST_IF`, else the bound device, else the route. `None` is
 /// ENETUNREACH.
@@ -1066,41 +929,4 @@ pub(super) fn mc_source_v4(ns: u64, ifindex: u32) -> u32 {
         .into_iter()
         .find(|i| narf_net::iface::ifindex_of(&i.name) == Some(ifindex))
         .map_or(0, |i| u32::from_be_bytes(i.ipv4))
-}
-
-#[cfg(any(test, feature = "kernel-test"))]
-mod tests {
-    use super::*;
-    use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_net::iface;
-
-    /// `ip_mc_destroy_dev`: the next device of a number has none of the groups of the
-    /// one before.
-    fn smoke_groups_end_with_their_device() -> TestResult {
-        const CARD: &str = "mcgone0";
-        const GROUP: u32 = 0xEF01_0203;
-        iface::register(CARD, [0x02, 0, 0, 0, 0x6d, 0x63], |_, _| Ok(()));
-        let Some(ifindex) = iface::ifindex_of(CARD) else {
-            return TestResult::Fail("no device");
-        };
-        mc_inc_v4(0, ifindex, GROUP);
-        mc_inc_v4(0, LOOPBACK_IFINDEX, GROUP);
-        let joined = || {
-            (
-                host_joined_v4(0, ifindex, GROUP),
-                host_joined_v4(0, LOOPBACK_IFINDEX, GROUP),
-            )
-        };
-        let before = joined();
-        iface::unregister(CARD);
-        let after = joined();
-        // What a socket does when it leaves a group whose device is gone.
-        mc_dec_v4(0, ifindex, GROUP);
-        mc_dec_v4(0, LOOPBACK_IFINDEX, GROUP);
-        if before != (true, true) || after != (false, true) {
-            return TestResult::Fail("the groups are not those of the device");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("net/socket", smoke_groups_end_with_their_device);
 }

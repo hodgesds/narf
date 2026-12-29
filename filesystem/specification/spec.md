@@ -5190,7 +5190,10 @@ selected namespace, including implicit all-hosts and all-nodes groups. `igmp6` l
 those of each device from the newest on, the solicited-node groups of the addresses and
 those of all routers among them, with their `MAF_*` flags and the time until the next
 report; `mcfilter6` has the sources that sockets want or exclude there, and `anycast6`
-the anycast addresses with their users (`install_ipv6_groups`).
+the anycast addresses with their users (`install_ipv6_groups`). `igmp` and `mcfilter`
+are the like for IPv4, with the version of IGMP that each device speaks
+(`install_ipv4_groups`). `/proc/sys/net/ipv4/igmp_link_local_mcast_reports`,
+`igmp_max_memberships`, `igmp_max_msf` and `igmp_qrv` belong to the namespace.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,

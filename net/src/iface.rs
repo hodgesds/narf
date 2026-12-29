@@ -132,16 +132,10 @@ pub struct DeviceConfig {
     pub mtu: u32,
     pub promiscuous: bool,
     pub all_multicast: bool,
+    /// Every multicast group that the stack listens to is among them, those of IPv4 and
+    /// IPv6 that sockets join as well.
     pub addresses: Vec<HwAddr>,
 }
-
-/// Whether [`DeviceConfig::addresses`] has every multicast group the stack
-/// listens to. LINUX-GAP: it has those of IPv6, but not 224.0.0.1 nor the IPv4
-/// groups that sockets join (`ip_mc_inc_group`). r8169, rtl8126, rtl8127, e1000 and
-/// i40e take all multicast as long as this is `false`. LINUX-GAP: igc, aqc1xx,
-/// e100, rtl8125, ax88179 and lan95xx filter by the list as it is, and do not
-/// hear the groups that are missing from it.
-pub const STACK_REGISTERS_MC_GROUPS: bool = false;
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
@@ -449,6 +443,7 @@ pub struct NetIfaceEntry {
 const DEVICE_MEMORY: usize = size_of::<NetIfaceEntry>()
     + size_of::<RxCounters>()
     + narf_lib::sysctl::ipv4_conf::DEVICE_MEMORY
+    + crate::igmp::DEVICE_MEMORY
     + crate::ipv6::conf::DEVICE_MEMORY;
 
 /// What the network keeps for a namespace from its start: its `lo`, and what IPv4 and IPv6
@@ -456,6 +451,7 @@ const DEVICE_MEMORY: usize = size_of::<NetIfaceEntry>()
 pub(crate) const NAMESPACE_MEMORY: usize = size_of::<NamespaceLoopbackEntry>()
     + size_of::<RxCounters>()
     + narf_lib::sysctl::ipv4_conf::NAMESPACE_MEMORY
+    + crate::igmp::DEVICE_MEMORY
     + crate::ipv6::conf::NAMESPACE_MEMORY;
 
 /// Have `register` make the device of a [`Claim::User`], which is charged to the
@@ -2854,6 +2850,7 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         // namespace, where it makes itself no address before it is set up.
         reset_dev_conf(&entry.name);
         entry.link_up = false;
+        crate::igmp::is_there(0, &entry.name);
         crate::ipv6::conf::device_came(&entry);
     }
 }
@@ -3096,12 +3093,14 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
     }
     match change {
         LoopbackChange::Link(false) => {
+            crate::igmp::down(net_ns_id, "lo");
             crate::ipv6::addrs::device_down(net_ns_id, "lo");
             if changed {
                 crate::route::device_down(net_ns_id, "lo");
             }
         }
         LoopbackChange::Link(true) if changed => {
+            crate::igmp::up(net_ns_id, "lo");
             crate::ipv6::addrs::device_up(net_ns_id, "lo");
         }
         _ => {}

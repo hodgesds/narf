@@ -5260,6 +5260,13 @@ host, or any on a router, and needs CAP_NET_ADMIN over the network namespace.
 All of it ends with the socket, and an accepted connection has none of what its
 listener joined (`socket/sockopt/mcast6.rs`).
 
+The IPv4 groups of a socket are kept the same way, at most
+`net.ipv4.igmp_max_memberships` with `igmp_max_msf` sources each, by the options
+that name a device by its address (`IP_ADD_MEMBERSHIP`, `IP_BLOCK_SOURCE`,
+`IP_ADD_SOURCE_MEMBERSHIP`, `IP_MSFILTER`) and by the `MCAST_*` options of level
+IP. A datagram or raw socket hears a group that it has not joined on the device
+while `IP_MULTICAST_ALL` is set (`ip_mc_sf_allow`, `socket/sockopt/mcast4.rs`).
+
 IPv4 and IPv6 UDP bindings share one atomic port reservation space
 (`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and
 `udp_v6_get_port` convergence on `udp_lib_get_port` and its primary

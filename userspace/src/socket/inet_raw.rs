@@ -138,6 +138,9 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
             }
             (opts.rcvbuf as usize, opts.sk_filter())
         };
+        if !sockopt::ip_mc_sf_allow(&socket, dst, src, ifindex) {
+            continue;
+        }
         let mut state = socket.state.lock();
         let SocketState::InetRaw {
             local_addr,

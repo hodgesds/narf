@@ -6,7 +6,7 @@
 //!
 //! Linux gives each neighbour (`neigh_timer_handler`), each tentative address
 //! (`addrconf_dad_work`), each device that looks for a router
-//! (`addrconf_rs_timer`), each multicast group (`mld_mca_work`) and each
+//! (`addrconf_rs_timer`), each multicast group (`mld_mca_work`, `igmp_timer_expire`) and each
 //! reassembly (`ip6_frag_expire`) a timer, one more to the address lifetimes
 //! (`addrconf_verify_work`), and collects idle neighbours and expired routes
 //! periodically (`neigh_periodic_work`, `fib6_run_gc`). Here one work runs at
@@ -125,6 +125,7 @@ fn deadline_fn(_: WorkRef) {
         next_probe,
         super::pneigh::timer_pass(now),
         crate::arp_proxy::timer_pass(now),
+        crate::igmp::timer_pass(now),
         super::conf::timer_pass(now),
         super::mcast::timer_pass(now),
         super::addrs::age_tick(now),

@@ -435,7 +435,7 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
         (IFLA_BRPORT_MCAST_EHT_HOSTS_CNT, 0),
         (
             IFLA_BRPORT_MCAST_N_GROUPS,
-            bridge.mdb.joined(port.uid) as u32,
+            bridge.mdb.joined(port.uid, crate::l2_fdb::now_ms()) as u32,
         ),
         (IFLA_BRPORT_MCAST_MAX_GROUPS, 0),
     ] {

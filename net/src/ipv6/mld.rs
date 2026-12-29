@@ -3,10 +3,12 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The messages of Multicast Listener Discovery, version 1 (RFC 2710) and 2 (RFC 3810),
-//! as `include/net/mld.h` and `add_grhead`, net/ipv6/mcast.c of v6.17, have them. What
-//! they are sent for is [`super::mcast`]'s.
+//! as `include/net/mld.h` and `add_grhead`, net/ipv6/mcast.c of v7.4, have them. What
+//! they are sent for is [`super::mcast`]'s. The reports of version 3 of IGMP are built here
+//! too: they are the same but for the length of an address.
 
 use alloc::vec::Vec;
+use core::marker::PhantomData;
 
 /// `ICMPV6_MGM_QUERY`, `ICMPV6_MGM_REPORT`, `ICMPV6_MGM_REDUCTION`,
 /// `ICMPV6_MLD2_REPORT`.
@@ -104,70 +106,91 @@ impl<'a> Query<'a> {
     }
 }
 
+/// The address of a group, and of a source: what the reports of the two versions of IP do not
+/// have in common goes by it.
+pub(crate) trait Address: Copy + Ord + AsRef<[u8]> + core::fmt::Debug {
+    /// The type of a report.
+    const REPORT: u8;
+    /// The IP header, with the Router Alert option.
+    const IN_FRONT: usize;
+    /// The longest packet that a report makes.
+    const LONGEST: usize;
+    /// An answer to a query has a record of a group in which no source is wanted.
+    const TELLS_OF_NONE: bool;
+}
+
+impl Address for [u8; 16] {
+    const REPORT: u8 = REPORT_V2;
+    const IN_FRONT: usize = 40 + 8;
+    /// `mld_newpack`: what fits into one page with its `skb_shared_info` and a link-layer
+    /// header.
+    const LONGEST: usize = 3760;
+    const TELLS_OF_NONE: bool = true;
+}
+
 /// Reports of version 2 in the making: as many as the records need, none longer than the
 /// device takes.
 #[derive(Debug)]
-pub(crate) struct Reports {
+pub(crate) struct Reports<A = [u8; 16]> {
     /// The longest packet, from the IPv6 header on.
     longest: usize,
     /// The one that records are added to, from its ICMPv6 header on.
     open: Option<Vec<u8>>,
     full: Vec<Vec<u8>>,
+    of: PhantomData<A>,
 }
 
-impl Reports {
-    /// A record without its sources (`struct mld2_grec`).
-    pub(super) const RECORD: usize = 20;
-    /// The IPv6 header, and the one with the Router Alert option.
-    const IN_FRONT: usize = 40 + 8;
+impl<A: Address> Reports<A> {
+    /// A record without its sources (`struct mld2_grec`, `struct igmpv3_grec`).
+    pub(crate) const RECORD: usize = 4 + size_of::<A>();
 
-    /// `mld_newpack`: as long as the device takes them, and no longer than what fits into
-    /// one page with its `skb_shared_info` and a link-layer header.
+    /// `mld_newpack`, `igmpv3_newpack`: as long as the device takes them.
     pub(crate) fn new(mtu: u32) -> Self {
         Self {
-            longest: (mtu as usize).min(3760),
+            longest: (mtu as usize).min(A::LONGEST),
             open: None,
             full: Vec::new(),
+            of: PhantomData,
         }
     }
 
     /// `AVAILABLE`: the bytes that the open one has room for, none where there is none.
-    pub(super) fn room(&self) -> usize {
+    pub(crate) fn room(&self) -> usize {
         self.open.as_ref().map_or(0, |message| {
-            self.longest.saturating_sub(Self::IN_FRONT + message.len())
+            self.longest.saturating_sub(A::IN_FRONT + message.len())
         })
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.open.is_some()
     }
 
     /// The open one takes no more records.
-    pub(super) fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.full.extend(self.open.take());
     }
 
     /// `add_grhead`: begin a record. Returns its place in the open report.
-    pub(super) fn begin(&mut self, kind: Kind, group: &[u8; 16]) -> usize {
-        let new = || alloc::vec![REPORT_V2, 0, 0, 0, 0, 0, 0, 0];
+    pub(crate) fn begin(&mut self, kind: Kind, group: &A) -> usize {
+        let new = || alloc::vec![A::REPORT, 0, 0, 0, 0, 0, 0, 0];
         let message = self.open.get_or_insert_with(new);
         let at = message.len();
         message.extend_from_slice(&[kind as u8, 0, 0, 0]);
-        message.extend_from_slice(group);
+        message.extend_from_slice(group.as_ref());
         count_one_more(message, 6);
         at
     }
 
     /// Add a source to the record at `at`, which is the last one.
-    pub(super) fn add_source(&mut self, at: usize, source: &[u8; 16]) {
+    pub(crate) fn add_source(&mut self, at: usize, source: &A) {
         if let Some(message) = &mut self.open {
-            message.extend_from_slice(source);
+            message.extend_from_slice(source.as_ref());
             count_one_more(message, at + 2);
         }
     }
 
     /// Those that are full, which are to be sent.
-    pub(super) fn take_full(&mut self) -> Vec<Vec<u8>> {
+    pub(crate) fn take_full(&mut self) -> Vec<Vec<u8>> {
         core::mem::take(&mut self.full)
     }
 }

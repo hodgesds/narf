@@ -2249,11 +2249,20 @@ fn smoke_ipv4_broadcast_still_delivered_locally() -> TestResult {
         Ok(v) => v,
         Err(e) => return TestResult::Fail(e),
     };
-    let multicast = match udp_frame_delivered([224, 0, 0, 251], 17705) {
-        Ok(v) => v,
-        Err(e) => return TestResult::Fail(e),
+    // A group is for this host only while the device is in it.
+    const GROUP: [u8; 4] = [224, 0, 0, 251];
+    let not_joined = udp_frame_delivered(GROUP, 17705);
+    let _ = crate::igmp::join(0, RT_IFACE, &GROUP, crate::igmp::Mode::Exclude);
+    let joined = udp_frame_delivered(GROUP, 17706);
+    let _ = crate::igmp::leave(0, RT_IFACE, &GROUP);
+    let (not_joined, multicast) = match (not_joined, joined) {
+        (Ok(not_joined), Ok(joined)) => (not_joined, joined),
+        (Err(e), _) | (_, Err(e)) => return TestResult::Fail(e),
     };
 
+    if not_joined {
+        return TestResult::Fail("a datagram for a group that the device is not in was delivered");
+    }
     if !limited {
         return TestResult::Fail("255.255.255.255 datagram dropped");
     }

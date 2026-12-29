@@ -1178,10 +1178,8 @@ Wired drivers may install `iface::set_device_control(name,
 Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
 hardware-address lists) with the registry lock released. The multicast list has
-the IPv6 groups of the device, but not 224.0.0.1 nor the IPv4 groups of sockets
-(`STACK_REGISTERS_MC_GROUPS`), so r8169, rtl8126, rtl8127, e1000 and i40e take all
-multicast. LINUX-GAP: igc, aqc1xx, e100, rtl8125, ax88179 and lan95xx filter by
-the list as it is and do not hear the missing groups. Control transactions
+every IPv4 and IPv6 group that the device is in, so a driver takes no other
+multicast than what is on it. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and
@@ -1745,6 +1743,8 @@ names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
 which must have no other `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
 and a `vxlan` device when the one of `IFLA_VXLAN_LINK` ends or leaves the namespace.
+That one is in the multicast group that the `vxlan` device sends to while the latter is
+up (`vxlan/group.rs`); a group without it is `EINVAL`.
 
 Each network namespace has its own lists of routes, rules and IPv6 addresses
 (`per_net::PerNet`), so what one configures costs the others' packets nothing, and
@@ -4339,9 +4339,8 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   (`resend_igmp` times). The events of `rtnetlink_event`
   (`netlink_route::rtnetlink_event`) go out as `RTM_NEWLINK`, with
   `IFLA_EVENT` where they have a number, also for the VLAN devices on the
-  bond; `NETDEV_JOIN` and `NETDEV_RELEASE` do not. NARF's IPv4 stack sends
-  no IGMP reports, so nothing on the wire follows `NETDEV_RESEND_IGMP` and
-  `resend_igmp` has no other effect.
+  bond; `NETDEV_JOIN` and `NETDEV_RELEASE` do not. On `NETDEV_RESEND_IGMP`
+  the groups of the bond are reported again (`igmp`, `ipv6::mcast`).
 - After a failover the peers are told (`NETDEV_NOTIFY_PEERS`)
   `num_peer_notif` times, `peer_notif_delay` apart: a gratuitous ARP
   request per IPv4 address and an unsolicited neighbour advertisement per
@@ -4445,10 +4444,8 @@ of its own on another one, as `drivers/net/macvlan.c`
   `softnet::netif_rx` as `Entry::Handed`, which keeps the metadata, the tag and the
   packet type. Broadcasts, and frames for groups that more than `BC_CUTOFF` macvlan
   devices joined, wait for a work in a queue; one that finds it full counts in the
-  lower device's `rx_dropped`. LINUX-GAP: the lists of a device lack the groups that
-  its sockets joined (`STACK_REGISTERS_MC_GROUPS`), so it gets every IPv4 and IPv6
-  group, and the queue takes them when more than `BC_CUTOFF` devices run. The IP
-  stack drops what is for a group that it did not join.
+  lower device's `rx_dropped`. A device gets the groups on its lists alone, which are
+  those that it and its sockets joined.
 - A running device's address, groups, `IFF_PROMISC` and `IFF_ALLMULTI` are on the
   lower device, and leave it when the device stops. An address that the lower
   device or another running macvlan device has is `EADDRINUSE`, when it is set or
@@ -4508,12 +4505,27 @@ most 2^20 addresses; further ones are flooded. A bridge keeps 4096 multicast
 groups (`BR_MULTICAST_DEFAULT_HASH_MAX`), whose memberships expire after
 260 s; one more group turns snooping off.
 
+A bridge with `IFLA_BR_MCAST_SNOOPING` (the default) overhears IGMP and Multicast
+Listener Discovery (`bridge::multicast`, `br_multicast_rcv`): reports of every version
+and leaves tell it which ports, and whether the bridge device itself, want a group, and
+queries, PIM hellos and router advertisements (RFC 4286) behind which ports a router is,
+for 255 s. While a querier of the family is there, and hosts have had the time to answer
+it, a frame for a group goes to those ports alone, and one for a group that nobody wants,
+or a report of version 1 or 2, to the routers alone; 224.0.0.0/24 and ff02::1 go
+everywhere, and so does every group without a querier. The answer to a query for a group
+is waited for twice its delay. A message that is not sound is dropped. As in the versions
+that a bridge begins with, sources do not count. `RTM_GETMDB` has the groups of both
+families, with the time that is left, and the ports with routers. LINUX-GAP: a bridge
+asks no queries itself (`IFLA_BR_MCAST_QUERIER` is kept and has no other effect), the
+versions and times cannot be set, `RTNLGRP_MDB` hears nothing, and there is no
+`/sys/class/net/<bridge>/bridge/`.
+
 ### Bridge ports (`bridge::port`, Linux `br_setport`)
 
 `ip link set <port> type bridge_slave <options>` sets the options of a bridge
 port and link messages report all of them (`IFLA_INFO_SLAVE_DATA`,
 `br_port_fill_attrs`). In effect are the state, path cost, priority, `hairpin`,
-`guard`, `root_block`, `fast_leave` (a leave always ends a membership at once),
+`guard`, `root_block`, `fast_leave` (a leave ends the membership of the port at once),
 `learning`, `flood`, `mcast_flood`, `bcast_flood`, `isolated` and `fdb_flush`.
 The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`,
 `mcast_router`, group limits, ...) are -EOPNOTSUPP for another value than their
@@ -5692,6 +5704,32 @@ References (public-only, all IETF documents):
 - RTM_GETMULTICAST and RTM_GETANYCAST dump both, and `RTNLGRP_IPV6_MCADDR` and
   `RTNLGRP_IPV6_ACADDR` hear of each that comes or goes
   (`netlink_route::addr_groups`).
+- `igmp` keeps the IPv4 groups of each device in the same way
+  (`ipv6::mcast::filter` for both): 224.0.0.1 while it is up, and those of sockets with
+  the sources that all of them together want to hear. A packet for a group that the
+  device is not in, or from a source that nobody in it wants, goes no further
+  (`ip_check_mc_rcu`); a message of IGMP itself is for all of the group. The groups
+  outlast the device's being down, and end with it or with a MTU below 68. An address
+  that comes over rtnetlink with `IFA_F_MCAUTOJOIN` is a group that the device joins
+  (`igmp::add_address`), and leaves with the address.
+- The Internet Group Management Protocol (RFC 1112, RFC 2236, RFC 3376) tells the link
+  of them. In version 3 what is joined, left or filtered in another way is reported to
+  224.0.0.22 as often as the robustness says, at random times within
+  `igmpv3_unsolicited_report_interval`; in versions 1 and 2 a joined group is reported to
+  itself `net.ipv4.igmp_qrv` times, within `igmpv2_unsolicited_report_interval`, and in
+  version 2 the host that reported it last tells 224.0.0.2 of its end. Reports come from
+  the address of the device, or 0.0.0.0 without one, with a TTL of 1, TOS 0xc0, the
+  don't-fragment bit and the Router Alert option, and are no longer than the MTU.
+  224.0.0.1 is never reported, and nothing of 224.0.0.0/24 while
+  `net.ipv4.igmp_link_local_mcast_reports` is 0. At most 32 queries wait for each device,
+  of which a pass looks at 8, and a device keeps 1024 groups that it has left to tell
+  routers of. The robustness and the intervals are those of the querier, or `igmp_qrv`
+  (2). After a query of version 1 or 2 the device speaks that version until the router
+  has been silent for long enough, unless `force_igmp_version` (that of `conf.all`
+  first) says which one. While an old version is spoken, the report of another host
+  makes that of this one needless.
+- RTM_GETMULTICAST for AF_INET dumps the groups with their users, and
+  `RTNLGRP_IPV4_MCADDR` hears of each that comes or goes (`netlink_route::mcaddr4`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

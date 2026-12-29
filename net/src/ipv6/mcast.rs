@@ -36,7 +36,7 @@ use crate::raw_sock::ARPHRD_ETHER;
 use crate::tcb_map::TcbMap;
 
 mod autojoin;
-mod filter;
+pub(crate) mod filter;
 mod query;
 mod report;
 
@@ -69,20 +69,20 @@ const MAF_LOADED: u32 = 4;
 const MAF_NOREPORT: u32 = 8;
 const MAF_GSQUERY: u32 = 0x10;
 
-const MS: u64 = 1_000_000;
-const SECOND: u64 = 1000 * MS;
+pub(crate) const MS: u64 = 1_000_000;
+pub(crate) const SECOND: u64 = 1000 * MS;
 /// `MLD_QI_DEFAULT`, `MLD_QRI_DEFAULT`: how often a router asks, and how long it waits,
 /// until one says otherwise.
 const QUERY_INTERVAL: u64 = 125 * SECOND;
 const RESPONSE_INTERVAL: u64 = 10 * SECOND;
 /// Changes that come together go into one report (`mld_ifc_start_work`: 2 jiffies).
-const SOON: u64 = 2 * MS;
+pub(crate) const SOON: u64 = 2 * MS;
 
 /// A time that never comes.
-const NEVER: u64 = u64::MAX;
+pub(crate) const NEVER: u64 = u64::MAX;
 
 /// How many groups are looked at before the lock is given up for a moment.
-const AT_ONCE: usize = 32;
+pub(crate) const AT_ONCE: usize = 32;
 /// How many groups that it has left a device keeps until routers have been told. They ask
 /// before they forget the others, as where Linux finds no memory (`mld_add_delrec`).
 pub(crate) const MOST_GONE: usize = 1024;
@@ -172,7 +172,7 @@ pub fn configure_for_tests() {
 
 pub(crate) const TEST_DEVICE: &str = "mldt";
 
-pub(super) fn is_tested() -> bool {
+pub(crate) fn is_tested() -> bool {
     TESTED.load(Ordering::Relaxed)
 }
 
@@ -224,11 +224,11 @@ struct Then {
 /// The random times of a device: from a random start, as nothing may be asked for under
 /// the lock.
 #[derive(Debug)]
-struct Random(u64);
+pub(crate) struct Random(pub(crate) u64);
 
 impl Random {
     /// `get_random_u32_below`, 0 for a `limit` of 0.
-    fn below(&mut self, limit: u64) -> u64 {
+    pub(crate) fn below(&mut self, limit: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut x = self.0;
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -433,7 +433,7 @@ impl Dev {
 }
 
 /// The next few keys of `map` behind `last`.
-fn page<V>(map: &TcbMap<[u8; 16], V>, last: Option<[u8; 16]>) -> Vec<[u8; 16]> {
+pub(crate) fn page<A: Copy + Ord, V>(map: &TcbMap<A, V>, last: Option<A>) -> Vec<A> {
     let from = last.map_or(Bound::Unbounded, Bound::Excluded);
     let behind = map.range((from, Bound::Unbounded));
     behind.take(AT_ONCE).map(|(addr, _)| *addr).collect()
@@ -863,7 +863,7 @@ pub(crate) fn shown(net_ns_id: u64, name: &str) -> Vec<Shown> {
 
 /// The devices of namespace `net_ns_id` in the order of their numbers: these, the
 /// kernel's names and those that programs see.
-pub(super) fn devices(net_ns_id: u64) -> Vec<(u32, String, String)> {
+pub(crate) fn devices(net_ns_id: u64) -> Vec<(u32, String, String)> {
     let shown = |dev: iface::NetIfaceSnapshot| (dev.ifindex, dev.name, String::from(&*dev.ifname));
     let mut devices: Vec<_> = iface::snapshot_all_in(net_ns_id)
         .into_iter()
