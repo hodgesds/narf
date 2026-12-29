@@ -5511,11 +5511,12 @@ coverage are recorded in
 `procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
 (`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
 `net/vsock/child_ns_mode`) are its reader's network
-namespace's. `net/ipv4/conf`, `net/ipv4/ip_forward` and `net/ipv6` are those of the
+namespace's. `net/ipv4/conf`, `net/ipv4/neigh`, `net/ipv4/ip_forward` and `net/ipv6` are those of the
 namespace whose task opens a file, and its root may write them: `conf`
 (`narf_lib::sysctl::{ipv4_conf, ipv6}`) with `all`, `default` and `lo`, which a new
-namespace starts with as `net/core/devconf_inherit_init_net` says, `ipv6/neigh`
-(`narf_lib::sysctl::neigh6`), whose `gc_*` are in the initial one alone, and the values
+namespace starts with as `net/core/devconf_inherit_init_net` says, `ipv4/neigh` and
+`ipv6/neigh` (`narf_lib::sysctl::{neigh4, neigh6}`), whose `default`, with `gc_*`, starts
+with that of the initial one unless `net/core/neigh_inherit_init_net` is 0, and the values
 of the namespace (`narf_lib::sysctl::ipv6_net`), of which those of `ipv6/route` are for
 namespaces of the host's users. The others hold for the machine, where Linux has them
 once for each network namespace, and only the initial namespace writes them. Any other

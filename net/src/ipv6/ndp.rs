@@ -33,7 +33,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{all, device, device_in, Key};
-use narf_lib::sysctl::neigh6::{self, Gc, Var};
+use narf_lib::sysctl::neigh6::{self, Gc, Stat, Var, ND};
 
 use crate::netlink_dump::behind;
 use crate::pkt_ipv6::{
@@ -53,7 +53,7 @@ use super::timer;
 //
 // Its settings are `net.ipv6.neigh.*` ([`neigh6`]).
 
-/// `gc_thresh3` at the start: the neighbours the table holds, machine-wide.
+/// `gc_thresh3` at the start: the neighbours the table of a namespace holds.
 pub const GC_THRESH3: usize = 1024;
 
 /// A time of the device.
@@ -317,35 +317,39 @@ fn iface_namespace(iface: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// When `neigh_forced_gc` last ran (`tbl->last_flush`).
-static LAST_FLUSH_NS: AtomicU64 = AtomicU64::new(0);
-/// How often it runs above `gc_thresh2`, and how long a neighbour is safe from it.
+/// How often `neigh_forced_gc` runs above `gc_thresh2`, and how long a neighbour is safe from it.
 const FLUSH_NS: u64 = 5_000_000_000;
 
-/// Make room for one more neighbour. Above `gc_thresh2` now and then, and at
-/// `gc_thresh3` always, those go that did not answer, and those that have not changed for
-/// some seconds and wait for nothing (`neigh_forced_gc`). If there is still no room, the
-/// namespace that holds the most loses the one of least use to it. Returns those that
-/// went, for the caller to pass to [`lost`] once the table is unlocked.
+/// Make room for one more neighbour of namespace `net_ns_id`. Above its `gc_thresh2` now
+/// and then, and at `gc_thresh3` always, those go that did not answer, and those that have
+/// not changed for some seconds and wait for nothing (`neigh_forced_gc`). If there is still
+/// no room, the namespace loses the one of least use to it. Returns those that went, for the
+/// caller to pass to [`lost`] once the table is unlocked.
 ///
 /// LINUX-GAP: `neigh_alloc` refuses the new neighbour if no other can go
 /// ("neighbor table overflow"), which lets whoever fills the table keep
 /// everybody else from reaching a new neighbour.
 fn make_room(
     table: &mut narf_lib::tcb_arena::TcbVec<NamespacedNeigh>,
+    net_ns_id: u64,
     now_ns: u64,
 ) -> Vec<FailedNeigh> {
     let mut gone = Vec::new();
+    ND.add_stat(net_ns_id, Stat::Allocs, 1);
     let (second, third) = (
-        neigh6::threshold(Gc::Thresh2),
-        neigh6::threshold(Gc::Thresh3),
+        ND.threshold(net_ns_id, Gc::Thresh2),
+        ND.threshold(net_ns_id, Gc::Thresh3),
     );
-    let since = now_ns.saturating_sub(LAST_FLUSH_NS.load(Ordering::Relaxed));
-    if table.len() < third && (table.len() < second || since <= FLUSH_NS) {
+    let held = table.iter().filter(|e| e.net_ns_id == net_ns_id).count();
+    let since = now_ns.saturating_sub(ND.flushed_ns(net_ns_id));
+    if held < third && (held < second || since <= FLUSH_NS) {
         return gone;
     }
-    let surplus = table.len().saturating_sub(second).max(1);
+    let surplus = held.saturating_sub(second).max(1);
     table.retain(|e| {
+        if e.net_ns_id != net_ns_id {
+            return true;
+        }
         let idle = match e.neigh.state {
             NeighState::Failed => true,
             NeighState::Reachable | NeighState::Stale => {
@@ -359,19 +363,15 @@ fn make_room(
         gone.push((e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip));
         false
     });
-    LAST_FLUSH_NS.store(now_ns, Ordering::Relaxed);
-    if table.len() < third {
+    ND.flushes(net_ns_id, now_ns);
+    if held - gone.len() < third {
         return gone;
     }
-    let mut held: BTreeMap<u64, usize> = BTreeMap::new();
-    for e in table.iter() {
-        *held.entry(e.net_ns_id).or_insert(0) += 1;
-    }
-    let largest = held.iter().max_by_key(|(_, n)| **n).map(|(ns, _)| *ns);
+    ND.add_stat(net_ns_id, Stat::TableFulls, 1);
     let victim = table
         .iter()
         .enumerate()
-        .filter(|(_, e)| Some(e.net_ns_id) == largest)
+        .filter(|(_, e)| e.net_ns_id == net_ns_id)
         .min_by_key(|(_, e)| (e.rank(now_ns), e.used_ns))
         .map(|(i, _)| i);
     if let Some(victim) = victim {
@@ -430,7 +430,7 @@ pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
         {
             *e = NamespacedNeigh::new(net_ns_id, entry, now);
         } else {
-            gone = make_room(&mut g, now);
+            gone = make_room(&mut g, net_ns_id, now);
             g.push(NamespacedNeigh::new(net_ns_id, entry, now));
         }
     }
@@ -456,7 +456,7 @@ fn neigh_update_in(net_ns_id: u64, iface: &str, ip: [u8; 16], up: NeighUpdate) -
             Some(at) if !up.create && g[at].neigh.state == NeighState::Failed => return false,
             Some(at) => at,
             None if up.create => {
-                gone = make_room(&mut g, now);
+                gone = make_room(&mut g, net_ns_id, now);
                 g.push(NamespacedNeigh::new(
                     net_ns_id,
                     Neigh {
@@ -521,7 +521,7 @@ pub(crate) fn begin_resolution(net_ns_id: u64, iface: &str, ip: [u8; 16]) -> Res
             }
             e.start_resolution(now)
         } else {
-            gone = make_room(&mut g, now);
+            gone = make_room(&mut g, net_ns_id, now);
             let mut e = NamespacedNeigh::new(
                 net_ns_id,
                 Neigh {
@@ -731,14 +731,22 @@ const DRAW_NS: u64 = 300 * 1_000_000_000;
 pub(crate) fn gc_pass(now_ns: u64) -> bool {
     if now_ns.saturating_sub(LAST_DRAWN_NS.load(Ordering::Relaxed)) > DRAW_NS {
         LAST_DRAWN_NS.store(now_ns, Ordering::Relaxed);
-        neigh6::redraw_reachable_times();
+        ND.redraw_reachable_times();
     }
+    ND.count_periodic_run();
     // Lock order: `ROUTERS` before `NEIGH`. Nothing else holds both.
     let mut routers = ROUTERS.lock();
     routers.retain(|e| now_ns < e.router.deadline_ns);
     let mut g = NEIGH.lock();
-    if g.len() >= neigh6::threshold(Gc::Thresh1) {
+    // Each namespace whose table has `gc_thresh1` or more.
+    let mut held: BTreeMap<u64, usize> = BTreeMap::new();
+    for e in g.iter() {
+        *held.entry(e.net_ns_id).or_insert(0) += 1;
+    }
+    held.retain(|net_ns_id, n| *n >= ND.threshold(*net_ns_id, Gc::Thresh1));
+    if !held.is_empty() {
         g.retain(|e| match e.neigh.state {
+            _ if !held.contains_key(&e.net_ns_id) => true,
             NeighState::Failed => false,
             NeighState::Incomplete | NeighState::Delay | NeighState::Probe => true,
             NeighState::Reachable | NeighState::Stale => {

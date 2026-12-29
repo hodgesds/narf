@@ -98,6 +98,11 @@ pub fn send_arp_request_on(net_ns_id: u64, iface_name: &str, target_ip: [u8; 4])
 }
 
 fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Result<(), ()> {
+    let asks = arp_cache::question(&iface.name, target_ip);
+    if asks == arp_cache::Question::Programs {
+        crate::netlink_route::ask_programs(iface.net_ns_id, &iface.name, &target_ip);
+        return Ok(());
+    }
     let asked_for = arp_cache::get_entry(&iface.name, target_ip).map_or([0; 4], |e| e.asked_for);
     let src = if arp_rules::announces(iface.net_ns_id, &iface.name, target_ip, asked_for) {
         asked_for
@@ -109,11 +114,8 @@ fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Resu
     };
     arp_xmit(iface, |frame| {
         let n = pkt::build_arp_request(frame, iface.mac, src, target_ip)?;
-        // Probe a known neighbour by unicast. Initial resolution uses broadcast.
-        if let Some(entry) = arp_cache::get_entry(&iface.name, target_ip) {
-            if entry.state == arp_cache::ArpState::Probe {
-                frame[..6].copy_from_slice(&entry.mac);
-            }
+        if let arp_cache::Question::Known(mac) = asks {
+            frame[..6].copy_from_slice(&mac);
         }
         Some(n)
     })
@@ -199,13 +201,20 @@ fn neigh_start_for(
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         return Some(mac);
     }
-    let first = arp_cache::begin_resolution(iface_name, nexthop);
+    let begun = arp_cache::begin_resolution(iface_name, nexthop);
     if source != [0; 4] {
         arp_cache::note_source(iface_name, nexthop, source);
     }
-    if first {
-        neigh_add_timer(net_ns_id, iface_name, nexthop);
-        let _ = send_arp_request_on(net_ns_id, iface_name, nexthop);
+    match begun {
+        arp_cache::Resolution::Started => {
+            neigh_add_timer(net_ns_id, iface_name, nexthop);
+            let _ = send_arp_request_on(net_ns_id, iface_name, nexthop);
+        }
+        // What waits for it goes, and nobody is told.
+        arp_cache::Resolution::Refused => {
+            drop(arp_cache::take_pending(net_ns_id, iface_name, nexthop));
+        }
+        arp_cache::Resolution::UnderWay => {}
     }
     arp_cache::lookup(iface_name, nexthop)
 }
@@ -914,7 +923,7 @@ fn arp_process(
     }
     // The node itself, or another that answers for it, comes first (`pneigh_enqueue`).
     let to_all = ethernet_dst.is_none_or(|dst| dst != dev.mac);
-    if by_proxy && to_all && !again {
+    if by_proxy && to_all && !again && crate::arp_proxy::waits(&dev) {
         crate::arp_proxy::answer_later(&dev, &arp);
         return;
     }

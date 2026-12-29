@@ -233,10 +233,12 @@ struct DevConf {
 
 /// What the settings of a namespace and of its `lo` take, for its maker to be charged, those
 /// of [`super::ipv4_net`] with them.
-pub const NAMESPACE_MEMORY: usize =
-    size_of::<NetConf>() + size_of::<DevConf>() + super::ipv4_net::NAMESPACE_MEMORY;
+pub const NAMESPACE_MEMORY: usize = size_of::<NetConf>()
+    + size_of::<DevConf>()
+    + super::neigh::NAMESPACE_MEMORY
+    + super::ipv4_net::NAMESPACE_MEMORY;
 /// The same for a device.
-pub const DEVICE_MEMORY: usize = size_of::<DevConf>();
+pub const DEVICE_MEMORY: usize = size_of::<DevConf>() + super::neigh::DEVICE_MEMORY;
 
 struct State {
     /// Those of the namespaces but the initial one.
@@ -427,6 +429,7 @@ pub fn default_value(net_ns_id: u64, key: Key) -> u32 {
 
 /// Give `iface` the values of `conf.default` when it comes to namespace `net_ns_id`.
 pub fn init_device(net_ns_id: u64, iface: &str) {
+    super::neigh4::ARP.device_came(net_ns_id, iface);
     let mut state = STATE.lock();
     let key = key_of(net_ns_id, iface);
     if !state.devices.contains_key(&*key) {
@@ -446,6 +449,7 @@ pub fn has_device(net_ns_id: u64, iface: &str) -> bool {
 
 /// `iface` goes.
 pub fn forget_device(iface: &str) {
+    super::neigh4::ARP.device_went(iface);
     let mut state = STATE.lock();
     state.devices.remove(iface);
     state.count();
@@ -455,6 +459,7 @@ pub fn forget_device(iface: &str) {
 /// starts with what `net.core.devconf_inherit_init_net` says, and with a device `lo`.
 pub fn init_namespace(net_ns_id: u64, creator: u64) {
     super::ipv4_net::init_namespace(net_ns_id);
+    super::neigh4::ARP.namespace_came(net_ns_id);
     let inherit = super::core::DEVCONF_INHERIT_INIT_NET.load(Ordering::Relaxed);
     let mut state = STATE.lock();
     let conf = match inherit {
@@ -475,6 +480,7 @@ pub fn init_namespace(net_ns_id: u64, creator: u64) {
 /// Namespace `net_ns_id` ended, and its `lo` with it.
 pub fn remove_namespace(net_ns_id: u64) {
     super::ipv4_net::remove_namespace(net_ns_id);
+    super::neigh4::ARP.namespace_went(net_ns_id);
     let mut state = STATE.lock();
     state.nets.remove(&net_ns_id);
     state.devices.remove(&*key_of(net_ns_id, "lo"));

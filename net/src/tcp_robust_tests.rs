@@ -645,8 +645,8 @@ fn smoke_connect_fails_ehostunreach_when_arp_gives_up() -> TestResult {
         requests += arp_requests_for(&drain(), peer);
         status = tcp_core::connect_status(id);
     }
-    if requests != 6 {
-        return TestResult::Fail("want the full probe budget (6 requests) before giving up");
+    if requests != 3 {
+        return TestResult::Fail("want mcast_solicit (3) requests before giving up");
     }
     if status != tcp_core::ConnectStatus::Failed(narf_lib::errno::EHOSTUNREACH as i32) {
         return TestResult::Fail("a connect whose neighbour failed must be EHOSTUNREACH");

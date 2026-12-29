@@ -104,7 +104,7 @@ extern crate alloc;
 
 mod conf4;
 mod conf6;
-mod neigh6;
+mod neigh;
 mod net4;
 mod net6;
 mod number;
@@ -530,8 +530,7 @@ fn has_devices(dir: &[&str]) -> bool {
     matches!(
         dir,
         ["net", "bonding" | "vlan" | "dev_snmp6"]
-            | ["sys", "net", "ipv4" | "ipv6", "conf"]
-            | ["sys", "net", "ipv6", "neigh"]
+            | ["sys", "net", "ipv4" | "ipv6", "conf" | "neigh"]
     )
 }
 
@@ -561,10 +560,10 @@ pub(super) fn shown_in(dir: &[&str], name: alloc::string::String) -> alloc::stri
 /// Whether the caller's network namespace has what the registry has at `path`:
 /// of the directories `conf/<device>` those of its own devices, `all`, `default`
 /// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device), and not all
-/// of `net.ipv6` ([`net6::is_here`], [`neigh6::is_here`]).
+/// of `net.ipv6` ([`net6::is_here`], [`neigh::is_here`]).
 pub(super) fn is_here(path: &[&str]) -> bool {
     match path {
-        ["sys", "net", "ipv6", "neigh", rest @ ..] => return neigh6::is_here(rest),
+        ["sys", "net", "ipv4" | "ipv6", "neigh", rest @ ..] => return neigh::is_here(rest),
         ["sys", "net", "ipv6", rest @ ..] if !net6::is_here(rest) => return false,
         _ => {}
     }
@@ -578,7 +577,7 @@ pub(super) fn is_here(path: &[&str]) -> bool {
 }
 
 /// Linux has these settings once for each network namespace. Here all but those of
-/// [`conf4`], [`conf6`], [`neigh6`], [`net4`] and [`net6`] hold for the machine: only the initial
+/// [`conf4`], [`conf6`], [`neigh`], [`net4`] and [`net6`] hold for the machine: only the initial
 /// namespace changes them. `EPERM` otherwise, as `proc_sys_call_handler` says.
 pub(super) fn may_write() -> Result<(), FsError> {
     if callers_net() == 0 {
@@ -1079,7 +1078,14 @@ pub fn register_all() {
     // ── net.ipv6 (conf/all/* + global) ──────────────────────────────────
 
     conf6::register(None);
-    neigh6::register(None);
+    neigh::register(false, None);
+    neigh::register(true, None);
+    register_sysctl(SysctlEntry {
+        path: "net/core/neigh_inherit_init_net",
+        read: || read_atomic(&narf_lib::sysctl::core::NEIGH_INHERIT_INIT_NET),
+        write: Some(|s| write_u8_minmax(&narf_lib::sysctl::core::NEIGH_INHERIT_INIT_NET, s, 0, 1)),
+        perms: 0o644,
+    });
     register_sysctl(SysctlEntry {
         path: "net/core/devconf_inherit_init_net",
         read: || read_atomic(&narf_lib::sysctl::core::DEVCONF_INHERIT_INIT_NET),
@@ -1610,12 +1616,13 @@ pub fn dev_conf_event(iface: &str, v6: bool, present: bool) {
         (true, true) => register_dev_conf6(iface),
         (false, false) => {
             super::unregister_proc(&alloc::format!("sys/net/ipv4/conf/{iface}"));
+            super::unregister_proc(&neigh::dir(false, Some(iface)));
             narf_lib::sysctl::ipv4::forget_device_conf(iface);
         }
         (true, false) => {
             super::net::dev_snmp6_event(iface, false);
             super::unregister_proc(&alloc::format!("sys/net/ipv6/conf/{iface}"));
-            super::unregister_proc(&neigh6::dir(Some(iface)));
+            super::unregister_proc(&neigh::dir(true, Some(iface)));
             narf_lib::sysctl::ipv6::forget_device_conf(iface);
         }
     }
@@ -1633,7 +1640,7 @@ fn register_dev_conf6(iface: &str) {
     let net_ns_id = device_net(iface).unwrap_or(0);
     narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface, 1500);
     conf6::register(Some(iface));
-    neigh6::register(Some(iface));
+    neigh::register(true, Some(iface));
     super::net::dev_snmp6_event(iface, true);
 }
 
@@ -1643,6 +1650,7 @@ fn register_dev_conf4(iface: &str) {
     let net_ns_id = device_net(iface).unwrap_or(0);
     narf_lib::sysctl::ipv4::init_device_conf(net_ns_id, iface);
     conf4::register(Some(iface));
+    neigh::register(false, Some(iface));
 }
 
 // The per-device conf keys are not `SysctlEntry`s, so they bypass

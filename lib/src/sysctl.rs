@@ -54,6 +54,11 @@ pub mod core {
     /// `addrconf_init_net`).
     pub static DEVCONF_INHERIT_INIT_NET: AtomicU32 = AtomicU32::new(0);
 
+    /// `net.core.neigh_inherit_init_net`: whether the neighbour tables of a new network
+    /// namespace start with the values that `net.{ipv4,ipv6}.neigh.default` of the initial
+    /// one has now, or with those that Linux starts with (`neigh_table_inherit`).
+    pub static NEIGH_INHERIT_INIT_NET: AtomicU32 = AtomicU32::new(1);
+
     /// Codes for [`DEFAULT_QDISC`], matching `QdiscKind` discriminants
     /// for the kinds a default may name.
     pub const DEFAULT_QDISC_PFIFO_FAST: u32 = 0;
@@ -835,4 +840,6 @@ pub mod ipv4_net;
 pub mod ipv6;
 pub mod ipv6_net;
 pub mod mld;
+pub mod neigh;
+pub mod neigh4;
 pub mod neigh6;

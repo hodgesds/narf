@@ -16,9 +16,8 @@
 //! ```
 //!
 //! - **Incomplete**: ARP request has been sent; MAC not yet known.
-//! - **Reachable**: MAC is confirmed valid. Expires after
-//!   `REACHABLE_TIME_NS` (30 s, matching Linux's
-//!   `NEIGH_VAR_BASE_REACHABLE_TIME` at `net/ipv4/arp.c:170`).
+//! - **Reachable**: MAC is confirmed valid. Expires after a random time between a half
+//!   of the device's `base_reachable_time` and one and a half of it.
 //! - **Stale**: reachable timer expired; the entry is still usable but
 //!   its next use starts delayed revalidation.
 //! - **Delay**: the last known MAC can be used while the probe timer runs.
@@ -26,11 +25,14 @@
 //!
 //! ## Eviction policy
 //!
-//! The cache is bounded to `MAX_ENTRIES` (1024 per interface). When a
-//! new entry would exceed the bound, the entry with the oldest
-//! `last_used_ns` timestamp is evicted (LRU). Ref: Linux
-//! `neigh_forced_gc()` in `net/core/neighbour.c` performs a similar GC
-//! sweep, evicting NUD_FAILED / NUD_STALE entries first.
+//! The caches of a network namespace hold `gc_thresh3` entries together, those that an
+//! administrator entered to stay not counted. Above `gc_thresh2` those go that did not
+//! answer and those that nobody has confirmed for some seconds (`neigh_forced_gc()` in
+//! `net/core/neighbour.c`). If there is still no room for a new one, the entry of least use
+//! goes, and of those the one with the oldest `last_used_ns`.
+//!
+//! How long and how often everything is done is what `net.ipv4.neigh.<dev>` of the device
+//! says ([`narf_lib::sysctl::neigh4`]).
 //!
 //! ## Gratuitous ARP
 //!
@@ -49,6 +51,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_arena::{TcbDeque, TcbString};
 
@@ -56,57 +59,59 @@ use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Bound;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::neigh4::{Gc, Stat, Var, ARP};
 use narf_scheduler::narf_time;
 
 use crate::iface;
 use crate::pkt;
 use crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
 
-// ── Constants ──────────────────────────────────────────────────────────
+// ── Settings (`net.ipv4.neigh`) ─────────────────────────────────────────
 
-/// Reachable entries expire after 30 s. Matches Linux
-/// `NEIGH_VAR_BASE_REACHABLE_TIME` at `net/ipv4/arp.c:170`.
-pub const REACHABLE_TIME_NS: u64 = 30_000_000_000;
-
-/// Per-interface cache bound. The 1025th insert evicts the LRU.
-/// Linux's ARP table defaults to gc_thresh3 = 1024 entries.
+/// `gc_thresh3` at the start: the entries that the caches of a namespace hold.
 pub const MAX_ENTRIES: usize = 1024;
 
-/// Retransmit interval for an unanswered request —
-/// `NEIGH_VAR_RETRANS_TIME` = 1 s (`net/ipv4/arp.c:169`).
-pub const RETRANS_TIME_NS: u64 = 1_000_000_000;
+/// `NEIGH_VAR(n->parms, …)`: what the device has of `var`, a number or milliseconds. The
+/// kernel's own names of devices are one for the machine.
+fn setting(iface_name: &str, var: Var) -> u32 {
+    ARP.count(0, iface_name, var)
+}
 
-/// `arp_tbl`'s DELAY_PROBE_TIME before the first unicast probe.
-const DELAY_PROBE_TIME_NS: u64 = 5_000_000_000;
-/// `arp_tbl`'s LOCKTIME protects the first mapping from competing replies.
-const LOCKTIME_NS: u64 = 1_000_000_000;
+fn time_ns(iface_name: &str, var: Var) -> u64 {
+    u64::from(setting(iface_name, var)) * 1_000_000
+}
 
-// Probe budget, from the same table. `neigh_max_probes`
-// (`net/core/neighbour.c:1055`) is
-//
-//     UCAST_PROBES + APP_PROBES +
-//     (nud_state & NUD_PROBE ? MCAST_REPROBES : MCAST_PROBES)
-//
-// and `arp_tbl` sets UCAST = MCAST = 3 while leaving APP_PROBES and
-// MCAST_REPROBES unset (0). So a fresh resolution gets 6 attempts and a
-// re-probe of an entry we already knew gets 3 — fewer, because a host that
-// answered once and has now gone quiet is not worth the same effort.
-const UCAST_PROBES: u8 = 3;
-const APP_PROBES: u8 = 0;
-const MCAST_PROBES: u8 = 3;
-const MCAST_REPROBES: u8 = 0;
+/// How long an answer may take: RETRANS_TIME, and HZ/100 or more.
+fn retrans_ns(iface_name: &str) -> u64 {
+    time_ns(iface_name, Var::RetransTime).max(10_000_000)
+}
+
+/// `parms->reachable_time`, in milliseconds: of a device, or with `None` of
+/// `neigh.default` of the namespace.
+pub(crate) fn reachable_ms(net_ns_id: u64, iface_name: Option<&str>) -> u32 {
+    ARP.reachable_ms(net_ns_id, iface_name).unwrap_or_else(|| {
+        let random = crate::ipv6::addrs::random_below(1 << 32) as u32;
+        ARP.draw_reachable_ms(net_ns_id, iface_name, random)
+    })
+}
+
+fn reachable_ns(iface_name: &str) -> u64 {
+    u64::from(reachable_ms(0, Some(iface_name))) * 1_000_000
+}
 
 /// `neigh_max_probes()` for an entry in `state`.
-fn max_probes(state: ArpState) -> u8 {
-    UCAST_PROBES
-        + APP_PROBES
-        + if state == ArpState::Probe {
-            MCAST_REPROBES
-        } else {
-            MCAST_PROBES
-        }
+fn max_probes(iface_name: &str, state: ArpState) -> u32 {
+    let last = if state == ArpState::Probe {
+        Var::McastResolicit
+    } else {
+        Var::McastSolicit
+    };
+    setting(iface_name, Var::UcastSolicit)
+        .saturating_add(setting(iface_name, Var::AppSolicit))
+        .saturating_add(setting(iface_name, last))
 }
 
 // ── Entry types ────────────────────────────────────────────────────────
@@ -144,10 +149,12 @@ pub struct ArpEntry {
     pub expires_at: u64,
     /// Monotonic nanosecond timestamp of last use. Used for LRU eviction.
     pub last_used_ns: u64,
-    /// Probes sent for the resolution currently in flight — Linux
-    /// `neigh->probes`. Compared against [`max_probes`] to decide when to
-    /// give up. Reset to 0 whenever a reply confirms the entry.
-    pub requests_outstanding: u8,
+    /// How far the questions of the resolution in flight have come (`neigh->probes`):
+    /// UCAST_PROBES of them go to the known address, which a resolution has none for,
+    /// then APP_PROBES to programs, and the others to the link. Compared against
+    /// [`max_probes`] to decide when to give up. Reset to 0 whenever a reply confirms the
+    /// entry.
+    pub requests_outstanding: u32,
     /// Monotonic deadline for the next retransmit while Incomplete or
     /// Probe: the expiry of the neighbour's resolution timer
     /// (`tcp_stack`'s per-neighbour `timer_list`, Linux `neigh->timer`).
@@ -189,23 +196,60 @@ fn now_ns() -> u64 {
     narf_time::monotonic_ns()
 }
 
-/// Evict the LRU entry from `cache` when it's at capacity.
-fn maybe_evict(cache: &mut TcbMap<[u8; 4], ArpEntry>) {
-    if cache.len() < MAX_ENTRIES {
+/// How often `neigh_forced_gc` runs above `gc_thresh2`, and how long an entry is safe from
+/// it.
+const FLUSH_NS: u64 = 5_000_000_000;
+
+/// `neigh_alloc`: make room for one more entry of `iface_name`, among those of its
+/// namespace that nobody entered to stay (`exempt_from_gc`).
+///
+/// LINUX-GAP: `neigh_alloc` refuses the new neighbour if no other can go
+/// ("neighbor table overflow"), which lets whoever fills the table keep
+/// everybody else from reaching a new neighbour.
+fn make_room(caches: &mut TcbVec<IfaceArpCache>, iface_name: &str, now: u64) {
+    let net_ns_id = ARP.namespace_of(iface_name);
+    ARP.add_stat(net_ns_id, Stat::Allocs, 1);
+    let is_ours = |cache: &IfaceArpCache| ARP.namespace_of(&cache.name) == net_ns_id;
+    let ours: Vec<usize> = caches
+        .iter()
+        .enumerate()
+        .filter(|(_, cache)| is_ours(cache))
+        .map(|(at, _)| at)
+        .collect();
+    let learned = |cache: &IfaceArpCache| {
+        let entries = cache.entries.iter();
+        entries.filter(|(_, e)| !e.is_permanent()).count()
+    };
+    let held: usize = ours.iter().map(|at| learned(&caches[*at])).sum();
+    let (second, third) = (
+        ARP.threshold(net_ns_id, Gc::Thresh2),
+        ARP.threshold(net_ns_id, Gc::Thresh3),
+    );
+    let since = now.saturating_sub(ARP.flushed_ns(net_ns_id));
+    if held < third && (held < second || since <= FLUSH_NS) {
         return;
     }
-    // `exempt_from_gc`: permanent ones take no room of the others.
-    let learned = cache.iter().filter(|(_, e)| !e.is_permanent()).count();
-    if learned < MAX_ENTRIES {
+    ARP.flushes(net_ns_id, now);
+    let surplus = held.saturating_sub(second).max(1);
+    let mut gone = 0;
+    for at in &ours {
+        caches[*at].entries.retain(|_, e| {
+            let idle = match e.state_at(now) {
+                ArpState::Failed => true,
+                ArpState::Stale => now.saturating_sub(e.updated_at) > FLUSH_NS,
+                _ => false,
+            };
+            let goes = idle && gone < surplus;
+            gone += usize::from(goes);
+            !goes
+        });
+    }
+    if held - gone < third {
         return;
     }
-    // `neigh_forced_gc` reaps the entries that are worth least first, and
-    // ordering matters under pressure: a Failed entry holds no usable
-    // address, and a Stale one can be re-resolved, while evicting a
-    // Reachable entry throws away a working translation. Ranking by state
-    // and only then by LRU is what the module doc has always claimed this
-    // does; it used to be pure LRU, so a burst of failures could evict live
-    // entries and leave the dead ones resident.
+    ARP.add_stat(net_ns_id, Stat::TableFulls, 1);
+    // A Failed entry holds no usable address, and a Stale one can be re-resolved, while a
+    // Reachable one is a working translation: by state first, and by use only then.
     fn rank(e: &ArpEntry) -> u8 {
         match e.state {
             ArpState::Failed => 0,
@@ -215,13 +259,14 @@ fn maybe_evict(cache: &mut TcbMap<[u8; 4], ArpEntry>) {
             ArpState::Reachable => 4,
         }
     }
-    let victim = cache
+    let victim = ours
         .iter()
-        .filter(|(_, e)| !e.is_permanent())
-        .min_by_key(|(_, e)| (rank(e), e.last_used_ns))
-        .map(|(k, _)| *k);
-    if let Some(k) = victim {
-        cache.remove(&k);
+        .flat_map(|at| caches[*at].entries.iter().map(move |(ip, e)| (*at, ip, e)))
+        .filter(|(_, _, e)| !e.is_permanent())
+        .min_by_key(|(_, _, e)| (rank(e), e.last_used_ns))
+        .map(|(at, ip, _)| (at, *ip));
+    if let Some((at, ip)) = victim {
+        caches[at].entries.remove(&ip);
     }
 }
 
@@ -266,7 +311,7 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
         entry.state = ArpState::Delay;
         entry.updated_at = now;
         entry.requests_outstanding = 0;
-        entry.retrans_at = now + DELAY_PROBE_TIME_NS;
+        entry.retrans_at = now + time_ns(iface_name, Var::DelayFirstProbeTime);
     }
     entry.last_used_ns = now;
     let mac = entry.mac;
@@ -280,7 +325,7 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
 }
 
 /// Insert or refresh an `(ip, mac)` mapping. On a new entry the state
-/// is set to `Reachable` with `expires_at = now + REACHABLE_TIME_NS`.
+/// is set to `Reachable` for the reachable time of the device.
 /// On an existing entry the MAC is updated and the state is reset to
 /// `Reachable` (this is what happens when an ARP reply arrives).
 ///
@@ -317,11 +362,14 @@ pub(super) fn update_mapping(
     mode: MappingUpdate,
 ) -> bool {
     let now = now_ns();
+    let net_ns_id = ARP.namespace_of(iface_name);
+    ARP.add_stat(net_ns_id, Stat::Lookups, 1);
     let mut g = CACHES.lock();
-    let map = get_or_create_cache(&mut g, iface_name);
+    let known = get_or_create_cache(&mut g, iface_name).get(&ip).copied();
     let mut updated_at = now;
     let mut usable = false;
-    if let Some(entry) = map.get(&ip) {
+    if let Some(entry) = known {
+        ARP.add_stat(net_ns_id, Stat::Hits, 1);
         // `__neigh_update`: without NEIGH_UPDATE_F_ADMIN a permanent entry stays as it is.
         if entry.is_permanent() {
             return false;
@@ -330,7 +378,7 @@ pub(super) fn update_mapping(
         if valid
             && entry.mac != mac
             && mode == MappingUpdate::RefreshExisting
-            && now.saturating_sub(entry.updated_at) <= LOCKTIME_NS
+            && now.saturating_sub(entry.updated_at) <= time_ns(iface_name, Var::Locktime)
         {
             return false;
         }
@@ -346,15 +394,15 @@ pub(super) fn update_mapping(
     } else if mode != MappingUpdate::CreateOrReplace {
         return false;
     } else {
-        maybe_evict(map);
+        make_room(&mut g, iface_name, now);
     }
-    map.insert(
+    get_or_create_cache(&mut g, iface_name).insert(
         ip,
         ArpEntry {
             mac,
             state,
             updated_at,
-            expires_at: now + REACHABLE_TIME_NS,
+            expires_at: now.saturating_add(reachable_ns(iface_name)),
             last_used_ns: now,
             requests_outstanding: 0,
             retrans_at: 0,
@@ -374,63 +422,102 @@ pub(super) fn update_mapping(
 pub fn mark_incomplete(iface_name: &str, ip: [u8; 4]) {
     let now = now_ns();
     let mut g = CACHES.lock();
-    let map = get_or_create_cache(&mut g, iface_name);
-    start_probes(map, ip, now);
+    start_probes(&mut g, iface_name, ip, now);
+}
+
+/// What [`begin_resolution`] found.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Resolution {
+    /// The caller asks the first question ([`question`]); the timer repeats it.
+    Started,
+    /// Somebody is being asked already, or the address is known.
+    UnderWay,
+    /// Nobody is to be asked, neither programs nor the link.
+    Refused,
 }
 
 /// Only the first sender after a miss or NUD_FAILED starts probing.
 /// Concurrent senders share that solicitation and its retry budget.
-pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> bool {
+pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> Resolution {
     let now = now_ns();
     let mut caches = CACHES.lock();
-    let map = get_or_create_cache(&mut caches, iface_name);
-    if map
+    if get_or_create_cache(&mut caches, iface_name)
         .get(&ip)
         .is_some_and(|entry| entry.state != ArpState::Failed)
     {
-        return false;
+        return Resolution::UnderWay;
     }
-    start_probes(map, ip, now);
-    true
+    if start_probes(&mut caches, iface_name, ip, now) {
+        Resolution::Started
+    } else {
+        Resolution::Refused
+    }
 }
 
-fn start_probes(map: &mut TcbMap<[u8; 4], ArpEntry>, ip: [u8; 4], now: u64) {
-    if let Some(entry) = map.get_mut(&ip) {
-        // An existing entry starts a FRESH resolution. This used to be an
-        // `or_insert_with`, which silently did nothing for an entry that
-        // already existed — so the probe counter stuck at 1 and the
-        // retransmit deadline was never armed.
-        //
-        // A Stale/Reachable entry being re-probed keeps its MAC and becomes
-        // Probe (Linux `neigh_event_send` -> NUD_PROBE); anything else
-        // restarts as Incomplete.
-        entry.state = match entry.state {
-            ArpState::Reachable | ArpState::Stale | ArpState::Delay | ArpState::Probe => {
-                ArpState::Probe
-            }
-            _ => ArpState::Incomplete,
-        };
-        entry.updated_at = now;
-        entry.requests_outstanding = 1;
-        entry.asked_for = [0; 4];
-        entry.retrans_at = now + RETRANS_TIME_NS;
-        entry.last_used_ns = now;
-        return;
+/// `__neigh_event_send`: returns whether somebody is asked. An existing entry starts a
+/// FRESH resolution: a Stale/Reachable entry being re-probed keeps its MAC and becomes
+/// Probe; anything else restarts as Incomplete.
+fn start_probes(
+    caches: &mut TcbVec<IfaceArpCache>,
+    iface_name: &str,
+    ip: [u8; 4],
+    now: u64,
+) -> bool {
+    let known = get_or_create_cache(caches, iface_name).get(&ip).copied();
+    if known.is_none() {
+        make_room(caches, iface_name, now);
     }
-    maybe_evict(map);
-    map.insert(
-        ip,
-        ArpEntry {
-            mac: [0u8; 6],
-            state: ArpState::Incomplete,
-            updated_at: now,
-            expires_at: 0,
-            last_used_ns: now,
-            requests_outstanding: 1,
-            retrans_at: now + RETRANS_TIME_NS,
-            asked_for: [0; 4],
-        },
-    );
+    let is_valid =
+        known.is_some_and(|entry| !matches!(entry.state, ArpState::Incomplete | ArpState::Failed));
+    let mut entry = ArpEntry {
+        mac: known.filter(|_| is_valid).map_or([0; 6], |entry| entry.mac),
+        state: ArpState::Probe,
+        updated_at: now,
+        expires_at: known.map_or(0, |entry| entry.expires_at),
+        last_used_ns: now,
+        // The first question is the caller's.
+        requests_outstanding: 1,
+        retrans_at: now + retrans_ns(iface_name),
+        asked_for: [0; 4],
+    };
+    let mut asks = true;
+    if !is_valid {
+        asks = setting(iface_name, Var::McastSolicit) != 0
+            || setting(iface_name, Var::AppSolicit) != 0;
+        entry.state = ArpState::Incomplete;
+        entry.requests_outstanding = setting(iface_name, Var::UcastSolicit).saturating_add(1);
+    }
+    if !asks {
+        entry.state = ArpState::Failed;
+        entry.requests_outstanding = 0;
+        entry.retrans_at = 0;
+    }
+    get_or_create_cache(caches, iface_name).insert(ip, entry);
+    asks
+}
+
+/// Whom a question goes to (`arp_solicit`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Question {
+    /// The neighbour, whose known address is to be confirmed.
+    Known([u8; 6]),
+    /// The programs that enter neighbours.
+    Programs,
+    Link,
+}
+
+/// Whom the question for `ip` that is due goes to.
+pub(crate) fn question(iface_name: &str, ip: [u8; 4]) -> Question {
+    let Some(entry) = get_entry(iface_name, ip) else {
+        return Question::Link;
+    };
+    // It has been counted already.
+    let asked = entry.requests_outstanding.saturating_sub(1);
+    match asked.checked_sub(setting(iface_name, Var::UcastSolicit)) {
+        None if entry.state == ArpState::Probe => Question::Known(entry.mac),
+        Some(asked) if asked < setting(iface_name, Var::AppSolicit) => Question::Programs,
+        _ => Question::Link,
+    }
 }
 
 /// A packet from `source` waits for the first answer of `ip`.
@@ -448,6 +535,9 @@ pub(crate) fn insert_permanent(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     let now = now_ns();
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
+    if !map.contains_key(&ip) {
+        ARP.add_stat(ARP.namespace_of(iface_name), Stat::Allocs, 1);
+    }
     let entry = ArpEntry {
         mac,
         state: ArpState::Reachable,
@@ -548,9 +638,10 @@ pub(crate) fn poll_resolution_with_failure(
     }
     if entry.state == ArpState::Delay {
         entry.state = ArpState::Probe;
+        entry.requests_outstanding = 0;
         entry.updated_at = now;
     }
-    if entry.requests_outstanding >= max_probes(entry.state) {
+    if entry.requests_outstanding >= max_probes(iface_name, entry.state) {
         entry.state = ArpState::Failed;
         entry.updated_at = now;
         // `neigh_invalidate` drops the hardware address: a Failed entry
@@ -559,11 +650,12 @@ pub(crate) fn poll_resolution_with_failure(
         entry.retrans_at = 0;
         detach_failed();
         drop(g);
+        ARP.add_stat(ARP.namespace_of(iface_name), Stat::ResFailed, 1);
         crate::route::gateway_changed(iface_name, ip);
         return ResolutionStep::GaveUp;
     }
     entry.requests_outstanding = entry.requests_outstanding.saturating_add(1);
-    entry.retrans_at = now + RETRANS_TIME_NS;
+    entry.retrans_at = now + retrans_ns(iface_name);
     ResolutionStep::Retransmit
 }
 
@@ -582,47 +674,58 @@ pub fn retrans_deadline(iface_name: &str, ip: [u8; 4]) -> Option<u64> {
 
 // ── Garbage collection (`neigh_periodic_work`) ─────────────────────────
 
-/// `gc_thresh1`: below this many entries the periodic GC leaves the table
-/// alone (`arp_tbl`, `net/ipv4/arp.c`).
-pub const GC_THRESH1: usize = 128;
-/// `GC_STALETIME`: an unused entry older than this is collected (60 s).
-pub const GC_STALETIME_NS: u64 = 60_000_000_000;
-/// The GC runs every `BASE_REACHABLE_TIME / 2`.
-pub const GC_INTERVAL_NS: u64 = REACHABLE_TIME_NS / 2;
+/// When `neigh_periodic_work` last drew the reachable times (`tbl->last_rand`), and how
+/// often it does.
+static LAST_DRAWN_NS: AtomicU64 = AtomicU64::new(0);
+const DRAW_NS: u64 = 300 * 1_000_000_000;
 
-/// One `neigh_periodic_work` pass at `now`: once the table holds at least
-/// [`GC_THRESH1`] entries, drop every FAILED entry and every entry outside a
-/// timer state (not resolving, not reachable) unused for
-/// [`GC_STALETIME_NS`]. Returns the entries dropped.
+/// `tbl->last_rand`.
+pub(crate) fn drawn_ns() -> u64 {
+    LAST_DRAWN_NS.load(Ordering::Relaxed)
+}
+
+/// One `neigh_periodic_work` pass at `now`: once the caches of a namespace hold
+/// `gc_thresh1` entries or more, drop every FAILED entry and every entry outside a
+/// timer state (not resolving, not reachable) unused for the `gc_stale_time` of its device.
+/// Returns the entries dropped.
 pub fn neigh_periodic_gc(now: u64) -> usize {
-    let mut g = CACHES.lock();
-    let total: usize = g.iter().map(|c| c.entries.len()).sum();
-    if total < GC_THRESH1 {
-        return 0;
+    if now.saturating_sub(drawn_ns()) > DRAW_NS {
+        LAST_DRAWN_NS.store(now, Ordering::Relaxed);
+        ARP.redraw_reachable_times();
     }
+    ARP.count_periodic_run();
+    let mut g = CACHES.lock();
+    let mut held: BTreeMap<u64, usize> = BTreeMap::new();
+    for cache in g.iter() {
+        *held.entry(ARP.namespace_of(&cache.name)).or_insert(0) += cache.entries.len();
+    }
+    held.retain(|net_ns_id, n| *n >= ARP.threshold(*net_ns_id, Gc::Thresh1));
     let mut dropped = 0;
     for cache in g.iter_mut() {
+        if !held.contains_key(&ARP.namespace_of(&cache.name)) {
+            continue;
+        }
+        let stale_ns = time_ns(&cache.name, Var::GcStaleTime);
         let before = cache.entries.len();
-        cache.entries.retain(|_, e| {
-            // A Reachable entry past its expiry is Stale (NARF ages lazily).
-            let reachable = e.state == ArpState::Reachable && now < e.expires_at;
-            // NUD_IN_TIMER: resolving or reachable entries are not collected.
-            if reachable
-                || matches!(
-                    e.state,
-                    ArpState::Incomplete | ArpState::Delay | ArpState::Probe
-                )
-            {
-                return true;
-            }
-            !(e.state == ArpState::Failed || now.saturating_sub(e.last_used_ns) >= GC_STALETIME_NS)
+        // NUD_IN_TIMER: resolving or reachable entries are not collected.
+        cache.entries.retain(|_, e| match e.state_at(now) {
+            ArpState::Failed => false,
+            ArpState::Stale => now.saturating_sub(e.last_used_ns) < stale_ns,
+            _ => true,
         });
         dropped += before - cache.entries.len();
     }
     drop(g);
-    // Those that `maybe_evict` took since the last pass count too.
+    // Those that `make_room` took since the last pass count too.
     crate::route::gateways_forgotten();
     dropped
+}
+
+/// The entries of namespace `net_ns_id`.
+pub(crate) fn entries_in(net_ns_id: u64) -> usize {
+    let g = CACHES.lock();
+    let ours = g.iter().filter(|c| ARP.namespace_of(&c.name) == net_ns_id);
+    ours.map(|cache| cache.entries.len()).sum()
 }
 
 /// `tbl->gc_work`: deferrable delayed work (its timer never wakes an idle
@@ -647,7 +750,9 @@ fn neigh_gc_fn(_: narf_scheduler::workqueue::WorkRef) {
 }
 
 fn arm_gc() {
-    let delay = narf_time::timer::ns_to_jiffies(GC_INTERVAL_NS);
+    // `max(HZ, BASE_REACHABLE_TIME / 2)`, of the namespace that has the least.
+    let half_ms = ARP.least_default(Var::BaseReachableTime).max(2000) / 2;
+    let delay = narf_time::timer::ns_to_jiffies(half_ms as u64 * 1_000_000);
     // SAFETY: the delayed work is a static.
     unsafe {
         narf_scheduler::workqueue::queue_delayed_work(
@@ -746,7 +851,7 @@ pub fn arp_insert_from_rx(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
 }
 
 /// Test helper: make the retransmit timer fire immediately, so a test can
-/// walk the probe budget without waiting `RETRANS_TIME_NS` per step.
+/// walk the probe budget without waiting `retrans_time_ms` per step.
 #[doc(hidden)]
 pub fn __force_retrans_due(iface_name: &str, ip: [u8; 4]) {
     let mut g = CACHES.lock();
@@ -804,24 +909,14 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
         }
     }
 
-    /// [`Self::push_within`] [`UNRES_QLEN_BYTES`].
-    pub(crate) fn push(
-        &mut self,
-        key: NeighKey<A>,
-        len: usize,
-        frame: T,
-    ) -> (TcbDeque<(usize, T)>, Option<NeighKey<A>>) {
-        self.push_within(UNRES_QLEN_BYTES, key, len, frame)
-    }
-
-    /// Queue `frame`, of `len` bytes, on the neighbour `key`. Past `most`
-    /// bytes the neighbour's oldest frames make room; past
-    /// [`GC_THRESH3`] neighbours the one that has waited longest does.
+    /// Queue `frame`, of `len` bytes, on the neighbour `key`. Past `most.0`
+    /// bytes the neighbour's oldest frames make room; past `most.1`
+    /// neighbours of the namespace the one that has waited longest does.
     /// Returns the frames that left, for the caller to free outside the
     /// table's lock, and that neighbour.
     pub(crate) fn push_within(
         &mut self,
-        most: usize,
+        most: (usize, usize),
         key: NeighKey<A>,
         len: usize,
         frame: T,
@@ -830,9 +925,12 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
         let mut dropped = TcbDeque::new();
         let mut overflowed = None;
         if !self.queues.contains_key(&key) {
-            if self.queues.len() >= GC_THRESH3 {
-                if let Some((_, oldest)) = self.by_age.pop_first() {
-                    if let Some(queue) = self.queues.remove(&oldest) {
+            let is_ours = |other: &NeighKey<A>| other.0 == key.0;
+            if self.queues.keys().filter(|other| is_ours(other)).count() >= most.1 {
+                let mut by_age = self.by_age.values();
+                let oldest = by_age.find(|other| is_ours(other)).cloned();
+                if let Some(oldest) = oldest {
+                    if let Some(queue) = self.remove(&oldest) {
                         dropped = queue.frames;
                     }
                     overflowed = Some(oldest);
@@ -851,7 +949,7 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
             );
         }
         if let Some(queue) = self.queues.get_mut(&key) {
-            while queue.bytes.saturating_add(charge) > most {
+            while queue.bytes.saturating_add(charge) > most.0 {
                 let Some(old) = queue.frames.pop_front() else {
                     break;
                 };
@@ -891,15 +989,13 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
     }
 }
 
-/// `neigh->parms->queue_len_bytes` (`/proc/sys/net/ipv4/neigh/*/unres_qlen_bytes`,
-/// default `SK_WMEM_MAX` = 212992): the bytes one neighbour may hold queued,
+/// `unres_qlen_bytes` at the start (`SK_WMEM_DEFAULT`): the bytes one neighbour may hold queued,
 /// each frame charged with [`SKB_TRUESIZE_OVERHEAD`] on top of its length as
 /// Linux charges `skb->truesize`.
 pub const UNRES_QLEN_BYTES: usize = 212_992;
 
-/// `arp_tbl.gc_thresh3` (`/proc/sys/net/ipv4/neigh/default/gc_thresh3`): how
-/// many neighbours, machine-wide, may hold a queue at once.
-pub const GC_THRESH3: usize = 1024;
+/// `gc_thresh3` at the start: how many neighbours of a namespace may hold a queue at once.
+pub const GC_THRESH3: usize = MAX_ENTRIES;
 
 // Lock order: `CACHES`, then `PENDING`. Queued transmits are never run or
 // freed under either: what a continuation captured may take other locks.
@@ -907,9 +1003,9 @@ static PENDING: IrqSafeSpinLock<PendingTable<[u8; 4], NeighCont>> =
     IrqSafeSpinLock::new(PendingTable::new());
 
 /// Queue `cont` (a frame of `len` bytes) on the neighbour `(iface, ip)`. Past
-/// [`UNRES_QLEN_BYTES`] the neighbour's oldest transmits are dropped first.
+/// `unres_qlen_bytes` the neighbour's oldest transmits are dropped first.
 ///
-/// Past [`GC_THRESH3`] waiting neighbours, the one that has waited longest
+/// Past `gc_thresh3` waiting neighbours of the namespace, the one that has waited longest
 /// loses its queue and is returned, for the caller to end its resolution.
 /// LINUX-GAP: `neigh_alloc` refuses the new neighbour instead ("neighbour
 /// table overflow"): a program that sends to addresses nobody has would then
@@ -923,7 +1019,11 @@ pub fn queue_pending(
     cont: NeighCont,
 ) -> Option<(u64, String, [u8; 4])> {
     let key = (net_ns_id, String::from(iface_name), ip);
-    let (dropped, overflowed) = PENDING.lock().push(key, len, cont);
+    let most = (
+        setting(iface_name, Var::UnresQlenBytes) as usize,
+        ARP.threshold(net_ns_id, Gc::Thresh3),
+    );
+    let (dropped, overflowed) = PENDING.lock().push_within(most, key, len, cont);
     drop(dropped);
     overflowed
 }
@@ -1109,9 +1209,8 @@ pub(crate) fn entries_from(
 pub fn __insert_with_expiry(iface_name: &str, ip: [u8; 4], mac: [u8; 6], expires_at: u64) {
     let now = now_ns();
     let mut g = CACHES.lock();
-    let map = get_or_create_cache(&mut g, iface_name);
-    maybe_evict(map);
-    map.insert(
+    make_room(&mut g, iface_name, now);
+    get_or_create_cache(&mut g, iface_name).insert(
         ip,
         ArpEntry {
             mac,
@@ -1132,7 +1231,8 @@ pub fn __insert_with_expiry(iface_name: &str, ip: [u8; 4], mac: [u8; 6], expires
 ///
 /// `neigh_timer_handler` (`net/core/neighbour.c:1165`) gives up once
 /// `probes >= neigh_max_probes()`, which for a fresh ARP resolution is
-/// UCAST(3) + APP(0) + MCAST(3) = 6. Before this, `requests_outstanding`
+/// UCAST(3) + APP(0) + MCAST(3) = 6. `__neigh_event_send` starts to count at
+/// UCAST(3), so that the link is asked three times. Before this, `requests_outstanding`
 /// was only ever reset to zero — never incremented, never read — so an
 /// entry that got no reply sat Incomplete forever and the `→ Failed`
 /// transition this module's own diagram documents did not exist.
@@ -1152,12 +1252,11 @@ fn smoke_arp_incomplete_exhausts_probe_budget() -> narf_kernel_test::TestResult 
         return TestResult::Fail("a resolution must not retransmit before RETRANS_TIME");
     }
 
-    // The first probe was the request that created the entry, so five more
-    // retransmits are allowed before the budget of six is spent.
-    for i in 0..5 {
+    // The first probe was the request that created the entry, so two more
+    // retransmits are allowed before `mcast_solicit` is spent.
+    for _ in 0..2 {
         __force_retrans_due(IFACE, IP);
         if poll_resolution(IFACE, IP) != ResolutionStep::Retransmit {
-            let _ = i;
             return TestResult::Fail("resolution gave up before the probe budget was spent");
         }
     }
@@ -1179,12 +1278,12 @@ fn smoke_arp_incomplete_exhausts_probe_budget() -> narf_kernel_test::TestResult 
 }
 narf_kernel_test::kernel_test_in!("net/arp", smoke_arp_incomplete_exhausts_probe_budget);
 
-/// Re-probing a known entry gets a SMALLER budget than a fresh resolution.
+/// Re-probing a known entry has a budget of its own.
 ///
 /// `neigh_max_probes` uses MCAST_REPROBES for NUD_PROBE and MCAST_PROBES
 /// otherwise, and `arp_tbl` leaves MCAST_REPROBES unset (0) while setting
-/// MCAST_PROBES to 3. So a fresh resolution gets 6 attempts and a re-probe
-/// of an address that already answered once gets 3.
+/// MCAST_PROBES to 3. So an address that already answered once is asked
+/// `ucast_solicit` times where it is known, and nobody else is.
 fn smoke_arp_probe_budget_smaller_than_incomplete() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     const IFACE: &str = "arptest1";
@@ -1219,7 +1318,7 @@ narf_kernel_test::kernel_test_in!("net/arp", smoke_arp_probe_budget_smaller_than
 /// cache has to be undone by the first reply that arrives, or the entry
 /// would outlive the outage.
 ///
-/// (The eviction ordering `maybe_evict` now applies is asserted by
+/// (The eviction ordering `make_room` applies is asserted by
 /// inspection rather than here: filling 1024 entries to observe it is a
 /// poor trade for what it proves.)
 fn smoke_arp_failed_entry_revives_on_reply() -> narf_kernel_test::TestResult {
@@ -1251,17 +1350,17 @@ fn smoke_arp_failed_entry_revives_on_reply() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!("net/arp", smoke_arp_failed_entry_revives_on_reply);
 
 /// `neigh_periodic_work`: below `gc_thresh1` the table is left alone; at or
-/// above it, FAILED entries and entries unused for `GC_STALETIME` go, while
+/// above it, FAILED entries and entries unused for `gc_stale_time` go, while
 /// a resolving entry stays.
 fn smoke_arp_periodic_gc_drops_stale_and_failed() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     const IFACE: &str = "arp-gc";
     __reset_for_test();
     let now = now_ns();
-    for i in 0..(GC_THRESH1 as u8 - 10) {
+    for i in 0..(128u8 - 10) {
         insert(IFACE, [10, 9, 1, i], [2, 0, 0, 0, 1, i]);
     }
-    if neigh_periodic_gc(now + 2 * GC_STALETIME_NS) != 0 {
+    if neigh_periodic_gc(now + 120_000_000_000) != 0 {
         __reset_for_test();
         return TestResult::Fail("GC ran below gc_thresh1");
     }
@@ -1275,11 +1374,11 @@ fn smoke_arp_periodic_gc_drops_stale_and_failed() -> narf_kernel_test::TestResul
         return TestResult::Fail("GC dropped fresh entries");
     }
     let total = entry_count(IFACE);
-    let dropped = neigh_periodic_gc(now + 2 * GC_STALETIME_NS);
+    let dropped = neigh_periodic_gc(now + 120_000_000_000);
     let left = entry_state(IFACE, [10, 9, 3, 1]);
     __reset_for_test();
     if dropped != total - 1 {
-        return TestResult::Fail("GC did not drop every unused entry past GC_STALETIME");
+        return TestResult::Fail("GC did not drop every unused entry past gc_stale_time");
     }
     if left != Some(ArpState::Incomplete) {
         return TestResult::Fail("GC dropped a resolving entry");

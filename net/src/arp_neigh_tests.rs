@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! What `net.ipv4.neigh.*` does (net/core/neighbour.c, net/ipv4/arp.c of v7.4): each test
+//! has a network namespace of its own ([`with_net4`]).
+
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::neigh4::{Gc, Var, ARP};
+use narf_scheduler::narf_time::monotonic_ns;
+
+use crate::arp_cache::{self, ArpState};
+use crate::ipv6_conf_tests::{attr, told};
+use crate::pkt::{write_arp, ArpPacket, ARP_OP_REPLY, ARP_OP_REQUEST, ETH_HDR_LEN};
+use crate::{iface, tcp_stack};
+
+pub(crate) type Outcome = Result<(), &'static str>;
+
+pub(crate) const MAC: [u8; 6] = [0x02, 0, 0, 0, 0x78, 0x01];
+pub(crate) const PEER: [u8; 6] = [0x02, 0, 0, 0, 0x78, 0x09];
+const MS: u64 = 1_000_000;
+
+static SENT: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+
+fn keep(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
+    SENT.lock().push(frame.to_vec());
+    Ok(())
+}
+
+/// Frames that were sent since the last look.
+pub(crate) fn sent4() -> Vec<Vec<u8>> {
+    core::mem::take(&mut *SENT.lock())
+}
+
+/// Run `body` in the namespace `net`, whose device number `n` of `names` has the address
+/// `10.78.n.1/24`.
+pub(crate) fn with_net4(net: u64, names: &[&str], body: impl FnOnce() -> Outcome) -> TestResult {
+    crate::create_network_namespace(net);
+    for (at, name) in names.iter().enumerate() {
+        iface::register(name, MAC, keep);
+        iface::set_net_ns(name, net);
+        iface::set_link_state(name, true);
+        iface::add_addr(name, [10, 78, at as u8, 1], 24);
+    }
+    let _ = sent4();
+    let outcome = body();
+    for name in names {
+        iface::unregister(name);
+    }
+    crate::release_network_namespace(net);
+    let _ = sent4();
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+
+/// `dev` gets an ARP message in a frame for everybody.
+pub(crate) fn hears(net: u64, dev: &str, op: u16, sha: [u8; 6], spa: [u8; 4], tpa: [u8; 4]) {
+    let mut body = [0u8; 28];
+    let tha = [0; 6];
+    let message = ArpPacket {
+        op,
+        sha,
+        spa,
+        tha,
+        tpa,
+    };
+    let _ = write_arp(&mut body, &message);
+    tcp_stack::handle_arp_on_in(&body, net, Some(dev));
+}
+
+/// Where the ARP requests for `target` went that were sent since the last look.
+fn requests(target: [u8; 4]) -> Vec<[u8; 6]> {
+    let mut to = Vec::new();
+    for frame in sent4() {
+        let asks =
+            frame.get(ETH_HDR_LEN + 6..ETH_HDR_LEN + 8) == Some(&ARP_OP_REQUEST.to_be_bytes()[..]);
+        if asks && frame.get(ETH_HDR_LEN + 24..ETH_HDR_LEN + 28) == Some(&target[..]) {
+            to.push([frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]]);
+        }
+    }
+    to
+}
+
+/// `neigh_max_probes`, `arp_solicit`: a neighbour is asked as often as `*_solicit` say,
+/// `retrans_time_ms` apart, and programs are where `app_solicit` says.
+fn arp_asks_as_the_keys_say() -> TestResult {
+    const NET: u64 = 0x7636_00c1;
+    const DEV: &str = "v4neigh-ask";
+    /// `RTNLGRP_NEIGH`, `RTM_GETNEIGH`.
+    const GROUP: u32 = 1 << 2;
+    const GETNEIGH: [u8; 2] = 30u16.to_ne_bytes();
+    with_net4(NET, &[DEV], || {
+        let set = |var, v| ARP.set(NET, DEV, var, v);
+        let send = |ip| {
+            tcp_stack::neigh_output_on(NET, DEV, ip, 60, alloc::boxed::Box::new(|_| {}));
+        };
+        // Until the neighbour has failed.
+        let ask_on = |ip| {
+            for _ in 0..8 {
+                arp_cache::__force_retrans_due(DEV, ip);
+                tcp_stack::neigh_tick();
+            }
+        };
+        let silent = [10, 78, 0, 9];
+        set(Var::McastSolicit, 2);
+        set(Var::RetransTime, 60_000);
+        send(silent);
+        let due = arp_cache::retrans_deadline(DEV, silent);
+        if due.is_none_or(|at| at < monotonic_ns() + 50_000 * MS) {
+            return Err("retrans_time_ms is not waited for");
+        }
+        ask_on(silent);
+        if requests(silent) != [[0xff; 6]; 2] {
+            return Err("the link is not asked mcast_solicit times");
+        }
+        set(Var::McastSolicit, 0);
+        send(silent);
+        if !requests(silent).is_empty()
+            || arp_cache::entry_state(DEV, silent) != Some(ArpState::Failed)
+            || arp_cache::__pending_count(DEV, silent) != 0
+        {
+            return Err("somebody is asked although nobody is to be");
+        }
+        set(Var::AppSolicit, 1);
+        let asked = told(NET, GROUP, || send(silent));
+        let question = asked.first();
+        if asked.len() != 1
+            || question.and_then(|m| m.get(4..6)) != Some(&GETNEIGH[..])
+            || question.and_then(|m| m.get(16)) != Some(&2)
+            || question.and_then(|m| attr(m, 12, 1)) != Some(&silent[..])
+            || !requests(silent).is_empty()
+        {
+            return Err("programs are not asked for the neighbour");
+        }
+        // An address that is not confirmed in time is asked at first, then the link.
+        let idle = [10, 78, 0, 8];
+        set(Var::AppSolicit, 0);
+        set(Var::UcastSolicit, 1);
+        set(Var::McastResolicit, 1);
+        arp_cache::__insert_with_expiry(DEV, idle, PEER, 1);
+        send(idle);
+        let _ = sent4();
+        ask_on(idle);
+        if requests(idle) != [PEER, [0xff; 6]] {
+            return Err("a known address is not asked ucast_solicit times, and then the link");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", arp_asks_as_the_keys_say);
+
+/// `arp_process`, `__neigh_event_send`, `neigh_periodic_work`: `locktime`,
+/// `base_reachable_time_ms`, `unres_qlen_bytes`, `gc_stale_time` and `gc_thresh1` to 3 of
+/// the namespace.
+fn arp_neighbours_keep_to_their_keys() -> TestResult {
+    const NET: u64 = 0x7636_00c2;
+    const DEV: &str = "v4neigh-keys";
+    with_net4(NET, &[DEV], || {
+        let set = |var, v| ARP.set(NET, DEV, var, v);
+        let near = [10, 78, 0, 9];
+        let mut other = PEER;
+        other[5] = 0x0a;
+        let mac = || arp_cache::get_entry(DEV, near).map(|entry| entry.mac);
+        arp_cache::insert(DEV, near, PEER);
+        set(Var::Locktime, 60_000);
+        hears(NET, DEV, ARP_OP_REPLY, other, near, [10, 78, 0, 1]);
+        if mac() != Some(PEER) {
+            return Err("another answer is taken within locktime");
+        }
+        set(Var::Locktime, 0);
+        while arp_cache::get_entry(DEV, near).is_some_and(|e| e.last_used_ns >= monotonic_ns()) {}
+        hears(NET, DEV, ARP_OP_REPLY, other, near, [10, 78, 0, 1]);
+        if mac() != Some(other) {
+            return Err("no other answer is taken after locktime");
+        }
+        set(Var::BaseReachableTime, 1000);
+        let before = monotonic_ns();
+        arp_cache::insert(DEV, near, PEER);
+        let ends = arp_cache::get_entry(DEV, near).map_or(0, |entry| entry.expires_at);
+        if ends < before + 500 * MS || ends > monotonic_ns() + 1500 * MS {
+            return Err("a neighbour is not reachable for base_reachable_time_ms");
+        }
+        let silent = [10, 78, 0, 7];
+        set(
+            Var::UnresQlenBytes,
+            2 * (60 + crate::raw_sock::SKB_TRUESIZE_OVERHEAD as i32),
+        );
+        for _ in 0..3 {
+            tcp_stack::neigh_output_on(NET, DEV, silent, 60, alloc::boxed::Box::new(|_| {}));
+        }
+        if arp_cache::__pending_count(DEV, silent) != 2 {
+            return Err("more waits than unres_qlen_bytes allows");
+        }
+        arp_cache::remove(DEV, silent);
+        // `near` alone is left.
+        set(Var::GcStaleTime, 5000);
+        ARP.set_gc(NET, Gc::Thresh1, 2);
+        let later = monotonic_ns() + 6000 * MS;
+        arp_cache::neigh_periodic_gc(later);
+        if mac().is_none() {
+            return Err("a neighbour went although there are fewer than gc_thresh1");
+        }
+        ARP.set_gc(NET, Gc::Thresh1, 1);
+        arp_cache::neigh_periodic_gc(later - 2000 * MS);
+        if mac().is_none() {
+            return Err("a neighbour went before gc_stale_time");
+        }
+        arp_cache::neigh_periodic_gc(later);
+        if mac().is_some() {
+            return Err("an idle neighbour outlives gc_stale_time");
+        }
+        ARP.set_gc(NET, Gc::Thresh2, 3);
+        ARP.set_gc(NET, Gc::Thresh3, 4);
+        for last in 10..20 {
+            arp_cache::insert(DEV, [10, 78, 0, last], PEER);
+        }
+        if arp_cache::entry_count(DEV) != 4 || arp_cache::get_entry(DEV, [10, 78, 0, 19]).is_none()
+        {
+            return Err("there are not gc_thresh3 neighbours, the newest among them");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", arp_neighbours_keep_to_their_keys);
+
+/// `pneigh_enqueue`: a request that is answered for another waits below `proxy_delay`, and
+/// no more than `proxy_qlen` and one do.
+fn arp_answers_for_others_wait_as_the_keys_say() -> TestResult {
+    use narf_lib::sysctl::ipv4_conf::{self, Key};
+    const NET: u64 = 0x7636_00c3;
+    const A: &str = "v4neigh-pa";
+    const B: &str = "v4neigh-pb";
+    with_net4(NET, &[A, B], || {
+        ipv4_conf::set_device(A, Key::ProxyArp, 1);
+        ipv4_conf::set_device(A, Key::Forwarding, 1);
+        let ask = || hears(NET, A, ARP_OP_REQUEST, PEER, [10, 78, 0, 9], [10, 78, 1, 9]);
+        let answers = || {
+            let is_answer = |f: &Vec<u8>| f.get(20..22) == Some(&ARP_OP_REPLY.to_be_bytes()[..]);
+            sent4().iter().filter(|f| is_answer(f)).count()
+        };
+        ARP.set(NET, A, Var::ProxyDelay, 0);
+        ask();
+        if answers() != 1 {
+            return Err("proxy_delay 0: no answer at once");
+        }
+        ARP.set(NET, A, Var::ProxyDelay, 60_000);
+        ARP.set(NET, A, Var::ProxyQlen, 1);
+        for _ in 0..4 {
+            ask();
+        }
+        if answers() != 0 {
+            return Err("an answer does not wait");
+        }
+        let _ = crate::arp_proxy::timer_pass(monotonic_ns() + 60_000 * MS);
+        if answers() != 2 {
+            return Err("more requests wait than proxy_qlen says");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", arp_answers_for_others_wait_as_the_keys_say);

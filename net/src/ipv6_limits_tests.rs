@@ -315,8 +315,8 @@ fn smoke_v6_ns_teaches_the_asker() -> TestResult {
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_ns_teaches_the_asker);
 
-/// `nd_tbl.gc_thresh3`: the table holds no more than that many neighbours,
-/// and the namespace that fills it loses its own.
+/// `nd_tbl.gc_thresh3`: the table of a namespace holds no more than that many
+/// neighbours, and one that fills it loses its own.
 fn smoke_v6_neighbour_table_is_bounded() -> TestResult {
     const CROWDED: u64 = 7_301;
     const QUIET: u64 = 7_302;
@@ -337,7 +337,7 @@ fn smoke_v6_neighbour_table_is_bounded() -> TestResult {
     let newest = ndp::neigh_list_in(CROWDED).iter().any(|n| n.ip == last);
     ndp::remove_namespace(CROWDED);
     ndp::remove_namespace(QUIET);
-    if crowded >= ndp::GC_THRESH3 {
+    if crowded > ndp::GC_THRESH3 {
         return TestResult::Fail("the neighbour table grew past gc_thresh3");
     }
     if !kept {

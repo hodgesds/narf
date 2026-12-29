@@ -816,7 +816,10 @@ static PENDING6: IrqSafeSpinLock<PendingTable<[u8; 16], Pending6>> =
 /// starts its resolution next (`__neigh_event_send`).
 fn queue_pending6(net_ns_id: u64, iface: &str, neighbor: [u8; 16], len: usize, packet: Pending6) {
     let key = (net_ns_id, String::from(iface), neighbor);
-    let most = neigh6::count(net_ns_id, iface, neigh6::Var::UnresQlenBytes) as usize;
+    let most = (
+        neigh6::count(net_ns_id, iface, neigh6::Var::UnresQlenBytes) as usize,
+        neigh6::ND.threshold(net_ns_id, neigh6::Gc::Thresh3),
+    );
     let (dropped, overflowed) = PENDING6.lock().push_within(most, key, len, packet);
     drop(dropped);
     if let Some((ns, name, ip)) = overflowed {
@@ -1654,7 +1657,7 @@ pub(crate) fn start_neighbor_resolution(
             }
         }
         ndp::Resolution::AskPrograms => {
-            crate::netlink_route::ask_programs6(net_ns_id, iface_name, &target);
+            crate::netlink_route::ask_programs(net_ns_id, iface_name, &target);
         }
         ndp::Resolution::Refused => {
             drop_pending6(net_ns_id, String::from(iface_name), target);
@@ -1669,7 +1672,7 @@ pub(crate) fn start_neighbor_resolution(
 /// address or to its solicited-node group, or ask programs for it.
 pub(crate) fn send_neigh_probe(probe: &ndp::NeighProbe) {
     if probe.programs {
-        crate::netlink_route::ask_programs6(probe.net_ns_id, &probe.iface, &probe.target);
+        crate::netlink_route::ask_programs(probe.net_ns_id, &probe.iface, &probe.target);
         return;
     }
     let Some(source) =

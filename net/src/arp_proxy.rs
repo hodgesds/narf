@@ -10,17 +10,13 @@
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv4_conf::{self as conf, Key};
+use narf_lib::sysctl::neigh4::{Var, ARP};
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface::NetIfaceSnapshot;
 use crate::netdev_notifier as nn;
 use crate::pkt::{self, ArpPacket, ARP_PAYLOAD_LEN};
-
-/// `NEIGH_VAR_PROXY_DELAY` of `arp_tbl`: an answer waits for a random time below this.
-const PROXY_DELAY_MS: u64 = 800;
-/// `NEIGH_VAR_PROXY_QLEN`: a request is dropped when more than this wait on its device.
-const PROXY_QLEN: usize = 64;
 
 #[derive(Clone, Debug)]
 struct Waiting {
@@ -32,18 +28,26 @@ struct Waiting {
 
 static WAITING: IrqSafeSpinLock<TcbVec<Waiting>> = IrqSafeSpinLock::new(TcbVec::new());
 
-/// `pneigh_enqueue`: `dev` answers `request` after a while.
+/// Whether `dev` lets others answer first (`proxy_delay`).
+pub(crate) fn waits(dev: &NetIfaceSnapshot) -> bool {
+    ARP.count(dev.net_ns_id, &dev.name, Var::ProxyDelay) != 0
+}
+
+/// `pneigh_enqueue`: `dev` answers `request` after a random part of `proxy_delay`, if no
+/// more than `proxy_qlen` wait there.
 pub(crate) fn answer_later(dev: &NetIfaceSnapshot, request: &ArpPacket) {
     let mut body = [0; ARP_PAYLOAD_LEN];
     if pkt::write_arp(&mut body, request).is_none() {
         return;
     }
-    let wait_ms = crate::ipv6::addrs::random_below(PROXY_DELAY_MS);
+    let below = ARP.count(dev.net_ns_id, &dev.name, Var::ProxyDelay).max(1);
+    let most = ARP.count(dev.net_ns_id, &dev.name, Var::ProxyQlen) as usize;
+    let wait_ms = crate::ipv6::addrs::random_below(u64::from(below));
     let due_ns = monotonic_ns().saturating_add(wait_ms * 1_000_000);
     {
         let mut waiting = WAITING.lock();
         let of_device = |w: &&Waiting| w.iface.as_str() == dev.name;
-        if waiting.iter().filter(of_device).count() > PROXY_QLEN {
+        if waiting.iter().filter(of_device).count() > most {
             return;
         }
         waiting.push(Waiting {

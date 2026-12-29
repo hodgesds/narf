@@ -938,13 +938,14 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
 }
 
 /// `neigh_app_ns`: the programs that enter neighbours are asked for the address of the
-/// IPv6 neighbour `ip` on `iface`.
-pub(crate) fn ask_programs6(net_ns_id: u64, iface: &str, ip: &[u8; 16]) {
+/// neighbour `ip`, an address of either family, on `iface`.
+pub(crate) fn ask_programs(net_ns_id: u64, iface: &str, ip: &[u8]) {
     let Some(ifindex) = ifindex_for_name_in(net_ns_id, iface) else {
         return;
     };
     // `struct ndmsg`.
-    let mut body = alloc::vec![AF_INET6, 0, 0, 0];
+    let family = if ip.len() == 4 { AF_INET } else { AF_INET6 };
+    let mut body = alloc::vec![family, 0, 0, 0];
     body.extend_from_slice(&ifindex.to_ne_bytes());
     body.extend_from_slice(&NUD_INCOMPLETE.to_ne_bytes());
     body.extend_from_slice(&[0, 0]);

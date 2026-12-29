@@ -5307,8 +5307,8 @@ References (public-only, all IETF documents):
   resolution is pending. The complete UDP segment is retained on that
   neighbour's queue and emitted when the Neighbor Advertisement updates the
   cache. A queue holds `net.ipv6.neigh.<dev>.unres_qlen_bytes`, and the oldest packet
-  is dropped first and not reported to the sender; as many neighbours have one as have
-  one of IPv4 (`arp_cache::GC_THRESH3`). TCP
+  is dropped first and not reported to the sender; at most `gc_thresh3` neighbours of a
+  namespace have one. TCP
   segments and forwarded packets wait there too (`neigh_output6`). When the
   last solicitation has gone unanswered for `retrans_time_ms` the packets are dropped
   (`ndisc_error_report`): a UDP socket hears of an unreachable address
@@ -5400,11 +5400,18 @@ References (public-only, all IETF documents):
   `base_reachable_time_ms` (30 s), drawn anew every five minutes, is asked for again
   `delay_first_probe_time` (5 s) after its next use. One work, due at the earliest of
   their deadlines, asks again, gives up, ends address lifetimes and frees
-  incomplete reassemblies. The table holds at most
-  `net.ipv6.neigh.default.gc_thresh3` (1024) neighbours machine-wide; at the limit the
-  namespace that holds the most loses the one of least use. With `gc_thresh1` (128) or
+  incomplete reassemblies. A namespace has at most
+  `net.ipv6.neigh.default.gc_thresh3` (1024) neighbours; at the limit it loses the one of
+  least use. With `gc_thresh1` (128) or
   more, idle ones that are no default router leave after `gc_stale_time` (60 s), and
   failed ones at the next collection, which comes at once above `gc_thresh2` (512).
+- `arp_cache` keeps to `net.ipv4.neigh.*` (`narf_lib::sysctl::neigh4`) in the same way:
+  each network namespace has its `default` and `gc_*`, which start with those of the initial
+  one where `net.core.neigh_inherit_init_net` (1) says so and else with Linux's
+  (`neigh_table_register`), and each device its own values. Three requests go to the link
+  (`mcast_solicit`), `retrans_time_ms` apart; a known address is asked `ucast_solicit` times
+  and then the link `mcast_resolicit` times; `app_solicit` questions go to programs. Two
+  answers of different hosts within `locktime` (1 s) leave the first.
 - `ipv6::pneigh` has the addresses that this host answers solicitations for although
   they are another node's (NTF_PROXY entries of RTM_NEWNEIGH, of a device or of all):
   where `net.ipv6.conf.{all,<dev>}.proxy_ndp` is on and the device forwards, at once for

@@ -31,7 +31,7 @@ const LONGEST_NS: u64 = 3_600 * 1_000_000_000;
 /// every half `net.ipv6.neigh.default.base_reachable_time`, which is 15 seconds.
 fn gc_interval_ns() -> u64 {
     // `round_jiffies`: whole seconds.
-    let half = neigh6::default_value(neigh6::Var::BaseReachableTime) / 2000;
+    let half = neigh6::ND.least_default(neigh6::Var::BaseReachableTime) / 2000;
     let seconds = sysctl::least(sysctl::NetKey::RouteGcInterval)
         .min(i64::from(half))
         .clamp(1, 30);

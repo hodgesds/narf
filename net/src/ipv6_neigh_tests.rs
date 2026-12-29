@@ -115,7 +115,7 @@ fn reachable_time_is_random() -> TestResult {
         if ndp::reachable_ms(net, NAME) != 1499 {
             return Err("the time that was drawn is not kept");
         }
-        neigh6::redraw_reachable_times();
+        neigh6::ND.redraw_reachable_times();
         if neigh6::reachable_ms(net, NAME).is_some()
             || !(500..1500).contains(&ndp::reachable_ms(net, NAME))
         {
@@ -193,8 +193,8 @@ fn idle_neighbours_go_after_gc_stale_time() -> TestResult {
         neigh6::set(net, NAME, Var::GcStaleTime, 1000);
         let later = monotonic_ns() + 1100 * MS;
         let thresh1 = |v| {
-            let file = neigh6::FILES.iter().find(|file| file.name == "gc_thresh1");
-            file.and_then(|file| file.write(0, None, v))
+            let file = neigh6::ND.files.iter().find(|f| f.name == "gc_thresh1");
+            file.and_then(|file| neigh6::ND.write(file, net, None, v))
         };
         if thresh1(1_000_000).is_none() {
             return Err("gc_thresh1 takes no value");
