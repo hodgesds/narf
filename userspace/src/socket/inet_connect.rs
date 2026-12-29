@@ -115,7 +115,8 @@ impl SocketFile {
     /// `tcp_v6_connect`: a specific bound address and a bound port are kept;
     /// otherwise the route's preferred source (127.0.0.1 for 127/8, the address
     /// itself for any other local one) and a fresh ephemeral port
-    /// (`inet_hash_connect`, EADDRNOTAVAIL when the range is exhausted). The
+    /// (`inet_hash_connect`, EADDRNOTAVAIL when the range is exhausted, or
+    /// when a connection in TIME-WAIT keeps a bound one). The
     /// flag says a port was claimed here, for the caller to give back if the
     /// connect then fails.
     fn tcp_loopback_source(
@@ -132,14 +133,25 @@ impl SocketFile {
             .filter(|ip| !ip.is_unspecified())
             .unwrap_or(route_src);
         let port = bound.map_or(0, |name| name.port());
+        let (ns, oif) = (self.net_ns_id(), self.options.lock().bindtodevice_index);
         if port != 0 {
-            return Ok((SocketAddr::new(src, port), false));
+            let from = SocketAddr::new(src, port);
+            return match within_host::take_flow(ns, from, to, oif, false) {
+                true => Ok((from, false)),
+                false => Err(SockError::AddrNotAvail),
+            };
         }
         let peer = (to.ip().into(), to.port());
         let port = self
             .tcp_claim_port(src.into(), 0, Some(peer))
             .map_err(|_| SockError::AddrNotAvail)?;
-        Ok((SocketAddr::new(src, port), true))
+        let from = SocketAddr::new(src, port);
+        if !within_host::take_flow(ns, from, to, oif, true) {
+            // Another connection has taken it since.
+            self.tcp_unclaim_port(port);
+            return Err(SockError::AddrNotAvail);
+        }
+        Ok((from, true))
     }
 
     /// `tcp_v4_connect`, for an AF_INET6 socket to a v4-mapped address
@@ -386,9 +398,10 @@ impl SocketFile {
         let (a_to_b, b_to_a) = self.tcp_loopback_rings(ends.clone(), half_open.clone());
         let child = listener.tcp_child_within_host(self, to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
-        child.options_within_host();
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
+        child.options_within_host();
         listener.tcp_enqueue_child(child, &ends, half_open, waited)?;
+        within_host::reopened(ns, from, to, dev);
         Ok((a_to_b, b_to_a))
     }
 

@@ -590,3 +590,100 @@ kernel_test_in!(
     "userspace/proc_tcp",
     smoke_snmp_counts_segments_within_the_host
 );
+
+/// `tcp_time_wait`, `inet_twsk_alloc`: the end of a connection within the host that sent the
+/// first FIN is listed without an inode, in FIN-WAIT-2 once its socket is closed and in
+/// TIME-WAIT after the other end's FIN. It keeps its port. A reset ends it.
+fn time_wait_within_host(family: u16) -> Result<(), &'static str> {
+    use crate::socket::SockError;
+    use narf_net::tcp::tw;
+
+    let name = if family == AF_INET { "tcp" } else { "tcp6" };
+    let listener = Socket::new(family);
+    let destination = listen(&listener, family, false)?;
+    let connect = || {
+        let client = Socket::new(family);
+        ok(client.0.dispatch_op(SocketOp::Connect {
+            addr: destination.clone(),
+        }))?;
+        let server = accept(&listener)?;
+        let bound = client.0.local_addr().ok_or("missing local address")?;
+        let port = u16::from_be_bytes([bound.body[0], bound.body[1]]);
+        Ok::<_, &'static str>((client, server, port))
+    };
+    // The state and the timer of the end with this local port that has no socket.
+    let left = |port: u16| -> Result<Option<(String, String)>, &'static str> {
+        let text = table(name)?;
+        let suffix = alloc::format!(":{port:04X}");
+        let mut rows = text.lines().skip(1).filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let ours = fields.get(1)?.ends_with(&suffix) && fields.get(9) == Some(&"0");
+            ours.then(|| (fields[3].into(), fields[5].into()))
+        });
+        Ok(rows.next())
+    };
+    let waits = |port, state: &str| match left(port)? {
+        Some((found, timer)) => Ok(found == state && timer.starts_with("03:")),
+        None => Ok::<_, &'static str>(false),
+    };
+    let bind = |port| {
+        let late = Socket::new(family);
+        late.0.dispatch_op(SocketOp::Bind {
+            addr: address(family, false, port),
+        })
+    };
+
+    let (client, server, port) = connect()?;
+    if left(port)?.is_some() {
+        return Err("a connection that is open is listed without a socket");
+    }
+    drop(client);
+    if !waits(port, "05")? {
+        return Err("a closed end is not listed in FIN-WAIT-2");
+    }
+    drop(server);
+    if !waits(port, "06")? {
+        return Err("a closed connection is not listed in TIME-WAIT");
+    }
+    if !matches!(bind(port), SocketOpResult::Err(SockError::AddrInUse)) {
+        return Err("a connection in TIME-WAIT does not hold its port");
+    }
+    tw::__clear();
+    ok(bind(port)).map_err(|_| "the port is not free after TIME-WAIT")?;
+
+    // Shut down first, and closed after the other end's FIN.
+    let (client, server, port) = connect()?;
+    ok(client.0.dispatch_op(SocketOp::Shutdown { how: 1 }))?;
+    drop(server);
+    let inode = client.0.ino();
+    if !waits(port, "06")? || row(&table(name)?, inode).is_ok() {
+        return Err("an open socket does not leave its connection to TIME-WAIT");
+    }
+    drop(client);
+
+    // Data for the closed end is answered with a reset.
+    let (client, server, port) = connect()?;
+    drop(client);
+    ok(server.0.dispatch_op(SocketOp::Send {
+        buf: b"late",
+        flags: 0,
+        addr: None,
+    }))?;
+    if left(port)?.is_some() {
+        return Err("a reset leaves something of the connection");
+    }
+    drop(server);
+    tw::__clear();
+    Ok(())
+}
+
+fn smoke_proc_tcp_time_wait_within_the_host() -> TestResult {
+    crate::abi_test_support::with_setup(|| {
+        time_wait_within_host(AF_INET)?;
+        time_wait_within_host(AF_INET6)
+    })
+}
+kernel_test_in!(
+    "userspace/proc_tcp",
+    smoke_proc_tcp_time_wait_within_the_host
+);

@@ -114,11 +114,18 @@ pub(super) fn linger2_secs(t: &Tcb) -> i32 {
 /// `tcp_fin_time`: how long a connection that no process has any more waits for the
 /// peer's FIN, three and a half timeouts at least. `None` with `TCP_LINGER2` below 0.
 pub(super) fn fin_time_ns(t: &Tcb) -> Option<u64> {
-    if t.linger2_secs < 0 {
-        return None;
-    }
-    let own = u64::try_from(linger2_secs(t)).unwrap_or(0) * SECOND_NS;
-    Some(own.max(t.rtt.current_rto() / 2 * 7))
+    fin_time_of(t.linger2_secs, &t.ctl, t.rtt.current_rto())
+}
+
+/// The same for a connection with this `TCP_LINGER2`, 0 without one, and timeout.
+pub(super) fn fin_time_of(linger2: i32, ctl: &Tunables, rto_ns: u64) -> Option<u64> {
+    let secs = match linger2 {
+        ..0 => return None,
+        0 => ctl.fin_timeout.int(),
+        own => own,
+    };
+    let own = u64::try_from(secs).unwrap_or(0) * SECOND_NS;
+    Some(own.max(rto_ns / 2 * 7))
 }
 
 /// `get_random_u32_inclusive(half, ack_limit + half - 1)` in `tcp_challenge_ack_allowed`:

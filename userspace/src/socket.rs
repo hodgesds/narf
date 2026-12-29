@@ -2783,6 +2783,7 @@ impl SocketFile {
         if let Some(end) = self.end_within_host() {
             end.set_nodelay(nodelay);
             end.set_cork(cork);
+            end.set_port_bound(self.tcp_port_is_bound());
         }
     }
 
@@ -13143,7 +13144,7 @@ impl SocketFile {
                         RingBuf::shutdown_tcp(&rx, &tx, how);
                         if how != SHUT_RD {
                             if let Some(end) = &tx.writer {
-                                end.finish();
+                                end.finish(self.left_within_host());
                             }
                             Self::psock_loopback_fin(&rx, &tx, false);
                         }
@@ -13444,7 +13445,7 @@ impl SocketFile {
                 drop(state);
                 // The peer gets the RST.
                 if let Some(end) = &tx.writer {
-                    end.close(true);
+                    end.close(true, None, 0);
                 }
                 Self::psock_loopback_fin(&rx, &tx, true);
                 narf_net::readiness::notify(0);
@@ -14562,7 +14563,7 @@ impl SocketFile {
                         RingBuf::shutdown_tcp(&rx, &tx, how);
                         if how != SHUT_RD {
                             if let Some(end) = &tx.writer {
-                                end.finish();
+                                end.finish(self.left_within_host());
                             }
                             Self::psock_loopback_fin(&rx, &tx, false);
                         }
@@ -15424,22 +15425,19 @@ impl Drop for SocketFile {
             // `tcp_close`: a FIN, or an RST when received data was unread or
             // SO_LINGER is 0 seconds. One that `accept` has not returned is
             // reset with its listener (`inet_csk_listen_stop`).
-            let (no_linger, no_fin_wait) = {
+            let (no_linger, linger2) = {
                 let opts = self.options.lock();
-                (opts.linger_on && opts.linger_sec == 0, opts.tcp_linger2 < 0)
+                (opts.linger_on && opts.linger_sec == 0, opts.tcp_linger2)
             };
             reset = rx.has_data() || no_linger || self.pending_accept.load(Ordering::Acquire);
             if reset {
                 RingBuf::reset_peer(&rx, &tx);
             }
             if let Some(end) = &tx.writer {
-                end.close(reset);
-                if no_fin_wait {
-                    end.leave_fin_wait();
-                }
+                end.close(reset, self.left_within_host(), linger2);
             }
             Self::psock_loopback_fin(&rx, &tx, reset);
-            if no_fin_wait && !reset {
+            if linger2 < 0 && !reset {
                 // The other end is in CLOSE-WAIT, if it has not sent its FIN.
                 RingBuf::reset_peer(&rx, &tx);
                 Self::psock_loopback_fin(&rx, &tx, true);

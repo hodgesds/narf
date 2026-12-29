@@ -62,6 +62,8 @@ fn with_name(call: Syscall, fd: u64, addr: &[u8]) -> Option<i64> {
 /// A listener at `addr` that takes `backlog` connections and has `TCP_DEFER_ACCEPT` set
 /// to `seconds`.
 fn listener(family: u64, addr: &[u8], backlog: u64, seconds: i32) -> Result<u64, &'static str> {
+    // No connection of the listener before it holds the port.
+    narf_net::tcp::tw::__clear();
     let fd = open(family)?;
     let value = seconds.to_ne_bytes();
     let args = a4(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, value.as_ptr() as u64, 4);

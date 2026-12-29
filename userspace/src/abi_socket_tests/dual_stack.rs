@@ -79,8 +79,9 @@ fn bind_at(fd: u64, at: At, port: u16) -> Option<i64> {
     }
 }
 
-/// A socket bound to `at` and `port`.
+/// A socket bound to `at` and `port`, which no connection from before holds any more.
 fn bound(at: At, kind: u64, port: u16) -> Result<u64, &'static str> {
+    narf_net::tcp::tw::__clear();
     let fd = socket_for(at, kind)?;
     match bind_at(fd, at, port) {
         Some(0) => Ok(fd),

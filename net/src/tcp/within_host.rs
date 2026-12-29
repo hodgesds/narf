@@ -29,13 +29,14 @@
 //! and what else waits for a timer are counted when the connection is used again or the
 //! file is read.
 
-use core::net::IpAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicU8,
     Ordering::{Relaxed, SeqCst},
 };
 
 use narf_lib::errno::ECONNREFUSED;
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::tcp::{of, Namespace};
 use narf_lib::sysctl::tcp_mib::TcpMib;
 use narf_lib::tcb_arena::TcbArc;
@@ -45,9 +46,12 @@ use crate::iface;
 
 #[cfg(doc)]
 use super::core::ConnectOptions;
-use super::core::{abort_tcb, lookup_tcb, remove_tcb};
+use super::core::{abort_tcb, lookup_tcb, remove_tcb, TIME_WAIT_NS};
 use super::snmp::segments;
 use super::state_machine::{DropCause, TcpState};
+use super::tunables::fin_time_of;
+use super::tw::within as time_wait;
+pub use super::tw::within::Left;
 
 /// [`Side::keepidle`] of a socket without TCP_KEEPIDLE: `tcp_keepalive_time`.
 const BY_SYSCTL: u32 = u32::MAX;
@@ -70,6 +74,24 @@ const DELACK_NS: u64 = 40 * MS;
 
 /// `TCP_RTO_MIN`, which is the timeout on `lo` too.
 const RTO_NS: u64 = 200 * MS;
+
+/// What is left of the side that sent the first FIN.
+#[derive(Debug, Default)]
+struct Rest {
+    /// What waits once that is not the socket's any more.
+    left: Option<Left>,
+    /// Since when it does.
+    waits: Option<time_wait::Entry>,
+}
+
+#[derive(Debug)]
+struct RestLock(IrqSafeSpinLock<Rest>);
+
+impl Default for RestLock {
+    fn default() -> Self {
+        Self(IrqSafeSpinLock::new(Rest::default()))
+    }
+}
 
 /// What one socket of the connection has to do yet, or has done.
 #[derive(Debug, Default)]
@@ -118,6 +140,9 @@ struct Side {
     probes: AtomicU32,
     /// `icsk_rto_max` in milliseconds: TCP_RTO_MAX_MS, 0 for `tcp_rto_max_ms`.
     rto_max_ms: AtomicU32,
+    /// Its port came from a bind(), or is that of its listener.
+    port_bound: AtomicBool,
+    rest: RestLock,
 }
 
 impl Side {
@@ -450,16 +475,51 @@ impl Connection {
         }
     }
 
+    /// `tcp_time_wait` of the side `at`, which has sent its FIN: the `rest` of it waits in
+    /// `state` for `wait_ns`.
+    fn wait(&self, at: usize, rest: &mut Rest, state: TcpState, wait_ns: u64) {
+        let side = &self.sides[at];
+        if let Some(left) = rest.left.take() {
+            rest.waits = time_wait::enter(
+                (self.net_ns_id, &*self.ctl),
+                &left,
+                self.timestamps,
+                side.port_bound.load(Relaxed),
+                state,
+                wait_ns,
+            );
+        }
+    }
+
+    /// `tcp_fin`, `tcp_timewait_state_process`: the FIN of the other side comes to the side
+    /// `at`, which has sent its own, so that it is in TIME-WAIT from now on. Whether anything
+    /// was left of it.
+    fn last_fin(&self, at: usize) -> bool {
+        let mut rest = self.sides[at].rest.0.lock();
+        match rest.waits.take() {
+            Some(entry) => time_wait::fin_came(&entry),
+            None if rest.left.is_some() => {
+                self.wait(at, &mut rest, TcpState::TimeWait, TIME_WAIT_NS);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// `tcp_send_active_reset` or `tcp_v4_send_reset`, and `tcp_reset`: a reset of the side
     /// `by` ends the connection for both.
     #[cold]
     fn reset(&self, by: usize) {
-        if !self.open.swap(false, Relaxed) {
+        if !self.open.swap(false, SeqCst) {
             return;
         }
         self.pass(1);
         self.ctl.mib.count(TcpMib::OutRsts);
         for (at, side) in self.sides.iter().enumerate() {
+            let waits = side.rest.0.lock().waits.take();
+            if let Some(entry) = waits {
+                time_wait::end(&entry);
+            }
             match side.request.load(Relaxed) {
                 // `tcp_set_state`, from ESTABLISHED or CLOSE-WAIT.
                 NO_REQUEST if !side.finished.load(Relaxed) => {
@@ -695,46 +755,69 @@ impl End {
         self.connection.run_timers(monotonic_ns());
     }
 
-    /// `tcp_shutdown`: this end sends its FIN, and the other one acknowledges it.
-    pub fn finish(&self) {
+    /// Whether the port of this end came from a bind(), or is that of its listener.
+    pub fn set_port_bound(&self, bound: bool) {
+        self.side().port_bound.store(bound, Relaxed);
+    }
+
+    /// `tcp_shutdown`: this end sends its FIN, and the other one acknowledges it. If this
+    /// is the first of the two, `left` is what waits in TIME-WAIT after the second.
+    pub fn finish(&self, left: Option<Left>) {
         let connection = &*self.connection;
-        if !connection.is_open() || self.side().finished.swap(true, SeqCst) {
+        if !connection.is_open() {
+            return;
+        }
+        if left.is_some() {
+            self.side().rest.0.lock().left = left;
+        }
+        if self.side().finished.swap(true, SeqCst) {
             return;
         }
         self.side().stalled_ns.store(0, Relaxed);
         // What waits goes in the same segment (`tcp_send_fin`).
         self.side().unsent.store(0, Relaxed);
         self.side().unsent_due_ns.store(0, Relaxed);
-        // Where nothing knows of the connection, a reset is the answer.
+        // Of two FINs at the same time one sees the other.
+        let last = self.other().finished.load(SeqCst) && connection.open.swap(false, SeqCst);
+        if last && !connection.last_fin(1 - self.at) {
+            // Nothing knows of the connection any more, and a reset is the answer.
+            connection.pass(2);
+            connection.ctl.mib.count(TcpMib::OutRsts);
+            return;
+        }
+        // The same where the listener has forgotten it. That is counted with the reset.
         let unknown = self.other().request.load(Relaxed) == FORGOTTEN;
         connection.pass(if unknown { 1 } else { 2 });
         for side in &connection.sides {
             side.acknowledged();
         }
         connection.came_ack(1 - self.at, monotonic_ns());
-        // Of two FINs at the same time one sees the other.
-        if self.other().finished.load(SeqCst) {
-            connection.open.store(false, Relaxed);
-        }
     }
 
     /// `__tcp_close`: the socket of this end is gone. With `abort`, as for data that
     /// nobody read or SO_LINGER with no time, and for a connection that its listener
-    /// still had (`inet_csk_listen_stop`), a reset says so, else a FIN.
-    pub fn close(&self, abort: bool) {
+    /// still had (`inet_csk_listen_stop`), a reset says so, else a FIN. Until the other
+    /// end's FIN comes, `left` waits in FIN-WAIT-2 for as long as `linger2` says
+    /// (TCP_LINGER2, 0 without it). Below 0 that is no time, and a reset ends the
+    /// connection (`tcp_rcv_state_process`).
+    pub fn close(&self, abort: bool, left: Option<Left>, linger2: i32) {
         self.run_timers();
         self.side().keepidle.store(0, Relaxed);
-        if !abort && self.side().held.load(Relaxed) {
-            self.finish();
-        } else {
-            self.connection.reset(self.at);
+        if abort || !self.side().held.load(Relaxed) {
+            return self.connection.reset(self.at);
         }
-    }
-
-    /// `__tcp_close`, `tcp_rcv_state_process`: the socket of this end, which is closed,
-    /// had a TCP_LINGER2 below 0. In FIN-WAIT-2 a reset ends the connection.
-    pub fn leave_fin_wait(&self) {
-        self.connection.reset(self.at);
+        self.finish(left);
+        let connection = &*self.connection;
+        if !connection.is_open() {
+            return;
+        }
+        match fin_time_of(linger2, &connection.ctl, RTO_NS) {
+            Some(wait_ns) => {
+                let mut rest = self.side().rest.0.lock();
+                connection.wait(self.at, &mut rest, TcpState::FinWait2, wait_ns);
+            }
+            None => connection.reset(self.at),
+        }
     }
 
     /// `tcp_rcv_state_process`, `tcp_timewait_state_process`: this end sends `len` bytes
@@ -749,6 +832,26 @@ impl End {
         connection.pass_data(len.min(connection.window as usize));
         connection.reset(1 - self.at);
     }
+}
+
+/// `__inet_check_established`: a connect within the host from `from` to `to`, on the device
+/// `oif` if that is not 0, takes over what is left of a connection before it with the same
+/// ends. If the port was not bound but `picked`, `net.ipv4.tcp_tw_reuse` says when it may.
+/// Whether it did, or there was none.
+pub fn take_flow(net_ns_id: u64, from: SocketAddr, to: SocketAddr, oif: u32, picked: bool) -> bool {
+    time_wait::take(net_ns_id, from, to, oif, picked)
+}
+
+/// Whether what is left of a connection keeps such a connect off a port that the kernel
+/// would pick.
+pub fn flow_waits(net_ns_id: u64, from: SocketAddr, to: SocketAddr, oif: u32) -> bool {
+    time_wait::keeps(net_ns_id, from, to, oif)
+}
+
+/// `TCP_TW_SYN`: a listener has taken a connect from `from` to `to`, which arrived on the
+/// device `dif`. The connection before it with these ends is over there too.
+pub fn reopened(net_ns_id: u64, from: SocketAddr, to: SocketAddr, dif: u32) {
+    time_wait::reopened(net_ns_id, from, to, dif);
 }
 
 /// `tcp_connect`, `tcp_v4_send_reset`, `tcp_reset`: a connect within the host found no

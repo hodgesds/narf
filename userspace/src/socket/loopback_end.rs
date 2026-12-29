@@ -8,9 +8,53 @@
 //! What is left of a TCP connection within the host when an end has closed it or
 //! shut it down.
 
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use narf_net::tcp::within_host::Left;
+
 use super::*;
 
 impl SocketFile {
+    /// `tcp_time_wait`: what this end of a connection within the host leaves behind once it
+    /// has sent its FIN.
+    pub(super) fn left_within_host(&self) -> Option<Left> {
+        let v4 = |addr: u32| IpAddr::from(Ipv4Addr::from(addr));
+        let v6 = |addr: [u8; 16]| Ipv6Addr::from(addr).to_canonical();
+        let (local, peer) = match &*self.state.lock() {
+            SocketState::InetConnected {
+                local_addr,
+                local_port,
+                peer_addr,
+                peer_port,
+                ..
+            } => (
+                SocketAddr::new(v4(*local_addr), *local_port),
+                SocketAddr::new(v4(*peer_addr), *peer_port),
+            ),
+            SocketState::Inet6Connected {
+                local_addr,
+                local_port,
+                peer_addr,
+                peer_port,
+                ..
+            } => (
+                SocketAddr::new(v6(*local_addr), *local_port),
+                SocketAddr::new(v6(*peer_addr), *peer_port),
+            ),
+            _ => return None,
+        };
+        let options = self.options.lock();
+        Some(Left {
+            local,
+            peer,
+            inet6: self.domain == AF_INET6,
+            v6only: options.ipv6_v6only,
+            oif: options.bindtodevice_index,
+            mark: options.ext.mark,
+            sharing: self.sharing(&options),
+        })
+    }
+
     /// Both ends of this connection within the host have sent a FIN, or one a
     /// reset (`TCP_CLOSE`): it has no peer any more, though the socket stays as it
     /// is (`inet_getname`).

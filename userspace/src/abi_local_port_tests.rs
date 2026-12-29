@@ -101,6 +101,8 @@ impl Drop for Sockets {
         for fd in self.0.drain(..) {
             let _ = call(Syscall::Close.raw(), a0(fd));
         }
+        // Their connections hold no port either.
+        narf_net::tcp::tw::__clear();
     }
 }
 

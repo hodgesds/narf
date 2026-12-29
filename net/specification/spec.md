@@ -2840,7 +2840,11 @@ network namespace has `net.ipv4.tcp_max_tw_buckets` of them at most, by default 
 (`TCPTimeWaitOverflow`). An active open takes over the ends of one in TIME-WAIT if that had
 timestamps (`tcp_twsk_unique`): from a bound port always, and from one that the kernel picks
 as `net.ipv4.tcp_tw_reuse` says (2: on the loopback device alone), after
-`tcp_tw_reuse_delay` milliseconds. `tcp::mib` counts refusals, challenge
+`tcp_tw_reuse_delay` milliseconds. A connection within the host leaves the same
+(`tcp::tw::within`): the end that sent the first FIN, in FIN-WAIT-2 once its socket is closed
+and in TIME-WAIT after the other end's FIN. A connect within the host takes it over by the
+same rules, and a listener that takes the connect ends it at the other end (`TCP_TW_SYN`).
+`tcp::mib` counts refusals, challenge
 ACKs and the answers held back. The receive window is what is left of the last
 window that was sent (`Tcb::rcv_adv` is its edge, `tcp::window`). A segment that
 starts in it is taken whole, also past the edge when there is nothing left to

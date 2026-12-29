@@ -5098,7 +5098,10 @@ room the socket gets the two rings of a connection within the host in place of i
 with the epoll registrations that this had (`Readiness::move_persistent`).
 The first send to an end that has closed the connection succeeds and brings a reset,
 which is `EPIPE` (`socket/loopback_end.rs`). Once both ends have sent a FIN, or one a
-reset, `getpeername` is `ENOTCONN`. A socket that lets go of its connection with
+reset, `getpeername` is `ENOTCONN`. The end that sent the first FIN is in TIME-WAIT then, or
+in FIN-WAIT-2 while its socket is closed and the other end is open: the listings have it
+without a socket, and it holds its port as one with another host does
+(`SocketFile::left_within_host`, `narf_net::tcp::tw`). A socket that lets go of its connection with
 connect(2) to AF_UNSPEC has an `ECONNRESET` itself (`tcp_disconnect`), until a call takes
 it or the next connect.
 With `TCP_DEFER_ACCEPT` the listener's end of such a connection is half-open at

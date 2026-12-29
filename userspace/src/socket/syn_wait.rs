@@ -128,7 +128,7 @@ impl SocketFile {
             // Closed or timed out meanwhile: what the other end sends then is reset.
             RingBuf::reset_peer(&rx, &tx);
             if let Some(end) = &tx.writer {
-                end.close(true);
+                end.close(true, None, 0);
             }
             tx.close();
             rx.close();
@@ -229,6 +229,8 @@ mod tests {
 
     /// A listener for the family that holds one connection.
     fn full_listener(family: u16) -> Result<(Socket, Socket), &'static str> {
+        // No connection of the one before holds the port.
+        narf_net::tcp::tw::__clear();
         let listener = Socket::new(family);
         let addr = match family {
             AF_INET => make_sockaddr_in(0, PORT),

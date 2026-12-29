@@ -4,7 +4,7 @@
 // Related Linux source: net/ipv4/tcp_minisocks.c (tcp_time_wait,
 // tcp_timewait_state_process), net/ipv4/inet_timewait_sock.c,
 // net/ipv4/tcp_ipv4.c (tcp_twsk_unique, tcp_v4_timewait_ack, get_timewait4_sock)
-// of v6.17.
+// of v7.4.
 
 //! What is left of a connection that is over for its socket.
 //!
@@ -44,12 +44,14 @@ use super::listing::{RowKind, Tcb6Snapshot, TcbSnapshot};
 use super::metrics;
 use super::mib::{self, Mib};
 use super::options::{encode_data_options, OptionsState};
-use super::port_users::{self, PortUser};
+use super::port_users::{self, LocalAddr, PortSharing, PortUser};
 use super::state_machine::TcpState;
 use super::window;
 use crate::pkt_tcp::{TcpHeader, FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN};
 use crate::route::RouteBy;
 use crate::tcb_map::TcbMap;
+
+pub(super) mod within;
 
 /// The two ends of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,6 +156,18 @@ impl Socks {
         self.by_end.insert((sock.ends, sock.number), key);
         self.by_flow.insert(key, TcbBox::new(sock));
         old
+    }
+
+    /// `inet_twsk_reschedule`: the wait of the one with this `key`, which is in `shard`,
+    /// starts over.
+    fn wait_again(&mut self, key: Key, shard: &'static Shard) {
+        let Some(sock) = self.by_flow.get_mut(&key) else {
+            return;
+        };
+        self.by_end.remove(&(sock.ends, sock.number));
+        sock.ends = timer::jiffies() + timer::ns_to_jiffies(TIME_WAIT_NS);
+        self.by_end.insert((sock.ends, sock.number), key);
+        shard.arm(sock.ends);
     }
 
     fn remove(&mut self, key: &Key) -> Option<TcbBox<TwSock>> {
@@ -307,11 +321,10 @@ pub(super) fn enter(arc: &Arc<IrqSafeSpinLock<Tcb>>, state: TcpState, wait_ns: u
     }
 }
 
-/// `inet_twsk_hashdance_schedule`. It has its port before the connection gives it back.
+/// The rest of `t` waits. It has its port before the connection gives it back.
 fn start(t: &Tcb, state: TcpState, wait_ns: u64) {
-    let number = NEXT_NUMBER.fetch_add(1, Ordering::Relaxed);
     let sock = TwSock {
-        number,
+        number: NEXT_NUMBER.fetch_add(1, Ordering::Relaxed),
         id: t.id,
         state,
         snd_nxt: t.snd_nxt,
@@ -331,13 +344,21 @@ fn start(t: &Tcb, state: TcpState, wait_ns: u64) {
         time_wait: true,
         ..PortUser::of(t)
     };
-    port_users::insert_waiting(t.net_ns_id, t.local_port, number, t.port_bound, user);
+    schedule((Flow::of(t), t.oif), sock, t.port_bound, user, wait_ns);
+}
+
+/// `inet_twsk_hashdance_schedule`: `sock` is found by `key` for `wait_ns` from now on. It
+/// has its port, which came from a bind() if `port_bound`, as the `user` that it is.
+fn schedule(key: Key, sock: TwSock, port_bound: bool, user: PortUser, wait_ns: u64) {
+    let Flow {
+        net_ns_id, local, ..
+    } = key.0;
+    port_users::insert_waiting(net_ns_id, local.1, sock.number, port_bound, user);
     let counter = match wait_ns <= 4_000_000_000 {
         true => Mib::TimeWaitKilled,
         false => Mib::TimeWait,
     };
-    mib::count(t, counter, 1);
-    let key = (Flow::of(t), t.oif);
+    mib::add(net_ns_id, counter, 1);
     let shard = key.0.shard();
     let old = {
         let mut socks = shard.socks.lock();
@@ -611,12 +632,6 @@ fn judge(flow: &Flow, dif: u32, hdr: &TcpHeader, segment: &[u8]) -> Option<Judge
         seg_len(hdr, payload_len),
         timestamps.map(|(tsval, _)| tsval),
     );
-    let before = (sock.ends, sock.number);
-    if restart {
-        // `inet_twsk_reschedule`.
-        sock.ends = timer::jiffies() + timer::ns_to_jiffies(TIME_WAIT_NS);
-    }
-    let after = (sock.ends, sock.number);
     let judged = Judged {
         key,
         number: sock.number,
@@ -632,9 +647,7 @@ fn judge(flow: &Flow, dif: u32, hdr: &TcpHeader, segment: &[u8]) -> Option<Judge
         reply: sock.ack(),
     };
     if restart {
-        socks.by_end.remove(&before);
-        socks.by_end.insert(after, key);
-        shard.arm(after.0);
+        socks.wait_again(key, shard);
     }
     Some(judged)
 }

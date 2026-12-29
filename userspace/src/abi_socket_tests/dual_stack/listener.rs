@@ -13,6 +13,8 @@ use super::*;
 /// A listener on `::` and `port` of a socket that was made while `bindv6only` was
 /// `sysctl`, and was then given `option`, if there is one.
 fn listener_by(sysctl: bool, option: Option<i32>, port: u16) -> Result<u64, &'static str> {
+    // No connection of the listener before it holds the port.
+    narf_net::tcp::tw::__clear();
     write_bindv6only(if sysctl { "1" } else { "0" })?;
     let socket = sockopt_socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK);
     write_bindv6only("0")?;
