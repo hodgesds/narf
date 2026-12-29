@@ -36,7 +36,7 @@ mod offsets;
 use offsets::MmapOffset;
 #[path = "intel_gpu_gem_mapping.rs"]
 mod mapping;
-pub(crate) use mapping::HeldRef;
+pub(crate) use mapping::{ExportRef, HeldRef};
 #[path = "intel_gpu_gem_pages.rs"]
 pub(crate) mod pages;
 use pages::{PageKind, SystemPages};
@@ -175,6 +175,9 @@ pub struct GemObject {
     system_ccs: Mutex<bool>,
     /// Published VM bindings naming this object (Linux xe_bo_is_vm_bound).
     vm_binds: core::sync::atomic::AtomicU32,
+    /// Those bindings that are not DONTNEED, and the dma-bufs of an Xe object
+    /// (`bo->purgeable.willneed_count`). Changed under `backing`, as `vm_binds`.
+    willneed: core::sync::atomic::AtomicU32,
     /// The [`HeldRef`]s of this object.
     held_refs: core::sync::atomic::AtomicU32,
     /// The mappings that processes made of this object and that live, with or
@@ -328,6 +331,7 @@ impl GemObject {
             no_compression: AtomicBool::new(false),
             system_ccs: Mutex::new(false),
             vm_binds: core::sync::atomic::AtomicU32::new(0),
+            willneed: core::sync::atomic::AtomicU32::new(0),
             held_refs: core::sync::atomic::AtomicU32::new(0),
             cpu_maps: core::sync::atomic::AtomicU32::new(0),
             moving: AtomicBool::new(false),
@@ -477,28 +481,72 @@ impl GemObject {
         self.vm_binds.load(Ordering::Acquire) != 0
     }
 
-    /// Published VM mappings naming this object, across every VM. Xe
-    /// purgeable advice compares it against one VM's mappings so a
-    /// DONTNEED range cannot strand another VM's WILLNEED VMA.
-    pub(crate) fn vm_bind_count(&self) -> u32 {
-        self.vm_binds.load(Ordering::Acquire)
-    }
-
-    /// Exported dma-buf attachments or external pins exist (Linux
-    /// blocks exported dma-bufs from purgeable DONTNEED state).
-    pub(crate) fn has_prime_attachments(&self) -> bool {
-        let prime = self.prime.lock();
-        prime.peer != 0 || prime.host != 0 || prime.pins != 0
-    }
-
-    pub(crate) fn vm_bind(&self) {
+    /// A mapping of a VM is published (`xe_vma_create`). One that needs the object
+    /// and is the first to do so makes a DONTNEED object WILLNEED.
+    pub(crate) fn vm_bind(&self, dontneed: bool) {
+        let backing = self.backing.lock();
         self.vm_binds.fetch_add(1, Ordering::AcqRel);
+        if !dontneed {
+            self.willneed_get(&backing);
+        }
     }
 
-    pub(crate) fn vm_unbind(&self) {
+    /// A mapping of a VM goes (`xe_vma_destroy_late`). When that leaves only
+    /// mappings that do not need the object, it is DONTNEED. The last one leaves
+    /// the state as it is.
+    pub(crate) fn vm_unbind(&self, dontneed: bool) {
+        let backing = self.backing.lock();
         let _ = self
             .vm_binds
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if !dontneed {
+            self.willneed_put(&backing);
+        }
+    }
+
+    /// The advice of one mapping changed to DONTNEED or back
+    /// (`madvise_purgeable`). False for a purged object.
+    pub(crate) fn vm_advise(&self, dontneed: bool) -> bool {
+        let backing = self.backing.lock();
+        if dontneed {
+            self.willneed_put(&backing);
+        } else {
+            self.willneed_get(&backing);
+        }
+        !self.is_purged()
+    }
+
+    /// `xe_bo_willneed_get_locked`. An import belongs to its exporter, and userptr
+    /// pages to the program: neither has a state.
+    fn willneed_get(&self, backing: &GemBacking) {
+        if self.is_imported() || self.is_userptr() {
+            return;
+        }
+        if self.willneed.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.change_purgeable(backing, 1, 0);
+        }
+    }
+
+    /// `xe_bo_willneed_put_locked`.
+    fn willneed_put(&self, backing: &GemBacking) {
+        if self.is_imported() || self.is_userptr() {
+            return;
+        }
+        let before = self
+            .willneed
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if before == Ok(1) && self.vm_bound() {
+            self.change_purgeable(backing, 0, 1);
+        }
+    }
+
+    fn change_purgeable(&self, backing: &GemBacking, from: u8, to: u8) {
+        let changed =
+            self.purgeable
+                .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire);
+        if changed.is_ok() {
+            self.recount(backing);
+        }
     }
 
     /// `i915_gem_madvise_ioctl` / xe purgeable-state advice: record

@@ -1417,7 +1417,7 @@ use narf_filesystem::dma_buf::dma_buf_inode;
 #[derive(Debug)]
 struct IntelPrimeDmaBufFile {
     card: u32,
-    object: crate::intel_gpu_gem::HeldRef,
+    object: crate::intel_gpu_gem::ExportRef,
     inode: narf_filesystem::inode_id::InodeId,
 }
 
@@ -1446,7 +1446,7 @@ pub(crate) fn intel_dma_buf_file(
     // caller's fd table after the instance scope closes.
     narf_filesystem::ioctl_domain::shared_file(IntelPrimeDmaBufFile {
         card,
-        object: crate::intel_gpu_gem::HeldRef::new(object),
+        object: crate::intel_gpu_gem::ExportRef::new(object),
         inode: dma_buf_inode(),
     })
 }

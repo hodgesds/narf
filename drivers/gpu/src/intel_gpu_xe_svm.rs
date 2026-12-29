@@ -382,6 +382,7 @@ impl Range {
             writable: self.writable,
             pat: self.pat,
             dumpable: false,
+            dontneed: false,
         })
     }
 

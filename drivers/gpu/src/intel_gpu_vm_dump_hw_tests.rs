@@ -35,6 +35,7 @@ fn smoke_hardware_vm_dump_retains_closed_user_bo_through_capture_and_full_reset(
             writable: true,
             pat: 2,
             dumpable: true,
+            dontneed: false,
         }],
         Some(0x10000),
         false,
