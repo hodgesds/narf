@@ -520,8 +520,8 @@ kernel_test_in!(
 );
 
 /// `isight_decode`: a picture of a built-in iSight begins with a header in a packet
-/// of its own and ends with the next or with its buffer. A lost packet says nothing
-/// about it, and neither does its length.
+/// of its own and ends with the next or with its buffer. It has no number and no
+/// time. A lost packet says nothing about it, and neither does its length.
 fn smoke_uvc_isight_pictures_have_one_header() -> TestResult {
     let mut decoder = Decoder::new(DecoderConfig {
         bounds: ReassemblyConfig::bounded(8),
@@ -548,9 +548,9 @@ fn smoke_uvc_isight_pictures_have_one_header() -> TestResult {
         decoder.packet(packet, &At(now as u64, None), &mut done);
     }
     let want = [
-        (0, 1, false, b"abc".to_vec()),
-        (1, 3, false, b"defghijk".to_vec()),
-        (2, 7, false, b"op".to_vec()),
+        (0, 0, false, b"abc".to_vec()),
+        (0, 0, false, b"defghijk".to_vec()),
+        (0, 0, false, b"op".to_vec()),
     ];
     if frames != want {
         return TestResult::Fail("a picture should have all packets between two headers");

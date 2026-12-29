@@ -55,7 +55,7 @@ pub fn parse_clock(name: &str) -> Option<bool> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
     pub data: Vec<u8>,
-    /// How many frames the camera began before this one.
+    /// How many frames the camera began before this one. 0 for those of an iSight.
     pub sequence: u32,
     /// When it was captured, by the clock of the parameter `clock` in
     /// nanoseconds.
@@ -164,7 +164,7 @@ impl Decoder {
     /// the host's ([`Host::header`]) between the two.
     pub fn packet(&mut self, packet: &[u8], host: &impl Host, done: &mut impl FnMut(Frame)) {
         if self.is_isight() {
-            self.isight(packet, host, done);
+            self.isight(packet, done);
             return;
         }
         if let Some((flags, data)) = self.begin(packet, host, done) {
@@ -179,9 +179,10 @@ impl Decoder {
 
     /// `isight_decode`: the cameras that Apple built into its computers have one
     /// header for a picture, in a packet of its own, and nothing but data in the
-    /// others. A picture ends with the next header or when its buffer is full.
-    /// Such a header tells the metadata node nothing.
-    fn isight(&mut self, packet: &[u8], host: &impl Host, done: &mut impl FnMut(Frame)) {
+    /// others. A picture ends with the next header or when its buffer is full. It
+    /// has neither a number nor a time: both are 0, as in any buffer that is
+    /// queued. Such a header tells the metadata node nothing.
+    fn isight(&mut self, packet: &[u8], done: &mut impl FnMut(Frame)) {
         const MARK: [u8; 12] = [
             0x11, 0x22, 0x33, 0x44, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xfa, 0xce,
         ];
@@ -191,12 +192,7 @@ impl Decoder {
             if !self.frame.data.is_empty() {
                 self.finish(done);
             }
-            if !self.active {
-                self.active = true;
-                self.sequence = self.sequence.wrapping_add(1);
-                self.frame.sequence = self.sequence;
-                self.frame.timestamp = host.now();
-            }
+            self.active = true;
             return;
         }
         if !self.active {

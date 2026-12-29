@@ -294,7 +294,8 @@ impl VideoDevice {
     /// is raised so blocked `poll`/`select`/`epoll`/`DQBUF` waiters wake. A
     /// frame that no buffer waits for is lost (`uvc_queue_get_current_buffer`).
     /// The metadata of the frame ([`crate::v4l2_ioctl::deliver_header`]) goes
-    /// with it.
+    /// with it. A frame without a time is an iSight's, whose metadata node hears
+    /// of nothing (`uvc_video_decode_isight`).
     pub fn deliver(&mut self, data: &[u8], sequence: u32, timestamp: u64, damaged: bool) {
         if !self.streaming {
             return;
@@ -307,7 +308,7 @@ impl VideoDevice {
         };
         // `vb2_buffer_done` wakes for every frame, not for the first alone.
         self.readiness.set_event(READABLE, 0, READABLE);
-        if let Some(meta) = &self.meta_node {
+        if let Some(meta) = self.meta_node.as_ref().filter(|_| timestamp != 0) {
             let mut meta = meta.lock();
             if crate::v4l2_ioctl::complete_metadata(&mut meta, timestamp, sequence, failed) {
                 meta.readiness.set_event(READABLE, 0, READABLE);
