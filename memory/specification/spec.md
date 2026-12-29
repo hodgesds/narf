@@ -1624,7 +1624,10 @@ impl AddressSpace {
     /// releases private pages as MADV_DONTNEED does; a SHARED page keeps its
     /// borrowed frame but loses its leaf and its rmap owner, and no installer
     /// (fault repair, `materialize`, mprotect, mremap) maps it until the marker
-    /// is removed.
+    /// is removed. No page is mapped under a marker once install returned: with
+    /// the markers it cancels the demand claims of their pages, and it holds the
+    /// VMA transaction, with swap batches kept out, until the last page is gone.
+    /// Its caller holds no spinlock.
     /// Populate (mlock, MAP_POPULATE) skips guarded pages.
     /// Markers are kept as runs of pages, whatever their length; one run more
     /// than `vm.max_map_count` is `AllocationFailed` (ENOMEM), for both calls.
@@ -1948,8 +1951,9 @@ impl AddressSpace {
     /// Waits for the swap batches in flight, sleeping through the hook
     /// installed with `install_vma_wait_hook`, and keeps new ones out until
     /// the guard is dropped. System calls take it before the first spinlock
-    /// of munmap, mprotect, mremap and a destructive MAP_FIXED; fork, mlock*
-    /// and MADV_DONTNEED take it themselves. The holder must not page in.
+    /// of munmap, mprotect, mremap and a destructive MAP_FIXED; fork, mlock*,
+    /// MADV_DONTNEED and MADV_GUARD_INSTALL take it themselves. The holder must
+    /// not page in.
     pub fn quiesce_swap(&self) -> SwapQuiesced<'_>;
     /// `va` is swapped out, or on its way to or from swap.
     pub fn is_page_swapping(&self, va: VirtAddr) -> bool;
@@ -3016,7 +3020,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `TLB_SINGLE_PAGE_FLUSH_CEILING` pages and one local full flush past it.
 - Non-fixed base-page relocation installs the disjoint destination before
   removing the source, publishes backing ownership exactly once, invalidates
-  source translations before freeing a truncated tail, and leaves it intact
+  the source translations on every CPU before it releases the region lock, and
+  so before it frees a truncated tail, and leaves the source intact
   when destination installation fails. Ordinary SHARED relocation applies the
   same ordering while holding the VMA then per-address-space shared-owner shard:
   it moves (never clones) resident leaf/rmap authority, transfers kept external
@@ -3102,7 +3107,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   lock, so faults on distinct pages of one shared address space may progress
   concurrently. The winning ticket republishes backing and installs its leaf
   while holding the region lock; structural VMA removal cancels every covered
-  ticket before a replacement can appear. A cancelled anonymous allocation
+  ticket before a replacement can appear, and `MADV_GUARD_INSTALL` those of the
+  pages it marks. A cancelled anonymous allocation
   remains owned by the fault path and returns to the frame allocator; a
   cancelled externally-owned file alias is released through its backing-owner
   hook; a cancelled plain `SHARED` file page remains owned by its VMA backing
@@ -3174,6 +3180,30 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   memory for a page table, the leaves that were present have the new access
   all the same (x86_64), or are gone (aarch64), and the pages without one
   fault in.
+- **No CPU keeps a translation past the region lock while its page stays in
+  use.** An operation that takes a user 4 KiB leaf away, or points it at another
+  frame, completes the invalidation on every CPU in the same hold of the region
+  lock
+  - when the page stays in the address space, at its address, at another one or
+    in another frame: every move of `mremap`, `MREMAP_DONTUNMAP` and a move that
+    is rolled back included, `mprotect`, a write fault's copy, KSM, NUMA hints,
+    compaction and migration;
+  - when the page stays in its object: munmap, MAP_FIXED, a truncate zap and
+    `MADV_GUARD_INSTALL` over SHARED mappings;
+  - when a fault may fill the address again and no VMA transaction is held:
+    reclaim of `MADV_FREE` pages.
+
+  So the next holder of the lock takes an absent leaf for one that no CPU
+  caches, and has to invalidate a page only at the address where it finds it
+  (Linux `move_ptes`, and `zap_pte_range` for the dirty pages of a file, flush
+  before they drop the page-table lock). The wait cannot deadlock: on x86_64 a CPU
+  that spins for an interrupt-safe lock answers shootdowns from its spin loop, and
+  on aarch64 the helper that clears the leaf ends with the broadcast `TLBI`.
+  Private pages that munmap or `MADV_DONTNEED` drop may be invalidated after
+  the region lock: their frames are held back until then, `MADV_DONTNEED` keeps the
+  VMA transaction meanwhile, and a parked munmap is drained by whoever publishes
+  a mapping over its range. A swap-out batch works without the region lock and
+  holds its pages by their `Evicting` records.
 - Reverse maps use a 64-way sharded, open-addressed physical-frame index with
   a mixed page-number hash and a maximum 75% occupied-plus-tombstone load.
   Growth rehashes in amortized chunks; deletion beyond the reuse bound leaves

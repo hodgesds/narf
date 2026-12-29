@@ -587,3 +587,285 @@ fn smoke_leaf_owner_relocated_frame() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory/leaf_owner", smoke_leaf_owner_relocated_frame);
+
+/// No CPU translates an address any more once the region lock is free, where the
+/// page that it named stays in use: a moved page at its new address, a shared one
+/// in its object, a cleared address for the next fault (Linux `move_ptes` and
+/// `zap_pte_range` flush before they drop the page-table lock).
+///
+/// The shootdown calls an observer when every CPU has answered. The one here
+/// looks whether the locks are still held then, so the tests need neither a
+/// second CPU nor luck.
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+mod invalidation {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    use super::*;
+    use crate::address_space::{
+        __test_fail_next_shared_alias_after_install,
+        __test_fail_next_shared_relocation_after_install,
+    };
+    use crate::tlb_shootdown::{replace_completion_hook_for_test, ShootdownRequest};
+    use crate::SharedMremapMode;
+
+    /// The address space, by its address, and the page of it that are watched.
+    static WATCHED: IrqSafeSpinLock<Option<(usize, u64)>> = IrqSafeSpinLock::new(None);
+    /// Invalidations of the watched page that ended with the region lock held,
+    /// without it, and without the VMA transaction.
+    static UNDER_LOCK: AtomicUsize = AtomicUsize::new(0);
+    static AFTER_LOCK: AtomicUsize = AtomicUsize::new(0);
+    static OUTSIDE_TRANSACTION: AtomicUsize = AtomicUsize::new(0);
+
+    fn observe(req: ShootdownRequest) {
+        let (Some(from), Some(len)) = (req.addr, req.size) else {
+            return;
+        };
+        let watched = WATCHED.lock();
+        let Some((space, page)) = *watched else {
+            return;
+        };
+        if !(from..from.saturating_add(len)).contains(&page) {
+            return;
+        }
+        // SAFETY: `gone_by_unlock` borrows the address space for as long as its
+        // address is here, and takes it back under this lock.
+        let space = unsafe { &*(space as *const AddressSpace) };
+        if req.tag != Some(space.translation_tag()) {
+            return;
+        }
+        let (regions, transaction) = space.__test_locks_held();
+        // Not from here: the drain of an address space on the same tag 0, which
+        // spans all addresses.
+        if !regions && from == 0 {
+            return;
+        }
+        let count = if regions { &UNDER_LOCK } else { &AFTER_LOCK };
+        count.fetch_add(1, Ordering::SeqCst);
+        if !transaction {
+            OUTSIDE_TRANSACTION.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Run `body`, which takes the leaf at `at` away or replaces it, and check that
+    /// every CPU had forgotten the old one while the region lock was still held.
+    fn gone_by_unlock(space: &AddressSpace, at: VirtAddr, body: impl FnOnce() -> Check) -> Check {
+        for count in [&UNDER_LOCK, &AFTER_LOCK, &OUTSIDE_TRANSACTION] {
+            count.store(0, Ordering::SeqCst);
+        }
+        *WATCHED.lock() = Some((space as *const AddressSpace as usize, at.as_u64()));
+        let previous = replace_completion_hook_for_test(Some(observe));
+        let result = body();
+        replace_completion_hook_for_test(previous);
+        *WATCHED.lock() = None;
+        result?;
+        if UNDER_LOCK.load(Ordering::SeqCst) == 0 || AFTER_LOCK.load(Ordering::SeqCst) != 0 {
+            return Err("the region lock was free before every CPU had forgotten the page");
+        }
+        Ok(())
+    }
+
+    /// Private pages: a moving `mremap`, `MREMAP_DONTUNMAP`, `MADV_FREE` pages
+    /// that reclaim takes, and a truncated file.
+    fn smoke_leaf_owner_private_pages_invalidated_under_lock() -> TestResult {
+        const BASE: u64 = 0x0000_4083_0000_0000;
+        const DEST: u64 = 0x0000_4083_1000_0000;
+        const LAST: u64 = 0x0000_4083_2000_0000;
+        run(|| {
+            let space = new_space()?;
+            let phys = frames(4)?;
+            let result = map(&space, BASE, rw(), &phys).and_then(|()| {
+                gone_by_unlock(&space, va(BASE, 0), || relocate(&space, BASE, 4, DEST, 3))?;
+                gone_by_unlock(&space, va(DEST, 2), || {
+                    space
+                        .with_vma_transaction(|| {
+                            // SAFETY: the VMA transaction is held over a live root.
+                            unsafe {
+                                space.dontunmap_region_locked_limited(
+                                    VirtAddr::new(DEST),
+                                    3 * PAGE,
+                                    VirtAddr::new(LAST),
+                                    MremapLimits::UNLIMITED,
+                                )
+                            }
+                        })
+                        .map_err(|_| "MREMAP_DONTUNMAP failed")
+                })?;
+                if leaves(&space, LAST, 3)? != 3 {
+                    return Err("the pages did not arrive");
+                }
+                space
+                    .madvise_free(va(LAST, 0), PAGE)
+                    .map_err(|_| "MADV_FREE failed")?;
+                gone_by_unlock(&space, va(LAST, 0), || {
+                    if space.discard_lazyfree_pages(1) != 1 {
+                        return Err("reclaim did not take the MADV_FREE page");
+                    }
+                    Ok(())
+                })?;
+                gone_by_unlock(&space, va(LAST, 1), || {
+                    space
+                        .with_vma_transaction(|| {
+                            // SAFETY: the VMA transaction is held; the mapping is
+                            // private.
+                            unsafe {
+                                space.zap_mapping_range_locked_for_syscall_with_shared(
+                                    va(LAST, 1),
+                                    PAGE,
+                                    false,
+                                )
+                            }
+                        })
+                        .map(|_| ())
+                        .map_err(|_| "the zap failed")
+                })?;
+                if leaves(&space, LAST, 3)? != 1 {
+                    return Err("exactly one page should be left");
+                }
+                Ok(())
+            });
+            result.map_err(TestResult::Fail)
+        })
+    }
+    kernel_test_in!(
+        "memory/leaf_owner",
+        smoke_leaf_owner_private_pages_invalidated_under_lock
+    );
+
+    /// Shared pages: both moves of `mremap`, also where they fail and take back
+    /// what they mapped, and every way to unmap.
+    fn smoke_leaf_owner_shared_pages_invalidated_under_lock() -> TestResult {
+        const BASE: u64 = 0x0000_4083_3000_0000;
+        const DEST: u64 = 0x0000_4083_4000_0000;
+        const LAST: u64 = 0x0000_4083_5000_0000;
+        let perms = rw() | RegionPerms::SHARED;
+        with_shared(BASE, perms, |space, _child, _object| {
+            let relocate = || {
+                // SAFETY: both ranges are the test's own; the root is live.
+                unsafe {
+                    space.relocate_shared_region_limited(
+                        VirtAddr::new(BASE),
+                        4 * PAGE,
+                        VirtAddr::new(DEST),
+                        4 * PAGE,
+                        MremapLimits::UNLIMITED,
+                    )
+                }
+            };
+            let alias = || {
+                // SAFETY: as above.
+                unsafe {
+                    space.alias_shared_region_limited(
+                        VirtAddr::new(DEST),
+                        4 * PAGE,
+                        VirtAddr::new(LAST),
+                        SharedMremapMode::DontUnmap,
+                        MremapLimits::UNLIMITED,
+                    )
+                }
+            };
+            let refused = |result: Result<(), AddressSpaceError>| match result {
+                Err(AddressSpaceError::AllocationFailed) => Ok(()),
+                _ => Err("the move did not fail as it was told to"),
+            };
+            __test_fail_next_shared_relocation_after_install();
+            gone_by_unlock(space, va(DEST, 0), || refused(relocate()))?;
+            gone_by_unlock(space, va(BASE, 0), || {
+                relocate().map_err(|_| "mremap failed")
+            })?;
+            __test_fail_next_shared_alias_after_install();
+            gone_by_unlock(space, va(LAST, 0), || refused(alias()))?;
+            gone_by_unlock(space, va(DEST, 3), || {
+                alias().map_err(|_| "MREMAP_DONTUNMAP failed")
+            })?;
+            if leaves(space, LAST, 4)? != 4 {
+                return Err("the pages did not arrive");
+            }
+            // The middle of a mapping, a whole one by its range, and one by its
+            // base.
+            gone_by_unlock(space, va(LAST, 1), || {
+                space
+                    .punch_fixed(va(LAST, 1), PAGE)
+                    .map_err(|_| "a partial munmap failed")
+            })?;
+            gone_by_unlock(space, va(LAST, 0), || {
+                space
+                    .punch_fixed(va(LAST, 0), PAGE)
+                    .map_err(|_| "munmap failed")
+            })?;
+            gone_by_unlock(space, va(LAST, 3), || {
+                space
+                    .unmap_region(va(LAST, 2))
+                    .map(|_| ())
+                    .map_err(|_| "unmap_region failed")
+            })?;
+            if (0..4).any(|page| leaf(space, va(LAST, page)).is_some()) {
+                return Err("a leaf was left behind");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/leaf_owner",
+        smoke_leaf_owner_shared_pages_invalidated_under_lock
+    );
+
+    /// `MADV_GUARD_INSTALL` is one VMA transaction up to its last page: no
+    /// `mremap` can carry a page away from under its marker.
+    fn smoke_leaf_owner_guard_install_is_one_transaction() -> TestResult {
+        const BASE: u64 = 0x0000_4083_6000_0000;
+        with_shared(
+            BASE,
+            rw() | RegionPerms::SHARED,
+            |space, _child, _object| {
+                gone_by_unlock(space, va(BASE, 3), || {
+                    space
+                        .madvise_guard_install(va(BASE, 0), 4 * PAGE)
+                        .map_err(|_| "guard install failed")
+                })?;
+                if OUTSIDE_TRANSACTION.load(Ordering::SeqCst) != 0 {
+                    return Err("a guarded page went outside the VMA transaction");
+                }
+                Ok(())
+            },
+        )
+    }
+    kernel_test_in!(
+        "memory/leaf_owner",
+        smoke_leaf_owner_guard_install_is_one_transaction
+    );
+
+    /// A page that fork shares and that goes to another frame: no CPU reads the old
+    /// one through it once the region lock is free.
+    fn smoke_leaf_owner_repointed_page_invalidated_under_lock() -> TestResult {
+        const BASE: u64 = 0x0000_4083_7000_0000;
+        run(|| {
+            let (parent, _child) = family(BASE, 1, rw())?;
+            let at = VirtAddr::new(BASE);
+            let old = backing(&parent, at);
+            // Its contents are those of the page, the first of a family.
+            let new = frames(1)?[0];
+            let result = gone_by_unlock(&parent, at, || {
+                // SAFETY: the test's own live root; `new` is a fresh frame with
+                // the contents of `old`.
+                unsafe { parent.repoint_shared_page(at, old, new) }.map_err(|()| "repoint failed")
+            });
+            // The frame that the parent does not have is the test's to give back.
+            let moved = backing(&parent, at) == new;
+            free(&[if moved { old } else { new }]);
+            result
+                .and_then(|()| {
+                    if leaves(&parent, BASE, 1)? != 1 || leaf(&parent, at) != Some(new) {
+                        return Err("the page did not go to its new frame");
+                    }
+                    Ok(())
+                })
+                .map_err(TestResult::Fail)
+        })
+    }
+    kernel_test_in!(
+        "memory/leaf_owner",
+        smoke_leaf_owner_repointed_page_invalidated_under_lock
+    );
+}

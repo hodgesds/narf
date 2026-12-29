@@ -353,6 +353,17 @@ const DEMAND_BATCH_PAGES: u64 = 512;
 /// a power of two.
 const DONTNEED_WINDOW: u64 = 256 << 20;
 
+/// `[lo, hi)` in parts that each end at a multiple of [`DONTNEED_WINDOW`], or at
+/// `hi`.
+fn dontneed_windows(lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> {
+    let mut from = lo;
+    core::iter::from_fn(move || {
+        let start = from;
+        from = (start | (DONTNEED_WINDOW - 1)).saturating_add(1).min(hi);
+        (start < hi).then_some((start, from))
+    })
+}
+
 /// `slots` (backing for the pages from `base`) with every guard-marked page
 /// zeroed. Leaf installers treat a zero slot as lazy and leave it unmapped,
 /// so a guarded SHARED page — which keeps its borrowed frame until
@@ -6930,6 +6941,7 @@ impl AddressSpace {
                 // SAFETY: only leaves belonging to the validated destination
                 // region can have been installed by the failed operation.
                 unsafe { self.unmap_region_leaves_local(&moved) };
+                self.flush_region_broadcast(new_base, new_len >> 12);
                 return Err(error);
             }
             // A present source leaf maps the frame its region names. A resident
@@ -7006,14 +7018,16 @@ impl AddressSpace {
         // moves to the destination, a truncated tail's markers go with it.
         regions.drop_guards(old_lo + kept, old_hi);
         regions.move_guards(old_lo, old_lo + kept, new_lo);
+        // No CPU keeps the old address past the region lock (Linux `move_ptes`
+        // flushes before it drops the page-table locks): from then on the pages
+        // are found at the new address, and whoever takes, copies or
+        // write-protects one there invalidates that address only.
+        self.flush_region_broadcast(old_base, old_len >> 12);
         drop(regions);
         drop(huge);
 
-        // Invalidate both sides after publishing. The source flush is
-        // load-bearing before truncated backing is returned to the allocator;
-        // the destination flush discards any stale logically-unmapped entry a
+        // The destination flush discards any stale logically-unmapped entry a
         // CLONE_VM peer might have cached before this move.
-        self.flush_region_broadcast(old_base, old_len >> 12);
         self.flush_region_broadcast(new_base, new_len >> 12);
         if self.root.as_u64() != 0 {
             for (_, &phys) in source_view
@@ -7262,8 +7276,6 @@ impl AddressSpace {
                 // SAFETY: removes only the partial destination leaves installed
                 // by the failed operation above.
                 unsafe { self.unmap_region_leaves_local(&destination_leaf_view) };
-                drop(regions);
-                drop(huge);
                 self.flush_region_broadcast(new_base, new_len >> 12);
                 return Err(error);
             }
@@ -7282,8 +7294,6 @@ impl AddressSpace {
                 }
                 // SAFETY: injection occurs before source/rmap/ownership commit.
                 unsafe { self.unmap_region_leaves_local(&destination_leaf_view) };
-                drop(regions);
-                drop(huge);
                 self.flush_region_broadcast(new_base, new_len >> 12);
                 return Err(AddressSpaceError::AllocationFailed);
             }
@@ -7355,10 +7365,12 @@ impl AddressSpace {
         let kept = (old_hi - old_lo).min(new_hi - new_lo);
         regions.drop_guards(old_lo + kept, old_hi);
         regions.move_guards(old_lo, old_lo + kept, new_lo);
+        // Before the region lock goes, as for a private relocation: write-back
+        // of a shared page write-protects it at the new address only.
+        self.flush_region_broadcast(old_base, old_len >> 12);
         drop(regions);
         drop(huge);
 
-        self.flush_region_broadcast(old_base, old_len >> 12);
         self.flush_region_broadcast(new_base, new_len >> 12);
         if source_perms.contains(RegionPerms::EXTERNAL_REFS) {
             for (_, &phys) in truncated_phys.indexed() {
@@ -7679,8 +7691,6 @@ impl AddressSpace {
                     .expect("DONTUNMAP rollback source disappeared")
                     .phys = core::mem::take(&mut moved.phys);
                 regions.acct.add_resident(source_perms, acct_moved_resident);
-                drop(regions);
-                drop(huge);
                 // x86 leaf removal above is deliberately local so normal
                 // teardown can batch shootdowns. Rollback is returning now,
                 // so invalidate every temporary destination translation
@@ -7723,9 +7733,11 @@ impl AddressSpace {
         // MREMAP_DONTUNMAP moves the page tables, guard markers included; the
         // source stays mapped but empty.
         regions.move_guards(old_lo, old_hi, new_lo);
+        // Before the region lock goes, as for a relocation. Here a fault may
+        // also back the old address again at once.
+        self.flush_region_broadcast(old_base, len >> 12);
         drop(regions);
         drop(huge);
-        self.flush_region_broadcast(old_base, len >> 12);
         self.flush_region_broadcast(new_base, len >> 12);
         self.bump_mmap_cursor_past(new_lo, len);
         Ok(())
@@ -8043,8 +8055,6 @@ impl AddressSpace {
                 // destination by the failed operation above.
                 unsafe { self.unmap_region_leaves_local(&leaf_view) };
                 release_rmap_alias_reservations(&reserved_phys);
-                drop(regions);
-                drop(huge);
                 self.flush_region_broadcast(destination, len >> 12);
                 return Err(error);
             }
@@ -8058,8 +8068,6 @@ impl AddressSpace {
                 // installation and before any rmap/retain/source mutation.
                 unsafe { self.unmap_region_leaves_local(&leaf_view) };
                 release_rmap_alias_reservations(&reserved_phys);
-                drop(regions);
-                drop(huge);
                 self.flush_region_broadcast(destination, len >> 12);
                 return Err(AddressSpaceError::AllocationFailed);
             }
@@ -8138,13 +8146,12 @@ impl AddressSpace {
             // the source stays mapped but empty. A Duplicate alias copies no
             // page tables, so it starts without markers.
             regions.move_guards(source_lo, source_hi, destination_lo);
+            // Before the region lock goes, as for a relocation.
+            self.flush_region_broadcast(source, len >> 12);
         }
         drop(regions);
         drop(huge);
 
-        if mode == SharedMremapMode::DontUnmap {
-            self.flush_region_broadcast(source, len >> 12);
-        }
         self.flush_region_broadcast(destination, len >> 12);
         self.bump_mmap_cursor_past(destination_lo, len);
         let eager = source_perms.contains(RegionPerms::LOCKED)
@@ -8455,8 +8462,8 @@ impl AddressSpace {
                 region.base.as_u64().saturating_add(region.len),
             );
             // Tear down the leaf PTEs BEFORE dropping the lock (local
-            // invalidation only; the batched cross-CPU flush + the frame
-            // frees run below, outside the lock). Deferring the whole walk
+            // invalidation only; the batched cross-CPU flush follows below,
+            // and the frame frees outside the lock). Deferring the whole walk
             // past the lock drop — the previous shape — left a window where
             // the table said "unmapped" while live PTEs lingered: a racing
             // MAP_FIXED mmap re-registered the range, its materialize() saw
@@ -8475,21 +8482,17 @@ impl AddressSpace {
             }
             region
         };
+        // ONE cross-CPU invalidation before any frame is freed for reuse, and
+        // before the region lock goes: the page of a SHARED region lives on in
+        // its object, and write-back that finds it unmapped here takes it that
+        // no CPU stores to it any more (Linux `zap_pte_range`: "Do the actual
+        // TLB flush before dropping ptl").
+        let page_tables = self.detach_tables_and_flush(region.base, region.pte_span_pages());
         drop(regions);
-        // Detach emptied page tables now so the single broadcast below also
-        // retires their cached walks (mmu_gather: detach → flush → free).
-        let reclaimed = self.detach_empty_page_tables(region.base, region.pte_span_pages());
-        // ONE cross-CPU invalidation BEFORE any frame is freed for reuse
-        // (no-op unless the AS is CLONE_VM-shared — see vm_shared docs).
-        // Detached page tables widen it to whole PT granules.
-        match &reclaimed {
-            Some((_, lo, span)) => self.flush_region_broadcast_tables(*lo, *span, true),
-            None => self.flush_region_broadcast(region.base, region.pte_span_pages()),
-        }
         if self.root.as_u64() != 0 {
             self.free_region_frames(&region);
         }
-        if let Some((frames, _, _)) = reclaimed {
+        if let Some(frames) = page_tables {
             // SAFETY: every detached table was unhooked from this root and
             // unregistered, and the broadcast above retired stale walks.
             // Page tables are never COW-shared.
@@ -8828,10 +8831,16 @@ impl AddressSpace {
                     unsafe { self.unmap_region_leaves_local(&region) };
                 }
             }
+            // Not deferred: before the region lock goes, as in `unmap_region`.
+            let page_tables = if deferred {
+                None
+            } else {
+                self.detach_tables_and_flush(region.base, region.len >> 12)
+            };
             drop(regions);
             drop(huge);
-            let reclaimed = self.detach_empty_page_tables(region.base, region.len >> 12);
             if deferred {
+                let reclaimed = self.detach_empty_page_tables(region.base, region.len >> 12);
                 #[cfg(target_arch = "x86_64")]
                 let detached = reclaimed.is_some();
                 let (pt_frames, span_lo, span_pages) = match reclaimed {
@@ -8866,14 +8875,10 @@ impl AddressSpace {
                 let _ = broadcast;
                 return Ok(());
             }
-            match &reclaimed {
-                Some((_, lo, span)) => self.flush_region_broadcast_tables(*lo, *span, true),
-                None => self.flush_region_broadcast(region.base, region.len >> 12),
-            }
             if self.root.as_u64() != 0 {
                 self.free_region_frames(&region);
             }
-            if let Some((frames, _, _)) = reclaimed {
+            if let Some(frames) = page_tables {
                 // SAFETY: detached from this root + unregistered above; the
                 // broadcast retired stale walks; tables are never COW-shared.
                 unsafe { crate::frame::free_unique_frame_batch(&frames) };
@@ -9170,23 +9175,13 @@ impl AddressSpace {
             }
         }
         regions.settle_commit(Committed::new());
-        drop(regions);
-        // ONE cross-CPU invalidation covering the punched window, BEFORE any
-        // frame is freed for reuse (same mmu_gather shape as the live
-        // `unmap_region` path). This also replaces the previous PER-PAGE
-        // broadcast+ack-wait (`unmap_4kb`) a CLONE_VM AS paid here — an IPI
-        // round-trip per punched page under MAP_FIXED churn.
-        let reclaimed = if punched_pages > 0 {
-            self.detach_empty_page_tables(base, (hi - lo) >> 12)
-        } else {
-            None
-        };
         // A punch that touched NO shared region (the common case — musl's
         // thread-stack teardown spans a PROT_NONE guard plus the stack, two
         // private regions) joins the deferred-flush batch: one quarantined
-        // entry instead of a broadcast per call. Shared punches keep the
-        // synchronous ordering their external owners rely on.
+        // entry instead of a broadcast per call.
         if punched_pages > 0 && !shared && shared_to_release.is_empty() {
+            drop(regions);
+            let reclaimed = self.detach_empty_page_tables(base, (hi - lo) >> 12);
             let (pt_frames, span_lo, span_pages) = match reclaimed {
                 Some((frames, rlo, rspan)) => (frames, rlo.as_u64(), rspan),
                 None => (Vec::new(), base.as_u64(), (hi - lo) >> 12),
@@ -9194,12 +9189,18 @@ impl AddressSpace {
             self.defer_punch_flush(span_lo, span_pages, (hi - lo) >> 12, to_free, pt_frames);
             return Ok(());
         }
-        if punched_pages > 0 {
-            match &reclaimed {
-                Some((_, rlo, span)) => self.flush_region_broadcast_tables(*rlo, *span, true),
-                None => self.flush_region_broadcast(base, (hi - lo) >> 12),
-            }
-        }
+        // ONE cross-CPU invalidation covering the punched window, BEFORE any
+        // frame is freed for reuse and before the region lock goes (same
+        // shape as the live `unmap_region` path). This also replaces the
+        // previous PER-PAGE broadcast+ack-wait (`unmap_4kb`) a CLONE_VM AS
+        // paid here — an IPI round-trip per punched page under MAP_FIXED
+        // churn.
+        let page_tables = if punched_pages > 0 {
+            self.detach_tables_and_flush(base, (hi - lo) >> 12)
+        } else {
+            None
+        };
+        drop(regions);
         // Shared owners may return their last frame to an external cache, so
         // release them only after the same remote invalidation that protects
         // private backing reuse. The shared-owner transaction remains held.
@@ -9212,7 +9213,7 @@ impl AddressSpace {
             // before this batched owner drop.
             to_free.pieces().for_each(crate::frame::free_frame_batch);
         }
-        if let Some((frames, _, _)) = reclaimed {
+        if let Some(frames) = page_tables {
             // SAFETY: detached from this root + unregistered above; the
             // broadcast retired stale walks; tables are never COW-shared.
             unsafe { crate::frame::free_unique_frame_batch(&frames) };
@@ -9475,19 +9476,20 @@ impl AddressSpace {
             .acct
             .shared_resident_pages
             .saturating_sub(shared_retired);
-        drop(regions);
-        drop(huge);
-
         if retired > 0 {
             // ONE cross-CPU invalidation covering the window, BEFORE any
-            // frame is released for reuse — the punch's ordering. The zap
-            // detaches no page tables (a retained region may re-fault
-            // immediately), so the invalidation spans exactly the window.
+            // frame is released for reuse and before the region lock goes —
+            // the punch's ordering. The zap detaches no page tables (a
+            // retained region may re-fault immediately), so the invalidation
+            // spans exactly the window.
             // Unlike the punch this release is never deferred: truncate is
             // not the munmap hot path, and shared file frames — the zap's
             // common case — require the synchronous ordering anyway.
             self.flush_region_broadcast(base, (hi - lo) >> 12);
         }
+        drop(regions);
+        drop(huge);
+
         // Shared owners may return their last frame to an external cache,
         // so release them only after the remote invalidation that protects
         // private backing reuse. The shared-owner transaction remains held.
@@ -9575,6 +9577,26 @@ impl AddressSpace {
                 return None;
             }
             Some((detached, VirtAddr::new(lo), (end - lo) >> 12))
+        }
+    }
+
+    /// The rest of an unmap that is not deferred, once the leaves of the range
+    /// are cleared: [`Self::detach_empty_page_tables`], then the one cross-CPU
+    /// invalidation, which covers whole granules where a table was detached and
+    /// so retires its cached walks too (mmu_gather: detach, flush, free). Returns
+    /// the detached tables for the caller to free.
+    #[must_use]
+    fn detach_tables_and_flush(
+        &self,
+        base: VirtAddr,
+        pages: u64,
+    ) -> Option<Vec<crate::frame::PhysFrame>> {
+        if let Some((frames, lo, span)) = self.detach_empty_page_tables(base, pages) {
+            self.flush_region_broadcast_tables(lo, span, true);
+            Some(frames)
+        } else {
+            self.flush_region_broadcast(base, pages);
+            None
         }
     }
 
@@ -9796,7 +9818,11 @@ impl AddressSpace {
     /// task stopped running (lazy TLB); those are the CPUs the remote half
     /// reaches. `tlb_shootdown` makes a long range tag-wide. Callers
     /// MUST have already torn down / rewritten the covered leaves and must call
-    /// this before frame reuse.
+    /// this before frame reuse, and before they release the region lock when a
+    /// page of the range stays in use, in this address space or in a shared
+    /// object: the next holder of the lock takes an absent leaf for an
+    /// invalidated one. The wait is allowed there, also with interrupts masked.
+    /// A CPU that spins for the lock answers from its spin loop.
     fn flush_region_broadcast(&self, base: VirtAddr, pages: u64) {
         self.flush_region_broadcast_tables(base, pages, false);
     }
@@ -10013,6 +10039,16 @@ impl AddressSpace {
     pub(crate) fn with_regions_locked<R>(&self, body: impl FnOnce() -> R) -> R {
         let _guard = self.regions.lock();
         body()
+    }
+
+    /// Test-only: whether the region lock and the VMA transaction are held now,
+    /// by whomever.
+    #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+    pub(crate) fn __test_locks_held(&self) -> (bool, bool) {
+        (
+            self.regions.try_lock().is_none(),
+            self.vma_transaction.is_held(),
+        )
     }
 
     /// Tear down every leaf PTE of `region` with LOCAL invalidation only
@@ -14080,7 +14116,8 @@ impl AddressSpace {
     ///
     /// 1. Tears down the leaf PTE for that page (invlpg fires).
     /// 2. Synchronously shoots down remote TLB translations for the span
-    ///    before releasing the region lock, then releases the underlying
+    ///    (after the region lock, as Linux `zap_pte_range` does for
+    ///    anonymous pages), then releases the underlying
     ///    frames through the COW-aware batched free (which honours the
     ///    refcount table — a frame still shared with another address
     ///    space stays live; only sole-owner frames return to the buddy
@@ -14141,11 +14178,8 @@ impl AddressSpace {
         }
         // A part at a time, so that neither the time with interrupts off nor the
         // list of released frames grows with the length (Linux zaps in batches).
-        let mut from = lo;
-        while from < hi {
-            let to = (from | (DONTNEED_WINDOW - 1)).saturating_add(1).min(hi);
+        for (from, to) in dontneed_windows(lo, hi) {
             self.dontneed_window(from, to)?;
-            from = to;
         }
         Ok(())
     }
@@ -14380,14 +14414,21 @@ impl AddressSpace {
     ///
     /// Errors and partial progress follow [`Self::guard_walk`]. An address
     /// space has at most `vm.max_map_count` separate runs of guard pages; a call
-    /// that would make more is `AllocationFailed` and changes nothing. The
-    /// markers are installed BEFORE the pages are released, so a racing fault
-    /// already sees the guard and cannot repopulate a page in between.
+    /// that would make more is `AllocationFailed` and changes nothing.
+    ///
+    /// No page is mapped under a marker once this returned, whatever other
+    /// threads do meanwhile. The markers go in BEFORE the pages are released, so
+    /// a fault that starts later sees them, and one that is on its way already
+    /// loses its claim with them. The VMA transaction is held from the first
+    /// marker to the last page, as Linux holds the lock of the VMA: no `mremap` or
+    /// `munmap` comes between a marker and its page.
     pub fn madvise_guard_install(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
         let (lo, hi) = Self::guard_range(base, len)?;
         if lo == hi {
             return Ok(());
         }
+        let _quiesced = self.quiesce_swap();
+        let _vma_guard = self.vma_transaction.lock();
         let huge_stop = self.guard_huge_stop(lo, hi);
         let (spans, walk) = {
             let mut g = self.regions.lock();
@@ -14401,36 +14442,34 @@ impl AddressSpace {
             }
             for &(start, end) in &spans {
                 g.guard_pages.insert(start, end);
+                // A fault that has its claim fills the page without this lock.
+                // It finds the claim gone and gives the frame back.
+                g.demand_pages.retain_outside(start, end);
                 // A marked page refuses pins from here on and loses its leaf
                 // below (Linux MADV_GUARD_INSTALL zaps the range).
                 self.notify_invalidate(start, end, crate::mmu_notifier::MmuNotifierEvent::Clear);
             }
             (spans, walk)
         };
-        for &(start, end) in &spans {
-            // Private pages (swapped ones included): MADV_DONTNEED's release.
-            match self.madvise_dontneed(VirtAddr::new(start), end - start) {
-                // A concurrent munmap took the span (and its markers) with it.
-                Ok(()) | Err(AddressSpaceError::Unmapped) => {}
-                Err(error) => {
-                    // Never leave a marker over a page that is still mapped.
-                    let mut g = self.regions.lock();
-                    for &(start, end) in &spans {
-                        g.drop_guards(start, end);
-                    }
-                    return Err(error);
+        let windows = || {
+            spans
+                .iter()
+                .flat_map(|&(start, end)| dontneed_windows(start, end))
+        };
+        for (from, to) in windows() {
+            // Private pages, swapped ones included.
+            if let Err(error) = self.dontneed_window(from, to) {
+                // Never leave a marker over a page that is still mapped.
+                let mut g = self.regions.lock();
+                for &(start, end) in &spans {
+                    g.drop_guards(start, end);
                 }
+                return Err(error);
             }
         }
-        // Shared pages, a part at a time, as `madvise_dontneed` does.
         if self.root.as_u64() != 0 {
-            for &(start, end) in &spans {
-                let mut from = start;
-                while from < end {
-                    let to = (from | (DONTNEED_WINDOW - 1)).saturating_add(1).min(end);
-                    self.zap_shared_window(from, to);
-                    from = to;
-                }
+            for (from, to) in windows() {
+                self.zap_shared_window(from, to);
             }
         }
         walk
@@ -14438,7 +14477,7 @@ impl AddressSpace {
 
     /// Take the leaves of the shared pages in `[lo, hi)` and their reverse-map
     /// owners, and keep the borrowed frames (Linux `zap_vma_range`). The root is
-    /// live.
+    /// live and the VMA transaction is held.
     fn zap_shared_window(&self, lo: u64, hi: u64) {
         let mut zapped = false;
         let g = self.regions.lock();
@@ -14715,11 +14754,16 @@ impl AddressSpace {
             // primitives).
             g.acct.note_peak();
             g.acct.resident_pages = g.acct.resident_pages.saturating_sub(freed.len() as u64);
+            // Before the region lock goes: a fault may give a discarded page a
+            // new frame at once, and then no CPU may read the old one any more.
+            // No VMA transaction keeps others from the range here.
+            if !freed.is_empty() {
+                self.flush_region_broadcast(VirtAddr::new(0), Self::USER_HALF_END >> 12);
+            }
         }
         if freed.is_empty() {
             return 0;
         }
-        self.flush_region_broadcast(VirtAddr::new(0), Self::USER_HALF_END >> 12);
         crate::frame::free_frame_batch(&freed);
         freed.len()
     }
@@ -16894,9 +16938,10 @@ impl AddressSpace {
             .containing_backing_mut(v)
             .expect("region vanished under its own lock")
             .phys[page_idx] = dst;
-        // Before the region lock goes, or an unmap could release `dst` first.
+        // Both before the region lock goes. An unmap could release `dst` before
+        // it has its owner, and whoever finds `dst` here takes it that no CPU
+        // reads the source through this page any more.
         self.hand_on_owner(page_va, expected_src, dst);
-        drop(regions);
         self.flush_region_broadcast(page_va, 1);
         Ok(())
     }
@@ -18129,12 +18174,9 @@ impl AddressSpace {
             cursor = last.as_u64() + 4096;
             let mut count = 0;
             for page in &pages[..found] {
-                // A guard marker is copied instead of what it replaces, which
-                // MADV_GUARD_INSTALL may not have dropped here yet.
                 if child_regions
                     .containing(page.as_u64())
                     .is_none_or(|region| vma_advice::wiped_on_fork(region.perms))
-                    || regions.guard_pages.contains(page.as_u64())
                 {
                     continue;
                 }
@@ -20277,6 +20319,74 @@ fn smoke_memory_zap_cancels_straddling_demand_claim() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_memory_zap_cancels_straddling_demand_claim);
+
+/// `MADV_GUARD_INSTALL` and faults that have their claims already: the marker
+/// takes the claim of its page away, so the frame that this fault brings is
+/// refused and nothing comes to lie under the marker. The page beside it is
+/// filled, and after `MADV_GUARD_REMOVE` the marked one can be claimed again.
+fn smoke_memory_guard_install_cancels_demand_claims() -> TestResult {
+    const PAGES: [u64; 2] = [0x0000_0080_0000_0000, 0x0000_0080_0000_1000];
+    // SAFETY: as the file-demand tests above.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    if a.map_region(Region {
+        base: VirtAddr::new(PAGES[0]),
+        len: 0x2000,
+        perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ANON_MERGEABLE,
+        phys: Vec::new().into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("map_region rejected an anonymous region");
+    }
+    let claim = |page: u64| match a.claim_demand_page(page, |_, _| Ok(())) {
+        Ok(DemandPageClaim::Owner { ticket, .. }) => Some(ticket),
+        _ => None,
+    };
+    let (Some(beside), Some(marked)) = (claim(PAGES[0]), claim(PAGES[1])) else {
+        return TestResult::Fail("an empty page did not claim");
+    };
+    let marker = VirtAddr::new(PAGES[1]);
+    if a.madvise_guard_install(marker, 0x1000).is_err() {
+        return TestResult::Fail("guard install failed");
+    }
+    // What the two faults do once they have their frames.
+    let mut published = [None; 2];
+    for ((page, ticket), outcome) in PAGES.into_iter().zip([beside, marked]).zip(&mut published) {
+        let Ok(frame) = crate::frame::alloc_frame() else {
+            return TestResult::Skip("frame allocator drained");
+        };
+        let phys = frame.start_address();
+        if crate::rmap::try_prepare_owner_slots(phys, 1).is_err() {
+            crate::frame::free_frame(frame);
+            return TestResult::Skip("no memory for the reverse map");
+        }
+        *outcome = a.finish_demand_page(page, ticket, phys, |_, _| Ok(())).ok();
+        if *outcome != Some(true) {
+            crate::rmap::release_reserved_owner_slots(phys, 1);
+            crate::frame::free_frame(frame);
+        }
+    }
+    if published != [Some(true), Some(false)] {
+        return TestResult::Fail("the claims of the marked page alone did not go");
+    }
+    if a.page_backing(marker)
+        .is_some_and(|(_, phys)| phys.raw() != 0)
+    {
+        return TestResult::Fail("a page came to lie under a guard marker");
+    }
+    if a.madvise_guard_remove(marker, 0x1000).is_err() {
+        return TestResult::Fail("guard remove failed");
+    }
+    let Some(again) = claim(PAGES[1]) else {
+        return TestResult::Fail("the page does not claim cleanly again");
+    };
+    a.cancel_demand_page(PAGES[1], again);
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_memory_guard_install_cancels_demand_claims);
 
 /// The batch twin of the straddle above: `claim_demand_range` takes
 /// both pages' tickets in one lock hold, the zap lands inside the batch
