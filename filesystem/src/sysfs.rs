@@ -87,6 +87,7 @@ mod ksysfs;
 #[cfg(target_arch = "x86_64")]
 mod machinecheck;
 mod module_kobj;
+pub mod net_attrs;
 mod node_attrs;
 mod pci_bus;
 pub mod pci_dev;
@@ -406,8 +407,9 @@ pub struct NetIfaceInfo {
     /// The ifindex rtnetlink reports for this device (`lo` is 1), a number of its
     /// network namespace.
     pub ifindex: u32,
-    /// Loopback (`ARPHRD_LOOPBACK`) rather than Ethernet (`ARPHRD_ETHER`).
-    pub loopback: bool,
+    /// `dev->type`: `ARPHRD_ETHER`, `ARPHRD_LOOPBACK`, or `ARPHRD_NONE` for a device
+    /// whose packets have no header of the link.
+    pub arphrd: u16,
     /// `dev->flags`, but for the bits that [`BondingAttrHooks::flags`] tells.
     pub flags: u32,
     pub name_assign_type: u8,
@@ -3780,190 +3782,7 @@ fn publish_net_iface_entry(
         }
     }
     let ifindex = info.ifindex;
-    let loopback = info.loopback;
-    // Linux `net/core/net-sysfs.c`. udev keys the device on `ifindex`
-    // (its database file is `n<ifindex>`), so it must be the same number
-    // rtnetlink reports; `type` is the ARPHRD_* NetworkManager and udev's
-    // net_id builtin classify the link by.
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "mtu", move || {
-        format!("{}\n", net_snapshot(&live).map_or(0, |i| i.mtu))
-    });
-    kobject_add_attr(&kobj, "ifindex", move || format!("{}\n", ifindex));
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "iflink", move || {
-        let hook = *NET_IFLINK_HOOK.lock();
-        let iflink = hook.and_then(|hook| hook(&live));
-        format!("{}\n", iflink.unwrap_or(ifindex))
-    });
-    kobject_add_attr(&kobj, "type", move || {
-        format!("{}\n", if loopback { 772 } else { 1 })
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "name_assign_type", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.name_assign_type)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "addr_assign_type", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.addr_assign_type)
-        )
-    });
-    kobject_add_attr(&kobj, "addr_len", || "6\n".to_string());
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "dev_id", move || {
-        format!("{:#x}\n", net_snapshot(&live).map_or(0, |info| info.dev_id))
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "dev_port", move || {
-        format!("{}\n", net_snapshot(&live).map_or(0, |info| info.dev_port))
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "link_mode", move || {
-        format!("{}\n", net_snapshot(&live).map_or(0, |info| info.link_mode))
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "netdev_group", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.netdev_group)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "address", move || {
-        net_snapshot(&live).map_or_else(String::new, |info| {
-            let mac = info.mac;
-            format!(
-                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-            )
-        })
-    });
-    kobject_add_attr(&kobj, "broadcast", move || {
-        if loopback {
-            "00:00:00:00:00:00\n".to_string()
-        } else {
-            "ff:ff:ff:ff:ff:ff\n".to_string()
-        }
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "operstate", move || match net_snapshot(&live) {
-        Some(i) if i.loopback => "unknown\n".to_string(),
-        Some(i) if i.link_up && i.carrier => "up\n".to_string(),
-        _ => "down\n".to_string(),
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.carrier))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "speed", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live)
-                .and_then(|info| info.speed_mbps)
-                .map_or(-1, |speed| speed as i64)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "duplex", move || {
-        match net_snapshot(&live).and_then(|info| info.duplex) {
-            Some(NetDuplex::Half) => "half\n",
-            Some(NetDuplex::Full) => "full\n",
-            None => "unknown\n",
-        }
-        .to_string()
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "dormant", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.dormant))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "testing", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.testing))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier_changes", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.carrier_changes)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier_up_count", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.carrier_up_count)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier_down_count", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.carrier_down_count)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "ifalias", move || {
-        net_snapshot(&live).map_or_else(String::new, |info| info.ifalias)
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "tx_queue_len", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.tx_queue_len)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "gro_flush_timeout", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.gro_flush_timeout_ns)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "napi_defer_hard_irqs", move || {
-        format!(
-            "{}\n",
-            net_snapshot(&live).map_or(0, |info| info.napi_defer_hard_irqs)
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "proto_down", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.proto_down))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "threaded", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.threaded))
-        )
-    });
-    let live = info.key.clone();
-    kobject_add_attr(&kobj, "flags", move || {
-        // `dev->flags`, with IFF_PROMISC and IFF_ALLMULTI while anyone has the
-        // device receive so. IFF_RUNNING and IFF_LOWER_UP are never stored
-        // there: only `netif_get_flags` (rtnetlink, SIOCGIFFLAGS) adds them.
-        let flags = net_snapshot(&live).map_or(0, |info| info.flags);
-        let bond = bonding_attr_hooks().map_or(0, |hooks| (hooks.flags)(&live));
-        format!("{:#x}\n", flags | bond)
-    });
+    net_attrs::publish(&kobj, info);
     // A net interface is not a char/block device (no MAJOR/MINOR), but
     // udev still needs a walkable `uevent` file + a `subsystem` symlink so
     // the coldplug walker derives SUBSYSTEM=net and `udevadm info` accepts

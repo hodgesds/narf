@@ -16,9 +16,7 @@
 //! off; `dummy_change_carrier` exists for `IFLA_CARRIER`). It has
 //! `IFF_NOARP` and no `IFF_MULTICAST`: a sink answers nobody.
 //!
-//! Not here: `IFLA_CARRIER`
-//! changes (no `ndo_change_carrier` hook in the registry), the
-//! `numdummies` module parameter (no dummy exists until userspace
+//! Not here: the `numdummies` module parameter (no dummy exists until userspace
 //! creates one), and ethtool beyond the registry's driver name.
 
 extern crate alloc;

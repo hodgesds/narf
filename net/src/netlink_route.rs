@@ -126,6 +126,8 @@ pub const IFLA_STATS64: u16 = 23;
 pub const IFLA_GROUP: u16 = 27;
 pub const IFLA_AF_SPEC: u16 = 26;
 pub const IFLA_CARRIER: u16 = 33;
+pub const IFLA_IFALIAS: u16 = 20;
+const IFLA_PROTO_DOWN: u16 = 39;
 /// `IFLA_XDP` and its nested `IFLA_XDP_*`.
 pub const IFLA_XDP: u16 = 43;
 pub const IFLA_XDP_FD: u16 = 1;
@@ -461,6 +463,12 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     push_rtattr(&mut body, IFLA_LINKMODE, &[link.link_mode]);
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
+    // `nla_put_ifalias`.
+    if let Some(alias) = crate::iface::attrs::alias_of(link.nets.0, &link.name) {
+        let mut alias = alias.into_bytes();
+        alias.push(0);
+        push_rtattr(&mut body, IFLA_IFALIAS, &alias);
+    }
     push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
     // `put_master_ifindex`: the master upper device (`netdev_master_upper_dev_get`).
     if let Some(master) = master_ifindex(&link.name) {
@@ -3425,6 +3433,10 @@ fn apply_mutation(
             }
             status.notify |= set_group(request, admin.iface_name())?;
             setlink_name(&iface_name, device_ns, authority, rename)?;
+            if let Some(alias) = find_attr(request, 16, IFLA_IFALIAS) {
+                crate::iface::attrs::set_link_alias(&iface_name, alias)?;
+                status.notify = true;
+            }
             let asked = LinkFlags::of(&request[NLMSG_HDRLEN..]);
             let changed = crate::iface::flags::change(&admin, asked).map_err(admin_errno)?;
             if changed != 0 {
@@ -3439,6 +3451,10 @@ fn apply_mutation(
                 let master = u32::from_ne_bytes(master);
                 with_extack(msg, || do_set_master(device_ns, &iface_name, master))?;
             }
+            if let Some(carrier) = find_attr(request, 16, IFLA_CARRIER) {
+                let carrier = *carrier.first().ok_or(EINVAL)? != 0;
+                crate::iface::attrs::change_carrier(&iface_name, carrier)?;
+            }
             // `do_setlink` → `netif_change_tx_queue_len` (`NLA_U32`).
             if let Some(len) = find_attr(request, 16, IFLA_TXQLEN) {
                 let len: [u8; 4] = len.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
@@ -3446,6 +3462,16 @@ fn apply_mutation(
             }
             if let Some(inet6) = inet6 {
                 inet6_link::set_link_af(device_ns, admin.iface_name(), inet6, msg)?;
+                status.notify = true;
+            }
+            // `do_set_proto_down`.
+            if let Some(down) = find_attr(request, 16, IFLA_PROTO_DOWN) {
+                let down = *down.first().ok_or(EINVAL)? != 0;
+                crate::iface::attrs::change_proto_down(&iface_name, down).inspect_err(|errno| {
+                    if *errno == EOPNOTSUPP {
+                        *msg = Some("Protodown not supported by device");
+                    }
+                })?;
                 status.notify = true;
             }
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {

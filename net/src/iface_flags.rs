@@ -232,6 +232,14 @@ impl LinkFlags {
         }
     }
 
+    /// The flags of `dev_change_flags`: these and no others.
+    pub(crate) fn exactly(flags: u32) -> Self {
+        Self {
+            flags,
+            change: u32::MAX,
+        }
+    }
+
     /// Only `flag`.
     pub(crate) fn one(flag: u32, on: bool) -> Self {
         Self {
@@ -363,7 +371,10 @@ pub fn change_loopback(net_ns_id: u64, asked: LinkFlags) -> Result<u32, i32> {
     })
 }
 
-fn with_loopback<T>(net_ns_id: u64, f: impl FnOnce(&mut NetIfaceEntry) -> T) -> Result<T, i32> {
+pub(super) fn with_loopback<T>(
+    net_ns_id: u64,
+    f: impl FnOnce(&mut NetIfaceEntry) -> T,
+) -> Result<T, i32> {
     let mut loopbacks = NAMESPACE_LOOPBACKS.lock();
     let lo = loopbacks.get_mut(&net_ns_id).ok_or(ENODEV)?;
     Ok(f(&mut lo.entry))

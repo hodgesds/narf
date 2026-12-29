@@ -455,7 +455,7 @@ fn net_iface_info(
             || nic.link_layer == narf_net::iface::LinkLayer::Ieee80211Radiotap
             || wireless.iter().any(|iface| iface.name() == nic.name));
     narf_filesystem::sysfs::NetIfaceInfo {
-        loopback: nic.name == "lo",
+        arphrd: nic.hatype(),
         key: narf_net::iface::sysfs_key(nic.net_ns_id, &nic.name).into_owned(),
         net_ns: nic.net_ns_id,
         name: alloc::string::String::from(&*nic.ifname),

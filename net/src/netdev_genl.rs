@@ -577,7 +577,17 @@ static NEXT_NAPI_ID: AtomicU32 = AtomicU32::new(MIN_NAPI_ID);
 /// `netif_napi_add` + `napi_hash_add` for a NAPI instance of `ifname`: its
 /// `napi_id` (from `MIN_NAPI_ID`, never reused while the counter lasts).
 /// Instances list newest first, as `netdev->napi_list` without an index.
+/// It has what `/sys/class/net/<dev>/` says of all instances of the device.
 pub fn napi_add(ifname: &str) -> u32 {
+    let (threaded, defer_hard_irqs, gro_flush_timeout) =
+        crate::iface::with_features(ifname, |dev| {
+            (
+                u8::from(dev.threaded),
+                dev.napi_defer_hard_irqs,
+                dev.gro_flush_timeout_ns,
+            )
+        })
+        .unwrap_or_default();
     let mut napis = NAPIS.lock();
     // With the lock held: the ids go down in the list.
     let id = NEXT_NAPI_ID.fetch_add(1, Ordering::Relaxed);
@@ -587,13 +597,25 @@ pub fn napi_add(ifname: &str) -> u32 {
             napi_id: id,
             ifname: String::from(ifname),
             irq: None,
-            threaded: 0,
-            defer_hard_irqs: 0,
-            gro_flush_timeout: 0,
+            threaded,
+            defer_hard_irqs,
+            gro_flush_timeout,
             irq_suspend_timeout: 0,
         },
     );
     id
+}
+
+/// Set what `/sys/class/net/<dev>/` has for all instances of the device `ifname`
+/// (`netdev_set_gro_flush_timeout` and its like). `false` if there is none.
+pub(crate) fn set_napis_of(ifname: &str, set: impl Fn(&mut NapiInfo)) -> bool {
+    let mut napis = NAPIS.lock();
+    let mut any = false;
+    for napi in napis.iter_mut().filter(|napi| napi.ifname == ifname) {
+        set(napi);
+        any = true;
+    }
+    any
 }
 
 /// `napi_hash_del` / `__netif_napi_del`.

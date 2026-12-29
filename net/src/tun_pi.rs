@@ -662,6 +662,17 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
     Ok((id, String::from(&*iface::ifname_of(&name))))
 }
 
+/// `tun->numqueues` of the device `name`: how many files it has. `None` for one that
+/// is no tun or tap device.
+pub(crate) fn queues_of(name: &str) -> Option<u32> {
+    if !active() {
+        return None;
+    }
+    let devs = DEVS.lock();
+    let dev = devs.iter().find(|dev| dev.name == name)?;
+    Some(dev.numqueues)
+}
+
 /// The name that programs see of the device `id` (`TUNGETIFF`).
 pub fn tun_name(id: u64) -> Option<String> {
     let name = String::from(DEVS.lock().iter().find(|d| d.id == id)?.name.as_str());

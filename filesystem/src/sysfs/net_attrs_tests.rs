@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source: net/core/net-sysfs.c (net_class_attrs).
+// Linux kernel credits: see LICENSES.md.
+
+//! Test for what a network device's files say and take.
+
+use alloc::string::ToString;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use super::*;
+use crate::sysfs;
+
+/// Linux: `net_class_attrs` (net/core/net-sysfs.c). These files have the mode 0644 and
+/// give what is written to the network stack, and its errno back; those that say
+/// something of a link that is up are EINVAL while the device is down.
+fn smoke_sysfs_net_attributes_are_written() -> TestResult {
+    const WRITABLE: [&str; 11] = [
+        "carrier",
+        "mtu",
+        "netdev_group",
+        "ifalias",
+        "tx_queue_len",
+        "gro_flush_timeout",
+        "napi_defer_hard_irqs",
+        "proto_down",
+        "threaded",
+        "flags",
+        "uevent",
+    ];
+    fn devices() -> alloc::vec::Vec<NetIfaceInfo> {
+        alloc::vec![NetIfaceInfo {
+            key: "test0".to_string(),
+            name: "test0".to_string(),
+            ifindex: 9,
+            arphrd: ARPHRD_NONE,
+            ifalias: "of a test".to_string(),
+            ..NetIfaceInfo::default()
+        }]
+    }
+    let before = swap_store(Some(|key, file, data| match (key, file, data) {
+        ("test0", "mtu", b"1400\n") => Ok(()),
+        ("test0", "flags", _) => Err(1),
+        _ => Err(34),
+    }));
+    sysfs::install_net_snapshot_hook(devices);
+    sysfs::__reset_for_test();
+    sysfs::populate_net_class();
+    let dev = sysfs::get_root()
+        .get_child("devices")
+        .and_then(|devices| devices.get_child("virtual"))
+        .and_then(|devices| devices.get_child("net"))
+        .and_then(|net| net.get_child("test0"));
+    let verdict = dev.map_or(TestResult::Fail("the device has no directory"), |dev| {
+        let mut writable = dev.attr_names();
+        writable.retain(|name| dev.attr_is_writable(name));
+        let says = |name: &str, text: &str| dev.attr_show(name).as_deref() == Some(text);
+        if writable.len() != WRITABLE.len() || !WRITABLE.iter().all(|n| writable.contains(n)) {
+            TestResult::Fail("other files are writable than those of Linux")
+        } else if !matches!(dev.attr_store("mtu", b"1400\n"), Some(Ok(()))) {
+            TestResult::Fail("the network stack did not get what was written")
+        } else if !matches!(
+            dev.attr_store("flags", b"0"),
+            Some(Err(FsError::OperationNotPermitted))
+        ) || !matches!(dev.attr_store("mtu", b"0"), Some(Err(FsError::OutOfRange)))
+        {
+            TestResult::Fail("the errno of the network stack is another one")
+        } else if [
+            "carrier",
+            "speed",
+            "duplex",
+            "dormant",
+            "testing",
+            "name_assign_type",
+        ]
+        .iter()
+        .any(|name| !matches!(dev.attr_show_result(name), Err(FsError::InvalidData)))
+        {
+            TestResult::Fail("a device that is down says something of its link")
+        } else if !says("ifalias", "of a test\n") || !says("address", "\n") {
+            TestResult::Fail("the alias or the address reads otherwise")
+        } else if !says("type", "65534\n") || !says("addr_len", "0\n") {
+            TestResult::Fail("a device without a link-layer header has an address")
+        } else {
+            TestResult::Pass
+        }
+    });
+    sysfs::install_net_snapshot_hook(alloc::vec::Vec::new);
+    sysfs::__reset_for_test();
+    swap_store(before);
+    verdict
+}
+kernel_test_in!("filesystem", smoke_sysfs_net_attributes_are_written);

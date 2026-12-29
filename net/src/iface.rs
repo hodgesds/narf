@@ -27,6 +27,8 @@ pub use crate::txq::TxSkbInfo;
 
 #[path = "iface_admin.rs"]
 pub(crate) mod admin;
+#[path = "iface_attrs.rs"]
+pub mod attrs;
 #[path = "iface_boot_names.rs"]
 mod boot_names;
 #[path = "iface_flags.rs"]

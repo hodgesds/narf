@@ -1538,6 +1538,19 @@ answer, the noted flags stay and nobody is told. A device with `IFF_NOARP`
 neighbour has the device's own address, unless one was set by hand. A change of the
 flag forgets all neighbours of the device (`neigh_changeaddr`).
 
+`iface::attrs::store(key, attr, data, asks)` is a write to a file of
+`/sys/class/net/<dev>/` (`netdev_store`): `data` is a number as `kstrtoul` reads it, or
+the text of `ifalias` (`netif_set_alias`; at most 255 bytes, UTF-8). `asks` says
+whether the writer has CAP_NET_ADMIN over the network namespace of the device, and,
+with `None`, over the host, which `tx_queue_len`, `gro_flush_timeout` and
+`napi_defer_hard_irqs` need as well. The rest runs under the RTNL. `flags` are taken as
+`dev_change_flags` takes them, `carrier` is for dummy, tun and tap devices
+(`ndo_change_carrier`) and `proto_down` for macvlan and VXLAN devices; another device
+says `EOPNOTSUPP`. `gro_flush_timeout`, `napi_defer_hard_irqs` and `threaded` are set for
+the device and for each of its NAPI instances, and a new instance begins with them.
+RTM_SETLINK takes `IFLA_IFALIAS`, `IFLA_CARRIER` and `IFLA_PROTO_DOWN` through the same
+functions, and a link message has the alias.
+
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:
 an existing address is `EEXIST` under `NLM_F_EXCL` or without

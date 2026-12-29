@@ -9,7 +9,8 @@
 //! (`show_xps_map` / `store_xps_map`, `tx_maxrate_show` /
 //! `tx_maxrate_store`), and
 //! `/proc/sys/net/core/{dev_weight,dev_weight_rx_bias,dev_weight_tx_bias}`
-//! (`proc_do_dev_weight`).
+//! (`proc_do_dev_weight`). [`install`] also says what a write to an attribute of a
+//! device does (`narf_net::iface::attrs`).
 
 extern crate alloc;
 
@@ -162,6 +163,12 @@ pub(crate) fn install() {
         count: tx_queue_count,
         show: tx_queue_show,
         store: tx_queue_store,
+    });
+    narf_filesystem::sysfs::net_attrs::install_store(|dev, attr, data| {
+        narf_net::iface::attrs::store(dev, attr, data, &|over| match over {
+            None => crate::handlers::capable(CAP_NET_ADMIN),
+            Some(net_ns) => crate::handlers::net_ns_capable(net_ns, CAP_NET_ADMIN),
+        })
     });
     use narf_filesystem::procfs::sys::{register_sysctl, SysctlEntry};
     register_sysctl(SysctlEntry {
