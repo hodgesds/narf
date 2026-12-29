@@ -10,7 +10,8 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::cmp::Reverse;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::errno::EINVAL;
 use narf_lib::tcb_arena::TcbArc;
@@ -199,7 +200,8 @@ pub(crate) fn objects_changed(net_ns_id: u64) {
     forget_orphaned_redirects();
 }
 
-/// [`super::insert_in`] for a route that leads through `nh`.
+/// [`super::insert_in`] for a route that leads through `nh`. It is the first of the
+/// routes of that (`fib6_add_rt2node_nh`). The caller holds the rtnl lock.
 pub(crate) fn insert_via_in(
     net_ns_id: u64,
     table: u32,
@@ -208,9 +210,11 @@ pub(crate) fn insert_via_in(
     nh: TcbArc<Nexthop>,
     nlflags: u16,
 ) -> Result<(), i32> {
+    static ADDED: AtomicU64 = AtomicU64::new(0);
     let entry = NamespacedRoute {
         kind,
         nh: Some(nh),
+        added: ADDED.fetch_add(1, Ordering::Relaxed) + 1,
         ..NamespacedRoute::new(net_ns_id, route, false)
     };
     insert(table, entry, nlflags, true)
@@ -259,7 +263,8 @@ pub(crate) fn tell_gone(net_ns_id: u64, gone: &[Group]) {
     }
 }
 
-/// Take away the routes through objects that are gone (`__remove_nexthop_fib`).
+/// Take away the routes through objects that are gone (`__remove_nexthop_fib`): those of
+/// one object in the order in which the listeners hear of them, the last one first.
 pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
     let mut gone = Vec::new();
     {
@@ -272,6 +277,7 @@ pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
                     let alone = Group::of_one(id, r.kind, r.route.clone());
                     gone.push(Group {
                         nh: r.nh.clone(),
+                        added: r.added,
                         ..alone
                     });
                 }
@@ -284,5 +290,6 @@ pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
         }
     }
     forget_orphaned_redirects();
+    gone.sort_unstable_by_key(|group| Reverse(group.added));
     gone
 }

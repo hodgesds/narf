@@ -158,6 +158,9 @@ struct NamespacedRoute {
     /// The object that has the next hops (`f6i->nh`): `route` has then no device and
     /// no gateway.
     nh: Option<TcbArc<crate::nexthop::Nexthop>>,
+    /// Its place in the list of the routes of that object (`f6i_list`), where the one
+    /// with the highest number is the first; 0 without one.
+    added: u64,
     /// `fib6_node_kmem` is SLAB_ACCOUNT. Empty for a route of the kernel's own.
     _memory: ObjMemory,
 }
@@ -178,6 +181,7 @@ impl NamespacedRoute {
             dead: false,
             linkdown: false,
             nh: None,
+            added: 0,
             _memory: ObjMemory::default(),
         }
     }

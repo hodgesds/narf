@@ -18,6 +18,7 @@
 //! packet asks the route alone.
 
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::errno::{EEXIST, EINVAL, ENOENT, ENOMEM};
@@ -464,6 +465,9 @@ struct Held {
     /// `grp_list`: the numbers of the groups that it is in, the one last that had its
     /// members last.
     groups: TcbVec<u32>,
+    /// Its place among the objects of its device (`devhash`), where the one with the
+    /// highest number is the first.
+    made: u64,
     _memory: ObjMemory,
 }
 
@@ -495,6 +499,8 @@ struct Objects {
     generation: u32,
     /// The [`Shape::size`] of all together.
     size: usize,
+    /// The highest [`Held::made`].
+    last_made: u64,
     /// The groups with a table whose members have not all the buckets that they should
     /// have, or whose members have changed.
     unbalanced: TcbMap<u32, ()>,
@@ -554,6 +560,8 @@ pub(crate) struct Changed {
     pub(crate) gone: bool,
     /// Whether some route has named it.
     routed: bool,
+    /// [`Held::made`].
+    made: u64,
 }
 
 impl Changed {
@@ -566,7 +574,55 @@ impl Changed {
             shown: held.shown(),
             gone,
             routed: nh.is_routed(),
+            made: held.made,
         }
+    }
+}
+
+/// The places of objects in a list by their numbers.
+#[derive(Debug)]
+pub(crate) struct Places(Vec<(u32, usize)>);
+
+impl Places {
+    pub(crate) fn of(changed: &[Changed]) -> Self {
+        let ids = changed.iter().map(|object| object.shown.id);
+        let mut places: Vec<(u32, usize)> = ids.zip(0..).collect();
+        places.sort_unstable();
+        Self(places)
+    }
+
+    /// The place of the object that `route` leads through, behind all others if it is
+    /// not in the list.
+    pub(crate) fn of_route(&self, route: &Group6) -> usize {
+        let id = route.nh.as_ref().map_or(0, |nh| nh.id);
+        let at = self.0.binary_search_by_key(&id, |(id, _)| *id);
+        at.map_or(usize::MAX, |at| self.0[at].1)
+    }
+}
+
+/// Objects whose routes lead through one object.
+#[derive(Debug, Default)]
+pub(crate) struct Users {
+    /// By their numbers, each with its place among those whose routes are told of.
+    by_id: Vec<(TcbArc<Nexthop>, usize)>,
+}
+
+impl Users {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    /// The place of `nh`, if it is one of them.
+    pub(crate) fn place_of(&self, nh: &TcbArc<Nexthop>) -> Option<usize> {
+        let at = self.by_id.binary_search_by_key(&nh.id, |(user, _)| user.id);
+        let (user, place) = &self.by_id[at.ok()?];
+        TcbArc::ptr_eq(user, nh).then_some(*place)
+    }
+
+    /// All places are below this one.
+    pub(crate) fn end(&self) -> usize {
+        let places = self.by_id.iter().map(|(_, place)| *place + 1);
+        places.max().unwrap_or(0)
     }
 }
 
@@ -577,6 +633,7 @@ impl Objects {
             last_id: 0,
             generation: 0,
             size: 0,
+            last_made: 0,
             unbalanced: TcbMap::new(),
             resilient: TcbMap::new(),
         }
@@ -758,11 +815,13 @@ impl Objects {
         let is_group = matches!(shape, Shape::Group(_));
         nh.set(shape);
         self.note_change();
+        self.last_made += 1;
         let held = self.by_id.get_mut(&id).ok_or(GONE)?;
         held._memory = memory;
         // `replace_nexthop_grp`: a group stays that of who made it.
         if !is_group {
             held.protocol = protocol;
+            held.made = self.last_made;
         }
         Ok(held.shown())
     }
@@ -942,6 +1001,7 @@ pub(crate) fn insert(
     objects.size += shape.size();
     objects.note_group(id, &shape, true);
     objects.note_change();
+    objects.last_made += 1;
     let held = Held {
         nh: TcbArc::new(Nexthop {
             id,
@@ -952,6 +1012,7 @@ pub(crate) fn insert(
         }),
         protocol: config.protocol,
         groups: TcbVec::new(),
+        made: objects.last_made,
         _memory: memory,
     };
     let shown = held.shown();
@@ -969,40 +1030,33 @@ pub(crate) fn take_id(net_ns_id: u64) -> Result<u32, Refusal> {
     id.ok_or(NO_ID)
 }
 
-/// The objects whose routes lead through the object `id` of namespace `net_ns_id`:
-/// itself and its groups, by their numbers. Only those that some route has named.
-pub(crate) fn users_of(net_ns_id: u64, id: u32) -> Vec<TcbArc<Nexthop>> {
+/// The objects whose routes lead through the object `id` of namespace `net_ns_id`, in
+/// the order of `nexthop_replace_notify`: itself, and its groups from the one on that got
+/// its members last. Only those that some route has named.
+pub(crate) fn users_of(net_ns_id: u64, id: u32) -> Users {
     let objects = OBJECTS.of(net_ns_id);
     let objects = objects.lock();
     let Some(held) = objects.by_id.get(&id) else {
-        return Vec::new();
+        return Users::default();
     };
-    let groups = held.groups.iter().filter_map(|id| objects.by_id.get(id));
+    let groups = held.groups.iter().rev();
+    let groups = groups.filter_map(|id| objects.by_id.get(id));
     let users = core::iter::once(held).chain(groups).map(|held| &held.nh);
-    let mut users: Vec<_> = users.filter(|nh| nh.is_routed()).cloned().collect();
-    users.sort_unstable_by_key(|nh| nh.id);
-    users
-}
-
-/// Whether `nh` is one of `users` ([`users_of`]).
-pub(crate) fn is_among(users: &[TcbArc<Nexthop>], nh: &TcbArc<Nexthop>) -> bool {
-    let at = users.binary_search_by_key(&nh.id, |user| user.id);
-    at.is_ok_and(|at| TcbArc::ptr_eq(&users[at], nh))
+    let users = users.filter(|nh| nh.is_routed()).cloned();
+    let mut by_id: Vec<_> = users.zip(0..).collect();
+    by_id.sort_unstable_by_key(|(nh, _)| nh.id);
+    Users { by_id }
 }
 
 /// `fib_check_nh_list`, `fib6_check_nh_list`: whether the routes through `users` can
 /// lead to `what`, which is to take the place of an object that they lead through.
-pub(crate) fn users_accept(
-    net_ns_id: u64,
-    users: &[TcbArc<Nexthop>],
-    what: &What,
-) -> Result<(), Refusal> {
+pub(crate) fn users_accept(net_ns_id: u64, users: &Users, what: &What) -> Result<(), Refusal> {
     let shape = {
         let objects = OBJECTS.of(net_ns_id);
         let objects = objects.lock();
         objects.shape_of(what.clone())?
     };
-    let of_users = |nh: &TcbArc<Nexthop>| is_among(users, nh);
+    let of_users = |nh: &TcbArc<Nexthop>| users.place_of(nh).is_some();
     for scope in crate::route::scopes_through(net_ns_id, of_users) {
         shape.fits4(scope)?;
     }
@@ -1097,13 +1151,39 @@ pub(crate) fn held_in(net_ns_id: u64) -> usize {
 
 /// `nexthop_flush_dev`: the objects out of `iface` go, but for blackholes where
 /// `all` is not set, which have lo as their device and nothing to do with its state.
-/// The listeners are not told.
+/// The listeners are told of their IPv6 routes alone.
 fn flush_device(net_ns_id: u64, iface: &str, all: bool) {
     let goes = |_, nh: &Nexthop| nh.is_out_of(iface) && (all || !nh.shape().is_blackhole());
-    let changed = OBJECTS.of(net_ns_id).lock().remove(goes);
+    let mut changed = OBJECTS.of(net_ns_id).lock().remove(goes);
     resilient::settle(net_ns_id);
-    let routes = forget_routes(net_ns_id, &changed);
-    crate::ipv6::route::tell_gone(net_ns_id, &routes);
+    let mut routes = forget_routes(net_ns_id, &changed);
+    if !routes.is_empty() {
+        sort_as_of_device(&mut changed);
+        let places = Places::of(&changed);
+        routes.sort_by_key(|route| places.of_route(route));
+        crate::ipv6::route::tell_gone(net_ns_id, &routes);
+    }
+}
+
+/// Put `changed`, which the objects of one device took with them, in the order in which
+/// Linux removes them: the object that was made last first, and behind each the groups
+/// whose last member it was.
+fn sort_as_of_device(changed: &mut [Changed]) {
+    let single = |object: &&Changed| matches!(object.shown.shape, Shape::Single(_));
+    let made = changed.iter().filter(single);
+    let mut made: Vec<(u32, u64)> = made.map(|object| (object.shown.id, object.made)).collect();
+    made.sort_unstable();
+    let made_of = |member: &Member| {
+        let at = made.binary_search_by_key(&member.id, |(id, _)| *id);
+        at.map_or(u64::MAX, |at| made[at].1)
+    };
+    changed.sort_by_cached_key(|object| match &object.shown.shape {
+        Shape::Single(_) => (Reverse(object.made), false),
+        Shape::Group(group) => {
+            let last = group.members.iter().map(made_of).min();
+            (Reverse(last.unwrap_or(0)), true)
+        }
+    });
 }
 
 /// The device `iface` of namespace `net_ns_id` was set down, or has no carrier.

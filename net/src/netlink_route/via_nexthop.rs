@@ -8,6 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use narf_lib::errno;
 use narf_lib::sysctl::multipath::nexthop_compat_mode;
@@ -20,7 +21,7 @@ use super::{
     RTATTR_MAX, RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE, RTN_BLACKHOLE,
 };
 use crate::ipv6::route::{Group, RouteKey};
-use crate::nexthop::{self, Info, Nexthop, Shape};
+use crate::nexthop::{self, Info, Nexthop, Shape, Users};
 use crate::prefix_trie::Place;
 use crate::route::{refusal, FibAlias};
 
@@ -298,35 +299,40 @@ pub(super) fn message6(group: &Group, seq: u32, pid: u32) -> Vec<u8> {
 
 /// `nexthop_replace_notify`: the objects `users` lead elsewhere now. The listeners that
 /// see routes with their next hops are told each route through these, and a `sender`
-/// with NLM_F_ECHO by `answers`.
-pub(super) fn tell_replaced(
-    net_ns_id: u64,
-    users: &[TcbArc<Nexthop>],
-    sender: &Sender,
-    answers: &mut Answers,
-) {
+/// with NLM_F_ECHO by `answers`: of one object after the other its IPv4 routes, and then
+/// its IPv6 ones, of which the one that was added last is the first.
+pub(super) fn tell_replaced(net_ns_id: u64, users: &Users, sender: &Sender, answers: &mut Answers) {
     if !nexthop_compat_mode(net_ns_id) {
         return;
     }
-    let of_users = |nh: &Option<TcbArc<Nexthop>>| {
-        let nh = nh.as_ref();
-        nh.is_some_and(|nh| crate::nexthop::is_among(users, nh))
-    };
-    let mut tell = |(mask, message): Event| sender.notify(net_ns_id, mask, message, answers);
+    let place_of = |nh: &Option<TcbArc<Nexthop>>| users.place_of(nh.as_ref()?);
+    let mut routes4 = Vec::new();
     let mut next = Some(Place::start_of(0));
     while let Some(place) = next {
         let (routes, more) = crate::route::aliases_from(net_ns_id, place, None);
-        for (_, alias) in routes.iter().filter(|(_, alias)| of_users(&alias.nh)) {
-            tell(event4(alias, RTM_NEWROUTE, NLM_F_REPLACE));
-        }
+        let own = routes.into_iter();
+        routes4.extend(own.filter_map(|(_, alias)| Some((place_of(&alias.nh)?, alias))));
         next = more;
     }
+    routes4.sort_by_key(|(place, _)| *place);
+    let mut routes6 = Vec::new();
     let mut next = Some(Place::start_of(0));
     while let Some(place) = next {
         let (groups, more) = crate::ipv6::route::groups_from(net_ns_id, place, None);
-        for (_, group) in groups.iter().filter(|(_, group)| of_users(&group.nh)) {
+        let own = groups.into_iter();
+        routes6.extend(own.filter_map(|(_, group)| Some((place_of(&group.nh)?, group))));
+        next = more;
+    }
+    routes6.sort_unstable_by_key(|(place, group)| (*place, Reverse(group.added)));
+    let mut tell = |(mask, message): Event| sender.notify(net_ns_id, mask, message, answers);
+    let mut routes4 = routes4.iter().peekable();
+    let mut routes6 = routes6.iter().peekable();
+    for own in 0..users.end() {
+        while let Some((_, alias)) = routes4.next_if(|(place, _)| *place == own) {
+            tell(event4(alias, RTM_NEWROUTE, NLM_F_REPLACE));
+        }
+        while let Some((_, group)) = routes6.next_if(|(place, _)| *place == own) {
             tell(event6(group, RTM_NEWROUTE, NLM_F_REPLACE));
         }
-        next = more;
     }
 }

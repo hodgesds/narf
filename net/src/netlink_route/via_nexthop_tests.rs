@@ -858,3 +858,64 @@ kernel_test_in!(
     "net/nexthop",
     a_route_through_a_large_group_has_all_next_hops
 );
+
+/// `__remove_nexthop_fib`, `nexthop_replace_notify`: of the IPv6 routes of an object the
+/// listeners hear of the one first that was added last, behind the IPv4 ones, and of the
+/// routes of a group behind those of its member. With a device its objects go from the
+/// one on that was made last.
+fn the_last_ipv6_route_of_an_object_is_told_first() -> TestResult {
+    const NET: u64 = 0x6e73_72a7;
+    // The type, the family and the length of the prefix of each route through an object.
+    let told_of = |f: &dyn Fn()| -> Vec<(u16, u8, u8)> {
+        let heard = told(f);
+        let through = heard.iter().filter(|m| {
+            let kind = u16::from_ne_bytes([m[4], m[5]]);
+            matches!(kind, RTM_NEWROUTE | RTM_DELROUTE) && find_rtattr(m, 12, RTA_NH_ID).is_some()
+        });
+        through
+            .map(|m| (u16::from_ne_bytes([m[4], m[5]]), m[16], m[17]))
+            .collect()
+    };
+    let route = |len: u8, id: u32| {
+        let mut dst = NEAR6;
+        dst[usize::from(len / 8)..].fill(0);
+        let id = id.to_ne_bytes();
+        let attrs = [(RTA_NH_ID, &id[..])];
+        route_body(AF_INET6, len, TABLE_MAIN, RTN_UNICAST, &dst, &attrs)
+    };
+    with_devices(NET, |oifs| {
+        let made = [
+            add(NET, CREATE, &via6(1, oifs[0])),
+            add(NET, CREATE, &via6(2, oifs[1])),
+            add(NET, CREATE, &group(10, &[(1, 1)])),
+            add(NET, CREATE, &group(11, &[(1, 1)])),
+        ];
+        let ways = [(56, 1), (48, 1), (64, 1), (40, 10), (32, 11), (24, 2)];
+        if made != [0; 4]
+            || ways.map(|(len, id)| new(NET, &route(len, id))) != [0; 6]
+            || new(NET, &route4(10)) != 0
+        {
+            return Err("an object or a route was refused");
+        }
+        let six = |kind: u16, len: u8| (kind, AF_INET6, len);
+        let replaced = told_of(&|| {
+            add(NET, REPLACE, &via6(1, oifs[1]));
+        });
+        let [a, b, c, d, e] = [64, 48, 56, 32, 40].map(|len| six(RTM_NEWROUTE, len));
+        if replaced != [a, b, c, d, (RTM_NEWROUTE, AF_INET, 24), e] {
+            return Err("the routes of a replaced object are told in another order");
+        }
+        // The object 1 is the one that was made last now.
+        let gone = told_of(&|| {
+            set_link_state(DEVS[1], false);
+        });
+        if gone != [64, 48, 56, 32, 40, 24].map(|len| six(RTM_DELROUTE, len)) {
+            return Err("the routes that go with a device are told in another order");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/nexthop",
+    the_last_ipv6_route_of_an_object_is_told_first
+);

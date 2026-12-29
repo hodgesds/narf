@@ -423,6 +423,8 @@ pub(crate) struct Group {
     pub(crate) routes: Vec<Sibling>,
     /// The object that has the next hops of the one route.
     pub(crate) nh: Option<TcbArc<Nexthop>>,
+    /// Of the routes of that object the one with the highest number was added last.
+    pub(crate) added: u64,
 }
 
 /// One of the routes that rtnetlink shows as one.
@@ -459,6 +461,7 @@ impl Group {
             kind: held[at].kind,
             routes: siblings.map(Sibling::of).collect(),
             nh: held[at].nh.clone(),
+            added: held[at].added,
         }
     }
 
@@ -478,6 +481,7 @@ impl Group {
             kind: first.kind,
             routes: siblings.map(Sibling::of).collect(),
             nh: first.nh.clone(),
+            added: first.added,
         })
     }
 
@@ -493,6 +497,7 @@ impl Group {
             kind,
             routes: alloc::vec![alone],
             nh: None,
+            added: 0,
         }
     }
 }

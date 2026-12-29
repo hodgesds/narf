@@ -1672,7 +1672,10 @@ says. A group with more next hops than fit one attribute ends a dump with `EMSGS
 (`nexthop_mpath_fill_node`), and is without them in what the listeners are told. In that
 mode RTM_NEWROUTE with
 NLM_F_REPLACE tells each route through an object that was replaced, and RTM_DELROUTE
-each IPv6 one through an object that is gone.
+each IPv6 one through an object that is gone. The routes of the object come first, then
+those of its groups, from the one on that got its members last; of each the IPv4 ones, and
+then the IPv6 ones, of which the one that was added last is the first (`f6i_list`). The
+objects of a device go from the one on that was made last (`nexthop_flush_dev`).
 
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or

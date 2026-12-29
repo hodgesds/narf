@@ -241,7 +241,7 @@ pub(super) fn change(
         let users = if config.replace {
             nexthop::users_of(net_ns_id, config.id)
         } else {
-            Vec::new()
+            nexthop::Users::default()
         };
         if !users.is_empty() {
             let accepted = nexthop::users_accept(net_ns_id, &users, &config.what);
@@ -267,14 +267,8 @@ pub(super) fn change(
         }
         // `remove_nexthop`: the IPv6 routes of each come behind it.
         let mut routes = nexthop::forget_routes(net_ns_id, &changed);
-        let ids = changed.iter().map(|object| object.shown.id);
-        let mut places: Vec<(u32, usize)> = ids.zip(0..).collect();
-        places.sort_unstable();
-        let place = |route: &Group6| {
-            let id = route.nh.as_ref().map_or(0, |nh| nh.id);
-            let at = places.binary_search_by_key(&id, |(id, _)| *id);
-            at.map_or(usize::MAX, |at| places[at].1)
-        };
+        let places = nexthop::Places::of(&changed);
+        let place = |route: &Group6| places.of_route(route);
         routes.sort_by_key(place);
         let mut rest = &routes[..];
         for (at, object) in changed.iter().enumerate() {
