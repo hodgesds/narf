@@ -628,7 +628,7 @@ fn parse_data(raw: &[u8]) -> Result<VxlanData, i32> {
                     _ => return Err(ERANGE),
                 }
             }
-            IFLA_VXLAN_LABEL => data.label = u32v(value)? & v6::LABEL_MASK.to_be(),
+            IFLA_VXLAN_LABEL => data.label = u32v(value)? & crate::ipv6::flowlabel::MASK.to_be(),
             IFLA_VXLAN_UDP_ZERO_CSUM6_TX => data.zero_csum6.tx = u8v(value)? != 0,
             IFLA_VXLAN_UDP_ZERO_CSUM6_RX => data.zero_csum6.rx = u8v(value)? != 0,
             IFLA_VXLAN_LOCAL6 => {

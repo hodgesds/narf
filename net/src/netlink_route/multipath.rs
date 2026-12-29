@@ -253,11 +253,15 @@ pub(super) fn add6(
     let mut added: Vec<crate::ipv6::route::Route> = Vec::new();
     for (entry, weight) in entries {
         let sibling = entry.clone();
-        let result = crate::ipv6::route::insert_in(
+        let share = crate::ipv6::route::Share {
+            kind: route.kind,
+            weight,
+            metrics: route.metrics,
+        };
+        let result = crate::ipv6::route::insert_share_in(
             net_ns_id,
             route.table,
-            route.kind,
-            weight,
+            share,
             sibling,
             nlflags,
             true,

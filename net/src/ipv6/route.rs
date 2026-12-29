@@ -57,25 +57,28 @@ use crate::netlink_route::{RTM_DELROUTE, RTM_NEWROUTE, RTN_UNICAST};
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
+use crate::route::metrics::Held;
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
 use crate::tcb_map::TcbMap;
 
 mod change;
+pub(crate) mod mtu;
 mod object;
 mod query;
 
-#[cfg(any(test, feature = "kernel-test"))]
-pub(crate) use change::list_groups_in;
 pub use change::Flow6;
 pub(crate) use change::{
-    delete_in, device_of_in, gateway_device_in, groups_from, insert_in, own_prefix_route_in, Group,
-    RouteKey,
+    delete_in, device_of_in, gateway_device_in, groups_from, insert_share_in, own_prefix_route_in,
+    Group, RouteKey, Share,
 };
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) use change::{insert_in, list_groups_in};
 pub(crate) use object::{
     any_through, forget_objects, insert_via_in, objects_changed, take_objects, take_through_in,
     tell_gone,
 };
-pub(crate) use query::taken_in;
+pub use query::{hop_limit_in, packet_metrics_in};
+pub(crate) use query::{metrics_in, taken_in};
 
 /// Next-hop classification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +160,8 @@ struct NamespacedRoute {
     dead: bool,
     /// RTNH_F_LINKDOWN: the device has no carrier.
     linkdown: bool,
+    /// `fib6_metrics`.
+    metrics: Held,
     /// The object that has the next hops (`f6i->nh`): `route` has then no device and
     /// no gateway.
     nh: Option<TcbArc<crate::nexthop::Nexthop>>,
@@ -182,6 +187,7 @@ impl NamespacedRoute {
             ask: false,
             dead: false,
             linkdown: false,
+            metrics: Held::default(),
             nh: None,
             added: 0,
             _memory: ObjMemory::default(),

@@ -6,11 +6,10 @@
 //! Tunnels over IPv6 (`VXLAN_F_IPV6`).
 
 use super::{active, outer_tos, packet_in, VxlanDev, DEVS, HEADER_LEN};
-use crate::ipv6_stack::{send_udp, Udp6TxOpts};
+use crate::ipv6::flowlabel;
+use crate::ipv6::tx_headers::TxHeaders;
+use crate::ipv6_stack::{send_udp_tstamped, Udp6TxOpts};
 use crate::pkt::ETHERTYPE_IPV6;
-
-/// `IPV6_FLOWLABEL_MASK`.
-pub(super) const LABEL_MASK: u32 = 0x000f_ffff;
 
 /// `IPV6_ADDR_LINKLOCAL` of an address of one host.
 pub(super) fn is_link_local(ip: &[u8; 16]) -> bool {
@@ -26,7 +25,7 @@ pub(super) fn is_group_on_link(ip: &[u8; 16]) -> bool {
 /// `end`, from and to `ports`, out of the device `ifindex` if that is not 0.
 ///
 /// The source is the address of the device, or the one that the route gives. A device
-/// without a TTL has the hop limit of the one below, and 1 for a group. What does not fit
+/// without a TTL has the hop limit of the route or the device below, and 1 for a group. What does not fit
 /// the path is dropped (`ip6_fragment` without `ignore_df`).
 pub(super) fn xmit(
     dev: &VxlanDev,
@@ -55,11 +54,16 @@ pub(super) fn xmit(
         no_check6_tx: dev.zero_csum6.tx,
         route_src: own.unwrap_or_default(),
         device_hop_limit: hop_limit == 0,
-        flow_label: label & LABEL_MASK,
+        // `udp_tunnel6_xmit_skb` makes no label.
+        auto_label: flowlabel::Auto::Never,
         ..Udp6TxOpts::default()
     };
+    let headers = TxHeaders {
+        flow_label: label & flowlabel::MASK,
+        ..TxHeaders::default()
+    };
     let traffic_class = outer_tos(dev.params.tos, frame);
-    send_udp(
+    send_udp_tstamped(
         dev.net_ns_id,
         own,
         ports[0],
@@ -72,7 +76,9 @@ pub(super) fn xmit(
         None,
         0,
         true,
+        &headers,
         options,
+        None,
     )
     .map(|_| ())
     .map_err(|_| ())

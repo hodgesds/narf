@@ -63,6 +63,7 @@ use crate::tcb_map::TcbMap;
 use narf_lib::tcb_map::TcbChunks;
 
 mod hops;
+pub mod metrics;
 mod nexthop;
 mod object;
 
@@ -174,6 +175,8 @@ pub struct FibAlias {
     /// gateway, and `hops` is empty. `None` in what a lookup returns, which is the
     /// route through the one that the flow takes.
     pub(crate) nh: Option<TcbArc<Nexthop>>,
+    /// `fib_metrics`.
+    pub(crate) metrics: metrics::Held,
     /// `fn_alias_kmem` and `trie_leaf_kmem` are SLAB_ACCOUNT. Empty for a
     /// kernel's own route, whose address has room for it ([`Self::MEMORY`]).
     pub(crate) _memory: ObjMemory,
@@ -220,6 +223,7 @@ impl From<Route> for FibAlias {
             default_at: -1,
             hops: Hops::default(),
             nh: None,
+            metrics: metrics::Held::default(),
             _memory: ObjMemory::default(),
         }
     }
@@ -242,6 +246,7 @@ impl FibAlias {
             && self.kind == other.kind
             && self.same_hops(other)
             && self.object_id() == other.object_id()
+            && self.metrics == other.metrics
             && a.gateway == b.gateway
             && a.iface == b.iface
             && a.src_hint == b.src_hint
@@ -462,6 +467,8 @@ pub struct RouteMatch<'a> {
     pub single: bool,
     /// The number of its next hop object (RTA_NH_ID), 0 is any or none.
     pub nh_id: u32,
+    /// The RTA_METRICS of the request, whose values the route has to have.
+    pub metrics: Option<&'a [u8]>,
 }
 
 impl RouteMatch<'_> {
@@ -482,6 +489,9 @@ impl RouteMatch<'_> {
             && (self.hops.is_empty() || alias.has_hops(self.hops))
             && (!self.single || (alias.hops.is_empty() && alias.nh.is_none()))
             && (self.nh_id == 0 || alias.object_id() == Some(self.nh_id))
+            && self
+                .metrics
+                .is_none_or(|asked| alias.metrics.get().matches(asked))
     }
 }
 
@@ -497,6 +507,8 @@ pub struct RouteResult {
     /// The raw gateway (for callers that need to distinguish direct from
     /// routed delivery).
     pub gateway: Option<Gateway>,
+    /// What the route says of the MTU and the TTL.
+    pub metrics: metrics::PacketMetrics,
 }
 
 // ── Global table ───────────────────────────────────────────────────────
@@ -1155,7 +1167,7 @@ pub fn only_through_gateway_in(net_ns_id: u64, dst: Ipv4Addr, sent: &SocketFlow)
 /// RT_SCOPE_LINK)`).
 pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
     match (fib_lookup(flow), flow.oif) {
-        (Ok(FibAlias { route, .. }), _) => {
+        (Ok(FibAlias { route, metrics, .. }), _) => {
             let nexthop = route.gateway.unwrap_or(Gateway::V4(flow.dst));
             let src = choose_src(&route, nexthop);
             Ok(RouteResult {
@@ -1163,6 +1175,7 @@ pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
                 nexthop,
                 src,
                 gateway: route.gateway,
+                metrics: metrics.for_packets(route.gateway.is_some()),
             })
         }
         (Err(_), Some(oif)) => Ok(on_link(oif, flow.dst)),
@@ -1179,6 +1192,7 @@ fn on_link(oif: &str, dst: Ipv4Addr) -> RouteResult {
             .map(|ia| ia.addr)
             .unwrap_or(Ipv4Addr::UNSPECIFIED),
         gateway: None,
+        metrics: Default::default(),
     }
 }
 

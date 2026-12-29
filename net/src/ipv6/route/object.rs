@@ -21,7 +21,7 @@ use narf_scheduler::narf_time::monotonic_ns;
 use super::change::insert;
 use super::{
     forget_orphaned_redirects, key, Fib6, Flow6, Group, NamespacedRoute, Oif, Route, RouteKey,
-    Tables, ROUTES, SILENT,
+    Share, Tables, ROUTES, SILENT,
 };
 use crate::ipv6::ndp::{self, FailedNeigh, NeighState};
 use crate::netlink_route::RTM_DELROUTE;
@@ -222,19 +222,21 @@ pub(crate) fn objects_changed(net_ns_id: u64) {
     forget_orphaned_redirects();
 }
 
-/// [`super::insert_in`] for a route that leads through `nh`. It is the first of the
+/// [`super::insert_share_in`] for a route that leads through `nh`. It is the first of the
 /// routes of that (`fib6_add_rt2node_nh`). The caller holds the rtnl lock.
 pub(crate) fn insert_via_in(
     net_ns_id: u64,
     table: u32,
-    kind: u8,
+    share: Share,
     route: Route,
     nh: TcbArc<Nexthop>,
     nlflags: u16,
 ) -> Result<(), i32> {
     static ADDED: AtomicU64 = AtomicU64::new(0);
     let entry = NamespacedRoute {
-        kind,
+        kind: share.kind,
+        weight: share.weight,
+        metrics: share.metrics.into(),
         nh: Some(nh),
         added: ADDED.fetch_add(1, Ordering::Relaxed) + 1,
         ..NamespacedRoute::new(net_ns_id, route, false)
@@ -298,6 +300,7 @@ pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
                 if !stays {
                     let alone = Group::of_one(id, r.kind, r.route.clone());
                     gone.push(Group {
+                        metrics: r.metrics.get(),
                         nh: r.nh.clone(),
                         added: r.added,
                         ..alone

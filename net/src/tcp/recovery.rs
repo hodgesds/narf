@@ -35,6 +35,7 @@ use crate::pkt_tcp::FLAG_FIN;
 
 use super::congestion::{rescale_window, seq_gt, seq_lt};
 use super::core::{path_mss, send_mss, tsval_now, Tcb, MAX_RECORDS};
+use super::defer::SynAckTimer;
 use super::mib::{self, Mib};
 use super::rack::{Rack, NO_DUPTHRESH, STATIC_REO_WND};
 use super::retransmit::{OutSeg, RttEstimator, RTO_INITIAL_NS, RTO_MAX_NS, RTO_MIN_NS};
@@ -51,7 +52,7 @@ pub(crate) const RESOURCE_PROBE_INTERVAL_NS: u64 = 500_000_000;
 /// `TCP_THIN_LINEAR_RETRIES`.
 const THIN_LINEAR_RETRIES: u32 = 6;
 /// `TCP_INFINITE_SSTHRESH`.
-const INFINITE_SSTHRESH: u32 = u32::MAX;
+pub(super) const INFINITE_SSTHRESH: u32 = u32::MAX;
 
 /// `enum tcp_ca_state`, as `tcpi_ca_state` reports it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -110,7 +111,7 @@ pub struct LossState {
     /// `__sk_dst_reset`).
     pub route_stale: bool,
     /// The retransmission now being sent probes a closed window.
-    zero_window: bool,
+    pub(crate) zero_window: bool,
     /// `tlp_high_seq`: SND.NXT when a tail loss probe was sent that is not
     /// yet known to have repaired a loss or not. One probe at a time.
     pub tlp_high_seq: Option<u32>,
@@ -211,6 +212,22 @@ fn packets_out(t: &Tcb) -> u32 {
     t.retx_queue
         .iter()
         .fold(0u32, |n, r| n.saturating_add(segs_of(r.len, mss)))
+}
+
+/// `tp->sacked_out`, `tp->lost_out` and `tp->retrans_out`.
+pub(super) fn marked_segments(t: &Tcb) -> [u32; 3] {
+    let mss = send_mss(t);
+    let mut counts = [0u32; 3];
+    for r in t.retx_queue.iter() {
+        for (count, is_marked) in counts.iter_mut().zip([r.sacked, r.lost, r.resent]) {
+            if is_marked {
+                *count = count.saturating_add(segs_of(r.len, mss));
+            }
+        }
+    }
+    // Without SACK the duplicate ACKs count.
+    counts[0] = counts[0].max(t.loss.reno_sacked);
+    counts
 }
 
 // ── The transmit timer ──────────────────────────────────────────────
@@ -444,7 +461,7 @@ pub(crate) fn process_tlp_ack(t: &mut Tcb, ack: u32, flags: &AckFlags) {
 
 /// The length of the next segment of new data (`tcp_send_head`); 0 if
 /// nothing waits to be sent.
-fn send_head(t: &Tcb) -> u32 {
+pub(super) fn send_head(t: &Tcb) -> u32 {
     match t.send_buf.unsent_len().min(send_mss(t) as usize) as u32 {
         0 => u32::from(t.fin_sent && t.snd_nxt == t.fin_seq),
         n => n,
@@ -521,9 +538,19 @@ pub(crate) struct Delivered {
     /// The most recently sent of them: transmission time, end, and
     /// `tp->delivered` at that time.
     newest: Option<(u64, u32, u32)>,
+    /// And what else that knew of the rate.
+    mark: super::delivery::Mark,
 }
 
 impl Delivered {
+    /// `FLAG_ACK_MAYBE_DELAYED`: an ACK of `acked` bytes tells of nothing but one
+    /// segment smaller than `mss`, with none before it on the way. `total` is
+    /// `tp->delivered` now.
+    pub(crate) fn may_be_delayed(&self, acked: u32, mss: u32, total: u32) -> bool {
+        let alone = |(_, _, before): (u64, u32, u32)| before.wrapping_add(1) == total;
+        (1..mss).contains(&acked) && !self.retrans_acked && self.newest.is_some_and(alone)
+    }
+
     /// `tcp_rate_skb_delivered`.
     fn note(&mut self, r: &OutSeg) {
         let newer = self.newest.is_none_or(|(sent, end, _)| {
@@ -532,7 +559,14 @@ impl Delivered {
         });
         if newer {
             self.newest = Some((r.sent_at_cycles, r.end_seq(), r.delivered));
+            self.mark = r.mark;
         }
+    }
+
+    /// The most recently sent of them: when, `tp->delivered` at that time, and its mark.
+    pub(crate) fn newest_mark(&self) -> Option<(u64, u32, super::delivery::Mark)> {
+        self.newest
+            .map(|(sent, _, before)| (sent, before, self.mark))
     }
 }
 
@@ -1439,7 +1473,9 @@ pub(crate) fn fastretrans_alert(t: &mut Tcb, flags: &mut AckFlags, prior_una: u3
         try_to_open(t);
         return rexmit;
     }
-    enter_recovery(t);
+    if !super::mtu_probe::lost(t) {
+        enter_recovery(t);
+    }
     Rexmit::Lost
 }
 
@@ -1532,23 +1568,6 @@ pub(crate) fn orphan_retries(t: &Tcb, alive: bool) -> u32 {
     retries
 }
 
-/// `tcp_mtu_probing`: segments that never get through may be too large for
-/// the path. The first suspicion goes to `tcp_base_mss`, later ones halve.
-/// LINUX-GAP: nothing searches back up, so the size stays down.
-fn mtu_probing(t: &mut Tcb) {
-    /// `tcp_base_mss`.
-    const BASE_MSS: u32 = 1024;
-    /// `tcp_mtu_probe_floor`, `tcp_min_snd_mss`.
-    const PROBE_FLOOR: u32 = 48;
-    if !t.ctl.mtu_probing.is_on() {
-        return;
-    }
-    t.loss.mtup_mss = match t.loss.mtup_mss {
-        0 => BASE_MSS,
-        mss => (mss >> 1).clamp(PROBE_FLOOR, BASE_MSS),
-    };
-}
-
 /// `icsk_syn_retries ? : sysctl`.
 fn syn_retry_limit(t: &Tcb, default: u32) -> u32 {
     match t.syn_retries {
@@ -1559,11 +1578,14 @@ fn syn_retry_limit(t: &Tcb, default: u32) -> u32 {
 
 /// `tcp_write_timeout`, and `reqsk_timer_handler`'s limit for the SYN-ACK of
 /// a listener's child: whether the connection is given up.
-fn write_timeout(t: &mut Tcb, synack_retries: Option<u32>) -> bool {
+fn write_timeout(t: &mut Tcb, synack: Option<SynAckTimer>) -> bool {
     if t.state == TcpState::SynReceived && t.parent_listener.is_some() {
-        let limit =
-            synack_retries.unwrap_or_else(|| syn_retry_limit(t, t.ctl.synack_retries.unsigned()));
-        return t.rto_count >= limit;
+        // `inet_csk_route_req`: each SYN-ACK has a route of its own.
+        t.loss.route_stale = true;
+        return match synack {
+            Some(timer) => timer.expires(t.rto_count, t.synack_acked),
+            None => t.rto_count >= syn_retry_limit(t, t.ctl.synack_retries.unsigned()),
+        };
     }
     let retry_until = if matches!(t.state, TcpState::SynSent | TcpState::SynReceived) {
         if t.rto_count != 0 {
@@ -1580,7 +1602,7 @@ fn write_timeout(t: &mut Tcb, synack_retries: Option<u32>) -> bool {
         retry_until
     } else {
         if retransmits_timed_out(t, t.ctl.retries1.unsigned(), 0) {
-            mtu_probing(t);
+            super::mtu_probe::black_hole(t);
             t.loss.route_stale = true;
         }
         match t.orphan {
@@ -1631,11 +1653,14 @@ pub(crate) enum RtoAction {
     GiveUp,
     /// Resend the oldest segment, then call [`rto_sent`].
     Retransmit,
+    /// Send nothing, and call [`rto_sent`]: the half-open child waits for
+    /// data ([`super::defer`]).
+    Wait,
 }
 
 /// The first half of `tcp_retransmit_timer`, up to the retransmission.
-/// `synack_retries` is the limit that its listener sets a half-open child.
-pub(crate) fn retransmit_timer(t: &mut Tcb, synack_retries: Option<u32>) -> RtoAction {
+/// `synack` is what its listener has set for a half-open child.
+pub(crate) fn retransmit_timer(t: &mut Tcb, synack: Option<SynAckTimer>) -> RtoAction {
     let Some(head) = t.retx_queue.front().copied() else {
         clear_xmit_timer(t);
         return RtoAction::Idle;
@@ -1663,7 +1688,7 @@ pub(crate) fn retransmit_timer(t: &mut Tcb, synack_retries: Option<u32>) -> RtoA
         return RtoAction::Retransmit;
     }
     stat(t, Mib::Timeouts);
-    if write_timeout(t, synack_retries) {
+    if write_timeout(t, synack) {
         // A listener's request is only dropped (`inet_csk_reqsk_queue_drop`).
         if t.parent_listener.is_none() || t.state != TcpState::SynReceived {
             stat(t, Mib::AbortOnTimeout);
@@ -1684,11 +1709,16 @@ pub(crate) fn retransmit_timer(t: &mut Tcb, synack_retries: Option<u32>) -> RtoA
             stat(t, counter);
         }
     }
+    let resend = synack.is_none_or(|timer| timer.resends(t.rto_count, t.synack_acked));
     enter_loss(t);
     // `tcp_update_rto_stats`.
+    super::traffic::timed_out(t);
     t.rto_count = t.rto_count.saturating_add(1);
     t.loss.total_rto = t.loss.total_rto.saturating_add(1);
-    RtoAction::Retransmit
+    match resend {
+        true => RtoAction::Retransmit,
+        false => RtoAction::Wait,
+    }
 }
 
 /// The second half of `tcp_retransmit_timer`: the retransmission was handed
@@ -1724,7 +1754,11 @@ pub(crate) fn rto_sent(t: &mut Tcb, una: u32, refused: bool) {
     {
         t.rtt.back_off();
     }
-    let rto = clamp_rto_to_user_timeout(t);
+    let rto = match t.in_syn_queue {
+        // `tcp_reqsk_timeout`: no socket option has a say in it.
+        true => t.rtt.current_rto(),
+        false => clamp_rto_to_user_timeout(t),
+    };
     reset_xmit_timer(t, XmitTimer::Rto, rto);
     let retries1 = t.ctl.retries1.unsigned();
     if retransmits_timed_out(t, retries1.saturating_add(1), 0) {
@@ -1740,6 +1774,7 @@ fn timeout_mark_lost(t: &mut Tcb) {
     let reneging = t.retx_queue.front().is_some_and(|r| r.sacked);
     if reneging {
         stat(t, Mib::SackReneging);
+        super::delivery::reneges(t);
         t.scoreboard = SenderScoreboard::new();
     }
     t.loss.reno_sacked = 0;
@@ -1834,7 +1869,7 @@ pub(crate) fn simple_retransmit(t: &mut Tcb, mss: u32) -> bool {
 }
 
 /// `tcp_current_ssthresh`.
-fn current_ssthresh(t: &Tcb) -> u32 {
+pub(super) fn current_ssthresh(t: &Tcb) -> u32 {
     if matches!(t.loss.ca_state, CaState::Cwr | CaState::Recovery) {
         t.cong.ssthresh
     } else {
@@ -2014,7 +2049,7 @@ pub(crate) fn resend_len(t: &Tcb, seq: u32, mss: u32) -> u32 {
     for r in t.retx_queue.iter().filter(|r| seq_gt(r.end_seq(), seq)) {
         if len == 0 {
             len = r.end_seq().wrapping_sub(seq);
-        } else if r.sacked || len.saturating_add(r.len) > mss {
+        } else if r.sacked || len.saturating_add(r.len) > mss || !t.ctl.retrans_collapse.is_on() {
             break;
         } else {
             len = len.saturating_add(r.len);
@@ -2114,7 +2149,10 @@ fn note_attempt(t: &mut Tcb, segs: u32, now: u64) {
 pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
     fragment(t, start);
     fragment(t, end);
+    super::rate::sent(t, false);
+    super::mtu_probe::forget(t);
     let now = now_cycles();
+    let mark = super::delivery::mark(t, false, now);
     let delivered = t.loss.delivered;
     let fin = t.fin_sent && end == t.fin_seq.wrapping_add(1);
     let seglen = end.wrapping_sub(start).saturating_sub(u32::from(fin));
@@ -2125,6 +2163,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
             r.sent_at_cycles = now;
             r.spread_cycles = 0;
             r.delivered = delivered;
+            r.mark = mark;
             r.seglen = seglen;
             if !probe {
                 // Small segments resent along with a lost one are lost ones.
@@ -2203,6 +2242,7 @@ pub(crate) fn syn_sent(t: &mut Tcb) {
 /// record, `tcp_ack_update_rtt`, and the windows that `tcp_init_transfer` starts
 /// from. `tsecr` is the timestamp the peer echoed.
 pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
+    super::dst::refresh(t);
     let syn = t.retx_queue.pop_front();
     if let Some(syn) = syn {
         t.flightsize = t.flightsize.saturating_sub(syn.len);
@@ -2215,11 +2255,15 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     };
     if let Some(rtt) = rtt {
         let (una, high) = (t.snd_una, t.snd_nxt);
+        super::rate::measured(t, rtt, false);
         t.rtt.sample_acked(rtt, una, high);
+    }
+    // A SYN-ACK is one of the request, and in no queue of the connection.
+    if let Some(syn) = syn.filter(|syn| syn.flags & crate::pkt_tcp::FLAG_ACK == 0) {
+        super::delivery::syn_acked(t, syn.sent_at_cycles, syn.mark);
     }
     t.loss.marked = false;
     clear_xmit_timer(t);
-    t.rtt.syn_fallback();
     // `tcp_try_undo_spurious_syn`: the timeout was for nothing if the peer
     // echoes our first SYN or SYN-ACK.
     let first = t.syn_tsval.map(|(first, _)| first);
@@ -2230,14 +2274,18 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     let timed_out = t.loss.undo_marker.is_some() && !spurious;
     let segs = match t.total_retrans > 1 && timed_out {
         true => 1,
-        false => 10,
+        false => super::dst::init_cwnd(t),
     };
     // "ssthresh may have been reduced unnecessarily during. 3WHS. Restore it
     // back to its initial default."
     t.cong.ssthresh = INFINITE_SSTHRESH;
+    super::metrics::init(t);
+    super::mtu_probe::begin(t);
+    let segs = segs.min(t.cong.cwnd_clamp);
     t.cong.cwnd = t.cong.mss.min(path_mss(t)).saturating_mul(segs);
     t.rto_count = 0;
     t.loss.total_rto = 0;
+    super::traffic::recovered(t);
     set_open(t);
     t.loss.retrans_stamp = None;
     t.loss.undo_marker = None;

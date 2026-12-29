@@ -20,7 +20,7 @@ use super::{
     MutationAuthority, Node6, Sender, AF_INET6, EINVAL, EPERM, ESRCH, NLMSG_HDRLEN, NLM_F_REPLACE,
     RTATTR_MAX, RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE, RTN_BLACKHOLE,
 };
-use crate::ipv6::route::{Group, RouteKey};
+use crate::ipv6::route::{Group, RouteKey, Share};
 use crate::nexthop::{self, Info, Nexthop, Shape, Users};
 use crate::prefix_trie::Place;
 use crate::route::{refusal, FibAlias};
@@ -121,13 +121,19 @@ pub(super) fn add6(
     let nh = nh.ok_or_else(|| explained(NO_OBJECT, msg))?;
     let fits = nh.shape().fits6();
     fits.map_err(|refusal| explained(refusal, msg))?;
-    let (table, kind) = (route.table, route.kind);
+    let table = route.table;
+    let share = Share {
+        kind: route.kind,
+        weight: 1,
+        metrics: route.metrics,
+    };
     let entry = route.out_of(String::new());
     let group = Group {
+        metrics: share.metrics,
         nh: Some(nh.clone()),
-        ..Group::of_one(table, kind, entry.clone())
+        ..Group::of_one(table, share.kind, entry.clone())
     };
-    crate::ipv6::route::insert_via_in(net_ns_id, table, kind, entry, nh.clone(), nlflags)?;
+    crate::ipv6::route::insert_via_in(net_ns_id, table, share, entry, nh.clone(), nlflags)?;
     if nh.is_dead() {
         crate::ipv6::route::forget_objects(net_ns_id);
     }
@@ -289,6 +295,7 @@ pub(super) fn message6(group: &Group, seq: u32, pid: u32) -> Vec<u8> {
         table: group.table,
         kind: group.kind,
         rtm_flags: 0,
+        metrics: group.metrics,
         mtu: None,
         hops: &[alone],
         nh: group.nh.as_deref(),

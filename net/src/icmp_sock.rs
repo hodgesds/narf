@@ -33,7 +33,6 @@
 extern crate alloc;
 
 use crate::tcb_map::TcbMap;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
@@ -43,25 +42,21 @@ use narf_lib::sync::{lock_with_spare, vec_snapshot_pre_reserved, IrqSafeSpinLock
 use narf_lib::sysctl::ipv4 as sysctl;
 use narf_lib::tcb_map::TcbQueue;
 
+use crate::icmp_err::ErrorRx;
 use crate::iface;
 use crate::pkt::{
     ip_checksum, set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4,
     ETH_HDR_LEN, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IPV4_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP,
     IP_PROTO_UDP,
 };
-use crate::pkt_icmp_extra::{ICMP_DEST_UNREACHABLE, ICMP_PARAMETER_PROBLEM, ICMP_TIME_EXCEEDED};
+use crate::pkt_icmp_extra::{
+    ICMP_DEST_UNREACHABLE, ICMP_PARAMETER_PROBLEM, ICMP_REDIRECT, ICMP_SOURCE_QUENCH,
+    ICMP_TIME_EXCEEDED,
+};
 use crate::tcp_stack::nf_tx_filter_in;
 use crate::udp_sock::{deliver_icmp_error_in, SockError};
 
-// ── Global echo-ID counter ─────────────────────────────────────────
-//
-// Mirrors Linux ping.c where each new ping socket gets a unique
-// identifier (the socket's hash in the ping table; here we use a
-// monotonically incrementing counter).
-
 pub mod raw;
-
-static NEXT_ECHO_ID: AtomicU16 = AtomicU16::new(1);
 
 // ── Who may open an echo socket ────────────────────────────────────
 
@@ -105,20 +100,34 @@ pub struct IcmpDatagram {
 // ── Echo socket ────────────────────────────────────────────────────
 
 /// An Echo Reply on a socket's receive queue.
-#[derive(Clone, Debug)]
-struct EchoReply {
-    seq: u16,
-    /// The reply's source address (`ip_hdr(skb)->saddr`).
-    peer: [u8; 4],
-    payload: Vec<u8>,
-    /// Its IP header and arrival device, for `ip_cmsg_recv`.
-    rx: EchoRxMeta,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EchoReply {
+    /// The ICMP message as it came.
+    pub message: Vec<u8>,
+    pub ip: ReplyIp,
+    /// What else control messages show of the packet.
+    pub headers: crate::rx_headers::RxHeaders,
+}
+
+/// The IP header and the arrival of an [`EchoReply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyIp {
+    /// With the source address (`ip_hdr(skb)->saddr`).
+    V4([u8; 4], EchoRxMeta),
+    V6(crate::ipv6::icmp6_sock::Icmp6Rx),
 }
 
 impl EchoReply {
-    /// `skb->truesize`: the ICMP message and the buffer's own cost.
+    /// `skb->truesize`: the ICMP message, the headers that are kept with it and the
+    /// buffer's own cost.
     fn truesize(&self) -> usize {
-        ICMP_ECHO_HDR_LEN + self.payload.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD
+        self.message.len() + self.headers.size() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD
+    }
+
+    fn seq(&self) -> u16 {
+        self.message
+            .get(6..8)
+            .map_or(0, |seq| u16::from_be_bytes([seq[0], seq[1]]))
     }
 }
 
@@ -129,6 +138,8 @@ struct EchoRxQueue {
     rmem: usize,
 }
 
+const ICMP_FRAG_NEEDED: u8 = 4;
+const NR_ICMP_UNREACH: u8 = 15;
 /// The Echo header in front of the payload.
 const ICMP_ECHO_HDR_LEN: usize = 8;
 /// `sysctl_rmem_default`: `sk_rcvbuf` of a new socket.
@@ -149,8 +160,9 @@ pub struct EchoRxMeta {
     pub hwtstamp_ns: Option<u64>,
 }
 
-/// The per-send routing inputs `ping_v4_sendmsg` takes from the socket.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What `ping_v4_sendmsg` takes from the socket and the control messages for one
+/// message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EchoSendOpts {
     /// `inet->inet_saddr` (a bound address); `None` lets the route choose.
     pub src: Option<[u8; 4]>,
@@ -159,11 +171,24 @@ pub struct EchoSendOpts {
     /// `skb->priority`: `ipc.sockc.priority` (`sk_priority`, or this send's
     /// `SO_PRIORITY` cmsg; `ip_setup_cork` → `__ip_make_skb`).
     pub priority: u32,
-    /// `sk_mark`, `sk_uid` and `ipc.tos`, by which the rules route the message.
+    /// `sk_mark`, `sk_uid` and `ipc.tos`, by which the rules route the message. The
+    /// header has that type of service.
     pub route_by: crate::route::RouteBy,
+    /// `ipc.ttl` (`IP_TTL`), else that of the route or `net.ipv4.ip_default_ttl`.
+    pub ttl: Option<u8>,
+    /// `RT_SCOPE_LINK` (`SO_DONTROUTE`): only a route without a gateway.
+    pub onlink: bool,
+    /// `ipc.opt`, and the destination in the end: with a source route the message is
+    /// sent to its first node.
+    pub ip_options: Option<(Arc<crate::ip_options::IpOptions>, [u8; 4])>,
 }
 
 impl EchoSendOpts {
+    /// `opt->optlen`.
+    fn optlen(&self) -> usize {
+        self.ip_options.as_ref().map_or(0, |(opt, _)| opt.len())
+    }
+
     /// The packets of `proto` that are sent so.
     fn flow(&self, proto: u8) -> crate::route::SocketFlow {
         crate::route::SocketFlow {
@@ -175,12 +200,16 @@ impl EchoSendOpts {
     }
 }
 
-/// An ICMP echo socket.  Represents a single `ping` session.
+/// An ICMP echo socket, over IPv4 or IPv6.  Represents a single `ping` session.
 #[derive(Debug)]
 pub struct IcmpEchoSocket {
-    pub identifier: u16,
+    /// `inet_num`, which [`crate::ping_table`] gives; 0 for none.
+    identifier: AtomicU16,
     pub net_ns_id: u64,
+    pub inet6: bool,
     rx: IrqSafeSpinLock<EchoRxQueue>,
+    /// `sk->sk_filter`.
+    filter: IrqSafeSpinLock<Option<crate::raw_sock::SkFilter>>,
     /// `sk->sk_rcvbuf`.
     rcvbuf: AtomicUsize,
     /// `ping_poll`: writable while the socket is live and readable once any
@@ -191,14 +220,81 @@ pub struct IcmpEchoSocket {
 }
 
 impl IcmpEchoSocket {
-    fn new(net_ns_id: u64, id: u16) -> Self {
+    /// A socket without an identifier.
+    #[must_use]
+    pub fn new(net_ns_id: u64, inet6: bool) -> Self {
         Self {
-            identifier: id,
+            identifier: AtomicU16::new(0),
             net_ns_id,
+            inet6,
             rx: IrqSafeSpinLock::new(EchoRxQueue::default()),
+            filter: IrqSafeSpinLock::new(None),
             rcvbuf: AtomicUsize::new(RMEM_DEFAULT),
             readiness: Readiness::new(crate::raw_sock::POLL_OUT),
         }
+    }
+
+    /// The identifier of its Echo Requests, 0 before it has one.
+    #[must_use]
+    pub fn identifier(&self) -> u16 {
+        self.identifier.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_identifier(&self, identifier: u16) {
+        self.identifier.store(identifier, Ordering::Release);
+    }
+
+    /// `sk->sk_filter`.
+    pub fn set_filter(&self, filter: Option<crate::raw_sock::SkFilter>) {
+        let _before = core::mem::replace(&mut *self.filter.lock(), filter);
+    }
+
+    /// `ping_queue_rcv_skb`: queue `reply`, or drop it when the socket's filter does or
+    /// the queue is charged up to the receive buffer (`sock_queue_rcv_skb`).
+    pub(crate) fn queue(&self, mut reply: EchoReply) {
+        let filter = self.filter.lock().clone();
+        if let Some(filter) = filter {
+            match kept_by(&filter, self.net_ns_id, &reply) {
+                0 => return,
+                kept => reply.message.truncate(kept),
+            }
+        }
+        {
+            let mut rx = self.rx.lock();
+            if rx.rmem >= self.rcvbuf.load(Ordering::Relaxed) {
+                return;
+            }
+            rx.rmem += reply.truesize();
+            rx.replies.push_back(reply);
+            self.sync_readiness(&rx);
+        }
+        self.readiness.notify(crate::raw_sock::POLL_IN);
+        crate::readiness::notify(0);
+    }
+
+    /// The oldest reply. `peek` leaves it queued, as `recvmsg(MSG_PEEK)` requires.
+    pub fn receive(&self, peek: bool) -> Option<EchoReply> {
+        let mut rx = self.rx.lock();
+        if peek {
+            return rx.replies.front().cloned();
+        }
+        self.take_reply(&mut rx, 0)
+    }
+
+    /// `sk_rmem_alloc`: what the replies that wait are charged.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.rx.lock().rmem
+    }
+
+    /// The length of the oldest reply, which stays there (SIOCINQ, FIONREAD).
+    #[must_use]
+    pub fn next_len(&self) -> Option<usize> {
+        self.rx
+            .lock()
+            .replies
+            .front()
+            .map(|reply| reply.message.len())
     }
 
     /// `sk->sk_rcvbuf`: the charge at which arriving replies are dropped.
@@ -249,6 +345,68 @@ impl IcmpEchoSocket {
     }
 }
 
+/// How many bytes of `reply` the filter keeps (`sk_filter`). It sees the ICMP message,
+/// and the IP header at `SKF_NET_OFF`.
+fn kept_by(filter: &crate::raw_sock::SkFilter, net_ns_id: u64, reply: &EchoReply) -> usize {
+    let message = &reply.message;
+    let (packet, protocol, ifindex) = match &reply.ip {
+        ReplyIp::V4(src, rx) => {
+            let len = IPV4_HDR_LEN + message.len();
+            let mut packet = alloc::vec![0; len];
+            write_ipv4_header(&mut packet, len as u16, IP_PROTO_ICMP, *src, rx.dst);
+            (packet[1], packet[8]) = (rx.tos, rx.ttl);
+            set_ipv4_checksum(&mut packet[..IPV4_HDR_LEN]);
+            packet[IPV4_HDR_LEN..].copy_from_slice(message);
+            (packet, ETHERTYPE_IPV4, rx.ifindex)
+        }
+        ReplyIp::V6(rx) => {
+            let protocol = crate::pkt_ipv6::NEXT_HEADER_ICMPV6;
+            return rx.kept_by(filter, net_ns_id, protocol, message);
+        }
+    };
+    kept_of(filter, net_ns_id, (&packet, message), protocol, ifindex)
+}
+
+/// How many bytes of `message`, with which the IP `packet` of `protocol` (`ETH_P_*`) ends,
+/// the filter keeps.
+pub(crate) fn kept_of(
+    filter: &crate::raw_sock::SkFilter,
+    net_ns_id: u64,
+    (packet, message): (&[u8], &[u8]),
+    protocol: u16,
+    ifindex: u32,
+) -> usize {
+    use crate::raw_sock::{SkFilter, SkFilterSkb};
+    const ARPHRD_ETHER: u16 = 1;
+    let kept = match filter {
+        SkFilter::Ebpf(prog) => prog.run(&SkFilterSkb {
+            data: message,
+            protocol,
+            pkt_type: 0,
+            ifindex,
+        }),
+        SkFilter::Classic(prog) => crate::cbpf::run(
+            prog,
+            &crate::cbpf::SkbView {
+                frame: packet,
+                data_off: packet.len() - message.len(),
+                len: message.len(),
+                mac_off: 0,
+                net_off: 0,
+                protocol,
+                pkt_type: 0,
+                ifindex,
+                hatype: iface::by_index_in(net_ns_id, ifindex)
+                    .map_or(ARPHRD_ETHER, |dev| dev.hatype()),
+                vlan: None,
+                queue_mapping: 0,
+                hash: 0,
+            },
+        ),
+    };
+    (kept as usize).min(message.len())
+}
+
 // ── Raw ICMP socket ────────────────────────────────────────────────
 
 /// Filter applied when delivering ICMP packets to a raw socket.
@@ -279,42 +437,6 @@ impl IcmpRawSocket {
 }
 
 // ── Global socket tables ───────────────────────────────────────────
-
-// Echo replies are looked up on every ICMP RX packet.  A single registry lock
-// here would serialize unrelated pings (and their completion wakeups) across
-// every CPU.  The exact `(net_ns_id, identifier)` tuple selects one of these
-// cache-line-isolated shards, then one map entry.  RX can arrive on any CPU,
-// so ownership is intentionally by stable socket identity rather than the CPU
-// which happened to process a packet.
-const ECHO_SOCKET_SHARDS: usize = 64;
-
-type EchoSocketKey = (u64, u16);
-
-#[repr(align(64))]
-struct EchoSocketShard {
-    sockets: IrqSafeSpinLock<BTreeMap<EchoSocketKey, Arc<IcmpEchoSocket>>>,
-}
-
-impl EchoSocketShard {
-    const fn new() -> Self {
-        Self {
-            sockets: IrqSafeSpinLock::new(BTreeMap::new()),
-        }
-    }
-}
-
-static ECHO_SOCKETS: [EchoSocketShard; ECHO_SOCKET_SHARDS] =
-    [const { EchoSocketShard::new() }; ECHO_SOCKET_SHARDS];
-
-#[inline]
-fn echo_socket_shard(net_ns_id: u64, identifier: u16) -> &'static EchoSocketShard {
-    // Fold both parts of the key before masking so separate namespaces with
-    // the same ping identifier do not systematically share a lock.
-    let mixed = net_ns_id
-        ^ net_ns_id.rotate_right(29)
-        ^ u64::from(identifier).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    &ECHO_SOCKETS[mixed as usize & (ECHO_SOCKET_SHARDS - 1)]
-}
 
 // Raw ICMP delivery intentionally fans out to every matching raw listener in
 // one namespace, but unrelated network namespaces must not serialize their
@@ -352,44 +474,16 @@ pub fn icmp_echo_open() -> Option<Arc<IcmpEchoSocket>> {
 }
 
 /// `ping_get_port` with no identifier asked for: a socket with one that is
-/// free in the namespace, or `None` when sockets hold all of them. Which
-/// errno that is depends on the call that needed the identifier: `bind`
-/// answers `EADDRINUSE`, a send or connect that binds by itself `EAGAIN`
-/// (`inet_autobind`).
+/// free in the namespace, or `None` when sockets hold all of them.
 pub fn icmp_echo_open_in(net_ns_id: u64) -> Option<Arc<IcmpEchoSocket>> {
-    // The u16 identifier eventually wraps.  Probe the owning shard until a
-    // free `(namespace, identifier)` slot is found instead of letting an old
-    // live socket steal another socket's Echo Reply.
-    for _ in 0..=u16::MAX {
-        let id = NEXT_ECHO_ID.fetch_add(1, Ordering::Relaxed);
-        if id == 0 {
-            // "avoid zero": 0 is a socket without an identifier.
-            continue;
-        }
-        let key = (net_ns_id, id);
-        let mut sockets = echo_socket_shard(net_ns_id, id).sockets.lock();
-        if sockets.contains_key(&key) {
-            continue;
-        }
-        let sock = Arc::new(IcmpEchoSocket::new(net_ns_id, id));
-        sockets.insert(key, sock.clone());
-        return Some(sock);
-    }
-    None
+    let sock = Arc::new(IcmpEchoSocket::new(net_ns_id, false));
+    let place = crate::ping_table::PingPlace::default();
+    crate::ping_table::get_port(&sock, 0, place).then_some(sock)
 }
 
 /// Close an echo socket.
 pub fn icmp_echo_close(sock: &Arc<IcmpEchoSocket>) {
-    let key = (sock.net_ns_id, sock.identifier);
-    let mut sockets = echo_socket_shard(sock.net_ns_id, sock.identifier)
-        .sockets
-        .lock();
-    if sockets
-        .get(&key)
-        .is_some_and(|registered| Arc::ptr_eq(registered, sock))
-    {
-        sockets.remove(&key);
-    }
+    crate::ping_table::unhash(sock);
 }
 
 /// Send an ICMP Echo Request to `target`. Call `icmp_echo_recv_reply` to
@@ -457,6 +551,7 @@ pub fn icmp_echo_send_tstamped(
         priority: opts.priority,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     if icmp_len > 0xFFFF {
         return Err(IcmpError2::MsgTooLong);
@@ -465,22 +560,30 @@ pub fn icmp_echo_send_tstamped(
         dev: iface,
         nexthop,
         src,
+        metrics: route,
     } = {
         let sent = opts.flow(IP_PROTO_ICMP);
-        let flow = crate::route::Flow4::sent(sock.net_ns_id, target, &sent);
+        let flow = crate::route::Flow4 {
+            onlink: opts.onlink,
+            ..crate::route::Flow4::sent(sock.net_ns_id, target, &sent)
+        };
         iface::ethernet_route_for(flow, opts.oif).map_err(IcmpError2::Route)?
     };
     let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(src);
     // `ip_append_data` (`ip_setup_cork` + `__ip_append_data`), before the
     // neighbour is resolved.
-    let mtu = crate::ip_output::fragsize(pmtudisc, iface.mtu);
-    match crate::ip_output::append_check(pmtudisc, mtu, icmp_len) {
+    let (mtu, pmtudisc) =
+        crate::ip_output::fragsize(sock.net_ns_id, target, pmtudisc, iface.mtu, &route);
+    let optlen = opts.optlen();
+    match crate::ip_output::append_check(pmtudisc, mtu, icmp_len + optlen) {
         Ok(()) => {}
         Err(crate::ip_output::AppendError::NetUnreach) => {
             return Err(IcmpError2::NetworkUnreachable)
         }
         Err(crate::ip_output::AppendError::MsgSize { info }) => {
-            return Err(IcmpError2::LocalMsgSize { info })
+            return Err(IcmpError2::LocalMsgSize {
+                info: info - optlen as u32,
+            })
         }
     }
     // The route's next hop, not the target — see `udp_sock.rs` and Linux's
@@ -498,8 +601,9 @@ pub fn icmp_echo_send_tstamped(
     // a resolved neighbour, in memory otherwise.
     let ip_total = IPV4_HDR_LEN + icmp_len;
     let frame_len = ETH_HDR_LEN + ip_total;
-    let mut frame = if dst_mac.is_some() && ip_total <= mtu as usize {
-        let probe = crate::rss::flow_probe_ipv4(src_ip, target, IP_PROTO_ICMP, sock.identifier, 0);
+    let mut frame = if dst_mac.is_some() && ip_total <= mtu as usize && optlen == 0 {
+        let probe =
+            crate::rss::flow_probe_ipv4(src_ip, target, IP_PROTO_ICMP, sock.identifier(), 0);
         iface.tx_buf(frame_len, &probe, info)
     } else {
         iface::TxBuf::mem(frame_len)
@@ -518,12 +622,15 @@ pub fn icmp_echo_send_tstamped(
         src_ip,
         target,
     );
+    frame[ETH_HDR_LEN + 1] = opts.route_by.tos;
+    let ttl = opts.ttl;
+    frame[ETH_HDR_LEN + 8] = ttl.unwrap_or_else(|| route.ttl(sock.net_ns_id));
     // `__ip_make_skb`: DF from IP_MTU_DISCOVER, then `ip_select_ident`.
     crate::ip_output::make_header(
         sock.net_ns_id,
         &mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN],
         pmtudisc,
-        mtu,
+        mtu - optlen as u32,
         inet_id,
     );
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
@@ -533,13 +640,16 @@ pub fn icmp_echo_send_tstamped(
     frame[icmp_off + 1] = 0; // code
     frame[icmp_off + 2] = 0; // checksum placeholder
     frame[icmp_off + 3] = 0;
-    frame[icmp_off + 4..icmp_off + 6].copy_from_slice(&sock.identifier.to_be_bytes());
+    frame[icmp_off + 4..icmp_off + 6].copy_from_slice(&sock.identifier().to_be_bytes());
     frame[icmp_off + 6..icmp_off + 8].copy_from_slice(&seq.to_be_bytes());
     if !payload.is_empty() {
         frame[icmp_off + 8..icmp_off + 8 + payload.len()].copy_from_slice(payload);
     }
     let cs = ip_checksum(&frame[icmp_off..icmp_off + icmp_len]);
     frame[icmp_off + 2..icmp_off + 4].copy_from_slice(&cs.to_be_bytes());
+    if let Some((opt, destination)) = &opts.ip_options {
+        frame = iface::TxBuf::Mem(opt.insert(&frame, ETH_HDR_LEN, *destination));
+    }
 
     let verdict = nf_tx_filter_in(sock.net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..]);
     if verdict != crate::netfilter::Verdict::Accept {
@@ -622,12 +732,21 @@ pub fn icmp_echo_send_tstamped(
     })
 }
 
+/// What is behind the Echo header.
+fn payload_of(reply: &EchoReply) -> Vec<u8> {
+    reply
+        .message
+        .get(ICMP_ECHO_HDR_LEN..)
+        .unwrap_or_default()
+        .to_vec()
+}
+
 /// Take the oldest Echo Reply with the given `seq`: its payload, or `None`
 /// while none has arrived.
 pub fn icmp_echo_poll_reply(sock: &Arc<IcmpEchoSocket>, seq: u16) -> Option<Vec<u8>> {
     let mut rx = sock.rx.lock();
-    let at = rx.replies.iter().position(|reply| reply.seq == seq)?;
-    sock.take_reply(&mut rx, at).map(|reply| reply.payload)
+    let at = rx.replies.iter().position(|reply| reply.seq() == seq)?;
+    sock.take_reply(&mut rx, at).map(|reply| payload_of(&reply))
 }
 
 /// Receive the next Echo Reply: its sequence number, peer address and
@@ -646,25 +765,11 @@ pub type EchoReplyMeta = (u16, [u8; 4], Vec<u8>, EchoRxMeta);
 /// [`icmp_echo_recv_reply`] plus what the reply's IP header and arrival
 /// said ([`EchoRxMeta`]), for the receive control messages.
 pub fn icmp_echo_recv_reply_meta(sock: &Arc<IcmpEchoSocket>, peek: bool) -> Option<EchoReplyMeta> {
-    let mut rx = sock.rx.lock();
-    let reply = if peek {
-        rx.replies.front().cloned()?
-    } else {
-        sock.take_reply(&mut rx, 0)?
-    };
-    Some((reply.seq, reply.peer, reply.payload, reply.rx))
-}
-
-/// Size of the next Echo Reply as exposed by a datagram socket:
-/// the rebuilt 8-byte ICMP echo header followed by its payload. This is the
-/// `SIOCINQ`/`FIONREAD` probe and does not consume the reply.
-#[must_use]
-pub fn icmp_echo_next_reply_len(sock: &Arc<IcmpEchoSocket>) -> Option<usize> {
-    sock.rx
-        .lock()
-        .replies
-        .front()
-        .map(|reply| ICMP_ECHO_HDR_LEN + reply.payload.len())
+    let reply = sock.receive(peek)?;
+    match reply.ip {
+        ReplyIp::V4(peer, rx) => Some((reply.seq(), peer, payload_of(&reply), rx)),
+        ReplyIp::V6(_) => None,
+    }
 }
 
 /// Open a raw ICMP socket. Receives all ICMP frames matching `filter`.
@@ -690,12 +795,7 @@ pub fn icmp_raw_close(sock: &Arc<IcmpRawSocket>) {
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     PING_GROUP_RANGE.lock().remove(&net_ns_id);
-    for shard in &ECHO_SOCKETS {
-        shard
-            .sockets
-            .lock()
-            .retain(|(socket_ns_id, _), _| *socket_ns_id != net_ns_id);
-    }
+    crate::ping_table::remove_namespace(net_ns_id);
     raw_socket_shard(net_ns_id)
         .sockets
         .lock()
@@ -712,7 +812,7 @@ pub fn icmp_raw_recv(sock: &Arc<IcmpRawSocket>) -> Option<IcmpDatagram> {
 pub enum IcmpError2 {
     /// A netfilter rule dropped the packet on its way out (-EPERM).
     NotPermitted,
-    /// The supplied IP_HDRINCL header does not describe an IPv4 ICMP datagram.
+    /// The supplied IP_HDRINCL header is too short, or longer than the datagram.
     InvalidHeader,
     NoInterface,
     NetworkUnreachable,
@@ -799,16 +899,14 @@ pub fn on_icmp_rx_csum(
         }
         // `icmp_rcv` hands Parameter Problem to `icmp_unreach` as well, so
         // the originating socket sees EPROTO (`udp_err` / `tcp_v4_err`).
-        ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM => {
+        ICMP_DEST_UNREACHABLE
+        | ICMP_TIME_EXCEEDED
+        | ICMP_PARAMETER_PROBLEM
+        | ICMP_SOURCE_QUENCH
+        | ICMP_REDIRECT => {
             // Route the error back to the originating socket.
-            deliver_error_in(
-                net_ns_id,
-                meta.ifindex,
-                src_ip,
-                icmp_type,
-                icmp_code,
-                icmp_body,
-            );
+            let rx = ErrorRx::now(meta.dst, meta.ifindex, meta.ttl, meta.tos);
+            deliver_error_rx(net_ns_id, src_ip, (icmp_type, icmp_code), icmp_body, rx);
         }
         _ => {}
     }
@@ -842,6 +940,7 @@ fn handle_echo_request(
         dev: iface,
         nexthop,
         src,
+        metrics: route,
     } = {
         // `icmp_reply`: from the address that was asked, with the type of service
         // of the request and no mark (`fwmark_reflect` is off).
@@ -853,7 +952,7 @@ fn handle_echo_request(
             },
             ..Default::default()
         };
-        match raw::route(net_ns_id, src_ip, 0, &asked.flow(IP_PROTO_ICMP)) {
+        match raw::route(net_ns_id, src_ip, 0, false, &asked.flow(IP_PROTO_ICMP)) {
             Ok(route) => route,
             Err(_) => return,
         }
@@ -907,11 +1006,18 @@ fn handle_echo_request(
         src_ip,
     );
     frame[ETH_HDR_LEN + 1] = tos;
+    frame[ETH_HDR_LEN + 8] = route.ttl(net_ns_id);
     // `icmp_reply` sends through the per-CPU ICMP control socket, which
     // `icmp_sk_init` sets to IP_PMTUDISC_DONT: no DF, an ID from
     // `__ip_select_ident`, and fragmented when the echoed payload exceeds
     // the MTU (a reassembled large request).
-    let mtu = crate::ip_output::fragsize(crate::ip_output::IP_PMTUDISC_DONT, iface.mtu);
+    let (mtu, _) = crate::ip_output::fragsize(
+        net_ns_id,
+        src_ip,
+        crate::ip_output::IP_PMTUDISC_DONT,
+        iface.mtu,
+        &route,
+    );
     if crate::ip_output::append_check(crate::ip_output::IP_PMTUDISC_DONT, mtu, icmp_len).is_err() {
         frame.discard(&iface);
         return;
@@ -953,11 +1059,13 @@ fn handle_echo_request(
         mtu,
         true,
         iface::TxSkbInfo::default(),
+        None,
     );
 }
 
 /// Submit through the route's Ethernet device; queue unresolved next hops
-/// on that same device until their ARP reply arrives.
+/// on that same device until their ARP reply arrives. The first frame that
+/// leaves has the request `tstamp`.
 #[allow(clippy::too_many_arguments)]
 fn finish_output(
     ns: u64,
@@ -968,20 +1076,25 @@ fn finish_output(
     mtu: u32,
     ignore_df: bool,
     info: iface::TxSkbInfo,
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 ) -> Result<(), crate::ip_output::OutputError> {
-    let transmit = move |iface: &iface::NetIfaceSnapshot, frame: &[u8]| {
+    let transmit = move |iface: &iface::NetIfaceSnapshot,
+                         frame: &[u8],
+                         mut tstamp: Option<&crate::sock_tstamp::TxReq>| {
+        let plain = crate::TxMeta::plain();
         crate::ip_output::ip_finish_output(ns, frame, ETH_HDR_LEN, mtu, ignore_df, |f| {
-            iface.xmit_meta_info(f, crate::TxMeta::plain(), info)
+            crate::sock_tstamp::xmit_tstamped(iface, f, plain, info, tstamp.take())
         })
     };
     if let Some(mac) = mac {
         frame[..6].copy_from_slice(&mac);
         if !crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
-            return frame
-                .xmit(&iface, crate::TxMeta::plain(), info)
+            let plain = crate::TxMeta::plain();
+            let tstamp = tstamp.as_ref();
+            return crate::sock_tstamp::xmit_buf_tstamped(&iface, frame, plain, info, tstamp)
                 .map_err(|()| crate::ip_output::OutputError::Output);
         }
-        return transmit(&iface, &frame.into_vec(&iface));
+        return transmit(&iface, &frame.into_vec(&iface), tstamp.as_ref());
     }
     let mut frame = frame.into_vec(&iface);
     let name = iface.name.clone();
@@ -994,57 +1107,34 @@ fn finish_output(
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
                 frame[..6].copy_from_slice(&mac);
-                let _ = transmit(&iface, &frame);
+                let _ = transmit(&iface, &frame, tstamp.as_ref());
             }
         }),
     );
     Ok(())
 }
 
-/// `ping_rcv`: queue an Echo Reply on the socket whose identifier it
-/// carries, or drop it when the queue is charged up to the socket's receive
-/// buffer (`sock_queue_rcv_skb`).
+/// `ping_rcv`: queue an Echo Reply on the socket whose identifier it carries.
 fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: EchoRxMeta) {
     if icmp_body.len() < ICMP_ECHO_HDR_LEN {
         return;
     }
     let identifier = u16::from_be_bytes([icmp_body[4], icmp_body[5]]);
-    let seq = u16::from_be_bytes([icmp_body[6], icmp_body[7]]);
-
-    // The registry guard only protects the map lookup.  Drop it before taking
-    // the socket's queue lock so close/open and unrelated identifiers proceed
-    // independently, and never hold a registry lock while waking a task.
-    let sock = echo_socket_shard(net_ns_id, identifier)
-        .sockets
-        .lock()
-        .get(&(net_ns_id, identifier))
-        .cloned();
-    let Some(sock) = sock else {
-        return;
-    };
-
-    let payload = icmp_body[ICMP_ECHO_HDR_LEN..].to_vec();
-    {
-        let mut rx = sock.rx.lock();
-        if rx.rmem >= sock.rcvbuf.load(Ordering::Relaxed) {
-            return;
-        }
-        let reply = EchoReply {
-            seq,
-            peer: src_ip,
-            payload,
-            rx: EchoRxMeta {
-                tstamp_ns: crate::sock_tstamp::now_real_ns(),
-                hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
-                ..meta
-            },
+    let mut to = [0; 16];
+    to[..4].copy_from_slice(&meta.dst);
+    let sock = crate::ping_table::lookup(net_ns_id, false, identifier, to, meta.ifindex);
+    if let Some(sock) = sock {
+        let rx = EchoRxMeta {
+            tstamp_ns: crate::sock_tstamp::now_real_ns(),
+            hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
+            ..meta
         };
-        rx.rmem += reply.truesize();
-        rx.replies.push_back(reply);
-        sock.sync_readiness(&rx);
+        sock.queue(EchoReply {
+            message: icmp_body.to_vec(),
+            ip: ReplyIp::V4(src_ip, rx),
+            headers: crate::rx_headers::current(),
+        });
     }
-    sock.readiness.notify(crate::raw_sock::POLL_IN);
-    crate::readiness::notify(0);
 }
 
 /// Route an ICMP error message back to the socket that originated the
@@ -1068,6 +1158,19 @@ pub fn deliver_error_in(
     icmp_code: u8,
     icmp_body: &[u8],
 ) {
+    let rx = ErrorRx::now([0; 4], dif, 0, 0);
+    deliver_error_rx(net_ns_id, from_ip, (icmp_type, icmp_code), icmp_body, rx);
+}
+
+/// [`deliver_error_in`] with how the error arrived.
+pub(crate) fn deliver_error_rx(
+    net_ns_id: u64,
+    from_ip: [u8; 4],
+    (icmp_type, icmp_code): (u8, u8),
+    icmp_body: &[u8],
+    mut rx: ErrorRx<[u8; 4]>,
+) {
+    let dif = rx.ifindex;
     // ICMP error body: [type code csum(2) rest(4) origIP+8bytes…]
     // The original IP header starts at offset 8.
     if icmp_body.len() < 8 + IPV4_HDR_LEN + 8 {
@@ -1104,6 +1207,54 @@ pub fn deliver_error_in(
     let orig_l4 = &orig_ip_body[ihl..];
     let orig_src_port = u16::from_be_bytes([orig_l4[0], orig_l4[1]]);
 
+    // `icmp_unreach` tells nobody of a code that it does not know, nor that a packet was
+    // not put together in time (`ICMP_EXC_FRAGTIME`).
+    if (icmp_type == ICMP_DEST_UNREACHABLE && icmp_code > NR_ICMP_UNREACH)
+        || (icmp_type == ICMP_TIME_EXCEEDED && icmp_code == 1)
+    {
+        return;
+    }
+    // `info` is the MTU of the link that a packet was too long for, or the pointer of a
+    // parameter problem.
+    let too_long = icmp_type == ICMP_DEST_UNREACHABLE && icmp_code == ICMP_FRAG_NEEDED;
+    let info = if too_long {
+        let reported = u16::from_be_bytes([icmp_body[6], icmp_body[7]]);
+        match crate::ip_pmtu::told(net_ns_id, orig_protocol, reported) {
+            Some(mtu) => mtu,
+            None => return,
+        }
+    } else if icmp_type == ICMP_PARAMETER_PROBLEM {
+        u32::from(icmp_body[4])
+    } else if icmp_type == ICMP_REDIRECT {
+        u32::from_be_bytes([icmp_body[4], icmp_body[5], icmp_body[6], icmp_body[7]])
+    } else {
+        0
+    };
+    if matches!(
+        icmp_type,
+        ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM
+    ) {
+        rx.original_len = u16::from(icmp_body[5]) * 4;
+    }
+    let quoted = crate::icmp_err::Quoted {
+        net_ns_id,
+        offender: from_ip,
+        icmp_type,
+        icmp_code,
+        info,
+        packet: orig_ip_body,
+        transport: ihl,
+        protocol: orig_protocol,
+        local: orig_src_ip,
+        peer: orig_dst_ip,
+        rx,
+    };
+    crate::icmp_err::tell4(&quoted);
+    if matches!(icmp_type, ICMP_SOURCE_QUENCH | ICMP_REDIRECT) {
+        // No news for UDP and TCP.
+        return;
+    }
+
     let err = SockError {
         icmp_type,
         icmp_code,
@@ -1114,17 +1265,12 @@ pub fn deliver_error_in(
         IP_PROTO_UDP => {
             // Deliver to the in-kernel UDP socket that sent the triggering
             // datagram.
-            deliver_icmp_error_in(net_ns_id, orig_src_ip, orig_src_port, err);
+            if deliver_icmp_error_in(net_ns_id, orig_src_ip, orig_src_port, err) && too_long {
+                crate::ip_pmtu::update(net_ns_id, orig_dst_ip, info);
+            }
             // Also hand it to the userspace datagram-socket layer (the
-            // registry Firefox/QUIC use) for IP_RECVERR / MSG_ERRQUEUE. The
-            // next-hop MTU of a fragmentation-needed error is the low 16 bits
-            // of the ICMP "unused" word (`icmp_body[6..8]`).
+            // registry Firefox/QUIC use) for IP_RECVERR / MSG_ERRQUEUE.
             let orig_dst_port = u16::from_be_bytes([orig_l4[2], orig_l4[3]]);
-            let info = if icmp_type == ICMP_DEST_UNREACHABLE && icmp_code == 4 {
-                u32::from(u16::from_be_bytes([icmp_body[6], icmp_body[7]]))
-            } else {
-                0
-            };
             // Only errors `udp_err` would report (skip source-quench/redirect,
             // which map to None).
             if let Some((errno, _hard)) = crate::udp_sock::icmp_err_convert(icmp_type, icmp_code) {
@@ -1140,6 +1286,10 @@ pub fn deliver_error_in(
                     info,
                     offender_ip: from_ip,
                     payload: orig_l4[8..].to_vec(),
+                    rx: ErrorRx {
+                        headers: ihl as u16 + 8,
+                        ..rx
+                    },
                 });
             }
         }
@@ -1147,16 +1297,36 @@ pub fn deliver_error_in(
             // Signal the TCP connection.
             // Bytes 4..8 of the quoted TCP header: the offending segment's
             // sequence number, which `tcp_v4_err` checks against the window.
+            let orig_dst_port = u16::from_be_bytes([orig_l4[2], orig_l4[3]]);
+            if crate::tcp::ip_fields::refuses_error4(
+                net_ns_id,
+                dif,
+                (orig_src_ip, orig_src_port),
+                (orig_dst_ip, orig_dst_port),
+                orig_ip_body[8],
+            ) {
+                return;
+            }
+            let seq = u32::from_be_bytes([orig_l4[4], orig_l4[5], orig_l4[6], orig_l4[7]]);
+            let (local, peer) = ((orig_src_ip, orig_src_port), (orig_dst_ip, orig_dst_port));
+            if too_long {
+                crate::tcp::pmtu::fragmentation_needed(net_ns_id, dif, (local, peer), seq, info);
+                return;
+            }
+            let opening = crate::tcp::icmp_error::opening4(net_ns_id, dif, local, peer, seq);
+            if let Some(id) = opening {
+                crate::icmp_err::tell_opening4(id, &quoted);
+            }
             crate::tcp_stack::signal_icmp_error_in(
                 net_ns_id,
                 dif,
                 orig_src_ip,
                 orig_src_port,
                 orig_dst_ip,
-                u16::from_be_bytes([orig_l4[2], orig_l4[3]]),
+                orig_dst_port,
                 icmp_type,
                 icmp_code,
-                u32::from_be_bytes([orig_l4[4], orig_l4[5], orig_l4[6], orig_l4[7]]),
+                seq,
             );
         }
         _ => {}
@@ -1207,7 +1377,7 @@ fn smoke_icmp_echo_send_recv_reply() -> TestResult {
         return TestResult::Fail("no free echo identifier");
     };
     let seq = 1u16;
-    let icmp_body = echo_reply_body(sock.identifier, seq, b"pong");
+    let icmp_body = echo_reply_body(sock.identifier(), seq, b"pong");
     handle_echo_reply(0, [10, 0, 0, 1], &icmp_body, EchoRxMeta::default());
 
     let result = icmp_echo_poll_reply(&sock, seq);
@@ -1236,7 +1406,7 @@ fn smoke_icmp_echo_unread_replies_stay_within_rcvbuf() -> TestResult {
     sock.set_rcvbuf(RCVBUF);
     let payload = [0x5a; 1000];
     let reply = |seq: u16| {
-        let body = echo_reply_body(sock.identifier, seq, &payload);
+        let body = echo_reply_body(sock.identifier(), seq, &payload);
         handle_echo_reply(0, [10, 0, 0, 1], &body, EchoRxMeta::default());
     };
     for seq in 0..100 {
@@ -1294,15 +1464,16 @@ fn smoke_icmp_echo_identifiers_run_out() -> TestResult {
         }
     }
     let filled = held.len();
-    let zero = held.iter().any(|sock| sock.identifier == 0);
+    let zero = held.iter().any(|sock| sock.identifier() == 0);
     let refused = icmp_echo_open_in(NS).is_none();
     let other = icmp_echo_open_in(NS + 1);
     let freed = held.pop().map(|sock| {
+        let identifier = sock.identifier();
         icmp_echo_close(&sock);
-        sock.identifier
+        identifier
     });
     let again = icmp_echo_open_in(NS);
-    let reused = again.as_ref().map(|sock| sock.identifier);
+    let reused = again.as_ref().map(|sock| sock.identifier());
     for sock in held.iter().chain(&again).chain(&other) {
         icmp_echo_close(sock);
     }
@@ -1329,12 +1500,12 @@ fn smoke_icmp_echo_registry_shards_independent_identifiers() -> TestResult {
     let Some(second) = icmp_echo_open_in(0xCAFE) else {
         return TestResult::Fail("no free echo identifier");
     };
-    let first_shard = echo_socket_shard(first.net_ns_id, first.identifier) as *const _;
-    let second_shard = echo_socket_shard(second.net_ns_id, second.identifier) as *const _;
+    let first_shard = crate::ping_table::shard(first.net_ns_id, first.identifier());
+    let second_shard = crate::ping_table::shard(second.net_ns_id, second.identifier());
     icmp_echo_close(&first);
     icmp_echo_close(&second);
 
-    if core::ptr::eq(first_shard, second_shard) {
+    if first_shard == second_shard {
         TestResult::Fail("distinct echo identifiers shared a registry shard")
     } else {
         TestResult::Pass
