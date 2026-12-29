@@ -5439,7 +5439,9 @@ read ahead from swap, and how much (`narf_memory::swap_cache`).
 `max_page_sharing` >= 2 and `merge_across_nodes` refused with `EBUSY` while
 pages are shared, `advisor_mode` owning `pages_to_scan`). Writing 1 to `run`
 starts ksmd, a kernel task that scans `pages_to_scan` pages per
-`sleep_millisecs`; 2 unshares every KSM page. `/proc/<pid>/ksm_stat` and
+`sleep_millisecs`, a change of which it notices at once; 2 unshares every KSM
+page. A number that does not fit is `ERANGE` for `max_page_sharing` and
+`merge_across_nodes`, and `EINVAL` for the others. `/proc/<pid>/ksm_stat` and
 `ksm_merging_pages` (0400, tgid directories only) report the task's mm.
 
 On x86 with MCA, `/sys/devices/system/machinecheck/machinecheck<N>/` (one
