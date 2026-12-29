@@ -233,12 +233,15 @@ pub fn raw4_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw
                 protocol,
                 local_addr,
                 peer,
+                rx_bytes,
                 ..
             } = &*state
             else {
                 return None;
             };
             Some(narf_filesystem::procfs::net::RawSocketSnapshot {
+                rx_queue: *rx_bytes as u32,
+                drops: socket.drops(),
                 local_addr: local_addr.to_be_bytes(),
                 protocol: *protocol as u8,
                 remote_addr: peer.map_or([0; 4], |(addr, _)| addr.to_be_bytes()),
@@ -258,12 +261,18 @@ pub fn raw6_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw
                 protocol,
                 local_addr,
                 peer,
+                rx_bytes,
+                icmp6_sock_id,
                 ..
             } = &*state
             else {
                 return None;
             };
+            let (queued, dropped) =
+                icmp6_sock_id.map_or((0, 0), narf_net::ipv6::icmp6_sock::queued_and_drops);
             Some(narf_filesystem::procfs::net::Raw6SocketSnapshot {
+                rx_queue: (*rx_bytes + queued) as u32,
+                drops: socket.drops().wrapping_add(dropped),
                 local_addr: *local_addr,
                 protocol: *protocol as u8,
                 remote_addr: peer.map_or([0; 16], |(addr, _)| addr),

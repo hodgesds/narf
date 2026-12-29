@@ -3281,6 +3281,33 @@ fn smoke_ath11k_mac_frame_parsers() -> TestResult {
         // DS params must be exactly 1 byte.
         let p = frame::ParsedIes::parse(&[0x03, 2, 6, 0]);
         ensure!(p.ds_channel.is_none(), "DS len 2 ignored");
+        // `ieee802_11_parse_elems`: a channel switch element that is not
+        // exactly as long as its struct is ignored.
+        for len in 0..=5usize {
+            let element = |id: u8| {
+                let mut ies = vec![id, len as u8];
+                ies.extend_from_slice(&[1, 6, 6, 2, 0][..len]);
+                frame::ParsedIes::parse(&ies)
+            };
+            ensure!(
+                element(frame::eid::CHANNEL_SWITCH).channel_switch.is_some() == (len == 3),
+                "Channel Switch element length"
+            );
+            ensure!(
+                element(frame::eid::EXT_CHANSWITCH_ANN)
+                    .ext_channel_switch
+                    .is_some()
+                    == (len == 4),
+                "Extended Channel Switch element length"
+            );
+            ensure!(
+                element(frame::eid::WIDE_BW_CHANNEL_SWITCH)
+                    .wide_bw_channel_switch
+                    .is_some()
+                    == (len == 3),
+                "Wide Bandwidth Channel Switch element length"
+            );
+        }
         // A WMM info element (subtype 0) sets wmm_used but is no param.
         let p = frame::ParsedIes::parse(&[0xDD, 0x07, 0x00, 0x50, 0xF2, 0x02, 0x00, 0x01, 0x00]);
         ensure!(p.wmm_used && p.wmm_param.is_none(), "WMM info");

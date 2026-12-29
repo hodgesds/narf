@@ -6,9 +6,20 @@
 use super::send_ctl::{HeaderOptions, Ipc4};
 use super::*;
 use narf_net::icmp_sock::EchoSendOpts;
+use narf_net::sock_tstamp::TxReq;
+
 use narf_net::ip_options::RxOptions;
 use narf_net::pkt::EthHeader;
-use narf_net::sock_tstamp::TxReq;
+
+/// The packets of `protocol` that are sent as `opts` say.
+pub(super) fn flow_of(opts: &EchoSendOpts, protocol: u8) -> narf_net::route::SocketFlow {
+    narf_net::route::SocketFlow {
+        by: opts.route_by,
+        src: opts.src.unwrap_or([0; 4]),
+        proto: protocol,
+        ..Default::default()
+    }
+}
 
 impl SocketFile {
     /// What this raw or ping socket, which is bound to `src`, 0 for no address, sends a
@@ -55,6 +66,7 @@ impl SocketFile {
             ttl: ipc.ttl.or(ttl),
             onlink: o.ext.dontroute || ipc.is_strict(),
             ip_options,
+            probe: false,
         }
     }
 
@@ -62,12 +74,13 @@ impl SocketFile {
         &self,
         protocol: narf_net::icmp_sock::raw::Protocol,
         data: &[u8],
+        flags: u32,
         dst: u32,
         src: u32,
         connected: bool,
     ) -> SocketOpResult {
         use narf_net::icmp_sock::{raw, IcmpError2};
-        let ipc = match self.ip_cmsg_send(&self.take_send_ip_cmsg()) {
+        let ipc = match self.ip_cmsg_send(&self.take_send_ip_cmsg().with_flags(flags)) {
             Ok(ipc) => ipc,
             Err(e) => return SocketOpResult::Err(e),
         };
@@ -82,6 +95,12 @@ impl SocketFile {
             Err(e) => return SocketOpResult::Err(e),
         };
         let route = self.raw_send_opts(&ipc, src, dst, ip_options);
+        let sent_as = flow_of(&route, protocol.number());
+        let out = (route.oif, route.onlink);
+        let way = || self.confirm4(ipc.way, dst, out, &sent_as);
+        if ipc.way.probe {
+            return confirm::probed(way(), data.len());
+        }
         let options = {
             let o = self.options.lock();
             raw::SendOptions {
@@ -114,6 +133,9 @@ impl SocketFile {
             connected.then_some(&self.inet_id),
             tstamp.clone(),
         );
+        if ipc.way.confirm && sent.is_ok() {
+            let _ = way();
+        }
         // What has no route or is too long takes no key.
         let refused = matches!(
             sent,
@@ -144,10 +166,56 @@ impl SocketFile {
     }
 }
 
+/// `raw_icmp_error`: whether a raw socket may have sent a packet of `protocol` from `own` to
+/// `peer`, about which something came in on the device `dif`.
+pub(super) fn has_sender(ns: u64, protocol: u8, own: [u8; 4], peer: [u8; 4], dif: u32) -> bool {
+    let (own, peer) = (u32::from_be_bytes(own), u32::from_be_bytes(peer));
+    proc_sockets::raw_sockets_in(ns, u32::from(protocol)).any(|socket| {
+        let bound = socket.options.lock().bindtodevice_index;
+        let state = socket.state.lock();
+        let SocketState::InetRaw {
+            local_addr,
+            peer: to,
+            ..
+        } = &*state
+        else {
+            return false;
+        };
+        (bound == 0 || bound == dif)
+            && (*local_addr == 0 || *local_addr == own)
+            && to.is_none_or(|(to, _)| to == peer)
+    })
+}
+
 /// raw_local_deliver → raw_v4_input. Match every receiver, including the
 /// sender on a local route. Remote transmits never enter this input path.
 /// Returns whether the packet is for a socket, which may have no room for it.
 pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> bool {
+    receive(ns, device, eth, bytes, false)
+}
+
+/// `ip_call_ra_chain`: whether a raw socket of `protocol` asks for the packets with a Router
+/// Alert that `device` passes on, and if there is a `packet`, the sockets get it.
+pub(super) fn on_alert(ns: u64, device: &str, protocol: u8, packet: Option<&[u8]>) -> bool {
+    let Some(packet) = packet else {
+        let ifindex = narf_net::iface::ifindex_of(device).unwrap_or(0);
+        return proc_sockets::raw_sockets_in(ns, u32::from(protocol)).any(|socket| {
+            let opts = socket.options.lock();
+            opts.ext.ip_router_alert
+                && (opts.bindtodevice_index == 0 || opts.bindtodevice_index == ifindex)
+        });
+    };
+    let eth = EthHeader {
+        dst: [0; 6],
+        src: [0; 6],
+        ethertype: narf_net::pkt::ETHERTYPE_IPV4,
+    };
+    receive(ns, device, &eth, packet, true)
+}
+
+/// The packet `bytes` goes to the raw sockets that it is for, or with `alert` to those that
+/// ask for the packets of others with a Router Alert.
+fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) -> bool {
     let Some((ip, payload)) = narf_net::pkt::parse_ipv4(bytes) else {
         return false;
     };
@@ -160,13 +228,20 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> b
     // Allocate the contiguous link+IP view only when a socket has a filter.
     let mut filter_packet = None;
     for socket in proc_sockets::raw_sockets_in(ns, u32::from(ip.protocol)) {
-        let (limit, filter) = {
+        let (limit, filter, tells_drops) = {
             let opts = socket.options.lock();
             if opts.bindtodevice_index != 0 && opts.bindtodevice_index != ifindex {
                 continue;
             }
-            (opts.rcvbuf as usize, opts.sk_filter())
+            if alert && !opts.ext.ip_router_alert {
+                continue;
+            }
+            let limit = opts.rcvbuf as usize;
+            (limit, opts.sk_filter(), opts.ext.rxq_ovfl)
         };
+        if !sockopt::ip_mc_sf_allow(&socket, dst, src, ifindex) {
+            continue;
+        }
         let mut state = socket.state.lock();
         let SocketState::InetRaw {
             local_addr,
@@ -181,14 +256,23 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> b
         };
         let for_socket =
             (*local_addr == 0 || *local_addr == dst) && peer.is_none_or(|(peer, _)| peer == src);
-        if !for_socket {
+        if !alert && !for_socket {
             continue;
         }
         wanted = true;
         // `icmp_filter`: a message without a whole header is for nobody.
         let filtered =
             || payload.len() < 8 || payload[0] < 32 && *icmp_filter & (1u32 << payload[0]) != 0;
-        if *rx_bytes >= limit || (is_icmp && filtered()) {
+        if is_icmp && !alert && filtered() {
+            continue;
+        }
+        if *rx_bytes >= limit {
+            socket.count_drop();
+            continue;
+        }
+        // `raw_rcv`.
+        if !narf_net::xfrm::raw::lets_in4(&socket.xfrm_weak(), ns, device, bytes) {
+            socket.count_drop();
             continue;
         }
         let kept = if let Some(filter) = filter {
@@ -258,13 +342,15 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> b
                 spec_dst: dst,
                 ttl: bytes[8],
                 tos: bytes[1],
+                options: RxOptions::new(ip.src_ip, narf_net::ip_options::of(bytes)),
                 gso_size: 0,
                 tstamp_ns: rx_tstamp_now_ns(),
                 hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
                 pkt_len: (narf_net::pkt::ETH_HDR_LEN + bytes.len()) as u32,
                 frag_max: narf_net::rx_headers::current().frag_max,
-                options: RxOptions::new(ip.src_ip, narf_net::ip_options::of(bytes)),
+                dropcount: if tells_drops { socket.drops() } else { 0 },
             }),
+            sum: Default::default(),
         });
         *rx_bytes += kept.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
         socket.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -277,3 +363,26 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> b
     }
     wanted
 }
+
+/// `raw_err`: a redirect about a packet of a raw socket is one about a packet that this host
+/// has sent, whatever its protocol is.
+fn raw_sockets_are_senders() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const UDP: u32 = 17;
+    let (own, peer) = ([10, 83, 0, 1], [198, 51, 100, 83]);
+    let asked = |ns, protocol| has_sender(ns, protocol, own, peer, 1);
+    let socket = SocketFile::with_protocol(AF_INET, SOCK_RAW, UDP);
+    let ns = socket.net_ns_id();
+    let is_one = asked(ns, 17) && !asked(ns, 6) && !asked(ns ^ 0x7636_00c9, 17);
+    socket.options.lock().bindtodevice_index = 2;
+    let elsewhere = asked(ns, 17);
+    drop(socket);
+    if !is_one {
+        return TestResult::Fail("a raw socket is not the sender of its protocol alone");
+    }
+    if elsewhere {
+        return TestResult::Fail("a socket of another device is the sender");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("userspace/socket-raw", raw_sockets_are_senders);

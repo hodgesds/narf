@@ -2112,7 +2112,7 @@ pub fn rebalance_to_topology() {
     for z in 0..buddy::NUM_ZONES {
         for (target, target_zones) in ZONES.iter().enumerate().skip(1) {
             let mut src = ZONES[0][z].lock();
-            let mut dst = target_zones[z].lock();
+            let mut dst = target_zones[z].lock_nested(1);
             src.drain_into(&mut dst, |frame_no| {
                 let phys = frame_no << PAGE_SHIFT;
                 phys_to_node(phys) == target

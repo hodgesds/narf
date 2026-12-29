@@ -62,7 +62,8 @@ fn low_leaves(root: PhysAddr) -> Result<(), &'static str> {
         {
             return Err("map_4kb_scatter_range");
         }
-        if paging::rewrite_4kb_scatter_range(root, at(1), &frames, |_, _| writable).is_err()
+        if paging::rewrite_4kb_scatter_range(root, at(1), &frames, |_, _| writable, |_| {}, |_| {})
+            .is_err()
             || not_global(root, BASE + PAGE) != Some(true)
             || not_global(root, BASE + 2 * PAGE) != Some(true)
         {

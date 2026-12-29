@@ -1068,12 +1068,14 @@ unsafe fn map_4kb_locked(
 /// Install scatter leaves while caching the current L3 table.
 ///
 /// Returns whether any non-lazy backing entry was attempted plus the first
-/// error. The caller holds the root lock and performs the publication barrier.
+/// error, and tells `installed` the index of every leaf it wrote. The caller holds
+/// the root lock and performs the publication barrier.
 unsafe fn map_4kb_scatter_range_locked(
     root: PhysAddr,
     base: VirtAddr,
     backing: &[PhysAddr],
     flags_for: &mut impl FnMut(usize, PhysAddr) -> PtFlags,
+    installed: &mut impl FnMut(usize),
 ) -> (bool, Result<(), MapError>) {
     // SAFETY: root is identity-reachable and protected by its mutation lock.
     let l0 = unsafe { &mut *(root.kernel_mut_ptr::<PageTable>()) };
@@ -1132,6 +1134,7 @@ unsafe fn map_4kb_scatter_range_locked(
         // SAFETY: the caller maps the frame, so it holds it.
         unsafe { sync_user_exec(virt, phys, 4096, flags) };
         l3.entries[idx.l3] = leaf_for(virt, phys, base_flags | flags);
+        installed(index);
     }
     (attempted, Ok(()))
 }
@@ -1180,8 +1183,9 @@ pub unsafe fn map_4kb_scatter_range(
 
     let _guard = pt_lock_for(root).lock();
     // SAFETY: complete input validation and the root lock are above.
-    let (attempted, result) =
-        unsafe { map_4kb_scatter_range_locked(root, base, backing, &mut flags_for) };
+    let (attempted, result) = unsafe {
+        map_4kb_scatter_range_locked(root, base, backing, &mut flags_for, &mut |_: usize| {})
+    };
     if attempted {
         // SAFETY: every descriptor write (including an intermediate table
         // created before a later error) precedes this batch publication.
@@ -1201,7 +1205,14 @@ pub unsafe fn map_4kb_scatter_range(
 /// This is the batched permission-rewrite primitive used by `mprotect` and the
 /// parent-side COW write-protect pass after `fork`. On failure, descriptors
 /// already installed during the make phase remain present, matching
-/// [`map_4kb_scatter_range`]'s partial-progress contract.
+/// [`map_4kb_scatter_range`]'s partial-progress contract, and the leaves that
+/// were cleared for the pages after them stay absent.
+///
+/// `cleared` gets the index of every page whose leaf the break half removed,
+/// `installed` that of every page the make half mapped, both under the root
+/// lock. A page in `installed` alone had no leaf before, one in `cleared` alone
+/// has none any more: the caller brings its reverse-map owner in line once this
+/// returned.
 ///
 /// # Safety
 /// Same live-root and identity-map contract as [`map_4kb_scatter_range`]. The
@@ -1212,6 +1223,8 @@ pub unsafe fn rewrite_4kb_scatter_range(
     base: VirtAddr,
     backing: &[PhysAddr],
     mut flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    mut cleared: impl FnMut(usize),
+    mut installed: impl FnMut(usize),
 ) -> Result<(), MapError> {
     if !is_canonical(base) || base.as_u64() & 0xFFF != 0 {
         return Err(if is_canonical(base) {
@@ -1241,7 +1254,9 @@ pub unsafe fn rewrite_4kb_scatter_range(
 
     let _guard = pt_lock_for(root).lock();
     // SAFETY: complete range validation and the held root lock are above.
-    let (removed, clear_result) = unsafe { clear_4kb_range_locked(root, base, pages) };
+    let (removed, clear_result) = unsafe {
+        clear_4kb_range_locked(root, base, pages, &mut |page: u64| cleared(page as usize))
+    };
     if removed != 0 {
         // SAFETY: all old valid leaves are now clear. This is the break half;
         // the helper's trailing DSB/ISB completes it before any make store.
@@ -1250,8 +1265,9 @@ pub unsafe fn rewrite_4kb_scatter_range(
     clear_result?;
 
     // SAFETY: validated backing stays live and the root lock is held.
-    let (attempted, result) =
-        unsafe { map_4kb_scatter_range_locked(root, base, backing, &mut flags_for) };
+    let (attempted, result) = unsafe {
+        map_4kb_scatter_range_locked(root, base, backing, &mut flags_for, &mut installed)
+    };
     if attempted {
         // SAFETY: publish every replacement descriptor (and any intermediate
         // table created before an error) as the make half of the transaction.
@@ -1719,6 +1735,7 @@ unsafe fn clear_4kb_range_locked(
     root: PhysAddr,
     base: VirtAddr,
     pages: u64,
+    cleared: &mut impl FnMut(u64),
 ) -> (u64, Result<(), MapError>) {
     // SAFETY: root is identity-reachable and protected by its mutation lock.
     let l0 = unsafe { &mut *(root.kernel_mut_ptr::<PageTable>()) };
@@ -1772,6 +1789,7 @@ unsafe fn clear_4kb_range_locked(
         if l3.entries[idx.l3].is_valid() {
             l3.entries[idx.l3] = PageTableEntry::EMPTY;
             removed += 1;
+            cleared(page);
         }
     }
     (removed, Ok(()))
@@ -1805,7 +1823,7 @@ pub unsafe fn unmap_4kb_range(root: PhysAddr, base: VirtAddr, pages: u64) -> Res
 
     let _guard = pt_lock_for(root).lock();
     // SAFETY: complete range validation and the held root lock are above.
-    let (removed, result) = unsafe { clear_4kb_range_locked(root, base, pages) };
+    let (removed, result) = unsafe { clear_4kb_range_locked(root, base, pages, &mut |_: u64| {}) };
     if removed != 0 {
         // SAFETY: every present leaf in the range is already clear.
         unsafe { tlb_invalidate_4kb_range_all_asids_inner_shareable(base, pages) };

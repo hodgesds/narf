@@ -492,7 +492,16 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
         let gate = crate::amdgpu_gem::lock_placement_live(CARD).await?;
         crate::amdgpu_vm::relocate(&gate, &object, true).await
     });
-    assert_eq!(moved, Err(FsError::NoDevice));
+    let placement = object.placement();
+    assert_eq!(
+        moved,
+        Err(FsError::NoDevice),
+        "{} uploads; with this one, {} hold the placement and {} watch it",
+        engine.calls.load(Ordering::Acquire),
+        narf_lib::tcb_arena::TcbArc::strong_count(&placement),
+        narf_lib::tcb_arena::TcbArc::weak_count(&placement),
+    );
+    drop(placement);
     assert_eq!(engine.calls.load(Ordering::Acquire), 1);
     assert!(object.system());
     assert_eq!(&*object.placement() as *const _ as usize, before);

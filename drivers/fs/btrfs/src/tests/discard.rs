@@ -603,6 +603,10 @@ fn a_failed_commit_leaves_nothing_to_trim() -> Result<(), &'static str> {
     if !matches!(delete(), Some(Ok(()))) {
         return Err("the subvolume could not be deleted after the failed try");
     }
+    // Its blocks go with its trees, which the background drops.
+    if !drop_deleted_subvolumes(&vol) {
+        return Err("the pass over deleted subvolumes did not finish");
+    }
     sync(&vol)?;
     drain()?;
     let recorded = recorded_trims();
