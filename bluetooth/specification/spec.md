@@ -282,8 +282,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   unregister the transport (`transport::unregister`, by pointer
   identity, so a later `bring_up_all` cannot re-bring-up the dead
   transport), remove the sysfs node
-  (`sysfs_bridge::unregister_hci_controller`), forget the mgmt
-  settings (`mgmt::forget_settings`), and publish mgmt
+  (`sysfs_bridge::unregister_hci_controller`), answer the mgmt commands
+  that still wait with INVALID_INDEX and forget the settings and keys
+  (`mgmt::forget_settings`), and publish mgmt
   `INDEX_REMOVED` last. Idempotent: a second detach returns `false`.
   Ordinals are index-stable — detaching never shifts a live
   controller's ordinal; a later registration reuses the first
@@ -419,7 +420,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Everything else is INVALID_PARAMS, and every refusal echoes the type.
   After an inquiry the devices are asked for their names that CONFIRM_NAME
   says userspace does not know, and then the discovery ends by itself with
-  DISCOVERING 0. An advertisement and its scan response are one
+  DISCOVERING 0. A connect or pairing over BR/EDR meanwhile cancels the
+  inquiry, which ends the discovery, and pages when the cancel has completed
+  (no Inquiry Complete follows one, §7.1.2). A reset ends a discovery, an
+  inquiry and a page. An advertisement and its scan response are one
   DEVICE_FOUND. A service discovery reports only devices that have the RSSI
   asked for and name one of the UUIDs. SET_SCAN_PARAMS stores the
   parameters of the passive scan (HCI §7.8.10 bounds).
@@ -858,7 +862,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   before Bluetooth 5 on every controller.
   Power-off ends the advertising instances that have a timeout, each with an
   ADVERTISING_REMOVED, and every link (Disconnect with reason 0x15) with its
-  DEVICE_DISCONNECTED and completes the pairings that wait for one.
+  DEVICE_DISCONNECTED and completes the pairings that wait for one. A
+  DISCONNECT or PAIR_DEVICE that has no end by then is NOT_POWERED.
 
 ## Scope
 
@@ -985,7 +990,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   the pairing goes on, but Identity Information, Identity Address Information
   or Signing Information out of turn is Key Rejected (0x0F), and a Pairing
   Failed always ends the pairing, and the link with Authentication Failure.
-  A pairing that fails, or whose link ends, after it has given a long term key
+  A pairing that fails, whose key does not encrypt the link, or whose link
+  ends, after it has given a long term key
   leaves the peer without any: the bond from before is gone as well (Linux
   `smp_chan_destroy`).
   Crypto
@@ -1002,10 +1008,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Passkey Entry Failed (0x01), and a key protected against a middleman is
   HIGH, not FIPS. The link is encrypted with the short term key; each side
   then hands out the LTK, EDIV and Rand it takes as the Peripheral. A link
-  whose pairing left such a key changes to it when a channel asks for more
-  than LOW. A responder that agreed on Secure Connections and gets a legacy
+  whose pairing left such a key changes to it when this side opens a channel
+  that asks for more than LOW. A responder that agreed on Secure Connections and gets a legacy
   Confirm goes on with that, for Just Works alone. In Secure Connections Only
-  mode all of this is Authentication Requirements (0x03).
+  mode all of this is Authentication Requirements (0x03). A BR/EDR link
+  without AES-CCM or an authenticated key from P-256 then ends with
+  Authentication Failure, and has no channel but SDP's (Linux
+  `hci_conn_check_link_mode`).
   Both roles refuse a peer key that is not on P-256 (0x08) or repeats
   their own X coordinate (DHKey Check Failed, 0x0B; not with the debug
   key pair of §2.3.5.6.1, `use_debug_key`) before they answer it, and note

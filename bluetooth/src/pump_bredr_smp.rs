@@ -69,12 +69,18 @@ impl PumpCore {
 
     /// Start a pairing over the BR/EDR link if there is reason to: it has a
     /// new key and is encrypted, with AES-CCM or with `force_bredr_smp` in any
-    /// way, this side is the central, and both do LE (Linux `bredr_pairing`).
-    /// The peer is asked first whether it has the channel.
+    /// way, the length of the key for that is known, this side is the central,
+    /// and both do LE (Linux `bredr_pairing`). The peer is asked first whether
+    /// it has the channel.
     pub(super) fn start_cross_pairing(&mut self, conn_idx: usize) {
         let conn = &self.connections[conn_idx];
         let cross = &conn.cross;
+        let Some(size) = conn.cipher.key_octets() else {
+            // The controller is being asked.
+            return;
+        };
         if conn.le
+            || conn.cipher.key_too_short()
             || !(cross.new_link_key && cross.central && cross.le_host)
             || !conn.encrypted
             || !self.gives_le_keys(conn)
@@ -90,7 +96,6 @@ impl PumpCore {
             }
             Some(true) => {
                 let handle = conn.handle;
-                let size = conn.cipher.key_octets().unwrap_or(FULL_KEY_SIZE);
                 let offer = self.key_offer();
                 // The key was new once.
                 self.connections[conn_idx].cross.new_link_key = false;

@@ -38,7 +38,8 @@ use super::{
     BtRegisterStatus, Connection, OutboundKind, OutboundState, PumpCore, SmpSession,
     MAX_SERVICE_CHANNELS,
 };
-use crate::bond_store::FULL_KEY_SIZE;
+use crate::bond_store::{KeyRole, FULL_KEY_SIZE};
+use crate::classic::ClassicPhase;
 use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256};
 use crate::event::RemoteFeatures;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
@@ -182,8 +183,9 @@ enum LinkSecurity {
     Met,
     /// Encrypted, but the key length is still being read.
     Settling,
-    /// Encrypted with a key too short, which asking again does not mend.
-    KeyTooShort,
+    /// Encrypted with a key too short, or not as the mode of the controller
+    /// asks for, which asking again does not mend.
+    Barred,
     /// Not encrypted, or with a key from too weak a pairing.
     Short,
 }
@@ -250,7 +252,7 @@ impl Connection {
             MIN_ENC_KEY_SIZE
         };
         if size < least {
-            LinkSecurity::KeyTooShort
+            LinkSecurity::Barred
         } else if level > BT_SECURITY_LOW && self.cipher.sec_level < level {
             LinkSecurity::Short
         } else {
@@ -458,6 +460,7 @@ impl PumpCore {
         let conn = &mut self.connections[conn_idx];
         conn.cipher.starting = false;
         conn.cipher.asked_central = None;
+        let mut allowed = true;
         // The level of the key an LE link that was encrypted already ran on.
         let before = (conn.le && conn.cipher.enabled != 0).then_some(conn.cipher.sec_level);
         if status == 0 {
@@ -470,6 +473,7 @@ impl PumpCore {
             } else {
                 self.note_level_due(conn_idx);
                 self.learn_key(conn_idx);
+                allowed = self.mode_allows(conn_idx);
                 let conn = &self.connections[conn_idx];
                 if conn.le && before != Some(conn.cipher.sec_level) {
                     self.report_security_level(handle);
@@ -484,10 +488,34 @@ impl PumpCore {
             }
         }
         self.link_security_settled(handle);
-        if status != 0 || bare {
+        if status != 0 || bare || !allowed {
             // An error means that it is already on its way down.
             let _ = self.hang_up(handle, DISCONNECT_REASON_AUTH_FAILURE);
         }
+    }
+
+    /// Whether the link is encrypted as the mode of the controller asks for.
+    /// Secure Connections Only takes a BR/EDR link with AES-CCM and an
+    /// authenticated key from P-256 (Linux `hci_conn_check_link_mode`), and
+    /// an LE one with a key from P-256.
+    fn mode_allows(&self, conn_idx: usize) -> bool {
+        let index = self.index as u16;
+        if crate::mgmt::secure_connections(index) != smp::SecureConnections::Only {
+            return true;
+        }
+        let conn = &self.connections[conn_idx];
+        if conn.le {
+            return match conn.smp.as_ref().filter(|s| s.keys_the_link()) {
+                Some(session) => session.is_secure(),
+                None => self
+                    .bond_of(conn_idx)
+                    .is_none_or(|bond| bond.role == KeyRole::Both),
+            };
+        }
+        let mut bd = [0u8; 6];
+        bd.copy_from_slice(&conn.peer_addr[1..7]);
+        let key = crate::mgmt::link_key(index, &bd);
+        conn.cipher.uses_ccm() && key.is_some_and(|k| k.key_type == LK_AUTH_COMBINATION_P256)
     }
 
     /// Authentication Complete on the BR/EDR link `handle`, after its
@@ -579,6 +607,7 @@ impl PumpCore {
                 self.channels_secured(conn_idx);
             }
             self.report_due_level(handle);
+            self.start_cross_pairing(conn_idx);
         }
         self.link_security_settled(handle);
     }
@@ -707,13 +736,26 @@ impl PumpCore {
         }
     }
 
-    /// The controller was reset (§7.3.2) and answers none of the commands
-    /// from before.
+    /// The controller was reset (§7.3.2): it answers none of the commands
+    /// from before, and a scan, a call, an inquiry or a page is over. Calls
+    /// into nothing else, as the lock of the pumps may be held.
     pub(super) fn on_controller_reset(&mut self) {
         self.key_size_reads.clear();
         self.security_commands.clear();
         self.name_requests.clear();
-        self.forget_lists();
+        self.disconnecting.clear();
+        self.restart_background();
+        self.pending_inquiry_mode = None;
+        self.classic.note_inquiry_mode(0);
+        self.pending_page = None;
+        if !matches!(
+            self.classic.phase,
+            ClassicPhase::Idle | ClassicPhase::Connected
+        ) {
+            self.classic.note_idle();
+            self.fail_outbound_acl_pending(false);
+            self.classic_pairings.retain(|p| p.handle.is_some());
+        }
     }
 
     /// Remember which link a command that secures one is for: its Command
@@ -776,8 +818,11 @@ impl PumpCore {
             Some(SmpSession::Initiator(i)) if i.state == smp::PairingState::AuthComplete
         );
         if waited {
-            conn.smp = None;
+            let late = conn.smp.take().is_some_and(|s| s.leaves_keys());
             crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_AUTH_FAILED);
+            if late {
+                self.drop_late_keys(&peer);
+            }
         }
         self.link_security_settled(handle);
         // An error means that it is already on its way down.
@@ -920,10 +965,10 @@ impl PumpCore {
     /// falls short, authentication and encryption are asked for once
     /// (`asked`), and the open is held until that has ended.
     fn gate(&mut self, conn_idx: usize, level: u8, asked: &mut bool, inbound: bool) -> Gate {
-        match self.link_security(conn_idx, level) {
+        match self.link_security(conn_idx, level, inbound) {
             LinkSecurity::Met => Gate::Open,
             LinkSecurity::Settling => Gate::Hold,
-            LinkSecurity::KeyTooShort => Gate::Refuse,
+            LinkSecurity::Barred => Gate::Refuse,
             LinkSecurity::Short if *asked => {
                 if self.securing(conn_idx) {
                     Gate::Hold
@@ -946,20 +991,27 @@ impl PumpCore {
     /// encryption depends on its peer (Linux `hci_conn_security`): one
     /// older than Bluetooth 2.1 gives LOW without a key, any other does
     /// not. An LE link that still runs on a short term key changes to the
-    /// long term key first, if the legacy pairing has left one
-    /// (`smp_sufficient_security` with `SMP_USE_LTK`).
-    fn link_security(&self, conn_idx: usize, level: u8) -> LinkSecurity {
+    /// long term key before this side opens anything, if the legacy pairing
+    /// has left one (`smp_sufficient_security` with `SMP_USE_LTK`); the peer
+    /// need not do that (`SMP_ALLOW_STK`). Secure Connections Only mode
+    /// holds for every channel over BR/EDR but SDP's (`l2cap_connect`).
+    fn link_security(&self, conn_idx: usize, level: u8, inbound: bool) -> LinkSecurity {
         let conn = &self.connections[conn_idx];
         let short_term = conn.le && conn.encrypted && conn.cipher.on_stk && conn.smp.is_none();
-        if short_term && level > BT_SECURITY_LOW && self.bond_of(conn_idx).is_some() {
+        let changes_key = short_term && !inbound && self.bond_of(conn_idx).is_some();
+        if changes_key && level > BT_SECURITY_LOW {
             return LinkSecurity::Short;
         }
+        let allowed = conn.le || level == BT_SECURITY_SDP || self.mode_allows(conn_idx);
         if !conn.le && !conn.encrypted && level > BT_SECURITY_SDP {
             match self.simple_pairing(conn_idx) {
                 None => return LinkSecurity::Settling,
-                Some(false) if level == BT_SECURITY_LOW => return LinkSecurity::Met,
-                Some(_) => {}
+                Some(false) if allowed && level == BT_SECURITY_LOW => return LinkSecurity::Met,
+                Some(_) => return LinkSecurity::Short,
             }
+        }
+        if !allowed {
+            return LinkSecurity::Barred;
         }
         conn.security(level)
     }

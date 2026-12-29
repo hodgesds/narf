@@ -305,18 +305,11 @@ impl PumpCore {
     pub(super) fn background_service(&mut self) {
         let epoch = autoconnect::power_epoch(self.index);
         if epoch != self.background.power_epoch {
-            // Power-on reset the controller: its lists are empty, and
-            // nothing that was asked of it before will complete.
-            self.background = Background {
-                power_epoch: epoch,
-                ..Background::default()
-            };
+            // Power-on reset the controller: nothing that was asked of it
+            // before will complete.
+            self.background.power_epoch = epoch;
+            self.restart_background();
             self.advertising = Advertising::default();
-            self.connect_until = None;
-            self.pending_connect = None;
-            if !self.central.at_rest() {
-                self.central.settle();
-            }
         }
         if self.background.awaiting.is_some()
             || self.ext_central.phase != ExtendedScannerPhase::Idle
@@ -595,14 +588,18 @@ impl PumpCore {
         }
     }
 
-    /// The controller was reset and has forgotten its lists.
-    pub(super) fn forget_lists(&mut self) {
-        let b = &mut self.background;
-        b.stale = false;
-        b.resolution = false;
-        b.accept.clear();
-        b.resolving.clear();
-        b.device_mode.clear();
+    /// The controller was reset: its lists are empty, and it neither scans
+    /// nor calls. Whoever waits for a peer is served from the start.
+    pub(super) fn restart_background(&mut self) {
+        self.background = Background {
+            power_epoch: self.background.power_epoch,
+            ..Background::default()
+        };
+        self.connect_until = None;
+        self.pending_connect = None;
+        if !self.central.at_rest() {
+            self.central.settle();
+        }
     }
 
     /// An advertisement was heard (Linux `process_adv_report`): whoever is

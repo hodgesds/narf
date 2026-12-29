@@ -916,8 +916,40 @@ fn set_powered_inner(index: u16, from: MgmtSocket, on: bool) -> Result<u32, u8> 
         oob::forget_local(index);
         identity::set_advertised(index, None);
         identity::set_programmed(index, None);
+        end_pending(index, STATUS_NOT_POWERED);
         publish_but(from, &new_settings(index, settings));
         Ok(settings)
+    }
+}
+
+/// Answer the commands that still wait for their end with `status`:
+/// controller `index` is off, or has gone (Linux `__mgmt_power_off`,
+/// `mgmt_index_removed`).
+fn end_pending(index: u16, status: u8) {
+    let mut ended: Vec<(MgmtSocket, Vec<u8>)> = Vec::new();
+    PENDING_DISCONNECT.lock().retain(|d| {
+        if d.index == index {
+            let reply = cmd_complete(index, OP_DISCONNECT, status, &d.addr_info);
+            ended.push((d.from, reply));
+        }
+        d.index != index
+    });
+    PENDING_PAIR.lock().retain(|(i, peer), from| {
+        if *i == index {
+            let reply = cmd_complete(index, OP_PAIR_DEVICE, status, &le_addr_info(peer));
+            ended.push((*from, reply));
+        }
+        *i != index
+    });
+    PENDING_PAIR_BREDR.lock().retain(|(i, bd), from| {
+        if *i == index {
+            let reply = cmd_complete(index, OP_PAIR_DEVICE, status, &bredr_addr(bd));
+            ended.push((*from, reply));
+        }
+        *i != index
+    });
+    for (from, reply) in ended {
+        answer(from, &reply);
     }
 }
 
@@ -1251,21 +1283,32 @@ fn disconnect_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<Vec<u8>
     let Some(handle) = connection_handle(index, &peer, addr_type != ADDR_BREDR) else {
         return echo(STATUS_DISCONNECTED);
     };
+    // It waits before the link can end.
+    PENDING_DISCONNECT.lock().push(PendingDisconnect {
+        index,
+        handle,
+        addr_info,
+        from,
+    });
     use crate::pump::DisconnectError;
-    match crate::pump::disconnect(index as usize, handle) {
-        Some(Ok(()) | Err(DisconnectError::AlreadyDisconnecting)) => {
-            PENDING_DISCONNECT.lock().push(PendingDisconnect {
-                index,
-                handle,
-                addr_info,
-                from,
-            });
-            Vec::new()
-        }
+    let refused = match crate::pump::disconnect(index as usize, handle) {
+        Some(Ok(()) | Err(DisconnectError::AlreadyDisconnecting)) => return Vec::new(),
         // The link has gone since it was looked up.
-        Some(Err(DisconnectError::UnknownHandle)) => echo(STATUS_DISCONNECTED),
+        Some(Err(DisconnectError::UnknownHandle)) => STATUS_DISCONNECTED,
         // The disconnect could not be issued.
-        Some(Err(DisconnectError::Transport)) | None => echo(STATUS_FAILED),
+        Some(Err(DisconnectError::Transport)) | None => STATUS_FAILED,
+    };
+    // The end of the link may have answered it.
+    let mut pending = PENDING_DISCONNECT.lock();
+    let own = pending
+        .iter()
+        .rposition(|d| (d.index, d.handle, d.from) == (index, handle, from));
+    match own {
+        Some(pos) => {
+            pending.remove(pos);
+            echo(refused)
+        }
+        None => Vec::new(),
     }
 }
 
@@ -1318,37 +1361,42 @@ fn pair_device_start(index: u16, from: MgmtSocket, params: &[u8]) -> Result<(), 
     if current_settings(index) & SETTING_LE == 0 {
         return Err(STATUS_REJECTED);
     }
+    // It waits before the pairing can end.
+    match PENDING_PAIR.lock().entry((index, peer)) {
+        Entry::Vacant(slot) => {
+            slot.insert(from);
+        }
+        Entry::Occupied(_) => return Err(STATUS_BUSY),
+    }
+    use crate::pump::SmpInitiateError;
     // The link to the peer over LE: one over BR/EDR to the same public
     // address is another.
-    let Some(handle) = connection_handle(index, &peer, true) else {
-        // It is called first.
-        match PENDING_PAIR.lock().entry((index, peer)) {
-            Entry::Vacant(slot) => {
-                slot.insert(from);
+    let refused = match connection_handle(index, &peer, true) {
+        // The peer is called first.
+        None if crate::pump::call_and_pair(index as usize, peer, io_cap) => return Ok(()),
+        None => STATUS_FAILED,
+        Some(handle) => {
+            match crate::pump::smp_initiate_pairing_with_io(index as usize, handle, io_cap) {
+                Some(Ok(())) => return Ok(()),
+                Some(Err(SmpInitiateError::AlreadyPairing)) => STATUS_BUSY,
+                // Raced: the connection dropped between the snapshot and the
+                // initiation.
+                Some(Err(SmpInitiateError::UnknownHandle)) => STATUS_NOT_CONNECTED,
+                Some(Err(SmpInitiateError::NotLe)) => STATUS_NOT_SUPPORTED,
+                // Unreachable from here: io_cap was validated against
+                // `IoCapability::from_u8` above, but the pump refuses
+                // out-of-range bytes with this error.
+                Some(Err(SmpInitiateError::InvalidIoCap)) => STATUS_INVALID_PARAMS,
+                None => STATUS_FAILED,
             }
-            Entry::Occupied(_) => return Err(STATUS_BUSY),
         }
-        if crate::pump::call_and_pair(index as usize, peer, io_cap) {
-            return Ok(());
-        }
-        PENDING_PAIR.lock().remove(&(index, peer));
-        return Err(STATUS_FAILED);
     };
-    match crate::pump::smp_initiate_pairing_with_io(index as usize, handle, io_cap) {
-        Some(Ok(())) => {
-            PENDING_PAIR.lock().insert((index, peer), from);
-            Ok(())
-        }
-        Some(Err(crate::pump::SmpInitiateError::AlreadyPairing)) => Err(STATUS_BUSY),
-        // Raced: the connection dropped between the snapshot and the
-        // initiation.
-        Some(Err(crate::pump::SmpInitiateError::UnknownHandle)) => Err(STATUS_NOT_CONNECTED),
-        Some(Err(crate::pump::SmpInitiateError::NotLe)) => Err(STATUS_NOT_SUPPORTED),
-        // Unreachable from here: io_cap was validated against
-        // `IoCapability::from_u8` above, but the pump refuses
-        // out-of-range bytes with this error.
-        Some(Err(crate::pump::SmpInitiateError::InvalidIoCap)) => Err(STATUS_INVALID_PARAMS),
-        None => Err(STATUS_FAILED),
+    // The end of another pairing with the peer may have answered it.
+    let waits = PENDING_PAIR.lock().remove(&(index, peer)).is_some();
+    if waits {
+        Err(refused)
+    } else {
+        Ok(())
     }
 }
 
@@ -4269,8 +4317,18 @@ pub fn set_powered(index: u16, on: bool) -> bool {
 /// of inheriting the detached controller's POWERED / discoverable
 /// state. Called by [`controller::unregister_controller`].
 pub fn forget_settings(index: u16) {
+    end_pending(index, STATUS_INVALID_INDEX);
     crate::coex::clear_bt_activity(index as usize);
     SETTINGS.lock().remove(&index);
+    DISCOVERING.lock().remove(&index);
+    SCAN_PARAMS.lock().remove(&index);
+    LINK_KEYS.lock().remove(&index);
+    IO_CAPABILITY.lock().remove(&index);
+    NAME_SET.lock().remove(&index);
+    CLASS_SET.lock().remove(&index);
+    DISCOV_TIMEOUT.lock().remove(&index);
+    ADV_INSTANCE.lock().remove(&index);
+    EXTERNAL_CONFIG.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
     instances::forget(index);
     APPEARANCE.lock().remove(&index);
@@ -5589,9 +5647,6 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_discovery_start_stop);
 
-    /// #4064: START_LIMITED_DISCOVERY (0x0041) runs the same LE
-    /// scan, but DEVICE_FOUND only for limited-discoverable
-    /// reports; STOP_DISCOVERY ends it and clears the filter.
     /// Have the scan of a discovery that was just started go on the air.
     fn run_discovery_scan(lt: &LoopbackTransport, index: u16) {
         for opcode in [op::HCI_LE_SET_SCAN_PARAMETERS, op::HCI_LE_SET_SCAN_ENABLE] {
@@ -5763,6 +5818,9 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_device_flags);
 
+    /// #4064: START_LIMITED_DISCOVERY (0x0041) runs the same LE
+    /// scan, but DEVICE_FOUND only for limited-discoverable
+    /// reports; STOP_DISCOVERY ends it and clears the filter.
     fn smoke_mgmt_limited_discovery_filters_found() -> TestResult {
         let (lt, index) = setup_controller(controller::ControllerInfo::default());
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
@@ -6720,9 +6778,6 @@ mod tests {
 
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_pair_unpair_and_get_connections);
 
-    /// Every refusal of PAIR_DEVICE and UNPAIR_DEVICE is a Command Complete
-    /// with the address it is about, and the link to the same public
-    /// address over the other transport is not taken for the peer's.
     /// PAIR_DEVICE for a peer without a link calls it and pairs once the
     /// link is up.
     fn smoke_mgmt_pair_device_calls_the_peer() -> TestResult {
@@ -6873,6 +6928,9 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_power_off_ends_links);
 
+    /// Every refusal of PAIR_DEVICE and UNPAIR_DEVICE is a Command Complete
+    /// with the address it is about, and the link to the same public
+    /// address over the other transport is not taken for the peer's.
     fn smoke_mgmt_pair_refusals_echo_the_address() -> TestResult {
         let own = [0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A];
         let (lt, index) = setup_controller(controller::ControllerInfo {
@@ -9008,6 +9066,53 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_pair_device_pages);
+
+    /// A PAIR_DEVICE that still pages is answered when the controller is
+    /// powered off or goes, and keeps back none after that. The next
+    /// controller with the index has none of the link keys.
+    fn smoke_mgmt_waiting_commands_are_answered() -> TestResult {
+        let (lt, index, previous, mut ok) = bredr_fixture(false, true);
+        let bd = [0x71, 0x72, 0x73, 0x74, 0x75, 0x76];
+        let pages = || {
+            let params = bd_then(&bd, &[ADDR_BREDR, 0x03]);
+            let r = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
+            r.is_empty() && last_sent(&lt).map(|(o, _)| o) == Some(op::HCI_CREATE_CONNECTION)
+        };
+        let answered = |status: u8| {
+            let mut body = OP_PAIR_DEVICE.to_le_bytes().to_vec();
+            body.push(status);
+            body.extend_from_slice(&bd_then(&bd, &[ADDR_BREDR]));
+            captured(EV_CMD_COMPLETE, index, &body)
+        };
+        ok &= pages();
+        enqueue_power_off_cc(&lt);
+        let off = handle(&mgmt_cmd(OP_SET_POWERED, index, &[0]));
+        ok &= is_cmd_complete(&off, OP_SET_POWERED, STATUS_SUCCESS);
+        let at_power_off = answered(STATUS_NOT_POWERED);
+        ok &= power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let again = pages();
+        let key = crate::classic_security::LinkKey {
+            bd_addr: bd,
+            key_type: crate::classic_security::LK_UNAUTH_COMBINATION_P256,
+            value: [0x4B; 16],
+            pin_len: 0,
+        };
+        let _ = store_link_key(index, key);
+        forget_settings(index);
+        let at_the_end = answered(STATUS_INVALID_INDEX) && link_key(index, &bd).is_none();
+        bredr_teardown(previous);
+        if !ok || !at_power_off {
+            return TestResult::Fail("power-off left a PAIR_DEVICE without an answer");
+        }
+        if !again {
+            return TestResult::Fail("a page from before the power-off kept back the next");
+        }
+        if !at_the_end {
+            return TestResult::Fail("a controller that went left a command or a key");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_waiting_commands_are_answered);
 
     /// mgmt CONNECT_FAILED (Linux `MGMT_STATUS_CONNECT_FAILED`).
     const STATUS_CONNECT_FAILED_TEST: u8 = 0x04;

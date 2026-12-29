@@ -859,8 +859,8 @@ pub struct PumpCore {
     last_sync_transfer: Option<gap::SyncTransferOutcome>,
     /// Page deferred while an inquiry is being cancelled:
     /// `classic_connect` from Inquiring issues Inquiry_Cancel first
-    /// and only issues Create_Connection once Inquiry Complete
-    /// arrives, so the controller is never asked to page while it
+    /// and only issues Create_Connection once that has completed,
+    /// so the controller is never asked to page while it
     /// is still inquiring.
     pending_page: Option<classic::PageRequest>,
     /// Write_Scan_Enable mode awaiting its Command Complete; applied
@@ -4240,8 +4240,8 @@ impl PumpCore {
     }
 
     /// Stop BR/EDR discovery early: issue HCI_Inquiry_Cancel
-    /// (§7.1.2). Only from Inquiring; the phase reaches Idle on
-    /// Inquiry Complete.
+    /// (§7.1.2). Only from Inquiring; the phase reaches Idle when
+    /// the controller has done so.
     pub fn classic_cancel_inquiry(&mut self) -> Result<(), ClassicError> {
         if self.classic.phase != ClassicPhase::Inquiring {
             return Err(ClassicError::WrongPhase);
@@ -4270,8 +4270,8 @@ impl PumpCore {
 
     /// Page a peer (§7.1.5). From Inquiring this first
     /// issues Inquiry_Cancel and defers Create_Connection until
-    /// Inquiry Complete arrives; from Idle it issues
-    /// Create_Connection directly. Forbidden while a page is
+    /// that has completed, as it does when one is on the way; from
+    /// Idle it issues Create_Connection directly. Forbidden while a page is
     /// already in flight or a classic connection is established.
     pub fn classic_connect(&mut self, bd_addr: [u8; 6]) -> Result<(), ClassicError> {
         let page = self.page_request(bd_addr);
@@ -4281,6 +4281,11 @@ impl PumpCore {
                     .map_err(|_| ClassicError::Transport)?;
                 self.pending_page = Some(page);
                 self.classic.note_inquiry_stopping();
+                Ok(())
+            }
+            // Its cancel is on the way.
+            ClassicPhase::InquiryStopping if self.pending_page.is_none() => {
+                self.pending_page = Some(page);
                 Ok(())
             }
             ClassicPhase::Idle => self.issue_page(page),
@@ -4389,13 +4394,8 @@ impl PumpCore {
             }
             op::HCI_INQUIRY_CANCEL => {
                 if self.classic.phase == ClassicPhase::InquiryStopping {
-                    if self.discovery_inquiry_cancelled() {
-                        self.classic.note_idle();
-                    } else if status == 0 {
-                        // Cancel accepted: Inquiry Complete still
-                        // follows; the deferred page (if any) is
-                        // issued there, never here — the controller
-                        // is inquiring until that event arrives.
+                    if status == 0 {
+                        self.inquiry_stopped(true);
                     } else {
                         // Cancel refused: the inquiry is still
                         // running; drop the deferred page rather
@@ -4403,10 +4403,11 @@ impl PumpCore {
                         // still be inquiring.
                         let dropped_peer = self.pending_page.take().map(|p| p.bd_addr);
                         self.classic.note_inquiry_started();
-                        if dropped_peer.is_some_and(|peer| {
-                            self.pending_sco.as_ref().is_some_and(|p| p.peer == peer)
-                        }) {
-                            self.fail_pending_sco_status(status);
+                        if let Some(peer) = dropped_peer {
+                            self.page_dropped(peer);
+                            if self.pending_sco.as_ref().is_some_and(|p| p.peer == peer) {
+                                self.fail_pending_sco_status(status);
+                            }
                         }
                     }
                 }
@@ -5689,7 +5690,7 @@ impl PumpCore {
             code if code == EventCode::InquiryResult as u8 => {
                 // §7.7.2: results feed the classic peer table while
                 // the inquiry window is open (Inquiring, or
-                // InquiryStopping until Inquiry Complete lands).
+                // InquiryStopping until the cancel has completed).
                 // Malformed results parse to None and are dropped,
                 // never recorded.
                 if self.classic.phase == ClassicPhase::Inquiring
@@ -5757,28 +5758,13 @@ impl PumpCore {
             }
             code if code == EventCode::InquiryComplete as u8 => {
                 // §7.7.1: Status(1). Ends the inquiry window: from
-                // InquiryStopping a deferred page is issued on
+                // InquiryStopping, where it was quicker than the
+                // cancel, a deferred page is issued on
                 // success and dropped on failure; from Inquiring the
                 // phase simply returns to Idle.
                 let status = event.params.first().copied().unwrap_or(0xFF);
                 match self.classic.phase {
-                    ClassicPhase::InquiryStopping => match (status, self.pending_page.take()) {
-                        (0, Some(page)) => {
-                            if self.issue_page(page).is_err() {
-                                self.classic.note_idle();
-                                // The deferred page never went out:
-                                // any outbound open waiting on it
-                                // can never complete.
-                                self.fail_outbound_acl_pending(false);
-                            }
-                        }
-                        _ => {
-                            self.classic.note_idle();
-                            // The deferred page was dropped with the
-                            // failed inquiry cancel/complete.
-                            self.fail_outbound_acl_pending(false);
-                        }
-                    },
+                    ClassicPhase::InquiryStopping => self.inquiry_stopped(status == 0),
                     ClassicPhase::Inquiring => {
                         self.classic.note_idle();
                         self.discovery_inquiry_done();
@@ -5918,6 +5904,7 @@ impl PumpCore {
                         self.on_ext_central_command_done(cc.opcode, status);
                         if cc.opcode == op::HCI_RESET && status == 0 {
                             self.on_controller_reset();
+                            self.discovery_over();
                         }
                         if cc.opcode == op::HCI_LE_SET_RANDOM_ADDRESS && status != 0 {
                             identity::set_programmed(self.index as u16, None);
@@ -6026,6 +6013,7 @@ impl PumpCore {
         // mgmt-initiated pairing, if this event ended one: `Some(true)`
         // when an initiator session just completed (Done), `Some(false)`
         // when one just failed.
+        let mut lost = None;
         let (outs, bond, initiator_done) = match self.connection_mut(handle) {
             None => (Vec::new(), None, None),
             Some(conn) => {
@@ -6073,7 +6061,8 @@ impl PumpCore {
                     // authenticated, so this is a silent clear, not a
                     // Pairing Failed — there is nothing left to fail.
                     let was_initiator = matches!(conn.smp, Some(SmpSession::Initiator(_)));
-                    conn.smp = None;
+                    let late = conn.smp.take().is_some_and(|s| s.leaves_keys());
+                    lost = late.then_some(conn.peer_addr);
                     (
                         Vec::new(),
                         None,
@@ -6085,6 +6074,9 @@ impl PumpCore {
         let conn_idx = self.connections.iter().position(|c| c.handle == handle);
         if let (Some(bond), Some(conn_idx)) = (bond, conn_idx) {
             self.store_paired_bond(conn_idx, bond);
+        }
+        if let Some(peer) = lost {
+            self.drop_late_keys(&peer);
         }
         // Terminal initiator outcome: complete a mgmt-initiated pairing
         // (issue #815). mgmt ignores it when no PAIR_DEVICE started this
@@ -6098,7 +6090,11 @@ impl PumpCore {
                 } else {
                     crate::mgmt::STATUS_AUTH_FAILED
                 };
-                crate::mgmt::pairing_complete(self.index, peer, status);
+                if crate::mgmt::pairing_complete(self.index, peer, status) {
+                    if let Some(conn) = self.connection_mut(handle) {
+                        conn.forget_parameters(false);
+                    }
+                }
             }
         }
         let le = self
@@ -8280,8 +8276,8 @@ pub fn classic_cancel_inquiry(index: usize) -> Result<(), ClassicError> {
 }
 
 /// Page a peer from controller `index`. From Inquiring
-/// the inquiry is cancelled first and Create_Connection follows on
-/// Inquiry Complete; from Idle the page is issued directly.
+/// the inquiry is cancelled first and Create_Connection follows when
+/// that has completed; from Idle the page is issued directly.
 pub fn classic_connect(index: usize, bd_addr: [u8; 6]) -> Result<(), ClassicError> {
     with_pump_core(index, |core| core.classic_connect(bd_addr))?
 }
@@ -8377,6 +8373,10 @@ fn give_back(index: usize, mut core: PumpCore) {
     let missed = loop {
         let requests = match find_slot_mut(&mut PUMPS.lock(), index) {
             Some(slot) if slot.requests.is_empty() => {
+                // Before anything is asked of the controller anew.
+                if core::mem::take(&mut slot.reset) {
+                    core.on_controller_reset();
+                }
                 slot.core = Some(core);
                 break core::mem::take(&mut slot.missed);
             }
@@ -9089,6 +9089,9 @@ pub fn pump_once(index: usize) -> PumpStep {
     let final_stats = core.stats;
     let mut missed = false;
     if let Some(slot) = find_slot_mut_quiet(&mut pumps, index) {
+        if core::mem::take(&mut slot.reset) {
+            core.on_controller_reset();
+        }
         slot.core = Some(core);
         missed = core::mem::take(&mut slot.missed);
         // Merge this step's fan-out drops into the cumulative total
@@ -15378,7 +15381,8 @@ mod tests {
     kernel_test_in!("bluetooth/pump", smoke_pump_classic_inquiry_page_sequence);
 
     /// #1315: connecting while inquiring cancels the inquiry and
-    /// defers the page until Inquiry Complete — the controller is
+    /// defers the page until the cancel has completed, after which no
+    /// Inquiry Complete comes (§7.1.2) — the controller is
     /// never asked to page while it is still inquiring. A rejected
     /// page returns to Idle with no connection, and an undiscovered
     /// address is paged with the default parameters.
@@ -15410,21 +15414,9 @@ mod tests {
             reset_all();
             return TestResult::Fail("connect did not cancel inquiry first");
         }
-        // Cancel accepted: still InquiryStopping, no Create yet.
-        fake.enqueue_event(cc(op::HCI_INQUIRY_CANCEL, &[0]));
-        let _ = pump_once(0);
-        if classic_phase(0) != Some(crate::classic::ClassicPhase::InquiryStopping)
-            || fake
-                .sent_command_params()
-                .iter()
-                .any(|(o, _)| *o == op::HCI_CREATE_CONNECTION)
-        {
-            reset_all();
-            return TestResult::Fail("Create issued before Inquiry Complete");
-        }
-        // Inquiry Complete issues the deferred page with the
+        // The completed cancel issues the deferred page with the
         // discovered paging parameters.
-        fake.enqueue_event(inquiry_complete_event(0));
+        fake.enqueue_event(cc(op::HCI_INQUIRY_CANCEL, &[0]));
         let _ = pump_once(0);
         let sent = fake.sent_command_params();
         let expect_create: [u8; 13] = [
@@ -15435,7 +15427,7 @@ mod tests {
             || classic_phase(0) != Some(crate::classic::ClassicPhase::Paging)
         {
             reset_all();
-            return TestResult::Fail("deferred page not issued on Inquiry Complete");
+            return TestResult::Fail("deferred page not issued after the inquiry");
         }
         // Page rejected by Command Status: Idle, no connection.
         fake.enqueue_event(cs(op::HCI_CREATE_CONNECTION, 0x0C));
@@ -15538,9 +15530,8 @@ mod tests {
             reset_all();
             return TestResult::Fail("classic_connect rejected from Inquiring");
         }
-        fake.enqueue_event(cc(op::HCI_INQUIRY_CANCEL, &[0]));
-        let _ = pump_once(0);
         fake.enqueue_event(inquiry_complete_event(0x0C));
+        fake.enqueue_event(cc(op::HCI_INQUIRY_CANCEL, &[0x0C]));
         let _ = pump_once(0);
         if classic_phase(0) != Some(crate::classic::ClassicPhase::Idle)
             || fake
@@ -22248,6 +22239,38 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_link_ends_with_its_encryption);
 
+    /// Secure Connections Only mode keeps a BR/EDR link with AES-CCM and an
+    /// authenticated key from P-256, and no other.
+    fn smoke_pump_secure_connections_only_over_bredr() -> TestResult {
+        use crate::classic_security::{LK_AUTH_COMBINATION_P256, LK_UNAUTH_COMBINATION_P256};
+        for (key_type, enabled, keeps) in [
+            (LK_AUTH_COMBINATION_P256, 2, true),
+            (LK_AUTH_COMBINATION_P256, 1, false),
+            (LK_UNAUTH_COMBINATION_P256, 2, false),
+        ] {
+            let result = run_fixture(|| {
+                let fake = Arc::new(ScriptedTransport::new());
+                classic_link(&fake)?;
+                crate::mgmt::__test_set_secure_conn(0, smp::SecureConnections::Only);
+                hold_link_key(key_type);
+                fake.enqueue_event(smp888_encryption_change_event(SEC_HANDLE, 0, enabled));
+                let _ = pump_once(0);
+                if dropped_for_security(&fake, SEC_HANDLE) == keeps {
+                    return Err("the mode did not decide about the link as it should");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_secure_connections_only_over_bredr
+    );
+
     /// Whether the last command drops link `handle` for Authentication
     /// Failure.
     fn dropped_for_security(fake: &ScriptedTransport, handle: u16) -> bool {
@@ -23513,7 +23536,7 @@ mod tests {
 
     /// A pairing that fails before it has given a key leaves the bond from
     /// before, one that fails afterwards does not (Linux
-    /// `smp_chan_destroy`).
+    /// `smp_chan_destroy`), nor does one whose key does not encrypt the link.
     fn smoke_pump_late_failure_drops_the_bond() -> TestResult {
         run_fixture(|| {
             test_entropy::install_stream(0x0123_4567_89AB_CDEF);
@@ -23521,7 +23544,7 @@ mod tests {
             let handle = gatt_client_bring_up_connected(fake.clone())?;
             set_bondable(true);
             let peer = [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
-            for late in [false, true] {
+            for (late, refused) in [(false, false), (true, false), (true, true)] {
                 let _ = store_bond(0, id_bond(peer, [0x5C; 16]));
                 smp888_replenish(&fake, handle);
                 if smp_initiate_pairing(0, handle) != Some(Ok(())) {
@@ -23537,7 +23560,12 @@ mod tests {
                 });
                 let reason = [smp::SMP_FAILED_UNSPECIFIED];
                 let failed = smp888_acl(handle, smp::SMP_PAIRING_FAILED, &reason);
-                let _ = smp888_step_acls(&fake, &[failed], handle);
+                if refused {
+                    fake.enqueue_event(smp888_encryption_change_event(handle, 0x05, 0));
+                    let _ = pump_once(0);
+                } else {
+                    let _ = smp888_step_acls(&fake, &[failed], handle);
+                }
                 if bond_count(0) != Some(usize::from(!late)) {
                     return Err("the failure did not decide about the bond as it should");
                 }
