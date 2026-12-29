@@ -68,172 +68,80 @@ static GLOBAL_ALLOC: BumpAllocator = BumpAllocator;
 )))]
 const KSWAPD_PAGES_PER_CPU: usize = 64;
 
-/// Parallel kswapd workers per node (slice D, #3822): worker 0 is
-/// the leader (`kswapd<node>.0`, consumes requests, publishes pass
-/// goals, owns OOM/ticket completion); helpers
-/// (`kswapd<node>.<worker>`) claim goal chunks and reclaim disjoint
-/// hash-bucket partitions. Count is configurable: build-time TOML
-/// `[mm] kswapd_threads_per_node`, boot cmdline `kswapd_threads=N`,
-/// runtime `vm.kswapd_threads_per_node` (live resize: spawn on
-/// grow, park on shrink). Default min(node CPUs, 8), cap 16.
-const KSWAPD_MAX_WORKERS: usize = narf_memory::reclaim::KSWAPD_THREADS_MAX;
+/// Whether the kswapd of a node has work. There is one for each node, as on Linux: a task
+/// that needs memory takes pages back itself (`narf_memory::direct_reclaim`,
+/// `narf_memory::slowpath`), so reclaim goes on on as many CPUs as there are such tasks.
+static KSWAPD_WORK: [core::sync::atomic::AtomicBool; narf_memory::frame::MAX_NUMA_NODES] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; narf_memory::frame::MAX_NUMA_NODES];
 
-static KSWAPD_WORK: [[core::sync::atomic::AtomicBool; KSWAPD_MAX_WORKERS];
+static KSWAPD_WAKER: [narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>>;
     narf_memory::frame::MAX_NUMA_NODES] =
-    [const { [const { core::sync::atomic::AtomicBool::new(false) }; KSWAPD_MAX_WORKERS] };
-        narf_memory::frame::MAX_NUMA_NODES];
+    [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; narf_memory::frame::MAX_NUMA_NODES];
 
-static KSWAPD_WAKER: [[narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>>;
-    KSWAPD_MAX_WORKERS]; narf_memory::frame::MAX_NUMA_NODES] =
-    [const { [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; KSWAPD_MAX_WORKERS] };
-        narf_memory::frame::MAX_NUMA_NODES];
-
-/// Workers spawned so far per node (resize grows this; never shrinks).
-// Used only by the spawn/resize path, which is gated out of the
-// kernel-test/boot-smoke/idt-selftest configs; gate to match.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-static KSWAPD_SPAWNED: [core::sync::atomic::AtomicUsize; narf_memory::frame::MAX_NUMA_NODES] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; narf_memory::frame::MAX_NUMA_NODES];
-
-fn kswapd_wake_worker(node: usize, worker: usize) {
+/// Wake NUMA `node`'s kswapd. Installed into `narf_memory::reclaim` as the wake hook.
+/// Cheap, any context.
+fn kswapd_wake(node: usize) {
     use core::sync::atomic::Ordering;
-    let Some(work) = KSWAPD_WORK.get(node).and_then(|w| w.get(worker)) else {
+    let Some(work) = KSWAPD_WORK.get(node) else {
         return;
     };
     work.store(true, Ordering::Release);
-    let waker = KSWAPD_WAKER[node][worker].lock().clone();
+    let waker = KSWAPD_WAKER[node].lock().clone();
     if let Some(w) = waker {
         w.wake();
     }
 }
 
-/// Wake NUMA `node`'s kswapd leader. Installed into
-/// `narf_memory::reclaim` as the wake hook; helpers are woken by
-/// the leader when it publishes a pass goal. Cheap, any context.
-fn kswapd_wake(node: usize) {
-    kswapd_wake_worker(node, 0);
-}
-
-/// Online CPUs belonging to `node` (unknown topology: all on node 0).
+/// `kswapd_run`: start the kswapd of `node`, unless it has one. It runs on the CPUs of the
+/// node, or on any if that has none, with normal class and priority (SCHED_NORMAL, nice 0).
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
     feature = "idt-selftest"
 )))]
-fn kswapd_node_cpus(node: usize) -> alloc::vec::Vec<u32> {
-    let online = narf_scheduler::online_cpu_set();
-    let mut cpus: alloc::vec::Vec<u32> = online
-        .iter()
-        .map(|c| c.0)
-        .filter(|cpu| narf_acpi::cpu_node(*cpu).unwrap_or(0) as usize == node)
-        .collect();
-    if cpus.is_empty() && node == 0 {
-        cpus = online.iter().map(|c| c.0).collect();
+fn kswapd_run(node: usize) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    /// The nodes that have one, as a mask.
+    static RUNNING: AtomicU64 = AtomicU64::new(0);
+
+    if node >= narf_memory::frame::MAX_NUMA_NODES
+        || RUNNING.fetch_or(1 << node, Ordering::AcqRel) & (1 << node) != 0
+    {
+        return;
     }
-    cpus
-}
-
-/// Effective worker count for `node` right now.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-fn kswapd_effective_workers(node: usize) -> usize {
-    narf_memory::reclaim::kswapd_threads_effective(kswapd_node_cpus(node).len())
-}
-
-/// Spawn workers for `node` up to `want` (idempotent, grow-only).
-/// Node-local affinity: allowed = node CPUs, preferred rotates
-/// across them so workers spread instead of stacking on one CPU.
-/// Normal class/priority like Linux kswapd (SCHED_NORMAL, nice 0);
-/// goal claiming, not priority, bounds their total work.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-fn kswapd_spawn_workers(node: usize, want: usize) {
-    use core::sync::atomic::Ordering;
-    let want = want.min(KSWAPD_MAX_WORKERS);
-    let cpus = kswapd_node_cpus(node);
-    loop {
-        let spawned = KSWAPD_SPAWNED[node].load(Ordering::Acquire);
-        if spawned >= want {
-            return;
-        }
-        if KSWAPD_SPAWNED[node]
-            .compare_exchange(spawned, spawned + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            continue;
-        }
-        let worker = spawned;
-        let mut spec = narf_scheduler::TaskSpec::kernel_any();
-        if !cpus.is_empty() {
-            let mut allowed = narf_scheduler::affinity::CpuSet::EMPTY;
-            for cpu in &cpus {
-                allowed.insert(narf_scheduler::affinity::CpuId(*cpu));
-            }
-            spec.affinity.allowed = allowed;
-            spec.affinity.preferred =
-                Some(narf_scheduler::affinity::CpuId(cpus[worker % cpus.len()]));
-        }
-        let tid = if worker == 0 {
-            narf_scheduler::spawn_stackful_with_spec(
-                as_kswapd(kswapd_kthread(node)),
-                spec,
-                narf_scheduler::StackfulOptions::default(),
-            )
-        } else {
-            narf_scheduler::spawn_stackful_with_spec(
-                as_kswapd(kswapd_helper_kthread(node, worker)),
-                spec,
-                narf_scheduler::StackfulOptions::default(),
-            )
-        };
-        narf_userspace::handlers::set_proc_comm(
-            tid.raw(),
-            &alloc::format!("kswapd{node}.{worker}"),
-        );
-    }
-}
-
-/// Runtime-resize hook (`vm.kswapd_threads_per_node`): spawn any
-/// newly-needed workers on every node and wake pools so the new
-/// count applies from the next pass. Shrinking spawns nothing;
-/// excess helpers park after their current claim.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-fn kswapd_resize_hook() {
-    for node in narf_memory::frame::online_nodes() {
-        kswapd_spawn_workers(node, kswapd_effective_workers(node));
-        for worker in 0..KSWAPD_SPAWNED[node].load(core::sync::atomic::Ordering::Acquire) {
-            kswapd_wake_worker(node, worker);
+    let mut spec = narf_scheduler::TaskSpec::kernel_any();
+    let mut allowed = narf_scheduler::affinity::CpuSet::EMPTY;
+    let mut first = None;
+    for cpu in narf_scheduler::online_cpu_set().iter() {
+        if narf_acpi::cpu_node(cpu.0).unwrap_or(0) as usize == node {
+            allowed.insert(cpu);
+            first = first.or(Some(cpu));
         }
     }
+    if first.is_some() {
+        spec.affinity.allowed = allowed;
+        spec.affinity.preferred = first;
+    }
+    let tid = narf_scheduler::spawn_stackful_with_spec(
+        as_kswapd(kswapd_kthread(node)),
+        spec,
+        narf_scheduler::StackfulOptions::default(),
+    );
+    narf_userspace::handlers::set_proc_comm(tid.raw(), &alloc::format!("kswapd{node}"));
 }
 
-/// One claimed chunk of a pass goal, taken from the lists of `node`. Workers share those, and
-/// each takes a cluster of pages at a time from their old end.
+/// Take about `pages` pages back on `node`. Returns how many went.
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
     feature = "idt-selftest"
 )))]
-fn kswapd_reclaim_chunk(node: usize, chunk: usize) -> usize {
+fn kswapd_reclaim(node: usize, pages: usize) -> usize {
     // kswapd's own allocations may draw the reserve
     // and must not request reclaim/OOM, wake kswapd, or compact. What it waits for is
     // what every allocation may wait for (`balance_pgdat`).
     narf_memory::slowpath::as_reclaim(true, || {
-        let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, chunk);
+        let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, pages);
         narf_memory::reclaim::try_to_free_ctx(&ctx)
     })
 }
@@ -249,63 +157,24 @@ fn as_kswapd<F: core::future::Future>(thread: F) -> narf_memory::context::Scoped
     narf_memory::context::scoped(narf_memory::context::AllocFlags::MEMALLOC, thread)
 }
 
-/// Claim-and-reclaim loop shared by leader and helpers for one
-/// published goal generation. Chunk size balances claim overhead
-/// against load balance; dynamic claiming means a parked/slow
-/// worker never strands a static share.
+/// [`kswapd_reclaim`] of `target` pages, some at a time: others have the CPU in between.
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
     feature = "idt-selftest"
 )))]
-async fn kswapd_work_goal(node: usize, worker: usize, workers: usize, goal: usize) {
-    if worker >= workers {
-        return;
-    }
-    let chunk = (goal / workers.max(1)).clamp(64, 4096);
-    loop {
-        let granted = narf_memory::reclaim::kswapd_claim_goal(node, chunk);
-        if granted == 0 {
-            return;
+async fn kswapd_balance(node: usize, target: usize) -> usize {
+    const AT_ONCE: usize = 1024;
+    let mut freed = 0;
+    while freed < target {
+        let went = kswapd_reclaim(node, (target - freed).min(AT_ONCE));
+        if went == 0 {
+            break;
         }
-        let freed = kswapd_reclaim_chunk(node, granted);
-        narf_memory::reclaim::kswapd_finish_claim(node, freed);
+        freed += went;
         narf_scheduler::yield_now().await;
     }
-}
-
-/// Helper worker: parks until the leader publishes a goal (or a
-/// resize wakes it), then claims chunks under the generation's
-/// worker-count snapshot. Workers at/above the effective count
-/// park without claiming (live shrink).
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-async fn kswapd_helper_kthread(node: usize, worker: usize) {
-    use core::sync::atomic::Ordering;
-    loop {
-        core::future::poll_fn(|cx| {
-            if KSWAPD_WORK[node][worker].swap(false, Ordering::AcqRel) {
-                return core::task::Poll::Ready(());
-            }
-            *KSWAPD_WAKER[node][worker].lock() = Some(cx.waker().clone());
-            if KSWAPD_WORK[node][worker].swap(false, Ordering::AcqRel) {
-                core::task::Poll::Ready(())
-            } else {
-                core::task::Poll::Pending
-            }
-        })
-        .await;
-        let workers = narf_memory::reclaim::kswapd_goal_workers(node)
-            .min(kswapd_effective_workers(node).max(1));
-        if worker >= workers {
-            continue;
-        }
-        // Join the current generation if it still has unclaimed goal.
-        kswapd_work_goal(node, worker, workers, usize::MAX / 4).await;
-    }
+    freed
 }
 
 /// Work signal for the persistent RCU reclaim kthread. The worker and its
@@ -582,11 +451,11 @@ async fn kswapd_kthread(node: usize) {
         // recheck closes the wake/park race (a wake between the swap and the
         // store still runs).
         core::future::poll_fn(|cx| {
-            if KSWAPD_WORK[node][0].swap(false, Ordering::AcqRel) {
+            if KSWAPD_WORK[node].swap(false, Ordering::AcqRel) {
                 return core::task::Poll::Ready(());
             }
-            *KSWAPD_WAKER[node][0].lock() = Some(cx.waker().clone());
-            if KSWAPD_WORK[node][0].swap(false, Ordering::AcqRel) {
+            *KSWAPD_WAKER[node].lock() = Some(cx.waker().clone());
+            if KSWAPD_WORK[node].swap(false, Ordering::AcqRel) {
                 core::task::Poll::Ready(())
             } else {
                 core::task::Poll::Pending
@@ -623,7 +492,7 @@ async fn kswapd_kthread(node: usize) {
             // The node's own shortage does not wait for them.
             if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
                 let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
-                total_freed = total_freed.saturating_add(kswapd_reclaim_chunk(node, goal));
+                total_freed = total_freed.saturating_add(kswapd_reclaim(node, goal));
                 narf_scheduler::yield_now().await;
             }
             match step {
@@ -665,23 +534,7 @@ async fn kswapd_kthread(node: usize) {
                 explicit_remaining
             };
 
-            // Publish the pass goal and work it in parallel: leader
-            // + helpers claim chunks and take them from the node's
-            // lists. Snapshot the worker count for this
-            // generation; a resize applies from the next pass.
-            let workers = kswapd_effective_workers(node);
-            kswapd_spawn_workers(node, workers);
-            narf_memory::reclaim::kswapd_publish_goal(node, target, workers);
-            for helper in 1..workers {
-                kswapd_wake_worker(node, helper);
-            }
-            kswapd_work_goal(node, 0, workers, target).await;
-            // Leader barrier: OOM/ticket completion and the next
-            // generation wait until every claim finishes.
-            while !narf_memory::reclaim::kswapd_goal_drained(node) {
-                narf_scheduler::yield_now().await;
-            }
-            let freed = narf_memory::reclaim::kswapd_goal_freed(node);
+            let freed = kswapd_balance(node, target).await;
 
             if freed == 0 {
                 // A pass may only find pages in use, which start anew with it.
@@ -7114,8 +6967,8 @@ fn run_async_demo() -> ! {
     // never allocate a fresh kernel stack while the reserve is exhausted.
     //
     // It runs on any CPU, as in Linux, so that a boot CPU that is stuck cannot
-    // keep a victim's memory. The kswapd workers make the same `reap_all` pass
-    // on their CPUs, and `reap_all` lets one pass run at a time.
+    // keep a victim's memory. Who asks for the OOM killer makes the same `reap_all` pass
+    // on its CPU, and `reap_all` lets one pass run at a time.
     let oom_reaper_tid = narf_scheduler::spawn_stackful_with_spec(
         as_kswapd(oom_reaper_kthread()),
         narf_scheduler::TaskSpec::kernel_any(),
@@ -7124,20 +6977,10 @@ fn run_async_demo() -> ! {
     narf_userspace::handlers::set_proc_comm(oom_reaper_tid.raw(), "oom_reaper");
     narf_memory::oom::set_reaper_wake_hook(oom_reaper_kick);
 
-    // Spawn parallel kswapd workers per online NUMA node
-    // (`kswapd<node>.<worker>`): leader + helpers reclaiming
-    // from the node's lists. Count: build-time TOML default,
-    // overridden by boot cmdline `kswapd_threads=N` (0 = auto:
-    // min(node CPUs, 8)), live-resizable via
-    // `vm.kswapd_threads_per_node`.
-    {
-        if let Some(n) = narf_boot::args().parse_value::<usize>("kswapd_threads") {
-            narf_memory::reclaim::set_kswapd_threads_per_node(n);
-        }
-        narf_memory::reclaim::set_kswapd_resize_hook(kswapd_resize_hook);
-        for node in narf_memory::frame::online_nodes() {
-            kswapd_spawn_workers(node, kswapd_effective_workers(node));
-        }
+    // A kswapd for each node with memory, and for one that gets its first later.
+    narf_memory::reclaim::set_kswapd_run_hook(kswapd_run);
+    for node in narf_memory::frame::online_nodes() {
+        kswapd_run(node);
     }
 
     #[cfg(feature = "boot-init")]

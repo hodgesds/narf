@@ -647,241 +647,6 @@ pub fn swappiness() -> u64 {
     SWAPPINESS.load(Ordering::Relaxed)
 }
 
-// ── Parallel kswapd workers per node (slice D, #3822) ─────────────
-//
-// Multiple kswapd workers per NUMA node, count configurable.
-// Linux runs one kswapd per pgdat and gets reclaim parallelism from
-// direct reclaim in allocating tasks. So does NARF for the memory of
-// programs (`crate::direct_reclaim`). The allocator itself, whose
-// caller may hold any lock, has the heap give back empty frames at
-// most and publishes a request, so for the kernel's own memory the
-// parallelism lives in kswapd. That is deliberately beyond the Linux
-// shape.
-//
-// Workers need no partition: who takes a page off its list has it alone.
-
-/// Hard cap on kswapd workers per node. Bounds parked task stacks
-/// and bucket-range granularity; explicit configuration clamps here.
-pub const KSWAPD_THREADS_MAX: usize = 16;
-/// Default cap when the count is automatic: min(node CPUs, this).
-/// Explicit configuration may go up to [`KSWAPD_THREADS_MAX`].
-pub const KSWAPD_THREADS_DEFAULT_CAP: usize = 8;
-/// Build-time default from the TOML `[mm] kswapd_threads_per_node`
-/// config (cargo-narf exports it as this env var; see
-/// build/cargo-narf configs) or a direct build env override.
-/// `0`/absent/unparseable = automatic (node CPUs, capped).
-const KSWAPD_THREADS_BUILD: usize = parse_usize_const(option_env!("NARF_KSWAPD_THREADS_PER_NODE"));
-
-const fn parse_usize_const(raw: Option<&str>) -> usize {
-    let Some(raw) = raw else { return 0 };
-    let bytes = raw.as_bytes();
-    let mut value = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !b.is_ascii_digit() {
-            return 0;
-        }
-        value = value.saturating_mul(10).saturating_add((b - b'0') as usize);
-        i += 1;
-    }
-    value
-}
-
-/// Configured workers per node: 0 = automatic. Boot cmdline
-/// `kswapd_threads=<n>` overrides the build default at spawn;
-/// `vm.kswapd_threads_per_node` overrides both at runtime.
-static KSWAPD_THREADS: AtomicUsize = AtomicUsize::new(KSWAPD_THREADS_BUILD);
-/// Bumped on every runtime resize; workers re-read the effective
-/// count at each goal generation, so a resize takes effect on the
-/// next pass without disturbing in-flight claims.
-static KSWAPD_THREADS_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Resize hook installed by frame: spawn any newly-needed workers
-/// and wake the node's pool. Called after the knob changes.
-static KSWAPD_RESIZE_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-/// Parse a kswapd thread-count knob value (cmdline/sysctl/TOML
-/// share this): decimal, `0` = automatic. `None` on garbage.
-pub fn parse_kswapd_threads(raw: &str) -> Option<usize> {
-    let raw = raw.trim();
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<usize>().ok()
-}
-
-/// Clamp an explicit count to [1, KSWAPD_THREADS_MAX]; 0 stays 0
-/// (automatic). Clamping is disclosed: sysctl reads back the
-/// clamped value.
-pub fn clamp_kswapd_threads(value: usize) -> usize {
-    if value == 0 {
-        0
-    } else {
-        value.clamp(1, KSWAPD_THREADS_MAX)
-    }
-}
-
-/// Effective workers for a node with `node_cpus` online CPUs:
-/// explicit config clamped, else min(node CPUs, default cap),
-/// at least 1.
-pub fn kswapd_threads_effective(node_cpus: usize) -> usize {
-    let configured = KSWAPD_THREADS.load(Ordering::Relaxed);
-    if configured != 0 {
-        return clamp_kswapd_threads(configured);
-    }
-    node_cpus.clamp(1, KSWAPD_THREADS_DEFAULT_CAP)
-}
-
-/// The raw configured value (0 = automatic), for sysctl readback.
-pub fn kswapd_threads_configured() -> usize {
-    KSWAPD_THREADS.load(Ordering::Relaxed)
-}
-
-/// Runtime resize (`vm.kswapd_threads_per_node`): store the clamped
-/// value, bump the epoch, and run frame's hook to spawn/wake
-/// workers. Shrinking never kills a worker: excess workers finish
-/// their claimed chunk, then park and stop claiming until a later
-/// resize or generation includes them again.
-pub fn set_kswapd_threads_per_node(value: usize) {
-    KSWAPD_THREADS.store(clamp_kswapd_threads(value), Ordering::Release);
-    KSWAPD_THREADS_EPOCH.fetch_add(1, Ordering::AcqRel);
-    let hook = KSWAPD_RESIZE_HOOK.load(Ordering::Acquire);
-    if hook != 0 {
-        // SAFETY: stored by set_kswapd_resize_hook from a live fn().
-        let hook: fn() = unsafe { core::mem::transmute::<usize, fn()>(hook) };
-        hook();
-    }
-}
-
-/// Install frame's spawn/wake hook for runtime resizes.
-pub fn set_kswapd_resize_hook(hook: fn()) {
-    KSWAPD_RESIZE_HOOK.store(hook as usize, Ordering::Release);
-}
-
-/// Current resize epoch (diagnostics/fixtures).
-pub fn kswapd_threads_epoch() -> u64 {
-    KSWAPD_THREADS_EPOCH.load(Ordering::Acquire)
-}
-
-/// Exact partition of `total` across workers: shares differ by at
-/// most 1 and always sum to `total` (goal accounting stays exact
-/// even before dynamic claiming).
-pub fn kswapd_partition_target(total: usize, worker: usize, workers: usize) -> usize {
-    let workers = workers.clamp(1, KSWAPD_THREADS_MAX);
-    if worker >= workers {
-        return 0;
-    }
-    total / workers + usize::from(worker < total % workers)
-}
-
-// Per-node goal accounting for one reclaim generation. The leader
-// (worker 0) publishes the pass goal; every worker dynamically
-// claims chunks so a fast worker takes more and a slow/parked one
-// never strands its static share. Claims are exact: the sum of
-// granted chunks never exceeds the published goal, and the leader
-// barrier (remaining == 0 && active == 0) is the only point where
-// OOM/ticket completion may run.
-struct NodeGoal {
-    remaining: AtomicUsize,
-    active: AtomicUsize,
-    freed: AtomicUsize,
-    workers: AtomicUsize,
-    generation: AtomicU64,
-}
-impl NodeGoal {
-    const NEW: Self = Self {
-        remaining: AtomicUsize::new(0),
-        active: AtomicUsize::new(0),
-        freed: AtomicUsize::new(0),
-        workers: AtomicUsize::new(1),
-        generation: AtomicU64::new(0),
-    };
-}
-static KSWAPD_GOALS: [NodeGoal; crate::frame::MAX_NUMA_NODES] =
-    [const { NodeGoal::NEW }; crate::frame::MAX_NUMA_NODES];
-
-/// Publish a new goal generation for `node`; returns its
-/// generation id. Caller (leader) must have drained the previous
-/// generation first.
-pub fn kswapd_publish_goal(node: usize, goal_pages: usize, workers: usize) -> u64 {
-    let Some(g) = KSWAPD_GOALS.get(node) else {
-        return 0;
-    };
-    g.workers
-        .store(workers.clamp(1, KSWAPD_THREADS_MAX), Ordering::Release);
-    g.freed.store(0, Ordering::Release);
-    g.active.store(0, Ordering::Release);
-    g.remaining.store(goal_pages, Ordering::Release);
-    g.generation.fetch_add(1, Ordering::AcqRel) + 1
-}
-
-/// Worker-count snapshot of the current generation — helpers
-/// partition by this, not the live knob, so a mid-generation
-/// resize cannot make two assignments scan at once.
-pub fn kswapd_goal_workers(node: usize) -> usize {
-    KSWAPD_GOALS
-        .get(node)
-        .map_or(1, |g| g.workers.load(Ordering::Acquire))
-}
-
-/// Claim up to `want` pages of `node`'s current goal. Granted
-/// chunks across all workers sum to at most the published goal.
-pub fn kswapd_claim_goal(node: usize, want: usize) -> usize {
-    let Some(g) = KSWAPD_GOALS.get(node) else {
-        return 0;
-    };
-    let mut remaining = g.remaining.load(Ordering::Acquire);
-    loop {
-        if remaining == 0 || want == 0 {
-            return 0;
-        }
-        let grant = want.min(remaining);
-        match g.remaining.compare_exchange_weak(
-            remaining,
-            remaining - grant,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                g.active.fetch_add(1, Ordering::AcqRel);
-                return grant;
-            }
-            Err(actual) => remaining = actual,
-        }
-    }
-}
-
-/// Finish a claimed chunk, reporting pages actually freed.
-/// Callers must finish only chunks `kswapd_claim_goal` granted
-/// (a zero grant claimed nothing); the active count saturates
-/// at zero so a stray finish can never wrap it and wedge the
-/// drained barrier shut for the rest of the generation.
-pub fn kswapd_finish_claim(node: usize, freed: usize) {
-    if let Some(g) = KSWAPD_GOALS.get(node) {
-        g.freed.fetch_add(freed, Ordering::AcqRel);
-        let _ = g
-            .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                Some(active.saturating_sub(1))
-            });
-    }
-}
-
-/// True when the current generation is fully claimed and every
-/// claim has finished — the leader barrier.
-pub fn kswapd_goal_drained(node: usize) -> bool {
-    KSWAPD_GOALS.get(node).is_some_and(|g| {
-        g.remaining.load(Ordering::Acquire) == 0 && g.active.load(Ordering::Acquire) == 0
-    })
-}
-
-/// Pages freed by all workers in the current generation.
-pub fn kswapd_goal_freed(node: usize) -> usize {
-    KSWAPD_GOALS
-        .get(node)
-        .map_or(0, |g| g.freed.load(Ordering::Acquire))
-}
-
 /// `true` when free memory in ANY zone has fallen below that zone's
 /// `low` watermark — the signal that reclaim should run. `false` when
 /// watermarks are unset.
@@ -1573,6 +1338,23 @@ pub fn set_kswapd_wake_hook(hook: fn(usize)) {
         drain_pending_kswapd_wakes,
     );
     drain_pending_kswapd_wakes();
+}
+
+static KSWAPD_RUN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what starts the `kswapd<node>` kthread of a node that has none.
+pub fn set_kswapd_run_hook(hook: fn(usize)) {
+    KSWAPD_RUN_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// `kswapd_run`: `node` has memory now, and with that a kswapd. No lock may be held.
+pub(crate) fn run_kswapd(node: usize) {
+    let hook = KSWAPD_RUN_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `set_kswapd_run_hook` stores there, a `fn(usize)`.
+        let hook: fn(usize) = unsafe { core::mem::transmute(hook) };
+        hook(node);
+    }
 }
 
 /// Run the wake hook for every pending node. Called with no lock held: by a
@@ -3095,113 +2877,6 @@ mod shrinker_tests {
         "memory/reclaim",
         smoke_reclaim_shrinker_scan_token_and_proportional
     );
-}
-
-/// Parallel-kswapd partition/knob/goal fixtures (slice D, #3822).
-mod parallel_kswapd_tests {
-    use super::{
-        clamp_kswapd_threads, kswapd_claim_goal, kswapd_finish_claim, kswapd_goal_drained,
-        kswapd_goal_freed, kswapd_partition_target, kswapd_publish_goal, kswapd_threads_configured,
-        kswapd_threads_effective, parse_kswapd_threads, set_kswapd_threads_per_node,
-        KSWAPD_THREADS_DEFAULT_CAP, KSWAPD_THREADS_MAX,
-    };
-    use narf_kernel_test::{kernel_test_in, TestResult};
-
-    fn smoke_kswapd_knob_parse_clamp_effective() -> TestResult {
-        if parse_kswapd_threads("4") != Some(4)
-            || parse_kswapd_threads("0") != Some(0)
-            || parse_kswapd_threads(" 8 ") != Some(8)
-            || parse_kswapd_threads("").is_some()
-            || parse_kswapd_threads("-1").is_some()
-            || parse_kswapd_threads("4x").is_some()
-        {
-            return TestResult::Fail("knob parse");
-        }
-        if clamp_kswapd_threads(0) != 0
-            || clamp_kswapd_threads(1) != 1
-            || clamp_kswapd_threads(999) != KSWAPD_THREADS_MAX
-        {
-            return TestResult::Fail("knob clamp");
-        }
-        let saved = kswapd_threads_configured();
-        let result = (|| {
-            set_kswapd_threads_per_node(0);
-            if kswapd_threads_effective(1) != 1
-                || kswapd_threads_effective(4) != 4
-                || kswapd_threads_effective(64) != KSWAPD_THREADS_DEFAULT_CAP
-                || kswapd_threads_effective(0) != 1
-            {
-                return TestResult::Fail("automatic effective count");
-            }
-            set_kswapd_threads_per_node(999);
-            if kswapd_threads_configured() != KSWAPD_THREADS_MAX
-                || kswapd_threads_effective(2) != KSWAPD_THREADS_MAX
-            {
-                return TestResult::Fail("explicit clamp readback");
-            }
-            set_kswapd_threads_per_node(3);
-            if kswapd_threads_effective(64) != 3 {
-                return TestResult::Fail("explicit effective count");
-            }
-            TestResult::Pass
-        })();
-        set_kswapd_threads_per_node(saved);
-        result
-    }
-    kernel_test_in!("memory/reclaim", smoke_kswapd_knob_parse_clamp_effective);
-
-    fn smoke_kswapd_goal_claims_exact() -> TestResult {
-        // Partition shares sum exactly for awkward totals.
-        for total in [0usize, 1, 7, 100, 4097] {
-            for workers in 1..=KSWAPD_THREADS_MAX {
-                let sum: usize = (0..workers)
-                    .map(|w| kswapd_partition_target(total, w, workers))
-                    .sum();
-                if sum != total {
-                    return TestResult::Fail("partition shares must sum to total");
-                }
-            }
-        }
-        // Dynamic claims: simulated workers drain a goal exactly,
-        // never overshoot, barrier only after all finishes. The
-        // goal exceeds the initial claims' total want (1548), so
-        // every initial claim is granted in full and the dynamic
-        // loop below really runs; finishing a zero grant would
-        // finish a claim that was never made.
-        let node = crate::frame::MAX_NUMA_NODES - 1;
-        kswapd_publish_goal(node, 2000, 8);
-        let mut granted = 0usize;
-        let mut claims = [0usize; 8];
-        for (i, claim) in claims.iter_mut().enumerate() {
-            *claim = kswapd_claim_goal(node, 64 + i * 37);
-            if *claim != 64 + i * 37 {
-                return TestResult::Fail("initial claim not granted in full");
-            }
-            granted += *claim;
-        }
-        while granted < 2000 {
-            let g = kswapd_claim_goal(node, 128);
-            if g == 0 {
-                return TestResult::Fail("goal stranded before drain");
-            }
-            granted += g;
-            kswapd_finish_claim(node, g);
-        }
-        if granted != 2000 || kswapd_claim_goal(node, 1) != 0 {
-            return TestResult::Fail("claims must grant exactly the goal");
-        }
-        if kswapd_goal_drained(node) {
-            return TestResult::Fail("barrier before finishes");
-        }
-        for claim in claims {
-            kswapd_finish_claim(node, claim);
-        }
-        if !kswapd_goal_drained(node) || kswapd_goal_freed(node) != 2000 {
-            return TestResult::Fail("drained goal accounting");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_kswapd_goal_claims_exact);
 }
 
 /// Per-node kswapd scoping core: a node outside the online mask has no

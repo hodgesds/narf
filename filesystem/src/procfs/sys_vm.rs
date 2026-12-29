@@ -27,8 +27,6 @@
 //!     reflects `reclaim::watermark_min() * 4`.
 //!   - `watermark_scale_factor` — drives the reclaim band gap via
 //!     `narf_memory::reclaim::set_watermark_scale_factor`.
-//!   - `kswapd_threads_per_node` — parallel kswapd workers per NUMA
-//!     node (0 = auto: min(node CPUs, 8), cap 16); live resize.
 //!   - `swappiness`         — drives kswapd's file-vs-anon reclaim balance
 //!     via `narf_memory::reclaim::set_swappiness`; read reflects the live
 //!     `reclaim::swappiness()`.
@@ -226,22 +224,6 @@ pub fn register_all() {
         read: || read_val(narf_memory::reclaim::min_slab_ratio()),
         write: Some(|s| {
             narf_memory::reclaim::set_min_slab_ratio(parse_u64_max(s, 100)?);
-            Ok(())
-        }),
-        perms: 0o644,
-    });
-
-    // kswapd_threads_per_node: 0=auto (min(node CPUs, 8)), explicit
-    // 1..=16 clamped (readback shows the clamped value). WIRED:
-    // live resize — growing spawns workers, shrinking parks excess
-    // helpers after their current claim. NARF extension; Linux has
-    // one kswapd per node and no equivalent knob.
-    register_sysctl(SysctlEntry {
-        path: "vm/kswapd_threads_per_node",
-        read: || read_val(narf_memory::reclaim::kswapd_threads_configured() as u64),
-        write: Some(|s| {
-            let v = narf_memory::reclaim::parse_kswapd_threads(s).ok_or(FsError::InvalidData)?;
-            narf_memory::reclaim::set_kswapd_threads_per_node(v);
             Ok(())
         }),
         perms: 0o644,

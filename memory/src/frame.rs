@@ -2482,6 +2482,7 @@ pub unsafe fn online_memory_range(
         drop(retired_normal);
         crate::reclaim::recompute_watermarks_after_hotplug();
         crate::commit::memory_changed(true);
+        crate::reclaim::run_kswapd(node);
         notify_memory_hotplug();
         return Ok(());
     }
