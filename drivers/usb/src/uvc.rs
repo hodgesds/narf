@@ -1130,8 +1130,8 @@ pub fn find_video_streaming_interface(cfg: &[u8]) -> Option<u8> {
 
 /// The units with controls of the standard in the class-specific descriptors
 /// `vc_cs_blob` of a VideoControl interface, in their order there. The blob is that of
-/// one chain (`uvc::topology`), which has one Processing Unit at most. Of its Camera
-/// Terminals this has the first.
+/// one chain (`uvc::topology`), which has one Processing Unit at most, and a Camera
+/// Terminal for each camera that its selector unit chooses from.
 pub(crate) fn control_units(vc_cs_blob: &[u8]) -> Vec<ControlUnit> {
     let mut units: Vec<ControlUnit> = Vec::new();
     let mut i = 0usize;
@@ -1151,13 +1151,11 @@ pub(crate) fn control_units(vc_cs_blob: &[u8]) -> Vec<ControlUnit> {
             _ => None,
         };
         if let Some((id, terminal, controls)) = unit {
-            if units.iter().all(|other| other.terminal != terminal) {
-                units.push(ControlUnit {
-                    id,
-                    terminal,
-                    controls,
-                });
-            }
+            units.push(ControlUnit {
+                id,
+                terminal,
+                controls,
+            });
         }
         i += len;
     }

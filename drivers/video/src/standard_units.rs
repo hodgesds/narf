@@ -125,8 +125,7 @@ fn color_effects() -> Vec<(u32, Option<String>)> {
 }
 
 /// `uvc_ctrl_init_ctrl`: give the controls of the units that `/dev/video<node>` has
-/// their V4L2 ids, for the camera with the ids `ids`. Each id is that of the first unit
-/// of the chain that has it.
+/// their V4L2 ids, for the camera with the ids `ids`.
 pub async fn map_standard(node: usize, ids: (u16, u16)) {
     let Some(dev) = crate::devfs_bridge::get_device(node) else {
         return;
@@ -145,9 +144,6 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
     for unit in units.units() {
         let fields = FIELDS.iter().filter(|field| field.guid == unit.guid);
         for field in fields.filter(|field| unit.has(field.index + 1)) {
-            if dev.lock().mappings.iter().any(|m| m.id == field.id) {
-                continue;
-            }
             let said = units.query(unit::GET_INFO, unit.id, field.selector, vec![0; 1]);
             let said = said.await.ok().and_then(|info| info.first().copied());
             let known = known_info(ids, unit.id, field.selector);

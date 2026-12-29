@@ -177,3 +177,66 @@ kernel_test_in!(
     "drivers/video/v4l2",
     a_request_goes_by_the_order_of_the_units
 );
+
+/// `uvc_find_control`: an id that controls of several units have is that of the first
+/// unit in the chain, and the control that decides about another is one of its own unit.
+fn the_first_unit_has_the_id() -> TestResult {
+    use ControlId::{AeMode, ExposureTimeAbsolute, Zoom};
+    __reset_for_test();
+    let camera = CameraInfo {
+        units: vec![2, 1, 4],
+        ..Default::default()
+    };
+    let index = register_camera(camera, Vec::new(), None);
+    let Some(dev) = get_device(index) else {
+        return TestResult::Fail("register_camera should give a node");
+    };
+    let units = FakeUnits::of(&dev);
+    let mode = |unit: u8| {
+        let mut mode = integer(unit, AeMode);
+        (mode.ctrl_type, mode.min, mode.max, mode.menu_mask) = (3, 0, 3, 0b11);
+        mode
+    };
+    let controls = vec![
+        mode(4),
+        integer(4, ExposureTimeAbsolute),
+        integer(4, Zoom),
+        mode(1),
+        integer(1, Zoom),
+    ];
+    set_controls(index, controls);
+    // The first camera has manual exposure, 1, and the second automatic, 2.
+    units.hold((1, 2), &[1]);
+    units.hold((4, 2), &[2]);
+    units.hold((1, 0x0B), &[7, 0]);
+    let [mode, time, zoom] = [AeMode, ExposureTimeAbsolute, Zoom].map(ControlId::v4l2_id);
+    let m = Mock::new(true);
+    if ext_ctrls(&dev, &m, 71, 0, &[(mode, 0), (zoom, 0)]) != (0, vec![1, 7], 0) {
+        return TestResult::Fail("the first terminal has the mode and the zoom");
+    }
+    if ext_ctrls(&dev, &m, 72, 0, &[(time, 5)]).0 != eno(13) {
+        return TestResult::Fail("the mode of its own terminal has the exposure time");
+    }
+    units.asked();
+    if ext_ctrls(&dev, &m, 72, 0, &[(zoom, 9)]).0 != 0
+        || units.asked() != [(SET_CUR, 1, 0x0B, vec![9, 0])]
+    {
+        return TestResult::Fail("the zoom should go to the first terminal alone");
+    }
+    // Each id is listed once.
+    let mut id = 0x009a_0001;
+    for want in [mode, time, zoom] {
+        m.put_u32(0, 0x8000_0000 | id);
+        if ioctl(&dev, &m, ioc(DIR_WR, 36, 68)) != 0 || m.get_u32(0) != want {
+            return TestResult::Fail("QUERYCTRL should walk the ids");
+        }
+        id = want;
+    }
+    m.put_u32(0, 0x8000_0000 | id);
+    if ioctl(&dev, &m, ioc(DIR_WR, 36, 68)) != eno(22) {
+        return TestResult::Fail("the zoom is the last one");
+    }
+    unregister_video(index);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", the_first_unit_has_the_id);

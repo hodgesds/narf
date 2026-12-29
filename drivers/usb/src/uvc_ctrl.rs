@@ -244,7 +244,8 @@ async fn power_line_menu<P: UvcControlPipe>(
 
 /// Query the hardware ranges for every control that `units` say they have, and build
 /// the V4L2 control list from them, in the order of the units and of their descriptors
-/// (`uvc_ctrl_init_chain`). A control whose limits the camera
+/// (`uvc_ctrl_init_chain`). Several of them may have one id, which is that of the first
+/// for a program (`uvc_find_control`). A control whose limits the camera
 /// does not tell is listed as [`disabled`], never with an invented range. One whose
 /// range is inverted, or whose menu is empty, is skipped.
 pub async fn query_controls<P: UvcControlPipe>(
@@ -262,10 +263,6 @@ pub async fn query_controls<P: UvcControlPipe>(
             known: Vec::new(),
         };
         for id in unit.standard_controls() {
-            // The first of two UVC controls for one of V4L2 is the one.
-            if out.iter().any(|other| other.id == id.v4l2_id()) {
-                continue;
-            }
             let (selector, _) = id.selector_and_is_ct();
             if answers.selector != selector {
                 answers.known.clear();
@@ -658,6 +655,32 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/uvc", smoke_uvc_fields_of_one_control);
+
+    /// A chain may have several Camera Terminals, whose controls are all there, and a
+    /// unit two controls for one V4L2 id.
+    fn smoke_uvc_every_unit_has_its_controls() -> TestResult {
+        use ControlId::{WhiteBalanceAuto, WhiteBalanceComponentAuto, Zoom};
+        let input = |id: u8| [18, 0x24, 0x02, id, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2, 0];
+        let mut chain = alloc::vec![12, 0x24, 0x05, 2, 7, 0, 0, 3, 0, 0b11_0000, 0, 0];
+        chain.extend([8, 0x24, 0x04, 7, 2, 1, 4, 0]);
+        chain.extend(input(1));
+        chain.extend(input(4));
+        let units = crate::uvc::control_units(&chain);
+        let camera = Camera::new(&[]);
+        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, &units));
+        let places: Vec<Option<Place>> = controls.iter().map(|c| c.place).collect();
+        let expected = [
+            (2, WhiteBalanceAuto),
+            (2, WhiteBalanceComponentAuto),
+            (1, Zoom),
+            (4, Zoom),
+        ];
+        if places != expected.map(|(unit, id)| Some(Place::standard(unit, id))) {
+            return TestResult::Fail("each unit should have the controls that it describes");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uvc", smoke_uvc_every_unit_has_its_controls);
 
     /// The power line menu has what the camera takes, and the camera keeps
     /// its setting.

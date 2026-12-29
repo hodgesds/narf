@@ -1303,7 +1303,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   and selector (`v4l2_ioctl::Place`), and carries requests to any unit
   (`v4l2_ioctl::ExtensionUnits::query`). What a program reads and sets is up to
   `drivers/video/src/unit_controls.rs`, for the standard's controls and for mapped ones
-  alike. A request sends each UVC control once, in the order of the units in the chain
+  alike. A chain with several Camera Terminals has the controls of all
+  (`uvc::control_units`); an id that several units have is that of the first in the
+  chain, and which control decides about another is a matter of one unit
+  (`uvc_find_control`). A request sends each UVC control once, in the order of the units in the chain
   and of the controls in each (`__uvc_ctrl_commit`), and stops at the first that the
   camera refuses. Files hear of the controls of a unit that took all that was for it.
 - A camera's nodes have its name, the product and the function
@@ -1345,8 +1348,7 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   (`drivers/video/src/v4l2_names.rs`).
 - The controls of Logitech's motors and of ChromeOS's unit that `uvc_ctrl_mappings`
   lists have their V4L2 ids from the start (`drivers/video/src/standard_units.rs`,
-  `v4l2_ioctl::map_standard`). An id that controls of several units have is that of the
-  first unit of the chain. For some cameras the table of `uvc_ctrl_fixup_flags`
+  `v4l2_ioctl::map_standard`). For some cameras the table of `uvc_ctrl_fixup_flags`
   stands in for GET_INFO (`quirks::known_info`).
 - A camera's second node (`drivers/video/src/meta_node.rs`, `uvc_metadata.c`)
   is of `V4L2_BUF_TYPE_META_CAPTURE` with a queue of its own. The capture
