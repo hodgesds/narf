@@ -49,7 +49,7 @@ use crate::attach::{self, HUBS};
 use crate::bos::Bos;
 use crate::usbdev::{self, Owner, Placement, UsbDev};
 use crate::xhci::lpm::{device_initiated, Latency, LowState, LpmHost, Traffic, DISABLED};
-use crate::xhci::{PortSpeed, Xhci, XhciError};
+use crate::xhci::{ControlLimit, PortSpeed, Xhci, XhciError};
 use crate::{control, hub, usb_intf, usb_port, usb_power};
 
 /// `USB_REQ_SET_SEL`.
@@ -336,6 +336,7 @@ trait Links: Sync {
         to: (u8, u64),
         setup: Setup,
         data: &[u8],
+        limit: ControlLimit,
     ) -> impl Future<Output = Result<usize, XhciError>> + Send;
 
     /// False if the controller has no such USB 3 port.
@@ -354,11 +355,12 @@ impl Links for Xhci {
         (slot, generation): (u8, u64),
         (kind, code, value, index): Setup,
         data: &[u8],
+        limit: ControlLimit,
     ) -> Result<usize, XhciError> {
         let patience = Deadline::after_ms(PATIENCE_MS);
         loop {
             let result = self
-                .control_out_as_is(slot, generation, kind, code, value, index, data)
+                .control_out_as_is(slot, generation, kind, code, value, index, data, limit)
                 .await;
             let Err(error) = result else {
                 return result;
@@ -416,7 +418,8 @@ async fn set_timeout(
                 feature,
                 index,
             );
-            links.request((slot, hub.generation), setup, &[]).await?;
+            let to = (slot, hub.generation);
+            links.request(to, setup, &[], ControlLimit::Stages).await?;
         }
     }
     let mut now = lpm.state.lock();
@@ -439,7 +442,12 @@ async fn let_device_begin(links: &impl Links, dev: &UsbDev, state: LowState, on:
         hub::REQ_CLEAR_FEATURE
     };
     links
-        .request((dev.slot, dev.generation), (0x00, code, feature, 0), &[])
+        .request(
+            (dev.slot, dev.generation),
+            (0x00, code, feature, 0),
+            &[],
+            ControlLimit::Stages,
+        )
         .await
         .is_ok()
 }
@@ -562,7 +570,10 @@ async fn send_latencies(links: &impl Links, to: (u8, u64), lpm: &Usb3Lpm) {
     let Some(values) = lpm.exit_latencies() else {
         return;
     };
-    let sent = links.request(to, (0x00, REQ_SET_SEL, 0, 0), &values).await;
+    let setup = (0x00, REQ_SET_SEL, 0, 0);
+    let sent = links
+        .request(to, setup, &values, ControlLimit::Stages)
+        .await;
     if sent.is_ok_and(|length| length > 0) {
         lpm.state.lock().knows_latencies = true;
     }
@@ -675,9 +686,13 @@ impl Change {
         Some(Self { dev, what, setup })
     }
 
-    /// Send the request.
-    pub(crate) async fn request(self, xhci: &Xhci) -> Result<usize, XhciError> {
-        request_change(xhci, &self.dev, self.what, self.setup).await
+    /// Send the request, which takes no longer than `limit` lets it.
+    pub(crate) async fn request(
+        self,
+        xhci: &Xhci,
+        limit: ControlLimit,
+    ) -> Result<usize, XhciError> {
+        request_change(xhci, &self.dev, self.what, self.setup, limit).await
     }
 }
 
@@ -688,16 +703,17 @@ async fn request_change(
     dev: &UsbDev,
     what: What,
     setup: Setup,
+    limit: ControlLimit,
 ) -> Result<usize, XhciError> {
     let to = (dev.slot, dev.generation);
     let Some(lpm) = &dev.usb3_lpm else {
-        return links.request(to, setup, &[]).await;
+        return links.request(to, setup, &[], limit).await;
     };
     let turn = Turn::take(dev).await;
     if turn.is_some() {
         disable(links, dev, lpm).await?;
     }
-    let result = links.request(to, setup, &[]).await;
+    let result = links.request(to, setup, &[], limit).await;
     if result.is_ok() {
         let current = dev.config_value();
         let mut now = lpm.state.lock();

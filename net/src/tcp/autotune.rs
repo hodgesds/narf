@@ -31,8 +31,6 @@ use narf_lib::sysctl::tcp::Tunables;
 
 /// `TCP_INIT_CWND`.
 const TCP_INIT_CWND: u32 = 10;
-/// `net.ipv4.tcp_rcvbuf_low_rtt` default (`USEC_PER_MSEC`).
-const RCVBUF_LOW_RTT_US: u32 = 1000;
 
 fn seq_before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
@@ -162,9 +160,10 @@ impl RcvSpace {
             if !self.locked && ctl.moderate_rcvbuf.is_on() {
                 // DRS is always one RTT late.
                 let rcvwin = u64::from(newval) << 1;
-                let grow = if rtt_us < RCVBUF_LOW_RTT_US {
+                let low_rtt_us = ctl.rcvbuf_low_rtt.unsigned();
+                let grow = if rtt_us < low_rtt_us {
                     // Small RTT: grow gently, avoiding buffer inflation.
-                    rcvwin * u64::from(rtt_us) / u64::from(RCVBUF_LOW_RTT_US)
+                    rcvwin * u64::from(rtt_us) / u64::from(low_rtt_us)
                 } else {
                     // Slow start: allow the sender to double its rate.
                     (rcvwin << 1) * u64::from(newval - oldval) / u64::from(oldval)
@@ -306,6 +305,26 @@ mod tests {
         "net/tcp/autotune",
         rcv_space_respects_round_boundary_backlog_and_lock
     );
+
+    /// `net.ipv4.tcp_rcvbuf_low_rtt`: with a round trip of 500 microseconds the window gets
+    /// half of twice what was read on top, and with a lower bound what slow start needs.
+    fn rcv_space_grows_gently_on_a_short_way() -> TestResult {
+        let grown = |low_rtt_us: i64| {
+            let mut s = RcvSpace::default();
+            s.rtt_update(500, false, true);
+            let mut now = 1_000_000u64;
+            let _ = round(&mut s, &mut now, 10 * MSS, LIMIT);
+            INITIAL.rcvbuf_low_rtt.set(low_rtt_us);
+            let grown = round(&mut s, &mut now, 20 * MSS, 1);
+            INITIAL.rcvbuf_low_rtt.set(1000);
+            grown
+        };
+        kt_assert_eq!(grown(1000), Some(60 * MSS));
+        kt_assert_eq!(grown(500), Some(120 * MSS));
+        kt_assert_eq!(grown(0), Some(120 * MSS));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/autotune", rcv_space_grows_gently_on_a_short_way);
 
     fn rcv_rtt_samples_follow_linux_rules() -> TestResult {
         let mut s = RcvSpace::default();

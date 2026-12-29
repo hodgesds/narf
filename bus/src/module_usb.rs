@@ -190,13 +190,55 @@ pub fn __reset_host_for_test() {
 
 /// Largest single transfer or control data stage. One xHCI endpoint page.
 pub const MAX_TRANSFER: usize = 4096;
+/// Largest isochronous IN transfer: what an endpoint sends in one service interval. A
+/// SuperSpeed one has up to 48 KiB, three bursts of 16 packets of 1024 bytes; one of
+/// SuperSpeedPlus says itself how much it has, for which an Endpoint Context has 24 bits
+/// (Max ESIT Payload, xHCI 1.2 §6.2.3.8). A request is held to what its endpoint was
+/// configured with, so a module gets no more memory than the descriptors call for.
+pub const MAX_INTERVAL: usize = 0xff_ffff;
 /// Largest configuration descriptor copied to a module.
 pub const MAX_CONFIG_DESCRIPTOR: usize = 4096;
 /// Most endpoints one `configure` request may name (DCI 2..=31).
 pub const MAX_CONFIGURE_ENDPOINTS: usize = 30;
-/// Largest frame a module video node accepts in one delivery: a 4K YUYV
-/// frame (3840 x 2160 x 2) with room to spare.
-pub const MAX_VIDEO_FRAME: usize = 32 << 20;
+/// Largest frame a module video node accepts in one delivery: what a
+/// camera's frame has at most (`narf_drivers_video::uvc::MAX_FRAME_BYTES`).
+pub const MAX_VIDEO_FRAME: usize = i32::MAX as usize;
+
+/// What a module says of a frame that it delivers.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoFrameInfo {
+    /// How many frames the camera began before this one.
+    pub sequence: u32,
+    /// When it was captured, by the monotonic clock in nanoseconds.
+    pub timestamp: u64,
+    /// Something of it is missing or wrong.
+    pub damaged: bool,
+    /// The stream has ended, and this is no frame.
+    pub ended: bool,
+}
+
+/// `(owner, token, node, info, data)`. See [`video_frame`].
+pub type VideoFrameHook =
+    fn(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32;
+
+/// The payload header that comes before some of a camera's data: `(owner, token,
+/// node, when, usb_frame, header)`. See [`video_header`].
+pub type VideoHeaderHook =
+    fn(owner: u64, token: u64, node: u32, when: u64, usb_frame: u16, header: &[u8]) -> i32;
+
+/// One line for the log about the camera behind a node: `(owner, token, node, named,
+/// line)`. See [`video_log`].
+pub type VideoLogHook = fn(owner: u64, token: u64, node: u32, named: bool, line: &str) -> i32;
+
+/// The longest line of [`video_log`].
+pub const MAX_VIDEO_LOG: usize = 512;
+
+/// What the stream of a node has come to: `(owner, token, node, words)`. See
+/// [`video_stats`].
+pub type VideoStatsHook = fn(owner: u64, token: u64, node: u32, words: &[u32; VIDEO_STATS]) -> i32;
+
+/// How many numbers [`video_stats`] has.
+pub const VIDEO_STATS: usize = 15;
 
 /// Optional task-context completion notification. The callback is module
 /// text and only ever runs through [`call_module_usb_callback`].
@@ -207,9 +249,16 @@ pub struct Completion {
     pub cookie: u64,
 }
 
-/// `(owner, token, setup, data, done)` → request id. See [`control`].
-pub type ControlHook =
-    fn(owner: u64, token: u64, setup: [u8; 8], data: &[u8], done: Completion) -> Result<u64, i32>;
+/// `(owner, token, setup, data, timeout_ms, done)` → request id. See [`control`], which
+/// has no `timeout_ms`, and [`control_msg`].
+pub type ControlHook = fn(
+    owner: u64,
+    token: u64,
+    setup: [u8; 8],
+    data: &[u8],
+    timeout_ms: Option<u32>,
+    done: Completion,
+) -> Result<u64, i32>;
 
 /// `(owner, token, node, seq, out)`. See [`video_ctrl_data`].
 pub type VideoCtrlDataHook =
@@ -261,8 +310,14 @@ pub struct Datapath {
     pub video_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 4], i32>,
     /// Answer request `seq` on the node.
     pub video_done: fn(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32,
-    /// Deliver one whole frame to the node.
-    pub video_frame: fn(owner: u64, token: u64, node: u32, data: &[u8]) -> i32,
+    /// Deliver one frame to the node.
+    pub video_frame: VideoFrameHook,
+    /// Deliver one payload header to the node.
+    pub video_header: VideoHeaderHook,
+    pub video_log: VideoLogHook,
+    pub video_stats: VideoStatsHook,
+    /// The number of the current USB frame; see [`frame_number`].
+    pub frame_number: fn(owner: u64, token: u64) -> i32,
     /// `[seq, bRequest, selector, unit, length, data]` of the control
     /// request waiting on the node.
     pub video_ctrl_request: fn(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32>,
@@ -339,7 +394,24 @@ pub fn control(
     if data.len() > MAX_TRANSFER {
         return Err(-22);
     }
-    (datapath()?.control)(owner, token, setup, data, done)
+    (datapath()?.control)(owner, token, setup, data, None, done)
+}
+
+/// [`control`] with a limit of its own (`usb_control_msg` of Linux): the request ends with
+/// `-ETIMEDOUT` if it takes longer than `timeout_ms`, the wait for the requests before it
+/// included. 0 is no limit.
+pub fn control_msg(
+    owner: u64,
+    token: u64,
+    setup: [u8; 8],
+    data: &[u8],
+    timeout_ms: u32,
+    done: Completion,
+) -> Result<u64, i32> {
+    if data.len() > MAX_TRANSFER {
+        return Err(-22);
+    }
+    (datapath()?.control)(owner, token, setup, data, Some(timeout_ms), done)
 }
 
 /// Submit one bulk or interrupt transfer on a configured endpoint. For IN
@@ -353,7 +425,12 @@ pub fn transfer(
     len: usize,
     done: Completion,
 ) -> Result<u64, i32> {
-    if endpoint & 0x0f == 0 || len == 0 || len > MAX_TRANSFER {
+    let most = if endpoint & 0x80 != 0 {
+        MAX_INTERVAL
+    } else {
+        MAX_TRANSFER
+    };
+    if endpoint & 0x0f == 0 || len == 0 || len > most {
         return Err(-22);
     }
     (datapath()?.transfer)(owner, token, endpoint, data, len, done)
@@ -456,17 +533,18 @@ pub fn video_done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i
     }
 }
 
-/// Largest payload a video-node control request carries: the PROBE and COMMIT
-/// controls of UVC 1.5.
-pub const MAX_VIDEO_CTRL: usize = 48;
+/// Largest payload a video-node control request carries: as much as a control
+/// transfer has. A control of an Extension Unit is as long as the camera says.
+pub const MAX_VIDEO_CTRL: usize = MAX_TRANSFER;
 
 /// The class request waiting on a module video node, as
 /// `[seq, bRequest, selector, unit, length, data]`: SET_CUR (0x01) with
 /// `length` bytes, or a GET_* (0x81..=0x87) reading `length` bytes. `data` is
 /// the first four bytes of a SET_CUR, little-endian; [`video_ctrl_data`]
 /// copies all of them. The module sends the request to its VideoControl
-/// interface, or to its VideoStreaming interface if `unit` is 0
-/// (`wValue = selector << 8`, `wIndex = unit << 8 | interface`), and answers
+/// interface, for that interface itself if `unit` is 0x100, or to its
+/// VideoStreaming interface if `unit` is 0 (`wValue = selector << 8`, `wIndex =
+/// (unit & 0xff) << 8 | interface`), and answers
 /// with [`video_ctrl_done`]. `-EAGAIN` when none is waiting.
 pub fn video_ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6], i32> {
     (datapath()?.video_ctrl_request)(owner, token, node)
@@ -504,14 +582,69 @@ pub fn video_ctrl_done(
     }
 }
 
-/// Deliver one whole reassembled frame (at most [`MAX_VIDEO_FRAME`] bytes)
-/// to the node's readers; it is copied before this returns.
-pub fn video_frame(owner: u64, token: u64, node: u32, data: &[u8]) -> i32 {
-    if data.is_empty() || data.len() > MAX_VIDEO_FRAME {
+/// Deliver one reassembled frame (at most [`MAX_VIDEO_FRAME`] bytes) to the
+/// node's readers, who get what `info` says of it; it is copied before this
+/// returns. A stream that ended has no data.
+pub fn video_frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32 {
+    if data.is_empty() != info.ended || data.len() > MAX_VIDEO_FRAME {
         return -22;
     }
     match datapath() {
-        Ok(d) => (d.video_frame)(owner, token, node, data),
+        Ok(d) => (d.video_frame)(owner, token, node, info, data),
+        Err(e) => e,
+    }
+}
+
+/// Deliver one payload header of a camera (`bHeaderLength` bytes, more than 2) to
+/// the metadata node beside `node`, before the frame that it belongs to. It came
+/// at `when`, by the clock that the frames have, in the USB frame `usb_frame`.
+pub fn video_header(
+    owner: u64,
+    token: u64,
+    node: u32,
+    when: u64,
+    usb_frame: u16,
+    header: &[u8],
+) -> i32 {
+    if !(3..=255).contains(&header.len()) || usize::from(header[0]) != header.len() {
+        return -22;
+    }
+    match datapath() {
+        Ok(d) => (d.video_header)(owner, token, node, when, usb_frame, header),
+        Err(e) => e,
+    }
+}
+
+/// Tell the log `line`, of up to [`MAX_VIDEO_LOG`] bytes, about the camera behind `node` at
+/// `KERN_DEBUG`, behind the camera's name if it is `named`. The module asks its own
+/// parameter whether to.
+pub fn video_log(owner: u64, token: u64, node: u32, named: bool, line: &str) -> i32 {
+    if !(1..=MAX_VIDEO_LOG).contains(&line.len()) {
+        return -22;
+    }
+    match datapath() {
+        Ok(d) => (d.video_log)(owner, token, node, named, line),
+        Err(e) => e,
+    }
+}
+
+/// Tell what the stream of `node` has come to since it started, for its file `stats` in
+/// debugfs: the frames, packets, empty ones, those with an error and with a broken header;
+/// the frames with an early, an initial and a constant PTS; those with enough SCRs and
+/// with differing ones; how many USB frames went by, the last, the least and the greatest
+/// of them; and 1 once there was a packet.
+pub fn video_stats(owner: u64, token: u64, node: u32, words: &[u32; VIDEO_STATS]) -> i32 {
+    match datapath() {
+        Ok(d) => (d.video_stats)(owner, token, node, words),
+        Err(e) => e,
+    }
+}
+
+/// The number of the USB frame that the device's controller is in (0..=2047).
+/// `-EOPNOTSUPP` if the controller does not tell.
+pub fn frame_number(owner: u64, token: u64) -> i32 {
+    match datapath() {
+        Ok(d) => (d.frame_number)(owner, token),
         Err(e) => e,
     }
 }

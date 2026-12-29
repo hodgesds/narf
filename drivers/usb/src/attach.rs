@@ -1977,6 +1977,7 @@ async fn class_cascade(
     if let Some(cfg_blob) = fetch_full_config(xhci_dev, slot_id)
         .await
         .map(authorized_view)
+        .map(|cfg| narf_drivers_video::uvc::vendor::as_video(dev_vid, dev_pid, cfg))
     {
         // Wacom tablet (issue #4139): VID/PID table match wins over
         // the generic HID shapes below — a tablet in pen mode does

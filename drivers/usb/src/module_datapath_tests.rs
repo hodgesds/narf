@@ -93,7 +93,9 @@ fn smoke_module_datapath_rejects_unknown_context() -> TestResult {
     // Argument validation in the bus layer runs before any context lookup.
     if module_usb::transfer(OWNER, token, 0x00, &[], 8, NONE) != Err(EINVAL)
         || module_usb::transfer(OWNER, token, 0x81, &[], 0, NONE) != Err(EINVAL)
-        || module_usb::transfer(OWNER, token, 0x81, &[], module_usb::MAX_TRANSFER + 1, NONE)
+        || module_usb::transfer(OWNER, token, 0x81, &[], module_usb::MAX_INTERVAL + 1, NONE)
+            != Err(EINVAL)
+        || module_usb::transfer(OWNER, token, 0x02, &[], module_usb::MAX_TRANSFER + 1, NONE)
             != Err(EINVAL)
         || module_usb::configure(OWNER, token, &[], NONE) != Err(EINVAL)
     {
@@ -486,6 +488,13 @@ kernel_test_in!(
     smoke_module_datapath_control_request_lifecycle
 );
 
+/// Camera Terminal 1 without controls, and Output Terminal 3, which streams what
+/// comes from it.
+const UVC_MODULE_ENDS: [u8; 27] = [
+    18, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, // the camera
+    9, 0x24, 0x03, 3, 0x01, 0x01, 0, 1, 0, // the output
+];
+
 /// A UVC camera as a module sees it: VC interface 0; VS interface 1 with
 /// one YUY2 640x480 format, a zero-bandwidth alt 0, alt 1 isochronous IN
 /// 0x81 at 512 bytes and alt 2 at 2 x 1024 bytes (high-bandwidth, mult
@@ -496,8 +505,9 @@ fn uvc_module_config() -> alloc::vec::Vec<u8> {
     cfg.extend_from_slice(&[9, 2, 0, 0, 3, 1, 0, 0x80, 50]);
     cfg.extend_from_slice(&[9, 4, 0, 0, 0, 0x0E, 0x01, 0x00, 0]);
     cfg.extend_from_slice(&[13, 0x24, 0x01, 0x00, 0x01, 13, 0, 0x40, 0x9C, 0x47, 0, 1, 1]);
+    cfg.extend_from_slice(&UVC_MODULE_ENDS);
     cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
-    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 71, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 71, 0, 0x81, 0, 3, 0, 0, 0, 1, 0]);
     cfg.extend_from_slice(&[27, 0x24, 0x04, 1, 1]);
     cfg.extend_from_slice(&crate::uvc::GUID_FORMAT_YUY2);
     cfg.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
@@ -567,6 +577,39 @@ kernel_test_in!(
     smoke_module_datapath_endpoints_for_alt
 );
 
+/// A stream whose interface has one setting is ended with a cleared halt, for which
+/// the host controller starts the endpoint anew.
+fn smoke_module_uvc_stream_of_one_setting() -> TestResult {
+    use super::cleared_endpoint;
+    use narf_drivers_video::uvc::negotiate::one_setting;
+    let mut config = uvc_module_config();
+    if one_setting(&config, 1) || one_setting(&config, 2) || one_setting(&config, 7) {
+        return TestResult::Fail("interfaces with several settings or none taken for one");
+    }
+    config.extend_from_slice(&[9, 4, 3, 0, 1, 0x0E, 0x02, 0x00, 0]);
+    config.extend_from_slice(&[7, 5, 0x83, 0x02, 0x00, 0x02, 0]);
+    if !one_setting(&config, 0) || !one_setting(&config, 3) {
+        return TestResult::Fail("an interface with one setting not told");
+    }
+    if cleared_endpoint(&[0x02, 1, 0, 0, 0x83, 0, 0, 0]) != Some(0x83) {
+        return TestResult::Fail("CLEAR_FEATURE of ENDPOINT_HALT not told");
+    }
+    // SET_FEATURE, another feature, another recipient.
+    let others = [
+        [0x02, 3, 0, 0, 0x83, 0, 0, 0],
+        [0x02, 1, 1, 0, 0x83, 0, 0, 0],
+        [0x00, 1, 0, 0, 0x83, 0, 0, 0],
+    ];
+    if others.iter().any(|setup| cleared_endpoint(setup).is_some()) {
+        return TestResult::Fail("another request taken for a cleared halt");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_uvc_stream_of_one_setting
+);
+
 /// A module-backed `/dev/video<N>`: the kernel builds its format table from
 /// the probed descriptors, one node per context, the event callback is
 /// required, frames reach the node, STREAMON fails when the module cannot be
@@ -623,15 +666,71 @@ fn smoke_module_datapath_video_node() -> TestResult {
             return TestResult::Fail("a request was pending before any STREAMON");
         }
         narf_drivers_video::v4l2_ioctl::__stream_for_test(&mut dev.lock());
-        if module_usb::video_frame(OWNER, token, node, b"FRAME") != 0
-            || module_usb::video_frame(OTHER, token, node, b"FRAME") != ENODEV
-            || module_usb::video_frame(OWNER, token, node, &[]) != EINVAL
+        let info = module_usb::VideoFrameInfo {
+            sequence: 7,
+            timestamp: 1234,
+            damaged: true,
+            ended: false,
+        };
+        if module_usb::video_frame(OWNER, token, node, info, b"FRAME") != 0
+            || module_usb::video_frame(OTHER, token, node, info, b"FRAME") != ENODEV
+            || module_usb::video_frame(OWNER, token, node, info, &[]) != EINVAL
         {
             return TestResult::Fail("frame delivery ownership or bounds not enforced");
+        }
+        let header = |owner: u64, header: &[u8]| {
+            module_usb::video_header(owner, token, node, 1234, 5, header)
+        };
+        if header(OWNER, &[3, 0x80, 0]) != 0
+            || header(OTHER, &[3, 0x80, 0]) != ENODEV
+            || header(OWNER, &[4, 0x80, 0]) != EINVAL
+            || header(OWNER, &[2, 0x80]) != EINVAL
+        {
+            return TestResult::Fail("header delivery ownership or bounds not enforced");
+        }
+        let log = |owner: u64, named: bool, line: &str| {
+            module_usb::video_log(owner, token, node, named, line)
+        };
+        let long = alloc::vec![b'x'; module_usb::MAX_VIDEO_LOG + 1];
+        let long = core::str::from_utf8(&long).unwrap_or("");
+        if log(OWNER, true, "a line of a module's camera") != 0
+            || log(OTHER, true, "a line of another module") != ENODEV
+            || log(OWNER, false, "") != EINVAL
+            || log(OWNER, false, long) != EINVAL
+        {
+            return TestResult::Fail("a line for the log has an owner and a length");
+        }
+        let line = alloc::format!("uvcvideo: {}: a line of a module's camera", dev.lock().name);
+        let log = narf_console::klog::snapshot();
+        if !log.windows(line.len()).any(|part| part == line.as_bytes()) {
+            return TestResult::Fail("the log does not have a line of the module");
+        }
+        let stats =
+            |owner: u64| module_usb::video_stats(owner, token, node, &[1; module_usb::VIDEO_STATS]);
+        if stats(OWNER) != 0 || stats(OTHER) != ENODEV {
+            return TestResult::Fail("what a stream has come to is for its owner to tell");
+        }
+        let told = {
+            let g = dev.lock();
+            let buffer = g.buffers.first();
+            buffer.map(|b| (b.sequence, b.timestamp_ns, g.sequence))
+        };
+        if told != Some((7, 1234, 8)) {
+            return TestResult::Fail("a frame must keep the number and the time it has");
         }
         let taken = narf_drivers_video::v4l2_ioctl::__take_frame_for_test(&mut dev.lock());
         if taken != Some(b"FRAME".to_vec()) {
             return TestResult::Fail("delivered frame did not reach the node");
+        }
+        let ended = module_usb::VideoFrameInfo {
+            ended: true,
+            ..Default::default()
+        };
+        if module_usb::video_frame(OWNER, token, node, ended, b"FRAME") != EINVAL
+            || module_usb::video_frame(OWNER, token, node, ended, &[]) != 0
+            || !dev.lock().queue_error
+        {
+            return TestResult::Fail("the end of a stream must fail the queue");
         }
         // OWNER is no loaded module, so the call gate refuses to enter it and
         // the COMMIT never gets to the camera: STREAMON must fail, not succeed
@@ -658,6 +757,66 @@ kernel_test_in!(
     smoke_module_datapath_video_node
 );
 
+/// A device with several cameras: the module registers a node for each stream, and
+/// each belongs to the camera that its interface is one of.
+fn smoke_module_datapath_video_nodes_of_two_cameras() -> TestResult {
+    extern "C" fn event(_: u64) -> i32 {
+        0
+    }
+    crate::class_registry::install_module_host();
+    let Some(device) = first_device() else {
+        return TestResult::Skip("no addressed USB device in this VM");
+    };
+    let token = module_usb_token(0xED, 0xEC);
+    let first = uvc_module_config();
+    let of = |bytes: [u8; 4]| first.windows(4).position(|place| place == bytes);
+    let (Some(stream), Some(end)) = (of([9, 4, 1, 0]), of([9, 4, 1, 1])) else {
+        return TestResult::Fail("the camera should have a stream");
+    };
+    // The second one: interface 3 says that it streams from interface 4.
+    let mut cfg = first.clone();
+    cfg.extend([9, 4, 3, 0, 0, 0x0E, 0x01, 0x00, 0]);
+    cfg.extend([13, 0x24, 1, 0, 1, 13, 0, 0, 0, 0, 0, 1, 4]);
+    cfg.extend(UVC_MODULE_ENDS);
+    let second = cfg.len();
+    cfg.extend_from_slice(&first[stream..end]);
+    cfg[second + 2] = 4;
+    let total = (cfg.len() as u16).to_le_bytes();
+    cfg[2..4].copy_from_slice(&total);
+    if !super::__open_for_test(OWNER, token, Arc::new(device), &cfg) {
+        return TestResult::Fail("could not mint a test context");
+    }
+    let live = Completion {
+        callback: Some(event),
+        cookie: 7,
+    };
+    let nodes = [1, 4].map(|iface| module_usb::video_register(OWNER, token, iface, live));
+    let again = module_usb::video_register(OWNER, token, 4, live);
+    let of_camera = |camera: u8| crate::module_video::nodes_of(OWNER, token, camera);
+    let found = [0, 3].map(of_camera);
+    super::__retire_for_test(token);
+    let left = [0, 3].map(of_camera);
+    let [Ok(one), Ok(other)] = nodes else {
+        return TestResult::Fail("each stream should get a node");
+    };
+    if again != Err(EBUSY) {
+        return TestResult::Fail("a stream has one node");
+    }
+    let (one, other) = (one as usize, other as usize);
+    if one == other || found != [Some(alloc::vec![one]), Some(alloc::vec![other])] {
+        return TestResult::Fail("a node should belong to its own camera");
+    }
+    let there = |node: usize| narf_drivers_video::devfs_bridge::get_device(node).is_some();
+    if left != [None, None] || there(one) || there(other) {
+        return TestResult::Fail("all nodes should go with the device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_datapath_video_nodes_of_two_cameras
+);
+
 /// The module video node's control relay, with the test playing the module:
 /// the kernel builds the node's controls (menus and booleans included) from
 /// the camera's answers carried through `narf_usb_video_ctrl_request` /
@@ -665,13 +824,19 @@ kernel_test_in!(
 /// refused transfer fails the ioctl, and the stream starts once the camera
 /// is committed to it.
 fn smoke_module_video_control_relay_and_start() -> TestResult {
+    use crate::ioctl_fixture::{fixture_eno, fixture_ioc, FixtureCtx, FixtureEvents, FIXTURE_ARG};
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
+    use narf_lib::sync::IrqSafeSpinLock;
     const POWER_LINE: u32 = 0x0098_0918;
     const AE_MODE: u32 = 0x009a_0901;
     const BRIGHTNESS: u32 = 0x0098_0900;
     /// The modelled camera: `(unit, selector) -> (len, min, max, res, def, cur)`.
     fn answer(unit: u32, selector: u32, request: u32, cur: &[i32; 3]) -> Option<(usize, i32)> {
+        // Why the last request was refused: out of range.
+        if (unit, selector, request) == (0x100, 0x02, 0x81) {
+            return Some((1, 4));
+        }
         let (slot, len, min, max, res, def) = match (unit, selector) {
             (2, 0x02) => (0, 2, -10, 10, 1, 0), // brightness
             (2, 0x05) => (1, 1, 0, 2, 1, 1),    // power line, UVC 1.1 items
@@ -755,54 +920,116 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         let mut cur = [3, 2, 2];
         // PU unit 2: brightness (D0) + power line (D10); CT unit 1: AE
         // mode (D1).
+        let units = [(2, false, 0x401), (1, true, 0x02)].map(|(id, terminal, controls)| {
+            crate::uvc_ctrl::ControlUnit {
+                id,
+                terminal,
+                controls,
+            }
+        });
         if drive(
             node,
             &mut cur,
-            crate::module_video::__install_controls_for_test(node, 2, 0x401, 1, 0x02),
+            crate::module_video::__install_controls_for_test(node, &units),
         )
         .is_none()
         {
             return TestResult::Fail("the control query never finished");
         }
-        let listed: Vec<(u32, u32, i32, i32, i32, u64)> = dev
+        let listed: Vec<(u32, u32)> = dev
             .lock()
             .controls
             .iter()
-            .map(|c| (c.id, c.ctrl_type, c.min, c.max, c.value, c.menu_mask))
+            .map(|c| (c.id, c.ctrl_type))
             .collect();
-        let expect: Vec<(u32, u32, i32, i32, i32, u64)> = alloc::vec![
-            (BRIGHTNESS, 1, -10, 10, 3, 0),
-            (POWER_LINE, 3, 0, 3, 2, 0b111),
-            // Auto (bit D1) is item 0, manual (D0) item 1.
-            (AE_MODE, 3, 0, 3, 0, 0b11),
-        ];
-        if listed != expect {
+        if listed != [(BRIGHTNESS, 1), (POWER_LINE, 3), (AE_MODE, 3)] {
             return TestResult::Fail("relayed answers must build the node's typed controls");
         }
-        let ops = dev.lock().control_ops;
-        let Some(ops) = ops else {
-            return TestResult::Fail("module node has no control hooks");
+        // The request `nr` (27 G_CTRL, 28 S_CTRL, 36 QUERYCTRL, 37 QUERYMENU) for control
+        // `id`.
+        let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
+            narf_drivers_video::v4l2_ioctl::FdEvents::new(),
+        ));
+        let ctx = FixtureCtx::new();
+        let mut ask = |nr: u32, id: u32, value: i32| {
+            ctx.put_u32(0, id);
+            ctx.put_i32(4, value);
+            let size = match nr {
+                36 => 68,
+                37 => 44,
+                _ => 8,
+            };
+            let cmd = fixture_ioc(3, nr, size);
+            let ioctl = narf_drivers_video::v4l2_ioctl::dispatch(
+                dev.clone(),
+                cmd,
+                FIXTURE_ARG,
+                &ctx,
+                events.clone(),
+            );
+            let (ret, sets) = drive(node, &mut cur, ioctl)?;
+            Some((ret.ok()?, ctx.get_i32(4), sets))
         };
+        // The relay asks for the limits when a program does.
+        for (id, limits) in [
+            (BRIGHTNESS, [-10, 10]),
+            (POWER_LINE, [0, 2]),
+            (AE_MODE, [0, 3]),
+        ] {
+            if ask(36, id, 0).map(|(ret, ..)| ret) != Some(0)
+                || [40, 44].map(|at| ctx.get_i32(at)) != limits
+            {
+                return TestResult::Fail("relayed answers must give the controls their limits");
+            }
+        }
+        // Auto (bit D1) is item 0, manual (D0) item 1.
+        let items = [0, 1, 2].map(|item| ask(37, AE_MODE, item).map(|(ret, ..)| ret));
+        if items != [Some(0), Some(0), Some(fixture_eno(22))] {
+            return TestResult::Fail("the menu must have the modes that the camera tells");
+        }
         // Manual exposure goes to the module as the camera's bit D0.
-        let Some((set, sets)) = drive(node, &mut cur, (ops.set)(node as usize, AE_MODE, 1)) else {
-            return TestResult::Fail("S_CTRL never finished");
-        };
-        if set != Ok(1) || sets != alloc::vec![(1, 0x02, 1)] {
+        if ask(28, AE_MODE, 1) != Some((0, 1, alloc::vec![(1, 0x02, 1)])) {
             return TestResult::Fail("S_CTRL must reach the module as the camera's mode bit");
         }
-        let get = drive(node, &mut cur, (ops.get)(node as usize, AE_MODE)).map(|(v, _)| v);
-        if get != Some(Ok(1)) {
+        if ask(27, AE_MODE, 0) != Some((0, 1, Vec::new())) {
             return TestResult::Fail("G_CTRL must map the relayed mode bit back to the menu item");
         }
-        let get = drive(node, &mut cur, (ops.get)(node as usize, BRIGHTNESS)).map(|(v, _)| v);
-        if get != Some(Ok(3)) {
+        if ask(27, BRIGHTNESS, 0) != Some((0, 3, Vec::new())) {
             return TestResult::Fail("G_CTRL brightness must come through the relay");
         }
-        // A transfer the camera refuses fails the ioctl with EIO.
-        let refused =
-            drive(node, &mut cur, (ops.set)(node as usize, BRIGHTNESS, 7)).map(|(v, _)| v);
-        if refused != Some(Err(5)) {
+        // A transfer the camera refuses fails the ioctl with what the camera
+        // says of it, which it is asked for at the interface itself.
+        if ask(28, BRIGHTNESS, 7).map(|(ret, ..)| ret) != Some(fixture_eno(34)) {
             return TestResult::Fail("a refused relayed SET_CUR must fail the ioctl");
+        }
+        // A control of an Extension Unit may be longer than PROBE.
+        let long: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+        let send = crate::module_video::__unit_query_for_test(node, 0x01, 6, 4, long.clone());
+        let mut send = core::pin::pin!(send);
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = send.as_mut().poll(&mut cx);
+        let mut carried = alloc::vec![0u8; 300];
+        let Ok([seq, 1, 4, 6, 300, _]) = crate::module_video::ctrl_request(0, 0, node) else {
+            return TestResult::Fail("a long SET_CUR must reach the module");
+        };
+        if crate::module_video::ctrl_data(0, 0, node, seq, &mut carried) != Ok(())
+            || carried != long
+            || crate::module_video::ctrl_done(0, 0, node, seq, 0, &[]) != 0
+            || narf_scheduler::block_on_spin(send) != Ok(long.clone())
+        {
+            return TestResult::Fail("a long SET_CUR must carry all of its bytes");
+        }
+        let read =
+            crate::module_video::__unit_query_for_test(node, 0x81, 6, 4, alloc::vec![0; 300]);
+        let mut read = core::pin::pin!(read);
+        let _ = read.as_mut().poll(&mut cx);
+        let Ok([seq, 0x81, 4, 6, 300, 0]) = crate::module_video::ctrl_request(0, 0, node) else {
+            return TestResult::Fail("a long GET_CUR must reach the module");
+        };
+        if crate::module_video::ctrl_done(0, 0, node, seq, 0, &long) != 0
+            || narf_scheduler::block_on_spin(read) != Ok(long)
+        {
+            return TestResult::Fail("a long answer must come back whole");
         }
         // Nothing waits once every request was answered.
         if crate::module_video::ctrl_request(0, 0, node) != Err(-11)

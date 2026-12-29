@@ -36,6 +36,7 @@ pub mod conntrack;
 pub mod filter;
 pub mod namespace;
 pub mod nat;
+pub mod original_dst;
 pub mod rules;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_tests;
@@ -755,10 +756,17 @@ pub(crate) fn ipv6_passes(
     ipv6_hooks(net_ns_id, points, iface_in, iface_out, packet, true, None).is_some()
 }
 
+/// What the hooks know of an IPv6 packet that goes on.
+pub(crate) struct Passed6 {
+    /// Its flow, for the points after these.
+    pub(crate) ct: Option<conntrack::CtRef<[u8; 16]>>,
+    /// `skb->mark`.
+    pub(crate) mark: u32,
+}
+
 /// [`ipv6_passes`] for a packet that earlier points found to be of the flow
 /// `ct`, if any, or that comes from the wire, its transport checksum known to
-/// be right if `csum_unnecessary`. `None` when a hook does not let it go on, or
-/// else its flow, for the points after these.
+/// be right if `csum_unnecessary`. `None` when a hook does not let it go on.
 pub(crate) fn ipv6_hooks(
     net_ns_id: u64,
     points: &[HookPoint],
@@ -767,9 +775,9 @@ pub(crate) fn ipv6_hooks(
     packet: &[u8],
     csum_unnecessary: bool,
     ct: Option<conntrack::CtRef<[u8; 16]>>,
-) -> Option<Option<conntrack::CtRef<[u8; 16]>>> {
+) -> Option<Passed6> {
     if !filter::meets_ipv6(net_ns_id) {
-        return Some(ct);
+        return Some(Passed6 { ct, mark: 0 });
     }
     let first = *points.first()?;
     let mut ctx = PktCtx::new_ipv6_ref(first, iface_in, iface_out, packet).with_net_ns(net_ns_id);
@@ -778,7 +786,10 @@ pub(crate) fn ipv6_hooks(
     if first == HookPoint::PreRouting && iface_in == "lo" {
         ctx.ct6 = conntrack::looped6(net_ns_id, packet);
     }
-    ctx.passes(points).then_some(ctx.ct6)
+    ctx.passes(points).then_some(Passed6 {
+        ct: ctx.ct6,
+        mark: ctx.mark,
+    })
 }
 
 /// [`ipv6_passes`] for an IPv4 packet. Its checksums need not be right: it is

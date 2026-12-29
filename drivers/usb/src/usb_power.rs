@@ -371,6 +371,21 @@ pub(crate) fn forget(dev: &UsbDev) {
     }
 }
 
+/// What the driver of the device in slot `slot` knows of it: that it may only sleep
+/// when it is told to by hand (Linux's driver leaves out `usb_enable_autosuspend`),
+/// or that it needs no reset when it wakes, whatever its other ids say.
+pub(crate) fn note_driver_knows(controller: u8, slot: u8, stays_on: bool, no_reset: bool) {
+    let mut devices = DEVICES.lock();
+    let mut own = devices.iter_mut();
+    let Some(entry) = own.find(|e| (e.key.0, e.key.1) == (controller, slot)) else {
+        return;
+    };
+    if stays_on {
+        entry.runtime_auto = entry.runtime_auto.or(Some(false));
+    }
+    entry.reset_resume &= !no_reset;
+}
+
 /// The idle pass suspended (`true`) or resumed (`false`) port `port` of
 /// hub `hub_slot`: account the time spent in the previous state.
 pub(crate) fn note_port_suspend(controller: u8, hub_slot: u8, port: u8, suspended: bool) {
@@ -967,4 +982,63 @@ pub fn __reset_for_test() {
     for e in gone {
         wakeup::usb_device_remove_wakeup(e.name);
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// A device whose driver knows that it does not wake well stays on until it is
+    /// told otherwise, and one that wakes without a reset may sleep.
+    fn smoke_usb_power_drivers_know_their_devices() -> TestResult {
+        let key = (0xee, 0x77, 1);
+        let new = |reset_resume: bool| Entry {
+            key,
+            hub_port: Some((0x76, 1)),
+            root_port: 1,
+            slot: key.1,
+            remote_wakeup: false,
+            runtime_auto: None,
+            delay_ms: 2000,
+            persist: true,
+            reset_resume,
+            connect_ns: 0,
+            suspended: false,
+            since_ns: 0,
+            active_ns: 0,
+            suspended_ns: 0,
+        };
+        let after = |entry: Entry, stays_on: bool, no_reset: bool| {
+            DEVICES.lock().push(entry);
+            note_driver_knows(key.0, key.1, stays_on, no_reset);
+            let after = super::entry(key).map(|e| (e.allows_suspend(&[]), e.runtime_auto));
+            DEVICES.lock().retain(|e| e.key != key);
+            after
+        };
+        if after(new(false), false, false) != Some((true, None))
+            || after(new(false), true, false) != Some((false, Some(false)))
+        {
+            return TestResult::Fail("only a device that does not wake stays on");
+        }
+        let chosen = Entry {
+            runtime_auto: Some(true),
+            ..new(false)
+        };
+        if after(chosen, true, false) != Some((true, Some(true))) {
+            return TestResult::Fail("what was chosen by hand should stay");
+        }
+        if after(new(true), false, false) != Some((false, None))
+            || after(new(true), false, true) != Some((true, None))
+        {
+            return TestResult::Fail("a device that needs no reset may sleep");
+        }
+        // Nothing happens to one that is not there.
+        note_driver_knows(key.0, key.1, true, true);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/power",
+        smoke_usb_power_drivers_know_their_devices
+    );
 }

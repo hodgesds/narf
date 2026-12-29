@@ -47,6 +47,7 @@ impl Links for Model {
         (slot, _): (u8, u64),
         setup: Setup,
         data: &[u8],
+        _limit: ControlLimit,
     ) -> Result<usize, XhciError> {
         if self.refuses == Some(slot) {
             return Err(XhciError::CmdFailed(6));
@@ -191,7 +192,14 @@ fn smoke_usb3_lpm_follows_the_endpoints() -> TestResult {
     let What::Interface(0, 1) = What::of(setup).unwrap_or(What::Configuration(0)) else {
         return TestResult::Fail("SET_INTERFACE is not seen");
     };
-    let sent = block_on_spin(request_change(&links, &dev, What::Interface(0, 1), setup));
+    let change = request_change(
+        &links,
+        &dev,
+        What::Interface(0, 1),
+        setup,
+        ControlLimit::Stages,
+    );
+    let sent = block_on_spin(change);
     let mut wanted = off.to_vec();
     wanted.push(Did::Request(SLOT, setup, Vec::new()));
     // The device alone begins U1 now. With 1 ms between two transfers it may.
@@ -207,7 +215,14 @@ fn smoke_usb3_lpm_follows_the_endpoints() -> TestResult {
         return TestResult::Fail("the settings do not follow an alternate setting");
     }
     let setup = (0x00, control::REQ_SET_CONFIGURATION, 0, 0);
-    let _ = block_on_spin(request_change(&links, &dev, What::Configuration(0), setup));
+    let change = request_change(
+        &links,
+        &dev,
+        What::Configuration(0),
+        setup,
+        ControlLimit::Stages,
+    );
+    let _ = block_on_spin(change);
     let mut wanted = off.to_vec();
     wanted.push(Did::Request(SLOT, setup, Vec::new()));
     if links.took() != wanted || lpm.wanted() {

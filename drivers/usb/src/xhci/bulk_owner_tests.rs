@@ -208,6 +208,44 @@ kernel_test_in!(
     smoke_xhci_isoch_ambiguous_errors_keep_endpoint_poisoned
 );
 
+/// A lost isochronous packet is lost, and its place is there for the next one. Said of an
+/// earlier TRB of a transfer, the controller may still be at the others.
+fn smoke_xhci_isoch_lost_packets_leave_their_place() -> TestResult {
+    for code in [3, 4, 8, 31] {
+        let mut state = State::new();
+        let token = state.begin(id(), Direction::In, 512, || 0x1000).unwrap();
+        let lost = state.complete_isoch(42, &token, &event(&token, code, 512), |_| ());
+        if lost != Err(Error::Completion(code)) || state.active() {
+            return TestResult::Fail("a lost packet keeps its place");
+        }
+        if state.begin(id(), Direction::In, 512, || 0x1010).is_err() {
+            return TestResult::Fail("the next packet has no place");
+        }
+    }
+    let posted = Posted {
+        last: 0x5010,
+        first: 0x5000,
+        before: 1,
+        head: 4096,
+        ring: (0x5000, 0x53f0),
+    };
+    let mut pool = IsochPool::new();
+    let Ok(token) = pool.begin_on(0, id(), Direction::In, 8192, || posted) else {
+        return TestResult::Fail("a transfer of two TRBs did not begin");
+    };
+    let mut first = event(&token, 4, 4096);
+    first[0] = 0x5000;
+    let lost = pool.complete_isoch(42, &token, &first, |_| ());
+    if lost != Err(Error::Completion(4)) || !pool.active() {
+        return TestResult::Fail("a transfer ends with its last TRB");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci",
+    smoke_xhci_isoch_lost_packets_leave_their_place
+);
+
 fn smoke_xhci_bulk_ambiguous_errors_keep_endpoint_poisoned() -> TestResult {
     for (direction, code, residue, error) in [
         (Direction::In, 6, 0, Error::Completion(6)),
@@ -571,7 +609,7 @@ fn smoke_xhci_isoch_pool_pipelines_four_transfers() -> TestResult {
             return TestResult::Fail("isoch pool did not hand out slots in order");
         }
         let trb = 0x1234_5000u64 + (index as u64) * 16;
-        match pool.begin_on(free, id(), Direction::In, 512, || trb) {
+        match pool.begin_on(free, id(), Direction::In, 512, || Posted::one(trb)) {
             Ok(token) => *slot = Some(token),
             Err(_) => return TestResult::Fail("isoch pool begin failed"),
         }
@@ -625,7 +663,7 @@ fn smoke_xhci_isoch_pool_routes_events_by_trb() -> TestResult {
             None => return TestResult::Fail("isoch pool ran out of free slots early"),
         };
         let trb = 0x2000_0000u64 + (index as u64) * 16;
-        match pool.begin_on(free, id(), Direction::In, 512, || trb) {
+        match pool.begin_on(free, id(), Direction::In, 512, || Posted::one(trb)) {
             Ok(token) => *slot = Some(token),
             Err(_) => return TestResult::Fail("isoch pool begin failed"),
         }
@@ -689,7 +727,7 @@ fn smoke_xhci_isoch_pool_stop_retires_whole_pipeline() -> TestResult {
             None => return TestResult::Fail("isoch pool ran out of free slots early"),
         };
         let trb = 0x3000_0000u64 + (index as u64) * 16;
-        match pool.begin_on(free, id(), Direction::Out, 512, || trb) {
+        match pool.begin_on(free, id(), Direction::Out, 512, || Posted::one(trb)) {
             Ok(token) => *slot = Some(token),
             Err(_) => return TestResult::Fail("isoch pool begin failed"),
         }
@@ -720,7 +758,7 @@ fn smoke_xhci_isoch_pool_stop_retires_whole_pipeline() -> TestResult {
         return TestResult::Fail("sibling isoch TD survived the pipeline stop");
     }
     // The pool reopens: a fresh TD begins in the freed slot.
-    match pool.begin_on(0, id(), Direction::Out, 512, || 0x3000_1000) {
+    match pool.begin_on(0, id(), Direction::Out, 512, || Posted::one(0x3000_1000)) {
         Ok(_) => TestResult::Pass,
         Err(_) => TestResult::Fail("isoch pool did not reopen after the stop"),
     }
@@ -744,7 +782,7 @@ fn smoke_xhci_isoch_pool_stop_quarantines_successor_event() -> TestResult {
             None => return TestResult::Fail("isoch pool ran out of free slots early"),
         };
         let trb = 0x4000_0000u64 + (index as u64) * 16;
-        match pool.begin_on(free, id(), Direction::In, 512, || trb) {
+        match pool.begin_on(free, id(), Direction::In, 512, || Posted::one(trb)) {
             Ok(token) => *slot = Some(token),
             Err(_) => return TestResult::Fail("isoch pool begin failed"),
         }
@@ -779,4 +817,66 @@ fn smoke_xhci_isoch_pool_stop_quarantines_successor_event() -> TestResult {
 kernel_test_in!(
     "drivers/usb/xhci",
     smoke_xhci_isoch_pool_stop_quarantines_successor_event
+);
+
+/// A TD of several TRBs is one transfer: it ends with the first event of any of them,
+/// what came before that TRB counts, and its last TRB's own event is nobody's.
+fn smoke_xhci_a_transfer_of_several_trbs_ends_once() -> TestResult {
+    const POSTED: Posted = Posted {
+        last: 0x5020,
+        first: 0x5000,
+        before: 2,
+        head: 4096,
+        ring: (0x5000, 0x53f0),
+    };
+    const LENGTH: usize = 96 * 1024;
+    // The event of the TRB at `trb` with `left` bytes to come, slot and endpoint of `id()`.
+    let told = |token: &Token, trb: u64, code: u32, left: u32| {
+        let mut words = event(token, 1, 0);
+        (words[0], words[1]) = (trb as u32, (trb >> 32) as u32);
+        words[2] = (code << 24) | left;
+        words
+    };
+    let mut pool = IsochPool::new();
+    // What the first event says, and the bytes that this makes.
+    let rounds = [
+        (0x5020, 1, 0, LENGTH),
+        (0x5020, 13, 1024, LENGTH - 1024),
+        (0x5000, 13, 96, 4000),
+        (0x5010, 13, 65536, 4096),
+    ];
+    for (trb, code, left, bytes) in rounds {
+        let Ok(token) = pool.begin_on(0, id(), Direction::In, LENGTH, || POSTED) else {
+            return TestResult::Fail("a transfer of 96 KiB did not begin");
+        };
+        let first = told(&token, trb, code, left);
+        let last = told(&token, 0x5020, 1, 0);
+        if !pool.record(first) {
+            return TestResult::Fail("an event of one of the TRBs was nobody's");
+        }
+        // The controller may be done with the last TRB before the driver looks.
+        let early = trb == 0x5000;
+        if early && !pool.record(last) {
+            return TestResult::Fail("the last TRB is the transfer's too");
+        }
+        let taken = pool.take_matching(&mut |event| token.matches(event));
+        if taken != Ok(Some(first)) {
+            return TestResult::Fail("the first event ends the transfer");
+        }
+        let mut seen = 0;
+        let ended = pool.complete_isoch(42, &token, &first, |bytes| seen = bytes);
+        if ended != Ok(Some(bytes)) || seen != bytes {
+            return TestResult::Fail("the bytes of all TRBs up to the event count");
+        }
+        // Or after it. That event must not wait for the next transfer at this place.
+        let behind = trb != 0x5020 && !early;
+        if pool.record(last) != behind || pool.record(last) {
+            return TestResult::Fail("one event of a transfer that ended early is awaited");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci",
+    smoke_xhci_a_transfer_of_several_trbs_ends_once
 );

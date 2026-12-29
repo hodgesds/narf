@@ -607,6 +607,7 @@ handle-table pattern above:
 narf_usb_config_descriptor(dev, buf, len, out_len) -> i32
 narf_usb_configure(dev, endpoints, count, callback, cookie, out_urb) -> i32
 narf_usb_control(dev, setup[8], data, len, callback, cookie, out_urb) -> i32
+narf_usb_control_msg(dev, setup[8], data, len, timeout_ms, callback, cookie, out_urb) -> i32
 narf_usb_submit(dev, endpoint, data, len, callback, cookie, out_urb) -> i32
 narf_usb_poll(dev, urb, buf, len, out_len) -> i32
 narf_usb_cancel(dev, urb) -> i32
@@ -621,13 +622,17 @@ narf_usb_set_interface(dev, iface, alt, callback, cookie, out_urb) -> i32
 narf_usb_video_register(dev, vs_iface, event, cookie, out_node) -> i32
 narf_usb_video_request(dev, node, out[4]) -> i32
 narf_usb_video_done(dev, node, seq, status) -> i32
-narf_usb_video_frame(dev, node, data, len) -> i32
+narf_usb_video_frame(dev, node, info[3], data, len) -> i32
+narf_usb_video_header(dev, node, info[2], data, len) -> i32
+narf_usb_video_log(dev, node, named, line, len) -> i32
+narf_usb_video_stats(dev, node, words, len) -> i32
+narf_usb_frame_number(dev) -> i32
 narf_usb_video_ctrl_request(dev, node, out[6]) -> i32
 narf_usb_video_ctrl_data(dev, node, seq, out, len) -> i32
 narf_usb_video_ctrl_done(dev, node, seq, status, data, len) -> i32
 ```
 
-All eighteen require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
+All of them require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
 (shape checks; bus sits below the USB stack) → the USB stack's permanent
 `Datapath` hooks (`drivers/usb/src/module_datapath.rs`).
 
@@ -651,6 +656,11 @@ All eighteen require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_
   module callback gate, outside every lock, and the module collects it
   with `narf_usb_poll` (`-EAGAIN` pending; `-ENOBUFS` retains it; otherwise
   consumed, with a Linux URB status).
+- **Time.** `narf_usb_control_msg` is `usb_control_msg`: the module says how
+  long the request may take, its turn on the default pipe included, and 0 is
+  no limit. It ends with `-ETIMEDOUT`. Its kernel task sleeps until the
+  controller's interrupt. `narf_usb_control` has the short limit of the
+  controller for each stage.
 - **Attributes from the descriptor.** `narf_usb_configure` names endpoints
   by address; type, packet size and interval come from the configuration
   descriptor the device was matched with, so a module cannot program an
@@ -678,8 +688,10 @@ All eighteen require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_
   device's own VideoStreaming descriptors, each STREAMON / STREAMOFF is
   posted as a numbered request through the module's event callback and
   waits (5 s) for the module's `narf_usb_video_done`, so a stream that
-  cannot start fails the ioctl, and the module hands over whole frames
-  with `narf_usb_video_frame`. The kernel builds the node's V4L2 controls
+  cannot start fails the ioctl, and the module hands over frames, each with
+  its number, its time and whether it is damaged, with
+  `narf_usb_video_frame`, and before it the headers of its payloads with
+  `narf_usb_video_header`, for the metadata node. The kernel builds the node's V4L2 controls
   and negotiates its formats itself, sending each class request it needs,
   PROBE and COMMIT included, through a one-at-a-time control relay
   (`narf_usb_video_ctrl_request` / `narf_usb_video_ctrl_data` /

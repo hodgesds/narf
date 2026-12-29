@@ -56,6 +56,12 @@ use crate::pkt_ipv6::{
 use crate::resolv_conf;
 
 mod bound_device;
+mod defer_accept;
+mod flow_labels;
+mod route_metrics;
+mod time_wait;
+mod txhash;
+mod unknown_protocol;
 
 // ── TX-capture cell ─────────────────────────────────────────────────
 //
@@ -3549,8 +3555,8 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
 kernel_test_in!("net/ipv6_e2e", smoke_v6_tcp_follows_the_path_mtu);
 
 /// `ip6_fragment`, `icmpv6_err`: an echo request that exceeds the path MTU goes
-/// to the router in fragments, and a Packet Too Big about it, not about one
-/// that was never sent, makes them smaller.
+/// to the router in fragments, and a Packet Too Big about an ICMPv6 message, this one or
+/// another, makes them smaller.
 fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
     let hosts = Routed::new("v6e2e-pmtu-echo");
     // The packets of one echo request, if they are fragments of it.
@@ -3579,8 +3585,8 @@ fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
     let mut stranger = sent[0].clone();
     stranger[IPV6_HDR_LEN + 8 + 4] ^= 1; // another identifier
     hosts.too_big(1400, &stranger);
-    if ipv6_stack::path_mtus_held_in(0) != 0 {
-        return TestResult::Fail("a message that was never sent set the path MTU");
+    if ipv6_stack::path_mtus_held_in(0) != 1 {
+        return TestResult::Fail("a quoted ICMPv6 message did not set the path MTU");
     }
     hosts.too_big(1400, &sent[0]);
     let _ = drain_v6();
@@ -3794,7 +3800,9 @@ fn smoke_v6_netfilter_hooks_see_every_packet() -> TestResult {
     let answers = || {
         let _ = drain_v6();
         ipv6_stack::rx_frame(IFACE, &request[ETH_HDR_LEN..]);
-        let local = ipv6_stack::udp_passes_loopback(0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, b"x");
+        let plain = crate::ipv6::tx_headers::TxHeaders::default();
+        let local =
+            ipv6_stack::udp_passes_loopback(0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, &plain, b"x");
         (drain_v6().len(), local)
     };
     let refused = Err(ipv6_stack::Udp6SendError::NotPermitted);

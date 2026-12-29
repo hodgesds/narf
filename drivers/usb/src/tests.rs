@@ -3754,89 +3754,6 @@ fn smoke_usb_uvc_frame_based_header_decode() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_frame_based_header_decode);
 
-fn smoke_usb_uvc_frame_based_h264_reassembly() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::new();
-    // Frame 1 (IDR, FID=0): two packets, 12-byte PTS+SCR headers,
-    // Annex-B-style NAL payload. FID=0 matches the reassembler's
-    // initial state, so no flip occurs.
-    let p1 = uvc_frame_based_packet(
-        bfh::EOH | bfh::PTS | bfh::SCR,
-        &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21],
-    );
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("first frame-based packet must Append");
-    }
-    let p2 = uvc_frame_based_packet(
-        bfh::EOH | bfh::PTS | bfh::SCR | bfh::EOF,
-        &[0xAA, 0xBB, 0xCC],
-    );
-    if r.push(&p2) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("EOF packet must complete the frame");
-    }
-    let frame1 = r.take_frame();
-    if frame1 != alloc::vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xAA, 0xBB, 0xCC,] {
-        return TestResult::Fail("frame 1 must reassemble byte-for-byte");
-    }
-    // Frame 2 (non-IDR, FID=1, intra-coded + payload-specific D4
-    // set): the D4 bit must not disturb framing, and the FID flip
-    // must start a new frame.
-    let p3 = uvc_frame_based_packet(
-        bfh::EOH | bfh::FID | bfh::PTS | bfh::SCR | bfh::PAYLOAD_SPECIFIC | bfh::STI,
-        &[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A],
-    );
-    if r.push(&p3) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("FID-flipped packet must start the next frame");
-    }
-    let p4 = uvc_frame_based_packet(
-        bfh::EOH | bfh::FID | bfh::PTS | bfh::SCR | bfh::EOF,
-        &[0xDE, 0xAD],
-    );
-    if r.push(&p4) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("EOF packet must complete frame 2");
-    }
-    let frame2 = r.take_frame();
-    if frame2 != alloc::vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0xDE, 0xAD] {
-        return TestResult::Fail("frame 2 must reassemble byte-for-byte");
-    }
-    // Truncated / malformed packets are skipped, never appended.
-    if r.push(&[12, bfh::EOH | bfh::PTS, 0x00, 0x00]) != ReassemblerOutcome::Skipped {
-        return TestResult::Fail("truncated header must Skip");
-    }
-    if r.push(&[2, bfh::EOH | bfh::PTS, 0xAA]) != ReassemblerOutcome::Skipped {
-        return TestResult::Fail("PTS flag without timestamp room must Skip");
-    }
-    if r.push(&[]) != ReassemblerOutcome::Skipped {
-        return TestResult::Fail("empty packet must Skip");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_frame_based_h264_reassembly);
-
-fn smoke_usb_uvc_frame_based_fid_flip_drops_partial() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::new();
-    // Partial frame, FID=0, never sees EOF.
-    let p1 = [2, bfh::EOH, 0x11, 0x22];
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("partial packet must Append");
-    }
-    // FID flip with EOF: the partial frame is dropped, and only the
-    // new packet's payload completes.
-    let p2 = [2, bfh::EOH | bfh::FID | bfh::EOF, 0x33];
-    if r.push(&p2) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("flipped EOF packet must complete");
-    }
-    if r.take_frame() != alloc::vec![0x33] {
-        return TestResult::Fail("FID flip must drop the partial frame's bytes");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_frame_based_fid_flip_drops_partial
-);
-
 // `bmFramingInfo` validation (#2503, UVC 1.5 §4.3.1.1 Table 4-47):
 // D1 (EOF may be present) without D0 (FID required) is a device
 // error, and D7..2 are reserved (0).
@@ -3939,7 +3856,7 @@ fn uvc_stream_based_negotiate(
     let transport = Arc::new(FixtureTransport::new(false, false, alloc::vec![]));
     transport.set_max_video_frame_size(16);
     transport.set_framing_info(framing_info);
-    let blob = uvc_fixture_config_blob_stream_based();
+    let blob = uvc_fixture_config_blob_stream_based(true);
     let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
         &*transport,
         7,
@@ -4045,209 +3962,10 @@ kernel_test_in!(
     smoke_usb_uvc_framing_ignored_for_frame_based
 );
 
-fn smoke_usb_uvc_reassembler_completes_two_packet_frame() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::new();
-    // Packet 1: header (length=2, BFH=EOH|FID), payload = [0xAA, 0xBB].
-    let p1 = [2, bfh::EOH | bfh::FID, 0xAA, 0xBB];
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("first packet must Append");
-    }
-    // Packet 2: header (length=2, BFH=EOH|FID|EOF), payload = [0xCC, 0xDD].
-    let p2 = [2, bfh::EOH | bfh::FID | bfh::EOF, 0xCC, 0xDD];
-    if r.push(&p2) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("second packet (EOF) must complete frame");
-    }
-    let frame = r.take_frame();
-    if frame != alloc::vec![0xAA, 0xBB, 0xCC, 0xDD] {
-        return TestResult::Fail("reassembled frame bytes wrong");
-    }
-    if r.frames_completed != 1 {
-        return TestResult::Fail("frames_completed must be 1");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_reassembler_completes_two_packet_frame
-);
-
-fn smoke_usb_uvc_reassembler_drops_errored_frame() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::new();
-    let p1 = [2, bfh::EOH | bfh::FID, 0xAA];
-    r.push(&p1);
-    // ERR set on EOF packet → reassembler must yield Errored + empty buf.
-    let p2 = [2, bfh::EOH | bfh::FID | bfh::EOF | bfh::ERR, 0xBB];
-    if r.push(&p2) != ReassemblerOutcome::Errored {
-        return TestResult::Fail("ERR on EOF must yield Errored");
-    }
-    if !r.buffer.is_empty() {
-        return TestResult::Fail("errored frame must clear buffer");
-    }
-    if r.frames_completed != 0 {
-        return TestResult::Fail("errored frame must NOT increment counter");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_reassembler_drops_errored_frame
-);
-
 // ── drivers/usb/uvc: stream-based reassembly (#1334) ───────────────
 // Mirror of the drivers/video smokes 9c–9e, through the USB
 // reassembler: length completion on buffer fullness, the accumulation
 // cap, and bmFramingInfo gating.
-
-fn smoke_usb_uvc_stream_based_completes_on_length_no_eof() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(16, 0));
-    // Four 4-byte payloads, constant FID=0, no EOF anywhere.
-    let p1 = [2, bfh::EOH, 0xA0, 0xA1, 0xA2, 0xA3];
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("first stream packet must Append");
-    }
-    let p2 = [2, bfh::EOH, 0xA4, 0xA5, 0xA6, 0xA7];
-    if r.push(&p2) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("second stream packet must Append");
-    }
-    if r.frames_completed != 0 {
-        return TestResult::Fail("no frame may complete before the bound");
-    }
-    // FID flip mid-segment must be ignored when D0 is clear.
-    let p3 = [2, bfh::EOH | bfh::FID, 0xA8, 0xA9, 0xAA, 0xAB];
-    if r.push(&p3) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("FID flip must be ignored (D0 clear), not reset");
-    }
-    if r.buffer.len() != 12 || r.buffer[0] != 0xA0 {
-        return TestResult::Fail("FID flip must not drop accumulated bytes");
-    }
-    let p4 = [2, bfh::EOH, 0xAC, 0xAD, 0xAE, 0xAF];
-    if r.push(&p4) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("16th byte must complete the frame on length");
-    }
-    if r.take_frame()
-        != alloc::vec![
-            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD,
-            0xAE, 0xAF,
-        ]
-    {
-        return TestResult::Fail("length-completed frame bytes wrong");
-    }
-    if r.frames_completed != 1 {
-        return TestResult::Fail("frames_completed should be 1");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_stream_based_completes_on_length_no_eof
-);
-
-fn smoke_usb_uvc_stream_based_buffer_cap() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler};
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(8, 0));
-    let p1 = [2, bfh::EOH, 1, 2, 3, 4, 5, 6];
-    if r.push(&p1) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("first packet must Append");
-    }
-    if r.buffer.len() != 6 || r.bytes_dropped_overflow != 0 {
-        return TestResult::Fail("no bytes may drop below the bound");
-    }
-    // 6 more bytes would take the buffer to 12; only 2 fit.
-    let p2 = [2, bfh::EOH, 7, 8, 9, 10, 11, 12];
-    if r.push(&p2) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("push past the bound must complete the frame");
-    }
-    if r.buffer.len() != 8 {
-        return TestResult::Fail("buffer must never exceed the bound");
-    }
-    if r.take_frame() != alloc::vec![1, 2, 3, 4, 5, 6, 7, 8] {
-        return TestResult::Fail("capped frame must hold exactly the bound bytes");
-    }
-    if r.bytes_dropped_overflow != 4 {
-        return TestResult::Fail("4 excess bytes must be counted as dropped");
-    }
-    let p3 = [2, bfh::EOH, 0xAA, 0xBB];
-    if r.push(&p3) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("packet after a capped frame must Append");
-    }
-    if r.buffer != alloc::vec![0xAA, 0xBB] {
-        return TestResult::Fail("new frame must start clean after the cap");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_stream_based_buffer_cap);
-
-fn smoke_usb_uvc_stream_based_framing_bits() -> TestResult {
-    use crate::uvc::{
-        bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler, FRAMING_EOF, FRAMING_FID,
-    };
-    // D0|D1: FID flip drops the partial, EOF completes early.
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(
-        64,
-        FRAMING_FID | FRAMING_EOF,
-    ));
-    if r.push(&[2, bfh::EOH, 0x11, 0x22]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0|D1: first packet must Append");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID, 0x33]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0|D1: FID flip must drop the partial frame");
-    }
-    if r.buffer != alloc::vec![0x33] {
-        return TestResult::Fail("D0|D1: flip must drop the partial frame's bytes");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID | bfh::EOF, 0x44]) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("D0|D1: EOF must complete before the bound");
-    }
-    if r.take_frame() != alloc::vec![0x33, 0x44] {
-        return TestResult::Fail("D0|D1: EOF-completed frame bytes wrong");
-    }
-    // D1 alone (D0 clear): FID ignored, EOF honoured.
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(64, FRAMING_EOF));
-    if r.push(&[2, bfh::EOH, 0x11]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D1-only: first packet must Append");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID, 0x22]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D1-only: FID flip must be ignored, not reset");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID | bfh::EOF, 0x33]) != ReassemblerOutcome::FrameComplete {
-        return TestResult::Fail("D1-only: EOF must complete");
-    }
-    if r.take_frame() != alloc::vec![0x11, 0x22, 0x33] {
-        return TestResult::Fail("D1-only: frame must hold all three payloads");
-    }
-    // D0 alone: EOF ignored, FID flip resets, length is the fallback.
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::stream_based(64, FRAMING_FID));
-    if r.push(&[2, bfh::EOH, 0x11, 0x22]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0-only: first packet must Append");
-    }
-    if r.push(&[2, bfh::EOH | bfh::EOF, 0x33, 0x44]) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0-only: EOF must be ignored, not complete");
-    }
-    if r.buffer.len() != 4 {
-        return TestResult::Fail("D0-only: ignored EOF must still accumulate");
-    }
-    let mut p3 = alloc::vec![2u8, bfh::EOH | bfh::FID];
-    p3.extend([0x55u8; 60]);
-    if r.push(&p3) != ReassemblerOutcome::Appended {
-        return TestResult::Fail("D0-only: FID flip must drop the partial frame");
-    }
-    if r.buffer.len() != 60 {
-        return TestResult::Fail("D0-only: flipped frame must hold 60 bytes");
-    }
-    if r.push(&[2, bfh::EOH | bfh::FID, 0x66, 0x77, 0x88, 0x99])
-        != ReassemblerOutcome::FrameComplete
-    {
-        return TestResult::Fail("D0-only: 64th byte must complete on length");
-    }
-    if r.frames_completed != 1 {
-        return TestResult::Fail("D0-only: frames_completed should be 1");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/usb/uvc", smoke_usb_uvc_stream_based_framing_bits);
 
 // The pump's config derivation: the negotiated control + the retained
 // format table select stream-based mode only for the negotiated
@@ -4259,6 +3977,7 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
     let stream_format = StreamFormat {
         format_index: 1,
         pixel_fmt: PixelFmt::StreamBased,
+        frame_len: Default::default(),
         guid_format: Some(*b"STREAM-BASED-FIX"),
         default_frame_index: 0,
         color: None,
@@ -4284,15 +4003,15 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
         capture_stop_requested: false,
         uvc_version: 0x0150,
         clock_frequency: 48_000_000,
+        quirks: 0,
+        high_speed: true,
         controller: 0,
-        pu_unit_id: 0,
-        ct_unit_id: 0,
-        controls: alloc::vec![],
         hub_port: None,
         last_stream: None,
         suspended_stream: None,
+        resets: 0,
     };
-    let config = device.reassembly_config();
+    let config = device.decoder_config().bounds;
     if config != ReassemblyConfig::stream_based(16, 0) {
         return TestResult::Fail("negotiated stream-based format must yield a stream config");
     }
@@ -4304,13 +4023,13 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
         framing_info: 0,
         ..VsProbeCommit::default()
     });
-    if other.reassembly_config() != ReassemblyConfig::bounded(614_400) {
+    if other.decoder_config().bounds != ReassemblyConfig::bounded(614_400) {
         return TestResult::Fail("non-stream format must yield a bounded frame config");
     }
     // No negotiation on record: the legacy config, exactly as before.
     let mut none = device.clone();
     none.negotiated = None;
-    if none.reassembly_config() != ReassemblyConfig::default() {
+    if none.decoder_config().bounds != ReassemblyConfig::default() {
         return TestResult::Fail("no negotiation must yield the legacy config");
     }
     TestResult::Pass
@@ -4318,72 +4037,6 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
 kernel_test_in!(
     "drivers/usb/uvc",
     smoke_usb_uvc_reassembly_config_from_negotiated
-);
-
-/// A frame that has more than its limit is dropped, and what is left of it is
-/// not another frame. Neither is an EOF on its own.
-fn smoke_usb_uvc_reassembler_drops_overlong_frame() -> TestResult {
-    use crate::uvc::{bfh, ReassemblerOutcome, ReassemblyConfig, UvcFrameReassembler};
-    // (packet, what became of it) on frames of 4 bytes.
-    let mut r = UvcFrameReassembler::with_config(ReassemblyConfig::bounded(4));
-    let packets: [(&[u8], ReassemblerOutcome); 13] = [
-        (&[2, bfh::EOH, 1, 2], ReassemblerOutcome::Appended),
-        // Complete at the last byte, and the EOF that comes on its own ends
-        // nothing.
-        (&[2, bfh::EOH, 3, 4], ReassemblerOutcome::FrameComplete),
-        (&[2, bfh::EOH | bfh::EOF], ReassemblerOutcome::Appended),
-        // One byte too many: dropped, with all that is left of it.
-        (
-            &[2, bfh::EOH | bfh::FID, 1, 2, 3],
-            ReassemblerOutcome::Appended,
-        ),
-        (&[2, bfh::EOH | bfh::FID, 4, 5], ReassemblerOutcome::Errored),
-        (&[2, bfh::EOH | bfh::FID, 6], ReassemblerOutcome::Appended),
-        (
-            &[2, bfh::EOH | bfh::FID | bfh::EOF, 7],
-            ReassemblerOutcome::Appended,
-        ),
-        // The next one, by its FID or after that EOF.
-        (
-            &[2, bfh::EOH | bfh::FID | bfh::EOF, 1, 2, 3],
-            ReassemblerOutcome::FrameComplete,
-        ),
-        (&[2, bfh::EOH, 1, 2, 3, 4, 5], ReassemblerOutcome::Errored),
-        (
-            &[2, bfh::EOH | bfh::FID, 1, 2, 3, 4],
-            ReassemblerOutcome::FrameComplete,
-        ),
-        // Longer than its limit, and that seen only in the next packet.
-        (&[2, bfh::EOH | bfh::FID, 5], ReassemblerOutcome::Appended),
-        (
-            &[2, bfh::EOH | bfh::FID | bfh::EOF],
-            ReassemblerOutcome::Appended,
-        ),
-        (&[2, bfh::EOH | bfh::EOF], ReassemblerOutcome::Appended),
-    ];
-    for (packet, outcome) in packets {
-        if r.push(packet) != outcome {
-            return TestResult::Fail("wrong outcome for a packet");
-        }
-        if outcome == ReassemblerOutcome::FrameComplete && !matches!(r.take_frame().len(), 3 | 4) {
-            return TestResult::Fail("wrong length of a frame");
-        }
-        if outcome != ReassemblerOutcome::Appended && !r.buffer.is_empty() {
-            return TestResult::Fail("bytes left of a frame that is over");
-        }
-    }
-    if (r.frames_completed, r.frames_dropped) != (3, 2) {
-        return TestResult::Fail("wrong number of frames");
-    }
-    // 5; 6 and 7; 5; 5.
-    if r.bytes_dropped_overflow != 5 {
-        return TestResult::Fail("wrong number of bytes left out");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/usb/uvc",
-    smoke_usb_uvc_reassembler_drops_overlong_frame
 );
 
 /// An uncompressed frame is as long as the picture that was negotiated,
@@ -4409,6 +4062,7 @@ fn smoke_usb_uvc_negotiated_frame_limit() -> TestResult {
         StreamFormat {
             format_index: 1,
             pixel_fmt: PixelFmt::Yuyv,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -4421,6 +4075,7 @@ fn smoke_usb_uvc_negotiated_frame_limit() -> TestResult {
         StreamFormat {
             format_index: 2,
             pixel_fmt: PixelFmt::Mjpeg,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -4429,6 +4084,7 @@ fn smoke_usb_uvc_negotiated_frame_limit() -> TestResult {
         StreamFormat {
             format_index: 3,
             pixel_fmt: PixelFmt::Nv12,
+            frame_len: Default::default(),
             guid_format: None,
             default_frame_index: 1,
             color: None,
@@ -4952,7 +4608,7 @@ fn smoke_usb_uvc_retains_streaming_alternates_and_selects_bandwidth() -> TestRes
     let total = cfg.len() as u16;
     cfg[2..4].copy_from_slice(&total.to_le_bytes());
 
-    let endpoints = find_video_streaming_endpoints(&cfg);
+    let endpoints = find_video_streaming_endpoints(&cfg, Default::default());
     if endpoints.len() != 3 {
         return TestResult::Fail("UVC streaming alternate count wrong");
     }
@@ -10425,7 +10081,7 @@ struct FixtureControl {
 impl FixtureControl {
     /// Encode `value` at this control's wire length (1 byte, LE i16,
     /// or LE u32 — the same codec the production
-    /// `decode_control_value` / `encode_control_value` use).
+    /// `ControlId::field` has).
     fn encode(&self, value: i32) -> Vec<u8> {
         match self.len {
             1 => alloc::vec![value.clamp(0, u8::MAX as i32) as u8],
@@ -10473,6 +10129,10 @@ struct FixtureState {
     /// Answers to GET_MIN, GET_MAX and GET_DEF(PROBE), if there are any.
     limits: Option<[crate::uvc::VsProbeCommit; 2]>,
     defaults: Option<crate::uvc::VsProbeCommit>,
+    /// The camera answers nothing to GET_CUR(PROBE).
+    silent: bool,
+    /// `idVendor` and `idProduct`, if the camera tells them.
+    ids: [u16; 2],
     /// More than alternate setting 1 carries is what the camera sends
     /// unless `wKeyFrameRate` tells it otherwise.
     wants_more: bool,
@@ -10486,6 +10146,10 @@ struct FixtureState {
     isoch_max_in_flight: usize,
     /// Modelled UVC unit controls, keyed by (unit, selector).
     controls: Vec<FixtureControl>,
+    /// The endpoints that the controller has, by DCI.
+    endpoints: Vec<u8>,
+    /// The unit and the selector of each request with a time limit, and that limit.
+    limited: Vec<(u16, u16, u32)>,
 }
 
 /// Modelled UVC device behind the [`crate::uvc::UvcTransport`] seam.
@@ -10509,8 +10173,10 @@ impl FixtureTransport {
                 versions: None,
                 framing_info: 0,
                 max_video_frame_size: None,
-                limits: None,
+                limits: Some([Default::default(); 2]),
                 defaults: None,
+                silent: false,
+                ids: [0; 2],
                 wants_more: false,
                 fail_probe,
                 fail_set_interface,
@@ -10518,6 +10184,8 @@ impl FixtureTransport {
                 isoch_in_flight: 0,
                 isoch_max_in_flight: 0,
                 controls: Vec::new(),
+                endpoints: Vec::new(),
+                limited: Vec::new(),
             }),
         }
     }
@@ -10635,6 +10303,36 @@ impl Drop for IsochInFlightGuard<'_> {
 }
 
 impl crate::uvc::UvcTransport for FixtureTransport {
+    async fn control_out_within(
+        &self,
+        slot_id: u8,
+        request: crate::uvc::ControlRequest,
+        data: &[u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let (unit, selector) = (request.w_index >> 8, request.w_value >> 8);
+        let limited = (unit, selector, timeout_ms);
+        self.state.lock().limited.push(limited);
+        let (kind, code) = (request.bm_request_type, request.b_request);
+        self.control_out(slot_id, kind, code, request.w_value, request.w_index, data)
+            .await
+    }
+
+    async fn control_in_within(
+        &self,
+        slot_id: u8,
+        request: crate::uvc::ControlRequest,
+        out: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let (unit, selector) = (request.w_index >> 8, request.w_value >> 8);
+        let limited = (unit, selector, timeout_ms);
+        self.state.lock().limited.push(limited);
+        let (kind, code) = (request.bm_request_type, request.b_request);
+        self.control_in(slot_id, kind, code, request.w_value, request.w_index, out)
+            .await
+    }
+
     async fn control_out(
         &self,
         _slot_id: u8,
@@ -10737,7 +10435,12 @@ impl crate::uvc::UvcTransport for FixtureTransport {
             && (w_index >> 8) == 0
         {
             state.log.push(FixtureXfer::GetCurProbe);
-            let mut accepted = state.probe.clone().unwrap_or_default();
+            if state.silent {
+                return Ok(0);
+            }
+            // Without a PROBE before, it is in no format that it describes.
+            let unset = || alloc::vec![0; out.len()];
+            let mut accepted = state.probe.clone().unwrap_or_else(unset);
             // The device fills in its own frame size + payload size.
             let max_frame_size = state.max_video_frame_size.unwrap_or(614_400);
             if accepted.len() >= 26 {
@@ -10827,6 +10530,12 @@ impl crate::uvc::UvcTransport for FixtureTransport {
             request: b_request,
             value: w_value,
         });
+        if (b_request, w_value, out.len()) == (6, 0x0100, 18) && state.ids != [0; 2] {
+            let [vendor, product] = state.ids.map(u16::to_le_bytes);
+            out[8..10].copy_from_slice(&vendor);
+            out[10..12].copy_from_slice(&product);
+            return Ok(18);
+        }
         Ok(0)
     }
 
@@ -10840,7 +10549,17 @@ impl crate::uvc::UvcTransport for FixtureTransport {
             state.log.push(FixtureXfer::ConfigureEndpoints {
                 ep_addr: endpoint.ep_addr,
             });
+            // As the controller does, which gives none out twice.
+            if state.endpoints.contains(&endpoint.dci()) {
+                return Err(crate::xhci::XhciError::NotReady);
+            }
+            state.endpoints.push(endpoint.dci());
         }
+        Ok(())
+    }
+
+    async fn release_endpoint(&self, _slot_id: u8, dci: u8) -> Result<(), crate::xhci::XhciError> {
+        self.state.lock().endpoints.retain(|&there| there != dci);
         Ok(())
     }
 
@@ -10869,6 +10588,10 @@ impl crate::uvc::UvcTransport for FixtureTransport {
         let mut state = self.state.lock();
         state.log.push(FixtureXfer::IsochIn);
         let packet = state.packets.pop_front().unwrap_or_default();
+        if packet.is_empty() {
+            // The controller lost it.
+            return Err(crate::xhci::XhciError::CmdFailed(4));
+        }
         let n = packet.len().min(out.len());
         out[..n].copy_from_slice(&packet[..n]);
         Ok(n)
@@ -10958,35 +10681,35 @@ fn uvc_fixture_stream_ops() -> narf_drivers_video::v4l2_ioctl::StreamOps {
     }
 }
 
-/// Fixture control hooks: the same production `control_get_with` /
-/// `control_set_with` composition the live driver installs, driven
-/// against the modelled transport.
-fn uvc_fixture_control_get(
-    node: usize,
-    id: u32,
-) -> narf_drivers_video::v4l2_ioctl::ControlHookFuture {
-    Box::pin(async move {
-        let transport = UVC_FIXTURE_TRANSPORT.lock().clone().ok_or(19)?;
-        crate::uvc::control_get_with(&*transport, node, id).await
-    })
-}
+/// The units of the modelled camera: requests go to them as the live driver sends them
+/// (`unit_query_with`), over the modelled transport.
+#[derive(Debug)]
+struct UvcFixtureUnits(usize);
 
-fn uvc_fixture_control_set(
-    node: usize,
-    id: u32,
-    value: i32,
-) -> narf_drivers_video::v4l2_ioctl::ControlHookFuture {
-    Box::pin(async move {
-        let transport = UVC_FIXTURE_TRANSPORT.lock().clone().ok_or(19)?;
-        crate::uvc::control_set_with(&*transport, node, id, value).await
-    })
-}
-
-fn uvc_fixture_control_ops() -> narf_drivers_video::v4l2_ioctl::ControlOps {
-    narf_drivers_video::v4l2_ioctl::ControlOps {
-        get: uvc_fixture_control_get,
-        set: uvc_fixture_control_set,
+impl narf_drivers_video::v4l2_ioctl::ExtensionUnits for UvcFixtureUnits {
+    fn units(&self) -> Vec<narf_drivers_video::v4l2_ioctl::ExtensionUnit> {
+        Vec::new()
     }
+
+    fn query(
+        &self,
+        request: u8,
+        unit: u8,
+        selector: u8,
+        data: Vec<u8>,
+    ) -> narf_drivers_video::v4l2_ioctl::UnitHookFuture {
+        let node = self.0;
+        Box::pin(async move {
+            let transport = UVC_FIXTURE_TRANSPORT.lock().clone().ok_or(19)?;
+            crate::uvc::unit_query_with(&*transport, node, request, unit, selector, data).await
+        })
+    }
+}
+
+/// Have the controls of `node` ask the modelled camera.
+fn uvc_fixture_controls(node: usize) -> bool {
+    let units = Arc::new(UvcFixtureUnits(node));
+    narf_drivers_video::devfs_bridge::set_extension_units(node, units)
 }
 
 /// The modelled controls camera's unit-control table: the hardware
@@ -11146,7 +10869,7 @@ fn uvc_fixture_config_blob_bulk_only() -> Vec<u8> {
 /// packet-oriented, dwPacketLength 188) and no frame descriptors —
 /// frame size is negotiated in Probe/Commit. bcdUVC 1.5, so GET_CUR
 /// answers the 34-byte form (framing_info + versions).
-fn uvc_fixture_config_blob_stream_based() -> Vec<u8> {
+fn uvc_fixture_config_blob_stream_based(with_mjpeg: bool) -> Vec<u8> {
     let mut cfg = alloc::vec::Vec::new();
     // Configuration header (wTotalLength patched at the end).
     cfg.extend_from_slice(&[9, 2, 0, 0, 2, 1, 0, 0x80, 50]);
@@ -11158,15 +10881,29 @@ fn uvc_fixture_config_blob_stream_based() -> Vec<u8> {
     vc_header[3..5].copy_from_slice(&0x0150u16.to_le_bytes());
     vc_header[7..11].copy_from_slice(&48_000_000u32.to_le_bytes());
     cfg.extend_from_slice(&vc_header);
+    // Camera Terminal 1 without controls, and Output Terminal 3.
+    cfg.extend_from_slice(&[18, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+    cfg.extend_from_slice(&[0, 0, 0]);
+    cfg.extend_from_slice(&[9, 0x24, 0x03, 3, 0x01, 0x01, 0, 1, 0]);
     // Interface 1 alt 0: VideoStreaming, zero bandwidth.
     cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
-    // VS_INPUT_HEADER: 1 format, CS total 38 (14 + 24), endpoint 0x81,
-    // terminal 1.
-    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 38, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    // VS_INPUT_HEADER: endpoint 0x81, terminal 3.
+    let formats = 1 + u8::from(with_mjpeg);
+    let len = 38 + if with_mjpeg { 41 } else { 0 };
+    cfg.extend_from_slice(&[14, 0x24, 0x01, formats, len, 0, 0x81, 0, 3, 0, 0, 0, 1, 0]);
     // VS_FORMAT_STREAM_BASED: index 1, fixture GUID, dwPacketLength 188.
     cfg.extend_from_slice(&[24, 0x24, 0x12, 1]);
     cfg.extend_from_slice(b"STREAM-BASED-FIX");
     cfg.extend_from_slice(&188u32.to_le_bytes());
+    if with_mjpeg {
+        // Format 2: MJPEG, with one frame of 640 x 480 at 30 fps.
+        cfg.extend_from_slice(&[11, 0x24, 0x06, 2, 1, 0, 1, 0, 0, 0, 0]);
+        cfg.extend_from_slice(&[30, 0x24, 0x07, 1, 0, 128, 2, 224, 1]);
+        cfg.extend_from_slice(&[0; 12]);
+        cfg.extend_from_slice(&333_333u32.to_le_bytes());
+        cfg.push(1);
+        cfg.extend_from_slice(&333_333u32.to_le_bytes());
+    }
     // Interface 1 alt 1: isochronous IN endpoint (0x81, 1024-byte
     // packets, interval 1).
     cfg.extend_from_slice(&[9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0]);
@@ -11196,25 +10933,34 @@ fn uvc_fixture_config_blob_inner(
     vc_header[3..5].copy_from_slice(&bcd_uvc.to_le_bytes());
     vc_header[7..11].copy_from_slice(&clock_hz.to_le_bytes());
     cfg.extend_from_slice(&vc_header);
-    if let Some((ct_controls, pu_controls)) = controls {
-        // Camera Terminal (id 1, ITT_CAMERA 0x0201): focal lengths
-        // 0, bControlSize 3, bmControls (3 bytes), iTerminal 0.
-        let [c0, c1, c2, _] = ct_controls.to_le_bytes();
-        cfg.extend_from_slice(&[
-            19, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, c0, c1, c2, 0,
-        ]);
+    // Camera Terminal (id 1, ITT_CAMERA 0x0201): focal lengths
+    // 0, bControlSize 3, bmControls (3 bytes), iTerminal 0.
+    let [c0, c1, c2, _] = controls.map_or(0, |controls| controls.0).to_le_bytes();
+    cfg.extend_from_slice(&[
+        19, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, c0, c1, c2, 0,
+    ]);
+    if let Some((_, pu_controls)) = controls {
         // Processing Unit (id 2, source = terminal 1): max
         // multiplier 0, bControlSize 2, bmControls (2 bytes),
         // iProcessing 0.
         let [p0, p1] = pu_controls.to_le_bytes();
-        cfg.extend_from_slice(&[11, 0x24, 0x05, 2, 1, 0, 0, 2, p0, p1, 0]);
+        // From UVC 1.1 on bmVideoStandards is behind it.
+        let newer = bcd_uvc >= 0x0110;
+        let len = if newer { 12 } else { 11 };
+        cfg.extend_from_slice(&[len, 0x24, 0x05, 2, 1, 0, 0, 2, p0, p1, 0]);
+        if newer {
+            cfg.push(0);
+        }
     }
+    // Output Terminal (id 3), which streams what comes from the last unit.
+    let source = if controls.is_some() { 2 } else { 1 };
+    cfg.extend_from_slice(&[9, 0x24, 0x03, 3, 0x01, 0x01, 0, source, 0]);
     // Interface 1 alt 0: VideoStreaming, zero bandwidth.
     cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
     // VS_INPUT_HEADER: 1 format, CS total 67 + 4 per interval (71 for
-    // the usual single interval), endpoint 0x81, terminal 1.
+    // the usual single interval), endpoint 0x81, terminal 3.
     let cs_total = 67 + 4 * intervals.len() as u8;
-    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, cs_total, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, cs_total, 0, 0x81, 0, 3, 0, 0, 0, 1, 0]);
     // VS_FORMAT_UNCOMPRESSED: index 1, 1 frame, YUY2 GUID, 16 bpp.
     cfg.extend_from_slice(&[27, 0x24, 0x04, 1, 1]);
     cfg.extend_from_slice(&crate::uvc::GUID_FORMAT_YUY2);
@@ -11382,67 +11128,7 @@ fn uvc_fixture_frame_packets() -> Vec<Vec<u8>> {
 
 // ── Fixture ioctl plumbing (mirrors the video crate's v4l2 mock) ────
 
-const FIXTURE_ARG: u64 = 512;
-
-fn fixture_eno(e: i64) -> u64 {
-    (-e) as u64
-}
-
-fn fixture_ioc(dir: u32, nr: u32, size: u32) -> u32 {
-    (dir << 30) | (size << 16) | ((b'V' as u32) << 8) | nr
-}
-
-struct FixtureCtx {
-    mem: IrqSafeSpinLock<Vec<u8>>,
-}
-
-impl FixtureCtx {
-    fn new() -> Self {
-        Self {
-            mem: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
-        }
-    }
-    fn put_u32(&self, off: usize, v: u32) {
-        self.mem.lock()[FIXTURE_ARG as usize + off..FIXTURE_ARG as usize + off + 4]
-            .copy_from_slice(&v.to_ne_bytes());
-    }
-    fn put_i32(&self, off: usize, v: i32) {
-        self.put_u32(off, v as u32);
-    }
-    fn get_u32(&self, off: usize) -> u32 {
-        let m = self.mem.lock();
-        let a = FIXTURE_ARG as usize + off;
-        u32::from_ne_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]])
-    }
-    fn get_i32(&self, off: usize) -> i32 {
-        self.get_u32(off) as i32
-    }
-}
-
-impl narf_filesystem::IoctlContext for FixtureCtx {
-    fn read(&self, a: u64, b: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
-        narf_lib::context::might_fault();
-        let m = self.mem.lock();
-        let a = a as usize;
-        b.copy_from_slice(
-            m.get(a..a + b.len())
-                .ok_or(narf_filesystem::FsError::BadAddress)?,
-        );
-        Ok(())
-    }
-    fn write(&self, a: u64, b: &[u8]) -> Result<(), narf_filesystem::FsError> {
-        narf_lib::context::might_fault();
-        let mut m = self.mem.lock();
-        let a = a as usize;
-        m.get_mut(a..a + b.len())
-            .ok_or(narf_filesystem::FsError::BadAddress)?
-            .copy_from_slice(b);
-        Ok(())
-    }
-    fn nonblocking(&self) -> bool {
-        true
-    }
-}
+use crate::ioctl_fixture::{fixture_eno, fixture_ioc, FixtureCtx, FixtureEvents, FIXTURE_ARG};
 
 /// Poll a future once with a no-op waker.
 fn fixture_poll<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
@@ -11475,7 +11161,6 @@ fn fixture_drive<F: Future>(fut: F) -> Option<F::Output> {
 }
 
 type FixtureDevice = Arc<IrqSafeSpinLock<narf_drivers_video::devfs_bridge::VideoDevice>>;
-type FixtureEvents = Arc<IrqSafeSpinLock<narf_drivers_video::v4l2_ioctl::FdEvents>>;
 
 fn fixture_ioctl(
     dev: &FixtureDevice,
@@ -11913,7 +11598,7 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
     let transport = Arc::new(FixtureTransport::new(false, false, alloc::vec![]));
     transport.set_max_video_frame_size(16);
     transport.set_framing_info(0);
-    let blob = uvc_fixture_config_blob_stream_based();
+    let blob = uvc_fixture_config_blob_stream_based(true);
     let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
         &*transport,
         7,
@@ -11932,10 +11617,10 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
             Some(d) => d,
             None => return TestResult::Fail("bound device missing"),
         };
-        if device.formats.len() != 1
+        if device.formats.len() != 2
             || device.formats[0].pixel_fmt != narf_drivers_video::uvc::PixelFmt::StreamBased
         {
-            return TestResult::Fail("bind must retain one stream-based format");
+            return TestResult::Fail("bind must retain the stream-based format");
         }
     }
     // Stream-based formats are NOT selected at STREAMON through V4L2
@@ -11968,7 +11653,7 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
             Some(d) => d,
             None => return TestResult::Fail("bound device missing"),
         };
-        let config = device.reassembly_config();
+        let config = device.decoder_config().bounds;
         if !config.stream_based || config.max_frame_size != 16 || config.framing_info != 0 {
             return TestResult::Fail("pump config must be stream-based, bound 16, framing 0");
         }
@@ -12051,118 +11736,49 @@ kernel_test_in!(
 // EIO — no advertised format maps to a retained UVC format — before
 // any PROBE transfer is sent.
 fn smoke_usb_uvc_stream_based_streamon_unmapped_e2e() -> TestResult {
+    use crate::uvc::VsProbeCommit;
     narf_drivers_video::devfs_bridge::__reset_for_test();
     crate::uvc::__reset_uvc_for_test();
-    let transport = Arc::new(FixtureTransport::new(false, false, alloc::vec![]));
-    // The modelled 1.5 device's VC HEADER clock (48 MHz): GET_CUR answers it
-    // and COMMIT carries it — without this the fixture defaults to 0 and the
-    // byte-exact commit check fails on the clock bytes (26..30).
-    transport.set_clock(48_000_000);
-    transport.set_max_video_frame_size(16);
-    transport.set_framing_info(0);
-    *UVC_FIXTURE_TRANSPORT.lock() = Some(transport.clone());
-    let blob = uvc_fixture_config_blob_stream_based();
-    let idx = match narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
-        &*transport,
-        7,
-        &blob,
-        None,
-    )) {
-        Ok(idx) => idx,
-        Err(_) => {
-            return TestResult::Fail("bind against the modelled stream-based camera failed");
-        }
+    let transport = FixtureTransport::new(false, false, alloc::vec![]);
+    // Alone, the format leaves nothing to stream: no node, and none with
+    // formats that the camera does not have.
+    let blob = uvc_fixture_config_blob_stream_based(false);
+    let bind = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    if narf_scheduler::block_on(bind) != Err(crate::uvc::UvcError::NoFormat)
+        || narf_drivers_video::devfs_bridge::device_count() != 0
+    {
+        return TestResult::Fail("a camera without a format of V4L2's should not be bound");
+    }
+    // Beside another one it is kept, and not advertised.
+    let blob = uvc_fixture_config_blob_stream_based(true);
+    let bind = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    let Ok(idx) = narf_scheduler::block_on(bind) else {
+        return TestResult::Fail("bind against the modelled camera failed");
     };
     let node = {
         let devices = crate::uvc::UVC_DEVICES.lock();
-        let device = match devices.get(idx) {
-            Some(d) => d,
-            None => return TestResult::Fail("bound device missing"),
-        };
-        if device.formats.len() != 1
-            || device.formats[0].pixel_fmt != narf_drivers_video::uvc::PixelFmt::StreamBased
-        {
-            return TestResult::Fail("bind must retain one stream-based format");
-        }
+        let device = &devices[idx];
         // #2524: the retained format keeps its stream-encoding GUID.
-        if device.formats[0].guid_format != Some(*b"STREAM-BASED-FIX") {
-            return TestResult::Fail("bind must retain guid_format on the stream-based format");
+        if device.formats.len() != 2 || device.formats[0].guid_format != Some(*b"STREAM-BASED-FIX")
+        {
+            return TestResult::Fail("bind must retain the stream-based format and its GUID");
         }
         device.video_node
     };
-    if !narf_drivers_video::devfs_bridge::set_stream_ops(node, uvc_fixture_stream_ops()) {
-        return TestResult::Fail("installing fixture stream hooks failed");
+    let fourccs: Vec<u32> = narf_drivers_video::devfs_bridge::get_device(node)
+        .map(|dev| dev.lock().formats.iter().map(|f| f.fourcc).collect())
+        .unwrap_or_default();
+    if fourccs != [u32::from_le_bytes(*b"MJPG")] {
+        return TestResult::Fail("the node must advertise the MJPEG format alone");
     }
-    let dev = match narf_drivers_video::devfs_bridge::get_device(node) {
-        Some(d) => d,
-        None => return TestResult::Fail("registered video device missing"),
+    // A probe for it goes to no camera.
+    let wish = VsProbeCommit {
+        format_index: 1,
+        ..Default::default()
     };
-    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
-        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
-    ));
-    let ctx = FixtureCtx::new();
-    // ENUM_FMT must NOT advertise the 'MPEG' fourcc: stream-based
-    // formats map to nothing, so the node falls back to the default
-    // table (YUYV first).
-    {
-        let g = dev.lock();
-        if g.formats
-            .iter()
-            .any(|f| f.fourcc == u32::from_le_bytes(*b"MPEG"))
-        {
-            return TestResult::Fail("node must not advertise the 'MPEG' fourcc");
-        }
-        if g.formats.first().map(|f| f.fourcc) != Some(u32::from_le_bytes(*b"YUYV")) {
-            return TestResult::Fail("node must fall back to the default (YUYV-first) table");
-        }
-    }
-    // S_FMT requesting 'MPEG' resolves to the first advertised format
-    // (YUYV 640x480), which the camera does not have either.
-    let mpeg = u32::from_le_bytes(*b"MPEG");
-    ctx.put_u32(0, 1);
-    ctx.put_u32(8, 640);
-    ctx.put_u32(12, 480);
-    ctx.put_u32(16, mpeg);
-    match fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 5, 208)) {
-        Ok(r) if r == fixture_eno(5) => {}
-        Ok(_) => return TestResult::Fail("S_FMT should fail with EIO"),
-        Err(e) => return TestResult::Fail(e),
-    }
-    if dev.lock().format.fourcc != u32::from_le_bytes(*b"YUYV") {
-        return TestResult::Fail("a failed S_FMT must not set 'MPEG'");
-    }
-    // REQBUFS: 2 MMAP buffers, so STREAMON reaches the hardware
-    // composition instead of failing on the empty-buffer guard.
-    ctx.put_u32(0, 2);
-    ctx.put_u32(4, 1);
-    ctx.put_u32(8, 1);
-    match fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 8, 20)) {
-        Ok(0) => {}
-        Ok(_) => return TestResult::Fail("REQBUFS should succeed"),
-        Err(e) => return TestResult::Fail(e),
-    }
-    // STREAMON must fail with EIO: no advertised format maps to a
-    // retained UVC format, so negotiation never starts — no PROBE
-    // transfer is sent and no stream becomes active.
-    match fixture_streamon(&dev, &events, &ctx) {
-        Ok(r) if r == fixture_eno(5) => {}
-        Ok(_) => {
-            return TestResult::Fail("STREAMON should fail with EIO on a stream-based-only camera");
-        }
-        Err(e) => return TestResult::Fail(e),
-    }
-    if dev.lock().streaming {
-        return TestResult::Fail("device must not be streaming after a failed STREAMON");
-    }
-    if transport
-        .log()
-        .iter()
-        .any(|x| matches!(x, FixtureXfer::SetCurProbe { .. }))
-    {
-        return TestResult::Fail("no PROBE may be sent when no format maps");
-    }
-    if crate::uvc::UVC_DEVICES.lock()[idx].active_stream.is_some() {
-        return TestResult::Fail("no stream may be active after a failed STREAMON");
+    let probe = crate::uvc::stream_probe_with(&transport, node, wish);
+    if narf_scheduler::block_on(probe) != Err(5) {
+        return TestResult::Fail("a format without a name cannot be asked for");
     }
     TestResult::Pass
 }
@@ -12170,6 +11786,19 @@ kernel_test_in!(
     "drivers/usb/uvc",
     smoke_usb_uvc_stream_based_streamon_unmapped_e2e
 );
+
+/// VIDIOC_QUERYCTRL for control `id`: its id, type, minimum, maximum and default.
+fn fixture_queryctrl(
+    dev: &FixtureDevice,
+    events: &FixtureEvents,
+    ctx: &FixtureCtx,
+    id: u32,
+) -> Option<(u32, u32, i32, i32, i32)> {
+    ctx.put_u32(0, id);
+    let done = fixture_ioctl(dev, events, ctx, fixture_ioc(3, 36, 68)) == Ok(0);
+    let word = |at: usize| ctx.get_i32(at);
+    done.then(|| (ctx.get_u32(0), ctx.get_u32(4), word(40), word(44), word(52)))
+}
 
 /// V4L2 controls from real descriptors, end to end (#809): bind the
 /// modelled controls camera, assert the node advertises exactly the
@@ -12201,62 +11830,76 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
             Some(d) => d,
             None => return TestResult::Fail("bound device missing"),
         };
-        if device.pu_unit_id != 2 || device.ct_unit_id != 1 {
-            return TestResult::Fail("bind should record PU unit 2 + CT unit 1");
-        }
         device.video_node
     };
-    if !narf_drivers_video::devfs_bridge::set_control_ops(node, uvc_fixture_control_ops()) {
-        return TestResult::Fail("installing fixture control hooks failed");
+    if !uvc_fixture_controls(node) {
+        return TestResult::Fail("the modelled camera's units should be installed");
     }
     let dev = match narf_drivers_video::devfs_bridge::get_device(node) {
         Some(dev) => dev,
         None => return TestResult::Fail("registered video device missing"),
     };
-    // The node advertises exactly the 9 mapped controls, in PU-then-
-    // CT selector order — the 12 advertised bitmap bits minus the 3
-    // with no V4L2 integer mapping (scanning, pan/tilt-absolute,
-    // white-balance-component). The invented default table's 4
-    // controls are gone as a set: hue is here only because the PU
-    // bitmap sets it, with the device's own range.
-    let listed: Vec<(u32, i32, i32, i32, i32)> = dev
-        .lock()
-        .controls
-        .iter()
-        .map(|c| (c.id, c.min, c.max, c.default, c.value))
-        .collect();
-    let expect: Vec<(u32, i32, i32, i32, i32)> = alloc::vec![
-        (0x0098_0900, -64, 64, 0, 0),       // brightness
-        (0x0098_0901, 0, 64, 32, 32),       // contrast
-        (0x0098_0913, 0, 100, 0, 0),        // gain
-        (0x0098_0903, -180, 180, 0, 0),     // hue
-        (0x0098_0902, 0, 128, 64, 64),      // saturation
-        (0x009a_0902, 1, 10_000, 156, 156), // exposure absolute
-        (0x009a_090a, 0, 255, 0, 0),        // focus absolute
-        (0x009a_090c, 0, 1, 1, 1),          // focus auto
-        (0x009a_090d, 0, 400, 100, 100),    // zoom absolute
-    ];
-    if listed != expect {
-        return TestResult::Fail("node must advertise exactly the descriptor controls + ranges");
+    // The camera was asked once what each of its controls can do, and for nothing else:
+    // eight integers, the automatic focus, and the components of the white balance and pan
+    // and tilt, which have two values each.
+    let get_ctls = |request: Option<u8>| {
+        let log = transport.log();
+        let gets = log.iter().filter(|x| {
+            matches!(x, FixtureXfer::GetControl { request: r, unit, .. }
+                if *unit != 0 && request.is_none_or(|request| request == *r))
+        });
+        gets.count()
+    };
+    if (get_ctls(None), get_ctls(Some(0x86))) != (11, 11) {
+        return TestResult::Fail("bind must ask each control for GET_INFO alone");
     }
-    // The bind-time query must have asked the device for every
-    // advertised control's length and value — 7 queries per integer
-    // control (GET_LEN + GET_MIN + GET_MAX + GET_RES + GET_DEF +
-    // GET_CUR + GET_INFO) and 4 for the boolean focus-auto (GET_LEN +
-    // GET_DEF + GET_CUR + GET_INFO: UVC defines no range for it).
-    let log = transport.log();
-    let get_ctls = log
-        .iter()
-        .filter(|x| matches!(x, FixtureXfer::GetControl { unit, .. } if *unit != 0))
-        .count();
-    if get_ctls != 8 * 7 + 4 {
-        return TestResult::Fail("bind must query 7 requests per integer control, 4 per boolean");
-    }
-    // Drive the real dispatch.
     let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
         narf_drivers_video::v4l2_ioctl::FdEvents::new(),
     ));
     let ctx = FixtureCtx::new();
+    // The node offers for use exactly the 9 controls that the camera answers
+    // for, each unit's in the order of its descriptor. It describes the components of the
+    // white balance and pan and tilt too, but gives no answer for them, and
+    // the scanning mode is no V4L2 control. The invented default table's 4
+    // controls are gone as a set: hue is here only because the PU bitmap sets
+    // it, with the device's own range.
+    let ids: Vec<u32> = dev.lock().controls.iter().map(|c| c.id).collect();
+    let list = || {
+        let asked = ids.iter().filter_map(|id| {
+            let control = fixture_queryctrl(&dev, &events, &ctx, *id)?;
+            // One without limits is marked.
+            (ctx.get_u32(56) & 1 == 0).then_some(control)
+        });
+        asked
+            .map(|(id, _, min, max, default)| (id, min, max, default))
+            .collect::<Vec<(u32, i32, i32, i32)>>()
+    };
+    let listed = list();
+    let expect: Vec<(u32, i32, i32, i32)> = alloc::vec![
+        (0x0098_0900, -64, 64, 0),     // brightness
+        (0x0098_0901, 0, 64, 32),      // contrast
+        (0x0098_0903, -180, 180, 0),   // hue
+        (0x0098_0902, 0, 128, 64),     // saturation
+        (0x0098_0913, 0, 100, 0),      // gain
+        (0x009a_0902, 1, 10_000, 156), // exposure absolute
+        (0x009a_090a, 0, 255, 0),      // focus absolute
+        (0x009a_090d, 0, 400, 100),    // zoom absolute
+        (0x009a_090c, 0, 1, 1),        // focus auto
+    ];
+    if listed != expect {
+        return TestResult::Fail("node must advertise exactly the descriptor controls + ranges");
+    }
+    // An integer has four requests for its limits, and the automatic focus has GET_DEF
+    // alone. What the camera did not answer is asked for again.
+    let limits = [0x87, 0x82, 0x83, 0x84].map(|request| get_ctls(Some(request)));
+    if limits[1..] != [8, 8, 8] || limits[0] < 9 {
+        return TestResult::Fail("a control must be asked once for each of its limits");
+    }
+    let asked = get_ctls(None);
+    if list() != expect || get_ctls(None) - asked != limits[0] - 9 {
+        return TestResult::Fail("limits that the camera told must not be asked for again");
+    }
+    // Drive the real dispatch.
     const BRIGHTNESS: u32 = 0x0098_0900;
     const HUE: u32 = 0x0098_0903;
     const WB_TEMP: u32 = 0x0098_091a;
@@ -12331,6 +11974,7 @@ fn smoke_uvc_reset_resume_restores_the_controls() -> TestResult {
     crate::uvc::__reset_uvc_for_test();
     let transport = Arc::new(FixtureTransport::new(false, false, Vec::new()));
     transport.set_control_table(uvc_fixture_control_table());
+    *UVC_FIXTURE_TRANSPORT.lock() = Some(transport.clone());
     let bound = narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
         &*transport,
         7,
@@ -12341,14 +11985,29 @@ fn smoke_uvc_reset_resume_restores_the_controls() -> TestResult {
         return TestResult::Fail("bind against the modelled controls camera failed");
     };
     let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
-    const BRIGHTNESS: u32 = 0x0098_0900;
-    let set = crate::uvc::control_set_with(&*transport, node, BRIGHTNESS, 10);
-    if narf_scheduler::block_on(set).is_err() {
+    if !uvc_fixture_controls(node) {
+        return TestResult::Fail("the modelled camera's units should be installed");
+    }
+    let Some(dev) = narf_drivers_video::devfs_bridge::get_device(node) else {
+        return TestResult::Fail("registered video device missing");
+    };
+    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
+        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
+    ));
+    let ctx = FixtureCtx::new();
+    // S_CTRL of the brightness.
+    ctx.put_u32(0, 0x0098_0900);
+    ctx.put_i32(4, 10);
+    if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 28, 8)) != Ok(0) {
         return TestResult::Fail("setting the brightness failed");
     }
     let before = transport.log().len();
     narf_scheduler::block_on(crate::uvc::reset_resume_with(&*transport, 7));
     let sent = transport.log().split_off(before);
+    let resets = crate::uvc::UVC_DEVICES.lock()[idx].resets;
+    if resets != 1 {
+        return TestResult::Fail("the reset should be counted, for who listens to the camera");
+    }
     if !matches!(
         &sent[..],
         [FixtureXfer::SetInterface { alt: 0, .. }, FixtureXfer::SetControl(2, 0x02, value)]
@@ -12365,6 +12024,7 @@ fn smoke_uvc_reset_resume_restores_the_controls() -> TestResult {
     crate::uvc::detach_all_uvc(0, &[7]);
     let kept = crate::uvc::is_bound(0, 7);
     crate::uvc::detach_all_uvc(0, &[]);
+    *UVC_FIXTURE_TRANSPORT.lock() = None;
     if !kept || crate::uvc::is_bound(0, 7) {
         return TestResult::Fail("the wrong camera went with the reset");
     }
@@ -12373,6 +12033,86 @@ fn smoke_uvc_reset_resume_restores_the_controls() -> TestResult {
 kernel_test_in!(
     "drivers/usb/uvc",
     smoke_uvc_reset_resume_restores_the_controls
+);
+
+/// `uvc_query_ctrl` and `uvc_set_video_ctrl`: each class request has a limit of its own,
+/// that for the settings of a stream by the parameter `timeout`.
+fn smoke_uvc_requests_have_a_time_limit() -> TestResult {
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let transport = FixtureTransport::new(false, false, Vec::new());
+    transport.set_control_table(uvc_fixture_control_table());
+    let blob = uvc_fixture_config_blob_with_controls();
+    let bound = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    let Ok(idx) = narf_scheduler::block_on(bound) else {
+        return TestResult::Fail("bind against the modelled controls camera failed");
+    };
+    let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
+    let streaming = crate::uvc_params::request_timeout(0);
+    let mut limited = core::mem::take(&mut transport.state.lock().limited);
+    // The standard requests have no selector.
+    limited.retain(|(_, selector, _)| *selector != 0);
+    let (streams, units): (Vec<(u16, u16, u32)>, Vec<_>) =
+        limited.into_iter().partition(|(unit, ..)| *unit == 0);
+    if streams.is_empty() || streams.iter().any(|(.., limit)| *limit != streaming) {
+        return TestResult::Fail("PROBE has the time that the parameter says");
+    }
+    if units.is_empty() || units.iter().any(|(.., limit)| *limit != 5_000) {
+        return TestResult::Fail("a request to a unit has five seconds");
+    }
+    // The camera has no such control.
+    let query = crate::uvc::unit_query_with(&transport, node, 0x81, 2, 0x0f, alloc::vec![0; 2]);
+    let refused = narf_scheduler::block_on(query).is_err();
+    let limited = core::mem::take(&mut transport.state.lock().limited);
+    crate::uvc::__reset_uvc_for_test();
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    if !refused || limited.first() != Some(&(2, 0x0f, 5_000)) {
+        return TestResult::Fail("a request of a program has five seconds");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_uvc_requests_have_a_time_limit);
+
+/// `usb_set_configuration`, `usb_set_interface` and `usb_clear_halt`: a camera has five
+/// seconds for each, whatever `timeout` says of its streams.
+fn smoke_uvc_standard_requests_have_a_time_limit() -> TestResult {
+    // The same camera with its streaming endpoint in setting 0, the only one.
+    let whole = uvc_fixture_config_blob_bulk_only();
+    let mut single = whole.clone();
+    let second = single.windows(4).position(|bytes| bytes == [9, 4, 1, 1]);
+    let Some(second) = second else {
+        return TestResult::Fail("the camera should have a second setting");
+    };
+    single.drain(second..second + 9);
+    let total = (single.len() as u16).to_le_bytes();
+    single[2..4].copy_from_slice(&total);
+    // The configuration and setting 0 at first. Then the setting that streams and setting
+    // 0 again, or the end of a halt.
+    for (blob, expected) in [(&whole, 4), (&single, 3)] {
+        let (transport, _, dev, ctx, events) = match uvc_fixture_bound_with_blob(false, false, blob)
+        {
+            Ok(bound) => bound,
+            Err(error) => return TestResult::Fail(error),
+        };
+        let streamed = fixture_streamon(&dev, &events, &ctx) == Ok(0)
+            && fixture_streamoff(&dev, &events, &ctx) == Ok(0);
+        let limited = core::mem::take(&mut transport.state.lock().limited);
+        narf_drivers_video::devfs_bridge::__reset_for_test();
+        crate::uvc::__reset_uvc_for_test();
+        if !streamed {
+            return TestResult::Fail("the camera should stream");
+        }
+        let standard = limited.iter().filter(|(_, selector, _)| *selector == 0);
+        let limits: Vec<u32> = standard.map(|(.., limit)| *limit).collect();
+        if limits.len() < expected || limits.iter().any(|limit| *limit != 5_000) {
+            return TestResult::Fail("each standard request has five seconds");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_standard_requests_have_a_time_limit
 );
 
 /// Menu and boolean controls and the frame rate, end to end against the
@@ -12436,8 +12176,8 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
         Err(_) => return TestResult::Fail("bind against the modelled camera failed"),
     };
     let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
-    if !narf_drivers_video::devfs_bridge::set_control_ops(node, uvc_fixture_control_ops()) {
-        return TestResult::Fail("installing fixture control hooks failed");
+    if !uvc_fixture_controls(node) {
+        return TestResult::Fail("the modelled camera's units should be installed");
     }
     if !narf_drivers_video::devfs_bridge::set_stream_ops(node, uvc_fixture_stream_ops()) {
         return TestResult::Fail("installing fixture stream hooks failed");
@@ -12450,34 +12190,35 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
     const WB_AUTO: u32 = 0x0098_090c;
     const AE_MODE: u32 = 0x009a_0901;
     const AE_PRIORITY: u32 = 0x009a_0903;
-    // (id, type, min, max, default, value, menu mask)
-    let listed: Vec<(u32, u32, i32, i32, i32, i32, u64)> = dev
-        .lock()
-        .controls
+    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
+        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
+    ));
+    let ctx = FixtureCtx::new();
+    // (id, type, min, max, default)
+    let ids: Vec<u32> = dev.lock().controls.iter().map(|c| c.id).collect();
+    let listed: Vec<(u32, u32, i32, i32, i32)> = ids
         .iter()
-        .map(|c| {
-            (
-                c.id,
-                c.ctrl_type,
-                c.min,
-                c.max,
-                c.default,
-                c.value,
-                c.menu_mask,
-            )
-        })
+        .filter_map(|id| fixture_queryctrl(&dev, &events, &ctx, *id))
         .collect();
-    let expect: Vec<(u32, u32, i32, i32, i32, i32, u64)> = alloc::vec![
-        (BRIGHTNESS, 1, -64, 64, 0, 0, 0),
-        (POWER_LINE, 3, 0, 3, 1, 2, 0b1111),
-        (WB_AUTO, 2, 0, 1, 1, 1, 0),
-        // The whole menu; manual (item 1) and aperture priority (item 3)
-        // offered, aperture priority the default.
-        (AE_MODE, 3, 0, 3, 3, 1, 0b1010),
-        (AE_PRIORITY, 2, 0, 1, 0, 0, 0),
+    let expect: Vec<(u32, u32, i32, i32, i32)> = alloc::vec![
+        (BRIGHTNESS, 1, -64, 64, 0),
+        (POWER_LINE, 3, 0, 3, 1),
+        (WB_AUTO, 2, 0, 1, 1),
+        // The whole menu, aperture priority the default.
+        (AE_MODE, 3, 0, 3, 3),
+        (AE_PRIORITY, 2, 0, 1, 0),
     ];
     if listed != expect {
         return TestResult::Fail("node must advertise the menus and booleans with their types");
+    }
+    // Manual (item 1) and aperture priority (item 3) are offered.
+    let item = |index: u32| {
+        ctx.put_u32(0, AE_MODE);
+        ctx.put_u32(4, index);
+        fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 37, 44)) == Ok(0)
+    };
+    if [0, 1, 2, 3].map(item) != [false, true, false, true] {
+        return TestResult::Fail("QUERYMENU must offer the modes that the camera has");
     }
     let asked = |request: u8, unit: u8, selector: u8| {
         transport.log().iter().any(|x| {
@@ -12491,10 +12232,6 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
     if asked(0x82, 2, 0x0B) || asked(0x82, 1, 0x03) {
         return TestResult::Fail("boolean controls must not ask for a range");
     }
-    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
-        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
-    ));
-    let ctx = FixtureCtx::new();
     let set = |id: u32, value: i32| {
         ctx.put_u32(0, id);
         ctx.put_i32(4, value);
@@ -12603,6 +12340,7 @@ fn smoke_uvc_bulk_fallback_selection_rules() -> TestResult {
         transactions_per_interval: 1,
         max_payload_size: max,
         interval: 0,
+        companion: None,
     };
     let endpoints = alloc::vec![
         mk(2, 0x82, 1024, UvcStreamingTransport::Bulk),
@@ -12623,7 +12361,7 @@ fn smoke_uvc_bulk_fallback_selection_rules() -> TestResult {
     // And the bulk-only blob retains exactly one bulk endpoint and
     // no isochronous one, so activation on it has no iso candidate.
     let blob = uvc_fixture_config_blob_bulk_only();
-    let found = crate::uvc::find_video_streaming_endpoints(&blob);
+    let found = crate::uvc::find_video_streaming_endpoints(&blob, Default::default());
     if found.len() != 1 || found[0].transport != UvcStreamingTransport::Bulk {
         return TestResult::Fail("bulk-only blob should retain one bulk endpoint");
     }
@@ -13953,9 +13691,8 @@ fn smoke_uac_bind_outcome_reaches_card() -> TestResult {
 kernel_test_in!("drivers/usb/uac", smoke_uac_bind_outcome_reaches_card);
 kernel_test_in!("drivers/usb/uvc", smoke_uvc_probe_failure_fails_s_fmt);
 
-/// A camera that wants to send more than any alternate setting carries is asked
-/// to compress as far as it can, and one that does not say how far that is
-/// gives `ENOSPC`.
+/// The camera is held to what an alternate setting carries, and has to tell its
+/// limits.
 fn smoke_uvc_probe_fits_the_bandwidth() -> TestResult {
     use crate::uvc::VsProbeCommit;
     let (transport, idx, _dev, _ctx, _events) = match uvc_fixture_bound(false, false) {
@@ -13968,8 +13705,9 @@ fn smoke_uvc_probe_fits_the_bandwidth() -> TestResult {
         narf_scheduler::block_on(answer)
     };
     transport.state.lock().wants_more = true;
-    if probe() != Err(28) {
-        return TestResult::Fail("a camera without limits should be ENOSPC");
+    transport.state.lock().limits = None;
+    if probe() != Err(5) {
+        return TestResult::Fail("a camera that does not tell its limits should be EIO");
     }
     let [min, max] =
         [(1, 2, 3, 4), (10, 20, 30, 40)].map(|(key, p, quality, window)| VsProbeCommit {
@@ -13980,17 +13718,13 @@ fn smoke_uvc_probe_fits_the_bandwidth() -> TestResult {
             ..uvc_fixture_wish()
         });
     transport.state.lock().limits = Some([min, max]);
-    let compressed = VsProbeCommit {
-        comp_quality: 30,
-        ..min
-    };
+    // It asks for 3000 bytes in an interval, and there are 1024.
     let want = VsProbeCommit {
-        max_video_frame_size: 614_400,
-        max_payload_transfer_size: 1024,
-        ..compressed
+        comp_quality: 30,
+        ..uvc_fixture_answer()
     };
     if probe() != Ok(want) {
-        return TestResult::Fail("the camera should be asked to compress");
+        return TestResult::Fail("the bandwidth should be held to what there is");
     }
     transport.state.lock().wants_more = false;
     let want = VsProbeCommit {
@@ -15924,3 +15658,308 @@ fn smoke_usb_idle_suspend_spares_hid_ports() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/hub", smoke_usb_idle_suspend_spares_hid_ports);
+
+/// Frames reach the application under the numbers that the camera's count
+/// gives them, whether a buffer waited for them or not. One that lacks a packet
+/// has `V4L2_BUF_FLAG_ERROR`, and lost packets do not end the stream.
+fn smoke_uvc_frames_keep_their_numbers_e2e() -> TestResult {
+    const FLAG_ERROR: u32 = 0x40;
+    const PICTURE: usize = 640 * 480 * 2;
+    let (transport, idx, dev, ctx, events) = match uvc_fixture_bound(false, false) {
+        Ok(v) => v,
+        Err(e) => return TestResult::Fail(e),
+    };
+    if fixture_streamon(&dev, &events, &ctx) != Ok(0) {
+        return TestResult::Fail("STREAMON should succeed");
+    }
+    let generation = crate::uvc::UVC_DEVICES.lock()[idx].stream_generation;
+    let mut pump = Box::pin(crate::uvc::pump_video_frames_with(
+        idx,
+        &*transport,
+        generation,
+    ));
+    // The next frame, as (sequence, bytes, damaged).
+    let mut next = || {
+        for _ in 0..10_000 {
+            if fixture_poll(pump.as_mut()).is_ready() {
+                return None;
+            }
+            ctx.put_u32(4, 1);
+            ctx.put_u32(60, 1);
+            if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 17, 88)) == Ok(0) {
+                let damaged = ctx.get_u32(12) & FLAG_ERROR != 0;
+                return Some((ctx.get_u32(56), ctx.get_u32(8) as usize, damaged));
+            }
+        }
+        None
+    };
+    // The frame of the bind is not as long as its picture.
+    if next() != Some((0, 14, true)) {
+        return TestResult::Fail("a short uncompressed frame is delivered with the error flag");
+    }
+    // A whole picture, whose end is only that the next frame begins.
+    let mut left = PICTURE;
+    while left != 0 {
+        let len = left.min(1022);
+        transport.stage_packet(uvc_fixture_packet(0x80, &alloc::vec![7; len]));
+        left -= len;
+    }
+    transport.stage_packet(uvc_fixture_packet(0x81, b"a"));
+    if next() != Some((1, PICTURE, false)) {
+        return TestResult::Fail("the next frame ends one that has no mark at its end");
+    }
+    // Two frames that no buffer waits for, and then one that lost packets.
+    transport.stage_packet(uvc_fixture_packet(0x83, b"b"));
+    transport.stage_packet(uvc_fixture_packet(0x82, b"c"));
+    for _ in 0..100 {
+        if fixture_poll(pump.as_mut()).is_ready() {
+            return TestResult::Fail("the pump should go on");
+        }
+    }
+    if fixture_qbuf_index(&dev, &events, &ctx, 0).is_err() {
+        return TestResult::Fail("QBUF should succeed");
+    }
+    for _ in 0..12 {
+        transport.stage_packet(Vec::new());
+    }
+    transport.stage_packet(uvc_fixture_packet(0x83, b"last"));
+    let mut last = None;
+    let deadline = narf_time::Deadline::after_ns(5_000_000_000);
+    while last.is_none() && !deadline.expired() {
+        if fixture_poll(pump.as_mut()).is_ready() {
+            return TestResult::Fail("lost packets must not end the stream");
+        }
+        ctx.put_u32(4, 1);
+        ctx.put_u32(60, 1);
+        if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 17, 88)) == Ok(0) {
+            let damaged = ctx.get_u32(12) & FLAG_ERROR != 0;
+            last = Some((ctx.get_u32(56), ctx.get_u32(8), damaged));
+        }
+    }
+    drop(pump);
+    if fixture_streamoff(&dev, &events, &ctx) != Ok(0) {
+        return TestResult::Fail("STREAMOFF should succeed");
+    }
+    // Number 2 and 3 are those that were lost.
+    if last != Some((4, 4, true)) {
+        return TestResult::Fail("a gap in the numbers must tell of lost frames");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_uvc_frames_keep_their_numbers_e2e);
+
+/// A camera that does not say what it streams gets no node, and one that is
+/// known not to answer for its limits is not asked for them.
+fn smoke_uvc_bind_knows_its_cameras() -> TestResult {
+    use narf_drivers_video::devfs_bridge::device_count;
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let blob = uvc_fixture_config_blob();
+    let transport = FixtureTransport::new(false, false, Vec::new());
+    transport.state.lock().silent = true;
+    let bind = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    if narf_scheduler::block_on(bind).is_ok()
+        || device_count() != 0
+        || crate::uvc::attached_uvc_count() != 0
+    {
+        return TestResult::Fail("a silent camera should not be bound");
+    }
+    // 0416:a91a has the quirk PROBE_MINMAX.
+    let transport = FixtureTransport::new(false, false, Vec::new());
+    {
+        let mut state = transport.state.lock();
+        state.ids = [0x0416, 0xa91a];
+        state.limits = None;
+        state.wants_more = true;
+    }
+    let bind = crate::uvc::try_bind_video_with_transport(&transport, 7, &blob, None);
+    let Ok(idx) = narf_scheduler::block_on(bind) else {
+        return TestResult::Fail("bind failed");
+    };
+    let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
+    let probe =
+        |wish| narf_scheduler::block_on(crate::uvc::stream_probe_with(&transport, node, wish));
+    if probe(uvc_fixture_wish()) != Ok(uvc_fixture_answer()) {
+        return TestResult::Fail("a camera without limits should be probed all the same");
+    }
+    // In a frame that it does not describe, nothing says what is too much.
+    let unknown = crate::uvc::VsProbeCommit {
+        frame_index: 9,
+        ..uvc_fixture_wish()
+    };
+    if probe(unknown) != Err(28) {
+        return TestResult::Fail("too much bandwidth without limits should be ENOSPC");
+    }
+    let asked = |x: &FixtureXfer| {
+        matches!(
+            x,
+            FixtureXfer::GetControl {
+                request: 0x82 | 0x83,
+                unit: 0,
+                selector: 1
+            }
+        )
+    };
+    if transport.log().iter().any(asked) {
+        return TestResult::Fail("the quirk says not to ask for the limits");
+    }
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_uvc_bind_knows_its_cameras);
+
+/// A camera whose own figure is known to be wrong gets an estimate.
+fn smoke_uvc_bandwidth_is_estimated() -> TestResult {
+    use narf_drivers_video::uvc::negotiate::{fit_bandwidth, Bandwidth};
+    use narf_drivers_video::uvc::quirks::FIX_BANDWIDTH;
+    let blob = uvc_fixture_config_blob();
+    let formats = narf_drivers_video::uvc::probe_uvc(&blob)
+        .ok()
+        .and_then(|p| narf_drivers_video::uvc::parse_streaming_descriptors(&p.vs_cs_blob).ok())
+        .unwrap_or_default();
+    // 640 x 480 x 2 bytes at 31 frames a second, and 12 for the header.
+    for (quirks, high_speed, most, want) in [
+        (0, true, 3072, 500),
+        (FIX_BANDWIDTH, true, 3072, 2392),
+        (FIX_BANDWIDTH, true, 2000, 2000),
+        (FIX_BANDWIDTH, false, 20_000, 19_058),
+    ] {
+        let mut control = crate::uvc::VsProbeCommit {
+            max_payload_transfer_size: 500,
+            ..uvc_fixture_answer()
+        };
+        let limits = Bandwidth {
+            most: Some(most),
+            high_speed,
+            quirks,
+        };
+        fit_bandwidth(&formats, limits, &mut control);
+        if control.max_payload_transfer_size != want {
+            return TestResult::Fail("wrong bandwidth");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uvc", smoke_uvc_bandwidth_is_estimated);
+
+/// A camera with the two motors of Logitech's unit, 230, and a unit of its own, 229, whose
+/// control 1 has two bytes and control 2 does not tell its length.
+#[derive(Debug)]
+struct Motors;
+
+impl narf_drivers_video::v4l2_ioctl::ExtensionUnits for Motors {
+    fn units(&self) -> Vec<narf_drivers_video::v4l2_ioctl::ExtensionUnit> {
+        // UVC_GUID_LOGITECH_MOTOR_CONTROL_V1
+        const MOTOR: [u8; 16] = [
+            0x82, 0x06, 0x61, 0x63, 0x70, 0x50, 0xab, 0x49, 0xb8, 0xcc, 0xb3, 0x85, 0x5e, 0x8d,
+            0x22, 0x56,
+        ];
+        [(230, MOTOR, 1), (229, [7; 16], 0b11)]
+            .into_iter()
+            .map(
+                |(id, guid, controls)| narf_drivers_video::v4l2_ioctl::ExtensionUnit {
+                    id,
+                    guid,
+                    controls: alloc::vec![controls],
+                },
+            )
+            .collect()
+    }
+
+    fn query(
+        &self,
+        request: u8,
+        _unit: u8,
+        selector: u8,
+        data: Vec<u8>,
+    ) -> narf_drivers_video::v4l2_ioctl::UnitHookFuture {
+        let answer = match (request, selector) {
+            (0x85, 2) => Err(32),
+            (0x85, _) => Ok(alloc::vec![2, 0]),
+            (0x86, _) => Ok(alloc::vec![3]),
+            _ => Ok(data),
+        };
+        alloc::boxed::Box::pin(async move { answer })
+    }
+}
+
+/// With `CONTROL` and `FORMAT` in `trace` the log has each control and mapping of a camera
+/// once, what the camera says of a maker's control, and how a format is chosen.
+fn smoke_uvc_trace_tells_of_controls_and_formats() -> TestResult {
+    use crate::uvc_ctrl::{tell_controls, ControlUnit};
+    use narf_drivers_video::uvc::ControlId;
+    use narf_drivers_video::v4l2_ioctl::{map_standard, ControlState};
+    const QUERY: u32 = 0xC010_7521;
+    crate::uvc_params::register();
+    let Some(params) = narf_filesystem::sysfs::find_module_kobject("uvcvideo")
+        .and_then(|kobject| kobject.get_child("parameters"))
+    else {
+        return TestResult::Fail("no /sys/module/uvcvideo/parameters");
+    };
+    let was = params.attr_show("trace").unwrap_or_default();
+    let chosen = params.attr_store("trace", b"12\n");
+    let unit = ControlUnit {
+        id: 231,
+        terminal: false,
+        // Brightness, and one that V4L2 has no control for.
+        controls: 1 | 1 << 14,
+    };
+    let brightness = ControlState::integer(0x0098_0900, "Brightness", 0, 9, 1, 0, 0);
+    let brightness = brightness.of(231, ControlId::Brightness);
+    tell_controls("9.8.7", &[unit], &[brightness]);
+    let bound = uvc_fixture_bound(false, false);
+    let mut answers = Vec::new();
+    if let Ok((_, _, dev, ctx, events)) = &bound {
+        let node = dev.lock().index;
+        narf_drivers_video::devfs_bridge::set_extension_units(node, Arc::new(Motors));
+        narf_scheduler::block_on(map_standard(node, (0, 0)));
+        // GET_CUR of two bytes, twice, and of the control without a length.
+        for selector in [1, 1, 2] {
+            ctx.put_u32(0, u32::from_le_bytes([229, selector, 0x81, 0]));
+            ctx.put_u32(4, 2);
+            ctx.put_u32(8, (FIXTURE_ARG + 128) as u32);
+            ctx.put_u32(12, ((FIXTURE_ARG + 128) >> 32) as u32);
+            answers.push(fixture_ioctl(dev, events, ctx, QUERY));
+        }
+    }
+    let _ = params.attr_store("trace", was.as_bytes());
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    if let Err(error) = bound {
+        return TestResult::Fail(error);
+    }
+    if chosen != Some(Ok(())) || answers != [Ok(0), Ok(0), Ok(fixture_eno(2))] {
+        return TestResult::Fail("a control without a length is none");
+    }
+    let log = narf_console::klog::snapshot();
+    let count = |line: &str| {
+        let line = line.as_bytes();
+        log.windows(line.len()).filter(|part| *part == line).count()
+    };
+    for line in [
+        "Added control 00000000-0000-0000-0000-000000000101/2 to device 9.8.7 entity 231",
+        "Adding mapping 'Brightness' to control 00000000-0000-0000-0000-000000000101/2",
+        "Added control 00000000-0000-0000-0000-000000000101/14 to device 9.8.7 entity 231",
+        "Adding mapping 'Pan, Relative' to control 63610682-5070-49ab-b8cc-b3855e8d2256/1",
+        "XU control 07070707-0707-0707-0707-070707070707/1 queried: len 2, flags { get 1 set 1 \
+         auto 0 }",
+        "GET_LEN failed on control 07070707-0707-0707-0707-070707070707/2 (-32)",
+        "Trying format 0x56595559 (YUYV): 640x480",
+    ] {
+        if count(line) != 1 {
+            return TestResult::Fail("the log does not have a step with a control once");
+        }
+    }
+    if count("Using default frame interval ") == 0 {
+        return TestResult::Fail("the log does not say which interval a format has");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_trace_tells_of_controls_and_formats
+);
+
+#[path = "uvc_stream_tests.rs"]
+mod uvc_streams;
