@@ -81,9 +81,7 @@ async function boot() {
     mod.locateFile = asset;
     mod.arguments = [
         "-display", "none", "-monitor", "none", "-no-reboot",
-        // The old PIT timer shares an interrupt line with the HPET. NARF
-        // leaves that line open and would drown in the PIT's interrupts.
-        "-M", "pc,hpet=off",
+        "-M", "pc",
         // Ctrl+C goes to the guest and does not end QEMU.
         "-chardev", "stdio,id=tty,signal=off", "-device", "isa-serial,chardev=tty",
         "-m", "1024M", "-cpu", "max", "-accel", "tcg,tb-size=128",

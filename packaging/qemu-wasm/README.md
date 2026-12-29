@@ -63,13 +63,9 @@ python3 packaging/qemu-wasm/smoke.py target/qemu-wasm
   [ktock's demo images](https://github.com/ktock/qemu-wasm-demo-images/tree/b7c549b5e6f4c376f76483a03e983214421434ad/alpine-x86_64),
   xterm.js 5.3.0 and xterm-pty 0.11.1. No Alpine Linux guest, proxy or
   remote runtime is needed.
-* The emulated PC has no HPET (`-M pc,hpet=off`). NARF leaves the HPET's
-  interrupt line open while it does not use the HPET, and the old PIT timer
-  drives the same line: the guest would do little but take its interrupts,
-  and never reach the prompt.
-* The guest's clock runs at normal speed, but the emulated CPU is slow and
-  the kernel's 1 kHz timer takes a large part of it. Do not measure
-  performance here.
+* The guest's clock runs at normal speed, but the emulated CPU is slow. At
+  the kernel's default of 1000 ticks a second the timer takes most of it, so
+  build with `hz-250`. Do not measure performance here.
 * The packager swaps two calls in Emscripten 3.1.50's `emscripten_proxy_finish()`
   and `cancel_ctx()`, as [Emscripten's own fix](https://github.com/emscripten-core/emscripten/pull/26582)
   does. Without it a thread of QEMU can miss the end of a system call that the

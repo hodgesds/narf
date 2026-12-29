@@ -33,7 +33,7 @@ jobs:
       # build takes most of this workflow's time.
       - name: Name the kernel's source
         id: tree
-        run: echo "key=demo-kernel-$(git ls-tree HEAD | grep -vP '\t(packaging|\.github|.*\.md)$' | sha256sum | cut -c1-32)" | tee -a "$GITHUB_OUTPUT"
+        run: echo "key=demo-kernel-hz250-$(git ls-tree HEAD | grep -vP '\t(packaging|\.github|.*\.md)$' | sha256sum | cut -c1-32)" | tee -a "$GITHUB_OUTPUT"
       - name: Reuse a build of the same source
         id: cache
         uses: actions/cache@v5
@@ -60,7 +60,7 @@ jobs:
       - name: Build the kernel
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          cargo narf build bzimage --arch=x86_64 \
+          cargo narf build bzimage --arch=x86_64 --features hz-250 \
             --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
           git rev-parse HEAD >target/x86_64-unknown-none/release/narf-frame.commit
 

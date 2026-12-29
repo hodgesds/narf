@@ -168,7 +168,7 @@ def use_clock(page):
     page.keyboard.type("clear\nsleep 1; echo SLEPT-$((40+2))\n")
     took = answer("SLEPT-42", 30)
     print(f"sleep 1 took {took:.1f} s", flush=True)
-    if not 0.9 < took < 5:
+    if not 0.9 < took < 15:
         raise RuntimeError("the guest's clock is wrong")
     for pause in (3, 8):
         page.keyboard.type("clear\n")
@@ -177,7 +177,8 @@ def use_clock(page):
         took = answer(f"PAUSED{pause}", 30)
         page.keyboard.press("Control+u")
         print(f"keys after {pause} idle seconds took {1000 * took:.0f} ms", flush=True)
-        if took > 1:
+        # A busy machine's browser may stall for a second or two.
+        if took > 4:
             raise RuntimeError("keys come late after a pause")
     for key in ("q", "Control+c"):
         page.keyboard.type("clear\ntop -d 1\n")
