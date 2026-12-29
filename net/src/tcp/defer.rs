@@ -84,10 +84,13 @@ impl SynAckTimer {
         waiting: Waiting,
         defer_accept: u8,
     ) -> Self {
+        /// `MAX_TCP_SYNCNT`.
+        const MOST: u32 = 127;
         let mut retries = match own {
             0 => ctl.synack_retries.unsigned(),
             own => u32::from(own),
-        };
+        }
+        .min(MOST);
         if waiting.half_open * 2 > backlog.max(8) {
             let mut young = waiting.young * 2;
             while retries > 2 && waiting.half_open >= young {
@@ -204,4 +207,14 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/defer", the_synack_timer_of_a_waiting_child);
+
+    /// `MAX_TCP_SYNCNT` bounds the retries of a SYN-ACK, wherever they were set.
+    fn the_retries_of_a_synack_are_bounded() -> TestResult {
+        let ctl = &narf_lib::sysctl::tcp::INITIAL;
+        let retries = |own| SynAckTimer::new(own, ctl, 8, Default::default(), 0).retries;
+        kt_assert_eq!(retries(255), 127);
+        kt_assert_eq!(retries(9), 9);
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/defer", the_retries_of_a_synack_are_bounded);
 }
