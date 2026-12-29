@@ -608,6 +608,9 @@ fn ipv4_address_message_carries_ifa_flags_and_cacheinfo() -> narf_kernel_test::T
         ifindex: 1,
         prefix_len: 8,
         addr: [127, 0, 0, 1],
+        peer: [127, 0, 0, 1],
+        secondary: false,
+        given: 0,
         label: "lo".into(),
     };
     let msg = build_newaddr(&addr, 3, 0);
@@ -2724,7 +2727,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
 
         // One entry more than `MAX_CONFIGURED` is ENOBUFS, elsewhere it is not.
         // An address of the namespace's own `lo` counts like any other.
-        let on_lo = crate::iface::LoopbackChange::AddIpv4([127, 0, 9, 1], 8);
+        let on_lo = crate::iface::LoopbackChange::AddIpv4([127, 0, 9, 1], 8, 0);
         if crate::iface::change_namespace_loopback(NET, on_lo) != Ok(true) {
             return Err("no address on the namespace's lo");
         }

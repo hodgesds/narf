@@ -2925,6 +2925,8 @@ struct LoopbackAddr {
     addr: ([u8; 4], u8),
     /// `IFA_F_SECONDARY`. The primary ones come first.
     secondary: bool,
+    /// The others of its flags ([`crate::ifaddr::kept_flags`]).
+    flags: u32,
     /// As for the addresses of other devices ([`crate::ifaddr`]).
     _memory: ObjMemory,
 }
@@ -2941,8 +2943,8 @@ pub struct NamespaceLoopback {
     pub up: bool,
     /// The IPv4 addresses, `(address, prefix length)`, in list order.
     pub ipv4: Vec<([u8; 4], u8)>,
-    /// Of each of them whether it is a secondary one.
-    pub(crate) secondary: Vec<bool>,
+    /// Of each of them whether it is a secondary one, and its other flags.
+    pub(crate) flags: Vec<(bool, u32)>,
     pub mtu: u32,
     pub stats: IfaceCounterSnapshot,
 }
@@ -3004,7 +3006,7 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
         ifname: lo.entry.ifname.clone(),
         up: lo.entry.link_up,
         ipv4: lo.ipv4.iter().map(|a| a.addr).collect(),
-        secondary: lo.ipv4.iter().map(|a| a.secondary).collect(),
+        flags: lo.ipv4.iter().map(|a| (a.secondary, a.flags)).collect(),
         mtu: lo.entry.mtu,
         stats: stats_of(&lo.entry),
     })
@@ -3015,8 +3017,8 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
 pub enum LoopbackChange {
     /// `dev_change_flags`: set or clear IFF_UP.
     Link(bool),
-    /// `__inet_insert_ifa` of `(address, prefix length)`.
-    AddIpv4([u8; 4], u8),
+    /// `__inet_insert_ifa` of `(address, prefix length)` with `ifa_flags`.
+    AddIpv4([u8; 4], u8, u32),
     /// `devinet_ioctl`: put this one in the place of the first.
     SetPrimaryIpv4([u8; 4], u8),
     /// `inet_del_ifa` of `(address, prefix length)`.
@@ -3054,21 +3056,24 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
                     // `inetdev_event(NETDEV_UP)`: a loopback device gets
                     // 127.0.0.1/8; `inet_insert_ifa` drops it when the same
                     // address is already configured.
-                    lo.insert_ipv4([127, 0, 0, 1], 8, memory);
+                    lo.insert_ipv4(([127, 0, 0, 1], 8), 0, memory);
                 }
                 changed
             }
-            LoopbackChange::AddIpv4(addr, prefix_len) => lo.insert_ipv4(addr, prefix_len, memory),
+            LoopbackChange::AddIpv4(addr, prefix_len, flags) => {
+                lo.insert_ipv4((addr, prefix_len), flags, memory)
+            }
             LoopbackChange::SetPrimaryIpv4(addr, prefix_len) => {
                 let new = (addr, prefix_len);
                 if lo.ipv4.first().is_some_and(|a| a.addr == new) {
                     return Ok(false);
                 }
+                let flags = lo.ipv4.first().map_or(0, |a| a.flags);
                 if !lo.ipv4.is_empty() {
                     lo.delete_ipv4(0, promote);
                 }
                 // It may be there as one of the others.
-                let _ = lo.insert_ipv4(addr, prefix_len, memory);
+                let _ = lo.insert_ipv4(new, flags, memory);
                 lo.entry.ipv4 = lo.ipv4.first().map_or(addr, |a| a.addr.0);
                 true
             }
@@ -3129,7 +3134,7 @@ impl NamespaceLoopbackEntry {
     }
 
     /// A secondary address goes to the end.
-    fn place_ipv4(&mut self, addr: ([u8; 4], u8), memory: ObjMemory) {
+    fn place_ipv4(&mut self, addr: ([u8; 4], u8), flags: u32, memory: ObjMemory) {
         let secondary = self.ipv4.iter().any(|a| same_prefix(a.addr, addr));
         let at = if secondary {
             self.ipv4.len()
@@ -3139,6 +3144,7 @@ impl NamespaceLoopbackEntry {
         let own = LoopbackAddr {
             addr,
             secondary,
+            flags: crate::ifaddr::kept_flags(flags),
             _memory: memory,
         };
         self.ipv4.insert(at, own);
@@ -3166,13 +3172,13 @@ impl NamespaceLoopbackEntry {
     }
 
     /// `__inet_insert_ifa`, unless the same address and prefix is already there.
-    fn insert_ipv4(&mut self, addr: [u8; 4], prefix_len: u8, memory: ObjMemory) -> bool {
-        if self.ipv4.iter().any(|a| a.addr == (addr, prefix_len)) {
+    fn insert_ipv4(&mut self, addr: ([u8; 4], u8), flags: u32, memory: ObjMemory) -> bool {
+        if self.ipv4.iter().any(|a| a.addr == addr) {
             return false;
         }
-        self.place_ipv4((addr, prefix_len), memory);
+        self.place_ipv4(addr, flags, memory);
         if self.entry.ipv4 == [0; 4] {
-            self.entry.ipv4 = addr;
+            self.entry.ipv4 = addr.0;
         }
         true
     }
@@ -5666,18 +5672,23 @@ pub fn add_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
 /// IFA_F_NOPREFIXROUTE, which gets no kernel prefix route.
 pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_route: bool) {
     let memory = ObjMemory::default();
-    add_peer_addr(iface_name, addr, addr, prefix_len, prefix_route, memory);
+    let flags = if prefix_route {
+        0
+    } else {
+        crate::ipv6::addrs::IFA_F_NOPREFIXROUTE
+    };
+    add_peer_addr(iface_name, addr, addr, prefix_len, flags, memory);
 }
 
 /// [`add_addr_with`] for an address whose link leads to `peer`
-/// (`ip addr add ADDR peer PEER`), with the `memory` of
+/// (`ip addr add ADDR peer PEER`) and that has the `flags` (`IFA_F_*`), with the `memory` of
 /// [`crate::ifaddr::addr_memory`] if a program asked for it.
 pub(crate) fn add_peer_addr(
     iface_name: &str,
     addr: [u8; 4],
     peer: [u8; 4],
     prefix_len: u8,
-    prefix_route: bool,
+    flags: u32,
     memory: ObjMemory,
 ) {
     crate::ifaddr::iface_add_peer(
@@ -5685,7 +5696,7 @@ pub(crate) fn add_peer_addr(
         crate::ipv4::Ipv4Addr(addr),
         crate::ipv4::Ipv4Addr(peer),
         prefix_len,
-        prefix_route,
+        flags,
         memory,
     );
     // The first address a device gets is its primary: the source address

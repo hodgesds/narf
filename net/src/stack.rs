@@ -445,21 +445,13 @@ impl AdminHandle {
         prefix_len: u8,
         ifa_flags: u32,
     ) -> Result<(), AdminError> {
-        const IFA_F_NOPREFIXROUTE: u32 = 0x200;
         self.check_live()?;
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
         self.validate_ipv4(addr, |known| known.prefix_len == prefix_len)?;
         let memory = crate::ifaddr::addr_memory().map_err(AdminError::DeviceError)?;
-        crate::iface::add_peer_addr(
-            &self.iface_name,
-            addr,
-            peer,
-            prefix_len,
-            ifa_flags & IFA_F_NOPREFIXROUTE == 0,
-            memory,
-        );
+        crate::iface::add_peer_addr(&self.iface_name, addr, peer, prefix_len, ifa_flags, memory);
         crate::route::address_added(&self.iface_name);
         Ok(())
     }

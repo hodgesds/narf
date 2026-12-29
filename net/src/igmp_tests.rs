@@ -792,3 +792,55 @@ fn an_address_may_be_a_group() -> TestResult {
     })
 }
 kernel_test_in!("net/igmp", an_address_may_be_a_group);
+
+/// `inet_rtm_to_ifa`, `__inet_insert_ifa`, `inet_fill_ifaddr`: an address has the flags that
+/// it was added with, but for those of IPv6, and a request for the same one changes none.
+fn an_address_keeps_its_flags() -> TestResult {
+    use crate::ipv6::addrs::{IFA_F_NODAD, IFA_F_NOPREFIXROUTE, IFA_F_STABLE_PRIVACY};
+    with_device("igmpt-flags", |name| {
+        let ifindex = iface::ifindex_of(name).ok_or("no device")?;
+        let addr = group(16);
+        // NLM_F_CREATE | NLM_F_REPLACE.
+        let add = |flags: u32| {
+            let mut body = alloc::vec![rt::AF_INET, 32, 0, 0];
+            body.extend_from_slice(&ifindex.to_ne_bytes());
+            put(&mut body, rt::IFA_LOCAL, &addr);
+            put(&mut body, rt::IFA_FLAGS, &flags.to_ne_bytes());
+            change(0, rt::RTM_NEWADDR, 0x500, &body)
+        };
+        let mut dump = request(rt::RTM_GETADDR, 0x301, 0);
+        dump[16] = rt::AF_INET;
+        // `ifa_flags` of `struct ifaddrmsg`, and IFA_FLAGS, of the one address.
+        let shown = || -> Option<(u8, u32)> {
+            let told = answer(&dump);
+            let about = |m: &&Vec<u8>| {
+                m.get(4..6) == Some(&rt::RTM_NEWADDR.to_ne_bytes()[..])
+                    && m.get(20..24) == Some(&ifindex.to_ne_bytes()[..])
+            };
+            let message = told.iter().find(about)?;
+            let mut rest = message.get(24..)?;
+            loop {
+                let head = rest.first_chunk::<4>()?;
+                let len = usize::from(u16::from_ne_bytes([head[0], head[1]])).max(4);
+                if u16::from_ne_bytes([head[2], head[3]]) == rt::IFA_FLAGS {
+                    let flags = rest.get(4..8)?.try_into().ok()?;
+                    return Some((message[18], u32::from_ne_bytes(flags)));
+                }
+                rest = rest.get(len.next_multiple_of(4)..)?;
+            }
+        };
+        let kept = IFA_F_MCAUTOJOIN | IFA_F_NOPREFIXROUTE;
+        if add(kept | IFA_F_NODAD | IFA_F_STABLE_PRIVACY) != 0 {
+            return Err("an address with flags is refused");
+        }
+        let expected = Some((0x80, kept | rt::IFA_F_PERMANENT));
+        if shown() != expected {
+            return Err("an address is not shown with the flags that it was given");
+        }
+        if add(0) != 0 || shown() != expected {
+            return Err("a request for the same address changes its flags");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/igmp", an_address_keeps_its_flags);
