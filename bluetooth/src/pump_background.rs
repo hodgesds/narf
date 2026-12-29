@@ -26,8 +26,9 @@ use crate::autoconnect::{
     self, ConnParams, ACTION_ALWAYS, ACTION_DIRECT, ACTION_REPORT, FLAG_ADDRESS_RESOLUTION,
     FLAG_DEVICE_PRIVACY,
 };
-use crate::event::LeExtendedAdvertisingReport;
+use crate::event::{EventCode, LeExtendedAdvertisingReport};
 use crate::gap::{self, CentralPhase, ExtendedScannerPhase};
+use crate::hci::Event;
 use crate::identity;
 use crate::opcode as op;
 use crate::transport::TransportError;
@@ -46,6 +47,12 @@ const SCAN_CONNECT: (u16, u16) = (0x0060, 0x0060);
 
 /// How long a connect may take (Linux `HCI_LE_CONN_TIMEOUT`).
 pub(super) const CONNECT_TIMEOUT_MS: u64 = 20_000;
+
+/// What the peers are told when this side is powered off, and what ends its
+/// own side of the links (Linux `HCI_ERROR_REMOTE_POWER_OFF`,
+/// `HCI_ERROR_LOCAL_HOST_TERM`).
+const DISCONNECT_REASON_POWER_OFF: u8 = 0x15;
+const REASON_LOCAL_HOST: u8 = 0x16;
 
 /// Connection parameters for a peer LOAD_CONN_PARAM named none for (Linux
 /// `hci_alloc_dev_priv`).
@@ -738,6 +745,25 @@ impl PumpCore {
         self.background.setup = None;
         for (peer, _) in core::mem::take(&mut self.pair_calls) {
             crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_NOT_POWERED);
+        }
+        self.end_links();
+    }
+
+    /// End every link because this side is powered off (Linux
+    /// `hci_disconnect_all_sync`). None is waited for: the controller is
+    /// reset before it is used again.
+    fn end_links(&mut self) {
+        let handles: Vec<u16> = self.connections.iter().map(|c| c.handle).collect();
+        for handle in handles {
+            let _ = self.send_command(
+                op::HCI_DISCONNECT,
+                &gap::build_disconnect(handle, DISCONNECT_REASON_POWER_OFF),
+            );
+            let [low, high] = handle.to_le_bytes();
+            self.dispatch_event(&Event {
+                code: EventCode::DisconnectionComplete as u8,
+                params: alloc::vec![0x00, low, high, REASON_LOCAL_HOST],
+            });
         }
     }
 

@@ -757,7 +757,8 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
 /// then every HCI-backed setting recorded in the bitmap. Any
 /// failure aborts the power-on; POWERED stays off.
 fn power_on_apply(index: u16) -> Result<(), u8> {
-    issue(index, op::HCI_RESET, &[])?;
+    let ctrl = controller(index).ok_or(STATUS_INVALID_INDEX)?;
+    ctrl.reset().map_err(|e| hci_status(&e))?;
     crate::pump::note_controller_reset(index as usize);
     identity::set_advertised(index, None);
     identity::set_programmed(index, None);
@@ -902,7 +903,7 @@ fn set_powered_inner(index: u16, on: bool) -> Result<u32, u8> {
     } else {
         stop_discovery_quiet(index);
         // Nothing is scanned for or called while the host considers the
-        // controller off.
+        // controller off, and no link stays.
         crate::pump::quiesce_background(index as usize);
         // Quiesce BR/EDR scans; best-effort — there is no HCI
         // power-off command in Core 5.3, and power-off must succeed
@@ -7159,6 +7160,49 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_pair_device_calls_the_peer);
+
+    /// Power-off ends the links and says so, and what the controller answers
+    /// to that does not disturb the next power-on.
+    fn smoke_mgmt_power_off_ends_links() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        let i = index as usize;
+        let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let peer = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+        feed(&lt, index, le_conn_complete_status(0, 0x0040, peer));
+        ok &= crate::pump::connections(i).map(|c| c.len()) == Some(1);
+        CAPTURED.lock().clear();
+        enqueue_power_off_cc(&lt);
+        let off = handle(&mgmt_cmd(OP_SET_POWERED, index, &[0]));
+        ok &= is_cmd_complete(&off, OP_SET_POWERED, STATUS_SUCCESS);
+        let ended = lt
+            .sent_commands()
+            .iter()
+            .any(|c| c.opcode == op::HCI_DISCONNECT && c.params == [0x40, 0x00, 0x15])
+            && crate::pump::connections(i).map(|c| c.len()) == Some(0);
+        let mut body = peer.to_vec();
+        // Ended by this side.
+        body.extend_from_slice(&[ADDR_LE_PUBLIC, 0x02]);
+        let told = captured(EV_DEVICE_DISCONNECTED, index, &body);
+        lt.enqueue_event(command_status_event(op::HCI_DISCONNECT, 0));
+        lt.enqueue_event(disconnection_complete_event(0x0040));
+        let again = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("the fixture did not power on, link and power off");
+        }
+        if !ended || !told {
+            return TestResult::Fail("a link outlived the power-off or its end was not told");
+        }
+        if !again {
+            return TestResult::Fail("leftover events made the power-on fail");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_power_off_ends_links);
 
     fn smoke_mgmt_pair_refusals_echo_the_address() -> TestResult {
         let own = [0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A];

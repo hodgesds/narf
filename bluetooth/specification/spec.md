@@ -804,9 +804,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Known limits: BR/EDR action 0x01 is `NOT_SUPPORTED`; DEVICE_ADDED /
   DEVICE_REMOVED reach every mgmt socket, the caller included (Linux skips
   the caller); an extended scan by `pump::ext_central_start_scan` holds the
-  passive one up; and a power cycle does not yet flush the pump's connection
-  table, so a peer still listed as connected after power-on is not
-  reconnected until its stale entry goes.
+  passive one up.
+  Power-off ends every link (Disconnect with reason 0x15) with its
+  DEVICE_DISCONNECTED and completes the pairings that wait for one.
 
 ## Scope
 
