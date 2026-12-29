@@ -372,14 +372,23 @@ fn forget(dev: &NetIfaceSnapshot) {
     super::mib::remove_device(dev.net_ns_id, &dev.name);
 }
 
-/// `ipv6_add_dev`: the device is a new one of its namespace. One whose MTU is too small
-/// has no IPv6.
-pub(crate) fn device_came(dev: &NetIfaceSnapshot) {
+/// `addrconf_notify` for NETDEV_REGISTER.
+fn device_came(dev: &NetIfaceSnapshot) {
+    // One whose driver registers it up.
+    if device_added(dev) && dev.link_up {
+        came_up(dev);
+    }
+}
+
+/// `ipv6_add_dev`: the device is a new one of its namespace. It is down, or its start
+/// follows ([`came_up`]). False for one whose MTU is too small, which has no IPv6.
+#[inline(never)]
+pub(crate) fn device_added(dev: &NetIfaceSnapshot) -> bool {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
     if !has_room(dev) {
         ANY_SMALL.store(true, Ordering::Release);
         iface::family_event(name, true, false);
-        return;
+        return false;
     }
     let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
@@ -392,10 +401,7 @@ pub(crate) fn device_came(dev: &NetIfaceSnapshot) {
     }
     mcast::came(net_ns_id, name);
     netconf::notify(net_ns_id, netconf::Place::Device(name), Changed::Everything);
-    // One whose driver registers it up.
-    if dev.link_up {
-        came_up(dev);
-    }
+    true
 }
 
 /// `ndisc_netdev_event`: the device is up or has another hardware address, which its
