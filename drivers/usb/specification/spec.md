@@ -1211,6 +1211,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   staged TRB; the next read re-arms). A device unplugged while
   suspended is not validated at resume — the supervisor's
   disconnect polling detaches it on the next cycle.
+- `uvc::vendor::as_video` makes the configuration of a camera of a vendor's own class
+  that `uvc_ids` lists read as class Video, before any driver, a module included, is
+  offered it, and gives Logitech's units the descriptors of Extension Units
+  (`uvc_parse_vendor_control`).
 - `find_video_streaming_endpoints(config)` returns each UVC bulk/isochronous IN
   endpoint with its owning interface and alternate setting. What an isochronous one
   carries is what its SuperSpeed companion descriptor says, or its packets of a

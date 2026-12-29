@@ -74,6 +74,7 @@ pub mod probe;
 pub mod quirks;
 pub mod streaming;
 pub mod topology;
+pub mod vendor;
 pub mod xfer;
 
 #[cfg(feature = "module")]

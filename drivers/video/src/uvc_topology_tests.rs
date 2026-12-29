@@ -246,3 +246,61 @@ kernel_test_in!(
     "drivers/video/uvc",
     smoke_uvc_known_cameras_lose_wrong_controls
 );
+
+/// A camera of a vendor's own class is one when it is known, and Logitech's units are
+/// Extension Units.
+fn smoke_uvc_cameras_of_a_vendor_class() -> TestResult {
+    use crate::uvc::vendor::as_video;
+    // Three controls in two bytes, each with a bit that says whether it is relative.
+    let mut unit = alloc::vec![31, 0x41, 1, 9];
+    unit.extend([0x22; 16]);
+    unit.extend([3, 1, 1, 2, 0x07, 0x00, 0x05, 0x00, 1, 4, 0]);
+    let units: [&[u8]; 4] = [&camera(1), &processing(2, 1), &unit, &output(3, 9)];
+    let mut config = [control(0, &[1], &units), streaming(1, 3), interface(2, 2)].concat();
+    let as_vendor = |config: &mut [u8]| {
+        let interface = |at: &usize| config[at + 1] == 4 && config[*at] == 9;
+        let mut starts = alloc::vec![0];
+        while let Some(&at) = starts.last().filter(|at| **at < config.len()) {
+            starts.push(at + usize::from(config[at]));
+        }
+        starts.pop();
+        starts.retain(interface);
+        for at in starts {
+            config[at + 5] = 0xff;
+        }
+    };
+    as_vendor(&mut config);
+    if !cameras(&config).is_empty() {
+        return TestResult::Fail("an unknown device of a vendor's class is no camera");
+    }
+    // Known by its product alone.
+    if !cameras(&as_video(0x046d, 0x08c4, config.clone())).is_empty()
+        || !cameras(&as_video(0x1871, 0x0517, config.clone())).is_empty()
+    {
+        return TestResult::Fail("only the devices of uvc_ids are cameras");
+    }
+    let known = as_video(0x046d, 0x08c2, config.clone());
+    let found = cameras(&known);
+    if found.len() != 1 || found[0].streams.len() != 1 || found[0].streams[0].interface != 1 {
+        return TestResult::Fail("a known camera of a vendor's class has its stream");
+    }
+    let has_unit = |config: &[u8]| {
+        let extension = [31, 0x24, 6, 9, 0x22];
+        let found = cameras(config);
+        let chain = found[0].streams.first().map(|stream| &stream.chain);
+        chain.map(|chain| chain.windows(5).any(|part| part == extension))
+    };
+    if has_unit(&known) != Some(true) {
+        return TestResult::Fail("Logitech's unit should be an Extension Unit");
+    }
+    // The interface that no header names keeps its class.
+    if known[known.len() - 9 + 5] != 0xff {
+        return TestResult::Fail("an interface that is not the camera's changed");
+    }
+    // Another vendor's descriptor of that kind is not known.
+    if has_unit(&as_video(0x1871, 0x0516, config)) != Some(false) {
+        return TestResult::Fail("such units are Logitech's alone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_cameras_of_a_vendor_class);

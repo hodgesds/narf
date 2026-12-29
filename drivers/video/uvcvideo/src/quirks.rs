@@ -187,7 +187,7 @@ pub fn known_info(ids: (u16, u16), unit: u8, selector: u8) -> Option<u8> {
     (known && moved.contains(&selector)).then_some(GET_SET_AUTO_UPDATE)
 }
 
-static ROWS: [Row; 65] = [
+static ROWS: [Row; 66] = [
     row(0x03f0, 0xe207, 0xffff, STREAM_NO_FID, 0),
     row(0x0408, 0x4033, 0xffff, 0, 0x010a),
     row(0x0408, 0x4035, 0xffff, 0, 0x010a),
@@ -262,6 +262,7 @@ static ROWS: [Row; 65] = [
     row(0x1de1, 0xf105, 0xffff, DISABLE_AUTOSUSPEND, 0),
     row(0x1fc9, 0x009b, 0xffff, PROBE_MINMAX, 0),
     row(0x2833, 0x0201, 0xffff, FORCE_Y8, 0),
+    row(0x2833, 0x0211, 0xffff, FORCE_Y8, 0),
     row(0x29fe, 0x4d53, 0xffff, FORCE_BPP, 0),
     row(0x2e1a, 0x4c01, 0xffff, DISABLE_AUTOSUSPEND, 0),
     row(0x30c9, 0x0122, 0xffff, DISABLE_AUTOSUSPEND, 0),
