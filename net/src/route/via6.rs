@@ -138,7 +138,8 @@ fn used_in(net_ns_id: u64) -> Vec<u32> {
 }
 
 /// What a new route or object of namespace `net_ns_id` through `router` has as its
-/// gateway.
+/// gateway. The caller holds the rtnl lock until that is in its table, so that nobody
+/// takes it back before.
 pub(crate) fn gateway_for(net_ns_id: u64, router: [u8; 16]) -> Result<Ipv4Addr, i32> {
     let routers = ROUTERS.of_mut(net_ns_id);
     let is_full = {

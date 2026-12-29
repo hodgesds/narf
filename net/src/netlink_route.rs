@@ -3332,9 +3332,13 @@ fn apply_mutation(
         return Err(EPERM);
     }
     // `rtnetlink_rcv_msg`: the device that this request looks up stays where it
-    // is until the request is done ([`setlink_net`]).
-    let _rtnl = matches!(hdr.msg_type, RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR)
-        .then(crate::rtnl::rtnl_lock);
+    // is until the request is done ([`setlink_net`]), and so does what stands for
+    // the IPv6 router of a new route ([`crate::route::via6`]).
+    let _rtnl = matches!(
+        hdr.msg_type,
+        RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE
+    )
+    .then(crate::rtnl::rtnl_lock);
     if matches!(hdr.msg_type, RTM_NEWADDR | RTM_NEWROUTE | RTM_NEWRULE) {
         check_room(authority.net_ns_id)?;
     }
