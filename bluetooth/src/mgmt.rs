@@ -464,10 +464,9 @@ pub(crate) fn appearance(index: u16) -> u16 {
 /// (`max_instances` reports 1): adding a second, different instance
 /// is BUSY until the first is removed, and re-adding the same
 /// instance updates it in place. Extended-advertising multi-set
-/// rotation is the remainder of #4064. While an instance exists it
-/// is what the legacy set carries, ahead of the global
-/// SET_ADVERTISING mode (instance 0); removing it re-applies the
-/// global mode, or disables advertising when that is off.
+/// rotation is the remainder of #4064. The legacy set carries the
+/// first one while the global SET_ADVERTISING mode (instance 0) is
+/// off, and removing the last one then disables advertising.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AdvInstance {
     id: u8,
@@ -879,7 +878,7 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
             )?;
         }
     }
-    if settings & SETTING_ADVERTISING != 0 {
+    if settings & SETTING_LE != 0 && advertising_active(index) {
         apply_advertising_with(index, settings)?;
     }
     Ok(())
@@ -2448,11 +2447,14 @@ fn build_instance_data(index: u16, settings: u32, inst: &AdvInstance) -> (Vec<u8
     (adv, scan_rsp)
 }
 
-/// Whether a change of the instances must be recorded only: unpowered or
-/// discovering. Recorded changes land on the next apply. Next to an LE link
+/// Whether a change of the instances must be recorded only: unpowered,
+/// discovering, or while SET_ADVERTISING comes before them (Linux
+/// `adv_overridden_by_global`). Recorded changes land on the next apply. Next to an LE link
 /// the controller's states decide ([`advertise::allowed`]).
 fn adv_record_only(index: u16, settings: u32) -> bool {
-    settings & SETTING_POWERED == 0 || DISCOVERING.lock().contains_key(&index)
+    settings & SETTING_POWERED == 0
+        || DISCOVERING.lock().contains_key(&index)
+        || advertising_mode(index) != 0
 }
 
 /// Reconcile SETTING_ADVERTISING with global mode + instance and

@@ -90,7 +90,8 @@ pub(crate) fn plan(
     random: impl FnOnce() -> Result<[u8; 6], u8>,
 ) -> Result<Plan, u8> {
     let mode = advertising_mode(index);
-    let instance = adv_instance(index);
+    // SET_ADVERTISING comes first (Linux `set_adv_sync`).
+    let instance = adv_instance(index).filter(|_| mode == 0);
     let info = controller(index).ok_or(STATUS_INVALID_INDEX)?.info();
     let mut commands = Vec::with_capacity(6);
     let off = mode == 0 && instance.is_none();

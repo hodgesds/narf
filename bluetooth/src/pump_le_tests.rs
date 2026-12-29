@@ -459,6 +459,37 @@ fn smoke_pump_instance_next_to_a_link() -> TestResult {
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_instance_next_to_a_link);
 
+/// SET_ADVERTISING takes the place of an instance, which comes back when it
+/// is off again (Linux `set_adv_sync`, `set_advertising_complete`).
+fn smoke_pump_set_advertising_comes_first() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        // Whether the last data sent are those of the instance.
+        let carries_the_instance = || {
+            let sent = radio.sent();
+            let data = sent
+                .iter()
+                .rfind(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_DATA);
+            data.map(|c| c.params[..4] == [3, 0x02, 0xFF, 0x55])
+        };
+        // Instance 1, connectable, with three octets of data.
+        let instance = [1, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0x02, 0xFF, 0x55];
+        radio.set(ADD_ADVERTISING, &instance)?;
+        let first = carries_the_instance();
+        radio.set(SET_ADVERTISING, &[2])?;
+        let global = carries_the_instance();
+        radio.set(ADD_ADVERTISING, &instance)?;
+        let recorded = carries_the_instance();
+        radio.set(SET_ADVERTISING, &[0])?;
+        let back = carries_the_instance();
+        if (first, global, recorded, back) != (Some(true), Some(false), None, Some(true)) {
+            return Err("the instance and SET_ADVERTISING were not told apart");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_set_advertising_comes_first);
+
 /// With SET_ADVERTISING on, a socket that connects has its peer come by a
 /// directed advertisement. The one to everybody goes on when the socket
 /// gives up or the time is over.
