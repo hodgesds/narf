@@ -136,7 +136,7 @@ fn smoke_module_load_real_ko_round_trip() -> TestResult {
                 E::Load(LoadError::BadSection(_)) => "sys_init_module: bad section",
                 E::Load(LoadError::Header(_)) => "sys_init_module: ELF header rejected",
                 E::Load(LoadError::Manifest(_)) => "sys_init_module: .modinfo rejected",
-                E::Load(LoadError::Domain(_)) => "sys_init_module: unknown target_domain",
+                E::Load(LoadError::Domain(_)) => "sys_init_module: target_domain unknown or refused",
                 E::Load(LoadError::DomainOverride(_)) => {
                     "sys_init_module: invalid domain= override"
                 }

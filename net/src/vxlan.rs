@@ -433,6 +433,7 @@ use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
+use crate::macvlan::port::completed;
 use crate::netdev_notifier::{self, NetdevNotifierInfo};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 use crate::netlink_route::{rtmsg_ifinfo, vxlan_fdb_notify, FdbChange, FdbDst, RTM_DELLINK};
@@ -848,7 +849,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         return Err(e);
     }
     iface::set_driver_info(&name, "vxlan", None, String::new());
-    iface::set_offloads(&name, crate::OffloadCapabilities::default());
+    iface::set_offloads(&name, OFFLOADS);
     iface::set_link_metadata(&name, true, None, None);
     {
         let mut g = lock_with_spare(|| DEVS.lock(), 1);
@@ -1019,6 +1020,54 @@ pub static VXLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     },
 };
 
+/// `NETIF_F_HW_CSUM` and `NETIF_F_GSO_SOFTWARE` of `vxlan_setup`: what is left
+/// of a frame is done by the device under the tunnel, or before that by
+/// [`vxlan_hard_start_xmit`]. The longest frame is the one that still fits an
+/// IPv4 packet with the headers before it.
+const OFFLOADS: crate::OffloadCapabilities = {
+    let longest = (crate::ip_output::IP_MAX_MTU as usize - OUTER_LEN) as u32;
+    crate::OffloadCapabilities {
+        tx_checksum: true,
+        tx_udp_checksum: true,
+        max_tso_bytes: longest,
+        max_tso6_bytes: longest,
+        tso6_apart: true,
+        max_uso_bytes: longest,
+        ..crate::OffloadCapabilities::NONE
+    }
+};
+/// The headers before the inner frame, from the outer IPv4 header on.
+const OUTER_LEN: usize = crate::pkt::IPV4_HDR_LEN + crate::pkt_udp::UDP_HDR_LEN + HEADER_LEN;
+
+/// `skb_gso_ok` for the encapsulated `frame`: what `egress`, which cuts the
+/// packets inside, has to know. `None` if it cannot, or if what it would send
+/// is longer than its MTU.
+fn left_to(
+    egress: &iface::NetIfaceSnapshot,
+    frame: &[u8],
+    meta: &crate::TxMeta,
+    csum: bool,
+) -> Option<crate::udp_sock::InnerSegments> {
+    use crate::gso::{headers_of, Offload, Tunnel};
+    let gso = Offload::of_tx(frame, meta).ok()?.gso;
+    let mut gso = gso.filter(|gso| gso.tunnel.is_none())?;
+    let l3 = headers_of(frame)?.l3;
+    let longest = OUTER_LEN + gso.hdr_len + usize::from(gso.size);
+    let outer = crate::pkt::ETH_HDR_LEN;
+    gso.tunnel = Some(Tunnel {
+        outer_v6: false,
+        outer_l4: outer + crate::pkt::IPV4_HDR_LEN,
+        inner_l3: outer + OUTER_LEN + l3,
+        csum,
+    });
+    let cuts = egress.offloads.cuts(&gso, outer + OUTER_LEN + frame.len());
+    (cuts && longest <= egress.mtu as usize).then_some(crate::udp_sock::InnerSegments {
+        l3: (HEADER_LEN + l3) as u16,
+        csum: meta.csum_l4.unwrap_or(crate::L4CsumKind::Tcp),
+        size: gso.size,
+    })
+}
+
 fn vxlan_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
     vxlan_hard_start_xmit(cookie, frame, meta, iface::TxSkbInfo::default())
 }
@@ -1028,7 +1077,7 @@ fn vxlan_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), 
 fn vxlan_hard_start_xmit(
     cookie: u64,
     frame: &[u8],
-    _meta: crate::TxMeta,
+    meta: crate::TxMeta,
     _info: iface::TxSkbInfo,
 ) -> Result<(), ()> {
     if !active() || frame.len() < crate::pkt::ETH_HDR_LEN {
@@ -1053,9 +1102,12 @@ fn vxlan_hard_start_xmit(
     };
     let dst_port = own_port.unwrap_or(dev.params.dst_port);
     let header = encode_header(dev.params.vni).ok_or(())?;
-    let mut payload = Vec::with_capacity(HEADER_LEN + frame.len());
-    payload.extend_from_slice(&header);
-    payload.extend_from_slice(frame);
+    let encapsulated = |frame: &[u8]| {
+        let mut payload = Vec::with_capacity(HEADER_LEN + frame.len());
+        payload.extend_from_slice(&header);
+        payload.extend_from_slice(frame);
+        payload
+    };
     // Source port: hash of inner MACs into the configured range
     // (default `ip_local_port_range`, `udp_flow_src_port`).
     let (lo, hi) = if dev.params.src_port_min < dev.params.src_port_max {
@@ -1070,7 +1122,10 @@ fn vxlan_hard_start_xmit(
         Gateway::V4(ip) if ip.0 == [0; 4] => return Err(()),
         Gateway::V4(ip) => ip.0,
         Gateway::V6(ip) => {
-            return v6::xmit(&dev, ip, [src_port, dst_port], bind_to_device, &payload);
+            return send_completed(frame, &meta, |frame| {
+                let ports = [src_port, dst_port];
+                v6::xmit(&dev, ip, ports, bind_to_device, &encapsulated(frame))
+            });
         }
     };
     let options = crate::udp_sock::UdpOptions {
@@ -1082,16 +1137,40 @@ fn vxlan_hard_start_xmit(
         no_check_tx: !dev.udp_csum,
         ..crate::udp_sock::UdpOptions::default()
     };
-    crate::udp_sock::udp_send_from(
-        dev.net_ns_id,
-        src_port,
-        crate::udp_sock::SocketAddrV4::new(dst_ip, dst_port),
-        &payload,
-        &options,
-        None,
-    )
-    .map(|_| ())
-    .map_err(|_| ())
+    let remote = crate::udp_sock::SocketAddrV4::new(dst_ip, dst_port);
+    let send = |frame: &[u8], options: &crate::udp_sock::UdpOptions| {
+        let payload = encapsulated(frame);
+        crate::udp_sock::udp_send_from(dev.net_ns_id, src_port, remote, &payload, options, None)
+            .map(|_| ())
+            .map_err(|_| ())
+    };
+    let inner = meta.tso_mss.and_then(|_| {
+        let egress = crate::udp_sock::tunnel_egress(dev.net_ns_id, src_port, remote, &options)?;
+        left_to(&egress, frame, &meta, dev.udp_csum)
+    });
+    if inner.is_some() {
+        let options = crate::udp_sock::UdpOptions { inner, ..options };
+        return send(frame, &options);
+    }
+    send_completed(frame, &meta, |frame| send(frame, &options))
+}
+
+/// `validate_xmit_skb` before the headers around `frame`: `send` gets every frame
+/// complete.
+fn send_completed(
+    frame: &[u8],
+    meta: &crate::TxMeta,
+    send: impl Fn(&[u8]) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if meta.csum_l4.is_none() && meta.tso_mss.is_none() {
+        return send(frame);
+    }
+    let mut result = Err(());
+    for (index, frame) in completed(frame, meta).iter().enumerate() {
+        let sent = send(frame);
+        result = if index == 0 { sent } else { result.and(sent) };
+    }
+    result
 }
 
 /// The type of the packet in `frame`, and the packet: behind the VLAN tags, if there are

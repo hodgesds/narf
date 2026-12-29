@@ -102,11 +102,11 @@ impl SharedTable {
     }
 }
 
-impl Drop for SharedTable {
-    fn drop(&mut self) {
-        // The last user has closed the files (`put_files`). What can be left is
-        // what a lookup that raced with that still installed, or a whole table
-        // dropped by a test.
+impl SharedTable {
+    /// Take out the files that are left, in descriptor order, and end the record locks
+    /// that the table holds. What a file has registered is still to be released
+    /// ([`super::release_registration`]).
+    pub(super) fn take_left(&mut self) -> Vec<Arc<dyn FileOps>> {
         let table =
             core::mem::replace(&mut self.inner, IrqSafeSpinLock::new(FdTable::new())).into_inner();
         let FdTable {
@@ -121,8 +121,23 @@ impl Drop for SharedTable {
         if record_locks {
             locks::release_posix_owner(self.id);
         }
-        for entry in slots.into_iter().flatten() {
-            super::release_registration(self.cleanup_task, &entry.ops);
+        slots.into_iter().flatten().map(|entry| entry.ops).collect()
+    }
+
+    /// The task that was the first to use this table.
+    pub(super) fn cleanup_task(&self) -> u64 {
+        self.cleanup_task
+    }
+}
+
+impl Drop for SharedTable {
+    fn drop(&mut self) {
+        // The last user has closed the files (`put_files`). What can be left is
+        // what a lookup that raced with that still installed. The lookup may be deep
+        // in its task's stack, and the end of a socket goes deep itself.
+        let left = self.take_left();
+        if left.iter().any(|ops| super::registered(ops).is_some()) {
+            super::release_later(self.cleanup_task, left);
         }
     }
 }
@@ -623,6 +638,57 @@ mod tests {
         })
     }
     kernel_test_in!("syscall_abi/fd_rcu", smoke_fd_rcu_last_exit_releases_socket);
+
+    /// A table that goes with the last lookup, and has a socket in it: a kernel task
+    /// releases the name of that.
+    fn smoke_fd_rcu_last_lookup_leaves_the_socket_to_a_task() -> TestResult {
+        with_setup(|| {
+            let path = b"\0fd-rcu-last-lookup";
+            let mut addr = [0u8; 64];
+            addr[..2].copy_from_slice(&1u16.to_ne_bytes());
+            addr[2..2 + path.len()].copy_from_slice(path);
+            let open = || {
+                call(Syscall::SocketOpen.raw(), a2(1, 1, 0))
+                    .filter(|&fd| fd >= 0)
+                    .ok_or("a socket did not open")
+            };
+            let bind = |fd: i64| {
+                call(
+                    Syscall::SocketBind.raw(),
+                    a2(fd as u64, addr.as_ptr() as u64, (2 + path.len()) as u64),
+                )
+            };
+            let (first, second) = (open()?, open()?);
+            if bind(first) != Some(0) {
+                return Err("first bind failed");
+            }
+            // Out of the task's table without what a close does.
+            let closed = crate::fd::with_table(FAKE_TASK, |t| t.take(first as u32))
+                .flatten()
+                .ok_or("the first socket has no file")?;
+            let held = table(Arc::clone(&closed.ops));
+            drop(closed);
+            if bind(second) == Some(0) {
+                return Err("a held table did not keep the name of its socket");
+            }
+            narf_scheduler::__reset_queues_for_test();
+            let released = narf_scheduler::__wait_off_this_cpu_for_test(
+                || drop(held),
+                || bind(second) == Some(0),
+                5_000_000_000,
+            );
+            crate::fd::detach(FAKE_TASK);
+            if released {
+                Ok(())
+            } else {
+                Err("the end of a table left the name of its socket behind")
+            }
+        })
+    }
+    kernel_test_in!(
+        "syscall_abi/fd_rcu",
+        smoke_fd_rcu_last_lookup_leaves_the_socket_to_a_task
+    );
 
     fn smoke_fd_rcu_fork_share_and_unshare() -> TestResult {
         with_setup(|| {

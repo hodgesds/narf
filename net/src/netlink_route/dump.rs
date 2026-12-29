@@ -888,16 +888,6 @@ impl Walk for Listing {
         Ok(())
     }
 
-    fn min_dump_alloc(&self) -> usize {
-        // The largest message of any of its tables, as each table's
-        // registration in Linux says (`min_dump_alloc`).
-        self.tables
-            .iter()
-            .map(|table| table.min_alloc())
-            .max()
-            .unwrap_or(0)
-    }
-
     fn done_apart(&self) -> bool {
         !matches!(
             self.tables,
@@ -916,18 +906,6 @@ impl Walk for Listing {
 }
 
 impl Table {
-    /// `min_dump_alloc` of the table's registration: room for its
-    /// largest message.
-    fn min_alloc(self) -> usize {
-        match self {
-            // A link with all its attributes and statistics, or many
-            // multicast groups of a bridge.
-            Self::Link | Self::LinkBridge | Self::Stats | Self::Mdb => 16384,
-            Self::Qdisc | Self::Tclass | Self::Route4 | Self::Route6 => 8192,
-            _ => 4096,
-        }
-    }
-
     fn dump(self, d: &mut Dump<'_>) -> Result<(), i32> {
         match self {
             Self::Link => dump_ifinfo(d),

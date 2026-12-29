@@ -263,6 +263,8 @@ static OPS: IrqSafeSpinLock<TcbVec<OpsEntry>> = IrqSafeSpinLock::new(TcbVec::new
 /// Returns `false` when `name` is not registered. The entry goes with the
 /// interface.
 pub fn set_xfrmdev_ops(name: &str, ops: Arc<dyn XfrmDevOps>) -> bool {
+    let _stack = crate::crossing::into_stack();
+    narf_memory::debug_assert_shared(&*ops);
     let Some(dev) = crate::iface::lookup(name) else {
         return false;
     };

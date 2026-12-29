@@ -871,11 +871,6 @@ impl Sas {
 }
 
 impl Walk for Sas {
-    fn min_dump_alloc(&self) -> usize {
-        // An SA with its algorithms and lifetimes.
-        8192
-    }
-
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
         loop {
             let states = self.n.states_before(self.last);
@@ -1416,11 +1411,6 @@ impl Policies {
 }
 
 impl Walk for Policies {
-    fn min_dump_alloc(&self) -> usize {
-        // A policy with its templates.
-        8192
-    }
-
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
         loop {
             let policies = self.next();

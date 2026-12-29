@@ -100,7 +100,9 @@ fn run<D: Watchdog>(r: WorkRef) -> WorkFuture {
         // `addr` (a usize, not a pointer) is what lives across the await.
         match device {
             Some(device) if !device.watchdog_stopped() => {
-                device.watchdog_step().await;
+                // Netlink dumps and the interface's system calls read the
+                // state that a step grows.
+                narf_lib::shared_alloc::SharedAllocFuture::new(device.watchdog_step()).await;
                 // SAFETY: as above; this path does not free the work.
                 queue(unsafe { &*(addr as *const WatchdogWork<D>) });
             }

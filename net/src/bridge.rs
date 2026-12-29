@@ -43,6 +43,7 @@ use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
+use crate::macvlan::port::xmit_lower;
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
 use crate::netlink_route::{fdb_notify, FdbChange};
@@ -918,6 +919,7 @@ pub fn add_port(bridge_name: &str, port_name: &str) -> Result<(), i32> {
     sysfs::sync(port_name);
     recalculate_address(bridge_name);
     port::carrier_check(port.uid);
+    recompute_features(bridge_name);
     crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, port.uid);
     Ok(())
 }
@@ -939,6 +941,25 @@ pub(crate) fn port_unregister(name: &str) {
             recalculate_address(&bridge);
         }
     }
+}
+
+/// `br_features_recompute`: the bridge takes the work that some port can do.
+/// For a port that cannot, [`xmit_lower`] does it.
+fn recompute_features(bridge_name: &str) {
+    let ports: Vec<DevUid> = {
+        let g = BRIDGES.lock();
+        let Some(bridge) = g.iter().find(|b| b.name == bridge_name) else {
+            return;
+        };
+        bridge.ports.iter().map(|p| p.uid).collect()
+    };
+    let offloads = ports
+        .into_iter()
+        .filter_map(iface::lookup_uid)
+        .fold(crate::OffloadCapabilities::NONE, |all, port| {
+            all.either(port.offloads)
+        });
+    iface::set_offloads(bridge_name, offloads);
 }
 
 /// `del_nbp`. A device that does not `stay` keeps its receive mode, which goes
@@ -967,6 +988,7 @@ fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
     );
     let (fdb, rx) = gone.ok_or(ENODEV)?;
     fdb.retain(|e| e.dst != uid, gone_from(bridge_name));
+    recompute_features(bridge_name);
     sysfs::sync(port_name);
     iface::netdev_rx_handler_unregister(port_name);
     if let Some(port) = iface::lookup_uid(uid) {
@@ -1057,7 +1079,7 @@ fn forward(
             let to = bridge.ports.iter().find(|p| p.uid == uid);
             if to.is_some_and(|p| should_deliver(p, ingress, isolated)) {
                 if let Some(dev) = iface::lookup_uid(uid).filter(port_usable) {
-                    let _ = dev.xmit_meta_info(frame, meta, iface::TxSkbInfo::default());
+                    let _ = xmit_lower(&dev, frame, meta, iface::TxSkbInfo::default());
                 }
             }
             false
@@ -1084,7 +1106,7 @@ fn forward(
                     if let Some(kind) = message {
                         bridge.mdb.count(port.uid, kind, Way::Sent);
                     }
-                    let _ = dev.xmit_meta_info(frame, meta, iface::TxSkbInfo::default());
+                    let _ = xmit_lower(&dev, frame, meta, iface::TxSkbInfo::default());
                 }
             }
             // `maybe_deliver_addr`: a frame of its own for each host, which gets none back
@@ -1100,7 +1122,7 @@ fn forward(
                 if let Some(dev) = iface::lookup_uid(*uid).filter(port_usable) {
                     let mut own = frame.to_vec();
                     own[..6].copy_from_slice(mac);
-                    let _ = dev.xmit_meta_info(&own, meta, iface::TxSkbInfo::default());
+                    let _ = xmit_lower(&dev, &own, meta, iface::TxSkbInfo::default());
                 }
             }
             // Flooded frames are also seen locally (`br_flood` +
@@ -1225,13 +1247,24 @@ fn br_handle_frame(
         }
         snooped = Some(known);
     }
-    let local = forward(
-        &bridge,
-        frame,
-        port.uid,
-        crate::TxMeta::plain(),
-        snooped.as_ref(),
-    );
+    // A frame that GRO made of several leaves as those again, cut by the port
+    // or for it.
+    let long = crate::gso::Merged::of(meta).and_then(|merged| {
+        let mut long = frame.to_vec();
+        let protocol = crate::raw_sock::tx_protocol(&long);
+        let tx = merged.tx(&mut long, crate::pkt::ETH_HDR_LEN, protocol)?;
+        Some((long, tx))
+    });
+    let local = match long {
+        Some((long, tx)) => forward(&bridge, &long, port.uid, tx, snooped.as_ref()),
+        None => {
+            let tx = crate::TxMeta {
+                csum_valid: meta.csum_unnecessary(),
+                ..crate::TxMeta::plain()
+            };
+            forward(&bridge, frame, port.uid, tx, snooped.as_ref())
+        }
+    };
     if local && dev.link_up {
         if let Some(kind) = snooped.and_then(|snooped| snooped.message) {
             bridge.mdb.count(DevUid::NONE, kind, Way::Sent);

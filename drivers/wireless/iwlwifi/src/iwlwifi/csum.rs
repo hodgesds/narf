@@ -35,6 +35,7 @@ pub const OFFLOADS: OffloadCapabilities = OffloadCapabilities {
     rx_checksum: true,
     max_tso_bytes: 0,
     vlan_insert: false,
+    ..OffloadCapabilities::NONE
 };
 
 /// `fw/api/tx.h` `enum iwl_tx_offload_assist_flags_pos`.

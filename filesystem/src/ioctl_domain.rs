@@ -353,6 +353,12 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         self.service(|inner| inner.net_ns())
     }
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn NetNs>> {
+        self.service(|inner| inner.net_ns_by_id(id))
+    }
+    fn install_net_ns(&self, id: u64) -> Result<i32, FsError> {
+        self.service(|inner| inner.install_net_ns(id))
+    }
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         self.service(|inner| inner.inode_owner_or_capable(uid, gid))
     }
@@ -1635,7 +1641,11 @@ mod tests {
                 DomainId::DRIVER_2,
                 Box::pin(async move {
                     let map: Arc<dyn crate::dma_buf::DmaBufVmap> = Arc::new(RecordingMap {
-                        written: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+                        // Room for all of it: a write appends with the lock held, where a
+                        // domain gets no large block.
+                        written: narf_lib::sync::IrqSafeSpinLock::new(Vec::with_capacity(
+                            2 * (VMAP_BOUNCE + 8),
+                        )),
                         domains: seen,
                         _dropped: DropRecorder(gone),
                     });

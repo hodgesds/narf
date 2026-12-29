@@ -75,9 +75,13 @@
 //! size does not exactly match the allocation (smaller, or reaching
 //! into a neighbour or into free blocks) are all refused, counted as
 //! [`AllocRefusal::InvalidFree`], and leak the blocks instead of
-//! clearing another allocation's bits. The start bit is cleared under
+//! clearing another allocation's bits. A third bitmap says which of
+//! them may be freed: that bit is cleared under
 //! the pool lock before the blocks are released, so two concurrent
-//! frees of one allocation cannot both validate. This is defence in
+//! frees of one allocation cannot both validate. The first block stays
+//! marked from the claim of the blocks to their release, so an
+//! allocation can be freed while the one above it is still being mapped
+//! or unmapped. This is defence in
 //! depth behind `free`'s contract, not a licence to break it: a forged
 //! pointer that exactly names a live allocation is indistinguishable
 //! from its owner's free, by design — ownership is derived from the
@@ -154,18 +158,19 @@ const CLAIM_WAIT_SPINS: usize = 1024;
 const NUM_DOMAINS: usize = 16;
 
 /// Bitmap and claim-owner bytes of one domain: block bits, allocation
-/// start bits, mapped bits, claiming bits, then one owner CPU per
-/// page. The start bitmap costs one bit per block (128 KiB per domain
-/// that allocates) and buys exact invalid-free detection; see the
-/// module docs.
-const BITMAP_BYTES: usize = (2 * WORDS + 2 * PAGE_WORDS) * 8 + PAGES * 2;
+/// start bits, live bits, mapped bits, claiming bits, then one owner CPU
+/// per page. The start and live bitmaps cost a bit per block each
+/// (128 KiB each per domain that allocates) and buy exact invalid-free
+/// detection; see the module docs.
+const BITMAP_BYTES: usize = (3 * WORDS + 2 * PAGE_WORDS) * 8 + PAGES * 2;
 /// Word offset of each bitmap inside the pool allocation, in layout
 /// order. The claim-owner array follows the bitmaps.
 const USED_WORDS: usize = 0;
 const STARTS_WORDS: usize = WORDS;
-const MAPPED_WORDS: usize = 2 * WORDS;
-const CLAIMING_WORDS: usize = 2 * WORDS + PAGE_WORDS;
-const OWNERS_BYTES: usize = (2 * WORDS + 2 * PAGE_WORDS) * 8;
+const LIVE_WORDS: usize = 2 * WORDS;
+const MAPPED_WORDS: usize = 3 * WORDS;
+const CLAIMING_WORDS: usize = 3 * WORDS + PAGE_WORDS;
+const OWNERS_BYTES: usize = (3 * WORDS + 2 * PAGE_WORDS) * 8;
 /// `claim_owner` value for a page nobody has claimed.
 const NO_CLAIM_OWNER: u16 = u16::MAX;
 
@@ -193,11 +198,16 @@ struct DomainPool {
 struct PoolParts<'a> {
     /// One bit per 64-byte block; 1 = in use.
     used: &'a mut [u64],
-    /// One bit per block; 1 = first block of a live allocation.
+    /// One bit per block; 1 = first block of an allocation. Set and
+    /// cleared with the `used` bits, so that a run always ends at a free
+    /// block or at the start of the next one, whatever is being done to
+    /// that one meanwhile.
+    starts: &'a mut [u64],
+    /// The start bits of the allocations that may be freed.
     /// Set after the window has grown, just before the pointer is
     /// handed out; cleared under the lock at the start of a
     /// validated free, before the blocks themselves are released.
-    starts: &'a mut [u64],
+    live: &'a mut [u64],
     /// One bit per page; 1 = mapped and protected. Published only
     /// after the mapping exists, under the pool lock.
     mapped_pages: &'a mut [u64],
@@ -236,11 +246,12 @@ impl DomainPool {
         // are the layout constants the allocation was initialised
         // with, each bitmap inside `BITMAP_BYTES`, 8-byte aligned
         // for the `u64` bitmaps and 2-byte for the owners, and the
-        // five regions are disjoint by construction.
+        // six regions are disjoint by construction.
         unsafe {
             Some(PoolParts {
                 used: core::slice::from_raw_parts_mut(word(USED_WORDS)?, WORDS),
                 starts: core::slice::from_raw_parts_mut(word(STARTS_WORDS)?, WORDS),
+                live: core::slice::from_raw_parts_mut(word(LIVE_WORDS)?, WORDS),
                 mapped_pages: core::slice::from_raw_parts_mut(word(MAPPED_WORDS)?, PAGE_WORDS),
                 claiming_pages: core::slice::from_raw_parts_mut(word(CLAIMING_WORDS)?, PAGE_WORDS),
                 claim_owner: core::slice::from_raw_parts_mut(owners, PAGES),
@@ -1076,10 +1087,10 @@ fn release(domain: u8, start: usize, need: usize) {
     }
     if let Some(pool) = &mut POOLS.lock()[domain as usize] {
         if let Some(parts) = pool.parts() {
-            // `starts` was already cleared by a validated free;
-            // clearing again covers the grow-failure path, where
-            // no start was ever published.
+            // `live` was already cleared by a validated free, or
+            // never set where the growth failed.
             write_bits(parts.starts, false, start, end_block);
+            write_bits(parts.live, false, start, end_block);
             write_bits(parts.used, false, start, end_block);
         }
     }
@@ -1227,7 +1238,7 @@ fn alloc_in(
     // on a suitable boundary.
     let step = layout.align().div_ceil(BLOCK as usize);
     // Claim the blocks first, so that the window can grow without the lock
-    // held throughout. The start bit is *not* set yet: until the
+    // held throughout. The live bit is *not* set yet: until the
     // pointer is handed out there is no live allocation to free,
     // and a forged free of the claimed run must refuse.
     let start = {
@@ -1245,6 +1256,7 @@ fn alloc_in(
             return Err(AllocRefusal::WindowFull);
         };
         write_bits(parts.used, true, start, end);
+        write_bits(parts.starts, true, start, start + 1);
         start
     };
     let Some(end) = start.checked_add(need) else {
@@ -1264,7 +1276,7 @@ fn alloc_in(
         release(d, start, need);
         return Err(AllocRefusal::MapFailed);
     };
-    // Publish the allocation: set its start bit under the lock,
+    // Publish the allocation: set its live bit under the lock,
     // then hand out the pointer. From here a matched free
     // validates; before here it refused.
     {
@@ -1272,7 +1284,7 @@ fn alloc_in(
         let published = match &mut g[d as usize] {
             Some(pool) => match pool.parts() {
                 Some(parts) => {
-                    write_bits(parts.starts, true, start, start + 1);
+                    write_bits(parts.live, true, start, start + 1);
                     true
                 }
                 None => false,
@@ -1296,15 +1308,16 @@ fn alloc_in(
 }
 
 /// Validate `start..start + need` as exactly one live allocation in
-/// `domain`'s pool and consume its start bit, atomically under the
-/// pool lock. This is the invalid-free gate: the start bit must be
-/// set at `start` and nowhere inside the range, every block in the
+/// `domain`'s pool and consume its live bit, atomically under the
+/// pool lock. This is the invalid-free gate: the live bit must be
+/// set at `start`, no start bit inside the range, every block in the
 /// range must be in use, and the block after the range must not be
 /// the continuation of this allocation (in use with no start of its
 /// own) — together those admit exactly the allocation's true size.
-/// Clearing the start bit here, before the blocks are released, is
+/// Clearing the live bit here, before the blocks are released, is
 /// what makes a concurrent second free refuse instead of racing
-/// the release.
+/// the release. The start bit stays until then, so the allocation
+/// below can be freed meanwhile.
 fn take_start(domain: u8, start: usize, need: usize) -> bool {
     let Some(end) = start.checked_add(need) else {
         return false;
@@ -1319,7 +1332,7 @@ fn take_start(domain: u8, start: usize, need: usize) -> bool {
     let Some(parts) = pool.parts() else {
         return false;
     };
-    if !bit(parts.starts, start) {
+    if !bit(parts.live, start) || !bit(parts.starts, start) {
         return false;
     }
     if next_bit(parts.starts, true, start + 1, end).is_some() {
@@ -1331,7 +1344,7 @@ fn take_start(domain: u8, start: usize, need: usize) -> bool {
     if end < BLOCKS && bit(parts.used, end) && !bit(parts.starts, end) {
         return false;
     }
-    write_bits(parts.starts, false, start, start + 1);
+    write_bits(parts.live, false, start, start + 1);
     true
 }
 
@@ -2161,6 +2174,67 @@ fn smoke_domain_heap_invalid_frees_are_refused() -> TestResult {
 kernel_test_in!(
     "memory/domain_heap",
     smoke_domain_heap_invalid_frees_are_refused
+);
+
+/// An allocation is freed while the one above it is on its way out or in, which
+/// maps and unmaps pages with the pool unlocked. Regression: the one above had
+/// no start meanwhile, so this one seemed to go on into it, its free was
+/// refused, and its blocks were lost.
+fn smoke_domain_heap_frees_below_a_neighbour_in_transit() -> TestResult {
+    let d = DomainId::SCRATCH;
+    let raw = d.raw();
+    let need = 4;
+    let layout = Layout::from_size_align(need * BLOCK as usize, 8).unwrap();
+    let Some(base) = window_base_checked(raw) else {
+        return TestResult::Skip("no window");
+    };
+    let before = blocks_in_use(d);
+    let mut held = [core::ptr::null_mut(); 8];
+    for ptr in &mut held {
+        *ptr = alloc(layout, d).unwrap_or_default();
+    }
+    let start = |ptr: *mut u8| ((canonical(ptr as u64) - base) / BLOCK) as usize;
+    let pair = (1..held.len()).find(|&at| {
+        !held[at - 1].is_null()
+            && !held[at].is_null()
+            && start(held[at - 1]) + need == start(held[at])
+    });
+    let mut refused = None;
+    if let Some(at) = pair {
+        let (below, above) = (start(held[at - 1]), start(held[at]));
+        // Halfway through its free.
+        if !take_start(raw, above, need) {
+            refused = Some("a matched free was refused");
+        } else if !take_start(raw, below, need) {
+            refused = Some("a free was refused while the one above was being freed");
+        } else {
+            release(raw, below, need);
+            held[at - 1] = core::ptr::null_mut();
+        }
+        if refused != Some("a matched free was refused") {
+            if take_start(raw, above, need) {
+                refused = Some("an allocation was freed twice");
+            }
+            release(raw, above, need);
+            held[at] = core::ptr::null_mut();
+        }
+    }
+    for ptr in held {
+        if !ptr.is_null() {
+            // SAFETY: allocated above with this layout, and not freed yet.
+            unsafe { free(ptr, layout) };
+        }
+    }
+    match (pair, refused) {
+        (None, _) => TestResult::Skip("no two allocations side by side"),
+        (_, Some(why)) => TestResult::Fail(why),
+        _ if blocks_in_use(d) != before => TestResult::Fail("blocks were lost"),
+        _ => TestResult::Pass,
+    }
+}
+kernel_test_in!(
+    "memory/domain_heap",
+    smoke_domain_heap_frees_below_a_neighbour_in_transit
 );
 
 /// A large free under a spinlock gives the blocks back and leaves the pages

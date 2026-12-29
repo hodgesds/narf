@@ -134,12 +134,7 @@ fn run_parallel(jobs: Vec<Job>) -> Result<(), &'static str> {
             1 + (i as u32 % 4),
         );
     }
-    let mut spins = 0u64;
-    while done.load(Ordering::Acquire) < count && spins < 40_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
-    if done.load(Ordering::Acquire) < count {
+    if !wait_for(WAIT_LONG, || done.load(Ordering::Acquire) >= count) {
         return Err("the concurrent readers did not finish (deadlock?)");
     }
     if failed.load(Ordering::Acquire) != 0 {
