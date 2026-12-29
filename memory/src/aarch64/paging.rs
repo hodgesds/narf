@@ -937,9 +937,18 @@ unsafe fn next_table(
             core::mem::size_of::<PageTable>(),
         );
     }
+    // `smp_wmb` in `pmd_install`: whoever walks to the table finds it zeroed.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     // Table descriptor: low bits 0b11 = valid + table.
     *entry = PageTableEntry(next.raw() | 0b11);
     Ok(next)
+}
+
+/// The leaf in `entry`, for one atomic update: the CPU may set its access flag at any moment
+/// (`TCR_EL1.HA`) and does not know the lock of the page tables.
+fn live_leaf(entry: &mut PageTableEntry) -> &core::sync::atomic::AtomicU64 {
+    // SAFETY: a descriptor is an aligned `u64`, borrowed for as long as the result is.
+    unsafe { core::sync::atomic::AtomicU64::from_ptr(ptr::from_mut(entry).cast::<u64>()) }
 }
 
 /// Map one naturally aligned 2 MiB L2 block.
@@ -1548,7 +1557,11 @@ pub unsafe fn write_protect_4kb_range_existing(
         }
         const AP_MASK: u64 = 0b11 << 6;
         if leaf.raw() & AP_MASK == PtFlags::AP_RW_EL0.bits() {
-            l3.entries[idx.l3] = PageTableEntry::from_raw(leaf.raw() | PtFlags::AP_RO_EL1.bits());
+            // `ptep_set_wrprotect`: the access flag stays as the hardware has it.
+            live_leaf(&mut l3.entries[idx.l3]).fetch_or(
+                PtFlags::AP_RO_EL1.bits(),
+                core::sync::atomic::Ordering::Relaxed,
+            );
             changed += 1;
         }
     }
@@ -2108,10 +2121,11 @@ unsafe fn clear_4kb_range_locked(
         // SAFETY: cached_l3 came from the verified L2 descriptor for this key;
         // the held root lock prevents replacement during the range walk.
         let l3 = unsafe { &mut *cached_l3 };
-        let leaf = l3.entries[idx.l3];
-        if leaf.is_valid() {
-            l3.entries[idx.l3] = PageTableEntry::EMPTY;
-            cleared(page, leaf);
+        if l3.entries[idx.l3].is_valid() {
+            // `ptep_get_and_clear`: what the hardware set last is in the old descriptor.
+            let old =
+                live_leaf(&mut l3.entries[idx.l3]).swap(0, core::sync::atomic::Ordering::Relaxed);
+            cleared(page, PageTableEntry::from_raw(old));
             removed += 1;
         }
     }
