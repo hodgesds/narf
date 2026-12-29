@@ -12,20 +12,11 @@ permissions:
   actions: read
 jobs:
   rates:
-    name: hpet=off, clock 1/${{ matrix.scale }}, ${{ matrix.hz }} Hz
+    name: programs at 1000, 250 and 100 Hz on one machine
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {scale: 1, hz: 1000}
-          - {scale: 1, hz: 250}
-          - {scale: 1, hz: 100}
-          - {scale: 512, hz: 1000}
+    timeout-minutes: 25
     env:
       GH_TOKEN: ${{ github.token }}
-      MACHINE: pc,hpet=off
     steps:
       - uses: actions/checkout@v5
       - run: |
@@ -35,4 +26,4 @@ jobs:
           pip install -q playwright
           python3 -m playwright install --with-deps chromium >/dev/null 2>&1
           python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output site
-          python3 -u demo-probe/speed.py site ${{ matrix.scale }} 240 hz=${{ matrix.hz }}
+          for hz in 1000 250 100 1000; do python3 -u demo-probe/speed.py site 1 170 hz=$hz; done
