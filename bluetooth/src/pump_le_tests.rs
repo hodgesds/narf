@@ -1185,6 +1185,9 @@ fn discoverable_for_a_time(features: [u8; 8]) -> Result<(), &'static str> {
     {
         return Err("userspace was not told that the time was over");
     }
+    // The Flags change during a discovery as well.
+    radio.set(START_DISCOVERY, &[0x06])?;
+    let _ = radio.sent();
     radio.set(SET_DISCOVERABLE, &[GENERAL, 0, 0])?;
     let sent = radio.sent();
     if last(&sent, op::HCI_WRITE_CURRENT_IAC_LAP) != Some(alloc::vec![1, 0x33, 0x8B, 0x9E])

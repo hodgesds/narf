@@ -86,6 +86,18 @@ pub(crate) fn calls_by_advertising(index: u16) -> bool {
     is_powered(index) && advertising_mode(index) != 0
 }
 
+/// The command that has SET_ADVERTISING's advertisement on the air show the
+/// flags of `settings`, which the controller takes at any time (Linux
+/// `hci_set_adv_data_sync`). None when nothing is on the air, and with limited
+/// privacy, where the address depends on them as well.
+pub(crate) fn new_flags(index: u16, settings: u32) -> Option<(u16, Vec<u8>)> {
+    if identity::advertised(index).is_none() || privacy_mode(index) == PRIVACY_LIMITED {
+        return None;
+    }
+    let data = instances::advertising_data(index, settings, None);
+    Some((op::HCI_LE_SET_ADVERTISING_DATA, adv_data_param(&data)))
+}
+
 /// What controller `index` advertises is taken off the air for something else.
 /// With SET_ADVERTISING on this side is not discoverable from then on.
 pub(crate) fn pausing(index: u16) {

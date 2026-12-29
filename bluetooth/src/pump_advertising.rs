@@ -155,8 +155,16 @@ impl PumpCore {
             && advertise::calls_by_advertising(index)
             && (self.advertising.is_busy() || identity::advertised(index).is_some())
         {
-            self.advertising.due = true;
-            self.background_service();
+            let command = advertise::new_flags(index, settings);
+            match command.filter(|_| !self.advertising.is_busy()) {
+                Some((opcode, params)) => {
+                    let _ = self.send_command(opcode, &params);
+                }
+                None => {
+                    self.advertising.due = true;
+                    self.background_service();
+                }
+            }
         }
     }
 

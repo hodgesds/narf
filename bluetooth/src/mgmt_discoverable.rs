@@ -15,9 +15,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::Deadline;
 
 use super::{
-    adv_sets, advertising_mode, apply_advertising_with, apply_scan_enable, class, cmd_complete,
-    cmd_status, current_settings, facts, issue, new_settings, op, privacy_mode, publish_but,
-    set_setting_bit, DISCOVERING, OP_SET_DISCOVERABLE, PRIVACY_LIMITED, SETTING_BREDR,
+    adv_sets, advertise, advertising_mode, apply_advertising_with, apply_scan_enable, class,
+    cmd_complete, cmd_status, current_settings, facts, issue, new_settings, op, privacy_mode,
+    publish_but, set_setting_bit, DISCOVERING, OP_SET_DISCOVERABLE, PRIVACY_LIMITED, SETTING_BREDR,
     SETTING_CONNECTABLE, SETTING_DISCOVERABLE, SETTING_LE, SETTING_POWERED, STATUS_BUSY,
     STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS, STATUS_NOT_POWERED, STATUS_REJECTED,
     STATUS_SUCCESS,
@@ -118,16 +118,24 @@ fn apply(index: u16, settings: u32) -> Result<(), u8> {
         class::update(index, settings)?;
     }
     // The instances have flags of their own.
-    if advertising_mode(index) == 0 || DISCOVERING.lock().contains_key(&index) {
+    if advertising_mode(index) == 0 {
         return Ok(());
     }
-    let shown = if !adv_sets::used(index) {
+    // With limited privacy the address depends on it as well.
+    let limited = privacy_mode(index) == PRIVACY_LIMITED;
+    let shown = if adv_sets::used(index) {
+        if limited {
+            adv_sets::apply(index, adv_sets::GLOBAL, settings)
+        } else {
+            adv_sets::show_flags(index, settings, true)
+        }
+    } else if let Some((opcode, params)) = advertise::new_flags(index, settings) {
+        issue(index, opcode, &params).map(|_| ())
+    } else if limited && !DISCOVERING.lock().contains_key(&index) {
         apply_advertising_with(index, settings)
-    } else if privacy_mode(index) == PRIVACY_LIMITED {
-        // The address depends on it as well.
-        adv_sets::apply(index, adv_sets::GLOBAL, settings)
     } else {
-        adv_sets::show_flags(index, settings, true)
+        // What goes on the air later shows it.
+        Ok(())
     };
     match shown {
         // It waits for the end of a link.
