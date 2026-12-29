@@ -70,7 +70,8 @@ pub(crate) use change::{
     RouteKey,
 };
 pub(crate) use object::{
-    any_through, forget_objects, insert_via_in, objects_changed, take_through_in,
+    any_through, forget_objects, insert_via_in, objects_changed, take_objects, take_through_in,
+    tell_gone,
 };
 pub(crate) use query::taken_in;
 

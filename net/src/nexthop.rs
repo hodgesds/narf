@@ -26,6 +26,7 @@ use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::ndp::{self, FailedNeigh, NeighState};
+use crate::ipv6::route::Group as Group6;
 use crate::netdev_notifier as nn;
 use crate::netlink_route::AF_INET;
 use crate::obj_memory::ObjMemory;
@@ -448,7 +449,8 @@ struct Held {
     nh: TcbArc<Nexthop>,
     /// `nh_protocol`: who made it.
     protocol: u8,
-    /// `grp_list`: the numbers of the groups that it is in.
+    /// `grp_list`: the numbers of the groups that it is in, the one last that had its
+    /// members last.
     groups: TcbVec<u32>,
     _memory: ObjMemory,
 }
@@ -758,11 +760,12 @@ impl Objects {
     /// object once or twice, however many go.
     fn remove(&mut self, goes: impl Fn(u32, &Nexthop) -> bool) -> Vec<Changed> {
         let mut changed = Vec::new();
-        let mut groups: Vec<u32> = Vec::new();
+        // With their order.
+        let mut groups: Vec<(u32, usize)> = Vec::new();
         self.by_id.retain(|id, held| {
             let goes = goes(*id, &held.nh);
             if goes {
-                groups.extend(held.groups.iter().copied());
+                groups.extend(held.groups.iter().rev().copied().zip(groups.len()..));
                 changed.push(Changed::of(held, true));
             }
             !goes
@@ -778,10 +781,13 @@ impl Objects {
                 .is_ok()
         };
         groups.sort_unstable();
-        groups.dedup();
+        groups.dedup_by_key(|(id, _)| *id);
+        let by_number = groups.clone();
+        groups.sort_unstable_by_key(|(_, at)| *at);
         let mut left_groups = Vec::new();
+        let mut left_members: Vec<u32> = Vec::new();
         let mut empty: Vec<u32> = Vec::new();
-        for id in groups {
+        for (id, _) in groups {
             let Some(held) = self.by_id.get(&id) else {
                 continue;
             };
@@ -790,6 +796,7 @@ impl Objects {
             };
             let members = group.members.iter().filter(|m| !is_gone(m.id));
             let left: TcbVec<Member> = members.cloned().collect();
+            left_members.extend(left.iter().map(|m| m.id));
             self.size -= group.members.len() - left.len();
             let gone = left.is_empty();
             if gone {
@@ -805,7 +812,21 @@ impl Objects {
             }
             left_groups.push(Changed::of(held, gone));
         }
+        // `remove_nh_grp_entry`: the group is the last one of each member that it still
+        // has.
+        left_members.sort_unstable();
+        left_members.dedup();
+        let place = |group: &u32| {
+            let at = by_number.binary_search_by_key(group, |(id, _)| *id);
+            at.map_or(0, |at| by_number[at].1 + 1)
+        };
+        for id in left_members {
+            if let Some(held) = self.by_id.get_mut(&id) {
+                held.groups.sort_by_key(place);
+            }
+        }
         if !empty.is_empty() {
+            empty.sort_unstable();
             self.by_id.retain(|id, _| empty.binary_search(id).is_err());
         }
         changed.append(&mut left_groups);
@@ -991,21 +1012,24 @@ pub(crate) fn for_route(net_ns_id: u64, id: u32) -> Option<TcbArc<Nexthop>> {
 
 /// `__remove_nexthop_fib`: the routes through those of `changed` that are gone go too,
 /// and those through the others hear of it. So do the addresses behind a tunnel.
-pub(crate) fn forget_routes(net_ns_id: u64, changed: &[Changed]) {
+/// Returns the IPv6 routes, of which the listeners are to be told.
+pub(crate) fn forget_routes(net_ns_id: u64, changed: &[Changed]) -> Vec<Group6> {
     for gone in changed.iter().filter(|nh| nh.gone) {
         if matches!(&gone.shown.shape, Shape::Group(group) if group.fdb) {
             crate::vxlan::object::forget(net_ns_id, gone.shown.id);
         }
     }
     let has = |gone: bool| changed.iter().any(|nh| nh.routed && nh.gone == gone);
+    let mut routes = Vec::new();
     if has(true) {
         crate::route::forget_objects(net_ns_id);
-        crate::ipv6::route::forget_objects(net_ns_id);
+        routes = crate::ipv6::route::take_objects(net_ns_id);
     }
     if has(false) {
         crate::route::objects_changed(net_ns_id);
         crate::ipv6::route::objects_changed(net_ns_id);
     }
+    routes
 }
 
 /// `rtm_del_nexthop`: remove the object `id` with all that is only there for it. What
@@ -1077,7 +1101,8 @@ fn flush_device(net_ns_id: u64, iface: &str, all: bool) {
     let goes = |_, nh: &Nexthop| nh.is_out_of(iface) && (all || !nh.shape().is_blackhole());
     let changed = OBJECTS.of(net_ns_id).lock().remove(goes);
     resilient::settle(net_ns_id);
-    forget_routes(net_ns_id, &changed);
+    let routes = forget_routes(net_ns_id, &changed);
+    crate::ipv6::route::tell_gone(net_ns_id, &routes);
 }
 
 /// The device `iface` of namespace `net_ns_id` was set down, or has no carrier.

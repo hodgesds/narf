@@ -245,9 +245,22 @@ pub(crate) fn any_through(net_ns_id: u64, of: impl Fn(&TcbArc<Nexthop>) -> bool)
     held.any(|r| r.nh.as_ref().is_some_and(&of))
 }
 
-/// Some object is gone: its routes go too (`__remove_nexthop_fib`). The listeners are
-/// told where they see routes with their next hops.
+/// Some object is gone: its routes go too, and the listeners are told.
 pub(crate) fn forget_objects(net_ns_id: u64) {
+    let gone = take_objects(net_ns_id);
+    tell_gone(net_ns_id, &gone);
+}
+
+/// `ip6_del_rt` in `__remove_nexthop_fib`: the listeners are told of the routes `gone`
+/// where they see routes with their next hops.
+pub(crate) fn tell_gone(net_ns_id: u64, gone: &[Group]) {
+    if !gone.is_empty() && narf_lib::sysctl::multipath::nexthop_compat_mode(net_ns_id) {
+        crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, gone);
+    }
+}
+
+/// Take away the routes through objects that are gone (`__remove_nexthop_fib`).
+pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
     let mut gone = Vec::new();
     {
         let routes = ROUTES.of(net_ns_id);
@@ -271,7 +284,5 @@ pub(crate) fn forget_objects(net_ns_id: u64) {
         }
     }
     forget_orphaned_redirects();
-    if narf_lib::sysctl::multipath::nexthop_compat_mode(net_ns_id) {
-        crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, &gone);
-    }
+    gone
 }

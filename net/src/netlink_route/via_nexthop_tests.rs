@@ -14,7 +14,7 @@ use narf_lib::sysctl::multipath::set_nexthop_compat_mode;
 use super::multipath_tests::{shares, with_devices, DEVS};
 use super::nexthop_tests::{
     add, answers, body, del, group, via4, via6, CREATE, NHA_BLACKHOLE, NHA_FDB, NHA_GATEWAY,
-    NHA_OIF, PORT, REPLACE, ROUTER, ROUTER6,
+    NHA_ID, NHA_OIF, PORT, REPLACE, ROUTER, ROUTER6,
 };
 use super::rule_tests::route_body;
 use super::tests::{find_rtattr, request_in};
@@ -53,7 +53,7 @@ fn new(net_ns_id: u64, body: &[u8]) -> i32 {
 pub(super) fn told(f: impl FnOnce()) -> Vec<Vec<u8>> {
     static HEARD: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
     fn hear(net_ns_id: u64, _group_mask: u32, message: &[u8]) {
-        if (0x6e73_7290..=0x6e73_729f).contains(&net_ns_id) {
+        if (0x6e73_7290..=0x6e73_72af).contains(&net_ns_id) {
             HEARD.lock().push(message.to_vec());
         }
     }
@@ -692,3 +692,63 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", an_ipv4_route_has_an_ipv6_router);
+
+/// `remove_nexthop`, `remove_nexthop_from_groups`: of the groups that lose a member the
+/// one comes first that was the last to get its members or to lose one, and the IPv6
+/// routes of each object that goes come behind it.
+fn a_removal_is_told_in_its_order() -> TestResult {
+    const NET: u64 = 0x6e73_72a2;
+    let what = |m: &Vec<u8>| {
+        let kind = u16::from_ne_bytes([m[4], m[5]]);
+        let id = match kind {
+            RTM_NEWROUTE | RTM_DELROUTE => find_rtattr(m, 12, RTA_NH_ID),
+            _ => find_rtattr(m, nexthop::HDR_LEN, NHA_ID),
+        };
+        let id = id.and_then(|raw| raw.try_into().ok());
+        (kind, id.map_or(0, u32::from_ne_bytes))
+    };
+    let removal = |id: u32| -> Vec<(u16, u32)> {
+        let heard = told(|| {
+            del(NET, id);
+        });
+        heard.iter().map(what).collect()
+    };
+    with_devices(NET, |oifs| {
+        let wider = 12u32.to_ne_bytes();
+        let wider = [(RTA_NH_ID, &wider[..])];
+        let wider = route_body(AF_INET6, 56, TABLE_MAIN, RTN_UNICAST, &NEAR6, &wider);
+        let made = [
+            add(NET, CREATE, &via6(1, oifs[0])),
+            add(NET, CREATE, &via6(2, oifs[1])),
+            add(NET, CREATE, &group(10, &[(1, 1), (2, 1)])),
+            add(NET, CREATE, &group(11, &[(1, 1), (2, 1)])),
+            add(NET, CREATE, &group(12, &[(1, 1)])),
+            new(NET, &route6(1)),
+            new(NET, &wider),
+        ];
+        if made != [0; 7] {
+            return Err("an object or a route was refused");
+        }
+        let want = [
+            (RTM_DELNEXTHOP, 1),
+            (RTM_DELROUTE, 1),
+            (RTM_DELNEXTHOP, 12),
+            (RTM_DELROUTE, 12),
+            (RTM_NEWNEXTHOP, 11),
+            (RTM_NEWNEXTHOP, 10),
+        ];
+        if removal(1) != want {
+            return Err("a removal is told in another order");
+        }
+        let want = [
+            (RTM_DELNEXTHOP, 2),
+            (RTM_DELNEXTHOP, 10),
+            (RTM_DELNEXTHOP, 11),
+        ];
+        if removal(2) != want {
+            return Err("a group that lost a member keeps its place");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", a_removal_is_told_in_its_order);

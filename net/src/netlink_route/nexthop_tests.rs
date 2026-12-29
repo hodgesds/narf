@@ -376,8 +376,8 @@ fn a_group_goes_with_its_last_member() -> TestResult {
             .collect();
         let want = [
             (RTM_DELNEXTHOP, 2),
-            (RTM_NEWNEXTHOP, 10),
             (RTM_DELNEXTHOP, 12),
+            (RTM_NEWNEXTHOP, 10),
         ];
         if told != want {
             return Err("the listeners are not told what became of the groups");

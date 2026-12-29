@@ -19,6 +19,7 @@ use super::{
     RTM_DELNEXTHOP, RTM_NEWNEXTHOP, RTM_NEWNEXTHOPBUCKET,
 };
 use crate::ipv4::Ipv4Addr;
+use crate::ipv6::route::Group as Group6;
 use crate::nexthop::resilient::{self, Bucket, Table};
 use crate::nexthop::{self, Config, Gateway, Group, Info, Refusal, Shape, Shown, What};
 use crate::route::{Scope, TABLE_MAIN};
@@ -262,15 +263,30 @@ pub(super) fn change(
         if changed.is_empty() {
             return Err(ENOENT);
         }
-        for object in &changed {
+        // `remove_nexthop`: the IPv6 routes of each come behind it.
+        let mut routes = nexthop::forget_routes(net_ns_id, &changed);
+        let ids = changed.iter().map(|object| object.shown.id);
+        let mut places: Vec<(u32, usize)> = ids.zip(0..).collect();
+        places.sort_unstable();
+        let place = |route: &Group6| {
+            let id = route.nh.as_ref().map_or(0, |nh| nh.id);
+            let at = places.binary_search_by_key(&id, |(id, _)| *id);
+            at.map_or(usize::MAX, |at| places[at].1)
+        };
+        routes.sort_by_key(place);
+        let mut rest = &routes[..];
+        for (at, object) in changed.iter().enumerate() {
             let msg_type = if object.gone {
                 RTM_DELNEXTHOP
             } else {
                 RTM_NEWNEXTHOP
             };
             tell(&object.shown, msg_type, &mut told);
+            let (own, others) = rest.split_at(rest.partition_point(|route| place(route) <= at));
+            crate::ipv6::route::tell_gone(net_ns_id, own);
+            rest = others;
         }
-        nexthop::forget_routes(net_ns_id, &changed);
+        crate::ipv6::route::tell_gone(net_ns_id, rest);
     }
     Ok(told)
 }
