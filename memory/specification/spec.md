@@ -2300,7 +2300,9 @@ impl AddressSpace {
     /// page is read back (`access_remote`, forced, no stack expansion), which
     /// may sleep; nothing else is faulted in. `false` for a hole, an absent
     /// page, a guard marker, a hugetlb mapping, device memory and a page that
-    /// swap could not give back.
+    /// swap could not give back. A page that a file maps as its own, like one
+    /// of a BPF map or arena, is read in the scope of the BPF domain, whose key
+    /// such a page has in the direct map.
     pub fn read_dump_page(&self, addr: u64, buf: &mut [u8]) -> bool;
     /// Non-owning per-region resident-page counts grouped by SRAT node.
     pub fn numa_regions_snapshot(&self) -> Vec<NumaRegionSnapshot>;
