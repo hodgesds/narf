@@ -5907,7 +5907,13 @@ References (public-only, all IETF documents):
   `net.ipv6.neigh.default.gc_thresh3` (1024) neighbours beside those that somebody entered to
   stay. At the limit, those go that failed or are stale for five seconds
   (`neigh_forced_gc`), and if there is none, the new one is refused (`neigh_alloc`): the
-  packet for it is dropped, and `RTM_NEWNEIGH` gets `ENOBUFS`. With `gc_thresh1` (128) or
+  packet for it is dropped, and `RTM_NEWNEIGH` gets `ENOBUFS`. At the end of its reachable
+  time a neighbour of either family is stale, or, if it was used in the last
+  `delay_first_probe_time`, asked after that time (`neigh_timer_handler`,
+  `arp_cache::timer_pass`, `ndp::timer_pass`): the same work sees to it. Listeners to
+  `RTNLGRP_NEIGH` hear of each change of a state or an address that the kernel makes itself,
+  but not of a neighbour that begins to be asked for or is delayed, and of each neighbour that
+  it takes away (`netlink_route::neigh_event`, `__neigh_notify`). With `gc_thresh1` (128) or
   more, idle ones that are no default router leave after `gc_stale_time` (60 s), and
   failed ones at the next collection, which comes at once above `gc_thresh2` (512).
 - `arp_cache` keeps to `net.ipv4.neigh.*` (`narf_lib::sysctl::neigh4`) in the same way:

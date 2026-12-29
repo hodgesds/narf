@@ -144,6 +144,50 @@ fn reachable_time_is_random() -> TestResult {
 }
 kernel_test_in!("net/ipv6_neigh", reachable_time_is_random);
 
+/// `__neigh_notify`: listeners hear of a neighbour that has answered, that is stale after its
+/// reachable time, and that is gone.
+fn changes_of_neighbours_are_told() -> TestResult {
+    const NAME: &str = "v6neigh-told";
+    /// `RTNLGRP_NEIGH`.
+    const GROUP: u32 = 1 << 2;
+    with_net(0x7636_004e, &[NAME], |net| {
+        neigh6::set(net, NAME, Var::DelayFirstProbeTime, 0);
+        // The type and the state of each message about the neighbour.
+        let hear = |happens: &dyn Fn()| -> alloc::vec::Vec<(u8, u8)> {
+            let messages = crate::ipv6_conf_tests::told(net, GROUP, happens);
+            let of_it = messages
+                .iter()
+                .filter(|m| crate::ipv6_conf_tests::attr(m, 12, 1) == Some(&link_local(5)[..]));
+            of_it.map(|m| (m[4], m[24])).collect()
+        };
+        let answer = crate::pkt_ipv6::neighbor_advertisement(
+            crate::pkt_ipv6::NA_FLAG_SOLICITED | crate::pkt_ipv6::NA_FLAG_OVERRIDE,
+            link_local(5),
+            &[2, 1, 2, 0, 0, 0, 0, 5],
+        );
+        let _ = ndp::begin_resolution(net, NAME, link_local(5));
+        let answers = || {
+            let _ = ndp::on_na_in(net, NAME, link_local(5), &answer);
+        };
+        // The same answer again changes nothing.
+        if hear(&answers) != [(28, 2)] || !hear(&answers).is_empty() {
+            return Err("listeners do not hear once of a neighbour that has answered");
+        }
+        let later = monotonic_ns() + 100_000 * MS;
+        let ends = || {
+            let _ = ndp::timer_pass(later);
+        };
+        if hear(&ends) != [(28, 4)] {
+            return Err("listeners do not hear of a neighbour that is stale");
+        }
+        if hear(&|| ndp::device_down(net, NAME)) != [(29, 4)] {
+            return Err("listeners do not hear of a neighbour that is gone");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_neigh", changes_of_neighbours_are_told);
+
 /// `__neigh_event_send`: what waits for one neighbour keeps to `unres_qlen_bytes`, and the
 /// oldest makes room.
 fn what_waits_keeps_to_unres_qlen() -> TestResult {

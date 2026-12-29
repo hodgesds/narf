@@ -4820,6 +4820,7 @@ pub(crate) mod mdb;
 mod multipath;
 #[path = "netlink_route/nduseropt.rs"]
 pub(crate) mod nduseropt;
+pub(crate) mod neigh_event;
 mod neightbl;
 pub use neightbl::proc_stat as neigh_proc_stat;
 #[path = "netlink_route/netconf.rs"]

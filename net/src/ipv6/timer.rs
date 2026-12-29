@@ -7,7 +7,8 @@
 //! Linux gives each neighbour (`neigh_timer_handler`), each tentative address
 //! (`addrconf_dad_work`), each device that looks for a router
 //! (`addrconf_rs_timer`), each multicast group (`mld_mca_work`, `igmp_timer_expire`) and each
-//! reassembly (`ip6_frag_expire`) a timer, one more to the address lifetimes
+//! reassembly (`ip6_frag_expire`) a timer (the end of the reachable time of an IPv4 neighbour
+//! is here too), one more to the address lifetimes
 //! (`addrconf_verify_work`), and collects idle neighbours and expired routes
 //! periodically (`neigh_periodic_work`, `fib6_run_gc`). Here one work runs at
 //! the earliest deadline of all the former, and another does the collecting.
@@ -108,6 +109,7 @@ fn deadline_fn(_: WorkRef) {
     // First, so that whoever arms the work from here on is not overlooked.
     DUE_NS.store(u64::MAX, Ordering::Release);
     let now = monotonic_ns();
+    crate::netlink_route::neigh_event::tell_waiting();
     let (probes, failed, next_neighbour) = super::ndp::timer_pass(now);
     for (net_ns_id, iface, ip) in &failed {
         crate::ipv6_stack::neighbor_failed(*net_ns_id, iface, *ip);
@@ -122,6 +124,7 @@ fn deadline_fn(_: WorkRef) {
     }
     let next = [
         next_neighbour,
+        crate::arp_cache::timer_pass(now),
         next_probe,
         super::pneigh::timer_pass(now),
         crate::arp_proxy::timer_pass(now),

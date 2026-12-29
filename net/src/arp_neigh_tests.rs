@@ -532,3 +532,61 @@ fn link_messages_have_the_limits_of_the_device() -> TestResult {
     })
 }
 kernel_test_in!("net/arp_neigh", link_messages_have_the_limits_of_the_device);
+
+/// `neigh_timer_handler`, `__neigh_notify`: at the end of its reachable time a neighbour is
+/// stale, or to be asked soon if it was used lately, whether or not somebody looks. Listeners
+/// hear of one that is stale, one that is asked and one that is gone.
+fn the_end_of_the_reachable_time_is_told() -> TestResult {
+    const NET: u64 = 0x7636_00cc;
+    const DEV: &str = "v4neigh-end";
+    /// `RTNLGRP_NEIGH`.
+    const GROUP: u32 = 1 << 2;
+    const NEWNEIGH: u16 = 28;
+    const DELNEIGH: u16 = 29;
+    with_net4(NET, &[DEV], || {
+        // The type, the neighbour and the state of each message.
+        let hear = |happens: &dyn Fn()| -> Vec<(u16, u8, u8)> {
+            let messages = told(NET, GROUP, happens);
+            let short = |m: &Vec<u8>| (u16::from_ne_bytes([m[4], m[5]]), m[24]);
+            let last = |m: &Vec<u8>| attr(m, 12, 1).map_or(0, |ip| ip[3]);
+            messages
+                .iter()
+                .map(|m| (short(m).0, last(m), short(m).1))
+                .collect()
+        };
+        let (idle, busy) = ([10, 78, 0, 6], [10, 78, 0, 7]);
+        arp_cache::insert(DEV, idle, PEER);
+        // More than one and a half of `base_reachable_time`.
+        let later = monotonic_ns() + 100_000 * MS;
+        let ends = || {
+            let _ = arp_cache::timer_pass(later);
+        };
+        if hear(&ends) != [(NEWNEIGH, 6, 4)] || !hear(&ends).is_empty() {
+            return Err("listeners do not hear once of a neighbour that is stale");
+        }
+        if arp_cache::get_entry(DEV, idle).map(|entry| entry.state) != Some(ArpState::Stale) {
+            return Err("a neighbour is reachable for ever if nobody looks");
+        }
+        ARP.set(NET, DEV, Var::DelayFirstProbeTime, 200_000);
+        arp_cache::insert(DEV, busy, PEER);
+        if !hear(&ends).is_empty()
+            || arp_cache::entry_state(DEV, busy) != Some(ArpState::Delay)
+            || arp_cache::retrans_deadline(DEV, busy).is_none()
+        {
+            return Err("a neighbour that was used lately is not to be asked soon");
+        }
+        let asks = || {
+            arp_cache::__force_retrans_due(DEV, busy);
+            tcp_stack::neigh_tick();
+        };
+        if hear(&asks) != [(NEWNEIGH, 7, 0x10)] {
+            return Err("listeners do not hear that a neighbour is asked");
+        }
+        let gone = hear(&|| arp_cache::flush(DEV, false));
+        if gone != [(DELNEIGH, 6, 4), (DELNEIGH, 7, 0x10)] {
+            return Err("listeners do not hear of neighbours that are gone");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", the_end_of_the_reachable_time_is_told);

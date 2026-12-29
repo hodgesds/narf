@@ -66,6 +66,8 @@ use narf_lib::sysctl::neigh4::{Gc, Stat, Var, ARP};
 use narf_scheduler::narf_time;
 
 use crate::iface;
+use crate::ipv6::timer;
+use crate::netlink_route::neigh_event::{self, Event};
 use crate::pkt;
 use crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
 
@@ -203,10 +205,15 @@ const FLUSH_NS: u64 = 5_000_000_000;
 /// `neigh_alloc`: whether there is room for one more entry of `iface_name`, among those of
 /// its namespace that nobody entered to stay (`exempt_from_gc`). At `gc_thresh3` entries, and
 /// above `gc_thresh2` now and then, those go that did not answer, and those that have not
-/// changed for some seconds and wait for nothing (`neigh_forced_gc`). If none can go, the
-/// new one is refused.
+/// changed for some seconds and wait for nothing (`neigh_forced_gc`), into `gone`, for the
+/// caller to tell of once the caches are unlocked. If none can go, the new one is refused.
 #[must_use]
-fn make_room(caches: &mut TcbVec<IfaceArpCache>, iface_name: &str, now: u64) -> bool {
+fn make_room(
+    caches: &mut TcbVec<IfaceArpCache>,
+    iface_name: &str,
+    now: u64,
+    gone: &mut Vec<Event>,
+) -> bool {
     let net_ns_id = ARP.namespace_of(iface_name);
     let is_ours = |cache: &IfaceArpCache| ARP.namespace_of(&cache.name) == net_ns_id;
     let ours: Vec<usize> = caches
@@ -232,20 +239,22 @@ fn make_room(caches: &mut TcbVec<IfaceArpCache>, iface_name: &str, now: u64) -> 
     ARP.flushes(net_ns_id, now);
     // The new one counts already.
     let surplus = (held + 1).saturating_sub(second).max(1);
-    let mut gone = 0;
     for at in &ours {
-        caches[*at].entries.retain(|_, e| {
+        let IfaceArpCache { name, entries } = &mut caches[*at];
+        entries.retain(|ip, e| {
             let idle = match e.state_at(now) {
                 ArpState::Failed => true,
                 ArpState::Stale => now.saturating_sub(e.updated_at) > FLUSH_NS,
                 _ => false,
             };
-            let goes = idle && gone < surplus;
-            gone += usize::from(goes);
+            let goes = idle && gone.len() < surplus;
+            if goes {
+                gone.push(Event::of_ipv4(net_ns_id, name, *ip, e).gone());
+            }
             !goes
         });
     }
-    let has_room = gone != 0 || held < third;
+    let has_room = !gone.is_empty() || held < third;
     let stat = if has_room {
         Stat::Allocs
     } else {
@@ -319,11 +328,12 @@ pub fn insert(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     let _ = enter(iface_name, ip, mac);
 }
 
-/// `neigh_add` with NUD_REACHABLE. Whether there was room for it.
+/// `neigh_add` with NUD_REACHABLE. Whether there was room for it. Whoever asks tells the
+/// listeners.
 #[must_use]
 pub(crate) fn enter(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) -> bool {
     let mode = MappingUpdate::CreateOrReplace;
-    update_mapping(iface_name, ip, mac, ArpState::Reachable, mode)
+    write_mapping(iface_name, ip, mac, ArpState::Reachable, mode).0
 }
 
 /// Address-replacement rules for arp_process / neigh_update.
@@ -347,6 +357,22 @@ pub(super) fn update_mapping(
     state: ArpState,
     mode: MappingUpdate,
 ) -> bool {
+    let (is_done, event) = write_mapping(iface_name, ip, mac, state, mode);
+    if let Some(event) = event {
+        neigh_event::tell(&event);
+    }
+    is_done
+}
+
+/// [`update_mapping`]. What listeners are to be told is returned: that the state or the
+/// address is another one.
+fn write_mapping(
+    iface_name: &str,
+    ip: [u8; 4],
+    mac: [u8; 6],
+    state: ArpState,
+    mode: MappingUpdate,
+) -> (bool, Option<Event>) {
     let now = now_ns();
     let net_ns_id = ARP.namespace_of(iface_name);
     ARP.add_stat(net_ns_id, Stat::Lookups, 1);
@@ -354,11 +380,12 @@ pub(super) fn update_mapping(
     let known = get_or_create_cache(&mut g, iface_name).get(&ip).copied();
     let mut updated_at = now;
     let mut usable = false;
+    let mut gone = Vec::new();
     if let Some(entry) = known {
         ARP.add_stat(net_ns_id, Stat::Hits, 1);
         // `__neigh_update`: without NEIGH_UPDATE_F_ADMIN a permanent entry stays as it is.
         if entry.is_permanent() {
-            return false;
+            return (false, None);
         }
         let valid = !matches!(entry.state, ArpState::Incomplete | ArpState::Failed);
         if valid
@@ -366,40 +393,44 @@ pub(super) fn update_mapping(
             && mode == MappingUpdate::RefreshExisting
             && now.saturating_sub(entry.updated_at) <= time_ns(iface_name, Var::Locktime)
         {
-            return false;
+            return (false, None);
         }
         // neigh_update preserves a valid entry's state and timer when an
         // unconfirmed observation repeats the same hardware address.
         if state == ArpState::Stale && entry.mac == mac && valid {
-            return false;
+            return (false, None);
         }
         if entry.mac == mac && entry.state == state {
             updated_at = entry.updated_at;
         }
         usable = valid;
-    } else if mode != MappingUpdate::CreateOrReplace {
-        return false;
-    } else if !make_room(&mut g, iface_name, now) {
-        return false;
+    } else if mode != MappingUpdate::CreateOrReplace
+        || !make_room(&mut g, iface_name, now, &mut gone)
+    {
+        return (false, None);
     }
-    get_or_create_cache(&mut g, iface_name).insert(
-        ip,
-        ArpEntry {
-            mac,
-            state,
-            updated_at,
-            expires_at: now.saturating_add(reachable_ns(iface_name)),
-            last_used_ns: now,
-            requests_outstanding: 0,
-            retrans_at: 0,
-            asked_for: [0; 4],
-        },
-    );
+    let entry = ArpEntry {
+        mac,
+        state,
+        updated_at,
+        expires_at: now.saturating_add(reachable_ns(iface_name)),
+        last_used_ns: now,
+        requests_outstanding: 0,
+        retrans_at: 0,
+        asked_for: [0; 4],
+    };
+    get_or_create_cache(&mut g, iface_name).insert(ip, entry);
     drop(g);
+    neigh_event::tell_all(&gone);
+    if state == ArpState::Reachable {
+        timer::arm_at(entry.expires_at);
+    }
     if !usable {
         crate::route::gateway_changed(iface_name, ip);
     }
-    true
+    let is_new = known.is_none_or(|known| known.state != state || known.mac != mac);
+    let event = is_new.then(|| Event::of_ipv4(net_ns_id, iface_name, ip, &entry));
+    (true, event)
 }
 
 /// Mark an entry as Incomplete (ARP request sent, no reply yet).
@@ -407,8 +438,9 @@ pub(super) fn update_mapping(
 /// before sending the request.
 pub fn mark_incomplete(iface_name: &str, ip: [u8; 4]) {
     let now = now_ns();
-    let mut g = CACHES.lock();
-    start_probes(&mut g, iface_name, ip, now);
+    let mut gone = Vec::new();
+    start_probes(&mut CACHES.lock(), iface_name, ip, now, &mut gone);
+    neigh_event::tell_all(&gone);
 }
 
 /// What [`begin_resolution`] found.
@@ -433,7 +465,11 @@ pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> Resolution {
     {
         return Resolution::UnderWay;
     }
-    if start_probes(&mut caches, iface_name, ip, now) {
+    let mut gone = Vec::new();
+    let starts = start_probes(&mut caches, iface_name, ip, now, &mut gone);
+    drop(caches);
+    neigh_event::tell_all(&gone);
+    if starts {
         Resolution::Started
     } else {
         Resolution::Refused
@@ -442,15 +478,16 @@ pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> Resolution {
 
 /// `__neigh_event_send`: returns whether somebody is asked. An existing entry starts a
 /// FRESH resolution: a Stale/Reachable entry being re-probed keeps its MAC and becomes
-/// Probe; anything else restarts as Incomplete.
+/// Probe; anything else restarts as Incomplete. `gone` is as for [`make_room`].
 fn start_probes(
     caches: &mut TcbVec<IfaceArpCache>,
     iface_name: &str,
     ip: [u8; 4],
     now: u64,
+    gone: &mut Vec<Event>,
 ) -> bool {
     let known = get_or_create_cache(caches, iface_name).get(&ip).copied();
-    if known.is_none() && !make_room(caches, iface_name, now) {
+    if known.is_none() && !make_room(caches, iface_name, now, gone) {
         return false;
     }
     let is_valid =
@@ -541,19 +578,25 @@ pub(crate) fn insert_permanent(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
 
 /// `neigh_flush_dev`: the device forgets its neighbours and the packets that wait for
 /// them, but for the permanent ones where `spare_permanent`.
+#[inline(never)]
 pub(crate) fn flush(iface_name: &str, spare_permanent: bool) {
-    let gone = {
+    let net_ns_id = ARP.namespace_of(iface_name);
+    let mut gone = Vec::new();
+    {
         let mut g = CACHES.lock();
         let Some(cache) = g.iter_mut().find(|cache| cache.name == iface_name) else {
             return;
         };
-        let before = cache.entries.len();
-        cache
-            .entries
-            .retain(|_, entry| spare_permanent && entry.is_permanent());
-        before - cache.entries.len()
-    };
-    if gone != 0 {
+        cache.entries.retain(|ip, entry| {
+            let stays = spare_permanent && entry.is_permanent();
+            if !stays {
+                gone.push(Event::of_ipv4(net_ns_id, iface_name, *ip, entry).gone());
+            }
+            stays
+        });
+    }
+    if !gone.is_empty() {
+        neigh_event::tell_all(&gone);
         remove_interface_pending(iface_name);
         crate::tcp_stack::neigh_del_timers_on(iface_name);
         crate::route::gateways_forgotten();
@@ -622,11 +665,13 @@ pub(crate) fn poll_resolution_with_failure(
     if now < entry.retrans_at {
         return ResolutionStep::Wait;
     }
-    if entry.state == ArpState::Delay {
+    let is_suspected = entry.state == ArpState::Delay;
+    if is_suspected {
         entry.state = ArpState::Probe;
         entry.requests_outstanding = 0;
         entry.updated_at = now;
     }
+    let net_ns_id = ARP.namespace_of(iface_name);
     if entry.requests_outstanding >= max_probes(iface_name, entry.state) {
         entry.state = ArpState::Failed;
         entry.updated_at = now;
@@ -634,15 +679,60 @@ pub(crate) fn poll_resolution_with_failure(
         // must not keep a MAC that a later lookup could hand out.
         entry.mac = [0u8; 6];
         entry.retrans_at = 0;
+        let event = Event::of_ipv4(net_ns_id, iface_name, ip, entry);
         detach_failed();
         drop(g);
-        ARP.add_stat(ARP.namespace_of(iface_name), Stat::ResFailed, 1);
+        neigh_event::tell(&event);
+        ARP.add_stat(net_ns_id, Stat::ResFailed, 1);
         crate::route::gateway_changed(iface_name, ip);
         return ResolutionStep::GaveUp;
     }
     entry.requests_outstanding = entry.requests_outstanding.saturating_add(1);
     entry.retrans_at = now + retrans_ns(iface_name);
+    let event = is_suspected.then(|| Event::of_ipv4(net_ns_id, iface_name, ip, entry));
+    drop(g);
+    if let Some(event) = event {
+        neigh_event::tell(&event);
+    }
     ResolutionStep::Retransmit
+}
+
+/// `neigh_timer_handler` for the neighbours whose reachable time has ended at `now`: one that
+/// has been used in the last `delay_first_probe_time` is to be asked soon, another is stale,
+/// and listeners are told of that. Returns when the next one ends.
+pub(crate) fn timer_pass(now: u64) -> Option<u64> {
+    let (mut stale, mut delayed) = (Vec::new(), Vec::new());
+    let mut next: Option<u64> = None;
+    for cache in CACHES.lock().iter_mut() {
+        let IfaceArpCache { name, entries } = cache;
+        let mut wait_ns = None;
+        for (ip, entry) in entries.iter_mut() {
+            if entry.state != ArpState::Reachable || entry.is_permanent() {
+                continue;
+            }
+            if now < entry.expires_at {
+                next = Some(next.map_or(entry.expires_at, |at| at.min(entry.expires_at)));
+                continue;
+            }
+            let wait_ns = *wait_ns.get_or_insert_with(|| time_ns(name, Var::DelayFirstProbeTime));
+            entry.updated_at = now;
+            if now <= entry.last_used_ns.saturating_add(wait_ns) {
+                entry.state = ArpState::Delay;
+                entry.requests_outstanding = 0;
+                entry.retrans_at = now + wait_ns;
+                delayed.push((String::from(name.as_str()), *ip));
+            } else {
+                entry.state = ArpState::Stale;
+                let net_ns_id = ARP.namespace_of(name);
+                stale.push(Event::of_ipv4(net_ns_id, name, *ip, entry));
+            }
+        }
+    }
+    for (name, ip) in delayed {
+        crate::tcp_stack::neigh_add_timer(ARP.namespace_of(&name), &name, ip);
+    }
+    neigh_event::tell_all(&stale);
+    next
 }
 
 /// The retransmit deadline (monotonic ns) of a resolution in flight —
@@ -686,22 +776,30 @@ pub fn neigh_periodic_gc(now: u64) -> usize {
         *held.entry(ARP.namespace_of(&cache.name)).or_insert(0) += cache.entries.len();
     }
     held.retain(|net_ns_id, n| *n >= ARP.threshold(*net_ns_id, Gc::Thresh1));
-    let mut dropped = 0;
+    let mut gone = Vec::new();
     for cache in g.iter_mut() {
-        if !held.contains_key(&ARP.namespace_of(&cache.name)) {
+        let net_ns_id = ARP.namespace_of(&cache.name);
+        if !held.contains_key(&net_ns_id) {
             continue;
         }
         let stale_ns = time_ns(&cache.name, Var::GcStaleTime);
-        let before = cache.entries.len();
+        let IfaceArpCache { name, entries } = cache;
         // NUD_IN_TIMER: resolving or reachable entries are not collected.
-        cache.entries.retain(|_, e| match e.state_at(now) {
-            ArpState::Failed => false,
-            ArpState::Stale => now.saturating_sub(e.last_used_ns) < stale_ns,
-            _ => true,
+        entries.retain(|ip, e| {
+            let stays = match e.state_at(now) {
+                ArpState::Failed => false,
+                ArpState::Stale => now.saturating_sub(e.last_used_ns) < stale_ns,
+                _ => true,
+            };
+            if !stays {
+                gone.push(Event::of_ipv4(net_ns_id, name, *ip, e).gone());
+            }
+            stays
         });
-        dropped += before - cache.entries.len();
     }
     drop(g);
+    let dropped = gone.len();
+    neigh_event::tell_soon(gone);
     // Those that `make_room` took since the last pass count too.
     crate::route::gateways_forgotten();
     dropped
@@ -769,17 +867,8 @@ pub fn resolution_failed(iface_name: &str, ip: [u8; 4]) -> bool {
 /// Return the state of an entry, or `None` if not in the cache.
 pub fn entry_state(iface_name: &str, ip: [u8; 4]) -> Option<ArpState> {
     let now = now_ns();
-    let mut g = CACHES.lock();
-    if let Some(cache) = g.iter_mut().find(|c| c.name == iface_name) {
-        if let Some(entry) = cache.entries.get_mut(&ip) {
-            if entry.state == ArpState::Reachable && now >= entry.expires_at {
-                entry.state = ArpState::Stale;
-                entry.updated_at = now;
-            }
-            return Some(entry.state);
-        }
-    }
-    None
+    let entry = get_entry(iface_name, ip)?;
+    Some(entry.state_at(now))
 }
 
 /// Remove `ip` from `iface_name`'s table (`neigh_delete` → `neigh_remove_one`).
@@ -1159,7 +1248,7 @@ pub(crate) fn entries_from(
 pub fn __insert_with_expiry(iface_name: &str, ip: [u8; 4], mac: [u8; 6], expires_at: u64) {
     let now = now_ns();
     let mut g = CACHES.lock();
-    let _ = make_room(&mut g, iface_name, now);
+    let _ = make_room(&mut g, iface_name, now, &mut Vec::new());
     get_or_create_cache(&mut g, iface_name).insert(
         ip,
         ArpEntry {

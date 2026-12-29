@@ -36,6 +36,7 @@ use narf_lib::sysctl::ipv6::{all, device, device_in, Key};
 use narf_lib::sysctl::neigh6::{self, Gc, Stat, Var, ND};
 
 use crate::netlink_dump::behind;
+use crate::netlink_route::neigh_event::{self, Event};
 use crate::pkt_ipv6::{
     self, append_nd_option, iter_nd_options, neighbor_advertisement, neighbor_solicitation,
     router_solicitation, ICMPV6_NEIGHBOR_ADVERTISEMENT, ICMPV6_NEIGHBOR_SOLICITATION,
@@ -154,6 +155,11 @@ impl NamespacedNeigh {
     fn connected(&self, now_ns: u64) -> bool {
         let n = &self.neigh;
         n.state == NeighState::Reachable && (n.deadline_ns == 0 || now_ns < n.deadline_ns)
+    }
+
+    /// What listeners are told of it.
+    fn event(&self) -> Event {
+        Event::of_ipv6(self.net_ns_id, &self.neigh)
     }
 
     /// Whoever entered it wants it to stay (`NUD_PERMANENT`, `NUD_NOARP`).
@@ -329,7 +335,7 @@ fn make_room(
     table: &mut narf_lib::tcb_arena::TcbVec<NamespacedNeigh>,
     net_ns_id: u64,
     now_ns: u64,
-) -> Option<Vec<FailedNeigh>> {
+) -> Option<Vec<NamespacedNeigh>> {
     let mut gone = Vec::new();
     let (second, third) = (
         ND.threshold(net_ns_id, Gc::Thresh2),
@@ -360,7 +366,7 @@ fn make_room(
         if !idle || gone.len() >= surplus {
             return true;
         }
-        gone.push((e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip));
+        gone.push(e.clone());
         false
     });
     ND.flushes(net_ns_id, now_ns);
@@ -373,12 +379,34 @@ fn make_room(
 }
 
 /// `neigh_destroy`: neighbours left the table for another, and the packets
-/// that wait for them leave with them. Nobody is told: this runs in the middle of
-/// somebody else's packet.
-fn lost(gone: Vec<FailedNeigh>) {
-    for (net_ns_id, iface, ip) in gone {
-        crate::ipv6_stack::drop_pending6(net_ns_id, iface, ip);
+/// that wait for them leave with them. Their senders are not told: this runs in the middle
+/// of somebody else's packet.
+fn lost(gone: Vec<NamespacedNeigh>) {
+    tell_gone(&gone);
+    for e in gone {
+        crate::ipv6_stack::drop_pending6(e.net_ns_id, e.neigh.iface, e.neigh.ip);
     }
+}
+
+/// `neigh_cleanup_and_release`: listeners are told of those that went.
+fn tell_gone(gone: &[NamespacedNeigh]) {
+    for e in gone {
+        neigh_event::tell(&e.event().gone());
+    }
+}
+
+/// Take the neighbours that `goes` picks out of the table, and tell of them.
+#[inline(never)]
+fn forget_where(goes: impl Fn(&NamespacedNeigh) -> bool) {
+    let mut gone = Vec::new();
+    NEIGH.lock().retain(|e| {
+        let stays = !goes(e);
+        if !stays {
+            gone.push(e.clone());
+        }
+        stays
+    });
+    tell_gone(&gone);
 }
 
 /// Insert / update a neighbor entry (`neigh_add`). What waits for the
@@ -459,7 +487,7 @@ fn neigh_update_in(net_ns_id: u64, iface: &str, ip: [u8; 16], up: NeighUpdate) -
     ND.add_stat(net_ns_id, Stat::Lookups, 1);
     let mut gone = Vec::new();
     let mut ends = 0;
-    let resolved = {
+    let (resolved, event) = {
         let mut g = NEIGH.lock();
         let known = g.iter().position(|e| e.is(net_ns_id, iface, &ip));
         ND.add_stat(net_ns_id, Stat::Hits, usize::from(known.is_some()));
@@ -488,13 +516,19 @@ fn neigh_update_in(net_ns_id: u64, iface: &str, ip: [u8; 16], up: NeighUpdate) -
             }
             None => return false,
         };
-        let resolved = g[at].update(&up, now);
-        if g[at].connected(now) {
-            ends = g[at].neigh.deadline_ns;
+        let e = &mut g[at];
+        let shown = |e: &NamespacedNeigh| (e.neigh.state, e.neigh.mac, e.neigh.is_router);
+        let before = shown(e);
+        let resolved = e.update(&up, now);
+        if e.connected(now) {
+            ends = e.neigh.deadline_ns;
         }
-        resolved
+        (resolved, (shown(e) != before).then(|| e.event()))
     };
     lost(gone);
+    if let Some(event) = event {
+        neigh_event::tell(&event);
+    }
     if ends != 0 {
         timer::arm_at(ends);
     }
@@ -695,11 +729,13 @@ pub(crate) type FailedNeigh = (u64, String, [u8; 16]);
 
 /// `neigh_timer_handler` for every neighbour whose deadline has passed: ask
 /// again, or give up after as many solicitations without an answer as `*_solicit` say.
+/// Listeners are told of those that are stale, asked again or given up.
 /// Returns the solicitations to send, the neighbours given up and the next
 /// deadline of one that waits for an answer.
 pub(crate) fn timer_pass(now_ns: u64) -> (Vec<NeighProbe>, Vec<FailedNeigh>, Option<u64>) {
     let mut probes = Vec::new();
     let mut failed = Vec::new();
+    let mut events = Vec::new();
     let mut next: Option<u64> = None;
     let mut wait = |deadline_ns: u64| {
         next = Some(next.map_or(deadline_ns, |at| at.min(deadline_ns)));
@@ -720,24 +756,31 @@ pub(crate) fn timer_pass(now_ns: u64) -> (Vec<NeighProbe>, Vec<FailedNeigh>, Opt
                 wait(e.delay(now_ns));
             } else {
                 e.enter(NeighState::Stale, 0, now_ns);
+                events.push(e.event());
             }
             continue;
         }
-        if n.state == NeighState::Delay {
+        let is_suspected = n.state == NeighState::Delay;
+        if is_suspected {
             e.enter(NeighState::Probe, 0, now_ns);
             e.probes = 0;
         }
         if e.probes >= e.max_probes() {
             failed.push((e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip));
             e.fail(now_ns);
+            events.push(e.event());
             ND.add_stat(e.net_ns_id, Stat::ResFailed, 1);
             continue;
+        }
+        if is_suspected {
+            events.push(e.event());
         }
         let next_ns = now_ns.saturating_add(retrans_ns(e.net_ns_id, &e.neigh.iface));
         e.neigh.deadline_ns = next_ns;
         probes.push(e.ask());
         wait(next_ns);
     }
+    neigh_event::tell_all(&events);
     (probes, failed, next)
 }
 
@@ -771,22 +814,33 @@ pub(crate) fn gc_pass(now_ns: u64) -> bool {
         *held.entry(e.net_ns_id).or_insert(0) += 1;
     }
     held.retain(|net_ns_id, n| *n >= ND.threshold(*net_ns_id, Gc::Thresh1));
+    let mut gone = Vec::new();
     if !held.is_empty() {
-        g.retain(|e| match e.neigh.state {
-            _ if !held.contains_key(&e.net_ns_id) => true,
-            NeighState::Failed => false,
-            NeighState::Incomplete | NeighState::Delay | NeighState::Probe => true,
-            NeighState::Reachable | NeighState::Stale => {
-                e.connected(now_ns)
-                    || now_ns.saturating_sub(e.used_ns)
-                        < time_ns(e.net_ns_id, &e.neigh.iface, Var::GcStaleTime)
-                    || routers
-                        .iter()
-                        .any(|r| e.is(r.net_ns_id, &r.router.iface, &r.router.addr))
+        g.retain(|e| {
+            let stays = match e.neigh.state {
+                _ if !held.contains_key(&e.net_ns_id) => true,
+                NeighState::Failed => false,
+                NeighState::Incomplete | NeighState::Delay | NeighState::Probe => true,
+                NeighState::Reachable | NeighState::Stale => {
+                    e.connected(now_ns)
+                        || now_ns.saturating_sub(e.used_ns)
+                            < time_ns(e.net_ns_id, &e.neigh.iface, Var::GcStaleTime)
+                        || routers
+                            .iter()
+                            .any(|r| e.is(r.net_ns_id, &r.router.iface, &r.router.addr))
+                }
+            };
+            if !stays {
+                gone.push(e.event().gone());
             }
+            stays
         });
     }
-    !g.is_empty() || !routers.is_empty()
+    let is_left = !g.is_empty() || !routers.is_empty();
+    drop(g);
+    drop(routers);
+    neigh_event::tell_soon(gone);
+    is_left
 }
 
 // ── Default router list (RFC 4861 §6.3.4) ───────────────────────────
@@ -1389,9 +1443,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
 /// down, and what waited for an answer.
 pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     let of_device = |ns: u64, name: &str| ns == net_ns_id && name == iface;
-    NEIGH
-        .lock()
-        .retain(|entry| !of_device(entry.net_ns_id, &entry.neigh.iface));
+    forget_where(|entry| of_device(entry.net_ns_id, &entry.neigh.iface));
     ROUTERS
         .lock()
         .retain(|entry| !of_device(entry.net_ns_id, &entry.router.iface));
@@ -1404,9 +1456,9 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
 /// `neigh_changeaddr`, `neigh_carrier_down`: forget the neighbours of `iface`, those that
 /// were entered for ever too with `permanent`, and what waited for their answer.
 pub(super) fn forget_neighbours(net_ns_id: u64, iface: &str, permanent: bool) {
-    NEIGH.lock().retain(|e| {
-        let stays = e.neigh.state == NeighState::Reachable && e.neigh.deadline_ns == 0;
-        e.net_ns_id != net_ns_id || e.neigh.iface != iface || (stays && !permanent)
+    forget_where(|e| {
+        let is_here = e.net_ns_id == net_ns_id && e.neigh.iface == iface;
+        is_here && (permanent || !e.is_permanent())
     });
     if iface != "lo" {
         crate::ipv6_stack::remove_interface(iface);
@@ -1415,7 +1467,7 @@ pub(super) fn forget_neighbours(net_ns_id: u64, iface: &str, permanent: bool) {
 
 /// Forget the neighbours and routers of an interface that is unregistered.
 pub(crate) fn remove_interface(iface: &str) {
-    NEIGH.lock().retain(|entry| entry.neigh.iface != iface);
+    forget_where(|entry| entry.neigh.iface == iface);
     ROUTERS.lock().retain(|entry| entry.router.iface != iface);
     super::pneigh::remove_interface(iface);
 }
