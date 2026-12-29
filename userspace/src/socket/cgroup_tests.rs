@@ -18,8 +18,8 @@ use narf_net::sk_mem::{ProtoMem, SkMem, TCP_MEM, UDP_MEM};
 
 use crate::abi_test_support::*;
 use crate::socket::{
-    SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_INET, AF_INET6, AF_UNIX,
-    SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM,
+    SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_INET, AF_INET6, AF_NETLINK,
+    AF_UNIX, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
 };
 
 const GROUP: &[u8] = b"/sys/fs/cgroup/t_sockmem\0";
@@ -687,6 +687,87 @@ kernel_test_in!(
     "userspace/socket",
     smoke_epoll_watches_are_charged_to_their_makers_cgroup
 );
+
+/// A number of the `cgroup.stat` of the root.
+fn root_stat(key: &str) -> Result<u64, &'static str> {
+    const STAT: &[u8] = b"/sys/fs/cgroup/cgroup.stat\0";
+    let fd = call_open(STAT.as_ptr() as u64, u64::from(crate::fd::O_RDONLY))
+        .filter(|fd| *fd >= 0)
+        .ok_or("opening cgroup.stat failed")?;
+    let mut buf = [0u8; 1024];
+    let read = call(
+        Syscall::Read.raw(),
+        a2(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64),
+    );
+    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+    let len = read
+        .filter(|len| *len > 0)
+        .ok_or("reading cgroup.stat failed")? as usize;
+    let text = core::str::from_utf8(&buf[..len]).map_err(|_| "cgroup.stat is not text")?;
+    let line = (text.lines()).find_map(|line| line.strip_prefix(key)?.strip_prefix(' '));
+    line.and_then(|number| number.parse().ok())
+        .ok_or("cgroup.stat lacks a number")
+}
+
+/// A socket keeps the cgroup of the task that made it from being gone after `rmdir`,
+/// whatever its family and with no controller on, until it is closed; and a connection
+/// that comes in keeps that of its listener (`cgroup_sk_alloc`, `cgroup_sk_clone`).
+fn smoke_socket_keeps_its_cgroup_dying() -> TestResult {
+    use narf_filesystem::cgroupfs::{attach_by_path, task_exited, task_released};
+    const GROUP: &[u8] = b"/sys/fs/cgroup/t_sockdying\0";
+    const DYING: &str = "nr_dying_descendants";
+
+    let leave = || {
+        task_exited(FAKE_TASK);
+        task_released(FAKE_TASK);
+    };
+    with_setup(|| {
+        for (domain, kind) in [
+            (AF_UNIX, SOCK_DGRAM),
+            (AF_NETLINK, SOCK_RAW),
+            (AF_INET, SOCK_DGRAM),
+            (AF_INET, SOCK_STREAM),
+        ] {
+            leave();
+            let _ = call_rmdir(GROUP.as_ptr() as u64);
+            check(
+                call_mkdir(GROUP.as_ptr() as u64, 0o755) == Some(0),
+                "mkdir of the test cgroup failed",
+            )?;
+            let placed = attach_by_path("/t_sockdying", FAKE_TASK);
+            let mut socket = SocketFile::new(domain, kind);
+            leave();
+            let before = root_stat(DYING);
+            let removed = call_rmdir(GROUP.as_ptr() as u64);
+            check(
+                placed.is_ok() && removed == Some(0),
+                "a cgroup with a socket cannot be removed",
+            )?;
+            let before = before?;
+            check(
+                root_stat(DYING)? == before + 1,
+                "a removed cgroup with a socket is not dying",
+            )?;
+            if kind == SOCK_STREAM {
+                // Made by a task of the root now.
+                let child = SocketFile::new(domain, kind);
+                child.inherit_cgroup(&socket);
+                socket = child;
+                check(
+                    root_stat(DYING)? == before + 1,
+                    "a connection does not keep the cgroup of its listener",
+                )?;
+            }
+            drop(socket);
+            check(
+                root_stat(DYING)? == before,
+                "a removed cgroup is dying without a socket",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/socket", smoke_socket_keeps_its_cgroup_dying);
 
 /// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task
 /// current for a charge.

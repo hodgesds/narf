@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 // Linux references (v7.4): include/linux/cgroup-defs.h (`struct cgroup`:
 // `nr_dying_descendants`, `nr_dying_subsys`), kernel/cgroup/cgroup.c
-// (`cgroup_destroy_locked`, `kill_css`, `css_release_work_fn`, `cgroup_stat_show`).
+// (`cgroup_destroy_locked`, `kill_css`, `css_release_work_fn`, `cgroup_stat_show`,
+// `cgroup_sk_alloc`, `cgroup_sk_clone`).
 
 //! What is left of a cgroup that was removed, or of a controller that was turned off:
 //! `nr_dying_descendants` and `nr_dying_subsys_*` of `cgroup.stat`.
@@ -15,8 +16,9 @@
 //! is a reference:
 //!
 //! - a cgroup has one of its own until it is removed, and one from each cgroup below it,
-//!   from each of its [`Css`], from a cgroup namespace whose root it is and from each
-//!   process that was in it and is not reaped;
+//!   from each of its [`Css`], from a cgroup namespace whose root it is, from each
+//!   process that was in it and is not reaped, and from each socket that one of its tasks
+//!   made ([`SockCgroup`]);
 //! - a [`Css`] has one of its own until then ([`CssRef`]), one from that controller's in
 //!   each cgroup below, one from each process that is not reaped, and for `memory` one from
 //!   the sockets that are charged there.
@@ -33,7 +35,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{drop_parents, Cgroup, ControllerState};
+use super::{drop_parents, task_cgroup, Cgroup, ControllerState, THREAD_CGROUP};
 
 /// The controllers of the hierarchy in the order of `include/linux/cgroup_subsys.h`.
 /// `perf_event` is on in every cgroup and shows in no `cgroup.controllers`.
@@ -113,6 +115,29 @@ impl Drop for Refs {
             refs.gone();
             refs.above.take()
         });
+    }
+}
+
+/// The cgroup of a socket (`struct sock_cgroup_data`), which is not gone before the socket
+/// is, whatever controllers are on. A clone is `cgroup_sk_clone`.
+#[derive(Clone, Debug, Default)]
+pub struct SockCgroup {
+    /// `None` for the root, which nobody removes.
+    _refs: Option<Arc<Refs>>,
+}
+
+impl SockCgroup {
+    /// `cgroup_sk_alloc`: the cgroup that thread `tid` of process `pid` is in, for a socket
+    /// that it makes; the root for what no process makes.
+    pub fn of_task(pid: Option<u64>, tid: u64) -> Self {
+        let Some(pid) = pid else {
+            return Self::default();
+        };
+        let own = { THREAD_CGROUP.lock().get(&tid).cloned() };
+        let cgroup = own.or_else(|| task_cgroup(pid));
+        Self {
+            _refs: (cgroup.filter(|cgroup| !cgroup.is_root())).and_then(|cgroup| cgroup.pin()),
+        }
     }
 }
 

@@ -349,6 +349,7 @@ impl SocketFile {
         let child =
             Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), false, None);
         child.inherit_tstamp(self);
+        child.inherit_cgroup(self);
         let (bound, v6only) = {
             let o = self.options.lock();
             (o.bindtodevice_index != 0, o.ipv6_v6only)

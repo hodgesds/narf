@@ -35,6 +35,8 @@ use alloc::vec::Vec;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+#[cfg(feature = "cgroup")]
+use narf_filesystem::cgroupfs::SockCgroup;
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::SockMemcg;
@@ -1432,6 +1434,10 @@ pub struct SocketFile {
     /// `sk->sk_memcg`: the memory cgroup of the task that made or accepted the
     /// socket, to which its buffers are charged. Only TCP and UDP have it.
     memcg: IrqSafeSpinLock<SockMemcg>,
+    /// `sk->sk_cgrp_data`: the cgroup of the task that made the socket, or for one that a
+    /// TCP listener accepts, of the listener. It is not gone while the socket is there.
+    #[cfg(feature = "cgroup")]
+    cgroup: IrqSafeSpinLock<SockCgroup>,
     /// The socket itself, see [`Self::memory`].
     own_memory: IrqSafeSpinLock<narf_memory::KernelCharge>,
     /// The Landlock domain that the socket was made in
@@ -2707,6 +2713,19 @@ impl SocketFile {
         self.charge_accepted();
     }
 
+    /// `cgroup_sk_clone`, from `sk_clone`: a connection that comes in is in the cgroup of
+    /// its `listener`.
+    fn inherit_cgroup(&self, listener: &Self) {
+        #[cfg(feature = "cgroup")]
+        {
+            let cgroup = listener.cgroup.lock().clone();
+            let before = { core::mem::replace(&mut *self.cgroup.lock(), cgroup) };
+            drop(before);
+        }
+        #[cfg(not(feature = "cgroup"))]
+        let _ = listener;
+    }
+
     /// `__inet_accept`: the socket itself belongs to who accepts it, also past
     /// `memory.max` (`kmem_cache_charge(newsk, __GFP_NOFAIL)`).
     fn charge_accepted(&self) {
@@ -3061,6 +3080,12 @@ impl SocketFile {
                     .then(SockMemcg::current)
                     .unwrap_or_default(),
             ),
+            #[cfg(feature = "cgroup")]
+            cgroup: IrqSafeSpinLock::new({
+                let task = crate::handlers::current_task_id();
+                let (pid, tid) = crate::perf_event::cgroup_member_ids(task);
+                SockCgroup::of_task(pid, tid)
+            }),
             own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
@@ -12917,6 +12942,7 @@ impl SocketFile {
                         // The listener may be bound to another device since.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
+                        child.inherit_cgroup(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
@@ -14302,6 +14328,7 @@ impl SocketFile {
                         // for a link-local peer is where its SYN arrived.
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.inherit_tstamp(self);
+                        child.inherit_cgroup(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]

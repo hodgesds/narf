@@ -2257,7 +2257,9 @@ when these are over (`cgroup_file_notify`, `cgroupfs/notify.rs`).
 `nr_dying_subsys_*` count the removed cgroups below, and the controllers turned off or
 removed with a cgroup from this one down, that others keep from being gone
 (`cgroupfs/dying.rs`): a process that is not reaped, a cgroup or the same controller
-below, a cgroup namespace, and for `memory` a socket. Pages do not, since Linux v7.4 hands
+below, a cgroup namespace, and a socket. A socket keeps the cgroup of the task that made
+it, or of its listener (`SockCgroup`, `cgroup_sk_alloc`), and the `memory` that it is
+charged to. Pages do not, since Linux v7.4 hands
 them to the parent (`memcg_reparent_objcgs`), nor does an open file. A controller's state
 says so through `ControllerState::css`.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`

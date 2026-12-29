@@ -82,7 +82,7 @@ use crate::{
 };
 
 pub use controller::{register_controller, Controller, ControllerState, ForkCharge};
-pub use dying::CssRef;
+pub use dying::{CssRef, SockCgroup};
 pub use freezer::{enter_frozen, leave_frozen};
 #[doc(hidden)]
 pub use permission::__test_swap_current_cred_hook;
