@@ -22,7 +22,6 @@ use alloc::sync::Arc;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::address_space::AddressSpace;
-#[cfg(target_arch = "x86_64")]
 use crate::vmstat::{count_event, VmEvent};
 use crate::PhysAddr;
 
@@ -91,7 +90,6 @@ pub enum MigrateError {
 /// COW-shared frame (more than one rmap owner) is migrated by
 /// [`migrate_frame_multi`]. [`MigrateError::MultiOwner`] is retained in the API
 /// but no longer returned here.
-#[cfg(target_arch = "x86_64")]
 pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => migrate_frame_cached(src),
@@ -106,21 +104,13 @@ pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 
 /// Move a page that several mappings share after a fork or a merge to `node`, for all of
 /// them (`move_pages` with `MPOL_MF_MOVE_ALL`).
-#[cfg(target_arch = "x86_64")]
 pub fn migrate_shared_frame(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
     migrate_frame_multi(src, node).inspect_err(|error| count_failed(*error))
-}
-
-/// Pages stay where they are if several mappings share them.
-#[cfg(not(target_arch = "x86_64"))]
-pub fn migrate_shared_frame(_src: PhysAddr, _node: usize) -> Result<PhysAddr, MigrateError> {
-    Err(MigrateError::MultiOwner)
 }
 
 /// Count a page that was to move and did not (`PGMIGRATE_FAIL`). One that moves counts
 /// where its new frame takes over what is known of it
 /// ([`crate::frame::transfer_frame_memcg`]).
-#[cfg(target_arch = "x86_64")]
 fn count_failed(error: MigrateError) {
     if !matches!(error, MigrateError::NotMapped | MigrateError::MultiOwner) {
         crate::vmstat::count_event(crate::vmstat::VmEvent::PgmigrateFail, 1);
@@ -128,7 +118,6 @@ fn count_failed(error: MigrateError) {
 }
 
 /// Migrate a page that only the swap cache has.
-#[cfg(target_arch = "x86_64")]
 fn migrate_frame_cached(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     if !crate::swap_cache::is_cached(src) {
         return Err(MigrateError::NotMapped);
@@ -168,7 +157,6 @@ fn migrate_frame_cached(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// a COW-shared frame instead of falling through to [`migrate_frame_multi`],
 /// whose ownership snapshot deliberately uses a `Vec` for the ordinary,
 /// non-compaction migration API.
-#[cfg(target_arch = "x86_64")]
 fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => return migrate_frame_cached(src),
@@ -208,7 +196,6 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// `folio_migrate_mapping`'s expected-refcount test. Here the frame-level
 /// test runs before any copy, and each owner rechecks under its own region
 /// lock, the lock its pins are taken under, before it is repointed.
-#[cfg(target_arch = "x86_64")]
 fn migrate_frame_multi(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
@@ -352,7 +339,6 @@ pub enum CompactError {
 }
 
 /// Frames in the largest buddy block compaction can be asked to free.
-#[cfg(target_arch = "x86_64")]
 const COMPACT_MAX_BLOCK_FRAMES: usize = 1usize << crate::buddy::MAX_ORDER;
 
 /// One bit per frame of a block under compaction: set ⇔ the frame is currently
@@ -367,10 +353,8 @@ const COMPACT_MAX_BLOCK_FRAMES: usize = 1usize << crate::buddy::MAX_ORDER;
 /// nor reclaim — under memory pressure it returned null and the kernel panicked
 /// in `handle_alloc_error`. Linux's compactor likewise works off fixed
 /// per-`compact_control` lists, never the slab, for exactly this reason.
-#[cfg(target_arch = "x86_64")]
 struct BlockFrameSet([u64; COMPACT_MAX_BLOCK_FRAMES / 64]);
 
-#[cfg(target_arch = "x86_64")]
 impl BlockFrameSet {
     const fn new() -> Self {
         Self([0; COMPACT_MAX_BLOCK_FRAMES / 64])
@@ -407,7 +391,6 @@ impl BlockFrameSet {
 /// Allocation-free: bookkeeping is a fixed stack bitmap ([`BlockFrameSet`]).
 /// An order above the buddy's `MAX_ORDER` is not a block the buddy can
 /// coalesce, so it is refused as [`CompactError::Unmovable`].
-#[cfg(target_arch = "x86_64")]
 pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError> {
     if order > crate::buddy::MAX_ORDER as usize {
         return Err(CompactError::Unmovable);
@@ -498,7 +481,6 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
 /// it does not yet order candidates by yield or use Linux's dual (free/migrate)
 /// scanner, so it can migrate a page more than once across passes; the sound
 /// per-block mechanism is [`compact_block`].
-#[cfg(target_arch = "x86_64")]
 pub fn compact_scan(order: usize, max_blocks: usize) -> usize {
     compact_scan_filtered(order, max_blocks, None)
 }
@@ -508,14 +490,12 @@ pub fn compact_scan(order: usize, max_blocks: usize) -> usize {
 /// higher-order allocation that failed on a node compacts that node's own
 /// movable memory rather than a remote node's (which would not help the local
 /// allocation).
-#[cfg(target_arch = "x86_64")]
 pub fn compact_scan_node(node: usize, order: usize, max_blocks: usize) -> usize {
     compact_scan_filtered(order, max_blocks, Some(node))
 }
 
 /// Most candidate blocks one scan collects. A caller's `max_blocks` is clamped
 /// to this so the candidate list can live on the stack.
-#[cfg(target_arch = "x86_64")]
 const COMPACT_SCAN_MAX_BLOCKS: usize = 64;
 
 /// Shared candidate-collect + compact loop for [`compact_scan`] /
@@ -525,7 +505,6 @@ const COMPACT_SCAN_MAX_BLOCKS: usize = 64;
 /// [`COMPACT_SCAN_MAX_BLOCKS`]): direct compaction reaches here from a failed
 /// allocation, so a heap allocation here could recurse into the allocator
 /// that just failed.
-#[cfg(target_arch = "x86_64")]
 fn compact_scan_filtered(order: usize, max_blocks: usize, node_filter: Option<usize>) -> usize {
     if order == 0 || max_blocks == 0 || order > crate::buddy::MAX_ORDER as usize {
         return 0;
@@ -565,7 +544,6 @@ fn compact_scan_filtered(order: usize, max_blocks: usize, node_filter: Option<us
 
 /// Upper bound on blocks compacted per direct-compaction attempt — a failed
 /// allocation pays a bounded latency to consolidate memory before giving up.
-#[cfg(target_arch = "x86_64")]
 const DIRECT_COMPACT_MAX_BLOCKS: usize = 16;
 
 /// Count of direct-compaction attempts (a higher-order allocation failed and
@@ -584,14 +562,12 @@ pub fn direct_compact_pages() -> u64 {
 }
 
 /// Orders above this are "costly" (Linux `PAGE_ALLOC_COSTLY_ORDER`).
-#[cfg(target_arch = "x86_64")]
 const PAGE_ALLOC_COSTLY_ORDER: usize = 3;
 
 /// Free order-0 headroom compaction needs for an order-`order` request — Linux
 /// `compact_gap()`: the block being evacuated holds up to `1 << order` free
 /// frames out of the pool while every migration destination is allocated
 /// elsewhere, so twice the block size is required.
-#[cfg(target_arch = "x86_64")]
 const fn compact_gap(order: usize) -> u64 {
     2u64 << order
 }
@@ -604,7 +580,6 @@ const fn compact_gap(order: usize) -> u64 {
 /// memory shortage, not fragmentation: compacting would only drain the
 /// reserve the caller's own fallback (and every other kernel allocation)
 /// depends on, so the allocation is left to fail.
-#[cfg(target_arch = "x86_64")]
 pub fn compaction_suitable(node: usize, order: usize) -> bool {
     compaction_suitable_for(
         crate::frame::node_free(node) as u64,
@@ -615,7 +590,6 @@ pub fn compaction_suitable(node: usize, order: usize) -> bool {
 }
 
 /// Pure core of [`compaction_suitable`] over explicit free/min/low page counts.
-#[cfg(target_arch = "x86_64")]
 fn compaction_suitable_for(free: u64, min: u64, low: u64, order: usize) -> bool {
     let mut watermark = min.saturating_add(compact_gap(order));
     if order > PAGE_ALLOC_COSTLY_ORDER {
@@ -631,29 +605,31 @@ fn compaction_suitable_for(free: u64, min: u64, low: u64, order: usize) -> bool 
 /// the allocation if this migrated anything. A no-op for `order == 0` (order-0
 /// allocations never need contiguity, so they never compact — which also keeps
 /// the migration path, whose destination frames are order-0 allocations, from
-/// recursing into compaction) or while local interrupts are masked. The latter
+/// recursing into compaction) or while the caller may hold a spinlock. The latter
 /// is the allocator's GFP_ATOMIC-style boundary: an IRQ-safe lock may protect
 /// metadata whose growth reaches the higher-order allocator, and compaction
 /// must not synchronously re-enter that metadata while its lock is held.
 /// It is also skipped when [`compaction_suitable`] finds too little free
 /// headroom (a real shortage rather than fragmentation). The scan itself is
 /// allocation-free: it runs on the failure path of an allocation.
-#[cfg(target_arch = "x86_64")]
 pub fn direct_compact(node: usize, order: usize) -> usize {
     try_direct_compact(node, order).unwrap_or(0)
 }
 
 /// [`direct_compact`]; `None` when it was skipped (`COMPACT_SKIPPED`).
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn try_direct_compact(node: usize, order: usize) -> Option<usize> {
     use core::sync::atomic::Ordering;
-    if order == 0 || !crate::context::irqs_enabled() {
+    // A system call on aarch64 runs with interrupts off: there the counts of the locks
+    // say it alone.
+    let masked = cfg!(target_arch = "x86_64") && !crate::context::irqs_enabled();
+    if order == 0 || masked || crate::context::inline_reclaim_unsafe() {
         return None;
     }
-    // NoFs/NoIo/Atomic/memalloc allocations never compact: migration takes
-    // region/pt locks and allocates destinations, which deadlocks against
-    // a filesystem/writeback lock holder and recurses for reclaim itself.
-    if !crate::context::alloc_flags().may_reclaim() || !compaction_suitable(node, order) {
+    // Atomic, memalloc and `NO_IO` allocations never compact (`gfp_compaction_allowed`):
+    // migration takes region/pt locks and allocates destinations, which recurses for
+    // reclaim itself. It moves pages of programs alone, none of a file, so a scope of a
+    // filesystem does not matter.
+    if !crate::context::alloc_flags().may_start_io() || !compaction_suitable(node, order) {
         return None;
     }
     DIRECT_COMPACT_EVENTS.fetch_add(1, Ordering::Relaxed);
@@ -668,7 +644,6 @@ pub(crate) fn try_direct_compact(node: usize, order: usize) -> Option<usize> {
 /// COW-shared frame is left in place ([`MigrateError::MultiOwner`]) and the
 /// scanner skips it. `dst` is consumed only on `Ok`; on any error the caller
 /// still owns `dst` and must release its reservation.
-#[cfg(target_arch = "x86_64")]
 pub fn migrate_frame_to(src: PhysAddr, dst: PhysAddr) -> Result<(), MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => return Err(MigrateError::NotMapped),
@@ -689,27 +664,22 @@ pub fn migrate_frame_to(src: PhysAddr, dst: PhysAddr) -> Result<(), MigrateError
 }
 
 /// Number of NUMA nodes the compaction cursors are sized for.
-#[cfg(target_arch = "x86_64")]
 const COMPACT_NODES: usize = crate::frame::MAX_NUMA_NODES;
 
 /// Frames either scanner may examine per background dual-scanner call, bounding
 /// its latency; the persistent cursors resume the sweep on the next call.
-#[cfg(target_arch = "x86_64")]
 const DUALSCAN_MAX_SCAN: usize = 8192;
 
 /// Persistent per-node dual-scanner cursors (frame numbers). `u64::MAX` means
 /// "no pass in flight — (re)start from the node bounds". The migrate scanner
 /// climbs from the low end, the free scanner descends from the high end; a pass
 /// completes when they meet, resetting both to the sentinel.
-#[cfg(target_arch = "x86_64")]
 static COMPACT_MIGRATE_CURSOR: [core::sync::atomic::AtomicU64; COMPACT_NODES] =
     [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; COMPACT_NODES];
-#[cfg(target_arch = "x86_64")]
 static COMPACT_FREE_CURSOR: [core::sync::atomic::AtomicU64; COMPACT_NODES] =
     [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; COMPACT_NODES];
 /// Per-node "compaction in progress" guard so concurrent callers on one node
 /// don't share cursors or double-migrate; a busy node yields 0 for the round.
-#[cfg(target_arch = "x86_64")]
 static COMPACT_IN_PROGRESS: [core::sync::atomic::AtomicBool; COMPACT_NODES] =
     [const { core::sync::atomic::AtomicBool::new(false) }; COMPACT_NODES];
 
@@ -727,7 +697,6 @@ static COMPACT_IN_PROGRESS: [core::sync::atomic::AtomicBool; COMPACT_NODES] =
 ///
 /// `budget` bounds migrations per call so a background caller (kswapd/kcompactd)
 /// consolidates gently. COW/multi-owner and unmovable frames are skipped.
-#[cfg(target_arch = "x86_64")]
 pub fn compact_node_dualscan(node: usize, budget: usize) -> usize {
     use core::sync::atomic::Ordering;
     if node >= COMPACT_NODES || budget == 0 {
@@ -787,7 +756,6 @@ pub fn compact_node_dualscan(node: usize, budget: usize) -> usize {
 /// the caller persist progress or detect a completed pass (`migrate_cur >=
 /// free_cur`). All allocator side effects (frame reserve / migrate / free) stay
 /// within the span.
-#[cfg(target_arch = "x86_64")]
 fn compact_span(
     node: usize,
     mut migrate_cur: u64,
@@ -859,7 +827,6 @@ fn compact_span(
 }
 
 /// Test-only: reset the dual-scanner cursors so a test starts from a clean pass.
-#[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub fn __reset_dualscan_for_test() {
     use core::sync::atomic::Ordering;
@@ -928,22 +895,17 @@ mod tests {
 
     // A resolver backed by a single test-owned address space (stored in a static
     // so the `&'static dyn` resolver can reach it).
-    #[cfg(target_arch = "x86_64")]
     static TEST_AS: narf_lib::sync::IrqSafeSpinLock<Option<Arc<AddressSpace>>> =
         narf_lib::sync::IrqSafeSpinLock::new(None);
 
-    #[cfg(target_arch = "x86_64")]
     struct SingleAsResolver;
-    #[cfg(target_arch = "x86_64")]
     impl AddressSpaceResolver for SingleAsResolver {
         fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
             TEST_AS.lock().as_ref().filter(|a| a.root == root).cloned()
         }
     }
-    #[cfg(target_arch = "x86_64")]
     static SINGLE_AS_RESOLVER: SingleAsResolver = SingleAsResolver;
 
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_frame_relocates() -> TestResult {
         use super::{migrate_frame, MigrateError};
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1015,7 +977,6 @@ mod tests {
         crate::rmap::__reset_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_relocates);
 
     // A frame mapped SHARED by multiple owners (SysV/native shmem, wl_shm, a device
@@ -1025,7 +986,6 @@ mod tests {
     // — and repointing a SHARED owner to a private copy breaks MAP_SHARED coherence.
     // The multi-owner path must refuse it, just as the single-owner path refuses a
     // SHARED region.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_multi_refuses_shared_owner() -> TestResult {
         use super::migrate_frame;
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1090,7 +1050,6 @@ mod tests {
         crate::frame::free_frame(crate::frame::PhysFrame::new(p));
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_multi_refuses_shared_owner);
 
     // A user store that lands right as the migration invalidates the page must
@@ -1101,17 +1060,17 @@ mod tests {
     // frame. A copy taken after the flush carries the marker; a copy taken before
     // it (the torn-write bug that corrupted the KDE greeter's heap under SMP)
     // does not.
-    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+    #[cfg(any(test, feature = "kernel-test"))]
     static RACE_VA: u64 = 0x0000_0080_00A0_0000;
-    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+    #[cfg(any(test, feature = "kernel-test"))]
     static RACE_OLD_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+    #[cfg(any(test, feature = "kernel-test"))]
     static RACE_HOOK_CALLS: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(0);
-    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+    #[cfg(any(test, feature = "kernel-test"))]
     const RACE_MARKER: u32 = 0xA5A5_5A5A;
 
-    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+    #[cfg(any(test, feature = "kernel-test"))]
     fn racing_writer_hook(req: crate::tlb_shootdown::ShootdownRequest) {
         use core::sync::atomic::Ordering;
         if req.addr == Some(RACE_VA) {
@@ -1124,7 +1083,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+    #[cfg(any(test, feature = "kernel-test"))]
     fn smoke_migrate_frame_flushes_before_copy() -> TestResult {
         use super::migrate_frame;
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1205,30 +1164,25 @@ mod tests {
         crate::rmap::__reset_for_test();
         result
     }
-    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
+    #[cfg(any(test, feature = "kernel-test"))]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_flushes_before_copy);
 
     // A resolver backed by several test-owned address spaces, so a fork-shared
     // frame's owners (parent + child) both resolve.
-    #[cfg(target_arch = "x86_64")]
     static TEST_AS_LIST: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<Arc<AddressSpace>>> =
         narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-    #[cfg(target_arch = "x86_64")]
     struct ListAsResolver;
-    #[cfg(target_arch = "x86_64")]
     impl AddressSpaceResolver for ListAsResolver {
         fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
             TEST_AS_LIST.lock().iter().find(|a| a.root == root).cloned()
         }
     }
-    #[cfg(target_arch = "x86_64")]
     static LIST_AS_RESOLVER: ListAsResolver = ListAsResolver;
 
     /// Multi-owner (COW) migration: a fork-shared frame must move to a fresh
     /// shared frame carried by BOTH owners, preserving contents, freeing the
     /// source, and keeping the copy COW so a later write still splits privately.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_frame_multi_owner() -> TestResult {
         use super::migrate_frame;
         use crate::frame::cow;
@@ -1335,12 +1289,10 @@ mod tests {
         cow::__test_clear();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_owner);
 
     /// A page that KSM merged moves for all who have it. It is a merged page at its new
     /// place, and ksmd merges others into it there.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_merged_page_for_all() -> TestResult {
         use super::migrate_shared_frame;
         use crate::frame::cow;
@@ -1378,7 +1330,6 @@ mod tests {
         __reset_resolver_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_merged_page_for_all);
 
     /// A COW-shared frame pinned for device access is not migrated: the
@@ -1386,7 +1337,6 @@ mod tests {
     /// alone, and an owner's repoint refuses the pinned source on its own.
     /// The device's writes through the pin stay visible to the owners, and
     /// once the pin is gone the frame migrates with those bytes.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_frame_multi_refuses_pinned() -> TestResult {
         use super::{migrate_frame, MigrateError};
         use crate::frame::cow;
@@ -1450,9 +1400,9 @@ mod tests {
                 || parent.regions_snapshot()[0].phys[0] != p
                 || child.regions_snapshot()[0].phys[0] != p
                 // SAFETY: both roots are live test roots.
-                || unsafe { crate::x86_64::paging::translate(parent.root, va) } != Some(p)
+                || unsafe { crate::paging::translate(parent.root, va) } != Some(p)
                 // SAFETY: as above.
-                || unsafe { crate::x86_64::paging::translate(child.root, va) } != Some(p)
+                || unsafe { crate::paging::translate(child.root, va) } != Some(p)
             {
                 return TestResult::Fail("the refusal changed an owner");
             }
@@ -1490,10 +1440,8 @@ mod tests {
         __reset_resolver_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_refuses_pinned);
 
-    #[cfg(target_arch = "x86_64")]
     fn smoke_compact_block_evacuates_movable() -> TestResult {
         use super::{compact_block, CompactError};
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1563,10 +1511,8 @@ mod tests {
         crate::rmap::__reset_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_compact_block_evacuates_movable);
 
-    #[cfg(target_arch = "x86_64")]
     fn smoke_compact_scan_guards_and_runs() -> TestResult {
         use super::compact_scan;
         // Degenerate arguments do nothing.
@@ -1581,20 +1527,16 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_compact_scan_guards_and_runs);
 
     /// Heap backend that delegates to the slab and counts `alloc` calls made
     /// on one armed CPU, so a test can prove a code path never enters
     /// `GlobalAlloc` (allocations racing in from other CPUs are not counted).
-    #[cfg(target_arch = "x86_64")]
     struct CpuCountingHeap {
         armed_cpu: core::sync::atomic::AtomicUsize,
         allocs: AtomicU64,
     }
-    #[cfg(target_arch = "x86_64")]
     const COUNTING_DISARMED: usize = usize::MAX;
-    #[cfg(target_arch = "x86_64")]
     impl crate::HeapBackend for CpuCountingHeap {
         fn name(&self) -> &'static str {
             "migrate-alloc-counting-test"
@@ -1619,7 +1561,6 @@ mod tests {
             crate::slab::try_alloc_atomic(layout)
         }
     }
-    #[cfg(target_arch = "x86_64")]
     static COUNTING_HEAP: CpuCountingHeap = CpuCountingHeap {
         armed_cpu: core::sync::atomic::AtomicUsize::new(COUNTING_DISARMED),
         allocs: AtomicU64::new(0),
@@ -1628,7 +1569,6 @@ mod tests {
     /// Run `f` with the counting heap installed and armed on this CPU; return
     /// `f`'s result and the number of heap allocations it made here. `None`
     /// if the backend could not be installed or restored.
-    #[cfg(target_arch = "x86_64")]
     fn count_heap_allocs<R>(f: impl FnOnce() -> R) -> Option<(R, u64)> {
         use crate::{install_heap_backend, HeapAuthority, SLAB_BACKEND};
         use narf_capabilities::{Cap, Grant};
@@ -1660,7 +1600,6 @@ mod tests {
     /// allocation failed and `handle_alloc_error` panicked the kernel
     /// ("memory allocation of 8192 bytes failed" from `compact_scan_filtered`).
     /// The whole compaction slow path must not touch the heap.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_compaction_slow_path_is_allocation_free() -> TestResult {
         use super::{compact_block, compact_scan_node, CompactError};
         use crate::VirtAddr;
@@ -1724,7 +1663,6 @@ mod tests {
         crate::frame::free_movable_range(PhysAddr::new(blk.raw() + 4096), 3);
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "memory/migrate",
         smoke_compaction_slow_path_is_allocation_free
@@ -1734,7 +1672,6 @@ mod tests {
     /// free headroom (`min + compact_gap(order)`, plus `low - min` for costly
     /// orders) — otherwise the failure is a real shortage and compacting would
     /// only drain the reserve the fallback path needs.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_compaction_suitable_requires_headroom() -> TestResult {
         use super::compaction_suitable_for;
         // order 1: gap = 4.
@@ -1759,7 +1696,6 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "memory/migrate",
         smoke_compaction_suitable_requires_headroom
@@ -1769,7 +1705,6 @@ mod tests {
     /// free frame must be consolidated — `direct_compact` migrates the page out
     /// (freeing the whole block), counts the attempt + migrated page, and no-ops
     /// for order 0.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_direct_compaction_consolidates_block() -> TestResult {
         use super::{direct_compact, direct_compact_events, direct_compact_pages};
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1837,30 +1772,39 @@ mod tests {
             // be held. In particular, rmap Vec growth can reach the higher-order
             // allocator while holding its shard lock; recursively scanning rmap
             // there deadlocks the current CPU and eventually every peer.
-            let masked = narf_lib::sync::without_interrupts(|| direct_compact(node, 1));
-            if masked != 0 || direct_compact_events() != ev0 {
-                return TestResult::Fail(
-                    "direct_compact must no-op (uncounted) with interrupts masked",
-                );
+            static METADATA: narf_lib::sync::IrqSafeSpinLock<()> =
+                narf_lib::sync::IrqSafeSpinLock::new(());
+            let metadata = METADATA.lock();
+            let locked = direct_compact(node, 1);
+            drop(metadata);
+            if locked != 0 || direct_compact_events() != ev0 {
+                return TestResult::Fail("direct_compact must no-op (uncounted) under a spinlock");
             }
+            // Order 1: migrate the movable page out, consolidating the block. On aarch64
+            // as in a system call, which runs with interrupts off.
+            #[cfg(target_arch = "aarch64")]
+            let migrated = narf_lib::sync::without_interrupts(|| direct_compact(node, 1));
             // The kernel-test harness deliberately reaches this suite before
             // enabling the BSP's interrupt flag. Temporarily unmask here so
             // the positive case exercises direct_compact's sleepable-context
             // path, then restore the exact state before making assertions or
             // returning to the next test. The interrupt controller and IDT
             // are already initialized at this point.
-            let irqs_were_enabled = narf_arch::interrupts_enabled();
-            if !irqs_were_enabled {
-                // SAFETY: the test holds no IRQ-safe lock, and boot has already
-                // initialized the IDT and interrupt controller.
-                unsafe { narf_arch::enable_interrupts() };
-            }
-            // Order 1: migrate the movable page out, consolidating the block.
-            let migrated = direct_compact(node, 1);
-            if !irqs_were_enabled {
-                // SAFETY: restore the kernel-test harness's incoming IRQ state.
-                unsafe { narf_arch::disable_interrupts() };
-            }
+            #[cfg(target_arch = "x86_64")]
+            let migrated = {
+                let irqs_were_enabled = narf_arch::interrupts_enabled();
+                if !irqs_were_enabled {
+                    // SAFETY: the test holds no IRQ-safe lock, and boot has already
+                    // initialized the IDT and interrupt controller.
+                    unsafe { narf_arch::enable_interrupts() };
+                }
+                let migrated = direct_compact(node, 1);
+                if !irqs_were_enabled {
+                    // SAFETY: restore the kernel-test harness's incoming IRQ state.
+                    unsafe { narf_arch::disable_interrupts() };
+                }
+                migrated
+            };
             if migrated != 1 {
                 return TestResult::Fail("direct_compact should migrate the one movable page");
             }
@@ -1891,14 +1835,12 @@ mod tests {
         crate::rmap::__reset_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_direct_compaction_consolidates_block);
 
     /// Dual-scanner sweep: a movable page at the low end of a span migrates UP
     /// into a free frame the free-scanner reserves at the high end — proving
     /// destinations land above sources (the non-thrashing invariant), contents
     /// are preserved, and the source frame is released.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_compact_dualscan_moves_page_upward() -> TestResult {
         use super::compact_span;
         use crate::vmstat::{events, VmEvent};
@@ -2004,6 +1946,5 @@ mod tests {
         super::__reset_dualscan_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_compact_dualscan_moves_page_upward);
 }

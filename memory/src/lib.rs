@@ -106,6 +106,7 @@ pub mod stack_highwater;
 // (its canary write into a poisoned block then self-reported at boot).
 #[cfg_attr(feature = "kasan", sanitize(address = "off"))]
 pub mod slab;
+pub mod slowpath;
 pub mod sock_memcg;
 pub mod spd5;
 pub mod swap;

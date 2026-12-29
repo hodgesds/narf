@@ -2622,8 +2622,12 @@ pub fn alloc_frame() -> Result<PhysFrame, FrameAllocError> {
 /// starve the kernel. This is NARF's analogue of Linux's `ALLOC_WMARK_MIN`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum AllocContext {
-    /// Kernel/atomic allocation — may consume the `min` reserve.
+    /// Kernel/atomic allocation — may consume the `min` reserve. A task that may wait
+    /// for memory does so before ([`crate::slowpath`]).
     Kernel,
+    /// The same while its caller waits: it leaves the `min` reserve intact, as plain
+    /// `GFP_KERNEL` of Linux does.
+    KernelWaits,
     /// Memory of the kernel whose amount a program decides, and which the kernel
     /// can do without: page cache, the buffers of a pipe or a device. It leaves
     /// the `min` reserve intact, as an allocation of Linux with plain
@@ -2650,7 +2654,9 @@ impl AllocContext {
     #[inline]
     pub fn migrate_type(self) -> buddy::MigrateType {
         match self {
-            AllocContext::Kernel | AllocContext::KernelAboveMin => buddy::MigrateType::Unmovable,
+            AllocContext::Kernel | AllocContext::KernelWaits | AllocContext::KernelAboveMin => {
+                buddy::MigrateType::Unmovable
+            }
             AllocContext::User | AllocContext::UserReserve | AllocContext::UserUncharged => {
                 buddy::MigrateType::Movable
             }
@@ -2794,6 +2800,20 @@ fn reserve_permits(
     reserve_permits_zoned(ctx, node, default_zone(), pages, true)
 }
 
+/// `claim` for a caller that leaves the reserve below `min` alone. A task with a real-time
+/// or a deadline policy may have half of that (`ALLOC_MIN_RESERVE` in
+/// `alloc_flags_slowpath`).
+#[inline]
+fn claim_above_min(min: u64, claim: impl Fn(u64) -> Option<ReserveClaim>) -> Option<ReserveClaim> {
+    claim(min).or_else(|| {
+        if crate::slowpath::is_realtime() {
+            claim(min - min / 2)
+        } else {
+            None
+        }
+    })
+}
+
 /// Zone-aware central reserve gate. The watermarks consulted are the
 /// REQUESTED zone's. The request draws from the zone the early-phys ceiling
 /// maps it to: while the ceiling is in force a Normal request is served
@@ -2829,20 +2849,22 @@ fn reserve_permits_zoned(
     if flags.contains(crate::context::AllocFlags::ATOMIC) {
         return Ok(ReserveClaim::INERT);
     }
-    let floor = if ctx.may_use_reserve() {
-        atomic_reserve_floor(zone)
-    } else {
-        crate::reclaim::watermark_min_zone(zone)
+    let claim = |floor| {
+        if any_zone {
+            claim_zone_headroom(zone, pages, floor)
+        } else {
+            try_reserve_claim_on(
+                &RESERVE_CLAIMS[zone.index()],
+                || zone_free(zone) as u64,
+                pages,
+                floor,
+            )
+        }
     };
-    let claim = if any_zone {
-        claim_zone_headroom(zone, pages, floor)
+    let claim = if ctx.may_use_reserve() {
+        claim(atomic_reserve_floor(zone))
     } else {
-        try_reserve_claim_on(
-            &RESERVE_CLAIMS[zone.index()],
-            || zone_free(zone) as u64,
-            pages,
-            floor,
-        )
+        claim_above_min(crate::reclaim::watermark_min_zone(zone), claim)
     };
     if let Some(claim) = claim {
         return Ok(claim);
@@ -2904,18 +2926,21 @@ fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim
     if crate::reclaim::under_low_watermark_node(node) {
         crate::reclaim::wake_kswapd(node);
     }
-    let floor = if ctx.may_use_reserve() {
-        atomic_reserve_floor(zone).min(crate::reclaim::watermark_min_node_zone(node, zone) / 4)
-    } else {
-        crate::reclaim::watermark_min_node_zone(node, zone)
+    let min = crate::reclaim::watermark_min_node_zone(node, zone);
+    let claim = |floor| {
+        try_reserve_claim_on(
+            &RESERVE_CLAIMS_NODE[node][zone.index()],
+            || node_zone_free(node, zone) as u64,
+            1,
+            floor,
+        )
     };
-    try_reserve_claim_on(
-        &RESERVE_CLAIMS_NODE[node][zone.index()],
-        || node_zone_free(node, zone) as u64,
-        1,
-        floor,
-    )
-    .ok_or_else(|| {
+    let claim = if ctx.may_use_reserve() {
+        claim(atomic_reserve_floor(zone).min(min / 4))
+    } else {
+        claim_above_min(min, claim)
+    };
+    claim.ok_or_else(|| {
         crate::reclaim::request_reclaim(node, 1);
         FrameAllocError::Exhausted
     })
@@ -3204,12 +3229,30 @@ pub(crate) fn alloc_charged_shmem_frame(
 }
 
 /// [`alloc_frame`] for memory whose amount a program decides; see
-/// [`AllocContext::KernelAboveMin`].
+/// [`AllocContext::KernelAboveMin`]. A task that may sleep waits for it like for any page
+/// of the kernel, unless it is in a scope of a filesystem or of I/O: nobody waits for
+/// memory that can be refused.
 #[cfg_attr(feature = "frame-alloc-audit", track_caller)]
 pub fn alloc_frame_above_min() -> Result<PhysFrame, FrameAllocError> {
     #[cfg(feature = "frame-alloc-audit")]
     crate::buddy::audit_note_alloc_caller(core::panic::Location::caller());
-    alloc_frame_on_inner_ctx(current_cpu_node(), AllocContext::KernelAboveMin)
+    crate::slowpath::might_reclaim();
+    let node = current_cpu_node();
+    let first = alloc_frame_on_inner_ctx(node, AllocContext::KernelAboveMin);
+    if first.is_ok() || !crate::context::alloc_flags().may_enter_fs() {
+        return first;
+    }
+    let Some(waiter) = crate::slowpath::waiter() else {
+        return first;
+    };
+    let wanted = crate::slowpath::Wanted {
+        node: reclaim_node(node),
+        order: 0,
+        low: false,
+    };
+    crate::slowpath::alloc(waiter, wanted, &mut |_| {
+        alloc_frame_on_inner_ctx(node, AllocContext::KernelAboveMin)
+    })
 }
 
 /// `1 << order` contiguous pages like [`alloc_frame_above_min`]. A refused block
@@ -4416,7 +4459,54 @@ fn alloc_order0_near(preferred: usize, zone: buddy::Zone) -> Option<PhysFrame> {
 /// for the `frame-alloc-audit` alloc-site map, instead of one shadowing
 /// the other.
 fn alloc_frame_on_inner(node: usize) -> Result<PhysFrame, FrameAllocError> {
-    alloc_frame_on_inner_ctx(node, AllocContext::Kernel)
+    alloc_or_wait(node, default_zone(), 0, |ctx| {
+        alloc_frame_on_inner_ctx(node, ctx)
+    })
+}
+
+/// An allocation of the kernel from `zone`, which `attempt` makes for a context. If it
+/// would go below the `min` mark, or there is no such block, a task that may sleep makes
+/// room and waits first ([`crate::slowpath`]). The others have the reserve at once.
+#[inline]
+fn alloc_or_wait(
+    node: usize,
+    zone: buddy::Zone,
+    order: u8,
+    mut attempt: impl FnMut(AllocContext) -> Result<PhysFrame, FrameAllocError>,
+) -> Result<PhysFrame, FrameAllocError> {
+    crate::slowpath::might_reclaim();
+    let refused = if crate::reclaim::zone_alloc_breaches_min(zone, order) {
+        None
+    } else {
+        match attempt(AllocContext::Kernel) {
+            Err(FrameAllocError::Exhausted) => Some(FrameAllocError::Exhausted),
+            answer => return answer,
+        }
+    };
+    let Some(waiter) = crate::slowpath::waiter() else {
+        return match refused {
+            Some(error) => Err(error),
+            None => attempt(AllocContext::Kernel),
+        };
+    };
+    let wanted = crate::slowpath::Wanted {
+        node: reclaim_node(node),
+        order,
+        low: zone == buddy::Zone::Dma32 && default_zone() == buddy::Zone::Normal,
+    };
+    crate::slowpath::alloc(waiter, wanted, &mut attempt)
+}
+
+/// A block for which scattered pages will do as well: whoever could wait for one gets it
+/// only if it is there, above the `min` mark (`kmalloc_gfp_adjust`).
+pub(crate) fn alloc_pages_if_there(node: usize, order: u8) -> Result<PhysFrame, FrameAllocError> {
+    if crate::reclaim::zone_alloc_breaches_min(default_zone(), order)
+        && crate::slowpath::waiter().is_some()
+    {
+        crate::reclaim::request_reclaim(reclaim_node(node), 1 << order);
+        return Err(FrameAllocError::Exhausted);
+    }
+    alloc_pages_on_ctx(node, order, AllocContext::Kernel)
 }
 
 /// How many empty slab frames to reclaim back to the buddy when a frame
@@ -4470,9 +4560,8 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
         // reclaim there deadlocks against the holder), so this retry simply
         // does not happen and the failure surfaces. Linux does the
         // analogous direct reclaim of slab caches before failing an allocation.
-        // Skipped under NoFs/NoIo/Atomic/memalloc flags: reclaim entry there
-        // deadlocks against the caller's filesystem/writeback locks, or is
-        // reclaim recursing into itself.
+        // Skipped under Atomic/memalloc flags: the caller holds a lock that keeps the
+        // CPU, or is reclaim itself.
         if flags.may_reclaim()
             && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
         {
@@ -4554,7 +4643,9 @@ fn buddy_alloc_frame_anywhere() -> Result<PhysFrame, FrameAllocError> {
 /// Phase-1 buddy allocator entry point.
 pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocError> {
     // Default higher-order allocations to the kernel/UNMOVABLE class.
-    alloc_pages_on_ctx(node, order, AllocContext::Kernel)
+    alloc_or_wait(node, default_zone(), order, |ctx| {
+        alloc_pages_on_ctx(node, order, ctx)
+    })
 }
 
 /// GFP_ATOMIC page allocation: ask the preferred node's zone and then the
@@ -4641,7 +4732,7 @@ pub fn alloc_pages_gfp(
 /// fallback. (`heap-migration.md` §3.4: `alloc_pages` defaults to the
 /// default zone, not to `Normal` unconditionally.)
 pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
-    alloc_pages_on_ctx(current_cpu_node(), order, AllocContext::Kernel)
+    alloc_pages_on(current_cpu_node(), order)
 }
 
 /// Allocate a contiguous `1 << order` block from `zone`, on the current
@@ -4651,7 +4742,7 @@ pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
 /// machines with RAM above 4 GiB, `Dma32` otherwise) and never take
 /// frames from a zone they did not ask for. Free with [`free_pages`].
 pub fn alloc_pages_zoned(zone: buddy::Zone, order: u8) -> Result<PhysFrame, FrameAllocError> {
-    alloc_pages_on_ctx_zoned(current_cpu_node(), zone, order, AllocContext::Kernel)
+    alloc_pages_on_zoned(current_cpu_node(), zone, order)
 }
 
 /// [`alloc_pages_on`] from `zone` instead of the default zone.
@@ -4660,7 +4751,9 @@ pub fn alloc_pages_on_zoned(
     zone: buddy::Zone,
     order: u8,
 ) -> Result<PhysFrame, FrameAllocError> {
-    alloc_pages_on_ctx_zoned(node, zone, order, AllocContext::Kernel)
+    alloc_or_wait(node, zone, order, |ctx| {
+        alloc_pages_on_ctx_zoned(node, zone, order, ctx)
+    })
 }
 
 /// Allocate a contiguous `1 << order` block, classified for
@@ -4876,9 +4969,7 @@ pub fn drain_compaction_gated() -> u64 {
 }
 
 /// If a higher-order allocation failed, run synchronous direct compaction on
-/// `node` and retry the allocation once. x86_64 only, as the migration of pages
-/// (`relocate_page`) is; other arches pass the result through unchanged.
-#[cfg(target_arch = "x86_64")]
+/// `node` and retry the allocation once.
 fn retry_after_direct_compaction(
     r: Result<PhysFrame, FrameAllocError>,
     node: usize,
@@ -4905,17 +4996,6 @@ fn retry_after_direct_compaction(
         VmEvent::Compactfail
     };
     count_event(end, 1);
-    r
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn retry_after_direct_compaction(
-    r: Result<PhysFrame, FrameAllocError>,
-    _node: usize,
-    _zone: buddy::Zone,
-    _order: u8,
-    _mt: buddy::MigrateType,
-) -> Result<PhysFrame, FrameAllocError> {
     r
 }
 
@@ -5077,7 +5157,34 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
 /// NUMA-distance order, instead of ascending node id — a masked
 /// coherent allocation for a device on node 1 no longer lands on
 /// node 0 merely because it sorts first.
+///
+/// A task that may sleep reclaims and waits a number of times before it is refused, but
+/// has no process killed for memory that has to lie below a limit.
 pub fn alloc_pages_below_on(
+    preferred: usize,
+    order: u8,
+    limit_phys: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    crate::slowpath::might_reclaim();
+    let first = alloc_pages_below_once(preferred, order, limit_phys);
+    if order > MAX_ORDER || !matches!(first, Err(FrameAllocError::Exhausted)) {
+        return first;
+    }
+    let Some(waiter) = crate::slowpath::waiter() else {
+        return first;
+    };
+    let wanted = crate::slowpath::Wanted {
+        node: reclaim_node(preferred),
+        order,
+        low: limit_phys < managed_phys_end(),
+    };
+    crate::slowpath::alloc(waiter, wanted, &mut |_| {
+        alloc_pages_below_once(preferred, order, limit_phys)
+    })
+}
+
+/// One attempt of [`alloc_pages_below_on`].
+fn alloc_pages_below_once(
     preferred: usize,
     order: u8,
     limit_phys: u64,
@@ -8435,8 +8542,8 @@ fn smoke_cache_bypass_nests_without_drain_lock() -> narf_kernel_test::TestResult
 }
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_cache_bypass_nests_without_drain_lock);
 
-/// Memalloc scope flags nest and restore; NoFs and the reclaim scope both
-/// forbid reclaim entry.
+/// Memalloc scope flags nest and restore. NoFs and NoIo say what reclaim may not do,
+/// and the reclaim scope forbids it.
 fn smoke_memalloc_scope_flags_nest() -> narf_kernel_test::TestResult {
     use crate::context::{alloc_flags, in_memalloc_scope, AllocFlags, MemallocScope};
     use narf_kernel_test::TestResult;
@@ -8446,8 +8553,27 @@ fn smoke_memalloc_scope_flags_nest() -> narf_kernel_test::TestResult {
     {
         let _nofs = MemallocScope::nofs();
         let flags = alloc_flags();
-        if !flags.contains(AllocFlags::NO_FS) || flags.may_reclaim() {
-            return TestResult::Fail("NoFs scope did not forbid reclaim entry");
+        if !flags.contains(AllocFlags::NO_FS) || flags.may_enter_fs() {
+            return TestResult::Fail("NoFs scope did not keep reclaim out of a filesystem");
+        }
+        if !flags.may_reclaim() || !flags.may_start_io() {
+            return TestResult::Fail("NoFs scope forbids reclaim that enters no filesystem");
+        }
+        {
+            let _noio = MemallocScope::noio();
+            let flags = alloc_flags();
+            if !flags.may_reclaim() || flags.may_start_io() || flags.may_enter_fs() {
+                return TestResult::Fail("NoIo scope allows I/O, or forbids all reclaim");
+            }
+        }
+        if !alloc_flags().may_wait() {
+            return TestResult::Fail("NoFs scope forbids to wait");
+        }
+        {
+            let _on_top = MemallocScope::no_wait();
+            if alloc_flags().may_wait() || !alloc_flags().may_reclaim() {
+                return TestResult::Fail("work on top of a waiting task may wait");
+            }
         }
         {
             let _reclaim = MemallocScope::reclaim();

@@ -139,17 +139,22 @@ impl RegionTable {
     /// leaves more of them than there were.
     pub(super) fn admit_hole(
         &mut self,
-        huge: usize,
+        huge: &[HugeRegion],
         lo: u64,
         hi: u64,
     ) -> Result<(), AddressSpaceError> {
-        let inside = |table: &Self| {
-            table.containing(lo).is_some_and(|region| {
-                let base = region.base.as_u64();
-                base < lo && hi < base.saturating_add(region.len)
-            })
+        let within = |base: VirtAddr, len: u64| {
+            let base = base.as_u64();
+            base < lo && hi < base.saturating_add(len)
         };
-        if self.fits(huge, 1, max_map_count()) || !inside(self) || self.room_for(huge, 1) {
+        let inside = |table: &Self| {
+            table
+                .containing(lo)
+                .is_some_and(|region| within(region.base, region.len))
+                || huge.iter().any(|region| within(region.base, region.len))
+        };
+        let count = huge.len();
+        if self.fits(count, 1, max_map_count()) || !inside(self) || self.room_for(count, 1) {
             Ok(())
         } else {
             Err(AddressSpaceError::MappingLimit)

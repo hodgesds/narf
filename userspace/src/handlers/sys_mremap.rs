@@ -448,6 +448,117 @@ fn fixed_transaction<T>(as_ref: &AddressSpace, body: impl FnOnce() -> T) -> T {
     })
 }
 
+/// `align_hugetlb`, for a mapping whose pages have `page` bytes: the lengths that count are
+/// whole huge pages, and both addresses must be at the beginning of one, the new one even
+/// where the call moves nothing. Such a mapping does not grow, as the pages that the pool
+/// holds back for it do not. `hugetlbfs_file_mmap` marks it `VM_DONTEXPAND`, for which
+/// `check_prep_vma` refuses `MREMAP_DONTUNMAP`.
+fn align_hugetlb(
+    page: u64,
+    (old_addr, old_len, new_len, new_addr): (u64, u64, u64, u64),
+    flags: u64,
+) -> Result<(u64, u64), i64> {
+    let whole_pages = |len: u64| {
+        len.checked_add(page - 1)
+            .map(|len| len & !(page - 1))
+            .ok_or(EINVAL)
+    };
+    let (old_len, new_len) = (whole_pages(old_len)?, whole_pages(new_len)?);
+    if (old_addr | new_addr) & (page - 1) != 0
+        || new_len > old_len
+        || flags & MREMAP_DONTUNMAP != 0
+    {
+        return Err(EINVAL);
+    }
+    Ok((old_len, new_len))
+}
+
+/// `do_munmap` for a hugetlb `mremap`, inside [`fixed_transaction`]. The range may hold
+/// mappings of any kind, or none.
+fn unmap_for_hugetlb(as_ref: &AddressSpace, base: u64, len: u64) -> Result<(), i64> {
+    let end = base
+        .checked_add(len)
+        .filter(|end| *end <= AddressSpace::USER_HALF_END)
+        .ok_or(EINVAL)?;
+    if handler_sys_mseal::range_is_sealed(as_ref.identity(), base, len) {
+        return Err(EPERM);
+    }
+    super::handler_sys_munmap::munmap_current_locked(as_ref, VirtAddr::new(base), len)?;
+    let task = current_task_id();
+    let lpid = task_to_pid_raw(task).unwrap_or(task);
+    shm_record_fixed_punch(shm_as_key_ref(as_ref), base, end, lpid);
+    Ok(())
+}
+
+/// `mremap_at` for a hugetlb mapping: it stays where it is, whatever `MREMAP_MAYMOVE` would
+/// allow, and gives up the pages past its new length. `None` if there is no such mapping at
+/// `old_addr`.
+fn hugetlb_in_place(
+    as_ref: &AddressSpace,
+    request: (u64, u64, u64, u64),
+    flags: u64,
+) -> Option<Result<u64, i64>> {
+    let old = VirtAddr::new(request.0);
+    // Other mappings go without the locks below.
+    as_ref.huge_page_size_at(old)?;
+    fixed_transaction(as_ref, || {
+        let page = as_ref.huge_page_size_at(old)?;
+        Some(
+            align_hugetlb(page, request, flags).and_then(|(old_len, new_len)| {
+                if new_len < old_len {
+                    // The end may lie past that of the mapping, as for any shrink.
+                    let tail = request.0.checked_add(new_len).ok_or(EINVAL)?;
+                    unmap_for_hugetlb(as_ref, tail, old_len - new_len)?;
+                }
+                Ok(request.0)
+            }),
+        )
+    })
+}
+
+/// `mremap_to` for a hugetlb mapping whose pages have `page` bytes, inside
+/// [`fixed_transaction`]: what is mapped at the destination goes, then what the mapping
+/// gives up, and the rest moves with its pages (`move_hugetlb_page_tables`).
+fn move_hugetlb_locked(
+    as_ref: &AddressSpace,
+    page: u64,
+    request: (u64, u64, u64, u64),
+    flags: u64,
+) -> Result<(), i64> {
+    let (old_addr, _, _, new_addr) = request;
+    let (old_len, new_len) = align_hugetlb(page, request, flags)?;
+    // "We can't remap across the end of VMAs", but "we permit crossing of boundaries for
+    // the range being unmapped due to a shrink".
+    // SAFETY: the caller holds the VMA transaction, for as long as the answer counts.
+    if !unsafe { as_ref.huge_mapping_covers_locked(VirtAddr::new(old_addr), new_len) } {
+        return Err(EFAULT);
+    }
+    if new_addr < super::handler_sys_mmap::user_fixed_floor(as_ref) {
+        return Err(EPERM);
+    }
+    unmap_for_hugetlb(as_ref, new_addr, new_len)?;
+    if new_len < old_len {
+        let tail = old_addr.checked_add(new_len).ok_or(EINVAL)?;
+        unmap_for_hugetlb(as_ref, tail, old_len - new_len)?;
+    }
+    // SAFETY: the caller holds the VMA transaction, and the address space, which is the
+    // caller's own, keeps its root for as long as it lives.
+    unsafe {
+        as_ref.move_huge_mapping_locked(VirtAddr::new(old_addr), new_len, VirtAddr::new(new_addr))
+    }
+    .map_err(mremap_memory_errno)?;
+    // The range policies follow the pages.
+    mremap_mbind_ranges(
+        as_ref.identity(),
+        old_addr,
+        new_len,
+        new_len,
+        false,
+        new_addr,
+    );
+    Ok(())
+}
+
 /// One `MREMAP_FIXED` move, inside [`fixed_transaction`]. Returns the range that is to be
 /// populated once that is over.
 fn mremap_fixed_locked(
@@ -459,6 +570,11 @@ fn mremap_fixed_locked(
     new_addr: u64,
     limits: narf_memory::MremapLimits,
 ) -> Result<Option<(u64, u64)>, i64> {
+    if let Some(page) = as_ref.huge_page_size_at(VirtAddr::new(old_addr)) {
+        remap_to_map_count(as_ref)?;
+        let request = (old_addr, old_len, new_len, new_addr);
+        return move_hugetlb_locked(as_ref, page, request, flags).map(|()| None);
+    }
     let task = current_task_id();
     let lpid = task_to_pid_raw(task).unwrap_or(task);
     let as_key = shm_as_key_ref(as_ref);
@@ -531,6 +647,10 @@ fn fixed_move_locked(
         } else {
             EFAULT
         });
+    }
+    // "do_munmap will check if dst is sealed."
+    if handler_sys_mseal::range_is_sealed(as_ref.identity(), new_addr, new_len) {
+        return Err(EPERM);
     }
     split_refusal(as_ref, old_addr, old_len, new_len, flags, new_addr)?;
     if new_addr < super::handler_sys_mmap::user_fixed_floor(as_ref) {
@@ -680,6 +800,10 @@ fn mremap_once(
         // The population may page in, and may sleep.
         as_ref.finish_relocation_population(eager);
         return Ok(new_addr);
+    }
+    let request = (old_addr, old_len, new_len, new_addr);
+    if let Some(answer) = hugetlb_in_place(as_ref, request, flags) {
+        return answer;
     }
 
     // Shared aliases must prepare SysV attachment accounting outside the VMA
@@ -1109,10 +1233,6 @@ fn next_to_move(
     };
     if at < stop {
         let base = VirtAddr::new(at);
-        if at == start && as_ref.huge_intersects(base, stop - at) {
-            // Refused where it is moved.
-            return Ok(Some((at, stop - at)));
-        }
         if let Some(region) = as_ref.first_mapping_in(base, stop - at) {
             let base = region.base.as_u64();
             let from = base.max(at);
@@ -1279,6 +1399,123 @@ mod tests {
     }
     #[cfg(feature = "kernel-test")]
     kernel_test_in!("userspace", smoke_mremap_moves_several_mappings_at_once);
+
+    /// A hugetlb mapping shrinks in place and moves in whole pages, however the lengths
+    /// were given. It does not grow, and does not stay behind.
+    fn smoke_mremap_hugetlb_shrinks_and_moves() -> TestResult {
+        use narf_memory::hugepage::{alloc_hugepage_2m, HugeSize, HUGEPAGE_2M_BYTES as PAGE};
+        use narf_memory::hugetlb::{hstate_stats, memory_nodes, set_max_huge_pages};
+
+        const PAGES: usize = 3;
+        const HERE: u64 = 0x0000_5000_f000_0000;
+        const THERE: u64 = HERE + 16 * PAGE;
+        const MOVE: u64 = MREMAP_MAYMOVE | MREMAP_FIXED;
+
+        fn checks() -> Result<(), &'static str> {
+            // SAFETY: paging is live and this test alone uses the fresh root.
+            let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no root")?;
+            let mut frames = alloc::vec::Vec::new();
+            for _ in 0..PAGES {
+                frames.push(alloc_hugepage_2m().map_err(|_| "the grown pool had no page")?);
+            }
+            let pages: alloc::vec::Vec<u64> = frames.iter().map(|frame| frame.phys()).collect();
+            // SAFETY: fresh root, aligned address and owned pages, which the call takes over
+            // whether or not it succeeds.
+            unsafe {
+                space.map_huge_region(HugeRegion {
+                    base: VirtAddr::new(HERE),
+                    index: 0,
+                    len: PAGES as u64 * PAGE,
+                    perms: RegionPerms::READ | RegionPerms::WRITE,
+                    size: HugeSize::M2,
+                    frames,
+                })
+            }
+            .map_err(|_| "mapping the huge pages failed")?;
+            let shown = |base: u64| {
+                space
+                    .pin_user_page(VirtAddr::new(base))
+                    .map(|pin| pin.phys().raw())
+            };
+
+            let all = PAGES as u64 * PAGE;
+            for (what, old, old_len, new_len, flags, new) in [
+                ("it grew", HERE, all, all + 4096, 0, 0),
+                ("it grew where it may move", HERE, all, 2 * all, MREMAP_MAYMOVE, 0),
+                ("it was copied", HERE, 0, PAGE, MREMAP_MAYMOVE, 0),
+                ("a page was cut", HERE + 4096, PAGE, PAGE, 0, 0),
+                ("it moved to the middle of a page", HERE, all, all, MOVE, THERE + 4096),
+                (
+                    "it stayed behind",
+                    HERE,
+                    all,
+                    all,
+                    MREMAP_MAYMOVE | MREMAP_DONTUNMAP,
+                    THERE,
+                ),
+            ] {
+                if mremap_core(&space, old, old_len, new_len, flags, new) != Err(EINVAL) {
+                    return Err(what);
+                }
+            }
+            if mremap_core(&space, HERE + 2 * PAGE, 2 * PAGE, 2 * PAGE, MOVE, THERE) != Err(EFAULT)
+            {
+                return Err("it moved from past its end");
+            }
+            if (0..PAGES).any(|at| shown(HERE + at as u64 * PAGE) != Some(pages[at])) {
+                return Err("a refused call left its mark");
+            }
+
+            // 4 KiB more than one page are two pages.
+            if mremap_core(&space, HERE, all, PAGE + 4096, 0, 0) != Ok(HERE)
+                || shown(HERE + PAGE) != Some(pages[1])
+                || shown(HERE + 2 * PAGE).is_some()
+                || hstate_stats(HugeSize::M2).free != 1
+            {
+                return Err("it did not give up exactly its last page");
+            }
+            // Both that are left, by a length that ends inside the second.
+            let limits = narf_memory::MremapLimits::UNLIMITED;
+            if remap_move(&space, HERE, PAGE + 4096, MOVE, THERE, limits) != Ok(THERE)
+                || shown(THERE) != Some(pages[0])
+                || shown(THERE + PAGE) != Some(pages[1])
+                || shown(HERE).is_some()
+                || shown(HERE + PAGE).is_some()
+            {
+                return Err("its pages did not move");
+            }
+            // Shorter, and over another page: the one there goes, and so does the rest.
+            if mremap_core(&space, THERE + PAGE, PAGE, PAGE, MOVE, HERE) != Ok(HERE)
+                || mremap_core(&space, THERE, PAGE, 4096, MOVE, HERE) != Ok(HERE)
+                || shown(HERE) != Some(pages[0])
+                || shown(THERE).is_some()
+                || hstate_stats(HugeSize::M2).free != 2
+            {
+                return Err("it did not replace what was at its destination");
+            }
+            Ok(())
+        }
+
+        let before = hstate_stats(HugeSize::M2);
+        if before.free != 0 || before.resv != 0 || before.surplus != 0 || before.overcommit != 0 {
+            return TestResult::Skip("2 MiB pool has free, reserved or surplus pages");
+        }
+        let resize = |pages: usize| {
+            let _ = set_max_huge_pages(HugeSize::M2, pages as u64, None, memory_nodes());
+        };
+        resize(before.nr + PAGES);
+        let verdict = if hstate_stats(HugeSize::M2).free == PAGES {
+            match checks() {
+                Ok(()) => TestResult::Pass,
+                Err(why) => TestResult::Fail(why),
+            }
+        } else {
+            TestResult::Skip("no free 2 MiB buddy blocks to grow the pool")
+        };
+        resize(before.nr);
+        verdict
+    }
+    kernel_test_in!("userspace", smoke_mremap_hugetlb_shrinks_and_moves);
 
     /// Linux permits an `mremap` source to select one interval inside a
     /// larger, coalesced VMA. This is the normal shape produced when libc's

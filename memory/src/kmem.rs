@@ -459,7 +459,7 @@ mod charged {
                 Ok(id) => break id,
                 Err(full) => full,
             };
-            if !crate::context::alloc_flags().may_reclaim() {
+            if !crate::context::alloc_flags().may_wait() {
                 break charge_anyway(ops, own, size);
             }
             (ops.sock_refused)(full);
@@ -614,8 +614,8 @@ mod charged {
 
         /// `GFP_KERNEL_ACCOUNT`: [`Self::of`] that reclaims, waits, and has a process killed
         /// past a `memory.max`. `None` if there is no room after all that; the caller then
-        /// fails with `ENOMEM`. With a spinlock held, in an interrupt and in reclaim it
-        /// never does.
+        /// fails with `ENOMEM`. With a spinlock held, in an interrupt, in reclaim, and in
+        /// work on top of a waiting task it never does.
         #[must_use]
         pub fn waiting(item: KernelItem, bytes: u64) -> Option<Self> {
             Self::waiting_on(item, local_node(), bytes)

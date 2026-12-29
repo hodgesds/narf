@@ -34,6 +34,8 @@ mod device_revoke;
 pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageWaitHook};
 #[path = "guard_ranges.rs"]
 mod guard_ranges;
+#[path = "huge_remap.rs"]
+mod huge_remap;
 #[path = "ksm_vm.rs"]
 mod ksm_vm;
 #[path = "late_put.rs"]
@@ -8912,17 +8914,9 @@ impl AddressSpace {
             return Err(AddressSpaceError::NotImplemented);
         }
 
-        // A hardware huge leaf cannot be split into a differently-sized
-        // mapping without first manufacturing replacement backing. Permit
-        // MAP_FIXED to remove whole huge regions, but reject a partial cut.
-        if huge.iter().any(|region| {
-            let rb = region.base.as_u64();
-            let re = rb + region.len;
-            let overlaps = re > lo && rb < hi;
-            overlaps && !(lo <= rb && hi >= re)
-        }) {
-            return Err(AddressSpaceError::AlignmentMismatch);
-        }
+        // `vms_gather_munmap_vmas` asks `hugetlb_vm_op_split` before anything is
+        // unmapped: a huge page goes whole or not at all.
+        let huge_cuts = huge_remap::cuts(&huge, lo, hi)?;
 
         // `munmap(addr, vma_len)` is overwhelmingly the common case (glibc
         // malloc arenas and short-lived file mappings both use it). Once the
@@ -9040,7 +9034,12 @@ impl AddressSpace {
             return Ok(());
         }
 
-        regions.admit_hole(huge.len(), lo, hi)?;
+        regions.admit_hole(&huge, lo, hi)?;
+        if huge_cuts != 0 {
+            // What is left of a mapping that the range cuts is a mapping of its own from
+            // here on.
+            huge_remap::cut(&mut huge, lo, hi)?;
+        }
 
         // Build the complete proportional scratch plan before retiring a huge
         // leaf, removing a VMA, or touching a PTE. GlobalAlloc cannot recover
@@ -13519,20 +13518,6 @@ impl AddressSpace {
         )
     }
 
-    /// The first mapping of base pages that `[base, base+len)` touches.
-    pub fn first_mapping_in(&self, base: VirtAddr, len: u64) -> Option<RegionMetadata> {
-        let lo = base.as_u64();
-        let hi = lo.checked_add(len)?;
-        let regions = self.regions.lock();
-        let first = regions.overlapping(lo, hi).next()?;
-        Some(RegionMetadata {
-            base: first.base,
-            len: first.len,
-            perms: first.perms,
-            kernel_page_kb: 4,
-        })
-    }
-
     /// `mprotect_range` **without** the W^X end-state rejection.
     ///
     /// Not public: the only caller is `wx::jit_mprotect`, which has already
@@ -16391,6 +16376,17 @@ impl AddressSpace {
                 crate::frame::PAGE_SIZE as usize,
             );
         }
+        // The caches for instructions do not see what was stored (`__sync_icache_dcache`).
+        #[cfg(target_arch = "aarch64")]
+        if perms.contains(RegionPerms::EXEC) {
+            // SAFETY: the kernel's mapping of a live frame, which is one page.
+            unsafe {
+                narf_arch::aarch64::asm::flush_icache_range(
+                    new_phys.kernel_ptr::<u8>() as u64,
+                    crate::frame::PAGE_SIZE,
+                );
+            }
+        }
         // A page that KSM merged is one at its new place too, once that has the word of its
         // frame.
         let writable = user_page_writable(perms, new_phys) && !crate::ksm::is_merged(old_phys);
@@ -16456,7 +16452,6 @@ impl AddressSpace {
     /// # Safety
     /// Same address-space-root / direct-map prerequisites as
     /// [`Self::migrate_page_to_node`].
-    #[cfg(target_arch = "x86_64")]
     pub unsafe fn relocate_page(&self, vaddr: VirtAddr) -> Result<PhysAddr, AddressSpaceError> {
         // SAFETY: forwarded to the caller's live-root / direct-map contract.
         unsafe { self.relocate_page_inner(vaddr, None, None) }
@@ -16475,7 +16470,6 @@ impl AddressSpace {
     /// Same prerequisites as [`Self::relocate_page`]; additionally `dst` must be
     /// a live, caller-owned frame (e.g. reserved out of the buddy) distinct from
     /// `expected_src`.
-    #[cfg(target_arch = "x86_64")]
     pub unsafe fn relocate_frame_to(
         &self,
         vaddr: VirtAddr,
@@ -16497,7 +16491,6 @@ impl AddressSpace {
     ///
     /// # Safety
     /// Same prerequisites as [`Self::relocate_page`].
-    #[cfg(target_arch = "x86_64")]
     pub unsafe fn relocate_frame_at(
         &self,
         vaddr: VirtAddr,
@@ -16507,7 +16500,6 @@ impl AddressSpace {
         unsafe { self.relocate_page_inner(vaddr, Some(expected_src), None) }
     }
 
-    #[cfg(target_arch = "x86_64")]
     unsafe fn relocate_page_inner(
         &self,
         vaddr: VirtAddr,
@@ -16629,7 +16621,6 @@ impl AddressSpace {
     /// # Safety
     /// `self.root` must be a live root; `dst` must be a live frame holding a copy
     /// of `expected_src`'s contents; the direct map must be live.
-    #[cfg(target_arch = "x86_64")]
     pub unsafe fn repoint_shared_page(
         &self,
         vaddr: VirtAddr,
@@ -16666,19 +16657,22 @@ impl AddressSpace {
         // write must fault into cow_split against dst's refcount.
         // SAFETY: live root; page_va currently maps expected_src.
         let installed = unsafe {
-            use crate::x86_64::paging::{map_4kb, unmap_4kb_local};
             let flags = user_leaf_flags(perms, false, dst);
-            let _ = unmap_4kb_local(self.root, page_va);
-            map_4kb(self.root, page_va, dst, flags).is_ok()
+            crate::paging::sync_code(dst, flags);
+            #[cfg(target_arch = "x86_64")]
+            let _ = crate::paging::unmap_4kb_local(self.root, page_va);
+            // With its TLBI for all CPUs, which a new address in a live leaf needs first.
+            #[cfg(target_arch = "aarch64")]
+            let _ = crate::paging::unmap_4kb(self.root, page_va);
+            crate::paging::map_4kb(self.root, page_va, dst, flags).is_ok()
         };
         if !installed {
             // Best-effort restore of the original mapping so the page stays valid.
             // SAFETY: same live-root / backing contract.
             unsafe {
-                use crate::x86_64::paging::map_4kb;
                 let flags =
                     user_leaf_flags(perms, user_page_writable(perms, expected_src), expected_src);
-                let _ = map_4kb(self.root, page_va, expected_src, flags);
+                let _ = crate::paging::map_4kb(self.root, page_va, expected_src, flags);
             }
             return Err(());
         }

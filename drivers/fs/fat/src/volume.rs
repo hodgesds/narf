@@ -1506,11 +1506,11 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for FatVolume<B> {
     }
 
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             let times = self.write_dirty_times().await;
             self.free_removed().await;
             times
-        })
+        }))
     }
 }
 
@@ -1534,7 +1534,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
     /// and `f_bavail`; FAT has no inode table to count; names are long
     /// names, `FAT_LFN_LEN * NLS_MAX_CHARSET_SIZE` bytes.
     fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             const FAT_LFN_LEN: u32 = 255;
             const NLS_MAX_CHARSET_SIZE: u32 = 6;
             self.free_all_removed().await;
@@ -1550,7 +1550,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
                 name_len: FAT_LFN_LEN * NLS_MAX_CHARSET_SIZE,
                 fragment_size: cluster_size,
             })
-        })
+        }))
     }
 
     fn root(&self) -> Arc<dyn DirOps> {
@@ -1603,7 +1603,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
         options: &'a str,
     ) -> FsFuture<'a, ()> {
         use narf_filesystem::sb_flags::RDONLY;
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             if sb_mask & sb_flags & RDONLY != 0 && !self.is_read_only() {
                 self.free_all_removed().await;
                 // A failure does not stop the remount, as in Linux. After one,
@@ -1617,7 +1617,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
                 return Ok(());
             }
             self.reconfigure(options)
-        })
+        }))
     }
 
     fn name(&self) -> &str {

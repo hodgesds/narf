@@ -3088,6 +3088,69 @@ kernel_test_in!(
     smoke_sync_block_trim_forwarding_through_wrappers
 );
 
+/// What the layers below allocate for a request starts no I/O to be had, and the caller's
+/// own allocations are as before.
+fn smoke_sync_block_allocates_without_io() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_memory::context::alloc_flags;
+
+    /// Notes what the allocations in each of its calls may do.
+    struct Notes(AtomicU32);
+    impl Notes {
+        fn note(&self) {
+            if !alloc_flags().may_start_io() {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    impl crate::BlockDeviceSync for Notes {
+        fn lba_size(&self) -> u32 {
+            512
+        }
+        fn capacity(&self) -> u64 {
+            8
+        }
+        fn read(&self, _: u64, _: u16, _: &mut [u8]) -> Result<(), crate::BlockIoError> {
+            Ok(())
+        }
+        fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), crate::BlockIoError> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), crate::BlockIoError> {
+            self.note();
+            Ok(())
+        }
+        fn supports_trim(&self) -> bool {
+            true
+        }
+        fn trim(&self, _: u64, _: u64) -> Result<(), crate::BlockIoError> {
+            self.note();
+            Ok(())
+        }
+    }
+
+    let before = alloc_flags();
+    let notes = alloc::sync::Arc::new(Notes(AtomicU32::new(0)));
+    let device = crate::SyncBlock::new(notes.clone());
+    let flushed = poll_ready_block(crate::BlockDevice::flush_result(&*device));
+    let range = crate::LbaRange {
+        start: 0,
+        blocks: 1,
+    };
+    let trimmed = poll_ready_block(crate::BlockDevice::discard(&*device, range));
+    if flushed != Some(Ok(())) || trimmed.is_none() {
+        return TestResult::Fail("the calls did not come through");
+    }
+    if notes.0.load(Ordering::Relaxed) != 2 {
+        return TestResult::Fail("a request could start I/O to be allocated");
+    }
+    if alloc_flags() != before {
+        return TestResult::Fail("the scope of a request outlived it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/registry", smoke_sync_block_allocates_without_io);
+
 fn poll_ready_block<F: core::future::Future>(fut: F) -> Option<F::Output> {
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     static VTABLE: RawWakerVTable =

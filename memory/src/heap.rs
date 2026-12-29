@@ -414,7 +414,9 @@ pub(crate) fn made_room_in_place(node: usize, rounds: &mut usize) -> bool {
 
 /// Allocate from the backend, publishing background reclaim on failure.
 ///
-/// Before that it makes room and tries again ([`made_room_in_place`]), but not for
+/// A task that may sleep has waited for the pages of the heap by then
+/// ([`crate::slowpath`]). Whoever cannot makes room before it fails, and tries again
+/// ([`made_room_in_place`]), but not for
 /// memory of a driver's own: that part of the heap ends at a limit of the domain, which
 /// more free pages do not move. What a driver allocates as shared memory is the kernel's.
 ///
@@ -938,6 +940,7 @@ unsafe impl GlobalAlloc for BumpAllocator {
                 }
             };
         }
+        crate::slowpath::might_reclaim();
         // SAFETY: caller upholds `GlobalAlloc::alloc`'s layout contract, which
         // is the same contract `HeapBackend::alloc` forwards.
         unsafe { alloc_or_request(backend, layout, crate::frame::current_cpu_node()) }

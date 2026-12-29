@@ -34,6 +34,8 @@ tombstone flushed before cluster freeing. The first mutation stamps
 clears it after a flush, unless the volume was dirty when it was mounted: it
 mounts read-write and stays dirty (Linux `vol_flags_persistent`). Every content mutation bumps the entry's
 page-cache generation before the bytes move.
+Every operation of the VFS that takes the write lock allocates in a `NO_FS` scope (`GFP_NOFS`, as in
+`exfat_cache_alloc`): reclaim enters no filesystem for it and no process is killed.
 
 The nodes of a file share its size, its attributes and its times, and go by
 where its entry is now, whatever renames did (`FileId`), so one that is open

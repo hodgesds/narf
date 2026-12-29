@@ -29,16 +29,9 @@ pub(crate) fn check(ok: bool, why: &'static str) -> Check {
     ok.then_some(()).ok_or(TestResult::Fail(why))
 }
 
-#[cfg(target_arch = "x86_64")]
 fn mapped(aspace: &AddressSpace, va: u64) -> Option<PhysAddr> {
     // SAFETY: the test owns this live root; translate only reads it.
-    unsafe { crate::x86_64::paging::translate(aspace.root, VirtAddr::new(va)) }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn mapped(aspace: &AddressSpace, va: u64) -> Option<PhysAddr> {
-    // SAFETY: as above.
-    unsafe { crate::aarch64::paging::translate(aspace.root, VirtAddr::new(va)) }
+    unsafe { crate::paging::translate(aspace.root, VirtAddr::new(va)) }
 }
 
 fn fill(p: PhysAddr, byte: u8) {
@@ -366,7 +359,6 @@ kernel_test_in!("memory/ksm", smoke_ksm_new_space_waits_for_the_next_scan);
 
 /// A KSM page with one mapping can move. ksmd finds it at its new place and merges others
 /// into it, but not while somebody is at work on it.
-#[cfg(target_arch = "x86_64")]
 fn smoke_ksm_page_that_moves_keeps_its_node() -> TestResult {
     with_ksm(|| {
         let one = space_with(BASE, &[0x62])?;
@@ -403,5 +395,4 @@ fn smoke_ksm_page_that_moves_keeps_its_node() -> TestResult {
         check(first_byte(moved) == 0x62, "the contents changed")
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory/ksm", smoke_ksm_page_that_moves_keeps_its_node);

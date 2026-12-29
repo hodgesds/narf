@@ -401,3 +401,138 @@ kernel_test_in!(
     "memory/hugetlb",
     smoke_hugetlb_fork_holds_pages_across_unmap
 );
+
+/// Run `body` with `pages` free 2 MiB pages, and take them back afterwards.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn with_free_pages(pages: usize, body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+    let before = hstate_stats(M2);
+    if !idle(&before) {
+        return TestResult::Skip("2 MiB pool has free, reserved or surplus pages");
+    }
+    let base = persistent(&before);
+    let _ = set_max_huge_pages(M2, base + pages as u64, None, memory_nodes());
+    let verdict = if hstate_stats(M2).free == pages {
+        match body() {
+            Ok(()) if hstate_stats(M2).free != pages => {
+                TestResult::Fail("not every huge page came back to the pool")
+            }
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::Fail(why),
+        }
+    } else {
+        TestResult::Skip("no free 2 MiB buddy blocks to grow the pool")
+    };
+    let _ = set_max_huge_pages(M2, base, None, memory_nodes());
+    verdict
+}
+
+/// A part of a hugetlb mapping is unmapped or moves between two of its pages, and only
+/// there. What is left maps the pages it did, the part that moved shows its own at the new
+/// address, and only what was unmapped goes back to the pool.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn smoke_hugetlb_mapping_is_cut_and_moves() -> TestResult {
+    use crate::{AddressSpace, AddressSpaceError, HugeRegion, RegionPerms, VirtAddr};
+
+    const PAGES: usize = 4;
+    const PAGE: u64 = HUGEPAGE_2M_BYTES;
+    const HERE: u64 = 0x0000_5000_d000_0000;
+    const THERE: u64 = HERE + 16 * PAGE;
+
+    with_free_pages(PAGES, || {
+        // SAFETY: paging is live and this test alone uses the fresh root.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no root")?;
+        let mut frames = alloc::vec::Vec::new();
+        for _ in 0..PAGES {
+            frames.push(alloc_hugepage_2m().map_err(|_| "the grown pool had no page")?);
+        }
+        let pages: alloc::vec::Vec<u64> = frames.iter().map(|frame| frame.phys()).collect();
+        // SAFETY: fresh root, aligned address and owned pages, which the call takes over
+        // whether or not it succeeds.
+        unsafe {
+            space.map_huge_region(HugeRegion {
+                base: VirtAddr::new(HERE),
+                index: 0,
+                len: PAGES as u64 * PAGE,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                size: M2,
+                frames,
+            })
+        }
+        .map_err(|_| "mapping the huge pages failed")?;
+        // Which page the mapping has at `base`, and that the hardware sees the same.
+        let shown = |base: u64| {
+            let pinned = space
+                .pin_user_page(VirtAddr::new(base))
+                .map(|pin| pin.phys().raw());
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the root is live and belongs to this test.
+            let walked =
+                unsafe { crate::x86_64::paging::translate(space.root, VirtAddr::new(base)) };
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: the root is live and belongs to this test.
+            let walked =
+                unsafe { crate::aarch64::paging::translate(space.root, VirtAddr::new(base)) };
+            (pinned == walked.map(|phys| phys.raw())).then_some(pinned)
+        };
+        let shift = |from: u64, len: u64, to: u64| {
+            space.with_vma_transaction(|| {
+                // SAFETY: the transaction is held, and the root is live.
+                unsafe {
+                    space.move_huge_mapping_locked(VirtAddr::new(from), len, VirtAddr::new(to))
+                }
+            })
+        };
+
+        // Inside a page nothing is cut, and nothing changes.
+        if space.punch_fixed(VirtAddr::new(HERE + 0x1000), PAGE)
+            != Err(AddressSpaceError::AlignmentMismatch)
+            || shift(HERE + PAGE, 0x1000, THERE) != Err(AddressSpaceError::AlignmentMismatch)
+            || shift(HERE + PAGE, PAGE, THERE + 0x1000) != Err(AddressSpaceError::AlignmentMismatch)
+        {
+            return Err("a huge page was cut");
+        }
+        // Nor is anything replaced, or taken from where nothing is.
+        if shift(HERE, PAGE, HERE + 2 * PAGE) != Err(AddressSpaceError::Overlap)
+            || shift(HERE + 3 * PAGE, 2 * PAGE, THERE) != Err(AddressSpaceError::Unmapped)
+        {
+            return Err("a move went where something is mapped, or past the mapping's end");
+        }
+        if (0..PAGES).any(|at| shown(HERE + at as u64 * PAGE) != Some(Some(pages[at])))
+            || space.region_count() != 1
+        {
+            return Err("a refused change left its mark");
+        }
+
+        // A page in the middle moves.
+        if shift(HERE + PAGE, PAGE, THERE) != Ok(()) {
+            return Err("a page in the middle did not move");
+        }
+        if shown(THERE) != Some(Some(pages[1])) || shown(HERE + PAGE) != Some(None) {
+            return Err("the page that moved is not at its new address alone");
+        }
+        // The last one goes.
+        if space.punch_fixed(VirtAddr::new(HERE + 3 * PAGE), PAGE) != Ok(())
+            || shown(HERE + 3 * PAGE) != Some(None)
+        {
+            return Err("the last page of a mapping could not be unmapped");
+        }
+        if hstate_stats(M2).free != 1 {
+            return Err("other pages than the unmapped one went back to the pool");
+        }
+        if shown(HERE) != Some(Some(pages[0])) || shown(HERE + 2 * PAGE) != Some(Some(pages[2])) {
+            return Err("what is left does not map the pages it did");
+        }
+        Ok(())
+    })
+}
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+kernel_test_in!("memory/hugetlb", smoke_hugetlb_mapping_is_cut_and_moves);
