@@ -9,7 +9,7 @@
 use narf_lib::sysctl::ipv4_conf::{self as conf, Key};
 
 use crate::ip_forward::{icmp_error_permitted, send_icmp_error, Tell};
-use crate::ip_local::martian;
+use crate::ip_local::{is_multicast, martian};
 use crate::ip_options::{self, Compiled};
 use crate::ipv4::Ipv4Addr;
 use crate::netfilter::conntrack::CtRef;
@@ -77,6 +77,10 @@ fn tell_of(arrival: &Arrival<'_>, packet: &[u8], pointer: u8, known: usize) {
         return;
     }
     let dst = address(packet, 16);
+    // `__icmp_send`: not about what is for many hosts (RTCF_BROADCAST, RTCF_MULTICAST).
+    if is_multicast(dst) || crate::iface::is_broadcast_in(arrival.net_ns_id, dst) {
+        return;
+    }
     let local = crate::iface::is_local_addr_in(arrival.net_ns_id, dst);
     let tell = Tell {
         net_ns_id: arrival.net_ns_id,

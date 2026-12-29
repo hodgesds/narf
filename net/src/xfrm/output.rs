@@ -1062,6 +1062,7 @@ fn xmit(
                 priority: 0,
                 rx_queue: None,
                 edt_ns: 0,
+                ..Default::default()
             };
             let _ = crate::ip_output::ip_finish_output(ns, &frame, 14, mtu, local, |f| {
                 if meta.xfrm.is_some() && f.len() != frame.len() {
@@ -1122,6 +1123,7 @@ fn xmit(
         priority: 0,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     if dev.xmit_meta_info(&frame, meta, info).is_err() {
         n.inc(Mib::OutError);

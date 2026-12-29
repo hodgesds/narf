@@ -867,6 +867,7 @@ fn udp_send_inner(
         priority: options.priority,
         rx_queue: None,
         edt_ns: options.edt_ns,
+        ..Default::default()
     };
     // A datagram that leaves as one frame — no GSO segmentation, no
     // fragmentation, no neighbour to wait for — is built straight into a

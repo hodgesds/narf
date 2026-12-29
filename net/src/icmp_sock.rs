@@ -558,6 +558,7 @@ pub fn icmp_echo_send_tstamped(
         priority: opts.priority,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     if icmp_len > 0xFFFF {
         return Err(IcmpError2::MsgTooLong);

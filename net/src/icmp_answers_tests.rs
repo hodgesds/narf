@@ -324,6 +324,48 @@ fn an_answer_has_the_options_of_the_question() -> TestResult {
 }
 kernel_test_in!("net/icmp", an_answer_has_the_options_of_the_question);
 
+/// `ip_rcv_options`: the sender of a packet with wrong options is told which byte is wrong,
+/// but not of one to all, and the host writes its address into a record of the route.
+fn wrong_options_are_told_of() -> TestResult {
+    const NET: u64 = 0x7636_0108;
+    const DEV: &str = "icmpans-h";
+    on_a_host(NET, DEV, || {
+        // A record of the route whose pointer is inside its own header.
+        let wrong = [1, 7, 7, 3, 0, 0, 0, 0];
+        arrives(DEV, OWN, 253, &wrong, b"options.");
+        let Some(error) = answer() else {
+            return Err("nobody is told of wrong options");
+        };
+        // The third byte of the option, which is behind 20 bytes and one that fills.
+        if error[..2] != [12, 0] || error[4..8] != [23, 0, 0, 0] || error[8] != 0x47 {
+            return Err("the error does not name the byte that is wrong");
+        }
+        arrives(DEV, TO_ALL, 253, &wrong, b"options.");
+        if answer().is_some() {
+            return Err("an error is sent that should not be");
+        }
+        let mut packet = alloc::vec![0u8; 28];
+        packet[0] = 0x47;
+        packet[12..16].copy_from_slice(&PEER);
+        packet[16..20].copy_from_slice(&OWN);
+        packet[20..28].copy_from_slice(&[7, 7, 4, 0, 0, 0, 0, 0]);
+        let arrival = crate::ip_srr::Arrival {
+            net_ns_id: NET,
+            dev: DEV,
+            for_us: true,
+            mark: 0,
+            about: None,
+        };
+        let taken = crate::ip_srr::receive(&arrival, &mut packet).is_some();
+        let [a, b, c, d] = OWN;
+        if !taken || packet[20..] != [7, 7, 8, a, b, c, d, 0] || ip_checksum(&packet) != 0 {
+            return Err("the host is not in the record of the route");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", wrong_options_are_told_of);
+
 /// `ip_protocol_deliver_rcu`: the sender of a packet of a protocol that nobody wants is told
 /// so, but not of one to all, and not for IGMP.
 fn an_unknown_protocol_is_told_of() -> TestResult {

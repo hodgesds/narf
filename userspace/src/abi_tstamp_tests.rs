@@ -421,9 +421,29 @@ fn smoke_abi_tstamp_tcp_loopback_send_and_ack() -> TestResult {
         if stat(&sent, 26).is_some() || stat(&acked, 26) != Some(alloc::vec![64]) {
             return Err("the report about the ACK alone does not tell its TTL");
         }
+        // It is the TTL of the socket that sends the ACK (`IP_TTL`).
+        let ttl = 9i32.to_ne_bytes();
+        let set = SyscallArgs {
+            arg0: accepted.0,
+            arg2: 2,
+            arg3: ttl.as_ptr() as u64,
+            arg4: 4,
+            ..SyscallArgs::default()
+        };
+        if call(Syscall::SocketSetSockOpt.raw(), set) != Some(0)
+            || sendmsg(&client, b"0123456789", None, &[]) != Some(10)
+        {
+            return Err("IP_TTL of the other end or a second send failed");
+        }
+        let _ = recvmsg(&client, &mut buf, MSG_ERRQUEUE)?;
+        let acked = recvmsg(&client, &mut buf, MSG_ERRQUEUE)?;
+        if stat(&acked, 26) != Some(alloc::vec![9]) {
+            return Err("the TTL of the ACK is not that of the other socket");
+        }
         let mut data = [0u8; 16];
         let m = recvmsg(&accepted, &mut data, 0)?;
-        if m.ret != 10 {
+        // Of both sends, as many as there is room for.
+        if m.ret != 16 {
             return Err("the peer did not receive the bytes");
         }
         Ok(())

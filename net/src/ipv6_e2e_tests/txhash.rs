@@ -20,7 +20,7 @@ const OTHER_ROUTER: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 const OTHER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0xac];
 
 /// The flow label of `frame`.
-fn label_of(frame: &[u8]) -> u32 {
+pub(super) fn label_of(frame: &[u8]) -> u32 {
     let word = frame.get(ETH_HDR_LEN..ETH_HDR_LEN + 4);
     let word = word.and_then(|word| <[u8; 4]>::try_from(word).ok());
     word.map_or(u32::MAX, |word| u32::from_be_bytes(word) & 0x000f_ffff)

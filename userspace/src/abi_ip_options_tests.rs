@@ -173,6 +173,58 @@ kernel_test_in!(
     smoke_abi_the_options_of_a_datagram_are_told
 );
 
+/// `ip_rcv_options`: a datagram within the host has the options of its sender, with the address
+/// of this host in a record of the route for each time that it was here.
+fn smoke_abi_options_within_the_host_are_told() -> TestResult {
+    const IP_OPTIONS: u64 = 4;
+    const PORT: u16 = 47_386;
+    with_setup(|| {
+        let fd = socket(SOCK_DGRAM, 0)?;
+        let mut address = [0u8; 16];
+        address[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+        address[2..4].copy_from_slice(&PORT.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let to = address.as_ptr() as u64;
+        let bound = call(Syscall::SocketBind.raw(), a2(fd, to, 16)) == Some(0);
+        // Room for two addresses.
+        let mut record = [0u8; 12];
+        record[..3].copy_from_slice(&[7, 11, 4]);
+        let options = SyscallArgs {
+            arg0: fd,
+            arg2: IP_OPTIONS,
+            arg3: record.as_ptr() as u64,
+            arg4: record.len() as u64,
+            ..SyscallArgs::default()
+        };
+        let given = call(Syscall::SocketSetSockOpt.raw(), options);
+        let asked = [IP_RECVOPTS, IP_RETOPTS].map(|name| set(fd, name, 1));
+        let datagram = SyscallArgs {
+            arg0: fd,
+            arg1: b"narf".as_ptr() as u64,
+            arg2: 4,
+            arg4: to,
+            arg5: 16,
+            ..SyscallArgs::default()
+        };
+        let sent = call(Syscall::SocketSend.raw(), datagram);
+        let told = receive(fd);
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if !bound || given != Some(0) || asked != [Some(0); 2] || sent != Some(4) {
+            return Err("the socket is not set up");
+        }
+        record = [7, 11, 12, 127, 0, 0, 1, 127, 0, 0, 1, 0];
+        let options = alloc::vec![(6, record.to_vec()), (7, record.to_vec())];
+        if told != Some((b"narf".to_vec(), options)) {
+            return Err("the options of a datagram within the host are not told");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_options_within_the_host_are_told
+);
+
 /// `ip_ra_control`, `ip_call_ra_chain`: a raw socket gets the packets of its protocol with a
 /// Router Alert that this host would pass on.
 fn smoke_abi_router_alerts_go_to_raw_sockets() -> TestResult {

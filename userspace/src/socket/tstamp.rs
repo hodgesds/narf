@@ -676,6 +676,12 @@ impl SocketFile {
             return;
         };
         req.leaves_at(narf_scheduler::narf_time::monotonic_ns());
+        let ns = self.net_ns_id();
+        let ttl = match (&end, flow) {
+            (Some(end), _) => end.ttl_of_other(),
+            (None, LoopbackFlow::V4 { .. }) => narf_net::ip_sysctl::default_ttl(ns),
+            (None, LoopbackFlow::V6 { .. }) => narf_lib::sysctl::ipv6::hop_limit(ns, "lo"),
+        };
         if let Some(end) = end {
             let most = self.options.lock().ext.max_pacing_rate;
             req = req.with_stats(ts::StatsFn(Arc::new(move |reported| {
@@ -687,11 +693,6 @@ impl SocketFile {
             let frame = loopback_frame(flow, narf_net::pkt::IP_PROTO_TCP, start, payload);
             loopback_xmit_tstamps(&req, &frame);
         }
-        let ns = self.net_ns_id();
-        let ttl = match flow {
-            LoopbackFlow::V4 { .. } => narf_net::ip_sysctl::default_ttl(ns),
-            LoopbackFlow::V6 { .. } => narf_lib::sysctl::ipv6::hop_limit(ns, "lo"),
-        };
         let mark = ts::TcpTsMark {
             req,
             payload: payload.to_vec(),

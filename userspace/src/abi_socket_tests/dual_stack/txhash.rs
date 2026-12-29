@@ -89,3 +89,51 @@ kernel_test_in!(
     "syscall_abi/dual-stack",
     smoke_abi_autoflowlabel_follows_its_sysctl
 );
+
+/// `ipv6_table_template`: `net.ipv6.flowlabel_reflect` takes 0 to 7. `__ip6_make_skb`: a
+/// datagram within the host has the label of its flow, unless its socket wants none.
+fn smoke_abi_datagrams_have_flow_labels() -> TestResult {
+    const REFLECT: &[u8] = b"/proc/sys/net/ipv6/flowlabel_reflect\0";
+    const IPV6_FLOWINFO: i32 = 11;
+    const IPV6_AUTOFLOWLABEL: u64 = 70;
+    const PORT: u16 = 46_387;
+    with_setup(|| {
+        write(REFLECT, "7")?;
+        let refused = write(REFLECT, "8").is_err();
+        write(REFLECT, "0")?;
+        if !refused {
+            return Err("net.ipv6.flowlabel_reflect takes 8");
+        }
+        let rx = bound(At::Inet6(LOOP6), SOCK_DGRAM, PORT)?;
+        let tx = socket_for(At::Inet6(LOOP6), SOCK_DGRAM)?;
+        if sockopt_set_int(rx, so::IPPROTO_IPV6, IPV6_FLOWINFO as u64, 1)? != 0 {
+            return Err("IPV6_FLOWINFO was refused");
+        }
+        let to = sockaddr(At::Inet6(LOOP6), PORT);
+        // The first word of the header without the version, 0 for no message of it.
+        let label = || -> Result<u32, &'static str> {
+            if send_to(tx, b"narf", &to, &[]) != Some(4) {
+                return Err("a datagram was refused");
+            }
+            let got = receive(rx)?.ok_or("the datagram did not arrive")?;
+            let word = got.control.iter().find(|c| c.1 == IPV6_FLOWINFO);
+            let word = word.and_then(|c| c.2.first_chunk::<4>());
+            Ok(word.map_or(0, |word| u32::from_be_bytes(*word)))
+        };
+        let (first, second) = (label()?, label()?);
+        let off = sockopt_set_int(tx, so::IPPROTO_IPV6, IPV6_AUTOFLOWLABEL, 0)?;
+        let without = label()?;
+        sockopt_close(&[rx, tx]);
+        if first == 0 || first != second {
+            return Err("two datagrams of one flow do not have one label");
+        }
+        if off != 0 || without != 0 {
+            return Err("IPV6_AUTOFLOWLABEL 0 does not turn the label off");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_datagrams_have_flow_labels
+);

@@ -111,8 +111,7 @@ pub(super) fn send(net_ns_id: u64, name: &str, to: Addr, message: &[u8]) {
     }
     let info = iface::TxSkbInfo {
         priority: TC_PRIO_CONTROL,
-        rx_queue: None,
-        edt_ns: 0,
+        ..iface::TxSkbInfo::default()
     };
     let _ = dev.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
 }

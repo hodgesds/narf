@@ -207,6 +207,18 @@ pub struct TxSkbInfo {
     /// earliest time the `fq` qdisc may hand this frame to the driver.
     /// 0 = no pacing delay. Other qdiscs ignore it, as in Linux.
     pub edt_ns: u64,
+    /// `skb->hash` that its connection gave it (`skb_set_hash_from_sk`), 0 for
+    /// none: then the frame's addresses and ports count.
+    pub hash: u32,
+    /// `sk_tx_queue_get`: the queue that its connection is on, if there is one.
+    pub queue: Option<u16>,
+}
+
+impl TxSkbInfo {
+    /// Whether the frame goes to a queue that the driver cannot tell from it.
+    pub(crate) fn picks_queue(&self) -> bool {
+        self.hash != 0 || self.queue.is_some()
+    }
 }
 
 /// `TC_PRIO_MAX`.

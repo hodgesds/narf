@@ -56,9 +56,11 @@ use crate::resolv_conf;
 
 mod bound_device;
 mod defer_accept;
+mod flow_labels;
 mod route_metrics;
 mod time_wait;
 mod txhash;
+mod unknown_protocol;
 
 // ── TX-capture cell ─────────────────────────────────────────────────
 //

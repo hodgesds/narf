@@ -661,6 +661,15 @@ pub(super) struct Way {
 }
 
 impl Way {
+    /// `ip_send_unicast_reply`, `tcp_v6_send_response`: an answer has the hash of its
+    /// connection.
+    fn skb_info(&self) -> crate::iface::TxSkbInfo {
+        crate::iface::TxSkbInfo {
+            hash: self.txhash,
+            ..Default::default()
+        }
+    }
+
     /// The device that packets to `peer` are for (`fl6->flowi6_oif`): a
     /// link-local address means something only where the segment that is
     /// answered came in.
@@ -761,6 +770,8 @@ fn cached_egress_for_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<CachedEgress
 #[derive(Clone, Debug)]
 pub struct TxBinding {
     pub queue: u16,
+    /// The transmit hash that it was picked by.
+    pub hash: u32,
     pub account: Arc<crate::txq::TxAccount>,
 }
 
@@ -868,7 +879,7 @@ fn emit_tcb_frame_on(
 ) -> Result<(), TxRefusal> {
     let charge = sending == Sending::Charged;
     let iface_name = dev.name.as_str();
-    let (net_ns_id, is_ipv6, priority, tstamp, unheard, now_ns) = {
+    let (net_ns_id, is_ipv6, mut info, tstamp, unheard, now_ns) = {
         let mut tcb = arc.lock();
         // `tcp_clock_cache`, for what is stamped with it.
         let now_ns = match charge || tcb.tstamp.is_some() {
@@ -895,17 +906,13 @@ fn emit_tcb_frame_on(
         (
             tcb.net_ns_id,
             tcb.is_ipv6,
-            tcb.priority,
+            // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`), and
+            // `skb_set_hash_from_sk`.
+            tcb_skb_info(&tcb),
             tstamp,
             tcb.unheard.then_some((tcb.id, tcb.refused, tcb.on_syn)),
             now_ns,
         )
-    };
-    // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
-    let mut info = crate::iface::TxSkbInfo {
-        priority,
-        rx_queue: None,
-        edt_ns: 0,
     };
     // A frame that is not transmitted gives its pool buffer back to the pool
     // it came from (`NetIfaceSnapshot::tx_return`); dropped, the buffer was
@@ -5499,12 +5506,14 @@ fn build_frame6(
 }
 
 /// The skb fields a connection's segments carry for queue selection and
-/// the qdisc: `skb->priority = sk->sk_priority`.
+/// the qdisc: `skb->priority = sk->sk_priority`, the transmit hash and the
+/// queue that the connection is on.
 fn tcb_skb_info(t: &Tcb) -> crate::iface::TxSkbInfo {
     crate::iface::TxSkbInfo {
         priority: t.priority,
-        rx_queue: None,
-        edt_ns: 0,
+        hash: t.txhash.hash,
+        queue: t.tx_bind.as_ref().map(|bind| bind.queue),
+        ..Default::default()
     }
 }
 
@@ -7457,11 +7466,25 @@ fn unsend(t: &mut Tcb, seq: u32, len: u32, fin: bool) -> bool {
     true
 }
 
+/// `skb->ooo_okay`: nothing of `t` is in the device any more, or all of it has arrived, so that
+/// the next segment may take another queue without overtaking one: that of the transmit hash
+/// that `t` has now, or of this CPU by XPS.
+pub(super) fn may_change_queue(t: &mut Tcb) {
+    let empty = t.retx_queue.is_empty();
+    let hash = t.txhash.hash;
+    let leaves = t.tx_bind.as_ref().is_some_and(|bind| {
+        (bind.hash != hash || crate::xps::xps_needed()) && (empty || bind.account.queued() == 0)
+    });
+    if leaves {
+        t.tx_bind = None;
+    }
+}
+
 /// The connection's transmit-queue binding, made from the first frame it
-/// sends: `netdev_pick_tx` (XPS, else the driver's `ndo_select_queue`)
-/// maps the flow to a queue once and the connection keeps it
-/// (`sk_tx_queue_set`), so its waits and its byte account are on the
-/// queue its frames actually use.
+/// sends: `netdev_pick_tx` (XPS, else `skb_tx_hash` of the transmit hash)
+/// maps the connection to a queue and it keeps that
+/// (`sk_tx_queue_set`) until [`may_change_queue`], so its waits and its byte
+/// account are on the queue its frames actually use.
 fn tx_binding(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     dev: crate::iface::DevUid,
@@ -7483,6 +7506,7 @@ fn tx_binding(
         t.tx_bind
             .get_or_insert_with(|| TxBinding {
                 queue,
+                hash: info.hash,
                 account: crate::txq::TxAccount::new(id, state),
             })
             .clone(),
@@ -7506,6 +7530,7 @@ fn send_data_queued(
     }
     let (ack, window, opt_bytes, offer, owed, dsack) = {
         let mut t = arc.lock();
+        may_change_queue(&mut t);
         let offer = window::last_offer(&t);
         let dsack = t.sack_book.dsack();
         let window = window::select(&mut t);
@@ -7905,12 +7930,13 @@ pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHead
     ) {
         return;
     }
+    let info = way.skb_info();
     // It waits for an unknown neighbour, as every packet does.
     let len = frame.len();
     let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
         if let Some(mac) = mac {
             frame[..6].copy_from_slice(&mac);
-            let _ = iface.xmit(&frame);
+            let _ = iface.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
         }
     });
     crate::ipv6_stack::neigh_output6(net_ns_id, &iface_name, dst, neighbor, len, cont);
@@ -7993,8 +8019,9 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
     {
         return;
     }
+    let info = way.skb_info();
     if known.is_some() {
-        let _ = iface.xmit(&frame);
+        let _ = iface.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
         return;
     }
     // It waits for an unknown neighbour, as every packet does.
@@ -8002,7 +8029,7 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
     let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
         if let Some(mac) = mac {
             frame[..6].copy_from_slice(&mac);
-            let _ = iface.xmit(&frame);
+            let _ = iface.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
         }
     });
     crate::tcp_stack::neigh_output_on(way.net_ns_id, &name, nexthop, len, cont);

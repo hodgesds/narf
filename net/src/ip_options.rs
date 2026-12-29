@@ -8,6 +8,7 @@
 //! (`__ip_options_echo`, `ip_options_build`), as in Linux v7.4. Where the source route leads is
 //! [`crate::ip_srr`]'s, and what a socket sends is [`sent`]'s.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::iface;
@@ -297,6 +298,25 @@ impl RxOptions {
     /// IP_RECVOPTS (`ip_cmsg_recv_opts`): the options as they are.
     pub fn raw(&self) -> &[u8] {
         &self.data[..usize::from(self.len)]
+    }
+
+    /// Those of a datagram that this host sends itself from `src` with the options `sent`, for
+    /// the address beside them in the end: the packet also comes in here, at `here`.
+    pub fn looped(
+        net_ns_id: u64,
+        sent: Option<&(Arc<IpOptions>, [u8; 4])>,
+        src: [u8; 4],
+        here: [u8; 4],
+    ) -> Self {
+        let Some((options, destination)) = sent else {
+            return Self::default();
+        };
+        let mut header = [0; OPTIONS];
+        header[12..16].copy_from_slice(&src);
+        let mut header = options.insert(&header, 0, *destination);
+        // What a socket sends was looked at when it was set.
+        let _ = compile(net_ns_id, &mut header, current_timestamp(), || here);
+        Self::new(src, header.get(OPTIONS..).unwrap_or_default())
     }
 
     /// Those that the answer has.

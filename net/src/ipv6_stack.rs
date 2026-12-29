@@ -1549,6 +1549,7 @@ fn emit_udp6(
         priority,
         rx_queue: None,
         edt_ns,
+        ..Default::default()
     };
     if crate::xfrm::active()
         && crate::xfrm::output::local_out6(
@@ -1818,8 +1819,7 @@ pub(crate) fn send_mld(net_ns_id: u64, name: &str, to: [u8; 16], message: &[u8])
     }
     let info = crate::iface::TxSkbInfo {
         priority: TC_PRIO_CONTROL,
-        rx_queue: None,
-        edt_ns: 0,
+        ..Default::default()
     };
     let spec = Ipv6FrameSpec {
         src_mac: iface.mac,
@@ -2080,6 +2080,7 @@ fn xmit_icmp6(
         priority,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     let mut send = |next_header, body: &[u8]| {
         let spec = Ipv6FrameSpec {

@@ -27,6 +27,7 @@
 use super::send_ctl::{HeaderOptions, Ipc4};
 use super::udp_demux::{copies4, lookup4, Arrival, BindView, DgramMap};
 use super::*;
+use narf_net::ip_options::RxOptions;
 use narf_net::netlink_diag::UserUdpPlace;
 use narf_net::route::SocketFlow;
 use narf_net::udp_rx::{Filtered, UdpSum};
@@ -1159,6 +1160,15 @@ impl SocketFile {
             to: dest,
             dev: 0,
         };
+        // `ip_rcv_options`: its options once this host has it at the address `here`.
+        let options_seen = |here: u32| {
+            RxOptions::looped(
+                ns,
+                ip_options.as_ref(),
+                from.to_be_bytes(),
+                here.to_be_bytes(),
+            )
+        };
         // A local destination is looped back in-process; everything else
         // leaves on the wire.
         let dest_local = dest.0.to_be_bytes()[0] == 127
@@ -1187,7 +1197,7 @@ impl SocketFile {
                 spec_dst: from,
                 ttl: ip_ttl,
                 tos: ip_tos.min(255) as u8,
-                options: Default::default(),
+                options: options_seen(from),
                 gso_size: 0,
                 tstamp_ns: super::rx_tstamp_now_ns(),
                 hwtstamp_ns: None,
@@ -1311,7 +1321,7 @@ impl SocketFile {
         let meta = narf_net::udp_sock::RxIpMeta {
             ttl: ip_ttl,
             tos: ip_tos.min(255) as u8,
-            options: Default::default(),
+            options: options_seen(dest.0),
             sum: Default::default(),
         };
         match lookup4(&looped, Some((meta, buf))) {
@@ -1326,7 +1336,7 @@ impl SocketFile {
                     spec_dst: dest.0,
                     ttl: ip_ttl,
                     tos: ip_tos.min(255) as u8,
-                    options: Default::default(),
+                    options: meta.options,
                     gso_size: 0,
                     tstamp_ns: super::rx_tstamp_now_ns(),
                     hwtstamp_ns: None,
@@ -1531,7 +1541,12 @@ impl SocketFile {
             spec_dst: from,
             ttl: mc_ttl.min(255) as u8,
             tos: ip_tos.min(255) as u8,
-            options: Default::default(),
+            options: RxOptions::looped(
+                ns,
+                ip_options.as_ref(),
+                from.to_be_bytes(),
+                from.to_be_bytes(),
+            ),
             gso_size: 0,
             tstamp_ns: super::rx_tstamp_now_ns(),
             hwtstamp_ns: None,

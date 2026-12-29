@@ -280,6 +280,7 @@ pub fn send(
         priority: options.route.priority,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     let sent = if frag_max_size != 0 {
         let mut pieces = Vec::new();
