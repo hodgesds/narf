@@ -947,7 +947,8 @@ fn log_a_directory_index(
         .and_then(|r| r.ok())
         .flatten()
         .ok_or("inode item missing")?;
-    match poll_once(crate::write::write_log(vol, &[(key, inode), index])) {
+    // In key order: the directory's inode number is below the file's.
+    match poll_once(crate::write::write_log(vol, &[index, (key, inode)])) {
         Some(Ok(())) => Ok(()),
         _ => Err("write_log failed"),
     }

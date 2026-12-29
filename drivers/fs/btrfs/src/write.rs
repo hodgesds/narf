@@ -10826,7 +10826,8 @@ async fn write_owned_tree<B: BlockDevice + 'static>(
 /// superblock at it **without** committing them to the fs tree — the fsync fast
 /// path a subsequent mount replays ([`log_replay::replay_log`]). `items` are fs-tree items
 /// (keyed the same) to merge into the fs tree on replay, plus optional standard
-/// `DIR_LOG_INDEX` authoritative ranges used to represent directory deletions.
+/// `DIR_LOG_INDEX` authoritative ranges used to represent directory deletions,
+/// all in key order.
 ///
 /// The log's blocks come from currently-free space (like real btrfs's pinned log
 /// extents) and are deliberately *not* recorded in the extent/free-space trees, so

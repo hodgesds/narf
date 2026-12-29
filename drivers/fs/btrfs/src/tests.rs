@@ -4611,10 +4611,11 @@ fn smoke_btrfs_tree_log_replay() -> TestResult {
     let Some(collision_index) = collision_index else {
         return TestResult::Fail("logged collision index missing");
     };
+    // In key order: the directory's inode number is below the file's.
     if !matches!(
         poll_once(crate::write::write_log(
             &vol,
-            &[(key, body), collision_index]
+            &[collision_index, (key, body)]
         )),
         Some(Ok(()))
     ) {
