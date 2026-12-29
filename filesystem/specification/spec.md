@@ -5418,6 +5418,9 @@ demotes (1 GiB) adds `demote_size` (`"2048kB\n"`) and write-only `demote`.
 the 2 MiB hstate, and `/proc/meminfo` carries `HugePages_*`, `Hugepagesize`
 and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
 
+`/sys/kernel/mm/swap/vma_ra_enabled` (`sysfs::mm_swap`) and `vm.page-cluster` say what is
+read ahead from swap, and how much (`narf_memory::swap_cache`).
+
 `/sys/kernel/mm/ksm/` (`sysfs::ksm`, `mm/ksm.c` `ksm_attrs`) projects
 `narf_memory::ksm`: the counters (`pages_shared`, `pages_sharing`,
 `pages_unshared`, `pages_volatile`, `pages_scanned`, `pages_skipped`,

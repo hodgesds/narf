@@ -86,6 +86,7 @@ mod ksm;
 mod ksysfs;
 #[cfg(target_arch = "x86_64")]
 mod machinecheck;
+mod mm_swap;
 mod module_kobj;
 mod pci_bus;
 pub mod pci_dev;
@@ -4673,6 +4674,7 @@ pub fn populate_kernel_dir() {
     populate_thp_dir(&mm);
     hugetlb::populate(&mm);
     ksm::populate(&mm);
+    mm_swap::populate(&mm);
     domain_slab::populate(&mm);
 }
 
