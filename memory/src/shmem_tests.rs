@@ -134,6 +134,25 @@ fn smoke_shmem_pages_go_to_swap_and_back() -> TestResult {
 }
 kernel_test_in!("memory/shmem", smoke_shmem_pages_go_to_swap_and_back);
 
+/// A page that has to be read is told of, so that the fault counts as a major one, and one
+/// that is in memory is not (`shmem_swapin_folio`: `VM_FAULT_MAJOR`).
+fn smoke_shmem_read_of_a_page_is_counted() -> TestResult {
+    run(|| {
+        let object = object(&[0x24])?;
+        check(object.write_out(1) == 1, "the page was not written out")?;
+        let (cpu, before) = shmem::reads_here();
+        check(
+            holds(&object, 0, 0x24) && shmem::reads_here() == (cpu, before + 1),
+            "a page that was read is not counted",
+        )?;
+        check(
+            holds(&object, 0, 0x24) && shmem::reads_here() == (cpu, before + 1),
+            "a page in memory counts as read",
+        )
+    })
+}
+kernel_test_in!("memory/shmem", smoke_shmem_read_of_a_page_is_counted);
+
 /// A page that a driver only read needs no slot, and one that it wrote to does, also if it
 /// says so after others looked.
 fn smoke_shmem_clean_page_needs_no_slot() -> TestResult {

@@ -3062,6 +3062,8 @@ struct FillWatch {
     /// The bytes the calling thread has read from disks, and how often it has
     /// slept.
     before: (u64, u64),
+    /// [`narf_memory::shmem::reads_here`].
+    swapped_in: (usize, u64),
 }
 
 impl FillWatch {
@@ -3075,12 +3077,14 @@ impl FillWatch {
     fn start() -> Self {
         Self {
             before: Self::now(),
+            swapped_in: narf_memory::shmem::reads_here(),
         }
     }
 
-    /// A page that is in memory is there without either.
+    /// A page that is in memory is there without any of these.
     fn was_read(&self) -> bool {
-        Self::now() != self.before
+        let (cpu, reads) = narf_memory::shmem::reads_here();
+        Self::now() != self.before || cpu == self.swapped_in.0 && reads != self.swapped_in.1
     }
 }
 

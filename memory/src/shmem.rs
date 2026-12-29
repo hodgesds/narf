@@ -35,6 +35,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_map::TcbChunks;
@@ -572,6 +573,9 @@ pub fn bring_back(
         }
         Err(_) => return Err(ShmemError::NoMemory(FrameAllocError::Exhausted)),
     };
+    if read.major {
+        READS[current_cpu().min(MAX_CPUS - 1)].fetch_add(1, Ordering::Relaxed);
+    }
     if let Some(page) = read.pages.into_iter().next() {
         take(file, index, entry, page);
     }
@@ -584,6 +588,17 @@ pub fn bring_back(
         }
     }
     Ok(read.major)
+}
+
+/// For each CPU, how often [`bring_back`] had to read a page there.
+static READS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// This CPU, and how often a page of shared memory was read back from swap on it. If that
+/// has grown while a task did not leave the CPU, its fault is a major one: memory that is
+/// compressed is read without sleeping.
+pub fn reads_here() -> (usize, u64) {
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    (cpu, READS[cpu].load(Ordering::Relaxed))
 }
 
 /// Let somebody else get on, for the `attempt`th time.

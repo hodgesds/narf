@@ -5484,7 +5484,8 @@ Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
 keeps `p_memsz` with `p_filesz = 0`. The headers come from a snapshot of the
 mappings, the contents from a look at each page when its turn comes
-(`AddressSpace::read_dump_page`), which reads a swapped-out page back: a page
+(`AddressSpace::read_dump_page`), which reads a swapped-out page back. Shared memory
+gives every page that it has, mapped here or not, as reclaim unmaps them: a page
 that a task sharing the address space has unmapped since, that swap could not
 give back, or whose frame is not System RAM, is written as zeros.
 LINUX-GAP: the dump does not wait for those tasks to stop first
