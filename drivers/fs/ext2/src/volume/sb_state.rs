@@ -271,6 +271,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.data_err_abort.load(Ordering::Acquire)
     }
 
+    /// Whether the volume is mounted as `ext2`: it takes the rename flags of
+    /// `ext2_rename`, not those of `ext4_rename2`.
+    pub fn is_ext2_type(&self) -> bool {
+        self.ext2_type
+    }
+
     /// Apply the policies a mount/remount named; an unnamed one keeps
     /// its current value.
     pub(crate) fn apply_policy(&self, policy: PolicyOptions) {
