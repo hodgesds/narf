@@ -13727,7 +13727,6 @@ fn smoke_abi_socket_pktinfo_spec_dst_is_the_route_back() -> TestResult {
                 narf_net::udp_sock::RxIpMeta {
                     ttl: 255,
                     tos: 0,
-                    flow_label: 0,
                     options: Default::default(),
                 },
             ) {
@@ -15013,7 +15012,6 @@ fn smoke_abi_inet6_dgram_recvmsg_tclass_cmsg() -> TestResult {
             narf_net::udp_sock::RxIpMeta {
                 ttl: 37,
                 tos: 0x2e,
-                flow_label: 0,
                 options: Default::default(),
             },
         ) {

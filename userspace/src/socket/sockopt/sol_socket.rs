@@ -119,6 +119,7 @@ impl SocketFile {
                 }
                 self.options.lock().reuseport = on;
                 self.update_bind();
+                self.update_choice();
                 OK
             }
             SO_DONTROUTE => {
@@ -175,8 +176,8 @@ impl SocketFile {
                 self.update_tcb(|id, opts| {
                     let _ = narf_net::tcp::core::set_buffer_limits(id, None, Some(opts.rcvbuf));
                 });
-                if let Some(echo) = self.icmp_echo_socket() {
-                    echo.set_rcvbuf(rcvbuf as usize);
+                if self.kind == SOCK_STREAM {
+                    self.window_within_host(false);
                 }
                 self.bt_buffers_changed();
                 OK
@@ -202,14 +203,23 @@ impl SocketFile {
             SO_RCVLOWAT => {
                 let mut v = if val < 0 { i32::MAX } else { val };
                 if self.is_tcp() {
-                    // `tcp_set_rcvlowat`: capped at half of tcp_rmem[2].
-                    v = v.min(6_291_456 >> 1);
+                    // `tcp_set_rcvlowat`: at most what a full buffer offers, that of
+                    // SO_RCVBUF or the largest that tcp_rmem allows.
+                    let o = self.options.lock();
+                    let most = match o.ext.buf_lock & SOCK_RCVBUF_LOCK {
+                        0 => self.tcp_sysctls().rmem[2].unsigned(),
+                        _ => o.rcvbuf,
+                    };
+                    v = v.min((most / 2) as i32);
                 }
                 // `sk_setsockopt` SO_RCVLOWAT: stream readiness and
                 // blocking reads wait for this many buffered bytes
                 // (`tcp_poll` / `sock_rcvlowat`); datagram poll does not
                 // consult it (Linux `datagram_poll`).
                 self.options.lock().ext.rcvlowat = if v == 0 { 1 } else { v };
+                self.update_tcb(|id, opts| {
+                    let _ = narf_net::tcp::core::set_rcvlowat(id, opts.ext.rcvlowat);
+                });
                 OK
             }
             SO_DETACH_FILTER => {
@@ -292,9 +302,18 @@ impl SocketFile {
                 OK
             }
             SO_INCOMING_CPU => {
-                self.options.lock().ext.incoming_cpu = val;
+                self.set_incoming_cpu(val);
                 OK
             }
+            SO_ATTACH_REUSEPORT_CBPF => self
+                .attach_reuseport_cbpf(value)
+                .map_or_else(SocketOpResult::Err, |()| OK),
+            SO_ATTACH_REUSEPORT_EBPF => self
+                .attach_reuseport_ebpf(value)
+                .map_or_else(SocketOpResult::Err, |()| OK),
+            SO_DETACH_REUSEPORT_BPF => self
+                .detach_reuseport()
+                .map_or_else(SocketOpResult::Err, |()| OK),
             SO_BINDTOIFINDEX => {
                 // `sock_bindtoindex_locked`: re-binding a bound socket needs
                 // CAP_NET_RAW; a negative index is EINVAL; the index itself
@@ -432,7 +451,11 @@ impl SocketFile {
                     )
                 }
             }
-            SO_INCOMING_CPU => put_int(buf, o.ext.incoming_cpu),
+            SO_INCOMING_CPU => {
+                // It takes other locks.
+                drop(o);
+                put_int(buf, self.incoming_cpu())
+            }
             SO_INCOMING_NAPI_ID => put_int(buf, 0),
             SO_MEMINFO => {
                 // LINUX-GAP: sk_get_meminfo — the counters that are not set

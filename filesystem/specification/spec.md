@@ -1070,6 +1070,8 @@ impl FsError {
 // without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
+// FsError::ConnectionReset: the peer reset the connection of a socket that is
+// read or written. ECONNRESET.
 
 pub fn begin_path_mutation(
     parent: &dyn DirOps,
@@ -5222,8 +5224,12 @@ are the like for IPv4, with the version of IGMP that each device speaks
 `igmp_max_memberships`, `igmp_max_msf` and `igmp_qrv` belong to the namespace.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
-congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,
-and congestion values come from the TCP snapshot hook. The uid and inode
+congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
+same with IPv6 addresses. The row of a half-open connection of a listener and of
+one without a socket in TIME-WAIT or FIN-WAIT-2 (`TcpRow`) ends after the reference count (`get_openreq4`,
+`get_timewait4_sock`), and `sockstat` counts neither as a socket in use. Timer,
+probe, RTO, delayed-ACK, and congestion values come from the TCP snapshot hook. The
+uid and inode
 columns of `/proc/net/{tcp,tcp6,udp,udp6}` are the owning socket's `sk_uid`
 (creator fsuid) and sockfs inode — the inode `/proc/<pid>/fd/<n>` names as
 `socket:[ino]`; a TCB that outlives its socket, and kernel-internal endpoints,
@@ -5233,7 +5239,10 @@ kernel's own UDP endpoints.
 endpoints in the selected namespace. Stack-backed listeners appear only once;
 unconnected or merely-bound streams are omitted. Ring receive queues report
 buffered bytes (pending connections for listeners), with no synthetic packet
-retransmission or timer values. Closing the socket removes its inode from the
+retransmission or timer values. An end whose own side alone is shut down is in
+FIN_WAIT2 and one with a peer that shut down in CLOSE_WAIT; past both it is gone.
+One that waits for accept(2) has the inode 0 and the uid of its listener, and then
+those of who accepts it. Closing the socket removes its inode from the
 table. IPv6 socket table headers use Linux's `remote_address` label, including
 `tcp6`, `udp6`, and `raw6`, so lsof accepts their inode-bearing rows.
 `/proc/net/sockstat` and `sockstat6` expose Linux's line and field names and
@@ -5241,6 +5250,8 @@ derive protocol in-use, TIME-WAIT, and allocation counts from the same
 namespace-scoped socket snapshots as the protocol tables. The `mem` fields are the
 pages of a protocol in all namespaces, and `orphan` its closed connections
 (`narf_net::sk_mem`, `narf_net::tcp::mem`).
+The `Tcp` line of `/proc/net/snmp` has the counters of the namespace
+(`narf_lib::sysctl::tcp_mib`, `narf_net::tcp::snmp`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
 does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavailable
@@ -5538,7 +5549,8 @@ coverage are recorded in
 ### 3.12a Network sysctls
 
 `procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
+(`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
+`net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
 `net/vsock/child_ns_mode`) are its reader's network
 namespace's. `net/ipv4/conf`, `net/ipv4/neigh`, `net/ipv4/ip_forward` and `net/ipv6` are those of the
 namespace whose task opens a file, and its root may write them: `conf`

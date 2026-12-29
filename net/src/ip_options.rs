@@ -6,11 +6,14 @@
 //! a packet that comes in (`__ip_options_compile`), what a router adds when it passes the
 //! packet on (`ip_forward_options`), and those that an answer has for them
 //! (`__ip_options_echo`, `ip_options_build`), as in Linux v7.4. Where the source route leads is
-//! [`crate::ip_srr`]'s.
+//! [`crate::ip_srr`]'s, and what a socket sends is [`sent`]'s.
 
 use alloc::vec::Vec;
 
 use crate::iface;
+
+mod sent;
+pub use sent::IpOptions;
 
 pub(crate) const IPOPT_END: u8 = 0;
 pub(crate) const IPOPT_NOOP: u8 = 1;
@@ -29,7 +32,7 @@ const TS_PRESPEC: u8 = 3;
 /// Where the options begin.
 pub(crate) const OPTIONS: usize = 20;
 /// `MAX_IPOPTLEN`.
-pub(crate) const MOST: usize = 40;
+pub const MAX_LEN: usize = 40;
 
 /// `inet_current_timestamp`: the milliseconds since midnight, as the network has them.
 pub(crate) fn current_timestamp() -> [u8; 4] {
@@ -264,7 +267,7 @@ pub struct RxOptions {
     /// Who sent it.
     src: [u8; 4],
     len: u8,
-    data: [u8; MOST],
+    data: [u8; MAX_LEN],
 }
 
 impl Default for RxOptions {
@@ -272,7 +275,7 @@ impl Default for RxOptions {
         Self {
             src: [0; 4],
             len: 0,
-            data: [0; MOST],
+            data: [0; MAX_LEN],
         }
     }
 }
@@ -425,7 +428,7 @@ pub(crate) fn echo(net_ns_id: u64, src: [u8; 4], options: &[u8]) -> Option<Echo>
         data.extend_from_slice(option);
     }
     data.resize(data.len().next_multiple_of(4), IPOPT_END);
-    (data.len() <= MOST).then_some(answer)
+    (data.len() <= MAX_LEN).then_some(answer)
 }
 
 impl Echo {

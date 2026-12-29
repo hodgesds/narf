@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! IPv4 raw ICMP and UDP sockets (Linux net/ipv4/raw.c).
+//! IPv4 raw sockets of every protocol (Linux net/ipv4/raw.c).
 
 use super::*;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::OnceLock;
 
 const ENETUNREACH: i32 = narf_lib::errno::ENETUNREACH as i32;
@@ -64,21 +64,17 @@ pub(crate) fn on_alert(ns: u64, device: &str, packet: &[u8]) -> bool {
     true
 }
 
-/// Transport headers supplied by the caller in the raw IPv4 output path.
+/// `IPPROTO_RAW`.
+const PROTO_RAW: u8 = 255;
+
+/// The protocol of a raw socket, which is the one in the IPv4 header.
 #[derive(Clone, Copy, Debug)]
-#[repr(u8)]
-pub enum Protocol {
-    Icmp = IP_PROTO_ICMP,
-    Udp = IP_PROTO_UDP,
-}
+pub struct Protocol(u8);
 
 impl Protocol {
+    /// `None` for a number that no header has room for.
     pub fn from_number(number: u32) -> Option<Self> {
-        match number {
-            n if n == u32::from(IP_PROTO_ICMP) => Some(Self::Icmp),
-            n if n == u32::from(IP_PROTO_UDP) => Some(Self::Udp),
-            _ => None,
-        }
+        u8::try_from(number).ok().map(Self)
     }
 }
 
@@ -103,10 +99,14 @@ pub(super) fn has_sender(net_ns_id: u64, dif: u32, quoted: &[u8]) -> bool {
 #[derive(Debug)]
 pub struct SendOptions {
     pub route: EchoSendOpts,
-    pub ttl: u8,
+    /// `IP_TTL`; `None` for that of the route.
+    pub ttl: Option<u8>,
     /// Written to the header; the route goes by `route.route_by.tos`.
     pub tos: u8,
     pub hdrincl: bool,
+    /// With `hdrincl` the protocol by which it is routed (`IP_PROTOCOL`), if that is not
+    /// `IPPROTO_RAW`.
+    pub flow_protocol: Option<u8>,
     pub pmtudisc: i32,
     /// `IP_NODEFRAG`: fragments leave as they are, tracked or not.
     pub nodefrag: bool,
@@ -116,6 +116,7 @@ pub(crate) fn route(
     ns: u64,
     dst: [u8; 4],
     oif: u32,
+    onlink: bool,
     sent: &crate::route::SocketFlow,
 ) -> Result<iface::Ipv4Egress, i32> {
     if iface::is_local_addr_in(ns, dst) {
@@ -127,13 +128,19 @@ pub(crate) fn route(
             dev,
             nexthop: dst,
             src: if dst[0] == 127 { [127, 0, 0, 1] } else { dst },
+            metrics: Default::default(),
         });
     }
-    iface::ethernet_route_for(crate::route::Flow4::sent(ns, dst, sent), oif)
+    let flow = crate::route::Flow4 {
+        onlink,
+        ..crate::route::Flow4::sent(ns, dst, sent)
+    };
+    iface::ethernet_route_for(flow, oif)
 }
 
 /// Send the caller's transport header, checksum and payload intact.
-/// With IP_HDRINCL the user provides the IP header and options too.
+/// With IP_HDRINCL the user provides the IP header and options too. `tstamp`
+/// is the `SO_TIMESTAMPING` request of the send.
 pub fn send(
     protocol: Protocol,
     ns: u64,
@@ -141,13 +148,20 @@ pub fn send(
     data: &[u8],
     options: SendOptions,
     inet_id: Option<&core::sync::atomic::AtomicU16>,
+    mut tstamp: Option<crate::sock_tstamp::TxReq>,
 ) -> Result<(), IcmpError2> {
+    let optlen = options.route.optlen();
     let total = data.len() + if options.hdrincl { 0 } else { IPV4_HDR_LEN };
     let wire_len = u16::try_from(total).map_err(|_| IcmpError2::MsgTooLong)?;
-    let sent = options.route.flow(protocol as u8);
-    let route = route(ns, dst, options.route.oif, &sent).map_err(IcmpError2::Route)?;
+    let sent = options.route.flow(match options.hdrincl {
+        true => options.flow_protocol.unwrap_or(PROTO_RAW),
+        false => protocol.0,
+    });
+    let (oif, onlink) = (options.route.oif, options.route.onlink);
+    let route = route(ns, dst, oif, onlink, &sent).map_err(IcmpError2::Route)?;
     let src = options.route.src.unwrap_or(route.src);
-    let mtu = crate::ip_output::fragsize(options.pmtudisc, route.dev.mtu);
+    let (dev_mtu, metrics) = (route.dev.mtu, route.metrics);
+    let (mtu, pmtudisc) = crate::ip_output::fragsize(ns, dst, options.pmtudisc, dev_mtu, &metrics);
     if options.hdrincl {
         if total > route.dev.mtu as usize {
             return Err(IcmpError2::LocalMsgSize {
@@ -155,13 +169,15 @@ pub fn send(
             });
         }
     } else {
-        match crate::ip_output::append_check(options.pmtudisc, mtu, data.len()) {
+        match crate::ip_output::append_check(pmtudisc, mtu, data.len() + optlen) {
             Ok(()) => {}
             Err(crate::ip_output::AppendError::NetUnreach) => {
                 return Err(IcmpError2::NetworkUnreachable)
             }
             Err(crate::ip_output::AppendError::MsgSize { info }) => {
-                return Err(IcmpError2::LocalMsgSize { info })
+                return Err(IcmpError2::LocalMsgSize {
+                    info: info - optlen as u32,
+                })
             }
         }
     }
@@ -173,7 +189,8 @@ pub fn send(
             return Err(IcmpError2::InvalidHeader);
         }
         let ihl = usize::from(data[0] & 15) * 4;
-        if data[0] >> 4 != 4 || ihl < IPV4_HDR_LEN || ihl > total || data[9] != protocol as u8 {
+        // `raw_send_hdrinc` looks at the length alone, and not at the version.
+        if ihl < IPV4_HDR_LEN || ihl > total {
             return Err(IcmpError2::InvalidHeader);
         }
         ip.copy_from_slice(data);
@@ -188,35 +205,40 @@ pub fn send(
         let sum = ip_checksum(&ip[..ihl]);
         ip[10..12].copy_from_slice(&sum.to_be_bytes());
     } else {
-        write_ipv4_header(ip, wire_len, protocol as u8, src, dst);
+        write_ipv4_header(ip, wire_len, protocol.0, src, dst);
         ip[1] = options.tos;
-        ip[8] = options.ttl;
-        crate::ip_output::make_header(ns, ip, options.pmtudisc, mtu, inet_id);
+        ip[8] = options.ttl.unwrap_or_else(|| metrics.ttl(ns));
+        crate::ip_output::make_header(ns, ip, pmtudisc, mtu - optlen as u32, inet_id);
         set_ipv4_checksum(ip);
         ip[IPV4_HDR_LEN..].copy_from_slice(data);
-    }
-    if matches!(protocol, Protocol::Icmp) {
-        // `raw_send_hdrinc` counts a message with a whole header, `__ip_make_skb` any.
-        let header = if options.hdrincl {
-            usize::from(ip[0] & 15) * 4
-        } else {
-            IPV4_HDR_LEN
-        };
-        let message = &ip[header..];
-        if !options.hdrincl || message.len() >= ICMP_ECHO_HDR_LEN {
-            crate::icmp_mib::sent(ns, message.first().copied().unwrap_or(0));
+        if let Some((opt, destination)) = &options.route.ip_options {
+            frame = opt.insert(&frame, ETH_HDR_LEN, *destination);
         }
+    }
+    // `raw_send_hdrinc` counts a message with a whole header, `__ip_make_skb` any.
+    let (kind, message) = match options.hdrincl {
+        true => {
+            let header = crate::ip_options::header_len(data);
+            let whole = data.get(header..).filter(|m| m.len() >= ICMP_ECHO_HDR_LEN);
+            (data[9], whole)
+        }
+        false => (protocol.0, Some(data)),
+    };
+    if let Some(message) = message.filter(|_| kind == IP_PROTO_ICMP) {
+        crate::icmp_mib::sent(ns, message.first().copied().unwrap_or(0));
     }
     // `ipv4_conntrack_defrag`: the caller's own fragments are reassembled
     // before they are tracked, and leave as fragments again.
     let mut frag_max_size = 0;
     if options.hdrincl
         && !options.nodefrag
-        && crate::ip_fragment::is_fragment(ip)
+        && crate::ip_fragment::is_fragment(&frame[ETH_HDR_LEN..])
         && crate::netfilter::conntrack::in_use(ns)
     {
         let user = crate::ip_fragment::DefragUser::ConntrackOut;
-        let Some(whole) = crate::ip_fragment::ip_defrag_user(ns, user, "", ip, false) else {
+        let Some(whole) =
+            crate::ip_fragment::ip_defrag_user(ns, user, "", &frame[ETH_HDR_LEN..], false)
+        else {
             return Ok(());
         };
         frag_max_size = whole.frag_max_size;
@@ -233,6 +255,13 @@ pub fn send(
         // Re-enter the RX path from process context on this namespace's lo,
         // before lo's xmit path would take its recursion guard. `route.dev`
         // is the namespace's loopback, so the net-ns is preserved.
+        if let Some(req) = &tstamp {
+            // `lo` stamps it at once (`loopback_xmit`).
+            let network = Some(ETH_HDR_LEN);
+            let (stamps, _) = req.frame_tstamp(&frame, &route.dev, ETHERTYPE_IPV4, network);
+            stamps.tstamp_sched();
+            stamps.skb_tx_timestamp();
+        }
         crate::tcp_stack::rx_handler_native_resolved(&route.dev, &mut frame, None);
         return Ok(());
     }
@@ -259,7 +288,8 @@ pub fn send(
             pieces.into_iter().try_for_each(|piece| {
                 let piece = iface::TxBuf::Mem(piece);
                 let dev = route.dev.clone();
-                finish_output(ns, piece, dev, route.nexthop, mac, mtu, false, info)
+                let tstamp = tstamp.take();
+                finish_output(ns, piece, dev, route.nexthop, mac, mtu, false, info, tstamp)
             })
         })
     } else {
@@ -270,8 +300,9 @@ pub fn send(
             route.nexthop,
             mac,
             mtu,
-            !options.hdrincl && crate::ip_output::ip_sk_ignore_df(options.pmtudisc),
+            !options.hdrincl && crate::ip_output::ip_sk_ignore_df(pmtudisc),
             info,
+            tstamp,
         )
     };
     sent.map_err(|e| match e {

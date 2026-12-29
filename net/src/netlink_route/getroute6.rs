@@ -153,6 +153,7 @@ pub(super) fn answer(
         } else {
             0
         },
+        metrics: taken.whole.metrics,
         mtu: taken.mtu.filter(|_| !whole),
         hops: &hops,
         packets: Some(packets).filter(|_| !whole),

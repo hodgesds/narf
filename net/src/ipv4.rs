@@ -277,6 +277,7 @@ pub fn ipv4_send(
             dst.0,
         );
     }
+    frame[ETH_HDR_LEN + 8] = crate::ip_sysctl::default_ttl(snap.net_ns_id);
     frame[ETH_HDR_LEN + IPV4_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN + payload.len()]
         .copy_from_slice(payload);
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);

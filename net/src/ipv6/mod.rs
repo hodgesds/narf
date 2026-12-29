@@ -19,6 +19,7 @@
 //! - `slaac`  — Stateless Address Autoconfig + RFC 8981 privacy.
 //! - `dhcpv6` — DHCPv6 client state machine (RFC 8415).
 //! - `icmp6_sock` — Echo (Ping6) + raw type-filtered receive.
+//! - `echo`   — ping sockets, and ICMPv6 messages within the host.
 //! - `mcast`  — the groups of a device, and what routers are told of them.
 //! - `mld`    — the messages of Multicast Listener Discovery (RFC 2710, RFC 3810).
 //! - `exception` — per-destination path MTUs and redirects, bounded.
@@ -33,12 +34,14 @@
 //! - `icmp_limit` — how many ICMPv6 messages a destination gets, and which echo requests
 //!   are answered (`net.ipv6.icmp.*`).
 //! - `timer`  — what retransmits, expires and collects the state above.
+//! - `tx_headers` — the flow label and the extension headers of a send.
 
 pub mod addrs;
 pub mod anycast;
 pub mod conf;
 pub mod dhcpv6;
 pub(crate) mod dst_gc;
+pub mod echo;
 pub(crate) mod exception;
 pub(crate) mod exthdrs;
 pub mod flowlabel;
@@ -54,10 +57,11 @@ pub mod mld;
 pub mod ndp;
 pub(crate) mod pneigh;
 mod ra;
-pub mod raw6;
+pub mod raw;
 pub mod route;
 mod rpl;
 pub(crate) mod seg6;
 pub mod slaac;
 mod tempaddr;
 pub(crate) mod timer;
+pub mod tx_headers;

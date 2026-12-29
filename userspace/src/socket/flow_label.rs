@@ -40,7 +40,9 @@ pub(super) fn of_connection(options: &SockOptions) -> SocketLabel {
 impl SocketFile {
     /// The connection of the socket has what its options say of labels.
     pub(super) fn give_label6(&self) {
-        self.update_tcb(|id, options| connection::set(id, of_connection(options)));
+        self.update_tcb(|id, options| {
+            let _ = narf_net::tcp::core::set_ip_fields(id, options.ip_fields());
+        });
     }
 
     /// The label that `addr`, a `sockaddr_in6`, names for a packet or a connection, 0 for
@@ -51,7 +53,9 @@ impl SocketFile {
         let flowinfo = addr.body.get(2..6).and_then(|raw| raw.first_chunk::<4>());
         let label = flowinfo.map_or(0, |raw| u32::from_be_bytes(*raw) & flowlabel::MASK);
         let options = self.options.lock();
-        if label == 0 || addr.family != super::AF_INET6 || !options.ext.ipv6_flowinfo_send {
+        // A raw socket takes an address without a family for one.
+        let is_ipv6 = matches!(addr.family, super::AF_INET6 | super::AF_UNSPEC);
+        if label == 0 || !is_ipv6 || !options.ext.ipv6_flowinfo_send {
             return Ok(0);
         }
         let held = &options.ext.ipv6_flow_labels;

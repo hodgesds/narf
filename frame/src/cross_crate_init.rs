@@ -712,32 +712,51 @@ fn install_procfs_net_hooks() {
     }
 }
 
+/// The row of one connection, with the user and the inode of its socket. One that `accept`
+/// has not returned has no inode, and the user of its listener.
+fn tcp_row<A>(
+    t: narf_net::tcp::core::TcbSnapshot<A>,
+) -> narf_filesystem::procfs::net::TcbSnapshot<A> {
+    use narf_filesystem::procfs::net::TcpRow;
+    use narf_net::tcp::core::RowKind;
+    use narf_userspace::handlers::tcb_socket;
+    let (uid, inode) = match (t.kind, t.listener) {
+        (RowKind::TimeWait, _) => (0, 0),
+        (_, Some(listener)) => (tcb_socket(listener).map_or(0, |(uid, _)| uid), 0),
+        (_, None) => tcb_socket(t.id).unwrap_or((0, 0)),
+    };
+    narf_filesystem::procfs::net::TcbSnapshot {
+        row: match t.kind {
+            RowKind::Socket => TcpRow::Socket,
+            RowKind::Request => TcpRow::Request,
+            RowKind::TimeWait => TcpRow::TimeWait,
+        },
+        timer_expires: t.timer_expires(),
+        local_addr: t.local_addr,
+        local_port: t.local_port,
+        remote_addr: t.remote_addr,
+        remote_port: t.remote_port,
+        state_code: t.state_code,
+        tx_queue: t.tx_queue,
+        rx_queue: t.rx_queue,
+        retrnsmt: t.retrnsmt,
+        timer_active: t.timer_active,
+        probes_out: t.probes_out,
+        rto: t.rto,
+        ack_timeout: t.ack_timeout,
+        ack_mode: t.ack_mode,
+        snd_cwnd: t.snd_cwnd,
+        snd_ssthresh: t.snd_ssthresh,
+        uid,
+        timeout: 0,
+        inode,
+    }
+}
+
 fn tcp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::TcbSnapshot> {
     narf_net::tcp::core::snapshot_in(net_ns_id)
         .into_iter()
-        .map(|t| {
-            let (uid, inode) = narf_userspace::handlers::tcb_socket(t.id).unwrap_or((0, 0));
-            narf_filesystem::procfs::net::TcbSnapshot {
-                local_addr: t.local_addr,
-                local_port: t.local_port,
-                remote_addr: t.remote_addr,
-                remote_port: t.remote_port,
-                state_code: t.state_code,
-                tx_queue: t.tx_queue,
-                rx_queue: t.rx_queue,
-                retrnsmt: t.retrnsmt,
-                timer_active: t.timer_active,
-                timer_expires: t.timer_expires,
-                probes_out: t.probes_out,
-                rto: t.rto,
-                ack_timeout: t.ack_timeout,
-                snd_cwnd: t.snd_cwnd,
-                snd_ssthresh: t.snd_ssthresh,
-                uid,
-                timeout: 0,
-                inode,
-            }
-        })
+        .map(tcp_row)
         .chain(narf_userspace::socket::tcp4_loopback_snapshot_in(net_ns_id))
         .collect()
 }
@@ -920,12 +939,18 @@ fn sock_mem_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SockMem {
 
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     use narf_lib::sysctl::ipv4_conf::{all, Key};
+    use narf_lib::sysctl::tcp_mib::TcpMib;
     // SNMP counters live in atomic globals across the net stack;
     // until those land in narf_net, surface a baseline MIB with
     // the static defaults RFC 1213 specifies as well-known. The reassembly
     // counters are real (`IPSTATS_MIB_REASM*`, per network namespace), as
-    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`) and the
-    // `TcpExt` ones TCP keeps.
+    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`), those of
+    // the `Tcp` line and the `TcpExt` ones TCP keeps.
+    let ctl = narf_lib::sysctl::tcp::of(net_ns_id);
+    let tcp = |counter: TcpMib| ctl.mib.get(counter);
+    // `TCP_MIB_CURRESTAB`, with the ends of connections within the host.
+    let established = narf_net::tcp::core::established_in(net_ns_id)
+        + narf_userspace::socket::tcp_established_within_host(net_ns_id);
     let reasm = narf_net::ip_fragment::stats_in(net_ns_id);
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
     let mem = narf_net::sk_mem::mib_in(net_ns_id);
@@ -958,11 +983,22 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
             0 => 2,
             _ => 1,
         },
-        ip_default_ttl: narf_lib::sysctl::ipv4::ip_default_ttl().into(),
+        ip_default_ttl: u64::from(narf_net::ip_sysctl::default_ttl(net_ns_id)),
         tcp_rto_algorithm: 1, // 1=other, 2=constant, 3=mil-std-1778, 4=van-jacobson
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,
         tcp_max_conn: -1i64 as u64, // unbounded
+        tcp_active_opens: tcp(TcpMib::ActiveOpens),
+        tcp_passive_opens: tcp(TcpMib::PassiveOpens),
+        tcp_attempt_fails: tcp(TcpMib::AttemptFails),
+        tcp_estab_resets: tcp(TcpMib::EstabResets),
+        tcp_curr_estab: established as u64,
+        tcp_in_segs: tcp(TcpMib::InSegs),
+        tcp_out_segs: tcp(TcpMib::OutSegs),
+        tcp_retrans_segs: tcp(TcpMib::RetransSegs),
+        tcp_in_errs: tcp(TcpMib::InErrs),
+        tcp_out_rsts: tcp(TcpMib::OutRsts),
+        tcp_in_csum_errors: tcp(TcpMib::InCsumErrors),
         tcp_ext,
         ..Default::default()
     }
@@ -984,25 +1020,56 @@ narf_kernel_test::kernel_test_in!(
     smoke_netstat_has_a_column_per_tcp_counter
 );
 
+/// `/proc/net/snmp` has the counters of the `Tcp` line of its own namespace.
+#[cfg(feature = "kernel-test")]
+fn smoke_snmp_has_the_tcp_counters_of_a_namespace() -> narf_kernel_test::TestResult {
+    use narf_lib::sysctl::{tcp, tcp_mib::TcpMib};
+    const NET: u64 = 0x736e_6d71;
+    tcp::init_namespace(NET, 0);
+    let ctl = tcp::of(NET);
+    for (counter, n) in [
+        (TcpMib::ActiveOpens, 1),
+        (TcpMib::PassiveOpens, 2),
+        (TcpMib::AttemptFails, 3),
+        (TcpMib::EstabResets, 4),
+        (TcpMib::InSegs, 5),
+        (TcpMib::OutSegs, 6),
+        (TcpMib::RetransSegs, 7),
+        (TcpMib::InErrs, 8),
+        (TcpMib::OutRsts, 9),
+        (TcpMib::InCsumErrors, 10),
+    ] {
+        ctl.mib.add(counter, n);
+    }
+    let m = snmp_adapter(NET);
+    tcp::remove_namespace(NET);
+    let shown = [
+        m.tcp_active_opens,
+        m.tcp_passive_opens,
+        m.tcp_attempt_fails,
+        m.tcp_estab_resets,
+        m.tcp_in_segs,
+        m.tcp_out_segs,
+        m.tcp_retrans_segs,
+        m.tcp_in_errs,
+        m.tcp_out_rsts,
+        m.tcp_in_csum_errors,
+    ];
+    if shown != [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] || m.tcp_curr_estab != 0 {
+        return narf_kernel_test::TestResult::Fail("a Tcp counter shows under another name");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_snmp_has_the_tcp_counters_of_a_namespace
+);
+
 fn tcp6_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::Tcb6Snapshot> {
     narf_net::tcp::core::snapshot6_in(net_ns_id)
         .into_iter()
-        .map(|t| {
-            let (uid, inode) = narf_userspace::handlers::tcb_socket(t.id).unwrap_or((0, 0));
-            narf_filesystem::procfs::net::Tcb6Snapshot {
-                local_addr: t.local_addr,
-                local_port: t.local_port,
-                remote_addr: t.remote_addr,
-                remote_port: t.remote_port,
-                state_code: t.state_code,
-                tx_queue: t.tx_queue,
-                rx_queue: t.rx_queue,
-                retrnsmt: t.retrnsmt,
-                uid,
-                timeout: 0,
-                inode,
-            }
-        })
+        .map(tcp_row)
         .chain(narf_userspace::socket::tcp6_loopback_snapshot_in(net_ns_id))
         .collect()
 }

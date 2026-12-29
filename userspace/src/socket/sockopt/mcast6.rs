@@ -757,14 +757,7 @@ mod tests {
         let ifindex = narf_net::iface::ifindex_of(CARD).unwrap_or(0);
         let has = |addr: &Addr| anycast::is_for(0, CARD, addr);
         // An address of the host, a shared one too, may be the source of a datagram.
-        let named = |socket: &SocketFile, addr: &Addr| {
-            let pktinfo = crate::socket::SendPktInfo {
-                v6: true,
-                addr: *addr,
-                ifindex,
-            };
-            socket.check_pktinfo6(&pktinfo, 0)
-        };
+        let named = |socket: &SocketFile, addr: &Addr| socket.check_pktinfo6(addr, ifindex, 0);
         let result = with_socket(|socket| {
             if !socket.task_net_admin(crate::handlers::current_task_id()) {
                 return Err("the test may not configure the network");

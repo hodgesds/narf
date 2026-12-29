@@ -728,6 +728,7 @@ fn build_one(
     crate::ethtool::ensure_genl_registered();
     crate::macsec::genl::ensure_registered();
     crate::netdev_genl::ensure_registered();
+    crate::tcp::metrics_genl::ensure_registered();
     crate::wireguard::netlink::ensure_registered();
     crate::ipv6::seg6::ensure_registered();
     crate::ipv6::ioam6::ensure_registered();

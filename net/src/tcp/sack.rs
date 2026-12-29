@@ -246,6 +246,15 @@ impl SackBook {
         &self.blocks
     }
 
+    /// How many blocks [`Self::add_range`] with `[left, right)` moves back: those in front
+    /// of the one that it extends, or all.
+    pub fn blocks_before(&self, left: u32, right: u32) -> usize {
+        self.blocks
+            .iter()
+            .position(|b| seq_overlaps_or_adjacent(b.left, b.right, left, right))
+            .unwrap_or(self.blocks.len())
+    }
+
     pub fn clear(&mut self) {
         self.blocks.clear();
     }

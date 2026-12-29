@@ -36,6 +36,7 @@ pub mod conntrack;
 pub mod filter;
 pub mod namespace;
 pub mod nat;
+pub mod original_dst;
 pub mod rules;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_tests;

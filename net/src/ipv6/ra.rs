@@ -185,7 +185,7 @@ pub(crate) fn take(
     }
     if let Some(mtu) = info.mtu {
         if device_in(net_ns_id, iface, Key::AcceptRaMtu) != 0 {
-            changed |= conf::set_router_mtu(net_ns_id, iface, mtu);
+            changed |= conf::set_router_mtu(net_ns_id, iface, src_addr, mtu);
         }
     }
     for opt in iter_nd_options(&body[16..]) {

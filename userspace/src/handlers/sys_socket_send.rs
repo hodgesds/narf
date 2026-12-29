@@ -367,17 +367,12 @@ pub(super) fn unix_stream_send_loop(
             Err(SockError::Pipe) if done > 0 || waited => {
                 // Inside the unit loop: `sock_alloc_send_pskb` reads (and
                 // clears) `sk_err` before it tests SEND_SHUTDOWN.
-                let reset = sock.take_unix_reset();
+                let reset = sock.take_peer_reset();
                 if done > 0 {
                     return UnixSend::Done(done);
                 }
-                let err = if reset {
-                    SockError::Stack(narf_lib::errno::ECONNRESET as i32)
-                } else {
-                    SockError::Pipe
-                };
                 return UnixSend::Err {
-                    err,
+                    err: reset.unwrap_or(SockError::Pipe),
                     out_pipe: false,
                 };
             }

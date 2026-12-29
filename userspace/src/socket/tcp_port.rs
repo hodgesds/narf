@@ -9,12 +9,15 @@
 //! are in `narf_net::tcp::port_users`, where they outlive their socket, and a
 //! bind looks at both.
 //!
-//! Under the lock come only the socket options and those of
-//! `narf_net::tcp::port_users`. A socket's state lock may be held around it,
+//! Under the lock come only the socket options, those of
+//! `narf_net::tcp::port_users` and the connections in TIME-WAIT. A socket's state lock may be held around it,
 //! never the other way round.
+
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use narf_net::local_ports::{LocalPorts, PortSet};
 use narf_net::tcp::port_users::{self, LocalAddr, PortSharing};
+use narf_net::tcp::within_host;
 
 use super::inet_port::BindAddr;
 use super::*;
@@ -31,6 +34,15 @@ impl TcpAddr {
         match self {
             Self::V4(addr) => addr == 0,
             Self::V6(addr) => addr == [0; 16],
+        }
+    }
+}
+
+impl From<TcpAddr> for IpAddr {
+    fn from(addr: TcpAddr) -> Self {
+        match addr {
+            TcpAddr::V4(addr) => Ipv4Addr::from(addr).into(),
+            TcpAddr::V6(addr) => Ipv6Addr::from(addr).into(),
         }
     }
 }
@@ -199,8 +211,12 @@ impl SocketFile {
             }) {
                 taken.insert(held.port);
             }
+            let to = SocketAddr::new(dst.into(), dport);
             connect_port(ns, range, addr, dst, dport, |p| {
-                taken.contains(p) || port_users::is_bound(ns, p)
+                let from = SocketAddr::new(addr.into(), p);
+                taken.contains(p)
+                    || port_users::is_bound(ns, p)
+                    || within_host::flow_waits(ns, from, to, binding.oif)
             })
         } else {
             let mut taken = PortSet::default();
@@ -287,6 +303,25 @@ impl SocketFile {
         held.is_some_and(|held| !held.accepted)
     }
 
+    /// SOCK_BINDPORT_LOCK: whether this socket named its port. What was accepted has
+    /// not (`sk_clone_lock`).
+    pub(super) fn tcp_named_port(&self) -> bool {
+        let binds = BINDS.lock();
+        let held = binds.iter().find(|held| held.is_of(self));
+        held.is_some_and(|held| held.named && !held.accepted)
+    }
+
+    /// `tb->fastreuse >= 0`: whether a bind or a listener took the port of this socket,
+    /// and not the choice of connect().
+    pub(super) fn tcp_port_is_bound(&self) -> bool {
+        let binds = BINDS.lock();
+        let mut held = binds.iter().filter(|held| held.is_of(self));
+        held.any(|held| held.port != 0)
+            && binds
+                .iter()
+                .all(|held| !held.is_of(self) || held.peer.is_none())
+    }
+
     /// Give this end of a connection within the host the port of `listener`,
     /// at whose address `addr` it was made.
     pub(super) fn tcp_inherit_port(
@@ -371,21 +406,6 @@ impl SocketFile {
         });
     }
 
-    /// `IPV6_ADDRFORM` made this socket an AF_INET one, whose bind is to an IPv4
-    /// address from now on.
-    pub(super) fn tcp_bind_in_inet(&self) {
-        let in_inet = |addr: TcpAddr| match addr {
-            TcpAddr::V6(v6) => {
-                TcpAddr::V4(inet6_dgram::mapped_v4(&v6).map_or(0, u32::from_be_bytes))
-            }
-            v4 => v4,
-        };
-        for held in BINDS.lock().iter_mut().filter(|held| held.is_of(self)) {
-            held.binding.addr = in_inet(held.binding.addr);
-            held.peer = held.peer.map(|(addr, port)| (in_inet(addr), port));
-        }
-    }
-
     /// Tell the TCP stack who may share the port of the connection or listener
     /// `id` of this socket.
     pub(super) fn tcp_share_port(&self, id: u32) {
@@ -397,11 +417,11 @@ impl SocketFile {
         self.sharing(&self.options.lock())
     }
 
-    fn sharing(&self, options: &SockOptions) -> PortSharing {
+    pub(super) fn sharing(&self, options: &SockOptions) -> PortSharing {
         PortSharing {
             reuseaddr: options.reuseaddr,
             reuseport: options.reuseport,
-            uid: self.sk_uid,
+            uid: self.sk_uid(),
         }
     }
 
@@ -429,7 +449,7 @@ impl SocketFile {
                 addr,
                 port,
                 backlog: 0,
-                pending: VecDeque::new(),
+                pending: AcceptQueue::default(),
                 listen_id: None,
                 listening: false,
             },
@@ -437,7 +457,7 @@ impl SocketFile {
                 addr,
                 port,
                 backlog: 0,
-                pending: VecDeque::new(),
+                pending: AcceptQueue::default(),
                 listen_id: None,
                 listening: false,
             },

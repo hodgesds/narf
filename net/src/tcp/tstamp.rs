@@ -79,7 +79,8 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
         reordering: 3,
         recur_retrans: t.rto_count.min(u32::from(u8::MAX)) as u8,
         snd_ssthresh: if t.cong.ssthresh == u32::MAX {
-            u32::MAX
+            // `TCP_INFINITE_SSTHRESH`.
+            0x7fff_ffff
         } else {
             t.cong.ssthresh / mss
         },

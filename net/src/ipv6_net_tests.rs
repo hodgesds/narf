@@ -409,19 +409,22 @@ fn packets_within_the_host_are_counted() -> TestResult {
         let counters = |dev| names.map(|name| counter(net, dev, name));
         let lo = || counters(Some("lo"));
         let own = addrs::LOOPBACK;
-        let datagram =
-            |to, class| ipv6_stack::udp_passes_loopback(net, own, to, 1, 2, 64, class, &[0; 100]);
+        let plain = crate::ipv6::tx_headers::TxHeaders::default();
+        let datagram = |to, class| {
+            ipv6_stack::udp_passes_loopback(net, own, to, 1, 2, 64, class, &plain, &[0; 100])
+        };
         if datagram(own, ECT0).is_err() || lo() != [1, 1, 148, 1, 148, 1, 0, 1] {
             return Err("a datagram to ::1 is not counted for lo");
         }
-        if ipv6_stack::raw_passes_loopback(net, own, 58, 64, &[0; 8]).is_err()
+        if ipv6_stack::raw_passes_loopback(net, own, 58, (64, 0), &plain, &[0; 8]).is_err()
             || lo() != [2, 2, 196, 2, 196, 2, 1, 1]
         {
             return Err("a packet of a raw socket is not counted");
         }
         // SYN, SYN-ACK and ACK.
         let end = |port| SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-        if !crate::tcp_stack::loopback_handshake_passes(net, end(1), end(2), true)
+        let says = crate::tcp::ip_fields::IpFields::default();
+        if !crate::tcp_stack::loopback_handshake_passes(net, end(1), end(2), says, Some(says))
             || lo() != [5, 5, 428, 5, 428, 5, 4, 1]
         {
             return Err("the handshake of a connection is not counted");
@@ -556,7 +559,10 @@ kernel_test_in!("net/ipv6_net", routes_keep_to_their_keys);
 fn the_offered_mss_has_a_floor() -> TestResult {
     const NAME: &str = "v6net-mss";
     with_net(0x7636_0024, &[NAME], |net| {
-        let offered = || iface::lookup_in(net, NAME).map(|dev| crate::tcp::core::advmss6(&dev));
+        let offered = || {
+            let mtu = crate::ipv6::conf::mtu(&iface::lookup_in(net, NAME)?);
+            Some(crate::tcp::dst::default_advmss6(net, mtu))
+        };
         if offered() != Some(1440) {
             return Err("the MSS is not that of the device");
         }

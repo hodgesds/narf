@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_net::tcp::core::{__install_test_tcb, __with_tcb, __with_tcb_mut, remove_tcb, Tcb};
-use narf_net::tcp_stack::{release, TcpState};
+use narf_net::tcp_stack::{getsockopt_int, release, TcpState};
 use narf_net::xfrm::sock::{user_policy, SockBinding, XfrmSock, IP_XFRM_POLICY};
 
 use super::inet6_dgram::{self, INET6_DGRAM_BOUND};
@@ -133,8 +133,8 @@ fn smoke_sockopts_that_go_by_the_state() -> TestResult {
             return Err("TCP_INFO of a fresh socket is not that of a closed one");
         }
         for (domain, level, name, connected_mtu) in [
-            (AF_INET, IPPROTO_IP, IP_MTU, 1500u32),
-            (AF_INET6, IPPROTO_IPV6, IPV6_MTU, 1280),
+            (AF_INET, IPPROTO_IP, IP_MTU, 65_535u32),
+            (AF_INET6, IPPROTO_IPV6, IPV6_MTU, 65_536),
         ] {
             let udp = SocketFile::with_protocol(domain, SOCK_DGRAM, IPPROTO_UDP);
             let mut mtu = [0u8; 4];
@@ -568,7 +568,7 @@ fn smoke_tcb_gets_the_stored_option() -> TestResult {
                 return Err("TCP_MAXSEG was refused");
             }
             let stored = c.socket.options.lock().tcp_maxseg;
-            if __with_tcb(c.tcb, |t| u32::from(t.opts.our_mss)) != Some(stored) {
+            if __with_tcb(c.tcb, |t| u32::from(t.opts.user_mss)) != Some(stored) {
                 return Err("the connection does not have the segment size of the socket");
             }
         }
@@ -584,7 +584,8 @@ fn smoke_tcb_gets_the_stored_option() -> TestResult {
         };
         let _ = set(&listener.socket, IPPROTO_TCP, TCP_DEFER_ACCEPT, 3);
         let stored = listener.socket.options.lock().tcp_defer_accept;
-        if stored == 0 || __with_tcb(listener.tcb, |t| t.defer_accept_secs) != Some(stored) {
+        let of_tcb = getsockopt_int(listener.tcb, narf_net::tcp_stack::TCP_DEFER_ACCEPT);
+        if stored == 0 || of_tcb != Ok(stored as i32) {
             return Err("an option set on a listener did not reach its TCB");
         }
         Ok(())

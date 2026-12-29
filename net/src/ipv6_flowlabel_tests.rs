@@ -13,10 +13,13 @@ use crate::ipv6::flowlabel::{
     list, Auto, Caller, Held, Request, FLAG_REFLECT, MAX_IN_NAMESPACE, STATELESS,
 };
 use crate::ipv6::icmp_limit;
+use crate::ipv6::tx_headers::TxHeaders;
 use crate::ipv6_net_tests::{echo, global, icmp_type, packet, sent, with_net};
 use crate::ipv6_stack::{self, Udp6TxOpts};
 use crate::pkt_tcp::{TcpHeader, FLAG_ACK, FLAG_RST, FLAG_SYN};
-use crate::tcp::{core as tcp, flow_label};
+use crate::tcp::core as tcp;
+use crate::tcp::flow_label::SocketLabel;
+use crate::tcp::ip_fields::IpFields;
 
 /// The traffic class and the flow label of a packet.
 fn flowinfo(packet: &[u8]) -> u32 {
@@ -142,11 +145,15 @@ fn answers_have_the_label_of_the_question() -> TestResult {
         if !is(&answers(segment(81, FLAG_SYN)), FLAG_SYN | FLAG_ACK, 0) {
             return Err("a connection has the label of its peer unasked");
         }
-        let socket = flow_label::SocketLabel {
+        let label = SocketLabel {
             reflects: true,
             ..Default::default()
         };
-        flow_label::set(listener, socket);
+        let says = IpFields {
+            label,
+            ..Default::default()
+        };
+        tcp::set_ip_fields(listener, says);
         let mut second = segment(81, FLAG_SYN);
         // From another port.
         second[41] ^= 1;
@@ -344,14 +351,16 @@ fn a_send_may_name_its_label() -> TestResult {
     with_net(0x7636_0107, &[NAME], |net| {
         for mode in [0, 1, 3] {
             sysctl::set(net, NetKey::AutoFlowlabels, mode);
-            let options = Udp6TxOpts {
+            let headers = TxHeaders {
                 flow_label: 0x12345,
                 ..Default::default()
             };
+            let options = Udp6TxOpts::default();
             let (from, to) = (Some(global(0, 1)), global(0, 2));
             let class = 0x20;
-            let _ = ipv6_stack::send_udp(
-                net, from, 1000, to, 9, b"narf", 0, 64, class, None, 0, false, options,
+            let _ = ipv6_stack::send_udp_tstamped(
+                net, from, 1000, to, 9, b"narf", 0, 64, class, None, 0, false, &headers, options,
+                None,
             );
             let labels: Vec<u32> = sent().iter().map(|p| flowinfo(p)).collect();
             if labels != [0x0201_2345] {

@@ -701,6 +701,7 @@ fn icmp4_error(dev: &crate::iface::NetIfaceSnapshot, pkt: &[u8], code: u8, info:
     if crate::pkt::write_ipv4_header(&mut frame[ETH_HLEN..], total as u16, 1, src, src).is_none() {
         return;
     }
+    frame[ETH_HLEN + 8] = crate::ip_sysctl::default_ttl(ns);
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HLEN..ETH_HLEN + 20]);
     frame[ETH_HLEN + 20..].copy_from_slice(&body);
     if let Some(lo) = crate::iface::lookup_in(ns, "lo") {

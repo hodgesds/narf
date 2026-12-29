@@ -106,10 +106,15 @@ impl Question<'_> {
         };
         // The first hop of a source route takes it.
         let first = options.first_hop().unwrap_or(asker);
-        let Ok(route) = raw::route(net_ns_id, first, 0, &sent.flow(IP_PROTO_ICMP)) else {
+        let Ok(route) = raw::route(net_ns_id, first, 0, false, &sent.flow(IP_PROTO_ICMP)) else {
             return;
         };
-        let iface::Ipv4Egress { dev, nexthop, src } = route;
+        let iface::Ipv4Egress {
+            dev,
+            nexthop,
+            src,
+            metrics,
+        } = route;
         if !limited.allows(net_ns_id, first, &dev.name) {
             return;
         }
@@ -126,7 +131,7 @@ impl Question<'_> {
         let ip_total = header + icmp_len;
         // The socket that ICMP sends by has IP_PMTUDISC_DONT (`icmp_sk_init`): no DF, an ID
         // from `__ip_select_ident`, and fragments when the echoed payload exceeds the MTU.
-        let mtu = ip_output::fragsize(IP_PMTUDISC_DONT, dev.mtu);
+        let (mtu, _) = ip_output::fragsize(net_ns_id, first, IP_PMTUDISC_DONT, dev.mtu, &metrics);
         let fits = ip_output::append_check(IP_PMTUDISC_DONT, mtu, options.len() + icmp_len).is_ok();
         let Some(wire_len) = u16::try_from(ip_total).ok().filter(|_| fits) else {
             count(net_ns_id, Count::OutErrors);
@@ -153,6 +158,7 @@ impl Question<'_> {
         let reply_src = own.unwrap_or(src);
         write_ipv4_header(packet, wire_len, IP_PROTO_ICMP, reply_src, first);
         packet[1] = meta.tos;
+        packet[8] = metrics.ttl(net_ns_id);
         let ip = &mut packet[..IPV4_HDR_LEN];
         ip_output::make_header(net_ns_id, ip, IP_PMTUDISC_DONT, mtu, None);
         options.write(&mut packet[..header], reply_src, asker);
@@ -170,6 +176,8 @@ impl Question<'_> {
             return;
         }
         let info = iface::TxSkbInfo::default();
-        let _ = finish_output(net_ns_id, frame, dev, nexthop, dst_mac, mtu, true, info);
+        let _ = finish_output(
+            net_ns_id, frame, dev, nexthop, dst_mac, mtu, true, info, None,
+        );
     }
 }

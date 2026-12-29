@@ -57,21 +57,24 @@ use crate::netlink_route::{RTM_DELROUTE, RTM_NEWROUTE, RTN_UNICAST};
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
+use crate::route::metrics::Held;
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
 
 mod change;
 mod info;
+pub(crate) mod mtu;
 mod query;
 
-#[cfg(any(test, feature = "kernel-test"))]
-pub(crate) use change::list_groups_in;
 pub use change::Flow6;
 pub(crate) use change::{
-    add_own_in, delete_in, device_of_in, gateway_device_in, groups_from, insert_in,
-    own_prefix_route_in, Group, RouteKey,
+    add_own_in, delete_in, device_of_in, gateway_device_in, groups_from, insert_share_in,
+    own_prefix_route_in, Group, RouteKey, Share,
 };
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) use change::{insert_in, list_groups_in};
 pub(crate) use info::learn_info_in;
-pub(crate) use query::taken_in;
+pub use query::{hop_limit_in, packet_metrics_in};
+pub(crate) use query::{metrics_in, taken_in};
 
 /// Next-hop classification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +161,8 @@ struct NamespacedRoute {
     dead: bool,
     /// RTNH_F_LINKDOWN: the device has no carrier.
     linkdown: bool,
+    /// `fib6_metrics`.
+    metrics: Held,
     /// `fib6_node_kmem` is SLAB_ACCOUNT. Empty for a route of the kernel's own.
     _memory: ObjMemory,
 }
@@ -177,6 +182,7 @@ impl NamespacedRoute {
             ask: false,
             dead: false,
             linkdown: false,
+            metrics: Held::default(),
             _memory: ObjMemory::default(),
         }
     }

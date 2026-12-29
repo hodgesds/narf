@@ -180,6 +180,8 @@ pub struct AdminIpv4Route {
     pub tos: u8,
     /// RTNH_F_ONLINK: the gateway is on the link whatever the routes say.
     pub onlink: bool,
+    /// RTA_METRICS.
+    pub metrics: crate::route::metrics::Metrics,
 }
 
 impl AdminIpv4Route {
@@ -203,6 +205,7 @@ impl AdminIpv4Route {
             tos: self.tos,
             kind: self.kind,
             onlink: self.onlink,
+            metrics: self.metrics.into(),
             ..route.into()
         }
     }
@@ -263,6 +266,8 @@ pub struct AdminIpv6Route {
     pub protocol: u8,
     /// RTA_PREF, already reduced to a valid preference.
     pub pref: u8,
+    /// RTA_METRICS.
+    pub metrics: crate::route::metrics::Metrics,
 }
 
 impl AdminIpv6Route {
@@ -627,8 +632,13 @@ impl AdminHandle {
         }
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         let new = route.out_of(self.iface_name.clone());
+        let share = crate::ipv6::route::Share {
+            kind: route.kind,
+            weight: 1,
+            metrics: route.metrics,
+        };
         let (net_ns_id, table) = (iface.net_ns_id, route.table);
-        crate::ipv6::route::insert_in(net_ns_id, table, route.kind, 1, new, nlflags, any_iface)
+        crate::ipv6::route::insert_share_in(net_ns_id, table, share, new, nlflags, any_iface)
             .map_err(AdminError::DeviceError)
     }
 

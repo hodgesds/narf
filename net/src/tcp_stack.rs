@@ -40,20 +40,20 @@ use crate::pkt::{
     ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
 };
 
-pub use crate::tcp::core::fin_wait2_timeout_ns;
 pub use crate::tcp::core::{
     accept, at_urgent_mark, close, close_linger, close_linger_wait, connect, connect6_errno_in,
     connect6_errno_with_options_in, connect6_start_in, connect_errno_in, connect_in,
     connect_start_in, connect_status, connect_unheard_in, connect_wait, endpoints, endpoints6,
     getsockopt_cong, getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending,
-    listen_in, listen_on_in, lookup_tcb, loopback_handshake_passes, loopback_is_hooked,
-    poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_oob_errno,
-    recv_peek_errno, release, remove_tcb, send, send_errno, send_oob_errno, set_oobinline,
-    setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sigurg, take_sock_error,
-    tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION, TCP_CORK,
-    TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2,
-    TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_RTO_MAX_MS, TCP_RTO_MIN_US,
-    TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
+    listen_in, listen_on_in, lookup_tcb, loopback_answer_passes, loopback_handshake_passes,
+    loopback_is_hooked, poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno,
+    recv_oob_errno, recv_peek_errno, release, remove_tcb, send, send_errno, send_oob_errno,
+    set_oobinline, setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sigurg,
+    take_sock_error, tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION,
+    TCP_CORK, TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
+    TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_RTO_MAX_MS,
+    TCP_RTO_MIN_US, TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
+    TCP_WINDOW_CLAMP,
 };
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 pub use crate::tcp::core::{set_tls_tx, tls_sock_info, TlsSockInfo};
@@ -1162,6 +1162,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         let Some(crate::ip_fragment::Reassembled {
             packet: mut whole,
             csum_unnecessary,
+            frag_max_size,
             ..
         }) = crate::ip_fragment::ip_defrag_csum(net_ns_id, iface_in, ctx.packet(), csum.l4)
         else {
@@ -1188,6 +1189,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         }
         let packet = Local {
             mark: ctx.mark,
+            frag_max_size,
             body: ctx.packet(),
         };
         local_deliver_finish(to_ns, to_dev, eth, packet, csum_unnecessary);
@@ -1203,6 +1205,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     }
     let packet = Local {
         mark: ctx.mark,
+        frag_max_size: ctx.frag_max_size,
         body: ctx.packet(),
     };
     local_deliver_finish(to_ns, to_dev, eth, packet, ctx.csum_unnecessary);
@@ -1270,6 +1273,8 @@ pub(crate) fn xfrm_rcv_ipv4(
 /// A whole packet for this host.
 struct Local<'a> {
     body: &'a [u8],
+    /// `IPCB(skb)->frag_max_size`.
+    frag_max_size: usize,
     /// `skb->mark`.
     mark: u32,
 }
@@ -1281,11 +1286,19 @@ fn local_deliver_finish(
     packet: Local<'_>,
     csum_verified: bool,
 ) {
-    let Local { body, mark } = packet;
+    let Local {
+        body,
+        frag_max_size,
+        mark,
+    } = packet;
     let (ip, payload) = match parse_ipv4(body) {
         Some(t) => t,
         None => return,
     };
+    let _headers = (ip.protocol != IP_PROTO_TCP).then(|| {
+        let headers = crate::rx_headers::RxHeaders::of_ipv4(frag_max_size as u32);
+        crate::rx_headers::RxHeadersScope::enter(headers)
+    });
     // Linux raw_local_deliver runs before the transport validates its
     // header. UDP datagram sockets still receive through handle_udp.
     let whole = &body[..usize::from(ip.total_len)];
@@ -1312,15 +1325,22 @@ fn local_deliver_finish(
                 && crate::pkt_tcp::ipv4_pseudo_checksum(ip.src_ip, ip.dst_ip, payload) != 0
             {
                 rx_csum::TCP_CSUM_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::tcp::snmp::received_corrupt(net_ns_id, payload);
                 return;
             }
             // The arrival device (`inet_iif`) for SO_BINDTODEVICE matching.
-            crate::tcp::core::handle_segment_on(
+            crate::tcp::core::handle_segment_from(
                 net_ns_id,
                 ip.src_ip,
                 ip.dst_ip,
                 payload,
-                iface::ifindex_of(iface_in).unwrap_or(0),
+                crate::tcp::ip_fields::Arrived {
+                    dif: iface::ifindex_of(iface_in).unwrap_or(0),
+                    ttl,
+                    tos,
+                    flow_label: 0,
+                    mark,
+                },
             )
         }
         IP_PROTO_UDP => handle_udp(
@@ -1331,7 +1351,6 @@ fn local_deliver_finish(
             crate::udp_sock::RxIpMeta {
                 ttl,
                 tos,
-                flow_label: 0,
                 options: crate::ip_options::RxOptions::new(ip.src_ip, crate::ip_options::of(body)),
             },
             // The arrival interface, Linux's `dif`. `handle_ipv4` has

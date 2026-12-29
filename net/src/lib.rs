@@ -56,19 +56,22 @@ pub fn create_network_namespace(net_ns_id: u64) {
 }
 
 /// [`create_network_namespace`] by a task of namespace `creator`, whose settings the
-/// new one may start with (`net.core.devconf_inherit_init_net`).
+/// new one may start with (`net.core.devconf_inherit_init_net`,
+/// `net.ipv4.tcp_child_ehash_entries`).
 pub fn create_network_namespace_from(net_ns_id: u64, creator: u64) {
     if net_ns_id != 0 {
         narf_lib::sysctl::ipv4_conf::init_namespace(net_ns_id, creator);
         narf_lib::sysctl::ipv6::init_namespace(net_ns_id, creator);
+        narf_lib::sysctl::tcp::init_namespace(net_ns_id, creator);
     }
     iface::create_namespace_loopback(net_ns_id);
 }
 
 /// The bytes that [`create_network_namespace`] takes, for its caller to charge
 /// (`net_cachep` is SLAB_ACCOUNT, and `lo` is a device like any other).
-pub const NETWORK_NAMESPACE_MEMORY: usize =
-    iface::NAMESPACE_MEMORY + size_of::<netfilter::namespace::NetfilterNamespace>();
+pub const NETWORK_NAMESPACE_MEMORY: usize = iface::NAMESPACE_MEMORY
+    + size_of::<netfilter::namespace::NetfilterNamespace>()
+    + narf_lib::sysctl::tcp::NAMESPACE_MEMORY;
 
 /// Reclaim kernel networking state after the final reference to a non-initial
 /// network namespace disappears.
@@ -96,6 +99,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
+    ip_sysctl::remove_namespace(net_ns_id);
+    ip_pmtu::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
@@ -112,6 +117,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
     netlink_route::addrlabel::remove_namespace(net_ns_id);
+    tcp::metrics::flush(net_ns_id);
+    narf_lib::sysctl::tcp::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);
 }
@@ -151,6 +158,7 @@ pub mod http;
 pub mod http2;
 #[cfg(any(test, feature = "kernel-test"))]
 mod icmp_answers_tests;
+pub mod icmp_err;
 mod icmp_ext4;
 pub mod icmp_limit;
 pub mod icmp_mib;
@@ -168,7 +176,9 @@ mod ip_input_rules;
 pub mod ip_local;
 pub mod ip_options;
 pub mod ip_output;
+pub mod ip_pmtu;
 mod ip_srr;
+pub mod ip_sysctl;
 pub mod ip_unknown;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ip_ways_tests;
@@ -249,6 +259,7 @@ pub mod nic_protocol;
 pub mod nic_wire;
 mod obj_memory;
 mod per_net;
+pub mod ping_table;
 pub mod pkt;
 pub mod pkt_coap;
 pub mod pkt_dhcp;
@@ -269,6 +280,7 @@ pub mod quic;
 pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
+pub mod reuseport;
 pub mod route;
 #[cfg(any(test, feature = "kernel-test"))]
 mod route_tests;
@@ -276,6 +288,7 @@ pub mod rps;
 pub mod rss;
 pub mod rtnl;
 pub mod rx_core;
+pub mod rx_headers;
 pub mod rx_mode;
 pub mod sock_tstamp;
 // The scaling harness reads the slab counters, so it follows the feature

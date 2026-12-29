@@ -27,6 +27,13 @@ pub enum Mib {
     SyncookiesFailed,
     /// `EmbryonicRsts`: half-open connections ended by a reset.
     EmbryonicRsts,
+    /// `TW`: connections that began to wait for the end of their segments, or of
+    /// their peer (`tcp::tw`).
+    TimeWait,
+    /// `TWRecycled`: those whose ends a new connection from here took over.
+    TimeWaitRecycled,
+    /// `TWKilled`: those that wait for four seconds at most.
+    TimeWaitKilled,
     /// `PAWSActive`: answers to our SYN that echo a timestamp it did not
     /// carry.
     PawsActive,
@@ -47,12 +54,27 @@ pub enum Mib {
     /// `ListenDrops`: connection requests a listener dropped, for that or
     /// another reason.
     ListenDrops,
+    /// `TCPMinTTLDrop`: segments with a lower TTL or hop limit than the socket
+    /// asks for.
+    MinTtlDrop,
     /// `TCPReqQFullDoCookies`: SYNs answered with a cookie because of the SYN
     /// queue or `net.ipv4.tcp_syncookies` = 2.
     ReqQFullDoCookies,
     /// `TCPReqQFullDrop`: SYNs dropped because the SYN queue was full and
     /// cookies are off.
     ReqQFullDrop,
+    /// `TCPDeferAcceptDrop`: answers without data that `TCP_DEFER_ACCEPT` held
+    /// back.
+    DeferAcceptDrop,
+    /// `TCPZeroWindowDrop`: segments dropped because the window was closed.
+    ZeroWindowDrop,
+    /// `TCPFromZeroWindowAdv`: windows offered after a closed one.
+    FromZeroWindowAdv,
+    /// `TCPToZeroWindowAdv`: closed windows after an open one.
+    ToZeroWindowAdv,
+    /// `TCPWantZeroWindowAdv`: times the window would have been closed, had it not
+    /// been offered before.
+    WantZeroWindowAdv,
     /// `TCPOFOQueue`: segments queued past a gap.
     OfoQueue,
     /// `TCPOFOMerge`: pieces past a gap dropped because others hold their
@@ -93,6 +115,17 @@ pub enum Mib {
     RenoRecoveryFail,
     /// `TCPSackRecoveryFail`: timeouts in fast recovery with SACK.
     SackRecoveryFail,
+    /// `TCPAbortOnData`: connections reset for data that nobody reads any more, or
+    /// by a `close` that does not linger.
+    AbortOnData,
+    /// `TCPAbortOnClose`: connections reset by a `close` with data left to read.
+    AbortOnClose,
+    /// `TCPAbortOnLinger`: connections in FIN-WAIT-2 reset by a `close`, because
+    /// of `TCP_LINGER2`.
+    AbortOnLinger,
+    /// `TCPTimeWaitOverflow`: connections that did not get to wait, because of
+    /// `net.ipv4.tcp_max_tw_buckets`.
+    TimeWaitOverflow,
     /// `TCPAbortOnTimeout`: connections that timed out.
     AbortOnTimeout,
     /// `TCPSACKReneging`: receivers that dropped data they had SACKed.
@@ -107,6 +140,10 @@ pub enum Mib {
     FastRetrans,
     /// `TCPSlowStartRetrans`: segments resent in Loss after the first.
     SlowStartRetrans,
+    /// `DelayedACKs`: ACKs that the delayed-ACK timer sent.
+    DelayedAcks,
+    /// `TCPAckCompressed`: ACKs for data past a gap that one for later data replaced.
+    AckCompressed,
     /// `DelayedACKLost`: segments that arrived although they had been
     /// acknowledged.
     DelayedAckLost,
@@ -133,6 +170,8 @@ pub enum Mib {
     AckSkippedPaws,
     /// `TCPACKSkippedSeq`: those to a sequence number out of the window.
     AckSkippedSeq,
+    /// `TCPACKSkippedFinWait2`: those in FIN-WAIT-2 without a socket.
+    AckSkippedFinWait2,
     /// `TCPACKSkippedTimeWait`: those in TIME-WAIT.
     AckSkippedTimeWait,
     /// `TCPACKSkippedChallenge`: challenge ACKs held back.
@@ -140,6 +179,18 @@ pub enum Mib {
     /// `TCPSpuriousRtxHostQueues`: retransmissions left out because the
     /// device still had the segment.
     SpuriousRtxHostQueues,
+    /// `TCPAutoCorking`: short writes held for the next one while earlier segments
+    /// were in the device.
+    AutoCorking,
+    /// `TCPMTUPFail`: larger segments that did not get through (`tcp::mtu_probe`).
+    MtuProbeFail,
+    /// `TCPMTUPSuccess`: those that did.
+    MtuProbeSuccess,
+    /// `TCPMigrateReqSuccess`: connections that another listener took over from one
+    /// that stopped (`tcp::migrate`).
+    MigrateReqSuccess,
+    /// `TCPMigrateReqFailure`: those for which it had stopped as well.
+    MigrateReqFailure,
     /// `TCPRetransFail`: retransmissions the device refused.
     RetransFail,
     /// `TCPSynRetrans`: SYNs and SYN-ACKs resent.
@@ -161,6 +212,9 @@ const NAMES: [&str; COUNT] = [
     "SyncookiesRecv",
     "SyncookiesFailed",
     "EmbryonicRsts",
+    "TW",
+    "TWRecycled",
+    "TWKilled",
     "PAWSActive",
     "PAWSEstab",
     "BeyondWindow",
@@ -169,8 +223,14 @@ const NAMES: [&str; COUNT] = [
     "PAWSTimewait",
     "ListenOverflows",
     "ListenDrops",
+    "TCPMinTTLDrop",
     "TCPReqQFullDoCookies",
     "TCPReqQFullDrop",
+    "TCPDeferAcceptDrop",
+    "TCPZeroWindowDrop",
+    "TCPFromZeroWindowAdv",
+    "TCPToZeroWindowAdv",
+    "TCPWantZeroWindowAdv",
     "TCPOFOQueue",
     "TCPOFOMerge",
     "TCPRcvCollapsed",
@@ -190,6 +250,10 @@ const NAMES: [&str; COUNT] = [
     "TCPLossFailures",
     "TCPRenoRecoveryFail",
     "TCPSackRecoveryFail",
+    "TCPAbortOnData",
+    "TCPAbortOnClose",
+    "TCPAbortOnLinger",
+    "TCPTimeWaitOverflow",
     "TCPAbortOnTimeout",
     "TCPSACKReneging",
     "TCPSACKReorder",
@@ -197,6 +261,8 @@ const NAMES: [&str; COUNT] = [
     "TCPTSReorder",
     "TCPFastRetrans",
     "TCPSlowStartRetrans",
+    "DelayedACKs",
+    "TCPAckCompressed",
     "DelayedACKLost",
     "TCPDSACKOldSent",
     "TCPDSACKOfoSent",
@@ -209,9 +275,15 @@ const NAMES: [&str; COUNT] = [
     "TCPACKSkippedSynRecv",
     "TCPACKSkippedPAWS",
     "TCPACKSkippedSeq",
+    "TCPACKSkippedFinWait2",
     "TCPACKSkippedTimeWait",
     "TCPACKSkippedChallenge",
     "TCPSpuriousRtxHostQueues",
+    "TCPAutoCorking",
+    "TCPMTUPFail",
+    "TCPMTUPSuccess",
+    "TCPMigrateReqSuccess",
+    "TCPMigrateReqFailure",
     "TCPRetransFail",
     "TCPSynRetrans",
     "TCPKeepAlive",
@@ -234,7 +306,8 @@ pub(crate) fn count(t: &Tcb, counter: Mib, n: u32) {
     }
 }
 
-fn add(net_ns_id: u64, counter: Mib, n: u32) {
+/// [`count`] for a namespace that is still there.
+pub(super) fn add(net_ns_id: u64, counter: Mib, n: u32) {
     let n = u64::from(n);
     if net_ns_id == 0 {
         INIT_NET[counter as usize].fetch_add(n, Ordering::Relaxed);

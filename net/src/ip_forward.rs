@@ -240,9 +240,12 @@ pub(crate) fn try_forward_from(
         0 => packet.len(),
         largest => largest,
     };
-    if largest > egress.mtu as usize && df {
+    // `ip_forward`: that of the route counts before that of its device.
+    let destination = [packet[16], packet[17], packet[18], packet[19]];
+    let mtu = crate::ip_pmtu::forward_mtu(net_ns_id, destination, egress.mtu, &route.metrics);
+    if largest > mtu as usize && df {
         if icmp_ok {
-            let error = build_fragmentation_needed(egress.mtu as u16, packet);
+            let error = build_fragmentation_needed(mtu as u16, packet);
             send_icmp_error(&tell, error);
         }
         return true;
@@ -334,7 +337,8 @@ pub(crate) fn try_forward_from(
     }
     if to_all {
         // `arp_constructor`: RTN_BROADCAST.
-        send_ipv4(net_ns_id, &egress, [0xff; 6], &owned, info, frag_max_size);
+        let sizes = (mtu, frag_max_size);
+        send_ipv4(net_ns_id, &egress, [0xff; 6], &owned, info, sizes);
         return true;
     }
 
@@ -346,7 +350,7 @@ pub(crate) fn try_forward_from(
     let source = [owned[12], owned[13], owned[14], owned[15]];
     let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
         if let Some(mac) = mac {
-            send_ipv4(net_ns_id, &egress, mac, &owned, info, frag_max_size);
+            send_ipv4(net_ns_id, &egress, mac, &owned, info, (mtu, frag_max_size));
         }
     });
     crate::tcp_stack::neigh_output_for(
@@ -433,11 +437,9 @@ fn send_ipv4(
     dst_mac: [u8; 6],
     packet: &[u8],
     info: iface::TxSkbInfo,
-    frag_max_size: usize,
+    // `ip_skb_dst_mtu`: a forwarded skb has no socket, and `ignore_df` is clear.
+    (mtu, frag_max_size): (u32, usize),
 ) {
-    // A forwarded skb has no socket: `ip_skb_dst_mtu` takes the route MTU
-    // (the device MTU here, clamped to IP_MAX_MTU), and `ignore_df` is clear.
-    let mtu = egress.mtu.min(crate::ip_output::IP_MAX_MTU);
     // A packet that leaves whole is written straight into a buffer of the
     // egress queue's zero-copy pool and sent owned; a fragmented one is
     // built in memory.
@@ -560,7 +562,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
         packet: icmp_body.get(8..),
         ..route::Flow4::sent(net_ns_id, dst.0, &sent)
     };
-    let (egress, nexthop, src) = match route::route_output(&flow) {
+    let (egress, nexthop, src, metrics) = match route::route_output(&flow) {
         Ok(r) => match iface::lookup_in(net_ns_id, &r.iface) {
             Some(e) => {
                 let src = if r.src.is_unspecified() {
@@ -568,7 +570,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
                 } else {
                     r.src.0
                 };
-                (e, r.nexthop, src)
+                (e, r.nexthop, src, r.metrics)
             }
             None => return,
         },
@@ -579,7 +581,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
         Err(None) => match iface::for_dst_in(net_ns_id, dst.0) {
             Some(e) => {
                 let src = e.ipv4;
-                (e, dst, src)
+                (e, dst, src, Default::default())
             }
             None => return,
         },
@@ -588,7 +590,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
         return;
     }
     let src = src_override.unwrap_or(src);
-    let mtu = egress.mtu;
+    let (mtu, _) = crate::ip_pmtu::dst_mtu(net_ns_id, dst.0, egress.mtu, &metrics);
     let Some(icmp_body) = crate::icmp_ext4::fit(net_ns_id, tell.iif, icmp_body, mtu, options.len())
     else {
         return;
@@ -606,6 +608,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
         dst.0,
     );
     frame[ETH_HDR_LEN + 1] = tos;
+    frame[ETH_HDR_LEN + 8] = metrics.ttl(net_ns_id);
     options.write(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + header], src, asker.0);
     frame[ETH_HDR_LEN + header..].copy_from_slice(&icmp_body);
     crate::icmp_mib::sent(net_ns_id, kind);

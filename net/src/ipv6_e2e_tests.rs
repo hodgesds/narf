@@ -55,6 +55,9 @@ use crate::pkt_ipv6::{
 use crate::resolv_conf;
 
 mod bound_device;
+mod defer_accept;
+mod route_metrics;
+mod time_wait;
 
 // ── TX-capture cell ─────────────────────────────────────────────────
 //
@@ -2862,6 +2865,10 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
                 return TestResult::Fail("a wrong acknowledgement completed the handshake");
             }
         }
+        // A reset in the window, but not at the number that comes next.
+        if exchange(51_301, 102, 0, FLAG_RST) != [(FLAG_ACK, iss.wrapping_add(1))] {
+            return TestResult::Fail("an inexact reset did not get a challenge ACK");
+        }
         let _ = exchange(51_301, 101, iss.wrapping_add(1), FLAG_ACK);
         if !matches!(crate::tcp::core::accept(listener), Ok(Some(_))) {
             return TestResult::Fail("the exact acknowledgement did not complete the handshake");
@@ -2874,7 +2881,7 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
             return TestResult::Fail("a passive connection does not have its listener's port");
         }
 
-        narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(2, Ordering::Relaxed);
+        narf_lib::sysctl::tcp::INITIAL.syncookies.set(2);
         let replies = exchange(51_302, 700, 0, FLAG_SYN);
         let [(flags, cookie)] = replies[..] else {
             return TestResult::Fail("expected one SYN-ACK with a cookie");
@@ -3375,8 +3382,8 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
 kernel_test_in!("net/ipv6_e2e", smoke_v6_tcp_follows_the_path_mtu);
 
 /// `ip6_fragment`, `icmpv6_err`: an echo request that exceeds the path MTU goes
-/// to the router in fragments, and a Packet Too Big about it, not about one
-/// that was never sent, makes them smaller.
+/// to the router in fragments, and a Packet Too Big about an ICMPv6 message, this one or
+/// another, makes them smaller.
 fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
     let hosts = Routed::new("v6e2e-pmtu-echo");
     // The packets of one echo request, if they are fragments of it.
@@ -3405,8 +3412,8 @@ fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
     let mut stranger = sent[0].clone();
     stranger[IPV6_HDR_LEN + 8 + 4] ^= 1; // another identifier
     hosts.too_big(1400, &stranger);
-    if ipv6_stack::path_mtus_held_in(0) != 0 {
-        return TestResult::Fail("a message that was never sent set the path MTU");
+    if ipv6_stack::path_mtus_held_in(0) != 1 {
+        return TestResult::Fail("a quoted ICMPv6 message did not set the path MTU");
     }
     hosts.too_big(1400, &sent[0]);
     let _ = drain_v6();
@@ -3624,7 +3631,9 @@ fn smoke_v6_netfilter_hooks_see_every_packet() -> TestResult {
     let answers = || {
         let _ = drain_v6();
         ipv6_stack::rx_frame(IFACE, &request[ETH_HDR_LEN..]);
-        let local = ipv6_stack::udp_passes_loopback(0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, b"x");
+        let plain = crate::ipv6::tx_headers::TxHeaders::default();
+        let local =
+            ipv6_stack::udp_passes_loopback(0, LOOPBACK, LOOPBACK, 1, 2, 64, 0, &plain, b"x");
         (drain_v6().len(), local)
     };
     let refused = Err(ipv6_stack::Udp6SendError::NotPermitted);

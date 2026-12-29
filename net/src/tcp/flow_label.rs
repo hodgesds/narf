@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The flow labels of IPv6 segments (`ip6_xmit`, net/ipv6/ip6_output.c, `sk->sk_txhash` and
-//! `np->repflow`, net/ipv6/tcp_ipv6.c of v6.17).
+//! `np->repflow`, net/ipv6/tcp_ipv6.c of v7.4).
 //!
 //! The frame builders of [`super::core`] write a header without a label. [`stamp`] puts in
 //! that of the connection: one that its peer chose, if the socket has the labels of its
@@ -11,6 +11,7 @@
 //! times out, since the path may be why.
 
 use super::core::{lookup_tcb, Tcb};
+use super::ip_fields::IpFields;
 use super::mib::{self, Mib};
 use super::state_machine::TcpState;
 use crate::ip_output::get_random_u32;
@@ -31,10 +32,9 @@ pub struct SocketLabel {
     pub own: u32,
 }
 
-/// The labels of a connection.
+/// The labels of a connection, besides what its socket says ([`IpFields::label`]).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ConnLabel {
-    pub(super) socket: SocketLabel,
     /// `np->flow_label`, 0 for none.
     own: u32,
     /// The label of `np->rcv_flowinfo`: that of the SYN.
@@ -47,7 +47,6 @@ impl ConnLabel {
     /// `sk_set_txhash`.
     pub(super) fn new(socket: SocketLabel) -> Self {
         Self {
-            socket,
             own: socket.own & flowlabel::MASK,
             peer: 0,
             hash: get_random_u32(),
@@ -55,12 +54,12 @@ impl ConnLabel {
     }
 
     /// `tcp_v6_syn_recv_sock`: those of a connection by a SYN with `label`, which came to
-    /// the listener with these.
-    pub(super) fn of_child(&self, label: u32) -> Self {
+    /// a listener whose socket says `listener`.
+    pub(super) fn of_child(listener: SocketLabel, label: u32) -> Self {
         Self {
-            own: if self.socket.reflects { label } else { 0 },
+            own: if listener.reflects { label } else { 0 },
             peer: label,
-            ..Self::new(self.socket)
+            ..Self::new(listener)
         }
     }
 
@@ -69,24 +68,11 @@ impl ConnLabel {
     }
 }
 
-/// How a segment came in by IPv6: on which device, or 0 where that is not known, and with
-/// which flow label.
-#[derive(Clone, Copy, Debug)]
-pub struct Arrived6 {
-    pub dif: u32,
-    pub label: u32,
-}
-
-/// Connection or listener `id` has a socket that says `socket`.
-pub fn set(id: u32, socket: SocketLabel) {
-    let Some(arc) = lookup_tcb(id) else {
-        return;
-    };
-    let mut t = arc.lock();
-    if t.label6.socket.reflects && !socket.reflects {
+/// The socket of `t` says `fields` from now on.
+pub(super) fn set(t: &mut Tcb, fields: &IpFields) {
+    if t.ip.label.reflects && !fields.label.reflects {
         t.label6.own = 0;
     }
-    t.label6.socket = socket;
 }
 
 /// `np->flow_label` and the label of `np->rcv_flowinfo` of connection `id`.
@@ -98,7 +84,7 @@ pub fn of(id: u32) -> Option<(u32, u32)> {
 /// `sk_rethink_txhash` in `tcp_write_timeout` and `tcp_rtx_synack`: a segment of `t` has timed
 /// out.
 pub(super) fn timed_out(t: &mut Tcb) {
-    if t.label6.socket.keeps {
+    if t.ip.label.keeps {
         return;
     }
     t.label6.hash = get_random_u32();
@@ -110,20 +96,24 @@ pub(super) fn timed_out(t: &mut Tcb) {
 
 /// Write the label into the IPv6 header of the segment `frame` of `t`, if it has none.
 pub(super) fn stamp(t: &Tcb, frame: &mut [u8]) {
-    let label = &t.label6;
     let packet = frame.get_mut(ETH_HDR_LEN..).unwrap_or_default();
-    write(
-        t.net_ns_id,
-        label.own,
-        label.socket.auto,
-        label.hash,
-        packet,
-    );
+    let (own, hash) = (t.label6.own, t.label6.hash);
+    write(t.net_ns_id, own, t.ip.label.auto, hash, packet);
 }
 
-/// `tcp_v6_send_reset`: [`stamp`] for a reset that no connection sends, with the label
+/// The label of the segments of `t`, for what answers in its place when it is over
+/// (`tw_flowlabel`, `tw_txhash`).
+pub(super) fn of_segments(t: &Tcb) -> u32 {
+    if !t.is_ipv6 {
+        return 0;
+    }
+    let label = &t.label6;
+    flowlabel::make(t.net_ns_id, label.own, t.ip.label.auto, || label.hash)
+}
+
+/// `tcp_v6_send_response`: [`stamp`] for a segment that no connection sends, with the label
 /// `own` or one for its flow.
-pub(super) fn stamp_reset(net_ns_id: u64, own: u32, packet: &mut [u8]) {
+pub(super) fn stamp_answer(net_ns_id: u64, own: u32, packet: &mut [u8]) {
     let hash = flowlabel::hash_of_packet(packet);
     write(net_ns_id, own, Auto::Host, hash, packet);
 }
@@ -169,7 +159,7 @@ mod tests {
             timed_out(&mut t);
             others += u32::from(t.label6.hash != before);
         }
-        t.label6.socket.keeps = true;
+        t.ip.label.keeps = true;
         let kept = t.label6.hash;
         timed_out(&mut t);
         let counted = mib::get(NET, Mib::TimeoutRehash);

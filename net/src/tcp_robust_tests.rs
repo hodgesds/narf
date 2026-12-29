@@ -42,8 +42,21 @@ use crate::tcp::options::{
 use crate::tcp::recovery::{CaState, XmitTimer};
 use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
+use crate::tcp::tw;
+use crate::tcp::window::receive_window;
 
+mod comp_sack;
+mod delack;
 mod dual_stack;
+mod incoming_cpu;
+mod ip_fields;
+mod keepalive;
+mod mss;
+mod peer_fin;
+mod snmp;
+mod ts_offset;
+mod tw_socks;
+mod window;
 
 static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -77,6 +90,15 @@ fn reset(name: &'static str, local: [u8; 4]) -> [u8; 4] {
 /// rcv_nxt 0x20000, peer window 65535).
 fn established(local: [u8; 4], lport: u16, peer: [u8; 4], pport: u16) -> u32 {
     __install_test_tcb(local, lport, peer, pport, TcpState::Established)
+}
+
+/// What is left of such a connection in TIME-WAIT, whose socket is closed. The
+/// answer is the id that it had.
+fn time_wait(local: [u8; 4], lport: u16, peer: [u8; 4], pport: u16) -> u32 {
+    let id = established(local, lport, peer, pport);
+    __with_tcb_mut(id, |t| t.orphan = true);
+    tw::__start(id);
+    id
 }
 
 struct Seg<'a> {
@@ -181,11 +203,11 @@ fn smoke_connect_ports_stay_in_range_and_unique() -> TestResult {
     }
     // A TIME-WAIT connection holds its tuple, and only that.
     let held = local_ports::range(0).0 + 5;
-    let tw = __install_test_tcb(local, held, peer, 80, TcpState::TimeWait);
+    let waiting = time_wait(local, held, peer, 80);
     let in_use = |rport, port| tcp_core::__local_port4_in_use_for_test(0, local, peer, rport, port);
     let only_that = in_use(80, held) && !in_use(80, held + 1) && !in_use(81, held);
     let picked = tcp_core::__pick_local_port4_for_test(0, local, peer, 80);
-    tcp_core::remove_tcb(tw);
+    tw::__end(waiting);
     if !only_that {
         return TestResult::Fail("connect mistook which tuple a TIME-WAIT connection holds");
     }
@@ -369,8 +391,8 @@ kernel_test_in!(
     smoke_accepted_connection_has_the_port_of_its_listener
 );
 
-/// SO_REUSEADDR of the connections of a port counts as each has it now, and an
-/// orphan in FIN-WAIT-2 is one that is waiting (`tcp_time_wait`).
+/// SO_REUSEADDR of the connections of a port counts as each has it now, and one in
+/// TIME-WAIT is one that is waiting, and has its port until that is over.
 fn smoke_port_users_follow_their_connections() -> TestResult {
     use crate::tcp::port_users::{self, PortSharing};
     let local = [10, 0, 89, 1];
@@ -400,14 +422,15 @@ fn smoke_port_users_follow_their_connections() -> TestResult {
     }
     let waiting = || port_users::any(0, 40_120, |user| user.time_wait);
     let before = waiting();
-    __with_tcb_mut(ids[1], |t| {
-        t.state = TcpState::FinWait2;
-        t.orphan = true;
-    });
-    let after = waiting();
+    tw::__start(ids[1]);
     tcp_core::remove_tcb(ids[1]);
+    let after = waiting() && port_users::all_reuse_address(0, 40_120);
+    tw::__end(ids[1]);
     if before || !after {
-        return TestResult::Fail("an orphan in FIN-WAIT-2 is not one that waits");
+        return TestResult::Fail("a connection in TIME-WAIT is not one that waits");
+    }
+    if port_users::any(0, 40_120, |_| true) {
+        return TestResult::Fail("a connection has its port after TIME-WAIT");
     }
     TestResult::Pass
 }
@@ -863,8 +886,8 @@ fn frame_seq_ack(f: &[u8]) -> (u32, u32) {
 /// `tcp_check_req`: a half-open child completes only on the acknowledgement
 /// of our initial sequence number plus one. Any other number is reset with
 /// `<SEQ=SEG.ACK><CTL=RST>`, a segment outside the advertised window gets an
-/// ACK, a RST failing either check is ignored, and after all of them the
-/// real peer still completes the handshake, timestamps included.
+/// ACK, a RST there is ignored, and after all of them the real peer still
+/// completes the handshake, timestamps included.
 fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
     const IFACE: &str = "tcp-rob-ack";
     const PORT: u16 = 7_798;
@@ -922,11 +945,11 @@ fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
         return TestResult::Fail("an out-of-window segment was not answered with our ACK");
     }
 
-    // Resets that fail either check.
+    // Resets outside the window.
     inject(Seg {
         flags: FLAG_RST | FLAG_ACK,
-        ack: iss,
-        ..syn(local, PORT, peer, 45_100, 101)
+        ack: iss.wrapping_add(1),
+        ..syn(local, PORT, peer, 45_100, 99)
     });
     inject(Seg {
         flags: FLAG_RST,
@@ -976,6 +999,47 @@ kernel_test_in!(
     smoke_half_open_child_takes_only_the_exact_ack
 );
 
+/// `tcp_make_synack`: a connection announces no more than the `TCP_MAXSEG` of its
+/// listener, which may be as small as 88 (`TCP_MIN_MSS`), and sends no larger
+/// segments than the peer announced, down to `tcp_min_snd_mss`.
+fn smoke_small_segment_sizes() -> TestResult {
+    const PORT: u16 = 40_131;
+    let local = [10, 0, 137, 1];
+    let peer = reset("tcp-rob-smallmss", local);
+    let Ok(listener) = listen(local, PORT, 4) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    let mut ok = tcp_core::setsockopt_int(listener, tcp_core::TCP_MAXSEG, 100).is_ok();
+    inject(Seg {
+        options: vec![2, 4, 0, 60],
+        ..syn(local, PORT, peer, 45_110, 100)
+    });
+    let frames = drain();
+    let tcp = tcp_frames(&frames);
+    ok &=
+        matches!(tcp.as_slice(), [answer] if answer[TCP_OFF + 20..TCP_OFF + 24] == [2, 4, 0, 100]);
+    if let [answer] = tcp.as_slice() {
+        inject(Seg {
+            flags: FLAG_ACK,
+            ack: frame_seq_ack(answer).0.wrapping_add(1),
+            ..syn(local, PORT, peer, 45_110, 101)
+        });
+    }
+    let child = tcp_core::accept(listener).ok().flatten();
+    let size = child.and_then(|id| __with_tcb(id, |t| tcp_core::path_mss(t)));
+    if let Some(id) = child {
+        tcp_core::remove_tcb(id);
+    }
+    tcp_core::remove_tcb(listener);
+    let _ = drain();
+    iface::unregister("tcp-rob-smallmss");
+    match ok && size == Some(60) {
+        true => TestResult::Pass,
+        false => TestResult::Fail("the sizes that the two ends asked for do not hold"),
+    }
+}
+kernel_test_in!("net/tcp/robust", smoke_small_segment_sizes);
+
 /// A peer that refuses our SYN-ACK resets it at exactly the sequence number
 /// we acknowledged: the half-open child goes and its queue slot is free.
 fn smoke_half_open_child_reset_by_its_peer() -> TestResult {
@@ -1003,6 +1067,87 @@ fn smoke_half_open_child_reset_by_its_peer() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_half_open_child_reset_by_its_peer);
+
+/// `tcp_check_req`: a reset in the window of a half-open child, but not at exactly
+/// the sequence number we acknowledged, is answered with a challenge ACK, with data
+/// or without, once per `tcp_invalid_ratelimit`, and changes nothing. At exactly that
+/// number it ends the child whatever it acknowledges, and is not answered.
+fn smoke_half_open_child_challenges_an_inexact_reset() -> TestResult {
+    const IFACE: &str = "tcp-rob-ackrst2";
+    const PORT: u16 = 7_809;
+    let local = [10, 0, 148, 1];
+    let peer = reset(IFACE, local);
+    let result = (|| -> Result<(), &'static str> {
+        let listener = listen(local, PORT, 4).map_err(|()| "setup: listen failed")?;
+        // The flags and numbers of what comes back for one segment.
+        let exchange = |seq, ack, flags, payload| {
+            let _ = drain();
+            inject(Seg {
+                flags,
+                ack,
+                payload,
+                ..syn(local, PORT, peer, 45_102, seq)
+            });
+            let frames = drain();
+            let answers = tcp_frames(&frames);
+            let answers = answers.iter().map(|f| (frame_flags(f), frame_seq_ack(f)));
+            answers.collect::<Vec<_>>()
+        };
+        let none: &[u8] = &[];
+        let [(_, (iss, 101))] = exchange(100, 0, FLAG_SYN, none)[..] else {
+            return Err("setup: expected one SYN-ACK");
+        };
+        let child = tcp_core::snapshot()
+            .iter()
+            .find(|t| t.remote_port == 45_102)
+            .map(|t| t.id)
+            .ok_or("setup: no half-open child")?;
+        let queued = || __with_tcb(listener, |t| t.syn_queue_len);
+        let stats = [Mib::ChallengeAck, Mib::AckSkippedChallenge];
+        let challenge = (FLAG_ACK, (iss.wrapping_add(1), 101));
+        for (seq, ack, flags, payload) in [
+            (102, 0, FLAG_RST, none),
+            (10_101, iss.wrapping_add(1), FLAG_RST | FLAG_ACK, none),
+            // Its number is before the window, its data reaches into it.
+            (99, 0, FLAG_RST, b"data".as_slice()),
+        ] {
+            let _ = __with_tcb_mut(child, |t| t.last_oow_ack_cycles = 0);
+            let mut answers = Vec::new();
+            let counts = counted(stats, || {
+                answers = exchange(seq, ack, flags, payload);
+                answers.extend(exchange(seq, ack, flags, payload));
+            });
+            if answers != [challenge] || counts != [1, 1] {
+                return Err("an inexact reset did not get one challenge ACK in a while");
+            }
+            if queued() != Some(1) {
+                return Err("an inexact reset ended the half-open child");
+            }
+        }
+        let mut answers = Vec::new();
+        let counts = counted([Mib::EmbryonicRsts, Mib::ChallengeAck], || {
+            answers = exchange(101, iss.wrapping_add(77), FLAG_RST | FLAG_ACK, none);
+        });
+        if queued() != Some(0) || counts != [1, 0] {
+            return Err("a reset at the exact number did not end the half-open child");
+        }
+        if !answers.is_empty() {
+            return Err("a reset that ended the half-open child was answered");
+        }
+        Ok(())
+    })();
+    tcp_core::__reset_for_test();
+    let _ = drain();
+    iface::unregister(IFACE);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_half_open_child_challenges_an_inexact_reset
+);
 
 /// RFC 9293 §3.10.7.3 (`tcp_rcv_synsent_state_process`): while connecting,
 /// an acknowledgement of anything but our SYN is reset and changes nothing;
@@ -1400,7 +1545,7 @@ fn smoke_paws_failures_are_told_apart() -> TestResult {
             .store_ts_recent(RECENT, narf_scheduler::narf_time::now_cycles());
         t.rcv_wup = t.rcv_nxt;
         t.snd_wl1 = RCV;
-        t.keepalive_probes_sent = 1;
+        t.loss.probes_out = 1;
     });
     let stats = [
         Mib::PawsOldAck,
@@ -1486,7 +1631,7 @@ fn smoke_paws_failures_are_told_apart() -> TestResult {
         });
         let sent = tcp_frames(&drain()).len();
         let left = __with_tcb(id, |t| {
-            (t.keepalive_probes_sent == 0, t.rcv_nxt, t.opts.ts_recent)
+            (t.loss.probes_out == 0, t.rcv_nxt, t.opts.ts_recent)
         });
         if got != want || sent != answers || left != Some((processed, RCV, RECENT)) {
             wrong = Some(what);
@@ -1505,10 +1650,10 @@ kernel_test_in!("net/tcp/robust", smoke_paws_failures_are_told_apart);
 
 /// The limits on challenge ACKs are the sysctls' and what they hold back is
 /// counted: `tcp_invalid_ratelimit` for a connection,
-/// `tcp_challenge_ack_limit` for the host.
+/// `tcp_challenge_ack_limit` for a namespace, where a number that is not above 0 is
+/// next to no limit, as the sum wraps in Linux.
 fn smoke_challenge_ack_limits_are_sysctls() -> TestResult {
-    use ::core::sync::atomic::Ordering;
-    use narf_lib::sysctl::ipv4;
+    use narf_lib::sysctl::{ipv4, tcp};
     const IFACE: &str = "tcp-rob-challenge";
     const PORT: u16 = 40_128;
     let local = [10, 0, 134, 1];
@@ -1531,71 +1676,42 @@ fn smoke_challenge_ack_limits_are_sysctls() -> TestResult {
         (counts, tcp_frames(&drain()).len())
     };
     let by_default = two_syns();
-    ipv4::TCP_INVALID_RATELIMIT.store(0, Ordering::Relaxed);
+    tcp::INITIAL.invalid_ratelimit.set(0);
     let each = two_syns();
-    ipv4::TCP_CHALLENGE_ACK_LIMIT.store(0, Ordering::Relaxed);
-    let none = two_syns();
+    // The limit of another namespace is not this one's.
+    const OTHER: u64 = 0x7463_7003;
+    tcp::init_namespace(OTHER, 0);
+    tcp::of(OTHER).challenge_ack_limit.set(1);
+    let elsewhere = two_syns();
+    tcp::remove_namespace(OTHER);
+    // One for a second, in which none was asked for yet.
+    let limited = |limit| {
+        tcp::INITIAL.challenge_ack_limit.set(limit);
+        tcp::INITIAL
+            .challenge_second
+            .store(u64::MAX, ::core::sync::atomic::Ordering::Relaxed);
+        two_syns()
+    };
+    let (one, negative) = (limited(1), limited(-1));
     ipv4::__reset_for_test();
     tcp_core::remove_tcb(id);
     iface::unregister(IFACE);
     if by_default != ([2, 1, 1], 1) {
         return TestResult::Fail("two challenge ACKs went out within tcp_invalid_ratelimit");
     }
-    if each != ([2, 2, 0], 2) {
+    if each != ([2, 2, 0], 2) || elsewhere != each {
         return TestResult::Fail("tcp_invalid_ratelimit = 0 still holds answers back");
     }
-    if none != ([2, 0, 0], 0) {
-        return TestResult::Fail("tcp_challenge_ack_limit does not limit the host");
+    // The second may end between the two.
+    if one != ([2, 1, 0], 1) && one != ([2, 2, 0], 2) {
+        return TestResult::Fail("tcp_challenge_ack_limit does not limit a namespace");
+    }
+    if negative != ([2, 2, 0], 2) {
+        return TestResult::Fail("a tcp_challenge_ack_limit below 0 holds answers back");
     }
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_challenge_ack_limits_are_sysctls);
-
-/// `tcp_sequence`: a segment that reaches past the advertised window is
-/// refused while there is data left to read, and otherwise cut to what fits.
-fn smoke_segment_across_the_window_edge() -> TestResult {
-    const IFACE: &str = "tcp-rob-edge";
-    const PORT: u16 = 40_129;
-    const RCV: u32 = 0x20000;
-    let local = [10, 0, 135, 1];
-    let peer = reset(IFACE, local);
-    let id = established(local, PORT, peer, 80);
-    let _ = __with_tcb_mut(id, |t| {
-        t.recv_buf.limit = 4_096;
-        t.rcv_adv = t.rcv_nxt;
-        t.rcv_wup = t.rcv_nxt;
-    });
-    let data = vec![0x33u8; 5_000];
-    let segment = |seq, len| {
-        inject(Seg {
-            flags: FLAG_ACK,
-            ack: 0x10000,
-            payload: &data[..len],
-            ..syn(local, PORT, peer, 80, seq)
-        });
-    };
-    let rcv_nxt = || __with_tcb(id, |t| t.rcv_nxt.wrapping_sub(RCV));
-    segment(RCV, 1_000);
-    let _ = drain();
-    let refused = counted([Mib::BeyondWindow], || segment(RCV + 1_000, 4_000));
-    let answers = tcp_frames(&drain()).len();
-    let after_refusal = rcv_nxt();
-    let mut buf = vec![0u8; 1_000];
-    let read = recv_errno(id, &mut buf);
-    let taken = counted([Mib::BeyondWindow], || segment(RCV + 1_000, 5_000));
-    let after_all = rcv_nxt();
-    tcp_core::remove_tcb(id);
-    let _ = drain();
-    iface::unregister(IFACE);
-    if refused != [1] || answers != 1 || after_refusal != Some(1_000) {
-        return TestResult::Fail("a segment past the window was not refused with an ACK");
-    }
-    if read != Ok(1_000) || taken != [0] || after_all != Some(1_000 + 4_096) {
-        return TestResult::Fail("with nothing left to read, what fits was not taken");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("net/tcp/robust", smoke_segment_across_the_window_edge);
 
 /// `tcp_established_options`: when data goes out before the ACK, the D-SACK
 /// block rides on its first segment, within the MSS, and on no other.
@@ -1674,6 +1790,7 @@ fn smoke_old_data_brings_quick_acks() -> TestResult {
         tcp_frames(&frames).len()
     };
     let _ = arrive(0);
+    let _ = __with_tcb_mut(id, crate::tcp::delack::__in_use);
     let acks = [arrive(100), arrive(100), arrive(200)];
     let left = __with_tcb(id, |t| t.quickack_left);
     tcp_core::remove_tcb(id);
@@ -1681,7 +1798,7 @@ fn smoke_old_data_brings_quick_acks() -> TestResult {
     if acks != [0, 1, 1] {
         return TestResult::Fail("wrong ACKs before, for and after data that came again");
     }
-    if left != Some(15) {
+    if left != Some(14) {
         return TestResult::Fail("old data did not bring sixteen quick ACKs");
     }
     TestResult::Pass
@@ -1697,7 +1814,7 @@ fn smoke_time_wait_answers_unexpected_segments() -> TestResult {
     const RCV: u32 = 0x20000;
     let local = [10, 0, 136, 1];
     let peer = reset(IFACE, local);
-    let id = __install_test_tcb(local, PORT, peer, 80, TcpState::TimeWait);
+    let id = time_wait(local, PORT, peer, 80);
     let _ = drain();
     let mut wrong = false;
     for (seq, flags, answers, skipped) in [
@@ -1719,11 +1836,7 @@ fn smoke_time_wait_answers_unexpected_segments() -> TestResult {
         wrong |= counts != [skipped] || tcp_frames(&drain()).len() != answers;
     }
     // A reset from before what the peer has sent since does not end it either.
-    let _ = __with_tcb_mut(id, |t| {
-        t.opts.timestamps_active = true;
-        t.opts
-            .store_ts_recent(1_000_000, narf_scheduler::narf_time::now_cycles());
-    });
+    tw::__stamp(id, 1_000_000);
     let late = counted([Mib::PawsTimewait], || {
         inject(Seg {
             flags: FLAG_RST,
@@ -1732,8 +1845,8 @@ fn smoke_time_wait_answers_unexpected_segments() -> TestResult {
         });
     });
     wrong |= late != [1] || !tcp_frames(&drain()).is_empty();
-    let state = __with_tcb(id, |t| t.state);
-    tcp_core::remove_tcb(id);
+    let state = tw::__of(id).map(|(state, ..)| state);
+    tw::__end(id);
     iface::unregister(IFACE);
     if wrong {
         return TestResult::Fail("TIME-WAIT did not answer as tcp_timewait_state_process does");
@@ -1751,10 +1864,10 @@ kernel_test_in!(
 /// `tcp_validate_incoming` and the ACK check of `tcp_ack`: on an open
 /// connection a segment out of the window, with a SYN, without an ACK, or
 /// acknowledging what was never sent delivers no data and leaves `ts_recent`
-/// alone. An acknowledgement of what was never sent and a segment without one
-/// are dropped in silence, the others are answered with our current ACK, the
-/// RFC 5961 ones at most once per `tcp_invalid_ratelimit`. The peer's next
-/// real segment is processed as if none had come.
+/// alone. A segment without an acknowledgement is dropped in silence, the others
+/// are answered with our current ACK, the RFC 5961 ones at most once per
+/// `tcp_invalid_ratelimit`. The peer's next real segment is processed as if none
+/// had come.
 fn smoke_refused_segment_changes_nothing() -> TestResult {
     const IFACE: &str = "tcp-rob-valid";
     const PORT: u16 = 40_122;
@@ -1792,18 +1905,18 @@ fn smoke_refused_segment_changes_nothing() -> TestResult {
             1,
         ),
         (
-            "an ACK of unsent data was taken or answered",
+            "an ACK of unsent data was taken or not answered",
             RCV,
             UNA + 1,
             FLAG_ACK,
-            0,
+            1,
         ),
         (
-            "a far ACK was taken or answered",
+            "a far ACK was taken or not answered",
             RCV,
             UNA + 0x4000_0000,
             FLAG_ACK,
-            0,
+            1,
         ),
         (
             "an ACK from before the start was taken or not answered",
@@ -1900,8 +2013,8 @@ fn smoke_smaller_receive_buffer_keeps_the_advertised_window() -> TestResult {
         payload,
         ..syn(local, PORT, peer, 80, seq)
     };
-    // Data past a gap is acknowledged at once, which advertises the window:
-    // the whole buffer, then the smaller one.
+    // Data past a gap is acknowledged at once, which advertises the window: the
+    // whole buffer, and the same again when the buffer is smaller.
     inject(segment(RCV + 100, UNA, b"a"));
     let full = __with_tcb(id, |t| t.rcv_wnd).unwrap_or(0);
     if tcp_core::set_buffer_limits(id, None, Some(8_192)).is_err() {
@@ -1909,8 +2022,8 @@ fn smoke_smaller_receive_buffer_keeps_the_advertised_window() -> TestResult {
     }
     inject(segment(RCV + 200, UNA, b"b"));
     let small = __with_tcb(id, |t| t.rcv_wnd);
-    if full <= 200_000 || small != Some(4_096) {
-        return TestResult::Fail("setup: the two windows were not advertised");
+    if full <= 200_000 || small != Some(full) {
+        return TestResult::Fail("a smaller buffer took back what was offered");
     }
     if send(id, &[7; 100]) != Ok(100) {
         return TestResult::Fail("setup: send failed");
@@ -2097,8 +2210,6 @@ const COOKIE_IFACE: &str = "tcp-rob-cookie";
 
 fn syn_cookie_handshake() -> Result<(), &'static str> {
     use crate::tcp::mib::get;
-    use ::core::sync::atomic::Ordering;
-    use narf_lib::sysctl::ipv4::TCP_SYNCOOKIES;
     const PORT: u16 = 7_800;
     let local = [10, 0, 127, 1];
     let peer = reset(COOKIE_IFACE, local);
@@ -2264,7 +2375,7 @@ fn syn_cookie_handshake() -> Result<(), &'static str> {
     // Switched off, no cookie is given and none is taken back.
     let (cookie, opts) = offer(45_204, 900)?;
     let tsval = opts.timestamps.map_or(0, |(tsval, _)| tsval);
-    TCP_SYNCOOKIES.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.syncookies.set(0);
     inject(syn(local, PORT, peer, 45_205, 900));
     if !tcp_frames(&drain()).is_empty() {
         return Err("a SYN past the queue was answered with cookies off");
@@ -2447,9 +2558,8 @@ fn smoke_time_wait_new_syn_reopens() -> TestResult {
         return TestResult::Fail("setup: listen failed");
     };
     __with_tcb_mut(listener, |t| t.syn_queue_len = 100);
-    let tw = __install_test_tcb(local, 7_795, peer, 40_100, TcpState::TimeWait);
-    let old_nxt = __with_tcb(tw, |t| t.snd_nxt);
-    let rcv_nxt = __with_tcb(tw, |t| t.rcv_nxt).unwrap_or(0);
+    let old = time_wait(local, 7_795, peer, 40_100);
+    let (old_nxt, rcv_nxt) = (0x10000u32, 0x20000u32);
     let _ = drain();
     inject(syn(
         local,
@@ -2458,7 +2568,7 @@ fn smoke_time_wait_new_syn_reopens() -> TestResult {
         40_100,
         rcv_nxt.wrapping_add(100_000),
     ));
-    if lookup_tcb(tw).is_some() {
+    if tw::__of(old).is_some() {
         return TestResult::Fail("a new SYN did not end TIME-WAIT");
     }
     let frames = drain();
@@ -2466,7 +2576,7 @@ fn smoke_time_wait_new_syn_reopens() -> TestResult {
         return TestResult::Fail("the listener did not answer the new SYN with a SYN-ACK");
     }
     let new_iss = tcp_frames(&frames).first().map(|f| frame_seq_ack(f).0);
-    if new_iss != old_nxt.map(|nxt| nxt.wrapping_add(65_537)) {
+    if new_iss != Some(old_nxt.wrapping_add(65_537)) {
         return TestResult::Fail("the reopened connection does not number from past the old one");
     }
     TestResult::Pass
@@ -2482,19 +2592,19 @@ fn smoke_time_wait_old_syn_ignored() -> TestResult {
     if listen(local, 7_796, 16).is_err() {
         return TestResult::Fail("setup: listen failed");
     }
-    let tw = __install_test_tcb(local, 7_796, peer, 40_101, TcpState::TimeWait);
-    let rcv_nxt = __with_tcb(tw, |t| t.rcv_nxt).unwrap_or(0);
+    let old = time_wait(local, 7_796, peer, 40_101);
+    let state = |id| tw::__of(id).map(|(state, ..)| state);
+    let rcv_nxt = 0x20000u32;
     let _ = drain();
     inject(syn(local, 7_796, peer, 40_101, rcv_nxt.wrapping_sub(1_000)));
-    if __with_tcb(tw, |t| t.state) != Some(TcpState::TimeWait) {
+    if state(old) != Some(TcpState::TimeWait) {
         return TestResult::Fail("an old duplicate SYN ended TIME-WAIT");
     }
     if syn_acks(&drain()) != 0 {
         return TestResult::Fail("an old duplicate SYN opened a connection");
     }
     // No listener: the TIME-WAIT connection stays, whatever the sequence.
-    let tw2 = __install_test_tcb(local, 7_797, peer, 40_102, TcpState::TimeWait);
-    let rcv_nxt = __with_tcb(tw2, |t| t.rcv_nxt).unwrap_or(0);
+    let alone = time_wait(local, 7_797, peer, 40_102);
     inject(syn(
         local,
         7_797,
@@ -2502,7 +2612,7 @@ fn smoke_time_wait_old_syn_ignored() -> TestResult {
         40_102,
         rcv_nxt.wrapping_add(100_000),
     ));
-    if __with_tcb(tw2, |t| t.state) != Some(TcpState::TimeWait) {
+    if state(alone) != Some(TcpState::TimeWait) {
         return TestResult::Fail("a SYN with no listener ended TIME-WAIT");
     }
     if syn_acks(&drain()) != 0 {
@@ -2522,10 +2632,7 @@ fn keepalive_idle(id: u32) {
         t.keepalive_idle_ns = 1_000_000_000;
         t.keepalive_intvl_ns = 1_000_000_000;
         t.keepalive_cnt = 3;
-        let window = narf_scheduler::narf_time::ns_to_cycles(10_000_000_000);
-        // Timer elapsed time uses wrapping subtraction. Match it even when
-        // this split-suite boot has not yet been up for the idle window.
-        t.last_progress_cycles = narf_scheduler::narf_time::now_cycles().wrapping_sub(window);
+        crate::tcp::keepalive::__quiet_for(t, 10_000_000_000);
     });
 }
 
@@ -2533,6 +2640,14 @@ fn tick(id: u32) {
     if let Some(arc) = lookup_tcb(id) {
         tick_retransmit(&arc);
     }
+}
+
+/// An ACK of `id` that waits for data to go along with goes out now.
+fn send_owed_ack(id: u32) {
+    let _ = __with_tcb_mut(id, |t| {
+        t.delayed_ack_deadline_cycles = t.delayed_ack_deadline_cycles.min(1);
+    });
+    tick(id);
 }
 
 /// A keepalive probe the peer answers keeps the connection alive: the bare
@@ -2564,7 +2679,7 @@ fn smoke_keepalive_answered_probe_keeps_connection() -> TestResult {
             options: Vec::new(),
             payload: &[],
         });
-        if __with_tcb(id, |t| t.keepalive_probes_sent) != Some(0) {
+        if __with_tcb(id, |t| t.loss.probes_out) != Some(0) {
             return TestResult::Fail(
                 "the answer to a keepalive probe did not reset the probe count",
             );
@@ -2572,10 +2687,7 @@ fn smoke_keepalive_answered_probe_keeps_connection() -> TestResult {
     }
     // Unanswered: three probes, then the connection is dropped.
     for _ in 0..4 {
-        let _ = __with_tcb_mut(id, |t| {
-            let window = narf_scheduler::narf_time::ns_to_cycles(10_000_000_000);
-            t.last_progress_cycles = narf_scheduler::narf_time::now_cycles().wrapping_sub(window);
-        });
+        keepalive_idle(id);
         tick(id);
     }
     if lookup_tcb(id).is_some() {
@@ -2594,13 +2706,16 @@ kernel_test_in!(
 
 // ── Resets (RFC 5961) ───────────────────────────────────────────────────
 
-/// Fill the receive buffer so the advertised window is 0.
+/// Send all that the receive window has room for, until it is 0.
 fn fill_receive_window(id: u32, local: [u8; 4], lport: u16, peer: [u8; 4], pport: u16) {
-    let (mut seq, limit) = __with_tcb(id, |t| (t.rcv_nxt, t.recv_buf.limit)).unwrap_or((0, 0));
     let chunk = [0x11u8; 1400];
-    let mut left = limit;
-    while left > 0 {
-        let n = left.min(chunk.len());
+    let window = || __with_tcb(id, |t| (t.rcv_nxt, receive_window(t))).unwrap_or((0, 0));
+    for _ in 0..1_000 {
+        let (seq, left) = window();
+        if left == 0 {
+            break;
+        }
+        let n = chunk.len().min(left as usize);
         inject(Seg {
             src: peer,
             dst: local,
@@ -2613,8 +2728,6 @@ fn fill_receive_window(id: u32, local: [u8; 4], lport: u16, peer: [u8; 4], pport
             options: Vec::new(),
             payload: &chunk[..n],
         });
-        seq = seq.wrapping_add(n as u32);
-        left -= n;
     }
 }
 
@@ -2627,7 +2740,7 @@ fn smoke_exact_rst_accepted_with_zero_window() -> TestResult {
     let peer = reset("tcp-rob-rst0", local);
     let id = established(local, 40_002, peer, 80);
     fill_receive_window(id, local, 40_002, peer, 80);
-    if __with_tcb(id, |t| t.recv_buf.window()).unwrap_or(1) != 0 {
+    if __with_tcb(id, receive_window) != Some(0) {
         return TestResult::Fail("setup: the receive window did not close");
     }
     let (rcv_nxt, queued) =
@@ -2767,145 +2880,7 @@ fn smoke_reordered_segment_survives_paws() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_reordered_segment_survives_paws);
 
-// ── Close, TIME-WAIT and orphans ────────────────────────────────────────
-
-/// Walk an established connection through our close to FIN-WAIT-2 (the
-/// peer ACKs our FIN). Returns the FIN's sequence number.
-fn close_to_fin_wait2(id: u32, local: [u8; 4], lport: u16, peer: [u8; 4], pport: u16) -> u32 {
-    let _ = close(id);
-    let (fin_seq, rcv_nxt) = __with_tcb(id, |t| (t.fin_seq, t.rcv_nxt)).unwrap_or((0, 0));
-    inject(Seg {
-        src: peer,
-        dst: local,
-        sport: pport,
-        dport: lport,
-        seq: rcv_nxt,
-        ack: fin_seq.wrapping_add(1),
-        flags: FLAG_ACK,
-        window: 65535,
-        options: Vec::new(),
-        payload: &[],
-    });
-    fin_seq
-}
-
-/// A TIME-WAIT connection keeps no send/receive buffer capacity or
-/// retransmit state (Linux swaps in a small `tcp_timewait_sock`).
-fn smoke_time_wait_holds_no_buffers() -> TestResult {
-    let local = [10, 0, 96, 1];
-    let peer = reset("tcp-rob-tw", local);
-    let id = established(local, 40_005, peer, 80);
-    __with_tcb_mut(id, |t| {
-        t.cong.cwnd = 1 << 20;
-        t.snd_wnd = 1 << 20;
-    });
-    // Data both ways, all of it acknowledged and read.
-    let _ = send(id, &[0x33; 32 * 1024]);
-    let snd_nxt = __with_tcb(id, |t| t.snd_nxt).unwrap_or(0);
-    let rcv_nxt = __with_tcb(id, |t| t.rcv_nxt).unwrap_or(0);
-    inject(Seg {
-        src: peer,
-        dst: local,
-        sport: 80,
-        dport: 40_005,
-        seq: rcv_nxt,
-        ack: snd_nxt,
-        flags: FLAG_ACK,
-        window: 65535,
-        options: Vec::new(),
-        payload: &[0x44; 1000],
-    });
-    let mut sink = [0u8; 2000];
-    let _ = recv_errno(id, &mut sink);
-    close_to_fin_wait2(id, local, 40_005, peer, 80);
-    let rcv_nxt = __with_tcb(id, |t| t.rcv_nxt).unwrap_or(0);
-    let snd_nxt = __with_tcb(id, |t| t.snd_nxt).unwrap_or(0);
-    inject(Seg {
-        src: peer,
-        dst: local,
-        sport: 80,
-        dport: 40_005,
-        seq: rcv_nxt,
-        ack: snd_nxt,
-        flags: FLAG_ACK | FLAG_FIN,
-        window: 65535,
-        options: Vec::new(),
-        payload: &[],
-    });
-    // Even after the route changes, a retransmitted FIN needs an ACK on
-    // the device paired with the connection's cached peer MAC.
-    let _ = drain();
-    iface::register("tcp-tw-other", [2, 0, 0, 0, 0, 0x32], capture_send);
-    route::route_add(route::Route {
-        net_ns_id: 0,
-        dst: route::Ipv4Net {
-            addr: crate::ipv4::Ipv4Addr(peer),
-            prefix_len: 32,
-        },
-        gateway: None,
-        iface: "tcp-tw-other".into(),
-        src_hint: None,
-        metric: 0,
-        scope: route::Scope::Link,
-        table: route::TABLE_MAIN,
-        protocol: route::RTPROT_KERNEL,
-    });
-    inject(Seg {
-        src: peer,
-        dst: local,
-        sport: 80,
-        dport: 40_005,
-        seq: rcv_nxt,
-        ack: snd_nxt,
-        flags: FLAG_FIN | FLAG_ACK,
-        window: 65535,
-        options: Vec::new(),
-        payload: &[],
-    });
-    if !tcp_frames(&drain())
-        .iter()
-        .any(|f| f[6..12] == [2, 0, 0, 0, 0, 0x31] && frame_flags(f) == FLAG_ACK)
-    {
-        return TestResult::Fail("TIME-WAIT ACK lost the egress of its cached neighbour");
-    }
-    let held = __with_tcb(id, |t| {
-        (
-            t.state,
-            t.send_buf.capacity() + t.recv_buf.capacity(),
-            t.retx_queue.capacity(),
-        )
-    });
-    match held {
-        Some((TcpState::TimeWait, 0, 0)) => TestResult::Pass,
-        Some((TcpState::TimeWait, _, _)) => {
-            TestResult::Fail("a TIME-WAIT connection still holds buffer capacity")
-        }
-        _ => TestResult::Fail("setup: did not reach TIME-WAIT"),
-    }
-}
-kernel_test_in!("net/tcp/robust", smoke_time_wait_holds_no_buffers);
-
-/// An orphaned connection in FIN-WAIT-2 is torn down after `tcp_fin_timeout`
-/// if the peer never sends its FIN; before, it lived forever.
-fn smoke_orphan_fin_wait2_times_out() -> TestResult {
-    let local = [10, 0, 97, 1];
-    let peer = reset("tcp-rob-fw2", local);
-    let id = established(local, 40_006, peer, 80);
-    close_to_fin_wait2(id, local, 40_006, peer, 80);
-    let armed = __with_tcb(id, |t| (t.state, t.time_wait_deadline_cycles != 0));
-    if armed != Some((TcpState::FinWait2, true)) {
-        return TestResult::Fail("an orphaned FIN-WAIT-2 connection has no fin timeout");
-    }
-    __with_tcb_mut(id, |t| t.time_wait_deadline_cycles = 1);
-    if let Some(arc) = lookup_tcb(id) {
-        tick_retransmit(&arc);
-    }
-    if lookup_tcb(id).is_some() {
-        return TestResult::Fail("the orphaned FIN-WAIT-2 connection outlived tcp_fin_timeout");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("net/tcp/robust", smoke_orphan_fin_wait2_times_out);
+// ── Close and orphans ──────────────────────────────────────────────────
 
 /// close() with received data still unread resets the connection (Linux
 /// `tcp_close`: `data_was_unread` → `tcp_send_active_reset`) instead of
@@ -3308,7 +3283,7 @@ fn smoke_receive_buffer_autotunes_past_default() -> TestResult {
     if limit <= DEFAULT_RCV_BUF {
         return TestResult::Fail("receive buffer did not grow for a reader that kept pace");
     }
-    if limit > 6_291_456 / 2 {
+    if limit > narf_lib::sysctl::tcp::INITIAL.rmem[2].unsigned() as usize / 2 {
         return TestResult::Fail("receive buffer grew past tcp_rmem[2]");
     }
     // The larger window must reach the peer: the read's window update
@@ -4333,11 +4308,12 @@ kernel_test_in!(
 /// per-connection limit holds for them: the connection stops at the limit
 /// with ring to spare, and its own completions resume it.
 fn smoke_tx_copied_frames_are_charged_and_throttled() -> TestResult {
-    use ::core::sync::atomic::Ordering;
     let (nic, id, _) = backpressure_conn("txbp11", [10, 105, 0, 1], 7_932);
-    narf_lib::sysctl::ipv4::TCP_LIMIT_OUTPUT_BYTES.store(4000, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.limit_output_bytes.set(4000);
     let sent = send(id, &pattern(60_000));
-    narf_lib::sysctl::ipv4::TCP_LIMIT_OUTPUT_BYTES.store(4 << 20, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL
+        .limit_output_bytes
+        .set(4 << 20);
     if sent != Ok(60_000) {
         return TestResult::Fail("the send buffer did not take the data");
     }
@@ -4931,8 +4907,7 @@ kernel_test_in!("net/tcp/robust", smoke_one_timer_probe_then_rto);
 /// for a lone segment; never later than the timeout; only with SACK and
 /// `tcp_early_retrans` 3 or 4.
 fn smoke_loss_probe_timeout_as_linux() -> TestResult {
-    use ::core::sync::atomic::Ordering;
-    use narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS;
+    let early_retrans = &narf_lib::sysctl::tcp::INITIAL.early_retrans;
     let local = [10, 83, 0, 1];
     let (id, _, mss) = sack_conn("tlppto", local, 40_212);
     // RTO is 10 + 200 ms, the probe of a lone segment 20 + 200: capped.
@@ -4946,10 +4921,10 @@ fn smoke_loss_probe_timeout_as_linux() -> TestResult {
         Some((XmitTimer::LossProbe, 1..=22)) => {}
         _ => return TestResult::Fail("the probe timeout is not 2 * SRTT + 2 ms"),
     }
-    TCP_EARLY_RETRANS.store(0, Ordering::Relaxed);
+    early_retrans.set(0);
     let _ = send(id, &pattern(mss));
     let off = xmit_timer(id);
-    TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+    early_retrans.set(3);
     if !matches!(off, Some((XmitTimer::Rto, 150..=210))) {
         return TestResult::Fail("tcp_early_retrans = 0 left a loss probe armed");
     }
@@ -5195,6 +5170,59 @@ fn smoke_unheard_connect_times_out() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_unheard_connect_times_out);
+
+/// A connect within the host whose listener has no room: whoever asked is told of each SYN
+/// that is sent again, and the wait ends when the connection was taken or refused.
+fn smoke_a_listener_hears_each_syn_again() -> TestResult {
+    use crate::tcp::within_host::{connect_finished, connect_refused};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static HEARD: AtomicU32 = AtomicU32::new(0);
+    fn hear(_: u32) {
+        HEARD.fetch_add(1, Ordering::Relaxed);
+    }
+    reset("tcp-on-syn", [10, 80, 2, 1]);
+    HEARD.store(0, Ordering::Relaxed);
+    let options = tcp_core::ConnectOptions {
+        on_syn: Some(hear),
+        ..Default::default()
+    };
+    for refused in [false, true] {
+        let from = SocketAddr::from(([127, 0, 0, 1], 40_212 + u16::from(refused)));
+        let to = SocketAddr::from(([127, 0, 0, 1], 82));
+        let Ok(id) = tcp_core::connect_unheard_in(0, from, to, options) else {
+            return TestResult::Fail("the connect was not started");
+        };
+        for heard in 1..=2 {
+            force_rto(id);
+            if HEARD.swap(0, Ordering::Relaxed) != 1 || lookup_tcb(id).is_none() {
+                return TestResult::Fail(match heard {
+                    1 => "the first SYN that was sent again was not heard once",
+                    _ => "the second SYN that was sent again was not heard once",
+                });
+            }
+        }
+        let error = if refused {
+            connect_refused(id);
+            narf_lib::errno::ECONNREFUSED as i32
+        } else if connect_finished(id) {
+            0
+        } else {
+            return TestResult::Fail("a connect that waits was not finished");
+        };
+        if lookup_tcb(id).is_some() || connect_finished(id) {
+            return TestResult::Fail("a connect that was answered still waits");
+        }
+        if tcp_core::take_sock_error(id) != error {
+            return TestResult::Fail("the connect ended with another error");
+        }
+        if HEARD.swap(0, Ordering::Relaxed) != u32::from(refused) {
+            return TestResult::Fail("whoever asked was not told that the connect had failed");
+        }
+        tcp_core::release(id);
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_a_listener_hears_each_syn_again);
 
 /// The peer closed its window over data in flight. Its retransmissions are
 /// window probes then: they back off, but are not timeouts, and the
@@ -5912,7 +5940,8 @@ fn smoke_shared_record_is_no_round_trip() -> TestResult {
     let shared = __with_tcb_mut(id, |t| {
         age(t, RECORDS - 1, RTT_NS / 1_000_000);
         t.rtt.srtt_ns = RTT_NS;
-        t.rtt.min_rtt_ns = RTT_NS;
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        t.rtt.update_min(RTT_NS, u64::MAX, now);
         // It has seen reordering: three SACKed segments are no proof.
         t.rack.reord_seen = 1;
         let records = t.retx_queue.len();
@@ -6184,11 +6213,11 @@ fn smoke_dsack_is_sent_once() -> TestResult {
     if __with_tcb(id, |t| t.rcv_nxt) != Some(0x20000 + 360) {
         return TestResult::Fail("the stream was not put together");
     }
-    let _ = __with_tcb_mut(id, |t| t.recv_buf.limit = t.recv_buf.in_order_len());
+    let _ = __with_tcb_mut(id, |t| t.rcv_adv = t.rcv_nxt);
     if arrive(360, 400) != Some(Vec::new()) {
         return TestResult::Fail("data dropped for want of a window was SACKed");
     }
-    narf_lib::sysctl::ipv4::TCP_DSACK.store(0, ::core::sync::atomic::Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.dsack.set(0);
     let silent = arrive(0, 100);
     narf_lib::sysctl::ipv4::__reset_for_test();
     if silent != Some(Vec::new()) {
@@ -6231,6 +6260,7 @@ fn smoke_filled_gap_is_acknowledged_at_once() -> TestResult {
     if arrive(300, 400) != [500] {
         return TestResult::Fail("the ACK for the rest of the gap was delayed");
     }
+    let _ = __with_tcb_mut(id, crate::tcp::delack::__in_use);
     if !arrive(500, 600).is_empty() {
         return TestResult::Fail("without a gap the ACK is delayed");
     }
@@ -6280,8 +6310,8 @@ fn smoke_closing_sends_the_rest_of_its_data() -> TestResult {
     }
     // The FIN is the last thing in the stream.
     let _ = answer(arrived + 1);
-    match __with_tcb(id, |t| t.state) {
-        Some(TcpState::TimeWait) => TestResult::Pass,
+    match tw::__of(id) {
+        Some((TcpState::TimeWait, ..)) => TestResult::Pass,
         _ => TestResult::Fail("the FIN was not sent, or its ACK did not lead to TIME-WAIT"),
     }
 }
@@ -6363,7 +6393,9 @@ kernel_test_in!(
 /// has 0 there and takes the sysctl, for which ip-sysctl says 131 seconds.
 fn smoke_tcp_syn_timeout_without_syncnt_is_the_sysctls() -> TestResult {
     const SECOND: u64 = 1_000_000_000;
-    let limits = [0, 6, 1].map(crate::tcp::recovery::syn_timeout_ns);
+    let limits = [0, 6, 1].map(|retries| {
+        crate::tcp::recovery::syn_timeout_ns(retries, &narf_lib::sysctl::tcp::INITIAL)
+    });
     if limits != [131 * SECOND, 131 * SECOND, 3 * SECOND] {
         return TestResult::Fail("wrong time until an unanswered connect ends");
     }
@@ -6541,12 +6573,17 @@ fn smoke_tcp_receive_stops_at_tcp_mem() -> TestResult {
             at = next;
         }
         check(
+            __with_tcb(id, |t| t.rcv_wnd) == Some(0),
+            "the ACK of a segment without memory left the window open",
+        )?;
+        let refused = mib::get(0, Mib::BeyondWindow);
+        check(
             arrive(at) == (at, at as usize) && at < 8 * LEN,
             "segments were queued past tcp_mem[2]",
         )?;
         check(
-            __with_tcb(id, |t| t.rcv_wnd) == Some(0),
-            "the ACK of a segment without memory left the window open",
+            mib::get(0, Mib::BeyondWindow) == refused + 1,
+            "the closed window let a segment in while there was data to read",
         )?;
         let after = crate::sk_mem::mib_in(0);
         check(

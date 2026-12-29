@@ -7419,12 +7419,12 @@ kernel_test_in!("net/tcp", smoke_tcp_options_parse_finds_all);
 fn smoke_tcp_options_negotiate_picks_lower_mss() -> TestResult {
     use crate::tcp::options::{OptionsState, ParsedOptions};
     let mut state = OptionsState::new();
-    state.our_mss = 1460;
+    state.user_mss = 1460;
     let peer = ParsedOptions {
         mss: Some(536),
         ..Default::default()
     };
-    state.negotiate(&peer, 7);
+    state.negotiate(&peer, 7, &narf_lib::sysctl::tcp::INITIAL);
     if state.peer_mss != 536 {
         return TestResult::Fail("negotiated MSS should be the lower of the two");
     }
@@ -7556,7 +7556,7 @@ fn smoke_tcp_options_wscale_disabled_if_peer_silent() -> TestResult {
     use crate::tcp::options::{OptionsState, ParsedOptions};
     let mut state = OptionsState::new();
     let peer = ParsedOptions::default();
-    state.negotiate(&peer, 7);
+    state.negotiate(&peer, 7, &narf_lib::sysctl::tcp::INITIAL);
     if state.wscale_active {
         return TestResult::Fail("wscale must be disabled when peer didn't offer");
     }
@@ -7780,17 +7780,19 @@ kernel_test_in!("net/tcp", smoke_tcp_setsockopt_keepalive_round_trip);
 fn smoke_tcp_setsockopt_maxseg_floor() -> TestResult {
     use crate::tcp::core::{__install_test_tcb, getsockopt_int, setsockopt_int, TCP_MAXSEG};
     use crate::tcp::state_machine::TcpState;
-    let id = __install_test_tcb(
-        [10, 0, 2, 15],
-        2468,
-        [10, 0, 2, 2],
-        80,
-        TcpState::Established,
-    );
+    let id = __install_test_tcb([10, 0, 2, 15], 2468, [10, 0, 2, 2], 80, TcpState::Listen);
     setsockopt_int(id, TCP_MAXSEG, 100).expect("clamp");
     let v = getsockopt_int(id, TCP_MAXSEG).unwrap_or(0);
-    if v < 536 {
-        return TestResult::Fail("MAXSEG should clamp at MIN_MSS = 536");
+    if v != 100 {
+        return TestResult::Fail("a TCP_MAXSEG of 100 did not hold");
+    }
+    setsockopt_int(id, TCP_MAXSEG, 1).expect("clamp");
+    if getsockopt_int(id, TCP_MAXSEG) != Ok(88) {
+        return TestResult::Fail("TCP_MAXSEG goes below TCP_MIN_MSS");
+    }
+    setsockopt_int(id, TCP_MAXSEG, 0).expect("default");
+    if getsockopt_int(id, TCP_MAXSEG) != Ok(536) {
+        return TestResult::Fail("a socket without TCP_MAXSEG has none of 536 bytes");
     }
     TestResult::Pass
 }
@@ -7840,13 +7842,14 @@ fn smoke_tcp_transport_options_reach_live_tcb() -> TestResult {
 }
 kernel_test_in!("net/tcp", smoke_tcp_transport_options_reach_live_tcb);
 
-/// A closed advertised window must reopen after any successful read, even if
-/// the peer could only deliver a one-byte persist probe. Waiting for an MSS
-/// here leaves the sender backed off for up to `TCP_RTO_MAX`.
+/// A closed window reopens with the read that makes room for a window worth
+/// offering, however small the buffer is, and the peer is told at once: waiting
+/// for its probe would leave it backed off for up to `TCP_RTO_MAX`.
 fn smoke_tcp_zero_window_reopens_after_single_byte_read() -> TestResult {
-    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut, receive_window_update_due};
+    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut};
     use crate::tcp::socket_buf::RecvBuf;
     use crate::tcp::state_machine::TcpState;
+    use crate::tcp::window::read_calls_for_ack;
 
     let id = __install_test_tcb(
         [10, 0, 2, 15],
@@ -7858,9 +7861,10 @@ fn smoke_tcp_zero_window_reopens_after_single_byte_read() -> TestResult {
     let reopens = __with_tcb_mut(id, |t| {
         t.recv_buf = RecvBuf::new(1);
         t.rcv_wnd = 0;
+        t.rcv_adv = t.rcv_nxt;
         let _ = t.recv_buf.accept(t.rcv_nxt, b"x", t.rcv_nxt);
         let mut byte = [0u8; 1];
-        t.recv_buf.read(&mut byte) == 1 && receive_window_update_due(t)
+        t.recv_buf.read(&mut byte) == 1 && read_calls_for_ack(t)
     })
     .unwrap_or(false);
     if !reopens {

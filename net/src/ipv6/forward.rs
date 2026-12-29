@@ -180,7 +180,11 @@ pub(crate) fn forward(transit: Transit<'_>) -> Fate {
     }
     let outgoing = mib::of(net_ns_id, &egress_name);
     outgoing.ip(Ip6::OutForwDatagrams, 1);
-    let mtu = super::conf::mtu(&egress).max(IPV6_MIN_MTU);
+    // `ip6_dst_mtu_maybe_forward`: only the MTU that a route locks counts here.
+    let of_route = route::packet_metrics_in(net_ns_id, &dst, &egress_name, &flow);
+    let locked = of_route.mtu().filter(|_| of_route.mtu_locked);
+    let mtu = locked.unwrap_or_else(|| super::conf::mtu(&egress));
+    let mtu = mtu.max(IPV6_MIN_MTU);
     let hop_limit = match ipf::ip6_forward_decision(true, packet, mtu) {
         Ip6ForwardDecision::Forward { hop_limit } => hop_limit,
         Ip6ForwardDecision::PacketTooBig(mtu) => {

@@ -694,7 +694,7 @@ mod kernel_smoke {
         frame[12..14].copy_from_slice(&[0x88, 0xb5]);
         *TX0.lock() = 0;
         *TX1.lock() = 0;
-        let _ = forward(&bridge, &frame, ingress, crate::TxMeta::plain());
+        let _ = forward(&bridge, &frame, ingress, crate::TxMeta::plain(), None);
         let first = *TX0.lock();
         Ok((first, *TX1.lock()))
     }

@@ -56,6 +56,7 @@ const TCP_LINGER2: u64 = 8;
 const TCP_DEFER_ACCEPT: u64 = 9;
 const TCP_WINDOW_CLAMP: u64 = 10;
 const TCP_INFO: u64 = 11;
+const TCP_QUICKACK: u64 = 12;
 const TCP_CONGESTION: u64 = 13;
 const TCP_THIN_LINEAR_TIMEOUTS: u64 = 16;
 const TCP_THIN_DUPACK: u64 = 17;
@@ -82,7 +83,8 @@ const EPROTONOSUPPORT_ERR: i64 = -93;
 const ESOCKTNOSUPPORT_ERR: i64 = -94;
 const EADDRINUSE_ERR: i64 = -98;
 const EADDRNOTAVAIL_ERR: i64 = -99;
-const ETIMEDOUT_ERR: i64 = -110;
+const EINPROGRESS_ERR: i64 = -115;
+const EALREADY_ERR: i64 = -114;
 const EISCONN_ERR: i64 = -106;
 const ENOTCONN_ERR: i64 = -107;
 const EACCES_ERR: i64 = -13;
@@ -1236,13 +1238,19 @@ fn smoke_abi_socket_errno_backlog_limits_loopback_connects() -> TestResult {
             if connect(clients[0], addr) != Some(0) || connect(clients[1], addr) != Some(0) {
                 return Err("a connection within the backlog was refused");
             }
-            if connect(clients[2], addr) != Some(ETIMEDOUT_ERR) {
-                return Err("a full accept queue took a connection");
+            if connect(clients[2], addr) != Some(EINPROGRESS_ERR) {
+                return Err("a full accept queue did not keep a connection waiting");
             }
             match sys(Syscall::SocketAccept4, a3(service, 0, 0, SOCK_NONBLOCK)) {
                 Some(fd) if fd >= 0 => close(fd as u64),
                 _ => return Err("accept failed"),
             }
+            // It goes on with the next SYN; another one has room at once.
+            if connect(clients[2], addr) != Some(EALREADY_ERR) {
+                return Err("a connect that waits is not in progress any more");
+            }
+            close(clients[2]);
+            clients[2] = open(family, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
             if connect(clients[2], addr) != Some(0) {
                 return Err("a connect after an accept found no room");
             }
@@ -2535,7 +2543,14 @@ fn smoke_abi_socket_errno_tcp_extended_options() -> TestResult {
             (TCP_LINGER2, 999, 120),
             (TCP_LINGER2, -1, u32::MAX),
             (TCP_DEFER_ACCEPT, 2, 3),
+            (TCP_DEFER_ACCEPT, 60, 63),
+            (TCP_DEFER_ACCEPT, -1, 0),
             (TCP_WINDOW_CLAMP, 1, 1152),
+            (TCP_QUICKACK, 0, 0),
+            (TCP_QUICKACK, 2, 1),
+            // `mss_cache`, unless there is something of the user's.
+            (TCP_MAXSEG, 1000, 1000),
+            (TCP_MAXSEG, 0, 536),
             (TCP_THIN_LINEAR_TIMEOUTS, 1, 1),
             // Current Linux accepts this legacy knob as a no-op.
             (TCP_THIN_DUPACK, 1, 0),
@@ -2547,6 +2562,12 @@ fn smoke_abi_socket_errno_tcp_extended_options() -> TestResult {
             (TCP_RTO_MIN_US, 50_000, 50_000),
         ];
         let mut out = [0u8; 4];
+        // `!inet_csk_in_pingpong_mode(sk)`.
+        if getsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &mut out).0 != Some(0)
+            || u32::from_ne_bytes(out) != 1
+        {
+            return Err("a new socket is not out of ping-pong mode");
+        }
         for &(name, value, want) in accepted {
             if set_int(fd, IPPROTO_TCP, name, value) != Some(0)
                 || getsockopt(fd, IPPROTO_TCP, name, &mut out).0 != Some(0)
