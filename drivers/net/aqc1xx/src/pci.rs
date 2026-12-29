@@ -1023,15 +1023,11 @@ fn request_irq_legacy(nic: &AqNic, p: &AqPciDev, idx: u32) -> AqResult {
             .get(idx as usize)
             .map(|v| v.aq_ring_param.vec_idx)
             .ok_or(NicError::Invalid)?;
-        let a0 = core::ptr::addr_eq(
-            g.aq_hw_ops as *const dyn crate::hw::HwOps,
-            &HW_ATL_OPS_A0 as *const crate::hw_atl::a0::HwAtlA0,
-        );
         Arc::new(LegacyIsr {
             mmio: g.hw.mmio_handle(),
             alive_addr: g.hw.caps().hw_alive_check_addr,
             vec_mask: 1u32.checked_shl(vec_idx).unwrap_or(0),
-            a0,
+            a0: g.aq_hw_ops.is_a0(),
             pending: core::sync::atomic::AtomicBool::new(false),
         })
     };
