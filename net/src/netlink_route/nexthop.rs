@@ -3,22 +3,23 @@
 // Linux kernel credits: see LICENSES.md (`net/ipv4/nexthop.c`,
 // `include/uapi/linux/nexthop.h`).
 
-//! RTM_NEWNEXTHOP, RTM_DELNEXTHOP and RTM_GETNEXTHOP: next hop objects
-//! ([`crate::nexthop`]) as requests describe them and messages show them.
+//! RTM_NEWNEXTHOP, RTM_DELNEXTHOP, RTM_GETNEXTHOP and RTM_GETNEXTHOPBUCKET: next hop
+//! objects ([`crate::nexthop`]) as requests describe them and messages show them.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_lib::errno;
-use narf_lib::tcb_arena::TcbString;
+use narf_lib::tcb_arena::{TcbArc, TcbString};
 
 use super::rule::Attrs;
 use super::{
     dump, frame_message, next_hop, push_rtattr, MutationAuthority, NlMsgHdr, AF_INET, AF_INET6,
     EINVAL, ENOENT, EOPNOTSUPP, EPERM, NLMSG_HDRLEN, NLM_F_CREATE, NLM_F_REPLACE, RTM_DELNEXTHOP,
-    RTM_NEWNEXTHOP,
+    RTM_NEWNEXTHOP, RTM_NEWNEXTHOPBUCKET,
 };
 use crate::ipv4::Ipv4Addr;
+use crate::nexthop::resilient::{self, Bucket, Table};
 use crate::nexthop::{self, Config, Gateway, Group, Info, Refusal, Shape, Shown, What};
 use crate::route::{Scope, TABLE_MAIN};
 
@@ -37,10 +38,24 @@ pub(super) const NHA_GROUPS: u16 = 9;
 pub(super) const NHA_MASTER: u16 = 10;
 const NHA_FDB: u16 = 11;
 const NHA_RES_GROUP: u16 = 12;
+const NHA_RES_BUCKET: u16 = 13;
 pub(super) const NHA_OP_FLAGS: u16 = 14;
 const NHA_GROUP_STATS: u16 = 15;
 const NHA_HW_STATS_ENABLE: u16 = 16;
 const NHA_HW_STATS_USED: u16 = 17;
+
+/// `NHA_RES_GROUP_*`. The times are in hundredths of a second, as all that follow.
+const RES_GROUP_BUCKETS: u16 = 1;
+const RES_GROUP_IDLE_TIMER: u16 = 2;
+const RES_GROUP_UNBALANCED_TIMER: u16 = 3;
+const RES_GROUP_UNBALANCED_TIME: u16 = 4;
+/// `NHA_RES_BUCKET_*`.
+const RES_BUCKET_INDEX: u16 = 1;
+const RES_BUCKET_IDLE_TIME: u16 = 2;
+const RES_BUCKET_NH_ID: u16 = 3;
+
+/// The nanoseconds of a `clock_t` (USER_HZ is 100).
+const CLOCK_NS: u64 = 10_000_000;
 
 /// `NHA_OP_FLAG_*`: what else a request wants to see of a group.
 const DUMP_STATS: u32 = 1 << 0;
@@ -51,7 +66,7 @@ const WIDE_WEIGHTS: u32 = 1 << 31;
 
 /// NEXTHOP_GRP_TYPE_MPATH: the hash of a flow falls to a member by the weights.
 const TYPE_MPATH: u16 = 0;
-/// NEXTHOP_GRP_TYPE_RES.
+/// NEXTHOP_GRP_TYPE_RES: to a bucket, which stays with its member.
 const TYPE_RESILIENT: u16 = 1;
 
 const NLA_F_NESTED: u16 = 1 << 15;
@@ -96,6 +111,56 @@ const DEL_POLICY: dump::Policy = dump::Policy {
     entry: |_| dump::Pol::U32,
 };
 
+/// `rtm_nh_res_policy_new`.
+const NEW_RES_POLICY: dump::Policy = dump::Policy {
+    maxtype: RES_GROUP_UNBALANCED_TIMER,
+    strict_start: 0,
+    entry: |ty| match ty {
+        RES_GROUP_BUCKETS => dump::Pol::U16,
+        RES_GROUP_IDLE_TIMER | RES_GROUP_UNBALANCED_TIMER => dump::Pol::U32,
+        _ => dump::Pol::Unspec(0),
+    },
+};
+
+/// `rtm_nh_policy_get_bucket`.
+const GET_BUCKET_POLICY: dump::Policy = dump::Policy {
+    maxtype: NHA_RES_BUCKET,
+    strict_start: 0,
+    entry: |ty| match ty {
+        NHA_ID => dump::Pol::U32,
+        NHA_RES_BUCKET => dump::Pol::Nested,
+        _ => dump::Pol::Unspec(0),
+    },
+};
+
+/// `rtm_nh_res_bucket_policy_get`.
+const GET_RES_BUCKET_POLICY: dump::Policy = dump::Policy {
+    maxtype: RES_BUCKET_INDEX,
+    strict_start: 0,
+    entry: |_| dump::Pol::U16,
+};
+
+/// `rtm_nh_policy_dump_bucket`.
+const DUMP_BUCKET_POLICY: dump::Policy = dump::Policy {
+    maxtype: NHA_RES_BUCKET,
+    strict_start: 0,
+    entry: |ty| match ty {
+        NHA_ID | NHA_OIF | NHA_MASTER => dump::Pol::U32,
+        NHA_RES_BUCKET => dump::Pol::Nested,
+        _ => dump::Pol::Unspec(0),
+    },
+};
+
+/// `rtm_nh_res_bucket_policy_dump`.
+const DUMP_RES_BUCKET_POLICY: dump::Policy = dump::Policy {
+    maxtype: RES_BUCKET_NH_ID,
+    strict_start: 0,
+    entry: |ty| match ty {
+        RES_BUCKET_NH_ID => dump::Pol::U32,
+        _ => dump::Pol::Unspec(0),
+    },
+};
+
 /// Refuse a request with `text` as its extended ACK (`NL_SET_ERR_MSG`).
 fn refuse<T>(msg: &mut Option<&'static str>, text: &'static str) -> Result<T, i32> {
     *msg = Some(text);
@@ -119,6 +184,23 @@ fn parse<'a>(
     let tb = dump::nlmsg_parse(request, HDR_LEN, policy, strict, &mut extack);
     let tb = tb.inspect_err(|_| *msg = extack.msg)?;
     Ok(Attrs { request, tb })
+}
+
+/// `nla_parse_nested`: what is in the attribute `kind` of `outer`, if that is there.
+fn parse_nested<'a>(
+    outer: &Attrs<'a>,
+    kind: u16,
+    policy: &dump::Policy,
+    msg: &mut Option<&'static str>,
+) -> Result<Option<Attrs<'a>>, i32> {
+    let Some(attr) = outer.tb.get(usize::from(kind)).copied().flatten() else {
+        return Ok(None);
+    };
+    let mut extack = dump::ExtAck::default();
+    let tb = dump::nla_parse_nested(outer.request, attr, policy, &mut extack);
+    let tb = tb.inspect_err(|_| *msg = extack.msg)?;
+    let request = outer.request;
+    Ok(Some(Attrs { request, tb }))
 }
 
 /// Apply an RTM_NEWNEXTHOP or RTM_DELNEXTHOP. The listeners are told what changed;
@@ -248,11 +330,11 @@ fn config(
 /// `nh_check_attr_group`: the members in the value of NHA_GROUP
 /// (`struct nexthop_grp`).
 fn group(attrs: &Attrs<'_>, raw: &[u8], msg: &mut Option<&'static str>) -> Result<What, i32> {
-    match attrs.u16(NHA_GROUP_TYPE).unwrap_or(TYPE_MPATH) {
-        TYPE_MPATH => {}
-        TYPE_RESILIENT => return Err(EOPNOTSUPP),
+    let is_resilient = match attrs.u16(NHA_GROUP_TYPE).unwrap_or(TYPE_MPATH) {
+        TYPE_MPATH => false,
+        TYPE_RESILIENT => true,
         _ => return refuse(msg, "Invalid group type"),
-    }
+    };
     let (entries, rest) = raw.as_chunks::<8>();
     if entries.is_empty() || !rest.is_empty() {
         return refuse(msg, "Invalid length for nexthop group attribute");
@@ -280,15 +362,39 @@ fn group(attrs: &Attrs<'_>, raw: &[u8], msg: &mut Option<&'static str>) -> Resul
         NHA_GATEWAY,
         NHA_ENCAP_TYPE,
         NHA_ENCAP,
-        NHA_RES_GROUP,
     ];
-    if others.iter().any(|kind| attrs.raw(*kind).is_some()) {
+    let has = |kind: u16| attrs.raw(kind).is_some();
+    if others.into_iter().any(has) || (!is_resilient && has(NHA_RES_GROUP)) {
         return refuse(msg, "No other attributes can be set in nexthop groups");
     }
+    let resilient = if is_resilient {
+        Some(buckets(attrs, msg)?)
+    } else {
+        None
+    };
     Ok(What::Group {
         members,
         fdb: attrs.raw(NHA_FDB).is_some(),
         hw_stats: attrs.u32(NHA_HW_STATS_ENABLE).unwrap_or(0) != 0,
+        resilient,
+    })
+}
+
+/// `rtm_to_nh_config_grp_res`: what a request says of the buckets of a group.
+fn buckets(attrs: &Attrs<'_>, msg: &mut Option<&'static str>) -> Result<resilient::Config, i32> {
+    let Some(attrs) = parse_nested(attrs, NHA_RES_GROUP, &NEW_RES_POLICY, msg)? else {
+        return Ok(resilient::Config::default());
+    };
+    let buckets = attrs.u16(RES_GROUP_BUCKETS);
+    if buckets == Some(0) {
+        return refuse(msg, "Number of buckets needs to be non-0");
+    }
+    // `clock_t_to_jiffies`.
+    let timer = |kind: u16| attrs.u32(kind).map(|ticks| u64::from(ticks) * CLOCK_NS);
+    Ok(resilient::Config {
+        buckets,
+        idle_ns: timer(RES_GROUP_IDLE_TIMER),
+        unbalanced_ns: timer(RES_GROUP_UNBALANCED_TIMER),
     })
 }
 
@@ -387,6 +493,15 @@ fn with_device(
         return Ok(config);
     };
     info.net_ns_id = net_ns_id;
+    let dev = if info.fdb || info.blackhole {
+        None
+    } else {
+        Some(device(net_ns_id, attrs, msg)?)
+    };
+    if config.id == 0 {
+        let id = nexthop::take_id(net_ns_id);
+        config.id = id.map_err(|refusal| explained(refusal, msg))?;
+    }
     if info.fdb {
         return Ok(config);
     }
@@ -408,21 +523,9 @@ fn with_device(
         }
         return Ok(config);
     }
-    let ifindex = attrs.u32(NHA_OIF).filter(|ifindex| *ifindex != 0);
-    let name = ifindex.and_then(|ifindex| super::iface_name_for_index_in(net_ns_id, ifindex));
-    let dev = name.and_then(|name| crate::iface::lookup_in(net_ns_id, &name));
-    let (Some(dev), Some(ifindex)) = (dev, ifindex) else {
-        return refuse(msg, "Invalid device index");
+    let Some(dev) = dev else {
+        return Ok(config);
     };
-    let refused = match (dev.link_up, dev.no_carrier()) {
-        (false, _) => Some("Nexthop device is not up"),
-        (true, true) => Some("Carrier for nexthop device is down"),
-        (true, false) => None,
-    };
-    if refused.is_some() {
-        *msg = refused;
-        return Err(errno::ENETDOWN as i32);
-    }
     let (oif, onlink) = (Some(dev.name.as_str()), info.onlink);
     let iface: String = match info.gateway {
         Some(Gateway::V6(ip)) => {
@@ -441,8 +544,43 @@ fn with_device(
         }
     };
     info.iface = iface.into();
-    info.ifindex = ifindex;
+    info.ifindex = dev.ifindex;
     Ok(config)
+}
+
+/// `rtm_to_nh_config_rtnl`: the device that a request names, which is up and has
+/// carrier.
+fn device(
+    net_ns_id: u64,
+    attrs: &Attrs<'_>,
+    msg: &mut Option<&'static str>,
+) -> Result<Device, i32> {
+    let ifindex = attrs.u32(NHA_OIF).filter(|ifindex| *ifindex != 0);
+    let name = ifindex.and_then(|ifindex| super::iface_name_for_index_in(net_ns_id, ifindex));
+    let dev = name.and_then(|name| crate::iface::lookup_in(net_ns_id, &name));
+    let (Some(dev), Some(ifindex)) = (dev, ifindex) else {
+        return refuse(msg, "Invalid device index");
+    };
+    let refused = match (dev.link_up, dev.no_carrier()) {
+        (false, _) => Some("Nexthop device is not up"),
+        (true, true) => Some("Carrier for nexthop device is down"),
+        (true, false) => None,
+    };
+    if refused.is_some() {
+        *msg = refused;
+        return Err(errno::ENETDOWN as i32);
+    }
+    Ok(Device {
+        name: dev.name,
+        ifindex,
+    })
+}
+
+/// A device that packets can leave by.
+#[derive(Debug)]
+struct Device {
+    name: String,
+    ifindex: u32,
 }
 
 /// `nh_valid_get_del_req`: the number that a request names.
@@ -473,6 +611,44 @@ pub(super) fn get(
     Ok(build(&shown, RTM_NEWNEXTHOP, 0, hdr.seq, op_flags))
 }
 
+/// `nexthop_find_group_resilient`: the group `id`, and its buckets.
+fn find_resilient(net_ns_id: u64, id: u32, msg: &mut Option<&'static str>) -> Result<Buckets, i32> {
+    let shown = nexthop::find(net_ns_id, id).ok_or(ENOENT)?;
+    let Shape::Group(group) = &shown.shape else {
+        return refuse(msg, "Not a nexthop group");
+    };
+    let group = group.clone();
+    let Some(table) = group.table.clone() else {
+        return refuse(msg, "Nexthop group not of type resilient");
+    };
+    Ok((shown, group, table))
+}
+
+/// `rtm_get_nexthop_bucket`.
+#[inline(never)]
+pub(super) fn get_bucket(
+    net_ns_id: u64,
+    request: &[u8],
+    hdr: &NlMsgHdr,
+    msg: &mut Option<&'static str>,
+) -> Result<Vec<u8>, i32> {
+    let attrs = parse(request, &GET_BUCKET_POLICY, msg)?;
+    let id = named(&attrs, msg)?;
+    let which = parse_nested(&attrs, NHA_RES_BUCKET, &GET_RES_BUCKET_POLICY, msg)?;
+    let Some(which) = which else {
+        return refuse(msg, "Bucket information is missing");
+    };
+    let Some(at) = which.u16(RES_BUCKET_INDEX) else {
+        return refuse(msg, "Bucket index is missing");
+    };
+    let (shown, _, table) = find_resilient(net_ns_id, id, msg)?;
+    if at >= table.count() {
+        *msg = Some("Bucket index out of bounds");
+        return Err(ENOENT);
+    }
+    Ok(build_bucket(&shown, at, table.bucket(at), 0, hdr.seq))
+}
+
 /// What a dump is of (`struct nh_dump_filter`); 0 is any.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Filter {
@@ -489,10 +665,113 @@ impl Filter {
             Shape::Single(info) => info,
             Shape::Group(_) => return self.family == 0 && self.dev == 0 && self.master == 0,
         };
-        !self.groups
-            && (self.family == 0 || self.family == info.family)
+        !self.groups && self.passes_info(info)
+    }
+
+    fn passes_info(&self, info: &Info) -> bool {
+        (self.family == 0 || self.family == info.family)
             && (self.dev == 0 || self.dev == info.ifindex)
             && (self.master == 0 || super::master_ifindex(&info.iface) == Some(self.master))
+    }
+}
+
+/// What a dump of buckets is of.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BucketFilter {
+    /// The one group, 0 for all.
+    group: u32,
+    /// The member that they lead to, 0 for any.
+    member: u32,
+    /// Of that member.
+    filter: Filter,
+}
+
+impl BucketFilter {
+    /// `nh_valid_dump_bucket_req`.
+    pub(super) fn of(request: &[u8], msg: &mut Option<&'static str>) -> Result<Self, i32> {
+        // An attribute that is wrong has no text.
+        let attrs = parse(request, &DUMP_BUCKET_POLICY, &mut None)?;
+        // `nh_valid_dump_nhid`.
+        let id_of = |id: Option<u32>, msg: &mut Option<&'static str>| match id {
+            Some(0) => refuse(msg, "Invalid nexthop id"),
+            id => Ok(id.unwrap_or(0)),
+        };
+        let group = id_of(attrs.u32(NHA_ID), msg)?;
+        let nested = parse_nested(&attrs, NHA_RES_BUCKET, &DUMP_RES_BUCKET_POLICY, msg)?;
+        let member = nested.and_then(|nested| nested.u32(RES_BUCKET_NH_ID));
+        let filter = Filter {
+            groups: false,
+            family: request[NLMSG_HDRLEN],
+            dev: attrs.u32(NHA_OIF).unwrap_or(0),
+            master: attrs.u32(NHA_MASTER).unwrap_or(0),
+        };
+        let member = id_of(member, msg)?;
+        filter.check(request, msg)?;
+        Ok(Self {
+            group,
+            member,
+            filter,
+        })
+    }
+}
+
+impl Filter {
+    /// `__nh_valid_dump_req`.
+    pub(super) fn check(&self, request: &[u8], msg: &mut Option<&'static str>) -> Result<(), i32> {
+        if self.dev > i32::MAX as u32 {
+            return refuse(msg, "Invalid device index");
+        }
+        if self.master > i32::MAX as u32 {
+            return refuse(msg, "Invalid master device index");
+        }
+        let nhm = &request[NLMSG_HDRLEN..NLMSG_HDRLEN + HDR_LEN];
+        if nhm[1..].iter().any(|byte| *byte != 0) {
+            return refuse(msg, "Invalid values in header for nexthop dump request");
+        }
+        Ok(())
+    }
+}
+
+/// A group and its buckets.
+type Buckets = (Shown, TcbArc<Group>, TcbArc<Table>);
+
+impl BucketFilter {
+    /// The first group of the dump with a number from `from` on.
+    pub(super) fn group_from(
+        &self,
+        net_ns_id: u64,
+        from: usize,
+        msg: &mut Option<&'static str>,
+    ) -> Result<Option<Buckets>, i32> {
+        if self.group != 0 {
+            if from > self.group as usize {
+                return Ok(None);
+            }
+            return find_resilient(net_ns_id, self.group, msg).map(Some);
+        }
+        let mut from = from;
+        while let Some(id) = nexthop::next_resilient(net_ns_id, from) {
+            // It may be gone since.
+            if let Ok(found) = find_resilient(net_ns_id, id, &mut None) {
+                return Ok(Some(found));
+            }
+            from = id as usize + 1;
+        }
+        Ok(None)
+    }
+
+    /// The message about the bucket `at`, if the dump is of it.
+    pub(super) fn message(
+        &self,
+        (shown, group, table): &Buckets,
+        at: u16,
+        seq: u32,
+    ) -> Option<Vec<u8>> {
+        let bucket = table.bucket(at);
+        let member = group.member_of(bucket)?;
+        let passes =
+            self.filter.passes_info(&member.info) && (self.member == 0 || self.member == member.id);
+        passes.then(|| build_bucket(shown, at, bucket, super::NLM_F_MULTI, seq))
     }
 }
 
@@ -538,7 +817,11 @@ fn push_group(body: &mut Vec<u8>, group: &Group, op_flags: u32) {
     if group.fdb {
         push_rtattr(body, NHA_FDB, &[]);
     }
-    push_rtattr(body, NHA_GROUP_TYPE, &TYPE_MPATH.to_ne_bytes());
+    let group_type = match group.table {
+        Some(_) => TYPE_RESILIENT,
+        None => TYPE_MPATH,
+    };
+    push_rtattr(body, NHA_GROUP_TYPE, &group_type.to_ne_bytes());
     let mut entries = Vec::with_capacity(8 * group.members.len());
     for member in group.members.iter() {
         entries.extend_from_slice(&member.id.to_ne_bytes());
@@ -546,10 +829,58 @@ fn push_group(body: &mut Vec<u8>, group: &Group, op_flags: u32) {
         entries.extend_from_slice(&[0; 2]);
     }
     push_rtattr(body, NHA_GROUP, &entries);
+    if let Some(table) = &group.table {
+        push_table(body, table);
+    }
     if op_flags & DUMP_STATS != 0 {
         push_stats(body, group, op_flags & DUMP_HW_STATS != 0);
     }
     push_rtattr(body, NHA_OP_FLAGS, &WIDE_WEIGHTS.to_ne_bytes());
+}
+
+/// `nla_put_nh_group_res`.
+fn push_table(body: &mut Vec<u8>, table: &Table) {
+    let ticks = |ns: u64| ((ns / CLOCK_NS) as u32).to_ne_bytes();
+    let (idle, unbalanced) = table.timers();
+    let since = table.unbalanced_for() / CLOCK_NS;
+    let mut nest = Vec::new();
+    push_rtattr(&mut nest, RES_GROUP_BUCKETS, &table.count().to_ne_bytes());
+    push_rtattr(&mut nest, RES_GROUP_IDLE_TIMER, &ticks(idle));
+    push_rtattr(&mut nest, RES_GROUP_UNBALANCED_TIMER, &ticks(unbalanced));
+    push_rtattr(&mut nest, RES_GROUP_UNBALANCED_TIME, &since.to_ne_bytes());
+    push_rtattr(body, NHA_RES_GROUP | NLA_F_NESTED, &nest);
+}
+
+/// `nh_fill_res_bucket`: the bucket `at` of the group `shown`.
+fn build_bucket(shown: &Shown, at: u16, bucket: &Bucket, flags: u16, seq: u32) -> Vec<u8> {
+    let mut body = alloc::vec![0, 0, shown.protocol, 0, 0, 0, 0, 0];
+    push_rtattr(&mut body, NHA_ID, &shown.id.to_ne_bytes());
+    let idle = bucket.idle_ns() / CLOCK_NS;
+    let mut nest = Vec::new();
+    push_rtattr(&mut nest, RES_BUCKET_INDEX, &at.to_ne_bytes());
+    push_rtattr(
+        &mut nest,
+        RES_BUCKET_NH_ID,
+        &bucket.member_id().to_ne_bytes(),
+    );
+    push_rtattr(&mut nest, RES_BUCKET_IDLE_TIME, &idle.to_ne_bytes());
+    push_rtattr(&mut body, NHA_RES_BUCKET | NLA_F_NESTED, &nest);
+    frame_message(RTM_NEWNEXTHOPBUCKET, flags, seq, 0, &body)
+}
+
+/// `nexthop_bucket_notify`: the buckets `moved` of the group `shown` lead to another
+/// member now.
+pub(crate) fn tell_buckets(net_ns_id: u64, shown: &Shown, moved: &[u16]) {
+    let Shape::Group(group) = &shown.shape else {
+        return;
+    };
+    let Some(table) = &group.table else {
+        return;
+    };
+    for at in moved {
+        let message = build_bucket(shown, *at, table.bucket(*at), NLM_F_REPLACE, 0);
+        super::multicast(net_ns_id, NEXTHOP_GROUP, &message);
+    }
 }
 
 /// `nla_put_nh_group_stats`: how many packets each member was chosen for. No device

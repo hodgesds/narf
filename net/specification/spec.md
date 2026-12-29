@@ -1603,8 +1603,20 @@ asked (NHA_OP_FLAGS). RTNLGRP_NEXTHOP hears of what is made, changed and deleted
 so does a sender with NLM_F_ECHO. All but the reading needs CAP_NET_ADMIN over the
 namespace. An object counts towards the 65536 addresses, routes and rules that a
 namespace other than the initial one has at most, and so does each member of a group.
-LINUX-GAP: groups that keep a flow where it is (NHA_GROUP_TYPE 1, NHA_RES_GROUP,
-RTM_NEWNEXTHOPBUCKET) and tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
+LINUX-GAP: tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
+
+**Groups that keep a flow where it is** (`nexthop::resilient`, NHA_GROUP_TYPE 1). The
+hash of a flow names one of the 1 to 65535 buckets of the group (NHA_RES_GROUP, only
+given when the group is made), and the bucket leads to a member. Each member is to have
+as many buckets as its weight says. When members or weights change, those without a
+member move at once, and so do idle ones of a member with too many: the ones no packet
+took for the idle timer (120 s) or since they moved last. A bucket in use moves only once
+the group was unbalanced for longer than the unbalanced timer, if that is not 0. Later
+moves are made by one delayed work, at the first time that a bucket may move but not
+within half a second, and RTNLGRP_NEXTHOP hears of each (RTM_NEWNEXTHOPBUCKET).
+RTM_GETNEXTHOPBUCKET shows one bucket, or dumps them by group, member, device or master.
+A packet reads its bucket without a lock. The buckets change with the lock of the
+namespace's objects held, one group at a time.
 
 **Routes through an object.** RTA_NH_ID gives a route of either family the next hops
 of an object, in place of a device, a gateway or RTA_MULTIPATH; with one of these, or

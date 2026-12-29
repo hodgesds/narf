@@ -50,10 +50,10 @@ fn new(net_ns_id: u64, body: &[u8]) -> i32 {
 }
 
 /// What the listeners in the namespaces of these tests are told while `f` runs.
-fn told(f: impl FnOnce()) -> Vec<Vec<u8>> {
+pub(super) fn told(f: impl FnOnce()) -> Vec<Vec<u8>> {
     static HEARD: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
     fn hear(net_ns_id: u64, _group_mask: u32, message: &[u8]) {
-        if (0x6e73_7294..=0x6e73_7296).contains(&net_ns_id) {
+        if (0x6e73_7290..=0x6e73_729f).contains(&net_ns_id) {
             HEARD.lock().push(message.to_vec());
         }
     }

@@ -40,8 +40,8 @@ use super::{
     Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
     EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
     NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
-    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
-    RTM_GETTCLASS, RTM_GETTFILTER, RTM_NEWNEXTHOP, RTN_UNICAST,
+    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNEXTHOPBUCKET, RTM_GETNSID, RTM_GETQDISC,
+    RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTM_NEWNEXTHOP, RTN_UNICAST,
 };
 
 use super::netconf::{self, RTM_GETNETCONF};
@@ -377,6 +377,17 @@ pub fn nlmsg_parse(
     )
 }
 
+/// `nla_parse_nested` of the attribute `attr`, whose flag the policy of the outer ones
+/// has checked.
+pub(super) fn nla_parse_nested(
+    req: &[u8],
+    (head, len): (usize, usize),
+    policy: &Policy,
+    extack: &mut ExtAck,
+) -> Result<Tb, i32> {
+    nla_parse(req, head, len as isize, policy, NL_VALIDATE_STRICT, extack)
+}
+
 /// `nlmsg_payload(nlh, len) != NULL`.
 fn has_payload(req: &[u8], len: usize) -> bool {
     req.len() >= NLMSG_HDRLEN + len
@@ -587,6 +598,8 @@ enum Table {
     Mdb,
     /// `rtm_dump_nexthop`.
     Nexthop,
+    /// `rtm_dump_nexthop_bucket`.
+    NexthopBucket,
     /// `rtnl_net_dumpid`.
     Nsid,
     /// `rtnl_stats_dump`.
@@ -624,6 +637,7 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETADDRLABEL, AF_INET6) => &[Table::AddrLabel],
         (RTM_GETMDB, AF_BRIDGE) => &[Table::Mdb],
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => &[Table::Nexthop],
+        (RTM_GETNEXTHOPBUCKET, 0) => &[Table::NexthopBucket],
         (RTM_GETNSID, 0) => &[Table::Nsid],
         (RTM_GETSTATS, 0) => &[Table::Stats],
         (RTM_GETNETCONF, 0 | AF_INET6) => &[Table::Netconf6],
@@ -653,6 +667,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETADDRLABEL
             | RTM_GETMDB
             | RTM_GETNEXTHOP
+            | RTM_GETNEXTHOPBUCKET
             | RTM_GETNSID
             | RTM_GETSTATS
             | RTM_GETNETCONF
@@ -847,7 +862,8 @@ impl Walk for Listing {
             | Table::Neigh
             | Table::Rule
             | Table::Stats
-            | Table::Nexthop] => false,
+            | Table::Nexthop
+            | Table::NexthopBucket] => false,
             // With `PF_UNSPEC` it is `rtnl_dump_all`.
             [Table::Netconf6] => self.family != AF_INET6,
             _ => true,
@@ -890,6 +906,7 @@ impl Table {
             Self::AddrLabel => dump_addrlabel(d),
             Self::Mdb => dump_mdb(d),
             Self::Nexthop => dump_nexthop(d),
+            Self::NexthopBucket => dump_nexthop_bucket(d),
             Self::Nsid => dump_nsid(d),
             Self::Stats => dump_stats(d),
             Self::Netconf6 => dump_netconf6(d),
@@ -2214,7 +2231,7 @@ fn dump_action(d: &mut Dump<'_>) -> Result<(), i32> {
     Ok(())
 }
 
-// ── RTM_GETADDRLABEL / RTM_GETMDB / RTM_GETNEXTHOP ──────────────────────
+// ── RTM_GETADDRLABEL / RTM_GETMDB / RTM_GETNEXTHOP{,BUCKET} ─────────────
 
 const IFADDRLBLMSG_LEN: usize = 12;
 const BR_PORT_MSG_LEN: usize = 8;
@@ -2473,25 +2490,12 @@ fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
         master: word(NHA_MASTER),
     };
     let op_flags = word(NHA_OP_FLAGS);
-    // `__nh_valid_dump_req`.
-    if filter.dev > i32::MAX as u32 {
-        d.cb.extack.set("Invalid device index");
-        return Err(EINVAL);
+    let mut msg = None;
+    let checked = filter.check(d.req, &mut msg);
+    if let Some(text) = msg {
+        d.cb.extack.set(text);
     }
-    if filter.master > i32::MAX as u32 {
-        d.cb.extack.set("Invalid master device index");
-        return Err(EINVAL);
-    }
-    // nh_scope, nh_protocol, resvd, nh_flags.
-    if byte(d.req, NLMSG_HDRLEN + 1) != 0
-        || byte(d.req, NLMSG_HDRLEN + 2) != 0
-        || byte(d.req, NLMSG_HDRLEN + 3) != 0
-        || read_u32(d.req, NLMSG_HDRLEN + 4) != 0
-    {
-        d.cb.extack
-            .set("Invalid values in header for nexthop dump request");
-        return Err(EINVAL);
-    }
+    checked?;
     // `rtm_dump_walk_nexthops`: the place is the number to go on with.
     loop {
         let (objects, generation) = crate::nexthop::list_from(d.net_ns_id, d.place.index);
@@ -2506,6 +2510,38 @@ fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
             }
             d.place.index = shown.id as usize + 1;
         }
+        d.reader.cond_resched();
+    }
+}
+
+/// `rtm_dump_nexthop_bucket` (net/ipv4/nexthop.c), which is as strict. The place is
+/// the number of the group, and in the lower 16 bits that of the bucket.
+fn dump_nexthop_bucket(d: &mut Dump<'_>) -> Result<(), i32> {
+    let mut msg = None;
+    let result = dump_buckets(d, &mut msg);
+    if let (Err(_), Some(text)) = (&result, msg) {
+        d.cb.extack.set(text);
+    }
+    result
+}
+
+fn dump_buckets(d: &mut Dump<'_>, msg: &mut Option<&'static str>) -> Result<(), i32> {
+    let which = super::nexthop::BucketFilter::of(d.req, msg)?;
+    loop {
+        let id = d.place.index >> 16;
+        d.cb.seq = crate::nexthop::generation(d.net_ns_id);
+        let Some(group) = which.group_from(d.net_ns_id, id, msg)? else {
+            return Ok(());
+        };
+        let own = group.0.id as usize;
+        let begun = if own == id { d.place.index as u16 } else { 0 };
+        for at in begun..group.2.count() {
+            d.place.index = (own << 16) | usize::from(at);
+            if let Some(message) = which.message(&group, at, d.seq) {
+                d.push_checked(message, 0)?;
+            }
+        }
+        d.place.index = (own + 1) << 16;
         d.reader.cond_resched();
     }
 }

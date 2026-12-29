@@ -47,7 +47,7 @@ pub(crate) fn install() {
 #[cfg(any(test, feature = "kernel-test"))]
 fn smoke_nexthop_compat_mode_is_the_namespaces() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    const NET: u64 = 0x6e73_7299;
+    const NET: u64 = 0x6e73_729c;
     if show(NET) != "1\n" || show(NET + 1) != "1\n" {
         return TestResult::Fail("a namespace does not start with nexthop_compat_mode 1");
     }

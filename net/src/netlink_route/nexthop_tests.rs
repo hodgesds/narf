@@ -17,8 +17,8 @@ pub(super) const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
 pub(super) const REPLACE: u16 = NLM_F_REPLACE;
 const HDR: usize = nexthop::HDR_LEN;
 
-const NHA_ID: u16 = 1;
-const NHA_GROUP: u16 = 2;
+pub(super) const NHA_ID: u16 = 1;
+pub(super) const NHA_GROUP: u16 = 2;
 pub(super) const NHA_BLACKHOLE: u16 = 4;
 pub(super) const NHA_OIF: u16 = 5;
 pub(super) const NHA_GATEWAY: u16 = 6;
@@ -55,7 +55,7 @@ pub(super) fn via6(id: u32, oif: u32) -> Vec<u8> {
 }
 
 /// `struct nexthop_grp` for each number and weight.
-fn entries(members: &[(u32, u16)]) -> Vec<u8> {
+pub(super) fn entries(members: &[(u32, u16)]) -> Vec<u8> {
     let mut raw = Vec::new();
     for (id, weight) in members {
         raw.extend_from_slice(&id.to_ne_bytes());
@@ -209,6 +209,7 @@ fn an_object_needs_room_once() -> TestResult {
         members: ids.iter().map(|id| (*id, 1)).collect(),
         fdb: true,
         hw_stats: false,
+        resilient: None,
     };
     let made = [
         ask(1, false, end(), 1),

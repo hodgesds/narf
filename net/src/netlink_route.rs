@@ -89,6 +89,8 @@ pub const RTM_GETNSID: u16 = 90;
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
+pub const RTM_NEWNEXTHOPBUCKET: u16 = 116;
+pub const RTM_GETNEXTHOPBUCKET: u16 = 118;
 /// `RTM_MAX` (include/uapi/linux/rtnetlink.h): `rtnetlink_rcv_msg` rejects
 /// larger types with -EOPNOTSUPP.
 pub const RTM_MAX: u16 = 123;
@@ -4380,13 +4382,16 @@ pub fn build_replies_and_notifications_in(
             ));
             continue;
         }
-        if matches!(hdr.msg_type, RTM_GETNSID | RTM_GETNEXTHOP) {
+        if matches!(
+            hdr.msg_type,
+            RTM_GETNSID | RTM_GETNEXTHOP | RTM_GETNEXTHOPBUCKET
+        ) {
             let mut msg = None;
             let strict = options.strict_check;
-            let answer = if hdr.msg_type == RTM_GETNSID {
-                nsid::getid(request, net_ns_id, strict, options.nets, &mut msg)
-            } else {
-                nexthop::get(net_ns_id, request, &hdr, &mut msg)
+            let answer = match hdr.msg_type {
+                RTM_GETNSID => nsid::getid(request, net_ns_id, strict, options.nets, &mut msg),
+                RTM_GETNEXTHOP => nexthop::get(net_ns_id, request, &hdr, &mut msg),
+                _ => nexthop::get_bucket(net_ns_id, request, &hdr, &mut msg),
             };
             match answer {
                 Ok(reply) => {
@@ -4826,6 +4831,7 @@ mod multipath;
 pub mod netconf;
 mod next_hop;
 mod nexthop;
+pub(crate) use nexthop::tell_buckets;
 #[path = "netlink_route/nsid.rs"]
 pub mod nsid;
 mod rule;
@@ -4843,6 +4849,8 @@ mod tests;
 mod dump_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod multipath_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod nexthop_resilient_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod nexthop_tests;
 #[cfg(any(test, feature = "kernel-test"))]

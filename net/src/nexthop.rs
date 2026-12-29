@@ -33,6 +33,8 @@ use crate::per_net::PerNet;
 use crate::route::Scope;
 use crate::tcb_map::TcbMap;
 
+pub(crate) mod resilient;
+
 /// The address of a router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gateway {
@@ -160,6 +162,8 @@ pub(crate) struct Group {
     pub(crate) fdb: bool,
     /// NHA_HW_STATS_ENABLE. No device here has a counter of its own.
     pub(crate) hw_stats: bool,
+    /// The buckets of a group that keeps a flow where it is.
+    pub(crate) table: Option<TcbArc<resilient::Table>>,
 }
 
 impl Group {
@@ -183,21 +187,27 @@ impl Group {
             by_way,
             fdb,
             hw_stats,
+            table: None,
         }
     }
 
     /// The same group with other members.
     fn with(&self, members: TcbVec<Member>) -> Self {
-        Self::new(members, self.fdb, self.hw_stats)
+        Self {
+            table: self.table.clone(),
+            ..Self::new(members, self.fdb, self.hw_stats)
+        }
     }
 
     /// `nexthop_select_path_hthr`: the member for a flow with `hash` (31 bits). Where
     /// its neighbour does not answer it is the next one whose does, or else the first
-    /// such one.
+    /// such one. Nobody asks for the neighbours of the ends of tunnels
+    /// (`nexthop_select_path_fdb`).
     fn select(&self, hash: u32) -> &Member {
         let members = &self.members;
         let own = members.partition_point(|m| m.below <= hash);
-        if let Some(member) = members.get(own).filter(|m| m.info.answers()) {
+        let named = members.get(own);
+        if let Some(member) = named.filter(|m| self.fdb || m.info.answers()) {
             return member;
         }
         // The state of each other one would be looked for among all neighbours.
@@ -221,6 +231,7 @@ impl Group {
 pub(crate) struct Choice<'a> {
     pub(crate) info: &'a TcbArc<Info>,
     packets: Option<&'a AtomicU64>,
+    bucket: Option<&'a resilient::Bucket>,
 }
 
 /// What an object says now. A copy shares it.
@@ -238,6 +249,14 @@ impl Shape {
             Self::Group(group) => (None, &group.members),
         };
         one.into_iter().chain(members.iter().map(|m| &m.info))
+    }
+
+    /// The buckets of a group that has some.
+    fn table(&self) -> Option<TcbArc<resilient::Table>> {
+        match self {
+            Self::Single(_) => None,
+            Self::Group(group) => group.table.clone(),
+        }
     }
 
     /// How many entries of the namespace's limit it takes: itself, and each member.
@@ -289,6 +308,9 @@ impl Shape {
         if let Some(packets) = choice.packets {
             packets.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(bucket) = choice.bucket {
+            bucket.set_busy();
+        }
         Some(choice.info)
     }
 
@@ -307,6 +329,7 @@ impl Shape {
         let uncounted = |info| Choice {
             info,
             packets: None,
+            bucket: None,
         };
         if let Some(name) = named {
             let found = self.infos().find(|info| *info.iface == *name);
@@ -317,10 +340,17 @@ impl Shape {
         Some(match self {
             Self::Single(info) => uncounted(info),
             Self::Group(group) => {
-                let member = group.select(hash());
+                let (member, bucket) = match &group.table {
+                    Some(table) => {
+                        let (member, bucket) = group.select_bucket(table, hash());
+                        (member, Some(bucket))
+                    }
+                    None => (group.select(hash()), None),
+                };
                 Choice {
                     info: &member.info,
                     packets: Some(&member.packets),
+                    bucket,
                 }
             }
         })
@@ -443,6 +473,11 @@ struct Objects {
     generation: u32,
     /// The [`Shape::size`] of all together.
     size: usize,
+    /// The groups with a table whose members have not all the buckets that they should
+    /// have, or whose members have changed.
+    unbalanced: TcbMap<u32, ()>,
+    /// All groups with a table.
+    resilient: TcbMap<u32, ()>,
 }
 
 impl Default for Objects {
@@ -461,6 +496,8 @@ fn invalid(text: &'static str) -> Refusal {
     (EINVAL as i32, text)
 }
 
+const NO_ID: Refusal = (EINVAL as i32, "No unused id");
+
 /// What a new object is to say (`struct nh_config`).
 #[derive(Clone, Debug)]
 pub(crate) enum What {
@@ -471,6 +508,8 @@ pub(crate) enum What {
         members: Vec<(u32, u16)>,
         fdb: bool,
         hw_stats: bool,
+        /// For NEXTHOP_GRP_TYPE_RES.
+        resilient: Option<resilient::Config>,
     },
 }
 
@@ -516,6 +555,8 @@ impl Objects {
             last_id: 0,
             generation: 0,
             size: 0,
+            unbalanced: TcbMap::new(),
+            resilient: TcbMap::new(),
         }
     }
 
@@ -524,21 +565,22 @@ impl Objects {
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 
-    /// `nh_find_unused_id`: the first free number behind the last one that was given,
-    /// or else of all.
-    fn free_id(&self) -> Option<u32> {
-        let gap = |from: u32| {
-            let mut next = from;
-            for (id, _) in self.by_id.range(from..) {
-                if *id != next {
-                    break;
-                }
-                next = next.checked_add(1)?;
+    /// `nh_find_unused_id`: the first free number behind the last one that was given.
+    /// Behind the last number of all there is none, and the next time all are free to
+    /// be given again.
+    fn take_id(&mut self) -> Option<u32> {
+        let mut next = self.last_id.checked_add(1);
+        for (id, _) in self.by_id.range(self.last_id..) {
+            if *id == self.last_id {
+                continue;
             }
-            Some(next)
-        };
-        let behind = self.last_id.checked_add(1).and_then(gap);
-        behind.or_else(|| gap(1))
+            if Some(*id) != next {
+                break;
+            }
+            next = id.checked_add(1);
+        }
+        self.last_id = next.unwrap_or(0);
+        next
     }
 
     /// `nh_check_attr_group_rtnl` and `nexthop_create_group`.
@@ -549,6 +591,7 @@ impl Objects {
                 members,
                 fdb,
                 hw_stats,
+                ..
             } => (members, fdb, hw_stats),
         };
         let several = members.len() > 1;
@@ -560,10 +603,18 @@ impl Objects {
                 return Err(invalid("Invalid nexthop id"));
             };
             // `valid_group_nh`.
-            let Shape::Single(info) = member.nh.shape() else {
-                return Err(invalid(
-                    "Hash-threshold group can not be a nexthop within a group",
-                ));
+            let info = match member.nh.shape() {
+                Shape::Single(info) => info,
+                Shape::Group(group) if group.table.is_some() => {
+                    return Err(invalid(
+                        "Resilient group can not be a nexthop within a group",
+                    ));
+                }
+                Shape::Group(_) => {
+                    return Err(invalid(
+                        "Hash-threshold group can not be a nexthop within a group",
+                    ));
+                }
             };
             if info.blackhole && several {
                 return Err(invalid(
@@ -610,11 +661,13 @@ impl Objects {
     }
 
     /// `replace_nexthop`: the object `id` says `shape` from now on, in its groups too.
+    /// `resilient` is what a group with buckets says of them.
     fn replace(
         &mut self,
         id: u32,
         protocol: u8,
-        shape: Shape,
+        mut shape: Shape,
+        resilient: Option<&resilient::Config>,
         memory: ObjMemory,
     ) -> Result<Shown, Refusal> {
         const GONE: Refusal = (ENOENT as i32, "Nexthop id does not exist");
@@ -629,8 +682,31 @@ impl Objects {
                 "Blackhole nexthop can not be a member of a group with more than one path",
             ));
         }
-        match (&old, &shape) {
-            (Shape::Group(_), Shape::Group(_)) => {
+        match (&old, &mut shape) {
+            (Shape::Group(old_group), Shape::Group(group)) => {
+                let table = match (&old_group.table, resilient) {
+                    (None, None) => None,
+                    (Some(table), Some(config)) => {
+                        if config.buckets.is_some_and(|count| count != table.count()) {
+                            return Err(invalid(
+                                "Can not change number of buckets of a resilient nexthop group.",
+                            ));
+                        }
+                        table.set_timers(config);
+                        table.note_change();
+                        self.unbalanced.insert(id, ());
+                        Some(table.clone())
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "Can not replace a nexthop group with one of a different type.",
+                        ));
+                    }
+                };
+                // Nobody else has it yet.
+                if let Some(group) = TcbArc::get_mut(group) {
+                    group.table = table;
+                }
                 self.note_group(id, &old, false);
                 self.note_group(id, &shape, true);
             }
@@ -713,6 +789,10 @@ impl Objects {
                 self.size -= 1;
                 empty.push(id);
             } else {
+                if let Some(table) = &group.table {
+                    table.note_change();
+                    self.unbalanced.insert(id, ());
+                }
                 held.nh.set(Shape::Group(TcbArc::new(group.with(left))));
             }
             left_groups.push(Changed::of(held, gone));
@@ -724,6 +804,9 @@ impl Objects {
         if !changed.is_empty() {
             self.note_change();
         }
+        let by_id = &self.by_id;
+        self.unbalanced.retain(|id, ()| by_id.contains_key(id));
+        self.resilient.retain(|id, ()| by_id.contains_key(id));
         changed
     }
 }
@@ -747,23 +830,39 @@ pub(crate) fn insert(
         *msg = Some(text);
         errno
     };
-    let members = match &config.what {
-        What::Single(_) => 0,
-        What::Group { members, .. } => members.len(),
+    let (members, resilient) = match &config.what {
+        What::Single(_) => (0, None),
+        What::Group {
+            members, resilient, ..
+        } => (members.len(), *resilient),
+    };
+    // A group that is there has its buckets already, and a request does not change how
+    // many.
+    let known = find(net_ns_id, config.id).and_then(|shown| shown.shape.table());
+    let buckets = match &known {
+        Some(table) => Some(table.count()),
+        None => resilient.and_then(|config| config.buckets),
     };
     let memory = size_of::<(u32, Held)>()
         + size_of::<Nexthop>()
         + size_of::<Info>()
-        + members * (size_of::<Member>() + size_of::<AtomicU64>() + 2 * size_of::<u32>());
+        + members * (size_of::<Member>() + size_of::<AtomicU64>() + 2 * size_of::<u32>())
+        + buckets.map_or(0, resilient::Table::memory);
     let memory = ObjMemory::take(memory, ENOMEM as i32)?;
+    let table = match (&resilient, buckets) {
+        (Some(config), Some(buckets)) if known.is_none() => {
+            Some(resilient::Table::new(buckets, config)?)
+        }
+        _ => None,
+    };
     let objects = OBJECTS.of_mut(net_ns_id);
     let mut objects = objects.lock();
-    let shape = objects.shape_of(config.what).map_err(&mut refuse)?;
+    let mut shape = objects.shape_of(config.what).map_err(&mut refuse)?;
     let id = match config.id {
-        0 => objects.free_id(),
+        0 => objects.take_id(),
         id => Some(id),
     };
-    let id = id.ok_or(invalid("No unused id")).map_err(&mut refuse)?;
+    let id = id.ok_or(NO_ID).map_err(&mut refuse)?;
     let there = objects.by_id.contains_key(&id);
     if there && !config.replace {
         return Err(EEXIST as i32);
@@ -780,11 +879,24 @@ pub(crate) fn insert(
         return Err(ENOMEM as i32);
     }
     if there {
-        let replaced = objects.replace(id, config.protocol, shape, memory);
+        let replaced = objects.replace(id, config.protocol, shape, resilient.as_ref(), memory);
+        drop(objects);
+        resilient::settle(net_ns_id);
         return replaced.map_err(refuse);
     }
-    if config.id == 0 {
-        objects.last_id = id;
+    if resilient.is_some() {
+        if table.is_none() {
+            let text = "Number of buckets not specified for nexthop group insertion";
+            return Err(refuse(invalid(text)));
+        }
+        if let Shape::Group(group) = &mut shape {
+            // Nobody else has it yet.
+            if let Some(group) = TcbArc::get_mut(group) {
+                group.table = table;
+            }
+        }
+        objects.unbalanced.insert(id, ());
+        objects.resilient.insert(id, ());
     }
     objects.size += shape.size();
     objects.note_group(id, &shape, true);
@@ -803,7 +915,17 @@ pub(crate) fn insert(
     };
     let shown = held.shown();
     objects.by_id.insert(id, held);
+    drop(objects);
+    resilient::settle(net_ns_id);
     Ok(shown)
+}
+
+/// The number for an object whose request has none, which is given even if the object is
+/// refused then (`nexthop_add`).
+pub(crate) fn take_id(net_ns_id: u64) -> Result<u32, Refusal> {
+    let objects = OBJECTS.of_mut(net_ns_id);
+    let id = objects.lock().take_id();
+    id.ok_or(NO_ID)
 }
 
 /// The objects whose routes lead through the object `id` of namespace `net_ns_id`:
@@ -877,7 +999,9 @@ pub(crate) fn forget_routes(net_ns_id: u64, changed: &[Changed]) {
 /// changed, the object itself first; nothing when there is none. The caller goes on
 /// with [`forget_routes`].
 pub(crate) fn remove(net_ns_id: u64, id: u32) -> Vec<Changed> {
-    OBJECTS.of(net_ns_id).lock().remove(|at, _| at == id)
+    let changed = OBJECTS.of(net_ns_id).lock().remove(|at, _| at == id);
+    resilient::settle(net_ns_id);
+    changed
 }
 
 /// `nexthop_find_by_id`, for a message.
@@ -902,6 +1026,20 @@ pub(crate) fn list_from(net_ns_id: u64, from: usize) -> (Vec<Shown>, u32) {
     (shown, objects.generation)
 }
 
+/// The first group with buckets that has a number from `from` on.
+pub(crate) fn next_resilient(net_ns_id: u64, from: usize) -> Option<u32> {
+    let from = u32::try_from(from).ok()?;
+    let objects = OBJECTS.of(net_ns_id);
+    let objects = objects.lock();
+    let next = objects.resilient.range(from..).next();
+    next.map(|(id, ())| *id)
+}
+
+/// How often the objects of namespace `net_ns_id` changed.
+pub(crate) fn generation(net_ns_id: u64) -> u32 {
+    OBJECTS.of(net_ns_id).lock().generation
+}
+
 /// How many entries the objects of namespace `net_ns_id` are: each is one, and so is
 /// each member of a group.
 pub(crate) fn held_in(net_ns_id: u64) -> usize {
@@ -914,6 +1052,7 @@ pub(crate) fn held_in(net_ns_id: u64) -> usize {
 fn flush_device(net_ns_id: u64, iface: &str, all: bool) {
     let goes = |_, nh: &Nexthop| nh.is_out_of(iface) && (all || !nh.shape().is_blackhole());
     let changed = OBJECTS.of(net_ns_id).lock().remove(goes);
+    resilient::settle(net_ns_id);
     forget_routes(net_ns_id, &changed);
 }
 
