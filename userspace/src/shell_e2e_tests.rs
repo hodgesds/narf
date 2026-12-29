@@ -889,7 +889,7 @@ fn smoke_shell_fork_wait4_exit_status() -> TestResult {
             return TestResult::Fail("AddressSpace::new_for_user failed");
         }
     };
-    drop(SHELL_PARENT_AS.replace(Some(parent_as)));
+    crate::tests::set_parent_as(&SHELL_PARENT_AS, Some(parent_as));
     install_address_space_lookup(lookup_shell_parent_as);
 
     let mut t = SyscallTable::new();
@@ -906,7 +906,7 @@ fn smoke_shell_fork_wait4_exit_status() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             teardown_shell_fork_state();
-            drop(SHELL_PARENT_AS.replace(None));
+            crate::tests::set_parent_as(&SHELL_PARENT_AS, None);
             return TestResult::Fail("fork: parent did not receive a non-zero child tid");
         }
     };
@@ -936,25 +936,25 @@ fn smoke_shell_fork_wait4_exit_status() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
             teardown_shell_fork_state();
-            drop(SHELL_PARENT_AS.replace(None));
+            crate::tests::set_parent_as(&SHELL_PARENT_AS, None);
             return TestResult::Fail("wait4: did not return OK");
         }
     };
     if reaped != child_tid {
         teardown_shell_fork_state();
-        drop(SHELL_PARENT_AS.replace(None));
+        crate::tests::set_parent_as(&SHELL_PARENT_AS, None);
         return TestResult::Fail("wait4: reaped tid does not match child tid");
     }
     // wstatus == 0 because on_child_exit records status=0 unconditionally
     // (exit-code threading not yet wired — see handlers.rs TODO at line ~3632).
     if wstatus != 0 {
         teardown_shell_fork_state();
-        drop(SHELL_PARENT_AS.replace(None));
+        crate::tests::set_parent_as(&SHELL_PARENT_AS, None);
         return TestResult::Fail("wait4: wstatus should be 0 (exit-code threading deferred)");
     }
 
     teardown_shell_fork_state();
-    drop(SHELL_PARENT_AS.replace(None));
+    crate::tests::set_parent_as(&SHELL_PARENT_AS, None);
     // Preserve COW references owned by live mappings and pending child futures.
     TestResult::Pass
 }
