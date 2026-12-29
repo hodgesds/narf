@@ -628,11 +628,15 @@ pub(crate) fn ended(index: u16, id: u8) {
     refresh(index);
 }
 
-/// Every set goes off the air until [`paused`] asks for them.
+/// Every set goes off the air, and those in use until [`paused`] asks for
+/// them.
 pub(crate) fn pause(index: u16) {
-    for id in in_use(index) {
+    let goes_on = in_use(index);
+    let mut ids = instances::ids(index);
+    ids.push(GLOBAL);
+    for id in ids {
         let _ = instances::with_set(index, id, |set| {
-            set.paused |= core::mem::take(&mut set.enabled);
+            set.paused |= core::mem::take(&mut set.enabled) && goes_on.contains(&id);
         });
     }
     ended(index, DIRECTED);

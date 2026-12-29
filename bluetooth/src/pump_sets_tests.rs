@@ -121,6 +121,64 @@ fn smoke_pump_sets_are_on_the_air_at_once() -> TestResult {
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_sets_are_on_the_air_at_once);
 
+/// SET_ADVERTISING that is switched off next to a link is only recorded, and
+/// its set stays on the air (Linux `set_advertising`). It does not come back
+/// after a call, and SET_LE 0 removes it.
+fn smoke_pump_set_that_is_not_in_use() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(EXTENDED)?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        radio.set(ADD_ADVERTISING, &instance(1, 0))?;
+        radio.links(0x40, 1, PEER);
+        radio.ends_set(0x00, 1, 0x40);
+        let _ = told(&radio)?;
+        radio.set(SET_ADVERTISING, &[0])?;
+        if !told(&radio)?.0.is_empty() || identity::advertised(0).is_none() {
+            return Err("SET_ADVERTISING next to a link was more than recorded");
+        }
+        let _ = with_core(0, |core| core.pause_advertising());
+        radio.settle();
+        if adv_sets::switch(0, true).is_some() {
+            return Err("a set that a call took off the air is taken for one on it");
+        }
+        let _ = with_core(0, |core| core.resume_advertising());
+        radio.settle();
+        if told(&radio)? != ("E".into(), alloc::vec![alloc::vec![0, 0]]) {
+            return Err("a set that is not in use came back after the call");
+        }
+        radio.set(REMOVE_ADVERTISING, &[1])?;
+        let _ = told(&radio)?;
+        radio.set(SET_LE, &[0])?;
+        if told(&radio)?.0 != "EC" {
+            return Err("a set was left with LE off");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_set_that_is_not_in_use);
+
+/// An instance goes when ADD_EXT_ADV_DATA has data for it that are refused,
+/// and one that is on the air goes off it first.
+fn smoke_pump_refused_data_end_the_set() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(EXTENDED)?;
+        radio.set(ADD_ADVERTISING, &instance(1, 0))?;
+        let _ = told(&radio)?;
+        // A record that is longer than the data.
+        let refused = answer(ADD_EXT_ADV_DATA, &[1, 2, 0, 5, 0xFF]).is_empty();
+        if !refused || answer(READ_ADV_FEATURES, &[]).get(8) != Some(&0) {
+            return Err("the instance has stayed with data that are refused");
+        }
+        if told(&radio)? != ("E".into(), alloc::vec![switch(0, 1, 0)])
+            || identity::advertised(0).is_some()
+        {
+            return Err("the instance has gone, and its set is on the air");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_refused_data_end_the_set);
+
 /// A link ends the set that it came of and no other, and that goes on when the
 /// link has ended. A call takes all of them off the air until it has ended, and
 /// an instance that the controller does not go on with is removed.
