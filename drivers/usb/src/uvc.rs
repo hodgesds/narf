@@ -1420,7 +1420,11 @@ pub async fn query_uvc_controls<T: UvcTransport>(
         interface: vc_iface,
     };
     let units = control_units(vc_cs_blob);
-    crate::uvc_ctrl::query_controls(&pipe, uvc_version, ids, &units).await
+    let controls = crate::uvc_ctrl::query_controls(&pipe, uvc_version, ids, &units).await;
+    let device = crate::usbdev::find(transport.controller_id(), slot_id);
+    let path = device.as_ref().map_or("", |device| device.devpath.as_str());
+    crate::uvc_ctrl::tell_controls(path, &units, &controls);
+    controls
 }
 
 /// What is known of the camera, by its device descriptor, whether it is a

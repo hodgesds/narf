@@ -104,12 +104,13 @@ mod names;
 mod unit_controls;
 
 pub use control_map::{map_standard, Mapping};
+pub(crate) use extension_unit::UnitInfo;
 pub use extension_unit::{is_refused, parameter, ExtensionUnit, ExtensionUnits, UnitHookFuture};
 pub(crate) use meta::complete as complete_metadata;
 pub use meta::{deliver_header, MetaStream, V4L2_META_FMT_D4XX, V4L2_META_FMT_UVC_MSXU_1_5};
 pub(crate) use unit_controls::Known;
+pub use unit_controls::{standard_guid, Place, ASK_DEF, ASK_MAX, ASK_MIN, ASK_RES};
 use unit_controls::{Changes, Dirty};
-pub use unit_controls::{Place, ASK_DEF, ASK_MAX, ASK_MIN, ASK_RES};
 
 // ── Linux errno values (asm-generic/errno-base.h, errno.h) ─────────────────
 
@@ -692,6 +693,11 @@ impl ControlState {
         }
         self.menu.get(index as usize).copied()
     }
+}
+
+/// `uvc_map_get_name`: what V4L2 calls its standard control `id`.
+pub fn control_name(id: u32) -> &'static str {
+    names::control(id).unwrap_or("Unknown Control")
 }
 
 /// Future returned by a [`StreamOps`] hook. `Err` carries the positive
@@ -2159,15 +2165,16 @@ async fn try_format(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     (fourcc, width, height): (u32, u32, u32),
 ) -> Result<(PixFormat, VsProbeCommit), i64> {
-    let (chosen, wish) = {
+    let asked = (width, height);
+    let chosen = {
         let g = dev.lock();
-        let entry = g.formats.iter().find(|f| f.fourcc == fourcc);
-        let entry = entry.or_else(|| {
+        let at = g.formats.iter().position(|f| f.fourcc == fourcc);
+        let at = at.or_else(|| {
             let default = g.default_format;
-            let mut formats = g.formats.iter();
-            formats.find(|f| f.index == default)
+            g.formats.iter().position(|f| f.index == default)
         });
-        let entry = entry.or(g.formats.first()).ok_or(EINVAL)?;
+        let at = at.unwrap_or(0);
+        let entry = g.formats.get(at).ok_or(EINVAL)?;
         // The size that shares the most area with the request, all in 16 bits a
         // side and 32 bits together.
         let (width, height) = (width & 0xffff, height & 0xffff);
@@ -2176,18 +2183,54 @@ async fn try_format(
             let areas = s.width.wrapping_mul(s.height).wrapping_add(width * height);
             areas.wrapping_sub(common.wrapping_mul(2))
         });
-        let size = size.ok_or(EINVAL)?;
-        (
-            pix_format(entry, size),
-            wish(entry, size, size.default_interval),
-        )
+        size.map(|size| {
+            let interval = size.default_interval;
+            let wish = wish(entry, size, interval);
+            (at, pix_format(entry, size), wish, interval.max(1))
+        })
     };
+    let Some((at, mut format, wish, interval)) = chosen else {
+        crate::uvc_dbg!(Format, "Unsupported size {}x{}", asked.0, asked.1);
+        return Err(EINVAL);
+    };
+    crate::uvc_dbg!(
+        Format,
+        "Using default frame interval {}.{} us ({}.{} fps)",
+        interval / 10,
+        interval % 10,
+        10_000_000 / interval,
+        (100_000_000 / interval) % 10
+    );
     let control = probe_camera(dev, wish).await?;
     // Some cameras answer a format or frame that they do not have. They are
     // taken to have accepted what they were asked for.
-    let g = dev.lock();
-    let answered = named(&g.formats, &control);
-    let format = answered.map_or(chosen, |(format, size)| pix_format(format, size));
+    let (is_format, is_frame) = {
+        let g = dev.lock();
+        let mut formats = g.formats.iter();
+        let answered = formats.find(|f| f.index == control.format_index);
+        let entry = answered.or(g.formats.get(at)).ok_or(EINVAL)?;
+        let mut sizes = entry.sizes.iter();
+        let size = sizes.find(|s| s.index == control.frame_index);
+        format.fourcc = entry.fourcc;
+        if let Some(size) = size {
+            format = pix_format(entry, size);
+        }
+        (answered.is_some(), size.is_some())
+    };
+    if !is_format {
+        crate::uvc_dbg!(
+            Format,
+            "Unknown bFormatIndex {}, using default",
+            control.format_index
+        );
+    }
+    if !is_frame {
+        crate::uvc_dbg!(
+            Format,
+            "Unknown bFrameIndex {}, using default",
+            control.frame_index
+        );
+    }
     Ok((format, control))
 }
 

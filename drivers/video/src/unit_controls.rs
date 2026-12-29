@@ -46,9 +46,29 @@ impl Place {
         }
     }
 
+    /// The GUID of its unit (`uvc_control_info::entity`), one of `units` if it is a control
+    /// of an extension unit.
+    fn guid(&self, units: &[ExtensionUnit]) -> [u8; 16] {
+        match self.control {
+            Some(control) => standard_guid(control.selector_and_is_ct().1),
+            None => {
+                let unit = units.iter().find(|unit| unit.id == self.unit);
+                unit.map_or([0; 16], |unit| unit.guid)
+            }
+        }
+    }
+
     fn is(&self, (unit, selector): (u8, u8)) -> bool {
         (self.unit, self.selector) == (unit, selector)
     }
+}
+
+/// `UVC_GUID_UVC_CAMERA` for a `terminal`, and otherwise `UVC_GUID_UVC_PROCESSING`.
+pub const fn standard_guid(terminal: bool) -> [u8; 16] {
+    let mut guid = [0; 16];
+    guid[14] = !terminal as u8;
+    guid[15] = 1;
+    guid
 }
 
 /// The requests for the limits of a UVC control, in their order. Bit *i* of
@@ -239,10 +259,12 @@ pub(super) async fn restore_unit(dev: &IrqSafeSpinLock<VideoDevice>, unit: u8) -
     let Some(units) = units else {
         return true;
     };
+    if crate::trace::is_on(crate::trace::Flag::Control) {
+        tell_restored(dev, unit, &units.units(), &values);
+    }
     let mut taken = true;
     for (selector, data) in values {
         if taken {
-            crate::uvc_dbg!(Control, "restoring control {unit}/{selector}");
             let sent = units.query(SET_CUR, unit, selector, data).await;
             taken = sent.is_ok();
         }
@@ -252,6 +274,27 @@ pub(super) async fn restore_unit(dev: &IrqSafeSpinLock<VideoDevice>, unit: u8) -
     }
     dev.lock().request_is_over(|other| other == unit);
     taken
+}
+
+/// The log is told which controls of `unit` are set again, before the camera is.
+fn tell_restored(
+    dev: &IrqSafeSpinLock<VideoDevice>,
+    unit: u8,
+    units: &[ExtensionUnit],
+    values: &[(u8, Vec<u8>)],
+) {
+    for (selector, _) in values {
+        let place = {
+            let g = dev.lock();
+            let mut places = g.controls.iter().filter_map(|control| control.place);
+            places.find(|place| place.is((unit, *selector)))
+        };
+        if let Some(place) = place {
+            let (guid, index) = (place.guid(units), place.index());
+            let guid = crate::trace::Guid(&guid);
+            crate::uvc_dbg!(Control, "restoring control {guid}/{index}/{selector}");
+        }
+    }
 }
 
 impl Field {

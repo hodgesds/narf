@@ -127,6 +127,11 @@ pub struct VideoDevice {
     pub(crate) control_lock: Arc<narf_lib::mutex::Mutex<()>>,
     /// The camera's units, which have its controls ([`set_extension_units`]).
     pub(crate) extension_units: Option<Arc<dyn crate::v4l2_ioctl::ExtensionUnits>>,
+    /// What is known of the controls of its extension units (`uvc_control::info`).
+    pub(crate) unit_infos: Vec<crate::v4l2_ioctl::UnitInfo>,
+    /// How many controls applications mapped, of all chains of the camera
+    /// (`uvc_device::nmappings`).
+    pub(crate) mapped: Arc<AtomicU32>,
     /// The controls of those that applications mapped (`UVCIOC_CTRL_MAP`).
     pub(crate) mappings: Vec<Arc<crate::v4l2_ioctl::Mapping>>,
     /// The files that set a control which the camera is still at
@@ -265,6 +270,8 @@ impl VideoDevice {
             controls_pending: false,
             control_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             extension_units: None,
+            unit_infos: Vec::new(),
+            mapped: Arc::default(),
             mappings: Vec::new(),
             setters: Vec::new(),
             known: Vec::new(),
@@ -477,15 +484,18 @@ pub fn register_camera(
     let chain = chain.map(|first| controls_of(&first));
     let begins = chain.is_none();
     let chains = camera.camera_of.and_then(get_device);
-    let chains = chains.map(|other| other.lock().chains.clone());
+    let chains = chains.map(|other| {
+        let other = other.lock();
+        (other.chains.clone(), other.mapped.clone())
+    });
     let new = |idx| {
         let mut dev = VideoDevice::with_formats(idx, camera.name.clone(), formats);
         dev.camera = camera.clone();
         if let Some(control) = control {
             dev.set_control(control);
         }
-        if let Some(chains) = chains {
-            dev.chains = chains;
+        if let Some((chains, mapped)) = chains {
+            (dev.chains, dev.mapped) = (chains, mapped);
         }
         if let Some(first) = chain {
             {
@@ -690,6 +700,13 @@ pub fn set_controls_pending(index: usize) -> bool {
     }
 }
 
+/// `usb_device::devpath` of the camera of a registered video device.
+pub fn path_of(index: usize) -> Option<String> {
+    let dev = get_device(index)?;
+    let path = dev.lock().camera.path.clone();
+    Some(path)
+}
+
 /// Tell the units of the camera of a registered video device, which its controls and
 /// `UVCIOC_CTRL_QUERY` ask. Called by the class driver, right after registration.
 /// Returns `false` when no device with `index` is registered.
@@ -699,7 +716,9 @@ pub fn set_extension_units(
 ) -> bool {
     match get_device(index) {
         Some(dev) => {
-            dev.lock().extension_units = Some(units);
+            let mut g = dev.lock();
+            g.extension_units = Some(units);
+            g.unit_infos.clear();
             true
         }
         None => false,

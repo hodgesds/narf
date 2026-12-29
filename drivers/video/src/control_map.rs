@@ -27,7 +27,7 @@ pub(super) const UVCIOC_CTRL_MAP32: u32 = 0xC058_7520;
 const EEXIST: i64 = 17;
 
 /// `UVC_MAX_CONTROL_MAPPINGS`, for one camera.
-const MAX_MAPPINGS: usize = 1024;
+const MAX_MAPPINGS: u32 = 1024;
 /// `UVC_MAX_CONTROL_MENU_ENTRIES`
 const MAX_MENU: u32 = 32;
 /// `V4L2_CTRL_ID_MASK`
@@ -317,6 +317,7 @@ async fn add(
     let [selector, bits, offset] = [b[52], b[53], b[54]];
     let (kind, data_type) = (rd_u32(b, 56), rd_u32(b, 60));
     if data_type > DATA_BITMASK {
+        crate::uvc_dbg!(Control, "Unsupported UVC data type {data_type}");
         return Err(EINVAL);
     }
     if unit::is_refused(&guid, selector) {
@@ -333,36 +334,51 @@ async fn add(
     let menu = match kind {
         V4L2_CTRL_TYPE_INTEGER | V4L2_CTRL_TYPE_BOOLEAN | V4L2_CTRL_TYPE_BUTTON => Vec::new(),
         V4L2_CTRL_TYPE_MENU => read_menu(ctx, id, menu, count)?,
-        _ => return Err(ENOTTY),
+        _ => {
+            crate::uvc_dbg!(Control, "Unsupported V4L2 control type {kind}");
+            return Err(ENOTTY);
+        }
     };
     if id & !ID_MASK != 0 {
+        cannot_add(&name, format_args!("control id 0x{id:08x} is invalid"));
         return Err(EINVAL);
     }
     let units = dev.lock().extension_units.clone().ok_or(ENOENT)?;
     let found = units.units().into_iter();
     let mut found = found.filter(|unit| unit.guid == guid);
-    let unit = found.find(|unit| unit.has(selector)).ok_or(ENOENT)?.id;
+    let entity = found.find(|unit| unit.has(selector)).ok_or(ENOENT)?;
+    let unit = entity.id;
 
     wait_for_controls(dev).await;
     let turn = dev.lock().control_lock.clone();
     let turn = interruptible(turn.lock()).await;
     let _turn = turn.ok_or(ERESTARTSYS)?;
-    let known = unit::control_info(&*units, unit, selector).await;
-    let (len, info) = known.map_err(|_| ENOENT)?;
+    let known = unit::control_info(dev, &*units, &entity, selector).await;
+    let known = known.map_err(|_| ENOENT)?;
+    let (len, info) = (known.len, known.info);
     let (bits, offset) = (usize::from(bits), usize::from(offset));
     if bits > 32 || offset + bits > len * 8 {
         return Err(EINVAL);
     }
-    {
+    let (is_there, all) = {
         let g = dev.lock();
         let mut same = g.mappings.iter();
-        if same.any(|m| (m.unit, m.selector, m.id) == (unit, selector, id)) {
-            return Err(EEXIST);
-        }
-        // So that an application cannot have memory without end.
-        if g.mappings.len() >= MAX_MAPPINGS {
-            return Err(ENOMEM);
-        }
+        let is_there = same.any(|m| (m.unit, m.selector, m.id) == (unit, selector, id));
+        (is_there, g.mapped.clone())
+    };
+    if is_there {
+        cannot_add(&name, format_args!("control id 0x{id:08x} already exists"));
+        return Err(EEXIST);
+    }
+    // So that an application cannot have memory without end.
+    let one_more = |mapped: u32| (mapped < MAX_MAPPINGS).then_some(mapped + 1);
+    let counted = all.fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_more);
+    if counted.is_err() {
+        cannot_add(
+            &name,
+            format_args!("maximum mappings count ({MAX_MAPPINGS}) exceeded"),
+        );
+        return Err(ENOMEM);
     }
     let mapping = Mapping {
         id,
@@ -376,13 +392,34 @@ async fn add(
         offset,
         bits,
         menu,
-        has_resolution: true,
+        has_resolution: known.has_resolution,
         restored: false,
     };
-    let state = mapping.state();
-    let mut g = dev.lock();
-    g.mappings.push(Arc::new(mapping));
-    g.controls.push(state);
-    g.sort_controls();
+    put_in(dev, &guid, mapping);
     Ok(())
+}
+
+/// Why `uvc_ctrl_add_mapping` has no place for the mapping `name`.
+fn cannot_add(name: &str, why: core::fmt::Arguments<'_>) {
+    crate::uvc_dbg!(Control, "Can't add mapping '{name}', {why}");
+}
+
+/// `__uvc_ctrl_add_mapping`: from now on `mapping`, of a control of the unit with `guid`,
+/// is a control of the node.
+fn put_in(dev: &IrqSafeSpinLock<VideoDevice>, guid: &[u8; 16], mapping: Mapping) {
+    let state = mapping.state();
+    let mapping = Arc::new(mapping);
+    {
+        let mut g = dev.lock();
+        g.mappings.push(mapping.clone());
+        g.controls.push(state);
+        g.sort_controls();
+    }
+    crate::uvc_dbg!(
+        Control,
+        "Adding mapping '{}' to control {}/{}",
+        mapping.name,
+        crate::trace::Guid(guid),
+        mapping.selector
+    );
 }

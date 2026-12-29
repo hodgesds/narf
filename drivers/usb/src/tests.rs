@@ -15397,5 +15397,123 @@ fn smoke_uvc_bandwidth_is_estimated() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uvc", smoke_uvc_bandwidth_is_estimated);
 
+/// A camera with the two motors of Logitech's unit, 230, and a unit of its own, 229, whose
+/// control 1 has two bytes and control 2 does not tell its length.
+#[derive(Debug)]
+struct Motors;
+
+impl narf_drivers_video::v4l2_ioctl::ExtensionUnits for Motors {
+    fn units(&self) -> Vec<narf_drivers_video::v4l2_ioctl::ExtensionUnit> {
+        // UVC_GUID_LOGITECH_MOTOR_CONTROL_V1
+        const MOTOR: [u8; 16] = [
+            0x82, 0x06, 0x61, 0x63, 0x70, 0x50, 0xab, 0x49, 0xb8, 0xcc, 0xb3, 0x85, 0x5e, 0x8d,
+            0x22, 0x56,
+        ];
+        [(230, MOTOR, 1), (229, [7; 16], 0b11)]
+            .into_iter()
+            .map(
+                |(id, guid, controls)| narf_drivers_video::v4l2_ioctl::ExtensionUnit {
+                    id,
+                    guid,
+                    controls: alloc::vec![controls],
+                },
+            )
+            .collect()
+    }
+
+    fn query(
+        &self,
+        request: u8,
+        _unit: u8,
+        selector: u8,
+        data: Vec<u8>,
+    ) -> narf_drivers_video::v4l2_ioctl::UnitHookFuture {
+        let answer = match (request, selector) {
+            (0x85, 2) => Err(32),
+            (0x85, _) => Ok(alloc::vec![2, 0]),
+            (0x86, _) => Ok(alloc::vec![3]),
+            _ => Ok(data),
+        };
+        alloc::boxed::Box::pin(async move { answer })
+    }
+}
+
+/// With `CONTROL` and `FORMAT` in `trace` the log has each control and mapping of a camera
+/// once, what the camera says of a maker's control, and how a format is chosen.
+fn smoke_uvc_trace_tells_of_controls_and_formats() -> TestResult {
+    use crate::uvc_ctrl::{tell_controls, ControlUnit};
+    use narf_drivers_video::uvc::ControlId;
+    use narf_drivers_video::v4l2_ioctl::{map_standard, ControlState};
+    const QUERY: u32 = 0xC010_7521;
+    crate::uvc_params::register();
+    let Some(params) = narf_filesystem::sysfs::find_module_kobject("uvcvideo")
+        .and_then(|kobject| kobject.get_child("parameters"))
+    else {
+        return TestResult::Fail("no /sys/module/uvcvideo/parameters");
+    };
+    let was = params.attr_show("trace").unwrap_or_default();
+    let chosen = params.attr_store("trace", b"12\n");
+    let unit = ControlUnit {
+        id: 231,
+        terminal: false,
+        // Brightness, and one that V4L2 has no control for.
+        controls: 1 | 1 << 14,
+    };
+    let brightness = ControlState::integer(0x0098_0900, "Brightness", 0, 9, 1, 0, 0);
+    let brightness = brightness.of(231, ControlId::Brightness);
+    tell_controls("9.8.7", &[unit], &[brightness]);
+    let bound = uvc_fixture_bound(false, false);
+    let mut answers = Vec::new();
+    if let Ok((_, _, dev, ctx, events)) = &bound {
+        let node = dev.lock().index;
+        narf_drivers_video::devfs_bridge::set_extension_units(node, Arc::new(Motors));
+        narf_scheduler::block_on(map_standard(node, (0, 0)));
+        // GET_CUR of two bytes, twice, and of the control without a length.
+        for selector in [1, 1, 2] {
+            ctx.put_u32(0, u32::from_le_bytes([229, selector, 0x81, 0]));
+            ctx.put_u32(4, 2);
+            ctx.put_u32(8, (FIXTURE_ARG + 128) as u32);
+            ctx.put_u32(12, ((FIXTURE_ARG + 128) >> 32) as u32);
+            answers.push(fixture_ioctl(dev, events, ctx, QUERY));
+        }
+    }
+    let _ = params.attr_store("trace", was.as_bytes());
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    if let Err(error) = bound {
+        return TestResult::Fail(error);
+    }
+    if chosen != Some(Ok(())) || answers != [Ok(0), Ok(0), Ok(fixture_eno(2))] {
+        return TestResult::Fail("a control without a length is none");
+    }
+    let log = narf_console::klog::snapshot();
+    let count = |line: &str| {
+        let line = line.as_bytes();
+        log.windows(line.len()).filter(|part| *part == line).count()
+    };
+    for line in [
+        "Added control 00000000-0000-0000-0000-000000000101/2 to device 9.8.7 entity 231",
+        "Adding mapping 'Brightness' to control 00000000-0000-0000-0000-000000000101/2",
+        "Added control 00000000-0000-0000-0000-000000000101/14 to device 9.8.7 entity 231",
+        "Adding mapping 'Pan, Relative' to control 63610682-5070-49ab-b8cc-b3855e8d2256/1",
+        "XU control 07070707-0707-0707-0707-070707070707/1 queried: len 2, flags { get 1 set 1 \
+         auto 0 }",
+        "GET_LEN failed on control 07070707-0707-0707-0707-070707070707/2 (-32)",
+        "Trying format 0x56595559 (YUYV): 640x480",
+    ] {
+        if count(line) != 1 {
+            return TestResult::Fail("the log does not have a step with a control once");
+        }
+    }
+    if count("Using default frame interval ") == 0 {
+        return TestResult::Fail("the log does not say which interval a format has");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_trace_tells_of_controls_and_formats
+);
+
 #[path = "uvc_stream_tests.rs"]
 mod uvc_streams;

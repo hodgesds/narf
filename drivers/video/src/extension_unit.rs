@@ -106,19 +106,102 @@ pub trait ExtensionUnits: Send + Sync + core::fmt::Debug {
     fn query(&self, request: u8, unit: u8, selector: u8, data: Vec<u8>) -> UnitHookFuture;
 }
 
-/// The length of a control and its GET_INFO, which the camera is asked for when
-/// the control is first used.
+/// What a control of an extension unit is (`uvc_control_info`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnitInfo {
+    /// The unit and the selector.
+    pub(super) place: (u8, u8),
+    /// The bytes of the control.
+    pub(super) len: usize,
+    /// GET_INFO of it.
+    pub(super) info: u8,
+    /// Whether the camera may be asked for GET_RES.
+    pub(super) has_resolution: bool,
+}
+
+/// What is known of the control at `place`.
+pub(super) fn known_info(dev: &IrqSafeSpinLock<VideoDevice>, place: (u8, u8)) -> Option<UnitInfo> {
+    let g = dev.lock();
+    let mut known = g.unit_infos.iter();
+    known.find(|known| known.place == place).copied()
+}
+
+/// `uvc_ctrl_init_xu_ctrl`: what control `selector` of the extension unit `entity` is. The
+/// camera is asked for its length and its GET_INFO when the control is first used. For who
+/// has the controls to itself.
 pub(super) async fn control_info(
+    dev: &IrqSafeSpinLock<VideoDevice>,
     units: &dyn ExtensionUnits,
-    unit: u8,
+    entity: &ExtensionUnit,
     selector: u8,
-) -> Result<(usize, u8), i64> {
-    let length = units.query(GET_LEN, unit, selector, vec![0; 2]).await?;
-    let info = units.query(GET_INFO, unit, selector, vec![0; 1]).await?;
-    match (&length[..], &info[..]) {
-        (&[low, high], &[info]) => Ok((usize::from(u16::from_le_bytes([low, high])), info)),
-        _ => Err(EIO),
+) -> Result<UnitInfo, i64> {
+    let place = (entity.id, selector);
+    if let Some(known) = known_info(dev, place) {
+        return Ok(known);
     }
+    let guid = Guid(&entity.guid);
+    let said = units.query(GET_LEN, entity.id, selector, vec![0; 2]).await;
+    let said = said.and_then(|said| <[u8; 2]>::try_from(&said[..]).map_err(|_| EIO));
+    let len = said.map(u16::from_le_bytes).inspect_err(|e| {
+        crate::uvc_dbg!(
+            Control,
+            "GET_LEN failed on control {guid}/{selector} ({})",
+            -e
+        );
+    })?;
+    let said = units.query(GET_INFO, entity.id, selector, vec![0; 1]).await;
+    let said = said.and_then(|said| said.first().copied().ok_or(EIO));
+    let info = said.inspect_err(|e| {
+        crate::uvc_dbg!(
+            Control,
+            "Failed to get flags for control {guid}/{selector} ({})",
+            -e
+        );
+    })?;
+    crate::uvc_dbg!(
+        Control,
+        "XU control {guid}/{selector} queried: len {len}, flags {{ get {} set {} auto {} }}",
+        u8::from(info & CAP_GET != 0),
+        u8::from(info & CAP_SET != 0),
+        u8::from(info & INFO_AUTO_UPDATE != 0)
+    );
+    let known = UnitInfo {
+        place,
+        len: usize::from(len),
+        info,
+        has_resolution: true,
+    };
+    let added = add_info(dev, &entity.guid, known);
+    added.inspect_err(|_| {
+        let path = dev.lock().camera.path.clone();
+        crate::uvc_dbg!(
+            Control,
+            "Failed to initialize control {guid}/{selector} on device {path} entity {}",
+            entity.id
+        );
+    })?;
+    Ok(known)
+}
+
+/// `uvc_ctrl_add_info`: from now on it is known what a control of the unit with `guid` is.
+pub(super) fn add_info(
+    dev: &IrqSafeSpinLock<VideoDevice>,
+    guid: &[u8; 16],
+    info: UnitInfo,
+) -> Result<(), i64> {
+    let path = {
+        let mut g = dev.lock();
+        g.unit_infos.try_reserve(1).map_err(|_| ENOMEM)?;
+        g.unit_infos.push(info);
+        g.camera.path.clone()
+    };
+    let (unit, selector) = info.place;
+    crate::uvc_dbg!(
+        Control,
+        "Added control {}/{selector} to device {path} entity {unit}",
+        Guid(guid)
+    );
+    Ok(())
 }
 
 /// `UVCIOC_CTRL_QUERY` in either layout. `None` if `cmd` is another request, or
@@ -174,13 +257,15 @@ pub(super) async fn ctrl_query(
     let turn = dev.lock().control_lock.clone();
     let turn = interruptible(turn.lock()).await;
     let _turn = turn.ok_or(FsError::Restart)?;
-    let Ok((length, info)) = control_info(&*units, unit, selector).await else {
+    let Ok(known) = control_info(dev, &*units, &entity, selector).await else {
         return Ok(Some(errno(ENOENT)));
     };
+    let (length, info) = (known.len, known.info);
     let (size, allowed) = match request {
         GET_CUR => (length, info & CAP_GET != 0),
         SET_CUR => (length, info & CAP_SET != 0),
-        GET_MIN | GET_MAX | GET_RES | GET_DEF => (length, true),
+        GET_MIN | GET_MAX | GET_DEF => (length, true),
+        GET_RES => (length, known.has_resolution),
         GET_LEN => (2, true),
         GET_INFO => (1, true),
         _ => return Ok(Some(errno(EINVAL))),

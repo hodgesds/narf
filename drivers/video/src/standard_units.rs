@@ -144,12 +144,30 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
     for unit in units.units() {
         let fields = FIELDS.iter().filter(|field| field.guid == unit.guid);
         for field in fields.filter(|field| unit.has(field.index + 1)) {
-            // What the camera says wrongly is known.
-            let info = match known_info(ids, unit.id, field.selector) {
-                Some(info) => Some(info),
+            // Several fields may be of one control.
+            let place = (unit.id, field.selector);
+            let info = match unit::known_info(&dev, place) {
+                Some(known) => known.info,
                 None => {
-                    let said = units.query(unit::GET_INFO, unit.id, field.selector, vec![0; 1]);
-                    said.await.ok().and_then(|info| info.first().copied())
+                    // What the camera says wrongly is known.
+                    let info = match known_info(ids, unit.id, field.selector) {
+                        Some(info) => Some(info),
+                        None => {
+                            let said = vec![0; 1];
+                            let said = units.query(unit::GET_INFO, unit.id, field.selector, said);
+                            said.await.ok().and_then(|info| info.first().copied())
+                        }
+                    };
+                    let known = UnitInfo {
+                        place,
+                        len: field.len,
+                        info: info.unwrap_or(field.info),
+                        has_resolution: field.has_resolution,
+                    };
+                    if unit::add_info(&dev, &unit.guid, known).is_err() {
+                        continue;
+                    }
+                    known.info
                 }
             };
             let mapping = Mapping {
@@ -160,7 +178,7 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
                 unit: unit.id,
                 selector: field.selector,
                 len: field.len,
-                info: info.unwrap_or(field.info),
+                info,
                 offset: field.offset,
                 bits: field.bits,
                 menu: if field.id == COLORFX {
@@ -171,11 +189,7 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
                 has_resolution: field.has_resolution,
                 restored: field.id == COLORFX,
             };
-            let state = mapping.state();
-            let mut g = dev.lock();
-            g.mappings.push(Arc::new(mapping));
-            g.controls.push(state);
-            g.sort_controls();
+            put_in(&dev, &unit.guid, mapping);
         }
     }
 }

@@ -1473,7 +1473,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   (`/sys/module/uvcvideo/parameters`, `uvcvideo.<name>=` on the command line);
   with `nodrop=0` damaged frames are left out. `trace` has the bits of `UVC_DBG_*`:
   the log is told, at `KERN_DEBUG` and in the words of `uvc_dbg`, of a camera that is
-  bound, of requests for controls, formats and nodes, of what a status endpoint says, of
+  bound, of its controls and mappings and what it says of a maker's control, of requests for
+  controls, formats and nodes, of what a status endpoint says, of
   the setting and the buffers of a stream, of how each frame ended, what its packets were
   like and how its time was made of the camera's clock (`narf_drivers_video::trace`,
   `uvc::messages`). What the loadable driver has to say goes to the log with

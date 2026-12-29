@@ -218,6 +218,55 @@ pub async fn query_controls<P: UvcControlPipe>(
     out
 }
 
+/// Which selector each bit of `bmControls` of a Camera Terminal and of a Processing Unit
+/// stands for (`uvc_ctrls`), 0 for one without a control.
+const TERMINAL_SELECTORS: [u8; 22] = [
+    1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 8, 17, 0, 0, 20,
+];
+const PROCESSING_SELECTORS: [u8; 18] = [
+    2, 3, 6, 7, 8, 9, 10, 12, 1, 4, 5, 16, 11, 13, 14, 15, 17, 18,
+];
+
+/// What `uvc_ctrl_init_ctrl` has the log say of the standard controls of `units`, of the
+/// camera at `path`: each control that UVC names, and the V4L2 controls among `controls`
+/// that are its fields.
+pub(crate) fn tell_controls(path: &str, units: &[ControlUnit], controls: &[ControlState]) {
+    use narf_drivers_video::trace::{is_on, Flag, Guid};
+    use narf_drivers_video::v4l2_ioctl::{control_name, standard_guid};
+    if !is_on(Flag::Control) {
+        return;
+    }
+    for unit in units.iter().filter(|unit| unit.id != 0) {
+        let selectors = match unit.terminal {
+            true => &TERMINAL_SELECTORS[..],
+            false => &PROCESSING_SELECTORS[..],
+        };
+        let guid = standard_guid(unit.terminal);
+        let guid = Guid(&guid);
+        for (bit, selector) in selectors.iter().enumerate() {
+            if *selector == 0 || unit.controls & (1 << bit) == 0 {
+                continue;
+            }
+            narf_drivers_video::uvc_dbg!(
+                Control,
+                "Added control {guid}/{selector} to device {path} entity {}",
+                unit.id
+            );
+            let fields = controls.iter().filter(|control| {
+                let place = control.place;
+                place.is_some_and(|place| (place.unit, place.selector) == (unit.id, *selector))
+            });
+            for field in fields {
+                narf_drivers_video::uvc_dbg!(
+                    Control,
+                    "Adding mapping '{}' to control {guid}/{selector}",
+                    control_name(field.id)
+                );
+            }
+        }
+    }
+}
+
 impl ControlUnit {
     /// Its controls that V4L2 has, as `bmControls` has them (`uvc_entity::controls`).
     fn standard_controls(&self) -> Vec<ControlId> {
