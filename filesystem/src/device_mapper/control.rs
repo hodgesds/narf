@@ -634,22 +634,20 @@ fn dev_rename(b: &mut [u8], size: usize) -> Result<(), FsError> {
     }
     let map = find(b)?;
     let asked = field(&b[NAME]).to_vec();
-    let (announced, names) = {
+    let announced = {
         let mut md = map.metadata.lock();
-        let names = if !uuid {
-            let new_name = new.clone();
-            Some((core::mem::replace(&mut md.name, new), new_name))
+        if !uuid {
+            md.name = new;
         } else if md.uuid.is_empty() {
             md.uuid = new;
-            None
         } else {
             // "Unable to change uuid"
             return Err(FsError::InvalidData);
-        };
-        (md.announced, names)
+        }
+        md.announced
     };
-    if let Some((old, new)) = &names {
-        forget_mapper_links(map.registry_name, &[old, new]);
+    if !uuid {
+        forget_mapper_links(map.registry_name);
     }
     map.live.wake_table_event();
     crate::sysfs::refresh_block_devices();

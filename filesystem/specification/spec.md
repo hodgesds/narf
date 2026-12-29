@@ -599,26 +599,18 @@ idempotent; `unregister_provider` removes the family from every devtmpfs view.
 Callbacks run outside the provider lock. Builtin nodes have one descriptor
 for type, construction and visibility; `iter` and `enumerate` expose the same
 live entries, with duplicate names suppressed. Static names precede providers,
-then the block registry. Existing USB serial,
+then the block registry, then udev-created runtime nodes. Existing USB serial,
 video and RFCOMM installation wrappers adapt to this provider API.
 
-What drivers and tables answer is a view, which programs see through a
-`devfs::DynamicDirectory` (`devfs/tree.rs`), one for each directory. It has what
-programs made there, and the names of the view's nodes that are gone. As in a
-tmpfs, any name can be given, replaced, exchanged or removed, and any directory
-takes any node. A name that a program gave comes before one of the view, except
-that a device number that a program registers at the name of its device opens the
-device. A device under another name finds its driver by its first one; when
-the driver has it no more, the node stays and an open is `ENXIO`. A directory of a
-view that is renamed takes along the nodes it has at that moment and shows no view
-any more. `sysfs::kobject_emit_uevent` tells devtmpfs of each device that is added
-or removed (`devtmpfs_create_node`, `devtmpfs_delete_node`): the device gets its
-own name back, and the directories on the way are made if they are gone, but
-nothing that a program put there is replaced. udev publishes an alias as a symlink
-that it renames over the generated one. A
+The existing `/dev/disk/by-*` and `/dev/input/by-*` writable symlink
+overlays support same-directory atomic rename, including replacement of an
+alias, so udev can publish a staged symlink. An overlay takes precedence over
+a generated alias of the same name and enumeration lists that name once. A
 generated `by-label`, `by-uuid` or `by-partuuid` alias that several disks carry
 names a built-in one before a removable one, as `root=` does.
-`/dev/rtc0` ownership and permissions
+Protected static root paths cannot be replaced: renaming a staged symlink to
+a static symlink with the same destination only consumes the staged entry,
+preserving the static inode and target. `/dev/rtc0` ownership and permissions
 persist across lookups so authorized udev metadata updates survive closing
 the original fd; device identity and RTC operations remain fixed.
 `rtc_class` ports the Linux RTC class core behind `/dev/rtc0`: exclusive
@@ -2028,8 +2020,9 @@ character or block dev_t remains stat-able and available to `O_PATH`, but an
 ordinary open returns `ENXIO`; it never exposes fabricated EOF or
 write-discard I/O. This covers
 udev coldplug nodes, `/dev/{char,block}/MAJOR:MINOR`, and journald's
-`/dev/log -> /run/systemd/journal/dev-log`. Absent optional hardware nodes are
-not advertised by readdir. Static aliases include `/dev/fd -> /proc/self/fd` and
+`/dev/log -> /run/systemd/journal/dev-log`; static device aliases retain
+precedence over dynamic names and absent optional hardware nodes are not
+advertised by readdir. Static aliases include `/dev/fd -> /proc/self/fd` and
 `/dev/{stdin,stdout,stderr}` to the corresponding proc-fd entries. They are
 ordinary devtmpfs symlinks; their targets may cross from devtmpfs to procfs,
 so the VFS-level resolver, rather than a filesystem-local walk, owns the
@@ -4383,11 +4376,13 @@ flag, as Linux does, and so does every filesystem that keeps the default.
 announces: memfs, devtmpfs, ext3/ext4, btrfs, exfat, minix, FUSE, and an overlay
 whose upper has it.
 
-devtmpfs renames as `shmem_rename2` does, within a directory and between two, the
-nodes of programs and of the kernel. `DirOps::devtmpfs_dir` gives a rename the
-other directory. One spinlock comes before the locks of two directories, so their
-order does not matter, and a directory knows its parent, so none goes below
-itself. What the drivers have at the two names is asked before the locks.
+devtmpfs renames as `shmem_rename2` does, within a directory and between two, what
+programs made in it. `DirOps::devtmpfs_name` gives a rename the map of the other
+directory. One spinlock comes before the locks of two maps, so their order does
+not matter, and a directory knows its parent, so none goes below itself.
+LINUX-GAP: a node that the kernel provides keeps its name (`EPERM`), where root
+can rename any node on Linux, and `/dev/mapper`, `/dev/disk/by-*` and
+`/dev/input/by-*` take no directory.
 Operations spanning distinct connections or mounts report `EXDEV`.
 
 `FileOps` and `DirOps` expose set/get/list/remove extended-attribute

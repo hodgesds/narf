@@ -353,7 +353,7 @@ impl Drop for BootRootFixture {
         if let Some((dm, _)) = boot_root() {
             release_boot_root(dm);
         }
-        crate::devfs::__reset_mknod_for_test();
+        MAPPER_LINKS.lock().clear();
         policy::__reset_root_for_test();
         policy::__set_policy_for_test(None);
         policy::__set_root_arg_for_test(None);
@@ -761,11 +761,7 @@ fn boot_root_udev() -> Result<(), &'static str> {
     }
 
     // /dev/mapper: the synthesized link, then udev's atomic replacement.
-    let mapper = {
-        use crate::FsInstance;
-        let root = crate::devfs::DevFs::new().root();
-        root.lookup_dir("mapper").ok_or("no /dev/mapper")?
-    };
+    let mapper = MapperDir;
     let link = mapper.lookup(BOOT_NAME).ok_or("mapper link")?;
     if link_target(&link) != format!("/dev/{dm}") {
         return Err("synthesized mapper link target");
@@ -774,7 +770,7 @@ fn boot_root_udev() -> Result<(), &'static str> {
     let relative = format!("../{dm}");
     if !matches!(
         narf_scheduler::block_on_spin(mapper.symlink(BOOT_NAME, &relative)),
-        Err(FsError::Busy)
+        Err(FsError::AlreadyExists)
     ) {
         return Err("symlink over a live mapping name is EEXIST");
     }

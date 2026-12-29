@@ -1519,41 +1519,7 @@ pub(crate) fn kobject_emit_uevent_from_write(kobj: &Kobject, data: &[u8]) {
 }
 
 pub fn kobject_emit_uevent(kobj: &Kobject, action: UeventAction) {
-    if matches!(action, UeventAction::Add | UeventAction::Remove) {
-        devtmpfs_follows(kobj, action);
-    }
     kobject_emit_uevent_synth(kobj, action, None);
-}
-
-/// `device_add` calls `devtmpfs_create_node` ahead of the event, and
-/// `device_del` calls `devtmpfs_delete_node`. An event that a program asks for
-/// makes no node.
-fn devtmpfs_follows(kobj: &Kobject, action: UeventAction) {
-    if !crate::devfs::follows_devices() {
-        return;
-    }
-    let Some(text) = kobj.attr_show("uevent") else {
-        return;
-    };
-    let value = |key: &str| {
-        let mut pairs = text.lines().filter_map(|line| line.split_once('='));
-        pairs.find(|(have, _)| *have == key).map(|(_, value)| value)
-    };
-    let number = |key: &str| value(key).and_then(|value| value.parse::<u32>().ok());
-    let (Some(path), Some(major), Some(minor)) =
-        (value("DEVNAME"), number("MAJOR"), number("MINOR"))
-    else {
-        return;
-    };
-    if action == UeventAction::Remove {
-        crate::devfs::node_removed(path);
-        return;
-    }
-    let file_type = match value("DEVTYPE") {
-        Some("disk" | "partition") => crate::FileType::Block,
-        _ => crate::FileType::Special,
-    };
-    crate::devfs::node_added(path, file_type, crate::devfs::linux_makedev(major, minor));
 }
 
 /// Linux `kobject_uevent_env(kobj, action, envp_ext)`: [`kobject_emit_uevent`]
@@ -1666,8 +1632,7 @@ pub fn coldplug() -> usize {
 /// `dev->kobj` having a `uevent` sysfs file only for registered devices).
 fn coldplug_walk(kobj: &Arc<Kobject>, count: &mut usize) {
     if kobj.has_attr("uevent") {
-        // No device is new, so devtmpfs gets no node.
-        kobject_emit_uevent_synth(kobj, UeventAction::Add, None);
+        kobject_emit_uevent(kobj, UeventAction::Add);
         *count += 1;
     }
     // Snapshot children so the emit above (and the recursion below) never runs
