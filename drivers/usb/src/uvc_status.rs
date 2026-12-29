@@ -13,12 +13,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 
-use narf_drivers_video::devfs_bridge::is_open;
-use narf_drivers_video::uvc::quirks::{BUILTIN_ISIGHT, STATUS_INTERVAL};
+use narf_drivers_video::devfs_bridge::camera_uses;
+use narf_drivers_video::uvc::quirks::BUILTIN_ISIGHT;
 use narf_drivers_video::uvc::{route_control, ControlId};
 use narf_drivers_video::v4l2_ioctl::control_changed;
 
-use crate::device::USBDevice;
+use crate::device::{BulkToken, USBDevice};
 use crate::uvc_button::Button;
 use crate::xhci::{EndpointConfig, EndpointKind};
 
@@ -34,8 +34,17 @@ const TYPE_STREAMING: u8 = 2;
 /// `UVC_CTRL_VALUE_CHANGE`.
 const VALUE_CHANGE: u8 = 0;
 
-/// After so many failures in a row the endpoint is left alone.
-const MAX_ERRORS: u8 = 16;
+/// `usb_parse_endpoint`: the interval of an interrupt endpoint that says `interval`.
+/// At high speed that is an exponent from 1 to 16, and what is none counts frames.
+/// Without an interval it is 8 ms, or 10 ms on a slower bus.
+fn legal_interval(interval: u8, high_speed: bool) -> u8 {
+    match interval {
+        0 if high_speed => 7,
+        0 => 10,
+        17.. if high_speed => interval.ilog2() as u8 + 4,
+        _ => interval,
+    }
+}
 
 /// The status endpoint of interface `vc_iface`, which has it alone. The built-in
 /// iSight cameras say something else there.
@@ -66,21 +75,14 @@ pub(crate) fn endpoint(
             (0x05, &[_, _, address, attributes, low, high, interval, ..]) if inside => {
                 let max_packet = u16::from_le_bytes([low, high]);
                 let interrupt_in = address & 0x80 != 0 && attributes & 3 == 3;
-                if !interrupt_in || max_packet & 0x7ff < 8 || interval == 0 {
+                if !interrupt_in || max_packet < 8 {
                     return None;
                 }
-                // At high speed the interval is an exponent, which not every
-                // camera knows.
-                let interval = match interval {
-                    17.. if high_speed && quirks & STATUS_INTERVAL != 0 => interval.ilog2() as u8,
-                    17.. if high_speed => 16,
-                    _ => interval,
-                };
                 return Some(EndpointConfig {
                     ep_addr: address,
                     max_packet,
                     kind: EndpointKind::InterruptIn,
-                    interval,
+                    interval: legal_interval(interval, high_speed),
                     companion: None,
                 });
             }
@@ -135,15 +137,23 @@ async fn handle(node: usize, status: &[u8], bound: &[(ControlId, u8)], units: (u
 /// A camera as [`listen`] reaches it. The built-in driver has it at its controller,
 /// and a module's camera is there as the USB device that the module was offered.
 pub(crate) trait Camera: Send + Sync {
+    /// A transfer that waits for what the camera says.
+    type Transfer: Send + Sync;
     /// Its nodes; `None` once it is gone.
     fn nodes(&self) -> Option<Vec<usize>>;
     /// The controls of `node` with their lengths, and the ids of its Processing
     /// Unit and its Camera Terminal.
     fn controls(&self, node: usize) -> Option<BoundControls>;
-    /// Have the controller ask at `endpoint`, for `len` bytes at a time.
-    fn open(&self, endpoint: EndpointConfig, len: u32) -> impl Future<Output = bool> + Send;
-    /// What the camera said since the last time, if it said anything.
-    fn hear(&self, dci: u8, status: &mut [u8]) -> Result<Option<usize>, ()>;
+    /// Have the controller ask for up to `len` bytes at `endpoint`.
+    fn begin(
+        &self,
+        endpoint: EndpointConfig,
+        len: usize,
+    ) -> impl Future<Output = Option<Self::Transfer>> + Send;
+    /// What the camera said, if it said anything, which ends the transfer.
+    fn hear(&self, transfer: &Self::Transfer, status: &mut [u8]) -> Result<Option<usize>, ()>;
+    /// Take the transfer back.
+    fn stop(&self, transfer: Self::Transfer) -> impl Future<Output = ()> + Send;
     /// Nobody listens any more.
     fn close(&self, dci: u8) -> impl Future<Output = ()> + Send;
 }
@@ -152,53 +162,62 @@ pub(crate) trait Camera: Send + Sync {
 /// Terminal.
 pub(crate) type BoundControls = (Vec<(ControlId, u8)>, (u8, u8));
 
-/// Listen to `camera` at `endpoint` until it is gone. While nobody has its nodes
-/// open, what it says is of no interest (`uvc_status_get`). Its `button`, if it has
-/// one, is an input device as long as the camera is there.
-pub(crate) async fn listen(camera: impl Camera, endpoint: EndpointConfig, button: Option<Button>) {
-    let mut errors = 0;
-    let mut opened = false;
-    while errors < MAX_ERRORS {
-        let Some(nodes) = camera.nodes() else {
-            break;
-        };
-        let used = nodes.iter().any(|node| is_open(*node));
+/// Whether any of `nodes` needs its camera, and how often they did so far.
+fn uses(nodes: &[usize]) -> (bool, u32) {
+    let uses = nodes.iter().map(|node| camera_uses(*node));
+    uses.fold((false, 0), |(used, count), (now, times)| {
+        (used || now, count.wrapping_add(times))
+    })
+}
+
+/// Listen to `camera` at `endpoint` until it is gone, as long as it is in use
+/// (`uvc_status_get`, `uvc_status_put`): a transfer waits there, and is taken back
+/// when the last use ends. After one that fails nobody listens before the next use.
+/// The `button` of the camera, if it has one, is an input device as long as the
+/// camera is there.
+pub(crate) async fn listen<C: Camera>(camera: C, endpoint: EndpointConfig, button: Option<Button>) {
+    let mut transfer: Option<C::Transfer> = None;
+    let (mut failed, mut seen) = (false, 0);
+    while let Some(nodes) = camera.nodes() {
+        let (used, times) = uses(&nodes);
+        // What the camera has to say is heard after a use too that is over already.
+        let wanted = (used || times != seen) && !crate::uvc::pm_quiesced();
+        seen = times;
+        failed &= wanted;
+        if wanted && !failed && transfer.is_none() {
+            transfer = camera.begin(endpoint, STATUS_LEN).await;
+            failed = transfer.is_none();
+        }
         let mut status = [0u8; STATUS_LEN];
-        let heard = if crate::uvc::pm_quiesced() {
-            Ok(None)
-        } else if opened {
-            camera.hear(endpoint.dci(), &mut status)
-        } else {
-            opened = camera.open(endpoint, STATUS_LEN as u32).await;
-            errors += u8::from(!opened);
-            Ok(None)
+        let heard = match &transfer {
+            Some(transfer) => camera.hear(transfer, &mut status),
+            None => Ok(None),
         };
-        match heard {
-            Ok(Some(len)) => {
-                errors = 0;
-                let len = len.min(STATUS_LEN);
-                let state = button_state(&status[..len]).filter(|_| used);
-                if let (Some(button), Some(down)) = (&button, state) {
-                    button.report(down);
-                }
-                for node in nodes.into_iter().filter(|_| used) {
-                    if let Some((bound, units)) = camera.controls(node) {
-                        handle(node, &status[..len], &bound, units).await;
-                    }
-                }
-                // A camera that never stops does not keep others from working.
-                narf_scheduler::yield_now().await;
+        if let Ok(Some(len)) = heard {
+            transfer = None;
+            let status = &status[..len.min(STATUS_LEN)];
+            if let (Some(button), Some(down)) = (&button, button_state(status)) {
+                button.report(down);
             }
-            Ok(None) => narf_time::sleep_ms(if used { 10 } else { 100 }).await,
-            Err(()) => {
-                (errors, opened) = (errors + 1, false);
-                narf_time::sleep_ms(100).await;
+            for node in nodes {
+                if let Some((bound, units)) = camera.controls(node) {
+                    handle(node, status, &bound, units).await;
+                }
+            }
+            // A camera that never stops does not keep others from working.
+            narf_scheduler::yield_now().await;
+            continue;
+        }
+        failed |= heard.is_err();
+        if failed || !wanted {
+            if let Some(transfer) = transfer.take() {
+                camera.stop(transfer).await;
             }
         }
+        narf_time::sleep_ms(if transfer.is_some() { 10 } else { 100 }).await;
     }
-    // A camera that says nothing any more keeps its button.
-    while button.is_some() && camera.nodes().is_some() {
-        narf_time::sleep_ms(100).await;
+    if let Some(transfer) = transfer.take() {
+        camera.stop(transfer).await;
     }
     camera.close(endpoint.dci()).await;
 }
@@ -226,6 +245,8 @@ pub(crate) async fn configure(device: &USBDevice, endpoint: EndpointConfig) -> b
 }
 
 impl Camera for ModuleCamera {
+    type Transfer = BulkToken;
+
     fn nodes(&self) -> Option<Vec<usize>> {
         crate::module_video::nodes_of(self.owner, self.token, self.control)
     }
@@ -234,18 +255,29 @@ impl Camera for ModuleCamera {
         crate::module_video::bound_controls(node)
     }
 
-    async fn open(&self, endpoint: EndpointConfig, len: u32) -> bool {
-        let there = configure(&self.device, endpoint).await;
-        there && self.device.arm_interrupt_in(endpoint.dci(), len).is_ok()
+    async fn begin(&self, endpoint: EndpointConfig, len: usize) -> Option<BulkToken> {
+        if !configure(&self.device, endpoint).await {
+            return None;
+        }
+        for _ in 0..OPEN_TRIES {
+            if let Ok(transfer) = self.device.begin_interrupt_in(endpoint.dci(), len) {
+                return Some(transfer);
+            }
+            narf_time::sleep_ms(1).await;
+        }
+        None
     }
 
-    fn hear(&self, dci: u8, status: &mut [u8]) -> Result<Option<usize>, ()> {
-        self.device.poll_interrupt_in(dci, status).map_err(|_| ())
+    fn hear(&self, transfer: &BulkToken, status: &mut [u8]) -> Result<Option<usize>, ()> {
+        self.device.poll_bulk_in(transfer, status).map_err(|_| ())
+    }
+
+    async fn stop(&self, transfer: BulkToken) {
+        let _ = self.device.retire_bulk(&transfer).await;
     }
 
     async fn close(&self, dci: u8) {
         // The next driver of the device may want the endpoint.
-        self.device.disarm_interrupt(dci).await;
         for _ in 0..OPEN_TRIES {
             if !self.device.is_current()
                 || self.device.endpoint_kind(dci).is_none()
@@ -260,7 +292,7 @@ impl Camera for ModuleCamera {
 
 /// How often the endpoint is asked for while the slot has other commands, a
 /// millisecond apart.
-const OPEN_TRIES: u32 = 100;
+pub(crate) const OPEN_TRIES: u32 = 100;
 
 #[cfg(feature = "kernel-test")]
 mod tests {
@@ -270,8 +302,8 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
-    /// The endpoint is the only one of the VideoControl interface, and the
-    /// interval of one that is known to count frames becomes an exponent.
+    /// The endpoint is the only one of the VideoControl interface, and an interval
+    /// that is no exponent at high speed counts frames.
     fn smoke_uvc_status_endpoint_is_found() -> TestResult {
         let config = |endpoints: u8, address: u8, size: u8, interval: u8| {
             let mut config = alloc::vec![9, 2, 0, 0, 2, 1, 0, 0x80, 50];
@@ -285,13 +317,24 @@ mod tests {
             let found = endpoint(config, 0, quirks, high_speed);
             found.map(|found| (found.ep_addr, found.max_packet, found.interval))
         };
-        let usual = config(1, 0x83, 16, 32);
-        if found(&usual, STATUS_INTERVAL, true) != Some((0x83, 16, 5))
-            || found(&usual, 0, true) != Some((0x83, 16, 16))
-            || found(&usual, STATUS_INTERVAL, false) != Some((0x83, 16, 32))
-        {
-            return TestResult::Fail("the endpoint should be found with its interval");
+        // What the endpoint says, and what it is at high speed and at another.
+        let intervals = [
+            (0, 7, 10),
+            (1, 1, 1),
+            (16, 16, 16),
+            (17, 8, 17),
+            (32, 9, 32),
+            (255, 11, 255),
+        ];
+        for (says, high, full) in intervals {
+            let config = config(1, 0x83, 16, says);
+            if found(&config, 0, true) != Some((0x83, 16, high))
+                || found(&config, 0, false) != Some((0x83, 16, full))
+            {
+                return TestResult::Fail("the endpoint should be found with its interval");
+            }
         }
+        let usual = config(1, 0x83, 16, 6);
         if found(&usual, BUILTIN_ISIGHT, true).is_some() {
             return TestResult::Fail("an iSight has no status endpoint");
         }
@@ -299,7 +342,6 @@ mod tests {
             config(2, 0x83, 16, 6),
             config(1, 0x03, 16, 6),
             config(1, 0x83, 7, 6),
-            config(1, 0x83, 16, 0),
             alloc::vec![9, 4, 0, 0, 1, 14, 1, 0, 0, 7, 5, 0x83],
             alloc::vec![0, 0, 0],
         ];
@@ -313,28 +355,32 @@ mod tests {
     /// A camera that says what it is made to.
     struct Fake<'a> {
         node: usize,
+        /// Whether it is in use, each time that somebody looks. Then it is gone.
+        used: &'a IrqSafeSpinLock<VecDeque<bool>>,
         said: &'a IrqSafeSpinLock<VecDeque<Result<Vec<u8>, ()>>>,
-        /// How often its endpoint was opened, and closed.
-        opened: &'a IrqSafeSpinLock<(u32, u32)>,
+        /// How many transfers were begun, and how many taken back.
+        transfers: &'a IrqSafeSpinLock<(u32, u32)>,
     }
 
     impl Camera for Fake<'_> {
+        type Transfer = ();
+
         fn nodes(&self) -> Option<Vec<usize>> {
-            // It goes once it has said everything.
-            let more = !self.said.lock().is_empty();
-            more.then(|| alloc::vec![self.node])
+            let used = self.used.lock().pop_front()?;
+            narf_drivers_video::devfs_bridge::__use_for_test(self.node, used);
+            Some(alloc::vec![self.node])
         }
 
         fn controls(&self, _node: usize) -> Option<BoundControls> {
             Some((alloc::vec![(ControlId::Brightness, 2)], (2, 1)))
         }
 
-        async fn open(&self, endpoint: EndpointConfig, _len: u32) -> bool {
-            self.opened.lock().0 += 1;
-            endpoint.dci() == 7
+        async fn begin(&self, endpoint: EndpointConfig, len: usize) -> Option<()> {
+            self.transfers.lock().0 += 1;
+            (endpoint.dci() == 7 && len == STATUS_LEN).then_some(())
         }
 
-        fn hear(&self, _dci: u8, status: &mut [u8]) -> Result<Option<usize>, ()> {
+        fn hear(&self, _transfer: &(), status: &mut [u8]) -> Result<Option<usize>, ()> {
             let Some(said) = self.said.lock().pop_front() else {
                 return Ok(None);
             };
@@ -343,16 +389,19 @@ mod tests {
             Ok(Some(said.len()))
         }
 
-        async fn close(&self, _dci: u8) {
-            self.opened.lock().1 += 1;
+        async fn stop(&self, _transfer: ()) {
+            self.transfers.lock().1 += 1;
         }
+
+        async fn close(&self, _dci: u8) {}
     }
 
-    /// The listener opens the endpoint once, and again after a failure, passes on
-    /// what the camera says while a node is open, and lets go when it is gone.
-    fn smoke_uvc_status_listens_until_the_camera_goes() -> TestResult {
+    /// A transfer waits at the endpoint as long as the camera is in use, and is
+    /// taken back when the last use ends. After a failure there is none before the
+    /// next use.
+    fn smoke_uvc_status_listens_while_the_camera_is_used() -> TestResult {
         use narf_drivers_video::devfs_bridge::{
-            __set_open_for_test, get_device, register_video, unregister_video,
+            __use_for_test, get_device, register_video, unregister_video,
         };
         use narf_drivers_video::v4l2_ioctl::ControlState;
         let node = register_video("status test camera");
@@ -368,35 +417,44 @@ mod tests {
             companion: None,
         };
         let value = |value: u8| Ok(alloc::vec![1, 2, 0, 2, 0, value, 0]);
-        let run = |said: [Result<Vec<u8>, ()>; 3]| {
+        let run = |used: &[bool], said: Vec<Result<Vec<u8>, ()>>| {
+            let used = IrqSafeSpinLock::new(used.iter().copied().collect());
             let said = IrqSafeSpinLock::new(VecDeque::from(said));
-            let opened = IrqSafeSpinLock::new((0, 0));
+            let transfers = IrqSafeSpinLock::new((0, 0));
             let camera = Fake {
                 node,
+                used: &used,
                 said: &said,
-                opened: &opened,
+                transfers: &transfers,
             };
             narf_scheduler::block_on_spin(listen(camera, endpoint, None));
-            let counts = *opened.lock();
+            let counts = *transfers.lock();
             let shown = get_device(node).map(|dev| dev.lock().controls[0].value);
             (counts, shown)
         };
-        let unheard = run([value(3), value(4), value(5)]);
-        __set_open_for_test(node, true);
-        let heard = run([value(6), Err(()), value(7)]);
-        __set_open_for_test(node, false);
+        let unused = run(&[false; 2], alloc::vec![value(3)]);
+        let ends = run(&[true, false, false], Vec::new());
+        let fails = run(&[true; 3], alloc::vec![value(6), Err(()), value(7)]);
+        let again = run(&[true, true, false, true], alloc::vec![Err(()), value(8)]);
+        __use_for_test(node, false);
         unregister_video(node);
-        if unheard != ((1, 1), Some(0)) {
-            return TestResult::Fail("without an open node nobody listens");
+        if unused != ((0, 0), Some(0)) {
+            return TestResult::Fail("nobody listens to a camera that is not used");
         }
-        if heard != ((2, 1), Some(7)) {
-            return TestResult::Fail("a value should reach the node, after a failure too");
+        if ends != ((1, 1), Some(0)) {
+            return TestResult::Fail("the end of the last use should take the transfer back");
+        }
+        if fails != ((2, 1), Some(6)) {
+            return TestResult::Fail("a value should reach the node, and none after a failure");
+        }
+        if again != ((2, 1), Some(8)) {
+            return TestResult::Fail("the next use should listen anew");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/usb/uvc",
-        smoke_uvc_status_listens_until_the_camera_goes
+        smoke_uvc_status_listens_while_the_camera_is_used
     );
 
     /// `uvc_event_control`: only the value of a control is news, and what the

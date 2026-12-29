@@ -17,8 +17,8 @@ use super::extension_unit::{self as unit, CAP_GET, CAP_SET, GET_CUR, SET_CUR};
 use super::extension_unit::{GET_DEF, GET_MAX, GET_MIN, GET_RES};
 use super::*;
 
-const UVCIOC_CTRL_MAP: u32 = 0xC060_7520;
-const UVCIOC_CTRL_MAP32: u32 = 0xC058_7520;
+pub(super) const UVCIOC_CTRL_MAP: u32 = 0xC060_7520;
+pub(super) const UVCIOC_CTRL_MAP32: u32 = 0xC058_7520;
 
 const EEXIST: i64 = 17;
 

@@ -33,6 +33,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use core::future::Future;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::{
@@ -154,6 +155,8 @@ pub struct VideoDevice {
     /// How many opens there are of each `enum v4l2_priority`
     /// (`v4l2_prio_state`), of all nodes of the camera.
     pub(crate) opens: Arc<IrqSafeSpinLock<[usize; 4]>>,
+    /// Who needs the camera to answer.
+    pub(crate) uses: Arc<Uses>,
     /// Set for the metadata node of a camera, which has no pictures.
     pub(crate) meta: Option<crate::v4l2_ioctl::MetaStream>,
     /// The metadata node of this camera. Its lock is taken after this one.
@@ -250,6 +253,7 @@ impl VideoDevice {
             buffers: Vec::new(),
             owner: None,
             opens: Arc::new(IrqSafeSpinLock::new([0; 4])),
+            uses: Arc::default(),
             meta: None,
             meta_node: None,
             listeners: Vec::new(),
@@ -527,18 +531,57 @@ pub fn set_stream_ops(index: usize, ops: crate::v4l2_ioctl::StreamOps) -> bool {
     }
 }
 
-/// Whether any file has the node, or the one of its metadata, open.
-pub fn is_open(index: usize) -> bool {
-    let opens = get_device(index).map(|dev| dev.lock().opens.clone());
-    opens.is_some_and(|opens| opens.lock().iter().any(|opens| *opens != 0))
+/// Who needs a camera to answer (`uvc_device::status_users`): the requests that ask it
+/// for something, for as long as they take, and how many there were so far.
+#[derive(Debug, Default)]
+pub(crate) struct Uses {
+    now: AtomicU32,
+    all: AtomicU32,
+}
+
+/// One use of a camera (`uvc_pm_get`), which ends with this (`uvc_pm_put`).
+#[derive(Debug)]
+pub(crate) struct CameraUse(Arc<Uses>);
+
+impl CameraUse {
+    pub(crate) fn of(dev: &SharedDevice) -> Self {
+        let uses = dev.lock().uses.clone();
+        uses.now.fetch_add(1, Ordering::SeqCst);
+        uses.all.fetch_add(1, Ordering::SeqCst);
+        CameraUse(uses)
+    }
+}
+
+impl Drop for CameraUse {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether node `index` needs its camera now: it streams, a request asks the camera
+/// for something, or the camera takes its time to set a control for a file that is
+/// still open. With that goes how many such requests there were so far.
+pub fn camera_uses(index: usize) -> (bool, u32) {
+    let Some(dev) = get_device(index) else {
+        return (false, 0);
+    };
+    let dev = dev.lock();
+    let mut setters = dev.setters.iter();
+    let waits = setters.any(|(_, file)| file.strong_count() != 0);
+    let asks = dev.uses.now.load(Ordering::SeqCst) != 0;
+    let all = dev.uses.all.load(Ordering::SeqCst);
+    (dev.streaming || waits || asks, all)
 }
 
 #[doc(hidden)]
-/// Test-only: as if a file of `/dev/video<index>` was opened, or closed.
-pub fn __set_open_for_test(index: usize, open: bool) {
+/// Test-only: as if a request asked the camera of `/dev/video<index>` for something,
+/// or was over.
+pub fn __use_for_test(index: usize, used: bool) {
     if let Some(dev) = get_device(index) {
-        let opens = dev.lock().opens.clone();
-        opens.lock()[0] = usize::from(open);
+        let uses = dev.lock().uses.clone();
+        if uses.now.swap(u32::from(used), Ordering::SeqCst) == 0 && used {
+            uses.all.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 

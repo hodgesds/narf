@@ -15,8 +15,8 @@ use narf_filesystem::sysfs::param_set_bool;
 
 use super::*;
 
-const UVCIOC_CTRL_QUERY: u32 = 0xC010_7521;
-const UVCIOC_CTRL_QUERY32: u32 = 0xC00C_7521;
+pub(super) const UVCIOC_CTRL_QUERY: u32 = 0xC010_7521;
+pub(super) const UVCIOC_CTRL_QUERY32: u32 = 0xC00C_7521;
 
 const EBADRQC: i64 = 56;
 

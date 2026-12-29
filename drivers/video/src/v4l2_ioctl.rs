@@ -85,7 +85,7 @@ use narf_memory::address_space::UserPagePin;
 use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 use narf_memory::PhysAddr;
 
-use crate::devfs_bridge::VideoDevice;
+use crate::devfs_bridge::{CameraUse, VideoDevice};
 use crate::uvc::commit::VsProbeCommit;
 use crate::uvc::{ControlId, RawFormat};
 
@@ -1691,12 +1691,6 @@ pub fn dispatch<'a>(
         if dev.lock().disconnected {
             return Ok(errno(ENODEV));
         }
-        if let Some(answer) = extension_unit::ctrl_query(&dev, cmd, arg, ctx).await? {
-            return Ok(answer);
-        }
-        if let Some(answer) = control_map::ctrl_map(&dev, cmd, arg, ctx).await? {
-            return Ok(answer);
-        }
         // `v4l2_translate_cmd`
         let asked = cmd;
         let cmd = if ctx.in_compat_syscall() {
@@ -1704,6 +1698,14 @@ pub fn dispatch<'a>(
         } else {
             asked
         };
+        let asks_camera = asks_camera(cmd) && dev.lock().meta.is_none();
+        let _use = asks_camera.then(|| CameraUse::of(&dev));
+        if let Some(answer) = extension_unit::ctrl_query(&dev, cmd, arg, ctx).await? {
+            return Ok(answer);
+        }
+        if let Some(answer) = control_map::ctrl_map(&dev, cmd, arg, ctx).await? {
+            return Ok(answer);
+        }
         let dir = ioc_dir(cmd);
         let mut buf = vec![0u8; ioc_size(cmd)];
         if dir & IOC_WRITE != 0 {
@@ -1765,6 +1767,31 @@ pub fn dispatch<'a>(
         }
         Ok(ret)
     })
+}
+
+/// `uvc_v4l2_unlocked_ioctl`: the requests that may ask the camera for something.
+/// Streaming is a use of its own.
+fn asks_camera(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        control_map::UVCIOC_CTRL_MAP
+            | control_map::UVCIOC_CTRL_MAP32
+            | extension_unit::UVCIOC_CTRL_QUERY
+            | extension_unit::UVCIOC_CTRL_QUERY32
+            | VIDIOC_G_CTRL
+            | VIDIOC_G_EXT_CTRLS
+            | VIDIOC_G_INPUT
+            | VIDIOC_QUERYCTRL
+            | VIDIOC_QUERYMENU
+            | VIDIOC_QUERY_EXT_CTRL
+            | VIDIOC_S_CTRL
+            | VIDIOC_S_EXT_CTRLS
+            | VIDIOC_S_FMT
+            | VIDIOC_S_INPUT
+            | VIDIOC_S_PARM
+            | VIDIOC_TRY_EXT_CTRLS
+            | VIDIOC_TRY_FMT
+    )
 }
 
 /// The requests with `INFO_FL_ALWAYS_COPY` that a camera has: the application
@@ -3544,6 +3571,7 @@ async fn subscribe_event(
     let turn = dev.lock().control_lock.clone();
     let _turn = turn.lock().await;
     let initial = flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0;
+    let _use = initial.then(|| CameraUse::of(dev));
     let value = match initial {
         true => current_value(dev, id).await.ok(),
         false => None,

@@ -2943,6 +2943,8 @@ impl ListenedCamera {
 }
 
 impl crate::uvc_status::Camera for ListenedCamera {
+    type Transfer = crate::xhci::BulkToken;
+
     fn nodes(&self) -> Option<Vec<usize>> {
         self.place()?;
         let devices = UVC_DEVICES.lock();
@@ -2954,20 +2956,37 @@ impl crate::uvc_status::Camera for ListenedCamera {
         bound_controls(uvc_index_for_video_node(node)?)
     }
 
-    async fn open(&self, endpoint: crate::xhci::EndpointConfig, len: u32) -> bool {
-        let Some((controller, slot)) = self.place() else {
-            return false;
-        };
-        // It is there already since the camera was bound.
-        let _ = controller.configure_endpoints(slot, &[endpoint]).await;
-        let armed = controller.arm_interrupt_in(slot, endpoint.dci(), len);
-        armed.is_ok()
+    async fn begin(
+        &self,
+        endpoint: crate::xhci::EndpointConfig,
+        len: usize,
+    ) -> Option<Self::Transfer> {
+        let (controller, slot) = self.place()?;
+        let generation = controller.device_generation(slot)?;
+        let dci = endpoint.dci();
+        // As a rule it is there since the camera was bound.
+        if controller.endpoint_kind(slot, generation, dci).is_none() {
+            let there = UvcTransport::configure_endpoints(&*controller, slot, &[endpoint]);
+            let _ = there.await;
+        }
+        for _ in 0..crate::uvc_status::OPEN_TRIES {
+            if let Ok(transfer) = controller.begin_interrupt_in(slot, dci, generation, len) {
+                return Some(transfer);
+            }
+            narf_time::sleep_ms(1).await;
+        }
+        None
     }
 
-    fn hear(&self, dci: u8, status: &mut [u8]) -> Result<Option<usize>, ()> {
-        let (controller, slot) = self.place().ok_or(())?;
-        let heard = controller.poll_interrupt_in(slot, dci, status);
-        heard.map_err(|_| ())
+    fn hear(&self, transfer: &Self::Transfer, status: &mut [u8]) -> Result<Option<usize>, ()> {
+        let (controller, _) = self.place().ok_or(())?;
+        controller.poll_bulk_in(transfer, status).map_err(|_| ())
+    }
+
+    async fn stop(&self, transfer: Self::Transfer) {
+        if let Some((controller, _)) = self.place() {
+            let _ = controller.retire_bulk(&transfer).await;
+        }
     }
 
     async fn close(&self, _dci: u8) {
