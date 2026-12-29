@@ -668,6 +668,10 @@ impl PumpCore {
                 self.pending_page = Some(page);
                 self.classic.note_inquiry_stopping();
             }
+            // Its cancel is on the way.
+            ClassicPhase::InquiryStopping if self.pending_page.is_none() => {
+                self.pending_page = Some(page);
+            }
             _ => return Err(ClassicPairError::Busy),
         }
         if let Some(p) = self.pairing_mut(&bd) {

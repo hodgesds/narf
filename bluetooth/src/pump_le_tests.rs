@@ -788,7 +788,7 @@ kernel_test_in!(
 /// A BR/EDR connect while a discovery inquires cancels the inquiry, and the
 /// page goes out when that is done: no Inquiry Complete follows (§7.1.2). The
 /// discovery is over. A page that a reset leaves without an end keeps no
-/// other one back.
+/// other one back. A connect right after STOP_DISCOVERY waits for that too.
 fn smoke_pump_page_ends_the_discovery() -> TestResult {
     run_fixture(|| {
         let radio = Obedient::powered([0; 8])?;
@@ -818,6 +818,15 @@ fn smoke_pump_page_ends_the_discovery() -> TestResult {
         radio.event(EventCode::InquiryComplete, &[0x00]);
         if with_core(0, |core| core.discovery.is_on()) != Some(false) {
             return Err("a link that ended took the end of the inquiry with it");
+        }
+        radio.set(START_DISCOVERY, &[0x01])?;
+        let _ = radio.sent();
+        let stop = with_core(0, |core| core.discovery_stop());
+        let pages = classic_connect(0, PEER);
+        radio.settle();
+        let last = radio.sent().pop().map(|c| c.opcode);
+        if stop != Some(Ok(())) || pages.is_err() || last != Some(op::HCI_CREATE_CONNECTION) {
+            return Err("a connect was refused while an inquiry was being cancelled");
         }
         Ok(())
     })

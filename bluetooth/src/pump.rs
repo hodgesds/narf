@@ -4256,8 +4256,8 @@ impl PumpCore {
 
     /// Page a peer (§7.1.5). From Inquiring this first
     /// issues Inquiry_Cancel and defers Create_Connection until
-    /// that has completed; from Idle it issues
-    /// Create_Connection directly. Forbidden while a page is
+    /// that has completed, as it does when one is on the way; from
+    /// Idle it issues Create_Connection directly. Forbidden while a page is
     /// already in flight or a classic connection is established.
     pub fn classic_connect(&mut self, bd_addr: [u8; 6]) -> Result<(), ClassicError> {
         let page = self.page_request(bd_addr);
@@ -4267,6 +4267,11 @@ impl PumpCore {
                     .map_err(|_| ClassicError::Transport)?;
                 self.pending_page = Some(page);
                 self.classic.note_inquiry_stopping();
+                Ok(())
+            }
+            // Its cancel is on the way.
+            ClassicPhase::InquiryStopping if self.pending_page.is_none() => {
+                self.pending_page = Some(page);
                 Ok(())
             }
             ClassicPhase::Idle => self.issue_page(page),
