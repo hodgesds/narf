@@ -3744,6 +3744,11 @@ impl FileOps for FuseFile {
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            // The others move what is behind the range. The server does not
+            // hear of them, not even by a FUSE_OPEN.
+            if mode & !self.fallocate_modes() != 0 {
+                return Err(FsError::Unsupported);
+            }
             let handle = self.opened(true).await?;
             handle.fallocate(mode, offset, len).await
         })
