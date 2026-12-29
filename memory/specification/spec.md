@@ -1743,7 +1743,8 @@ impl AddressSpace {
     /// Read one batch of this address space's pages back from an area, for
     /// swapoff; `Ok(false)` at the end of the walk. Pages in transit are
     /// passed over, so the caller walks again until the area is empty. A page
-    /// of a PROT_NONE mapping comes back without a leaf.
+    /// of a PROT_NONE mapping comes back without a leaf. One that cannot be read
+    /// stays without contents: each access to it is `Bus`.
     pub fn unuse_swap_area(&self, swap_type: u8, cursor: &mut u64)
         -> Result<bool, SwapError>;
     /// Select bounded private-anonymous resident runs with CLOCK ageing.
