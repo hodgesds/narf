@@ -479,11 +479,14 @@ impl SharedSwapOut {
             self.meet(family, scan);
         }
         let references = cow::count_beside_cache(phys).max(1) as usize;
-        if holders.len() < references {
+        let missing = references.saturating_sub(holders.len());
+        // Nobody is looked for if there are more than the pass may ask.
+        if missing != 0 && missing <= self.asks_left(scan) {
             let known = (holders.iter())
                 .filter_map(|holder| Some((self.space(holder.root)?.fork_family(), holder.va)));
-            let places = fork_family::places(phys, known);
-            for &family in places.keys() {
+            let (places, asked) = fork_family::places(phys, known, self.asks_left(scan));
+            self.asked = self.asked.saturating_add(asked);
+            for (family, _) in fork_family::by_family(&places) {
                 self.meet(family, scan);
             }
             let this = &*self;

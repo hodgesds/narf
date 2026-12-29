@@ -4164,7 +4164,7 @@ impl AddressSpace {
     ///
     /// Returns `Ok(false)` when the address is not an eligible resident base
     /// page (hole, lazy page, shared/locked mapping, a page that others have
-    /// too, or already sampled).
+    /// too or that KSM merged, or already sampled).
     ///
     /// # Safety
     /// `self.root` must be a live user page-table root and address-space
@@ -17573,6 +17573,13 @@ impl AddressSpace {
         let mut failed = 0usize;
         let audit = matches!(conform, Conform::Audit);
         let moves = matches!(conform, Conform::Move(..));
+        // The zero page, and a page of the vDSO that the program has no copy of, are the
+        // kernel's and nowhere wrong (`vm_normal_folio`, `folio_test_reserved`).
+        let is_kernels = |perms: RegionPerms, phys: PhysAddr| {
+            crate::ksm::is_zero_page(phys)
+                || perms.contains(RegionPerms::LOCK_EXEMPT)
+                    && crate::frame::cow::count_beside_cache(phys) > 1
+        };
         self.regions
             .lock()
             .for_each_overlapping(begin, end, |region| {
@@ -17597,7 +17604,7 @@ impl AddressSpace {
                     if moves {
                         let va = VirtAddr::new(rbase + (idx as u64) * 4096);
                         candidates.push((va, None, 1, shared));
-                    } else if audit || shared {
+                    } else if shared || audit && !is_kernels(region.perms, phys) {
                         failed += 1;
                     }
                 }

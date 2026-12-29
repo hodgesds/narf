@@ -143,7 +143,7 @@ pub fn migrate_misplaced_shared_page(
     move_for_all(space, va, src, node, ASK_IN_FAULT)
 }
 
-/// How many address spaces a page fault asks at most for the holders of a page.
+/// How often a page fault asks at most for the holders of a page.
 const ASK_IN_FAULT: usize = 1 << 10;
 
 fn move_for_all(
@@ -359,9 +359,9 @@ fn migrate_frame_multi(
     }
 
     let references = crate::frame::cow::count_beside_cache(src) as usize;
-    if owners.len() < references {
-        let places = fork_family::places(src, known.into_iter());
-        for &family in places.keys() {
+    if owners.len() < references && references - owners.len() <= most {
+        let (places, _) = fork_family::places(src, known.into_iter(), most);
+        for (family, _) in fork_family::by_family(&places) {
             families.meet(family);
         }
         let members = |family| families.members(family);

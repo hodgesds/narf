@@ -3124,7 +3124,8 @@ failure of the call. A node without memory ends it with `ENODEV`, one outside
 `cpuset.mems` with `EACCES`, and a page that found no memory there with the
 number of pages left (`do_pages_move`). A private page that several mappings have after a
 fork, or because KSM merged it, counts as mapped by others, also while they have not
-touched it, and `MPOL_MF_MOVE_ALL` moves it for all of them. `migrate_pages(2)` moves
+touched it, and `MPOL_MF_MOVE_ALL` moves it for all of them. A query without nodes finds
+such a page too (`do_pages_stat_array`). `migrate_pages(2)` moves
 the caller's resident private pages between node masks. There, and in `mbind(2)`, such a
 page stays without `MPOL_MF_MOVE_ALL`, which is no failure
 (`migrate_folio_add`); `migrate_pages(2)` has that with `CAP_SYS_NICE`. The kernel's own

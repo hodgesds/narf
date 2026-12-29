@@ -32,7 +32,6 @@
 #[path = "fork_family_tests.rs"]
 mod tests;
 
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -60,7 +59,8 @@ fn shard(family: u64) -> &'static IrqSafeSpinLock<Members> {
 const BATCH: usize = 64;
 
 /// How many address spaces, and addresses in them, are asked at most for the holders of a
-/// page that moves, or by a task that reclaims itself in one pass. Linux asks all.
+/// page that moves, or by a task that reclaims itself in one pass. The places that ksmd
+/// knows count too. Linux asks all.
 pub(crate) const ASK_DIRECT: usize = 1 << 15;
 
 /// Call `each` for the address spaces that are listed for `family`, going through
@@ -94,57 +94,75 @@ pub(crate) fn for_each_member(
     seen
 }
 
-/// The addresses at which a page may be, for each family that may have it.
-pub(crate) type Places = BTreeMap<u64, BTreeSet<u64>>;
+/// Where a page may be: a family, and an address in those of it. In order, and each once.
+pub(crate) type Places = Vec<(u64, u64)>;
 
 /// Where to look for the page in `phys`: at the address where one of a family is `known` to
-/// have it, for all of that family, and where ksmd had it if KSM merged it.
+/// have it, for all of that family, and where ksmd had it if KSM merged it. Goes through
+/// `most` of the places that ksmd knows at the most, and returns how many those were.
+/// Without memory some are missing.
 #[inline(never)]
-pub(crate) fn places(phys: PhysAddr, known: impl Iterator<Item = (u64, VirtAddr)>) -> Places {
-    let mut places = Places::new();
-    let known = known.map(|(family, va)| (family, va.as_u64()));
-    let all = known.chain(crate::ksm::places_of(phys));
-    for (family, va) in all.filter(|&(family, _)| family != 0) {
-        places.entry(family).or_default().insert(va);
+pub(crate) fn places(
+    phys: PhysAddr,
+    known: impl Iterator<Item = (u64, VirtAddr)>,
+    most: usize,
+) -> (Places, usize) {
+    let (mut places, asked) = crate::ksm::places_of(phys, most);
+    for (family, va) in known.filter(|&(family, _)| family != 0) {
+        if places.try_reserve(1).is_err() {
+            break;
+        }
+        places.push((family, va.as_u64()));
     }
-    places
+    places.sort_unstable();
+    places.dedup();
+    (places, asked)
+}
+
+/// Each family in `places`, and the places of it.
+pub(crate) fn by_family(places: &[(u64, u64)]) -> impl Iterator<Item = (u64, &[(u64, u64)])> {
+    (places.chunk_by(|a, b| a.0 == b.0)).map(|part| (part[0].0, part))
 }
 
 /// Add to `holders`, who are known to have the page in `phys`, those of the families in
 /// `places` that have it at an address there, until there are as many as `references`.
-/// `members` gives the address spaces of a family. Asks `most` times at the most, and returns
-/// how often it did.
+/// `members` gives the address spaces of a family, each once. Asks `most` times at the most,
+/// and returns how often it did.
 pub(crate) fn find_holders<'a, M: Iterator<Item = &'a AddressSpace>>(
     phys: PhysAddr,
     holders: &mut Vec<Owner>,
     references: usize,
-    places: &Places,
+    places: &[(u64, u64)],
     members: impl Fn(u64) -> M,
     most: usize,
 ) -> usize {
     let missing = references.saturating_sub(holders.len());
-    if missing > most || holders.try_reserve(missing).is_err() {
+    // A program decides how many there are, so there may be no memory for it.
+    let mut known: Vec<(u64, u64)> = Vec::new();
+    if missing == 0
+        || missing > most
+        || holders.try_reserve(missing).is_err()
+        || known.try_reserve_exact(holders.len()).is_err()
+    {
         return 0;
     }
+    known.extend((holders.iter()).map(|holder| (holder.root.as_u64(), holder.va.as_u64())));
+    known.sort_unstable();
     let mut asked = 0;
-    if missing != 0 {
-        let mut known: BTreeSet<(u64, u64)> = holders
-            .iter()
-            .map(|holder| (holder.root.as_u64(), holder.va.as_u64()))
-            .collect();
-        'places: for (&family, addresses) in places {
-            for space in members(family) {
-                for &va in addresses {
-                    if asked == most || holders.len() == references {
-                        break 'places;
-                    }
-                    asked += 1;
-                    if space.has_private_page(va, phys) && known.insert((space.root.as_u64(), va)) {
-                        holders.push(Owner {
-                            root: space.root,
-                            va: VirtAddr::new(va),
-                        });
-                    }
+    for (family, places) in by_family(places) {
+        for space in members(family) {
+            for &(_, va) in places {
+                if asked == most || holders.len() == references {
+                    return asked;
+                }
+                asked += 1;
+                let at = (space.root.as_u64(), va);
+                // Nobody else is met twice: an address space is in one family.
+                if known.binary_search(&at).is_err() && space.has_private_page(va, phys) {
+                    holders.push(Owner {
+                        root: space.root,
+                        va: VirtAddr::new(va),
+                    });
                 }
             }
         }

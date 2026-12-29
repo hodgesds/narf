@@ -246,6 +246,13 @@ fn smoke_ksm_page_that_nobody_maps() -> TestResult {
             cow::count(phys) == 2 && crate::rmap::owner_count(phys) == 0,
             "somebody maps the page, or a child has it not",
         )?;
+        let (places, seen) = ksm::places_of(phys, usize::MAX);
+        check(
+            places.len() == 2 && seen == 2,
+            "ksmd does not know the two places",
+        )?;
+        let (places, seen) = ksm::places_of(phys, 1);
+        check(places.len() == 1 && seen == 1, "went on too far")?;
         for space in [&child, &cousin] {
             space.scheduler_attach_user_task();
         }

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{for_each_member, AddressSpace, BATCH};
-use crate::address_space::{Region, RegionPerms};
+use crate::address_space::{Conform, Region, RegionPerms};
 use crate::frame::cow;
 use crate::migrate::{
     migrate_misplaced_shared_page, migrate_shared_private_page, shared_private_page, MigrateError,
@@ -236,8 +236,8 @@ fn smoke_migrate_pages_leaves_a_shared_page() -> TestResult {
 }
 kernel_test_in!("memory/migrate", smoke_migrate_pages_leaves_a_shared_page);
 
-/// The kernel keeps its own page in a private mapping, as that of the vDSO, and
-/// `migrate_pages` does not count it.
+/// The kernel keeps its own page in a private mapping, as that of the vDSO, and neither
+/// `migrate_pages` nor `mbind` counts it.
 fn smoke_migrate_leaves_a_page_of_the_kernel() -> TestResult {
     run(|| {
         let special = RegionPerms::READ | RegionPerms::COW | RegionPerms::LOCK_EXEMPT;
@@ -253,6 +253,10 @@ fn smoke_migrate_leaves_a_page_of_the_kernel() -> TestResult {
         // SAFETY: a live, inactive address space.
         let left = unsafe { space.migrate_pages_between(1 << node, 1 << other, true) };
         check(left == Ok(0), "a page that stays is a failure")?;
+        // SAFETY: as above.
+        let misplaced =
+            unsafe { space.conform_range_to_nodes(AT, 4096, 1 << other, Conform::Audit) };
+        check(misplaced == 0, "MPOL_MF_STRICT finds it on the wrong node")?;
         check(
             frame(&space) == phys && cow::count(phys) == 2,
             "the program got a copy",

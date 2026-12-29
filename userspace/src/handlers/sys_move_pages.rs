@@ -205,6 +205,16 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
     let allowed = online_mems_allowed(current_task_id());
     // `vma_lookup`.
     let mapped = |va: u64| as_ref.range_any_mapped(VirtAddr::new(va & !0xFFF), 4096);
+    // Where the page is, also one of a private mapping that has no leaf: `fork` copies none
+    // here for a child, where Linux does (`copy_present_ptes`).
+    let frame_of = |va: u64| {
+        let leaf = mapped_phys(&as_ref, va).map(narf_memory::PhysAddr::new);
+        leaf.or_else(|| {
+            let (perms, phys) = as_ref.page_backing(VirtAddr::new(va & !0xFFF))?;
+            let private = !perms.contains(narf_memory::RegionPerms::SHARED);
+            (private && phys.raw() != 0).then_some(phys)
+        })
+    };
     let mut result = SyscallReturn::ok(0);
     // How many statuses there are to write.
     let mut done = count;
@@ -292,9 +302,12 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         } else if !mapped(va) {
             -EFAULT as i32
         } else {
-            mapped_phys(&as_ref, va)
-                .map(|phys| numa_node_for_phys(phys) as i32)
-                .unwrap_or(-ENOENT as i32)
+            match frame_of(va) {
+                // `do_pages_stat_array` has the same answer as `__add_folio_for_migration`.
+                Some(phys) if narf_memory::ksm::is_zero_page(phys) => -EFAULT as i32,
+                Some(phys) => numa_node_for_phys(phys.raw()) as i32,
+                None => -ENOENT as i32,
+            }
         };
         statuses[i * 4..i * 4 + 4].copy_from_slice(&status.to_ne_bytes());
     }

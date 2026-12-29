@@ -642,7 +642,8 @@ pub fn tier_nodes(tier: u8) -> u64;
 pub fn demotion_target(source: usize, allowed: u64) -> Option<usize>;
 
 /// Temporarily remove an eligible private resident leaf for NUMA sampling. A page that
-/// others have too, or that is pinned, is not eligible (`folio_can_map_prot_numa`).
+/// others have too, that KSM merged, or that is pinned is not eligible
+/// (`folio_can_map_prot_numa`).
 pub unsafe fn protect_numa_hint_page(vaddr: VirtAddr) -> Result<bool, AddressSpaceError>;
 /// Consume the recorded hint before restoring or migrating its backing.
 pub fn take_numa_hint(vaddr: VirtAddr) -> bool;
@@ -1514,8 +1515,8 @@ impl UserPagePin {
 ///     node for all of them. A frame with more references than holders, but for
 ///     that of the swap cache, stays (MigrateError::Raced; Pinned for one that
 ///     the kernel keeps, as of the vDSO, or the zero page of KSM). It asks 2^15
-///     address spaces at most, and migrate_misplaced_shared_page, for the page
-///     fault of NUMA balancing, 2^10.
+///     times at most whether an address space has the page at an address, and
+///     migrate_misplaced_shared_page, for the page fault of NUMA balancing, 2^10.
 /// All of this holds on x86_64 and aarch64 alike.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
@@ -2931,7 +2932,8 @@ impl AddressSpace {
 
     /// Count the resident pages of a virtual range outside `keep_nodes`
     /// (`Conform::Audit`), only those that cannot be moved
-    /// (`CountUnmovable`), or migrate them (`Move`) and count those left.
+    /// (`CountUnmovable`), or migrate them (`Move`) and count those left. The
+    /// kernel's own, as of the vDSO, and the zero page of KSM do not count.
     pub unsafe fn conform_range_to_nodes(
         &self,
         start: VirtAddr,
@@ -4294,9 +4296,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   leaf lock. Whoever needs all holders compares what the reverse map names with
   the references of the frame, and only if there are more asks each member of the
   family for its region's backing at the addresses known: those of the owners, and
-  the one where a walk through an address space met the page. These questions, and
-  taking the members from the list, count against the same limit of a pass as the
-  questions to owners. A page that KSM merged is at unrelated addresses in unrelated
+  the one where a walk through an address space met the page. These questions,
+  taking the members from the list, and going through the addresses that ksmd knows
+  count against the same limit of a pass as the questions to owners. A page that KSM merged is at unrelated addresses in unrelated
   families, so each family is asked at those that the page has there. Where nobody of a
   family has a leaf, ksmd knows the address, from when it last came by (`ksm::places_of`,
   Linux `rmap_walk_ksm`), also once the address space that it met the page in has ended:

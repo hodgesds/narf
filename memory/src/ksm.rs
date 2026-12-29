@@ -1001,37 +1001,43 @@ fn unmerge(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
 /// Where ksmd had the merged page at `phys` when it last came by: the fork family of each
 /// mapping, and the address there (`rmap_walk_ksm`, which goes by the `anon_vma` and the
 /// address of each `rmap_item`). That of an address space which is in no family is left out,
-/// for no other can have the page through it. Nothing if KSM did not merge the page, while
-/// ksmd is at work, or without memory: a caller that misses somebody leaves the page alone.
-pub(crate) fn places_of(phys: PhysAddr) -> Vec<(u64, u64)> {
+/// for no other can have the page through it. Nothing if KSM did not merge the page.
+///
+/// It goes through `most` mappings at the most, and returns how many it went through: with
+/// those that have ended since, there can be many more than the page has now. A caller that
+/// misses somebody leaves the page alone. No spinlock may be held.
+pub(crate) fn places_of(phys: PhysAddr, most: usize) -> (Vec<(u64, u64)>, usize) {
+    /// Mappings under one hold of the lock, which keeps interrupts off.
+    const BATCH: usize = 256;
+
     let mut places = Vec::new();
+    let mut seen = 0;
     let Some(id) = ksm_pages::node_of(phys) else {
-        return places;
+        return (places, seen);
     };
-    loop {
-        let wanted = {
-            // Reclaim may run for an allocation that is made with this lock held.
-            let Some(guard) = STATE.try_lock() else {
-                return places;
-            };
-            let node = guard.as_ref().and_then(|st| Some((st, st.nodes.get(&id)?)));
-            let Some((state, node)) = node else {
-                return places;
-            };
-            if node.sharers.len() <= places.capacity() {
-                places.extend(node.sharers.iter().filter_map(|&(sid, va)| {
-                    let family = state.slots.get(&sid)?.family;
-                    (family != 0).then_some((family, va))
-                }));
-                return places;
-            }
-            node.sharers.len()
-        };
+    while seen < most {
+        let wanted = BATCH.min(most - seen);
         // Not under the lock.
-        if places.try_reserve_exact(wanted).is_err() {
-            return places;
+        if places.try_reserve(wanted).is_err() {
+            break;
+        }
+        let guard = STATE.lock();
+        let node = guard.as_ref().and_then(|st| Some((st, st.nodes.get(&id)?)));
+        let Some((state, node)) = node else {
+            break;
+        };
+        let rest = node.sharers.get(seen..).unwrap_or_default();
+        let part = &rest[..rest.len().min(wanted)];
+        places.extend(part.iter().filter_map(|&(sid, va)| {
+            let family = state.slots.get(&sid)?.family;
+            (family != 0).then_some((family, va))
+        }));
+        seen += part.len();
+        if part.len() < wanted {
+            break;
         }
     }
+    (places, seen)
 }
 
 /// Whether `aspace` has a KSM page in `[base, base + len)`. mremap asks before it moves
