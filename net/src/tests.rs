@@ -6796,8 +6796,9 @@ fn smoke_arp_cache_reachable_to_stale() -> TestResult {
 }
 kernel_test_in!("net/arp_cache", smoke_arp_cache_reachable_to_stale);
 
-fn smoke_arp_cache_eviction_lru() -> TestResult {
-    use crate::arp_cache::{__reset_for_test, entry_count, get_entry, insert, MAX_ENTRIES};
+/// `neigh_alloc`: a full table of neighbours in use refuses a new one, until one goes.
+fn smoke_arp_cache_refuses_past_gc_thresh3() -> TestResult {
+    use crate::arp_cache::{__reset_for_test, entry_count, get_entry, insert, remove, MAX_ENTRIES};
 
     __reset_for_test();
     for i in 0u32..MAX_ENTRIES as u32 {
@@ -6810,15 +6811,20 @@ fn smoke_arp_cache_eviction_lru() -> TestResult {
     }
     let overflow_ip = [10u8, 99, 99, 99];
     insert("eth0", overflow_ip, [0xFFu8; 6]);
-    if entry_count("eth0") > MAX_ENTRIES {
-        return TestResult::Fail("cache exceeded MAX_ENTRIES after eviction");
+    let refused = get_entry("eth0", overflow_ip).is_none() && entry_count("eth0") == MAX_ENTRIES;
+    remove("eth0", 0x0A000100u32.to_be_bytes());
+    insert("eth0", overflow_ip, [0xFFu8; 6]);
+    let entered = get_entry("eth0", overflow_ip).is_some();
+    __reset_for_test();
+    if !refused {
+        return TestResult::Fail("a full table took a new neighbour for one in use");
     }
-    if get_entry("eth0", overflow_ip).is_none() {
-        return TestResult::Fail("overflow entry should be in cache");
+    if !entered {
+        return TestResult::Fail("a table with room refused a neighbour");
     }
     TestResult::Pass
 }
-kernel_test_in!("net/arp_cache", smoke_arp_cache_eviction_lru);
+kernel_test_in!("net/arp_cache", smoke_arp_cache_refuses_past_gc_thresh3);
 
 fn smoke_arp_cache_multi_iface_separation() -> TestResult {
     use crate::arp_cache::{__reset_for_test, get_entry, insert};

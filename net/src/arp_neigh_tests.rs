@@ -219,9 +219,20 @@ fn arp_neighbours_keep_to_their_keys() -> TestResult {
         for last in 10..20 {
             arp_cache::insert(DEV, [10, 78, 0, last], PEER);
         }
-        if arp_cache::entry_count(DEV) != 4 || arp_cache::get_entry(DEV, [10, 78, 0, 19]).is_none()
-        {
-            return Err("there are not gc_thresh3 neighbours, the newest among them");
+        let known = |last| arp_cache::get_entry(DEV, [10, 78, 0, last]).is_some();
+        if arp_cache::entry_count(DEV) != 4 || !known(10) || known(19) {
+            return Err("there are not gc_thresh3 neighbours, the first ones");
+        }
+        // One that did not answer makes room.
+        ARP.set_gc(NET, Gc::Thresh3, 5);
+        arp_cache::mark_incomplete(DEV, silent);
+        for _ in 0..20 {
+            arp_cache::__force_retrans_due(DEV, silent);
+            let _ = arp_cache::poll_resolution(DEV, silent);
+        }
+        arp_cache::insert(DEV, [10, 78, 0, 19], PEER);
+        if !known(19) || arp_cache::get_entry(DEV, silent).is_some() {
+            return Err("a neighbour that did not answer keeps its place");
         }
         Ok(())
     })

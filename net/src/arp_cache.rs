@@ -200,15 +200,14 @@ fn now_ns() -> u64 {
 /// it.
 const FLUSH_NS: u64 = 5_000_000_000;
 
-/// `neigh_alloc`: make room for one more entry of `iface_name`, among those of its
-/// namespace that nobody entered to stay (`exempt_from_gc`).
-///
-/// LINUX-GAP: `neigh_alloc` refuses the new neighbour if no other can go
-/// ("neighbor table overflow"), which lets whoever fills the table keep
-/// everybody else from reaching a new neighbour.
-fn make_room(caches: &mut TcbVec<IfaceArpCache>, iface_name: &str, now: u64) {
+/// `neigh_alloc`: whether there is room for one more entry of `iface_name`, among those of
+/// its namespace that nobody entered to stay (`exempt_from_gc`). At `gc_thresh3` entries, and
+/// above `gc_thresh2` now and then, those go that did not answer, and those that have not
+/// changed for some seconds and wait for nothing (`neigh_forced_gc`). If none can go, the
+/// new one is refused.
+#[must_use]
+fn make_room(caches: &mut TcbVec<IfaceArpCache>, iface_name: &str, now: u64) -> bool {
     let net_ns_id = ARP.namespace_of(iface_name);
-    ARP.add_stat(net_ns_id, Stat::Allocs, 1);
     let is_ours = |cache: &IfaceArpCache| ARP.namespace_of(&cache.name) == net_ns_id;
     let ours: Vec<usize> = caches
         .iter()
@@ -227,10 +226,12 @@ fn make_room(caches: &mut TcbVec<IfaceArpCache>, iface_name: &str, now: u64) {
     );
     let since = now.saturating_sub(ARP.flushed_ns(net_ns_id));
     if held < third && (held < second || since <= FLUSH_NS) {
-        return;
+        ARP.add_stat(net_ns_id, Stat::Allocs, 1);
+        return true;
     }
     ARP.flushes(net_ns_id, now);
-    let surplus = held.saturating_sub(second).max(1);
+    // The new one counts already.
+    let surplus = (held + 1).saturating_sub(second).max(1);
     let mut gone = 0;
     for at in &ours {
         caches[*at].entries.retain(|_, e| {
@@ -244,30 +245,14 @@ fn make_room(caches: &mut TcbVec<IfaceArpCache>, iface_name: &str, now: u64) {
             !goes
         });
     }
-    if held - gone < third {
-        return;
-    }
-    ARP.add_stat(net_ns_id, Stat::TableFulls, 1);
-    // A Failed entry holds no usable address, and a Stale one can be re-resolved, while a
-    // Reachable one is a working translation: by state first, and by use only then.
-    fn rank(e: &ArpEntry) -> u8 {
-        match e.state {
-            ArpState::Failed => 0,
-            ArpState::Stale => 1,
-            ArpState::Incomplete => 2,
-            ArpState::Delay | ArpState::Probe => 3,
-            ArpState::Reachable => 4,
-        }
-    }
-    let victim = ours
-        .iter()
-        .flat_map(|at| caches[*at].entries.iter().map(move |(ip, e)| (*at, ip, e)))
-        .filter(|(_, _, e)| !e.is_permanent())
-        .min_by_key(|(_, _, e)| (rank(e), e.last_used_ns))
-        .map(|(at, ip, _)| (at, *ip));
-    if let Some((at, ip)) = victim {
-        caches[at].entries.remove(&ip);
-    }
+    let has_room = gone != 0 || held < third;
+    let stat = if has_room {
+        Stat::Allocs
+    } else {
+        Stat::TableFulls
+    };
+    ARP.add_stat(net_ns_id, stat, 1);
+    has_room
 }
 
 fn get_or_create_cache<'g>(
@@ -329,15 +314,16 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
 /// On an existing entry the MAC is updated and the state is reset to
 /// `Reachable` (this is what happens when an ARP reply arrives).
 ///
-/// LRU eviction is triggered if the cache is full before insertion.
+/// A new one for which there is no room is not entered ([`enter`]).
 pub fn insert(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
-    let _ = update_mapping(
-        iface_name,
-        ip,
-        mac,
-        ArpState::Reachable,
-        MappingUpdate::CreateOrReplace,
-    );
+    let _ = enter(iface_name, ip, mac);
+}
+
+/// `neigh_add` with NUD_REACHABLE. Whether there was room for it.
+#[must_use]
+pub(crate) fn enter(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) -> bool {
+    let mode = MappingUpdate::CreateOrReplace;
+    update_mapping(iface_name, ip, mac, ArpState::Reachable, mode)
 }
 
 /// Address-replacement rules for arp_process / neigh_update.
@@ -393,8 +379,8 @@ pub(super) fn update_mapping(
         usable = valid;
     } else if mode != MappingUpdate::CreateOrReplace {
         return false;
-    } else {
-        make_room(&mut g, iface_name, now);
+    } else if !make_room(&mut g, iface_name, now) {
+        return false;
     }
     get_or_create_cache(&mut g, iface_name).insert(
         ip,
@@ -432,7 +418,7 @@ pub(crate) enum Resolution {
     Started,
     /// Somebody is being asked already, or the address is known.
     UnderWay,
-    /// Nobody is to be asked, neither programs nor the link.
+    /// Nobody is to be asked, neither programs nor the link, or there is no room for it.
     Refused,
 }
 
@@ -464,8 +450,8 @@ fn start_probes(
     now: u64,
 ) -> bool {
     let known = get_or_create_cache(caches, iface_name).get(&ip).copied();
-    if known.is_none() {
-        make_room(caches, iface_name, now);
+    if known.is_none() && !make_room(caches, iface_name, now) {
+        return false;
     }
     let is_valid =
         known.is_some_and(|entry| !matches!(entry.state, ArpState::Incomplete | ArpState::Failed));
@@ -880,8 +866,6 @@ pub(crate) struct NeighQueue<T> {
     frames: TcbDeque<(usize, T)>,
     /// Sum of the charges (`neigh->arp_queue_len_bytes`).
     bytes: usize,
-    /// The neighbour's key in `PendingTable::by_age`.
-    born: u64,
 }
 
 impl<T> NeighQueue<T> {
@@ -892,59 +876,42 @@ impl<T> NeighQueue<T> {
     }
 }
 
-/// Every neighbour's queue, and the neighbours in the order they started one:
-/// `arp_tbl`'s here, `nd_tbl`'s in [`crate::ipv6_stack`].
+/// Every neighbour's queue: `arp_tbl`'s here, `nd_tbl`'s in [`crate::ipv6_stack`].
 pub(crate) struct PendingTable<A, T> {
     queues: TcbMap<NeighKey<A>, NeighQueue<T>>,
-    by_age: TcbMap<u64, NeighKey<A>>,
-    next_born: u64,
 }
 
 impl<A: Copy + Ord, T> PendingTable<A, T> {
     pub(crate) const fn new() -> Self {
         PendingTable {
             queues: TcbMap::new(),
-            by_age: TcbMap::new(),
-            next_born: 0,
         }
     }
 
     /// Queue `frame`, of `len` bytes, on the neighbour `key`. Past `most.0`
-    /// bytes the neighbour's oldest frames make room; past `most.1`
-    /// neighbours of the namespace the one that has waited longest does.
-    /// Returns the frames that left, for the caller to free outside the
-    /// table's lock, and that neighbour.
+    /// bytes the neighbour's oldest frames make room, and are returned for the
+    /// caller to free outside the table's lock. Where `most.1` neighbours of the
+    /// namespace have a queue there is none for another: it gets its frame back
+    /// (`neigh_alloc` refuses the neighbour).
     pub(crate) fn push_within(
         &mut self,
         most: (usize, usize),
         key: NeighKey<A>,
         len: usize,
         frame: T,
-    ) -> (TcbDeque<(usize, T)>, Option<NeighKey<A>>) {
+    ) -> Result<TcbDeque<(usize, T)>, T> {
         let charge = len.saturating_add(SKB_TRUESIZE_OVERHEAD);
         let mut dropped = TcbDeque::new();
-        let mut overflowed = None;
         if !self.queues.contains_key(&key) {
-            let is_ours = |other: &NeighKey<A>| other.0 == key.0;
-            if self.queues.keys().filter(|other| is_ours(other)).count() >= most.1 {
-                let mut by_age = self.by_age.values();
-                let oldest = by_age.find(|other| is_ours(other)).cloned();
-                if let Some(oldest) = oldest {
-                    if let Some(queue) = self.remove(&oldest) {
-                        dropped = queue.frames;
-                    }
-                    overflowed = Some(oldest);
-                }
+            let ours = self.queues.keys().filter(|other| other.0 == key.0);
+            if ours.count() >= most.1 {
+                return Err(frame);
             }
-            let born = self.next_born;
-            self.next_born += 1;
-            self.by_age.insert(born, key.clone());
             self.queues.insert(
                 key.clone(),
                 NeighQueue {
                     frames: TcbDeque::new(),
                     bytes: 0,
-                    born,
                 },
             );
         }
@@ -959,17 +926,11 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
             queue.bytes = queue.bytes.saturating_add(charge);
             queue.frames.push_back((charge, frame));
         }
-        (dropped, overflowed)
-    }
-
-    pub(crate) fn contains(&self, key: &NeighKey<A>) -> bool {
-        self.queues.contains_key(key)
+        Ok(dropped)
     }
 
     pub(crate) fn remove(&mut self, key: &NeighKey<A>) -> Option<NeighQueue<T>> {
-        let queue = self.queues.remove(key)?;
-        self.by_age.remove(&queue.born);
-        Some(queue)
+        self.queues.remove(key)
     }
 
     /// Detach the queues of every neighbour `gone` picks.
@@ -1003,32 +964,20 @@ static PENDING: IrqSafeSpinLock<PendingTable<[u8; 4], NeighCont>> =
     IrqSafeSpinLock::new(PendingTable::new());
 
 /// Queue `cont` (a frame of `len` bytes) on the neighbour `(iface, ip)`. Past
-/// `unres_qlen_bytes` the neighbour's oldest transmits are dropped first.
-///
-/// Past `gc_thresh3` waiting neighbours of the namespace, the one that has waited longest
-/// loses its queue and is returned, for the caller to end its resolution.
-/// LINUX-GAP: `neigh_alloc` refuses the new neighbour instead ("neighbour
-/// table overflow"): a program that sends to addresses nobody has would then
-/// keep every other one from reaching a new neighbour.
-#[must_use]
-pub fn queue_pending(
-    net_ns_id: u64,
-    iface_name: &str,
-    ip: [u8; 4],
-    len: usize,
-    cont: NeighCont,
-) -> Option<(u64, String, [u8; 4])> {
+/// `unres_qlen_bytes` the neighbour's oldest transmits are dropped first. Where `gc_thresh3`
+/// neighbours of the namespace have a queue, `cont` is dropped if this is not one of them.
+pub fn queue_pending(net_ns_id: u64, iface_name: &str, ip: [u8; 4], len: usize, cont: NeighCont) {
     let key = (net_ns_id, String::from(iface_name), ip);
     let most = (
         setting(iface_name, Var::UnresQlenBytes) as usize,
         ARP.threshold(net_ns_id, Gc::Thresh3),
     );
-    let (dropped, overflowed) = PENDING.lock().push_within(most, key, len, cont);
-    if !dropped.is_empty() {
-        ARP.add_stat(net_ns_id, Stat::UnresDiscards, dropped.len());
+    // What leaves is freed once the lock is.
+    let queued = PENDING.lock().push_within(most, key, len, cont);
+    let discarded = queued.as_ref().map_or(0, TcbDeque::len);
+    if discarded != 0 {
+        ARP.add_stat(net_ns_id, Stat::UnresDiscards, discarded);
     }
-    drop(dropped);
-    overflowed
 }
 
 /// Take every transmit queued on `(iface, ip)`, oldest first.
@@ -1041,23 +990,6 @@ pub fn take_pending(net_ns_id: u64, iface_name: &str, ip: [u8; 4]) -> Vec<NeighC
 /// The neighbours with transmits queued, once each.
 pub fn pending_neighbours() -> Vec<(u64, String, [u8; 4])> {
     PENDING.lock().queues.keys().cloned().collect()
-}
-
-/// End the resolution of a neighbour that lost its queue to
-/// [`GC_THRESH3`], unless a frame has been queued on it again since.
-pub(crate) fn forget_unresolved(net_ns_id: u64, iface_name: &str, ip: [u8; 4]) {
-    let key = (net_ns_id, String::from(iface_name), ip);
-    let mut g = CACHES.lock();
-    if PENDING.lock().contains(&key) {
-        return;
-    }
-    let map = get_or_create_cache(&mut g, iface_name);
-    if map
-        .get(&ip)
-        .is_some_and(|entry| entry.state == ArpState::Incomplete)
-    {
-        map.remove(&ip);
-    }
 }
 
 /// Drop every transmit queued on `iface_name` (the interface is going away).
@@ -1227,7 +1159,7 @@ pub(crate) fn entries_from(
 pub fn __insert_with_expiry(iface_name: &str, ip: [u8; 4], mac: [u8; 6], expires_at: u64) {
     let now = now_ns();
     let mut g = CACHES.lock();
-    make_room(&mut g, iface_name, now);
+    let _ = make_room(&mut g, iface_name, now);
     get_or_create_cache(&mut g, iface_name).insert(
         ip,
         ArpEntry {
@@ -1335,10 +1267,6 @@ narf_kernel_test::kernel_test_in!("net/arp", smoke_arp_probe_budget_smaller_than
 /// was merely switched off is not condemned permanently — the negative
 /// cache has to be undone by the first reply that arrives, or the entry
 /// would outlive the outage.
-///
-/// (The eviction ordering `make_room` applies is asserted by
-/// inspection rather than here: filling 1024 entries to observe it is a
-/// poor trade for what it proves.)
 fn smoke_arp_failed_entry_revives_on_reply() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     const IFACE: &str = "arptest2";

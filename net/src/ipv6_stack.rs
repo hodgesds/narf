@@ -857,14 +857,12 @@ fn queue_pending6(net_ns_id: u64, iface: &str, neighbor: [u8; 16], len: usize, p
         neigh6::count(net_ns_id, iface, neigh6::Var::UnresQlenBytes) as usize,
         neigh6::ND.threshold(net_ns_id, neigh6::Gc::Thresh3),
     );
-    let (dropped, overflowed) = PENDING6.lock().push_within(most, key, len, packet);
-    if !dropped.is_empty() {
+    // What leaves is freed once the lock is.
+    let queued = PENDING6.lock().push_within(most, key, len, packet);
+    let discarded = queued.as_ref().map_or(0, |dropped| dropped.len());
+    if discarded != 0 {
         let stat = narf_lib::sysctl::neigh::Stat::UnresDiscards;
-        neigh6::ND.add_stat(net_ns_id, stat, dropped.len());
-    }
-    drop(dropped);
-    if let Some((ns, name, ip)) = overflowed {
-        ndp::neigh_forget_incomplete_in(ns, &name, &ip);
+        neigh6::ND.add_stat(net_ns_id, stat, discarded);
     }
 }
 
@@ -887,13 +885,6 @@ pub(crate) fn neigh_output6(
     }
     queue_pending6(net_ns_id, iface_name, neighbor, len, Pending6::Cont(cont));
     start_neighbor_resolution(net_ns_id, iface_name, source, neighbor);
-}
-
-/// Whether a packet waits for `neighbor`.
-pub(crate) fn has_pending6(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16]) -> bool {
-    PENDING6
-        .lock()
-        .contains(&(net_ns_id, String::from(iface_name), neighbor))
 }
 
 /// `neigh_destroy`: the packets that wait for `neighbor` are freed

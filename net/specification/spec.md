@@ -5758,7 +5758,7 @@ References (public-only, all IETF documents):
   neighbour's queue and emitted when the Neighbor Advertisement updates the
   cache. A queue holds `net.ipv6.neigh.<dev>.unres_qlen_bytes`, and the oldest packet
   is dropped first and not reported to the sender; at most `gc_thresh3` neighbours of a
-  namespace have one. TCP
+  namespace have one, and a packet for one more is dropped. TCP
   segments and forwarded packets wait there too (`neigh_output6`). When the
   last solicitation has gone unanswered for `retrans_time_ms` the packets are dropped
   (`ndisc_error_report`): a UDP socket hears of an unreachable address
@@ -5904,8 +5904,10 @@ References (public-only, all IETF documents):
   `delay_first_probe_time` (5 s) after its next use. One work, due at the earliest of
   their deadlines, asks again, gives up, ends address lifetimes and frees
   incomplete reassemblies. A namespace has at most
-  `net.ipv6.neigh.default.gc_thresh3` (1024) neighbours; at the limit it loses the one of
-  least use. With `gc_thresh1` (128) or
+  `net.ipv6.neigh.default.gc_thresh3` (1024) neighbours beside those that somebody entered to
+  stay. At the limit, those go that failed or are stale for five seconds
+  (`neigh_forced_gc`), and if there is none, the new one is refused (`neigh_alloc`): the
+  packet for it is dropped, and `RTM_NEWNEIGH` gets `ENOBUFS`. With `gc_thresh1` (128) or
   more, idle ones that are no default router leave after `gc_stale_time` (60 s), and
   failed ones at the next collection, which comes at once above `gc_thresh2` (512).
 - `arp_cache` keeps to `net.ipv4.neigh.*` (`narf_lib::sysctl::neigh4`) in the same way:

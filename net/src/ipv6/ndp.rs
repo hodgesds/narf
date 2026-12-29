@@ -156,16 +156,9 @@ impl NamespacedNeigh {
         n.state == NeighState::Reachable && (n.deadline_ns == 0 || now_ns < n.deadline_ns)
     }
 
-    /// How much is lost when the entry goes, as the ARP cache ranks its own:
-    /// a stale address is asked for again, a confirmed one is in use.
-    fn rank(&self, now_ns: u64) -> u8 {
-        match self.neigh.state {
-            _ if self.connected(now_ns) => 4,
-            NeighState::Failed => 0,
-            NeighState::Reachable | NeighState::Stale => 1,
-            NeighState::Incomplete => 2,
-            NeighState::Delay | NeighState::Probe => 3,
-        }
+    /// Whoever entered it wants it to stay (`NUD_PERMANENT`, `NUD_NOARP`).
+    fn is_permanent(&self) -> bool {
+        self.neigh.state == NeighState::Reachable && self.neigh.deadline_ns == 0
     }
 
     fn setting(&self, var: Var) -> u32 {
@@ -325,32 +318,34 @@ fn iface_namespace(iface: &str) -> u64 {
 /// How often `neigh_forced_gc` runs above `gc_thresh2`, and how long a neighbour is safe from it.
 const FLUSH_NS: u64 = 5_000_000_000;
 
-/// Make room for one more neighbour of namespace `net_ns_id`. Above its `gc_thresh2` now
-/// and then, and at `gc_thresh3` always, those go that did not answer, and those that have
-/// not changed for some seconds and wait for nothing (`neigh_forced_gc`). If there is still
-/// no room, the namespace loses the one of least use to it. Returns those that went, for the
-/// caller to pass to [`lost`] once the table is unlocked.
-///
-/// LINUX-GAP: `neigh_alloc` refuses the new neighbour if no other can go
-/// ("neighbor table overflow"), which lets whoever fills the table keep
-/// everybody else from reaching a new neighbour.
+/// `neigh_alloc`: make room for one more neighbour of namespace `net_ns_id`, among those that
+/// nobody entered to stay (`exempt_from_gc`). Above its `gc_thresh2` now and then, and at
+/// `gc_thresh3` always, those go that did not answer, and those that have not changed for some
+/// seconds and wait for nothing (`neigh_forced_gc`). Returns those that went, for the caller to
+/// pass to [`lost`] once the table is unlocked, or `None` if there is no room: none could go,
+/// and the new one is refused.
+#[must_use]
 fn make_room(
     table: &mut narf_lib::tcb_arena::TcbVec<NamespacedNeigh>,
     net_ns_id: u64,
     now_ns: u64,
-) -> Vec<FailedNeigh> {
+) -> Option<Vec<FailedNeigh>> {
     let mut gone = Vec::new();
-    ND.add_stat(net_ns_id, Stat::Allocs, 1);
     let (second, third) = (
         ND.threshold(net_ns_id, Gc::Thresh2),
         ND.threshold(net_ns_id, Gc::Thresh3),
     );
-    let held = table.iter().filter(|e| e.net_ns_id == net_ns_id).count();
+    let ours = table
+        .iter()
+        .filter(|e| e.net_ns_id == net_ns_id && !e.is_permanent());
+    let held = ours.count();
     let since = now_ns.saturating_sub(ND.flushed_ns(net_ns_id));
     if held < third && (held < second || since <= FLUSH_NS) {
-        return gone;
+        ND.add_stat(net_ns_id, Stat::Allocs, 1);
+        return Some(gone);
     }
-    let surplus = held.saturating_sub(second).max(1);
+    // The new one counts already.
+    let surplus = (held + 1).saturating_sub(second).max(1);
     table.retain(|e| {
         if e.net_ns_id != net_ns_id {
             return true;
@@ -369,21 +364,12 @@ fn make_room(
         false
     });
     ND.flushes(net_ns_id, now_ns);
-    if held - gone.len() < third {
-        return gone;
+    if gone.is_empty() && held >= third {
+        ND.add_stat(net_ns_id, Stat::TableFulls, 1);
+        return None;
     }
-    ND.add_stat(net_ns_id, Stat::TableFulls, 1);
-    let victim = table
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.net_ns_id == net_ns_id)
-        .min_by_key(|(_, e)| (e.rank(now_ns), e.used_ns))
-        .map(|(i, _)| i);
-    if let Some(victim) = victim {
-        let e = table.swap_remove(victim);
-        gone.push((e.net_ns_id, e.neigh.iface, e.neigh.ip));
-    }
-    gone
+    ND.add_stat(net_ns_id, Stat::Allocs, 1);
+    Some(gone)
 }
 
 /// `neigh_destroy`: neighbours left the table for another, and the packets
@@ -403,7 +389,9 @@ pub fn neigh_upsert(entry: Neigh) {
 
 /// `neigh_add`: `entry` as a program enters it. One that `lasts` (`NUD_PERMANENT`,
 /// `NUD_NOARP`) is valid for ever, others are asked again as if they had been heard of.
-pub(crate) fn enter_in(net_ns_id: u64, mut entry: Neigh, lasts: bool) {
+/// Whether there was room for it.
+#[must_use]
+pub(crate) fn enter_in(net_ns_id: u64, mut entry: Neigh, lasts: bool) -> bool {
     let now = now_ns();
     let wait_ns = match entry.state {
         NeighState::Reachable if !lasts => {
@@ -413,17 +401,24 @@ pub(crate) fn enter_in(net_ns_id: u64, mut entry: Neigh, lasts: bool) {
         NeighState::Probe => retrans_ns(net_ns_id, &entry.iface),
         _ => {
             entry.deadline_ns = 0;
-            neigh_upsert_in(net_ns_id, entry);
-            return;
+            return enter(net_ns_id, entry);
         }
     };
     entry.deadline_ns = now.saturating_add(wait_ns).max(1);
     let due_ns = entry.deadline_ns;
-    neigh_upsert_in(net_ns_id, entry);
+    let entered = enter(net_ns_id, entry);
     timer::arm_at(due_ns);
+    entered
 }
 
+/// [`neigh_upsert`] in namespace `net_ns_id`. A new one for which there is no room is not
+/// entered.
 pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
+    let _ = enter(net_ns_id, entry);
+}
+
+/// Whether there was room for `entry`.
+fn enter(net_ns_id: u64, entry: Neigh) -> bool {
     let now = now_ns();
     let mut gone = Vec::new();
     let (iface, ip, mac) = (entry.iface.clone(), entry.ip, entry.mac);
@@ -435,8 +430,16 @@ pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
         {
             *e = NamespacedNeigh::new(net_ns_id, entry, now);
         } else {
-            gone = make_room(&mut g, net_ns_id, now);
-            g.push(NamespacedNeigh::new(net_ns_id, entry, now));
+            let entry = NamespacedNeigh::new(net_ns_id, entry, now);
+            if entry.is_permanent() {
+                ND.add_stat(net_ns_id, Stat::Allocs, 1);
+            } else {
+                let Some(went) = make_room(&mut g, net_ns_id, now) else {
+                    return false;
+                };
+                gone = went;
+            }
+            g.push(entry);
         }
     }
     lost(gone);
@@ -445,6 +448,7 @@ pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
         None => crate::ipv6_stack::neighbor_failed(net_ns_id, &iface, ip),
     }
     timer::arm_gc();
+    true
 }
 
 /// `ndisc_update`: apply what a message on the link said about `(iface, ip)`,
@@ -464,7 +468,10 @@ fn neigh_update_in(net_ns_id: u64, iface: &str, ip: [u8; 16], up: NeighUpdate) -
             Some(at) if !up.create && g[at].neigh.state == NeighState::Failed => return false,
             Some(at) => at,
             None if up.create => {
-                gone = make_room(&mut g, net_ns_id, now);
+                let Some(went) = make_room(&mut g, net_ns_id, now) else {
+                    return false;
+                };
+                gone = went;
                 g.push(NamespacedNeigh::new(
                     net_ns_id,
                     Neigh {
@@ -507,7 +514,7 @@ pub(crate) enum Resolution {
     Started,
     /// The caller asks the programs that enter neighbours, as `app_solicit` says.
     AskPrograms,
-    /// Nobody is to be asked, neither programs nor the link.
+    /// Nobody is to be asked, neither programs nor the link, or there is no room for it.
     Refused,
     /// Solicitations are being sent already.
     UnderWay,
@@ -529,7 +536,10 @@ pub(crate) fn begin_resolution(net_ns_id: u64, iface: &str, ip: [u8; 16]) -> Res
             }
             e.start_resolution(now)
         } else {
-            gone = make_room(&mut g, net_ns_id, now);
+            let Some(went) = make_room(&mut g, net_ns_id, now) else {
+                return Resolution::Refused;
+            };
+            gone = went;
             let mut e = NamespacedNeigh::new(
                 net_ns_id,
                 Neigh {
@@ -659,17 +669,6 @@ pub fn neigh_remove_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> bool {
         crate::ipv6_stack::neighbor_failed(net_ns_id, iface, *ip);
     }
     removed
-}
-
-/// End the resolution of `(iface, ip)`, which lost its queue to another
-/// neighbour, unless a packet has been queued on it again since.
-pub(crate) fn neigh_forget_incomplete_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) {
-    // Lock order: `NEIGH` before the queues. Nothing else holds both.
-    let mut g = NEIGH.lock();
-    if crate::ipv6_stack::has_pending6(net_ns_id, iface, *ip) {
-        return;
-    }
-    g.retain(|e| !(e.is(net_ns_id, iface, ip) && e.neigh.mac.is_none()));
 }
 
 /// Mark an entry `Stale` if it was `Reachable` for longer than its

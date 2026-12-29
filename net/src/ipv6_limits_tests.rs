@@ -315,8 +315,8 @@ fn smoke_v6_ns_teaches_the_asker() -> TestResult {
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_ns_teaches_the_asker);
 
-/// `nd_tbl.gc_thresh3`: the table of a namespace holds no more than that many
-/// neighbours, and one that fills it loses its own.
+/// `neigh_alloc`: the table of a namespace holds no more than `gc_thresh3` neighbours. A new
+/// one is refused while all others are in use, and takes the place of one that failed.
 fn smoke_v6_neighbour_table_is_bounded() -> TestResult {
     const CROWDED: u64 = 7_301;
     const QUIET: u64 = 7_302;
@@ -332,19 +332,27 @@ fn smoke_v6_neighbour_table_is_bounded() -> TestResult {
     }
     let crowded = ndp::neigh_list_in(CROWDED).len();
     let kept = ndp::neigh_lookup_in(QUIET, "v6lim-q", &quiet).is_some();
-    let mut last = global(2, 0);
+    let (first, mut last) = (global(2, 0), global(2, 0));
     last[12..].copy_from_slice(&(ndp::GC_THRESH3 as u32 + 63).to_be_bytes());
-    let newest = ndp::neigh_list_in(CROWDED).iter().any(|n| n.ip == last);
+    let holds = |ip| ndp::neigh_list_in(CROWDED).iter().any(|n| n.ip == ip);
+    let refused = holds(first) && !holds(last);
+    for (ip, state) in [(first, NeighState::Failed), (last, NeighState::Incomplete)] {
+        ndp::neigh_upsert_in(CROWDED, neigh("v6lim-c", ip, None, state));
+    }
+    let entered = !holds(first) && holds(last);
     ndp::remove_namespace(CROWDED);
     ndp::remove_namespace(QUIET);
-    if crowded > ndp::GC_THRESH3 {
-        return TestResult::Fail("the neighbour table grew past gc_thresh3");
+    if crowded != ndp::GC_THRESH3 {
+        return TestResult::Fail("the neighbour table does not hold gc_thresh3 neighbours");
     }
     if !kept {
         return TestResult::Fail("one namespace's neighbours pushed out another's");
     }
-    if !newest {
-        return TestResult::Fail("a full table refused a new neighbour");
+    if !refused {
+        return TestResult::Fail("a full table gave the place of a neighbour in use away");
+    }
+    if !entered {
+        return TestResult::Fail("a new neighbour did not get the place of one that failed");
     }
     TestResult::Pass
 }

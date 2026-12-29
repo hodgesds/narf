@@ -2459,9 +2459,9 @@ kernel_test_in!(
     smoke_neigh_queue_drops_oldest_past_unres_qlen_bytes
 );
 
-/// `gc_thresh3`: no more than that many neighbours hold a queue at once. The
-/// one that has waited longest makes room — queue, table entry and timer —
-/// and a neighbour with many frames costs the others nothing.
+/// `gc_thresh3`: no more than that many neighbours hold a queue at once. The next
+/// one is refused (`neigh_alloc`): it has no queue, table entry or timer, and those
+/// that wait go on waiting. A neighbour with many frames costs the others nothing.
 fn smoke_neigh_waiting_neighbours_stay_within_gc_thresh3() -> TestResult {
     const NAME: &str = "tcp-rob-neigh-n";
     let _ = reset(NAME, [10, 0, 99, 1]);
@@ -2469,27 +2469,29 @@ fn smoke_neigh_waiting_neighbours_stay_within_gc_thresh3() -> TestResult {
     let send = |i: usize| {
         crate::tcp_stack::neigh_output_on(0, NAME, addr(i), 60, alloc::boxed::Box::new(|_| {}));
     };
-    let extra = 8;
-    for i in 0..arp_cache::GC_THRESH3 + extra {
+    let all = arp_cache::GC_THRESH3 + 8;
+    for i in 0..all {
         send(i);
     }
-    let last = addr(arp_cache::GC_THRESH3 + extra - 1);
     let waiting = arp_cache::pending_neighbours().len();
-    let oldest_gone = (0..extra).all(|i| {
+    let waits = |i: usize| {
+        arp_cache::__pending_count(NAME, addr(i)) == 1
+            && arp_cache::entry_state(NAME, addr(i)) == Some(arp_cache::ArpState::Incomplete)
+    };
+    // Neighbours of other tests can take some of the places.
+    let kept = (0..all).take_while(|i| waits(*i)).count();
+    let others_refused = (arp_cache::GC_THRESH3..all).all(|i| {
         arp_cache::__pending_count(NAME, addr(i)) == 0
             && arp_cache::entry_state(NAME, addr(i)).is_none()
             && crate::tcp_stack::__neigh_timer_pending(NAME, addr(i)).is_none()
     });
-    let newest_kept = arp_cache::__pending_count(NAME, last) == 1
-        && arp_cache::entry_state(NAME, last) == Some(arp_cache::ArpState::Incomplete);
     // One neighbour's flood: small frames are charged for the memory each
     // one takes, and only that neighbour's frames are dropped for it.
-    let busy = addr(arp_cache::GC_THRESH3);
     for _ in 0..1000 {
-        send(arp_cache::GC_THRESH3);
+        send(0);
     }
-    let busy_frames = arp_cache::__pending_count(NAME, busy);
-    let others_kept = arp_cache::__pending_count(NAME, last) == 1;
+    let busy_frames = arp_cache::__pending_count(NAME, addr(0));
+    let others_kept = arp_cache::__pending_count(NAME, addr(1)) == 1;
     iface::unregister(NAME);
     let left = arp_cache::pending_neighbours()
         .iter()
@@ -2498,11 +2500,11 @@ fn smoke_neigh_waiting_neighbours_stay_within_gc_thresh3() -> TestResult {
     if waiting > arp_cache::GC_THRESH3 {
         return TestResult::Fail("more than gc_thresh3 neighbours hold a queue");
     }
-    if !oldest_gone {
-        return TestResult::Fail("the longest-waiting neighbours did not make room");
+    if kept < 2 {
+        return TestResult::Fail("those that wait lost their frames");
     }
-    if !newest_kept {
-        return TestResult::Fail("the newest neighbour lost its frame");
+    if !others_refused {
+        return TestResult::Fail("a neighbour past gc_thresh3 was taken");
     }
     if busy_frames != arp_cache::UNRES_QLEN_BYTES / (60 + crate::raw_sock::SKB_TRUESIZE_OVERHEAD) {
         return TestResult::Fail("small frames are not charged their full size");

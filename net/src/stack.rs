@@ -34,6 +34,8 @@ use narf_capabilities::{Cap, CapKind, CapType, Invoke, Write};
 
 use crate::bypass::xdp::XdpSocket;
 use crate::{Interface, NetIface};
+
+const ENOBUFS: i32 = 105;
 #[path = "stack_child.rs"]
 mod child;
 pub use child::retirement::ControlRetirement;
@@ -685,7 +687,9 @@ impl AdminHandle {
             if old.is_some_and(|old| old.is_permanent()) {
                 crate::arp_cache::remove(&self.iface_name, ip);
             }
-            crate::arp_cache::insert(&self.iface_name, ip, mac);
+            if !crate::arp_cache::enter(&self.iface_name, ip, mac) {
+                return Err(AdminError::DeviceError(ENOBUFS));
+            }
         }
         crate::tcp_stack::neigh_resolved(net_ns_id, &self.iface_name, ip, mac);
         Ok(())
@@ -718,7 +722,9 @@ impl AdminHandle {
             is_router,
             deadline_ns: 0,
         };
-        crate::ipv6::ndp::enter_in(self.net_ns_id()?, entry, lasts);
+        if !crate::ipv6::ndp::enter_in(self.net_ns_id()?, entry, lasts) {
+            return Err(AdminError::DeviceError(ENOBUFS));
+        }
         Ok(())
     }
 

@@ -164,12 +164,7 @@ pub(crate) fn neigh_output_for(
         return;
     }
     // Queue before asking so a reply cannot overtake this frame.
-    if let Some((ns, name, ip)) =
-        arp_cache::queue_pending(net_ns_id, iface_name, nexthop, len, cont)
-    {
-        arp_cache::forget_unresolved(ns, &name, ip);
-        neigh_del_timer(&name, ip);
-    }
+    arp_cache::queue_pending(net_ns_id, iface_name, nexthop, len, cont);
     if let Some(mac) = neigh_start_for(net_ns_id, iface_name, nexthop, source) {
         neigh_resolved(net_ns_id, iface_name, nexthop, mac);
     }
