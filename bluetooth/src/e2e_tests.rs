@@ -116,6 +116,7 @@ fn smoke_e2e_hci_mandatory_sequence_order() -> TestResult {
     lt.enqueue_event(cc(op::HCI_READ_LOCAL_NAME, 0x00, &name_ret));
     lt.enqueue_event(cc(op::HCI_READ_CLASS_OF_DEVICE, 0x00, &[0x04, 0x0C, 0x02]));
     lt.enqueue_event(cc(op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES, 0x00, &[0; 8]));
+    lt.enqueue_event(cc(op::HCI_LE_READ_SUPPORTED_STATES, 0x00, &[0; 8]));
 
     let controller = Controller::new(lt.clone());
     let cap = bootstrap_bluetooth_authority();
@@ -146,6 +147,7 @@ fn smoke_e2e_hci_mandatory_sequence_order() -> TestResult {
         op::HCI_READ_LOCAL_NAME,
         op::HCI_READ_CLASS_OF_DEVICE,
         op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        op::HCI_LE_READ_SUPPORTED_STATES,
     ];
     if sent.len() != want.len() {
         return TestResult::Fail("wrong command count");
@@ -184,6 +186,7 @@ fn smoke_e2e_hci_set_event_mask_payload() -> TestResult {
     lt.enqueue_event(cc(op::HCI_READ_LOCAL_NAME, 0x00, &[0; 248]));
     lt.enqueue_event(cc(op::HCI_READ_CLASS_OF_DEVICE, 0x00, &[0; 3]));
     lt.enqueue_event(cc(op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES, 0x00, &[0; 8]));
+    lt.enqueue_event(cc(op::HCI_LE_READ_SUPPORTED_STATES, 0x00, &[0; 8]));
 
     let controller = Controller::new(lt.clone());
     let cap = bootstrap_bluetooth_authority();
@@ -870,6 +873,7 @@ fn smoke_e2e_sysfs_hci_address_after_bringup() -> TestResult {
     lt.enqueue_event(cc(op::HCI_READ_LOCAL_NAME, 0x00, &[0; 248]));
     lt.enqueue_event(cc(op::HCI_READ_CLASS_OF_DEVICE, 0x00, &[0; 3]));
     lt.enqueue_event(cc(op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES, 0x00, &[0; 8]));
+    lt.enqueue_event(cc(op::HCI_LE_READ_SUPPORTED_STATES, 0x00, &[0; 8]));
     let controller = Controller::new(lt.clone());
     let cap = bootstrap_bluetooth_authority();
     let info = match controller.bring_up(&cap) {
