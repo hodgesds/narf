@@ -27,6 +27,7 @@
 //! the standard weakly-linked surface — narf-frame provides
 //! `#[no_mangle]` definitions calling into narf-acpi at boot.
 
+use core::alloc::Layout;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -637,6 +638,8 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
     if last != 0 {
         let reason = match last >> 8 {
             BLOCK_FAIL_CHARGE => "cgroup charge refused",
+            BLOCK_FAIL_RESERVE => "it would have taken the atomic reserve",
+            BLOCK_FAIL_BUSY => "a zone's lock stayed taken, and the caller may not wait",
             _ => "no block in any zone",
         };
         write!(
@@ -694,10 +697,35 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
     Ok(())
 }
 
+/// The context of a failed allocation, as Linux `warn_alloc` prints the mode:
+/// what the caller may do decides which memory it is offered. `block` is what
+/// the heap answered: null, or a block that is not aligned as `layout` wants.
+#[cold]
+#[inline(never)]
+fn write_failure_context(out: &mut impl fmt::Write, layout: Layout, block: *mut u8) -> fmt::Result {
+    let flags = crate::context::alloc_flags();
+    writeln!(
+        out,
+        "frame: heap allocation of {} bytes (align {}) failed on CPU {}, mode {flags}, \
+         in IRQ {}, spinlocks held {}, domain {}",
+        layout.size(),
+        layout.align(),
+        narf_lib::percpu::current_cpu(),
+        narf_lib::context::in_irq(),
+        narf_lib::sync::plain_spinlocks_held().unwrap_or(0)
+            + narf_lib::sync::irq_safe_locks_held().unwrap_or(0),
+        narf_lib::assert::current_domain().raw(),
+    )?;
+    if !block.is_null() {
+        writeln!(out, "frame: the heap's block at {block:p} is misaligned")?;
+    }
+    Ok(())
+}
+
 /// Report a failed heap allocation on the console, once per `REPORT_LIMIT`
-/// failures since boot, with the allocator's free state, so the next
-/// "memory allocation failed" panic says where the memory was.
-pub(crate) fn report_allocation_failure(size: usize, align: usize) {
+/// failures since boot, with its context and the allocator's free state, so
+/// the next "memory allocation failed" panic says where the memory was.
+pub(crate) fn report_allocation_failure(layout: Layout, block: *mut u8) {
     const REPORT_LIMIT: u64 = 4;
     static REPORTS: AtomicU64 = AtomicU64::new(0);
     if REPORTS.fetch_add(1, Ordering::Relaxed) >= REPORT_LIMIT {
@@ -707,10 +735,7 @@ pub(crate) fn report_allocation_failure(size: usize, align: usize) {
         bytes: [0; REPORT_BYTES],
         len: 0,
     };
-    let _ = fmt::Write::write_fmt(
-        &mut buf,
-        format_args!("frame: heap allocation of {size} bytes (align {align}) failed\n"),
-    );
+    let _ = write_failure_context(&mut buf, layout, block);
     let domain = narf_lib::assert::current_domain();
     if crate::slab::domain::enabled() && crate::slab::domain::has_own_slab(domain) {
         let _ = crate::slab::domain::write_quota(&mut buf, domain);
@@ -2697,6 +2722,7 @@ fn reserve_permits_zoned(
     // this mark; it looks again before it kills), a waiter ticket for a
     // user allocation, a plain request otherwise.
     if ctx.may_use_reserve() {
+        note_block_failure(pages.trailing_zeros() as u8, BLOCK_FAIL_RESERVE);
         if flags.may_reclaim() && crate::reclaim::zone_is_short(zone) {
             crate::reclaim::request_reclaim_with_oom(reclaim_node(node), pages);
         } else {
@@ -4165,6 +4191,7 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
     commit_user_charge(charge, &r, PAGE_SIZE);
     if r.is_err() && !flags.contains(crate::context::AllocFlags::MEMALLOC) {
         if ctx.may_use_reserve() {
+            note_block_failure(0, BLOCK_FAIL_BUDDY);
             // What a kernel allocation wants beyond the reserve has been asked
             // for in `reserve_permits`.
             crate::reclaim::request_reclaim(reclaim_node(node), 1);
@@ -4235,7 +4262,7 @@ pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocErr
 }
 
 /// GFP_ATOMIC page allocation: try-lock the preferred node's zone
-/// (then fallback nodes) for a moment, draw the atomic reserve
+/// (then the other nodes', nearest first) for a moment, draw the atomic reserve
 /// headroom, never reclaim/compact/drain or wait without a bound.
 /// `None` on lasting contention or exhaustion.
 /// This is the DMA-reachable atomic building block; coherent-pool
@@ -4258,14 +4285,11 @@ pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<Phys
     let ceil = buddy::early_ceiling_frame();
     let mt = buddy::MigrateType::Unmovable;
     let mut nodes = [0usize; MAX_NUMA_NODES];
-    let n = if numa_aware {
-        fallback_order(preferred, &mut nodes)
-    } else {
-        nodes[0] = 0;
-        1
-    };
+    let n = atomic_nodes(preferred, numa_aware, &mut nodes);
+    let mut reason = BLOCK_FAIL_BUDDY;
     for &node in &nodes[..n] {
         let Some(mut buddy_zone) = crate::context::try_briefly(|| try_lock_zone(node, zone)) else {
+            reason = BLOCK_FAIL_BUSY;
             continue;
         };
         let hit = if ceil == u64::MAX {
@@ -4280,8 +4304,22 @@ pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<Phys
             return Some(buddy::frame_from_no(no));
         }
     }
+    note_block_failure(order, reason);
     crate::reclaim::request_reclaim(preferred, 1usize << order);
     None
+}
+
+/// The nodes that [`try_alloc_pages_atomic_zoned`] asks, in order: `preferred`
+/// first and then the others, nearest first (Linux's zonelist begins with the
+/// node's own zones, for `GFP_ATOMIC` too). Before the topology is known node 0
+/// holds everything. Returns how many it wrote.
+fn atomic_nodes(preferred: usize, numa_aware: bool, nodes: &mut [usize; MAX_NUMA_NODES]) -> usize {
+    if !numa_aware {
+        nodes[0] = 0;
+        return 1;
+    }
+    nodes[0] = preferred;
+    1 + fallback_order(preferred, &mut nodes[1..])
 }
 
 /// GFP-flag page allocation: atomic flags (or an atomic context)
@@ -4439,10 +4477,14 @@ pub fn alloc_pages_on_ctx_zoned(
     r
 }
 
-/// Why the most recent `alloc_pages_on_ctx` failed: the cgroup charge was
-/// refused, or no zone had a block after drain, slab reclaim and compaction.
+/// Why the most recent page allocation of the kernel failed, or one of
+/// `alloc_pages_on_ctx`: the cgroup charge was refused, no zone had a block
+/// after all that the caller may do for one, the block would have come out of
+/// the reserve for atomic callers, or an atomic caller did not get a zone lock.
 const BLOCK_FAIL_CHARGE: u64 = 1;
 const BLOCK_FAIL_BUDDY: u64 = 2;
+const BLOCK_FAIL_RESERVE: u64 = 3;
+const BLOCK_FAIL_BUSY: u64 = 4;
 /// `reason << 8 | order` of the last failed block allocation; 0 = none yet.
 static LAST_BLOCK_FAILURE: AtomicU64 = AtomicU64::new(0);
 
@@ -10809,6 +10851,32 @@ where
         None => Err(FrameAllocError::Uninitialised),
     }
 }
+
+/// Regression: the caller's own node was left out, so on a machine with one
+/// node and an SRAT an allocation under a lock found no page at all.
+fn smoke_atomic_pages_come_from_the_own_node_first() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    for preferred in 0..MAX_NUMA_NODES {
+        let mut nodes = [0usize; MAX_NUMA_NODES];
+        let n = atomic_nodes(preferred, true, &mut nodes);
+        let seen = nodes[..n].iter().fold(0u64, |mask, &node| mask | 1 << node);
+        if nodes[0] != preferred {
+            return TestResult::Fail("an atomic allocation does not ask its own node first");
+        }
+        if n != MAX_NUMA_NODES || seen.count_ones() as usize != n {
+            return TestResult::Fail("an atomic allocation does not ask every node once");
+        }
+    }
+    let mut nodes = [0usize; MAX_NUMA_NODES];
+    if atomic_nodes(MAX_NUMA_NODES - 1, false, &mut nodes) != 1 || nodes[0] != 0 {
+        return TestResult::Fail("before the topology is known, node 0 has the memory");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/frame",
+    smoke_atomic_pages_come_from_the_own_node_first
+);
 
 fn smoke_hotplug_ranges_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
     crate::tcb_arena::grows_under(|| HOTPLUG_RANGES.lock())

@@ -406,14 +406,14 @@ unsafe fn alloc_once_or_request(
         // handing it out is UB for the caller and freeing it is
         // UB for the backend, so leak it and report failure.
         crate::reclaim::request_reclaim(node, background_reclaim_target(layout.size()));
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
         return core::ptr::null_mut();
     }
     if ptr.is_null() {
         crate::reclaim::request_reclaim(node, background_reclaim_target(layout.size()));
         // Most callers turn this null into a "memory allocation failed"
         // panic with nothing else on the console; say where memory was.
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
     }
     ptr
 }
