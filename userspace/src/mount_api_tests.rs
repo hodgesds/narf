@@ -40,6 +40,7 @@ impl Drop for ReleaseProbe {
 
 fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let made_in = ContextNamespaces::of_caller();
     with_contexts(|contexts| {
         contexts.insert(
             id,
@@ -53,6 +54,7 @@ fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
                 uid: 0,
                 gid: 0,
                 phase: CtxPhase::AwaitingMount,
+                made_in,
             },
         )
     });
@@ -329,6 +331,7 @@ fn smoke_fscontext_keeps_its_superblock() -> TestResult {
         return TestResult::Fail("a new filesystem did not become active");
     };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let made_in = ContextNamespaces::of_caller();
     with_contexts(|contexts| {
         contexts.insert(
             id,
@@ -342,6 +345,7 @@ fn smoke_fscontext_keeps_its_superblock() -> TestResult {
                 uid: 0,
                 gid: 0,
                 phase: CtxPhase::AwaitingMount,
+                made_in,
             },
         )
     });
