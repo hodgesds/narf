@@ -2167,11 +2167,11 @@ to an open. Each object owns zeroed scattered frames; a mapping atomically
 acquires frames and an Arc retaining their owner. Close removes only the handle.
 Neither an open nor all of them together have a limit but memory, as in Linux
 v7.4. An i915 object gets its pages with the first use: an EXECBUFFER2, PREAD,
-PWRITE or SET_DOMAIN (EFAULT for a purged one), a framebuffer that is shown, a
-dma-buf attachment or an `mmap` (a LINUX-GAP: there the first access through the
-mapping). Up to there its size does not matter, and a DONTNEED purges it at once.
-Objects of up to 1 TiB have mmap offsets, which are free again when the object
-goes; a larger one is ENOSPC there. The pages are taken and cleared with no
+PWRITE or SET_DOMAIN to another domain than the CPU's, a framebuffer that is
+shown, a dma-buf attachment or an `mmap` (a LINUX-GAP: there the first access
+through the mapping). Up to there its size does not matter, and a DONTNEED purges
+it at once. Objects of up to 1 TiB have mmap offsets, which are free again when the
+object goes; a larger one is ENOSPC there. The pages are taken and cleared with no
 lock held, 16 MiB at a time. Where there are none, DONTNEED objects of any open
 that no job uses are purged, also those that a VM maps (`i915_gem_shrink`,
 `xe_bo_shrink`), then the call waits for reclaim, 16 times in a row without

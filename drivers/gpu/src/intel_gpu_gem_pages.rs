@@ -6,12 +6,11 @@
 //! giving back those of objects that programs marked DONTNEED.
 //!
 //! Memory is all that limits them, as in Linux v7.4. i915 takes the pages of an
-//! object with its first use ([`GemObject::populate`]) and from shmem
-//! (`i915_gem_shmem.c::shmem_sg_alloc_table`): one that finds none first
-//! shrinks other objects, then waits for reclaim, and is ENOMEM when that gains
-//! nothing; no process is killed for it. The pages are charged to the caller's
-//! memory cgroup as shmem. Xe takes them through TTM (`ttm_pool_alloc`), which
-//! charges nothing.
+//! object with its first use ([`GemObject::populate`]) and from shmem (`i915_gem_shmem.c::shmem_sg_alloc_table`): one that finds
+//! none first shrinks other objects, then waits for reclaim, and is ENOMEM when
+//! that gains nothing; no process is killed for it. The pages are charged to the
+//! caller's memory cgroup as shmem. Xe takes them through TTM
+//! (`ttm_pool_alloc`), which charges nothing.
 //!
 //! Lock order: OPENS alone; a handle table -> the locks of its objects. Reclaim
 //! ([`shrink`]) runs with none of them held.
