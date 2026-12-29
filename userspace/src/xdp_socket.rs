@@ -607,7 +607,7 @@ pub fn try_completion(state: &XdpSocketState) -> Result<Option<UmemSlot>, XdpOpE
 /// Kick TX processing on `send` / `sendto` / `sendmsg` / `poll` (`xsk_sendmsg`).
 /// For native zero-copy queues (`XDP_ZEROCOPY`), triggers the NIC's `kick_xsk`
 /// hook; for software-bound queues, drains queued TX descriptors through
-/// `narf_net::iface::send_on_in` and publishes completion descriptors.
+/// `xsk_generic_xmit` and publishes completion descriptors.
 pub fn kick_tx(state: &XdpSocketState) -> Result<(), XdpOpError> {
     if !state.bound.load(Ordering::Acquire) {
         return Err(XdpOpError::BindFailed);
@@ -631,7 +631,8 @@ pub fn kick_tx(state: &XdpSocketState) -> Result<(), XdpOpError> {
             let len = (slot.len as usize).min(bytes.len());
             let payload = bytes[..len].to_vec();
             drop(bytes);
-            if narf_net::iface::send_on_in(socket.net_ns_id(), &iface, &payload).is_ok() {
+            let net_ns_id = socket.net_ns_id();
+            if narf_net::bypass::xdp_dev::xsk_generic_xmit(net_ns_id, &iface, &payload).is_ok() {
                 let _ = socket.push_completion(slot);
             }
         }

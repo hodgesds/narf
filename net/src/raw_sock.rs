@@ -923,9 +923,10 @@ impl PacketSock {
                 // complete four-byte VLAN header. A truncated header returns
                 // TCI 0 (while PACKET_AUXDATA still marks the VLAN protocol
                 // valid), never an unchecked dereference.
+                let tag = dev.hard_header_len();
                 let tci = skb
                     .frame
-                    .get(ETH_HDR_LEN..ETH_HDR_LEN + VLAN_HLEN)
+                    .get(tag..tag + VLAN_HLEN)
                     .map_or(0, |tag| u16::from_be_bytes([tag[0], tag[1]]));
                 Some((tci, skb.protocol))
             }

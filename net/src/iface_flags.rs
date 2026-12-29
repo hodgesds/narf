@@ -204,6 +204,11 @@ pub(crate) fn setup_as(name: &str, flags: u32) {
     });
 }
 
+/// Whether the device `name` is of the type `ARPHRD_NONE`.
+pub(crate) fn is_headerless(name: &str) -> bool {
+    with_features(name, |entry| entry.dev_flags.headerless) == Ok(true)
+}
+
 /// [`setup_as`] for a device of the type `ARPHRD_NONE`.
 pub(crate) fn setup_headerless(name: &str, flags: u32) {
     setup_as(name, flags);

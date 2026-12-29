@@ -6,10 +6,12 @@
 
 //! Tests for devices of the type `ARPHRD_NONE`.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+use crate::bypass::classifier::{self, Verdict, XdpAction, XdpProgram, XDP_FLAGS_SKB_MODE};
 use crate::iface;
 use crate::netlink_route::link_event_tests::heard;
 use crate::netlink_route::{find_attr, IFLA_ADDRESS, IFLA_BROADCAST};
@@ -59,7 +61,7 @@ fn sockaddr(protocol: u16, ifindex: u32) -> [u8; 20] {
     sll
 }
 
-struct Socks(Vec<alloc::sync::Arc<PacketSock>>);
+struct Socks(Vec<Arc<PacketSock>>);
 
 impl Socks {
     fn open(ifindex: u32) -> Result<Self, &'static str> {
@@ -74,7 +76,7 @@ impl Socks {
     }
 
     /// Whether each of `socks` has heard `packet` as `pkttype`.
-    fn heard(socks: &[alloc::sync::Arc<PacketSock>], packet: &[u8], pkttype: u8) -> bool {
+    fn heard(socks: &[Arc<PacketSock>], packet: &[u8], pkttype: u8) -> bool {
         let is_it = |record: &PacketRecord| {
             record.data == packet
                 && record.origlen as usize == packet.len()
@@ -202,3 +204,80 @@ fn smoke_headerless_packet_sockets() -> TestResult {
     packets().map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/headerless", smoke_headerless_packet_sockets);
+
+/// Redirects what begins as the packet of the test, and drops anything else.
+struct ToPort(u32);
+
+impl XdpProgram for ToPort {
+    fn name(&self) -> &str {
+        "headerless-test"
+    }
+    fn run(&self, _iface: &str, data: &mut [u8]) -> (XdpAction, usize) {
+        let action = if *data == packet()[..] {
+            XdpAction::Redirect { ifindex: self.0 }
+        } else {
+            XdpAction::Drop
+        };
+        // `bpf_xdp_adjust_tail`: without the last byte.
+        (action, data.len().saturating_sub(1))
+    }
+    fn id(&self) -> u32 {
+        0x4844
+    }
+}
+
+fn redirects() -> Result<(), &'static str> {
+    let id = create(IFF_TUN)?;
+    let result = redirect_to_and_from(id);
+    let _ = classifier::dev_change_xdp_fd(DEV, None, None, XDP_FLAGS_SKB_MODE);
+    tun_detach(id);
+    result
+}
+
+fn redirect_to_and_from(id: u64) -> Result<(), &'static str> {
+    if !iface::set_link_state(DEV, true) {
+        return Err("the device did not open");
+    }
+    let dev = iface::lookup(DEV).ok_or("the device is gone")?;
+    let program = Arc::new(ToPort(dev.ifindex));
+    classifier::dev_change_xdp_fd(DEV, Some(program), None, XDP_FLAGS_SKB_MODE)
+        .map_err(|_| "the program was not attached")?;
+    let packet = packet();
+    let mut frame = alloc::vec![0u8; 12];
+    frame.extend_from_slice(&[8, 0]);
+    frame.extend_from_slice(&packet);
+    let (verdict, len) = classifier::classify(DEV, &mut frame);
+    let to = Verdict::Redirect {
+        ifindex: dev.ifindex,
+    };
+    if verdict != to || len != frame.len() - 1 {
+        return Err("a program does not have the packet as the device had it");
+    }
+    let sent = |from: &str, frame: &[u8]| {
+        let mut got = [0u8; 2048];
+        while tun_read(id, &mut got).is_ok() {}
+        classifier::xdp_do_generic_redirect(dev.ifindex, from, frame).ok()?;
+        tun_read(id, &mut got).ok().map(|n| got[..n].to_vec())
+    };
+    if sent(DEV, &frame[..len]).as_deref() != Some(&packet[..packet.len() - 1]) {
+        return Err("a packet of a device without a header did not go out as it was");
+    }
+    // `netif_receive_generic_xdp` leaves the header of an Ethernet device in place.
+    if sent("lo", &frame).as_deref() != Some(&frame[..]) {
+        return Err("a frame of an Ethernet device did not go out as the program had it");
+    }
+    let mut got = [0u8; 2048];
+    let taken = crate::bypass::xdp_dev::xsk_generic_xmit(0, DEV, &packet).is_ok();
+    if !taken || tun_read(id, &mut got) != Ok(packet.len()) || got[..packet.len()] != packet[..] {
+        return Err("a packet of an AF_XDP socket did not go out as it was");
+    }
+    Ok(())
+}
+
+/// Linux: `bpf_prog_run_generic_xdp` gives a program what is from the MAC header on, and
+/// that is the packet where a device has no link-layer header. `generic_xdp_tx` sends what
+/// the program had.
+fn smoke_headerless_xdp() -> TestResult {
+    redirects().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/headerless", smoke_headerless_xdp);

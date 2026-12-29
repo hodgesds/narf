@@ -548,7 +548,13 @@ fn receive_frame(
         // `xdp_ok_fwd_dev` (target down, past MTU + 18), then
         // `generic_xdp_tx` through the target's ordinary transmit.
         crate::bypass::classifier::Verdict::Redirect { ifindex } => {
-            if crate::bypass::classifier::xdp_do_generic_redirect(ifindex, &frame[..len]).is_err() {
+            if crate::bypass::classifier::xdp_do_generic_redirect(
+                ifindex,
+                bypass_iface,
+                &frame[..len],
+            )
+            .is_err()
+            {
                 crate::bypass::classifier::count_xdp_tx_drop();
             }
             return;
@@ -572,6 +578,7 @@ fn receive_frame(
             crate::bypass::classifier::xdp_do_generic_redirect_multi(
                 &ports[..n],
                 ingress,
+                bypass_iface,
                 &frame[..len],
             );
             return;

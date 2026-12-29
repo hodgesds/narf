@@ -669,12 +669,16 @@ unknown ifindex, then `__xdp_enqueue` — `-EOPNOTSUPP` without
 `NETDEV_XDP_ACT_NDO_XMIT` in the target's `xdp_features` (a device without an
 `XdpDevice` has none; its send hook is never used) or without
 `_NDO_XMIT_SG` for a multi-buffer frame, then `xdp_ok_fwd_dev` (`-ENETDOWN`,
-`-EMSGSIZE` past MTU + `ETH_HLEN` + `VLAN_HLEN`); `xdp_do_flush(target,
+`-EMSGSIZE` past MTU + `hard_header_len` + `VLAN_HLEN`); `xdp_do_flush(target,
 frames)` is `bq_xmit_all` (frames the driver did not take count as XDP send
 drops); `xdp_redirect` / `xdp_redirect_frame` do both; `xdp_do_redirect_multi`
 is `dev_map_enqueue_multi` (`is_valid_dst` ports only). The stack's own
 (generic XDP) redirect is `xdp_do_generic_redirect` (`-EINVAL`, `xdp_ok_fwd_dev`,
-then the target's ordinary transmit, as Linux's `generic_xdp_tx` does).
+then the target's ordinary transmit, as Linux's `generic_xdp_tx` does). A device of
+the type `ARPHRD_NONE` runs programs here alone (`run_xdp`), which have its packets
+without a header of the link (`mac_len` 0). Redirected to another device, and from an
+AF_XDP socket to such a device (`xsk_generic_xmit`), the data goes out as the program
+has it, with nothing taken off or put on.
  Packet timestamp requests remain bound to their sending socket and
 interface; completion/error reports wake its error queue.
 
