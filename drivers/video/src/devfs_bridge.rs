@@ -132,6 +132,9 @@ pub struct VideoDevice {
     pub(crate) extension_units: Option<Arc<dyn crate::v4l2_ioctl::ExtensionUnits>>,
     /// The controls of those that applications mapped (`UVCIOC_CTRL_MAP`).
     pub(crate) mappings: Vec<Arc<crate::v4l2_ioctl::Mapping>>,
+    /// The values that applications gave to controls of a camera that forgets them
+    /// ([`CameraInfo::forgets_controls`]), one for each control.
+    pub(crate) set_values: Vec<(u32, i32)>,
     /// Whether `VIDIOC_STREAMON` is active.
     pub streaming: bool,
     /// Hardware streaming hooks installed by the owning class driver
@@ -198,6 +201,12 @@ pub struct CameraInfo {
     pub inputs: Vec<Option<(String, bool)>>,
     /// The unit that chooses the input, if the camera has one that may be asked.
     pub selector: Option<u8>,
+    /// The camera refuses to be asked for a format without the frame size that it
+    /// last answered (`UVC_QUIRK_PROBE_EXTRAFIELDS`).
+    pub wants_frame_size: bool,
+    /// The start of a stream has the camera forget its controls
+    /// (`UVC_QUIRK_RESTORE_CTRLS_ON_INIT`).
+    pub forgets_controls: bool,
 }
 
 impl VideoDevice {
@@ -231,6 +240,7 @@ impl VideoDevice {
             control_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             extension_units: None,
             mappings: Vec::new(),
+            set_values: Vec::new(),
             streaming: false,
             stream_ops: None,
             buffers: Vec::new(),

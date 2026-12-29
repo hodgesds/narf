@@ -2082,10 +2082,13 @@ fn frame_bytes(format: &FmtEntry, size: &FrameSize) -> u32 {
 /// Ask the camera for `wish`. A node without one takes it as it is.
 async fn probe_camera(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
-    wish: VsProbeCommit,
+    mut wish: VsProbeCommit,
 ) -> Result<VsProbeCommit, i64> {
     let (ops, node, answer) = {
         let g = dev.lock();
+        if g.camera.wants_frame_size {
+            wish.max_video_frame_size = g.control.max_video_frame_size;
+        }
         (g.stream_ops, g.index, agreed(&g.formats, wish))
     };
     let Some(ops) = ops else {
@@ -2798,6 +2801,7 @@ async fn streamon(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], on: boo
                 return errno(if e > 0 { e } else { EIO });
             }
         }
+        restore_controls(dev).await;
         let mut g = dev.lock();
         if g.disconnected {
             // Unplugged meanwhile: nothing would end the stream any more.
@@ -3147,13 +3151,47 @@ async fn access_controls(
 /// The camera took the controls `taken`, with the values of `wanted`.
 fn remember(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, taken: &[(u32, bool)], wanted: &[(u32, i32)]) {
     let mut g = dev.lock();
+    let g = &mut *g;
     for (id, _) in taken {
         // The last value for a control is the one that was sent.
         let sent = wanted.iter().rev().find(|(other, _)| other == id);
         let control = g.controls.iter_mut().find(|c| c.id == *id);
         if let (Some(control), Some((_, value))) = (control, sent) {
             control.value = *value;
+            let mapped = control.mapped;
+            if !g.camera.forgets_controls || !is_restored(*id, mapped) {
+                continue;
+            }
+            match g.set_values.iter_mut().find(|(other, _)| other == id) {
+                Some((_, kept)) => *kept = *value,
+                None => g.set_values.push((*id, *value)),
+            }
         }
+    }
+}
+
+/// `UVC_CTRL_FLAG_RESTORE`: the controls of a camera that say what it is like,
+/// not what it is to do. Those of extension units are not restored.
+fn is_restored(id: u32, mapped: bool) -> bool {
+    /// `V4L2_CID_CAMERA_CLASS_BASE`.
+    const CAMERA: u32 = 0x009a_0900;
+    // PAN_ and TILT_RELATIVE, FOCUS_RELATIVE, ZOOM_RELATIVE and _CONTINUOUS,
+    // PRIVACY, IRIS_RELATIVE, PAN_ and TILT_SPEED.
+    let moves = [4, 5, 11, 14, 15, 16, 18, 32, 33];
+    !mapped && !moves.iter().any(|at| CAMERA + at == id)
+}
+
+/// `uvc_ctrl_restore_values`: a camera that forgets its controls when it starts to
+/// stream has them set again. If it refuses, it streams nevertheless.
+async fn restore_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
+    let turn = dev.lock().control_lock.clone();
+    let _turn = turn.lock().await;
+    let (node, ops, values) = {
+        let g = dev.lock();
+        (g.index, g.control_ops, g.set_values.clone())
+    };
+    if let Some(ops) = ops.filter(|_| !values.is_empty()) {
+        let _ = (ops.set)(node, values, true).await;
     }
 }
 

@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::v4l2_ioctl::{
-    Committed, ControlHookFuture, ControlOps, ControlState, FdEvents, SetHookFuture,
+    Committed, ControlHookFuture, ControlOps, ControlState, FdEvents, SetHookFuture, StreamOps,
 };
 
 type Node = Arc<IrqSafeSpinLock<VideoDevice>>;
@@ -131,3 +131,99 @@ kernel_test_in!(
     "drivers/video/v4l2",
     a_dependent_control_tells_its_present_value
 );
+
+/// What the camera was asked to stream, and to set, last.
+static WISH: IrqSafeSpinLock<Option<VsProbeCommit>> = IrqSafeSpinLock::new(None);
+static SET: IrqSafeSpinLock<Vec<(u32, i32)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn probe(_node: usize, wish: VsProbeCommit) -> crate::v4l2_ioctl::ProbeHookFuture {
+    *WISH.lock() = Some(wish);
+    Box::pin(async move { Ok(wish) })
+}
+
+/// The stream starts, and what was set before it is forgotten.
+fn start(_node: usize, _control: VsProbeCommit) -> crate::v4l2_ioctl::StreamHookFuture {
+    SET.lock().clear();
+    Box::pin(async { Ok(()) })
+}
+
+fn stop(_node: usize) -> crate::v4l2_ioctl::StreamHookFuture {
+    Box::pin(async { Ok(()) })
+}
+
+fn set_and_note(_node: usize, values: Vec<(u32, i32)>, _commit: bool) -> SetHookFuture {
+    let taken = values.iter().map(|(id, _)| (*id, true)).collect();
+    *SET.lock() = values;
+    let failed = None;
+    Box::pin(async move { Ok(Committed { taken, failed }) })
+}
+
+/// `UVC_QUIRK_RESTORE_CTRLS_ON_INIT` and `UVC_QUIRK_PROBE_EXTRAFIELDS`: a camera
+/// that forgets its controls gets the last values again when its stream starts, but
+/// is not moved again, and one that wants its frame size back gets it.
+fn known_weaknesses_are_made_up_for() -> TestResult {
+    const PAN_RELATIVE: u32 = 0x009a_0904;
+    __reset_for_test();
+    let told = VsProbeCommit {
+        hint: 1,
+        format_index: 1,
+        frame_index: 1,
+        frame_interval: 333_333,
+        max_video_frame_size: 12_345,
+        max_payload_transfer_size: 800,
+        ..Default::default()
+    };
+    for weak in [true, false] {
+        let camera = CameraInfo {
+            wants_frame_size: weak,
+            forgets_controls: weak,
+            ..Default::default()
+        };
+        let formats = crate::v4l2_ioctl::default_formats();
+        let index = register_camera(camera, formats, Some(told));
+        let Some(dev) = get_device(index) else {
+            return TestResult::Fail("register_camera should give a node");
+        };
+        let control = |id| ControlState::integer(id, "Control", 0, 100, 1, 1, 1);
+        set_controls(index, [BRIGHTNESS, PAN_RELATIVE].map(control).to_vec());
+        let set = set_and_note;
+        set_control_ops(index, ControlOps { get, set });
+        set_stream_ops(index, StreamOps { probe, start, stop });
+        let m = Mock::new(true);
+        for (off, value) in [(0, 1), (8, 640), (12, 480), (16, YUYV)] {
+            m.put_u32(off, value);
+        }
+        *WISH.lock() = None;
+        let size = if weak { 12_345 } else { 0 };
+        if ioctl(&dev, &m, ioc(DIR_WR, 64, 208)) != 0
+            || WISH.lock().map(|wish| wish.max_video_frame_size) != Some(size)
+        {
+            return TestResult::Fail("only a camera that wants it gets its frame size");
+        }
+        for (id, value) in [(BRIGHTNESS, 3), (PAN_RELATIVE, 4), (BRIGHTNESS, 5)] {
+            if ext_ctrls(&dev, &m, 72, 0, &[(id, value)]).0 != 0 {
+                return TestResult::Fail("S_EXT_CTRLS should succeed");
+            }
+        }
+        for off in [0, 4, 8] {
+            m.put_u32(off, 1);
+        }
+        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 {
+            return TestResult::Fail("REQBUFS should succeed");
+        }
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 {
+            return TestResult::Fail("STREAMON should succeed");
+        }
+        let again: &[(u32, i32)] = if weak { &[(BRIGHTNESS, 5)] } else { &[] };
+        if *SET.lock() != again {
+            return TestResult::Fail("only a camera that forgets is told again");
+        }
+        m.put_u32(0, 1);
+        ioctl(&dev, &m, ioc(DIR_W, 19, 4));
+        unregister_video(index);
+    }
+    SET.lock().clear();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", known_weaknesses_are_made_up_for);

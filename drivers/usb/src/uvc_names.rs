@@ -14,7 +14,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_drivers_video::devfs_bridge::CameraInfo;
-use narf_drivers_video::uvc::quirks::IGNORE_SELECTOR_UNIT;
+use narf_drivers_video::uvc::quirks::{
+    IGNORE_SELECTOR_UNIT, PROBE_EXTRAFIELDS, RESTORE_CTRLS_ON_INIT,
+};
 
 use crate::usbdev::UsbDev;
 use crate::uvc::{CS_INTERFACE, ITT_CAMERA, VC_INPUT_TERMINAL, VC_SELECTOR_UNIT};
@@ -132,6 +134,8 @@ pub(crate) fn describe(
         name: String::from("USB Video Device"),
         inputs,
         selector,
+        wants_frame_size: quirks & PROBE_EXTRAFIELDS != 0,
+        forgets_controls: quirks & RESTORE_CTRLS_ON_INIT != 0,
         ..Default::default()
     };
     let Some(device) = crate::usbdev::find(controller, slot) else {
