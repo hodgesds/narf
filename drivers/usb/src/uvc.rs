@@ -1195,10 +1195,11 @@ impl UvcTransport for crate::xhci::Xhci {
 /// camera share it, and the controller takes one request at a time.
 const PIPE_PATIENCE_MS: u64 = 5_000;
 
-/// The same for a request with a limit of its own, which may be longer.
+/// The same for a request with a limit of its own: as long as that lets it take, and
+/// without one for longer than any device is there.
 fn pipe_patience(limit: crate::xhci::ControlLimit) -> narf_time::Deadline {
-    let patience = narf_time::Deadline::after_ms(PIPE_PATIENCE_MS);
-    limit.deadline().unwrap_or(patience)
+    let without_end = narf_time::Deadline::after_ms(u64::from(u32::MAX));
+    limit.deadline().unwrap_or(without_end)
 }
 
 /// Find the first VideoControl interface in `cfg`.

@@ -136,8 +136,9 @@ pub(crate) async fn next_turn(error: UsbError, patience: &narf_time::Deadline) -
 }
 
 /// How long a legacy controller is asked for the end of a control transfer, in
-/// milliseconds. Without a limit that is longer than any device is there.
-fn legacy_patience_ms(limit: ControlLimit) -> u64 {
+/// milliseconds, and a request with a limit of its own waits for its turn. Without a
+/// limit that is longer than any device is there.
+fn patience_ms(limit: ControlLimit) -> u64 {
     match limit {
         ControlLimit::Stages => 5_000,
         ControlLimit::Until(None) => u64::from(u32::MAX),
@@ -345,7 +346,7 @@ impl USBDevice {
         timeout_ms: u32,
     ) -> Result<usize, UsbError> {
         let limit = ControlLimit::after_ms(timeout_ms);
-        let patience = limit.deadline().unwrap_or_else(control_patience);
+        let patience = narf_time::Deadline::after_ms(patience_ms(limit));
         loop {
             let result = self
                 .control_in_now(bm_request_type, b_request, w_value, w_index, out, limit)
@@ -392,8 +393,7 @@ impl USBDevice {
                 let token = c
                     .submit_control(self.slot_id, self.generation, setup, true, out.len(), &[])
                     .await?;
-                c.wait_token(&token, Some(out), legacy_patience_ms(limit))
-                    .await
+                c.wait_token(&token, Some(out), patience_ms(limit)).await
             }
         }
     }
@@ -434,7 +434,7 @@ impl USBDevice {
         timeout_ms: u32,
     ) -> Result<usize, UsbError> {
         let limit = ControlLimit::after_ms(timeout_ms);
-        let patience = limit.deadline().unwrap_or_else(control_patience);
+        let patience = narf_time::Deadline::after_ms(patience_ms(limit));
         loop {
             let result = self
                 .control_out_now(bm_request_type, b_request, w_value, w_index, data, limit)
@@ -488,7 +488,7 @@ impl USBDevice {
                         data,
                     )
                     .await?;
-                c.wait_token(&token, None, legacy_patience_ms(limit)).await
+                c.wait_token(&token, None, patience_ms(limit)).await
             }
         }
     }
