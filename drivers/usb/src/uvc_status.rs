@@ -15,7 +15,6 @@ use core::future::Future;
 
 use narf_drivers_video::devfs_bridge::camera_uses;
 use narf_drivers_video::uvc::quirks::BUILTIN_ISIGHT;
-use narf_drivers_video::uvc::{route_control, ControlId};
 use narf_drivers_video::v4l2_ioctl::control_changed;
 
 use crate::device::{BulkToken, USBDevice};
@@ -117,23 +116,6 @@ fn button_state(status: &[u8]) -> Option<bool> {
     }
 }
 
-/// Tell the files of `/dev/video<node>` what `status` says. `bound` has the
-/// camera's controls with their lengths, and `units` the ids of its Processing
-/// Unit and Camera Terminal.
-async fn handle(node: usize, status: &[u8], bound: &[(ControlId, u8)], units: (u8, u8)) {
-    let Some((unit, selector, data)) = changed_control(status) else {
-        return;
-    };
-    let own = bound.iter().filter_map(|&(control, _)| {
-        let route = route_control(control, units.0, units.1);
-        let ours = route == Some((unit, selector)) && control.has_value();
-        let value = crate::uvc_ctrl::value_of(control, &data).filter(|_| ours)?;
-        Some((control.v4l2_id(), value))
-    });
-    let own: Vec<(u32, i32)> = own.collect();
-    control_changed(node, (unit, selector), &data, own).await;
-}
-
 /// A camera as [`listen`] reaches it. The built-in driver has it at its controller,
 /// and a module's camera is there as the USB device that the module was offered.
 pub(crate) trait Camera: Send + Sync {
@@ -141,9 +123,6 @@ pub(crate) trait Camera: Send + Sync {
     type Transfer: Send + Sync;
     /// Its nodes; `None` once it is gone.
     fn nodes(&self) -> Option<Vec<usize>>;
-    /// The controls of `node` with their lengths, and the ids of its Processing
-    /// Unit and its Camera Terminal.
-    fn controls(&self, node: usize) -> Option<BoundControls>;
     /// Have the controller ask for up to `len` bytes at `endpoint`.
     fn begin(
         &self,
@@ -157,10 +136,6 @@ pub(crate) trait Camera: Send + Sync {
     /// Nobody listens any more.
     fn close(&self, dci: u8) -> impl Future<Output = ()> + Send;
 }
-
-/// Controls with their lengths, and the ids of a Processing Unit and a Camera
-/// Terminal.
-pub(crate) type BoundControls = (Vec<(ControlId, u8)>, (u8, u8));
 
 /// Whether any of `nodes` needs its camera, and how often they did so far.
 fn uses(nodes: &[usize]) -> (bool, u32) {
@@ -199,9 +174,9 @@ pub(crate) async fn listen<C: Camera>(camera: C, endpoint: EndpointConfig, butto
             if let (Some(button), Some(down)) = (&button, button_state(status)) {
                 button.report(down);
             }
-            for node in nodes {
-                if let Some((bound, units)) = camera.controls(node) {
-                    handle(node, status, &bound, units).await;
+            if let Some((unit, selector, data)) = changed_control(status) {
+                for node in nodes {
+                    control_changed(node, (unit, selector), &data).await;
                 }
             }
             // A camera that never stops does not keep others from working.
@@ -254,11 +229,6 @@ impl Camera for ModuleCamera {
         there.then(nodes).flatten()
     }
 
-    fn controls(&self, node: usize) -> Option<BoundControls> {
-        let own = self.nodes()?.contains(&node);
-        own.then(|| crate::module_video::bound_controls(node))?
-    }
-
     async fn begin(&self, endpoint: EndpointConfig, len: usize) -> Option<BulkToken> {
         if !configure(&self.device, endpoint).await {
             return None;
@@ -301,8 +271,8 @@ pub(crate) const OPEN_TRIES: u32 = 100;
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use crate::uvc_ctrl::value_of;
     use alloc::collections::VecDeque;
+    use narf_drivers_video::uvc::ControlId;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -375,10 +345,6 @@ mod tests {
             Some(alloc::vec![self.node])
         }
 
-        fn controls(&self, _node: usize) -> Option<BoundControls> {
-            Some((alloc::vec![(ControlId::Brightness, 2)], (2, 1)))
-        }
-
         async fn begin(&self, endpoint: EndpointConfig, len: usize) -> Option<()> {
             self.transfers.lock().0 += 1;
             (endpoint.dci() == 7 && len == STATUS_LEN).then_some(())
@@ -412,6 +378,7 @@ mod tests {
         let name = ControlId::Brightness.name();
         let id = ControlId::Brightness.v4l2_id();
         let control = ControlState::integer(id, name, -10, 10, 1, 0, 0);
+        let control = control.of(2, ControlId::Brightness);
         narf_drivers_video::devfs_bridge::set_controls(node, alloc::vec![control]);
         let endpoint = EndpointConfig {
             ep_addr: 0x83,
@@ -470,7 +437,7 @@ mod tests {
         if (unit, selector, &data[..3]) != (2, 2, &[0xfe, 0xff, 0][..]) {
             return TestResult::Fail("the value should be the camera's");
         }
-        if value_of(ControlId::Brightness, &data) != Some(-2) {
+        if ControlId::Brightness.value_in(&data) != Some(-2) {
             return TestResult::Fail("the brightness should have its sign");
         }
         let long = [1, 2, 0, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];

@@ -126,7 +126,7 @@ fn color_effects() -> Vec<(u32, Option<String>)> {
 
 /// `uvc_ctrl_init_ctrl`: give the controls of the units that `/dev/video<node>` has
 /// their V4L2 ids, for the camera with the ids `ids`. Each id is that of the first unit
-/// that has it, which comes ahead of the Processing Unit and the Camera Terminal.
+/// of the chain that has it.
 pub async fn map_standard(node: usize, ids: (u16, u16)) {
     let Some(dev) = crate::devfs_bridge::get_device(node) else {
         return;
@@ -173,9 +173,9 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
             };
             let state = mapping.state(&*units).await;
             let mut g = dev.lock();
-            g.controls.retain(|control| control.id != field.id);
             g.mappings.push(Arc::new(mapping));
             g.controls.push(state);
+            g.sort_controls();
         }
     }
 }

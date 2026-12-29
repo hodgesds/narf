@@ -3968,9 +3968,6 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
         quirks: 0,
         high_speed: true,
         controller: 0,
-        pu_unit_id: 0,
-        ct_unit_id: 0,
-        controls: alloc::vec![],
         hub_port: None,
         last_stream: None,
         suspended_stream: None,
@@ -10587,35 +10584,35 @@ fn uvc_fixture_stream_ops() -> narf_drivers_video::v4l2_ioctl::StreamOps {
     }
 }
 
-/// Fixture control hooks: the same production `control_get_with` /
-/// `control_set_with` composition the live driver installs, driven
-/// against the modelled transport.
-fn uvc_fixture_control_get(
-    node: usize,
-    id: u32,
-) -> narf_drivers_video::v4l2_ioctl::ControlHookFuture {
-    Box::pin(async move {
-        let transport = UVC_FIXTURE_TRANSPORT.lock().clone().ok_or(19)?;
-        crate::uvc::control_get_with(&*transport, node, id).await
-    })
-}
+/// The units of the modelled camera: requests go to them as the live driver sends them
+/// (`unit_query_with`), over the modelled transport.
+#[derive(Debug)]
+struct UvcFixtureUnits(usize);
 
-fn uvc_fixture_control_set(
-    node: usize,
-    values: Vec<(u32, i32)>,
-    commit: bool,
-) -> narf_drivers_video::v4l2_ioctl::SetHookFuture {
-    Box::pin(async move {
-        let transport = UVC_FIXTURE_TRANSPORT.lock().clone().ok_or((19, 0))?;
-        crate::uvc::control_set_with(&*transport, node, &values, commit).await
-    })
-}
-
-fn uvc_fixture_control_ops() -> narf_drivers_video::v4l2_ioctl::ControlOps {
-    narf_drivers_video::v4l2_ioctl::ControlOps {
-        get: uvc_fixture_control_get,
-        set: uvc_fixture_control_set,
+impl narf_drivers_video::v4l2_ioctl::ExtensionUnits for UvcFixtureUnits {
+    fn units(&self) -> Vec<narf_drivers_video::v4l2_ioctl::ExtensionUnit> {
+        Vec::new()
     }
+
+    fn query(
+        &self,
+        request: u8,
+        unit: u8,
+        selector: u8,
+        data: Vec<u8>,
+    ) -> narf_drivers_video::v4l2_ioctl::UnitHookFuture {
+        let node = self.0;
+        Box::pin(async move {
+            let transport = UVC_FIXTURE_TRANSPORT.lock().clone().ok_or(19)?;
+            crate::uvc::unit_query_with(&*transport, node, request, unit, selector, data).await
+        })
+    }
+}
+
+/// Have the controls of `node` ask the modelled camera.
+fn uvc_fixture_controls(node: usize) -> bool {
+    let units = Arc::new(UvcFixtureUnits(node));
+    narf_drivers_video::devfs_bridge::set_extension_units(node, units)
 }
 
 /// The modelled controls camera's unit-control table: the hardware
@@ -11028,31 +11025,31 @@ fn uvc_fixture_frame_packets() -> Vec<Vec<u8>> {
 
 // ── Fixture ioctl plumbing (mirrors the video crate's v4l2 mock) ────
 
-const FIXTURE_ARG: u64 = 512;
+pub(crate) const FIXTURE_ARG: u64 = 512;
 
-fn fixture_eno(e: i64) -> u64 {
+pub(crate) fn fixture_eno(e: i64) -> u64 {
     (-e) as u64
 }
 
-fn fixture_ioc(dir: u32, nr: u32, size: u32) -> u32 {
+pub(crate) fn fixture_ioc(dir: u32, nr: u32, size: u32) -> u32 {
     (dir << 30) | (size << 16) | ((b'V' as u32) << 8) | nr
 }
 
-struct FixtureCtx {
+pub(crate) struct FixtureCtx {
     mem: IrqSafeSpinLock<Vec<u8>>,
 }
 
 impl FixtureCtx {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             mem: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
         }
     }
-    fn put_u32(&self, off: usize, v: u32) {
+    pub(crate) fn put_u32(&self, off: usize, v: u32) {
         self.mem.lock()[FIXTURE_ARG as usize + off..FIXTURE_ARG as usize + off + 4]
             .copy_from_slice(&v.to_ne_bytes());
     }
-    fn put_i32(&self, off: usize, v: i32) {
+    pub(crate) fn put_i32(&self, off: usize, v: i32) {
         self.put_u32(off, v as u32);
     }
     fn get_u32(&self, off: usize) -> u32 {
@@ -11060,7 +11057,7 @@ impl FixtureCtx {
         let a = FIXTURE_ARG as usize + off;
         u32::from_ne_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]])
     }
-    fn get_i32(&self, off: usize) -> i32 {
+    pub(crate) fn get_i32(&self, off: usize) -> i32 {
         self.get_u32(off) as i32
     }
 }
@@ -11119,7 +11116,7 @@ fn fixture_drive<F: Future>(fut: F) -> Option<F::Output> {
 }
 
 type FixtureDevice = Arc<IrqSafeSpinLock<narf_drivers_video::devfs_bridge::VideoDevice>>;
-type FixtureEvents = Arc<IrqSafeSpinLock<narf_drivers_video::v4l2_ioctl::FdEvents>>;
+pub(crate) type FixtureEvents = Arc<IrqSafeSpinLock<narf_drivers_video::v4l2_ioctl::FdEvents>>;
 
 fn fixture_ioctl(
     dev: &FixtureDevice,
@@ -11777,20 +11774,17 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
             Some(d) => d,
             None => return TestResult::Fail("bound device missing"),
         };
-        if device.pu_unit_id != 2 || device.ct_unit_id != 1 {
-            return TestResult::Fail("bind should record PU unit 2 + CT unit 1");
-        }
         device.video_node
     };
-    if !narf_drivers_video::devfs_bridge::set_control_ops(node, uvc_fixture_control_ops()) {
-        return TestResult::Fail("installing fixture control hooks failed");
+    if !uvc_fixture_controls(node) {
+        return TestResult::Fail("the modelled camera's units should be installed");
     }
     let dev = match narf_drivers_video::devfs_bridge::get_device(node) {
         Some(dev) => dev,
         None => return TestResult::Fail("registered video device missing"),
     };
     // The node offers for use exactly the 9 controls that the camera answers
-    // for, in PU-then-CT selector order. It describes the components of the
+    // for, each unit's in the order of its descriptor. It describes the components of the
     // white balance and pan and tilt too, but gives no answer for them, and
     // the scanning mode is no V4L2 control. The invented default table's 4
     // controls are gone as a set: hue is here only because the PU bitmap sets
@@ -11805,13 +11799,13 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
     let expect: Vec<(u32, i32, i32, i32, i32)> = alloc::vec![
         (0x0098_0900, -64, 64, 0, 0),       // brightness
         (0x0098_0901, 0, 64, 32, 32),       // contrast
-        (0x0098_0913, 0, 100, 0, 0),        // gain
         (0x0098_0903, -180, 180, 0, 0),     // hue
         (0x0098_0902, 0, 128, 64, 64),      // saturation
+        (0x0098_0913, 0, 100, 0, 0),        // gain
         (0x009a_0902, 1, 10_000, 156, 156), // exposure absolute
         (0x009a_090a, 0, 255, 0, 0),        // focus absolute
-        (0x009a_090c, 0, 1, 1, 1),          // focus auto
         (0x009a_090d, 0, 400, 100, 100),    // zoom absolute
+        (0x009a_090c, 0, 1, 1, 1),          // focus auto
     ];
     if listed != expect {
         return TestResult::Fail("node must advertise exactly the descriptor controls + ranges");
@@ -11962,8 +11956,8 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
         Err(_) => return TestResult::Fail("bind against the modelled camera failed"),
     };
     let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
-    if !narf_drivers_video::devfs_bridge::set_control_ops(node, uvc_fixture_control_ops()) {
-        return TestResult::Fail("installing fixture control hooks failed");
+    if !uvc_fixture_controls(node) {
+        return TestResult::Fail("the modelled camera's units should be installed");
     }
     if !narf_drivers_video::devfs_bridge::set_stream_ops(node, uvc_fixture_stream_ops()) {
         return TestResult::Fail("installing fixture stream hooks failed");

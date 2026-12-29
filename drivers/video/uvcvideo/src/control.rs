@@ -630,6 +630,12 @@ impl ControlId {
         !matches!(self, ControlId::IrisRelative | ControlId::ZoomContinuous)
     }
 
+    /// Whether a camera that forgets its controls has this one set again
+    /// (`UVC_CTRL_FLAG_RESTORE`): it says what the camera is like, not what it is to do.
+    pub fn is_restored(self) -> bool {
+        self.has_value() && !self.is_speed()
+    }
+
     /// Whether the value is a speed, so that the least one is the greatest one
     /// the other way (`uvc_ctrl_is_relative_ptz`).
     pub fn is_speed(self) -> bool {
@@ -705,6 +711,20 @@ impl ControlId {
                 .copied(),
             _ => Some(value),
         }
+    }
+
+    /// What V4L2 calls the value of this control in `data`, the UVC control that it is
+    /// in. A mode with no menu item is as the camera says it. `None` if `data` is too
+    /// short.
+    pub fn value_in(self, data: &[u8]) -> Option<i32> {
+        let raw = self.field().get(GET_CUR, data)?;
+        Some(self.uvc_to_v4l2(raw).unwrap_or(raw))
+    }
+
+    /// Put the V4L2 value `value` into `data`, the UVC control that it is in.
+    pub fn put_in(self, value: i32, data: &mut [u8]) {
+        let raw = self.v4l2_to_uvc(value).unwrap_or(value);
+        self.field().set(raw, data);
     }
 }
 

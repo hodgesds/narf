@@ -20,7 +20,10 @@ use narf_drivers_video::uvc::quirks::{
 };
 
 use crate::usbdev::UsbDev;
-use crate::uvc::{CS_INTERFACE, ITT_CAMERA, VC_INPUT_TERMINAL, VC_SELECTOR_UNIT};
+use crate::uvc::{
+    CS_INTERFACE, ITT_CAMERA, VC_EXTENSION_UNIT, VC_INPUT_TERMINAL, VC_PROCESSING_UNIT,
+    VC_SELECTOR_UNIT,
+};
 
 /// `sizeof(uvc_device::name)` and of `v4l2_capability::bus_info`, with the NUL.
 const NAME_LEN: usize = 32;
@@ -121,6 +124,25 @@ fn inputs(mut descriptors: &[u8], quirks: u32) -> (Vec<Option<(String, bool)>>, 
     }
 }
 
+/// The ids of the units and input terminals in `descriptors`, in their order there.
+fn units(mut descriptors: &[u8]) -> Vec<u8> {
+    let mut ids = Vec::new();
+    while let Some(&len) = descriptors.first() {
+        let Some((descriptor, rest)) = descriptors.split_at_checked(usize::from(len)) else {
+            break;
+        };
+        match *descriptor {
+            [_, CS_INTERFACE, VC_INPUT_TERMINAL | VC_SELECTOR_UNIT | VC_PROCESSING_UNIT | VC_EXTENSION_UNIT, id, ..] => {
+                ids.push(id)
+            }
+            [] | [_] => break,
+            _ => {}
+        }
+        descriptors = rest;
+    }
+    ids
+}
+
 /// What is known of the camera in slot `slot`, with the configuration `config`,
 /// whose VideoControl interface `vc_iface` has the descriptors `descriptors`. Its
 /// power management hears what its `quirks` say of it.
@@ -141,6 +163,7 @@ pub(crate) fn describe(
     let mut info = CameraInfo {
         name: String::from("USB Video Device"),
         inputs,
+        units: units(descriptors),
         selector,
         wants_frame_size: quirks & PROBE_EXTRAFIELDS != 0,
         forgets_controls: quirks & RESTORE_CTRLS_ON_INIT != 0,

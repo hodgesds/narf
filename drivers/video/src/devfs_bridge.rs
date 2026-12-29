@@ -121,15 +121,10 @@ pub struct VideoDevice {
     /// ([`set_controls_pending`]); control ioctls wait (bounded) for the
     /// list rather than report an empty one. Cleared by [`set_controls`].
     pub controls_pending: bool,
-    /// Hardware control hooks installed by the owning class driver
-    /// (see [`crate::v4l2_ioctl::ControlOps`]). `None` for synthetic
-    /// nodes with no hardware behind them: G_CTRL/S_CTRL then keep
-    /// their cache-only behaviour.
-    pub control_ops: Option<crate::v4l2_ioctl::ControlOps>,
     /// Whoever reads or sets controls has them to themselves
     /// (`uvc_video_chain::ctrl_mutex`).
     pub(crate) control_lock: Arc<narf_lib::mutex::Mutex<()>>,
-    /// The camera's extension units ([`set_extension_units`]).
+    /// The camera's units, which have its controls ([`set_extension_units`]).
     pub(crate) extension_units: Option<Arc<dyn crate::v4l2_ioctl::ExtensionUnits>>,
     /// The controls of those that applications mapped (`UVCIOC_CTRL_MAP`).
     pub(crate) mappings: Vec<Arc<crate::v4l2_ioctl::Mapping>>,
@@ -210,6 +205,9 @@ pub struct CameraInfo {
     /// Its inputs, each with its name and whether it is a camera. `None` for one
     /// that does not lead to a terminal. Without any there is one camera.
     pub inputs: Vec<Option<(String, bool)>>,
+    /// The ids of the units and input terminals of its chain, in the order in which
+    /// a request goes to them (`uvc_video_chain::entities`).
+    pub units: Vec<u8>,
     /// The unit that chooses the input, if the camera has one that may be asked.
     pub selector: Option<u8>,
     /// The camera refuses to be asked for a format without the frame size that it
@@ -250,7 +248,6 @@ impl VideoDevice {
             default_format: control.format_index,
             controls: crate::v4l2_ioctl::default_controls(),
             controls_pending: false,
-            control_ops: None,
             control_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             extension_units: None,
             mappings: Vec::new(),
@@ -632,12 +629,12 @@ pub fn set_controls(index: usize, controls: Vec<crate::v4l2_ioctl::ControlState>
         Some(dev) => {
             let mut g = dev.lock();
             // Those that applications mapped stay.
-            // The units that have them come first.
-            let mut old = core::mem::replace(&mut g.controls, controls);
-            old.retain(|c| c.mapped);
-            g.controls
-                .retain(|c| old.iter().all(|other| other.id != c.id));
-            g.controls.extend(old);
+            let old = core::mem::replace(&mut g.controls, controls);
+            let is_mapped = |c: &crate::v4l2_ioctl::ControlState| {
+                c.place.is_some_and(|place| place.control.is_none())
+            };
+            g.controls.extend(old.into_iter().filter(is_mapped));
+            g.sort_controls();
             g.controls_pending = false;
             true
         }
@@ -663,22 +660,8 @@ pub fn set_controls_pending(index: usize) -> bool {
     }
 }
 
-/// Install hardware control hooks on a registered video device (see
-/// [`crate::v4l2_ioctl::ControlOps`]). Called by the class driver
-/// that bound the hardware, right after registration. Returns
-/// `false` when no device with `index` is registered.
-pub fn set_control_ops(index: usize, ops: crate::v4l2_ioctl::ControlOps) -> bool {
-    match get_device(index) {
-        Some(dev) => {
-            dev.lock().control_ops = Some(ops);
-            true
-        }
-        None => false,
-    }
-}
-
-/// Tell the extension units of the camera of a registered video device, which
-/// `UVCIOC_CTRL_QUERY` asks. Called by the class driver, right after registration.
+/// Tell the units of the camera of a registered video device, which its controls and
+/// `UVCIOC_CTRL_QUERY` ask. Called by the class driver, right after registration.
 /// Returns `false` when no device with `index` is registered.
 pub fn set_extension_units(
     index: usize,
@@ -1285,6 +1268,7 @@ pub mod v4l2_tests {
     mod formats;
     mod mappings;
     mod metadata;
+    mod unit_controls;
     mod units;
 
     /// Base user-address the mock copies to/from (nonzero, like a real arg).
@@ -2212,172 +2196,79 @@ pub mod v4l2_tests {
     }
     kernel_test_in!("drivers/video/v4l2", s_ctrl_clamps_and_queryctrl);
 
-    /// Fake hardware behind [`crate::v4l2_ioctl::ControlOps`]: `fn`
-    /// pointers cannot capture, so the hooks resolve this static —
-    /// the same pattern the USB crate's fixture transport uses.
-    /// `sets` records `(id, value)` SET_CUR calls; `gets` records
-    /// GET_CUR ids; `get_value` is the value GET_CUR answers;
-    /// `fail` makes both hooks return EIO.
-    struct FakeCtrlState {
-        sets: Vec<(u32, i32)>,
-        gets: Vec<u32>,
-        get_value: i32,
-        fail: bool,
-    }
-    static FAKE_CTRL: IrqSafeSpinLock<FakeCtrlState> = IrqSafeSpinLock::new(FakeCtrlState {
-        sets: Vec::new(),
-        gets: Vec::new(),
-        get_value: 0,
-        fail: false,
-    });
-
-    fn fake_ctrl_reset(get_value: i32, fail: bool) {
-        let mut s = FAKE_CTRL.lock();
-        s.sets.clear();
-        s.gets.clear();
-        s.get_value = get_value;
-        s.fail = fail;
-    }
-
-    fn fake_ctrl_get(_node: usize, id: u32) -> crate::v4l2_ioctl::ControlHookFuture {
-        Box::pin(async move {
-            let s = FAKE_CTRL.lock();
-            if s.fail {
-                return Err(5); // EIO
-            }
-            let v = s.get_value;
-            drop(s);
-            FAKE_CTRL.lock().gets.push(id);
-            Ok(v)
-        })
-    }
-
-    fn fake_ctrl_set(
-        _node: usize,
-        values: Vec<(u32, i32)>,
-        commit: bool,
-    ) -> crate::v4l2_ioctl::SetHookFuture {
-        use crate::v4l2_ioctl::Committed;
-        Box::pin(async move {
-            let mut s = FAKE_CTRL.lock();
-            if !commit {
-                return Ok(Committed::default());
-            }
-            if s.fail {
-                return Ok(Committed {
-                    taken: Vec::new(),
-                    failed: Some((5, 0)), // EIO
-                });
-            }
-            let taken = values.iter().map(|(id, _)| (*id, true)).collect();
-            s.sets.extend(values);
-            Ok(Committed {
-                taken,
-                failed: None,
-            })
-        })
-    }
-
-    fn fake_control_ops() -> crate::v4l2_ioctl::ControlOps {
-        crate::v4l2_ioctl::ControlOps {
-            get: fake_ctrl_get,
-            set: fake_ctrl_set,
-        }
-    }
-
-    /// S_CTRL reaches the hardware hook with the clamped value and
-    /// the cache follows the device-confirmed value; G_CTRL reads
-    /// the device, not the cache (#809).
-    fn s_ctrl_routes_to_hardware_via_control_ops() -> TestResult {
+    /// S_CTRL reaches the camera with the clamped value, and G_CTRL says what the
+    /// camera says (#809).
+    fn s_ctrl_routes_to_hardware() -> TestResult {
+        use unit_controls::{integer, FakeUnits, GET_CUR, SET_CUR};
         const BRIGHTNESS: u32 = 0x0098_0900;
         let dev = fresh("c");
-        fake_ctrl_reset(0, false);
-        let idx = dev.lock().index;
-        if !set_control_ops(idx, fake_control_ops()) {
-            return TestResult::Fail("installing fake control ops should succeed");
-        }
+        let units = FakeUnits::of(&dev);
+        let index = dev.lock().index;
+        let brightness = integer(2, crate::uvc::ControlId::Brightness);
+        set_controls(index, vec![brightness]);
         let m = Mock::new(true);
-        // S_CTRL brightness = 10 → hook called with (brightness, 10).
         m.put_u32(0, BRIGHTNESS);
-        m.put_u32(4, 10);
-        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != 0 || m.get_i32(4) != 10 {
-            return TestResult::Fail("S_CTRL should succeed and report 10");
+        m.put_u32(4, 200);
+        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != 0 || m.get_i32(4) != 100 {
+            return TestResult::Fail("S_CTRL should succeed and report 100");
         }
-        {
-            let s = FAKE_CTRL.lock();
-            if s.sets != alloc::vec![(BRIGHTNESS, 10)] {
-                return TestResult::Fail("S_CTRL must issue exactly one SET_CUR(10)");
-            }
+        if units.asked() != [(SET_CUR, 2, 2, vec![100, 0])] {
+            return TestResult::Fail("S_CTRL must issue exactly one SET_CUR(100)");
         }
-        // The device now reports 42; G_CTRL must return 42 (hardware),
-        // not the cached 10.
-        fake_ctrl_reset(42, false);
+        units.hold((2, 2), &[42, 0]);
         m.put_u32(0, BRIGHTNESS);
         m.put_u32(4, 0);
         if ioctl(&dev, &m, ioc(DIR_WR, 27, 8)) != 0 || m.get_i32(4) != 42 {
-            return TestResult::Fail("G_CTRL should return the hardware value 42");
+            return TestResult::Fail("G_CTRL should return the camera's value 42");
         }
-        {
-            let s = FAKE_CTRL.lock();
-            if s.gets != alloc::vec![BRIGHTNESS] {
-                return TestResult::Fail("G_CTRL must issue exactly one GET_CUR");
-            }
-        }
-        if dev.lock().controls[0].value != 42 {
-            return TestResult::Fail("G_CTRL should refresh the cache from hardware");
+        if units.asked() != [(GET_CUR, 2, 2, Vec::new())] {
+            return TestResult::Fail("G_CTRL must issue exactly one GET_CUR");
         }
         TestResult::Pass
     }
-    kernel_test_in!(
-        "drivers/video/v4l2",
-        s_ctrl_routes_to_hardware_via_control_ops
-    );
+    kernel_test_in!("drivers/video/v4l2", s_ctrl_routes_to_hardware);
 
-    /// A failed SET_CUR/GET_CUR fails the ioctl with EIO and leaves
-    /// the cache at the previous value — never the value the
-    /// hardware never took (#809's silently-lying cache).
-    fn s_ctrl_hardware_failure_leaves_cache() -> TestResult {
+    /// A failed SET_CUR or GET_CUR fails the ioctl with its errno, and a value that the
+    /// camera never took is told to nobody (#809).
+    fn s_ctrl_hardware_failure_is_told() -> TestResult {
+        use unit_controls::{integer, FakeUnits, GET_CUR, SET_CUR};
         const BRIGHTNESS: u32 = 0x0098_0900;
         let dev = fresh("c");
-        fake_ctrl_reset(0, true);
-        let idx = dev.lock().index;
-        set_control_ops(idx, fake_control_ops());
+        let units = FakeUnits::of(&dev);
+        let index = dev.lock().index;
+        let brightness = integer(2, crate::uvc::ControlId::Brightness);
+        set_controls(index, vec![brightness]);
+        units.refuse((SET_CUR, 2, 2), 5);
+        units.refuse((GET_CUR, 2, 2), 5);
         let m = Mock::new(true);
-        m.put_u32(0, BRIGHTNESS);
-        m.put_u32(4, 10);
-        if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != eno(5) {
-            return TestResult::Fail("failed SET_CUR should be EIO");
+        let ask = |nr: u32, value: u32| {
+            m.put_u32(0, BRIGHTNESS);
+            m.put_u32(4, value);
+            (ioctl(&dev, &m, ioc(DIR_WR, nr, 8)), m.get_i32(4))
+        };
+        if ask(28, 10).0 != eno(5) || ask(27, 7).0 != eno(5) {
+            return TestResult::Fail("a failed request to the camera should be EIO");
         }
-        if dev.lock().controls[0].value != 0 {
-            return TestResult::Fail("failed S_CTRL must not change the cache");
-        }
-        m.put_u32(0, BRIGHTNESS);
-        m.put_u32(4, 0);
-        if ioctl(&dev, &m, ioc(DIR_WR, 27, 8)) != eno(5) {
-            return TestResult::Fail("failed GET_CUR should be EIO");
-        }
-        if dev.lock().controls[0].value != 0 {
-            return TestResult::Fail("failed G_CTRL must not change the cache");
+        units.forgive();
+        if ask(27, 7) != (0, 0) {
+            return TestResult::Fail("G_CTRL should tell the value from before");
         }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/video/v4l2", s_ctrl_hardware_failure_leaves_cache);
+    kernel_test_in!("drivers/video/v4l2", s_ctrl_hardware_failure_is_told);
 
-    /// An unknown control id is EINVAL before any hardware is
-    /// touched, with or without hooks installed.
+    /// An unknown control id is EINVAL before the camera is asked.
     fn s_ctrl_unknown_id_never_reaches_hardware() -> TestResult {
         let dev = fresh("c");
-        fake_ctrl_reset(0, false);
-        let idx = dev.lock().index;
-        set_control_ops(idx, fake_control_ops());
+        let units = unit_controls::FakeUnits::of(&dev);
         let m = Mock::new(true);
         m.put_u32(0, 0xDEAD_BEEF);
         m.put_u32(4, 10);
         if ioctl(&dev, &m, ioc(DIR_WR, 28, 8)) != eno(22) {
             return TestResult::Fail("unknown S_CTRL id should be EINVAL");
         }
-        if !FAKE_CTRL.lock().sets.is_empty() {
-            return TestResult::Fail("unknown id must not reach the hardware hook");
+        if !units.asked().is_empty() {
+            return TestResult::Fail("unknown id must not reach the camera");
         }
         TestResult::Pass
     }

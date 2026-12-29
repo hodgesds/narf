@@ -624,8 +624,10 @@ kernel_test_in!(
 /// refused transfer fails the ioctl, and the stream starts once the camera
 /// is committed to it.
 fn smoke_module_video_control_relay_and_start() -> TestResult {
+    use crate::tests::{fixture_eno, fixture_ioc, FixtureCtx, FixtureEvents, FIXTURE_ARG};
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
+    use narf_lib::sync::IrqSafeSpinLock;
     const POWER_LINE: u32 = 0x0098_0918;
     const AE_MODE: u32 = 0x009a_0901;
     const BRIGHTNESS: u32 = 0x0098_0900;
@@ -718,10 +720,17 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         let mut cur = [3, 2, 2];
         // PU unit 2: brightness (D0) + power line (D10); CT unit 1: AE
         // mode (D1).
+        let units = [(2, false, 0x401), (1, true, 0x02)].map(|(id, terminal, controls)| {
+            crate::uvc_ctrl::ControlUnit {
+                id,
+                terminal,
+                controls,
+            }
+        });
         if drive(
             node,
             &mut cur,
-            crate::module_video::__install_controls_for_test(node, 2, 0x401, 1, 0x02),
+            crate::module_video::__install_controls_for_test(node, &units),
         )
         .is_none()
         {
@@ -742,39 +751,38 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         if listed != expect {
             return TestResult::Fail("relayed answers must build the node's typed controls");
         }
-        let ops = dev.lock().control_ops;
-        let Some(ops) = ops else {
-            return TestResult::Fail("module node has no control hooks");
+        // The request `nr` (27 G_CTRL, 28 S_CTRL) for control `id`.
+        let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
+            narf_drivers_video::v4l2_ioctl::FdEvents::new(),
+        ));
+        let ctx = FixtureCtx::new();
+        let mut ask = |nr: u32, id: u32, value: i32| {
+            ctx.put_u32(0, id);
+            ctx.put_i32(4, value);
+            let cmd = fixture_ioc(3, nr, 8);
+            let ioctl = narf_drivers_video::v4l2_ioctl::dispatch(
+                dev.clone(),
+                cmd,
+                FIXTURE_ARG,
+                &ctx,
+                events.clone(),
+            );
+            let (ret, sets) = drive(node, &mut cur, ioctl)?;
+            Some((ret.ok()?, ctx.get_i32(4), sets))
         };
         // Manual exposure goes to the module as the camera's bit D0.
-        let set = (ops.set)(node as usize, alloc::vec![(AE_MODE, 1)], true);
-        let Some((set, sets)) = drive(node, &mut cur, set) else {
-            return TestResult::Fail("S_CTRL never finished");
-        };
-        let taken = narf_drivers_video::v4l2_ioctl::Committed {
-            taken: alloc::vec![(AE_MODE, true)],
-            failed: None,
-        };
-        if set != Ok(taken) || sets != alloc::vec![(1, 0x02, 1)] {
+        if ask(28, AE_MODE, 1) != Some((0, 1, alloc::vec![(1, 0x02, 1)])) {
             return TestResult::Fail("S_CTRL must reach the module as the camera's mode bit");
         }
-        let get = drive(node, &mut cur, (ops.get)(node as usize, AE_MODE)).map(|(v, _)| v);
-        if get != Some(Ok(1)) {
+        if ask(27, AE_MODE, 0) != Some((0, 1, Vec::new())) {
             return TestResult::Fail("G_CTRL must map the relayed mode bit back to the menu item");
         }
-        let get = drive(node, &mut cur, (ops.get)(node as usize, BRIGHTNESS)).map(|(v, _)| v);
-        if get != Some(Ok(3)) {
+        if ask(27, BRIGHTNESS, 0) != Some((0, 3, Vec::new())) {
             return TestResult::Fail("G_CTRL brightness must come through the relay");
         }
         // A transfer the camera refuses fails the ioctl with what the camera
         // says of it, which it is asked for at the interface itself.
-        let set = (ops.set)(node as usize, alloc::vec![(BRIGHTNESS, 7)], true);
-        let refused = drive(node, &mut cur, set).map(|(v, _)| v);
-        let out_of_range = narf_drivers_video::v4l2_ioctl::Committed {
-            taken: Vec::new(),
-            failed: Some((34, 0)),
-        };
-        if refused != Some(Ok(out_of_range)) {
+        if ask(28, BRIGHTNESS, 7).map(|(ret, ..)| ret) != Some(fixture_eno(34)) {
             return TestResult::Fail("a refused relayed SET_CUR must fail the ioctl");
         }
         // A control of an Extension Unit may be longer than PROBE.

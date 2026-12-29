@@ -17,7 +17,7 @@ use alloc::string::String;
 mod standard;
 pub use standard::map_standard;
 
-use super::extension_unit::{self as unit, CAP_GET, CAP_SET, GET_CUR, SET_CUR};
+use super::extension_unit::{self as unit, CAP_GET, CAP_SET};
 use super::extension_unit::{GET_DEF, GET_MAX, GET_MIN, GET_RES};
 use super::*;
 
@@ -87,7 +87,7 @@ impl Mapping {
 
     /// What V4L2 calls the field in `data`, an answer to GET_CUR or GET_DEF: the
     /// place in the menu, if the value is one of a menu.
-    fn value(&self, data: &[u8]) -> i32 {
+    pub(super) fn value(&self, data: &[u8]) -> i32 {
         let raw = self.raw(data);
         let mut items = self.menu.iter();
         let item = items.position(|(value, _)| *value as i32 == raw);
@@ -96,7 +96,7 @@ impl Mapping {
 
     /// Put `value` into `data`, which is that of the whole control, and leave
     /// the rest (`uvc_set_le_value`).
-    fn put(&self, value: i32, data: &mut [u8]) {
+    pub(super) fn put(&self, value: i32, data: &mut [u8]) {
         let value = match self.kind {
             V4L2_CTRL_TYPE_MENU => {
                 let item = self.menu.get(value as usize);
@@ -139,14 +139,25 @@ impl Mapping {
 
     /// Whether it is what `control` stands for.
     pub(super) fn is(&self, control: &ControlState) -> bool {
-        control.mapped && control.id == self.id
+        control.id == self.id && control.place == Some(self.place())
     }
 
-    /// Its id and value, if it is a field of control `selector` of `unit`, which has
-    /// `data` now.
-    pub(super) fn event(&self, (unit, selector): (u8, u8), data: &[u8]) -> Option<(u32, i32)> {
-        let is_it = (self.unit, self.selector) == (unit, selector);
-        is_it.then(|| (self.id, self.value(data)))
+    fn place(&self) -> Place {
+        Place {
+            unit: self.unit,
+            selector: self.selector,
+            control: None,
+        }
+    }
+
+    /// The bytes of the UVC control.
+    pub(super) fn size(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the UVC control has nothing but this field.
+    pub(super) fn is_whole(&self) -> bool {
+        self.bits == self.len * 8
     }
 
     pub(super) fn name(&self) -> &str {
@@ -196,7 +207,7 @@ impl Mapping {
     /// the control is (`__uvc_query_v4l2_ctrl`).
     async fn state(&mut self, units: &dyn ExtensionUnits) -> ControlState {
         let mut state = ControlState::integer(self.id, "", 0, 0, 0, 0, 0);
-        state.mapped = true;
+        state.place = Some(self.place());
         state.ctrl_type = self.kind;
         state.flags = V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
         state.info = self.info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
@@ -253,107 +264,6 @@ impl Mapping {
             Vec::new()
         };
         Ok([default, min, max, resolution])
-    }
-
-    /// GET_CUR of the whole control. Zeroes if it does not tell what it is.
-    async fn load(&self, units: &dyn ExtensionUnits) -> Result<Vec<u8>, i64> {
-        let data = vec![0; self.len];
-        if self.info & CAP_GET == 0 {
-            return Ok(data);
-        }
-        units.query(GET_CUR, self.unit, self.selector, data).await
-    }
-
-    /// `__uvc_ctrl_get`.
-    pub(super) async fn get(&self, units: &dyn ExtensionUnits) -> Result<i32, i64> {
-        if self.info & CAP_GET == 0 {
-            return Err(EACCES);
-        }
-        Ok(self.value(&self.load(units).await?))
-    }
-}
-
-/// One control of a unit that a request changes, and the V4L2 controls in it.
-pub(super) struct Write {
-    unit: u8,
-    selector: u8,
-    data: Vec<u8>,
-    /// The place in the request of the first of `ids`.
-    first: usize,
-    ids: Vec<u32>,
-}
-
-/// `uvc_ctrl_set` of those of `wanted` that are in `mappings`, each with its
-/// place there. Reads what else the controls hold, and sends nothing yet. They
-/// come in the order of the units, and of the controls in each.
-pub(super) async fn prepare(
-    units: &dyn ExtensionUnits,
-    mappings: &[(usize, Arc<Mapping>)],
-    wanted: &[(u32, i32)],
-) -> Result<Vec<Write>, (i64, usize)> {
-    let mut writes: Vec<Write> = Vec::new();
-    for (at, mapping) in mappings {
-        let (id, value) = wanted[*at];
-        let place = (mapping.unit, mapping.selector);
-        let mut known = writes.iter();
-        let known = match known.position(|write| (write.unit, write.selector) == place) {
-            Some(known) => known,
-            None => {
-                let data = if mapping.bits == mapping.len * 8 {
-                    vec![0; mapping.len]
-                } else {
-                    mapping.load(units).await.map_err(|e| (e, *at))?
-                };
-                writes.push(Write {
-                    unit: mapping.unit,
-                    selector: mapping.selector,
-                    data,
-                    first: *at,
-                    ids: Vec::new(),
-                });
-                writes.len() - 1
-            }
-        };
-        mapping.put(value, &mut writes[known].data);
-        writes[known].ids.push(id);
-    }
-    let order: Vec<u8> = units.units().iter().map(|unit| unit.id).collect();
-    writes.sort_by_key(|write| {
-        (
-            order.iter().position(|id| *id == write.unit),
-            write.selector,
-        )
-    });
-    Ok(writes)
-}
-
-/// `uvc_ctrl_commit_entity` for the units: send `writes` until the camera refuses
-/// one.
-pub(super) async fn commit(
-    units: &dyn ExtensionUnits,
-    writes: Vec<Write>,
-    committed: &mut Committed,
-) {
-    // Where the controls of the present unit begin in `taken`.
-    let mut begin = (None, 0);
-    for write in writes {
-        if begin.0 != Some(write.unit) {
-            for (_, whole) in &mut committed.taken[begin.1..] {
-                *whole = true;
-            }
-            begin = (Some(write.unit), committed.taken.len());
-        }
-        let sent = units.query(SET_CUR, write.unit, write.selector, write.data);
-        if let Err(errno) = sent.await {
-            committed.failed = Some((errno, write.first));
-            return;
-        }
-        committed
-            .taken
-            .extend(write.ids.iter().map(|id| (*id, false)));
-    }
-    for (_, whole) in &mut committed.taken[begin.1..] {
-        *whole = true;
     }
 }
 
@@ -509,5 +419,6 @@ async fn add(
     let mut g = dev.lock();
     g.mappings.push(Arc::new(mapping));
     g.controls.push(state);
+    g.sort_controls();
     Ok(())
 }

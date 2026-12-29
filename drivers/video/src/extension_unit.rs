@@ -93,13 +93,15 @@ pub fn is_refused(guid: &[u8; 16], selector: u8) -> bool {
 /// What a request to a unit gives back, or an errno.
 pub type UnitHookFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, i64>> + Send>>;
 
-/// The extension units of a camera, which its class driver knows.
+/// The units of a camera, which its class driver knows.
 pub trait ExtensionUnits: Send + Sync + core::fmt::Debug {
+    /// Its extension units.
     fn units(&self) -> Vec<ExtensionUnit>;
 
     /// `uvc_query_ctrl`: the class request `request` to control `selector` of
-    /// `unit`, with `data` as its data stage. Answers those bytes, which the camera
-    /// has replaced if it is one of the GET requests.
+    /// `unit`, whatever unit or terminal that is, with `data` as its data stage.
+    /// Answers those bytes, which the camera has replaced if it is one of the GET
+    /// requests.
     fn query(&self, request: u8, unit: u8, selector: u8, data: Vec<u8>) -> UnitHookFuture;
 }
 

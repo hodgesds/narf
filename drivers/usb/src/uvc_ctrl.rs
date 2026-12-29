@@ -34,18 +34,22 @@
 //! set reads the control first and leaves its other fields as they are. A
 //! control has the size that UVC gives it. An answer that is shorter goes on
 //! with zeroes (`uvc_query_ctrl`), and one with nothing in it is none.
+//!
+//! Which V4L2 controls there are is found here. What a program reads and sets is
+//! up to the V4L2 layer (`drivers/video/src/unit_controls.rs`), which has each
+//! control's unit and selector from here.
 
 use alloc::vec::Vec;
 use core::future::Future;
 
 use narf_drivers_video::uvc::control::{
-    ae_mode_menu_mask, power_line_menu_mask, route_control, supported_controls, ControlKind,
-    GET_CUR, GET_DEF, GET_INFO, GET_MAX, GET_MIN, GET_RES, SET_CUR,
+    ae_mode_menu_mask, power_line_menu_mask, supported_controls, ControlKind, GET_CUR, GET_DEF,
+    GET_INFO, GET_MAX, GET_MIN, GET_RES, SET_CUR,
 };
 use narf_drivers_video::uvc::quirks::known_info;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
-    Committed, ControlState, INFO_ASYNCHRONOUS, INFO_AUTO_UPDATE, V4L2_CTRL_FLAG_DISABLED,
+    ControlState, INFO_ASYNCHRONOUS, INFO_AUTO_UPDATE, V4L2_CTRL_FLAG_DISABLED,
     V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX, V4L2_CTRL_FLAG_READ_ONLY, V4L2_CTRL_FLAG_WRITE_ONLY,
 };
 
@@ -136,14 +140,14 @@ pub async fn query_ctrl<P: UvcControlPipe>(
     })
 }
 
-/// One descriptor-advertised control with its hardware-reported
-/// range, ready to install as a V4L2 [`ControlState`].
-#[derive(Debug, Clone, Copy)]
-pub struct BoundUvcControl {
-    pub id: ControlId,
-    /// The bytes of the UVC control that it is in.
-    pub len: u8,
-    pub state: ControlState,
+/// A unit or terminal of a camera that has controls of the standard.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ControlUnit {
+    pub id: u8,
+    /// It is a Camera Terminal, not a Processing Unit.
+    pub terminal: bool,
+    /// `bmControls`
+    pub controls: u32,
 }
 
 /// Issue one GET_* request for a control of `len` bytes. `None` if the
@@ -238,72 +242,91 @@ async fn power_line_menu<P: UvcControlPipe>(
     Some(power_line_menu_mask(0, if auto { 3 } else { 2 }))
 }
 
-/// Query the hardware ranges for every control the PU/CT bitmaps advertise
-/// and build the V4L2 control list from them. A control whose limits the camera
+/// Query the hardware ranges for every control that `units` say they have, and build
+/// the V4L2 control list from them, in the order of the units and of their descriptors
+/// (`uvc_ctrl_init_chain`). A control whose limits the camera
 /// does not tell is listed as [`disabled`], never with an invented range. One whose
 /// range is inverted, or whose menu is empty, is skipped.
 pub async fn query_controls<P: UvcControlPipe>(
     pipe: &P,
     uvc_version: u16,
-    pu_unit_id: u8,
-    pu_bitmap: u32,
-    ct_unit_id: u8,
-    ct_bitmap: u32,
-) -> Vec<BoundUvcControl> {
-    let mut out: Vec<BoundUvcControl> = Vec::new();
-    let mut answers = Answers {
-        pipe,
-        unit: 0,
-        selector: 0,
-        len: 0,
-        known: Vec::new(),
-    };
-    for id in supported_controls(pu_bitmap, ct_bitmap) {
-        let Some((unit, selector)) = route_control(id, pu_unit_id, ct_unit_id) else {
-            continue;
+    units: &[ControlUnit],
+) -> Vec<ControlState> {
+    let mut out: Vec<ControlState> = Vec::new();
+    for unit in units.iter().filter(|unit| unit.id != 0) {
+        let mut answers = Answers {
+            pipe,
+            unit: unit.id,
+            selector: 0,
+            len: 0,
+            known: Vec::new(),
         };
-        // The first of two UVC controls for one of V4L2 is the one.
-        if out.iter().any(|other| other.state.id == id.v4l2_id()) {
-            continue;
-        }
-        let len = id.spec_len();
-        if (answers.unit, answers.selector) != (unit, selector) {
-            answers.known.clear();
-        }
-        answers.unit = unit;
-        answers.selector = selector;
-        answers.len = usize::from(len);
-        if let Some(mut state) = query_one(&mut answers, id, uvc_version).await {
-            // `uvc_ctrl_get_flags`: D1 says that SET_CUR is supported. A camera
-            // that doesn't answer has all that UVC gives the control.
-            let info = answers.data(GET_INFO).await.ok();
-            if info.is_some_and(|info| info[0] & 2 == 0) {
-                state.flags |= V4L2_CTRL_FLAG_READ_ONLY;
+        for id in unit.standard_controls() {
+            // The first of two UVC controls for one of V4L2 is the one.
+            if out.iter().any(|other| other.id == id.v4l2_id()) {
+                continue;
             }
-            if !id.has_value() {
-                state.flags |= V4L2_CTRL_FLAG_WRITE_ONLY;
+            let (selector, _) = id.selector_and_is_ct();
+            if answers.selector != selector {
+                answers.known.clear();
             }
-            if let Some([info, ..]) = info {
-                state.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
+            answers.selector = selector;
+            answers.len = usize::from(id.spec_len());
+            if let Some(state) = query_one(&mut answers, id, uvc_version).await {
+                let state = with_flags(&mut answers, id, state).await;
+                out.push(state.of(unit.id, id));
             }
-            if id.kind() == ControlKind::Integer || id == ControlId::PowerLineFrequency {
-                state.flags |= V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
-            }
-            out.push(BoundUvcControl { id, len, state });
         }
     }
     out
 }
 
-/// Take what is known of the controls `bound` of units `pu` and `ct` in place of what
-/// the camera with the ids `ids` says of them (`uvc_ctrl_fixup_flags`).
-pub(crate) fn correct_flags(ids: (u16, u16), (pu, ct): (u8, u8), bound: &mut [BoundUvcControl]) {
-    for control in bound {
-        let route = route_control(control.id, pu, ct);
-        let known = route.and_then(|(unit, selector)| known_info(ids, unit, selector));
+impl ControlUnit {
+    /// Its controls that V4L2 has, as `bmControls` has them (`uvc_entity::controls`).
+    fn standard_controls(&self) -> Vec<ControlId> {
+        let mut ids = match self.terminal {
+            true => supported_controls(0, self.controls),
+            false => supported_controls(self.controls, 0),
+        };
+        ids.sort_by_key(|id| id.bm_controls_bit());
+        ids
+    }
+}
+
+/// `state` with what GET_INFO says of the control.
+async fn with_flags<P: UvcControlPipe>(
+    answers: &mut Answers<'_, P>,
+    id: ControlId,
+    mut state: ControlState,
+) -> ControlState {
+    // `uvc_ctrl_get_flags`: D1 says that SET_CUR is supported. A camera
+    // that doesn't answer has all that UVC gives the control.
+    let info = answers.data(GET_INFO).await.ok();
+    if info.is_some_and(|info| info[0] & 2 == 0) {
+        state.flags |= V4L2_CTRL_FLAG_READ_ONLY;
+    }
+    if !id.has_value() {
+        state.flags |= V4L2_CTRL_FLAG_WRITE_ONLY;
+    }
+    if let Some([info, ..]) = info {
+        state.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
+    }
+    if id.kind() == ControlKind::Integer || id == ControlId::PowerLineFrequency {
+        state.flags |= V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
+    }
+    state
+}
+
+/// Take what is known of `controls` in place of what the camera with the ids `ids`
+/// says of them (`uvc_ctrl_fixup_flags`).
+pub(crate) fn correct_flags(ids: (u16, u16), controls: &mut [ControlState]) {
+    for control in controls {
+        let known = control
+            .place
+            .and_then(|place| known_info(ids, place.unit, place.selector));
         if let Some(info) = known {
-            control.state.flags &= !V4L2_CTRL_FLAG_READ_ONLY;
-            control.state.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
+            control.flags &= !V4L2_CTRL_FLAG_READ_ONLY;
+            control.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
         }
     }
 }
@@ -418,141 +441,24 @@ async fn query_one<P: UvcControlPipe>(
     Some(state)
 }
 
-/// GET_CUR for one bound control, as the V4L2 value. `Err` carries the
-/// positive errno the ioctl fails with.
-pub async fn get_value<P: UvcControlPipe>(
-    pipe: &P,
-    control: ControlId,
-    len: u8,
-    pu_unit_id: u8,
-    ct_unit_id: u8,
-) -> Result<i32, i64> {
-    let (unit, selector) = route_control(control, pu_unit_id, ct_unit_id).ok_or(EIO)?;
-    if !control.has_value() {
-        return Err(EACCES);
-    }
-    let data = read(pipe, GET_CUR, selector, unit, usize::from(len)).await?;
-    value_of(control, &data).ok_or(EIO)
-}
-
-/// What V4L2 calls the value of `control` in `data`, the whole UVC control that it
-/// is in. `None` if that is too short.
-pub(crate) fn value_of(control: ControlId, data: &[u8]) -> Option<i32> {
-    let raw = control.field().get(GET_CUR, data)?;
-    // A mode with no menu item passes through raw, as on Linux.
-    let value = control.uvc_to_v4l2(raw).unwrap_or(raw);
-    Some(if control.kind() == ControlKind::Boolean {
-        i32::from(value != 0)
-    } else {
-        value
-    })
-}
-
-/// One UVC control that a request changes, and the V4L2 controls in it.
-struct Write {
-    /// It is one of the Camera Terminal, not of the Processing Unit.
-    terminal: bool,
-    unit: u8,
-    selector: u8,
-    /// Its bit in `bmControls`.
-    bit: u32,
-    len: usize,
-    data: [u8; MAX_SIZE],
-    /// The place in the request of the first of `ids`.
-    first: usize,
-    ids: Vec<u32>,
-}
-
-/// Set the controls `values`, each a V4L2 id with an (already validated) value,
-/// as one request (`uvc_ctrl_set` of each, `__uvc_ctrl_commit`). `bound` has the
-/// camera's controls with their lengths.
-///
-/// What else a UVC control holds stays as the camera has it, and it goes to the
-/// camera once with all fields that the request changes. The Processing Unit's
-/// come first, each unit's in the order of its descriptor. What follows one that
-/// the camera refuses is not sent. Without `commit` nothing is.
-pub async fn set_values<P: UvcControlPipe>(
-    pipe: &P,
-    bound: &[(ControlId, u8)],
-    (pu_unit_id, ct_unit_id): (u8, u8),
-    values: &[(u32, i32)],
-    commit: bool,
-) -> Result<Committed, (i64, usize)> {
-    let mut writes: Vec<Write> = Vec::new();
-    for (at, &(id, value)) in values.iter().enumerate() {
-        let found = bound.iter().find(|(control, _)| control.v4l2_id() == id);
-        let &(control, len) = found.ok_or((EINVAL, at))?;
-        let route = route_control(control, pu_unit_id, ct_unit_id);
-        let (unit, selector) = route.ok_or((EIO, at))?;
-        let (_, terminal) = control.selector_and_is_ct();
-        let raw = control.v4l2_to_uvc(value).ok_or((EINVAL, at))?;
-        let field = control.field();
-        let len = usize::from(len);
-        let known = writes
-            .iter()
-            .position(|write| (write.terminal, write.selector) == (terminal, selector));
-        let known = match known {
-            Some(known) => known,
-            None => {
-                let data = if field.is_whole() || !control.has_value() {
-                    [0; MAX_SIZE]
-                } else {
-                    let now = read(pipe, GET_CUR, selector, unit, len).await;
-                    now.map_err(|e| (e, at))?
-                };
-                writes.push(Write {
-                    terminal,
-                    unit,
-                    selector,
-                    bit: control.bm_controls_bit(),
-                    len,
-                    data,
-                    first: at,
-                    ids: Vec::new(),
-                });
-                writes.len() - 1
-            }
-        };
-        let write = &mut writes[known];
-        let data = write.data.get_mut(..len).ok_or((EIO, at))?;
-        if !field.set(raw, data) {
-            return Err((EIO, at));
-        }
-        write.ids.push(id);
-    }
-    let mut committed = Committed::default();
-    if !commit {
-        return Ok(committed);
-    }
-    writes.sort_by_key(|write| (write.terminal, write.bit));
-    for terminal in [false, true] {
-        let begin = committed.taken.len();
-        for write in writes.iter_mut().filter(|write| write.terminal == terminal) {
-            let data = write.data.get_mut(..write.len).unwrap_or(&mut []);
-            let sent = query_ctrl(pipe, SET_CUR, write.unit, write.selector, data).await;
-            if let Err(errno) = sent {
-                committed.failed = Some((errno, write.first));
-                return Ok(committed);
-            }
-            let ids = write.ids.iter().map(|id| (*id, false));
-            committed.taken.extend(ids);
-        }
-        for (_, whole) in &mut committed.taken[begin..] {
-            *whole = true;
-        }
-    }
-    Ok(committed)
-}
-
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
+    use narf_drivers_video::v4l2_ioctl::Place;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
     /// `CT_PANTILT_ABSOLUTE_CONTROL`.
     const PAN_TILT: u8 = 0x0D;
     const POWER_LINE: u8 = 0x05;
+
+    fn processing(id: u8, controls: u32) -> ControlUnit {
+        ControlUnit {
+            id,
+            terminal: false,
+            controls,
+        }
+    }
 
     /// A camera with a pan and a tilt, a gain that it answers with one byte,
     /// and a power line filter that takes `filters`.
@@ -637,19 +543,18 @@ mod tests {
         // Brightness, and the switch for an automatic white balance.
         let camera = Refusing(Some(7));
         let bits = 1 | 1 << 12;
-        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, 2, bits, 0, 0));
+        let units = [processing(2, bits)];
+        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, &units));
         let [control, switch] = controls.as_slice() else {
             return TestResult::Fail("the controls should be listed");
         };
-        let switch = &switch.state;
         if switch.flags & V4L2_CTRL_FLAG_DISABLED == 0 || switch.validate(1) != Ok(1) {
             return TestResult::Fail("a switch without a default is marked, and can be set");
         }
-        let state = &control.state;
-        if state.flags & V4L2_CTRL_FLAG_DISABLED == 0 || (state.min, state.max) != (0, 0) {
+        if control.flags & V4L2_CTRL_FLAG_DISABLED == 0 || (control.min, control.max) != (0, 0) {
             return TestResult::Fail("the control should be marked");
         }
-        if state.errno == 0 || state.validate(0) != Err(state.errno) {
+        if control.errno == 0 || control.validate(0) != Err(control.errno) {
             return TestResult::Fail("to set it should fail as its limits did");
         }
         TestResult::Pass
@@ -699,16 +604,12 @@ mod tests {
         ];
         for (code, errno) in codes {
             let camera = Refusing(Some(code));
-            let get = get_value(&camera, ControlId::Gain, 2, 2, 1);
-            let gain = (ControlId::Gain, 2);
-            let values = [(ControlId::Gain.v4l2_id(), 5)];
-            let set = narf_scheduler::block_on(set_values(&camera, &[gain], (2, 1), &values, true));
-            let refused = Committed {
-                taken: Vec::new(),
-                failed: Some((errno, 0)),
-            };
-            if narf_scheduler::block_on(get) != Err(errno) || set != Ok(refused) {
-                return TestResult::Fail("wrong errno for what the camera says");
+            for request in [GET_CUR, SET_CUR] {
+                let mut data = [0u8; 2];
+                let refused = query_ctrl(&camera, request, 2, 4, &mut data);
+                if narf_scheduler::block_on(refused) != Err(errno) {
+                    return TestResult::Fail("wrong errno for what the camera says");
+                }
             }
         }
         let mut data = [0u8; 2];
@@ -724,21 +625,27 @@ mod tests {
     }
     kernel_test_in!("drivers/usb/uvc", smoke_uvc_refused_controls_say_why);
 
-    /// Pan and tilt come from one answer to each request, and a set of one
-    /// leaves the other. An answer that is too short goes on with zeroes.
+    /// Pan and tilt come from one answer to each request. An answer that is too short
+    /// goes on with zeroes.
     fn smoke_uvc_fields_of_one_control() -> TestResult {
         let camera = Camera::new(&[]);
         // PU D9 is the gain, CT D11 the pan and the tilt.
-        let controls = query_controls(&camera, 0x0100, 2, 1 << 9, 1, 1 << 11);
+        let terminal = ControlUnit {
+            terminal: true,
+            ..processing(1, 1 << 11)
+        };
+        let units = [processing(2, 1 << 9), terminal];
+        let controls = query_controls(&camera, 0x0100, &units);
         let controls = narf_scheduler::block_on(controls);
-        let found: Vec<(ControlId, i32, i32, i32, i32)> = controls
+        let found: Vec<(Option<Place>, i32, i32, i32, i32)> = controls
             .iter()
-            .map(|c| (c.id, c.state.min, c.state.max, c.state.step, c.state.value))
+            .map(|c| (c.place, c.min, c.max, c.step, c.value))
             .collect();
+        let at = |unit: u8, id: ControlId| Some(Place::standard(unit, id));
         let expected = [
-            (ControlId::Gain, 1, 200, 9, 9),
-            (ControlId::PanAbsolute, -100, 100, 1, 5),
-            (ControlId::TiltAbsolute, -50, 50, 2, -3),
+            (at(2, ControlId::Gain), 1, 200, 9, 9),
+            (at(1, ControlId::PanAbsolute), -100, 100, 1, 5),
+            (at(1, ControlId::TiltAbsolute), -50, 50, 2, -3),
         ];
         if found != expected {
             return TestResult::Fail("both fields must have their own range and value");
@@ -748,115 +655,9 @@ mod tests {
                 return TestResult::Fail("a control must be asked once for all of its fields");
             }
         }
-        let tilt = ControlId::TiltAbsolute;
-        let values = [(tilt.v4l2_id(), -4)];
-        let set = set_values(&camera, &[(tilt, 8)], (2, 1), &values, true);
-        let taken = Committed {
-            taken: alloc::vec![(tilt.v4l2_id(), true)],
-            failed: None,
-        };
-        if narf_scheduler::block_on(set) != Ok(taken)
-            || *camera.place.lock() != [5, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff]
-        {
-            return TestResult::Fail("a new tilt must leave the pan");
-        }
-        let zoom = get_value(&camera, ControlId::ZoomContinuous, 3, 2, 1);
-        if narf_scheduler::block_on(zoom) != Err(EACCES) {
-            return TestResult::Fail("a movement has no value to read");
-        }
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/uvc", smoke_uvc_fields_of_one_control);
-
-    /// A camera that notes what is set, and refuses one control.
-    struct Setting {
-        refused: (u8, u8),
-        sent: IrqSafeSpinLock<Vec<(u8, u8, Vec<u8>)>>,
-    }
-
-    impl UvcControlPipe for Setting {
-        async fn get(&self, _: u8, _: u8, _: u8, buf: &mut [u8]) -> Result<usize, i64> {
-            buf.fill(0);
-            Ok(buf.len())
-        }
-
-        async fn set(&self, selector: u8, unit: u8, data: &[u8]) -> Result<(), i64> {
-            if (unit, selector) == self.refused {
-                return Err(EPIPE);
-            }
-            self.sent.lock().push((unit, selector, data.to_vec()));
-            Ok(())
-        }
-
-        async fn refusal(&self) -> Result<u8, i64> {
-            Ok(4)
-        }
-    }
-
-    /// One request sends each UVC control once, with all of its fields, in the
-    /// order of the units and their descriptors, and stops at a refusal.
-    fn smoke_uvc_a_request_sets_controls_in_order() -> TestResult {
-        use ControlId::{Brightness, Contrast, Gain, PanAbsolute, TiltAbsolute, Zoom};
-        let bound = [
-            (Brightness, 2),
-            (Contrast, 2),
-            (Gain, 2),
-            (Zoom, 2),
-            (PanAbsolute, 8),
-            (TiltAbsolute, 8),
-        ];
-        let ids = [TiltAbsolute, Zoom, Gain, PanAbsolute, Contrast, Brightness];
-        let values: Vec<(u32, i32)> = (1..).zip(ids).map(|(v, id)| (id.v4l2_id(), v)).collect();
-        let run = |refused: (u8, u8), commit: bool| {
-            let camera = Setting {
-                refused,
-                sent: IrqSafeSpinLock::new(Vec::new()),
-            };
-            let set = set_values(&camera, &bound, (2, 1), &values, commit);
-            let set = narf_scheduler::block_on(set);
-            let sent: Vec<(u8, u8, Vec<u8>)> = camera.sent.lock().clone();
-            (set, sent)
-        };
-        // Units 2 and 1, by the bits of `bmControls`.
-        let all = [
-            (2, 0x02, alloc::vec![6, 0]),
-            (2, 0x03, alloc::vec![5, 0]),
-            (2, 0x04, alloc::vec![3, 0]),
-            (1, 0x0B, alloc::vec![2, 0]),
-            (1, PAN_TILT, alloc::vec![4, 0, 0, 0, 1, 0, 0, 0]),
-        ];
-        let (set, sent) = run((0, 0), true);
-        let whole = set.is_ok_and(|set| {
-            set.failed.is_none() && set.taken.len() == 6 && set.taken.iter().all(|t| t.1)
-        });
-        if !whole || sent != all {
-            return TestResult::Fail("each control must go once, in the order of the units");
-        }
-        let (set, sent) = run((0, 0), false);
-        if set != Ok(Committed::default()) || !sent.is_empty() {
-            return TestResult::Fail("a try must send nothing");
-        }
-        // The camera refuses pan and tilt, of which the tilt is named first.
-        let (set, sent) = run((1, PAN_TILT), true);
-        let Ok(set) = set else {
-            return TestResult::Fail("a refusal comes with what was set before");
-        };
-        let told: Vec<bool> = set.taken.iter().map(|taken| taken.1).collect();
-        if set.failed != Some((ERANGE, 0)) || told != [true, true, true, false] || sent != all[..4]
-        {
-            return TestResult::Fail("a refusal must name the control and end the request");
-        }
-        let (set, sent) = run((2, 0x03), true);
-        let after = set.is_ok_and(|set| set.failed == Some((ERANGE, 4)) && set.taken.len() == 1);
-        if !after || sent != all[..1] {
-            return TestResult::Fail("nothing must follow a refusal, of another unit either");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "drivers/usb/uvc",
-        smoke_uvc_a_request_sets_controls_in_order
-    );
 
     /// The power line menu has what the camera takes, and the camera keeps
     /// its setting.
@@ -870,13 +671,14 @@ mod tests {
         ];
         for (filters, version, mask, min, max) in cases {
             let camera = Camera::new(filters);
-            let controls = query_controls(&camera, version, 2, 1 << 10, 0, 0);
-            let controls = narf_scheduler::block_on(controls);
+            let units = [processing(2, 1 << 10)];
+            let controls = narf_scheduler::block_on(query_controls(&camera, version, &units));
             let [control] = controls.as_slice() else {
                 return TestResult::Fail("the power line filter must be there");
             };
-            let state = &control.state;
-            if (state.menu_mask, state.min, state.max) != (mask, min, max) || state.value != 2 {
+            if (control.menu_mask, control.min, control.max) != (mask, min, max)
+                || control.value != 2
+            {
                 return TestResult::Fail("the menu must have the items that the camera takes");
             }
             if *camera.filter.lock() != 2 {
