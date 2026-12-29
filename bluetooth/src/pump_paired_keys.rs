@@ -10,6 +10,9 @@ use alloc::vec::Vec;
 
 use super::{NarfSmpCrypto, PumpCore};
 use crate::bond_store::{Bond, KeyRole};
+use crate::classic_security::{
+    LinkKey, LK_AUTH_COMBINATION_P256, LK_DEBUG_COMBINATION, LK_UNAUTH_COMBINATION_P256,
+};
 use crate::identity::{self, Irk};
 use crate::smp::{EncKey, Initiator, PairingMethod, Responder};
 
@@ -23,6 +26,9 @@ pub(super) struct Paired {
     /// one in `bond`: the peer's, then this side's.
     legacy: Option<[Option<(KeyRole, EncKey)>; 2]>,
     own_csrk: Option<[u8; 16]>,
+    /// The BR/EDR link key that a pairing with Secure Connections has given
+    /// as well.
+    link_key: Option<[u8; 16]>,
 }
 
 /// The keys of [`Initiator::legacy_keys`] with the role that each is for.
@@ -55,6 +61,7 @@ impl Paired {
             },
             legacy: (!r.is_secure()).then(|| by_role(r.legacy_keys())),
             own_csrk: r.own_csrk(),
+            link_key: r.link_key,
         }
     }
 
@@ -78,6 +85,7 @@ impl Paired {
             },
             legacy: (!i.is_secure()).then(|| by_role(i.legacy_keys())),
             own_csrk: i.own_csrk(),
+            link_key: i.link_key,
         }
     }
 }
@@ -122,6 +130,7 @@ impl PumpCore {
             mut bond,
             legacy,
             own_csrk,
+            link_key,
         } = paired;
         let on_air = self.connections[conn_idx].on_air;
         let mut rpa = [0u8; 6];
@@ -141,6 +150,16 @@ impl PumpCore {
                 bond.peer_identity_addr = None;
             }
         }
+        let link_key = link_key.map(|value| LinkKey {
+            bd_addr: address_of(&bond.peer_addr),
+            key_type: match (bond.debug, bond.authenticated) {
+                (true, _) => LK_DEBUG_COMBINATION,
+                (false, true) => LK_AUTH_COMBINATION_P256,
+                (false, false) => LK_UNAUTH_COMBINATION_P256,
+            },
+            value,
+            pin_len: 0,
+        });
         crate::mgmt::new_csrks(self.index, &bond, own_csrk);
         for bond in bonds(bond, legacy) {
             crate::mgmt::new_long_term_key(self.index, &bond);
@@ -151,5 +170,29 @@ impl PumpCore {
             }
         }
         self.refresh_sealed_bonds();
+        if let Some(key) = link_key {
+            self.keep_derived_link_key(key);
+        }
     }
+
+    /// Hold a link key that came from an LE pairing, and hand it to userspace
+    /// (NEW_LINK_KEY), which keeps every one but a debug key (Linux
+    /// `hci_persistent_key`).
+    fn keep_derived_link_key(&mut self, key: LinkKey) {
+        let index = self.index as u16;
+        let debug = key.key_type == LK_DEBUG_COMBINATION;
+        crate::mgmt::new_link_key(self.index, &key, !debug);
+        if debug && !crate::mgmt::keeps_debug_keys(index) {
+            crate::mgmt::forget_link_key(index, &key.bd_addr);
+        } else {
+            crate::mgmt::store_link_key(index, key);
+        }
+    }
+}
+
+/// The BD_ADDR of an address with its type.
+fn address_of(peer: &[u8; 7]) -> [u8; 6] {
+    let mut out = [0u8; 6];
+    out.copy_from_slice(&peer[1..]);
+    out
 }

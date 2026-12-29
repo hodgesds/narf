@@ -21,10 +21,11 @@ use super::{
     link_state, pump_once, smp_user_confirm, test_entropy, with_core, NarfSmpCrypto, SmpSession,
 };
 use crate::bond_store::{Bond, KeyRole};
+use crate::classic_security::LK_UNAUTH_COMBINATION_P256;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
 use crate::opcode as op;
 use crate::smp::{
-    Initiator, KeyOffer, Pdu, SecureConnections, SMP_ENCRYPTION_INFORMATION,
+    link_key_from_ltk, Initiator, KeyOffer, Pdu, SecureConnections, SMP_ENCRYPTION_INFORMATION,
     SMP_FAILED_AUTH_REQUIREMENTS, SMP_FAILED_KEY_REJECTED, SMP_IDENTITY_INFORMATION,
     SMP_PAIRING_FAILED, SMP_PAIRING_KEYPRESS_NOTIFICATION, SMP_PAIRING_REQUEST,
     SMP_PAIRING_RESPONSE, SMP_SECURITY_REQUEST,
@@ -228,6 +229,36 @@ fn smoke_pump_pairing_without_bonding() -> TestResult {
     result
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_pairing_without_bonding);
+
+/// A pairing with Secure Connections between two sides that do BR/EDR too
+/// gives them the link key of that transport.
+fn smoke_pump_le_pairing_gives_a_link_key() -> TestResult {
+    run_fixture(|| {
+        test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let fake = Arc::new(ScriptedTransport::new());
+        smp888_bring_up_connect(&fake)?;
+        // SET_SSP for controller 0.
+        let _ = crate::mgmt::handle(&[0x0b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]);
+        let mut peer = Initiator::new(NarfSmpCrypto, SMP888_PEER_ADDR, SMP888_LOCAL_ADDR);
+        peer.offer(KeyOffer {
+            cross_transport: true,
+            ..KeyOffer::default()
+        });
+        pair_securely(&fake, &mut peer)?;
+        let mut address = [0u8; 6];
+        address.copy_from_slice(&SMP888_PEER_ADDR[1..]);
+        let held = crate::mgmt::link_key(0, &address).ok_or("no link key is held")?;
+        let derived = link_key_from_ltk(&NarfSmpCrypto, &peer.ltk, true);
+        if held.value != derived
+            || peer.link_key != Some(derived)
+            || held.key_type != LK_UNAUTH_COMBINATION_P256
+        {
+            return Err("the link key is not the one of the pairing");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_le_pairing_gives_a_link_key);
 
 /// Event and `store_hint` of the NEW_*_KEY events since the last clear.
 static KEYS_REPORTED: IrqSafeSpinLock<Vec<(u16, u8)>> = IrqSafeSpinLock::new(Vec::new());

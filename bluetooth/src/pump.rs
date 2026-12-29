@@ -2932,6 +2932,7 @@ impl PumpCore {
             }),
             peer_identity: identity::resolving(index),
             secure: crate::mgmt::secure_connections(index),
+            cross_transport: crate::mgmt::simple_pairing(index),
         }
     }
 

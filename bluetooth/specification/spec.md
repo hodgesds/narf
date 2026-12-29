@@ -950,7 +950,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   bonding (the bonding bit of both) and Phase 3 key distribution
   (§3.6.1: EncKey, IdKey and Sign, negotiated as the intersection of the two
   sides' distribution bytes, which is what the response names;
-  EncKey ignored for LE Secure Connections, LinkKey out of scope;
+  EncKey ignored for LE Secure Connections; LinkKey, offered with Simple
+  Pairing and Secure Connections on, has such a pairing give the BR/EDR link
+  key as well (`smp_cross_transport.rs`, §2.4.2.4: `h6`, or `h7` when both
+  sides set CT2), which is reported with NEW_LINK_KEY and held like one of a
+  BR/EDR pairing;
   `KeyOffer` says what a side offers and asks for). After authentication every
   session, bonding or not, parks at AuthComplete until the link is
   encrypted — distribution PDUs are only legal on an encrypted

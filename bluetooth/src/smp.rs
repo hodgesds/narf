@@ -90,6 +90,10 @@ mod legacy;
 use legacy::LegacyKeys;
 pub use legacy::{c1, s1, ConfirmInputs, EncKey};
 
+#[path = "smp_cross_transport.rs"]
+mod cross_transport;
+pub use cross_transport::{h6, h7, link_key_from_ltk, ltk_from_link_key};
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "smp_legacy_tests.rs"]
 mod legacy_tests;
@@ -820,6 +824,9 @@ pub struct KeyOffer {
     pub peer_identity: bool,
     /// Whether to do Secure Connections.
     pub secure: SecureConnections,
+    /// Have a pairing with Secure Connections give the BR/EDR link key too:
+    /// this side does Simple Pairing.
+    pub cross_transport: bool,
 }
 
 /// What mgmt's SET_SECURE_CONN has set for a controller.
@@ -841,6 +848,7 @@ impl Default for KeyOffer {
             own_identity: None,
             peer_identity: false,
             secure: SecureConnections::On,
+            cross_transport: false,
         }
     }
 }
@@ -854,21 +862,26 @@ impl KeyOffer {
             0
         };
         let id = |wanted| if wanted { DIST_IDKEY } else { 0 };
+        let link = if self.cross_transport && self.secure != SecureConnections::Off {
+            DIST_LINKKEY
+        } else {
+            0
+        };
         (
-            bond | id(self.own_identity.is_some()),
-            bond | id(self.peer_identity),
+            bond | link | id(self.own_identity.is_some()),
+            bond | link | id(self.peer_identity),
         )
     }
 
     /// `auth_req` with the Bonding_Flags and the SC bit of this offer.
     fn auth_req(&self, auth_req: u8) -> u8 {
         let bond = if self.bonding { AUTH_BONDING } else { 0 };
-        let secure = if self.secure == SecureConnections::Off {
-            0
-        } else {
-            AUTH_SC
+        let secure = match (self.secure, self.cross_transport) {
+            (SecureConnections::Off, _) => 0,
+            (_, false) => AUTH_SC,
+            (_, true) => AUTH_SC | AUTH_CT2,
         };
-        (auth_req & !(0x03 | AUTH_SC)) | bond | secure
+        (auth_req & !(0x03 | AUTH_SC | AUTH_CT2)) | bond | secure
     }
 }
 
@@ -1233,6 +1246,11 @@ pub struct Initiator<C: SmpCrypto> {
     /// The identity and the CSRK this side hands out in Phase 3.
     own_identity: Option<OwnIdentity>,
     dist_csrk: [u8; 16],
+    /// The pairing gives a BR/EDR link key as well, and whether both sides
+    /// know `h7` for it.
+    cross_transport: Option<bool>,
+    /// That link key (Linux `sc_generate_link_key`).
+    pub link_key: Option<[u8; 16]>,
     /// This side takes no pairing without Secure Connections.
     secure_only: bool,
     /// The keys of a legacy pairing, once the features say that it is one.
@@ -1262,6 +1280,7 @@ impl<C: SmpCrypto> Drop for Initiator<C> {
             own.irk.zeroize();
         }
         self.dist_csrk.zeroize();
+        self.link_key.zeroize();
         self.peer_irk.zeroize();
         self.peer_csrk.zeroize();
     }
@@ -1340,6 +1359,8 @@ impl<C: SmpCrypto> Initiator<C> {
             dist_expect: 0,
             own_identity: None,
             dist_csrk,
+            cross_transport: None,
+            link_key: None,
             secure_only: false,
             legacy: None,
             got_identity: false,
@@ -1382,6 +1403,10 @@ impl<C: SmpCrypto> Initiator<C> {
         let asked = known_auth_req(own & AUTH_SC != 0, auth_req);
         self.required_level = level_asked_for(self.features.io_capability, asked);
         self.features.auth_req = (own & AUTH_BONDING) | (asked & !AUTH_BONDING);
+        if asked & AUTH_SC == 0 {
+            self.features.initiator_key_distribution &= !DIST_LINKKEY;
+            self.features.responder_key_distribution &= !DIST_LINKKEY;
+        }
     }
 
     /// Use the debug key pair (Linux `HCI_USE_DEBUG_KEYS`). Set before
@@ -1722,6 +1747,9 @@ impl<C: SmpCrypto> Initiator<C> {
         if !secure {
             return self.start_legacy();
         }
+        let both = self.features.initiator_key_distribution & peer.initiator_key_distribution;
+        let ct2 = self.features.auth_req & peer.auth_req & AUTH_CT2 != 0;
+        self.cross_transport = (both & DIST_LINKKEY != 0).then_some(ct2);
 
         // Send our public key.
         let mut pk = Vec::with_capacity(64);
@@ -1878,6 +1906,9 @@ impl<C: SmpCrypto> Initiator<C> {
             &self.rat_addr,
         );
         self.mac_key = mac_key;
+        self.link_key = self
+            .cross_transport
+            .map(|ct2| link_key_from_ltk(&self.crypto, &ltk, ct2));
         self.ltk = cut_to_size(ltk, self.key_size);
     }
 
@@ -2143,6 +2174,11 @@ pub struct Responder<C: SmpCrypto> {
     /// The identity and the CSRK this side hands out in Phase 3.
     own_identity: Option<OwnIdentity>,
     dist_csrk: [u8; 16],
+    /// The pairing gives a BR/EDR link key as well, and whether both sides
+    /// know `h7` for it.
+    cross_transport: Option<bool>,
+    /// That link key (Linux `sc_generate_link_key`).
+    pub link_key: Option<[u8; 16]>,
     /// This side takes no pairing without Secure Connections.
     secure_only: bool,
     /// The keys of a legacy pairing, once the features say that it is one.
@@ -2172,6 +2208,7 @@ impl<C: SmpCrypto> Drop for Responder<C> {
             own.irk.zeroize();
         }
         self.dist_csrk.zeroize();
+        self.link_key.zeroize();
         self.peer_irk.zeroize();
         self.peer_csrk.zeroize();
     }
@@ -2249,6 +2286,8 @@ impl<C: SmpCrypto> Responder<C> {
             dist_expect: 0,
             own_identity: None,
             dist_csrk,
+            cross_transport: None,
+            link_key: None,
             secure_only: false,
             legacy: None,
             got_identity: false,
@@ -2612,6 +2651,10 @@ impl<C: SmpCrypto> Responder<C> {
         // the Central has set to zero in the Request". What the kind of
         // pairing does not hand out is left out after that.
         self.bonded = peer.auth_req & self.features_local.auth_req & AUTH_BONDING != 0;
+        if !secure {
+            self.features_local.responder_key_distribution &= !DIST_LINKKEY;
+            self.features_local.initiator_key_distribution &= !DIST_LINKKEY;
+        }
         self.features_local.responder_key_distribution &= peer.responder_key_distribution;
         self.features_local.initiator_key_distribution &= peer.initiator_key_distribution;
         let handed_out = handed_out_in(secure);
@@ -2623,6 +2666,9 @@ impl<C: SmpCrypto> Responder<C> {
             self.start_legacy()?;
             return Ok(alloc::vec![rsp]);
         }
+        let own = self.features_local.responder_key_distribution;
+        let ct2 = self.features_local.auth_req & AUTH_CT2 != 0;
+        self.cross_transport = (own & DIST_LINKKEY != 0).then_some(ct2);
         self.state = ResponderState::GotRequest;
         Ok(alloc::vec![rsp])
     }
@@ -2797,6 +2843,9 @@ impl<C: SmpCrypto> Responder<C> {
             &self.rat_addr,
         );
         self.mac_key = mac_key;
+        self.link_key = self
+            .cross_transport
+            .map(|ct2| link_key_from_ltk(&self.crypto, &ltk, ct2));
         self.ltk = cut_to_size(ltk, self.key_size);
     }
 

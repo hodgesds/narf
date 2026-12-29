@@ -949,6 +949,9 @@ impl PumpCore {
         let mut auth_req = smp::AUTH_BONDING;
         if crate::mgmt::secure_connections(self.index as u16) != smp::SecureConnections::Off {
             auth_req |= smp::AUTH_SC;
+            if crate::mgmt::simple_pairing(self.index as u16) {
+                auth_req |= smp::AUTH_CT2;
+            }
         }
         if mitm {
             auth_req |= smp::AUTH_MITM;
