@@ -450,7 +450,7 @@ impl<'a> Flow6<'a> {
 
     /// `rt6_multipath_hash`, for the packets to `dst`.
     pub(super) fn multipath_hash(&self, net_ns_id: u64, dst: &[u8; 16]) -> u32 {
-        if self.mp_hash != 0 && narf_lib::sysctl::multipath::hash_policy(true).0 == 0 {
+        if self.mp_hash != 0 && narf_lib::sysctl::multipath::hash_policy(net_ns_id, true).0 == 0 {
             return self.mp_hash;
         }
         let own = Keys {

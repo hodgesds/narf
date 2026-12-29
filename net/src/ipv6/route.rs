@@ -374,6 +374,7 @@ impl Tables {
             main,
             others,
             rules,
+            default_router: _,
         } = self;
         let mut elsewhere: Option<Result<Place, i32>> = None;
         let found = rules.lookup(
@@ -1357,7 +1358,7 @@ pub(super) fn forget_idle_redirects(net_ns_id: u64, now_ns: u64, idle_ns: u64) {
 }
 
 /// Destinations with a redirect in `net_ns_id`.
-pub(super) fn redirects_held_in(net_ns_id: u64) -> usize {
+pub(crate) fn redirects_held_in(net_ns_id: u64) -> usize {
     REDIRECTS.lock().held_in(net_ns_id)
 }
 
@@ -1528,12 +1529,6 @@ pub(crate) fn exceptions_in(net_ns_id: u64) -> Vec<Exception> {
             last = Some(dst);
         }
     }
-}
-
-/// Redirects held in `net_ns_id`.
-#[cfg(any(test, feature = "kernel-test"))]
-pub(crate) fn redirects_held_in(net_ns_id: u64) -> usize {
-    REDIRECTS.lock().held_in(net_ns_id)
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {

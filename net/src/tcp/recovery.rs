@@ -111,7 +111,7 @@ pub struct LossState {
     /// `__sk_dst_reset`).
     pub route_stale: bool,
     /// The retransmission now being sent probes a closed window.
-    zero_window: bool,
+    pub(crate) zero_window: bool,
     /// `tlp_high_seq`: SND.NXT when a tail loss probe was sent that is not
     /// yet known to have repaired a loss or not. One probe at a time.
     pub tlp_high_seq: Option<u32>,
