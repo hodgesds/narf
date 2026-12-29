@@ -674,6 +674,35 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         if refused != Some(Ok(out_of_range)) {
             return TestResult::Fail("a refused relayed SET_CUR must fail the ioctl");
         }
+        // A control of an Extension Unit may be longer than PROBE.
+        let long: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+        let send = crate::module_video::__unit_query_for_test(node, 0x01, 6, 4, long.clone());
+        let mut send = core::pin::pin!(send);
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = send.as_mut().poll(&mut cx);
+        let mut carried = alloc::vec![0u8; 300];
+        let Ok([seq, 1, 4, 6, 300, _]) = crate::module_video::ctrl_request(0, 0, node) else {
+            return TestResult::Fail("a long SET_CUR must reach the module");
+        };
+        if crate::module_video::ctrl_data(0, 0, node, seq, &mut carried) != Ok(())
+            || carried != long
+            || crate::module_video::ctrl_done(0, 0, node, seq, 0, &[]) != 0
+            || narf_scheduler::block_on_spin(send) != Ok(long.clone())
+        {
+            return TestResult::Fail("a long SET_CUR must carry all of its bytes");
+        }
+        let read =
+            crate::module_video::__unit_query_for_test(node, 0x81, 6, 4, alloc::vec![0; 300]);
+        let mut read = core::pin::pin!(read);
+        let _ = read.as_mut().poll(&mut cx);
+        let Ok([seq, 0x81, 4, 6, 300, 0]) = crate::module_video::ctrl_request(0, 0, node) else {
+            return TestResult::Fail("a long GET_CUR must reach the module");
+        };
+        if crate::module_video::ctrl_done(0, 0, node, seq, 0, &long) != 0
+            || narf_scheduler::block_on_spin(read) != Ok(long)
+        {
+            return TestResult::Fail("a long answer must come back whole");
+        }
         // Nothing waits once every request was answered.
         if crate::module_video::ctrl_request(0, 0, node) != Err(-11)
             || crate::module_video::ctrl_done(0, 0, node, 1, 0, &[]) != -22

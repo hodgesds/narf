@@ -91,8 +91,9 @@ const STREAM_ENDED: u64 = 2;
 /// The unit of a relayed request to the VideoControl interface itself.
 const VC_INTERFACE: u32 = 0x100;
 
-/// Largest control payload the relay carries: PROBE and COMMIT of UVC 1.5.
-const CTRL_MAX: usize = 48;
+/// Largest control payload the relay carries
+/// (`narf_bus::module_usb::MAX_VIDEO_CTRL`).
+const CTRL_MAX: usize = 4096;
 
 /// Largest configuration descriptor the datapath hands out
 /// (`narf_bus::module_usb::MAX_CONFIG_DESCRIPTOR`).
@@ -440,9 +441,8 @@ impl Device {
             return;
         };
         if state.ctrl_urb != 0 {
-            let mut buf = [0u8; CTRL_MAX];
-            let in_len = state.ctrl_in;
-            let Some(result) = collect(self.token, state.ctrl_urb, &mut buf[..in_len]) else {
+            let mut buf = vec![0u8; state.ctrl_in];
+            let Some(result) = collect(self.token, state.ctrl_urb, &mut buf) else {
                 return;
             };
             state.ctrl_urb = 0;
@@ -486,10 +486,9 @@ impl Device {
             && unit <= VC_INTERFACE
             && (1..=255).contains(&selector)
             && (1..=CTRL_MAX).contains(&len);
-        let mut bytes = [0u8; CTRL_MAX];
+        let mut bytes = vec![0u8; if valid && out { len } else { 0 }];
         if valid && out {
-            // SAFETY: `bytes` names `CTRL_MAX` writable bytes, and `len` is no
-            // more than that.
+            // SAFETY: `bytes` names `len` writable bytes.
             let rc =
                 unsafe { narf_usb_video_ctrl_data(self.token, node, seq, bytes.as_mut_ptr(), len) };
             valid = rc == 0;
@@ -518,7 +517,7 @@ impl Device {
             len as u16,
         );
         let submitted = if out {
-            submit_control(self.token, setup, &bytes[..len], 0)
+            submit_control(self.token, setup, &bytes, 0)
         } else {
             submit_control(self.token, setup, &[], len)
         };

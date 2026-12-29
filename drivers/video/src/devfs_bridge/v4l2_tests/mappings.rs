@@ -142,7 +142,7 @@ fn mappings_are_checked() -> TestResult {
         (
             eno(22),
             Map {
-                id: LED | 1 << 31,
+                id: LED | (1 << 31),
                 ..LED_MAP
             },
         ),

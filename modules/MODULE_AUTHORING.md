@@ -382,8 +382,8 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_video_header` | `(u64, u32, *const u64, *const u8, usize) -> i32` | deliver the header of one payload (3..=255 bytes) to the metadata node, before its frame, with two `u64`s `[time, USB frame number]` |
 | `narf_usb_frame_number` | `(u64) -> i32` | the number of the USB frame that the controller is in (0..=2047); `-95` if it does not tell |
 | `narf_usb_video_ctrl_request` | `(u64, u32, *mut u32) -> i32` | the waiting control request as six `u32`s `[seq, bRequest, selector, unit, length, first 4 bytes of SET_CUR]`, for the camera's VideoControl interface, or its VideoStreaming interface if the unit is 0; `-11` when none waits |
-| `narf_usb_video_ctrl_data` | `(u64, u32, u32, *mut u8, usize) -> i32` | all the bytes that SET_CUR request `seq` sends (at most 48) |
-| `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 48), or a negative errno |
+| `narf_usb_video_ctrl_data` | `(u64, u32, u32, *mut u8, usize) -> i32` | all the bytes that SET_CUR request `seq` sends (at most 4096) |
+| `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 4096), or a negative errno |
 | `narf_blk_register` | `(u64, *const u8, usize, *const u64, usize, u64) -> i32` | publish a disk: name, geometry `[block size, capacity, max blocks, flags]`, request callback, cookie |
 | `narf_blk_copy_in` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a write request: copy request bytes into one of the module's DMA buffers |
 | `narf_blk_copy_out` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a read request: copy DMA buffer bytes into the request |

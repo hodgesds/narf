@@ -105,40 +105,13 @@ const CTRL_TIMEOUT_NS: u64 = 1_000_000_000;
 /// Largest payload a relayed control request carries.
 pub const CTRL_MAX: usize = module_usb::MAX_VIDEO_CTRL;
 
-/// One relayed answer: `(seq, status, data, len)`.
-type CtrlAnswer = (u32, i32, [u8; CTRL_MAX], usize);
+/// One relayed answer: `(seq, status, data)`.
+type CtrlAnswer = (u32, i32, Vec<u8>);
 
 /// Answers kept for waiters that have not collected theirs yet. Each waiter
 /// removes its own; the oldest are dropped past this many (a waiter whose
 /// future was dropped never collects).
 const CTRL_ANSWERS: usize = 8;
-
-/// The bytes that a control request sends. They are kept in place: the ioctl
-/// that posts them and the module that reads them run in different domains.
-struct Payload {
-    bytes: [u8; CTRL_MAX],
-    len: usize,
-}
-
-impl Default for Payload {
-    fn default() -> Self {
-        Payload::new(&[])
-    }
-}
-
-impl Payload {
-    /// `data`, of which there are at most [`CTRL_MAX`] bytes.
-    fn new(data: &[u8]) -> Self {
-        let len = data.len().min(CTRL_MAX);
-        let mut bytes = [0; CTRL_MAX];
-        bytes[..len].copy_from_slice(&data[..len]);
-        Payload { bytes, len }
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
 
 /// The control relay of one node: one request in flight at a time.
 #[derive(Default)]
@@ -148,7 +121,7 @@ struct CtrlChannel {
     /// `[bRequest, selector, unit, length]` of the latest request.
     words: [u32; 4],
     /// What the latest request sends, if it is a SET_CUR.
-    data: Payload,
+    data: Vec<u8>,
     /// The latest request still waits for the module's answer.
     pending: bool,
     /// When the latest request stops holding the channel even if the
@@ -459,7 +432,7 @@ pub(crate) fn ctrl_request(owner: u64, token: u64, node: u32) -> Result<[u32; 6]
             return Err(EAGAIN);
         }
         let [request, selector, unit, len] = p.ctrl.words;
-        let bytes = p.ctrl.data.as_slice().iter().take(4).rev();
+        let bytes = p.ctrl.data.iter().take(4).rev();
         let data = bytes.fold(0, |data, &byte| (data << 8) | u32::from(byte));
         Ok([p.ctrl.seq, request, selector, unit, len, data])
     })
@@ -475,10 +448,10 @@ pub(crate) fn ctrl_data(
     out: &mut [u8],
 ) -> Result<(), i32> {
     owned(owner, token, node, |p| {
-        if !p.ctrl.pending || p.ctrl.seq != seq || p.ctrl.data.len != out.len() {
+        if !p.ctrl.pending || p.ctrl.seq != seq || p.ctrl.data.len() != out.len() {
             return Err(EINVAL);
         }
-        out.copy_from_slice(p.ctrl.data.as_slice());
+        out.copy_from_slice(&p.ctrl.data);
         Ok(())
     })
 }
@@ -498,14 +471,12 @@ pub(crate) fn ctrl_done(
         if status > 0 || data.len() > CTRL_MAX || !p.ctrl.pending || p.ctrl.seq != seq {
             return Err(EINVAL);
         }
-        let mut bytes = [0u8; CTRL_MAX];
-        bytes[..data.len()].copy_from_slice(data);
         p.ctrl.pending = false;
         p.ctrl.expires = None;
         if p.ctrl.answers.len() >= CTRL_ANSWERS {
             p.ctrl.answers.pop_front();
         }
-        p.ctrl.answers.push_back((seq, status, bytes, data.len()));
+        p.ctrl.answers.push_back((seq, status, data.to_vec()));
         Ok(())
     })
     .err()
@@ -534,7 +505,7 @@ async fn relay(
     unit: u16,
     len: usize,
     data: &[u8],
-) -> Result<([u8; CTRL_MAX], usize), RelayError> {
+) -> Result<Vec<u8>, RelayError> {
     let gone = RelayError::Relay(i64::from(-ENODEV));
     let deadline = narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS);
     // One request at a time per node: wait for the channel to be free.
@@ -556,7 +527,8 @@ async fn relay(
                     u32::from(unit),
                     len as u32,
                 ];
-                port.ctrl.data = Payload::new(data);
+                // Made under the lock, so it is shared memory.
+                port.ctrl.data = data.to_vec();
                 port.ctrl.pending = true;
                 port.ctrl.expires = Some(narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS));
                 break (port.owner, port.event, seq);
@@ -581,8 +553,8 @@ async fn relay(
                 Some(p) => {
                     let mine = p.ctrl.answers.iter().position(|a| a.0 == seq);
                     match mine.and_then(|i| p.ctrl.answers.remove(i)) {
-                        Some((_, status, bytes, n)) => Some(if status == 0 {
-                            Ok((bytes, n))
+                        Some((_, status, bytes)) => Some(if status == 0 {
+                            Ok(bytes)
                         } else {
                             Err(RelayError::Device(i64::from(-status)))
                         }),
@@ -641,7 +613,7 @@ impl RelayPipe {
         unit: u16,
         len: usize,
         data: &[u8],
-    ) -> Result<([u8; CTRL_MAX], usize), i64> {
+    ) -> Result<Vec<u8>, i64> {
         if self.dead.load(Ordering::Relaxed) {
             return Err(i64::from(-ETIMEDOUT));
         }
@@ -664,8 +636,8 @@ impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
             return Err(i64::from(-EINVAL));
         }
         let answer = self.relay(request, selector, u16::from(unit), len, &[]);
-        let (bytes, n) = answer.await?;
-        let n = n.min(len);
+        let bytes = answer.await?;
+        let n = bytes.len().min(len);
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
     }
@@ -682,8 +654,8 @@ impl crate::uvc_ctrl::UvcControlPipe for RelayPipe {
     async fn refusal(&self) -> Result<u8, i64> {
         use narf_drivers_video::uvc::control::{GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL};
         let answer = self.relay(GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL, VC_INTERFACE, 1, &[]);
-        match answer.await? {
-            (bytes, 1) => Ok(bytes[0]),
+        match answer.await?[..] {
+            [code] => Ok(code),
             _ => Err(i64::from(-EPIPE)),
         }
     }
@@ -873,6 +845,20 @@ pub async fn __install_controls_for_test(
     ct_bitmap: u32,
 ) {
     install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
+}
+
+#[doc(hidden)]
+/// Test-only: a request to an Extension Unit of a node made by
+/// [`__register_for_test`].
+pub async fn __unit_query_for_test(
+    node: u32,
+    request: u8,
+    unit: u8,
+    selector: u8,
+    data: Vec<u8>,
+) -> Result<Vec<u8>, i64> {
+    let pipe = RelayPipe::new(node);
+    crate::uvc_xu::query(&pipe, request, unit, selector, data).await
 }
 
 #[doc(hidden)]

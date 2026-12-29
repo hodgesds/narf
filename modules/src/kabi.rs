@@ -3933,7 +3933,7 @@ kernel_abi! {
 
     /// Read the class request waiting on video node `node` into `out` as six
     /// `u32`s: sequence number, `bRequest` (0x01 SET_CUR or a GET_*
-    /// 0x81..=0x87), control selector, unit id, length (1..=48), and for
+    /// 0x81..=0x87), control selector, unit id, length (1..=4096), and for
     /// SET_CUR the first four bytes of the payload, little-endian (all of it
     /// with `narf_usb_video_ctrl_data`). Send it to the camera's VideoControl
     /// interface, for that interface itself if the unit is 0x100, or to its
@@ -3967,9 +3967,9 @@ kernel_abi! {
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_video_ctrl_data(dev: u64, node: u32, seq: u32, out: *mut u8, len: usize) -> i32 {
         if out.is_null() || len == 0 || len > narf_bus::module_usb::MAX_VIDEO_CTRL { return -22; }
-        let mut data = [0u8; narf_bus::module_usb::MAX_VIDEO_CTRL];
+        let mut data = alloc::vec![0u8; len];
         let owner = crate::symbols::current_execution_id().0;
-        match narf_bus::module_usb::video_ctrl_data(owner, dev, node, seq, &mut data[..len]) {
+        match narf_bus::module_usb::video_ctrl_data(owner, dev, node, seq, &mut data) {
             Ok(()) => {
                 // SAFETY: non-null above; the module promises `len` writable
                 // bytes, and `data` has that many.
@@ -3981,7 +3981,7 @@ kernel_abi! {
     }
 
     /// Answer control request `seq` on video node `node`: 0 with the `len`
-    /// bytes a GET read (at most 48; none for SET_CUR), or a negative errno,
+    /// bytes a GET read (at most 4096; none for SET_CUR), or a negative errno,
     /// which fails the waiting control ioctl. `-EINVAL` for a stale
     /// sequence number.
     ///
@@ -7329,10 +7329,10 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_video_header(UNKNOWN, 0, late.as_ptr(), header.as_ptr(), 3) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, core::ptr::null_mut(), 2) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 0) == -22
-            && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 49) == -22
+            && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 4097) == -22
             && narf_usb_video_ctrl_request(UNKNOWN, 0, core::ptr::null_mut()) == -22
             && narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, core::ptr::null(), 2) == -22
-            && narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, buf.as_ptr(), 49) == -22
+            && narf_usb_video_ctrl_done(UNKNOWN, 0, 1, 0, buf.as_ptr(), 4097) == -22
     };
     if !rejected {
         return TestResult::Fail("a USB datapath export accepted a malformed argument");

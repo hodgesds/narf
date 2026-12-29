@@ -444,9 +444,9 @@ pub fn video_done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i
     }
 }
 
-/// Largest payload a video-node control request carries: the PROBE and COMMIT
-/// controls of UVC 1.5.
-pub const MAX_VIDEO_CTRL: usize = 48;
+/// Largest payload a video-node control request carries: as much as a control
+/// transfer has. A control of an Extension Unit is as long as the camera says.
+pub const MAX_VIDEO_CTRL: usize = MAX_TRANSFER;
 
 /// The class request waiting on a module video node, as
 /// `[seq, bRequest, selector, unit, length, data]`: SET_CUR (0x01) with
