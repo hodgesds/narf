@@ -1812,6 +1812,8 @@ fn net_tx_action_work(r: WorkRef) {
         .iter()
         .position(|o| core::ptr::eq(&o.work, r.as_ptr()))
     {
+        // Packet taps queue copies on sockets, and a software device hands the
+        // frame back to the stack: it opens the window for shared memory.
         net_tx_action(cpu);
     }
 }

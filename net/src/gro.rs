@@ -829,8 +829,11 @@ fn deliver(r: &Released) {
 /// `napi_complete_done` → `gro_flush_normal`: drain every flow this CPU
 /// holds (NAPI-complete / RX-pump park). Each frame goes to the interface
 /// and namespace it was held for, since a drain can span flows from several
-/// ifaces handled on this core.
+/// ifaces handled on this core. A driver calls it in its own protection
+/// domain; what the sockets get is shared memory, as for a frame that is not
+/// held.
 pub fn gro_flush() {
+    let _stack = crate::crossing::into_stack();
     let drained = NODES[cpu()].lock().flush();
     for r in &drained {
         deliver(r);

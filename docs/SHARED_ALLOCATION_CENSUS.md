@@ -254,7 +254,7 @@ stay in force, since the stack reads the frame that the driver owns.
 
 | Entrance or state | How |
 |---|---|
-| receive: `iface::on_rx_frame*`, `on_native_rx*`, `RxBatch`, `rx_handler*`, GRO flush, backlog, monitor capture, `can::deliver_rx` | `into_stack` |
+| receive: `iface::on_rx_frame*`, `on_native_rx*`, `RxBatch`, `rx_handler*`, `gro_flush`, `phy_rx_reinject`, backlog, monitor capture, `can::deliver_rx` | `into_stack` |
 | transmit and its completions: `iface::send_on*`, `xmit_*`, `net_tx_action`, `complete_tx_timestamp` | `into_stack` |
 | workers of the net domain: watchdog, neighbour and FDB ageing, IPv6 GC, CAN timer, qdisc change | `into_stack` |
 | a driver's report: carrier, MTU, address, queues, registration and removal | `into_stack` and the guard of the interface registry |

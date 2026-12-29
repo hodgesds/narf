@@ -82,6 +82,7 @@ narf_drivers_gpu::amdgpu_navi48_boot::modeset::admit_selection_candidates_with::
 aarch64 narf_drivers_gpu::amdgpu_rdna2_gating::Seq<I>::rd # GPU register sequence read chain; depth is the sequence nesting
 narf_drivers_gpu::amdgpu_rdna2_gmc::vm::stop_tables # GPU VM page-table teardown; depth is page-table level count
 narf_drivers_gpu::amdgpu_vm::pt::Node::clear # each call advances Level::below from Pdb3 toward Ptb, at most five table levels
+narf_drivers_gpu::amdgpu_vm::pt::Node::graft # each call takes a child table of both trees, one Level::below, at most five table levels from Pdb3 to Ptb
 narf_drivers_gpu::amdgpu_vm::pt::Node::tables # Node::descend creates children only at Level::below, at most five table levels from Pdb3 to Ptb
 narf_drivers_gpu::intel_gpu_ppgtt::Ppgtt::free_subtree # GPU PPGTT subtree free; depth is page-table level count
 narf_drivers_gpu::intel_gpu_scanout::View::footprint # scanout view tree footprint; depth is view nesting

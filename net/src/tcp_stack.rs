@@ -451,6 +451,11 @@ fn rx_handler_inner(
     };
     rx_handler_with(ingress.as_ref(), iface_name, frame, native, meta, queue)
 }
+/// Where every driver's frame enters the stack. The driver may run in its own
+/// protection domain, but what the stack keeps of the frame (a new connection,
+/// a listener's accept queue, received data, a held GRO segment) is used by
+/// whichever task has the socket, so it is shared memory. The rights stay the
+/// driver's: the frame is in its buffer.
 fn rx_handler_with(
     ingress: Option<&iface::NetIfaceSnapshot>,
     iface_name: &str,
@@ -594,6 +599,8 @@ fn rx_handler_with(
 /// (`skb_complete_rx_timestamp`): it continues where
 /// `skb_defer_rx_timestamp` stopped it.
 pub(crate) fn phy_rx_reinject(name: &str, frame: &mut [u8], meta: &crate::RxMeta) {
+    // Shared, as in [`rx_handler_with`].
+    let _stack = crate::crossing::into_stack();
     let dev = iface::lookup(name);
     let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
     crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);

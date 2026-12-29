@@ -1056,6 +1056,7 @@ static CAN_TIMER_WORK: narf_scheduler::workqueue::DelayedWork =
 fn can_timer_fn(_: narf_scheduler::workqueue::WorkRef) {
     let _stack = crate::crossing::into_stack();
     TIMER_ARMED.store(false, Ordering::Release);
+    // What it queues on a socket belongs to the task that reads there.
     tick(now_ns());
 }
 

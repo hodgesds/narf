@@ -19,9 +19,10 @@
 //!   first.
 //! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's LE (P-256) data, `present`
 //!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
-//! - `use_debug_keys`, `sc_only_mode` (0444): `N` — NARF has no
-//!   SET_DEBUG_KEYS and refuses SC-only mode (`HCI_USE_DEBUG_KEYS` and
-//!   `HCI_SC_ONLY` are never set).
+//! - `use_debug_keys` (0444): `Y` when SET_DEBUG_KEYS has this side pair with
+//!   the debug key pair (`HCI_USE_DEBUG_KEYS`).
+//! - `sc_only_mode` (0444): `N` — SC-only mode is refused (`HCI_SC_ONLY` is
+//!   never set).
 //! - `dev_class` (0444): the Class of Device (`0x%.2x%.2x%.2x`).
 //! - `identity` (0400): `hci_copy_identity_address`, the local IRK and the
 //!   current RPA; `random_address`, `static_address` (0444).
@@ -30,14 +31,17 @@
 //!   each with the private address its peer was last seen under.
 //! - `rpa_timeout` (0644, `%llu`): for how many seconds a private address of
 //!   this side is used, 30 to 86400 (EINVAL otherwise), from the next one on.
+//! - `min_key_size`, `max_key_size` (0644, `%llu`): the shortest and the
+//!   longest LE key, in octets, that the next pairing agrees to: 7 to 16, the
+//!   first not above the second (EINVAL otherwise).
 //!
 //! LINUX-GAP: not created — `features` (the bring-up reads no LMP / LE
 //! feature pages), `voice_setting`, `inquiry_cache`, `white_list*` /
 //! `resolv_list*` (sizes never read), `link_keys` (no BR/EDR link-key
 //! store), `long_term_keys`, and the other tunables (`conn_info_*_age`,
-//! encryption-key sizes, `auto_accept_delay`, sniff/idle timeouts,
+//! `min_encrypt_key_size`, `auto_accept_delay`, sniff/idle timeouts,
 //! `force_static_address`, LE connection and advertising parameters,
-//! `min/max_key_size`, `auth_payload_timeout`, `force_*`, `quirk_*`):
+//! `auth_payload_timeout`, `force_*`, `quirk_*`):
 //! NARF's pump uses fixed values for them, and a store nothing follows
 //! would be a lie.
 
@@ -186,6 +190,16 @@ fn store_rpa_timeout(index: u16, text: &[u8]) -> Result<(), FsError> {
         .ok_or(FsError::InvalidData)
 }
 
+/// `min_key_size_set`, `max_key_size_set`.
+fn store_key_size(index: u16, longest: bool, text: &[u8]) -> Result<(), FsError> {
+    core::str::from_utf8(text)
+        .ok()
+        .and_then(|t| t.trim().parse::<u8>().ok())
+        .filter(|size| identity::set_key_size(index, longest, *size))
+        .map(drop)
+        .ok_or(FsError::InvalidData)
+}
+
 /// The `hci_debugfs.c` text files NARF backs, with their modes.
 const FILES: [(&str, u16, Show); 14] = [
     ("hardware_error", 0o444, |i, out| {
@@ -212,7 +226,11 @@ const FILES: [(&str, u16, Show); 14] = [
     }),
     ("use_debug_keys", 0o444, |i, out| {
         live(i)?;
-        out.push_str("N\n");
+        out.push_str(if crate::mgmt::uses_debug_keys(i as u16) {
+            "Y\n"
+        } else {
+            "N\n"
+        });
         Ok(())
     }),
     ("sc_only_mode", 0o444, |i, out| {
@@ -297,6 +315,21 @@ fn refresh() {
                 store_rpa_timeout(index as u16, text)
             })
         });
+        for (name, longest) in [("min_key_size", false), ("max_key_size", true)] {
+            dir.ensure_file(name, || {
+                DebugFile::show(0o644, move |out| {
+                    live(index)?;
+                    let (min, max) = identity::key_sizes(index as u16);
+                    let size = if longest { max } else { min };
+                    out.push_str(&unsigned_text(size.into()));
+                    Ok(())
+                })
+                .store(move |text| {
+                    live(index)?;
+                    store_key_size(index as u16, longest, text)
+                })
+            });
+        }
     }
 }
 
@@ -499,6 +532,14 @@ mod tests {
                     && store_rpa_timeout(index as u16, b"60\n").is_ok()
                     && read("rpa_timeout")? == "60\n"
                     && mode("rpa_timeout")? == 0o644
+                    && read("min_key_size")? == "7\n"
+                    && read("max_key_size")? == "16\n"
+                    && store_key_size(index as u16, false, b"6\n").is_err()
+                    && store_key_size(index as u16, true, b"17\n").is_err()
+                    && store_key_size(index as u16, false, b"10\n").is_ok()
+                    && store_key_size(index as u16, true, b"9\n").is_err()
+                    && read("min_key_size")? == "10\n"
+                    && mode("max_key_size")? == 0o644
                     && mode("identity")? == 0o400
                     && mode("remote_oob")? == 0o400
                     && mode("dev_class")? == 0o444,
