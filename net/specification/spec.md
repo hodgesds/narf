@@ -3895,12 +3895,17 @@ are in both. `CurrEstab` is counted when it is read.
 
 A connection between two sockets of the host counts the segments that it takes on `lo`
 (`tcp::within_host`), each as sent and as received: a SYN, a SYN-ACK and an ACK, or the
-reset that refuses it; a write in segments of the MSS that the MTU of `lo` leaves; an ACK
-once the reader has taken all, or more than one segment, or half a window waits for it,
-unless the reader answers, whose data acknowledges then; a FIN and its ACK where an end
-shuts down or closes. A reset, with `OutRsts` and `EstabResets`, is what a close with
-unread data, one with SO_LINGER and no time, `connect(AF_UNSPEC)`, a listener that stops
-before it accepted, and data for a closed socket bring. The probes of an idle connection
+reset that refuses it; data in segments of the MSS that the MTU of `lo` and TCP_MAXSEG
+leave; a FIN and its ACK where an end shuts down or closes. The first segments that a side
+gets are acknowledged at once (`tcp_in_quickack_mode`). After those, and at a side that
+answers, the ACK goes with its data, once the reader has taken all, or more than one
+segment, when half a window waits for it, or after 40 ms. The end of a write that fills no
+segment waits for the ACK of the one before (`tcp_nagle_check`), or up to 200 ms with
+TCP_CORK or MSG_MORE, and is one segment with what is written until then or the FIN; the
+reader has it at once. A reset, with `OutRsts` and `EstabResets`, is what a close with
+unread data, one with SO_LINGER and no time, one with a TCP_LINGER2 below 0 before the
+other end's FIN, `connect(AF_UNSPEC)`, a listener that stops before it accepted, and data
+for a closed socket bring. The probes of an idle connection
 with SO_KEEPALIVE, and of one whose reader leaves no room, are counted with their answers
 when it is used again, ends or the file is read. The connection holds its counters
 and its MSS, and looks at the MTU again only after some MTU has changed, so that data

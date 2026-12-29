@@ -329,8 +329,7 @@ impl SocketFile {
         let (a_to_b, b_to_a, end) = self.tcp_loopback_rings(to.ip(), maxseg.unwrap_or(0));
         let child = listener.tcp_child_within_host(to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
-        child.keepalive_within_host();
-        child.rto_max_within_host();
+        child.options_within_host();
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
         if let Err(e) = listener.tcp_enqueue_child(child, &end) {
             give_back();
@@ -342,8 +341,7 @@ impl SocketFile {
             // (`inet_put_port` from `tcp_close`); see `Drop`.
             *state = self.joined_to(a_to_b, b_to_a, from, to);
             drop(state);
-            self.keepalive_within_host();
-            self.rto_max_within_host();
+            self.options_within_host();
             SocketOpResult::Ok(0)
         } else {
             drop(state);

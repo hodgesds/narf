@@ -2755,6 +2755,25 @@ impl SocketFile {
         }
     }
 
+    /// This end of a loopback connection, if the socket has one.
+    fn end_within_host(&self) -> Option<End> {
+        self.loopback_rings()?.1.writer.clone()
+    }
+
+    /// Tell this end of a new loopback connection the options that its socket has.
+    fn options_within_host(&self) {
+        self.keepalive_within_host();
+        self.rto_max_within_host();
+        let (nodelay, cork) = {
+            let opts = self.options.lock();
+            (opts.tcp_nodelay, opts.tcp_cork)
+        };
+        if let Some(end) = self.end_within_host() {
+            end.set_nodelay(nodelay);
+            end.set_cork(cork);
+        }
+    }
+
     /// Tell this end of a loopback connection the TCP_RTO_MAX_MS of its socket.
     fn rto_max_within_host(&self) {
         let Some((_, tx)) = self.loopback_rings() else {
@@ -10660,6 +10679,10 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_NODELAY) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_nodelay = v != 0;
+                    drop(opts);
+                    if let Some(end) = self.end_within_host() {
+                        end.set_nodelay(v != 0);
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10845,6 +10868,10 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_CORK) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_cork = v != 0;
+                    drop(opts);
+                    if let Some(end) = self.end_within_host() {
+                        end.set_cork(v != 0);
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10852,6 +10879,12 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_QUICKACK) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_quickack = v != 0;
+                    drop(opts);
+                    if let Some((rx, tx)) = self.loopback_rings() {
+                        if let Some(end) = &tx.writer {
+                            end.set_quickack(v != 0, !rx.has_data());
+                        }
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -14793,7 +14826,7 @@ impl SocketFile {
         // POLL_PRI. (The wired TCB path above does not model the URG
         // pointer yet — disclosed remainder on #4124.)
         if flags & MSG_OOB != 0 && self.domain != AF_UNIX && !buf.is_empty() {
-            let normal = tx.write(&buf[..buf.len() - 1])?;
+            let normal = tx.write(&buf[..buf.len() - 1], false)?;
             if normal < buf.len() - 1 {
                 if normal > 0 {
                     tx.wake_reader();
@@ -14816,12 +14849,12 @@ impl SocketFile {
         } else if let Some(r) = self.psock_peer_rx(&tx, buf, depth) {
             // The reading end runs a sockmap receive verdict.
             if let (Some(end), Ok(n)) = (&tx.writer, &r) {
-                end.sent(*n);
+                end.sent(*n, flags & MSG_MORE != 0);
                 end.was_read(true);
             }
             r
         } else {
-            tx.write(buf)
+            tx.write(buf, flags & MSG_MORE != 0)
         }?;
         // A loopback TCP stream's `tcp_tx_timestamp`, and the stamps `lo`
         // gives it at once.
@@ -16016,19 +16049,19 @@ impl RingBuf {
             .map(|ancillary| ancillary.cred)
     }
 
-    /// A write of the end that sends on this ring.
-    fn write(&self, src: &[u8]) -> Result<usize, SockError> {
-        self.queue(src, self.writer.as_ref())
+    /// A write of the end that sends on this ring, with MSG_MORE if `more`.
+    fn write(&self, src: &[u8], more: bool) -> Result<usize, SockError> {
+        self.queue(src, self.writer.as_ref(), more)
     }
 
     /// [`Self::write`] of data that came to the reading end before, and that its
     /// sockmap verdict leaves to it.
     fn write_judged(&self, src: &[u8]) -> Result<usize, SockError> {
-        self.queue(src, None)
+        self.queue(src, None, false)
     }
 
     /// Queue what there is room for, as segments of the end `from`.
-    fn queue(&self, src: &[u8], from: Option<&End>) -> Result<usize, SockError> {
+    fn queue(&self, src: &[u8], from: Option<&End>, more: bool) -> Result<usize, SockError> {
         // Hold `publish` across the mutation so the sampled level and its
         // publication are one atomic step (see `publish_sampled`).
         let mut g = self.inner.lock();
@@ -16042,7 +16075,7 @@ impl RingBuf {
         let sample = self.sample(&mut g);
         drop(g);
         if let Some(end) = from {
-            end.sent(n);
+            end.sent(n, more);
             if n < src.len() {
                 end.stalled();
             }
@@ -20109,7 +20142,7 @@ fn smoke_unix_ring_storage_is_demand_grown() -> TestResult {
     if ring.inner.lock().buf.capacity() != 0 {
         return TestResult::Fail("an idle socket ring allocated stream storage");
     }
-    if ring.write(b"x") != Ok(1) {
+    if ring.write(b"x", false) != Ok(1) {
         return TestResult::Fail("demand-grown ring rejected its first byte");
     }
     let capacity = ring.inner.lock().buf.capacity();
@@ -20138,7 +20171,7 @@ fn smoke_unix_stream_rights_follow_byte_boundaries() -> TestResult {
         description: None,
     };
 
-    if ring.write(b"plain") != Ok(5)
+    if ring.write(b"plain", false) != Ok(5)
         || ring.write_stream_with_fds(b"fd", queued(passed_right), None) != Ok(2)
     {
         return TestResult::Fail("failed to seed stream control boundary");
@@ -20185,7 +20218,7 @@ fn smoke_unix_stream_multiple_rights_batches_preserve_order() -> TestResult {
     };
 
     if ring.write_stream_with_fds(b"a", queued(first_right), None) != Ok(1)
-        || ring.write(b"-") != Ok(1)
+        || ring.write(b"-", false) != Ok(1)
         || ring.write_stream_with_fds(b"b", queued(second_right), None) != Ok(1)
     {
         return TestResult::Fail("failed to seed multiple stream control batches");
