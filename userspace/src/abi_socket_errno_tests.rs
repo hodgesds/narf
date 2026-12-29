@@ -950,17 +950,21 @@ kernel_test_in!(
 const NEW_SETTINGS: [u8; 10] = [0x06, 0x00, 0xfe, 0xff, 0x04, 0x00, 1, 0, 0, 0];
 
 /// A mgmt handler whose every command changes a setting. It answers with a
-/// Command Complete that has the number of the socket in it.
+/// Command Complete that has the number of the socket in it. A command
+/// without parameters fails its write().
 fn setting_changed(
-    _command: &[u8],
+    command: &[u8],
     _trusted: bool,
     from: narf_filesystem::bluetooth::MgmtSocket,
-) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, narf_filesystem::FsError> {
     use narf_filesystem::bluetooth::{publish_mgmt_frame, MgmtAudience};
+    if command.len() == 6 {
+        return Err(narf_filesystem::FsError::AlreadyExists);
+    }
     publish_mgmt_frame(&NEW_SETTINGS, MgmtAudience::AllBut(from));
     let mut reply = alloc::vec![0x01, 0x00, 0xfe, 0xff, 0x0b, 0x00, 0x09, 0x00, 0x00];
     reply.extend_from_slice(&from.0.to_le_bytes());
-    alloc::vec![reply]
+    Ok(alloc::vec![reply])
 }
 
 /// A mgmt socket reads of what it has changed in the answer to its command
@@ -996,6 +1000,11 @@ fn smoke_abi_socket_bluetooth_mgmt_asker() -> TestResult {
         }
         if recv(other, &mut frame, 0) != Some(10) || frame[..10] != NEW_SETTINGS {
             return Err("the other socket must get the event");
+        }
+        if send(asker, &command[..6], 0) != Some(EEXIST)
+            || recv(asker, &mut frame, 0) != Some(EAGAIN)
+        {
+            return Err("a command must fail its write() with what the stack says, unanswered");
         }
         let late = [0x01u8, 0x00, 0xfe, 0xff, 0x03, 0x00, 0x14, 0x00, 0x00];
         publish_mgmt_frame(&late, MgmtAudience::Only(from));

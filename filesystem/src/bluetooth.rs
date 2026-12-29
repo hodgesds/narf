@@ -15,6 +15,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 extern crate alloc;
 use alloc::vec::Vec;
 
+use crate::FsError;
+
 /// A mgmt socket, by the number that the socket layer has for it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MgmtSocket(pub u64);
@@ -38,9 +40,9 @@ pub enum MgmtAudience {
 }
 
 /// Handler shape: one mgmt command frame, whether the socket it came from is
-/// trusted (`HCI_SOCK_TRUSTED`) and which that is in, zero or more reply
-/// frames out.
-pub type MgmtHandler = fn(&[u8], bool, MgmtSocket) -> Vec<Vec<u8>>;
+/// trusted (`HCI_SOCK_TRUSTED`) and which that is in; zero or more reply
+/// frames out, or what the write() of the command fails with.
+pub type MgmtHandler = fn(&[u8], bool, MgmtSocket) -> Result<Vec<Vec<u8>>, FsError>;
 
 // Stored as `MgmtHandler as usize`; 0 means "not installed".
 static MGMT_HANDLER: AtomicUsize = AtomicUsize::new(0);
@@ -58,16 +60,21 @@ pub fn install_mgmt_handler(f: MgmtHandler) -> Option<MgmtHandler> {
 /// reply frames. `trusted` says whether the socket was bound with
 /// `CAP_NET_ADMIN`; the handler answers any other one with the read-only
 /// commands alone. `from` is that socket: it gets no event for what it changes
-/// itself, and the late end of its command. `None` if no Bluetooth stack has
-/// registered a handler.
-pub fn mgmt_handle(command: &[u8], trusted: bool, from: MgmtSocket) -> Option<Vec<Vec<u8>>> {
+/// itself, and the late end of its command. No replies if no Bluetooth stack
+/// has registered a handler. An error is what the write() of the command fails
+/// with.
+pub fn mgmt_handle(
+    command: &[u8],
+    trusted: bool,
+    from: MgmtSocket,
+) -> Result<Vec<Vec<u8>>, FsError> {
     let h = MGMT_HANDLER.load(Ordering::Acquire);
     if h == 0 {
-        return None;
+        return Ok(Vec::new());
     }
     // SAFETY: only ever stored as `MgmtHandler as usize` by install_mgmt_handler.
     let f: MgmtHandler = unsafe { core::mem::transmute::<usize, MgmtHandler>(h) };
-    Some(f(command, trusted, from))
+    f(command, trusted, from)
 }
 
 /// Raw/user HCI channel hooks: send a type-prefixed HCI packet to a

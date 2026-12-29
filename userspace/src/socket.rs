@@ -7898,8 +7898,17 @@ impl SocketFile {
                     // The native BT stack (narf-bluetooth) installs the mgmt
                     // handler via the filesystem broker at boot; without it the
                     // channel accepts commands but produces no reply.
-                    if let Some(replies) =
-                        narf_filesystem::bluetooth::mgmt_handle(buf, trusted, self.mgmt_number())
+                    let answered =
+                        narf_filesystem::bluetooth::mgmt_handle(buf, trusted, self.mgmt_number());
+                    let replies = match answered {
+                        Ok(replies) => replies,
+                        // `add_device` of a device that is there: the write
+                        // fails, and nothing is queued.
+                        Err(error) => {
+                            let errno = crate::handlers::copy_fs_errno(error);
+                            return SocketOpResult::Err(SockError::Stack(errno as i32));
+                        }
+                    };
                     {
                         let mut state = self.state.lock();
                         if let SocketState::Bluetooth {

@@ -41,6 +41,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{publish_mgmt_frame, MgmtAudience, MgmtSocket};
+use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 use zeroize::Zeroize;
 
@@ -4193,18 +4194,19 @@ fn le_addr_info(key: &[u8; 7]) -> [u8; 7] {
 /// address, an unknown type or action, BR/EDR with an action other
 /// than 0x01, and an LE private address are INVALID_PARAMS. BR/EDR
 /// action 0x01 lets the device connect while the controller is not
-/// connectable ([`accept`]); one that is there already is FAILED.
+/// connectable ([`accept`]); for one that is there already the write()
+/// fails with EEXIST.
 /// Not powered is fine: the peer is looked for once powered.
-fn add_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
+fn add_device(index: u16, from: MgmtSocket, params: &[u8]) -> Result<Vec<u8>, FsError> {
     if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_ADD_DEVICE, STATUS_INVALID_INDEX);
+        return Ok(cmd_status(index, OP_ADD_DEVICE, STATUS_INVALID_INDEX));
     }
     if params.len() < 8 {
-        return cmd_status(index, OP_ADD_DEVICE, STATUS_INVALID_PARAMS);
+        return Ok(cmd_status(index, OP_ADD_DEVICE, STATUS_INVALID_PARAMS));
     }
     let addr = &params[..7];
     let (addr_type, action) = (params[6], params[7]);
-    let reply = |status| cmd_complete(index, OP_ADD_DEVICE, status, addr);
+    let reply = |status| Ok(cmd_complete(index, OP_ADD_DEVICE, status, addr));
     if addr_type > ADDR_LE_RANDOM
         || params[..6] == [0; 6]
         || action > crate::autoconnect::ACTION_ALWAYS
@@ -4217,7 +4219,7 @@ fn add_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         }
         let bd = bd_of(addr);
         if !accept::add(index, bd) {
-            return reply(STATUS_FAILED);
+            return Err(FsError::AlreadyExists);
         }
         accept::update_scan(index);
         tell_device_added(index, from, addr, action, 0);
@@ -4524,9 +4526,10 @@ const EVENTS: &[u16] = &[
     EV_SECURITY_LEVEL_CHANGED,
 ];
 
-/// [`handle_from`] for a trusted socket.
+/// [`handle_from`] for a trusted socket. A command that fails the write()
+/// has no reply.
 pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
-    handle_from(command, true, MgmtSocket::NONE)
+    handle_from(command, true, MgmtSocket::NONE).unwrap_or_default()
 }
 
 /// Handle one mgmt command frame (as received on an `HCI_CHANNEL_CONTROL`
@@ -4542,7 +4545,14 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
 /// `from` is that socket. It is not told with an event what it changes
 /// itself (the `skip_sk` of Linux `mgmt_event`), and it alone gets the end of
 /// a command that is not answered at once.
-pub fn handle_from(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>> {
+///
+/// An error is what the write() of the command fails with, and then there is
+/// no reply.
+pub fn handle_from(
+    command: &[u8],
+    trusted: bool,
+    from: MgmtSocket,
+) -> Result<Vec<Vec<u8>>, FsError> {
     let reply = handle_inner(command, trusted, from);
     // Every command can move the coex inputs (power, advertising,
     // discovery, connections); republish from live state so wifi
@@ -4556,15 +4566,19 @@ pub fn handle_from(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u
     reply
 }
 
-fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>> {
+fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<Vec<u8>>, FsError> {
     if command.len() < MGMT_HDR_SIZE {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let opcode = u16::from_le_bytes([command[0], command[1]]);
     let index = u16::from_le_bytes([command[2], command[3]]);
     let len = u16::from_le_bytes([command[4], command[5]]) as usize;
     if command.len() < MGMT_HDR_SIZE + len {
-        return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_PARAMS)];
+        return Ok(alloc::vec![cmd_status(
+            index,
+            opcode,
+            STATUS_INVALID_PARAMS
+        )]);
     }
     let params = &command[MGMT_HDR_SIZE..MGMT_HDR_SIZE + len];
 
@@ -4574,13 +4588,13 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
         } else {
             STATUS_UNKNOWN_COMMAND
         };
-        return alloc::vec![cmd_status(index, opcode, status)];
+        return Ok(alloc::vec![cmd_status(index, opcode, status)]);
     }
 
-    match opcode {
+    let replies = match opcode {
         OP_READ_VERSION => {
             if index != MGMT_INDEX_NONE {
-                return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)];
+                return Ok(alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)]);
             }
             let mut data = [0u8; 3];
             data[0] = MGMT_VERSION;
@@ -4589,7 +4603,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
         }
         OP_READ_COMMANDS => {
             if index != MGMT_INDEX_NONE {
-                return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)];
+                return Ok(alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)]);
             }
             let ops: Vec<u16> = COMMANDS
                 .iter()
@@ -4614,7 +4628,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
         }
         OP_READ_INDEX_LIST => {
             if index != MGMT_INDEX_NONE {
-                return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)];
+                return Ok(alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)]);
             }
             // Live ordinals only: a detached controller disappears
             // from the list instead of shifting later ordinals.
@@ -4642,7 +4656,11 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
         },
         OP_SET_POWERED => {
             if params.is_empty() || params[0] > 1 {
-                return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_PARAMS)];
+                return Ok(alloc::vec![cmd_status(
+                    index,
+                    opcode,
+                    STATUS_INVALID_PARAMS
+                )]);
             }
             match set_powered_inner(index, from, params[0] != 0) {
                 Ok(settings) => {
@@ -4696,11 +4714,19 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
             // (mgmt(7)); the timeout itself is accepted but never
             // enforced — see DISCOV_TIMEOUT.
             if params.len() < 3 {
-                return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_PARAMS)];
+                return Ok(alloc::vec![cmd_status(
+                    index,
+                    opcode,
+                    STATUS_INVALID_PARAMS
+                )]);
             }
             let timeout = u16::from_le_bytes([params[1], params[2]]);
             if (params[0] == 0 && timeout != 0) || (params[0] == 2 && timeout == 0) {
-                return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_PARAMS)];
+                return Ok(alloc::vec![cmd_status(
+                    index,
+                    opcode,
+                    STATUS_INVALID_PARAMS
+                )]);
             }
             alloc::vec![set_mode(
                 index,
@@ -4779,7 +4805,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
         }
         OP_GET_PHY_CONFIGURATION => alloc::vec![get_phy_configuration(index)],
         OP_SET_PHY_CONFIGURATION => alloc::vec![set_phy_configuration(index, params)],
-        OP_ADD_DEVICE => alloc::vec![add_device(index, from, params)],
+        OP_ADD_DEVICE => alloc::vec![add_device(index, from, params)?],
         OP_REMOVE_DEVICE => alloc::vec![remove_device(index, from, params)],
         OP_LOAD_CONN_PARAM => alloc::vec![load_conn_param(index, params)],
         OP_UNBLOCK_DEVICE => alloc::vec![block_device(index, from, opcode, params, false)],
@@ -4802,7 +4828,8 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
             alloc::vec![oob::read_local_oob_ext_data(index, from, params)]
         }
         _ => alloc::vec![cmd_status(index, opcode, STATUS_UNKNOWN_COMMAND)],
-    }
+    };
+    Ok(replies)
 }
 
 /// Whether controller `index` is currently powered (mgmt POWERED setting).
@@ -9795,6 +9822,13 @@ mod tests {
             &bd_then(&bd, &[ADDR_BREDR, 1]),
         ));
         ok &= is_cmd_complete(&add, OP_ADD_DEVICE, STATUS_SUCCESS) && scans() == Some(0x02);
+        // One that is there already is no command to answer.
+        let again = handle_from(
+            &mgmt_cmd(OP_ADD_DEVICE, index, &bd_then(&bd, &[ADDR_BREDR, 1])),
+            true,
+            MgmtSocket::NONE,
+        );
+        ok &= matches!(again, Err(FsError::AlreadyExists));
         feed(
             &lt,
             index,
@@ -9810,7 +9844,7 @@ mod tests {
         feed(&lt, index, bredr_event(EventCode::ConnectionComplete, &up));
         let quiet = scans() == Some(0x00);
         feed(&lt, index, disconnection_complete_event(0x0080));
-        let again = scans() == Some(0x02);
+        let resumed = scans() == Some(0x02);
         lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
         let remove = handle(&mgmt_cmd(
             OP_REMOVE_DEVICE,
@@ -9835,7 +9869,7 @@ mod tests {
         if !accepted || !refused {
             return TestResult::Fail("the accept list did not decide who may connect");
         }
-        if !quiet || !again {
+        if !quiet || !resumed {
             return TestResult::Fail("the page scan did not follow the link of the device");
         }
         TestResult::Pass
@@ -9896,7 +9930,7 @@ mod tests {
         const NO_CONTROLLER: u16 = 0xfffe;
         let status_of = |opcode: u16, index: u16| {
             let replies = handle_from(&mgmt_cmd(opcode, index, &[]), false, MgmtSocket::NONE);
-            match replies.as_slice() {
+            match replies.ok()?.as_slice() {
                 [reply] if reply.len() >= 9 && reply[6..8] == opcode.to_le_bytes() => {
                     Some(reply[8])
                 }
@@ -9919,11 +9953,7 @@ mod tests {
             }
         }
         // A trusted socket gets as far as the parameters.
-        let trusted = handle_from(
-            &mgmt_cmd(OP_SET_POWERED, NO_CONTROLLER, &[]),
-            true,
-            MgmtSocket::NONE,
-        );
+        let trusted = handle(&mgmt_cmd(OP_SET_POWERED, NO_CONTROLLER, &[]));
         if trusted
             != [cmd_status(
                 NO_CONTROLLER,
@@ -9937,7 +9967,8 @@ mod tests {
             &mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]),
             false,
             MgmtSocket::NONE,
-        );
+        )
+        .unwrap_or_default();
         let body = &list[0][9..];
         let word = |i: usize| u16::from_le_bytes([body[2 * i], body[2 * i + 1]]);
         let (commands, events) = (usize::from(word(0)), usize::from(word(1)));

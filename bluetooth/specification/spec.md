@@ -312,7 +312,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
   `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
   `rpa_timeout` (0644, 30 to 86400 seconds), `force_no_mitm` (0644: pairings
-  that this side asks for leave out the MITM bit), `min_key_size` and
+  that this side asks for leave out the MITM bit; EALREADY for the value it has), `min_key_size` and
   `max_key_size` (0644, the bounds of the LE key size that the next pairing
   agrees to, 7 to 16 octets). `features`, key stores
   without the fields Linux prints, and every other tunable are not
@@ -382,7 +382,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   not bound with `CAP_NET_ADMIN` gets the read-only commands Linux marks
   `HCI_MGMT_UNTRUSTED` and PERMISSION_DENIED for the others, READ_COMMANDS
   lists what that socket may use, and the socket layer queues to it only the
-  events of `narf_filesystem::bluetooth::mgmt_event_untrusted`. The socket
+  events of `narf_filesystem::bluetooth::mgmt_event_untrusted`. A command that
+  Linux ends with an errno instead of a reply, ADD_DEVICE for a BR/EDR device
+  that is there already (EEXIST), fails the write(). The socket
   `from` reads of what it has changed in the answer to its command; the event
   goes to the others (`MgmtAudience::AllBut`, Linux `skip_sk`). The late end of
   a command, as of PAIR_DEVICE or DISCONNECT, goes to its socket alone.
