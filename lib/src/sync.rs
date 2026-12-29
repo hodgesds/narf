@@ -2600,7 +2600,8 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..12 {
-                    let more = lock.lock().capacity() + 1;
+                    // Twice what it has, so that every round moves it.
+                    let more = lock.lock().capacity() * 2;
                     super::tcb_vec_reserve_outside_lock(&lock, more);
                 }
                 done.store(true, Ordering::Release);
