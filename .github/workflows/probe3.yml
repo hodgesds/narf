@@ -43,4 +43,4 @@ jobs:
           XTASK_QEMU_TIMEOUT_SECS: "600"
           NARF_FRAME_BUDGET_VERDICT: ${{ runner.temp }}/frame-gate.txt
         run: cargo narf test test --arch=x86_64 --kernel-tests-only --subsystem interrupts/timer
-# run again on the compiling fix
+# run again with the test on pin 2
