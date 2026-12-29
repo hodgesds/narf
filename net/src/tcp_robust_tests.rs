@@ -6346,6 +6346,14 @@ fn smoke_tcp_syn_timeout_without_syncnt_is_the_sysctls() -> TestResult {
     if limits != [131 * SECOND, 131 * SECOND, 3 * SECOND] {
         return TestResult::Fail("wrong time until an unanswered connect ends");
     }
+    // After a second each at first (`tcp_syn_linear_timeouts`), then twice as long each time.
+    const HALF: u64 = SECOND / 2;
+    let sent = [0, SECOND, 9 * HALF, 13 * HALF, 7 * SECOND, u64::MAX].map(|elapsed| {
+        crate::tcp::recovery::syns_within(elapsed, 0, &narf_lib::sysctl::tcp::INITIAL)
+    });
+    if sent != [1, 2, 5, 6, 7, 11] {
+        return TestResult::Fail("wrong number of SYNs of an unanswered connect");
+    }
     TestResult::Pass
 }
 kernel_test_in!(

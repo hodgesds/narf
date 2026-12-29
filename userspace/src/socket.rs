@@ -88,6 +88,7 @@ pub(crate) mod pfkey;
 pub(crate) mod ping;
 pub(crate) mod proc_sockets;
 mod sockopt;
+mod syn_wait;
 mod tcp_diag;
 pub(crate) mod tcp_port;
 mod tstamp;
@@ -1432,6 +1433,8 @@ pub struct SocketFile {
     /// connect, EALREADY for one that joined it (`__inet_stream_connect`
     /// keeps the err of its state switch). Kept across the re-executions.
     connect_timeo_errno: core::sync::atomic::AtomicI32,
+    /// The SYNs of a `connect(2)` that waits for room at a listener of this host.
+    syn_wait: syn_wait::SynWait,
     /// Pending async error. connect/send/recv set on failure;
     /// getsockopt(SO_ERROR) consumes (returns + clears) it.
     pending_error: IrqSafeSpinLock<Option<SockError>>,
@@ -3163,6 +3166,7 @@ impl SocketFile {
             nonblock: AtomicBool::new(false),
             inet_connecting: AtomicBool::new(false),
             connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
+            syn_wait: Default::default(),
             optmem_in_calls: core::sync::atomic::AtomicUsize::new(0),
             pending_error: IrqSafeSpinLock::new(None),
             inet_err_queue: IrqSafeSpinLock::new(VecDeque::new()),

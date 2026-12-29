@@ -356,7 +356,7 @@ impl SocketFile {
         let child = listener.tcp_child_within_host(self, to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
-        if let Err(e) = listener.tcp_enqueue_child(child, half_open) {
+        if let Err(e) = listener.tcp_enqueue_child(child, half_open, self) {
             give_back();
             return SocketOpResult::Err(e);
         }
@@ -428,6 +428,7 @@ impl SocketFile {
         &self,
         child: Arc<Self>,
         half_open: Option<Arc<HalfOpen>>,
+        client: &Self,
     ) -> Result<(), SockError> {
         let mut state = self.state.lock();
         let (SocketState::InetListener {
@@ -457,7 +458,8 @@ impl SocketFile {
             // The SYN is dropped.
             let overflow = waiting.established > *backlog as usize;
             drop(state);
-            narf_net::tcp::backlog::dropped_syn(self.net_ns_id(), overflow);
+            let syns = client.syns_to_drop();
+            narf_net::tcp::backlog::dropped(self.net_ns_id(), overflow, syns);
             return Err(SockError::AcceptQueueFull);
         };
         if !pending.push_back(child, half_open.filter(|_| waits)) {

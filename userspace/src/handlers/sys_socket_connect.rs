@@ -44,6 +44,9 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
     // A blocking connect parked on the handshake re-executes this syscall;
     // pick up its SO_SNDTIMEO deadline.
     let mut resumed = super::handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+    if resumed.is_none() {
+        sock.syn_wait_begins();
+    }
     // Linux `inet_stream_connect` sleeps in `inet_wait_for_connect` and looks
     // at the socket again once woken; it does not return to user mode to
     // issue the call again. Asking for the same connection a second time

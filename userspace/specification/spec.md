@@ -5084,7 +5084,8 @@ holds one connection more than its backlog (`sk_acceptq_is_full`), those of othe
 hosts and those of this one together (`narf_net::tcp::backlog`). A blocking
 `connect` then waits for room as long as Linux would send the SYN again
 (`TCP_SYNCNT`), or for `SO_SNDTIMEO`; after that, and at once for a non-blocking
-socket, it is `ETIMEDOUT`. The listener counts `ListenOverflows` and `ListenDrops`.
+socket, it is `ETIMEDOUT`. The listener counts `ListenOverflows` and `ListenDrops` for
+each SYN that Linux would send meanwhile (`socket/syn_wait.rs`).
 The first send to an end that has closed the connection succeeds and brings a reset,
 which is `EPIPE` (`socket/loopback_end.rs`). Once both ends have sent a FIN, or one a
 reset, `getpeername` is `ENOTCONN`. A socket that lets go of its connection with
