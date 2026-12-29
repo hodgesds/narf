@@ -1134,7 +1134,6 @@ impl EpollInstance {
     }
 
     /// [`Self::push_ready_at`] of an event that no other epoll passed on.
-    #[cfg(feature = "kernel-test")]
     fn push_ready(&self, registration: &Arc<EpollRegistration>) {
         self.push_ready_at(registration, 0);
     }
