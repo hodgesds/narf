@@ -1186,7 +1186,9 @@ before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
 same length rounding and full-coverage rule to base-page mappings before
 discarding resident private backing. Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. `mprotect` is `EACCES`, and changes nothing, for a range with
+fragment unchanged. A private mapping that is locked and
+becomes writable gets pages of its own at once (`mprotect_fixup`), not with
+`MLOCK_ONFAULT`. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
 `VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, a SysV
 segment attached with `SHM_RDONLY` cannot be made writable, and `mmap` gives a

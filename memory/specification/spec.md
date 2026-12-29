@@ -2019,6 +2019,11 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError>;
     /// Clear current and future memory locking atomically.
     pub fn munlock_all(&self) -> Result<(), AddressSpaceError>;
+    /// Parts of `[lo, hi)` that are locked, private and not writable.
+    pub fn locked_read_only_parts(&self, lo: u64, hi: u64) -> Vec<(u64, u64)>;
+    /// `populate_vma_page_range` once they are writable: each page is there, and no other
+    /// address space has it too.
+    pub fn populate_to_write(&self, lo: u64, hi: u64, should_abort: impl FnMut() -> bool);
     /// Publish an ordinary VMA with atomic future-lock/rlimit admission.
     pub fn map_region_limited(
         &self, region: Region, explicit_lock: bool,

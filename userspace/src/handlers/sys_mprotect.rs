@@ -104,6 +104,10 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
         },
     };
     let len = end - start;
+    let became_writable = match prot & PROT_WRITE {
+        0 => Vec::new(),
+        _ => as_ref.locked_read_only_parts(start, end),
+    };
     let watched = crate::perf_event::ProtectionChange::begin(&as_ref, start, len);
     let changed = change_in_order(&as_ref, start, end, prot, key);
     if let Some(watched) = watched {
@@ -117,9 +121,9 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
     // anyway — this drop is the prompt half of the discipline.
     crate::mapped_file::scrub_advice_range(as_ref.identity(), start, len);
     // `mprotect_fixup`: "Private VMA_LOCKED_BIT VMA becoming writable: trigger COW to
-    // avoid major fault on access."
-    if prot & PROT_WRITE != 0 {
-        as_ref.finish_relocation_population(Some((start, end)));
+    // avoid major fault on access." One that did not change, after an error, is left alone.
+    for (from, to) in became_writable {
+        as_ref.populate_to_write(from, to, current_task_fatal_signal_pending);
     }
     match changed {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),

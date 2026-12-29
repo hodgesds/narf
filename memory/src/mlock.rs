@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux references (v7.4): mm/mlock.c (`mlock_folio`, `munlock_folio`), mm/internal.h
-// (`mlock_vma_folio`, `munlock_vma_folio`), mm/rmap.c.
+// (`mlock_vma_folio`, `munlock_vma_folio`), mm/rmap.c, mm/mprotect.c (`mprotect_fixup`),
+// mm/gup.c (`populate_vma_page_range`).
 
 //! The pages of locked mappings, for `unevictable_pgs_*` in `/proc/vmstat`.
 //!
@@ -13,7 +14,9 @@
 //! and munlock go through the pages that are there already. The mark goes with the entry
 //! of the reverse map, whatever ends the mapping.
 
-use super::{AddressSpace, RegionPerms, RegionTable};
+use alloc::vec::Vec;
+
+use super::{user_page_writable, AddressSpace, RegionPerms, RegionTable};
 use crate::{PhysAddr, VirtAddr};
 
 const PAGE: u64 = 4096;
@@ -71,6 +74,91 @@ impl AddressSpace {
             drop(regions);
             at = next;
         }
+    }
+
+    /// The parts of `[lo, hi)` that are locked and private and may not be written: what
+    /// [`Self::populate_to_write`] is for once they may.
+    pub fn locked_read_only_parts(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        let mut parts = Vec::new();
+        let regions = self.regions.lock();
+        if regions.locked_bytes() == 0 {
+            return parts;
+        }
+        for region in regions.overlapping(lo, hi) {
+            let perms = region.perms;
+            if RegionTable::locked_accountable(perms)
+                && !perms.contains(RegionPerms::WRITE)
+                && !perms.contains(RegionPerms::SHARED)
+            {
+                let base = region.base.as_u64();
+                parts.push((base.max(lo), base.saturating_add(region.len).min(hi)));
+            }
+        }
+        parts
+    }
+
+    /// `populate_vma_page_range` for `[lo, hi)`, which became writable: bring the pages of
+    /// locked private mappings in, and give each that others have too a copy of its own,
+    /// so that no write faults for it later. It ends at the first page that cannot be had,
+    /// and when `should_abort` says so, which is asked with no lock held.
+    pub fn populate_to_write(&self, lo: u64, hi: u64, mut should_abort: impl FnMut() -> bool) {
+        if self.root.raw() == 0 || !self.populate_locked_range_until(lo, hi, &mut should_abort) {
+            return;
+        }
+        let mut at = lo;
+        while at < hi && !should_abort() {
+            let (va, shared) = self.look_for_shared_copy(at, hi);
+            at = va;
+            if !shared {
+                continue;
+            }
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            // SAFETY: the live address space of the caller, which holds no lock, as for the
+            // pages that were brought in above.
+            let own = unsafe { self.user_page_writable_or_resolve(VirtAddr::new(va)) };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let own = false;
+            if !own {
+                return;
+            }
+            at += PAGE;
+        }
+    }
+
+    /// The first page of `[lo, hi)` in a locked private mapping that may be written, but
+    /// for that others have the page too (`FOLL_WRITE` finds it so). With `false`, where to
+    /// look on: only so many are looked at under one hold of the lock.
+    fn look_for_shared_copy(&self, lo: u64, hi: u64) -> (u64, bool) {
+        let regions = self.regions.lock();
+        let mut left = SCAN;
+        for region in regions.overlapping(lo, hi) {
+            let (base, perms) = (region.base.as_u64(), region.perms);
+            let from = base.max(lo);
+            if left == 0 {
+                return (from, false);
+            }
+            left -= 1;
+            if !RegionTable::locked_accountable(perms)
+                || perms.contains(RegionPerms::LOCK_ONFAULT)
+                || !perms.contains(RegionPerms::WRITE)
+                || perms.contains(RegionPerms::SHARED)
+            {
+                continue;
+            }
+            let first = ((from - base) / PAGE) as usize;
+            let last = (hi - base).div_ceil(PAGE) as usize;
+            for (index, phys) in region.phys.indexed_range(first, last) {
+                let va = base + index as u64 * PAGE;
+                if left == 0 {
+                    return (va, false);
+                }
+                left -= 1;
+                if phys.raw() != 0 && !user_page_writable(perms, *phys) {
+                    return (va, true);
+                }
+            }
+        }
+        (hi, false)
     }
 }
 
