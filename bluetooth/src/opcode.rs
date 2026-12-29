@@ -42,6 +42,8 @@ pub const HCI_READ_LOCAL_SUPPORTED_COMMANDS: u16 = opcode(OGF_INFORMATIONAL, 0x0
 
 /// HCI_Read_Local_Supported_Features (§7.4.3). 8-byte bitmap.
 pub const HCI_READ_LOCAL_SUPPORTED_FEATURES: u16 = opcode(OGF_INFORMATIONAL, 0x0003);
+/// HCI_Read_Local_Extended_Features (§7.4.4): page(1).
+pub const HCI_READ_LOCAL_EXTENDED_FEATURES: u16 = opcode(OGF_INFORMATIONAL, 0x0004);
 
 /// HCI_Read_BD_ADDR (§7.4.6). Returns the 6-byte BD_ADDR.
 pub const HCI_READ_BD_ADDR: u16 = opcode(OGF_INFORMATIONAL, 0x0009);

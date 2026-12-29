@@ -397,8 +397,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   fast-connectable (Write_Page_Scan_Type), link-security
   (Write_Authentication_Enable), SSP (Write_Simple_Pairing_Mode),
   LE (Write_LE_Host_Support), secure-conn
-  (Write_Secure_Connections_Host_Support; 0x02 is Secure Connections Only
-  mode, in which no other pairing is made), bondable (host policy, no HCI command exists).
+  (Write_Secure_Connections_Host_Support, for a controller that does them on
+  BR/EDR; it is REJECTED there while Simple Pairing is off; 0x02 is Secure
+  Connections Only mode, in which no other pairing is made), bondable (host policy, no HCI command exists).
   While unpowered a setting is recorded and applied on the next
   power-on (the Linux model); power-on re-writes a userspace-set
   name/class and otherwise re-reads the controller's. READ_INFO

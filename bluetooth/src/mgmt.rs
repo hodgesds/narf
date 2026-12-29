@@ -55,7 +55,7 @@ pub(crate) use accept::{accepts, scan_change};
 #[path = "mgmt_secure_conn.rs"]
 mod secure_conn;
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) use secure_conn::__test_set_secure_conn;
+pub(crate) use secure_conn::{__test_set_capable, __test_set_secure_conn};
 pub(crate) use secure_conn::{low_energy, secure_connections};
 
 /// `struct mgmt_hdr` size: opcode(le16) + index(le16) + len(le16).
@@ -852,11 +852,7 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     )?;
     apply_single_setting(index, SETTING_SSP, settings & SETTING_SSP != 0)?;
     apply_single_setting(index, SETTING_LE, settings & SETTING_LE != 0)?;
-    apply_single_setting(
-        index,
-        SETTING_SECURE_CONN,
-        settings & SETTING_SECURE_CONN != 0,
-    )?;
+    secure_conn::apply(index, settings & SETTING_SECURE_CONN != 0)?;
     apply_single_setting(
         index,
         SETTING_FAST_CONNECTABLE,
@@ -1954,8 +1950,8 @@ fn apply_scan_enable(index: u16, settings: u32) -> Result<(), u8> {
 }
 
 /// Push one HCI-backed single setting to the controller. `bit` is
-/// one of FAST_CONNECTABLE / LINK_SECURITY / SSP / LE /
-/// SECURE_CONN; BONDABLE has no HCI command and never reaches here.
+/// one of FAST_CONNECTABLE / LINK_SECURITY / SSP / LE; BONDABLE has no HCI
+/// command and never reaches here.
 fn apply_single_setting(index: u16, bit: u32, on: bool) -> Result<(), u8> {
     let v = on as u8;
     match bit {
@@ -1978,9 +1974,6 @@ fn apply_single_setting(index: u16, bit: u32, on: bool) -> Result<(), u8> {
             // LE_Host_Supported + Simultaneous_LE_Host_Supported
             // (always 0: no simultaneous LE host, §7.3.66).
             issue(index, op::HCI_WRITE_LE_HOST_SUPPORT, &[v, 0]).map(|_| ())
-        }
-        SETTING_SECURE_CONN => {
-            issue(index, op::HCI_WRITE_SECURE_CONNECTIONS_HOST_SUPPORT, &[v]).map(|_| ())
         }
         _ => Ok(()),
     }
@@ -4946,6 +4939,7 @@ pub fn forget_settings(index: u16) {
     identity::forget(index);
     crate::autoconnect::forget(index as usize);
     accept::forget(index);
+    secure_conn::forget(index);
 }
 
 /// `MGMT_EV_INDEX_ADDED` for a newly-registered controller (no parameters).
@@ -9734,6 +9728,51 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_add_device_bredr);
+
+    /// SET_SECURE_CONN in the order of Linux `set_secure_conn`: what the
+    /// controller does on BR/EDR and Simple Pairing decide first, and a
+    /// controller that does Secure Connections there is told once.
+    fn smoke_mgmt_set_secure_conn() -> TestResult {
+        use crate::smp::SecureConnections;
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let set = |mode: u8| handle(&mgmt_cmd(OP_SET_SECURE_CONN, index, &[mode]));
+        let wrote = |on: u8| sent_last(&lt, op::HCI_WRITE_SECURE_CONNECTIONS_HOST_SUPPORT, &[on]);
+        ok &= is_cmd_status(&set(1), OP_SET_SECURE_CONN, STATUS_REJECTED);
+        lt.enqueue_event(cc(op::HCI_WRITE_SIMPLE_PAIRING_MODE, 0, &[]));
+        let ssp = handle(&mgmt_cmd(OP_SET_SSP, index, &[1]));
+        ok &= is_cmd_complete(&ssp, OP_SET_SSP, STATUS_SUCCESS)
+            && is_cmd_status(&set(3), OP_SET_SECURE_CONN, STATUS_INVALID_PARAMS);
+        for (mode, is, on) in [
+            (2, SecureConnections::Only, 1),
+            (1, SecureConnections::On, 1),
+            (0, SecureConnections::Off, 0),
+        ] {
+            lt.enqueue_event(cc(op::HCI_WRITE_SECURE_CONNECTIONS_HOST_SUPPORT, 0, &[]));
+            ok &= is_cmd_complete(&set(mode), OP_SET_SECURE_CONN, STATUS_SUCCESS)
+                && wrote(on)
+                && secure_connections(index) == is;
+            let sent = lt.sent_commands().len();
+            ok &= is_cmd_complete(&set(mode), OP_SET_SECURE_CONN, STATUS_SUCCESS)
+                && lt.sent_commands().len() == sent;
+        }
+        // One that does them for LE alone is not told.
+        __test_set_capable(index, false);
+        let sent = lt.sent_commands().len();
+        ok &= is_cmd_complete(&set(1), OP_SET_SECURE_CONN, STATUS_SUCCESS)
+            && lt.sent_commands().len() == sent
+            && secure_connections(index) == SecureConnections::On;
+        lt.enqueue_event(cc(op::HCI_WRITE_LE_HOST_SUPPORT, 0, &[]));
+        let le = handle(&mgmt_cmd(OP_SET_LE, index, &[0]));
+        ok &= is_cmd_complete(&le, OP_SET_LE, STATUS_SUCCESS)
+            && is_cmd_status(&set(0), OP_SET_SECURE_CONN, STATUS_NOT_SUPPORTED);
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("SET_SECURE_CONN did not go by what the controller does");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_set_secure_conn);
 
     /// `hci_mgmt_cmd` for a socket without `HCI_SOCK_TRUSTED`: the read-only
     /// commands are answered, every other known one is PERMISSION_DENIED and
