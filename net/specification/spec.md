@@ -1743,6 +1743,8 @@ names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
 which must have no other `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
 and a `vxlan` device when the one of `IFLA_VXLAN_LINK` ends or leaves the namespace.
+That one is in the multicast group that the `vxlan` device sends to while the latter is
+up (`vxlan/group.rs`); a group without it is `EINVAL`.
 
 Each network namespace has its own lists of routes, rules and IPv6 addresses
 (`per_net::PerNet`), so what one configures costs the others' packets nothing, and

@@ -322,7 +322,8 @@ mod kernel_smoke {
 // 10.0.0.2 dstport 4789` (or `group 239.0.0.1`). Transmit
 // encapsulates the Ethernet frame in VXLAN/UDP toward the FDB
 // destination for the frame's MAC, falling back to the configured
-// remote/group; receive (`encap_rcv_v4`, called from the UDP demux
+// remote/group, which `IFLA_VXLAN_LINK` is in while the device is up
+// (`group`); receive (`encap_rcv_v4`, called from the UDP demux
 // before the socket table, as `udp_queue_rcv_one_skb` →
 // `vxlan_rcv`) decapsulates, learns the source MAC → outer IP, and
 // delivers the inner frame on the vxlan device.
@@ -335,6 +336,8 @@ mod kernel_smoke {
 // `vxlan_fdb_add`/`del`/`dump` (bridge-family neighbour ops).
 
 extern crate alloc;
+
+mod group;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -401,6 +404,8 @@ struct VxlanDev {
     /// `dst->remote_ifindex`: the device of `net_ns_id` that it sends on.
     link: DevUid,
     udp_csum: bool,
+    /// `netif_running`.
+    running: bool,
     /// Shared with the per-frame copies of this structure.
     fdb: TcbArc<VxlanFdb>,
     local6: Option<[u8; 16]>,
@@ -568,6 +573,10 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     let data = parse_data(data.ok_or(EINVAL)?)?;
     // `vxlan_config_validate`: `__dev_get_by_index(src_net, remote_ifindex)`.
     let link = match data.link {
+        0 if group::is_multicast(data.remote, data.remote6) => {
+            link_ops::set_extack("Local interface required for multicast remote destination");
+            return Err(EINVAL);
+        }
         0 => DevUid::NONE,
         number => match iface::by_index_in(req.net_ns_id, number) {
             Some(lower) => lower.uid,
@@ -589,6 +598,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         req.ifindex,
     )?;
     iface::set_send_info(&name, id, vxlan_hard_start_xmit);
+    iface::set_ndo_open_stop(&name, group::open_stop);
     // Default MTU is underlay MTU minus 50; without an underlay
     // lookup at create time use 1450 (1500 - 50) unless requested.
     let mtu = req.mtu.unwrap_or(1450);
@@ -610,6 +620,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
             remote: data.remote,
             link,
             udp_csum: data.udp_csum,
+            running: false,
             fdb: TcbArc::new(Fdb::new()),
             local6: data.local6,
             remote6: data.remote6,
@@ -657,6 +668,7 @@ fn ensure_notifier() {
 }
 
 fn vxlan_dellink(name: &str) -> Result<(), i32> {
+    let _ = group::open_stop(name, false);
     {
         let mut g = DEVS.lock();
         let at = g.iter().position(|d| d.name == name).ok_or(ENODEV)?;
