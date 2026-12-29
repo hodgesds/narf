@@ -21,9 +21,9 @@ extern crate alloc;
 use crate::tcb_map::TcbMap;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbWeak;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;

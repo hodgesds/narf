@@ -5,8 +5,8 @@
 
 //! What the inbound policies say of packets for raw sockets.
 
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
