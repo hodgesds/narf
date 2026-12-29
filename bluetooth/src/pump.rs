@@ -9060,6 +9060,10 @@ mod wake_tests;
 #[path = "pump_pairing_tests.rs"]
 mod pairing_tests;
 
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "pump_le_tests.rs"]
+mod le_tests;
+
 // ── Fixtures: fake HCI controller conversations ─────────────────────
 
 #[cfg(any(test, feature = "kernel-test"))]

@@ -263,7 +263,7 @@ impl PumpCore {
         }
         let awaited = !calls.is_empty();
         let mut reports = Vec::new();
-        if crate::mgmt::is_powered(index) && crate::mgmt::low_energy(index) {
+        if crate::mgmt::is_powered(index) {
             for t in autoconnect::targets(self.index).1 {
                 let mut mgmt_peer = t.peer;
                 // mgmt address types: 1 LE public, 2 LE random.
@@ -339,6 +339,12 @@ impl PumpCore {
             } else {
                 self.start_discovery_scan();
             }
+            return;
+        }
+        if !crate::mgmt::low_energy(self.index as u16) {
+            // The scan stays as it is and nobody is called. Whoever waits
+            // for a peer goes on with that once LE is back (Linux
+            // `hci_update_passive_scan_sync`, `hci_connect_le`).
             return;
         }
         let plan = self.background_plan();
@@ -622,7 +628,8 @@ impl PumpCore {
     /// Call `peer`, heard at `address`, if it can be connected to and is
     /// wanted (Linux `check_pending_le_conn`).
     fn call_if_wanted(&mut self, peer: [u8; 7], address: [u8; 7], heard: &Heard<'_>, data: &[u8]) {
-        let connectable = heard.kind == ADV_IND || heard.kind == ADV_DIRECT_IND;
+        let connectable = (heard.kind == ADV_IND || heard.kind == ADV_DIRECT_IND)
+            && crate::mgmt::low_energy(self.index as u16);
         if !connectable || self.central.phase != CentralPhase::Scanning || self.is_linked(&peer) {
             return;
         }

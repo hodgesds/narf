@@ -766,6 +766,10 @@ fn set_mode(
         // any) expires with it.
         DISCOV_TIMEOUT.lock().remove(&index);
     }
+    if bit == SETTING_LE && on {
+        // Peers that were waited for meanwhile are looked for again.
+        crate::pump::kick(index as usize);
+    }
     publish_but(from, &new_settings(index, new));
     cmd_complete(index, opcode, STATUS_SUCCESS, &new.to_le_bytes())
 }
