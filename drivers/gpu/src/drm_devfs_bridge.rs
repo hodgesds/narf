@@ -568,12 +568,22 @@ impl FileOps for DriCardFile {
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         shared_mmap_backing(DRIVER_2, self.map_buffer(offset, len)?)
     }
-    /// An amdgpu buffer's pending clear or move.
-    #[cfg(feature = "amdgpu")]
+    /// The pages of an i915 buffer that nothing has used yet, or an amdgpu
+    /// buffer's pending clear or move.
+    #[cfg(any(feature = "intel", feature = "amdgpu"))]
     fn prepare_shared_mmap<'a>(&'a self, offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        #[cfg(feature = "intel")]
+        if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
+            return self.intel.gem.prepare_mmap(offset).map(|__fut| {
+                narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+            });
+        }
+        #[cfg(feature = "amdgpu")]
         let __inner = { self.amdgpu_gem.prepare_mmap(offset) };
+        #[cfg(not(feature = "amdgpu"))]
+        let __inner: Option<FsFuture<'a, ()>> = None;
         __inner.map(|__fut| {
             narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
         })
@@ -1550,6 +1560,14 @@ impl FileOps for IntelPrimeDmaBufFile {
         let backing = crate::intel_gpu_gem::GemObject::backing(&self.object, offset, len)?;
         shared_mmap_backing(DRIVER_2, backing)
     }
+    /// The pages of a buffer that nothing has used yet.
+    fn prepare_shared_mmap<'a>(&'a self, _offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        crate::intel_gpu_gem::GemObject::prepare_mmap(&self.object).map(|__fut| {
+            narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+        })
+    }
     fn dma_buf_vmap<'a>(
         &'a self,
     ) -> Option<FsFuture<'a, Arc<dyn narf_filesystem::dma_buf::DmaBufVmap>>> {
@@ -2384,12 +2402,22 @@ impl FileOps for DriRenderFile {
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         shared_mmap_backing(DRIVER_2, self.map_buffer(offset, len)?)
     }
-    /// An amdgpu buffer's pending clear or move.
-    #[cfg(feature = "amdgpu")]
+    /// The pages of an i915 buffer that nothing has used yet, or an amdgpu
+    /// buffer's pending clear or move.
+    #[cfg(any(feature = "intel", feature = "amdgpu"))]
     fn prepare_shared_mmap<'a>(&'a self, offset: u64, _len: usize) -> Option<FsFuture<'a, ()>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        #[cfg(feature = "intel")]
+        if crate::drm_registry::driver_name(self.index) == Some("intel-gpu") {
+            return self.intel.gem.prepare_mmap(offset).map(|__fut| {
+                narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
+            });
+        }
+        #[cfg(feature = "amdgpu")]
         let __inner = { self.amdgpu_gem.prepare_mmap(offset) };
+        #[cfg(not(feature = "amdgpu"))]
+        let __inner: Option<FsFuture<'a, ()>> = None;
         __inner.map(|__fut| {
             narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
         })

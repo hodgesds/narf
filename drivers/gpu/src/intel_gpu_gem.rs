@@ -21,11 +21,9 @@ use narf_memory::frame::PhysFrame;
 
 const PAGE: u64 = 4096;
 const HANDLE_BASE: u32 = 0x4000_0000;
-const MMAP_BASE: u64 = 0x1000_0000_0000;
 const STORAGE_SYSTEM: u8 = 0;
 const STORAGE_VRAM_VISIBLE: u8 = 1;
 const STORAGE_VRAM_GPU_ONLY: u8 = 2;
-static NEXT_MMAP: AtomicU64 = AtomicU64::new(MMAP_BASE);
 // All reservation writers, including PRIME imports, and kernel CPU copies
 // take this gate. Poll foreign fences/identity before it; retire references
 // after it. Never retain the gate across an await or user-memory callback.
@@ -33,6 +31,9 @@ static RESERVATIONS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 #[path = "intel_gpu_cpu_mapping.rs"]
 pub(crate) mod cpu_mapping;
+#[path = "intel_gpu_gem_offsets.rs"]
+mod offsets;
+use offsets::MmapOffset;
 #[path = "intel_gpu_gem_pages.rs"]
 pub(crate) mod pages;
 use pages::{PageKind, SystemPages};
@@ -183,7 +184,10 @@ pub struct GemObject {
     /// created against (xe_pxp_key_assign); 0 for an unprotected object.
     pxp_key: core::sync::atomic::AtomicU32,
     size: u64,
-    offset: u64,
+    /// An i915 object that nothing has used yet: it gets its pages with the
+    /// first use ([`GemObject::populate`]). Changed under `backing`.
+    unpopulated: AtomicBool,
+    offset: MmapOffset,
     vm_owner: Option<u64>,
     read_only: bool,
     pat_index: Option<u8>,
@@ -278,7 +282,7 @@ impl GemObject {
     }
 
     /// An object of no pages and no size, to be completed by the caller.
-    fn empty(offset: u64) -> Self {
+    fn empty(offset: MmapOffset) -> Self {
         Self {
             backing: IrqSafeSpinLock::new(GemBacking {
                 frames: narf_lib::tcb_map::TcbChunks::new(),
@@ -308,6 +312,7 @@ impl GemObject {
             xe: AtomicBool::new(false),
             pxp_key: core::sync::atomic::AtomicU32::new(0),
             size: 0,
+            unpopulated: AtomicBool::new(false),
             offset,
             vm_owner: None,
             read_only: false,
@@ -321,7 +326,7 @@ impl GemObject {
     }
 
     /// An object of cleared system `pages`.
-    fn from_pages(pages: SystemPages, offset: u64) -> Self {
+    fn from_pages(pages: SystemPages, offset: MmapOffset) -> Self {
         let mut object = Self::empty(offset);
         object.size = pages.size();
         let (frames, wc) = pages.into_parts();
@@ -349,7 +354,7 @@ impl GemObject {
     }
 
     fn staging(pages: SystemPages) -> narf_lib::tcb_arena::TcbArc<Self> {
-        let mut object = Self::from_pages(pages, 0);
+        let mut object = Self::from_pages(pages, MmapOffset::NONE);
         object.private_staging = true;
         narf_lib::tcb_arena::TcbArc::new(object)
     }
@@ -475,14 +480,20 @@ impl GemObject {
     /// allocation pressure, as Linux's purgeable shrinker does — so a
     /// DONTNEED object still reports retained until shrunk. A purged
     /// object never regains storage: WILLNEED on it reports retained
-    /// false, permanently (Linux PURGED state).
+    /// false, permanently (Linux PURGED state). DONTNEED of an object that has
+    /// no pages yet leaves it without for good (`i915_gem_object_truncate`).
     pub(crate) fn madvise_purgeable(&self, dontneed: bool) -> bool {
+        let backing = self.backing.lock();
         let mut state = self.purgeable.load(Ordering::Acquire);
         loop {
             if state == 2 {
                 return false;
             }
-            let next = u8::from(dontneed);
+            let next = if dontneed && self.unpopulated.load(Ordering::Acquire) {
+                2
+            } else {
+                u8::from(dontneed)
+            };
             match self.purgeable.compare_exchange_weak(
                 state,
                 next,
@@ -493,8 +504,8 @@ impl GemObject {
                 Err(actual) => state = actual,
             }
         }
-        self.recount(&self.backing.lock());
-        true
+        self.recount(&backing);
+        !self.is_purged()
     }
 
     /// Tell reclaim how many pages it may get of this object: those of one that
@@ -505,6 +516,58 @@ impl GemObject {
             &self.unneeded,
             if needed { 0 } else { backing.frames.len() },
         );
+    }
+
+    /// Whether the pages are still to come.
+    fn needs_pages(&self) -> bool {
+        self.unpopulated.load(Ordering::Acquire) && !self.is_purged()
+    }
+
+    /// Give an object that is used for the first time its pages
+    /// (`i915_gem_object_get_pages`), charged to the caller's memory cgroup. It
+    /// waits for reclaim: call it with no lock held that spins.
+    pub(crate) async fn populate(&self) -> Result<(), FsError> {
+        if self.needs_pages() {
+            self.adopt(SystemPages::gather(self.size, PageKind::Charged).await?);
+        }
+        Ok(())
+    }
+
+    /// [`Self::populate`] where nothing can wait: ENOMEM if there are no pages at
+    /// once. Whatever looks at the pages calls it, for a use that did not.
+    fn populate_now(&self) -> Result<(), FsError> {
+        if self.needs_pages() {
+            self.adopt(SystemPages::take(self.size, PageKind::Charged)?);
+        }
+        Ok(())
+    }
+
+    /// What an `mmap` of `this` has to wait for: the pages, if nothing has used it
+    /// yet.
+    // LINUX-GAP: there the first access through the mapping is the first use, not
+    // the `mmap` (`vm_fault_cpu`). A device mapping has all its frames here from
+    // the start.
+    pub(crate) fn prepare_mmap(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+    ) -> Option<narf_filesystem::FsFuture<'static, ()>> {
+        if !this.needs_pages() {
+            return None;
+        }
+        let this = this.clone();
+        Some(alloc::boxed::Box::pin(async move { this.populate().await }))
+    }
+
+    /// Take `pages`, unless another use was first or the object was purged.
+    fn adopt(&self, pages: SystemPages) {
+        let (mut frames, _) = pages.into_parts();
+        {
+            let mut backing = self.backing.lock();
+            if !self.is_purged() && self.unpopulated.swap(false, Ordering::AcqRel) {
+                core::mem::swap(&mut backing.frames, &mut frames);
+                self.recount(&backing);
+            }
+        }
+        pages::free_all(frames);
     }
 
     pub(crate) fn is_purged(&self) -> bool {
@@ -618,7 +681,7 @@ impl GemObject {
             .checked_mul(PAGE)
             .filter(|size| *size != 0)
             .ok_or(FsError::InvalidData)?;
-        let mut object = Self::empty(0);
+        let mut object = Self::empty(MmapOffset::NONE);
         object.size = size;
         object.pins = pins;
         object.vm_owner = Some(vm);
@@ -634,7 +697,7 @@ impl GemObject {
             .checked_mul(PAGE)
             .filter(|size| *size != 0)
             .ok_or(FsError::InvalidData)?;
-        let mut object = Self::empty(0);
+        let mut object = Self::empty(MmapOffset::NONE);
         object.size = size;
         object.pins = pins;
         object.read_only = read_only;
@@ -1067,7 +1130,7 @@ impl GemObject {
     /// The object's fake mmap offset (`drm_vma_node_offset_addr`), unique
     /// across opens.
     pub(crate) fn mmap_start(&self) -> u64 {
-        self.offset
+        self.offset.start()
     }
 
     pub(crate) fn vm_owner(&self) -> Option<u64> {
@@ -1101,6 +1164,7 @@ impl GemObject {
 
     /// [`Self::pages`], as a list.
     pub(crate) fn page_list(&self) -> Result<Vec<u64>, FsError> {
+        self.populate_now()?;
         let mut list = self.page_list_buffer()?;
         // An object has no more pages than its size says.
         let room = list.capacity();
@@ -1113,6 +1177,7 @@ impl GemObject {
     pub(crate) fn page_range(&self, first: u64, count: u64) -> Result<Vec<u64>, FsError> {
         let first = usize::try_from(first).map_err(|_| FsError::InvalidData)?;
         let count = usize::try_from(count).map_err(|_| FsError::OutOfMemory)?;
+        self.populate_now()?;
         let mut list = Vec::new();
         list.try_reserve_exact(count)
             .map_err(|_| FsError::OutOfMemory)?;
@@ -1147,6 +1212,7 @@ impl GemObject {
         dma: &narf_io::DmaDevice,
     ) -> Result<Arc<narf_io::sg::PageList>, FsError> {
         // The size is the caller's, so this comes before any lock.
+        this.populate_now()?;
         let mut pages: Vec<narf_memory::PhysAddr> = this.page_list_buffer()?;
         let room = pages.capacity();
         let owners = Self::placement_owners(this);
@@ -1331,6 +1397,7 @@ impl GemObject {
             return Err(FsError::InvalidData);
         }
         self.bounds(offset, len)?;
+        self.populate_now()?;
         let pages =
             (offset / PAGE) as usize..(offset / PAGE) as usize + len.div_ceil(PAGE as usize);
         let mut frames = Vec::new();
@@ -1358,6 +1425,7 @@ impl GemObject {
             return Err(FsError::Unsupported);
         }
         self.range(offset, bytes.len())?;
+        self.populate_now()?;
         if self.restore_pending() {
             return Err(FsError::WouldBlock);
         }
@@ -1487,6 +1555,7 @@ impl GemObject {
             return Err(FsError::WouldBlock);
         }
         self.range(offset, bytes.len())?;
+        self.populate_now()?;
         let snapshot = self.dma_buf.resv.snapshot();
         let _reservation = RESERVATIONS.lock();
         if !snapshot.is_current() || snapshot.has_fences(dma_resv_usage_rw(true)) {
@@ -1855,7 +1924,7 @@ impl GemObject {
         let ccs_backup = this.backing.lock().ccs_backup.clone();
         let allocation = crate::intel_gpu_vram::Vram::allocate_class(pool, this.size, visible)?;
         let target_storage = Self::storage_of(&allocation);
-        let mut target_obj = Self::empty(0);
+        let mut target_obj = Self::empty(MmapOffset::NONE);
         target_obj.private_staging = true;
         target_obj.size = this.size;
         target_obj.backing.lock().vram = Some(allocation);
@@ -2243,19 +2312,31 @@ impl GemState {
         report: impl FnOnce(u32, u64) -> Result<(), FsError>,
     ) -> Result<u32, FsError> {
         self.register()?;
-        // Global uniqueness lets imported objects keep one stable mmap
-        // offset without colliding with this open's pre-existing objects.
-        let size = pages.size();
-        let offset = NEXT_MMAP
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |offset| {
-                offset
-                    .checked_add(size + PAGE)
-                    .filter(|next| *next < 1 << 63)
-            })
-            .map_err(|_| FsError::OutOfMemory)?;
+        let offset = MmapOffset::take(pages.size());
         let mut object = GemObject::from_pages(pages, offset);
         object.vm_owner = owner;
         object.pat_index = pat;
+        self.report_and_publish(narf_lib::tcb_arena::TcbArc::new(object), report)
+    }
+
+    /// An i915 object of `size` bytes, whole pages, that gets them with its first
+    /// use (`i915_gem_object_create_shmem`). Up to there memory is no matter, and
+    /// one of more than the machine has is just never usable.
+    pub(crate) fn create_unpopulated(
+        &self,
+        size: u64,
+        pat: Option<u8>,
+        report: impl FnOnce(u32, u64) -> Result<(), FsError>,
+    ) -> Result<u32, FsError> {
+        // __create_shmem: MAX_LFS_FILESIZE.
+        if size > i64::MAX as u64 {
+            return Err(FsError::ArgumentListTooLong);
+        }
+        self.register()?;
+        let mut object = GemObject::empty(MmapOffset::take(size));
+        object.size = size;
+        object.pat_index = pat;
+        object.unpopulated = AtomicBool::new(true);
         self.report_and_publish(narf_lib::tcb_arena::TcbArc::new(object), report)
     }
 
@@ -2388,13 +2469,7 @@ impl GemState {
                 return Err(FsError::OutOfMemory);
             }
         }
-        let offset = NEXT_MMAP
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |offset| {
-                offset
-                    .checked_add(size + PAGE)
-                    .filter(|next| *next < 1 << 63)
-            })
-            .map_err(|_| FsError::OutOfMemory)?;
+        let offset = MmapOffset::take(size);
         self.register()?;
         let quota = if pool.smallbar_enabled() {
             Some(self.charge_pending(size)?)
@@ -2536,13 +2611,7 @@ impl GemState {
     ) -> Result<u32, FsError> {
         let exporter = import.exporter_object().clone();
         let size = exporter.size;
-        let offset = NEXT_MMAP
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |offset| {
-                offset
-                    .checked_add(size + PAGE)
-                    .filter(|next| *next < 1 << 63)
-            })
-            .map_err(|_| FsError::OutOfMemory)?;
+        let offset = MmapOffset::take(size);
         let mut object = GemObject::empty(offset);
         object.size = size;
         object.dma_buf = exporter.dma_buf.clone();
@@ -2637,7 +2706,20 @@ impl GemState {
                 return Err(FsError::Unsupported);
             }
         }
-        Ok(object.offset)
+        // drm_gem_create_mmap_offset: larger than all offsets together.
+        if !object.offset.maps() {
+            return Err(FsError::NoSpace);
+        }
+        Ok(object.offset.start())
+    }
+
+    /// [`GemObject::prepare_mmap`] of the object at `offset`.
+    pub(crate) fn prepare_mmap(
+        &self,
+        offset: u64,
+    ) -> Option<narf_filesystem::FsFuture<'static, ()>> {
+        let (object, _) = self.mapping_object(offset, PAGE as usize).ok()?;
+        GemObject::prepare_mmap(&object)
     }
 
     pub fn mapping_object(
@@ -2652,10 +2734,15 @@ impl GemState {
         let object = handles
             .objects
             .values()
-            .find(|object| offset >= object.offset && offset < object.offset + object.size)
+            .find(|object| {
+                object.offset.maps()
+                    && offset
+                        .checked_sub(object.offset.start())
+                        .is_some_and(|within| within < object.size)
+            })
             .cloned()
             .ok_or(FsError::NotFound)?;
-        let within = offset - object.offset;
+        let within = offset - object.offset.start();
         drop(handles);
         // TTM refuses to fault an imported sg BO's pages ("handled (if at all)
         // by redirecting mmap to the exporter"); NARF redirects, as
