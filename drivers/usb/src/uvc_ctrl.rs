@@ -159,27 +159,20 @@ async fn query<P: UvcControlPipe>(
     answer.await.ok()
 }
 
-/// One of the limits of a control (`uvc_ctrl_populate_cache`). A camera that does not
-/// tell is asked once more, and says why.
+/// One of the limits of a control (`uvc_ctrl_populate_cache`). If something went wrong
+/// on the way, the camera is asked once more (`MAX_QUERY_RETRIES`).
 async fn limit<P: UvcControlPipe>(
     camera: &mut Answers<'_, P>,
     id: ControlId,
     request: u8,
 ) -> Result<i32, i64> {
-    if let Some(value) = camera.value(id, request).await {
-        return Ok(value);
+    let first = camera.known.iter().all(|(asked, _)| *asked != request);
+    let mut data = camera.data(request).await;
+    if first && data == Err(EIO) {
+        camera.known.retain(|(asked, _)| *asked != request);
+        data = camera.data(request).await;
     }
-    let again = read(
-        camera.pipe,
-        request,
-        camera.selector,
-        camera.unit,
-        camera.len,
-    );
-    let data = again.await?;
-    camera.known.retain(|(asked, _)| *asked != request);
-    camera.known.push((request, Some(data)));
-    id.field().get(request, &data).ok_or(EIO)
+    id.field().get(request, &data?).ok_or(EIO)
 }
 
 /// [`query`], with the errno of a request that fails.
@@ -203,23 +196,23 @@ struct Answers<'a, P> {
     selector: u8,
     len: usize,
     /// The requests that the camera had, with their answers.
-    known: Vec<(u8, Option<[u8; MAX_SIZE]>)>,
+    known: Vec<(u8, Result<[u8; MAX_SIZE], i64>)>,
 }
 
 impl<P: UvcControlPipe> Answers<'_, P> {
-    async fn data(&mut self, request: u8) -> Option<[u8; MAX_SIZE]> {
+    async fn data(&mut self, request: u8) -> Result<[u8; MAX_SIZE], i64> {
         if let Some(&(_, answer)) = self.known.iter().find(|(asked, _)| *asked == request) {
             return answer;
         }
         let len = if request == GET_INFO { 1 } else { self.len };
-        let answer = query(self.pipe, request, self.selector, self.unit, len).await;
+        let answer = read(self.pipe, request, self.selector, self.unit, len).await;
         self.known.push((request, answer));
         answer
     }
 
     /// The field of `id` in the answer to `request`.
     async fn value(&mut self, id: ControlId, request: u8) -> Option<i32> {
-        let data = self.data(request).await?;
+        let data = self.data(request).await.ok()?;
         id.field().get(request, &data)
     }
 }
@@ -283,7 +276,7 @@ pub async fn query_controls<P: UvcControlPipe>(
         if let Some(mut state) = query_one(&mut answers, id, uvc_version).await {
             // `uvc_ctrl_get_flags`: D1 says that SET_CUR is supported. A camera
             // that doesn't answer has all that UVC gives the control.
-            let info = answers.data(GET_INFO).await;
+            let info = answers.data(GET_INFO).await.ok();
             if info.is_some_and(|info| info[0] & 2 == 0) {
                 state.flags |= V4L2_CTRL_FLAG_READ_ONLY;
             }

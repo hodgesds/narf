@@ -11820,14 +11820,14 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
     // advertised control's value: 6 queries per integer control (GET_MIN +
     // GET_MAX + GET_RES + GET_DEF + GET_CUR + GET_INFO), 3 for the boolean
     // focus-auto (GET_DEF + GET_CUR + GET_INFO: UVC defines no range for it)
-    // and one each for the white balance components and for pan and tilt,
-    // which the camera doesn't answer, though each has two values.
+    // and GET_DEF + GET_INFO each for the white balance components and for pan
+    // and tilt, which the camera doesn't answer, though each has two values.
     let log = transport.log();
     let get_ctls = log
         .iter()
         .filter(|x| matches!(x, FixtureXfer::GetControl { unit, .. } if *unit != 0))
         .count();
-    if get_ctls != 8 * 6 + 3 + 2 {
+    if get_ctls != 8 * 6 + 3 + 2 * 2 {
         return TestResult::Fail("bind must ask each control once for each part of its state");
     }
     // Drive the real dispatch.
