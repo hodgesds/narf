@@ -28,7 +28,7 @@ use narf_bluetooth::l2cap::{BFrame, CID_LE_SIGNALLING, PB_COMPLETE_LE};
 use narf_bluetooth::opcode as op;
 use narf_bluetooth::transport::{HciTransport, TransportError};
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_userspace::socket::{
     SocketFile, SocketOp, SocketOpResult, AF_BLUETOOTH, BTPROTO_L2CAP, SOCK_STREAM,
 };
@@ -36,7 +36,8 @@ use narf_userspace::socket::{
 /// Scripted HCI transport: the test plays the controller — queuing
 /// Command Complete events for bring-up, connection events, and
 /// inbound ACL — and reads back every command / ACL packet the host
-/// stack emitted.
+/// stack emitted. Those are kept in shared memory: the pump sends them from
+/// the driver's domain, whose memory the test may not read.
 #[derive(Debug)]
 struct ScriptedTransport {
     events: IrqSafeSpinLock<VecDeque<Event>>,
@@ -75,7 +76,7 @@ impl ScriptedTransport {
 
 impl HciTransport for ScriptedTransport {
     fn send_command(&self, cmd: &Command) -> Result<(), TransportError> {
-        self.sent_commands.lock().push(cmd.clone());
+        with_shared_alloc(|| self.sent_commands.lock().push(cmd.clone()));
         Ok(())
     }
 
@@ -84,7 +85,7 @@ impl HciTransport for ScriptedTransport {
     }
 
     fn send_acl(&self, data: &[u8]) -> Result<(), TransportError> {
-        self.sent_acl.lock().push(data.to_vec());
+        with_shared_alloc(|| self.sent_acl.lock().push(data.to_vec()));
         Ok(())
     }
 
