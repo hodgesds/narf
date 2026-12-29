@@ -179,7 +179,8 @@ impl ShmemObject {
             Ok(mut page) => {
                 page.set_clean();
                 pages.info.list(|| {
-                    let file: TcbWeak<dyn ShmemFile> = TcbArc::downgrade(&self.pages);
+                    let file: TcbWeak<dyn ShmemFile> =
+                        TcbArc::<ObjectPages>::downgrade(&self.pages);
                     file
                 });
                 pages.info.place(&page, index);
@@ -235,7 +236,7 @@ impl ShmemObject {
     fn relist(&self) {
         let _slots = self.pages.slots.lock();
         self.pages.info.list(|| {
-            let file: TcbWeak<dyn ShmemFile> = TcbArc::downgrade(&self.pages);
+            let file: TcbWeak<dyn ShmemFile> = TcbArc::<ObjectPages>::downgrade(&self.pages);
             file
         });
     }
