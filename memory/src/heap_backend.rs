@@ -204,7 +204,6 @@ impl HeapBackend for SlabBackend {
     }
     fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
         crate::slab::try_alloc_atomic(layout)
-            .filter(|p| crate::heap::ptr_aligned(p.as_ptr(), layout))
     }
     unsafe fn try_dealloc_atomic(&self, ptr: *mut u8, layout: Layout) -> Result<(), ()> {
         if !crate::heap::ptr_aligned(ptr, layout) {
