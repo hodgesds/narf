@@ -288,11 +288,12 @@ impl SocketFile {
         }
     }
 
-    /// `mss_cache` of a socket that has given its connection up, or never had one.
+    /// `mss_cache` of a socket whose connection is gone, or that never had one.
     pub(super) fn last_mss(&self) -> u32 {
         /// `TCP_MSS_DEFAULT`.
         const DEFAULT: u32 = 536;
-        match self.mss_cache.load(Ordering::Relaxed) {
+        let of_connection = self.kernel_tcb_id().and_then(narf_net::tcp::dst::mss_cache);
+        match of_connection.unwrap_or_else(|| self.mss_cache.load(Ordering::Relaxed)) {
             0 => DEFAULT,
             mss => mss,
         }

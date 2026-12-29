@@ -8,9 +8,10 @@
 //! The segments and bytes that a connection with another host has sent and received, and what
 //! else TCP_INFO tells of its past.
 
+use narf_lib::tcb_arena::TcbBox;
 use narf_scheduler::narf_time::{cycles_to_ns, monotonic_ns, now_cycles};
 
-use super::core::{lookup_tcb, send_mss, Tcb};
+use super::core::{ended, info_of, lookup_tcb, send_mss, Tcb, TcpInfoSnapshot};
 use super::delack::rcv_mss;
 use super::snmp::segments;
 use super::state_machine::TcpState;
@@ -167,11 +168,56 @@ fn bytes_received(t: &Tcb) -> u64 {
     t.traffic.bytes_received + u64::from(t.rcv_nxt.wrapping_sub(counted))
 }
 
-/// `tcp_get_info` of connection `id`.
+/// What `tcp_get_info` tells of a connection that is over, while the socket that had it is
+/// open.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ended {
+    pub(super) tcp: TcpInfoSnapshot,
+    seen: Info,
+    at_ns: u64,
+}
+
+impl Ended {
+    /// `tcp_done`: `t` ends now.
+    // Not part of the frame of its caller, which a received segment can reach.
+    #[inline(never)]
+    pub(super) fn new(t: &mut Tcb) -> TcbBox<Self> {
+        super::delivery::over(t);
+        // `tcp_write_queue_purge`.
+        let tcp = TcpInfoSnapshot {
+            unacked: 0,
+            backoff: 0,
+            ..info_of(t)
+        };
+        TcbBox::new(Self {
+            tcp,
+            seen: of(t),
+            at_ns: monotonic_ns(),
+        })
+    }
+
+    /// Everything stays but for the times since the last segments.
+    fn now(&self) -> Info {
+        let since = monotonic_ns().saturating_sub(self.at_ns) / 1_000_000;
+        let since = u32::try_from(since).unwrap_or(u32::MAX);
+        let mut seen = self.seen;
+        for ms in [
+            &mut seen.last_data_sent_ms,
+            &mut seen.last_data_recv_ms,
+            &mut seen.last_ack_recv_ms,
+        ] {
+            *ms = ms.saturating_add(since);
+        }
+        seen
+    }
+}
+
+/// `tcp_get_info` of connection `id`, or of the one that its socket had.
 pub fn info(id: u32) -> Option<Info> {
-    let arc = lookup_tcb(id)?;
-    let t = arc.lock();
-    Some(of(&t))
+    match lookup_tcb(id) {
+        Some(arc) => Some(of(&arc.lock())),
+        None => ended(id).map(|last| last.now()),
+    }
 }
 
 /// The same of `t`, which the caller has locked.

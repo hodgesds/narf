@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbVec};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
@@ -2835,7 +2835,8 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
 // timeout still reports why the connection died. NARF frees the TCB at
 // teardown, so what the socket API still needs is parked here, keyed by TCB
 // id, until the socket is closed (`close` / `release`): the error, the FIN,
-// and the received bytes the application had not read yet — `tcp_done`
+// what `tcp_get_info` tells of it, and the received bytes the application had
+// not read yet — `tcp_done`
 // leaves `sk_receive_queue` alone, and `tcp_recvmsg_locked` drains it before
 // it looks at `SOCK_DONE` or `sk_err`. Bounded: a connection nobody ever
 // accepts or closes cannot grow it without limit (the oldest entry is
@@ -2851,6 +2852,8 @@ struct Tombstone {
     unread: RecvBuf,
     /// What is held for them.
     mem: SkMem,
+    /// What TCP_INFO tells of it.
+    last: TcbBox<super::traffic::Ended>,
 }
 
 const MAX_TOMBSTONES: usize = 4096;
@@ -2862,25 +2865,26 @@ static TOMBSTONES: IrqSafeSpinLock<Option<TcbMap<u32, Tombstone>>> = IrqSafeSpin
 /// `narf_lib::errno`; 0 ends the connection without one. Unread received
 /// bytes stay readable until the socket is closed.
 pub(super) fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
-    let (id, owned, done, unread, mut mem, on_syn) = {
+    let (id, last, done, unread, mut mem, on_syn) = {
         let mut t = arc.lock();
         t.sk_err = err;
         t.drop_cause = Some(cause);
         snmp::done(&t);
         t.state = TcpState::Closed;
+        // No socket will ask about a child that was not accepted, or about a
+        // connection after its `close`.
+        let owned = t.parent_listener.is_none() && !t.orphan;
+        let last = owned.then(|| super::traffic::Ended::new(&mut t));
         // A closed (orphaned) socket has no reader left to drain it.
         let unread = match t.orphan {
             false => core::mem::take(&mut t.recv_buf),
             true => RecvBuf::default(),
         };
-        // No socket will ask about a child that was not accepted, or about a
-        // connection after its `close`.
-        let owned = t.parent_listener.is_none() && !t.orphan;
         let mem = t.mem.take();
-        (t.id, owned, t.fin_received, unread, mem, t.on_syn.take())
+        (t.id, last, t.fin_received, unread, mem, t.on_syn.take())
     };
     mem.release_to(unread.capacity(), 0);
-    if owned && (err != 0 || unread.has_data()) {
+    if let Some(last) = last {
         let mut g = TOMBSTONES.lock();
         let m = g.get_or_insert_with(TcbMap::new);
         if m.len() >= MAX_TOMBSTONES {
@@ -2893,6 +2897,7 @@ pub(super) fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCa
                 done,
                 unread,
                 mem,
+                last,
             },
         );
     }
@@ -2938,6 +2943,15 @@ fn inq_dead(id: u32) -> u32 {
         .as_ref()
         .and_then(|m| m.get(&id))
         .map_or(0, |t| t.unread.in_order_len().min(i32::MAX as usize) as u32)
+}
+
+/// What TCP_INFO tells of connection `id`, which is gone while its socket is open.
+pub(super) fn ended(id: u32) -> Option<super::traffic::Ended> {
+    TOMBSTONES
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&id))
+        .map(|t| *t.last)
 }
 
 /// Forget everything about `id`. Called when the owning socket closes.
@@ -3017,9 +3031,17 @@ pub struct TcpInfoSnapshot {
     pub rcv_ssthresh: u32,
 }
 
+/// `tcp_get_info` of connection `id`, or of how it was at its end while the socket that had
+/// it is open.
 pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
-    let arc = lookup_tcb(id)?;
-    let t = arc.lock();
+    match lookup_tcb(id) {
+        Some(arc) => Some(info_of(&arc.lock())),
+        None => ended(id).map(|last| last.tcp),
+    }
+}
+
+/// The same of `t`, which the caller has locked.
+pub(super) fn info_of(t: &Tcb) -> TcpInfoSnapshot {
     let mss = t.cong.mss.max(1);
     let mut options = 0u8;
     if t.opts.timestamps_active {
@@ -3031,7 +3053,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
     if t.opts.wscale_active {
         options |= 4;
     }
-    Some(TcpInfoSnapshot {
+    TcpInfoSnapshot {
         state: match t.is_over() {
             true => tcp_state_code(TcpState::Closed),
             false => tcp_state_code(t.state),
@@ -3053,10 +3075,10 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         },
         rto_us: (t.rtt.current_rto() / 1_000).min(u32::MAX as u64) as u32,
         ato_us: t.ack.ato_us(),
-        snd_mss: send_mss(&t),
-        rcv_mss: rcv_mss(&t),
+        snd_mss: send_mss(t),
+        rcv_mss: rcv_mss(t),
         unacked: t.retx_queue.len().min(u32::MAX as usize) as u32,
-        pmtu: super::pmtu::mtu(&t).unwrap_or(1500),
+        pmtu: super::pmtu::mtu(t).unwrap_or(1500),
         rtt_us: (t.rtt.srtt_ns / 1_000).min(u32::MAX as u64) as u32,
         // `tp->mdev_us >> 2`.
         rttvar_us: (t.rtt.mdev_ns / 4_000).min(u32::MAX as u64) as u32,
@@ -3067,15 +3089,15 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
             t.cong.ssthresh / mss
         },
         snd_cwnd: t.cong.cwnd / mss,
-        advmss: window::advmss(&t),
+        advmss: window::advmss(t),
         reordering: t.rack.reordering,
         rcv_space: t.recv_buf.limit.min(u32::MAX as usize) as u32,
         total_retrans: t.total_retrans,
         notsent_bytes: t.send_buf.len().min(u32::MAX as usize) as u32,
         snd_wnd: t.snd_wnd,
         rcv_wnd: t.rcv_wnd,
-        rcv_ssthresh: t.rcv_ssthresh.min(window::clamp(&t)),
-    })
+        rcv_ssthresh: t.rcv_ssthresh.min(window::clamp(t)),
+    }
 }
 
 /// The byte counts Linux `tcp_ioctl` reports for one connection.
@@ -8354,7 +8376,11 @@ fn process_in_state(
 
     // ── RST handling (RFC 9293 §3.10.7.3) ──
     if hdr.flags & FLAG_RST != 0 {
-        arc.lock().incoming_cpu = narf_lib::percpu::current_cpu() as i32;
+        {
+            let mut t = arc.lock();
+            super::traffic::received(&mut t, payload.len());
+            t.incoming_cpu = narf_lib::percpu::current_cpu() as i32;
+        }
         handle_rst(arc, hdr, payload.len(), parsed.timestamps);
         return;
     }

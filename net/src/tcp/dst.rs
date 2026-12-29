@@ -14,7 +14,7 @@ use crate::pkt::IP_PROTO_TCP;
 use crate::route::metrics::{Metric, Metrics};
 use crate::route::{Flow4, RouteBy, SocketFlow};
 
-use super::core::{lookup_tcb, send_mss, Tcb};
+use super::core::{lookup_tcb, send_mss, tcp_info, Tcb};
 use super::options::TCP_MIN_MSS;
 use super::pmtu;
 use super::state_machine::TcpState;
@@ -132,17 +132,18 @@ fn advmss(t: &Tcb, link: Option<u32>) -> u32 {
 pub(super) fn shown_mss(t: &Tcb) -> i32 {
     /// `TCP_MSS_DEFAULT`, which `mss_cache` begins with.
     const DEFAULT: u16 = 536;
-    match (t.state, t.opts.user_mss) {
-        (TcpState::Closed | TcpState::Listen, own) if own != 0 => i32::from(own),
-        (TcpState::Listen, _) => i32::from(DEFAULT),
+    let listens = t.state == TcpState::Listen;
+    match t.opts.user_mss {
+        own if own != 0 && (listens || t.is_over()) => i32::from(own),
+        _ if listens => i32::from(DEFAULT),
         _ => send_mss(t) as i32,
     }
 }
 
-/// `mss_cache` of connection `id`, which its socket keeps when it gives the connection up
-/// (`tcp_disconnect`).
+/// `mss_cache` of connection `id`, also once that is over. Its socket keeps it when it gives
+/// the connection up (`tcp_disconnect`).
 pub fn mss_cache(id: u32) -> Option<u32> {
-    lookup_tcb(id).map(|arc| send_mss(&arc.lock()))
+    tcp_info(id).map(|info| info.snd_mss)
 }
 
 /// `tcp_connect_init`, `tcp_openreq_init_rwin`: the connection is about to send its SYN

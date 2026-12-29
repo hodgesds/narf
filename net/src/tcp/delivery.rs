@@ -193,6 +193,11 @@ pub(super) fn reneges(t: &mut Tcb) {
     t.delivery.reneged = true;
 }
 
+/// `tcp_write_queue_purge`: the connection is over, and waits for nothing.
+pub(super) fn over(t: &mut Tcb) {
+    t.delivery.wait_for(0, monotonic_ns());
+}
+
 /// `tcp_write_xmit` and `tcp_cwnd_validate`: the connection sends no more for now, after it
 /// `sent` something or not. What keeps the rest back?
 pub(super) fn stops(t: &mut Tcb, sent: bool) {

@@ -3988,6 +3988,8 @@ its listener with `TCP_MAXSEG` (88 to 32767, 0 for none) announces and sends no 
 that (`tcp_mss_clamp`, `tcp_parse_options`). `TCP_MAXSEG` reads as the size of the
 connection's segments. Without a connection it reads as what was set, or else as the size
 that the last connection had (`tcp::dst::mss_cache`), or 536.
+A connection that is reset or given up leaves with its error and unread data what TCP_INFO
+tells of it (`tcp::traffic::info`), until its socket is closed.
 
 An ACK makes the congestion window larger only if the connection filled it, or half of
 it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With
