@@ -37,7 +37,8 @@ const REMOVE_DEVICE: u16 = 0x0034;
 const ADD_ADVERTISING: u16 = 0x003e;
 const SET_DEVICE_FLAGS: u16 = 0x0050;
 
-/// `MGMT_SETTING_ADVERTISING`.
+/// `MGMT_SETTING_DISCOVERABLE` and `MGMT_SETTING_ADVERTISING`.
+const SETTING_DISCOVERABLE: u32 = 1 << 3;
 const SETTING_ADVERTISING: u32 = 1 << 10;
 
 /// LE features: LL Privacy, and LE Extended Advertising.
@@ -348,6 +349,44 @@ fn smoke_pump_call_pauses_the_advertisement() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_call_pauses_the_advertisement);
+
+/// A call that takes the advertisement of SET_ADVERTISING off the air ends
+/// SET_DISCOVERABLE; one that takes an instance off does not (Linux
+/// `hci_pause_advertising_sync`).
+fn smoke_pump_call_ends_discoverable() -> TestResult {
+    for global in [true, false] {
+        let result = run_fixture(|| {
+            let radio = Obedient::powered([0; 8])?;
+            radio.set(SET_CONNECTABLE, &[1])?;
+            // On, without a timeout.
+            radio.set(SET_DISCOVERABLE, &[1, 0, 0])?;
+            // The peer is called whenever it is heard.
+            radio.set(ADD_DEVICE, &info_then(PEER, &[0x02]))?;
+            if global {
+                radio.set(SET_ADVERTISING, &[1])?;
+            } else {
+                radio.set(ADD_ADVERTISING, &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
+            }
+            let discoverable = || crate::mgmt::current_settings(0) & SETTING_DISCOVERABLE != 0;
+            if !discoverable() {
+                return Err("SET_DISCOVERABLE did not last until the call");
+            }
+            radio.hears(PEER);
+            if with_core(0, |core| core.central.phase) != Some(CentralPhase::Connecting) {
+                return Err("the peer was not called");
+            }
+            if discoverable() == global {
+                return Err("the call did not leave SET_DISCOVERABLE as Linux does");
+            }
+            Ok(())
+        });
+        if !matches!(result, TestResult::Pass) {
+            return result;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_call_ends_discoverable);
 
 /// What the controller combines decides whether it advertises next to a link,
 /// and whether it calls a peer while it is the peripheral of another.

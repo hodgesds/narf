@@ -378,6 +378,9 @@ impl PumpCore {
     /// `hci_update_accept_list_sync`).
     fn set_up_scan(&mut self, plan: Plan) {
         let resolves = self.resolves();
+        if resolves && identity::advertised(self.index as u16).is_some() {
+            crate::mgmt::advertise::pausing(self.index as u16);
+        }
         let b = &self.background;
         let mut steps = VecDeque::new();
         let targets = || plan.calls.iter().chain(plan.reports.iter());

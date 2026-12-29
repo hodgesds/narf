@@ -12,10 +12,10 @@ use alloc::vec::Vec;
 use super::{
     adv_data_param, adv_instance, advertising_active, advertising_mode, build_adv_data,
     build_instance_data, controller, current_settings, identity, is_powered, op,
-    own_random_address, privacy_mode, static_in_use, ADV_FLAG_APPEARANCE, ADV_FLAG_CONNECTABLE,
-    ADV_FLAG_DISCOV, ADV_FLAG_LOCAL_NAME, LE_LL_PRIVACY, PRIVACY_LIMITED, SETTING_BONDABLE,
-    SETTING_CONNECTABLE, SETTING_DISCOVERABLE, SETTING_LE, STATUS_FAILED, STATUS_INVALID_INDEX,
-    STATUS_INVALID_PARAMS,
+    own_random_address, privacy_mode, set_setting_bit, static_in_use, ADV_FLAG_APPEARANCE,
+    ADV_FLAG_CONNECTABLE, ADV_FLAG_DISCOV, ADV_FLAG_LOCAL_NAME, DISCOV_TIMEOUT, LE_LL_PRIVACY,
+    PRIVACY_LIMITED, SETTING_BONDABLE, SETTING_CONNECTABLE, SETTING_DISCOVERABLE, SETTING_LE,
+    STATUS_FAILED, STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS,
 };
 
 /// What else the controller does with LE.
@@ -78,6 +78,16 @@ pub(crate) fn wanted(index: u16) -> bool {
 /// its peer connect (Linux `l2cap_chan_connect` with `HCI_ADVERTISING`).
 pub(crate) fn calls_by_advertising(index: u16) -> bool {
     is_powered(index) && advertising_mode(index) != 0
+}
+
+/// What controller `index` advertises is taken off the air for something else.
+/// With SET_ADVERTISING on this side is not discoverable from then on, of
+/// which only the next settings tell (Linux `hci_pause_advertising_sync`).
+pub(crate) fn pausing(index: u16) {
+    if advertising_mode(index) != 0 {
+        let _ = set_setting_bit(index, SETTING_DISCOVERABLE, false);
+        DISCOV_TIMEOUT.lock().remove(&index);
+    }
 }
 
 /// The commands that have controller `index` advertise what userspace asked

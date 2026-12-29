@@ -133,6 +133,9 @@ impl PumpCore {
     /// Take the advertisement off the air while this side calls a peer (Linux
     /// `hci_pause_advertising_sync`).
     pub(super) fn pause_advertising(&mut self) {
+        if !self.advertising.paused && identity::advertised(self.index as u16).is_some() {
+            advertise::pausing(self.index as u16);
+        }
         self.advertising.paused |= self.stop_advertising();
     }
 
@@ -216,6 +219,7 @@ impl PumpCore {
         }
         let mut commands = VecDeque::new();
         if identity::advertised(index).is_some() {
+            advertise::pausing(index);
             commands.push_back((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![0]));
         }
         let own = match crate::mgmt::link_address(index) {

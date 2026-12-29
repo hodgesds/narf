@@ -267,6 +267,9 @@ impl PumpCore {
     /// random address keeps that, for both.
     pub(super) fn active_scan_address(&mut self) -> [u8; 7] {
         let index = self.index as u16;
+        if identity::advertised(index).is_some() {
+            crate::mgmt::advertise::pausing(index);
+        }
         let public = le_address(0, &self.info.bd_addr);
         if crate::mgmt::is_private(index) {
             return self.link_address().unwrap_or(public);
