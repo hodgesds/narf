@@ -9157,7 +9157,7 @@ mod tests {
     }
 
     impl ScriptedTransport {
-        fn enqueue_event(&self, e: Event) {
+        pub(super) fn enqueue_event(&self, e: Event) {
             self.events.lock().push_back(e);
         }
         fn enqueue_acl(&self, bytes: Vec<u8>) {
@@ -9174,7 +9174,7 @@ mod tests {
         fn sent_opcodes(&self) -> Vec<u16> {
             self.sent_commands.lock().iter().map(|c| c.opcode).collect()
         }
-        fn sent_command_params(&self) -> Vec<(u16, Vec<u8>)> {
+        pub(super) fn sent_command_params(&self) -> Vec<(u16, Vec<u8>)> {
             self.sent_commands
                 .lock()
                 .iter()
@@ -9184,7 +9184,7 @@ mod tests {
         fn sent_commands(&self) -> Vec<Command> {
             self.sent_commands.lock().clone()
         }
-        fn sent_acl_frames(&self) -> Vec<(u16, BFrame)> {
+        pub(super) fn sent_acl_frames(&self) -> Vec<(u16, BFrame)> {
             self.sent_acl
                 .lock()
                 .iter()
