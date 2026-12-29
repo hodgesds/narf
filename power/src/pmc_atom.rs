@@ -299,10 +299,11 @@ impl Pmc {
 
     /// `pmc_dbgfs_register`.
     fn create_files(&self, parent: &DebugDir) {
+        type Show = fn(&Pmc, &mut String);
         let Ok(dir) = parent.create_dir("pmc_atom") else {
             return;
         };
-        let files: [(&str, fn(&Pmc, &mut String)); 3] = [
+        let files: [(&str, Show); 3] = [
             ("dev_state", Self::show_devices),
             ("pss_state", Self::show_islands),
             ("sleep_state", Self::show_residency),
