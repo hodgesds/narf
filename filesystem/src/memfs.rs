@@ -36,6 +36,7 @@ use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, OnceLock};
 use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbVec, TcbWeak};
+use narf_memory::address_space::UserPagePin;
 use narf_memory::kmem::{KernelCharge, KernelItem};
 use narf_memory::reclaim::PageWaits;
 use narf_memory::shmem::{self, Away, ShmemError, ShmemFile, ShmemInfo, ShmemPage};
@@ -2482,6 +2483,30 @@ impl MemFile {
         }
     }
 
+    /// The page at `index`, which stays in memory until what this returns is dropped. `None`
+    /// if the file has none there, or lost it.
+    fn hold_page(&self, index: u64) -> Result<Option<UserPagePin>, FsError> {
+        let mut waited = Waited::default();
+        loop {
+            let away = {
+                let mut data = self.data.lock();
+                match data.pages.get_mut(&index).map(|page| page.page.get()) {
+                    Some(Ok(phys)) => {
+                        // SAFETY: the file has this allocator page, and its lock, which is
+                        // held here, keeps it from letting go of it.
+                        return Ok(Some(unsafe { UserPagePin::retain_ram(phys) }));
+                    }
+                    Some(Err(away)) => away,
+                    None => return Ok(None),
+                }
+            };
+            match self.bring_back(index, away, &mut waited) {
+                Err(FsError::Io(_)) => return Ok(None),
+                other => other?,
+            }
+        }
+    }
+
     /// Take the pages among `[first, stop)` that `which` names out of the file, a
     /// step at a time, and release their block charge.
     fn remove_pages(&self, first: u64, stop: u64, which: impl Fn(&FilePage) -> bool) {
@@ -2793,8 +2818,7 @@ impl FileOps for MemFile {
                     Some(Ok(phys)) => {
                         // SAFETY: the data lock retains this allocator page through the
                         // physical retain and excludes truncate, hole punch and replacement.
-                        let pin =
-                            unsafe { narf_memory::address_space::UserPagePin::retain_ram(phys) };
+                        let pin = unsafe { UserPagePin::retain_ram(phys) };
                         drop(data);
                         return Ok(Some(crate::pipe_buffer::SplicePage::new(pin, within, len)));
                     }
@@ -2901,7 +2925,7 @@ impl FileOps for MemFile {
         let data = self.data.lock();
         Stat {
             size: data.len,
-            blocks: data.pages.len() as u64 * SECTORS_PER_PAGE,
+            blocks: (data.pages.len() as u64 - data.lost) * SECTORS_PER_PAGE,
             mode: Mode {
                 file_type: if self.sock {
                     FileType::Socket
@@ -2981,6 +3005,13 @@ impl FileOps for MemFile {
         Box::pin(async move {
             let old_len = self.data.lock().len;
             if len < old_len {
+                // The page that is cut comes back first and stays, so that nothing waits for
+                // it once the new end shows: what others write behind that is to stay.
+                let _cut = if len % PAGE_SIZE == 0 {
+                    None
+                } else {
+                    self.hold_page(len / PAGE_SIZE)?
+                };
                 // Publish the new EOF first, so a racing fault is refused by
                 // the EOF check in `mmap_fault`; then revoke every installed
                 // PTE past it before the pages leave the file — the ordering

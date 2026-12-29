@@ -168,11 +168,12 @@ impl ShmemPage {
         !self.is_hole() && self.0 & (IN_MEMORY | LEAVING) != IN_MEMORY
     }
 
-    /// Whether a program has the page mapped, or is about to: somebody has a reference who
-    /// is no pipe and no device.
+    /// Whether a program has the page mapped, or is about to: it is in the reverse map, or
+    /// somebody has a reference who is no pipe and no device.
     pub fn is_mapped(&self) -> bool {
-        self.in_memory()
-            .is_some_and(|phys| cow::count(phys) > 1 && !cow::is_pinned(phys))
+        self.in_memory().is_some_and(|phys| {
+            cow::count(phys) > 1 && (!cow::is_pinned(phys) || crate::rmap::owner_count(phys) != 0)
+        })
     }
 
     /// The page, with a reference for one mapping, which [`release_mapping`] takes back.
