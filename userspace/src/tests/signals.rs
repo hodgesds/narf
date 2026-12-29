@@ -1863,7 +1863,7 @@ fn smoke_userspace_fork_inherits_sigaction_handlers() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("AddressSpace::new_for_user"),
     };
-    *PARENT_AS.lock() = Some(parent_as.clone());
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as.clone()));
     install_address_space_lookup(lookup_parent_as);
 
     let mut t = SyscallTable::new();
@@ -1903,19 +1903,19 @@ fn smoke_userspace_fork_inherits_sigaction_handlers() -> TestResult {
     let child_pid = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             return TestResult::Fail("fork failed");
         }
     };
     let child_task_raw = match crate::handlers::pid_to_task_raw(child_pid) {
         Some(t) => t,
         None => {
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             return TestResult::Fail("no PID→TaskId mapping after fork");
         }
     };
     let inherited = crate::handlers::sigaction_lookup(child_task_raw, SIGTERM as usize);
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::handlers::__test_sigaction_reset();
     crate::handlers::pid_task_map_reset();
     crate::syscall::__test_clear_global();
