@@ -2369,6 +2369,47 @@ fn fdb_message(
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, 0, &body)
 }
 
+/// What becomes of an address in the forwarding table of a bridge.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FdbChange {
+    /// It is new, or behind another port.
+    Learned,
+    /// It was not seen for the ageing time and is gone (`has_expired`).
+    Aged,
+    /// It is gone.
+    Gone { is_static: bool },
+}
+
+/// `fdb_notify`: listeners hear what became of `mac` behind `port`, a port of the bridge
+/// `master`. Call without the lock on the table. A port that is gone has no number to name it
+/// by, and nobody is told.
+#[inline(never)]
+pub(crate) fn fdb_notify(
+    master: &str,
+    mac: [u8; 6],
+    port: crate::iface::DevUid,
+    change: FdbChange,
+) {
+    let Some(port) = crate::iface::lookup_uid(port) else {
+        return;
+    };
+    let Some(master) = super::ifindex_for_name_in(port.net_ns_id, master) else {
+        return;
+    };
+    let is_static = matches!(change, FdbChange::Gone { is_static: true });
+    let mut message = fdb_message(0, port.ifindex, Some(master), mac, None, is_static);
+    super::clear_multipart(&mut message);
+    if !matches!(change, FdbChange::Learned) {
+        message[4..6].copy_from_slice(&super::RTM_DELNEIGH.to_ne_bytes());
+    }
+    if matches!(change, FdbChange::Aged) {
+        // `ndm_state`.
+        message[NLMSG_HDRLEN + 8..][..2].copy_from_slice(&NUD_STALE.to_ne_bytes());
+    }
+    // `RTNLGRP_NEIGH`.
+    super::multicast(port.net_ns_id, 1 << (3 - 1), &message);
+}
+
 /// `rtnl_fdb_dump`: the forwarding tables of the namespace's bridges
 /// and vxlan devices, a device at a time.
 fn dump_fdb(d: &mut Dump<'_>) -> Result<(), i32> {

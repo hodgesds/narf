@@ -99,23 +99,28 @@ impl<D: Copy> Fdb<D> {
     }
 
     /// `mac` was seen at `dst`. A static entry stays as it is; a new address
-    /// is learned while the limits allow.
-    pub(crate) fn learn(&self, mac: [u8; 6], dst: D, now_ms: u64, limits: FdbLimits) {
+    /// is learned while the limits allow. Returns whether the address is new or has moved.
+    pub(crate) fn learn(&self, mac: [u8; 6], dst: D, now_ms: u64, limits: FdbLimits) -> bool
+    where
+        D: PartialEq,
+    {
         let mut table = self.table.lock();
         if let Some(entry) = table.entries.get_mut(&mac) {
-            if !entry.is_static {
-                entry.dst = dst;
-                entry.updated_ms = now_ms;
+            if entry.is_static {
+                return false;
             }
-            return;
+            let has_moved = entry.dst != dst;
+            entry.dst = dst;
+            entry.updated_ms = now_ms;
+            return has_moved;
         }
         let full = |limit: u32, held: usize| limit != 0 && held >= limit as usize;
         if full(limits.learned, table.learned) || full(limits.total, table.entries.len()) {
-            return;
+            return false;
         }
         let all = LEARNED.load(Ordering::Relaxed);
         if !may_learn(table.learned, all, TABLES.load(Ordering::Relaxed)) {
-            return;
+            return false;
         }
         LEARNED.fetch_add(1, Ordering::Relaxed);
         table.learned += 1;
@@ -127,6 +132,7 @@ impl<D: Copy> Fdb<D> {
                 is_static: false,
             },
         );
+        true
     }
 
     /// An administrator's entry (`bridge fdb add` / `replace`). `false` when
@@ -203,28 +209,35 @@ impl<D: Copy> Fdb<D> {
         }
     }
 
-    /// Drop every entry `keep` refuses. The lock is released between batches
-    /// of [`WALK_BATCH`], as `br_fdb_cleanup` lets others run.
-    pub(crate) fn retain(&self, keep: impl Fn(&FdbEntry<D>) -> bool) {
+    /// Drop every entry `keep` refuses, and show it to `gone` without the lock. The lock is
+    /// released between batches of [`WALK_BATCH`], as `br_fdb_cleanup` lets others run.
+    pub(crate) fn retain(
+        &self,
+        keep: impl Fn(&FdbEntry<D>) -> bool,
+        mut gone: impl FnMut([u8; 6], &FdbEntry<D>),
+    ) {
         let mut from = [0u8; 6];
         loop {
             let mut table = self.table.lock();
             let mut next = None;
-            let mut gone = Vec::new();
+            let mut refused = Vec::new();
             for (seen, (mac, entry)) in table.entries.range(from..).enumerate() {
                 if seen == WALK_BATCH {
                     next = Some(*mac);
                     break;
                 }
                 if !keep(entry) {
-                    gone.push((*mac, entry.is_static));
+                    refused.push((*mac, *entry));
                 }
             }
-            for (mac, is_static) in &gone {
+            for (mac, entry) in &refused {
                 table.entries.remove(mac);
-                table.forget_learned(usize::from(!is_static));
+                table.forget_learned(usize::from(!entry.is_static));
             }
             drop(table);
+            for (mac, entry) in &refused {
+                gone(*mac, entry);
+            }
             match next {
                 Some(mac) => from = mac,
                 None => return,
@@ -232,14 +245,19 @@ impl<D: Copy> Fdb<D> {
         }
     }
 
-    /// Learned addresses not seen for `ageing_ms` leave; 0 keeps them. Returns how long the
-    /// next one has, or `ageing_ms`.
-    pub(crate) fn age(&self, now_ms: u64, ageing_ms: u64) -> u64 {
+    /// Learned addresses not seen for `ageing_ms` leave, and `gone` is shown them; 0 keeps
+    /// them. Returns how long the next one has, or `ageing_ms`.
+    pub(crate) fn age(
+        &self,
+        now_ms: u64,
+        ageing_ms: u64,
+        gone: impl FnMut([u8; 6], &FdbEntry<D>),
+    ) -> u64 {
         if ageing_ms == 0 || self.learned() == 0 {
             return ageing_ms;
         }
         let next = Cell::new(ageing_ms);
-        self.retain(|e| {
+        let keep = |e: &FdbEntry<D>| {
             if e.is_static {
                 return true;
             }
@@ -248,7 +266,8 @@ impl<D: Copy> Fdb<D> {
                 next.set(next.get().min(left));
             }
             left != 0
-        });
+        };
+        self.retain(keep, gone);
         next.get()
     }
 }
@@ -330,15 +349,15 @@ mod kernel_smoke {
         }
         fdb.learn(mac(7), 2, 200_000, none);
         fdb.set(mac(count), 3, true, none);
-        fdb.age(300_999, 300_000);
+        fdb.age(300_999, 300_000, |_, _| {});
         if fdb.learned() != usize::from(count) {
             return TestResult::Fail("an address left before the ageing time");
         }
-        fdb.age(301_000, 0);
+        fdb.age(301_000, 0, |_, _| {});
         if fdb.learned() != usize::from(count) {
             return TestResult::Fail("no ageing time must keep every address");
         }
-        fdb.age(301_000, 300_000);
+        fdb.age(301_000, 300_000, |_, _| {});
         let left: Vec<_> = fdb.dump().iter().map(|(m, e)| (*m, e.dst)).collect();
         if left != [(mac(7), 2), (mac(count), 3)] || fdb.learned() != 1 {
             return TestResult::Fail("want the address seen since and the static entry only");

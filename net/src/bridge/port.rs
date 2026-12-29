@@ -370,7 +370,8 @@ pub(super) fn set(bridge: &str, port: &str, tb: &BTreeMap<u16, u32>) -> Result<D
     .ok_or(ENODEV)??;
     if tb.contains_key(&IFLA_BRPORT_FLUSH) {
         // `br_fdb_cleanup_by_dst`.
-        fdb.retain(|e| e.is_static || e.dst != dev.uid);
+        let gone = super::gone_from(bridge);
+        fdb.retain(|e| e.is_static || e.dst != dev.uid, gone);
     }
     let settings = MULTICAST
         .iter()
@@ -897,6 +898,64 @@ mod kernel_smoke {
         })())
     }
     kernel_test_in!("net/bridge", a_bridge_shows_its_forwarding_table);
+
+    /// `fdb_notify`: listeners hear of a station that the bridge learns, that moves to another
+    /// port, and that is gone, as it was not seen for long or by a flush.
+    fn changes_of_the_forwarding_table_are_told() -> TestResult {
+        use crate::ipv6_conf_tests::{attr, told};
+        /// `RTNLGRP_NEIGH`.
+        const GROUP: u32 = 1 << 2;
+        const SOURCE: [u8; 6] = [0x02, 0, 0, 0xfe, 2, 11];
+        result((|| {
+            setup()?;
+            let number = |name: &str| iface::ifindex_of(name).ok_or("a device is gone");
+            let (first, second) = (number(P0)?, number(P1)?);
+            let master = number(BRIDGE)?.to_ne_bytes();
+            // The type, the state and the port of each message about the station.
+            let hear = |happens: &dyn Fn()| -> Vec<(u8, u8, u32)> {
+                let messages = told(0, GROUP, happens);
+                let of_it = messages.iter().filter(|m| {
+                    attr(m, 12, 2) == Some(&SOURCE[..]) && attr(m, 12, 9) == Some(&master[..])
+                });
+                of_it
+                    .map(|m| {
+                        let port = u32::from_ne_bytes([m[20], m[21], m[22], m[23]]);
+                        (m[4], m[24], port)
+                    })
+                    .collect()
+            };
+            let comes = |port: &str| {
+                let mut frame = [0u8; 60];
+                frame[..6].copy_from_slice(&STATION);
+                frame[6..12].copy_from_slice(&SOURCE);
+                frame[12..14].copy_from_slice(&[0x88, 0xb5]);
+                let _ = receive(port, &mut frame);
+            };
+            // Seen again on the same port, it is no news.
+            if hear(&|| comes(P0)) != [(28, 2, first)] || !hear(&|| comes(P0)).is_empty() {
+                return Err("listeners do not hear once of a station that is learned");
+            }
+            if hear(&|| comes(P1)) != [(28, 2, second)] {
+                return Err("listeners do not hear of a station that has moved");
+            }
+            let later = narf_time::monotonic_ns() + 1_000_000_000_000;
+            let looks = || {
+                let _ = crate::bridge::gc_pass(later);
+            };
+            if hear(&looks) != [(29, 4, second)] {
+                return Err("listeners do not hear of a station that was not seen for long");
+            }
+            comes(P0);
+            let flushes = || {
+                let _ = crate::bridge::bridge_sysfs_store(BRIDGE, "flush", b"1\n");
+            };
+            if hear(&flushes) != [(29, 2, first)] {
+                return Err("listeners do not hear of a flush");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", changes_of_the_forwarding_table_are_told);
 
     /// Whether the bridge learns a station the first port hears.
     fn learns(station: u8) -> Result<bool, &'static str> {

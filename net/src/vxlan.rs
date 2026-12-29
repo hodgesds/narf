@@ -973,6 +973,6 @@ pub fn vxlan_tick(now_ms: u64) {
         .map(|d| (d.fdb.clone(), u64::from(d.params.ageing) * 1000))
         .collect();
     for (fdb, ageing_ms) in tables {
-        fdb.age(now_ms, ageing_ms);
+        fdb.age(now_ms, ageing_ms, |_, _| {});
     }
 }

@@ -158,7 +158,8 @@ pub(super) struct Actions {
 impl Actions {
     fn run(self, bridge: &str, fdb: &Fdb<DevUid>, mdb: &Mdb) {
         for port in self.flush {
-            fdb.retain(|e| e.is_static || e.dst != port);
+            let gone = super::gone_from(bridge);
+            fdb.retain(|e| e.is_static || e.dst != port, gone);
         }
         mdb.settle();
         sync_carrier(bridge);

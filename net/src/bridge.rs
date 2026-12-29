@@ -44,6 +44,7 @@ use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
+use crate::netlink_route::{fdb_notify, FdbChange};
 use crate::rtnl::{rtnl_lock, rtnl_trylock, wait_for};
 pub(crate) use multicast::{
     name_of, Address, Config, Event, Failed, Flush, Group, Mdb, Mode, RouterPort, Shown, BLOCKED,
@@ -568,7 +569,8 @@ fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     let _rtnl = rtnl_lock();
     stp::with(|b| b.name == name, |stp| change(stp, &data)).ok_or(ENODEV)??;
     if data.fdb_flush {
-        fdb_of(name).ok_or(ENODEV)?.retain(|e| e.is_static);
+        let fdb = fdb_of(name).ok_or(ENODEV)?;
+        fdb.retain(|e| e.is_static, gone_from(name));
     }
     let mdb = mdb_of(name).ok_or(ENODEV)?;
     for (kind, _) in ATTRIBUTES {
@@ -963,7 +965,7 @@ fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
         },
     );
     let (fdb, rx) = gone.ok_or(ENODEV)?;
-    fdb.retain(|e| e.dst != uid);
+    fdb.retain(|e| e.dst != uid, gone_from(bridge_name));
     sysfs::sync(port_name);
     iface::netdev_rx_handler_unregister(port_name);
     if let Some(port) = iface::lookup_uid(uid) {
@@ -996,7 +998,17 @@ fn learn(bridge: &Bridge, mac: [u8; 6], port: DevUid) {
         learned: bridge.fdb_max_learned,
         total: 0,
     };
-    bridge.fdb.learn(mac, port, l2_fdb::now_ms(), limits);
+    if bridge.fdb.learn(mac, port, l2_fdb::now_ms(), limits) {
+        fdb_notify(&bridge.name, mac, port, FdbChange::Learned);
+    }
+}
+
+/// `fdb_delete`: tells listeners of the entries that are gone from the table of `bridge`.
+fn gone_from(bridge: &str) -> impl FnMut([u8; 6], &l2_fdb::FdbEntry<DevUid>) + '_ {
+    move |mac, entry| {
+        let is_static = entry.is_static;
+        fdb_notify(bridge, mac, entry.dst, FdbChange::Gone { is_static });
+    }
 }
 
 /// `should_deliver`: whether a frame from port `ingress` ([`DevUid::NONE`] for
@@ -1402,13 +1414,16 @@ pub(crate) fn gc_pass(now_ns: u64) -> Option<u64> {
         .lock()
         .iter()
         .filter(is_due)
-        .map(|b| (b.id, b.fdb.clone(), b.hold_time()))
+        .map(|b| (b.id, b.name.clone(), b.fdb.clone(), b.hold_time()))
         .collect();
-    for (id, fdb, hold_ms) in due {
+    for (id, name, fdb, hold_ms) in due {
+        let aged = |mac, entry: &l2_fdb::FdbEntry<DevUid>| {
+            fdb_notify(&name, mac, entry.dst, FdbChange::Aged);
+        };
         if hold_ms == 0 {
-            fdb.retain(|e| e.is_static);
+            fdb.retain(|e| e.is_static, aged);
         }
-        let wait = fdb.age(now, hold_ms).max(LEAST_MS);
+        let wait = fdb.age(now, hold_ms, aged).max(LEAST_MS);
         let mut bridges = BRIDGES.lock();
         let bridge = bridges.iter_mut().find(|b| b.id == id);
         // One that went down meanwhile waits no more.

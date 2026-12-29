@@ -4808,6 +4808,7 @@ mod cached4;
 mod devices;
 #[path = "netlink_route/dump.rs"]
 mod dump;
+pub(crate) use dump::{fdb_notify, FdbChange};
 mod getroute6;
 #[path = "netlink_route/inet6_link.rs"]
 pub(crate) mod inet6_link;
