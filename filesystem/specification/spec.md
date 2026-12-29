@@ -2516,11 +2516,11 @@ optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
 count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
 who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
 needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory
-is `unevictable` there, as it has no swap, and so are locked pages.
+that never goes to swap is `unevictable` there, and so are locked pages.
 
-Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
-by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
-mapped or dirty file pages stay; dirty ones are written back meanwhile. LINUX-GAP:
+Reclaim swaps out anonymous pages and those of shared memory, and drops clean, unmapped
+page cache, by the cgroup recorded on each page. Mapped or dirty file pages stay; dirty
+ones are written back meanwhile. LINUX-GAP:
 there is no LRU list per cgroup, no throttling beyond that one cycle, and none for
 file I/O by system calls. A refused BPF charge has global reclaim run instead.
 
@@ -2620,7 +2620,7 @@ a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
 `nr_file_pages` counts too and `Cached` does not; `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
 `compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
-mappings, and for those of shared memory, which has no swap and so is never evictable;
+mappings, and for those of shared memory that never goes to swap;
 `kswapd_low_wmark_hit_quickly` and `kswapd_high_wmark_hit_quickly`, sleeps of kswapd that
 were none; `direct_map_level2_splits` and `direct_map_level3_splits`, pages of the direct
 map on x86_64 that got tables in their place (none is put together again); and by node

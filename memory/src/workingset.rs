@@ -72,7 +72,9 @@ pub(crate) fn is_recent(shadow: u32, file: bool) -> bool {
     };
     if crate::swap::has_free_slots() {
         in_use += if file {
+            // Shared memory that goes to swap is on the same list.
             pages(NodeItem::AnonPages)
+                + pages(NodeItem::Shmem).saturating_sub(pages(NodeItem::ShmemStays))
         } else {
             pages(NodeItem::ActiveAnon)
         };
