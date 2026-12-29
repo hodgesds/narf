@@ -49,7 +49,6 @@ pub fn install_link_settings(settings: LinkSettingsFn) {
 }
 
 /// Put `settings` in place of the hook that is there, which it returns.
-#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn swap_link_settings(settings: Option<LinkSettingsFn>) -> Option<LinkSettingsFn> {
     core::mem::replace(&mut *LINK_SETTINGS.lock(), settings)
 }

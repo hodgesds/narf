@@ -1419,9 +1419,9 @@ impl VfsRegistry {
             let now = self.survey(path, graft)?;
             // Both locks go before what was made for the tree does.
             let is_same = placement == Placement::New
-                && source.first().is_some_and(|mount| {
-                    is_same_on_top(&self.inner.lock(), path, mount.fs.as_ref())
-                });
+                && source
+                    .first()
+                    .is_some_and(|mount| is_same_on_top(&self.table(), path, mount.fs.as_ref()));
             if is_same {
                 return Err(FsError::Busy);
             }
