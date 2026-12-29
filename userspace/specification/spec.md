@@ -2125,7 +2125,11 @@ later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
 logical attachment. Fork duplicates each inherited attachment and its count,
 whereas `CLONE_VM` processes share one mm-level attachment; exec and final
 process exit close the old address space's attachments. Segment backing belongs
-to the IPC object rather than its creator process. `IPC_RMID` removes the public id and key immediately but
+to the IPC object rather than its creator process. A segment has a
+creator until that task exits (`shm_creator`): writing 1 to
+`shm_rmid_forced` destroys the unattached ones whose creator is gone
+(`shm_destroy_orphaned`), and while it is set a task's exit destroys those of
+its own that nobody has attached (`exit_shm`). `IPC_RMID` removes the public id and key immediately but
 defers backing destruction until the final attachment closes. Native
 `shmctl(2)` imports the complete `shmid64_ds` before an `IPC_SET` lookup,
 resolves and permission-checks `IPC_STAT` before copyout, and reports owner,
@@ -4553,7 +4557,10 @@ after leaf invalidation. An operation only puts the owner rows it takes off
 aside while it holds its locks, and lets go of them (`remove_vma`: the file, a
 driver's buffer, a perf ring) after it released them and before it returns
 (`mapped_file::release_retired`). `munmap` and `mremap` make the room for them
-before they change memory (`ENOMEM`). An `exec` leaves the unmapping of the old
+before they change memory (`ENOMEM`). The rows of a bucket are in the order of
+their addresses and in blocks, since `vm.max_map_count` mappings may be files,
+and what looks at many of them takes the lock for one at a time or copies them
+into room made before (lib spec §3.1). An `exec` leaves the unmapping of the old
 image to a worker, unless it maps something that a driver takes back. This
 registry lives in userspace compatibility code so address-space regions do not
 gain a filesystem dependency.

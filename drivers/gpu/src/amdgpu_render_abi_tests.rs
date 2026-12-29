@@ -315,6 +315,7 @@ kernel_test_in!(
 struct K;
 impl narf_filesystem::IoctlContext for K {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         // SAFETY: tests pass live kernel buffers of this length.
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -326,6 +327,7 @@ impl narf_filesystem::IoctlContext for K {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         // SAFETY: as above.
         unsafe {
             core::ptr::copy_nonoverlapping(source.as_ptr(), address as *mut u8, source.len())

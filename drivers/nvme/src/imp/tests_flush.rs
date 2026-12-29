@@ -839,12 +839,14 @@ fn smoke_nvme_io_passthrough_refused() -> TestResult {
     }
     impl IoctlContext for CountCtx {
         fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             self.reads
                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
             destination.fill(0);
             Ok(())
         }
         fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Ok(())
         }
         fn nonblocking(&self) -> bool {
@@ -882,10 +884,12 @@ fn smoke_nvme_reset_rescan_ioctls() -> TestResult {
     struct NullCtx;
     impl IoctlContext for NullCtx {
         fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             destination.fill(0);
             Ok(())
         }
         fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Ok(())
         }
         fn nonblocking(&self) -> bool {
@@ -1034,6 +1038,7 @@ impl Caller {
 
 impl narf_filesystem::IoctlContext for Caller {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         destination.fill(0);
         if address == 0x1000 {
             let len = destination.len().min(self.command.len());
@@ -1042,6 +1047,7 @@ impl narf_filesystem::IoctlContext for Caller {
         Ok(())
     }
     fn write(&self, _address: u64, _source: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         Ok(())
     }
     fn nonblocking(&self) -> bool {

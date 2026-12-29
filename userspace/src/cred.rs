@@ -491,7 +491,9 @@ pub(crate) fn forget_unbound(task: u64) {
 
 fn all_ids() -> Vec<u64> {
     let mut ids = crate::task::task_ids();
-    ids.extend(UNBOUND.lock().keys());
+    let unbound = narf_lib::sync::lock_with_room(|| UNBOUND.lock(), &mut ids, |u| u.len());
+    ids.extend(unbound.keys());
+    drop(unbound);
     ids
 }
 

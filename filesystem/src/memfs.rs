@@ -25,6 +25,7 @@
 //! EEXIST→`Busy`).
 
 use alloc::boxed::Box;
+use alloc::collections::btree_map;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -32,9 +33,9 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use crate::tcb_map::{ArenaString, TcbMap};
+use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, OnceLock};
 use narf_lib::tcb_arena::{TcbBox, TcbVec};
 
 use crate::posix_acl::{
@@ -46,6 +47,8 @@ use crate::{
     IIF_FLAGS, IIF_IGRACE, QIF_ALL, QIF_BLIMITS, QIF_BTIME, QIF_ILIMITS, QIF_INODES, QIF_ITIME,
     QIF_SPACE,
 };
+
+mod lock_order_tests;
 
 const PAGE_SIZE: u64 = 4096;
 const SECTORS_PER_PAGE: u64 = PAGE_SIZE / 512;
@@ -668,9 +671,10 @@ struct MemSuper {
     /// all on an allocation.
     quota_active: core::sync::atomic::AtomicBool,
     quotas: IrqSafeSpinLock<QuotaState>,
-    /// Held over a rename between two directories, from the look at how they
-    /// stand to each other to the move: Linux's `s_vfs_rename_mutex`. Nothing
-    /// else changes a [`MemDir::parent`].
+    /// Held over a rename or a link between two directories, from the look at
+    /// how they stand to each other to the move: Linux's `s_vfs_rename_mutex`.
+    /// Nothing else changes a [`MemDir::parent`] or takes two directories that
+    /// are not parent and child ([`MemDir::lock_rename`]).
     rename_lock: Mutex<()>,
     /// `sbinfo->mpol`: the policy that a new regular file starts with.
     mpol: IrqSafeSpinLock<Option<narf_memory::RangePolicy>>,
@@ -1064,7 +1068,7 @@ impl MemSuper {
         if !table.on {
             return Err(FsError::Unsupported);
         }
-        match table.ids.range_from(&id).first() {
+        match table.ids.range(id..).next() {
             Some((nid, dq)) => Ok((*nid, dq_to_fsdqblk(dq))),
             None => Err(FsError::NotFound),
         }
@@ -1453,6 +1457,8 @@ impl Xattrs {
         // so a failed set leaves the budget exactly as it found it.
         let charge = simple_xattr_space(name, value.len());
         lease.charge_xattr(charge)?;
+        // Up to 64 KiB: copied before the lock is taken.
+        let stored = value.iter().copied().collect();
         let mut guard = self.entries.lock();
         let attrs = guard.get_or_insert_with(|| TcbBox::new(TcbMap::new()));
         let previous = attrs.get(name).map(|old| old.len());
@@ -1469,11 +1475,9 @@ impl Xattrs {
             lease.uncharge_xattr(charge);
             return Err(error);
         }
-        attrs.insert(
-            ArenaString::copy_from_str(name),
-            value.iter().copied().collect(),
-        );
+        let replaced = attrs.insert(ArenaString::copy_from_str(name), stored);
         drop(guard);
+        drop(replaced);
         if let Some(old_len) = previous {
             lease.uncharge_xattr(simple_xattr_space(name, old_len));
         }
@@ -1485,15 +1489,26 @@ impl Xattrs {
     }
 
     fn list(&self) -> Vec<u8> {
-        let guard = self.entries.lock();
+        // As long as a program makes it: listed into a buffer that was
+        // allocated with the lock free.
         let mut list = Vec::new();
-        if let Some(attrs) = guard.as_ref() {
+        loop {
+            let guard = self.entries.lock();
+            let Some(attrs) = guard.as_ref() else {
+                return list;
+            };
+            let length: usize = attrs.keys().map(|name| name.len() + 1).sum();
+            if length > list.capacity() {
+                drop(guard);
+                list.reserve(length);
+                continue;
+            }
             for name in attrs.keys() {
                 list.extend_from_slice(name.as_bytes());
                 list.push(0);
             }
+            return list;
         }
-        list
     }
 
     fn remove(&self, lease: &InodeLease, name: &str, allow_user: bool) -> Result<(), FsError> {
@@ -1518,27 +1533,34 @@ impl Xattrs {
     // match.
 
     fn raw_get(&self, name: &str) -> Option<Vec<u8>> {
-        self.entries
-            .lock()
-            .as_ref()
-            .and_then(|attrs| attrs.get(name).map(|v| v.as_slice().to_vec()))
+        let mut out = Vec::new();
+        loop {
+            let guard = self.entries.lock();
+            let value = guard.as_ref()?.get(name)?;
+            let length = value.len();
+            if length > out.capacity() {
+                drop(guard);
+                out.reserve(length);
+                continue;
+            }
+            out.extend_from_slice(value);
+            return Some(out);
+        }
     }
 
     fn raw_insert(&self, name: &str, value: Vec<u8>) {
-        self.entries
+        let value = value.into_iter().collect();
+        let replaced = self
+            .entries
             .lock()
             .get_or_insert_with(|| TcbBox::new(TcbMap::new()))
-            .insert(
-                ArenaString::copy_from_str(name),
-                value.into_iter().collect(),
-            );
+            .insert(ArenaString::copy_from_str(name), value);
+        drop(replaced);
     }
 
     fn raw_remove(&self, name: &str) -> Option<Vec<u8>> {
-        self.entries
-            .lock()
-            .as_mut()
-            .and_then(|attrs| attrs.remove(name).map(|v| v.as_slice().to_vec()))
+        let removed = self.entries.lock().as_mut()?.remove(name);
+        removed.map(|value| value.as_slice().to_vec())
     }
 }
 
@@ -1905,7 +1927,7 @@ impl FileData {
     /// what it had when it left the file, so it stays out.
     fn revive(&mut self, first: u64, stop: u64) {
         let mut from = (first, 0);
-        while let Some(&(key, ref page)) = self.retired.range(&from, &(stop, 0)).first() {
+        while let Some((&key, page)) = self.retired.range(from..(stop, 0)).next() {
             from = (key.0, key.1 + 1);
             if self.pages.contains_key(&key.0) || narf_memory::frame::frame_is_held(page.frame) {
                 continue;
@@ -2119,7 +2141,7 @@ impl MemFile {
         waits: &mut narf_memory::reclaim::PageWaits,
     ) -> bool {
         let mut index = first;
-        for (page, _) in self.data.lock().pages.range(&first, &stop) {
+        for (page, _) in self.data.lock().pages.range(first..stop) {
             if *page != index {
                 break;
             }
@@ -2220,14 +2242,14 @@ impl MemFile {
             let index = absolute / PAGE_SIZE;
             let within = (absolute % PAGE_SIZE) as usize;
             let chunk = core::cmp::min(buf.len() - written, PAGE_SIZE as usize - within);
-            if !data.pages.contains_key(&index) {
+            if let btree_map::Entry::Vacant(place) = data.pages.entry(index) {
                 if let Err(error) = superblock.reserve_blocks(uid, gid, 1) {
                     refusal = Some(error);
                     break;
                 }
                 match self.alloc_zero_page(index) {
                     Ok(page) => {
-                        data.pages.insert(index, page);
+                        place.insert(page);
                     }
                     Err(error) => {
                         superblock.release_blocks(uid, gid, 1);
@@ -2311,7 +2333,7 @@ impl MemFile {
             let mut seen = 0;
             let mut released = 0;
             let mut data = self.data.lock();
-            for (index, page) in data.pages.range(&next, &stop).iter().take(STEP_PAGES) {
+            for (index, page) in data.pages.range(next..stop).take(STEP_PAGES) {
                 seen += 1;
                 next = *index + 1;
                 if which(page) {
@@ -2389,14 +2411,14 @@ impl MemFile {
         let mut data = self.data.lock();
         let (uid, gid) = self.owners();
         data.revive(first, stop);
-        let mut missing = (stop - first) - data.pages.range(&first, &stop).len() as u64;
+        let mut missing = (stop - first) - data.pages.range(first..stop).count() as u64;
         superblock.reserve_blocks(uid, gid, missing)?;
         for index in first..stop {
-            if !data.pages.contains_key(&index) {
+            if let btree_map::Entry::Vacant(place) = data.pages.entry(index) {
                 match self.alloc_zero_page(index) {
                     Ok(mut page) => {
                         page.fallocated = call;
-                        data.pages.insert(index, page);
+                        place.insert(page);
                         missing -= 1;
                     }
                     Err(error) => {
@@ -2503,7 +2525,7 @@ impl FileOps for MemFile {
             .min(PAGE_SIZE as usize - within)
             .min((data.len - offset).min(PAGE_SIZE) as usize);
         data.revive(index, index + 1);
-        if !data.pages.contains_key(&index) {
+        if let btree_map::Entry::Vacant(place) = data.pages.entry(index) {
             let uid = self.uid.load(Ordering::Relaxed);
             let gid = self.gid.load(Ordering::Relaxed);
             let superblock = &self._inode_lease.superblock;
@@ -2515,7 +2537,7 @@ impl FileOps for MemFile {
                     return Err(error);
                 }
             };
-            data.pages.insert(index, page);
+            place.insert(page);
         }
         let phys = narf_memory::PhysAddr::new(data.pages[&index].phys());
         // SAFETY: the data lock retains this allocator page through the
@@ -2917,7 +2939,7 @@ impl FileOps for MemFile {
     /// ones.
     fn cachestat_range(&self, first: u64, last: u64) -> Option<CacheStat> {
         let data = self.data.lock();
-        let nr_cache = data.pages.range_inclusive(&first, &last).len() as u64;
+        let nr_cache = data.pages.range(first..=last).count() as u64;
         Some(CacheStat {
             nr_cache,
             nr_dirty: nr_cache,
@@ -2992,8 +3014,8 @@ impl FileOps for MemFile {
                         Ok(offset)
                     } else {
                         data.pages
-                            .range_from(&(page_index + 1))
-                            .first()
+                            .range(page_index + 1..)
+                            .next()
                             .map(|(index, _)| *index * PAGE_SIZE)
                             .filter(|&position| position < data.len)
                             .ok_or(FsError::NoSpace)
@@ -3643,22 +3665,16 @@ impl DirMap {
     /// `DIR_OFFSET_EOD`. New names take higher offsets, so a listing never
     /// meets an entry created after it started (until the offsets wrap).
     /// Each entry's `next` is the offset of the one after it, or `EOD`.
-    fn readdir(&self, pos: u64, max: usize) -> Vec<crate::ReaddirEntry> {
+    fn readdir(&self, pos: u64, max: usize, out: &mut Vec<crate::ReaddirEntry>) {
         if pos >= DIR_OFFSET_EOD {
-            return Vec::new();
+            return;
         }
         let start = if pos <= crate::DIR_POS_FIRST {
             DIR_OFFSET_MAX
         } else {
             pos
         };
-        let mut walk = self
-            .by_offset
-            .range_to_inclusive(&start)
-            .iter()
-            .rev()
-            .peekable();
-        let mut out = Vec::new();
+        let mut walk = self.by_offset.range(..=start).rev().peekable();
         while out.len() < max {
             let Some((_, name)) = walk.next() else {
                 break;
@@ -3666,14 +3682,13 @@ impl DirMap {
             let Some(slot) = self.by_name.get(name.as_str()) else {
                 continue;
             };
-            let next = walk.peek().map_or(DIR_OFFSET_EOD, |(offset, _)| *offset);
+            let next = walk.peek().map_or(DIR_OFFSET_EOD, |(offset, _)| **offset);
             out.push(crate::ReaddirEntry {
                 name: String::from(name.as_str()),
                 file_type: entry_file_type(&slot.entry),
                 next,
             });
         }
-        out
     }
 }
 
@@ -3732,6 +3747,32 @@ struct MemDir {
     xattrs: Xattrs,
 }
 
+/// The `entries` of two directories, taken by [`MemDir::lock_rename`].
+struct LockedPair<'a> {
+    // Dropped in this order. Each guard puts the interrupt state back that it
+    // found, so the one taken last goes first; the other way around,
+    // interrupts are on while `second` is still held.
+    second: IrqSafeSpinLockGuard<'a, DirMap>,
+    first: IrqSafeSpinLockGuard<'a, DirMap>,
+    /// `first` is the source's.
+    source_first: bool,
+    /// The child of the source that is or is above the destination, if any.
+    above_destination: Option<*const MemDir>,
+    /// The child of the destination that is or is above the source, if any.
+    above_source: Option<*const MemDir>,
+}
+
+impl LockedPair<'_> {
+    /// The source's entries and the destination's.
+    fn entries(&mut self) -> (&mut DirMap, &mut DirMap) {
+        if self.source_first {
+            (&mut self.first, &mut self.second)
+        } else {
+            (&mut self.second, &mut self.first)
+        }
+    }
+}
+
 impl Drop for MemDir {
     /// `shrink_dcache_for_umount`: a directory goes with what is in it.
     #[inline(never)]
@@ -3785,6 +3826,23 @@ impl MemDir {
     fn take_names(&self) -> TcbMap<ArenaString, DirSlot> {
         let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
         entries.by_name
+    }
+
+    /// Up to `max` names from the `cursor`-th on.
+    fn list(&self, cursor: usize, max: usize) -> Result<Vec<(String, FileType)>, FsError> {
+        list_locked(
+            &self.entries,
+            |entries| entries.len().saturating_sub(cursor).min(max),
+            |entries, out| {
+                out.extend(
+                    entries
+                        .iter()
+                        .skip(cursor)
+                        .take(max)
+                        .map(|(name, entry)| (String::from(name.as_str()), entry_file_type(entry))),
+                );
+            },
+        )
     }
 
     /// Re-read whether this directory now holds the ACL of kind `ty`, so
@@ -3891,9 +3949,60 @@ impl MemDir {
         }
     }
 
+    /// Whether this directory's `entries` go before `other`'s when both are
+    /// taken: Linux `lock_two_directories`. See [`Self::lock_rename`].
+    fn locks_before(
+        &self,
+        other: &MemDir,
+        above_other: Option<*const MemDir>,
+        below_other: Option<*const MemDir>,
+    ) -> bool {
+        above_other.is_some()
+            || (below_other.is_none() && core::ptr::from_ref(self) < core::ptr::from_ref(other))
+    }
+
+    /// Take the `entries` of this directory and of `destination`, a different
+    /// one of the same filesystem: Linux `lock_rename`. The caller holds
+    /// [`MemSuper::rename_lock`], and drops what the pair returns before it.
+    ///
+    /// The order of every `entries` lock (`Documentation/filesystems/
+    /// directory-locking.rst`):
+    ///
+    /// 1. One directory: a create, an unlink, a link in it.
+    /// 2. A directory, then a child of it: `rmdir`, and a rename that
+    ///    replaces a directory. [`DirMap::kill`] is the only user.
+    /// 3. Two directories, here only and so only one pair at a time: the one
+    ///    above the other first, else by address; then, by rule 2, the
+    ///    directory that is replaced, which holds neither.
+    ///
+    /// So each waits only for a lock further down its branch, but for the one
+    /// holder of `rename_lock`, whose second directory is not above its first
+    /// one. By address alone, a rename out of a directory into its parent took
+    /// the two in the other order than an `rmdir` of that directory.
+    fn lock_rename<'a>(&'a self, destination: &'a MemDir) -> LockedPair<'a> {
+        let above_destination = self.child_towards(destination);
+        let above_source = destination.child_towards(self);
+        let source_first = self.locks_before(destination, above_destination, above_source);
+        let (first, second) = if source_first {
+            (self, destination)
+        } else {
+            (destination, self)
+        };
+        let first = first.entries.lock();
+        let second = second.entries.lock_nested(1);
+        LockedPair {
+            second,
+            first,
+            source_first,
+            above_destination,
+            above_source,
+        }
+    }
+
     /// Whether `source` may take the place of `destination`. An empty directory
     /// that gives up its place takes no more names, so this is the last look
-    /// before the move.
+    /// before the move. The caller holds the `entries` of `destination`'s
+    /// parent ([`Self::lock_rename`], rule 2).
     fn validate_replacement(source: &Entry, destination: &Entry) -> Result<(), FsError> {
         match (source, destination) {
             // With the locks of both parents, which are above it.
@@ -3949,6 +4058,9 @@ impl MemDir {
             _destination_path_mutation = Some(crate::begin_path_mutation(destination, &[new_name]));
         }
 
+        // What the rename replaces goes once the locks, which keep interrupts
+        // off, are free: it can be the last of a large file.
+        let gone;
         // Every check runs before the maps change, so a refused rename
         // leaves each name at the readdir offset it held (`DirMap`).
         if core::ptr::eq(self, destination) {
@@ -3979,13 +4091,15 @@ impl MemDir {
             // The moved inode's name changed but its data did not, so it
             // takes a ctime stamp and no link-count change.
             Self::adjust_entry_nlink(&source, 0);
-            if let Some(replaced) = entries.insert(new_name.to_string(), source)? {
-                Self::adjust_entry_nlink(&replaced, -1);
-                if Self::entry_is_dir(&replaced) {
+            gone = entries.insert(new_name.to_string(), source)?;
+            if let Some(replaced) = &gone {
+                Self::adjust_entry_nlink(replaced, -1);
+                if Self::entry_is_dir(replaced) {
                     self.adjust_subdirs(-1);
                 }
             }
             drop(entries);
+            drop(gone);
             // The backing map moved; move the cached dentry with it. A
             // cold name (nothing cached) returns None and the next lookup
             // publishes fresh under the new name.
@@ -3994,21 +4108,10 @@ impl MemDir {
             return Ok(());
         }
 
-        // `lock_rename`: which name on either side is a directory that holds
-        // the other side.
-        let above_destination = self.child_towards(destination);
-        let above_source = destination.child_towards(self);
-        let self_first = (self as *const Self as usize) < (destination as *const Self as usize);
-        let (mut first, mut second) = if self_first {
-            (self.entries.lock(), destination.entries.lock_nested(1))
-        } else {
-            (destination.entries.lock(), self.entries.lock_nested(1))
-        };
-        let (source_entries, destination_entries) = if self_first {
-            (&mut first, &mut second)
-        } else {
-            (&mut second, &mut first)
-        };
+        let mut locked = self.lock_rename(destination);
+        // Which name on either side is a directory that holds the other side.
+        let (above_destination, above_source) = (locked.above_destination, locked.above_source);
+        let (source_entries, destination_entries) = locked.entries();
         if flags == RENAME_EXCHANGE {
             // Each name keeps its offset; the entries trade places.
             let (Some(old), Some(new)) = (
@@ -4027,8 +4130,7 @@ impl MemDir {
             core::mem::swap(old, new);
             self.adopt(old);
             destination.adopt(new);
-            drop(first);
-            drop(second);
+            drop(locked);
             if old_is_dir {
                 self.adjust_subdirs(-1);
                 destination.adjust_subdirs(1);
@@ -4058,19 +4160,42 @@ impl MemDir {
         let source_is_dir = Self::entry_is_dir(&source);
         Self::adjust_entry_nlink(&source, 0);
         destination.adopt(&source);
-        if let Some(replaced) = destination_entries.insert(new_name.to_string(), source)? {
-            Self::adjust_entry_nlink(&replaced, -1);
-            if Self::entry_is_dir(&replaced) {
+        gone = destination_entries.insert(new_name.to_string(), source)?;
+        if let Some(replaced) = &gone {
+            Self::adjust_entry_nlink(replaced, -1);
+            if Self::entry_is_dir(replaced) {
                 destination.adjust_subdirs(-1);
             }
         }
-        drop(first);
-        drop(second);
+        drop(locked);
+        drop(gone);
         if source_is_dir {
             self.adjust_subdirs(-1);
             destination.adjust_subdirs(1);
         }
         self.stamp_rename(destination);
+        Ok(())
+    }
+
+    /// `shmem_link` for a name in another directory. The caller holds
+    /// [`MemSuper::rename_lock`].
+    fn link_entry(
+        &self,
+        old_name: &str,
+        destination: &MemDir,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        let mut locked = self.lock_rename(destination);
+        let (source, target) = locked.entries();
+        if target.contains_key(new_name) {
+            return Err(FsError::Busy);
+        }
+        let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
+        target.check_room(new_name)?;
+        Self::adjust_entry_nlink(&linked, 1);
+        target.insert(new_name.to_string(), linked)?;
+        drop(locked);
+        destination.touch_dir_mtime();
         Ok(())
     }
 
@@ -4145,12 +4270,7 @@ impl DirOps for MemDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        let g = self.entries.lock();
-        g.iter()
-            .skip(cursor)
-            .take(max)
-            .map(|(name, entry)| (String::from(name.as_str()), entry_file_type(entry)))
-            .collect()
+        self.list(cursor, max).unwrap_or_default()
     }
 
     fn enumerate_async<'a>(
@@ -4158,12 +4278,18 @@ impl DirOps for MemDir {
         cursor: usize,
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
-        Box::pin(async move { Ok(self.enumerate(cursor, max)) })
+        Box::pin(async move { self.list(cursor, max) })
     }
 
     /// `offset_readdir` over this directory's [`DirMap`] offsets.
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
-        Box::pin(async move { Ok(self.entries.lock().readdir(pos, max)) })
+        Box::pin(async move {
+            list_locked(
+                &self.entries,
+                |entries| entries.len().min(max),
+                |entries, out| entries.readdir(pos, max, out),
+            )
+        })
     }
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -4178,10 +4304,13 @@ impl DirOps for MemDir {
                 | Some(Entry::Special(_))
                 | Some(Entry::Node(_))
                 | Some(Entry::Fifo(_)) => {
-                    if let Some(entry) = g.remove(name) {
-                        Self::adjust_entry_nlink(&entry, -1);
+                    let gone = g.remove(name);
+                    if let Some(entry) = &gone {
+                        Self::adjust_entry_nlink(entry, -1);
                     }
                     drop(g);
+                    // Without the lock: it can be the last of a large file.
+                    drop(gone);
                     self.touch_dir_mtime();
                     Ok(())
                 }
@@ -4486,10 +4615,12 @@ impl DirOps for MemDir {
                 Some(Entry::Symlink(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Fifo(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Dir(d)) => {
+                    // The parent, then the child ([`MemDir::lock_rename`]).
                     d.entries.lock_nested(1).kill()?;
-                    g.remove(name);
+                    let gone = g.remove(name);
                     self.adjust_subdirs(-1);
                     drop(g);
+                    drop(gone);
                     self.touch_dir_mtime();
                     Ok(())
                 }
@@ -4601,47 +4732,12 @@ impl DirOps for MemDir {
             if !Arc::ptr_eq(&self.superblock, &destination.superblock) {
                 return Err(FsError::InvalidPath);
             }
-            let _path_mutation = crate::begin_path_mutation(destination, &[new_name]);
-            let self_first = core::ptr::eq(self, destination)
-                || (self as *const Self as usize) < (destination as *const Self as usize);
-            let mut first = if self_first {
-                self.entries.lock()
-            } else {
-                destination.entries.lock()
-            };
             if core::ptr::eq(self, destination) {
-                if first.contains_key(new_name) {
-                    return Err(FsError::Busy);
-                }
-                let linked = Self::clone_linkable(first.get(old_name).ok_or(FsError::NotFound)?)?;
-                first.check_room(new_name)?;
-                Self::adjust_entry_nlink(&linked, 1);
-                first.insert(new_name.to_string(), linked)?;
-                drop(first);
-                self.touch_dir_mtime();
-                return Ok(());
+                return self.link(old_name, new_name).await;
             }
-            let mut second = if self_first {
-                destination.entries.lock()
-            } else {
-                self.entries.lock()
-            };
-            let (source, target) = if self_first {
-                (&mut first, &mut second)
-            } else {
-                (&mut second, &mut first)
-            };
-            if target.contains_key(new_name) {
-                return Err(FsError::Busy);
-            }
-            let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
-            target.check_room(new_name)?;
-            Self::adjust_entry_nlink(&linked, 1);
-            target.insert(new_name.to_string(), linked)?;
-            drop(first);
-            drop(second);
-            destination.touch_dir_mtime();
-            Ok(())
+            let _tree = self.superblock.rename_lock.lock().await;
+            let _path_mutation = crate::begin_path_mutation(destination, &[new_name]);
+            self.link_entry(old_name, destination, new_name)
         })
     }
 

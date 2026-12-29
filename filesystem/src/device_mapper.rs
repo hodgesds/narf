@@ -72,6 +72,16 @@ pub const BOOT_ACTIVATION_COOKIE: u32 =
 // holding an IRQ-masking lock across allocation, callbacks, or backing I/O.
 static CONTROL: Mutex<()> = Mutex::new(());
 static DEVICES: IrqSafeSpinLock<TcbVec<Arc<Mapping>>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// Every mapped device.
+fn mappings() -> Vec<Arc<Mapping>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |maps| maps.len(),
+        |maps, listed| listed.extend(maps.iter().cloned()),
+    )
+}
+
 /// `dm-<minor>` for every minor ever used.
 static NAMES: IrqSafeSpinLock<TcbMap<u32, &'static str>> = IrqSafeSpinLock::new(TcbMap::new());
 /// Registry name of the mapping [`activate_boot_root`] published, while listed.
@@ -236,7 +246,7 @@ fn publish(
     live: Arc<LiveDevice>,
     register: impl FnOnce(&'static str, Arc<dyn BlockDeviceSync>) -> Result<(), FsError>,
 ) -> Result<Arc<Mapping>, FsError> {
-    let maps = DEVICES.lock().clone();
+    let maps = mappings();
     if maps.iter().any(|m| {
         let md = m.metadata.lock();
         md.name == name || (!uuid.is_empty() && md.uuid == uuid)
@@ -284,7 +294,7 @@ fn publish(
         suspending: Mutex::new(()),
         activation_cookie: AtomicU32::new(0),
     });
-    DEVICES.lock().push(map.clone());
+    narf_lib::sync::lock_with_spare(|| DEVICES.lock(), 1).push(map.clone());
     Ok(map)
 }
 
@@ -499,12 +509,13 @@ impl DirOps for MapperDir {
     }
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
         let mut out = vec![("control".to_string(), FileType::Special)];
+        let devices = narf_lib::sync::lock_with_room(|| DEVICES.lock(), &mut out, |d| d.len());
         out.extend(
-            DEVICES
-                .lock()
+            devices
                 .iter()
                 .map(|m| (m.metadata.lock().name.clone(), FileType::Symlink)),
         );
+        drop(devices);
         for entry in crate::devfs::dynamic_enumerate(&MAPPER_LINKS) {
             out.retain(|(name, _)| name != &entry.0);
             out.push(entry);

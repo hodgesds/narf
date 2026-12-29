@@ -33,7 +33,8 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbVec};
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
@@ -195,16 +196,16 @@ impl UeventEnv {
 struct Lane {
     /// Whether a reader listens: each one holds this.
     listener: Weak<()>,
-    entries: TcbDeque<UeventEnv>,
+    entries: TcbDeque<TcbArc<UeventEnv>>,
     /// As [`Ring::floor`].
     floor: u64,
 }
 
 struct Ring {
-    entries: TcbDeque<UeventEnv>,
+    entries: TcbDeque<TcbArc<UeventEnv>>,
     lanes: TcbMap<u64, Lane>,
     /// The readers that hear more than one namespace.
-    hearers: TcbVec<Weak<Hearing>>,
+    hearers: TcbChunks<Weak<Hearing>>,
     next_seqnum: u64,
     /// Lowest seqnum still deliverable: one past the newest event the ring
     /// has ever evicted. A reader whose cursor sits below this missed
@@ -218,19 +219,26 @@ impl Ring {
         Self {
             entries: TcbDeque::new(),
             lanes: TcbMap::new(),
-            hearers: TcbVec::new(),
+            hearers: TcbChunks::new(),
             next_seqnum: 1,
             floor: 1,
         }
     }
 
-    /// Number the event `env` and keep it for the readers that come for it. The
-    /// others are returned with it: they get it once the ring's lock is dropped.
-    fn push(&mut self, mut env: UeventEnv) -> Option<(Arc<UeventEnv>, Vec<Arc<Hearing>>)> {
-        env.seqnum = self.next_seqnum;
+    /// Number the event `env`, which nobody else has yet, and keep it for the
+    /// readers that come for it. The others are returned with it: they get it once
+    /// the ring's lock is dropped.
+    fn push(
+        &mut self,
+        mut env: TcbArc<UeventEnv>,
+    ) -> Option<(TcbArc<UeventEnv>, TcbChunks<Arc<Hearing>>)> {
+        if let Some(env) = TcbArc::get_mut(&mut env) {
+            env.seqnum = self.next_seqnum;
+        }
         self.next_seqnum += 1;
-        let hearers: Vec<Arc<Hearing>> = self.hearers.iter().filter_map(Weak::upgrade).collect();
-        let heard = (!hearers.is_empty()).then(|| (shared_arc(env.clone()), hearers));
+        let hearers: TcbChunks<Arc<Hearing>> =
+            self.hearers.iter().filter_map(Weak::upgrade).collect();
+        let heard = (!hearers.is_empty()).then(|| (env.clone(), hearers));
         let (entries, floor) = match env.net_ns.filter(|of| *of != 0) {
             None => (&mut self.entries, &mut self.floor),
             Some(net_ns) => match self.lanes.get_mut(&net_ns) {
@@ -276,12 +284,17 @@ impl Ring {
 
     /// Read up to `max` entries whose seqnum >= `from_seqnum` and that `scope`
     /// has. Returns them as a Vec and the next seqnum to read from.
-    fn read_from(&self, from_seqnum: u64, max: usize, scope: UeventScope) -> (Vec<UeventEnv>, u64) {
-        let wanted = |ev: &&UeventEnv| ev.seqnum >= from_seqnum && scope.has(ev);
+    fn read_from(
+        &self,
+        from_seqnum: u64,
+        max: usize,
+        scope: UeventScope,
+    ) -> (Vec<TcbArc<UeventEnv>>, u64) {
+        let wanted = |ev: &&TcbArc<UeventEnv>| ev.seqnum >= from_seqnum && scope.has(ev);
         let mut common = self.entries.iter().filter(wanted).peekable();
         let own = self.lane(scope).into_iter().flat_map(|lane| &lane.entries);
         let mut own = own.filter(wanted).peekable();
-        let mut out: Vec<UeventEnv> = Vec::new();
+        let mut out: Vec<TcbArc<UeventEnv>> = Vec::new();
         while out.len() < max {
             let own_first = match (common.peek(), own.peek()) {
                 (Some(common), Some(own)) => own.seqnum < common.seqnum,
@@ -320,7 +333,7 @@ pub trait UeventEar: core::fmt::Debug + Send + Sync {
 }
 
 /// An event, and the id of the namespace that it was heard from.
-type Heard = (Arc<UeventEnv>, Option<i32>);
+type Heard = (TcbArc<UeventEnv>, Option<i32>);
 
 /// The receive queue of such a socket.
 #[derive(Debug, Default)]
@@ -347,7 +360,7 @@ struct Hearing {
 
 impl Hearing {
     /// `netlink_broadcast_deliver`.
-    fn deliver(&self, event: &Arc<UeventEnv>) {
+    fn deliver(&self, event: &TcbArc<UeventEnv>) {
         for nsid in self.ear.heard_from(event.net_ns) {
             let mut queue = self.queue.lock();
             if queue.congested || queue.entries.len() >= UEVENT_RING_N {
@@ -356,20 +369,10 @@ impl Hearing {
                 continue;
             }
             // Two events may come here in another order than they were numbered.
-            // TcbDeque has no indexed insert; heard events are nearly
-            // ordered, so rebuild only when this one is out of order.
-            if queue
-                .entries
-                .back()
-                .is_none_or(|(held, _)| held.seqnum <= event.seqnum)
-            {
-                queue.entries.push_back((event.clone(), nsid));
-            } else {
-                let mut all: Vec<Heard> = core::mem::take(&mut queue.entries).into_iter().collect();
-                let at = all.partition_point(|(held, _)| held.seqnum <= event.seqnum);
-                all.insert(at, (event.clone(), nsid));
-                queue.entries = all.into_iter().collect();
-            }
+            let later = queue.entries.iter().rev();
+            let later = later.take_while(|(held, _)| held.seqnum > event.seqnum);
+            let at = queue.entries.len() - later.count();
+            queue.entries.insert(at, (event.clone(), nsid));
         }
     }
 
@@ -435,6 +438,7 @@ pub(crate) fn emit_in(
             })
             .collect(),
     };
+    let env = TcbArc::new(env);
     let heard = UEVENT_RING.lock().push(env);
     if let Some((event, hearers)) = heard {
         for hearing in hearers {
@@ -667,7 +671,7 @@ impl UeventReader {
                 queue.entries = core::mem::take(&mut before.queue.lock().entries);
             }
             let (own, _) = ring.read_from(self.next_seqnum, usize::MAX, self.scope);
-            let own = own.into_iter().map(|event| (shared_arc(event), None));
+            let own = own.into_iter().map(|event| (event, None));
             for item in own {
                 queue.entries.push_back(item);
             }
@@ -709,7 +713,7 @@ impl UeventReader {
         let mut events = Vec::new();
         if let Some(hearing) = &self.hearing {
             let taken = hearing.take(max).into_iter();
-            events.extend(taken.map(|(event, nsid)| (Arc::unwrap_or_clone(event), nsid)));
+            events.extend(taken.map(|(event, nsid)| (UeventEnv::clone(&event), nsid)));
         }
         if !self.hears && events.len() < max {
             let left = max - events.len();
@@ -717,7 +721,7 @@ impl UeventReader {
                 .lock()
                 .read_from(self.next_seqnum, left, self.scope);
             self.next_seqnum = next;
-            events.extend(own.into_iter().map(|event| (event, None)));
+            events.extend(own.iter().map(|event| (UeventEnv::clone(event), None)));
         }
         events
     }
@@ -772,19 +776,22 @@ impl UeventReader {
     /// [`Self::peek`], with the id of the namespace that each event was heard
     /// from.
     pub fn peek_heard(&self, max: usize) -> Vec<(UeventEnv, Option<i32>)> {
-        let mut events = Vec::new();
+        let mut events: Vec<Heard> = Vec::new();
         if let Some(hearing) = &self.hearing {
             let queue = hearing.queue.lock();
-            let held = queue.entries.iter().take(max);
-            events.extend(held.map(|(event, nsid)| (UeventEnv::clone(event), *nsid)));
+            events.extend(queue.entries.iter().take(max).cloned());
         }
         if !self.hears && events.len() < max {
             let ring = UEVENT_RING.lock();
             let from = self.next_seqnum.max(ring.floor_of(self.scope));
             let (own, _) = ring.read_from(from, max - events.len(), self.scope);
+            drop(ring);
             events.extend(own.into_iter().map(|event| (event, None)));
         }
+        let events = events.iter();
         events
+            .map(|(event, nsid)| (UeventEnv::clone(event), *nsid))
+            .collect()
     }
 
     /// True if there are events waiting, or an overrun is waiting to be

@@ -140,9 +140,11 @@ impl Cpu {
 }
 impl IoctlContext for Cpu {
     fn read(&self, address: u64, data: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.wire.read(address, data)
     }
     fn write(&self, address: u64, data: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 64 && self.fail_report.load(core::sync::atomic::Ordering::Relaxed) {
             return Err(FsError::BadAddress);
         }

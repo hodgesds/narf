@@ -3,13 +3,13 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Cancellation-safe FIFO admission for native GPU ring submissions.
-use alloc::collections::VecDeque;
 use core::{
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_map::TcbQueue;
 
 #[derive(Debug)]
 struct Entry {
@@ -19,7 +19,7 @@ struct Entry {
 #[derive(Debug)]
 struct State {
     next: u64,
-    waiters: VecDeque<Entry>,
+    waiters: TcbQueue<Entry>,
 }
 #[derive(Debug)]
 pub(crate) struct Queue {
@@ -30,7 +30,7 @@ impl Queue {
         Self {
             state: SharedRegistryLock::new(State {
                 next: 0,
-                waiters: VecDeque::new(),
+                waiters: TcbQueue::new(),
             }),
         }
     }

@@ -1569,10 +1569,12 @@ struct CaptureCtx {
 }
 impl IoctlContext for CaptureCtx {
     fn read(&self, _address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         destination.fill(0);
         Ok(())
     }
     fn write(&self, _address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         *self.buf.lock() = source.to_vec();
         Ok(())
     }
@@ -1691,6 +1693,7 @@ const USER_BASE: u64 = 0x4000;
 
 impl IoctlContext for UserMem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
         let m = self.0.lock();
         let src = m
@@ -1700,6 +1703,7 @@ impl IoctlContext for UserMem {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(USER_BASE).ok_or(FsError::BadAddress)? as usize;
         let mut m = self.0.lock();
         let dst = m
@@ -1813,9 +1817,11 @@ struct WriterMem(UserMem);
 
 impl IoctlContext for WriterMem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.read(address, destination)
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.write(address, source)
     }
     fn nonblocking(&self) -> bool {

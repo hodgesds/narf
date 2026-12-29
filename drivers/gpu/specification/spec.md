@@ -316,6 +316,13 @@ fixed-mode KMS card when no native display driver registered one.
   - A console adopted onto another scanout (an AMD external DP stream)
     no longer matches the boot framebuffer, so the card's copies are
     dropped.
+- Framebuffers, blobs, GEM handles and syncobjs lie in an
+  `objects::ObjectTable`, which has the role of Linux's `idr`: found by number
+  in logarithmic time, with no fixed limit. One that there is no memory for is
+  ENOMEM. A close removes what it leaves behind in steps, with the card free
+  between them.
+- GETRESOURCES lists the framebuffers of the open that asks
+  (`file_priv->fbs`), and the card's CRTCs, encoders and connectors.
 - A dumb buffer exported through PRIME re-imports on the same present card
   through either primary-node open. This resolves the live buffer of the
   card's dumb table and its exact retained backing before attempting a
@@ -2154,8 +2161,8 @@ i915_gem_mmap_offset_ioctl, never checks pad or offset and walks its extensions
 against an empty table before the flags (EFAULT, else EINVAL). Handles are local
 to an open. Each object owns zeroed scattered frames; a mapping atomically
 acquires frames and an Arc retaining their owner. Close removes only the handle.
-Limits are 4096 handles / 256 MiB per open and at most min(512 MiB, half RAM)
-of live objects globally, including retained objects after handle close.
+An open has no limit of its own. At most min(512 MiB, half RAM) of live objects
+is there globally, including retained objects after handle close.
 Creation-copy failure publishes no handle and releases its pages/accounting.
 GEM_CREATE_EXT follows i915_gem_create_ext_ioctl: flags other than
 NEEDS_CPU_ACCESS are EINVAL before the chain; NEEDS_CPU_ACCESS is EINVAL after
@@ -4243,12 +4250,11 @@ channel across the entire ABI array. Native13/legacy gamma use source policy.
 Unqualified joint primary/color changes fail during admission, including
 TEST_ONLY. A new Generation variant cannot inherit this pipeline implicitly.
 
-Native12 CREATEPROPBLOB accepts at most 2,097,160 bytes on a qualified Card;
-other ioctl copies keep the 1 MiB cap. Intel display Cards cap all stored blob
-payloads, including destroyed retained references, at 16 MiB and concurrent
-input/output copy staging at a separate 16 MiB. Reservations precede allocation,
-release on faults/errors, and no Card spinlock spans the user copy. The real
-32-commit FIFO retains blob identity and compact canonical images through
+CREATEPROPBLOB takes a blob of any length up to `INT_MAX` with the header on
+every Card, charged to the caller's memory cgroup, and is ENOMEM where there is
+no memory (`drm_property_create_blob`); other ioctl copies keep the 1 MiB cap.
+The charge and the allocation precede the copy, and no Card spinlock spans a
+copy in either direction. The real 32-commit FIFO retains blob identity and compact canonical images through
 final completion. Success, events and Card state follow final hardware proof.
 
 Display12 PAL_PREC_DATA fine/coarse readout is explicitly unreliable in the
@@ -4655,7 +4661,9 @@ registers its whole CPU-frame set and retains the same BO/reservation. Local
 rows use CPU BAR addresses independently of GPU local addresses; WB/WC policy
 is unchanged. Primary/render/PRIME `mmap_published` clears the pending token
 only after leaves and owner exist; forwarding is idempotent and failed maps
-drop pending tokens. Physical-row aliases retain backing through unpublished
+drop pending tokens. The table of backings names an object by its address and
+holds no reference, and a retired backing leaves it while whoever retired it
+holds the backing, so nothing is freed with that lock held. Physical-row aliases retain backing through unpublished
 fork metadata, including lazy/PROT_NONE metadata after all tokens/handles/PRIME
 fds close. Retirement requires no token or metadata alias, and retired backing
 cannot be reused. Permanent filesystem provider dispatch preserves AMD aliases.
@@ -15478,8 +15486,8 @@ paths; only the tables differ.
   `amdgpu_vm::relocate`) ends with `Canceled` once a reset needs the gate.
 - `amdgpu_bo_list`: `dispatch(cmd, arg, &BoListTable, &GemState)` is
   `DRM_IOCTL_AMDGPU_BO_LIST` (CREATE / UPDATE / DESTROY, entries read as
-  `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki EINVAL, unknown
-  BO ENOENT, UPDATE of an unknown list ENOENT, DESTROY of one succeeds);
+  `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki or not of 8 bytes
+  EINVAL, unknown BO ENOENT, the lowest free handle from 1, UPDATE of an unknown list ENOENT, DESTROY of one succeeds);
   `read_entries` is shared with the BO_HANDLES chunk.
 - DRM syncobjs (`drm::syncobj`, `drm::syncobj_ioctl`): a handle names a
   shared `SyncObjCore` whose payload is a fence or a `FenceChain`

@@ -103,6 +103,10 @@ pub(crate) fn sys_socket_sendmmsg(ctx: &mut dyn TrapContext) {
         handler_sys_socket_send::socket_send_would_block(ctx, fd, flags, sock.as_ref(), resumed);
         return;
     }
+    if first_error == narf_lib::errno::ERESTARTSYS {
+        handler_sys_read::restart_read(ctx);
+        return;
+    }
     if first_error != 0 {
         ctx.set_return(SyscallReturn::ok((-first_error) as u64));
         return;

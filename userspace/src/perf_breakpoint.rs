@@ -429,7 +429,7 @@ pub(super) struct Breakpoint {
     /// The tasks that have a register reserved for it: the one that the event was
     /// opened for, also once that has exited, and the children that inherited it.
     /// `None` for an event of the CPU `cpu`. Lock order: after [`SLOTS`].
-    tasks: Option<IrqSafeSpinLock<Vec<u64>>>,
+    tasks: Option<IrqSafeSpinLock<TcbChunks<u64>>>,
     cpu: i32,
     /// The kind of the registers ([`kind_of`]). Changes with [`SLOTS`] locked.
     kind: AtomicUsize,
@@ -482,8 +482,8 @@ impl Breakpoint {
             cpus: AtomicCpuMask::new(),
         })
         .map_err(|_| ENOMEM)?;
-        let mut tasks = Vec::new();
-        tasks.try_reserve_exact(1).map_err(|_| ENOMEM)?;
+        let mut tasks = TcbChunks::new();
+        tasks.try_reserve(1).map_err(|()| ENOMEM)?;
         tasks.extend(task);
         let kind = kind_of(attr.bp_type);
         {
@@ -583,7 +583,7 @@ impl Breakpoint {
         let tasks = tasks.lock();
         for (done, &task) in tasks.iter().enumerate() {
             if let Err(errno) = slots[kind].reserve(Some(task), self.cpu, room, &ptrace) {
-                for &task in &tasks[..done] {
+                for &task in tasks.iter().take(done) {
                     slots[kind].release(Some(task), self.cpu);
                 }
                 return Err(errno);

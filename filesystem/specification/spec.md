@@ -1191,7 +1191,11 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the superblock's `rename_lock`. Moving a directory below itself is
   `InvalidPath` (EINVAL), replacing one that holds the source `Busy`
   (ENOTEMPTY). A `MemDir` that was removed or replaced takes no more names
-  (`NotFound`, Linux `S_DEAD`).
+  (`NotFound`, Linux `S_DEAD`). Whoever holds the names of two directories took
+  them from above to below: `rmdir` and a rename that replaces a directory lock
+  the parent and then the child, and a rename between two directories, only
+  with `rename_lock` held, the one above the other first, else by address, and
+  the replaced one last (`MemDir::lock_rename`).
 - Path resolution first attempts an RCU dentry walk. Hash buckets are immutable
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
@@ -3029,6 +3033,15 @@ shared (a member of a peer group), slave (it receives from a master group),
 both, private, or unbindable; a clone of it is what `clone_mnt` gives a copy.
 `change_propagation_at(path, type, recursive)` is `do_change_type`, `false`
 where nothing is mounted. `share_group(from, to)` is `do_set_group`.
+
+What attaches, moves, detaches or copies mounts, or changes their propagation,
+holds one lock for all mount tables (`propagation::topology`, Linux
+`namespace_sem`) and then that of a table, and mountinfo that of its table. Both
+sleep, so their callers may not hold a spinlock: a namespace can have
+`fs.mount-max` mounts, 100000 by default, and the work lists are as long.
+Everything else (path resolution, a walk's mount crossings, `flags_at`, `list`)
+reads the routing snapshot, which each of those changes publishes once, and
+waits for nobody.
 
 - Attaching a tree on a shared mount makes each of its mounts shared and puts
   a copy at the same place in every mount that receives from that one: a peer
