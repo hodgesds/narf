@@ -298,6 +298,8 @@ fn listener_entry(listener: &BtListener) -> (ServiceSpace, Listener) {
         kind: ServerKind::Generic,
         sec_level: listener.sec_level,
         backlog: listener.backlog,
+        central: listener.central,
+        exact: listener.exact,
     };
     (space, entry)
 }
@@ -1438,6 +1440,7 @@ impl PumpCore {
         match self.gate(conn_idx, listener.sec_level, &mut asked, true) {
             Gate::Open => {
                 self.note_dlc_level(conn_idx, local_cid, frame.dlci, listener.sec_level);
+                self.role_for_dlc(conn_idx, frame.dlci);
                 true
             }
             Gate::Hold => {
@@ -1461,6 +1464,7 @@ impl PumpCore {
     fn answer_held_dlc(&mut self, conn_idx: usize, dlc: &HeldDlc, accept: bool) {
         if accept {
             self.note_dlc_level(conn_idx, dlc.local_cid, dlc.sabm.dlci, dlc.sec_level);
+            self.role_for_dlc(conn_idx, dlc.sabm.dlci);
         }
         let conn = &mut self.connections[conn_idx];
         let handle = conn.handle;

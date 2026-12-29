@@ -31,6 +31,9 @@ pub(super) struct CrossTransport {
     /// This side is the central of the link: it has made it, or the two have
     /// switched roles since.
     pub central: bool,
+    /// This side has asked for a role switch that has not ended (Linux
+    /// `HCI_CONN_RSWITCH_PEND`).
+    pub switching: bool,
     /// The link has a new key (Linux `HCI_CONN_NEW_LINK_KEY`).
     pub new_link_key: bool,
     /// The peer's host does LE (Linux `LMP_HOST_LE`).

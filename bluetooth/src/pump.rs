@@ -214,6 +214,9 @@ use crate::transport::{HciTransport, TransportError};
 mod link_security;
 use link_security::{Gate, HeldDlc, LinkCipher};
 
+#[path = "pump_role.rs"]
+mod role;
+pub(crate) use role::{forget_link_mode, link_mode, set_link_mode};
 #[path = "pump_background.rs"]
 mod background;
 use background::{legacy_kind, Background, Found, Heard};
@@ -4290,7 +4293,7 @@ impl PumpCore {
             classic::ACL_PACKET_TYPES_DEFAULT,
             page.page_scan_repetition_mode,
             page.clock_offset,
-            1, // allow role switch
+            u8::from(self.lets_peer_switch()),
         );
         self.send_command_obj(&cmd)
             .map_err(|_| ClassicError::Transport)?;
@@ -5867,8 +5870,8 @@ impl PumpCore {
             }
             code if code == EventCode::RoleChange as u8 => {
                 // §7.7.18: Status(1) BD_ADDR(6) New_Role(1).
-                if let [0, bd_addr @ .., role] = &event.params[..] {
-                    self.on_role(|c| !c.le && c.peer_addr[1..] == *bd_addr, *role);
+                if let [status, bd_addr @ .., role] = &event.params[..] {
+                    self.on_role_change(*status, bd_addr, *role);
                 }
             }
             code if code == EventCode::RemoteNameRequestComplete as u8 => {
@@ -5933,6 +5936,9 @@ impl PumpCore {
                 if let Some(cs) = CommandStatus::parse(event) {
                     if cs.status != 0 {
                         self.on_advertising_command_done(cs.opcode, cs.status);
+                        if cs.opcode == op::HCI_SWITCH_ROLE && cs.status != 0 {
+                            self.on_role_switch_refused();
+                        }
                     }
                     self.on_central_command_done(cs.opcode, cs.status);
                     self.on_classic_command_done(cs.opcode, cs.status);
@@ -7381,6 +7387,8 @@ fn default_listener(psm: u16, le: bool) -> BtListener {
         rfcomm: false,
         sec_level: BT_SECURITY_LOW,
         backlog: u32::MAX,
+        central: false,
+        exact: false,
     }
 }
 
@@ -9112,6 +9120,7 @@ pub fn pump_once(index: usize) -> PumpStep {
 #[doc(hidden)]
 pub fn __test_reset() {
     PUMPS.lock().clear();
+    forget_link_mode(None);
     crate::bnep::__test_reset();
     // Park flags outlive a test's controller: a test that powers
     // off through mgmt and resets would otherwise leave the next
@@ -9313,6 +9322,8 @@ mod tests {
                 rfcomm: true,
                 sec_level,
                 backlog,
+                central: false,
+                exact: false,
             },
         )
     }
@@ -17678,6 +17689,7 @@ mod tests {
     /// bring-up values ("narf-pump" / 0x040C02), so the refresh is
     /// a no-op and no change event fires.
     fn enqueue_mgmt_power_on_ccs(fake: &ScriptedTransport) {
+        crate::mgmt::facts::__test_set(0, crate::mgmt::facts::Facts::default());
         fake.enqueue_event(cc(op::HCI_RESET, &[0]));
         fake.enqueue_event(cc(op::HCI_SET_EVENT_MASK, &[0]));
         let mut name_ret = alloc::vec![0u8; 249];
@@ -21539,6 +21551,8 @@ mod tests {
                     rfcomm: false,
                     sec_level: BT_SECURITY_MEDIUM,
                     backlog: 0,
+                    central: false,
+                    exact: false,
                 };
                 let _ = register_listener(0, listener);
                 peer_opens(&fake, 1, 0x1001, 0x0051);
@@ -21627,6 +21641,8 @@ mod tests {
                 rfcomm: false,
                 sec_level: BT_SECURITY_MEDIUM,
                 backlog: 0,
+                central: false,
+                exact: false,
             };
             let _ = register_listener(0, listener);
             peer_opens(&fake, 1, 0x1001, 0x0051);
@@ -21659,6 +21675,120 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_peer_before_simple_pairing);
 
+    /// A listening socket, or HCISETLINKMODE, has this side ask to be the
+    /// central of the links that come in, where the controller switches
+    /// roles. Next to the Security Manager of an LE controller only a socket
+    /// that is bound to its address counts.
+    fn smoke_pump_listener_asks_to_be_central() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            // SET_CONNECTABLE, only recorded while it is not powered.
+            let _ = crate::mgmt::handle(&mgmt_frame(0x0007, 0, &[1]));
+            let set_facts = |switch: u8| {
+                let lmp = [switch, 0, 0, 0, 0x40, 0, 0, 0];
+                crate::mgmt::facts::__test_set(0, crate::mgmt::facts::Facts { lmp });
+            };
+            // The role in the answer to a Connection Request for an ACL link.
+            let role = || {
+                let mut params = SEC_PEER.to_vec();
+                params.extend_from_slice(&[0, 0, 0, 1]);
+                fake.enqueue_event(Event {
+                    code: EventCode::ConnectionRequest as u8,
+                    params,
+                });
+                let _ = pump_once(0);
+                let mut sent = fake.sent_command_params().into_iter();
+                let accepted = sent.rfind(|(o, _)| *o == op::HCI_ACCEPT_CONNECTION_REQUEST);
+                accepted.map(|(_, params)| params[6])
+            };
+            let listener = |exact| BtListener {
+                psm: 0x1003,
+                le: false,
+                rfcomm: false,
+                sec_level: BT_SECURITY_LOW,
+                backlog: 0,
+                central: true,
+                exact,
+            };
+            set_facts(0x20);
+            let _ = register_listener(0, listener(false));
+            if role() != Some(1) {
+                return Err("a socket bound to any address counted");
+            }
+            update_listener(0, listener(true));
+            if role() != Some(0) {
+                return Err("the listening socket did not get the central's role asked for");
+            }
+            set_facts(0);
+            if role() != Some(1) {
+                return Err("a role switch was asked of a controller that has none");
+            }
+            set_facts(0x20);
+            unregister_listener(0, listener(true));
+            // HCI_LM_ACCEPT and HCI_LM_MASTER.
+            set_link_mode(0, 0x8001);
+            if role() != Some(0) {
+                return Err("HCISETLINKMODE did not count");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_listener_asks_to_be_central);
+
+    /// When an RFCOMM channel is accepted for a socket with RFCOMM_LM_MASTER,
+    /// this side asks for the central's role: once, and not when it has it.
+    fn smoke_pump_rfcomm_asks_for_a_role_switch() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            classic_link(&fake)?;
+            let listener = BtListener {
+                psm: 5,
+                le: false,
+                rfcomm: true,
+                sec_level: BT_SECURITY_LOW,
+                backlog: 0,
+                central: true,
+                exact: false,
+            };
+            let _ = register_listener(0, listener);
+            // How often the switch has been asked for after another channel.
+            let asked = || {
+                let _ = with_core(0, |core| core.role_for_dlc(0, 5 << 1));
+                let _ = pump_once(0);
+                let sent = fake.sent_command_params().into_iter();
+                let mut peer = SEC_PEER.to_vec();
+                peer.push(0x00);
+                sent.filter(|c| *c == (op::HCI_SWITCH_ROLE, peer.clone()))
+                    .count()
+            };
+            let ends = |status: u8| {
+                let mut params = alloc::vec![status];
+                params.extend_from_slice(&SEC_PEER);
+                params.push(0x00);
+                fake.enqueue_event(Event {
+                    code: EventCode::RoleChange as u8,
+                    params,
+                });
+                let _ = pump_once(0);
+            };
+            if asked() != 1 || asked() != 1 {
+                return Err("the role switch was not asked for once");
+            }
+            // Role Switch Failed: the next channel tries again.
+            ends(0x35);
+            if asked() != 2 {
+                return Err("a switch that failed was the last one");
+            }
+            ends(0x00);
+            if asked() != 2 {
+                return Err("the central asked to be the central");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_rfcomm_asks_for_a_role_switch);
+
     /// While this host does not bond, a pairing goes on only where a
     /// program here asked for it: not one that comes from the peer opening
     /// a service, with a PIN or with Simple Pairing.
@@ -21679,6 +21809,8 @@ mod tests {
                     rfcomm: false,
                     sec_level: BT_SECURITY_MEDIUM,
                     backlog: 0,
+                    central: false,
+                    exact: false,
                 };
                 let _ = register_listener(0, listener);
                 if own {
@@ -22345,6 +22477,8 @@ mod tests {
             rfcomm: false,
             sec_level,
             backlog: 0,
+            central: false,
+            exact: false,
         };
         let _ = register_listener(0, listener);
         let mut payload = Vec::new();
@@ -22541,6 +22675,8 @@ mod tests {
                 rfcomm: true,
                 sec_level: BT_SECURITY_LOW,
                 backlog: 0,
+                central: false,
+                exact: false,
             };
             let _ = with_core(0, |_| unregister_listener(0, listener));
             if listen_rfcomm(1, BT_SECURITY_LOW, 0) != BtRegisterStatus::Registered {

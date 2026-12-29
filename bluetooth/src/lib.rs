@@ -272,6 +272,7 @@ pub fn register_initcalls() {
             crate::hci_sock::dev_info,
             crate::hci_sock::dev_power,
         );
+        narf_filesystem::bluetooth::install_hci_link_mode_handler(crate::hci_sock::set_link_mode);
         narf_filesystem::bluetooth::install_hci_monitor_replay(crate::hci_sock::monitor_replay);
         // Stage: install the L2CAP/RFCOMM channel-socket handlers
         // (issue #814) so AF_BLUETOOTH listen/accept/send/recv reach

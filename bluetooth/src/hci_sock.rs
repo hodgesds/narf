@@ -15,6 +15,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use narf_filesystem::FsError;
+
 use crate::controller;
 use crate::hci::Command;
 
@@ -105,7 +107,7 @@ pub fn dev_count() -> usize {
 }
 
 /// Build the 92-byte `struct hci_dev_info` for controller `dev` (HCIGETDEVINFO).
-/// Fields NARF does not model (features, link policy/mode, stats) stay zero,
+/// Fields NARF does not model (features, link policy, stats) stay zero,
 /// as on a freshly-registered Linux adapter. `None` for an unknown or
 /// detached controller.
 pub fn dev_info(dev: u16) -> Option<Vec<u8>> {
@@ -119,11 +121,26 @@ pub fn dev_info(dev: u16) -> Option<Vec<u8>> {
     let flags: u32 = u32::from(crate::mgmt::is_powered(dev)); // bit0 = HCI_UP
     b[16..20].copy_from_slice(&flags.to_le_bytes());
     // type @20, features @21..29 left 0 (BR/EDR primary).
+    let mode = crate::pump::link_mode(usize::from(dev));
+    b[40..44].copy_from_slice(&mode.to_le_bytes());
     b[44..46].copy_from_slice(&info.acl_data_mtu.to_le_bytes());
     b[46..48].copy_from_slice(&info.acl_total_num.to_le_bytes());
     b[48..50].copy_from_slice(&u16::from(info.sco_data_mtu).to_le_bytes());
     b[50..52].copy_from_slice(&info.sco_total_num.to_le_bytes());
     Some(b)
+}
+
+/// HCISETLINKMODE (Linux `hci_dev_cmd`): whether this side is to be the
+/// central of BR/EDR links, for a controller that does BR/EDR.
+pub fn set_link_mode(dev: u16, mode: u32) -> Result<(), FsError> {
+    if controller::get_live(usize::from(dev)).is_none() {
+        return Err(FsError::NoDevice);
+    }
+    if !crate::mgmt::does_bredr(dev) {
+        return Err(FsError::OperationNotSupported);
+    }
+    crate::pump::set_link_mode(usize::from(dev), mode & 0xFFFF);
+    Ok(())
 }
 
 /// Build the HCI_CHANNEL_MONITOR bind-time replay: one HCI_MON_NEW_INDEX

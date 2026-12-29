@@ -189,8 +189,10 @@ pub const SOL_RFCOMM: u32 = 18;
 /// `L2CAP_LM` and `RFCOMM_LM`: the link modes older programs ask for
 /// security with. Both have the same name number and mode bits.
 pub const BT_LINK_MODE: u32 = 3;
+const BT_LM_CENTRAL: u32 = 0x0001;
 const BT_LM_AUTH: u32 = 0x0002;
 const BT_LM_ENCRYPT: u32 = 0x0004;
+const BT_LM_RELIABLE: u32 = 0x0008;
 const BT_LM_SECURE: u32 = 0x0020;
 const BT_LM_FIPS: u32 = 0x0040;
 /// SOL_BLUETOOTH option names (`include/net/bluetooth/bluetooth.h`).
@@ -242,17 +244,27 @@ pub struct BtListenState {
     pub le: bool,
     /// `listen(2)` backlog, clamped to `net.core.somaxconn`.
     pub backlog: u32,
+    /// Bound to the address of the controller, not to any.
+    pub exact: bool,
 }
 
 impl BtListenState {
-    /// What the pump is told of this listener.
-    fn listener(&self, rfcomm: bool, sec_level: u8) -> narf_filesystem::bluetooth::BtListener {
+    /// What the pump is told of this listener, whose socket has `sec_level`
+    /// and the bits `link_mode`.
+    fn listener(
+        &self,
+        rfcomm: bool,
+        sec_level: u8,
+        link_mode: u32,
+    ) -> narf_filesystem::bluetooth::BtListener {
         narf_filesystem::bluetooth::BtListener {
             psm: self.psm,
             le: self.le,
             rfcomm,
             sec_level,
             backlog: self.backlog,
+            central: link_mode & BT_LM_CENTRAL != 0,
+            exact: self.exact,
         }
     }
 }
@@ -2232,6 +2244,10 @@ enum SocketState {
         /// `BT_SECURITY_*` level a link must have for this socket's
         /// channels (L2CAP/RFCOMM; setsockopt BT_SECURITY).
         sec_level: u8,
+        /// The bits of `L2CAP_LM` and `RFCOMM_LM` that are no level: this side
+        /// is to be the central (Linux `FLAG_ROLE_SWITCH`, `role_switch`), and
+        /// for L2CAP that the link is to be reliable, which is only reported.
+        link_mode: u32,
     },
 }
 
@@ -3065,6 +3081,7 @@ impl SocketFile {
                 sco_pending: None,
                 rx: VecDeque::new(),
                 sec_level: narf_filesystem::bluetooth::BT_SECURITY_LOW,
+                link_mode: 0,
             }
         } else {
             SocketState::Fresh
@@ -5553,6 +5570,7 @@ impl FileOps for SocketFile {
         if self.domain == AF_BLUETOOTH {
             const HCIDEVUP: u32 = 0x4004_48c9;
             const HCIDEVDOWN: u32 = 0x4004_48ca;
+            const HCISETLINKMODE: u32 = 0x4004_48e2;
             const HCIGETDEVLIST: u32 = 0x8004_48d2;
             const HCIGETDEVINFO: u32 = 0x8004_48d3;
             match cmd {
@@ -5564,6 +5582,21 @@ impl FileOps for SocketFile {
                         return Ok(0);
                     }
                     return Err(FsError::NoDevice);
+                }
+                HCISETLINKMODE => {
+                    if !crate::handlers::capable(crate::handlers::CAP_NET_ADMIN) {
+                        return Err(FsError::OperationNotPermitted);
+                    }
+                    // struct hci_dev_req { u16 dev_id; u32 dev_opt; }.
+                    let mut req = [0u8; 8];
+                    // SAFETY: copy_from_user validates `arg` as a user address;
+                    // `req` has the size of the structure.
+                    unsafe { crate::handlers::copy_from_user(&mut req, arg as u64) }
+                        .map_err(|_| FsError::BadAddress)?;
+                    let dev = u16::from_le_bytes([req[0], req[1]]);
+                    let mode = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+                    narf_filesystem::bluetooth::hci_set_link_mode(dev, mode)?;
+                    return Ok(0);
                 }
                 HCIGETDEVLIST => {
                     // struct hci_dev_list_req { u16 dev_num; dev_req[] }; the
@@ -8547,6 +8580,7 @@ impl SocketFile {
         if level == SOL_BLUETOOTH && !self.bt_type_has_security() {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
+        let mut new_mode = None;
         let wanted = if level == SOL_BLUETOOTH {
             let &[wanted, _key_size, ..] = value else {
                 return SocketOpResult::Err(SockError::InvalidArg);
@@ -8568,6 +8602,8 @@ impl SocketFile {
             if mode & BT_LM_FIPS != 0 {
                 return SocketOpResult::Err(SockError::InvalidArg);
             }
+            let kept = if rfcomm { 0 } else { BT_LM_RELIABLE };
+            new_mode = Some(mode & (BT_LM_CENTRAL | kept));
             // The strongest bit counts; without one the level stays.
             if mode & BT_LM_SECURE != 0 {
                 Some(bt::BT_SECURITY_HIGH)
@@ -8579,12 +8615,10 @@ impl SocketFile {
                 None
             }
         };
-        let Some(wanted) = wanted else {
-            return SocketOpResult::Ok(0);
-        };
         let mut state = self.state.lock();
         let SocketState::BluetoothConn {
             sec_level,
+            link_mode,
             listen,
             channel,
             connect,
@@ -8593,13 +8627,14 @@ impl SocketFile {
         else {
             return SocketOpResult::Err(SockError::InvalidArg);
         };
-        *sec_level = wanted;
+        *link_mode = new_mode.unwrap_or(*link_mode);
+        *sec_level = wanted.unwrap_or(*sec_level);
         if let Some(l) = listen {
-            bt::bt_update_listener(l.dev, l.listener(rfcomm, wanted));
+            bt::bt_update_listener(l.dev, l.listener(rfcomm, *sec_level, *link_mode));
         }
-        if rfcomm {
+        let Some(wanted) = wanted.filter(|_| !rfcomm) else {
             return SocketOpResult::Ok(0);
-        }
+        };
         let ask = level == SOL_BLUETOOTH;
         let (connected, connecting) = (*channel, connect.is_some());
         // Securing a link talks to its controller, which may sleep.
@@ -8622,7 +8657,10 @@ impl SocketFile {
         }
         let state = self.state.lock();
         let SocketState::BluetoothConn {
-            sec_level, channel, ..
+            sec_level,
+            link_mode,
+            channel,
+            ..
         } = &*state
         else {
             return SocketOpResult::Err(SockError::InvalidArg);
@@ -8641,7 +8679,7 @@ impl SocketFile {
                 bt::BT_SECURITY_FIPS => BT_LM_AUTH | BT_LM_ENCRYPT | BT_LM_SECURE | BT_LM_FIPS,
                 _ => 0,
             };
-            (mode.to_ne_bytes(), 4)
+            ((mode | *link_mode).to_ne_bytes(), 4)
         };
         let n = buf.len().min(len);
         buf[..n].copy_from_slice(&value[..n]);
@@ -8663,6 +8701,7 @@ impl SocketFile {
             bound,
             listen,
             sec_level,
+            link_mode,
             ..
         } = &mut *state
         else {
@@ -8699,8 +8738,12 @@ impl SocketFile {
             psm,
             le,
             backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+            exact: bdaddr != [0; 6],
         };
-        match narf_filesystem::bluetooth::bt_register_psm(dev, l.listener(false, *sec_level)) {
+        match narf_filesystem::bluetooth::bt_register_psm(
+            dev,
+            l.listener(false, *sec_level, *link_mode),
+        ) {
             narf_filesystem::bluetooth::BtRegisterStatus::Registered => {
                 *listen = Some(l);
                 SocketOpResult::Ok(0)
@@ -8729,6 +8772,7 @@ impl SocketFile {
             bound,
             listen,
             sec_level,
+            link_mode,
             ..
         } = &mut *state
         else {
@@ -8765,16 +8809,19 @@ impl SocketFile {
             psm: channel as u16,
             le: false,
             backlog: narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize) as u32,
+            exact: bdaddr != [0; 6],
         };
-        let error =
-            match narf_filesystem::bluetooth::bt_register_psm(dev, l.listener(true, *sec_level)) {
-                narf_filesystem::bluetooth::BtRegisterStatus::Registered => {
-                    *listen = Some(l);
-                    return SocketOpResult::Ok(0);
-                }
-                narf_filesystem::bluetooth::BtRegisterStatus::InUse => SockError::AddrInUse,
-                narf_filesystem::bluetooth::BtRegisterStatus::NoPump => SockError::NoDevice,
-            };
+        let error = match narf_filesystem::bluetooth::bt_register_psm(
+            dev,
+            l.listener(true, *sec_level, *link_mode),
+        ) {
+            narf_filesystem::bluetooth::BtRegisterStatus::Registered => {
+                *listen = Some(l);
+                return SocketOpResult::Ok(0);
+            }
+            narf_filesystem::bluetooth::BtRegisterStatus::InUse => SockError::AddrInUse,
+            narf_filesystem::bluetooth::BtRegisterStatus::NoPump => SockError::NoDevice,
+        };
         self.forget_rfcomm_listener();
         SocketOpResult::Err(error)
     }
@@ -8794,10 +8841,13 @@ impl SocketFile {
     /// it. No pending channel → EAGAIN (the caller parks and the
     /// channel-event sink wakes it when one arrives).
     fn bt_accept(self: &Arc<Self>) -> SocketOpResult {
-        let (dev, psm, le, parent_level) = {
+        let (dev, psm, le, parent_level, parent_mode) = {
             let state = self.state.lock();
             let SocketState::BluetoothConn {
-                listen, sec_level, ..
+                listen,
+                sec_level,
+                link_mode,
+                ..
             } = &*state
             else {
                 return SocketOpResult::Err(SockError::InvalidArg);
@@ -8805,7 +8855,7 @@ impl SocketFile {
             let Some(l) = *listen else {
                 return SocketOpResult::Err(SockError::BadFdState);
             };
-            (l.dev, l.psm, l.le, *sec_level)
+            (l.dev, l.psm, l.le, *sec_level, *link_mode)
         };
         let accepted = if self.protocol == BTPROTO_RFCOMM {
             let Some((handle, local_cid, peer_cid, dlci, peer_addr)) =
@@ -8847,6 +8897,7 @@ impl SocketFile {
                 channel,
                 bound,
                 sec_level,
+                link_mode,
                 ..
             } = &mut *state
             {
@@ -8854,6 +8905,7 @@ impl SocketFile {
                 *bound = Some(self.bt_accepted_sockaddr_body(&accepted));
                 // `l2cap_sock_init` / `rfcomm_sock_init` with a parent.
                 *sec_level = parent_level;
+                *link_mode = parent_mode;
             }
         }
         child.bt_buffers_changed();
@@ -9341,7 +9393,7 @@ impl SocketFile {
             if rfcomm {
                 self.forget_rfcomm_listener();
             }
-            narf_filesystem::bluetooth::bt_unregister_psm(l.dev, l.listener(rfcomm, sec_level));
+            narf_filesystem::bluetooth::bt_unregister_psm(l.dev, l.listener(rfcomm, sec_level, 0));
         }
         if let Some((dev, peer)) = sco_pending {
             narf_filesystem::bluetooth::bt_sco_cancel_connect(dev, peer);

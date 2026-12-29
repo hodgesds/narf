@@ -57,6 +57,8 @@ pub(crate) mod advertise;
 pub(crate) use accept::{accepts, scan_change};
 #[path = "mgmt_ext_info.rs"]
 mod ext_info;
+#[path = "mgmt_facts.rs"]
+pub(crate) mod facts;
 #[path = "mgmt_oob.rs"]
 mod oob;
 pub(crate) use oob::{bredr_answer, bredr_present, local_oob, remote_oob, RemoteOob};
@@ -363,6 +365,11 @@ pub(crate) fn connectable(index: u16) -> bool {
     current_settings(index) & SETTING_CONNECTABLE != 0
 }
 
+/// Whether controller `index` does BR/EDR (mgmt SET_BREDR).
+pub(crate) fn does_bredr(index: u16) -> bool {
+    current_settings(index) & SETTING_BREDR != 0
+}
+
 /// Whether controller `index` does Secure Simple Pairing (mgmt SET_SSP).
 pub(crate) fn simple_pairing(index: u16) -> bool {
     current_settings(index) & SETTING_SSP != 0
@@ -559,6 +566,7 @@ pub fn __test_reset() {
     DISCOV_TIMEOUT.lock().clear();
     USE_DEBUG_KEYS.lock().clear();
     secure_conn::__test_reset();
+    facts::__test_reset();
     accept::__test_reset();
     ADVERTISING.lock().clear();
     APPEARANCE.lock().clear();
@@ -804,6 +812,7 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
         op::HCI_SET_EVENT_MASK,
         &controller::DEFAULT_EVENT_MASK,
     )?;
+    let _ = facts::learn(index);
     let Some(ctrl) = controller(index) else {
         return Err(STATUS_INVALID_INDEX);
     };
@@ -4768,6 +4777,8 @@ pub fn forget_settings(index: u16) {
     crate::autoconnect::forget(index as usize);
     accept::forget(index);
     secure_conn::forget(index);
+    facts::forget(index);
+    crate::pump::forget_link_mode(Some(index as usize));
     oob::forget(index);
 }
 
@@ -4899,6 +4910,7 @@ mod tests {
             ..info
         };
         let index = controller::register_ready_transport(transport, info) as u16;
+        facts::__test_set(index, facts::Facts::default());
         (lb, index)
     }
 

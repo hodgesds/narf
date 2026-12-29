@@ -156,6 +156,27 @@ pub fn hci_dev_info(dev: u16) -> Option<Vec<u8>> {
     f(dev)
 }
 
+/// HCISETLINKMODE: the `HCI_LM_*` bits for a controller, or why it does not
+/// take them.
+pub type HciLinkModeHandler = fn(dev: u16, mode: u32) -> Result<(), FsError>;
+static HCI_LINK_MODE: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the HCISETLINKMODE provider (narf_bluetooth::hci_sock).
+pub fn install_hci_link_mode_handler(set: HciLinkModeHandler) {
+    HCI_LINK_MODE.store(set as usize, Ordering::Release);
+}
+
+/// Set the link mode of controller `dev`. No device without a stack.
+pub fn hci_set_link_mode(dev: u16, mode: u32) -> Result<(), FsError> {
+    let h = HCI_LINK_MODE.load(Ordering::Acquire);
+    if h == 0 {
+        return Err(FsError::NoDevice);
+    }
+    // SAFETY: only ever stored as `HciLinkModeHandler as usize`.
+    let f: HciLinkModeHandler = unsafe { core::mem::transmute::<usize, HciLinkModeHandler>(h) };
+    f(dev, mode)
+}
+
 /// HCI_CHANNEL_MONITOR bind-time replay provider (per-controller NEW_INDEX).
 pub type HciMonitorReplayHandler = fn() -> Vec<Vec<u8>>;
 static HCI_MONITOR_REPLAY: AtomicUsize = AtomicUsize::new(0);
@@ -289,6 +310,11 @@ pub struct BtListener {
     pub sec_level: u8,
     /// `listen(2)` backlog: channels that may wait for `accept`.
     pub backlog: u32,
+    /// This side is to be the central of links that come in
+    /// (`L2CAP_LM_MASTER`, `RFCOMM_LM_MASTER`).
+    pub central: bool,
+    /// The socket is bound to the address of its controller, not to any.
+    pub exact: bool,
 }
 
 /// What a socket may want to know of its channel and the link under it.
@@ -1236,13 +1262,14 @@ pub fn bt_iso_available() -> bool {
 // ── Test support ──────────────────────────────────────────────────────────
 
 /// Every provider slot above. A slot added to this module belongs here too.
-static PROVIDER_SLOTS: [&AtomicUsize; 44] = [
+static PROVIDER_SLOTS: [&AtomicUsize; 45] = [
     &MGMT_HANDLER,
     &HCI_SEND,
     &HCI_DRAIN,
     &HCI_DEV_COUNT,
     &HCI_DEV_INFO,
     &HCI_DEV_POWER,
+    &HCI_LINK_MODE,
     &HCI_MONITOR_REPLAY,
     &MGMT_EVENT_SINK,
     &BT_REGISTER_PSM,

@@ -535,6 +535,15 @@ fn smoke_abi_socket_bluetooth_hci_ioctls() -> TestResult {
         if sys(Syscall::Ioctl, a2(fd, 0x4004_48c9, 0)) != Some(ENODEV) {
             return Err("HCIDEVUP on an absent controller must be ENODEV");
         }
+        // HCISETLINKMODE takes a struct hci_dev_req: dev 0, HCI_LM_MASTER.
+        let mut mode = [0u8, 0, 0, 0, 1, 0, 0, 0];
+        if sys(
+            Syscall::Ioctl,
+            a2(fd, 0x4004_48e2, mode.as_mut_ptr() as u64),
+        ) != Some(ENODEV)
+        {
+            return Err("HCISETLINKMODE on an absent controller must be ENODEV");
+        }
         close(fd);
         Ok(())
     })

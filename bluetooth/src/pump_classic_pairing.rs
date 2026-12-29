@@ -53,6 +53,8 @@ const LINK_TYPE_ACL: u8 = 0x01;
 /// Role byte for Accept_Connection_Request: stay peripheral (Linux
 /// answers 0x01 unless the host asked to be central).
 const ROLE_REMAIN_PERIPHERAL: u8 = 0x01;
+/// The other one: ask for a role switch.
+const ROLE_BECOME_CENTRAL: u8 = 0x00;
 
 /// Why [`classic_pair`] could not start a pairing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -216,15 +218,17 @@ impl PumpCore {
     /// controller that is not connectable are refused with
     /// Unacceptable BD_ADDR; so are synchronous links, which no
     /// listener here accepts. A full link table refuses
-    /// with Limited Resources. Anything else is accepted, staying
-    /// peripheral.
+    /// with Limited Resources. Anything else is accepted, in the role of
+    /// [`Self::role_for_incoming`].
     fn on_connection_request(&mut self, req: &ConnectionRequest) {
         let index = self.index as u16;
         let mut key = [0u8; 7];
         key[0] = crate::mgmt::ADDR_BREDR;
         key[1..7].copy_from_slice(&req.bd_addr);
         let page_scan = self.classic.scan_mode & 0x02 != 0;
+        let role = self.role_for_incoming();
         let refuse = if req.bd_addr == self.info.bd_addr
+            || role.is_none()
             || req.link_type != LINK_TYPE_ACL
             || crate::mgmt::is_blocked(index, &key)
             || !(crate::mgmt::connectable(index)
@@ -241,7 +245,12 @@ impl PumpCore {
             Some(reason) => classic::build_reject_connection(req.bd_addr, reason),
             None => {
                 self.called_by = (req.bd_addr, req.class_of_device);
-                classic::build_accept_connection(req.bd_addr, ROLE_REMAIN_PERIPHERAL)
+                let role = if role == Some(true) {
+                    ROLE_BECOME_CENTRAL
+                } else {
+                    ROLE_REMAIN_PERIPHERAL
+                };
+                classic::build_accept_connection(req.bd_addr, role)
             }
         };
         self.send_classic(&cmd);
