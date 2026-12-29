@@ -255,7 +255,16 @@ pub(super) fn register(cache: &SharedCache) {
     }
 }
 
+/// A name that goes may be the last that holds an inode, and then its server hears of
+/// it: not for one who holds something of a filesystem (`super_cache_scan`).
+fn may_shrink(ctx: &narf_memory::reclaim::ReclaimCtx) -> bool {
+    !(ctx.flags).contains(narf_memory::reclaim::ReclaimFlags::NO_FS)
+}
+
 fn shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+    if !may_shrink(ctx) {
+        return 0;
+    }
     let registry = REGISTRY.lock();
     let pages = registry
         .iter()
@@ -269,6 +278,9 @@ fn shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
 fn shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     /// Names looked at under one hold of the lock.
     const LOOK: usize = 256;
+    if !may_shrink(ctx) {
+        return 0;
+    }
     let mut freed_bytes = 0usize;
     let want = nr.saturating_mul(4096);
     while freed_bytes < want {
@@ -311,4 +323,40 @@ fn gone_bytes(gone: &Gone) -> usize {
     // Entry does not retain its name; charge the overhead share. Name bytes
     // were already subtracted from the cache accounting.
     gone.len() * ENTRY_OVERHEAD
+}
+
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+
+    /// Names are given up for memory, but not for an allocation that holds something of
+    /// a filesystem.
+    fn smoke_fuse_names_stay_in_a_nofs_scope() -> TestResult {
+        let cache = EntryCache {
+            // As if there were names. None are looked at.
+            bytes: 64 * 4096,
+            ..EntryCache::default()
+        };
+        let cache: SharedCache = Arc::new(IrqSafeSpinLock::new(cache));
+        REGISTRY.lock().push(Arc::downgrade(&cache));
+        let anywhere = ReclaimCtx::global(1);
+        let nofs = ReclaimCtx {
+            flags: ReclaimFlags::NO_FS,
+            ..anywhere
+        };
+        let counts = (shrinker_count(&anywhere), shrinker_count(&nofs));
+        let freed = shrinker_scan(&nofs, 1);
+        cache.lock().bytes = 0;
+        drop(cache);
+        REGISTRY.lock().retain(|weak| weak.strong_count() > 0);
+        if counts.0 < 64 {
+            return TestResult::Fail("the names do not count as memory that can be had");
+        }
+        if counts.1 != 0 || freed != 0 {
+            return TestResult::Fail("names went for one who holds something of a filesystem");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/fuse", smoke_fuse_names_stay_in_a_nofs_scope);
 }

@@ -679,6 +679,15 @@ pub(crate) async fn sync_log<B: BlockDevice + 'static>(
     gen: u64,
     transid: u64,
 ) -> Result<bool, FsError> {
+    narf_memory::context::nofs(sync_log_in_scope(vol, gen, transid)).await
+}
+
+/// [`sync_log`], with reclaim kept out of filesystems.
+async fn sync_log_in_scope<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    gen: u64,
+    transid: u64,
+) -> Result<bool, FsError> {
     let _sync = vol.log_sync_lock().lock().await;
     let nodesize = vol.nodesize() as u64;
     let (root, level, upto) = {

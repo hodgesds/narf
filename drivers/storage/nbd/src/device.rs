@@ -659,8 +659,17 @@ impl Device {
     fn serve(self: &Arc<Self>, config: &Arc<Config>, session: Session) {
         self.state.lock().refs += 1;
         let session = Arc::new(session);
-        narf_scheduler::spawn(send(config.clone(), session.clone()));
-        narf_scheduler::spawn(receive(self.clone(), config.clone(), session));
+        // Memory may be free only once a request has gone out and its answer is in
+        // (`memalloc_noreclaim_save` in `__sock_xmit`).
+        let spared = narf_memory::context::AllocFlags::MEMALLOC;
+        narf_scheduler::spawn(narf_memory::context::scoped(
+            spared,
+            send(config.clone(), session.clone()),
+        ));
+        narf_scheduler::spawn(narf_memory::context::scoped(
+            spared,
+            receive(self.clone(), config.clone(), session),
+        ));
     }
 
     /// `nbd_disconnect`: tell the server.

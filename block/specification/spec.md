@@ -965,6 +965,9 @@ its own and stripes are not read in parallel.
   user side does not need to issue cancel explicitly; the scheduler
   notices the dropped wake-target and propagates. This closes the
   DMA-buffer UAF hazard at the layer where it can be enforced.
+- What the block layer and a driver allocate for a request starts no I/O to be had
+  (`GFP_NOIO`): `SyncBlock` puts a `NO_IO` scope around each call of the device and each
+  poll of a request's future. The memory could otherwise wait for the very device.
 
 ## 5. Architecture notes
 

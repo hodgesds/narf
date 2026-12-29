@@ -331,6 +331,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         goal: u64,
         reserve: Reserve,
     ) -> Result<u64, FsError> {
+        narf_memory::context::nofs(self.alloc_block_near_in_scope(goal, reserve)).await
+    }
+
+    /// [`Self::alloc_block_near`], with reclaim kept out of filesystems.
+    async fn alloc_block_near_in_scope(&self, goal: u64, reserve: Reserve) -> Result<u64, FsError> {
         let _allocation = self.allocation_lock.lock().await;
         self.alloc_block_locked(Some(goal), reserve).await
     }

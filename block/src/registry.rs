@@ -1367,7 +1367,12 @@ impl BlockDevice for SyncBlock {
     /// pending future, the request queued at the device beside every other
     /// task's — else performed synchronously here, one request per device
     /// at a time.
+    ///
+    /// What the layers and the driver below allocate for a request starts no I/O to be
+    /// had (`GFP_NOIO`), here and in every poll of the future: that could be for the
+    /// device whose lock they hold. The same goes for the other calls.
     fn submit(&self, req: BlockRequest) -> impl Future<Output = BlockCompletion> + Send {
+        let _scope = narf_memory::context::MemallocScope::noio();
         if let Some(q) = &self.1 {
             return crate::queue::SyncSubmit::queued(q.submit(req));
         }
@@ -1390,6 +1395,7 @@ impl BlockDevice for SyncBlock {
         }
     }
     fn flush_result(&self) -> impl Future<Output = Result<(), BlockError>> + Send {
+        let _scope = narf_memory::context::MemallocScope::noio();
         if let Some(q) = &self.1 {
             return crate::queue::SyncFlush::queued(q.flush());
         }
@@ -1412,11 +1418,13 @@ impl BlockDevice for SyncBlock {
     /// the range was deallocated (#841).
     async fn discard(&self, r: LbaRange) {
         if let Some(q) = self.1.as_ref().filter(|q| q.supports_discard()) {
-            let _ = narf_lib::kstat::IoWaitFuture::new(q.discard(r)).await;
+            let discard = narf_lib::kstat::IoWaitFuture::new(q.discard(r));
+            let _ = narf_memory::context::noio(discard).await;
         } else if self.0.supports_trim() {
             while let Some(wait) = self.0.held_back() {
                 wait.await;
             }
+            let _scope = narf_memory::context::MemallocScope::noio();
             let _ = self.0.trim(r.start, r.blocks);
         }
     }
@@ -1439,6 +1447,7 @@ impl BlockDevice for SyncBlock {
         req: BlockRequest,
         crypt: crate::blk_crypto::InlineCrypt,
     ) -> impl Future<Output = BlockCompletion> + Send {
+        let _scope = narf_memory::context::MemallocScope::noio();
         let result = (|| {
             let buffer = narf_io::resolve_cap(&req.buffer).ok_or(BlockError::PermissionDenied)?;
             let blocks = u16::try_from(req.blocks).map_err(|_| BlockError::InvalidRange)?;
@@ -1470,6 +1479,7 @@ impl BlockDevice for SyncBlock {
     /// the device has one; else iterated page by page through the sync
     /// calls, one bounce per child range.
     fn submit_sg(&self, req: crate::SgRequest) -> impl Future<Output = BlockCompletion> + Send {
+        let _scope = narf_memory::context::MemallocScope::noio();
         if let Some(q) = &self.1 {
             return crate::queue::SyncSubmit::queued(crate::queue::submit_sg(&**q, req));
         }

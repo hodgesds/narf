@@ -794,7 +794,9 @@ fn on_another_stack<T: Send + 'static>(
     let answer: Arc<IrqSafeSpinLock<Answer<T>>> =
         narf_lib::sync::shared_arc(IrqSafeSpinLock::new((None, None)));
     let worker = answer.clone();
-    let task = async move {
+    // What it allocates starts no I/O, which could come back to this device
+    // (`PF_MEMALLOC_NOIO` in `loop_process_work`).
+    let task = narf_memory::context::noio(async move {
         let result = request.run(work);
         let waiter = {
             let mut answer = worker.lock();
@@ -804,7 +806,7 @@ fn on_another_stack<T: Send + 'static>(
         if let Some(waiter) = waiter {
             waiter.wake();
         }
-    };
+    });
     let spawned = narf_scheduler::try_spawn_stackful_with_spec(
         task,
         narf_scheduler::TaskSpec::kernel_any(),

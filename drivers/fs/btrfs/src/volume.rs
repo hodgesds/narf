@@ -4923,7 +4923,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// point where it holds nothing it read from the tree beyond what its
     /// inode and directory locks keep stable. With nothing joined it closes
     /// first (mount, unmount, tests).
+    ///
+    /// What `work` allocates does not enter a filesystem to be had, since that may want
+    /// the transaction (`GFP_NOFS`).
     pub(crate) async fn exclusive<T>(&self, work: impl core::future::Future<Output = T>) -> T {
+        let work = narf_memory::context::nofs(work);
         if self.txn_gate.closed_by_current() {
             return work.await;
         }
@@ -5888,7 +5892,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// otherwise sit in each of their frames.
     #[inline(never)]
     pub(crate) fn finish_write_out(&self) -> crate::write::BoxFut<'_, ()> {
-        Box::pin(self.finish_write_out_inner())
+        Box::pin(narf_memory::context::nofs(self.finish_write_out_inner()))
     }
 
     async fn finish_write_out_inner(&self) -> Result<(), FsError> {

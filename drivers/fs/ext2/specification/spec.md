@@ -533,6 +533,10 @@ A device without `BlockFeature::Discard` fails the ioctl with
 - **A failed write still persists a changed block map.** When the first
   page of a write fails after its block was allocated and mapped, the inode
   is written anyway, so `i_blocks` counts the block.
+- **What holds the allocator's or the journal's locks allocates in a `NO_FS` scope**
+  (as after `memalloc_nofs_save` in `start_this_handle`): allocating and
+  freeing blocks and inodes, the orphan list, writing the superblock, and the
+  journal's writes, commits and checkpoints. Reclaim may have to wait for a commit.
 
 ## 5. Architecture notes
 

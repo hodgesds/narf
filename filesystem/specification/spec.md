@@ -1793,6 +1793,8 @@ from the caller's table; process_id supplies its Linux thread-group ID.
 with whether the description is open for writing (default `false`). A loop
 device is read-only unless its node and its backing file both are, and
 `BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
+The work of a loop device allocates in a `NO_IO` scope (`loop_process_work`'s
+`PF_MEMALLOC_NOIO`). The names that FUSE caches are not given up in a `NO_FS` one.
 Any number of loop devices may stand on one another: a request goes on in a
 task of its own where the stack of its submitter runs low, charged to the same
 process, and is an I/O error when there is no memory for a stack or when it has

@@ -2573,6 +2573,16 @@ async fn commit_batch<B: BlockDevice + 'static>(
 
 async fn commit_batch_inner<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
+    batch: FsBatch,
+    rollback: Vec<(u64, (u64, u8))>,
+    write_out: bool,
+) -> Result<(), FsError> {
+    narf_memory::context::nofs(commit_batch_inner_in_scope(vol, batch, rollback, write_out)).await
+}
+
+/// [`commit_batch_inner`], with reclaim kept out of filesystems.
+async fn commit_batch_inner_in_scope<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
     mut batch: FsBatch,
     rollback: Vec<(u64, (u64, u8))>,
     write_out: bool,
@@ -6555,6 +6565,17 @@ fn commit_txn_with<'a, B: BlockDevice + 'static>(
 }
 
 async fn commit_txn_inner<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    gen: u64,
+    alloc: Allocator,
+    end: CommitEnd,
+    txn: Txn,
+) -> Result<(), FsError> {
+    narf_memory::context::nofs(commit_txn_inner_in_scope(vol, gen, alloc, end, txn)).await
+}
+
+/// [`commit_txn_inner`], with reclaim kept out of filesystems.
+async fn commit_txn_inner_in_scope<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     gen: u64,
     mut alloc: Allocator,

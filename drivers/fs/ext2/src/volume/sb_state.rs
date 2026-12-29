@@ -413,6 +413,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// writer starting in between would strand its transaction behind
     /// the cleared `RECOVER`.
     pub(crate) async fn mark_clean(&self) -> Result<(), FsError> {
+        narf_memory::context::nofs(self.mark_clean_in_scope()).await
+    }
+
+    /// [`Self::mark_clean`], with reclaim kept out of filesystems.
+    async fn mark_clean_in_scope(&self) -> Result<(), FsError> {
         if !self.dirty_marked.load(Ordering::Acquire) {
             return Ok(());
         }
