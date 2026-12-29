@@ -13,9 +13,7 @@ use super::{
     iface_name_for_index_in, next_hop, push_rtattr, rta_align, MutationAuthority, EINVAL, ENODEV,
     EOPNOTSUPP, EPERM, ESRCH, MAX_CONFIGURED, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTA_GATEWAY,
 };
-use crate::ipv4::Ipv4Addr;
-use crate::route::via6::{is_number, router_of};
-use crate::route::{refusal, Hop, HopMatch, Scope};
+use crate::route::{refusal, Gateway, Hop, HopMatch, Scope};
 
 pub(super) const RTA_MULTIPATH: u16 = 9;
 /// `sizeof(struct rtnexthop)`: the length, the flags, the weight less one, and
@@ -38,15 +36,9 @@ struct Asked<'a> {
 }
 
 impl Asked<'_> {
-    /// `fib_get_nhs`: the gateway of an IPv4 next hop, for a route that is to be made
-    /// if `adds` is set.
-    fn gateway4(
-        &self,
-        net_ns_id: u64,
-        adds: bool,
-        msg: &mut Option<&'static str>,
-    ) -> Result<Option<[u8; 4]>, i32> {
-        next_hop::gateway4(net_ns_id, self.gateway, self.via, adds, msg)
+    /// `fib_get_nhs`: the gateway of an IPv4 next hop.
+    fn gateway4(&self, msg: &mut Option<&'static str>) -> Result<Option<Gateway>, i32> {
+        next_hop::gateway4(self.gateway, self.via, msg)
     }
 
     fn device(&self, net_ns_id: u64) -> Result<Option<String>, i32> {
@@ -161,7 +153,7 @@ pub(super) fn add4(
         return Err(narf_lib::errno::ENOBUFS as i32);
     }
     for asked in &asked {
-        let gateway = asked.gateway4(net_ns_id, true, msg)?;
+        let gateway = asked.gateway4(msg)?;
         let named = asked.device(net_ns_id)?;
         if hops.is_empty() {
             if oif.is_some_and(|oif| named.as_deref() != Some(oif)) {
@@ -184,7 +176,7 @@ pub(super) fn add4(
         )?;
         let dev = crate::iface::lookup_in(net_ns_id, &iface).ok_or(ENODEV)?;
         hops.push(Hop {
-            gateway: gateway.map(Ipv4Addr),
+            gateway,
             weight: asked.weight,
             onlink: asked.onlink,
             linkdown: dev.no_carrier(),
@@ -215,8 +207,8 @@ pub(super) fn named4(
     };
     let hops = parse(raw, msg)?;
     let named = |hop: &Asked<'_>| -> Result<HopMatch, i32> {
-        let gateway = hop.gateway4(net_ns_id, false, msg)?;
-        Ok((hop.device(net_ns_id)?, gateway.map(Ipv4Addr)))
+        let gateway = hop.gateway4(msg)?;
+        Ok((hop.device(net_ns_id)?, gateway))
     };
     hops.iter().map(named).collect()
 }
@@ -356,7 +348,7 @@ pub(super) fn push<'a>(body: &mut Vec<u8>, hops: impl Iterator<Item = Shown<'a>>
 }
 
 /// The next hops of an IPv4 route that has several (`fib_add_multipath`).
-pub(super) fn push4(body: &mut Vec<u8>, net_ns_id: u64, hops: &[Hop]) {
+pub(super) fn push4(body: &mut Vec<u8>, hops: &[Hop]) {
     let shown = hops.iter().map(|hop| {
         let mut flags = 0;
         for (set, flag) in [
@@ -368,13 +360,16 @@ pub(super) fn push4(body: &mut Vec<u8>, net_ns_id: u64, hops: &[Hop]) {
                 flags |= flag;
             }
         }
-        let gateway = hop.gateway.as_ref();
-        let via = gateway.and_then(|ip| router_of(net_ns_id, ip.0));
+        let (gateway, via) = match &hop.gateway {
+            Some(Gateway::V4(ip)) => (Some(&ip.0[..]), None),
+            Some(Gateway::V6(router)) => (None, Some(*router)),
+            None => (None, None),
+        };
         Shown {
             flags,
             weight: hop.weight,
             ifindex: crate::iface::ifindex_of(&hop.iface).unwrap_or(0),
-            gateway: gateway.filter(|ip| !is_number(ip.0)).map(|ip| &ip.0[..]),
+            gateway,
             via,
         }
     });

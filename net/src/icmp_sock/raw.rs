@@ -75,7 +75,7 @@ pub(super) fn route(
         }
         return Ok(iface::Ipv4Egress {
             dev,
-            nexthop: dst,
+            nexthop: dst.into(),
             src: if dst[0] == 127 { [127, 0, 0, 1] } else { dst },
         });
     }

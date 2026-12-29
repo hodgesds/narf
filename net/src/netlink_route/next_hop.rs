@@ -12,12 +12,12 @@ use alloc::vec::Vec;
 use narf_lib::errno;
 
 use super::{
-    push_rtattr, AF_INET, AF_INET6, EINVAL, ENETUNREACH, ENODEV, ESRCH, RTA_GATEWAY, RTN_LOCAL,
+    push_rtattr, AF_INET, AF_INET6, EINVAL, ENETUNREACH, ENODEV, RTA_GATEWAY, RTN_LOCAL,
     RTN_UNICAST,
 };
 use crate::ipv4::Ipv4Addr;
 use crate::nexthop::Gateway;
-use crate::route::{default_kind, refusal, via6, Scope};
+use crate::route::{default_kind, refusal, Scope};
 
 const ENETDOWN: i32 = errno::ENETDOWN as i32;
 
@@ -66,51 +66,34 @@ fn router_of_via(raw: &[u8], msg: &mut Option<&'static str>) -> Result<Gateway, 
     }
 }
 
-/// What an IPv4 route through the next hop with these values of RTA_GATEWAY and RTA_VIA
-/// has as its gateway ([`via6`]). `ESRCH` for a router with an IPv6 address that no
-/// route has, unless the request `adds` one.
+/// `rtm_to_fib_config`, `fib_get_nhs`: the router of an IPv4 next hop with these values
+/// of RTA_GATEWAY and RTA_VIA, of which there may be one. 0.0.0.0 is none.
 pub(super) fn gateway4(
-    net_ns_id: u64,
     gateway: Option<&[u8]>,
     via: Option<&[u8]>,
-    adds: bool,
     msg: &mut Option<&'static str>,
-) -> Result<Option<[u8; 4]>, i32> {
-    if gateway.is_some() && via.is_some() {
-        *msg = Some("Nexthop configuration can not contain both GATEWAY and VIA");
-        return Err(EINVAL);
-    }
-    let ip: [u8; 4] = match (gateway, via) {
+) -> Result<Option<Gateway>, i32> {
+    let router = match (gateway, via) {
         (None, None) => return Ok(None),
-        (Some(raw), _) => raw.try_into().map_err(|_| EINVAL)?,
-        (None, Some(raw)) => match router_of_via(raw, msg)? {
-            Gateway::V4(ip) => ip.0,
-            Gateway::V6(router) if adds => {
-                return via6::gateway_for(net_ns_id, router).map(|ip| Some(ip.0));
-            }
-            Gateway::V6(router) => {
-                let known = via6::gateway_of(net_ns_id, &router);
-                return known.map(|ip| Some(ip.0)).ok_or(ESRCH);
-            }
-        },
-    };
-    if via6::is_number(ip) {
-        if !adds {
-            return Err(ESRCH);
+        (Some(_), Some(_)) => {
+            *msg = Some("Nexthop configuration can not contain both GATEWAY and VIA");
+            return Err(EINVAL);
         }
-        *msg = Some("Nexthop has invalid gateway");
-        return Err(ENETUNREACH);
-    }
-    Ok(Some(ip).filter(|ip| *ip != [0; 4]))
+        (Some(raw), None) => {
+            let ip: [u8; 4] = raw.try_into().map_err(|_| EINVAL)?;
+            Gateway::from(ip)
+        }
+        (None, Some(raw)) => router_of_via(raw, msg)?,
+    };
+    Ok(Some(router).filter(|router| *router != Gateway::V4(Ipv4Addr::UNSPECIFIED)))
 }
 
 /// `fib_nexthop_info`: add the gateway of an IPv4 next hop to the message `body`, one
 /// with an IPv6 address as RTA_VIA.
-pub(super) fn push_gateway4(body: &mut Vec<u8>, net_ns_id: u64, gateway: [u8; 4]) {
-    match via6::router_of(net_ns_id, gateway) {
-        Some(router) => push_via(body, &router),
-        None if via6::is_number(gateway) => {}
-        None => push_rtattr(body, RTA_GATEWAY, &gateway),
+pub(super) fn push_gateway4(body: &mut Vec<u8>, gateway: Gateway) {
+    match gateway {
+        Gateway::V4(ip) => push_rtattr(body, RTA_GATEWAY, &ip.0),
+        Gateway::V6(router) => push_via(body, &router),
     }
 }
 
@@ -204,7 +187,7 @@ pub(super) fn check4(
     net_ns_id: u64,
     table: u32,
     scope: Scope,
-    gateway: Option<[u8; 4]>,
+    gateway: Option<Gateway>,
     oif: Option<&str>,
     onlink: bool,
     msg: &mut Option<&'static str>,
@@ -231,10 +214,13 @@ pub(super) fn check4(
     if scope == Scope::Host {
         return refuse("Route with host scope can not have a gateway", EINVAL);
     }
-    if let Some(router) = via6::router_of(net_ns_id, gateway) {
+    let gateway = match gateway {
         // `fib_check_nh_v6_gw`.
-        return check6(net_ns_id, table, Some(router), oif, onlink, msg);
-    }
+        Gateway::V6(router) => {
+            return check6(net_ns_id, table, Some(router), oif, onlink, msg);
+        }
+        Gateway::V4(ip) => ip,
+    };
     // `fib_check_nh_v4_gw`.
     if onlink {
         if scope != Scope::Universe {
@@ -247,13 +233,12 @@ pub(super) fn check4(
             return refuse("Nexthop device is not up", ENETDOWN);
         }
         // `inet_addr_type_dev_table`: not of type RTN_UNICAST.
-        let other = matches!(gateway[0], 0 | 224..=239) || gateway == [255; 4];
-        if other || crate::iface::is_local_addr_in(net_ns_id, gateway) {
+        let other = matches!(gateway.0[0], 0 | 224..=239) || gateway == Ipv4Addr::BROADCAST;
+        if other || crate::iface::is_local_addr_in(net_ns_id, gateway.0) {
             return refuse("Nexthop has invalid gateway", EINVAL);
         }
         return Ok(String::from(dev));
     }
-    let gateway = crate::ipv4::Ipv4Addr(gateway);
     let Some(found) = crate::route::gateway_route(net_ns_id, gateway, oif, table, scope) else {
         return refuse("Nexthop has invalid gateway", ENETUNREACH);
     };

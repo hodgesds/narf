@@ -63,9 +63,9 @@ use crate::prefix_trie::{At, Place, PrefixTrie};
 mod hops;
 mod nexthop;
 mod object;
-pub(crate) mod via6;
 
 pub use crate::fib_rules::FibRule;
+pub use crate::nexthop::Gateway;
 pub use hops::HopMatch;
 pub(crate) use hops::{device_up, Hop, Hops};
 pub(crate) use nexthop::{
@@ -122,8 +122,8 @@ pub struct Route {
     /// Destination network (address + prefix length).
     pub dst: Ipv4Net,
     /// Next-hop router. `None` means the destination is directly connected
-    /// (link-local delivery). Ref: Linux `fib_nh.fib_nh_gw4`.
-    pub gateway: Option<Ipv4Addr>,
+    /// (link-local delivery). Ref: Linux `fib_nh_common.nhc_gw`.
+    pub gateway: Option<Gateway>,
     /// Egress interface name.
     pub iface: String,
     /// Preferred source address hint. When set, `src_for` skips the
@@ -445,7 +445,7 @@ pub(crate) fn ports_of(proto: u8, segment: &[u8]) -> (u16, u16) {
 pub struct RouteMatch<'a> {
     pub iface: Option<&'a str>,
     pub metric: Option<u32>,
-    pub gateway: Option<Ipv4Addr>,
+    pub gateway: Option<Gateway>,
     /// 0 (`RTPROT_UNSPEC`) matches any protocol.
     pub protocol: u8,
     /// 0 (`RTN_UNSPEC`) matches any type.
@@ -489,12 +489,12 @@ pub struct RouteResult {
     /// Egress interface.
     pub iface: String,
     /// Next-hop IP (gateway, or `dst` itself for direct delivery).
-    pub nexthop: Ipv4Addr,
+    pub nexthop: Gateway,
     /// Preferred source address (after `src_for` is run).
     pub src: Ipv4Addr,
     /// The raw gateway (for callers that need to distinguish direct from
     /// routed delivery).
-    pub gateway: Option<Ipv4Addr>,
+    pub gateway: Option<Gateway>,
 }
 
 // ── Global table ───────────────────────────────────────────────────────
@@ -860,7 +860,6 @@ pub(crate) fn hops_in(net_ns_id: u64) -> usize {
 /// `fib_net_exit`: the routes and the rules go with their namespace.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     ROUTE_TABLE.remove(net_ns_id);
-    via6::remove_namespace(net_ns_id);
 }
 
 /// Change the rules of namespace `net_ns_id`.
@@ -967,9 +966,7 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
             flags |= 0x0004;
         }
         // `fib_route_seq_show`: an IPv6 one is not shown.
-        let gateway = gateway.map(|g| g.0);
-        let gateway = gateway.filter(|ip| !via6::is_number(*ip));
-        let gateway = gateway.unwrap_or([0u8; 4]);
+        let gateway = gateway.and_then(Gateway::v4).unwrap_or([0u8; 4]);
         let mask = u32::to_be_bytes(prefix_to_mask(r.dst.prefix_len));
         out.push(RouteSnapshot {
             iface: if iface.is_empty() {
@@ -1166,16 +1163,9 @@ pub fn only_through_gateway_in(net_ns_id: u64, dst: Ipv4Addr, sent: &SocketFlow)
 /// sourced from the device's first address (`inet_select_addr(dev_out, 0,
 /// RT_SCOPE_LINK)`).
 pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
-    let found = fib_lookup(flow);
-    let own = |alias: &FibAlias| alias.route.scope == Scope::Host;
-    let direct = |alias: &FibAlias| alias.route.gateway.is_none() && !own(alias);
-    if via6::is_number(flow.dst.0) && found.as_ref().map_or(flow.oif.is_some(), direct) {
-        // On a link it would be taken for the router that it stands for.
-        return Err(Some(narf_lib::errno::ENETUNREACH as i32));
-    }
-    match (found, flow.oif) {
+    match (fib_lookup(flow), flow.oif) {
         (Ok(FibAlias { route, .. }), _) => {
-            let nexthop = route.gateway.unwrap_or(flow.dst);
+            let nexthop = route.gateway.unwrap_or(Gateway::V4(flow.dst));
             let src = choose_src(&route, nexthop);
             Ok(RouteResult {
                 iface: route.iface,
@@ -1192,7 +1182,7 @@ pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
 fn on_link(oif: &str, dst: Ipv4Addr) -> RouteResult {
     RouteResult {
         iface: String::from(oif),
-        nexthop: dst,
+        nexthop: Gateway::V4(dst),
         src: iface_addrs(oif)
             .first()
             .map(|ia| ia.addr)
@@ -1215,7 +1205,7 @@ pub fn route_lookup_oif_in(net_ns_id: u64, dst: Ipv4Addr, oif: &str) -> RouteRes
 ///
 /// Returns `(iface_name, src_ip, gateway_ip)` or `None` if no route
 /// and no source address exist.
-pub fn src_for(dst: Ipv4Addr) -> Option<(String, Ipv4Addr, Option<Ipv4Addr>)> {
+pub fn src_for(dst: Ipv4Addr) -> Option<(String, Ipv4Addr, Option<Gateway>)> {
     let r = route_lookup(dst)?;
     Some((r.iface, r.src, r.gateway))
 }
@@ -1357,14 +1347,14 @@ pub fn install_loopback_route() {
 /// Pick the best source address for the given route + nexthop. Returns
 /// `Ipv4Addr::UNSPECIFIED` as a last resort (caller should treat that as
 /// "no address configured on the egress interface").
-fn choose_src(route: &Route, nexthop: Ipv4Addr) -> Ipv4Addr {
+fn choose_src(route: &Route, nexthop: Gateway) -> Ipv4Addr {
     // Step 1: explicit hint.
     if let Some(h) = route.src_hint {
         return h;
     }
 
     let src = iface_src_for(&route.iface, nexthop);
-    if src != Ipv4Addr::UNSPECIFIED || !via6::is_number(nexthop.0) {
+    if src != Ipv4Addr::UNSPECIFIED || matches!(nexthop, Gateway::V4(_)) {
         return src;
     }
     // `inet_select_addr`: the link to a router with an IPv6 address may have no IPv4
@@ -1377,12 +1367,15 @@ fn choose_src(route: &Route, nexthop: Ipv4Addr) -> Ipv4Addr {
         .unwrap_or(src)
 }
 
-/// Select a sender address on this link for a next hop (Linux `inet_select_addr`).
-pub(crate) fn iface_src_for(iface_name: &str, nexthop: Ipv4Addr) -> Ipv4Addr {
+/// Select a sender address on this link for a next hop (Linux `inet_select_addr`). One
+/// with an IPv6 address is in no prefix of the link (`fib_info_update_nhc_saddr`).
+pub(crate) fn iface_src_for(iface_name: &str, nexthop: Gateway) -> Ipv4Addr {
     let addrs: Vec<IfaceAddr> = iface_addrs(iface_name);
-    for ia in &addrs {
-        if ia.covers(nexthop) {
-            return ia.addr;
+    if let Gateway::V4(nexthop) = nexthop {
+        for ia in &addrs {
+            if ia.covers(nexthop) {
+                return ia.addr;
+            }
         }
     }
 

@@ -13,8 +13,7 @@ use narf_lib::errno::EINVAL;
 use narf_lib::tcb_arena::TcbArc;
 
 use super::{refusal, FibAlias, Flow4, Scope, ROUTE_TABLE};
-use crate::ipv4::Ipv4Addr;
-use crate::nexthop::Nexthop;
+use crate::nexthop::{Gateway, Nexthop};
 
 impl FibAlias {
     /// The number of the object that it leads through.
@@ -31,14 +30,14 @@ impl FibAlias {
 
     /// Call `f` with the device and the gateway of its first next hop
     /// (`fib_info_nhc(fi, 0)`). Without one the device is empty.
-    pub(super) fn with_first<T>(&self, f: impl FnOnce(&str, Option<Ipv4Addr>) -> T) -> T {
+    pub(super) fn with_first<T>(&self, f: impl FnOnce(&str, Option<Gateway>) -> T) -> T {
         let Some(nh) = &self.nh else {
             return f(&self.route.iface, self.route.gateway);
         };
         let shape = nh.shape();
         let first = shape.infos().next();
         match first {
-            Some(info) => f(&info.iface, info.gateway4()),
+            Some(info) => f(&info.iface, info.gateway),
             None => f("", None),
         }
     }
@@ -56,7 +55,7 @@ impl FibAlias {
         let named = flow.oif.or(flow.preferred);
         let info = shape.select(named, flow.oif.is_some(), || flow.multipath_hash())?;
         self.route.iface = String::from(&*info.iface);
-        self.route.gateway = info.gateway4();
+        self.route.gateway = info.gateway;
         self.onlink = info.onlink;
         Some(self)
     }

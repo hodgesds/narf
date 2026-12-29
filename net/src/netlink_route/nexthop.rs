@@ -15,8 +15,8 @@ use narf_lib::tcb_arena::{TcbArc, TcbString};
 use super::rule::Attrs;
 use super::{
     dump, frame_message, next_hop, push_rtattr, Answers, MutationAuthority, NlMsgHdr, AF_INET,
-    AF_INET6, EINVAL, ENETUNREACH, ENOENT, EOPNOTSUPP, EPERM, NLMSG_HDRLEN, NLM_F_CREATE,
-    NLM_F_REPLACE, RTM_DELNEXTHOP, RTM_NEWNEXTHOP, RTM_NEWNEXTHOPBUCKET,
+    AF_INET6, EINVAL, ENOENT, EOPNOTSUPP, EPERM, NLMSG_HDRLEN, NLM_F_CREATE, NLM_F_REPLACE,
+    RTM_DELNEXTHOP, RTM_NEWNEXTHOP, RTM_NEWNEXTHOPBUCKET,
 };
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::route::Group as Group6;
@@ -439,7 +439,6 @@ fn single(
         iface: TcbString::new(),
         ifindex: 0,
         gateway: None,
-        stands_for: None,
         own_gateway: false,
         onlink: flags & RTNH_F_ONLINK != 0,
         blackhole,
@@ -563,22 +562,10 @@ fn with_device(
             next_hop::check6(net_ns_id, TABLE_MAIN, None, oif, onlink, msg)?
         }
         gateway => {
-            let gateway = match gateway {
-                Some(Gateway::V4(ip)) => Some(ip.0),
-                _ => None,
-            };
-            if gateway.is_some_and(crate::route::via6::is_number) {
-                *msg = Some("Nexthop has invalid gateway");
-                return Err(ENETUNREACH);
-            }
             let universe = Scope::Universe;
             next_hop::check4(net_ns_id, TABLE_MAIN, universe, gateway, oif, onlink, msg)?
         }
     };
-    if let Some(router) = info.gateway6() {
-        let ip = crate::route::via6::gateway_for(net_ns_id, router)?;
-        info.stands_for = Some(ip);
-    }
     if let Some(Gateway::V4(ip)) = info.gateway {
         let own = crate::ifaddr::iface_addrs(&iface);
         info.own_gateway = own.iter().any(|own| own.addr == ip);

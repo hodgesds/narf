@@ -61,6 +61,7 @@ use narf_memory::SockMemcg;
 use crate::iface;
 use crate::ipv6::addrs::AddrScope;
 use crate::local_ports::{LocalPorts, PortSet};
+use crate::nexthop::Gateway;
 use crate::pkt::{
     self, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IPV4_HDR_LEN,
     IP_PROTO_TCP,
@@ -249,9 +250,9 @@ pub struct Tcb {
     /// The next hop's MAC; all-zero until the neighbour resolves, in which
     /// case `emit_tcb_frame` queues frames on it (`neigh_output`).
     pub remote_mac: [u8; 6],
-    /// IPv4 next hop `remote_mac` belongs to (the route's gateway, or the
-    /// peer itself on-link — `rt_nexthop`).
-    pub nexthop: [u8; 4],
+    /// The next hop of an IPv4 connection that `remote_mac` belongs to (the
+    /// route's gateway, or the peer itself on-link — `ip_neigh_for_gw`).
+    pub nexthop: Gateway,
     /// `sk_bound_dev_if`: only segments that arrive on this device match the
     /// socket, and a connection's segments leave through it, to a next hop
     /// among that device's neighbours; 0 is any device, and routes each
@@ -1347,7 +1348,7 @@ impl Tcb {
             route_src6: [0; 16],
             remote_port,
             remote_mac,
-            nexthop: remote_addr,
+            nexthop: remote_addr.into(),
             oif: 0,
             priority: 0,
             route_by: crate::route::RouteBy::default(),
@@ -5498,7 +5499,7 @@ pub fn set_bound_device(id: u32, oif: u32) {
     let net_ns_id = way.net_ns_id;
     // An unresolved next hop is all zeroes; see `emit_tcb_frame_on`.
     let mut egress = None;
-    let mut nexthop = remote.0;
+    let mut nexthop = Gateway::from(remote.0);
     let mut mac = None;
     let mut max_mss = u16::MAX;
     let mss_of = |mtu: u32, headers: u32| {

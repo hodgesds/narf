@@ -755,13 +755,13 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     if let Some(nh) = &alias.nh {
         via_nexthop::push(&mut body, nh);
     } else if !alias.hops.is_empty() {
-        multipath::push4(&mut body, route.net_ns_id, &alias.hops);
+        multipath::push4(&mut body, &alias.hops);
     } else {
         if ifindex != 0 {
             push_rtattr(&mut body, RTA_OIF, &ifindex.to_le_bytes());
         }
         if let Some(gateway) = route.gateway {
-            next_hop::push_gateway4(&mut body, route.net_ns_id, gateway.0);
+            next_hop::push_gateway4(&mut body, gateway);
         }
     }
     if route.metric != 0 {
@@ -1592,12 +1592,11 @@ fn build_get_in(
 /// The route `ip_route_output_key_hash_rcu` produces for an RTM_GETROUTE
 /// query, as `rt_fill_info` reports it.
 struct ClonedRoute {
-    net_ns_id: u64,
     dst: [u8; 4],
     /// RTA_SRC when the query named one; then no RTA_PREFSRC is reported.
     src: Option<[u8; 4]>,
     prefsrc: [u8; 4],
-    gateway: Option<[u8; 4]>,
+    gateway: Option<crate::route::Gateway>,
     oif: u32,
     /// The device that the packets came in from, for an input route.
     iif: Option<u32>,
@@ -1707,7 +1706,6 @@ fn getroute(
         .filter(|_| by.uid != NO_USER)
         .map(|nets| nets.uid_to_user(by.uid));
     let shown = ClonedRoute {
-        net_ns_id,
         dst: dst.0,
         src,
         prefsrc: src.unwrap_or([0; 4]),
@@ -1766,7 +1764,7 @@ fn getroute(
         .ok_or(ENODEV)?;
     Ok(ClonedRoute {
         prefsrc: src.unwrap_or(result.src.0),
-        gateway: result.gateway.map(|g| g.0),
+        gateway: result.gateway,
         oif,
         table,
         rtn_type: RTN_UNICAST,
@@ -1802,7 +1800,7 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
         push_rtattr(&mut body, RTA_PREFSRC, &route.prefsrc);
     }
     if let Some(gateway) = route.gateway {
-        next_hop::push_gateway4(&mut body, route.net_ns_id, gateway);
+        next_hop::push_gateway4(&mut body, gateway);
     }
     const RTA_MARK: u16 = 16;
     const RTA_UID: u16 = 25;
@@ -3332,8 +3330,7 @@ fn apply_mutation(
         return Err(EPERM);
     }
     // `rtnetlink_rcv_msg`: the device that this request looks up stays where it
-    // is until the request is done ([`setlink_net`]), and so does what stands for
-    // the IPv6 router of a new route ([`crate::route::via6`]).
+    // is until the request is done ([`setlink_net`]).
     let _rtnl = matches!(
         hdr.msg_type,
         RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE
@@ -4022,10 +4019,8 @@ fn apply_mutation(
             // gateway (NetworkManager sends 0.0.0.0 on its prefix routes),
             // so the route is on-link and dumps without `via`.
             let gateway = next_hop::gateway4(
-                authority.net_ns_id,
                 find_attr(request, 12, RTA_GATEWAY),
                 find_attr(request, 12, next_hop::RTA_VIA),
-                hdr.msg_type != RTM_DELROUTE,
                 msg,
             )?;
             let given_metric = match find_attr(request, 12, RTA_PRIORITY) {

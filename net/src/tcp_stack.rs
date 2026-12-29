@@ -33,6 +33,7 @@ use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::arp_cache;
 use crate::iface;
+use crate::nexthop::Gateway;
 use crate::pkt::{
     self, parse_arp, parse_ipv4, ARP_OP_REPLY, ARP_OP_REQUEST, ETHERTYPE_ARP, ETHERTYPE_IPV4,
     ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
@@ -96,7 +97,7 @@ pub fn send_arp_request_on(net_ns_id: u64, iface_name: &str, target_ip: [u8; 4])
 }
 
 fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Result<(), ()> {
-    let src = crate::route::iface_src_for(&iface.name, crate::ipv4::Ipv4Addr(target_ip));
+    let src = crate::route::iface_src_for(&iface.name, target_ip.into());
     let src = if src == crate::ipv4::Ipv4Addr::UNSPECIFIED {
         iface.ipv4
     } else {
@@ -131,8 +132,44 @@ pub fn neigh_output_in(net_ns_id: u64, nexthop: [u8; 4], len: usize, cont: arp_c
 
 /// [`neigh_output_in`] for a next hop in `iface_name`'s neighbour table (a
 /// route with `flowi4_oif`): only that device's entry answers, and the
-/// request goes out that device.
+/// request goes out that device. A router with an IPv6 address is one of its IPv6
+/// neighbours (`ip_neigh_for_gw`).
 pub fn neigh_output_on(
+    net_ns_id: u64,
+    iface_name: &str,
+    next_hop: impl Into<Gateway>,
+    len: usize,
+    cont: arp_cache::NeighCont,
+) {
+    match next_hop.into() {
+        Gateway::V4(ip) => neigh_output4(net_ns_id, iface_name, ip.0, len, cont),
+        Gateway::V6(router) => neigh_output_gw6(net_ns_id, iface_name, router, len, cont),
+    }
+}
+
+/// `ip_neigh_gw6`: an IPv4 packet goes to a router with an IPv6 address. The link has to
+/// have an address of its own to ask for it from.
+#[inline(never)]
+fn neigh_output_gw6(
+    net_ns_id: u64,
+    iface_name: &str,
+    router: [u8; 16],
+    len: usize,
+    cont: arp_cache::NeighCont,
+) {
+    if let Some(mac) = arp_cache::lookup(iface_name, Gateway::V6(router)) {
+        cont(Some(mac));
+        return;
+    }
+    match crate::ipv6::addrs::pick_source_in(net_ns_id, iface_name, &router) {
+        Some(source) => {
+            crate::ipv6_stack::neigh_output6(net_ns_id, iface_name, source, router, len, cont)
+        }
+        None => cont(None),
+    }
+}
+
+fn neigh_output4(
     net_ns_id: u64,
     iface_name: &str,
     nexthop: [u8; 4],
@@ -141,16 +178,6 @@ pub fn neigh_output_on(
 ) {
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         cont(Some(mac));
-        return;
-    }
-    if crate::route::via6::is_number(nexthop) {
-        // `ip_neigh_gw6`.
-        match crate::route::via6::to_ask(net_ns_id, iface_name, nexthop) {
-            Some((router, source)) => {
-                crate::ipv6_stack::neigh_output6(net_ns_id, iface_name, source, router, len, cont)
-            }
-            None => cont(None),
-        }
         return;
     }
     // Queue before asking so a reply cannot overtake this frame.
@@ -181,11 +208,6 @@ pub fn neigh_start_in(net_ns_id: u64, nexthop: [u8; 4]) -> Option<[u8; 6]> {
 pub fn neigh_start_on(net_ns_id: u64, iface_name: &str, nexthop: [u8; 4]) -> Option<[u8; 6]> {
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         return Some(mac);
-    }
-    if crate::route::via6::is_number(nexthop) {
-        let (router, source) = crate::route::via6::to_ask(net_ns_id, iface_name, nexthop)?;
-        crate::ipv6_stack::start_neighbor_resolution(net_ns_id, iface_name, source, router);
-        return arp_cache::lookup(iface_name, nexthop);
     }
     if arp_cache::begin_resolution(iface_name, nexthop) {
         neigh_add_timer(net_ns_id, iface_name, nexthop);

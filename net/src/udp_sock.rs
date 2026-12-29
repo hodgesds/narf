@@ -485,7 +485,7 @@ pub fn udp_copy_passes(
 fn queue_udp4(
     net_ns_id: u64,
     iface: &iface::NetIfaceSnapshot,
-    neighbor: [u8; 4],
+    neighbor: crate::route::Gateway,
     mut frame: Vec<u8>,
     info: iface::TxSkbInfo,
     tstamp: Option<crate::sock_tstamp::TxReq>,

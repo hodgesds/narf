@@ -36,11 +36,34 @@ use crate::tcb_map::TcbMap;
 
 pub(crate) mod resilient;
 
-/// The address of a router.
+/// The address of a router, or of a destination on the link, with its family
+/// (`nhc_gw`, `nhc_gw_family`). An IPv4 packet may go to a router with an IPv6 one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Gateway {
+pub enum Gateway {
     V4(Ipv4Addr),
     V6([u8; 16]),
+}
+
+impl Gateway {
+    /// Its address if that is an IPv4 one.
+    pub fn v4(self) -> Option<[u8; 4]> {
+        match self {
+            Self::V4(ip) => Some(ip.0),
+            Self::V6(_) => None,
+        }
+    }
+}
+
+impl From<Ipv4Addr> for Gateway {
+    fn from(ip: Ipv4Addr) -> Self {
+        Self::V4(ip)
+    }
+}
+
+impl From<[u8; 4]> for Gateway {
+    fn from(ip: [u8; 4]) -> Self {
+        Self::V4(Ipv4Addr(ip))
+    }
 }
 
 /// What an object that is no group says (`struct nh_info`).
@@ -55,9 +78,6 @@ pub(crate) struct Info {
     /// when the device leaves the namespace.
     pub(crate) ifindex: u32,
     pub(crate) gateway: Option<Gateway>,
-    /// What an IPv4 route has as its gateway if that has an IPv6 address
-    /// ([`crate::route::via6`]).
-    pub(crate) stands_for: Option<Ipv4Addr>,
     /// Its IPv4 gateway was an address of the device itself when the object was made.
     pub(crate) own_gateway: bool,
     /// RTNH_F_ONLINK.
@@ -115,14 +135,6 @@ impl Info {
             Some(Gateway::V4(ip)) => Some(&ip.0),
             Some(Gateway::V6(ip)) => Some(ip),
             None => None,
-        }
-    }
-
-    /// The router of an IPv4 route through it.
-    pub(crate) fn gateway4(&self) -> Option<Ipv4Addr> {
-        match self.gateway {
-            Some(Gateway::V4(ip)) => Some(ip),
-            _ => self.stands_for,
         }
     }
 
@@ -1061,17 +1073,6 @@ pub(crate) fn list_from(net_ns_id: u64, from: usize) -> (Vec<Shown>, u32) {
     };
     let shown = held.map(|(_, held)| held.shown()).collect();
     (shown, objects.generation)
-}
-
-/// [`Info::stands_for`] of all objects of namespace `net_ns_id`.
-pub(crate) fn routers_in(net_ns_id: u64) -> Vec<Ipv4Addr> {
-    let objects = OBJECTS.of(net_ns_id);
-    let objects = objects.lock();
-    let of = |held: &Held| match &*held.nh.shape.lock() {
-        Shape::Single(info) => info.stands_for,
-        Shape::Group(_) => None,
-    };
-    objects.by_id.values().filter_map(of).collect()
 }
 
 /// The first group with buckets that has a number from `from` on.

@@ -1592,13 +1592,11 @@ route. The device and the router are checked as for an IPv6 route
 (`fib_check_nh_v6_gw`). An object with an IPv6 gateway serves IPv4 routes too. Packets
 get the hardware address of the IPv6 neighbour (`ip_neigh_gw6`), and their source address
 is one of another device if the link has none (`inet_select_addr`). `/proc/net/route`
-shows no gateway for such a route. Whoever sends a packet has its next hop as an IPv4
-address, so `route::via6` gives each such router of a namespace a number in the place of
-one, 255.0.0.1 and up; the messages, the neighbours and the check for silent routers turn
-it into the router. These addresses, which are reserved, are neither a gateway nor on a
-link (`ENETUNREACH`), whether they stand for a router at that time or not. When there are
-many, numbers that no route and no object has are taken back; a next hop that still has
-one of these has no neighbour.
+shows no gateway for such a route. Routes, what a lookup returns, connections and all
+who send IPv4 packets have the next hop with its family (`route::Gateway`), and the
+neighbour is looked for among those of that family (`arp_cache::lookup`,
+`tcp_stack::neigh_output_on`: `ip_neigh_for_gw`). No IPv4 address has another meaning:
+255.0.0.1 to 255.255.255.254 are gateways and destinations like others.
 
 **Who hears of a change** (`nlmsg_notify`). The messages about the routes, rules, IPv4
 addresses, namespace ids and next hop objects that a request changed have the port of

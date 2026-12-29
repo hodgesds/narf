@@ -204,7 +204,6 @@ fn an_object_needs_room_once() -> TestResult {
             iface: "".into(),
             ifindex: 0,
             gateway: None,
-            stands_for: None,
             own_gateway: false,
             onlink: false,
             blackhole: false,

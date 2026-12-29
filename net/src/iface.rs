@@ -3252,7 +3252,7 @@ pub fn for_dst_in(net_ns_id: u64, dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
 /// IPv4 output parameters selected by a single route lookup.
 pub(crate) struct Ipv4Egress {
     pub dev: NetIfaceSnapshot,
-    pub nexthop: [u8; 4],
+    pub nexthop: crate::route::Gateway,
     pub src: [u8; 4],
 }
 
@@ -3265,7 +3265,7 @@ impl Ipv4Egress {
         };
         Self {
             dev,
-            nexthop: route.nexthop.0,
+            nexthop: route.nexthop,
             src,
         }
     }
@@ -3310,7 +3310,7 @@ pub(crate) fn ethernet_route_for(
     Ok(Ipv4Egress {
         src: dev.ipv4,
         dev,
-        nexthop: dst,
+        nexthop: dst.into(),
     })
 }
 
@@ -5783,16 +5783,13 @@ pub fn is_broadcast_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
 pub fn set_gateway(iface_name: &str, gateway: [u8; 4]) {
     use crate::ipv4::Ipv4Addr;
     use crate::route::{Ipv4Net, Route, Scope, TABLE_MAIN};
-    if crate::route::via6::is_number(gateway) {
-        return;
-    }
     crate::route::route_add(Route {
         net_ns_id: lookup(iface_name).map_or(0, |iface| iface.net_ns_id),
         dst: Ipv4Net {
             addr: Ipv4Addr([0, 0, 0, 0]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr(gateway)),
+        gateway: Some(gateway.into()),
         iface: alloc::string::String::from(iface_name),
         src_hint: None,
         metric: 100,

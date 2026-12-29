@@ -297,7 +297,7 @@ pub(crate) fn try_forward_from(
     crate::tcp_stack::neigh_output_on(
         net_ns_id,
         &route.iface,
-        route.nexthop.0,
+        route.nexthop,
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
@@ -486,7 +486,7 @@ fn send_icmp_error_with(
         Err(None) => match iface::for_dst_in(net_ns_id, dst.0) {
             Some(e) => {
                 let src = e.ipv4;
-                (e, dst, src)
+                (e, route::Gateway::V4(dst), src)
             }
             None => return,
         },
@@ -523,7 +523,7 @@ fn send_icmp_error_with(
     crate::tcp_stack::neigh_output_on(
         net_ns_id,
         &name,
-        nexthop.0,
+        nexthop,
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
@@ -658,7 +658,7 @@ fn maybe_send_redirect(
     iface_in: &str,
     egress: &iface::NetIfaceSnapshot,
     src: Ipv4Addr,
-    nexthop: Ipv4Addr,
+    nexthop: route::Gateway,
     about: Option<&CtRef>,
     packet: &[u8],
 ) {
@@ -668,10 +668,13 @@ fn maybe_send_redirect(
     if !sysctl::device_send_redirects(&egress.name) {
         return;
     }
-    // A router with an IPv6 address has no address that the message could name.
-    if route::via6::is_number(nexthop.0) || !same_link(&egress.name, src.0, nexthop.0) {
+    // `__mkroute_input`, `rt_nexthop`: where the router has an IPv6 address the sender
+    // is on this link, and the message names the destination itself.
+    let nexthop = nexthop.v4();
+    if !same_link(&egress.name, src.0, nexthop.unwrap_or(src.0)) {
         return;
     }
+    let nexthop = nexthop.unwrap_or([packet[16], packet[17], packet[18], packet[19]]);
     if about.is_some_and(|ct| crate::netfilter::nat::may_translate(net_ns_id, ct)) {
         return;
     }
@@ -682,7 +685,7 @@ fn maybe_send_redirect(
         net_ns_id,
         src,
         about,
-        build_redirect(ICMP_REDIR_HOST, nexthop.0, packet),
+        build_redirect(ICMP_REDIR_HOST, nexthop, packet),
     );
 }
 

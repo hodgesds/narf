@@ -61,6 +61,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
 
 use crate::iface;
+use crate::nexthop::Gateway;
 use crate::pkt;
 use crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
 
@@ -227,20 +228,28 @@ fn get_or_create_cache<'g>(
 
 // ── Public API ─────────────────────────────────────────────────────────
 
-/// Look up `ip` in the named interface's ARP cache.
+/// Look up the next hop of an IPv4 packet in the named interface's ARP cache, or among
+/// its IPv6 neighbours where it is a router with an IPv6 address (`ip_neigh_for_gw`).
 ///
 /// A usable mapping is returned immediately. Its first use after expiry arms
 /// DELAY_PROBE_TIME, after which the timer sends unicast probes to its MAC.
-pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
+pub fn lookup(iface_name: &str, next_hop: impl Into<Gateway>) -> Option<[u8; 6]> {
+    match next_hop.into() {
+        Gateway::V4(ip) => lookup4(iface_name, ip.0),
+        Gateway::V6(router) => {
+            let net_ns_id = iface::net_ns_of(iface_name)?;
+            crate::ipv6::ndp::neigh_lookup_in(net_ns_id, iface_name, &router)
+        }
+    }
+}
+
+fn lookup4(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
     // `IFF_NOARP` (`arp_constructor`: NUD_NOARP with the device address).
     if let Some(ha) = crate::wireguard::device::noarp_ha(iface_name)
         .or_else(|| crate::xfrm::dev::noarp_ha(iface_name))
         .or_else(|| crate::ipvlan::noarp_ha(iface_name))
     {
         return Some(ha);
-    }
-    if crate::route::via6::is_number(ip) {
-        return crate::route::via6::hardware_address(iface_name, ip);
     }
     let now = now_ns();
     let mut g = CACHES.lock();
@@ -346,7 +355,7 @@ pub(super) fn update_mapping(
     );
     drop(g);
     if !usable {
-        crate::route::gateway_changed(iface_name, ip);
+        crate::route::gateway_changed(iface_name, ip.into());
     }
     true
 }
@@ -489,7 +498,7 @@ pub(crate) fn poll_resolution_with_failure(
         entry.retrans_at = 0;
         detach_failed();
         drop(g);
-        crate::route::gateway_changed(iface_name, ip);
+        crate::route::gateway_changed(iface_name, ip.into());
         return ResolutionStep::GaveUp;
     }
     entry.requests_outstanding = entry.requests_outstanding.saturating_add(1);
@@ -631,7 +640,7 @@ pub fn remove(iface_name: &str, ip: [u8; 4]) -> bool {
         .is_some_and(|c| c.entries.remove(&ip).is_some());
     drop(g);
     if removed {
-        crate::route::gateway_changed(iface_name, ip);
+        crate::route::gateway_changed(iface_name, ip.into());
     }
     removed
 }

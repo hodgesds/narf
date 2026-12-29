@@ -283,7 +283,7 @@ fn getroute_answers_the_cloned_route_and_honours_oif() -> narf_kernel_test::Test
         crate::route::route_add(crate::route::Route {
             net_ns_id: 0,
             dst: net,
-            gateway: Some(crate::ipv4::Ipv4Addr(*gateway)),
+            gateway: Some(crate::ipv4::Ipv4Addr(*gateway).into()),
             iface: alloc::string::String::from(*name),
             src_hint: None,
             metric: *metric,
@@ -373,7 +373,7 @@ fn getroute_point_query_uses_longest_prefix_match() -> narf_kernel_test::TestRes
                 addr: crate::ipv4::Ipv4Addr(network),
                 prefix_len: prefix,
             },
-            gateway: Some(crate::ipv4::Ipv4Addr(gateway)),
+            gateway: Some(crate::ipv4::Ipv4Addr(gateway).into()),
             iface: alloc::string::String::from(name),
             src_hint: None,
             metric: 0,
@@ -470,7 +470,7 @@ fn getroute_dump_filters_by_the_routes_protocol() -> narf_kernel_test::TestResul
     crate::route::route_add(crate::route::Route {
         net_ns_id: 0,
         dst: net,
-        gateway: Some(crate::ipv4::Ipv4Addr([192, 0, 2, 16])),
+        gateway: Some(crate::ipv4::Ipv4Addr([192, 0, 2, 16]).into()),
         iface: alloc::string::String::from(name),
         src_hint: None,
         metric: 100,

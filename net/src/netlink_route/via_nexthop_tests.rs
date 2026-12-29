@@ -105,7 +105,7 @@ fn an_ipv4_route_follows_its_object() -> TestResult {
         }
         let taken = lookup_raw(&flow4(NET, 1)).map(|alias| alias.route);
         let taken = taken.map(|route| (route.iface, route.gateway));
-        if taken != Some((String::from(DEVS[0]), Some(Ipv4Addr(ROUTER)))) {
+        if taken != Some((String::from(DEVS[0]), Some(Ipv4Addr(ROUTER).into()))) {
             return Err("a route does not lead where its object says");
         }
         // With what the object says, and with its number alone.
@@ -593,7 +593,7 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
     // The device and the next hop as those who send packets have it.
     let way = |i: u32| {
         let route = lookup_raw(&flow4(NET, i))?.route;
-        Some((route.iface, route.gateway?.0))
+        Some((route.iface, route.gateway?))
     };
     let has = |message: Option<&Vec<u8>>, kind: u16, value: &[u8]| {
         let held = message.and_then(|message| find_rtattr(message, 12, kind));
@@ -643,38 +643,16 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
         if mac() != Some(MAC) {
             return Err("packets do not go to the IPv6 router");
         }
-        // What stands for the router is no address to anybody else.
-        let named = route(&[(RTA_GATEWAY, &next_hop), (RTA_OIF, &oif)]);
-        let object = body(
-            AF_INET,
-            true,
-            5,
-            &[(NHA_OIF, &oif), (NHA_GATEWAY, &next_hop)],
-        );
-        let refused = [
-            new(NET, &named),
-            add(NET, CREATE, &object),
-            request_in(NET, RTM_DELROUTE, 0, &named),
-        ];
-        if refused != [-ENETUNREACH, -ENETUNREACH, -ESRCH] {
-            return Err("a request names an IPv6 router by an IPv4 address");
-        }
-        let direct = Flow4 {
-            oif: Some(DEVS[0]),
-            ..Flow4::to(NET, Ipv4Addr(next_hop))
+        let gateway_of = |dst: [u8; 4]| {
+            let table = crate::route::snapshot_in(NET);
+            let held = table.iter().find(|route| route.dst == dst);
+            held.map(|route| route.gateway)
         };
-        if crate::route::route_output(&direct).is_ok() {
-            return Err("a packet to a reserved address goes to an IPv6 router");
-        }
-        let table = crate::route::snapshot_in(NET);
-        if table.iter().any(|route| route.gateway[0] == 255) {
+        if gateway_of(NEAR) != Some([0; 4]) {
             return Err("/proc/net/route has an IPv4 address for an IPv6 router");
         }
         if request_in(NET, RTM_DELROUTE, 0, &single) != 0 || way(1).is_some() {
             return Err("a route was not deleted by its IPv6 router");
-        }
-        if crate::arp_cache::lookup(&dev, [255, 0, 1, 0]).is_some() {
-            return Err("a router that nobody named has an address");
         }
 
         // Next hops of both families.
@@ -705,6 +683,72 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", an_ipv4_route_has_an_ipv6_router);
+
+/// `fib_check_nh_v4_gw`, `ip_neigh_gw4`: 255.0.0.1 and up, but for the broadcast address,
+/// are routers and destinations like others, with routes through IPv6 routers beside
+/// them.
+fn a_router_from_255_0_0_1_is_one_like_others() -> TestResult {
+    use super::next_hop::RTA_VIA;
+    use crate::route::{route_output, Gateway};
+    const NET: u64 = 0x6e73_72a4;
+    const HIGH: [u8; 4] = [255, 0, 0, 1];
+    const FAR: [u8; 4] = [203, 0, 113, 0];
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0, 0x67];
+    with_devices(NET, |oifs| {
+        let oif = oifs[0].to_ne_bytes();
+        let router = via(&ROUTER6);
+        let through = |dst: &[u8; 4], attrs: &[(u16, &[u8])]| {
+            let mut route = route_body(AF_INET, 24, TABLE_MAIN, RTN_UNICAST, dst, attrs);
+            // RTNH_F_ONLINK.
+            route[8] = 4;
+            route
+        };
+        let high = [(NHA_OIF, &oif[..]), (NHA_GATEWAY, &HIGH[..])];
+        let made = [
+            new(NET, &through(&NEAR, &[(RTA_VIA, &router), (RTA_OIF, &oif)])),
+            new(
+                NET,
+                &through(&FAR, &[(RTA_GATEWAY, &HIGH), (RTA_OIF, &oif)]),
+            ),
+            add(NET, CREATE, &body(AF_INET, true, 5, &high)),
+        ];
+        if made != [0; 3] {
+            return Err("a router from 255.0.0.1 up was refused");
+        }
+        let broadcast = [(RTA_GATEWAY, &[255u8; 4][..]), (RTA_OIF, &oif)];
+        if new(NET, &through(&[203, 0, 114, 0], &broadcast)) != -EINVAL {
+            return Err("the broadcast address was taken for a router");
+        }
+        let next_hop = |dst: [u8; 4], oif: Option<&str>| {
+            let flow = Flow4 {
+                oif,
+                ..Flow4::to(NET, Ipv4Addr(dst))
+            };
+            route_output(&flow).ok().map(|found| found.nexthop)
+        };
+        let high = Some(Gateway::from(HIGH));
+        if next_hop([203, 0, 113, 7], None) != high
+            || next_hop(HIGH, Some(DEVS[0])) != high
+            || next_hop([198, 51, 100, 7], None) != Some(Gateway::V6(ROUTER6))
+        {
+            return Err("a packet does not go to the router of its route");
+        }
+        // Its neighbour is asked for by ARP, and is none of the IPv6 router.
+        crate::arp_cache::insert(DEVS[0], HIGH, MAC);
+        let known = crate::arp_cache::lookup(DEVS[0], HIGH);
+        let other = crate::arp_cache::lookup(DEVS[0], Gateway::V6(ROUTER6));
+        crate::arp_cache::remove(DEVS[0], HIGH);
+        if known != Some(MAC) || other.is_some() {
+            return Err("two routers have one neighbour");
+        }
+        let table = crate::route::snapshot_in(NET);
+        if !table.iter().any(|route| route.gateway == HIGH) {
+            return Err("/proc/net/route does not show the router");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", a_router_from_255_0_0_1_is_one_like_others);
 
 /// `remove_nexthop`, `remove_nexthop_from_groups`: of the groups that lose a member the
 /// one comes first that was the last to get its members or to lose one, and the IPv6

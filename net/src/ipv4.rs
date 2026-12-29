@@ -43,6 +43,7 @@ use narf_lib::tcb_arena::TcbVec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
+use crate::nexthop::Gateway;
 use crate::pkt::{
     set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN,
     IPV4_HDR_LEN,
@@ -248,23 +249,20 @@ pub fn ipv4_send(
     let dst_raw = dst.to_u32();
     let mask_raw = binding.netmask.to_u32();
     let addr_raw = binding.addr.to_u32();
-    let nexthop_ip = if dst == Ipv4Addr::BROADCAST {
-        dst
+    let next_hop = if dst == Ipv4Addr::BROADCAST {
+        Gateway::V4(dst)
     } else if let Some(route) =
         crate::route::route_lookup_raw_oif_in(snap.net_ns_id, dst, Some(iface_name))
     {
-        route.gateway.unwrap_or(dst)
+        route.gateway.unwrap_or(Gateway::V4(dst))
     } else if (dst_raw & mask_raw) == (addr_raw & mask_raw) {
-        dst
+        Gateway::V4(dst)
     } else {
-        binding.gateway.ok_or(SendError::ArpTimeout)?
+        Gateway::V4(binding.gateway.ok_or(SendError::ArpTimeout)?)
     };
-    if nexthop_ip == dst && crate::route::via6::is_number(dst.0) {
-        return Err(SendError::ArpTimeout);
-    }
 
     // Broadcast maps directly; anything else is filled in by the neighbour.
-    let broadcast = dst == Ipv4Addr::BROADCAST || nexthop_ip == Ipv4Addr::BROADCAST;
+    let broadcast = next_hop == Gateway::V4(Ipv4Addr::BROADCAST);
     let dst_mac: [u8; 6] = if broadcast { [0xFF; 6] } else { [0u8; 6] };
 
     // Build the frame on the stack.
@@ -293,7 +291,7 @@ pub fn ipv4_send(
     crate::tcp_stack::neigh_output_on(
         snap.net_ns_id,
         iface_name,
-        nexthop_ip.0,
+        next_hop,
         total,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {

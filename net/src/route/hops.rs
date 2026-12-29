@@ -13,15 +13,15 @@ use core::ops::{Deref, DerefMut};
 
 use narf_lib::sysctl::ipv4::ignores_routes_with_linkdown;
 
-use super::{iface_src_for, key, via6, FibAlias, Flow4, ROUTE_TABLE};
+use super::{iface_src_for, key, FibAlias, Flow4, Gateway, ROUTE_TABLE};
 use crate::arp_cache::{self, ArpState};
-use crate::ipv4::Ipv4Addr;
+use crate::ipv6::ndp::{self, NeighState};
 
 /// One of several next hops of a route (`struct fib_nh`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hop {
     pub(crate) iface: String,
-    pub(crate) gateway: Option<Ipv4Addr>,
+    pub(crate) gateway: Option<Gateway>,
     /// `fib_nh_weight`: its share of the flows, 1 to 256.
     pub(crate) weight: u16,
     /// RTNH_F_ONLINK.
@@ -56,7 +56,7 @@ impl DerefMut for Hops {
 
 /// A next hop that an RTM_DELROUTE names: the device and the gateway, where
 /// `None` is any.
-pub type HopMatch = (Option<String>, Option<Ipv4Addr>);
+pub type HopMatch = (Option<String>, Option<Gateway>);
 
 impl Hop {
     /// Whether no flow is given to it now.
@@ -81,16 +81,17 @@ impl Hop {
 
     /// `fib_good_nh`: the neighbour is not one that has no answer so far.
     fn answers(&self, net_ns_id: u64) -> bool {
-        use crate::ipv6::ndp::NeighState;
-        let ip = self.gateway.map(|gateway| gateway.0);
-        if let Some(router) = ip.and_then(|ip| via6::router_of(net_ns_id, ip)) {
-            let state = via6::state(net_ns_id, &self.iface, &router);
-            return !matches!(state, Some(NeighState::Incomplete | NeighState::Failed));
+        match self.gateway {
+            Some(Gateway::V4(router)) => {
+                let state = arp_cache::entry_state(&self.iface, router.0);
+                !matches!(state, Some(ArpState::Incomplete | ArpState::Failed))
+            }
+            Some(Gateway::V6(router)) => {
+                let state = ndp::state_in(net_ns_id, &self.iface, &router);
+                !matches!(state, Some(NeighState::Incomplete | NeighState::Failed))
+            }
+            None => true,
         }
-        let state = self
-            .gateway
-            .and_then(|gateway| arp_cache::entry_state(&self.iface, gateway.0));
-        !matches!(state, Some(ArpState::Incomplete | ArpState::Failed))
     }
 }
 
@@ -133,7 +134,7 @@ impl FibAlias {
     /// `fib_nh_match` with RTA_MULTIPATH: whether the next hops are those of
     /// `asked`, in their order.
     pub(super) fn has_hops(&self, asked: &[HopMatch]) -> bool {
-        let named = |at: usize, iface: &str, gateway: Option<Ipv4Addr>| {
+        let named = |at: usize, iface: &str, gateway: Option<Gateway>| {
             asked.get(at).is_some_and(|(dev, gw)| {
                 dev.as_ref().is_none_or(|dev| dev == iface) && (gw.is_none() || *gw == gateway)
             })
@@ -189,7 +190,7 @@ impl FibAlias {
                 score += 1;
             }
             if own.is_some_and(|own| {
-                iface_src_for(&hop.iface, hop.gateway.unwrap_or(flow.dst)) == own
+                iface_src_for(&hop.iface, hop.gateway.unwrap_or(Gateway::V4(flow.dst))) == own
             }) {
                 score += 2;
             }

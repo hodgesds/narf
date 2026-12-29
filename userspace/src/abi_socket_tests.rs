@@ -8645,7 +8645,7 @@ fn smoke_abi_netlink_route_point_lookup() -> TestResult {
                 addr: narf_net::ipv4::Ipv4Addr([198, 19, 7, 0]),
                 prefix_len: 24,
             },
-            gateway: Some(narf_net::ipv4::Ipv4Addr([192, 0, 2, 1])),
+            gateway: Some(narf_net::ipv4::Ipv4Addr([192, 0, 2, 1]).into()),
             iface: alloc::string::String::from(iface),
             src_hint: None,
             metric: 0,
@@ -13989,7 +13989,7 @@ fn smoke_abi_socket_ip_unicast_if_picks_the_output_device() -> TestResult {
         narf_net::route::route_add(narf_net::route::Route {
             net_ns_id: 0,
             dst: net,
-            gateway: Some(narf_net::ipv4::Ipv4Addr(A_GW)),
+            gateway: Some(narf_net::ipv4::Ipv4Addr(A_GW).into()),
             iface: alloc::string::String::from(A),
             src_hint: None,
             metric: 0,

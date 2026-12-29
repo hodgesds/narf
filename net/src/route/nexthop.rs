@@ -12,12 +12,13 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    key, lookup_raw, table_lookup, via6, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE,
+    key, lookup_raw, table_lookup, Fib, FibAlias, Flow4, Gateway, Route, Scope, ROUTE_TABLE,
     TABLE_MAIN,
 };
 use crate::arp_cache;
 use crate::iface::NetIfaceSnapshot;
 use crate::ipv4::Ipv4Addr;
+use crate::ipv6::ndp::{self, NeighState};
 use crate::prefix_trie::PrefixTrie;
 
 /// Whether some table has had more than one default route
@@ -28,16 +29,12 @@ static SEVERAL_DEFAULTS: AtomicBool = AtomicBool::new(false);
 /// unanswered (NUD_FAILED). Lock order: the routes, then the neighbours.
 fn is_silent(alias: &FibAlias) -> bool {
     let net_ns_id = alias.route.net_ns_id;
-    alias.with_first(|iface, gateway| {
-        let Some(gateway) = gateway else {
-            return false;
-        };
-        match via6::router_of(net_ns_id, gateway.0) {
-            Some(router) => {
-                via6::state(net_ns_id, iface, &router) == Some(crate::ipv6::ndp::NeighState::Failed)
-            }
-            None => arp_cache::resolution_failed(iface, gateway.0),
+    alias.with_first(|iface, gateway| match gateway {
+        Some(Gateway::V4(router)) => arp_cache::resolution_failed(iface, router.0),
+        Some(Gateway::V6(router)) => {
+            ndp::state_in(net_ns_id, iface, &router) == Some(NeighState::Failed)
         }
+        None => false,
     })
 }
 
@@ -62,16 +59,16 @@ pub(super) fn default_added(table: &mut PrefixTrie<FibAlias>, place: usize) {
     }
 }
 
-/// The neighbour `ip` of `iface` got an address, could not be resolved, or is
+/// The neighbour `router` of `iface` got an address, could not be resolved, or is
 /// gone: note it at the default routes through it. Never under the lock of the
 /// routes or of the neighbours.
-pub(crate) fn gateway_changed(iface: &str, ip: [u8; 4]) {
+pub(crate) fn gateway_changed(iface: &str, router: Gateway) {
     if !SEVERAL_DEFAULTS.load(Ordering::Acquire) {
         return;
     }
     let note = |fib: &mut Fib| {
         for_defaults(fib, |alias| {
-            let through = Some(Ipv4Addr(ip));
+            let through = Some(router);
             if alias.with_first(|dev, gateway| gateway == through && dev == iface) {
                 alias.silent = is_silent(alias);
             }
