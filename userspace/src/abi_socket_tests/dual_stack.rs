@@ -31,6 +31,7 @@ mod reset;
 mod reuseport;
 mod send_messages;
 mod timestamps;
+mod within_host;
 
 const ANY6: [u8; 16] = [0; 16];
 const LOOP6: [u8; 16] = IN6ADDR_LOOPBACK;

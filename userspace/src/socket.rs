@@ -6444,8 +6444,7 @@ impl SocketFile {
                 // Each cell is shared with the opposite endpoint, for AF_UNIX
                 // and loopback INET alike. EOF/RDHUP is meaningful only on
                 // our rx, and a reset only on our tx; HUP is published on
-                // both rings once both directions are closed, so arming it
-                // on rx alone cannot miss it. The old INET masks dropped
+                // our rx once both our directions are closed. The old INET masks dropped
                 // EPOLLRDHUP entirely, so an epoll watching a loopback TCP
                 // socket for RDHUP (a WebSocket peer's close) never woke
                 // from the cell and only a rescan could find it.
@@ -7041,7 +7040,13 @@ impl SocketFile {
                         bits |= narf_filesystem::POLL_PRI;
                     }
                 }
-                if rx_closed && tx.is_closed() {
+                // The two differ in what the other end's part in it is: a FIN
+                // of TCP shuts down one way of this end alone.
+                let hung_up = match self.domain {
+                    AF_UNIX => tx.is_closed(),
+                    _ => rx.reader_is_hung_up(),
+                };
+                if rx_closed && hung_up {
                     bits |= narf_filesystem::POLL_HUP;
                 }
                 // `unix_poll`, `tcp_poll`: a pending `sk_err` (the peer
@@ -15322,6 +15327,7 @@ impl Drop for SocketFile {
         //   `err = -EPIPE`). Leaving rx open let a peer keep buffering into a
         //   ring no one would ever read — a lost write reported as success.
         let mut unread = Vec::new();
+        let mut reset = false;
         if let Some((rx, tx)) = self.loopback_rings() {
             // `tcp_close`: a FIN, or an RST when received data was unread or
             // SO_LINGER is 0 seconds. One that `accept` has not returned is
@@ -15330,7 +15336,7 @@ impl Drop for SocketFile {
                 let opts = self.options.lock();
                 opts.linger_on && opts.linger_sec == 0
             };
-            let reset = rx.has_data() || aborts || self.pending_accept.load(Ordering::Acquire);
+            reset = rx.has_data() || aborts || self.pending_accept.load(Ordering::Acquire);
             if reset {
                 RingBuf::reset_peer(&rx, &tx);
             }
@@ -15361,8 +15367,12 @@ impl Drop for SocketFile {
             }
             SocketState::InetConnected { tx, rx, .. }
             | SocketState::Inet6Connected { tx, rx, .. } => {
-                tx.close();
-                rx.close();
+                if reset {
+                    tx.close();
+                    rx.close();
+                } else {
+                    RingBuf::shutdown_tcp(rx, tx, SHUT_RDWR);
+                }
                 true
             }
             _ => false,
@@ -16362,10 +16372,13 @@ impl RingBuf {
     }
 
     const DIRECTION_CLOSED: u8 = 1;
+    /// Both ways are shut, for a TCP socket those of the one that reads this ring.
     const HUNG_UP: u8 = 2;
     /// The TCP socket that reads this ring has shut down its receiving side
     /// ([`Self::shutdown_tcp`]). The other end can still write.
     const READER_DONE: u8 = 4;
+    /// The TCP socket that writes this ring has sent its FIN.
+    const WRITER_DONE: u8 = 8;
 
     fn is_closed(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) & Self::DIRECTION_CLOSED != 0

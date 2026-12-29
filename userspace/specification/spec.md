@@ -1351,7 +1351,11 @@ listener wakes waiters already armed on it with that terminal level. A Unix
 listener instead stays listening across `shutdown()`: a receive shutdown
 polls `EPOLLIN|EPOLLRDNORM|EPOLLRDHUP` (plus `EPOLLHUP` once both directions
 shut), refuses new connects, and keeps queued connections acceptable. A peer's `SHUT_RD` leaves a read-only watcher quiet
-until input, receive shutdown, or a pending error arrives. On TCP within the
+until input, receive shutdown, or a pending error arrives. The FIN of the
+other end of a TCP connection, by `shutdown` or `close`, shuts down one way of
+the end that gets it, within the host as from elsewhere, so that this end polls
+`EPOLLHUP` only once it has sent its own FIN or its connection was reset
+(`RingBuf::shutdown_tcp`). On TCP within the
 host a peer's `SHUT_RD` is not told at all: its reader gets what is queued and
 then the end of the stream, the sender goes on, and only when that peer has sent
 its FIN too does data for it bring a reset. NARF also wakes

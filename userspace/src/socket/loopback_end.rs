@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_input.c (tcp_reset, tcp_rcv_state_process),
 // net/ipv4/tcp.c (tcp_sendmsg_locked, tcp_shutdown), net/ipv4/af_inet.c
-// (inet_getname, inet_shutdown).
+// (inet_getname, inet_shutdown), net/ipv4/tcp.c (tcp_poll).
 // Linux kernel credits: see LICENSES.md.
 
 //! What is left of a TCP connection within the host when an end has closed it or
@@ -78,6 +78,8 @@ impl SocketFile {
     /// The other end has answered with a reset (`tcp_done`).
     pub(super) fn loopback_was_reset(&self) {
         if let Some((rx, tx)) = self.loopback_rings() {
+            rx.close();
+            tx.close();
             Self::psock_loopback_fin(&rx, &tx, true);
         }
     }
@@ -112,23 +114,32 @@ impl RingBuf {
     /// queued, and then the end of the stream. Only once this end has sent its FIN too is
     /// data that still comes answered with a reset (`tcp_rcv_state_process`, see
     /// [`SocketFile::send_after_fin`]).
+    ///
+    /// EPOLLHUP is for the end that is shut down both ways (`tcp_poll`): the other end's FIN
+    /// is one of its ways, its own FIN the other.
     pub(super) fn shutdown_tcp(rx: &Self, tx: &Self, how: u32) {
+        if how != SHUT_WR {
+            rx.mark_closed(Self::READER_DONE);
+        }
+        if how != SHUT_RD {
+            tx.mark_closed(Self::DIRECTION_CLOSED | Self::WRITER_DONE);
+        }
         // Paired with the SeqCst fetch_or in mark_closed: of two calls that each shut down
         // one direction, at least one sees the other's.
-        let (other, done) = match how {
-            SHUT_RD => {
-                rx.mark_closed(Self::READER_DONE);
-                (tx, Self::DIRECTION_CLOSED)
-            }
-            SHUT_WR => {
-                tx.mark_closed(Self::DIRECTION_CLOSED);
-                (rx, Self::DIRECTION_CLOSED | Self::READER_DONE)
-            }
-            _ => return Self::shutdown_unix(rx, tx, SHUT_RDWR),
-        };
-        if other.shutdown.load(Ordering::SeqCst) & done != 0 {
-            Self::shutdown_unix(rx, tx, SHUT_RDWR);
+        let [read, written] = [rx, tx].map(|ring| ring.shutdown.load(Ordering::SeqCst));
+        let ended = |ring| ring & (Self::WRITER_DONE | Self::READER_DONE) != 0;
+        if written & Self::WRITER_DONE != 0 && ended(read) {
+            rx.close();
         }
+        if read & Self::WRITER_DONE != 0 && ended(written) {
+            tx.close();
+        }
+    }
+
+    /// Whether the TCP socket that reads this ring polls EPOLLHUP: it is shut down both ways,
+    /// or its connection is over.
+    pub(super) fn reader_is_hung_up(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire) & Self::HUNG_UP != 0
     }
 
     /// Whether the TCP socket that reads this ring has done `shutdown(SHUT_RD)`.

@@ -11,39 +11,39 @@
 use super::*;
 
 const ECONNRESET: i64 = -104;
-const EPIPE: i64 = -32;
-const SHUT_RD: u64 = 0;
-const SHUT_WR: u64 = 1;
-const POLLIN: u16 = 0x1;
-const POLLOUT: u16 = 0x4;
-const POLLERR: u16 = 0x8;
-const POLLHUP: u16 = 0x10;
-const POLLRDHUP: u16 = 0x2000;
+pub(super) const EPIPE: i64 = -32;
+pub(super) const SHUT_RD: u64 = 0;
+pub(super) const SHUT_WR: u64 = 1;
+pub(super) const POLLIN: u16 = 0x1;
+pub(super) const POLLOUT: u16 = 0x4;
+pub(super) const POLLERR: u16 = 0x8;
+pub(super) const POLLHUP: u16 = 0x10;
+pub(super) const POLLRDHUP: u16 = 0x2000;
 
 /// The addresses of both families.
-const LOOPS: [At; 2] = [At::Inet(LOOP4), At::Inet6(LOOP6)];
+pub(super) const LOOPS: [At; 2] = [At::Inet(LOOP4), At::Inet6(LOOP6)];
 
-fn send(fd: u64, data: &[u8]) -> Option<i64> {
+pub(super) fn send(fd: u64, data: &[u8]) -> Option<i64> {
     const MSG_NOSIGNAL: u64 = 0x4000;
     let args = a3(fd, data.as_ptr() as u64, data.len() as u64, MSG_NOSIGNAL);
     call(Syscall::SocketSend.raw(), args)
 }
 
-fn recv(fd: u64) -> Option<i64> {
+pub(super) fn recv(fd: u64) -> Option<i64> {
     sockopt_recv_nb(fd, &mut [0u8; 16])
 }
 
-fn shutdown(fd: u64, how: u64) -> bool {
+pub(super) fn shutdown(fd: u64, how: u64) -> bool {
     call(Syscall::SocketShutdown.raw(), a1(fd, how)) == Some(0)
 }
 
 /// What SO_ERROR reads.
-fn pending(fd: u64) -> Result<i32, &'static str> {
+pub(super) fn pending(fd: u64) -> Result<i32, &'static str> {
     const SO_ERROR: u64 = 4;
     sockopt_get_int(fd, SOL_SOCKET, SO_ERROR)
 }
 
-fn events(fd: u64) -> Result<u16, &'static str> {
+pub(super) fn events(fd: u64) -> Result<u16, &'static str> {
     let wanted = POLLIN | POLLOUT | POLLRDHUP;
     let mut pfd = [0u8; 8];
     pfd[..4].copy_from_slice(&(fd as i32).to_ne_bytes());
@@ -66,7 +66,7 @@ fn aborts_on_close(fd: u64) -> Result<(), &'static str> {
 }
 
 /// A listener at `at` and `port`, and a client that is connected to it.
-fn connected(at: At, port: u16) -> Result<(u64, u64), &'static str> {
+pub(super) fn connected(at: At, port: u16) -> Result<(u64, u64), &'static str> {
     let listener = listening(at, port)?;
     let client = socket_for(at, SOCK_STREAM)?;
     match connect_at(client, at, port) {
@@ -76,7 +76,7 @@ fn connected(at: At, port: u16) -> Result<(u64, u64), &'static str> {
 }
 
 /// Both ends of a connection to `at` and `port`: the client and the other one.
-fn ends(at: At, port: u16) -> Result<(u64, u64), &'static str> {
+pub(super) fn ends(at: At, port: u16) -> Result<(u64, u64), &'static str> {
     let (listener, client) = connected(at, port)?;
     let (conn, _) = accept(listener)?;
     sockopt_close(&[listener]);
