@@ -214,6 +214,19 @@ use crate::transport::{HciTransport, TransportError};
 mod link_security;
 use link_security::{Gate, HeldDlc, LinkCipher};
 
+#[path = "pump_background.rs"]
+mod background;
+use background::{legacy_kind, Background, Found, Heard};
+
+#[path = "pump_discovery.rs"]
+mod discovery;
+pub(crate) use discovery::ServiceFilter;
+use discovery::{Discovery, InquiryHit};
+
+#[path = "pump_link_report.rs"]
+mod link_report;
+use link_report::{LinkReport, NameRequest};
+
 #[path = "pump_classic_pairing.rs"]
 mod classic_pairing;
 pub(crate) use classic_pairing::classic_pin_must_be_full;
@@ -504,6 +517,11 @@ struct OutboundOpen {
 }
 
 impl OutboundOpen {
+    /// Whether an LE link to the peer is waited for.
+    fn awaits_le_link(&self) -> bool {
+        self.state == OutboundState::AclPending && matches!(self.kind, OutboundKind::LeCoc { .. })
+    }
+
     fn new(peer: [u8; 7], kind: OutboundKind, sec_level: u8) -> Self {
         Self {
             peer,
@@ -594,6 +612,8 @@ struct Connection {
     /// The peer no longer has the key it bonded with (Linux
     /// `HCI_CONN_AUTH_FAILURE`).
     auth_failure: bool,
+    /// What userspace knows of the link.
+    report: LinkReport,
     dispatcher: l2cap::Dispatcher,
     smp: Option<SmpSession>,
     /// Pairing over a BR/EDR link, for keys of LE.
@@ -643,6 +663,7 @@ impl Connection {
             on_air: peer_addr,
             own_on_air: [0; 7],
             auth_failure: false,
+            report: LinkReport::default(),
             dispatcher: l2cap::Dispatcher::new(),
             smp: None,
             cross: CrossTransport::default(),
@@ -767,10 +788,20 @@ pub struct PumpCore {
     /// The BR/EDR peer whose Connection Request was accepted last, and the
     /// class it gave.
     called_by: ([u8; 6], [u8; 3]),
-    /// LE auto-connect engine (mgmt ADD_DEVICE action 0x02): the
-    /// filter accept list it programmed and the accept-list create
-    /// it keeps pending. See [`crate::autoconnect`].
-    autoconn: AutoConnect,
+    /// What the controller was told for the passive scan by which LE peers
+    /// are found, and the call that came of it.
+    background: Background,
+    /// The discovery that userspace asked for.
+    discovery: Discovery,
+    /// Peers that PAIR_DEVICE waits for a link with, and the IO capability
+    /// it named.
+    pair_calls: Vec<([u8; 7], u8)>,
+    /// When the LE connect under way is given up.
+    connect_until: Option<narf_time::Deadline>,
+    /// The LE scan has the controller filter duplicates, and is done with
+    /// the extended commands.
+    scan_filters: bool,
+    scan_extended: bool,
     /// GAP extended scanner state (issue #823): extended scan
     /// discovery. Mirrors the legacy `central` field; driven by
     /// `dispatch_event` for inbound extended reports / scan timeout
@@ -821,18 +852,17 @@ pub struct PumpCore {
     /// Write_Scan_Enable mode awaiting its Command Complete; applied
     /// to `classic.scan_mode` only on success.
     pending_scan_mode: Option<u8>,
-    /// BD_ADDR of the in-flight HCI_Remote_Name_Request, if any.
-    /// Only one name request may be outstanding (the controller
-    /// rejects a second with Command Disallowed); cleared on its
-    /// Remote Name Request Complete, or on a refused Command
-    /// Status (no Complete follows a refusal).
-    pending_name: Option<[u8; 6]>,
+    /// The HCI_Remote_Name_Requests in flight, in issue order. One ends
+    /// with its Remote Name Request Complete, or with a refused Command
+    /// Status (no Complete follows a refusal): a controller that is busy
+    /// with one may refuse a second with Command Disallowed.
+    name_requests: Vec<NameRequest>,
     /// Handles with a host-initiated HCI Disconnect in flight, in
     /// issue order (issue #1527): [`PumpCore::disconnect`] sends
     /// HCI_Disconnect and records the handle here; the
     /// Disconnection Complete removes it, or a refused Command
     /// Status does (no Complete follows a refusal — same
-    /// discipline as `pending_name`). Command Status events arrive
+    /// discipline as `name_requests`). Command Status events arrive
     /// in issue order (Vol 4 Part E §7.7.15: one status per
     /// command, in order), so a refused status belongs to the
     /// oldest entry. A second disconnect for a handle already
@@ -962,7 +992,12 @@ impl PumpCore {
             initiating_as,
             initiating_to: [0; 7],
             called_by: ([0; 6], [0; 3]),
-            autoconn: AutoConnect::default(),
+            background: Background::default(),
+            discovery: Discovery::default(),
+            pair_calls: Vec::new(),
+            connect_until: None,
+            scan_filters: false,
+            scan_extended: false,
             ext_central: gap::ExtendedScanner::new(),
             ext_adv_sets: Vec::new(),
             pending_ext_adv: None,
@@ -973,7 +1008,7 @@ impl PumpCore {
             last_sync_transfer: None,
             pending_page: None,
             pending_scan_mode: None,
-            pending_name: None,
+            name_requests: Vec::new(),
             disconnecting: VecDeque::new(),
             pending_inquiry_mode: None,
             bonds: BondStore::new(),
@@ -1622,27 +1657,21 @@ impl PumpCore {
         let mut addr6 = [0u8; 6];
         addr6.copy_from_slice(&peer[1..7]);
         if le {
-            // `peer` is HCI domain here: 1 is LE random.
-            let peer_type = if peer[0] == 1 {
-                gap::PeerAddressType::Random
-            } else {
-                gap::PeerAddressType::Public
-            };
-            match self.central_connect(peer_type, addr6) {
-                Ok(()) => {}
-                Err(CentralError::WrongPhase) | Err(CentralError::Transport) => {
-                    return BtConnectStatus::Busy;
-                }
-                Err(_) => return BtConnectStatus::Failed,
+            if !crate::mgmt::low_energy(self.index as u16) {
+                return BtConnectStatus::Failed;
             }
-        } else {
-            match self.classic_connect(addr6) {
-                Ok(()) => {}
-                Err(ClassicError::WrongPhase) | Err(ClassicError::Transport) => {
-                    return BtConnectStatus::Busy;
-                }
-                Err(_) => return BtConnectStatus::Failed,
+            // The peer is called once it is heard (Linux
+            // `hci_connect_le_scan`).
+            self.outbound.push(OutboundOpen::new(peer, kind, sec_level));
+            self.background_service();
+            return BtConnectStatus::Pending;
+        }
+        match self.classic_connect(addr6) {
+            Ok(()) => {}
+            Err(ClassicError::WrongPhase) | Err(ClassicError::Transport) => {
+                return BtConnectStatus::Busy;
             }
+            Err(_) => return BtConnectStatus::Failed,
         }
         self.outbound.push(OutboundOpen::new(peer, kind, sec_level));
         BtConnectStatus::Pending
@@ -1929,14 +1958,12 @@ impl PumpCore {
         }
     }
 
-    /// The LE connect this side was about came to nothing: no channel opens
-    /// on it, and userspace is told unless it was called off (Linux
-    /// `hci_connect_le_scan_cleanup`).
-    fn le_connect_failed(&mut self, status: u8) {
-        self.fail_outbound_acl_pending(true);
-        if status != STATUS_UNKNOWN_CONNECTION_ID {
-            let peer = identity::resolve(self.index as u16, &self.initiating_to);
-            crate::mgmt::connect_failed(self.index, true, &peer, status);
+    /// Fail the channels that wait for an LE link with `peer`.
+    fn fail_outbound_to(&mut self, peer: &[u8; 7]) {
+        for rec in self.outbound.iter_mut() {
+            if rec.awaits_le_link() && rec.peer == *peer {
+                rec.state = OutboundState::Failed;
+            }
         }
     }
 
@@ -2842,26 +2869,71 @@ impl PumpCore {
         Ok(le_address(1, &address))
     }
 
-    /// Send LE Set Scan Parameters, for this side's address of the moment.
+    /// Send LE Set Scan Parameters, or the extended ones, for a scan that
+    /// goes out under `own`.
     fn send_scan_parameters(
         &mut self,
         mut params: gap::ScanParameters,
+        own: [u8; 7],
+        extended: bool,
     ) -> Result<(), TransportError> {
-        if self.link_address()?[0] == 1 {
-            params.own_address_type = gap::OwnAddressType::Random;
+        params.own_address_type = self.own_address_type(&own);
+        self.scan_extended = extended;
+        if !extended {
+            return self.send_command(op::HCI_LE_SET_SCAN_PARAMETERS, &params.encode());
         }
-        self.send_command(op::HCI_LE_SET_SCAN_PARAMETERS, &params.encode())
+        // LE 1M, and LE Coded with three times the interval (Linux
+        // `hci_le_set_ext_scan_param_sync`).
+        let phy = |times: u16| gap::ExtendedScanPhyParams {
+            scan_type: params.scan_type,
+            scan_interval: params.scan_interval.saturating_mul(times),
+            scan_window: params.scan_window.saturating_mul(times),
+        };
+        let (uncoded, coded) = crate::mgmt::scan_phys(self.index as u16);
+        let extended = gap::ExtendedScanParameters {
+            own_address_type: params.own_address_type,
+            scanning_filter_policy: params.scanning_filter_policy,
+            phys_1m: uncoded.then(|| phy(1)),
+            phys_coded: coded.then(|| phy(3)),
+        };
+        self.send_command(op::HCI_LE_SET_EXTENDED_SCAN_PARAMETERS, &extended.encode())
     }
 
-    /// Send LE Create Connection, likewise.
+    /// Switch the scan on or off that [`Self::send_scan_parameters`] was
+    /// about.
+    fn send_scan_enable(&mut self, enable: bool) -> Result<(), TransportError> {
+        let filters = enable && self.scan_filters;
+        if self.scan_extended {
+            let params = gap::ExtendedScanEnable {
+                enable,
+                filter_duplicates: if filters {
+                    gap::ExtendedDuplicateFilter::Enabled
+                } else {
+                    gap::ExtendedDuplicateFilter::Disabled
+                },
+                duration: 0,
+                period: 0,
+            };
+            return self.send_command(op::HCI_LE_SET_EXTENDED_SCAN_ENABLE, &params.encode());
+        }
+        let params = gap::ScanEnable {
+            enable,
+            filter_duplicates: filters,
+        };
+        self.send_command(op::HCI_LE_SET_SCAN_ENABLE, &params.encode())
+    }
+
+    fn send_scan_disable(&mut self) -> Result<(), TransportError> {
+        self.send_scan_enable(false)
+    }
+
+    /// Send LE Create Connection, for this side's address of the moment.
     fn send_create_connection(
         &mut self,
         mut cc: gap::CreateConnection,
     ) -> Result<(), TransportError> {
         let own = self.link_address()?;
-        if own[0] == 1 {
-            cc.own_address_type = gap::OwnAddressType::Random;
-        }
+        cc.own_address_type = self.own_address_type(&own);
         self.initiating_as = own;
         self.initiating_to = le_address(cc.peer_address_type as u8, &cc.peer_address);
         self.send_command(op::HCI_LE_CREATE_CONNECTION, &cc.encode())
@@ -2879,20 +2951,14 @@ impl PumpCore {
     }
 
     /// When this side's resolvable private address is to be changed on the
-    /// air: once it has run out, while an advertisement or the background
-    /// create goes on under it and the controller can take another. Anything
-    /// that starts later gets a new address by itself.
+    /// air: once it has run out, while an advertisement goes on under it and
+    /// the controller can take another. Anything that starts later gets a
+    /// new address by itself.
     pub(super) fn next_address_change(&self) -> Option<narf_time::Deadline> {
         let index = self.index as u16;
         crate::mgmt::local_irk(index)?;
-        let private = identity::advertises_privately(index);
-        let changes = if self.autoconnect_owns_initiator() {
-            // Next to an advertisement that shows the identity address the
-            // create would only go out under the old one again.
-            !self.autoconn.cancelling && private != Some(false)
-        } else {
-            self.central.at_rest() && private == Some(true)
-        };
+        let changes = (self.central.at_rest() || self.scans_passively())
+            && identity::advertises_privately(index) == Some(true);
         let (_, until) = identity::last_own_rpa(index).filter(|_| changes)?;
         Some(until)
     }
@@ -2904,12 +2970,11 @@ impl PumpCore {
         if !self.next_address_change().is_some_and(|at| at.expired()) {
             return;
         }
-        if self.autoconnect_owns_initiator() {
-            // The next create goes out under a new address.
-            self.autoconn.cancelling = self
-                .send_command(op::HCI_LE_CREATE_CONNECTION_CANCEL, &[])
-                .is_ok();
-            if !self.autoconn.cancelling {
+        if self.scans_passively() {
+            // The controller takes no other address while it scans (§7.8.4).
+            // The scan goes on under the new one.
+            self.stop_passive_scan();
+            if self.scans_passively() {
                 identity::keep_own_rpa(index);
             }
             return;
@@ -3080,6 +3145,8 @@ enum PendingConnect {
     Legacy(gap::CreateConnection),
     /// Extended LE Create Connection (§7.8.66).
     Extended(gap::ExtendedCreateConnection),
+    /// A connect to a peer that a scan has heard.
+    Found(Found),
 }
 
 /// Errors from the GAP central initiator API (issue #1312).
@@ -3109,15 +3176,12 @@ impl PumpCore {
     /// so the controller never receives Enable before its parameters
     /// are accepted. Only from Idle.
     pub fn central_start_scan(&mut self, params: gap::ScanParameters) -> Result<(), CentralError> {
-        if self.autoconnect_owns_initiator() {
-            // The background auto-connect yields: cancel its create
-            // and start the scan once the cancel lands.
-            return self.autoconnect_yield(Deferred::Scan(params));
-        }
         if !self.central.at_rest() {
             return Err(CentralError::WrongPhase);
         }
-        self.send_scan_parameters(params)
+        self.scan_filters = false;
+        let own = self.link_address().map_err(|_| CentralError::Transport)?;
+        self.send_scan_parameters(params, own, false)
             .map_err(|_| CentralError::Transport)?;
         self.central.note_parameters_sent();
         Ok(())
@@ -3127,23 +3191,10 @@ impl PumpCore {
     /// Only from Scanning; completion returns the phase to Idle.
     pub fn central_stop_scan(&mut self) -> Result<(), CentralError> {
         if self.central.phase != CentralPhase::Scanning {
-            // A scan still waiting behind an auto-connect cancel is
-            // stopped by dropping it.
-            if matches!(self.autoconn.deferred, Some(Deferred::Scan(_))) {
-                self.autoconn.deferred = None;
-                return Ok(());
-            }
             return Err(CentralError::WrongPhase);
         }
-        self.send_command(
-            op::HCI_LE_SET_SCAN_ENABLE,
-            &gap::ScanEnable {
-                enable: false,
-                filter_duplicates: false,
-            }
-            .encode(),
-        )
-        .map_err(|_| CentralError::Transport)?;
+        self.send_scan_disable()
+            .map_err(|_| CentralError::Transport)?;
         self.central.note_scan_stopping();
         self.pending_connect = None;
         Ok(())
@@ -3161,15 +3212,10 @@ impl PumpCore {
     ) -> Result<(), CentralError> {
         match self.central.phase {
             CentralPhase::Scanning => {
-                self.send_command(
-                    op::HCI_LE_SET_SCAN_ENABLE,
-                    &gap::ScanEnable {
-                        enable: false,
-                        filter_duplicates: false,
-                    }
-                    .encode(),
-                )
-                .map_err(|_| CentralError::Transport)?;
+                self.send_scan_disable()
+                    .map_err(|_| CentralError::Transport)?;
+                self.background.on_air = None;
+                self.discovery.interrupt();
                 self.pending_connect = Some(PendingConnect::Legacy(
                     self.create_connection_to(peer_address_type, peer_address),
                 ));
@@ -3180,12 +3226,9 @@ impl PumpCore {
                 let cc = self.create_connection_to(peer_address_type, peer_address);
                 self.send_create_connection(cc)
                     .map_err(|_| CentralError::Transport)?;
+                self.connect_until = Self::connect_deadline();
                 self.central.note_connecting();
                 Ok(())
-            }
-            CentralPhase::Connecting if self.autoconnect_owns_initiator() => {
-                let cc = self.create_connection_to(peer_address_type, peer_address);
-                self.autoconnect_yield(Deferred::Connect(PendingConnect::Legacy(cc)))
             }
             _ => Err(CentralError::WrongPhase),
         }
@@ -3207,15 +3250,10 @@ impl PumpCore {
         let encoded = params.encode().ok_or(CentralError::BadParams)?;
         match self.central.phase {
             CentralPhase::Scanning => {
-                self.send_command(
-                    op::HCI_LE_SET_SCAN_ENABLE,
-                    &gap::ScanEnable {
-                        enable: false,
-                        filter_duplicates: false,
-                    }
-                    .encode(),
-                )
-                .map_err(|_| CentralError::Transport)?;
+                self.send_scan_disable()
+                    .map_err(|_| CentralError::Transport)?;
+                self.background.on_air = None;
+                self.discovery.interrupt();
                 self.pending_connect = Some(PendingConnect::Extended(params));
                 self.central.note_scan_stopping();
                 Ok(())
@@ -3225,9 +3263,6 @@ impl PumpCore {
                     .map_err(|_| CentralError::Transport)?;
                 self.central.note_connecting();
                 Ok(())
-            }
-            CentralPhase::Connecting if self.autoconnect_owns_initiator() => {
-                self.autoconnect_yield(Deferred::Connect(PendingConnect::Extended(params)))
             }
             _ => Err(CentralError::WrongPhase),
         }
@@ -3243,11 +3278,14 @@ impl PumpCore {
                 Some(params) => self.send_extended_create(&params).is_ok(),
                 None => false,
             },
+            PendingConnect::Found(found) => self.call_found(found).is_ok(),
         };
         if issued {
             self.central.note_connecting();
+            self.connect_until = Self::connect_deadline();
         } else {
             self.central.settle();
+            self.background.call = None;
             // The deferred create never went out: any outbound
             // open waiting on it can never complete.
             self.fail_outbound_acl_pending(true);
@@ -3261,44 +3299,22 @@ impl PumpCore {
     /// Complete.
     fn on_central_command_done(&mut self, opcode: u16, status: u8) {
         match opcode {
-            op::HCI_LE_SET_SCAN_PARAMETERS => {
-                if self.central.phase == CentralPhase::ParametersSent {
-                    if status == 0 {
-                        // Parameters accepted: enable scanning now.
-                        if self
-                            .send_command(
-                                op::HCI_LE_SET_SCAN_ENABLE,
-                                &gap::ScanEnable {
-                                    enable: true,
-                                    filter_duplicates: false,
-                                }
-                                .encode(),
-                            )
-                            .is_ok()
-                        {
-                            self.central.note_scanning();
-                        } else {
-                            self.central.settle();
-                        }
+            op::HCI_LE_SET_SCAN_PARAMETERS | op::HCI_LE_SET_EXTENDED_SCAN_PARAMETERS => {
+                let ours =
+                    self.scan_extended == (opcode == op::HCI_LE_SET_EXTENDED_SCAN_PARAMETERS);
+                if ours && self.central.phase == CentralPhase::ParametersSent {
+                    // Parameters accepted: enable scanning now.
+                    if status == 0 && self.send_scan_enable(true).is_ok() {
+                        self.central.note_scanning();
                     } else {
                         self.central.settle();
+                        self.discovery_scan_refused();
                     }
                 }
             }
-            op::HCI_LE_SET_SCAN_ENABLE => {
-                if self.central.phase == CentralPhase::ScanStopping {
-                    if status == 0 {
-                        match self.pending_connect.take() {
-                            Some(pending) => self.issue_pending_connect(pending),
-                            None => self.central.settle(),
-                        }
-                    } else {
-                        // Disable refused: drop the deferred connect
-                        // rather than issue it against a controller
-                        // that may still be scanning.
-                        self.pending_connect = None;
-                        self.central.settle();
-                    }
+            op::HCI_LE_SET_SCAN_ENABLE | op::HCI_LE_SET_EXTENDED_SCAN_ENABLE => {
+                if self.scan_extended == (opcode == op::HCI_LE_SET_EXTENDED_SCAN_ENABLE) {
+                    self.on_scan_switched(status);
                 }
             }
             // Legacy (§7.8.12) and extended (§7.8.66) creates both
@@ -3307,43 +3323,52 @@ impl PumpCore {
             // status returns the phase to Idle in either case.
             op::HCI_LE_CREATE_CONNECTION | op::HCI_LE_EXTENDED_CREATE_CONNECTION => {
                 if self.central.phase == CentralPhase::Connecting && status != 0 {
+                    // The controller refused the create: the link — and any
+                    // outbound open waiting on it — is dead.
                     self.central.settle();
-                    if self.autoconn.connecting {
-                        // Our background create was refused: stop
-                        // retrying until the wanted set changes, and
-                        // run whatever was waiting behind it.
-                        self.autoconn.connecting = false;
-                        self.autoconn.cancelling = false;
-                        self.autoconn.stall();
-                        self.autoconnect_issue_deferred();
-                    } else {
-                        // The controller refused the create: the link
-                        // — and any outbound open waiting on it — is
-                        // dead.
-                        self.le_connect_failed(status);
-                    }
+                    self.connect_until = None;
+                    let call = self.background.call.take();
+                    self.call_failed(call, status);
                 }
             }
-            op::HCI_LE_CREATE_CONNECTION_CANCEL => {
-                // Command Complete (§7.8.13). Success means an LE
-                // Connection Complete with status 0x02 follows; a
-                // failure means the create already finished and its
-                // own Connection Complete is on the way.
-                if status != 0 {
-                    self.autoconn.cancelling = false;
+            _ => self.on_setup_command_done(opcode, status),
+        }
+    }
+
+    /// The controller has answered the command that switches the scan on or
+    /// off.
+    fn on_scan_switched(&mut self, status: u8) {
+        match self.central.phase {
+            CentralPhase::ScanStopping if status == 0 => {
+                let pending = self.pending_connect.take();
+                if pending.is_none() {
+                    self.central.settle();
+                }
+                self.discovery_scan_switched(false);
+                if let Some(pending) = pending {
+                    self.issue_pending_connect(pending);
                 }
             }
-            op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST
-            | op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST
-            | op::HCI_LE_REMOVE_DEVICE_FROM_FILTER_ACCEPT_LIST => {
-                self.autoconnect_list_op_done(opcode, status);
+            CentralPhase::ScanStopping => {
+                // Disable refused: drop the deferred connect
+                // rather than issue it against a controller
+                // that may still be scanning.
+                self.pending_connect = None;
+                self.background.call = None;
+                self.central.settle();
+                self.discovery_scan_switched(false);
+            }
+            CentralPhase::Scanning if status == 0 => self.discovery_scan_switched(true),
+            CentralPhase::Scanning => {
+                self.central.settle();
+                self.discovery_scan_refused();
             }
             _ => {}
         }
     }
 }
 
-// ── LE auto-connect engine (mgmt ADD_DEVICE action 0x02) ─────────────
+// ── LE connects ──────────────────────────────────────────────────────
 
 /// HCI status 0x02, Unknown Connection Identifier: what an LE
 /// Connection Complete carries after LE Create Connection Cancel
@@ -3357,120 +3382,7 @@ const STATUS_KEY_MISSING: u8 = 0x06;
 /// a link this controller is the Central of.
 const ROLE_CENTRAL: u8 = 0x00;
 
-/// Failed background connection attempts in a row before the
-/// engine stops retrying (until the wanted set changes).
-const AUTOCONNECT_MAX_FAILURES: u8 = 3;
-
-/// A user request that arrived while the background create held the
-/// initiator; it runs once the create's cancel completes.
-#[derive(Clone, Debug)]
-enum Deferred {
-    /// `central_connect` / `central_connect_ext`.
-    Connect(PendingConnect),
-    /// `central_start_scan`.
-    Scan(gap::ScanParameters),
-}
-
-/// One filter accept list command: Clear (no peer), Add or Remove.
-type ListOp = (u16, Option<[u8; 7]>);
-
-/// Host-side state of the auto-connect engine. The registry in
-/// [`crate::autoconnect`] says which peers are wanted; this says
-/// what the controller was told.
-#[derive(Debug, Default)]
-struct AutoConnect {
-    /// Peers in the controller's filter accept list, as far as the
-    /// host knows. Meaningful only while `programmed_known`.
-    programmed: Vec<[u8; 7]>,
-    /// False until a Clear succeeds, and again after any list
-    /// command fails or the controller is reset.
-    programmed_known: bool,
-    /// The list command awaiting its Command Complete.
-    awaiting: Option<ListOp>,
-    /// List commands still to send, in order.
-    queue: VecDeque<ListOp>,
-    /// What the list sync in flight is for: (generation, peers).
-    syncing_for: Option<(u64, Vec<[u8; 7]>)>,
-    /// The accept-list LE Create Connection is pending.
-    connecting: bool,
-    /// LE Create Connection Cancel was sent for it.
-    cancelling: bool,
-    /// A user request waiting for the cancel.
-    deferred: Option<Deferred>,
-    /// Failed attempts in a row.
-    failures: u8,
-    /// The (generation, peers) the engine gave up on; it retries
-    /// only once the wanted set differs.
-    stalled_for: Option<(u64, Vec<[u8; 7]>)>,
-    /// The wanted set as last computed by the service step.
-    last_wanted: Option<(u64, Vec<[u8; 7]>)>,
-    /// [`crate::autoconnect::power_epoch`] this state belongs to.
-    power_epoch: u64,
-}
-
-impl AutoConnect {
-    /// Give up on the current wanted set.
-    fn stall(&mut self) {
-        self.stalled_for = self.last_wanted.clone();
-    }
-
-    /// One more failed attempt; stall after too many.
-    fn note_failure(&mut self) {
-        self.failures = self.failures.saturating_add(1);
-        if self.failures >= AUTOCONNECT_MAX_FAILURES {
-            self.stall();
-        }
-    }
-
-    /// Forget everything the controller was told (it was reset).
-    fn forget_controller(&mut self) {
-        self.programmed.clear();
-        self.programmed_known = false;
-        self.awaiting = None;
-        self.queue.clear();
-        self.syncing_for = None;
-        self.failures = 0;
-        self.stalled_for = None;
-    }
-}
-
 impl PumpCore {
-    /// Whether the background create holds the LE initiator.
-    fn autoconnect_owns_initiator(&self) -> bool {
-        self.autoconn.connecting && self.central.phase == CentralPhase::Connecting
-    }
-
-    /// Hand the initiator to a user request: cancel the background
-    /// create (once) and park the request until the cancel's LE
-    /// Connection Complete. One request can wait; a second is a
-    /// phase error, as while any setup is in flight.
-    fn autoconnect_yield(&mut self, request: Deferred) -> Result<(), CentralError> {
-        if self.autoconn.deferred.is_some() {
-            return Err(CentralError::WrongPhase);
-        }
-        if !self.autoconn.cancelling {
-            self.send_command(op::HCI_LE_CREATE_CONNECTION_CANCEL, &[])
-                .map_err(|_| CentralError::Transport)?;
-            self.autoconn.cancelling = true;
-        }
-        self.autoconn.deferred = Some(request);
-        Ok(())
-    }
-
-    /// Run the user request that waited behind the background
-    /// create. The central is at rest here.
-    fn autoconnect_issue_deferred(&mut self) {
-        match self.autoconn.deferred.take() {
-            Some(Deferred::Connect(pending)) => self.issue_pending_connect(pending),
-            Some(Deferred::Scan(params)) => {
-                if self.send_scan_parameters(params).is_ok() {
-                    self.central.note_parameters_sent();
-                }
-            }
-            None => {}
-        }
-    }
-
     /// LE Create Connection to one peer, with the connection
     /// parameters LOAD_CONN_PARAM stored for it (else the
     /// defaults of [`gap::CreateConnection::to_peer`]). A peer that
@@ -3496,215 +3408,6 @@ impl PumpCore {
             apply_conn_params(&mut cc, p);
         }
         cc
-    }
-
-    /// The peers the engine should be connecting to now: the
-    /// registry's auto-connect peers that are neither blocked
-    /// (mgmt BLOCK_DEVICE) nor already connected over LE.
-    fn autoconnect_wanted(&self) -> (u64, Vec<[u8; 7]>) {
-        let (generation, mut peers) = crate::autoconnect::targets(self.index);
-        peers.retain(|p| {
-            let mut mgmt_peer = *p;
-            // mgmt address types: 1 LE public, 2 LE random.
-            mgmt_peer[0] = p[0] + 1;
-            if crate::mgmt::is_blocked(self.index as u16, &mgmt_peer) {
-                return false;
-            }
-            !self
-                .connections
-                .iter()
-                .any(|c| c.le && (c.peer_addr[0] & 0x01) == p[0] && c.peer_addr[1..] == p[1..])
-        });
-        (generation, peers)
-    }
-
-    /// One service pass, run at the end of every unparked pump step:
-    /// keep the filter accept list equal to the wanted peers and an
-    /// accept-list create pending while any are wanted.
-    fn autoconnect_service(&mut self) {
-        let epoch = crate::autoconnect::power_epoch(self.index);
-        if epoch != self.autoconn.power_epoch {
-            // Power-on reset the controller: its accept list and any
-            // pending create are gone, with no completion to say so.
-            self.autoconn.power_epoch = epoch;
-            self.autoconn.forget_controller();
-            if self.autoconn.connecting {
-                self.autoconn.connecting = false;
-                self.autoconn.cancelling = false;
-                if self.central.phase == CentralPhase::Connecting {
-                    self.central.settle();
-                }
-                self.autoconnect_issue_deferred();
-            }
-        }
-        if !crate::mgmt::is_powered(self.index as u16) {
-            return;
-        }
-        let wanted = self.autoconnect_wanted();
-        if self.autoconn.last_wanted.as_ref() != Some(&wanted) {
-            self.autoconn.failures = 0;
-        }
-        self.autoconn.last_wanted = Some(wanted.clone());
-        let (generation, peers) = wanted;
-
-        if self.autoconn.connecting {
-            // The accept list cannot change under a pending create
-            // (§7.8.16): cancel it when the wanted set moved, and
-            // re-sync once the cancel completes.
-            if !self.autoconn.cancelling
-                && self.autoconn.programmed != peers
-                && self
-                    .send_command(op::HCI_LE_CREATE_CONNECTION_CANCEL, &[])
-                    .is_ok()
-            {
-                self.autoconn.cancelling = true;
-            }
-            return;
-        }
-        if self.autoconn.awaiting.is_some() || peers.is_empty() {
-            return;
-        }
-        if self
-            .autoconn
-            .stalled_for
-            .as_ref()
-            .is_some_and(|(g, p)| *g == generation && *p == peers)
-        {
-            return;
-        }
-        self.autoconn.stalled_for = None;
-        // User scans and connects, and extended scanning, own the
-        // initiator; the engine waits for them to finish.
-        if !self.central.at_rest() || self.ext_central.phase != ExtendedScannerPhase::Idle {
-            return;
-        }
-        if !self.autoconn.programmed_known || self.autoconn.programmed != peers {
-            self.autoconnect_start_sync(generation, peers);
-            return;
-        }
-        let mut cc = gap::CreateConnection::to_peer(gap::PeerAddressType::Public, [0; 6]);
-        // Peer address and type are ignored under the accept-list
-        // policy (§7.8.12). One wanted peer gets its own stored
-        // parameters; several share the defaults (the accept list
-        // has no per-peer parameters).
-        cc.initiator_filter_policy = gap::InitiatorFilterPolicy::AcceptList;
-        if let [only] = peers.as_slice() {
-            if let Some(p) = crate::autoconnect::params(self.index, only) {
-                apply_conn_params(&mut cc, p);
-            }
-        }
-        if self.send_create_connection(cc).is_ok() {
-            self.central.note_connecting();
-            self.autoconn.connecting = true;
-        } else {
-            self.autoconn.stall();
-        }
-    }
-
-    /// Plan and start the list commands that turn the controller's
-    /// accept list into `peers`: a full Clear + Add when the host
-    /// does not know the list, else Remove/Add for the difference.
-    fn autoconnect_start_sync(&mut self, generation: u64, peers: Vec<[u8; 7]>) {
-        self.autoconn.queue.clear();
-        if !self.autoconn.programmed_known {
-            self.autoconn
-                .queue
-                .push_back((op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, None));
-            for p in &peers {
-                self.autoconn
-                    .queue
-                    .push_back((op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, Some(*p)));
-            }
-        } else {
-            for p in self.autoconn.programmed.clone() {
-                if !peers.contains(&p) {
-                    self.autoconn
-                        .queue
-                        .push_back((op::HCI_LE_REMOVE_DEVICE_FROM_FILTER_ACCEPT_LIST, Some(p)));
-                }
-            }
-            for p in &peers {
-                if !self.autoconn.programmed.contains(p) {
-                    self.autoconn
-                        .queue
-                        .push_back((op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, Some(*p)));
-                }
-            }
-        }
-        self.autoconn.syncing_for = Some((generation, peers));
-        self.autoconnect_send_next_list_op();
-    }
-
-    /// Send the next queued list command, if any.
-    fn autoconnect_send_next_list_op(&mut self) {
-        let Some((opcode, peer)) = self.autoconn.queue.pop_front() else {
-            self.autoconn.syncing_for = None;
-            return;
-        };
-        // Add / Remove carry Address_Type + Address (§7.8.15/16).
-        let sent = match peer {
-            Some(p) => self.send_command(opcode, &p),
-            None => self.send_command(opcode, &[]),
-        };
-        if sent.is_ok() {
-            self.autoconn.awaiting = Some((opcode, peer));
-        } else {
-            self.autoconnect_list_failed();
-        }
-    }
-
-    /// A list command failed: the host no longer knows the list and
-    /// stops until the wanted set changes.
-    fn autoconnect_list_failed(&mut self) {
-        self.autoconn.programmed_known = false;
-        self.autoconn.awaiting = None;
-        self.autoconn.queue.clear();
-        self.autoconn.stalled_for = self.autoconn.syncing_for.take();
-    }
-
-    /// Command Complete for a filter accept list command.
-    fn autoconnect_list_op_done(&mut self, opcode: u16, status: u8) {
-        let Some((awaited, peer)) = self.autoconn.awaiting else {
-            return;
-        };
-        if awaited != opcode {
-            return;
-        }
-        self.autoconn.awaiting = None;
-        if status != 0 {
-            self.autoconnect_list_failed();
-            return;
-        }
-        match (opcode, peer) {
-            (op::HCI_LE_CLEAR_FILTER_ACCEPT_LIST, _) => {
-                self.autoconn.programmed.clear();
-                self.autoconn.programmed_known = true;
-            }
-            (op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, Some(p)) => {
-                if !self.autoconn.programmed.contains(&p) {
-                    self.autoconn.programmed.push(p);
-                    self.autoconn.programmed.sort_unstable();
-                }
-            }
-            (op::HCI_LE_REMOVE_DEVICE_FROM_FILTER_ACCEPT_LIST, Some(p)) => {
-                self.autoconn.programmed.retain(|q| *q != p);
-            }
-            _ => {}
-        }
-        self.autoconnect_send_next_list_op();
-    }
-
-    /// Power-off: cancel the background create so the controller
-    /// does not connect while the host considers it off.
-    fn autoconnect_quiesce(&mut self) {
-        if self.autoconnect_owns_initiator()
-            && !self.autoconn.cancelling
-            && self
-                .send_command(op::HCI_LE_CREATE_CONNECTION_CANCEL, &[])
-                .is_ok()
-        {
-            self.autoconn.cancelling = true;
-        }
     }
 }
 
@@ -4597,7 +4300,7 @@ impl PumpCore {
             .classic
             .peer(&bd_addr)
             .ok_or(ClassicError::UnknownPeer)?;
-        if self.pending_name.is_some() {
+        if !self.name_requests.is_empty() {
             return Err(ClassicError::NameRequestPending);
         }
         match self.classic.phase {
@@ -4609,10 +4312,11 @@ impl PumpCore {
             peer.page_scan_repetition_mode,
             peer.clock_offset,
         );
-        self.send_command_obj(&cmd)
-            .map_err(|_| ClassicError::Transport)?;
-        self.pending_name = Some(bd_addr);
-        Ok(())
+        if self.send_name_request(bd_addr, &cmd) {
+            Ok(())
+        } else {
+            Err(ClassicError::Transport)
+        }
     }
 
     /// Advance the classic state machine on a completed
@@ -4626,11 +4330,14 @@ impl PumpCore {
                 // Refused inquiry: back to Idle, nothing to wait for.
                 if self.classic.phase == ClassicPhase::Inquiring && status != 0 {
                     self.classic.note_idle();
+                    self.discovery_inquiry_done();
                 }
             }
             op::HCI_INQUIRY_CANCEL => {
                 if self.classic.phase == ClassicPhase::InquiryStopping {
-                    if status == 0 {
+                    if self.discovery_inquiry_cancelled() {
+                        self.classic.note_idle();
+                    } else if status == 0 {
                         // Cancel accepted: Inquiry Complete still
                         // follows; the deferred page (if any) is
                         // issued there, never here — the controller
@@ -4693,15 +4400,9 @@ impl PumpCore {
                     self.pending_inquiry_mode = None;
                 }
             }
-            op::HCI_REMOTE_NAME_REQUEST => {
-                // Refused name request: no Remote Name Request
-                // Complete follows, so the pending slot is freed
-                // here. An accepted request keeps it until the
-                // Complete event arrives (see dispatch_event).
-                if status != 0 {
-                    self.pending_name = None;
-                }
-            }
+            // Refused name request: no Remote Name Request Complete
+            // follows.
+            op::HCI_REMOTE_NAME_REQUEST => self.on_name_request_status(status),
             _ => {}
         }
     }
@@ -5575,21 +5276,12 @@ impl PumpCore {
         // match a stale handle reused by a peripheral connection).
         let central_completed =
             self.central.phase == CentralPhase::Connecting && (status != 0 || role == ROLE_CENTRAL);
-        // A completion of the background accept-list create (or of
-        // its cancel, status 0x02 Unknown Connection Identifier).
-        let auto_completed = central_completed && self.autoconn.connecting;
+        // The call that this completes, if a scan led to it.
+        let mut call = None;
         if central_completed {
             self.central.note_connection_complete(status, handle);
-        }
-        if auto_completed {
-            let was_cancel = self.autoconn.cancelling;
-            self.autoconn.connecting = false;
-            self.autoconn.cancelling = false;
-            if status == 0 {
-                self.autoconn.failures = 0;
-            } else if !(was_cancel && status == STATUS_UNKNOWN_CONNECTION_ID) {
-                self.autoconn.note_failure();
-            }
+            self.connect_until = None;
+            call = self.background.call.take();
         }
         if status == 0 {
             // BLOCK_DEVICE enforcement: a blocked peer's link is
@@ -5618,11 +5310,9 @@ impl PumpCore {
                     op::HCI_DISCONNECT,
                     &gap::build_disconnect(handle, gap::DISCONNECT_REASON_REMOTE_USER),
                 );
-                if central_completed && !auto_completed {
-                    self.fail_outbound_acl_pending(true);
-                }
-                if auto_completed {
-                    self.autoconnect_issue_deferred();
+                if central_completed {
+                    self.fail_outbound_to(&peer);
+                    self.pair_call_failed(&peer, gap::DISCONNECT_REASON_REMOTE_USER);
                 }
                 return;
             }
@@ -5658,26 +5348,59 @@ impl PumpCore {
                 conn.client = Some(gatt_client::Client::new());
             }
             self.connections.push(conn);
-            let advertised = self
-                .central
-                .peers
-                .iter()
-                .rfind(|p| central_completed && p.address_type == peer[0] && p.address == peer[1..])
-                .map(|p| p.ad_data.as_slice())
-                .unwrap_or_default();
-            crate::mgmt::device_connected(self.index, true, &peer, central_completed, advertised);
+            let advertised = match call {
+                Some(call) => call.data,
+                None => self
+                    .central
+                    .peers
+                    .iter()
+                    .rfind(|p| {
+                        central_completed && p.address_type == peer[0] && p.address == peer[1..]
+                    })
+                    .map(|p| p.ad_data.clone())
+                    .unwrap_or_default(),
+            };
+            self.tell_le_link(handle, central_completed, &advertised);
             self.sysfs_track_connect(handle, true, &peer);
             // An outbound open waiting on this link sends its
             // channel-open request now (#1532).
             self.advance_outbound_on_acl(handle, peer, true);
-        } else if central_completed && !auto_completed {
+            self.pair_on_link(handle, &peer);
+        } else if central_completed {
             // The central initiation failed: no link, no channel open.
-            self.le_connect_failed(status);
+            self.call_failed(call, status);
         }
-        if auto_completed {
-            // A user scan or connect that waited behind the
-            // background create runs now.
-            self.autoconnect_issue_deferred();
+    }
+
+    /// The advertising reports in `event`, if it holds any.
+    fn on_reports(&mut self, event: &Event) {
+        for r in parse_le_advertising_reports(event).unwrap_or_default() {
+            self.on_heard(&Heard {
+                kind: r.event_type,
+                address_type: r.address_type,
+                address: r.address,
+                rssi: r.rssi,
+                data: &r.data,
+                extended: false,
+                phys: (1, 0),
+            });
+        }
+        if !self.scan_extended {
+            return;
+        }
+        for r in parse_le_extended_advertising_reports(event).unwrap_or_default() {
+            let Some(kind) = legacy_kind(&r) else {
+                continue;
+            };
+            self.on_heard(&Heard {
+                kind,
+                address_type: r.address_type,
+                address: r.address,
+                rssi: r.rssi,
+                data: &r.data,
+                extended: !r.is_legacy(),
+                phys: (r.primary_phy, r.secondary_phy),
+            });
         }
     }
 
@@ -5769,41 +5492,10 @@ impl PumpCore {
                         }
                     }
                 }
-                // Discovery reports feed the central peer table while
-                // scanning (§7.7.65.2). Malformed reports parse to
-                // None and are dropped, never recorded.
+                // What the scan hears (§7.7.65.2, .11, .13). Malformed
+                // reports parse to None and are dropped, never recorded.
                 if self.central.phase == CentralPhase::Scanning {
-                    if let Some(reports) = parse_le_advertising_reports(event) {
-                        for r in reports {
-                            // Whoever is known here is reported under
-                            // its identity (Linux `process_adv_report`).
-                            let peer = identity::resolve(
-                                self.index as u16,
-                                &le_address(r.address_type, &r.address),
-                            );
-                            let mut address = [0u8; 6];
-                            address.copy_from_slice(&peer[1..]);
-                            self.central.report_advertisement(
-                                peer[0],
-                                address,
-                                r.event_type,
-                                &r.data,
-                                r.rssi,
-                            );
-                            // mgmt DEVICE_FOUND, one per report
-                            // (issue #815): published only while a
-                            // mgmt discovery is active — the mgmt
-                            // layer drops it otherwise.
-                            crate::mgmt::publish_device_found(
-                                self.index,
-                                peer[0],
-                                address,
-                                r.rssi,
-                                r.event_type,
-                                &r.data,
-                            );
-                        }
-                    }
+                    self.on_reports(event);
                 }
                 // Periodic advertising sync subevents (§7.7.65.14..16,
                 // .21, issues #1560 / #1575). Malformed subevents parse to None
@@ -5891,6 +5583,14 @@ impl PumpCore {
                     if let Some(results) = parse_inquiry_results(event) {
                         for r in results {
                             self.classic.report_inquiry_result(&r);
+                            self.on_inquiry_hit(&InquiryHit {
+                                bd_addr: r.bd_addr,
+                                repetition_mode: r.page_scan_repetition_mode,
+                                clock_offset: r.clock_offset,
+                                class: r.class_of_device,
+                                rssi: None,
+                                eir: None,
+                            });
                         }
                     }
                 }
@@ -5905,6 +5605,14 @@ impl PumpCore {
                     if let Some(results) = parse_inquiry_results_with_rssi(event) {
                         for r in results {
                             self.classic.report_inquiry_result_with_rssi(&r);
+                            self.on_inquiry_hit(&InquiryHit {
+                                bd_addr: r.bd_addr,
+                                repetition_mode: r.page_scan_repetition_mode,
+                                clock_offset: r.clock_offset,
+                                class: r.class_of_device,
+                                rssi: Some(r.rssi),
+                                eir: None,
+                            });
                         }
                     }
                 }
@@ -5920,6 +5628,14 @@ impl PumpCore {
                     if let Some(results) = parse_extended_inquiry_results(event) {
                         for r in results {
                             self.classic.report_extended_inquiry_result(&r);
+                            self.on_inquiry_hit(&InquiryHit {
+                                bd_addr: r.bd_addr,
+                                repetition_mode: r.page_scan_repetition_mode,
+                                clock_offset: r.clock_offset,
+                                class: r.class_of_device,
+                                rssi: Some(r.rssi),
+                                eir: Some(&r.eir),
+                            });
                         }
                     }
                 }
@@ -5948,7 +5664,10 @@ impl PumpCore {
                             self.fail_outbound_acl_pending(false);
                         }
                     },
-                    ClassicPhase::Inquiring => self.classic.note_idle(),
+                    ClassicPhase::Inquiring => {
+                        self.classic.note_idle();
+                        self.discovery_inquiry_done();
+                    }
                     _ => {}
                 }
             }
@@ -6004,15 +5723,9 @@ impl PumpCore {
                         self.connections.retain(|c| c.handle != cc.handle);
                         let mut conn = Connection::new(cc.handle, false, peer);
                         conn.cross.central = classic_completed;
+                        conn.report =
+                            LinkReport::classic(classic_completed, self.classic_class(&cc.bd_addr));
                         self.connections.push(conn);
-                        let known = self.classic_eir(&cc.bd_addr);
-                        crate::mgmt::device_connected(
-                            self.index,
-                            false,
-                            &peer,
-                            classic_completed,
-                            &known,
-                        );
                         self.sysfs_track_connect(cc.handle, false, &peer);
                         self.read_peer_features(cc.handle);
                         // An outbound open waiting on this link
@@ -6038,6 +5751,12 @@ impl PumpCore {
             }
             code if code == EventCode::DisconnectionComplete as u8 => {
                 if let Some(dc) = DisconnectionComplete::parse(event) {
+                    if dc.status != 0 {
+                        // The link is still up (Linux
+                        // `mgmt_disconnect_failed`).
+                        self.disconnect_failed(dc.handle, dc.status);
+                        return;
+                    }
                     self.release_handle_claims(dc.handle);
                     // A pending outbound open on this link can never
                     // complete, and a completed one lost its
@@ -6062,10 +5781,7 @@ impl PumpCore {
                     // A host-initiated disconnect resolves here
                     // (issue #1527): drop the in-flight record
                     // wherever it sits in issue order and complete
-                    // the mgmt DISCONNECT — SUCCESS when the
-                    // controller tore the link down, FAILED when
-                    // the event itself reports the disconnect
-                    // failed. An UNPAIR-driven disconnect has no
+                    // the mgmt DISCONNECT. An UNPAIR-driven disconnect has no
                     // pending mgmt record and completes nothing.
                     let disconnecting = self
                         .disconnecting
@@ -6073,13 +5789,7 @@ impl PumpCore {
                         .position(|h| *h == dc.handle)
                         .and_then(|i| self.disconnecting.remove(i));
                     if let Some(conn) = self.connection(dc.handle) {
-                        crate::mgmt::device_disconnected(
-                            self.index,
-                            conn.le,
-                            &conn.peer_addr,
-                            dc.reason,
-                            conn.auth_failure,
-                        );
+                        Self::tell_link_down(self.index, conn, dc.reason);
                     }
                     self.forget_link_packets(dc.handle);
                     self.connections.retain(|c| c.handle != dc.handle);
@@ -6116,11 +5826,7 @@ impl PumpCore {
                         crate::mgmt::disconnect_complete(
                             self.index,
                             dc.handle,
-                            if dc.status == 0 {
-                                crate::mgmt::STATUS_SUCCESS
-                            } else {
-                                crate::mgmt::STATUS_FAILED
-                            },
+                            crate::mgmt::STATUS_SUCCESS,
                         );
                     }
                 }
@@ -6132,12 +5838,8 @@ impl PumpCore {
                 // own Complete. A failed Complete (non-zero status)
                 // frees the slot but records no name.
                 if let Some(rn) = RemoteNameRequestComplete::parse(event) {
-                    if self.pending_name == Some(rn.bd_addr) {
-                        self.pending_name = None;
-                        if rn.status == 0 {
-                            self.classic.note_remote_name(&rn.bd_addr, rn.name_bytes());
-                        }
-                    }
+                    let name = (rn.status == 0).then(|| rn.name_bytes());
+                    self.on_remote_name(rn.bd_addr, name);
                 }
             }
             code if code == EventCode::NumberOfCompletedPackets as u8 => {
@@ -8099,12 +7801,50 @@ pub fn central_connect_ext(
     with_pump_core(index, |core| core.central_connect_ext(params))?
 }
 
-/// Power-off hook for mgmt: cancel controller `index`'s background
-/// auto-connect create, if one is pending. Best effort — a pump step
+/// Power-off hook for mgmt: controller `index` scans for nothing and calls
+/// nobody any more. Best effort — a pump step
 /// owning the core skips it, and the next power-on resets the
 /// controller anyway.
-pub fn autoconnect_quiesce(index: usize) {
-    let _ = with_core(index, |core| core.autoconnect_quiesce());
+pub fn quiesce_background(index: usize) {
+    let _ = with_core(index, |core| core.quiesce_background());
+}
+
+/// Start a discovery on controller `index` (mgmt START_DISCOVERY and its
+/// kin).
+pub(crate) fn discovery_start(
+    index: usize,
+    kind: u8,
+    limited: bool,
+    filter: Option<ServiceFilter>,
+) -> Result<(), CentralError> {
+    with_pump_core(index, |core| core.discovery_start(kind, limited, filter))?
+}
+
+/// Call the LE peer `peer` and pair with it, `io_cap` being this side's IO
+/// capability. `mgmt::pairing_complete` tells how it ends. False without a
+/// pump.
+pub(crate) fn call_and_pair(index: usize, peer: [u8; 7], io_cap: u8) -> bool {
+    with_pump_core(index, |core| core.call_and_pair(peer, io_cap)).is_ok()
+}
+
+/// Give up what [`call_and_pair`] started. False when the link with `peer`
+/// is up by now, or nothing was started.
+pub(crate) fn cancel_pair_call(index: usize, peer: &[u8; 7]) -> bool {
+    with_pump_core(index, |core| core.cancel_pair_call(peer)) == Ok(true)
+}
+
+/// Stop the discovery of controller `index`.
+pub(crate) fn discovery_stop(index: usize) -> Result<(), CentralError> {
+    with_pump_core(index, |core| core.discovery_stop())?
+}
+
+/// mgmt CONFIRM_NAME: see `PumpCore::discovery_confirm_name`.
+pub(crate) fn discovery_confirm_name(
+    index: usize,
+    bd_addr: &[u8; 6],
+    known: bool,
+) -> Option<Option<bool>> {
+    with_core(index, |core| core.discovery_confirm_name(bd_addr, known))
 }
 
 /// Current GAP central phase for controller `index`, if its core is
@@ -8713,6 +8453,8 @@ pub struct PumpConnectionInfo {
     pub handle: u16,
     pub peer_addr: [u8; 7],
     pub le: bool,
+    /// Userspace has been told of it with DEVICE_CONNECTED.
+    pub told: bool,
 }
 
 /// Live connections on controller `index`, if it has a pump.
@@ -8731,6 +8473,7 @@ pub fn connections(index: usize) -> Option<Vec<PumpConnectionInfo>> {
                     handle: conn.handle,
                     peer_addr: conn.peer_addr,
                     le: conn.le,
+                    told: conn.is_told(),
                 })
                 .collect()
         })
@@ -9224,10 +8967,10 @@ pub fn pump_once(index: usize) -> PumpStep {
     if !parked {
         core.run_link_timeouts();
     }
-    // LE auto-connect (mgmt ADD_DEVICE): reconcile the accept list
-    // and the background create with this step's connections.
+    // Scan for the LE peers that are wanted now, with this step's
+    // connections.
     if !parked {
-        core.autoconnect_service();
+        core.background_service();
     }
     // BNEP (PAN) sessions: move frames between their channels and
     // net devices.
@@ -11991,6 +11734,34 @@ mod tests {
     /// peer response, data round-trip, disconnect — against the
     /// scripted-controller harness. Fixture PSM 0x0080 is an
     /// arbitrary value, not an assigned SPSM.
+    /// Answer what is sent until `peer` (LE public) is scanned for, let it
+    /// be heard, and go on until it is called.
+    fn advertise_to_call(fake: &ScriptedTransport, peer: [u8; 6]) -> bool {
+        for _ in 0..12 {
+            let Some(last) = fake.sent_opcodes().last().copied() else {
+                return false;
+            };
+            if last == op::HCI_LE_CREATE_CONNECTION {
+                return true;
+            }
+            fake.enqueue_event(cc(last, &[0]));
+            let _ = pump_once(0);
+            let scans = last == op::HCI_LE_SET_SCAN_ENABLE
+                && central_phase(0) == Some(gap::CentralPhase::Scanning);
+            if scans {
+                let mut params = alloc::vec![0x02, 0x01, 0x00, 0x00];
+                params.extend_from_slice(&peer);
+                params.extend_from_slice(&[0x00, 0xC4]);
+                fake.enqueue_event(Event {
+                    code: EventCode::LeMeta as u8,
+                    params,
+                });
+                let _ = pump_once(0);
+            }
+        }
+        false
+    }
+
     fn smoke_pump_bt_connect_le_coc() -> TestResult {
         reset_all();
         let fake = Arc::new(ScriptedTransport::new());
@@ -12008,12 +11779,16 @@ mod tests {
         let mut peer = [0u8; 7];
         peer[0] = 1; // LE public
         peer[1..7].copy_from_slice(&peer6);
-        // Start: LE_Create_Connection goes out, open is pending.
+        // Start: the peer is looked for, the open is pending.
         if connect(0, peer, 0x0080, true, false) != BtConnectStatus::Pending {
             reset_all();
             return TestResult::Fail("first connect should report Pending");
         }
-        if !fake.sent_opcodes().contains(&op::HCI_LE_CREATE_CONNECTION) {
+        if fake.sent_opcodes().contains(&op::HCI_LE_CREATE_CONNECTION) {
+            reset_all();
+            return TestResult::Fail("a peer that was not heard was called");
+        }
+        if !advertise_to_call(&fake, peer6) {
             reset_all();
             return TestResult::Fail("LE_Create_Connection not issued");
         }
@@ -12207,6 +11982,10 @@ mod tests {
             reset_all();
             return TestResult::Fail("first connect should report Pending");
         }
+        if !advertise_to_call(&fake, peer6) {
+            reset_all();
+            return TestResult::Fail("LE_Create_Connection not issued");
+        }
         fake.enqueue_event(cs(op::HCI_LE_CREATE_CONNECTION, 0x00));
         fake.enqueue_event(le_connection_complete_central(handle, peer6));
         let _ = pump_once(0);
@@ -12249,6 +12028,10 @@ mod tests {
         if connect(0, peer, 0x0080, true, false) != BtConnectStatus::Pending {
             reset_all();
             return TestResult::Fail("first connect should report Pending");
+        }
+        if !advertise_to_call(&fake, peer6) {
+            reset_all();
+            return TestResult::Fail("LE_Create_Connection not issued");
         }
         fake.enqueue_event(cs(op::HCI_LE_CREATE_CONNECTION, 0x00));
         let mut params = alloc::vec![0x01, 0x3C];
@@ -12304,6 +12087,10 @@ mod tests {
         if connect(0, peer, 0x0080, true, false) != BtConnectStatus::Pending {
             reset_all();
             return TestResult::Fail("first connect should report Pending");
+        }
+        if !advertise_to_call(&fake, peer6) {
+            reset_all();
+            return TestResult::Fail("LE_Create_Connection not issued");
         }
         if !cancel_connect(0, peer, 0x0080, true, false) {
             reset_all();
@@ -17780,7 +17567,6 @@ mod tests {
     const MGMT_OP_USER_PASSKEY_REPLY: u16 = 0x001e;
     const MGMT_OP_ADD_REMOTE_OOB_DATA: u16 = 0x0021;
     const MGMT_EV_CMD_COMPLETE: u16 = 0x0001;
-    const MGMT_EV_CMD_STATUS: u16 = 0x0002;
     const MGMT_EV_USER_CONFIRM_REQUEST: u16 = 0x000f;
     const MGMT_EV_USER_PASSKEY_REQUEST: u16 = 0x0010;
     const MGMT_EV_PASSKEY_NOTIFY: u16 = 0x0017;
@@ -17866,19 +17652,15 @@ mod tests {
         {
             return fail("mgmt power-on failed");
         }
-        // PAIR_DEVICE via mgmt: Command Status (SUCCESS) now — the
-        // pairing runs async and completes on the event sink.
+        // PAIR_DEVICE via mgmt: no answer now — the pairing runs
+        // async and completes on the event sink.
         let mut pair_params = [0u8; 8];
         pair_params[..6].copy_from_slice(&SMP888_PEER6);
         pair_params[6] = 0x01; // LE public
         pair_params[7] = 0x03; // NoInputNoOutput
         let pair = crate::mgmt::handle(&mgmt_frame(MGMT_OP_PAIR_DEVICE, 0, &pair_params));
-        if pair.len() != 1
-            || u16::from_le_bytes([pair[0][0], pair[0][1]]) != MGMT_EV_CMD_STATUS
-            || u16::from_le_bytes([pair[0][6], pair[0][7]]) != MGMT_OP_PAIR_DEVICE
-            || pair[0][8] != 0
-        {
-            return fail("mgmt PAIR_DEVICE did not return Command Status SUCCESS");
+        if !pair.is_empty() {
+            return fail("mgmt PAIR_DEVICE was answered before the pairing ended");
         }
         let _ = pump_once(0);
         let frames = fake.sent_acl_frames();
@@ -18203,12 +17985,8 @@ mod tests {
         pair_params[6] = 0x01; // LE public
         pair_params[7] = io_cap;
         let pair = crate::mgmt::handle(&mgmt_frame(MGMT_OP_PAIR_DEVICE, 0, &pair_params));
-        if pair.len() != 1
-            || u16::from_le_bytes([pair[0][0], pair[0][1]]) != MGMT_EV_CMD_STATUS
-            || u16::from_le_bytes([pair[0][6], pair[0][7]]) != MGMT_OP_PAIR_DEVICE
-            || pair[0][8] != 0
-        {
-            return Err("mgmt PAIR_DEVICE did not return Command Status SUCCESS");
+        if !pair.is_empty() {
+            return Err("mgmt PAIR_DEVICE was answered before the pairing ended");
         }
         Ok(())
     }
@@ -23794,6 +23572,60 @@ mod tests {
 
     /// Discovery reports a known peer under its identity, and others as
     /// they advertise.
+    /// A peer that is heard under a private address is called there, and the
+    /// host, which has to resolve it, has the controller report everybody.
+    fn smoke_pump_connect_at_the_address_heard() -> TestResult {
+        run_fixture(|| {
+            let fake = Arc::new(ScriptedTransport::new());
+            central_bring_up(fake.clone())?;
+            identity::add(0, id_irk(ID_PEER));
+            let mut peer = ID_PEER;
+            peer[0] = 2; // LE random
+            if connect(0, peer, 0x0080, true, false) != BtConnectStatus::Pending {
+                return Err("the connect does not wait for the peer");
+            }
+            let last = || fake.sent_command_params().pop();
+            for _ in 0..8 {
+                let Some((opcode, _)) = last() else {
+                    break;
+                };
+                if opcode == op::HCI_LE_SET_SCAN_ENABLE {
+                    break;
+                }
+                fake.enqueue_event(cc(opcode, &[0]));
+                let _ = pump_once(0);
+            }
+            let everybody = fake.sent_command_params().iter().any(|(opcode, params)| {
+                *opcode == op::HCI_LE_SET_SCAN_PARAMETERS
+                    && params[..] == [0x00, 0x60, 0x00, 0x60, 0x00, 0x00, 0x00]
+            });
+            if !everybody {
+                return Err("the scan was left to the accept list");
+            }
+            fake.enqueue_event(cc(op::HCI_LE_SET_SCAN_ENABLE, &[0]));
+            let mut params = alloc::vec![0x02, 0x01, 0x00, 0x01];
+            params.extend_from_slice(&ID_RPA);
+            params.extend_from_slice(&[0x00, 0xC4]);
+            fake.enqueue_event(Event {
+                code: EventCode::LeMeta as u8,
+                params,
+            });
+            let _ = pump_once(0);
+            fake.enqueue_event(cc(op::HCI_LE_SET_SCAN_ENABLE, &[0]));
+            let _ = pump_once(0);
+            let called = last().is_some_and(|(opcode, params)| {
+                opcode == op::HCI_LE_CREATE_CONNECTION
+                    && params[4..6] == [0x00, 0x01]
+                    && params[6..12] == ID_RPA
+            });
+            if !called {
+                return Err("the peer was not called at the address it was heard at");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_connect_at_the_address_heard);
+
     fn smoke_pump_discovery_reports_identities() -> TestResult {
         run_fixture(|| {
             let fake = Arc::new(ScriptedTransport::new());

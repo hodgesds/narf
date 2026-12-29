@@ -419,6 +419,30 @@ impl Controller {
         Ok(())
     }
 
+    /// Reset the controller. What it had to say of commands from before the
+    /// reset, as those of a power-off, is of no use any more.
+    pub fn reset(&self) -> Result<(), BringupError> {
+        /// More events than a controller holds back.
+        const MAX_STALE: usize = 256;
+        self.transport
+            .send_command(&Command::with_params(opcode::HCI_RESET, &[]))?;
+        for _ in 0..MAX_STALE {
+            let event = self.wait_for_event()?;
+            let answer = CommandComplete::parse(&event).filter(|cc| cc.opcode == opcode::HCI_RESET);
+            let Some(answer) = answer else {
+                continue;
+            };
+            return match answer.status().unwrap_or(0xFF) {
+                0x00 => Ok(()),
+                status => Err(BringupError::BadStatus {
+                    phase: self.phase(),
+                    status,
+                }),
+            };
+        }
+        Err(BringupError::Transport(TransportError::Timeout))
+    }
+
     fn wait_for_event(&self) -> Result<Event, BringupError> {
         // Polled wait. Real transports park the executor; the
         // loopback transport returns immediately. The controller's

@@ -58,7 +58,7 @@ impl PumpCore {
         let cross = &conn.cross;
         if conn.le
             || !(cross.new_link_key && cross.central && cross.le_host)
-            || !conn.cipher.aes_ccm()
+            || !conn.cipher.uses_ccm()
             || !self.offers_bredr_smp()
             || cross.session.is_some()
         {
@@ -217,7 +217,7 @@ impl PumpCore {
             return Err(PairingError::AuthRequirements);
         }
         let cipher = &self.connections[conn_idx].cipher;
-        if !cipher.aes_ccm() {
+        if !cipher.uses_ccm() {
             return Err(PairingError::CrossTransport);
         }
         let size = cipher.key_octets().unwrap_or(FULL_KEY_SIZE);
