@@ -35,6 +35,7 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
@@ -997,7 +998,9 @@ unsafe fn setup_queue(
 
 // ── Singleton + PCI driver registration ──────────────────────────
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioConsolePci>> = IrqSafeSpinLock::new(None);
+/// Held across a request, which the device answers when it likes: so not a
+/// spin lock, which would keep interrupts off meanwhile.
+static CONTROLLER: DeviceLock<Option<VirtioConsolePci>> = DeviceLock::new(None);
 
 pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()

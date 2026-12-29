@@ -154,7 +154,8 @@ impl Device {
         if let Some(ap) = state.ap.take() {
             ap.proof.retire();
         }
-        if let Some(owner) = self.ap_host.active.lock().take() {
+        let owner = self.ap_host.active.lock().take();
+        if let Some(owner) = owner {
             owner.retire();
         }
         state.ap_probes.clear();

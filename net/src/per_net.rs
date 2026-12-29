@@ -43,10 +43,12 @@ impl<T> Deref for Table<'_, T> {
 
 impl<T: Default> PerNet<T> {
     /// With what the initial namespace starts with.
+    #[track_caller]
     pub(crate) const fn new(initial: T) -> Self {
         Self {
             initial: IrqSafeSpinLock::new(initial),
-            others: IrqSafeSpinLock::new(TcbMap::new()),
+            // Not made by the caller, or the two would be of one class.
+            others: const { IrqSafeSpinLock::new(TcbMap::new()) },
         }
     }
 
@@ -59,7 +61,7 @@ impl<T: Default> PerNet<T> {
         let table = self.others.lock().get(&net_ns_id).cloned();
         match table {
             Some(table) => Table::Other(table),
-            None => Table::Empty(IrqSafeSpinLock::new(T::default())),
+            None => Table::Empty(IrqSafeSpinLock::new_like(&self.initial, T::default())),
         }
     }
 
@@ -71,7 +73,7 @@ impl<T: Default> PerNet<T> {
         let mut others = self.others.lock();
         let table = others
             .entry(net_ns_id)
-            .or_insert_with(|| TcbArc::new(IrqSafeSpinLock::new(T::default())));
+            .or_insert_with(|| TcbArc::new(IrqSafeSpinLock::new_like(&self.initial, T::default())));
         Table::Other(table.clone())
     }
 

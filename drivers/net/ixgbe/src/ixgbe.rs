@@ -3099,7 +3099,8 @@ impl Ixgbe {
         if !eee::eee_capable(self.did) {
             return Err(IxgbeError::UnsupportedDevice);
         }
-        let stored = match *self.eee_state.lock() {
+        let eee_state = *self.eee_state.lock();
+        let stored = match eee_state {
             Some(state) => state,
             None => match eee::default_state(self.did) {
                 Some(state) => state,
@@ -4841,7 +4842,8 @@ async fn ixgbe_link_task(device: Arc<Ixgbe>) {
         if device.relink.swap(false, Ordering::AcqRel) {
             state.relink(&info);
         }
-        if let Some((mode, disabled)) = device.pause_request.lock().take() {
+        let pause_request = device.pause_request.lock().take();
+        if let Some((mode, disabled)) = pause_request {
             // Re-advertise and restart the link (Linux reinits).
             state.fc.requested_mode = mode;
             state.fc.disable_fc_autoneg = disabled;

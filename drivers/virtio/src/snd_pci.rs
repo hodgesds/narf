@@ -35,6 +35,7 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
@@ -42,7 +43,6 @@ use crate::pci::{
     CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
-use crate::req_gate::ReqGate;
 
 mod sound_card;
 use crate::{
@@ -450,11 +450,11 @@ pub struct VirtioSoundPci {
     jack_connected: IrqSafeSpinLock<Vec<bool>>,
     /// Serialises the shared ctrl/tx scratch and the SET_PARAMS →
     /// PREPARE → START sequence WITHOUT masking interrupts while
-    /// waiting — see [`crate::req_gate`]. The device may legitimately
+    /// waiting — see [`narf_scheduler::device_lock`]. The device may legitimately
     /// hold a PCM buffer for multiple milliseconds before acking, so
     /// waiting here with interrupts masked (as the old global
     /// CONTROLLER hold did) starved timers/RCU on every submit.
-    req_gate: AtomicBool,
+    req_gate: DeviceGate,
     pub cfg: VirtioSndConfig,
     pub irq_vector: Option<u8>,
     msix: Option<narf_bus::MsixTable>,
@@ -696,7 +696,7 @@ impl VirtioSoundPci {
             ctls,
             ctl_infos: Vec::new(),
             jack_connected: IrqSafeSpinLock::new(Vec::new()),
-            req_gate: AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             cfg,
             irq_vector: None,
             msix: None,
@@ -1212,7 +1212,7 @@ impl VirtioSoundPci {
         if !narf_io::iommu::mode().identity_dma_allowed() {
             return Err(VirtioPciError::InvalidArgument);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         if self.claimed.load(Ordering::Acquire) {
             return Err(VirtioPciError::NoQueues);
         }
@@ -1268,7 +1268,7 @@ impl VirtioSoundPci {
         if segments.len() != 1 {
             return Err(VirtioPciError::InvalidArgument);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         if self.claimed.load(Ordering::Acquire) {
             return Err(VirtioPciError::NoQueues);
         }
@@ -1394,7 +1394,7 @@ impl VirtioSoundPci {
         // The gate must cover the payload copy too, or two concurrent
         // players could interleave their copies into the shared scratch
         // and then serialise only the submits.
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         if self.claimed.load(Ordering::Acquire) {
             return Err(VirtioPciError::NoQueues);
         }
@@ -1670,7 +1670,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // stream there is no card. The gate is held only for the query
     // itself (shared ctrl scratch), never across the reset below.
     let records = {
-        let _gate = ReqGate::acquire(&dev.req_gate);
+        let _gate = dev.req_gate.lock();
         stream_records(&dev)
     };
     let records = match records {
@@ -1710,7 +1710,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // Fail-soft queries: jack state and control elements are
     // advisory. A failure here must not fail the probe.
     {
-        let _gate = ReqGate::acquire(&dev.req_gate);
+        let _gate = dev.req_gate.lock();
         dev.jack_connected = IrqSafeSpinLock::new(jack_states(&dev));
         dev.ctl_infos = query_ctl_infos(&dev);
     }
@@ -1832,7 +1832,7 @@ pub fn __reset_for_test() {
     let Some(current) = probed() else {
         return;
     };
-    let _gate = ReqGate::acquire(&current.req_gate);
+    let _gate = current.req_gate.lock();
     current.failed.store(true, Ordering::Release);
     // Do not release queue-backed DMA while the device may still access it.
     // Failing loudly is preferable to either hiding a stale controller or

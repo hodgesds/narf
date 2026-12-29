@@ -1499,7 +1499,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
 
     /// Close the AF_PACKET capture generation (`end_monitor_rx`).
     fn close_monitor(&self) {
-        if let Some(token) = self.monitor_token.lock().take() {
+        let token = self.monitor_token.lock().take();
+        if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
         }
     }

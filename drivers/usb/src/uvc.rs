@@ -2359,12 +2359,12 @@ pub fn capture_one_packet(idx: usize, out: &mut [u8]) -> Result<usize, UvcError>
         (dev.slot_id, endpoint)
     };
     // Sync entry-point on the UVC capture path; bridge to the async
-    // receive via block_on. Called from non-executor contexts.
+    // receive.
     let c = match controller_of(idx) {
         Some(c) => c,
         None => return Err(UvcError::SetConfigFailed),
     };
-    let outcome = narf_scheduler::block_on(async {
+    let outcome = narf_scheduler::block_on_any(async {
         match endpoint.transport {
             UvcStreamingTransport::Isochronous => c.isoch_in(slot_id, endpoint.dci, out).await,
             UvcStreamingTransport::Bulk => c.bulk_in(slot_id, endpoint.dci, out).await,

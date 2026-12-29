@@ -62,6 +62,8 @@ mod hibernate_e2e;
 mod http3_smoke;
 mod kallsyms;
 mod kaslr_knob;
+#[cfg(test)]
+mod lock_heads;
 /// The `affected` subcommand: crate reverse-dependency closure → the set
 /// of CI jobs/subsystems a diff can affect. Its pure core is unit-tested.
 mod net_robust;
@@ -10680,6 +10682,15 @@ fn wait_for_boot_smoke(
     if let Some(line) = module_autoload_failure(&transcript_text) {
         emit_serial_tail(&transcript);
         bail!("cargo narf {label}: a staged driver module did not load — '{line}'");
+    }
+    // What a debug kernel prints when it takes locks in an order that can
+    // deadlock (lib/src/lockdep.rs).
+    let lock_order = transcript_text
+        .lines()
+        .find(|line| line.contains("WARNING: lock order:"));
+    if let Some(line) = lock_order {
+        emit_serial_tail(&transcript);
+        bail!("cargo narf {label}: '{line}'");
     }
     // ACPI S5 and PSCI SYSTEM_OFF both make QEMU exit naturally with status
     // zero. This deliberately differs from the test-only x86 isa-debug-exit
