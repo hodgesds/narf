@@ -333,6 +333,7 @@ pub fn acquire(iface_name: &str, timeout_ms: u64) -> Result<DhcpLease, ()> {
     if let Some(primary) = iface::primary() {
         if primary.name == iface_name {
             iface::set_default_ipv4(ack.yiaddr, ack.gateway);
+            take_address(&primary, ack.yiaddr, ack.netmask);
             // Publish the lease's gateway as a real default route. The
             // field alone is not routing: `set_gateway` is what puts
             // 0.0.0.0/0 in the FIB, and it had no caller at all, so a
@@ -360,6 +361,24 @@ pub fn acquire(iface_name: &str, timeout_ms: u64) -> Result<DhcpLease, ()> {
         ntp: ack.ntp,
         ntp_count: ack.ntp_count,
     })
+}
+
+/// `ic_setup_if`: `addr` is the first address of `dev` from now on, with its connected
+/// route, and who listens hears of it as of one that a program sets (`__inet_insert_ifa`).
+pub(crate) fn take_address(dev: &iface::NetIfaceSnapshot, addr: [u8; 4], netmask: [u8; 4]) {
+    use crate::netlink_route::addr4;
+    let prefix_len = match u32::from_be_bytes(netmask).leading_ones() {
+        // `inet_abc_len`.
+        0 if addr[0] < 128 => 8,
+        0 if addr[0] < 192 => 16,
+        0 => 24,
+        ones => ones as u8,
+    };
+    let before = addr4::Snapshot::of(dev);
+    let memory = crate::obj_memory::ObjMemory::default();
+    iface::set_primary_ipv4(dev, addr, prefix_len, memory);
+    crate::route::address_added(&dev.name);
+    addr4::replaced(dev, &before);
 }
 
 // ── DNS side-channel ──────────────────────────────────────────────

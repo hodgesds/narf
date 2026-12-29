@@ -416,3 +416,43 @@ fn routes_go_with_their_preferred_source() -> TestResult {
     })
 }
 kernel_test_in!("net/arp_neigh", routes_go_with_their_preferred_source);
+
+/// `__inet_insert_ifa`: listeners hear of the address that the kernel's DHCP client got, and
+/// of the one that it takes the place of.
+fn a_leased_address_is_told_of() -> TestResult {
+    const NET: u64 = 0x7636_00c7;
+    const DEV: &str = "v4lease";
+    /// `RTNLGRP_IPV4_IFADDR`.
+    const GROUP: u32 = 1 << 4;
+    with_net4(NET, &[DEV], || {
+        let lease = |addr: [u8; 4]| -> Result<Vec<Vec<u8>>, &'static str> {
+            let dev = iface::lookup_in(NET, DEV).ok_or("no device")?;
+            Ok(told(NET, GROUP, || {
+                crate::dhcp::take_address(&dev, addr, [255, 255, 240, 0]);
+            }))
+        };
+        let (first, next) = ([10, 78, 0, 1], [10, 80, 16, 7]);
+        // RTM_NEWADDR and RTM_DELADDR with their prefix and IFA_LOCAL.
+        let says = |heard: &[Vec<u8>], kind: u16, prefix_len: u8, addr: [u8; 4]| {
+            let is_it = |m: &&Vec<u8>| {
+                m[4..6] == kind.to_ne_bytes()
+                    && m[17] == prefix_len
+                    && attr(m, 8, 2) == Some(&addr[..])
+            };
+            heard.iter().filter(is_it).count() == 1
+        };
+        let heard = lease(next)?;
+        if !says(&heard, 20, 20, next) || !says(&heard, 21, 24, first) {
+            return Err("the leased address is not told of");
+        }
+        let has = |addr| {
+            let addrs = iface::get_addrs(DEV);
+            addrs.iter().any(|(held, len)| held.0 == addr && *len == 20)
+        };
+        if !has(next) || !lease(next)?.is_empty() {
+            return Err("a renewed lease is told of as a new address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", a_leased_address_is_told_of);
