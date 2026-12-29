@@ -3270,7 +3270,10 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   whose central list is empty takes one page from the buddy, and a
   shared large request whose reserve is empty one block (Linux
   `GFP_ATOMIC`), so a lock holder is served before the first
-  maintenance drain too. Reserves (sleepable allocations may not draw
+  maintenance drain too. Pages come from the caller's own node first, then
+  from the others, nearest first. A failed heap allocation that is reported
+  names its CPU, mode, held spinlocks and domain (Linux `warn_alloc`), and
+  why the last page allocation of the kernel failed. Reserves (sleepable allocations may not draw
   them; maintenance drain refills in sleepable context): one page per
   `(domain, class)` plus one pre-mapped large block per order 1..=3
   per own-slab domain (charged to that domain, carved/popped under
