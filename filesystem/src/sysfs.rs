@@ -908,9 +908,13 @@ impl Kobject {
         bin_ops::clear_all(self);
         if self.mapped.load(Ordering::Acquire) {
             for attr_name in self.bin_attr_names() {
-                let kobj = self.clone();
+                let file = SysBinAttrFile {
+                    kobj: self.clone(),
+                    attr_name,
+                    sb: SuperInfo::initial(),
+                };
                 // An address space that is gone meanwhile has no mapping either.
-                let _ = crate::unmap_mapping_range(&SysBinAttrFile { kobj, attr_name }, 0);
+                let _ = crate::unmap_mapping_range(&file, 0);
             }
         }
         self.for_children(|child| over &= child.drain());
