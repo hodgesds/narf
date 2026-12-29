@@ -1469,6 +1469,11 @@ pub(crate) fn in_use(net_ns_id: u64) -> bool {
     where_used(net_ns_id, L3Proto::Ipv4, |_| Some(())).is_some()
 }
 
+/// [`in_use`] for the IPv6 flows.
+pub(super) fn in_use6(net_ns_id: u64) -> bool {
+    where_used(net_ns_id, L3Proto::Ipv6, |_| Some(())).is_some()
+}
+
 /// PRE_ROUTING, `ipv4_conntrack_defrag`: a flow is known by its ports, which
 /// only the first fragment of a datagram has. So the fragments wait here for
 /// the last one, which goes on as the whole datagram.

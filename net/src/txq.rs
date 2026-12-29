@@ -207,6 +207,18 @@ pub struct TxSkbInfo {
     /// earliest time the `fq` qdisc may hand this frame to the driver.
     /// 0 = no pacing delay. Other qdiscs ignore it, as in Linux.
     pub edt_ns: u64,
+    /// `skb->hash` that its connection gave it (`skb_set_hash_from_sk`), 0 for
+    /// none: then the frame's addresses and ports count.
+    pub hash: u32,
+    /// `sk_tx_queue_get`: the queue that its connection is on, if there is one.
+    pub queue: Option<u16>,
+}
+
+impl TxSkbInfo {
+    /// Whether the frame goes to a queue that the driver cannot tell from it.
+    pub(crate) fn picks_queue(&self) -> bool {
+        self.hash != 0 || self.queue.is_some()
+    }
 }
 
 /// `TC_PRIO_MAX`.
@@ -2126,28 +2138,24 @@ impl Drop for TxCharge {
 }
 
 /// `tcp_small_queue_check`'s limit: the larger of two segments and about a
-/// millisecond at the pacing rate (`sk_pacing_rate >> sk_pacing_shift`, shift
-/// 10), capped by `tcp_limit_output_bytes`. The pacing rate is
-/// `tcp_update_pacing_rate`'s: 200% of `cwnd / srtt` in slow start, 120%
-/// after, and unlimited before the first RTT sample.
-pub fn tsq_limit(segment: u32, cwnd: u32, ssthresh: u32, srtt_us: u64, cap: u32) -> u32 {
-    let rate = pacing_rate(cwnd, ssthresh, srtt_us, u64::MAX);
+/// millisecond at the pacing `rate` (`sk_pacing_rate >> sk_pacing_shift`, shift
+/// 10), capped by `tcp_limit_output_bytes`.
+pub fn tsq_limit(segment: u32, rate: u64, cap: u32) -> u32 {
     (u64::from(segment) * 2).max(rate >> 10).min(u64::from(cap)) as u32
 }
 
 /// `tcp_update_pacing_rate`: the connection's pacing rate in bytes/s,
-/// 200% of `cwnd / srtt` in slow start and 120% after, unlimited
-/// (`u64::MAX`) before the first RTT sample, and never above
+/// `percent` of `cwnd / srtt` (`tcp_pacing_ss_ratio`, `tcp_pacing_ca_ratio`),
+/// unlimited (`u64::MAX`) before the first RTT sample, and never above
 /// `max_pacing_rate` (`SO_MAX_PACING_RATE`, `sk_max_pacing_rate`).
 /// This is the rate EDT stamps are spaced by for the AIMD algorithms;
 /// BBR overrides it from its bottleneck-bandwidth model
 /// (`CongestionControl::pacing_rate`).
-pub fn pacing_rate(cwnd: u32, ssthresh: u32, srtt_us: u64, max_pacing_rate: u64) -> u64 {
-    let ratio: u64 = if cwnd < ssthresh / 2 { 200 } else { 120 };
+pub fn pacing_rate(cwnd: u32, percent: u32, srtt_us: u64, max_pacing_rate: u64) -> u64 {
     let rate = if srtt_us == 0 {
         u64::MAX
     } else {
-        (u64::from(cwnd) * ratio / 100).saturating_mul(1_000_000) / srtt_us
+        (u64::from(cwnd) * u64::from(percent) / 100).saturating_mul(1_000_000) / srtt_us
     };
     rate.min(max_pacing_rate)
 }
@@ -2480,42 +2488,36 @@ mod tests {
     /// `tcp_limit_output_bytes` as the ceiling.
     fn tsq_limit_follows_linux_rule() -> TestResult {
         const CAP: u32 = 4 << 20;
+        let rate = |cwnd, percent, srtt_us| pacing_rate(cwnd, percent, srtt_us, u64::MAX);
         // No RTT sample: unlimited pacing rate, so the cap.
-        kt_assert_eq!(tsq_limit(65_536, 14_600, u32::MAX, 0, CAP), CAP);
+        kt_assert_eq!(tsq_limit(65_536, rate(14_600, 200, 0), CAP), CAP);
         // Slow start, cwnd 1 MiB, srtt 10 ms: 200% of 104.8 MB/s >> 10.
-        let rate = 1_048_576u64 * 2 * 1_000_000 / 10_000;
+        let expected = 1_048_576u64 * 2 * 1_000_000 / 10_000;
         kt_assert_eq!(
-            tsq_limit(1448, 1 << 20, u32::MAX, 10_000, CAP),
-            (rate >> 10) as u32
-        );
-        // Congestion avoidance uses 120%.
-        let rate = (1_048_576u64 * 120 / 100) * 1_000_000 / 10_000;
-        kt_assert_eq!(
-            tsq_limit(1448, 1 << 20, 1 << 20, 10_000, CAP),
-            (rate >> 10) as u32
+            tsq_limit(1448, rate(1 << 20, 200, 10_000), CAP),
+            (expected >> 10) as u32
         );
         // A slow flow is still allowed two segments.
-        kt_assert_eq!(tsq_limit(65_536, 14_600, 14_600, 200_000, CAP), 131_072);
+        kt_assert_eq!(tsq_limit(65_536, rate(14_600, 120, 200_000), CAP), 131_072);
         // A 100 Gbit/s flow (cwnd 125 MB at 10 ms) hits the cap, not a
         // figure sized for a slower link.
-        kt_assert_eq!(tsq_limit(65_536, 125_000_000, 1, 10_000, CAP), CAP);
+        kt_assert_eq!(tsq_limit(65_536, rate(125_000_000, 120, 10_000), CAP), CAP);
         // About 1 ms of a 25 Gbit/s flow: 3.125 MB/ms * 1.2 * 1000/1024.
-        let limit = tsq_limit(65_536, 31_250_000, 1, 10_000, 64 << 20);
+        let limit = tsq_limit(65_536, rate(31_250_000, 120, 10_000), 64 << 20);
         kt_assert!((3_500_000..3_800_000).contains(&limit));
         TestResult::Pass
     }
     kernel_test_in!("net/txq", tsq_limit_follows_linux_rule);
 
-    /// `tcp_update_pacing_rate` + EDT stamping: slow start paces at
-    /// 200% of cwnd/srtt, congestion avoidance at 120%,
-    /// `SO_MAX_PACING_RATE` caps it, no RTT sample is unlimited, and
+    /// `tcp_update_pacing_rate` + EDT stamping: the rate is a percentage
+    /// of cwnd/srtt, `SO_MAX_PACING_RATE` caps it, no RTT sample is unlimited, and
     /// consecutive stamps are spaced by len/rate from the first.
     fn pacing_rate_and_edt_stamp_follow_linux() -> TestResult {
-        // cwnd 146000, srtt 10 ms: 14.6 MB/s; slow start doubles it.
-        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 10_000, u64::MAX), 29_200_000);
-        kt_assert_eq!(pacing_rate(146_000, 146_000, 10_000, u64::MAX), 17_520_000);
-        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 10_000, 1_000_000), 1_000_000);
-        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 0, u64::MAX), u64::MAX);
+        // cwnd 146000, srtt 10 ms: 14.6 MB/s.
+        kt_assert_eq!(pacing_rate(146_000, 200, 10_000, u64::MAX), 29_200_000);
+        kt_assert_eq!(pacing_rate(146_000, 120, 10_000, u64::MAX), 17_520_000);
+        kt_assert_eq!(pacing_rate(146_000, 200, 10_000, 1_000_000), 1_000_000);
+        kt_assert_eq!(pacing_rate(146_000, 200, 0, u64::MAX), u64::MAX);
         // 1500 bytes at 1.5 MB/s is 1 ms of transmission time.
         let mut wstamp = 0;
         kt_assert_eq!(edt_stamp(&mut wstamp, 5_000, 1_500, 1_500_000), 5_000);

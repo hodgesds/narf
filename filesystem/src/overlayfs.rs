@@ -3578,6 +3578,10 @@ impl FileOps for OverlayFile {
         self.active().poll_readiness_at(offset)
     }
 
+    fn poll_readiness_for(&self, offset: u64, interest: u32) -> u32 {
+        self.active().poll_readiness_for(offset, interest)
+    }
+
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
         self.active().acknowledge_poll_readiness(readiness)
     }
