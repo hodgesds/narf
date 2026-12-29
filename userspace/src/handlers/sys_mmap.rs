@@ -1483,7 +1483,12 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             | RegionPerms::SHARED
                             | RegionPerms::EXTERNAL_REFS
                             | RegionPerms::FILE_DEMAND
-                            | RegionPerms::LOCK_EXEMPT
+                            | if ops.is_shmem() {
+                                // `mlock` keeps its pages out of swap.
+                                RegionPerms(0)
+                            } else {
+                                RegionPerms::LOCK_EXEMPT
+                            }
                             | if ops.mmap_is_ram() {
                                 RegionPerms::PINNABLE_RAM
                             } else {
@@ -1564,6 +1569,15 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     // still reach them.
                     // Registration was committed atomically with VMA publication
                     // by `publish_current_mapping` above.
+                    if ops.is_shmem()
+                        && (explicit_lock
+                            || flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0)
+                    {
+                        // `mm_populate`, best-effort: what cannot be had now faults later.
+                        crate::mapped_file::account_populated(true, || {
+                            crate::mapped_file::populate_quietly(&as_ref, base, len)
+                        });
+                    }
                     accessed();
                     crate::perf_event::on_mmap(
                         current_task_id(),
@@ -3934,7 +3948,13 @@ mod tests {
         if unsafe { aspace.demand_alloc_page(VirtAddr::new(base)) }.is_err() {
             return TestResult::Fail("overlay page-0 fault failed");
         }
-        let lower_p0 = match lower_file.mmap_fault(0) {
+        // The frame that a fault maps, for a mapping that is gone again at once.
+        let fault_once = |file: &dyn narf_filesystem::FileOps, offset: u64| {
+            file.mmap_fault(offset).inspect(|phys| {
+                narf_memory::shmem::release_mapping(*phys);
+            })
+        };
+        let lower_p0 = match fault_once(&*lower_file, 0) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("lower page-0 fault failed"),
         };
@@ -3991,11 +4011,11 @@ mod tests {
         if unsafe { aspace.demand_alloc_page(VirtAddr::new(base + 4096)) }.is_err() {
             return TestResult::Fail("overlay page-1 fault failed");
         }
-        let lower_p1 = match lower_file.mmap_fault(4096) {
+        let lower_p1 = match fault_once(&*lower_file, 4096) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("lower page-1 fault failed"),
         };
-        let upper_p1_phys = match upper_file.mmap_fault(4096) {
+        let upper_p1_phys = match fault_once(&*upper_file, 4096) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("upper page-1 fault failed"),
         };

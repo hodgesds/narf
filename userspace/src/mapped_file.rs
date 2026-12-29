@@ -679,6 +679,48 @@ pub(crate) struct ProcMapping {
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
     pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
     pub(crate) madvise: u8,
+    pub(crate) ops: Arc<dyn FileOps>,
+}
+
+/// `shmem_swap_usage`: how many pages of the file of `ops`, which `region` maps from `offset`
+/// on, are in swap. Nothing if that is no shared memory. For a private mapping that can be
+/// written, only where it has no page of its own (`smaps_pte_hole`).
+pub(crate) fn shmem_swap_usage(
+    space: &AddressSpace,
+    region: &narf_memory::RegionMetadata,
+    ops: &dyn FileOps,
+    offset: u64,
+) -> u64 {
+    use narf_memory::{PageView, RegionPerms};
+
+    if !ops.is_shmem() || region.len == 0 {
+        return 0;
+    }
+    let first = offset >> 12;
+    let pages = region.len.div_ceil(4096);
+    let swapped = |first: u64, last: u64| {
+        ops.cachestat_range(first, last)
+            .map_or(0, |found| found.nr_evicted)
+    };
+    let all = swapped(first, first.saturating_add(pages - 1));
+    if all == 0
+        || region.perms.contains(RegionPerms::SHARED)
+        || !region.perms.contains(RegionPerms::WRITE)
+    {
+        return all;
+    }
+    let mut views = [PageView::default(); 64];
+    let mut sum = 0;
+    for done in (0..pages).step_by(views.len()) {
+        let views = &mut views[..(pages - done).min(64) as usize];
+        space.page_views(VirtAddr::new(region.base.as_u64() + done * 4096), views);
+        for (index, view) in (first + done..).zip(views.iter()) {
+            if view.flags & (PageView::PRESENT | PageView::SWAPPED) == 0 {
+                sum += swapped(index, index);
+            }
+        }
+    }
+    sum
 }
 
 /// Copy both kinds of procfs metadata under the same owner-table lock. An
@@ -699,6 +741,7 @@ pub(crate) fn proc_mappings_snapshot(address_space_id: u64) -> Vec<ProcMapping> 
         provenance: owner.provenance.clone(),
         vm_flags: owner.vm_flags,
         madvise: owner.madvise,
+        ops: Arc::clone(&owner.ops),
     }));
     snapshot
 }
@@ -739,6 +782,7 @@ pub(crate) fn proc_mappings_snapshot_range(
         provenance: owner.provenance.clone(),
         vm_flags: owner.vm_flags,
         madvise: owner.madvise,
+        ops: Arc::clone(&owner.ops),
     }));
     snapshot
 }

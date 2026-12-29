@@ -724,20 +724,20 @@ fn context_options(context: &FsContext) -> String {
     rendered
 }
 
+/// "Turning off swap in unprivileged tmpfs mounts unsupported" (`shmem_parse_one`): whether
+/// the caller may give a tmpfs `noswap`.
+pub(crate) fn may_turn_off_swap() -> bool {
+    crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN)
+}
+
 /// The filesystem-specific half of a reconfiguration. The superblock keys
 /// (`ro`, `rw`, `sync`, ...) were already taken out of the stream when they
-/// were set — see [`FsContext::sb_flags`]. `noswap` is tmpfs's own:
-/// `shmem_reconfigure` refuses to switch it ON by reconfiguration ("Cannot
-/// disable swap on remount") but accepts a repeat on a noswap instance.
-/// NARF's tmpfs takes it only at creation, and systemd's credentials fs
-/// repeats it before its read-only reconfigure (`exec-credential.c`), so it
-/// is dropped here. LINUX-GAP: a first-time `noswap` on reconfigure is
-/// accepted rather than refused.
+/// were set — see [`FsContext::sb_flags`].
 fn filesystem_reconfigure_options(context: &FsContext) -> String {
     context
         .options
         .iter()
-        .filter(|(key, _)| key.as_str() != "source" && key.as_str() != "noswap")
+        .filter(|(key, _)| key.as_str() != "source")
         .fold(String::new(), |mut rendered, (key, value)| {
             if !rendered.is_empty() {
                 rendered.push(',');
@@ -1792,7 +1792,8 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                         // other filesystems still defer to CMD_CREATE.
                         if context.fsname == "tmpfs"
                             && key != "source"
-                            && narf_filesystem::tmpfs_parse_param(&key, value.as_deref()).is_err()
+                            && (narf_filesystem::tmpfs_parse_param(&key, value.as_deref()).is_err()
+                                || key == "noswap" && !may_turn_off_swap())
                         {
                             return Some(Err(EINVAL));
                         }

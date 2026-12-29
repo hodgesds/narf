@@ -77,41 +77,18 @@ Coherence then falls out of there being one copy: a store through the
 mapping IS the file's byte, and a `write(2)` lands in the page the mapping
 already has.
 
-## The hard case: truncate under a live mapping
+## Truncate under a live mapping
 
-Freeing a frame that userspace still has a PTE for would hand the buddy
-allocator a page a process can still write — the precise hazard
-`mapped_file`'s module header exists to describe.
+Each mapping has a reference to the frame, from the fault that asks the file for the page
+(`narf_memory::shmem::ShmemPage::map`) until the page is unmapped
+(`shmem::release_mapping`, through the hooks of `EXTERNAL_REFS` regions). So the file can
+let go of a page at any time, and the frame is free when the last of them has.
 
-Linux's answer is `unmap_mapping_range`: walk the inode's `i_mmap`
-interval tree, clear the PTEs in every address space, and let subsequent
-accesses take SIGBUS. NARF has no reverse map from a file range to the
-mappings of it, and no cross-address-space PTE invalidation with the TLB
-shootdown that implies.
-
-**Decision: retain, do not free.** A page that has ever been handed out by
-`mmap_fault` is not returned to the buddy while the file lives. `truncate`
-and hole-punch remove it from the file's logical contents — reads see a
-hole, `stat` reports the smaller size — and move the frame to a retired
-list freed when the inode is. When the file gets a page at that offset again,
-it is the retired one, zeroed, so a file never has more pages than offsets
-that were in use. Only a page that a pipe or a device still holds stays out.
-
-Two properties make this the right trade:
-
-  * It is **memory-safe by construction**, with no window and no
-    cross-address-space surgery.
-  * The retained frame **keeps its block charge** against the mount and
-    the owner's quota. Without that, `mmap` a page, punch it, repeat
-    would be an unbounded allocation the mount's own accounting reports
-    as empty.
-
-The divergence is that a mapping of truncated-away data keeps reading
-stale bytes where Linux delivers SIGBUS. It is recorded in the audit's
-gap list rather than presented as compatibility. Retention only triggers
-for a page that was actually mapped and then truncated away, which is not
-a shape the sharing workloads this exists for produce: they `ftruncate`
-once, then map.
+`truncate` and hole punch revoke the mappings of the range
+(`unmap_mapping_range`), take the pages out of the file, and give their blocks back. A fault
+that had found a page just before can have mapped it after the revoke, so what was taken out
+is revoked again until nobody has it mapped. An access after that asks the file: past the end
+it is a SIGBUS, and in a hole it gets a new page.
 
 ## Verification
 
@@ -124,8 +101,8 @@ once, then map.
     the file, which `mmap_frames` could not do);
   * block accounting and `ENOSPC` reached through `mmap_fault`, not only
     through `write`;
-  * a punched page's frame retained, still charged, and the mount usable
-    afterwards.
+  * a punched page is no longer charged, and its frame lives until the last
+    mapping lets go of it.
 
 Each new smoke is run against a deliberately stubbed mechanism first and
 required to fail with the expected message.

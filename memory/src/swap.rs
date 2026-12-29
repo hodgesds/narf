@@ -2760,6 +2760,56 @@ pub(crate) unsafe fn swap_out_shared_owned(
     Ok(gone)
 }
 
+/// Write the pages in `frames` to slots of their own (`folio_alloc_swap` and
+/// `swap_writeout` for a file of shared memory). Nobody has them mapped, and the caller
+/// sees to it that nobody changes them until this returns. Returns the slots of the first
+/// of them, in order: there may not be room for all, or an area refuses one. Each has one
+/// reference, which is the caller's, to be dropped with [`swap_discard`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn store_pages(frames: &[PhysAddr]) -> Vec<SwapPte> {
+    flush_swap_discards();
+    let mut entries = Vec::with_capacity(frames.len());
+    while entries.len() < frames.len() {
+        let left = &frames[entries.len()..];
+        let mut memcgs = Vec::with_capacity(left.len());
+        for phys in left {
+            let memcg = crate::memcg::of_frame(*phys);
+            if crate::memcg::swap_charge(memcg, 1) == 0 {
+                break;
+            }
+            memcgs.push(memcg);
+        }
+        if memcgs.is_empty() {
+            break;
+        }
+        let Ok((swap_type, base, n, backend)) = alloc_slots(&memcgs) else {
+            uncharge_each(&memcgs);
+            for memcg in &memcgs {
+                crate::memcg::swap_failed(*memcg, 1);
+            }
+            break;
+        };
+        uncharge_each(&memcgs[n..]);
+        let slots: Vec<SwapSlot> = (0..n as u64).map(|k| SwapSlot(base + k)).collect();
+        count_event(VmEvent::Nrswpout, 1);
+        if backend.write_batch(&slots, &left[..n]).is_err() {
+            release_slots(swap_type, &slots);
+            break;
+        }
+        slots_are_written(swap_type, base, n);
+        remember_pages(swap_type, base, &left[..n]);
+        for phys in &left[..n] {
+            count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
+        }
+        count_pages_out(swap_type, n as u64);
+        entries.extend(slots.iter().map(|slot| SwapPte {
+            swap_type,
+            offset: slot.raw(),
+        }));
+    }
+    entries
+}
+
 /// Execute the selected virtual runs of a reclaim plan as bounded swap
 /// submissions, preserving explicit partial progress.
 ///

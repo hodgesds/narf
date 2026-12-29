@@ -47,7 +47,8 @@ pub enum NodeItem {
     /// Those of the page cache count there. A driver maps the pages of a graphics
     /// buffer without that (`vmf_insert_pfn`).
     ShmemMapped,
-    /// `NR_ACTIVE_ANON`: the part of [`Self::AnonPages`] that is active ([`crate::active`]).
+    /// `NR_ACTIVE_ANON`: the part of [`Self::AnonPages`], and of the pages of shared memory
+    /// that can go to swap, that is active ([`crate::active`]).
     ActiveAnon,
     /// `NR_ACTIVE_FILE`: the same of [`Self::File`].
     ActiveFile,
@@ -71,9 +72,12 @@ pub enum NodeItem {
     /// The part of these that nobody has mapped. Linux does not count such pages as
     /// `NR_ANON_MAPPED`.
     SwapCacheOnly,
+    /// The part of [`Self::Shmem`] that never goes to swap (`mapping_unevictable`): files
+    /// on a mount with `noswap`, segments of `SHM_LOCK`, graphics buffers.
+    ShmemStays,
 }
 
-const ITEMS: usize = NodeItem::SwapCacheOnly as usize + 1;
+const ITEMS: usize = NodeItem::ShmemStays as usize + 1;
 
 /// The counters are kept this many times. CPUs with a different remainder share none.
 const SHARDS: usize = 64;
@@ -260,7 +264,12 @@ pub(crate) const WORKINGSET: u32 = 1 << 24;
 pub(crate) const SWAPCACHE: u32 = 1 << 23;
 /// Nobody but the swap cache has it, so it is not one of a program's.
 pub(crate) const SWAPCACHE_ONLY: u32 = 1 << 22;
-const MEMCG_MASK: u32 = SWAPCACHE_ONLY - 1;
+/// It counts as [`NodeItem::ShmemStays`].
+pub(crate) const SHMEM_STAYS: u32 = 1 << 21;
+/// A file of shared memory has it, and each mapping of it has a reference of its own
+/// ([`crate::shmem`]).
+pub(crate) const SHMEM_COUNTED: u32 = 1 << 20;
+const MEMCG_MASK: u32 = SHMEM_COUNTED - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
@@ -270,12 +279,19 @@ pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
 /// The word of a frame of a graphics buffer, which is shared memory and charged to
 /// nobody.
 pub(crate) const fn graphics_word() -> u32 {
-    frame_word(0, PageKind::Shmem) | GRAPHICS
+    frame_word(0, PageKind::Shmem) | GRAPHICS | SHMEM_STAYS
 }
 
 /// What the frame of a program at `phys` holds. `None` for one of the kernel.
 pub fn kind_of(phys: PhysAddr) -> Option<PageKind> {
     split_frame_word(crate::frame::cow::frame_memcg_word(phys)).map(|(_, kind)| kind)
+}
+
+/// Whether the page at `phys` is of shared memory that never goes to swap
+/// ([`NodeItem::ShmemStays`]).
+pub fn shmem_stays(phys: PhysAddr) -> bool {
+    let word = crate::frame::cow::frame_memcg_word(phys);
+    word >> KIND_SHIFT == PageKind::Shmem as u32 && word & SHMEM_STAYS != 0
 }
 
 /// Whether the page at `phys` counts as [`NodeItem::ShmemMapped`] while it is mapped.
@@ -479,7 +495,7 @@ pub enum VmEvent {
     /// `UNEVICTABLE_PGMUNLOCKED`: those that are not any more.
     UnevictablePgmunlocked,
     /// `UNEVICTABLE_PGCULLED`: pages that reclaim leaves alone from then on, because they
-    /// are locked or of shared memory, which has no swap.
+    /// are locked or of shared memory that has no swap.
     UnevictablePgculled,
     /// `UNEVICTABLE_PGRESCUED`: those that it may take again.
     UnevictablePgrescued,

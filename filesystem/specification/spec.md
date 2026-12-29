@@ -2575,8 +2575,9 @@ memory among them), dirty, written and mapped ones, anonymous memory, shared
 memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
 KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
 `nr_mlock` is counted when a file asks for it, at most once a second: each page that
-some mapping has locked, once. Those of them that are no shared memory, and all shared
-memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymous
+some mapping has locked, once. They are `nr_unevictable`, and so is shared memory that never
+goes to swap (`noswap`, ramfs, `SHM_LOCK`, `memfd_secret`, buffers of drivers); the rest of
+the anonymous and shared
 memory and of the page cache is active or inactive: active is what was used again after
 its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
@@ -3308,8 +3309,15 @@ managed RAM pages; a zero limit means unlimited. Files are sparse page-indexed
 objects: truncate growth creates holes, allocated pages drive `stat.blocks`
 and `statfs`, and the mount enforces block/inode limits with
 `FsError::NoSpace`. `reconfigure` permits supported live limit changes but
-rejects a limit below current use. Since NARF has no swap-backed shmem path,
-all mounts have `noswap` behaviour even when the option is omitted.
+rejects a limit below current use. The pages of a file go to swap when memory is short,
+unless the mount has `noswap`. That needs `CAP_SYS_ADMIN` in the initial user namespace
+(`EINVAL`), and a remount can repeat it but not add it. A read, a write, a fault, a splice,
+a truncate or a hole that takes a part of a page, and a `fallocate` bring a page back;
+while a page is in swap it has its block, is data for `SEEK_DATA`, and counts as evicted for
+`cachestat`. A page that `fallocate` made and nobody wrote to is a hole for `SEEK_HOLE`; a
+`fallocate` under way keeps its pages in memory, and gives up with `ENOMEM` if reclaim asks
+for more of them than it has made. `smaps` shows what of the mapped file is in swap as
+`Swap`, not in `SwapPss`.
 
 `RamFs` shares the in-memory inode and sparse-data semantics but is always
 unlimited, unswappable, and non-resizable. It accepts `mode=` and, matching

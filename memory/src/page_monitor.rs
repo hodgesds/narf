@@ -398,7 +398,13 @@ impl AddressSpace {
                     view.flags |= PageView::SPECIAL;
                     continue;
                 }
-                view.sharers = crate::frame::cow::count_beside_cache(phys).max(1);
+                view.sharers = if crate::shmem::is_counted(phys) {
+                    // Its file has a reference too, and maybe a pipe.
+                    crate::rmap::owner_count(phys) as u32
+                } else {
+                    crate::frame::cow::count_beside_cache(phys)
+                }
+                .max(1);
                 let (young, dirty, soft_clean, lazy_free) = leaf
                     .map_or((false, false, false, false), |leaf| {
                         (leaf.young, leaf.dirty, leaf.soft_clean, leaf.lazy_free)

@@ -13319,6 +13319,10 @@ pub fn proc_task_info(
                         numa_node_pages: detail
                             .map_or([0; narf_memory::frame::MAX_NUMA_NODES], |d| d.node_pages),
                         resident_pages: detail.map_or(0, |d| d.resident_pages),
+                        shmem_swapped: owner.filter(|_| detail.is_some()).map_or(0, |o| {
+                            let offset = o.file_offset.saturating_add(base - o.base);
+                            crate::mapped_file::shmem_swap_usage(as_arc, &r, &*o.ops, offset)
+                        }),
                         kernel_page_kb: r.kernel_page_kb,
                     });
                 };

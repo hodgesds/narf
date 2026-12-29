@@ -51,6 +51,9 @@ mod region_index;
 mod remote_access;
 #[path = "shared_relocation.rs"]
 mod shared_relocation;
+#[cfg(target_arch = "x86_64")]
+#[path = "shmem_unmap.rs"]
+mod shmem_unmap;
 #[path = "stack_growth.rs"]
 mod stack_growth;
 #[cfg(target_arch = "x86_64")]
@@ -9558,6 +9561,7 @@ impl AddressSpace {
         self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::Clear);
         let mut retired = 0u64;
         let mut shared_retired = 0u64;
+        let mut shmem_retired = 0u64;
         regions.for_each_overlapping_mut(lo, hi, |region| {
             let rb = region.base.as_u64();
             let re = rb.saturating_add(region.len);
@@ -9580,6 +9584,7 @@ impl AddressSpace {
             }
             let shared_region = region.perms.contains(RegionPerms::SHARED);
             let shared_rss = RegionAcct::shared_resident_accountable(region.perms);
+            let shmem_rss = shared_rss && RegionAcct::is_shmem(region.perms);
             region
                 .phys
                 .for_each_chunk_mut(p_first, p_last, |chunk_first, slots| {
@@ -9602,6 +9607,7 @@ impl AddressSpace {
                         *slot = PhysAddr::new(0);
                         retired += 1;
                         shared_retired += u64::from(shared_rss);
+                        shmem_retired += u64::from(shmem_rss);
                     }
                 });
         });
@@ -9636,6 +9642,10 @@ impl AddressSpace {
             .acct
             .shared_resident_pages
             .saturating_sub(shared_retired);
+        regions.acct.shmem_resident_pages = regions
+            .acct
+            .shmem_resident_pages
+            .saturating_sub(shmem_retired);
         drop(regions);
         drop(huge);
 

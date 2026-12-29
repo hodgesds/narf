@@ -49,20 +49,18 @@ fn tmpfs_truncate_releases_the_blocks_of_the_owner() -> TestResult {
     if run(other.write(0, PAGE)) != Ok(PAGE.len()) || used(OLD) != 4 || used(NEW) != 1 {
         return TestResult::Fail("the writes were not charged to the groups of the files");
     }
-    // One of the pages that go is mapped, and stays charged for it.
-    if file.mmap_fault(3 * PAGE_SIZE).is_err() {
-        return TestResult::Fail("fault failed");
-    }
     file.data.lock().len = PAGE_SIZE;
-    let removed = file.take_tail(PAGE_SIZE);
+    let Ok(removed) = file.take_tail(PAGE_SIZE) else {
+        return TestResult::Fail("a page is not in memory");
+    };
     if removed.len() != 3 || run(file.set_owners(0, NEW)).is_err() {
         return TestResult::Fail("chown during a truncate failed");
     }
     if used(OLD) != 0 || used(NEW) != 5 {
         return TestResult::Fail("chown left a part of the charge behind");
     }
-    file.let_go(removed);
-    if used(OLD) != 0 || used(NEW) != 3 {
+    file.let_go(PAGE_SIZE, removed);
+    if used(OLD) != 0 || used(NEW) != 2 {
         return TestResult::Fail("the blocks were not given back to the file's group");
     }
     drop(file);

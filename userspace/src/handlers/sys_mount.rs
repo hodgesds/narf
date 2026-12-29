@@ -742,6 +742,13 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOTDIR));
         return;
     }
+    if fstype == "tmpfs"
+        && data.split(',').any(|option| option == "noswap")
+        && !crate::mount_api::may_turn_off_swap()
+    {
+        ctx.set_return(errno_ret(EINVAL));
+        return;
+    }
     let (uid, gid) = current_fs_ids();
     let request = narf_filesystem::MountRequest {
         fs_type: &fstype,

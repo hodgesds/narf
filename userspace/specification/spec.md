@@ -6161,7 +6161,9 @@ for every area, as in current Linux (older releases count down from -2), and
 areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
 once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
-`swapoff(path)` stops new pages, then reads every page back into the address
+`swapoff(path)` stops new pages, then reads every page back, those of shared memory into
+their files first (`shmem_unuse`), where one that cannot be read is lost, and the others
+into the address
 spaces that own it, and takes those that have a slot only for the swap cache out of
 that. A signal that would be acted on (`EINTR`), a lack of memory
 (`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;

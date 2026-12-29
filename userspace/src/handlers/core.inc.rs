@@ -15296,6 +15296,9 @@ pub(crate) fn shmem_vtable() -> Option<&'static ShmemSyscallVtable> {
 }
 
 pub fn retain_external_shared_frame(phys: u64) {
+    if narf_memory::shmem::retain_mapping(phys) {
+        return;
+    }
     if narf_filesystem::mmap_relocation::retain_alias(phys) {
         return;
     }
@@ -15311,6 +15314,9 @@ pub fn retain_external_shared_frame(phys: u64) {
 }
 
 pub fn release_external_shared_frame(phys: u64) {
+    if narf_memory::shmem::release_mapping(phys) {
+        return;
+    }
     if narf_filesystem::mmap_relocation::release_alias(phys) {
         return;
     }

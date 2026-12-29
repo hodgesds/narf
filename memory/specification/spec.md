@@ -1043,6 +1043,56 @@ pub fn swap_cache::page_cluster() -> u32;
 pub fn swap_cache::set_page_cluster(order: u32);
 pub fn swap_cache::vma_readahead() -> bool;
 pub fn swap_cache::set_vma_readahead(on: bool);
+/// Pages of shared memory, in memory or in swap (`mm/shmem.c`; `memory/src/shmem.rs`). A file
+/// has a `ShmemPage` at each index: nothing, a page, or the entry of its slot, in one word.
+/// It says where they are through `ShmemFile`, and has an `ShmemInfo`, which lists it for
+/// reclaim and swapoff from its first page on.
+pub struct shmem::ShmemPage(u64);
+impl shmem::ShmemPage {
+    /// Zeroed, charged to the current task's cgroup. `stays`: it never goes to swap.
+    pub fn alloc(file: Option<RangePolicy>, position: u64, stays: bool)
+        -> Result<Self, FrameAllocError>;
+    /// To be read from, or also written to, under the lock of the file.
+    pub fn readable(&self) -> Result<PhysAddr, Away>;
+    pub fn get(&mut self) -> Result<PhysAddr, Away>;
+    /// With a reference for one mapping, which `release_mapping` takes back.
+    pub fn map(&mut self) -> Result<PhysAddr, Away>;
+}
+pub enum shmem::Away { Hole, Leaving, Swapped(SwapPte), Lost }
+pub trait shmem::ShmemFile: Send + Sync {
+    fn info(&self) -> &ShmemInfo;
+    fn with_page(&self, index: u64, f: &mut dyn FnMut(&mut ShmemPage));
+    fn walk(&self, from: u64, visit: &mut dyn FnMut(u64, &ShmemPage) -> bool);
+    fn refuses(&self, index: u64) -> bool;
+}
+/// Have a page that was `away` in memory again. May sleep; no lock is held.
+pub fn shmem::bring_back(file: &dyn ShmemFile, index: u64, away: Away, tries: &mut u32)
+    -> Result<bool, ShmemError>;
+/// `SHM_LOCK`; `shmem_writeout`; `shmem_partial_swap_usage`; `shmem_unuse`, a page a call.
+pub fn shmem::set_stays(file: &dyn ShmemFile, stays: bool);
+pub fn shmem::write_out(file: &dyn ShmemFile, wanted: usize) -> usize;
+pub fn shmem::swap_usage(file: &dyn ShmemFile, first: u64, end: u64) -> u64;
+pub fn shmem::unuse(swap_type: u8, at: &mut UnuseAt) -> Result<bool, SwapError>;
+/// The hooks of `install_shared_frame_hooks` ask these first.
+pub fn shmem::retain_mapping(phys: u64) -> bool;
+pub fn shmem::release_mapping(phys: u64) -> bool;
+/// Shared memory that is no file of a filesystem (`shmem_kernel_file_setup`). A driver
+/// keeps the contents of a buffer in one: a page that it holds stays in memory at its
+/// address, and one that it has let go of can go to swap.
+pub struct shmem_object::ShmemObject { /* private */ }
+impl shmem_object::ShmemObject {
+    pub fn new(len: u64, commit: SharedCommit) -> Self;
+    pub fn hold(&self, index: u64) -> Result<HeldPage, ShmemError>;
+    pub fn map(&self, index: u64) -> Result<PhysAddr, ShmemError>;
+    pub fn write_out(&self, pages: usize) -> usize;
+    pub fn keep_in_memory(&self, keep: bool);
+    pub fn usage(&self, first: u64, end: u64) -> (u64, u64);
+}
+impl shmem_object::HeldPage {
+    pub fn phys(&self) -> PhysAddr;
+    /// `dirty`: it was written to. One that never was needs no slot.
+    pub fn let_go(self, dirty: bool);
+}
 /// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
 pub fn memcg::install_memcg_ops(ops: &'static MemcgOps);
 /// Swap remains disabled until a backend is explicitly installed; pageout
@@ -3871,7 +3921,24 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   collects consecutive leaves ahead of the fault for one vector read/PTE
   commit. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Fork gives the child a reference to each slot.
-  Shared, file-backed and locked pages stay resident.
+  Pages of files and locked pages stay resident.
+- **A page of shared memory is in its file or in swap, never in both** (`shmem`; Linux
+  `shmem_writeout`, `shmem_swapin_folio`). The file has one reference to the page's frame,
+  and so has each mapping, from the fault that gets it to the unmap. To write a page out,
+  reclaim marks it under the file's lock; from then on nobody gets it to map it or to write
+  to it. It unmaps the page from every address space that the reverse map names, with the
+  translations retired on every CPU, and goes on only if the file and reclaim alone have a
+  reference and there is no pin. Then it writes the frame, and puts the entry of the slot in
+  the page's place, unless somebody asked for the page meanwhile, who then has it back. A
+  store through any mapping is therefore in the frame before that is written. A mapping
+  that has the page locked, a pin, and a use since the last look keep the page. Reading
+  one back takes it out of the swap cache under the file's lock, if the file still has the
+  entry, and frees the slot. A page that cannot be read is lost, an error for each access,
+  and no obstacle to swapoff. No lock is held while a page is written, read or waited for.
+  Pages of a file with `ShmemInfo::stays`, and all shared memory that is none of
+  `ShmemPage`, are unevictable (`NodeItem::ShmemStays`); the others count on the anonymous
+  lists, and a pass over anonymous memory takes as large a part of its target from them as
+  they have of both.
 - **A page that a fork shares leaves memory for all its owners or for none**
   (`SharedSwapOut`, `swap_shared`; Linux `folio_check_references` and
   `try_to_unmap` over every mapping). The reverse map names the owners. Each
