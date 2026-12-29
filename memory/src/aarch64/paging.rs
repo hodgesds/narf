@@ -1559,6 +1559,24 @@ impl FlushRun {
     }
 }
 
+/// Whether a leaf that may be written tells if it was. Not here, where a page counts as written
+/// while it is writable. One that the swap cache keeps comes back read-only, and its first
+/// write takes a fault, as on Linux without `FEAT_HAFDBS` for dirty state.
+pub(crate) const NOTES_WRITES: bool = false;
+
+/// Write-protect the leaf at `virt` if it is writable and nobody has written to the page.
+/// Nothing says that nobody has: see [`NOTES_WRITES`].
+///
+/// # Safety
+/// As on x86_64, though nothing is touched here.
+pub(crate) unsafe fn protect_unwritten_4kb(
+    _root: PhysAddr,
+    _virt: VirtAddr,
+    _phys: PhysAddr,
+) -> bool {
+    false
+}
+
 /// Leaves of user pages were stored where none was valid. A translation that was not there is
 /// never cached, so only the walker has to see them.
 pub(crate) fn settle_absent(_count: usize, _pages: impl Iterator<Item = VirtAddr>) {

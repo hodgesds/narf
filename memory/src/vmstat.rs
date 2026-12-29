@@ -260,7 +260,10 @@ pub(crate) const WORKINGSET: u32 = 1 << 24;
 pub(crate) const SWAPCACHE: u32 = 1 << 23;
 /// Nobody but the swap cache has it, so it is not one of a program's.
 pub(crate) const SWAPCACHE_ONLY: u32 = 1 << 22;
-const MEMCG_MASK: u32 = SWAPCACHE_ONLY - 1;
+/// It is in the swap cache, and its one mapping may write to it, so that it need not be as it
+/// is in its slot.
+pub(crate) const SWAPCACHE_WRITABLE: u32 = 1 << 21;
+const MEMCG_MASK: u32 = SWAPCACHE_WRITABLE - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {

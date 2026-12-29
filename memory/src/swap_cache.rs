@@ -14,11 +14,15 @@
 //! as the page is here, also when no swap entry names it any more: then the page goes back
 //! to swap without being written.
 //!
-//! The rule that makes this safe: **a page in the cache is as it is in its slot.** So
-//! nobody may write to it. Its reference to the frame ([`cow`]) makes it a shared page for
-//! every mapping, which maps it read-only, and a write first takes it out of the cache
-//! ([`reuse`]) or copies it. A page can therefore leave the cache at any time, and whoever
-//! has an entry for the slot reads it again.
+//! The rule that makes this safe: **a page in the cache is as it is in its slot, if anybody
+//! has an entry for that.** So nobody may write to it. Its reference to the frame ([`cow`])
+//! makes it a shared page for every mapping, which maps it read-only, and a write first takes
+//! it out of the cache ([`reuse`]) or copies it. A page can therefore leave the cache at any
+//! time, and whoever has an entry for the slot reads it again.
+//!
+//! A page that one mapping alone needs may be writable there at once ([`may_write`]). No
+//! entry names its slot then, and none will before it is known whether the page was written
+//! to ([`is_writable`]): the slot is of use again only if it was not.
 //!
 //! What the cache has for a slot is a word in the table of the area
 //! ([`crate::swap`]), under the same lock as the count of the entries that name the slot,
@@ -41,10 +45,12 @@ use crate::frame::{cow, node_for_phys, PhysFrame, PAGE_SIZE};
 use crate::memcg::FileUse;
 use crate::reclaim::{ReclaimCtx, ReclaimFlags};
 use crate::swap::{
-    release_slots, SwapAreas, SwapBackend, SwapError, SwapPte, SwapSlot, MAX_SWAP_AREAS, SWAP,
+    release_slots, SwapAreas, SwapBackend, SwapError, SwapPte, SwapSlot, MAX_SWAP_AREAS, POISONED,
+    SWAP,
 };
 use crate::vmstat::{
-    count_event, mod_node_of, NodeItem, ReclaimTally, VmEvent, READAHEAD, SWAPCACHE, SWAPCACHE_ONLY,
+    count_event, mod_node_of, NodeItem, ReclaimTally, VmEvent, SWAPCACHE, SWAPCACHE_ONLY,
+    SWAPCACHE_WRITABLE,
 };
 use crate::PhysAddr;
 
@@ -77,126 +83,151 @@ pub(crate) fn has_page(word: u64) -> bool {
     page_in(word).is_some()
 }
 
-// ── From a page to its slot ────────────────────────────────────────
-
-/// The slot of each page of the cache (`folio->swap`), by the address of the page: a hash
-/// table with linear probing. An address of 0 is a free row.
-#[derive(Debug)]
-pub(crate) struct FrameIndex {
-    rows: TcbVec<(u64, SwapPte)>,
-    len: usize,
+/// The word of a slot whose page is now at `phys`, with `reading` or 0.
+pub(crate) fn moved(word: u64, phys: PhysAddr, reading: u64) -> u64 {
+    phys.raw() | (word & STATE & !READING) | reading
 }
 
-const NO_ROW: (u64, SwapPte) = (
-    0,
-    SwapPte {
-        swap_type: 0,
-        offset: 0,
-    },
-);
+// ── From a page to its slot ────────────────────────────────────────
+
+/// Pages of memory in one [`Leaf`], and leaves in one [`Branch`]. Each of them takes a page.
+const LEAF_PAGES: usize = 512;
+const BRANCH_LEAVES: usize = 128;
+
+/// The [`SwapPte::encode`] of the slot of each page, 0 for one that is not in the cache.
+type Leaf = TcbVec<u64>;
+/// An empty leaf is one that was never needed.
+type Branch = TcbVec<Leaf>;
+
+/// The slot of each page of the cache (`folio->swap`), by the address of the page. It grows
+/// by a page at a time, for the memory that swap has been read into, and does not shrink:
+/// at most 8 bytes for each page of memory.
+#[derive(Debug)]
+pub(crate) struct FrameIndex {
+    branches: TcbVec<Branch>,
+}
+
+/// What a [`FrameIndex`] lacks for a page, and then, what it is to have.
+enum Part {
+    /// So many branches, all empty. Those that are there move over.
+    Branches(TcbVec<Branch>),
+    Branch(Branch),
+    Leaf(Leaf),
+}
+
+/// The kinds of [`Part`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Lack {
+    Branches(usize),
+    Branch,
+    Leaf,
+}
+
+impl Part {
+    /// `None` if there is no memory for it.
+    fn new(lack: Lack) -> Option<Self> {
+        fn table<T>(len: usize, empty: fn() -> T) -> Option<TcbVec<T>> {
+            let mut rows = TcbVec::new();
+            rows.try_reserve(len).ok()?;
+            rows.resize_with(len, empty);
+            Some(rows)
+        }
+        match lack {
+            Lack::Branches(len) => table(len, TcbVec::new).map(Self::Branches),
+            Lack::Branch => table(BRANCH_LEAVES, TcbVec::new).map(Self::Branch),
+            Lack::Leaf => table(LEAF_PAGES, || 0).map(Self::Leaf),
+        }
+    }
+}
 
 impl FrameIndex {
     pub(crate) const fn new() -> Self {
         Self {
-            rows: TcbVec::new(),
-            len: 0,
+            branches: TcbVec::new(),
         }
     }
 
-    /// The size that the table is to have, if it is more than half full.
-    fn wants(&self) -> Option<usize> {
-        const LEAST: usize = 64;
-        ((self.len + 1) * 2 > self.rows.len()).then(|| (self.rows.len() * 2).max(LEAST))
+    /// Where the page at `phys` stands: which branch, which leaf of it, and where in that.
+    fn place(phys: PhysAddr) -> (usize, usize, usize) {
+        let page = (phys.raw() / PAGE_SIZE) as usize;
+        let leaf = page / LEAF_PAGES;
+        (
+            leaf / BRANCH_LEAVES,
+            leaf % BRANCH_LEAVES,
+            page % LEAF_PAGES,
+        )
     }
 
-    /// No room for another page, before somebody has made some ([`make_room`]).
-    fn is_full(&self) -> bool {
-        self.len + 1 >= self.rows.len()
-    }
-
-    fn home(&self, phys: u64) -> usize {
-        let hash = (phys / PAGE_SIZE).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (hash >> 32) as usize & (self.rows.len() - 1)
-    }
-
-    fn find(&self, phys: u64) -> Option<usize> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let mut at = self.home(phys);
-        loop {
-            match self.rows[at].0 {
-                0 => return None,
-                there if there == phys => return Some(at),
-                _ => at = (at + 1) & (self.rows.len() - 1),
-            }
-        }
+    fn row_mut(&mut self, phys: PhysAddr) -> Option<&mut u64> {
+        let (branch, leaf, row) = Self::place(phys);
+        (self.branches.get_mut(branch)?.get_mut(leaf)?).get_mut(row)
     }
 
     fn get(&self, phys: PhysAddr) -> Option<SwapPte> {
-        self.find(phys.raw()).map(|at| self.rows[at].1)
+        let (branch, leaf, row) = Self::place(phys);
+        SwapPte::decode(*self.branches.get(branch)?.get(leaf)?.get(row)?)
     }
 
-    /// The caller has looked that the table is not full, and that the page is not there.
-    fn insert(&mut self, phys: u64, entry: SwapPte) {
-        let mut at = self.home(phys);
-        while self.rows[at].0 != 0 {
-            at = (at + 1) & (self.rows.len() - 1);
+    /// `false` if there is no place for the page ([`make_room`]).
+    fn insert(&mut self, phys: PhysAddr, entry: SwapPte) -> bool {
+        let row = self.row_mut(phys);
+        row.map(|row| *row = entry.encode()).is_some()
+    }
+
+    fn remove(&mut self, phys: PhysAddr) {
+        if let Some(row) = self.row_mut(phys) {
+            *row = 0;
         }
-        self.rows[at] = (phys, entry);
-        self.len += 1;
     }
 
-    fn remove(&mut self, phys: u64) {
-        let Some(mut hole) = self.find(phys) else {
-            return;
-        };
-        let mask = self.rows.len() - 1;
-        let mut at = hole;
-        // Close the gap, so that a search never ends before what it looks for.
-        loop {
-            at = (at + 1) & mask;
-            let row = self.rows[at];
-            if row.0 == 0 {
-                break;
+    /// What is to be added first to have a place for the page at `phys`.
+    fn lacks(&self, phys: PhysAddr) -> Option<Lack> {
+        let (branch, leaf, _) = Self::place(phys);
+        match self.branches.get(branch) {
+            None => Some(Lack::Branches(branch + 1)),
+            Some(leaves) if leaves.is_empty() => Some(Lack::Branch),
+            Some(leaves) if leaves[leaf].is_empty() => Some(Lack::Leaf),
+            Some(_) => None,
+        }
+    }
+
+    /// Take `part`, if it is still what lacks for the page at `phys`. What is left over is
+    /// to be freed after the lock.
+    fn add(&mut self, phys: PhysAddr, part: Part) -> Option<Part> {
+        let (branch, leaf, _) = Self::place(phys);
+        match (self.lacks(phys), part) {
+            (Some(Lack::Branches(_)), Part::Branches(mut more)) => {
+                for (new, old) in more.iter_mut().zip(self.branches.iter_mut()) {
+                    core::mem::swap(new, old);
+                }
+                core::mem::swap(&mut self.branches, &mut more);
+                Some(Part::Branches(more))
             }
-            let from_home = at.wrapping_sub(self.home(row.0)) & mask;
-            if from_home >= at.wrapping_sub(hole) & mask {
-                self.rows[hole] = row;
-                hole = at;
+            (Some(Lack::Branch), Part::Branch(leaves)) => {
+                self.branches[branch] = leaves;
+                None
             }
+            (Some(Lack::Leaf), Part::Leaf(rows)) => {
+                self.branches[branch][leaf] = rows;
+                None
+            }
+            (_, part) => Some(part),
         }
-        self.rows[hole] = NO_ROW;
-        self.len -= 1;
-    }
-
-    /// Go over to `rows`, all of them free, and return the old ones, which are to be freed
-    /// after the lock. Or return `rows`, if there are as many already.
-    fn grow(&mut self, rows: TcbVec<(u64, SwapPte)>) -> TcbVec<(u64, SwapPte)> {
-        if rows.len() <= self.rows.len() {
-            return rows;
-        }
-        let old = core::mem::replace(&mut self.rows, rows);
-        self.len = 0;
-        for &(phys, entry) in old.iter().filter(|row| row.0 != 0) {
-            self.insert(phys, entry);
-        }
-        old
     }
 }
 
-/// Have room for another page. The table is allocated and freed without the lock.
-fn make_room() {
+/// Have a place for the page at `phys` in the index. What that takes is allocated and freed
+/// without the lock. `false` if there is no memory for it.
+fn make_room(phys: PhysAddr) -> bool {
     loop {
-        let wants = SWAP.lock().frames.wants();
-        let Some(size) = wants else {
-            return;
+        let Some(lack) = SWAP.lock().frames.lacks(phys) else {
+            return true;
         };
-        let mut rows = TcbVec::new();
-        rows.reserve(size);
-        rows.resize(size, NO_ROW);
-        let old = SWAP.lock().frames.grow(rows);
-        drop(old);
+        let Some(part) = Part::new(lack) else {
+            return false;
+        };
+        let rest = SWAP.lock().frames.add(phys, part);
+        drop(rest);
     }
 }
 
@@ -241,11 +272,30 @@ fn unmapped(phys: PhysAddr) {
     }
 }
 
+/// The page at `phys` is in the cache from now on.
+fn mark(phys: PhysAddr) {
+    cow::change_frame_word(phys, |word| (word != 0).then_some(word | SWAPCACHE));
+    count(phys, NodeItem::SwapCached, FileUse::SwapCached, 1);
+}
+
+/// It is no longer.
+fn unmark(phys: PhysAddr) {
+    let clear = |word: u32| {
+        (word & SWAPCACHE != 0).then_some(word & !(SWAPCACHE | SWAPCACHE_ONLY | SWAPCACHE_WRITABLE))
+    };
+    if let Some((before, _)) = cow::change_frame_word(phys, clear) {
+        if before & SWAPCACHE_ONLY != 0 {
+            count_only(phys, -1);
+        }
+    }
+    count(phys, NodeItem::SwapCached, FileUse::SwapCached, -1);
+}
+
 /// Put the page at `phys`, which is to be read, into the slot of `entry`
 /// (`__swap_cache_do_add_folio`). `false` if the slot is free by now, or somebody was
 /// quicker.
 fn insert(swap: &mut SwapAreas, entry: SwapPte, phys: PhysAddr) -> bool {
-    if swap.frames.is_full() {
+    if swap.frames.lacks(phys).is_some() {
         return false;
     }
     let Some(area) = swap.area_mut(entry.swap_type) else {
@@ -259,14 +309,11 @@ fn insert(swap: &mut SwapAreas, entry: SwapPte, phys: PhysAddr) -> bool {
         _ => return false,
     }
     area.slots.count_cached(entry.offset, true);
-    swap.frames.insert(phys.raw(), entry);
+    swap.frames.insert(phys, entry);
     cow::inc_ref(phys);
     CACHED.fetch_add(1, Ordering::Relaxed);
-    cow::change_frame_word(phys, |word| {
-        (word != 0).then_some(word | SWAPCACHE | SWAPCACHE_ONLY)
-    });
-    count(phys, NodeItem::SwapCached, FileUse::SwapCached, 1);
-    count_only(phys, 1);
+    mark(phys);
+    unmapped(phys);
     true
 }
 
@@ -279,17 +326,10 @@ pub(crate) fn take_out(swap: &mut SwapAreas, entry: SwapPte) -> Option<PhysAddr>
     debug_assert_eq!(*word & READING, 0, "a page that is being read leaves");
     *word = 0;
     slots.count_cached(entry.offset, false);
-    swap.frames.remove(phys.raw());
+    swap.frames.remove(phys);
     CACHED.fetch_sub(1, Ordering::Relaxed);
-    let clear = |word: u32| {
-        (word & SWAPCACHE != 0).then_some(word & !(SWAPCACHE | SWAPCACHE_ONLY | READAHEAD))
-    };
-    if let Some((before, _)) = cow::change_frame_word(phys, clear) {
-        if before & SWAPCACHE_ONLY != 0 {
-            count_only(phys, -1);
-        }
-    }
-    count(phys, NodeItem::SwapCached, FileUse::SwapCached, -1);
+    crate::active::take_read_ahead(phys);
+    unmark(phys);
     Some(phys)
 }
 
@@ -423,12 +463,12 @@ fn look(swap: &mut SwapAreas, entry: SwapPte) -> Look {
     let Some((word, refs)) = slot_state(swap, entry) else {
         return Look::Gone;
     };
+    if refs == 0 {
+        return Look::Gone;
+    }
     if let Some(phys) = page_in(word) {
         cow::inc_ref(phys);
         return Look::Page(CachedPage { phys, entry });
-    }
-    if refs == 0 {
-        return Look::Gone;
     }
     if word & BUSY != 0 {
         return Look::Busy;
@@ -442,8 +482,10 @@ fn look(swap: &mut SwapAreas, entry: SwapPte) -> Look {
 /// swapped it out. `ahead` is 0 for the page that is needed; one that is only read beside
 /// it is not worth to reclaim for.
 fn get_or_add(entry: SwapPte, ahead: usize) -> Result<(CachedPage, bool), SwapError> {
+    if entry == POISONED {
+        return Err(SwapError::Io);
+    }
     loop {
-        make_room();
         let seen = look(&mut SWAP.lock(), entry);
         let (memcg, shadow) = match seen {
             Look::Page(page) => return Ok((page, false)),
@@ -456,6 +498,15 @@ fn get_or_add(entry: SwapPte, ahead: usize) -> Result<(CachedPage, bool), SwapEr
             _ => SwapError::MapFailed,
         })?;
         let phys = frame.start_address();
+        if !make_room(phys) {
+            let node = node_for_phys(phys.raw());
+            crate::frame::free_frame(frame);
+            // The kernel itself has no page left. The needed page waits for reclaim, as when
+            // there is none for it.
+            let ask = || crate::reclaim::request_reclaim_ticket(node, 1, true);
+            let ticket = (ahead == 0).then(ask).flatten();
+            return Err(ticket.map_or(SwapError::MapFailed, SwapError::ReclaimPressure));
+        }
         let added = insert(&mut SWAP.lock(), entry, phys);
         if added {
             crate::workingset::refault(phys, 1, shadow, false);
@@ -521,9 +572,9 @@ fn wait_until_read(page: &CachedPage) -> Result<bool, SwapError> {
         let state = slot_state(&mut SWAP.lock(), page.entry);
         let word = state.map_or(0, |(word, _)| word);
         if page_in(word) != Some(page.phys) {
-            // It left the cache since. The slot is still in use, so somebody had the page
-            // mapped by then, up to date; and as long as it is held here, it stays that way.
-            return Ok(attempt != 0);
+            // It left the cache since, or has moved. Who needs it looks for it anew
+            // (`folio_matches_swap_entry`).
+            return Err(SwapError::Busy);
         }
         if word & READING == 0 {
             return if word & FAILED == 0 {
@@ -605,7 +656,7 @@ pub(crate) fn read_in(
                 others.push(page);
             }
             // Somebody has it, or it needs none.
-            Ok((_, false)) | Err(SwapError::SlotNotFound | SwapError::Busy) => {}
+            Ok((_, false)) | Err(SwapError::SlotNotFound | SwapError::Busy | SwapError::Io) => {}
             Err(_) => break,
         }
     }
@@ -682,6 +733,54 @@ pub(crate) fn make_private(page: &CachedPage, free: bool) -> bool {
     true
 }
 
+/// Whether nobody but the mapping that `page` is for needs it, though the cache keeps it
+/// (`pte_swp_exclusive`, which Linux has to note in the entry). The mapping may write to it
+/// then, if [`may_write`] is called before anybody else can get at the page.
+pub(crate) fn is_exclusive(page: &CachedPage) -> bool {
+    let mut swap = SWAP.lock();
+    let refs = state_of(&mut swap, page.phys).map(|(_, refs)| refs);
+    refs == Some(1) && cow::count(page.phys) == 2
+}
+
+/// The one mapping of the page at `phys` is writable. No effect on a page that is not in the
+/// cache.
+pub(crate) fn may_write(phys: PhysAddr) {
+    cow::change_frame_word(phys, |word| {
+        (word & SWAPCACHE != 0).then_some(word | SWAPCACHE_WRITABLE)
+    });
+}
+
+/// Whether the page at `phys` is in the cache and may have been written to since it was read.
+#[inline]
+pub(crate) fn is_writable(phys: PhysAddr) -> bool {
+    has_pages() && cow::frame_memcg_word(phys) & SWAPCACHE_WRITABLE != 0
+}
+
+/// Nobody has written to the page at `phys`, and its mapping is read-only now.
+pub(crate) fn still_unwritten(phys: PhysAddr) {
+    cow::change_frame_word(phys, |word| {
+        (word & SWAPCACHE_WRITABLE != 0).then_some(word & !SWAPCACHE_WRITABLE)
+    });
+}
+
+/// Before somebody else gets the page at `phys` from its mapping (`fork`): the cache lets go
+/// of one that may have been written to. It is the mapping's alone then, as one that was
+/// never swapped out.
+#[inline]
+pub(crate) fn before_sharing(phys: PhysAddr) {
+    if is_writable(phys) {
+        give_up(phys);
+    }
+}
+
+/// The page at `phys` is no longer wanted as it is (`madvise_free_single_vma`): it leaves the
+/// cache, if only its mapping needs it.
+pub(crate) fn before_lazy_free(phys: PhysAddr) {
+    if has_pages() && !reuse(phys) {
+        before_sharing(phys);
+    }
+}
+
 /// A write fault on the page at `phys`: if only the mapping and the cache have it, and no
 /// swap entry names its slot, it leaves the cache, and the mapping writes to it in place
 /// (`wp_can_reuse_anon_folio`, `folio_free_swap`).
@@ -701,8 +800,8 @@ pub(crate) fn reuse(phys: PhysAddr) -> bool {
     leaving.map(Leaving::finish).is_some()
 }
 
-/// Take the page at `phys` out of the cache, because its frame is about to be replaced.
-/// Who has an entry for the slot reads it again.
+/// Take the page at `phys` out of the cache, because its frame is about to be replaced by
+/// one that the cache cannot have. Who has an entry for the slot reads it again.
 pub(crate) fn give_up(phys: PhysAddr) {
     if !is_cached(phys) {
         return;
@@ -713,6 +812,62 @@ pub(crate) fn give_up(phys: PhysAddr) {
     };
     if let Some(leaving) = leaving {
         leaving.finish();
+    }
+}
+
+/// A page of the cache on its way to another frame, which takes over its slot
+/// (`__folio_migrate_mapping`). Whoever finds it in the cache meanwhile waits, as for one
+/// that is being read.
+#[must_use = "others wait for the page"]
+#[derive(Debug)]
+pub(crate) struct Moving {
+    entry: SwapPte,
+    from: PhysAddr,
+    to: PhysAddr,
+}
+
+/// The page at `from` is about to move to the new frame at `to`. `None` if it is not in the
+/// cache, or cannot move there with it: somebody has it beside `owners` mappings, or there
+/// is no memory. The cache then has a reference to both frames.
+///
+/// The caller keeps the mappings as they are.
+pub(crate) fn start_move(from: PhysAddr, to: PhysAddr, owners: u32) -> Option<Moving> {
+    if !is_cached(from) || !make_room(to) {
+        return None;
+    }
+    let mut swap = SWAP.lock();
+    let (entry, _) = state_of(&mut swap, from)?;
+    if cow::count(from).max(1) != owners + 1 || is_writable(from) {
+        return None;
+    }
+    swap.replace_page(entry, to, READING);
+    swap.frames.remove(from);
+    swap.frames.insert(to, entry);
+    cow::inc_ref(to);
+    unmark(from);
+    Some(Moving { entry, from, to })
+}
+
+impl Moving {
+    /// The page is at its new frame, which is charged for it
+    /// ([`crate::frame::transfer_frame_memcg`]).
+    pub(crate) fn done(self) {
+        mark(self.to);
+        finish_read(self.entry, self.to, true);
+        crate::frame::free_frame(PhysFrame::new(self.from));
+    }
+
+    /// It stays where it was.
+    pub(crate) fn failed(self) {
+        {
+            let mut swap = SWAP.lock();
+            swap.replace_page(self.entry, self.from, 0);
+            swap.frames.remove(self.to);
+            swap.frames.insert(self.from, self.entry);
+            mark(self.from);
+        }
+        crate::frame::free_frame(PhysFrame::new(self.to));
+        reference_dropped(self.from);
     }
 }
 
@@ -741,7 +896,7 @@ pub(crate) fn slot_to_go_back_to(phys: PhysAddr, owners: u32) -> Option<SwapPte>
     }
     let mut swap = SWAP.lock();
     let (entry, _) = state_of(&mut swap, phys)?;
-    if cow::count(phys) != owners + 1 {
+    if cow::count(phys) != owners + 1 || is_writable(phys) {
         return None;
     }
     let area = swap.area_mut(entry.swap_type)?;
@@ -895,7 +1050,13 @@ fn walk(
     (count, None)
 }
 
-const NOTHING: (SwapPte, PhysAddr) = (NO_ROW.1, PhysAddr::new(0));
+const NOTHING: (SwapPte, PhysAddr) = (
+    SwapPte {
+        swap_type: 0,
+        offset: 0,
+    },
+    PhysAddr::new(0),
+);
 
 /// Free up to the target of `ctx` of the pages that nobody but the cache has. They need not
 /// be written, for their slots have them. Goes once round all areas, from where the last

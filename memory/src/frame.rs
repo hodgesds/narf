@@ -7310,6 +7310,8 @@ pub mod cow {
         pub(crate) fn retain(&mut self, phys: PhysAddr) -> bool {
             let key = phys.raw();
             debug_assert_ne!(key, 0, "COW retain requires a resident frame");
+            // First, so that the page counts as newly shared.
+            crate::swap_cache::before_sharing(phys);
             if let Some(slot) = flat_slot(key) {
                 if self.flat_epoch == 0 {
                     self.flat_epoch = flat_next_epoch();

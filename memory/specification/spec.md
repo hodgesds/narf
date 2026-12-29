@@ -1026,15 +1026,22 @@ pub trait SwapBackend: Send + Sync {
     fn compact(&self, max_pages: usize) -> usize;
 }
 /// The swap cache (`mm/swap_state.c`): the pages in memory that have a slot, by slot, for
-/// everybody whose swap entry names it. A page in it is as it is in its slot. The cache
-/// has a reference to it, so that every mapping of it is read-only and a write takes it
-/// out or copies it; hence the region of a page that came back from swap is marked `COW`.
+/// everybody whose swap entry names it. If an entry names its slot, a page is as it is
+/// there. The cache has a reference to it, so that every mapping of it is read-only and a
+/// write takes it out or copies it; hence the region of a page that came back from swap is
+/// marked `COW`. A page that one mapping alone needs is writable there: it goes back to its
+/// slot only if the leaf shows that nobody wrote to it, and leaves the cache before `fork`
+/// shares it. On aarch64, whose leaves do not tell, it comes back read-only
+/// (`paging::NOTES_WRITES`).
 /// Slot, count of entries and page are changed under one lock. A page is read with no
 /// lock held, and whoever meets it meanwhile waits. A page that cannot be read is
 /// `SwapError::Io`, and `AddressSpaceError::Bus` for each access.
-/// `frame::free_frame` tells the cache when it may be the last to have a page.
+/// `frame::free_frame` tells the cache when it may be the last to have a page. A page that
+/// moves to another frame takes its place in the cache along (`migrate_frame`), also one
+/// that nobody has mapped.
 /// `release_area` frees the slots that only the cache has, for swapoff after
-/// `AddressSpace::unuse_swap_area`. `AddressSpace::read_swapped_pages` reads into it for
+/// `AddressSpace::unuse_swap_area`, which goes on past a page that cannot be read: its
+/// owner gets `Bus` for it from then on. `AddressSpace::read_swapped_pages` reads into it for
 /// `MADV_WILLNEED`.
 pub fn swap_cache::release_area(swap_type: u8) -> usize;
 /// `vm.page-cluster`, 0 to `PAGE_CLUSTER_MAX`, and
@@ -1755,7 +1762,8 @@ impl AddressSpace {
     /// Read one batch of this address space's pages back from an area, for
     /// swapoff; `Ok(false)` at the end of the walk. Pages in transit are
     /// passed over, so the caller walks again until the area is empty. A page
-    /// of a PROT_NONE mapping comes back without a leaf.
+    /// of a PROT_NONE mapping comes back without a leaf. One that cannot be read
+    /// stays without contents: each access to it is `Bus`.
     pub fn unuse_swap_area(&self, swap_type: u8, cursor: &mut u64)
         -> Result<bool, SwapError>;
     /// Select bounded private-anonymous resident runs with CLOCK ageing.

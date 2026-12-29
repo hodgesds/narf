@@ -6160,10 +6160,10 @@ once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
 `swapoff(path)` stops new pages, then reads every page back into the address
 spaces that own it, and takes those that have a slot only for the swap cache out of
-that. A signal that would be acted on (`EINTR`), a lack of memory
-(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
-Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
-dropped with it.
+that. A signal that would be acted on (`EINTR`) or a lack of memory (`ENOMEM`) puts
+the area back into use. A page that the device cannot read does not: whoever has it gets
+`SIGBUS` for it from then on. The pages of a process that exits meanwhile are
+dropped with it. There can be 31 areas at a time.
 
 ### 3.12 Keys and keyrings (`add_key`, `request_key`, `keyctl`)
 
