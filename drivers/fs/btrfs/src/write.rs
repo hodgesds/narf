@@ -9388,15 +9388,8 @@ pub(crate) async fn __test_stage_fs_edits<B: BlockDevice + 'static>(
 /// eviction. A hardlinked file loses only the overwritten name: its packed
 /// `INODE_REF`, inode link count, data and xattrs otherwise survive.
 struct RenameTarget {
-    dir_index_key: BtrfsKey,
-    /// What the name leads to. `None` for one that looks like a subvolume but
-    /// leads to none, as a snapshot has for each one that was in its source.
-    inode: Option<ReplacedInode>,
-}
-
-/// The inode of a [`RenameTarget`].
-struct ReplacedInode {
     ino: u64,
+    dir_index_key: BtrfsKey,
     ref_key: BtrfsKey,
     ref_remaining: Vec<u8>,
     inode_update: Option<Vec<u8>>,
@@ -9407,39 +9400,11 @@ struct ReplacedInode {
 }
 
 impl RenameTarget {
-    /// The inode that is an orphan after the rename.
-    fn orphaned(&self) -> Option<u64> {
-        let inode = self.inode.as_ref().filter(|inode| inode.orphan)?;
-        Some(inode.ino)
-    }
-
-    /// The inode that goes at once (no surviving inode body).
-    fn destroyed(&self) -> Option<u64> {
-        let inode = self.inode.as_ref();
-        let inode = inode.filter(|inode| inode.inode_update.is_none())?;
-        Some(inode.ino)
-    }
-
-    fn take_dropped_data(&mut self) -> Vec<DataRefId> {
-        match &mut self.inode {
-            Some(inode) => core::mem::take(&mut inode.dropped_data),
-            None => Vec::new(),
-        }
-    }
-
-    fn append_edits(self, edits: &mut Vec<Edit>) {
-        edits.push(Edit::Delete(self.dir_index_key));
-        if let Some(inode) = self.inode {
-            inode.append_edits(edits);
-        }
-    }
-}
-
-impl ReplacedInode {
     fn append_edits(self, edits: &mut Vec<Edit>) {
         if self.orphan {
             edits.push(Edit::Upsert(crate::orphans::key(self.ino), Vec::new()));
         }
+        edits.push(Edit::Delete(self.dir_index_key));
         edits.push(if self.ref_remaining.is_empty() {
             Edit::Delete(self.ref_key)
         } else {
@@ -9464,28 +9429,6 @@ impl ReplacedInode {
     }
 }
 
-/// The index that directory `dir` has `name` at (`btrfs_search_dir_index_item`),
-/// for a name that no inode and no root ref tells it of.
-async fn find_dir_index<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    fs_root: u64,
-    dir: u64,
-    name: &str,
-) -> Result<BtrfsKey, FsError> {
-    let start = BtrfsKey::new(dir, format::DIR_INDEX_KEY, 0);
-    let mut cursor = btree::Cursor::seek(vol, fs_root, &start).await?;
-    while let Some((key, body)) = cursor.current()? {
-        if key.objectid != dir || key.item_type != format::DIR_INDEX_KEY {
-            break;
-        }
-        if decode_dir_items(body)?.iter().any(|one| one.name == name) {
-            return Ok(key);
-        }
-        cursor.advance().await?;
-    }
-    Err(FsError::NotFound)
-}
-
 async fn prepare_rename_target<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     fs_root: u64,
@@ -9496,19 +9439,7 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
     gen: u64,
 ) -> Result<RenameTarget, FsError> {
     if entry.location.item_type != format::INODE_ITEM_KEY {
-        if !source_is_dir {
-            return Err(FsError::InvalidData); // EISDIR
-        }
-        // `btrfs_rename`: a subvolume, empty or not, is ENOTEMPTY.
-        let (tree, id) = (vol.fs_tree_id(), entry.location.objectid);
-        let link = exchange::subvol_link(vol, tree, (parent_ino, name), id).await?;
-        if link.is_some() {
-            return Err(FsError::Busy);
-        }
-        return Ok(RenameTarget {
-            dir_index_key: find_dir_index(vol, fs_root, parent_ino, name).await?,
-            inode: None,
-        });
+        return Err(FsError::Unsupported); // subvolume mount point
     }
     let ino = entry.location.objectid;
     let target_is_dir = entry.ftype == format::FT_DIR;
@@ -9595,17 +9526,15 @@ async fn prepare_rename_target<B: BlockDevice + 'static>(
     }
 
     Ok(RenameTarget {
+        ino,
         dir_index_key: BtrfsKey::new(parent_ino, format::DIR_INDEX_KEY, dir_index),
-        inode: Some(ReplacedInode {
-            ino,
-            ref_key,
-            ref_remaining,
-            inode_update,
-            extent_offsets,
-            xattr_keys,
-            dropped_data,
-            orphan,
-        }),
+        ref_key,
+        ref_remaining,
+        inode_update,
+        extent_offsets,
+        xattr_keys,
+        dropped_data,
+        orphan,
     })
 }
 
@@ -9884,7 +9813,7 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     let entry = find_dir_item(&old_di_body, old_name)
         .map_err(|e| rename_fail_step("decode_source_dir_item", old_name, new_name, e))?;
     if entry.location.item_type != format::INODE_ITEM_KEY {
-        return Err(FsError::InvalidData); // for `exchange::rename_subvol`
+        return Err(FsError::Unsupported); // subvolume mount point
     }
     let child_ino = entry.location.objectid;
     let ftype = entry.ftype;
@@ -9931,7 +9860,7 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     let overwrite = target.is_some();
     let dropped_data = target
         .as_mut()
-        .map_or_else(Vec::new, RenameTarget::take_dropped_data);
+        .map_or_else(Vec::new, |target| core::mem::take(&mut target.dropped_data));
 
     // Re-key only this source name inside its potentially packed INODE_REF.
     let ref_key = BtrfsKey::new(child_ino, format::INODE_REF_KEY, parent_ino);
@@ -10052,8 +9981,14 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     // A destroyed destination (no surviving inode body) takes its
     // pages' validity with it; a surviving one keeps its bytes, and
     // only the name moved.
-    let orphaned_target = target.as_ref().and_then(RenameTarget::orphaned);
-    let destroyed_target = target.as_ref().and_then(RenameTarget::destroyed);
+    let orphaned_target = target
+        .as_ref()
+        .filter(|target| target.orphan)
+        .map(|target| target.ino);
+    let destroyed_target = target
+        .as_ref()
+        .filter(|target| target.inode_update.is_none())
+        .map(|target| target.ino);
     if let Some(ino) = destroyed_target {
         vol.retire_inode_number(vol.fs_tree_id(), ino);
     }
@@ -10177,7 +10112,7 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
         .ok_or(FsError::NotFound)?;
     let entry = find_dir_item(&old_di_body, old_name)?;
     if entry.location.item_type != format::INODE_ITEM_KEY {
-        return Err(FsError::InvalidData); // for `exchange::rename_subvol`
+        return Err(FsError::Unsupported);
     }
     let child_ino = entry.location.objectid;
     let ftype = entry.ftype;
@@ -10227,7 +10162,7 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
     let overwrite = target.is_some();
     let dropped_data = target
         .as_mut()
-        .map_or_else(Vec::new, RenameTarget::take_dropped_data);
+        .map_or_else(Vec::new, |target| core::mem::take(&mut target.dropped_data));
     let new_index = next_dir_index(vol, fs_root, new_parent).await?;
 
     // Preserve any other source links already present in the destination dir.
@@ -10339,8 +10274,14 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
     // A destroyed destination (no surviving inode body) takes its
     // pages' validity with it; a surviving one keeps its bytes, and
     // only the name moved.
-    let orphaned_target = target.as_ref().and_then(RenameTarget::orphaned);
-    let destroyed_target = target.as_ref().and_then(RenameTarget::destroyed);
+    let orphaned_target = target
+        .as_ref()
+        .filter(|target| target.orphan)
+        .map(|target| target.ino);
+    let destroyed_target = target
+        .as_ref()
+        .filter(|target| target.inode_update.is_none())
+        .map(|target| target.ino);
     if let Some(ino) = destroyed_target {
         vol.retire_inode_number(vol.fs_tree_id(), ino);
     }

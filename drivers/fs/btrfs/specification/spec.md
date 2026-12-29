@@ -368,17 +368,6 @@ With a subvolume the swap is a transaction of its own, which moves the
 `ROOT_REF` and `ROOT_BACKREF` as well. Nothing goes into itself (`EINVAL`), also
 no subvolume into one that it has below it.
 
-A plain rename moves a subvolume too (`exchange::rename_subvol`, Linux
-`btrfs_rename`), within its subvolume or to another one, with `RENAME_NOREPLACE`
-and with `RENAME_WHITEOUT`, where the whiteout is an inode of the subvolume that
-had the name. It is a transaction of its own as well. An inode between two
-subvolumes is `EXDEV`. The new name may be an empty directory's, but never a
-subvolume's (`ENOTEMPTY`), not even for a rename of an ordinary directory. One
-that is marked read-only keeps its parent directory (`EROFS`,
-`btrfs_permission`), in an exchange too. The name of a subvolume in a snapshot of
-its parent has no `ROOT_REF`: it cannot be renamed (`ENOTEMPTY`), and a directory
-that is renamed to it takes its place.
-
 Deleting a subvolume (`write::destroy_subvolume`, Linux
 `btrfs_delete_subvolume`) is one transaction that does not look at its tree:
 the name and the root refs go, the subvolume leaves its entries of the uuid

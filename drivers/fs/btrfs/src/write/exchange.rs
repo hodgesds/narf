@@ -3,15 +3,14 @@
 // Linux sources for portions of this file:
 // - fs/btrfs/inode.c, fs/btrfs/root-tree.c, fs/btrfs/inode-item.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/fs/btrfs/inode.c
-// Modified for NARF, 2026-12-29: the order and the refusals of
-// btrfs_rename_exchange, and of btrfs_rename for a subvolume, and the steps
-// they are made of (__btrfs_unlink_inode, btrfs_unlink_subvol, btrfs_add_link,
-// btrfs_insert_inode_ref, btrfs_add_root_ref, btrfs_del_root_ref), on copies of
-// the items instead of extent buffers.
+// Modified for NARF, 2026-12-28: the order and the refusals of
+// btrfs_rename_exchange and the steps it is made of (__btrfs_unlink_inode,
+// btrfs_unlink_subvol, btrfs_add_link, btrfs_insert_inode_ref,
+// btrfs_add_root_ref, btrfs_del_root_ref), on copies of the items instead of
+// extent buffers.
 
 //! `renameat2(RENAME_EXCHANGE)`: two names of the filesystem swap what they
-//! lead to, in one transaction. And the plain rename of a subvolume, which is
-//! made of the same steps ([`rename_subvol`]).
+//! lead to, in one transaction.
 //!
 //! Two inodes swap inside one subvolume ([`exchange_inodes`]), as an ordinary
 //! operation of the running transaction. A subvolume is a link that the root
@@ -32,10 +31,9 @@ use narf_filesystem::FsError;
 
 use super::log_names::{dir_index_key, dir_item_key, names_of, ref_keys, refs_body, NameRef};
 use super::{
-    add_whiteout, batch_gen, check_inode_ref_fits, commit_fs_edits, commit_txn, dir_item_body_at,
+    batch_gen, check_inode_ref_fits, commit_fs_edits, commit_txn, dir_item_body_at,
     ensure_private_subvol, flush_batch, fs_commit_from, is_ancestor_or_self, next_dir_index,
-    prepare_rename_target, require_live_dir_parent, root_ref, stamp_inode_update, BoxFut, Edit,
-    ExtraTree, PathCow, RenameOpts, RenameTarget, Txn,
+    require_live_dir_parent, root_ref, stamp_inode_update, BoxFut, Edit, ExtraTree, PathCow, Txn,
 };
 use crate::allocator::Allocator;
 use crate::btree;
@@ -55,9 +53,6 @@ struct Items<'a, B: BlockDevice + 'static> {
     gen: u64,
     /// An empty body is an item that goes.
     changed: Vec<(BtrfsKey, Vec<u8>)>,
-    /// Edits of items that no step here reads: those of a new inode, and of one
-    /// that goes.
-    others: Vec<Edit>,
 }
 
 impl<'a, B: BlockDevice + 'static> Items<'a, B> {
@@ -67,7 +62,6 @@ impl<'a, B: BlockDevice + 'static> Items<'a, B> {
             root: vol.fs_tree_root().0,
             gen,
             changed: Vec::new(),
-            others: Vec::new(),
         }
     }
 
@@ -95,9 +89,7 @@ impl<'a, B: BlockDevice + 'static> Items<'a, B> {
                 Edit::Upsert(key, body)
             }
         };
-        let mut edits = self.others;
-        edits.extend(self.changed.into_iter().map(edit));
-        edits
+        self.changed.into_iter().map(edit).collect()
     }
 
     /// What `name` leads to.
@@ -149,45 +141,6 @@ impl<'a, B: BlockDevice + 'static> Items<'a, B> {
         let bucket = append_dir_item(Some(&self.get(&key).await?), name, &record)?;
         self.put(key, bucket);
         self.put(dir_index_key(dir, index), record);
-        self.stamp(dir, Some(2 * name.len() as i64)).await
-    }
-
-    /// Take `name` from `target`, which it leads to, for another to have it.
-    async fn replace(
-        &mut self,
-        (dir, name): Name<'_>,
-        target: RenameTarget,
-    ) -> Result<(), FsError> {
-        let key = dir_item_key(dir, name.as_bytes());
-        let left = remove_dir_item(&self.get(&key).await?, name)?;
-        self.put(key, left);
-        self.stamp(dir, Some(-2 * name.len() as i64)).await?;
-        target.append_edits(&mut self.others);
-        Ok(())
-    }
-
-    /// Give `name` to a new whiteout of `owner`.
-    async fn give_whiteout(
-        &mut self,
-        (dir, name): Name<'_>,
-        owner: (u32, u32),
-    ) -> Result<(), FsError> {
-        let inode = self
-            .get(&BtrfsKey::new(dir, format::INODE_ITEM_KEY, 0))
-            .await?;
-        let record = add_whiteout(
-            self.vol,
-            self.root,
-            (dir, &inode),
-            name.as_bytes(),
-            self.gen,
-            owner,
-            &mut self.others,
-        )
-        .await?;
-        let key = dir_item_key(dir, name.as_bytes());
-        let bucket = append_dir_item(Some(&self.get(&key).await?), name, &record)?;
-        self.put(key, bucket);
         self.stamp(dir, Some(2 * name.len() as i64)).await
     }
 
@@ -311,51 +264,6 @@ async fn subvol_holds<B: BlockDevice + 'static>(
     Err(FsError::InvalidData)
 }
 
-/// The index in `body`, a `ROOT_REF` or a `ROOT_BACKREF`, if it is of the name
-/// `name` in directory `dir`.
-fn root_ref_index(body: &[u8], (dir, name): Name<'_>) -> Result<Option<u64>, FsError> {
-    let have = body
-        .get(18..18 + usize::from(le16(body, 16)?))
-        .ok_or(FsError::InvalidData)?;
-    let is_it = le64(body, 0)? == dir && have == name.as_bytes();
-    Ok(if is_it { Some(le64(body, 8)?) } else { None })
-}
-
-/// The index of `name`, which leads to subvolume `id`, in subvolume `tree`, if
-/// the root tree has the subvolume there (`fixup_tree_root_location`). `None`
-/// for a name that a snapshot took over from its source: the subvolume stays
-/// in the source, and Linux shows an empty directory
-/// (`BTRFS_EMPTY_SUBVOL_DIR_OBJECTID`).
-pub(super) async fn subvol_link<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    tree: u64,
-    name: Name<'_>,
-    id: u64,
-) -> Result<Option<u64>, FsError> {
-    let (root_tree, _) = vol.root_tree_root();
-    let key = BtrfsKey::new(tree, format::ROOT_REF_KEY, id);
-    match btree::find_item(vol, root_tree, &key).await? {
-        Some(body) => root_ref_index(&body, name),
-        None => Ok(None),
-    }
-}
-
-/// Subvolume `id` gets another parent, which `vfs_rename` asks for write
-/// permission: `btrfs_permission` is `EROFS` for one marked read-only.
-async fn check_may_move<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    root_tree: u64,
-    id: u64,
-) -> Result<(), FsError> {
-    let (_, _, flags) = crate::roots::find_live_root(vol, root_tree, id)
-        .await?
-        .ok_or(FsError::NotFound)?;
-    if flags & format::ROOT_SUBVOL_RDONLY != 0 {
-        return Err(FsError::ReadOnly);
-    }
-    Ok(())
-}
-
 /// Move the root tree's records of where subvolume `id` is from `from` in
 /// subvolume `from_tree` to `to` at `index` in subvolume `to_tree`
 /// (`btrfs_del_root_ref`, `btrfs_add_root_ref`). Returns the index that the
@@ -375,7 +283,13 @@ async fn move_root_ref<B: BlockDevice + 'static>(
         let body = btree::find_item(vol, root_tree, &key)
             .await?
             .ok_or(FsError::InvalidData)?;
-        had = root_ref_index(&body, from)?.ok_or(FsError::InvalidData)?;
+        let name = body
+            .get(18..18 + usize::from(le16(&body, 16)?))
+            .ok_or(FsError::InvalidData)?;
+        if le64(&body, 0)? != from.0 || name != from.1.as_bytes() {
+            return Err(FsError::InvalidData);
+        }
+        had = le64(&body, 8)?;
         edits.push(Edit::Delete(key));
     }
     let body = root_ref(to.0, index, to.1.as_bytes());
@@ -388,31 +302,6 @@ async fn move_root_ref<B: BlockDevice + 'static>(
         body,
     ));
     Ok(had)
-}
-
-/// Commit what is open, which a change of subvolumes cannot go into, and start
-/// on the items of the subvolumes that `vol` and `new_vol` are views of: the
-/// new generation, and one [`Items`] or, for two subvolumes, two.
-async fn close_and_open<'a, B: BlockDevice + 'static>(
-    vol: &'a BtrfsVolume<B>,
-    new_vol: &'a BtrfsVolume<B>,
-) -> Result<(u64, Vec<Items<'a, B>>), FsError> {
-    // Not a batchable operation (see `create_subvolume_with_qgroup`): what the
-    // open batch holds is committed first.
-    flush_batch(vol).await?;
-    ensure_private_subvol(vol).await?;
-    ensure_private_subvol(new_vol).await?;
-    flush_batch(vol).await?;
-    let gen = vol
-        .superblock()
-        .generation
-        .checked_add(1)
-        .ok_or(FsError::InvalidData)?;
-    let mut trees = alloc::vec![Items::new(vol, gen)];
-    if new_vol.fs_tree_id() != vol.fs_tree_id() {
-        trees.push(Items::new(new_vol, gen));
-    }
-    Ok((gen, trees))
 }
 
 /// Exchange two names of which one at least leads to a subvolume: `old` in the
@@ -438,9 +327,23 @@ async fn exchange_subvols_closed<B: BlockDevice + 'static>(
     new_vol: &BtrfsVolume<B>,
     new: Name<'_>,
 ) -> Result<(), FsError> {
-    let (gen, mut trees) = close_and_open(vol, new_vol).await?;
+    // Not a batchable operation (see `create_subvolume_with_qgroup`): what the
+    // open batch holds is committed first.
+    flush_batch(vol).await?;
+    ensure_private_subvol(vol).await?;
+    ensure_private_subvol(new_vol).await?;
+    flush_batch(vol).await?;
+    let gen = vol
+        .superblock()
+        .generation
+        .checked_add(1)
+        .ok_or(FsError::InvalidData)?;
     let (root_tree, _) = vol.root_tree_root();
     let (old_tree, new_tree) = (vol.fs_tree_id(), new_vol.fs_tree_id());
+    let mut trees = alloc::vec![Items::new(vol, gen)];
+    if new_tree != old_tree {
+        trees.push(Items::new(new_vol, gen));
+    }
     // Where in `trees` the items of the new name are.
     let there = trees.len() - 1;
 
@@ -457,9 +360,6 @@ async fn exchange_subvols_closed<B: BlockDevice + 'static>(
             trees[0].check_not_below(entry, into).await?;
         } else if subvol_holds(vol, root_tree, entry.location.objectid, tree).await? {
             return Err(FsError::InvalidData);
-        }
-        if !is_inode(entry) && (old_tree, old.0) != (new_tree, new.0) {
-            check_may_move(vol, root_tree, entry.location.objectid).await?;
         }
     }
     let old_index = next_dir_index(new_vol, trees[there].root, new.0).await?;
@@ -496,102 +396,7 @@ async fn exchange_subvols_closed<B: BlockDevice + 'static>(
         }
         trees[tree].give_entry(name, index, entry).await?;
     }
-    commit_trees(vol, gen, trees, root_edits).await
-}
 
-/// `btrfs_rename` of a subvolume: `old`, its name in the subvolume that `vol`
-/// is a view of, becomes `new` in that of `new_vol`, which may be another one.
-/// An empty directory that has the new name is replaced, a subvolume is not
-/// (`Busy`). The caller holds the filesystem's rename lock and the locks of the
-/// directories and of the inode replaced, and keeps the transaction closed.
-///
-/// Boxed out of line, as [`exchange_subvols`] is.
-#[inline(never)]
-pub(crate) fn rename_subvol<'a, B: BlockDevice + 'static>(
-    vol: &'a BtrfsVolume<B>,
-    old: Name<'a>,
-    new_vol: &'a BtrfsVolume<B>,
-    new: Name<'a>,
-    opts: RenameOpts,
-) -> BoxFut<'a, ()> {
-    Box::pin(rename_subvol_closed(vol, old, new_vol, new, opts))
-}
-
-async fn rename_subvol_closed<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    old: Name<'_>,
-    new_vol: &BtrfsVolume<B>,
-    new: Name<'_>,
-    opts: RenameOpts,
-) -> Result<(), FsError> {
-    let (old_tree, new_tree) = (vol.fs_tree_id(), new_vol.fs_tree_id());
-    super::check_subvol_name(new.1)?;
-    if (old_tree, old) == (new_tree, new) {
-        return Ok(());
-    }
-    let (gen, mut trees) = close_and_open(vol, new_vol).await?;
-    let (root_tree, _) = vol.root_tree_root();
-    // Where in `trees` the items of the new name are.
-    let there = trees.len() - 1;
-
-    let entry = trees[0].find(old).await?;
-    if is_inode(&entry) {
-        return Err(FsError::NotFound);
-    }
-    let id = entry.location.objectid;
-    let replaced = match trees[there].find(new).await {
-        Ok(_) if opts.noreplace => return Err(FsError::AlreadyExists),
-        Ok(replaced) => Some(replaced),
-        Err(FsError::NotFound) => None,
-        Err(error) => return Err(error),
-    };
-    if subvol_link(vol, old_tree, old, id).await?.is_none() {
-        // `BTRFS_EMPTY_SUBVOL_DIR_OBJECTID` does not move: ENOTEMPTY.
-        return Err(FsError::Busy);
-    }
-    if subvol_holds(vol, root_tree, id, new_tree).await? {
-        return Err(FsError::InvalidData);
-    }
-    if (old_tree, old.0) != (new_tree, new.0) {
-        check_may_move(vol, root_tree, id).await?;
-    }
-    let target = match &replaced {
-        Some(entry) => {
-            let root = trees[there].root;
-            Some(prepare_rename_target(new_vol, root, new.0, new.1, entry, true, gen).await?)
-        }
-        None => None,
-    };
-    let index = next_dir_index(new_vol, trees[there].root, new.0).await?;
-
-    let mut root_edits = Vec::new();
-    let to = (new_tree, new, index);
-    let had = move_root_ref(vol, id, (old_tree, old), to, &mut root_edits).await?;
-    trees[0].take_entry(old, had).await?;
-    let orphan = target.as_ref().and_then(RenameTarget::orphaned);
-    if let Some(target) = target {
-        trees[there].replace(new, target).await?;
-    }
-    trees[there].give_entry(new, index, &entry).await?;
-    if let Some(owner) = opts.whiteout {
-        trees[0].give_whiteout(old, owner).await?;
-    }
-    commit_trees(vol, gen, trees, root_edits).await?;
-    if let Some(ino) = orphan {
-        new_vol.retire_inode_number(new_tree, ino);
-        new_vol.note_orphan(new_tree, ino);
-    }
-    Ok(())
-}
-
-/// Commit the changes of one or two subvolumes, the first of which `vol` is a
-/// view of, and `root_edits` of the root tree in one transaction.
-async fn commit_trees<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    gen: u64,
-    trees: Vec<Items<'_, B>>,
-    root_edits: Vec<Edit>,
-) -> Result<(), FsError> {
     let mut alloc = Allocator::build(vol).await?;
     // What the two trees change of the references of blocks. One for both, as
     // Linux has one set of delayed refs for a transaction: they may share
