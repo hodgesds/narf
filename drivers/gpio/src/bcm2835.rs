@@ -666,19 +666,14 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // extends the mapping to the BCM2711 pull registers the DT
     // size (0xb4) stops short of, as Linux's page-rounded mapping
     // does.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size.max(REG_WINDOW),
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    // SAFETY: region.va() is the live mapping just made, of at
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size.max(REG_WINDOW), path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
+    // SAFETY: region.virt is the live mapping just made, of at
     // least REG_WINDOW bytes; it is leaked into the registered
     // mapping is cache-owned and outlives the registered
     // controller.
-    let regs = unsafe { MmioRegs::new(region.va()) };
+    let regs = unsafe { MmioRegs::new(region.virt) };
     let ctrl = Arc::new(BcmGpio::new(String::from(path), node.chip, regs));
     // Drop stale GPEDS events, then bind both bank IRQs. The
     // controller Arc is kept by the registry (and IRQ_LINES'
@@ -693,9 +688,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
                 blob,
                 path,
                 index,
-                "bcm2835-gpio",
-                cookie,
-                gpio_bank_irq,
+                narf_interrupts::IrqAction {
+                    name: "bcm2835-gpio",
+                    cookie,
+                    handler: gpio_bank_irq,
+                    domain: narf_lib::id::DomainId::DRIVER_3,
+                },
                 false,
             )
         } {

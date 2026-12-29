@@ -454,125 +454,25 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // does would restart the link at the root of the filesystem holding it.
     // The image itself and `#!` interpreters already resolve this way
     // (`do_execve_resolved`'s `read_exec`).
-    // Why `open_exec` failed, where that is not for want of the file.
-    let mut interp_refused = None;
-    // Filesystem-backed interpreter, resolved but NOT read here: the
-    // file is handed to the loader as `ExecSource::File` and
-    // demand-paged like the program, so execve reads only its headers
-    // — never a whole-file slurp into a kernel `Vec` (the old
-    // `read_path_and_file_from_vfs` path, with its 64 MiB cap and
-    // fallible bulk allocation).
-    // With the file goes the reference on the mount it was opened through,
-    // which its segments hold as `vma->vm_file` does.
-    let mut interp_mount = None;
-    // `load_elf_binary` has it open until it is loaded, and then its segments do.
-    let mut interp_open: Option<crate::proc_identity::ExecutableFile> = None;
-    // Nobody writes to it until it is loaded.
-    let mut _interp_run = None;
-    let interp_fs_owned: Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> = image
-        .interp
-        .as_deref()
-        .filter(|name| interp::lookup_interpreter(name).is_none())
-        .and_then(|name| {
-            let resolved = match root {
-                Some(prefix) if prefix != "/" => {
-                    CheckedPath::unwalked(alloc::format!("{}{}", prefix, name))
-                }
-                // The initial root, for a program that the kernel starts.
-                Some(_) => {
-                    CheckedPath::unwalked(crate::handlers::resolve_vfs_symlink_path(name, true)?)
-                }
-                None => {
-                    let task = crate::handlers::current_task_id();
-                    let start = crate::handlers::WalkStart::default();
-                    let walked =
-                        crate::handlers::walk_path(task, name, start).and_then(CheckedPath::follow);
-                    match walked {
-                        Ok(walked) => walked,
-                        Err(errno) => {
-                            interp_refused = Some(-errno);
-                            return None;
-                        }
-                    }
-                }
-            };
-            // `do_open_execat`: `if (path_noexec(&file->f_path)) goto exit;`
-            // with -EACCES, on the mount the interpreter was opened from.
-            let noexec = narf_filesystem::mnt_flags::NOEXEC;
-            if narf_filesystem::any_restricted_mounts()
-                && crate::handlers::current_mount_flags_at(&resolved) & noexec != 0
-            {
-                interp_refused = Some(crate::handlers::EACCES);
-                return None;
-            }
-            let mut opened = resolve_exec_file(&resolved)?;
-            let open = crate::landlock::OpenFor {
-                read: true,
-                write: false,
-                exec: true,
-            };
-            let file = crate::landlock::Found::File(&*opened.0);
-            let task = crate::handlers::current_task_id();
-            // With a root given it is a helper, which the kernel starts.
-            let is_own = root.is_none();
-            if is_own {
-                let allowed = crate::handlers::may_exec_inode(task, &*opened.0)
-                    .and_then(|()| crate::landlock::file_open(task, &resolved, file, open))
-                    .and_then(|_| {
-                        crate::fsnotify::hooks::may_open(task, &opened.0, &resolved, true)
-                    });
-                if let Err(errno) = allowed {
-                    interp_refused = Some(errno);
-                    return None;
-                }
-            }
-            interp_mount = crate::handlers::mount_active_at(task, &resolved);
-            let flags = crate::handlers::FMODE_EXEC;
-            match crate::handlers::open_served_file(opened.0, flags, false) {
-                Ok(served) => opened.0 = served,
-                Err(errno) => {
-                    interp_refused = Some(errno);
-                    return None;
-                }
-            }
-            _interp_run = match crate::fd::deny_write_access(&opened.0, interp_mount.as_deref()) {
-                Ok(run) => run,
-                Err(errno) => {
-                    interp_refused = Some(errno);
-                    return None;
-                }
-            };
-            let ops = alloc::sync::Arc::clone(&opened.0);
-            let interpreter = crate::handlers::executable_running(ops, &resolved, None);
-            interpreter.opened_to_run();
-            // A helper waits for nobody's answer: who starts it may be no task that can,
-            // or one that is about to end.
-            if is_own {
-                if let Err(errno) = interpreter.may_read(crate::handlers::EXEC_PREFIX_BYTES) {
-                    interp_refused = Some(errno);
-                    return None;
-                }
-            }
-            interpreter.accessed();
-            interp_open = Some(interpreter);
-            Some(opened)
-        });
-    if let Some(errno) = interp_refused {
-        return Err(ProcessLoadError::InterpRefused(errno));
-    }
+    let mut interp_open = match image.interp.as_deref() {
+        Some(name) if interp::lookup_interpreter(name).is_none() => find_interpreter(name, root)
+            .and_then(|found| match found {
+                Some(path) => open_interpreter(&path, root.is_none()),
+                None => Ok(None),
+            })
+            .map_err(ProcessLoadError::InterpRefused)?,
+        _ => None,
+    };
 
     if let Some(name) = image.interp.as_deref() {
         let registered: Option<&[u8]> = interp::lookup_interpreter(name).map(|s| s as &[u8]);
         // Parse the interpreter ONCE. Filesystem-backed: from the file
         // source, with bounded range reads — the file is never slurped
         // whole. Registered (in-memory): from its bytes, as before.
-        let interp_image = match (&registered, interp_fs_owned.as_ref()) {
+        let interp_image = match (&registered, interp_open.as_ref()) {
             (Some(bytes), _) => crate::parse_elf(bytes).map_err(LoadBytesError::Elf)?,
-            (None, Some((file, size))) => {
-                let source = crate::handlers::ExecSource::File {
-                    ops: alloc::sync::Arc::clone(file),
-                    size: *size,
-                };
+            (None, Some(found)) => {
+                let source = found.source();
                 crate::elf::parse_from(&source).map_err(LoadBytesError::Elf)?
             }
             (None, None) => {
@@ -609,21 +509,18 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             // compat mmap cursor), so appending the interp's segments here
             // cannot collide with pages already mapped.
             // SAFETY: Valid memory or trusted environment
-            let interp_entry = match interp_fs_owned.as_ref() {
-                Some((file, size)) => {
-                    let source = crate::handlers::ExecSource::File {
-                        ops: alloc::sync::Arc::clone(file),
-                        size: *size,
-                    };
+            let interp_entry = match interp_open.as_mut() {
+                Some(found) => {
+                    let source = found.source();
                     // What `/proc/<pid>/maps` printed from the exec image
                     // table for these segments, now on their owner rows.
-                    let opened = interp_open.as_ref().and_then(|file| file.opened.as_ref());
+                    let opened = found.executable.opened.as_ref();
                     let provenance = alloc::sync::Arc::new(crate::mapped_file::MappingProvenance {
-                        device: file.inode_attrs().dev,
-                        inode: file.ino(),
+                        device: found.file.inode_attrs().dev,
+                        inode: found.file.ino(),
                         pathname: Some(alloc::string::String::from(name)),
                         writable: false,
-                        _mount: interp_mount.take(),
+                        _mount: found.mount.take(),
                         file: opened.map(alloc::sync::Arc::downgrade),
                     });
                     // SAFETY: Live AS, well-separated `interp_bias`
@@ -635,7 +532,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                             &source,
                             &address_space,
                             interp_bias,
-                            Some(file),
+                            Some(&found.file),
                             true,
                             Some(&provenance),
                         )
@@ -658,9 +555,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             unsafe { address_space.materialize() }
                 .map_err(|e| LoadBytesError::Load(crate::loader::LoadError::AddressSpace(e)))?;
 
-            let interp_file_identity = interp_fs_owned
+            let interp_file_identity = interp_open
                 .as_ref()
-                .map(|(file, _)| (file.inode_attrs().dev, file.ino()));
+                .map(|found| (found.file.inode_attrs().dev, found.file.ino()));
             loaded_mappings.extend(interp_image.segments.iter().map(|seg| {
                 segment_mapping(
                     seg,
@@ -1554,6 +1451,7 @@ fn compat32_interp_bias(
 /// # Safety
 /// Same contract as [`init_sysv_stack`].
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 unsafe fn init_compat32_stack(
     address_space: &AddressSpace,
     stack_top_vaddr: u64,
@@ -1727,6 +1625,101 @@ fn aux_pair(e: &AuxEntry) -> (u32, u64) {
 // request DMA'ing into a recycled scratch buffer. The resulting
 // `None` then silently loaded the program with NO interpreter,
 // which crashed it at rip=0 (see `ProcessLoadError::InterpUnavailable`).
+
+/// The interpreter of a program, found in the file system and open until it is
+/// loaded, as `load_elf_binary` has it. Its segments keep it open then. It is not
+/// read here: the loader reads its headers through [`OpenInterpreter::source`] and
+/// pages the rest in on demand, as for the program.
+struct OpenInterpreter {
+    file: Arc<dyn narf_filesystem::FileOps>,
+    size: u64,
+    /// The mount it was opened through, which its segments hold as `vma->vm_file`
+    /// does.
+    mount: Option<Arc<narf_filesystem::SuperActive>>,
+    executable: crate::proc_identity::ExecutableFile,
+    /// Nobody writes to it until it is loaded.
+    _run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+}
+
+impl OpenInterpreter {
+    fn source(&self) -> crate::handlers::ExecSource {
+        crate::handlers::ExecSource::File {
+            ops: Arc::clone(&self.file),
+            size: self.size,
+        }
+    }
+}
+
+/// Where the interpreter `name` of a program that starts under `root` is. The walk
+/// has the longest call path of a load, so it has a small frame of its own under it.
+/// An error is a positive errno; `None` is a path that leads nowhere.
+#[inline(never)]
+fn find_interpreter(name: &str, root: Option<&str>) -> Result<Option<CheckedPath>, i64> {
+    Ok(Some(match root {
+        Some(prefix) if prefix != "/" => {
+            CheckedPath::unwalked(alloc::format!("{}{}", prefix, name))
+        }
+        // The initial root, for a program that the kernel starts.
+        Some(_) => match crate::handlers::resolve_vfs_symlink_path(name, true) {
+            Some(path) => CheckedPath::unwalked(path),
+            None => return Ok(None),
+        },
+        None => {
+            let task = crate::handlers::current_task_id();
+            let start = crate::handlers::WalkStart::default();
+            crate::handlers::walk_path(task, name, start)
+                .and_then(CheckedPath::follow)
+                .map_err(|errno| -errno)?
+        }
+    }))
+}
+
+/// `open_exec` of the interpreter at `path`. `is_own` unless a helper starts, which
+/// the kernel does. An error is a positive errno that stands for a refusal; `None` is
+/// a file that is not there or cannot be read.
+#[inline(never)]
+fn open_interpreter(path: &CheckedPath, is_own: bool) -> Result<Option<OpenInterpreter>, i64> {
+    // `do_open_execat`: `if (path_noexec(&file->f_path)) goto exit;`
+    // with -EACCES, on the mount the interpreter was opened from.
+    let noexec = narf_filesystem::mnt_flags::NOEXEC;
+    if narf_filesystem::any_restricted_mounts()
+        && crate::handlers::current_mount_flags_at(path) & noexec != 0
+    {
+        return Err(crate::handlers::EACCES);
+    }
+    let Some((file, size)) = resolve_exec_file(path) else {
+        return Ok(None);
+    };
+    let task = crate::handlers::current_task_id();
+    if is_own {
+        let open = crate::landlock::OpenFor {
+            read: true,
+            write: false,
+            exec: true,
+        };
+        crate::handlers::may_exec_inode(task, &*file)?;
+        crate::landlock::file_open(task, path, crate::landlock::Found::File(&*file), open)?;
+        crate::fsnotify::hooks::may_open(task, &file, path, true)?;
+    }
+    let mount = crate::handlers::mount_active_at(task, path);
+    let file = crate::handlers::open_served_file(file, crate::handlers::FMODE_EXEC, false)?;
+    let run = crate::fd::deny_write_access(&file, mount.as_deref())?;
+    let executable = crate::handlers::executable_running(Arc::clone(&file), path, None);
+    executable.opened_to_run();
+    // A helper waits for nobody's answer: who starts it may be no task that can,
+    // or one that is about to end.
+    if is_own {
+        executable.may_read(crate::handlers::EXEC_PREFIX_BYTES)?;
+    }
+    executable.accessed();
+    Ok(Some(OpenInterpreter {
+        file,
+        size,
+        mount,
+        executable,
+        _run: run,
+    }))
+}
 
 /// Read `abs_path` (a POSIX-style absolute path like
 /// `/lib/ld-musl-x86_64.so.1`) through the VFS into an owned byte

@@ -451,6 +451,10 @@ pub fn defer_drop<T: Send + 'static>(owned: Owned<T>, _g: &ReadGuard) {
 /// CALLER's context, never on the retirement path. Callers already
 /// allocate to build the box, so this adds no new constraint on where
 /// `retire_box` may be used.
+///
+/// The header is shared memory. The box is what the caller made it: any CPU's
+/// executor drops it, with the kernel's rights, so code that runs in a
+/// protection domain retires a `narf_lib::sync::shared_box`.
 pub fn retire_box<T: Send + 'static>(b: alloc::boxed::Box<T>) {
     // Wrapping rather than re-boxing the value: `T`'s destructor runs when
     // the inner `Box` drops, so a `T` that is expensive or non-movable is

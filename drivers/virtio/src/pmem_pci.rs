@@ -19,8 +19,9 @@
 //! is polled (NO_VECTOR), disclosed as in virtio-rng/gpio.
 
 extern crate alloc;
+use alloc::sync::Arc;
 
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -33,7 +34,7 @@ use crate::pci::{
     bring_up, discover, driver_ok, fail, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{keepable, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 
 pub const VIRTIO_PMEM_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_PMEM_PCI_DEVICE: u16 = 0x105B;
@@ -156,8 +157,8 @@ impl VirtioPmemPci {
         }
         let queue_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let layout = VirtqueueLayout::new(qsize, queue_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout =
+            VirtqueueLayout::new(qsize, &queue_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned; NO_VECTOR polled completion.
         let queue_notify_off = unsafe { setup_queue(&common, 0, &layout, 0xFFFF) }?;
         // SAFETY: caller-owned; queue is set up.
@@ -229,7 +230,6 @@ impl VirtioPmemPci {
             q.add_buffer(&descs)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(
@@ -248,11 +248,16 @@ impl VirtioPmemPci {
             narf_time::Deadline::after_ms(5_000),
         );
         if !done {
-            // Device may still write the scratch: reset before it
-            // is freed and poison the controller (re-probe recovers).
+            // Device may still write the scratch: reset it and poison
+            // the controller (re-probe recovers).
             self.ready.store(false, Ordering::Release);
             // SAFETY: live common-cfg mapping owned by this driver.
             unsafe { self.common.write8(CC_DEVICE_STATUS, 0) };
+            // The reset is not confirmed, so the scratch outlives it.
+            let scratch = keepable(scratch);
+            if let Some(q) = self.queue.lock().as_mut() {
+                q.abandon(head, Some(scratch));
+            }
             return Err(VirtioPciError::CompletionTimeout);
         }
         let mut resp = [0u8; 4];
@@ -275,7 +280,7 @@ impl VirtioPmemPci {
     }
 }
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioPmemPci>> = IrqSafeSpinLock::new(None);
+static CONTROLLER: IrqSafeSpinLock<Option<Arc<VirtioPmemPci>>> = IrqSafeSpinLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLER.lock().is_some() {
@@ -294,7 +299,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Ok(d) => d,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
-    *CONTROLLER.lock() = Some(dev);
+    *CONTROLLER.lock() = Some(Arc::new(dev));
     Ok(())
 }
 
@@ -314,8 +319,11 @@ pub fn is_probed() -> bool {
     CONTROLLER.lock().is_some()
 }
 
+/// Run `f` on the device. No lock is held meanwhile: a flush waits for
+/// the device, for up to five seconds.
 pub fn with_controller<R>(f: impl FnOnce(&VirtioPmemPci) -> R) -> Option<R> {
-    CONTROLLER.lock().as_ref().map(f)
+    let dev = CONTROLLER.lock().clone()?;
+    Some(f(&dev))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

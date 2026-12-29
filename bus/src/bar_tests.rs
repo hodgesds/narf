@@ -122,3 +122,79 @@ fn mmio_region_bounds_enforced() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bus/bar", mmio_region_bounds_enforced);
+
+/// The platform form refuses what `map_bar` refuses: a device window over
+/// System RAM, an empty one, and one that wraps.
+fn claim_mmio_refuses_ram_and_empty_windows() -> TestResult {
+    let Ok(frame) = narf_memory::alloc_pages_on(0, 0) else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let phys = frame.start_address().raw();
+    // SAFETY: the test owns the frame; every claim here is to be refused.
+    let (over_ram, empty, wrapping) = unsafe {
+        (
+            crate::claim_mmio(phys, 0x1000, "ram"),
+            crate::claim_mmio(phys, 0, "empty"),
+            crate::claim_mmio(u64::MAX - 0xFFF, 0x2000, "wrapping"),
+        )
+    };
+    narf_memory::free_pages(frame, 0);
+    if over_ram.is_ok() {
+        return TestResult::Fail("a register window over System RAM was mapped");
+    }
+    if empty.is_ok() || wrapping.is_ok() {
+        return TestResult::Fail("an empty or wrapping window was mapped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/bar", claim_mmio_refuses_ram_and_empty_windows);
+
+/// A physical range that no device of a test machine decodes. The tests that
+/// map it never touch it.
+const NOBODYS: u64 = 0xF_FFF0_0000;
+
+/// `devm_ioremap_resource`: the second driver gets nothing and learns who is
+/// there. A probe that failed gives the window back, and one that bound its
+/// device keeps it. A shared mapping neither asks nor keeps anybody out.
+fn a_register_window_has_one_driver() -> TestResult {
+    let claim = |offset: u64, len: u64, holder: &str| {
+        // SAFETY: nothing decodes the range, and it is never accessed.
+        unsafe { crate::claim_mmio(NOBODYS + offset, len, holder) }
+    };
+    let Ok(first) = claim(0, 0x200, "first") else {
+        return TestResult::Fail("a free register window was refused");
+    };
+    let region = first.region();
+    if region.phys.raw() != NOBODYS || region.len != 0x200 || region.virt == NOBODYS {
+        return TestResult::Fail("the claim maps something else");
+    }
+    // Ports 0x200 bytes apart share a page, and nothing else.
+    let Ok(neighbour) = claim(0x200, 0x200, "neighbour") else {
+        return TestResult::Fail("the next window in the page was refused");
+    };
+    for (offset, len) in [(0, 0x200), (0x1FC, 4), (0x100, 0x1000)] {
+        match claim(offset, len, "second") {
+            Err(BarError::Busy(holder)) if holder.as_str() == "first" => {}
+            Err(_) => return TestResult::Fail("a conflict does not name the holder"),
+            Ok(_) => return TestResult::Fail("two drivers got one register window"),
+        }
+    }
+    // SAFETY: as above.
+    if unsafe { crate::map_mmio_shared(NOBODYS, 0x200) }.is_err() {
+        return TestResult::Fail("a shared mapping was refused");
+    }
+    // The first probe fails after its claim.
+    drop(first);
+    let Ok(second) = claim(0, 0x200, "second") else {
+        return TestResult::Fail("a failed probe kept its register window");
+    };
+    drop(neighbour);
+    drop(second);
+    // SAFETY: as above.
+    let firmware = unsafe { crate::claim_firmware(NOBODYS, 0x200, "firmware") };
+    if firmware.is_err() || claim(0, 4, "after").is_ok() {
+        return TestResult::Fail("a window in firmware memory was not reserved");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/bar", a_register_window_has_one_driver);

@@ -31,6 +31,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_aml::oregion::{FieldAccessError, OpRegionInfo, SerialAccess, IPMI_BUFFER_SIZE};
 use narf_aml::resource::ResourceItem;
+use narf_bus::PortClaim;
 use narf_console::Writer;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -83,41 +84,44 @@ pub struct PortKcs {
     pub spacing: u16,
 }
 
-impl KcsIo for PortKcs {
+impl PortKcs {
+    /// Claim both ports (`ipmi_si_port_setup`), each by itself, because
+    /// firmware may give what lies between them to another device.
+    fn claim(self) -> Option<ClaimedKcs> {
+        let status = self.base.checked_add(self.spacing)?;
+        // The bus prints who has a port.
+        let port = |base| narf_bus::claim_ports(base, 1, "ipmi_si").ok();
+        Some(ClaimedKcs {
+            data: port(self.base)?,
+            status: port(status)?,
+        })
+    }
+}
+
+/// The two ports of a [`PortKcs`], which this driver holds.
+struct ClaimedKcs {
+    data: PortClaim,
+    status: PortClaim,
+}
+
+impl KcsIo for ClaimedKcs {
     fn status(&self) -> u8 {
-        port_in(self.base + self.spacing)
+        // SAFETY: the BMC's status port, from _CRS or SMBIOS type 38.
+        unsafe { self.status.region().read8(0) }
     }
     fn command(&self, code: u8) {
-        port_out(self.base + self.spacing, code)
+        // SAFETY: the BMC's command port, as above.
+        unsafe { self.status.region().write8(0, code) }
     }
     fn data_in(&self) -> u8 {
-        port_in(self.base)
+        // SAFETY: the BMC's data port, as above.
+        unsafe { self.data.region().read8(0) }
     }
     fn data_out(&self, value: u8) {
-        port_out(self.base, value)
+        // SAFETY: as above.
+        unsafe { self.data.region().write8(0, value) }
     }
 }
-
-#[cfg(target_arch = "x86_64")]
-fn port_in(port: u16) -> u8 {
-    // SAFETY: the BMC's KCS ports, from _CRS or SMBIOS type 38.
-    unsafe { narf_arch::x86_64::io_port::inb(port) }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn port_out(port: u16, value: u8) {
-    // SAFETY: same.
-    unsafe { narf_arch::x86_64::io_port::outb(port, value) }
-}
-
-/// No I/O space off x86: a status of 0xFF reads as no BMC.
-#[cfg(not(target_arch = "x86_64"))]
-fn port_in(_port: u16) -> u8 {
-    0xFF
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn port_out(_port: u16, _value: u8) {}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KcsError {
@@ -488,7 +492,10 @@ fn probe() {
     let Some((ports, source)) = discover() else {
         return;
     };
-    match attach(Bmc::new(Box::new(ports))) {
+    let Some(io) = ports.claim() else {
+        return;
+    };
+    match attach(Bmc::new(Box::new(io))) {
         Ok(id) => {
             let fw = (
                 id.data.get(3).copied().unwrap_or(0),

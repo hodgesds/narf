@@ -10,6 +10,7 @@
 //! idle CPUs halt with interrupts enabled instead of spin-polling. Both are
 //! undone afterwards.
 
+use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -25,8 +26,17 @@ use narf_scheduler::{Affinity, CpuId, TaskSpec};
 const TIMER_LATE_BOUND_NS: u64 = 100_000_000;
 /// Upper bound on how long the stuck CPU stays stuck if nobody releases it.
 const HOLD_LIMIT_NS: u64 = 3_000_000_000;
+/// How long an AP may take to start a task that is given to it. Nothing is
+/// measured by it, so a loaded emulator gets time; an AP that never starts the
+/// task still fails.
+const DISPATCH_LIMIT_NS: u64 = 20_000_000_000;
 
 /// Spin until `done` holds or `ns` elapse.
+///
+/// The harness runs its CPU with interrupts masked, and so does the stuck CPU.
+/// Both answer TLB flushes meanwhile. An AP whose flush covers this CPU, as one
+/// for new pages of the TCB arena does, waits for that answer before it goes on
+/// to the task that it is given here.
 fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
     loop {
@@ -36,6 +46,7 @@ fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
         if narf_time::now_cycles() >= deadline {
             return false;
         }
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }
@@ -91,19 +102,20 @@ impl ProdTimers {
 
     /// Every AP dispatches once.
     fn kick_aps(&self) {
-        static WOKE: AtomicUsize = AtomicUsize::new(0);
-        WOKE.store(0, Ordering::Release);
+        // Of this call alone: a task of an earlier one may still be on its way.
+        let woke = Arc::new(AtomicUsize::new(0));
         let mut count = 0;
         for cpu in self.aps.iter() {
+            let woke = woke.clone();
             narf_scheduler::spawn_with_spec(
-                async {
-                    WOKE.fetch_add(1, Ordering::AcqRel);
+                async move {
+                    woke.fetch_add(1, Ordering::AcqRel);
                 },
                 pinned(cpu),
             );
             count += 1;
         }
-        let _ = wait_for(1_000_000_000, || WOKE.load(Ordering::Acquire) == count);
+        let _ = wait_for(DISPATCH_LIMIT_NS, || woke.load(Ordering::Acquire) == count);
     }
 
     fn restore(self) {
@@ -173,7 +185,7 @@ fn timer_fires_behind_stuck_cpu(masked: bool) -> TestResult {
         },
         pinned(held),
     );
-    if !wait_for(1_000_000_000, || STARTED.load(Ordering::Acquire)) {
+    if !wait_for(DISPATCH_LIMIT_NS, || STARTED.load(Ordering::Acquire)) {
         RELEASE.store(true, Ordering::Release);
         prod.restore();
         return TestResult::Fail("the AP did not start its stuck section");
