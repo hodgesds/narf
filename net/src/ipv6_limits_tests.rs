@@ -28,7 +28,7 @@ use crate::ipv6::exception::{ExceptionTable, MAX_EXCEPTIONS};
 use crate::ipv6::ndp::{self, NdRxResult, Neigh, NeighState, RaPrefix, Resolution};
 use crate::ipv6::route::{self, NextHop, Route};
 use crate::ipv6::slaac::{self, SlaacConfig};
-use crate::ipv6_stack::{self, Fragment6, FRAG_REASSEMBLY_TIMEOUT_NS, IPV6_FRAG_HIGH_THRESH};
+use crate::ipv6_stack::{self, Fragment6, FRAG_REASSEMBLY_TIMEOUT_NS};
 use crate::pkt_ipv6::{
     neighbor_advertisement, packet_too_big, pseudo_checksum, router_advertisement, Ipv6Header,
     NA_FLAG_OVERRIDE, NA_FLAG_ROUTER, NA_FLAG_SOLICITED, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH,
@@ -315,8 +315,8 @@ fn smoke_v6_ns_teaches_the_asker() -> TestResult {
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_ns_teaches_the_asker);
 
-/// `nd_tbl.gc_thresh3`: the table holds no more than that many neighbours,
-/// and the namespace that fills it loses its own.
+/// `neigh_alloc`: the table of a namespace holds no more than `gc_thresh3` neighbours. A new
+/// one is refused while all others are in use, and takes the place of one that failed.
 fn smoke_v6_neighbour_table_is_bounded() -> TestResult {
     const CROWDED: u64 = 7_301;
     const QUIET: u64 = 7_302;
@@ -332,19 +332,27 @@ fn smoke_v6_neighbour_table_is_bounded() -> TestResult {
     }
     let crowded = ndp::neigh_list_in(CROWDED).len();
     let kept = ndp::neigh_lookup_in(QUIET, "v6lim-q", &quiet).is_some();
-    let mut last = global(2, 0);
+    let (first, mut last) = (global(2, 0), global(2, 0));
     last[12..].copy_from_slice(&(ndp::GC_THRESH3 as u32 + 63).to_be_bytes());
-    let newest = ndp::neigh_list_in(CROWDED).iter().any(|n| n.ip == last);
+    let holds = |ip| ndp::neigh_list_in(CROWDED).iter().any(|n| n.ip == ip);
+    let refused = holds(first) && !holds(last);
+    for (ip, state) in [(first, NeighState::Failed), (last, NeighState::Incomplete)] {
+        ndp::neigh_upsert_in(CROWDED, neigh("v6lim-c", ip, None, state));
+    }
+    let entered = !holds(first) && holds(last);
     ndp::remove_namespace(CROWDED);
     ndp::remove_namespace(QUIET);
-    if crowded >= ndp::GC_THRESH3 {
-        return TestResult::Fail("the neighbour table grew past gc_thresh3");
+    if crowded != ndp::GC_THRESH3 {
+        return TestResult::Fail("the neighbour table does not hold gc_thresh3 neighbours");
     }
     if !kept {
         return TestResult::Fail("one namespace's neighbours pushed out another's");
     }
-    if !newest {
-        return TestResult::Fail("a full table refused a new neighbour");
+    if !refused {
+        return TestResult::Fail("a full table gave the place of a neighbour in use away");
+    }
+    if !entered {
+        return TestResult::Fail("a new neighbour did not get the place of one that failed");
     }
     TestResult::Pass
 }
@@ -1329,7 +1337,8 @@ fn a_device_that_is_down_keeps_what_its_sysctl_says() -> TestResult {
         };
 
         configure();
-        if ndp::neigh_lookup(iface, &global(28, 9)).is_none() || routes().len() != 3 {
+        // Two of them to one prefix, by the metrics of their addresses.
+        if ndp::neigh_lookup(iface, &global(28, 9)).is_none() || routes().len() != 4 {
             return Err("the addresses did not bring their routes");
         }
         if told(RTM_NEWROUTE) < 3 {
@@ -1582,6 +1591,8 @@ kernel_test_in!("net/ipv6_limits", smoke_v6_fragments_stay_apart);
 /// `ip6frag_high_thresh`: a namespace whose reassemblies use that much memory
 /// takes no more fragments until some time out; another namespace does.
 fn smoke_v6_reassembly_memory_is_bounded() -> TestResult {
+    /// `IPV6_FRAG_HIGH_THRESH`, which each namespace starts with.
+    const HIGH_THRESH: usize = 4 * 1024 * 1024;
     const FULL: u64 = 7_306;
     const OTHER: u64 = 7_307;
     let now = monotonic_ns();
@@ -1602,7 +1613,7 @@ fn smoke_v6_reassembly_memory_is_bounded() -> TestResult {
     let after = ipv6_stack::reassembly_usage_in(FULL).0;
     ipv6_stack::remove_namespace_reassemblies(FULL);
     ipv6_stack::remove_namespace_reassemblies(OTHER);
-    if queues >= 100 || memory > IPV6_FRAG_HIGH_THRESH + 2 * payload.len() {
+    if queues >= 100 || memory > HIGH_THRESH + 2 * payload.len() {
         return TestResult::Fail("reassembly used more memory than its threshold");
     }
     if queues < 60 {

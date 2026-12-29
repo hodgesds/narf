@@ -14,12 +14,15 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::errno;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbString;
 
 use crate::ip_output::{IPV4_MIN_MTU, IP_MAX_MTU};
 use crate::ip_sysctl::{self, Key};
+use crate::ipv4::Ipv4Addr;
 use crate::ipv6::exception::ExceptionTable;
 use crate::pkt::IP_PROTO_TCP;
 use crate::route::metrics::PacketMetrics;
+use crate::route::Ipv4Net;
 use crate::tcb_map::TcbMap;
 
 const NS_PER_S: u64 = 1_000_000_000;
@@ -34,27 +37,38 @@ pub struct PathMtu {
     pub expires_ns: u64,
 }
 
-/// `net.ipv4.route.min_pmtu` and `net.ipv4.route.mtu_expires` of one namespace.
+/// `net.ipv4.route.min_pmtu`, `mtu_expires` and `min_adv_mss` of one namespace.
 #[derive(Clone, Copy, Debug)]
 struct Limits {
     /// `ip_rt_min_pmtu`.
     least: u32,
     /// `ip_rt_mtu_expires`, in seconds.
     expires_s: u32,
+    /// `ip_rt_min_advmss`.
+    least_advmss: i32,
 }
 
-/// `DEFAULT_MIN_PMTU`, `DEFAULT_MTU_EXPIRES`.
+/// `DEFAULT_MIN_PMTU`, `DEFAULT_MTU_EXPIRES`, `DEFAULT_MIN_ADVMSS`.
 const DEFAULT: Limits = Limits {
     least: 512 + 20 + 20,
     expires_s: 10 * 60,
+    least_advmss: 256,
 };
 
 /// The limits of the namespaces where one was set.
 static LIMITS: IrqSafeSpinLock<TcbMap<u64, Limits>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// By namespace and destination, which the table has as a v4-mapped address.
-static TABLE: IrqSafeSpinLock<ExceptionTable<PathMtu>> =
+static TABLE: IrqSafeSpinLock<ExceptionTable<Learned>> =
     IrqSafeSpinLock::new(ExceptionTable::new());
+
+/// What an error said of the way to a destination (`struct fib_nh_exception`).
+#[derive(Debug)]
+struct Learned {
+    way: PathMtu,
+    /// The device that the way begins with.
+    iface: TcbString,
+}
 
 /// How often an error has said something new of the way to any destination, of either
 /// version of IP. It never is 0 again after the first, so until then no packet looks.
@@ -89,7 +103,7 @@ pub fn known(net_ns_id: u64, destination: [u8; 4]) -> Option<PathMtu> {
     }
     let key = key(net_ns_id, destination);
     let mut table = TABLE.lock();
-    let known = *table.get_mut(&key)?;
+    let known = table.get_mut(&key)?.way;
     if narf_scheduler::narf_time::monotonic_ns() < known.expires_ns {
         return Some(known);
     }
@@ -148,6 +162,7 @@ pub(crate) fn behind(
     let table = TABLE.lock();
     let known = table.iter_behind(net_ns_id, last);
     known
+        .map(|(place, known)| (place, &known.way))
         .filter(|(_, known)| now < known.expires_ns)
         .take(count)
         .map(|(place, known)| {
@@ -177,11 +192,12 @@ pub fn update(net_ns_id: u64, destination: [u8; 4], mtu: u32) {
         return;
     }
     let flow = crate::route::SocketFlow::default();
-    let Ok(route) = crate::iface::output_route_in(net_ns_id, destination, 0, &flow) else {
+    let flow = crate::route::Flow4::sent(net_ns_id, destination, &flow);
+    let Ok(route) = crate::iface::ethernet_route_for(flow, 0) else {
         return;
     };
     let before = known(net_ns_id, destination);
-    let (old, locked) = dst_mtu(net_ns_id, destination, route.mtu, &route.metrics);
+    let (old, locked) = dst_mtu(net_ns_id, destination, route.dev.mtu, &route.metrics);
     if old < mtu || locked {
         return;
     }
@@ -194,13 +210,57 @@ pub fn update(net_ns_id: u64, destination: [u8; 4], mtu: u32) {
     if fresh && !locked && mtu == old {
         return;
     }
-    let learned = PathMtu {
-        mtu,
-        locked,
-        expires_ns: now.saturating_add(lasts),
+    let learned = Learned {
+        way: PathMtu {
+            mtu,
+            locked,
+            expires_ns: now.saturating_add(lasts),
+        },
+        iface: TcbString::copy_from_str(&route.dev.name),
     };
     TABLE.lock().insert(key(net_ns_id, destination), learned);
     changed();
+}
+
+/// `fib_nh_common_release`: a route to `net` has gone, or come, so that the ways there are
+/// others. Nothing is known of them yet.
+pub(crate) fn forget(net_ns_id: u64, net: Ipv4Net) {
+    forget_where(|ns, dst, _| ns == net_ns_id && net.contains(Ipv4Addr(dst)));
+}
+
+/// The same for the ways of any namespace that begin with the device `iface`.
+pub(crate) fn forget_device(iface: &str) {
+    forget_where(|_, _, known| known.iface.as_str() == iface);
+}
+
+fn forget_where(goes: impl Fn(u64, [u8; 4], &Learned) -> bool) {
+    if generation() == 0 {
+        return;
+    }
+    TABLE.lock().retain(|(ns, dst), known| {
+        let [.., a, b, c, d] = *dst;
+        !goes(*ns, [a, b, c, d], known)
+    });
+}
+
+/// `fib_sync_mtu`, `fnhe_update_pmtu`: the device `iface` has the MTU `new` instead of `old`.
+/// The ways that begin with it are no larger, and those that had all of the old one have all
+/// of the new one.
+pub(crate) fn device_mtu_changed(iface: &str, new: u32, old: u32) {
+    if generation() == 0 {
+        return;
+    }
+    TABLE.lock().retain(|_, known| {
+        let way = &mut known.way;
+        let follows = match way.locked {
+            true => new <= way.mtu,
+            false => new < way.mtu || old == way.mtu,
+        };
+        if known.iface.as_str() == iface && follows {
+            (way.mtu, way.locked) = (new, false);
+        }
+        true
+    });
 }
 
 /// Forget what is known of the way to `destination`.
@@ -217,6 +277,21 @@ pub fn show_min_pmtu(net_ns_id: u64) -> String {
 /// What `/proc/sys/net/ipv4/route/mtu_expires` shows, in seconds.
 pub fn show_mtu_expires(net_ns_id: u64) -> String {
     format!("{}\n", limits(net_ns_id).expires_s)
+}
+
+/// What `/proc/sys/net/ipv4/route/min_adv_mss` shows.
+pub fn show_min_adv_mss(net_ns_id: u64) -> String {
+    format!("{}\n", limits(net_ns_id).least_advmss)
+}
+
+/// `ipv4_default_advmss`: the MSS that this host offers over IPv4 for a way with the MTU
+/// `mtu`, of which headers take `headers`.
+pub(crate) fn default_advmss(net_ns_id: u64, mtu: u32, headers: u32) -> u32 {
+    /// `IPV4_MAX_PMTU`.
+    const MOST: u32 = 65_535;
+    // The setting is compared as an unsigned number.
+    let least = limits(net_ns_id).least_advmss as u32;
+    mtu.saturating_sub(headers).max(least).min(MOST - headers)
 }
 
 fn number(text: &str) -> Result<u32, i32> {
@@ -239,6 +314,14 @@ pub fn store_min_pmtu(net_ns_id: u64, text: &str) -> Result<(), i32> {
 pub fn store_mtu_expires(net_ns_id: u64, text: &str) -> Result<(), i32> {
     let expires_s = number(text)?;
     LIMITS.lock().entry(net_ns_id).or_insert(DEFAULT).expires_s = expires_s;
+    Ok(())
+}
+
+/// A write to `min_adv_mss`, any number (`proc_dointvec`).
+pub fn store_min_adv_mss(net_ns_id: u64, text: &str) -> Result<(), i32> {
+    let least: i32 = text.trim().parse().map_err(|_| errno::EINVAL as i32)?;
+    let mut limits = LIMITS.lock();
+    limits.entry(net_ns_id).or_insert(DEFAULT).least_advmss = least;
     Ok(())
 }
 

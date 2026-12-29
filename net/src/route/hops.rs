@@ -230,13 +230,16 @@ impl Flow4<'_> {
             sport: self.sport,
             dport: self.dport,
         };
-        crate::multipath::hash(&own, self.packet)
+        crate::multipath::hash(self.net_ns_id, &own, self.packet)
     }
 }
 
 /// `fib_sync_up`: `iface` is up, so the next hops out of it are used again.
 pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
-    ROUTE_TABLE.of(net_ns_id).lock().retain(|alias| {
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let mut fib = fib.lock();
+    fib.changed();
+    fib.retain(|alias| {
         for hop in alias.hops.iter().filter(|hop| hop.iface == iface) {
             hop.note(false, false);
         }

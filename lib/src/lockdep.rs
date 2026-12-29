@@ -25,7 +25,9 @@
 //!   already. That one is certain to hang, so the kernel panics there and then;
 //! * two locks of one class at a time. Nothing says which of them comes first.
 //!   Where something does (their addresses, parent before child), the second is
-//!   taken with `lock_nested`, which makes it a class of its own;
+//!   taken with `lock_nested`, which makes it a class of its own. Those who need
+//!   every lock of a table take them with `lock_all`, and count as the holder of
+//!   one;
 //! * an order of two classes that leads back to where it began, through any
 //!   number of others;
 //! * a class that interrupt handlers wait for, held elsewhere with interrupts on:
@@ -78,7 +80,7 @@ mod imp;
 mod imp;
 
 pub use imp::{
-    acquire, before, before_sleeping, chained, chained_sleeping, holds, irqs_on, pause, release,
-    resume, set_report_hook, take_report, taken, taken_sleeping, HeldSleeping, LockMap, Report,
-    SleepingStack, CHECKED,
+    acquire, acquire_in_set, before, before_sleeping, chained, chained_sleeping, holds, irqs_on,
+    pause, release, resume, set_report_hook, take_report, taken, taken_sleeping, HeldSleeping,
+    LockMap, Report, SleepingStack, CHECKED,
 };

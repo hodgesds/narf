@@ -382,6 +382,16 @@ impl Spd {
             _ => self.default_out,
         }
     }
+
+    /// For how many directions the default action is to block. They count as configuration
+    /// ([`super::active`]), as each policy does.
+    pub(super) fn blocked_by_default(&self) -> usize {
+        let defaults = [self.default_in, self.default_fwd, self.default_out];
+        defaults
+            .iter()
+            .filter(|action| **action == XFRM_USERPOLICY_BLOCK)
+            .count()
+    }
 }
 
 impl NetXfrm {

@@ -2530,11 +2530,12 @@ fn smoke_abi_bpf_prog_info_recursion_misses_pos() -> TestResult {
         let provider = narf_bpf::mem::PerCpuRegion;
         let mut occupied = alloc::vec::Vec::new();
         for _ in 0..narf_memory::bpf_stack::MAX_NEST {
-            occupied.push(
-                provider
-                    .acquire(64)
-                    .ok_or("could not occupy every per-CPU nesting level")?,
-            );
+            let acquired = {
+                // The stack is cleared, which takes a program's rights.
+                let _scope = narf_memory::bpf_scope::enter();
+                provider.acquire(64)
+            };
+            occupied.push(acquired.ok_or("could not occupy every per-CPU nesting level")?);
         }
 
         let mut attr = [0u8; ATTR_LEN];

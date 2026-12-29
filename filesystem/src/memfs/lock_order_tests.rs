@@ -115,6 +115,8 @@ fn wait_for(flag: &AtomicBool) -> bool {
         if narf_time::monotonic_ns() >= deadline {
             return false;
         }
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     true

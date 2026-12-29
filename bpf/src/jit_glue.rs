@@ -308,17 +308,20 @@ impl JitImage {
     /// The text window leaf and its direct-map alias are BPF-keyed,
     /// so a FRAME-side reader cannot borrow the bytes: neutral
     /// FRAME state denies the BPF key on PKS hardware. The copy
-    /// runs inside the BPF storage scope; the caller holds the
+    /// runs inside the BPF storage scope, into memory allocated
+    /// before it so that the caller can read it; the caller holds the
     /// owning program `Arc`, so reclamation cannot race it.
     #[must_use]
     pub fn text_copy(&self) -> alloc::vec::Vec<u8> {
         let Some(a) = self.alloc.as_ref() else {
             return alloc::vec::Vec::new();
         };
+        let mut out = alloc::vec![0u8; a.len];
         let _scope = crate::storage::enter_storage();
         // SAFETY: `a.va..a.va+a.len` is the live mapping owned by
         // this image, BPF scope open for the read.
-        unsafe { core::slice::from_raw_parts(a.as_ptr(), a.len) }.to_vec()
+        out.copy_from_slice(unsafe { core::slice::from_raw_parts(a.as_ptr(), a.len) });
+        out
     }
 
     /// Whether the emitted code dereferences the arena slot base.

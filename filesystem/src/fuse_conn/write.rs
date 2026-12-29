@@ -367,10 +367,6 @@ impl FuseHandle {
     /// `fuse_file_fallocate`.
     pub(super) async fn fallocate(&self, mode: u32, offset: u64, len: u64) -> Result<(), FsError> {
         const PUNCHES: u32 = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE;
-        // The others move what is behind the range.
-        if mode & !(FALLOC_FL_KEEP_SIZE | PUNCHES) != 0 {
-            return Err(FsError::Unsupported);
-        }
         let inode = &self.inode;
         let conn = &inode.conn;
         let _lock = inode.lock().await?;

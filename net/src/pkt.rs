@@ -63,6 +63,17 @@ pub fn parse_eth_header(buf: &[u8]) -> Option<(EthHeader, &[u8])> {
     ))
 }
 
+/// The source address of the IPv4 packet in the Ethernet frame `frame`, all zero where
+/// there is none.
+pub(crate) fn source_of(frame: &[u8]) -> [u8; 4] {
+    match frame.get(ETH_HDR_LEN + 12..ETH_HDR_LEN + 16) {
+        Some(raw) if frame[12..14] == ETHERTYPE_IPV4.to_be_bytes() => {
+            [raw[0], raw[1], raw[2], raw[3]]
+        }
+        _ => [0; 4],
+    }
+}
+
 // ── ARP ─────────────────────────────────────────────────────────────
 
 pub const ARP_PAYLOAD_LEN: usize = 28;

@@ -15,11 +15,12 @@ use narf_lib::sysctl::ipv6::{self, Key, Target};
 
 use super::super::net::{caller_is_net_admin, callers_net_ns_id, resolve_namespace};
 use super::super::{register_proc, ProcFile};
+use super::number;
 use crate::FsError;
 
 /// The directory below `conf/`.
 #[derive(Clone, Debug)]
-enum Dir {
+pub(super) enum Dir {
     All,
     Default,
     /// The kernel's own name of the device.
@@ -35,7 +36,7 @@ impl Dir {
         }
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         match self {
             Self::All => "all",
             Self::Default => "default",
@@ -124,6 +125,9 @@ impl Conf6 {
             Dir::Default => ipv6::default_value(net_ns_id, key),
             Dir::Device(iface) => ipv6::device_in(net_ns_id, iface, key),
         };
+        if key.is_unsigned() {
+            return Ok(format!("{}\n", v as u32));
+        }
         Ok(format!("{v}\n"))
     }
 
@@ -164,14 +168,14 @@ impl ProcFile for Conf6 {
     }
 
     fn writable(&self) -> bool {
-        true
+        !self.key.is_some_and(Key::is_read_only)
     }
 
     fn perms(&self) -> u16 {
-        if self.key.is_some() {
-            0o644
-        } else {
-            0o600
+        match self.key {
+            Some(_) if self.writable() => 0o644,
+            Some(_) => 0o444,
+            None => 0o600,
         }
     }
 
@@ -187,6 +191,9 @@ impl ProcFile for Conf6 {
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        if !self.writable() {
+            return Err(FsError::ReadOnly);
+        }
         self.device_is_there()?;
         let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -194,9 +201,12 @@ impl ProcFile for Conf6 {
             self.set_secret(text)?;
             return Ok(buf.len());
         };
-        let v = text.parse::<i32>().map_err(|_| FsError::InvalidData)?;
-        let (min, max) = key.bounds();
-        if !(min..=max).contains(&v) {
+        let v = if key.is_unsigned() {
+            number::uint(text)? as i32
+        } else {
+            number::int(text)?
+        };
+        if !key.takes(v) {
             return Err(FsError::InvalidData);
         }
         ipv6::write(self.net_ns_id(), self.dir.target(), key, v).map_err(refusal)?;
@@ -226,6 +236,35 @@ fn conf6_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
         }
         if ipv6::all(0, Key::MaxAddresses) != before {
             return Err("a namespace changed conf.all of the initial one");
+        }
+        let routed = file(NET, Dir::All, Some(Key::McForwarding));
+        if routed.perms() != 0o444 || routed.write(b"1\n") != Err(FsError::ReadOnly) {
+            return Err("mc_forwarding can be written");
+        }
+        let wide = file(NET, dev(), Some(Key::Ioam6IdWide));
+        if wide.read() != b"4294967295\n" || wide.write(b"4294967294\n").is_err() {
+            return Err("ioam6_id_wide has not 32 bits");
+        }
+        if wide.read() != b"4294967294\n" || wide.write(b"-1\n").is_ok() {
+            return Err("ioam6_id_wide is below 0");
+        }
+        let metric = file(NET, dev(), Some(Key::RaDefrtrMetric));
+        if metric.write(b"4294967295\n").is_err() || metric.read() != b"4294967295\n" {
+            return Err("ra_defrtr_metric has not 32 bits");
+        }
+        if metric.write(b"0\n").is_ok() {
+            return Err("ra_defrtr_metric is 0");
+        }
+        let delay = file(NET, dev(), Some(Key::RtrSolicitDelay));
+        if delay.write(b"0x20c49b\n").is_err() || delay.read() != b"2147483\n" {
+            return Err("a time is not taken in base 16");
+        }
+        if delay.write(b"2147484\n").is_ok() {
+            return Err("a time is longer than the jiffies of an int");
+        }
+        let segments = file(NET, dev(), Some(Key::RplSegEnabled));
+        if segments.write(b"2\n").is_ok() || segments.write(b"01\n").is_err() {
+            return Err("rpl_seg_enabled is something else than 0 or 1");
         }
         let secret = file(NET, dev(), None);
         let mut buf = [0u8; 64];

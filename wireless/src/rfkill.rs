@@ -10,13 +10,15 @@
 //! connections with -ERFKILL until the block is cleared. A driver reports
 //! the radio's hardware block (kill switch, thermal shutdown) with
 //! [`set_hw_blocked`] (`wiphy_rfkill_set_hw_state`); software cannot clear
-//! it.
+//! it. A driver with another reason than the switch, such as firmware that
+//! owns the device, reports it with [`set_hw_blocked_for`]: the radio is
+//! blocked until the last reason is gone.
 //!
 //! The rfkill core and `/dev/rfkill` are a separate subsystem; the kernel
 //! links this module to it with [`install`]. Without a backend no radio is
 //! registered and nothing is ever blocked.
 use alloc::{format, vec::Vec};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// The rfkill core's registration entry points.
 #[derive(Clone, Copy, Debug)]
@@ -25,9 +27,15 @@ pub struct Backend {
     pub register: fn(name: &str) -> usize,
     /// The radio is gone (its last interface unregistered).
     pub unregister: fn(index: usize),
-    /// The radio's hardware block changed (`rfkill_set_hw_state`).
-    pub set_hard: fn(index: usize, blocked: bool),
+    /// The radio's hardware block changed for `reasons`
+    /// (`rfkill_set_hw_state_reason`).
+    pub set_hard: fn(index: usize, blocked: bool, reasons: u8),
 }
+
+/// `RFKILL_HARD_BLOCK_SIGNAL`: the RF-kill switch, or a thermal shutdown.
+pub const HARD_BLOCK_SIGNAL: u8 = 1 << 0;
+/// `RFKILL_HARD_BLOCK_NOT_OWNER`: the host does not own the device.
+pub const HARD_BLOCK_NOT_OWNER: u8 = 1 << 1;
 
 #[derive(Clone, Copy, Debug)]
 struct Phy {
@@ -35,12 +43,13 @@ struct Phy {
     handle: Option<usize>,
     /// The rfkill core's soft block.
     blocked: bool,
-    /// The driver-reported hardware block.
-    hard: bool,
+    /// Why the driver reports the radio as blocked by hardware, 0 if it does
+    /// not.
+    hard: u8,
 }
 
 static BACKEND: IrqSafeSpinLock<Option<Backend>> = IrqSafeSpinLock::new(None);
-static PHYS: IrqSafeSpinLock<Vec<Phy>> = IrqSafeSpinLock::new(Vec::new());
+static PHYS: SharedRegistryLock<Vec<Phy>> = SharedRegistryLock::new(Vec::new());
 
 /// Connect to the rfkill core and register every wiphy known so far.
 pub fn install(backend: Backend) {
@@ -72,8 +81,8 @@ fn register_with(backend: Backend, wiphy: u64) {
     };
     // A hardware state reported before registration (Linux keeps it in the
     // rfkill allocated by `wiphy_new`).
-    if hard == Some(true) {
-        (backend.set_hard)(handle, true);
+    if let Some(reasons) = hard.filter(|reasons| *reasons != 0) {
+        (backend.set_hard)(handle, true, reasons);
     }
 }
 
@@ -91,7 +100,7 @@ pub(crate) fn wiphy_added(wiphy: u64) {
                 wiphy,
                 handle: None,
                 blocked: false,
-                hard: false,
+                hard: 0,
             }),
         }
     }
@@ -140,6 +149,12 @@ pub fn set_soft_blocked(handle: usize, blocked: bool) -> bool {
 /// (`cfg80211_rfkill_block_work`); clearing it brings nothing up. A report
 /// before the wiphy's first interface registers is kept for registration.
 pub fn set_hw_blocked(wiphy: u64, blocked: bool) {
+    set_hw_blocked_for(wiphy, blocked, HARD_BLOCK_SIGNAL);
+}
+
+/// [`set_hw_blocked`] for one of several reasons
+/// (`wiphy_rfkill_set_hw_state_reason`), each a `HARD_BLOCK_*` bit.
+pub fn set_hw_blocked_for(wiphy: u64, blocked: bool, reason: u8) {
     let (handle, shut) = {
         let mut phys = PHYS.lock();
         let index = match phys.iter().position(|phy| phy.wiphy == wiphy) {
@@ -149,21 +164,26 @@ pub fn set_hw_blocked(wiphy: u64, blocked: bool) {
                     wiphy,
                     handle: None,
                     blocked: false,
-                    hard: false,
+                    hard: 0,
                 });
                 phys.len() - 1
             }
         };
         let phy = &mut phys[index];
-        if phy.hard == blocked {
+        let before = phy.hard;
+        if blocked {
+            phy.hard |= reason;
+        } else {
+            phy.hard &= !reason;
+        }
+        if phy.hard == before {
             return;
         }
-        phy.hard = blocked;
-        (phy.handle, blocked)
+        (phy.handle, before == 0)
     };
     let backend = *BACKEND.lock();
     if let (Some(handle), Some(backend)) = (handle, backend) {
-        (backend.set_hard)(handle, blocked);
+        (backend.set_hard)(handle, blocked, reason);
     }
     if shut {
         narf_console::klog!("rfkill: wiphy {wiphy} hardware-blocked");
@@ -175,7 +195,7 @@ pub fn set_hw_blocked(wiphy: u64, blocked: bool) {
 pub fn blocked(wiphy: u64) -> bool {
     PHYS.lock()
         .iter()
-        .any(|phy| phy.wiphy == wiphy && (phy.blocked || phy.hard))
+        .any(|phy| phy.wiphy == wiphy && (phy.blocked || phy.hard != 0))
 }
 
 /// Whether WoWLAN may arm on this wiphy: an rfkill-blocked radio (soft
@@ -188,7 +208,9 @@ pub fn wowlan_arm_allowed(wiphy: u64) -> bool {
 
 /// Whether the driver reports a hardware block for the wiphy.
 pub fn hw_blocked(wiphy: u64) -> bool {
-    PHYS.lock().iter().any(|phy| phy.wiphy == wiphy && phy.hard)
+    PHYS.lock()
+        .iter()
+        .any(|phy| phy.wiphy == wiphy && phy.hard != 0)
 }
 
 /// `cfg80211_shutdown_all_interfaces` for a station: disconnect each

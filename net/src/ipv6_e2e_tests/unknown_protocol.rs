@@ -24,6 +24,7 @@ fn smoke_v6_an_unknown_protocol_is_told_of() -> TestResult {
     slaac::link_local(IFACE, MAC, 0);
     slaac::dad_passed(IFACE, &own);
     seed_peer(IFACE, PEER, PEER_MAC);
+    crate::icmp_limit::__reset_for_test();
     let answers = |next_header: u8, body: &[u8]| {
         let ip = Ipv6Header {
             version: 6,
@@ -40,6 +41,8 @@ fn smoke_v6_an_unknown_protocol_is_told_of() -> TestResult {
         ipv6_stack::rx_frame(IFACE, &packet);
         let sent = drain_v6();
         let sent = sent.iter().filter_map(|frame| decode_v6_frame(frame));
+        // Reports about groups may leave meanwhile.
+        let sent = sent.filter(|(_, _, ip, _)| ip.dst_ip == PEER);
         // The type, the code and the place, and whether the rest is as it is to be.
         sent.map(|(to, _, ip, body)| {
             let sound = to == PEER_MAC

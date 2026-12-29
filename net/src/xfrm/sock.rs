@@ -469,6 +469,13 @@ pub fn sock_policy(net_ns_id: u64, dir: u8, fl: &Flow, if_id: u32) -> Option<Arc
     None
 }
 
+/// `sk->sk_policy[dir]` of `sock`.
+pub(super) fn policy_of(sock: &Weak<dyn XfrmSock>, dir: u8) -> Option<Arc<XfrmPolicy>> {
+    let socks = SOCKS.lock();
+    let policies = &socks.entries.get(&id(sock))?.pols;
+    policies.get(usize::from(dir))?.clone()
+}
+
 /// Whether a socket policy holds `index`.
 pub(crate) fn index_in_use(index: u32) -> bool {
     SOCKS.lock().indexes.contains_key(&index)

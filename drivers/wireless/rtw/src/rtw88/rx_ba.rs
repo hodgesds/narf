@@ -133,7 +133,7 @@ pub(super) fn later_fragment(b: &[u8], own: [u8; 6], ap: [u8; 6]) -> Option<u8> 
         && b[4..10] == own
         && b[10..16] == ap
         && b[22] & 15 != 0)
-        .then_some(b[24] & 15)
+        .then(|| b[24] & 15)
 }
 struct Session {
     request: Request,
