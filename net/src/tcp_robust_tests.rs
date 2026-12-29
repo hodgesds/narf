@@ -4431,7 +4431,6 @@ kernel_test_in!(
 /// per-connection limit holds for them: the connection stops at the limit
 /// with ring to spare, and its own completions resume it.
 fn smoke_tx_copied_frames_are_charged_and_throttled() -> TestResult {
-    use ::core::sync::atomic::Ordering;
     let (nic, id, _) = backpressure_conn("txbp11", [10, 105, 0, 1], 7_932);
     narf_lib::sysctl::tcp::INITIAL.limit_output_bytes.set(4000);
     let sent = send(id, &pattern(60_000));
