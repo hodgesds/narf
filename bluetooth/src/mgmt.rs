@@ -2111,13 +2111,16 @@ fn set_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if params.is_empty() {
         return cmd_status(index, OP_SET_ADVERTISING, STATUS_INVALID_PARAMS);
     }
+    let settings = current_settings(index);
+    if settings & SETTING_LE == 0 {
+        return cmd_status(index, OP_SET_ADVERTISING, STATUS_REJECTED);
+    }
     let val = params[0];
     if val > 2 {
         return cmd_status(index, OP_SET_ADVERTISING, STATUS_INVALID_PARAMS);
     }
-    let settings = current_settings(index);
-    if settings & SETTING_LE == 0 {
-        return cmd_status(index, OP_SET_ADVERTISING, STATUS_REJECTED);
+    if crate::pump::advertising_is_paused(index as usize) {
+        return cmd_status(index, OP_SET_ADVERTISING, STATUS_BUSY);
     }
     let mode = advertising_mode(index);
     if val == mode {

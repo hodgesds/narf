@@ -371,7 +371,7 @@ kernel_test_in!("bluetooth/pump", smoke_pump_call_pauses_the_advertisement);
 
 /// A call that takes the advertisement of SET_ADVERTISING off the air ends
 /// SET_DISCOVERABLE; one that takes an instance off does not (Linux
-/// `hci_pause_advertising_sync`).
+/// `hci_pause_advertising_sync`). Until it has ended both settings are BUSY.
 fn smoke_pump_call_ends_discoverable() -> TestResult {
     for global in [true, false] {
         let result = run_fixture(|| {
@@ -396,6 +396,11 @@ fn smoke_pump_call_ends_discoverable() -> TestResult {
             }
             if discoverable() == global {
                 return Err("the call did not leave SET_DISCOVERABLE as Linux does");
+            }
+            if radio.set(SET_ADVERTISING, &[2]).is_ok()
+                || radio.set(SET_DISCOVERABLE, &[1, 0, 0]).is_ok()
+            {
+                return Err("what makes way for a call was changed during it");
             }
             Ok(())
         });

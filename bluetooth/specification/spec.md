@@ -869,7 +869,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   step by step. A link ends the advertisement that the peer connected to, and
   it goes on when that link has ended; a call to a peer takes it off the air
   until the call has ended, which with SET_ADVERTISING on also switches
-  SET_DISCOVERABLE off, without an event. Next to a link it is on the air only where the
+  SET_DISCOVERABLE off, without an event. SET_ADVERTISING and SET_DISCOVERABLE
+  are BUSY until then. Next to a link it is on the air only where the
   controller's LE states combine the two, INVALID_PARAMS otherwise. With
   SET_ADVERTISING on, connect() on an LE socket has its peer connect to this
   side by a directed advertisement (`hci_le_directed_advertising_sync`), for
