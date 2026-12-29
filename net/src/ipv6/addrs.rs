@@ -1645,13 +1645,22 @@ pub(crate) fn holders_in(net_ns_id: u64, addr: &[u8; 16]) -> Vec<String> {
     holders_among(&table, addr).collect()
 }
 
+/// Whether an interface of namespace `net_ns_id` is one of [`holders_in`].
+pub(super) fn has_holder_in(net_ns_id: u64, addr: &[u8; 16]) -> bool {
+    let table = ADDRS.of(net_ns_id);
+    let table = table.lock();
+    table.iter().any(|e| holds(e, addr))
+}
+
+fn holds(e: &NamespacedAddr, addr: &[u8; 16]) -> bool {
+    e.addr.addr == *addr && !matches!(e.addr.state, AddrState::Duplicate | AddrState::Invalid)
+}
+
 fn holders_among<'a>(
     table: &'a [NamespacedAddr],
     addr: &'a [u8; 16],
 ) -> impl Iterator<Item = String> + 'a {
-    let on = table.iter().filter(move |e| {
-        &e.addr.addr == addr && !matches!(e.addr.state, AddrState::Duplicate | AddrState::Invalid)
-    });
+    let on = table.iter().filter(move |e| holds(e, addr));
     on.map(|e| e.addr.iface.clone())
 }
 

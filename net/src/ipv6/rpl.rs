@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The source routes of low-power networks (RFC 6554; `ipv6_rpl_srh_rcv`,
-//! net/ipv6/exthdrs.c, and net/ipv6/rpl.c of v6.17): a device where
+//! net/ipv6/exthdrs.c, and net/ipv6/rpl.c of v7.4): a device where
 //! `net.ipv6.conf.{all,<dev>}.rpl_seg_enabled` are both on takes packets that this host is
 //! on the way of, and sends them on to the next one. The addresses in the header leave out
 //! what they have in common with the destination, so that it is made anew at each.
@@ -31,6 +31,8 @@ const SEGMENTS: usize = 8;
 
 /// `IPV6_RPL_BEST_ADDR_COMPRESSION`.
 const MOST_LEFT_OUT: usize = 15;
+/// How many addresses a route has at most.
+const MOST: usize = 127;
 
 /// `ipv6_rpl_srh_rcv`: the source routing header of `len` bytes is next in `chain`.
 pub(super) fn receive(chain: &mut Chain<'_>, mut len: usize) -> Step {
@@ -97,7 +99,7 @@ fn addresses(header: &[u8], dst: &[u8; 16]) -> Option<Vec<[u8; 16]>> {
     let behind = usize::from(header[PAD] >> 4) + 16 - shared_by_last;
     let others = header.get(SEGMENTS..header.len().checked_sub(behind)?)?;
     let size = 16 - shared;
-    if others.len() % size != 0 || others.len() / size + 1 > usize::from(u8::MAX) {
+    if others.len() % size != 0 || others.len() / size + 1 > MOST {
         return None;
     }
     let whole = |rest: &[u8]| {
@@ -142,7 +144,7 @@ fn build(next: u8, left: u8, dst: &[u8; 16], segments: &[[u8; 16]]) -> Option<Ve
 fn comes_back(net_ns_id: u64, segments: &[[u8; 16]]) -> bool {
     let (mut ours, mut left) = (0, false);
     for segment in segments {
-        if addrs::holders_in(net_ns_id, segment).is_empty() {
+        if !addrs::has_holder_in(net_ns_id, segment) {
             left = true;
         } else if ours > 1 && left {
             return true;
