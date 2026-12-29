@@ -544,7 +544,7 @@ fn smoke_userspace_dup_clones_fd() -> TestResult {
     let original = fd::install(
         task,
         FdEntry {
-            ops: Arc::new(StubFile),
+            ops: narf_lib::tcb_arena::TcbArc::new(StubFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -697,7 +697,7 @@ fn smoke_userspace_fcntl_dupfd_cloexec() -> TestResult {
     let src = fd::install(
         task,
         FdEntry {
-            ops: Arc::new(S),
+            ops: narf_lib::tcb_arena::TcbArc::new(S),
             offset: 0,
             flags: 0,
             status_flags: 0,

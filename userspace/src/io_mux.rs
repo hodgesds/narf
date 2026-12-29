@@ -13,6 +13,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -47,8 +48,8 @@ pub struct EventFd {
 pub const EFD_SEMAPHORE: u32 = 1;
 
 impl EventFd {
-    pub fn new(initval: u64, flags: u32) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(initval: u64, flags: u32) -> TcbArc<Self> {
+        TcbArc::new(Self {
             counter: AtomicU64::new(initval),
             semaphore: (flags & EFD_SEMAPHORE) != 0,
             id: NEXT_EVENTFD_ID.fetch_add(1, Ordering::Relaxed),
@@ -508,7 +509,7 @@ pub(crate) const TFD_SETTIME_FLAGS: u32 = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_O
 
 impl TimerFd {
     /// A timerfd on CLOCK_REALTIME, CLOCK_MONOTONIC or CLOCK_BOOTTIME.
-    pub fn new(clock: narf_scheduler::narf_time::hrtimer::ClockId) -> Arc<Self> {
+    pub fn new(clock: narf_scheduler::narf_time::hrtimer::ClockId) -> TcbArc<Self> {
         use crate::posix_timer::{CLOCKID_BOOTTIME, CLOCKID_MONOTONIC, CLOCKID_REALTIME};
         use narf_scheduler::narf_time::hrtimer::ClockId;
         Self::with_clockid(match clock {
@@ -519,14 +520,14 @@ impl TimerFd {
     }
 
     /// `timerfd_create`, for a clock that it has checked.
-    pub(crate) fn with_clockid(clockid: i32) -> Arc<Self> {
+    pub(crate) fn with_clockid(clockid: i32) -> TcbArc<Self> {
         use crate::posix_timer::{clock_base_of, is_alarm_clock};
         use narf_scheduler::narf_time::hrtimer::{HrTimer, HrtimerMode};
         let mode = match is_alarm_clock(clockid) {
             true => HrtimerMode::ABS_HARD.union(HrtimerMode::ALARM),
             false => HrtimerMode::ABS_HARD,
         };
-        Arc::new(Self {
+        TcbArc::new(Self {
             timer: HrTimer::new(timerfd_tmrproc, clock_base_of(clockid), mode),
             clockid,
             state: IrqSafeSpinLock::new(TimerState {
@@ -981,10 +982,10 @@ pub struct SignalFd {
 }
 
 impl SignalFd {
-    pub fn new(mask: u64, owner: u64) -> Arc<Self> {
+    pub fn new(mask: u64, owner: u64) -> TcbArc<Self> {
         let readiness = Arc::new(narf_lib::readiness::Readiness::new(0));
         register_signalfd_cell(owner, &readiness);
-        Arc::new(Self {
+        TcbArc::new(Self {
             mask: AtomicU64::new(mask),
             owner_task: owner,
             readiness,

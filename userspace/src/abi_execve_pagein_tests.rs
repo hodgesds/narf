@@ -29,7 +29,6 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
-#[cfg(feature = "container")]
 use narf_lib::tcb_arena::TcbArc;
 
 const PAGE: u64 = 4096;
@@ -136,10 +135,10 @@ pub(crate) fn build_exec_elf(
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn try_load(image: alloc::vec::Vec<u8>) -> Result<crate::UserProcess, crate::ProcessLoadError> {
     let file_size = image.len() as u64;
-    let ops: TcbArc<dyn FileOps> = Arc::new(CountingFile(image));
+    let ops: TcbArc<dyn FileOps> = TcbArc::new(CountingFile(image));
     // The real type `execve` hands the loader, not a test stand-in.
     let source = crate::handlers::ExecSource::File {
-        ops: Arc::clone(&ops),
+        ops: TcbArc::clone(&ops),
         size: file_size,
     };
     READ_BYTES.store(0, Ordering::Relaxed);

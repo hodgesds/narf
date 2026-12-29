@@ -459,7 +459,7 @@ fn init(ctx: &mut dyn TrapContext, flags: u32) {
         queue: Queue::new(narf_filesystem::procfs::sys_fs::inotify_max_queued_events()),
     };
     let group = Group::new(Priority::Normal, Kind::Inotify(instance));
-    let file: TcbArc<dyn FileOps> = Arc::new(InotifyFile { group });
+    let file: TcbArc<dyn FileOps> = TcbArc::new(InotifyFile { group });
     ctx.set_return(install(file, fd::O_RDONLY, flags));
 }
 

@@ -769,7 +769,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     crate::perf_event::on_bpf_load(&prog);
 
     let ops: TcbArc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(ProgFile::new(prog));
+        narf_lib::tcb_arena::TcbArc::new(ProgFile::new(prog));
     let task = current_task_id();
     match fd::install(
         task,
@@ -1173,7 +1173,7 @@ pub(crate) fn install_map_fd(map: alloc::sync::Arc<BpfMap>, access: MapAccess) -
         MapAccess::WriteOnly => crate::fd::O_WRONLY,
     };
     let ops: TcbArc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(MapFile::with_access(map, access));
+        narf_lib::tcb_arena::TcbArc::new(MapFile::with_access(map, access));
     match fd::install(
         current_task_id(),
         crate::fd::FdEntry {
@@ -1294,7 +1294,7 @@ fn open_map_from_fd(fd: u32) -> Result<OpenMap, i64> {
         map: file.map(),
         access: file.access(),
         token: file.token(),
-        _file: alloc::sync::Arc::clone(&ops),
+        _file: narf_lib::tcb_arena::TcbArc::clone(&ops),
     })
 }
 
@@ -1389,7 +1389,7 @@ fn enable_stats(attr_uptr: u64, size: usize) -> i64 {
         Ok(f) => f,
         Err(narf_bpf::stats::StatsError::Busy) => return -EBUSY,
     };
-    let ops: TcbArc<dyn narf_filesystem::FileOps> = alloc::sync::Arc::new(file);
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = narf_lib::tcb_arena::TcbArc::new(file);
     match fd::install(
         current_task_id(),
         crate::fd::FdEntry {

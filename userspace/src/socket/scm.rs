@@ -23,12 +23,11 @@
 use super::{RingInner, SockError, SocketFile, SocketState, AF_UNIX};
 use crate::ucounts::{Counted, Ucounts};
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_filesystem::FileOps;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Open-file state transported by `SCM_RIGHTS`.
 ///
@@ -59,7 +58,7 @@ fn key(socket: &SocketFile) -> usize {
 
 /// An AF_UNIX socket that is in flight.
 struct InFlight {
-    socket: Weak<SocketFile>,
+    socket: TcbWeak<SocketFile>,
     /// How many queued messages it is in (`unix_sock::inflight`). Each holds
     /// one reference to it.
     count: usize,
@@ -248,7 +247,7 @@ pub(crate) fn note_close(ops: &TcbArc<dyn FileOps>) {
         return;
     };
     let last = (IN_FLIGHT.lock().get(&key(socket)))
-        .is_some_and(|entry| Arc::strong_count(ops) <= entry.count + 1);
+        .is_some_and(|entry| TcbArc::strong_count(ops) <= entry.count + 1);
     if last {
         COLLECT.store(true, Ordering::Release);
     }
@@ -283,7 +282,7 @@ pub(super) fn collect() {
 
 /// A socket all of whose references are from queues.
 struct Candidate {
-    socket: Arc<SocketFile>,
+    socket: TcbArc<SocketFile>,
     /// How many of those are not in the queue of another candidate.
     outside: usize,
     /// Something that has a reference from elsewhere leads to it.

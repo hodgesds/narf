@@ -598,7 +598,7 @@ pub struct Psock {
     id: u32,
     cookie: u64,
     listener: bool,
-    sock: Weak<dyn PsockSocket>,
+    sock: narf_lib::tcb_arena::TcbWeak<dyn PsockSocket>,
     inner: IrqSafeSpinLock<PsockInner>,
     tx: IrqSafeSpinLock<TxState>,
     /// One sender at a time runs the send verdict (`lock_sock`).
@@ -611,7 +611,7 @@ pub struct Psock {
     work: DelayedWork,
     /// The last reference to the socket, left to the work item by
     /// [`put_socket`].
-    last_ref: IrqSafeSpinLock<Option<Arc<dyn PsockSocket>>>,
+    last_ref: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<dyn PsockSocket>>>,
     /// Id of the psock whose `waiters` hold this one, or 0.
     parked_on: AtomicU32,
     /// Released: the socket closed or left every map.
@@ -637,7 +637,11 @@ impl Psock {
     /// `SO_COOKIE`, which a syscall lookup returns; `listener` marks a TCP
     /// listener, which a redirect may not target.
     #[must_use]
-    pub fn new(sock: Weak<dyn PsockSocket>, cookie: u64, listener: bool) -> Arc<Self> {
+    pub fn new(
+        sock: narf_lib::tcb_arena::TcbWeak<dyn PsockSocket>,
+        cookie: u64,
+        listener: bool,
+    ) -> Arc<Self> {
         let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if id == 0 {
             id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -694,7 +698,7 @@ impl Psock {
 
     /// The socket, while it is open.
     #[must_use]
-    pub fn socket(&self) -> Option<Arc<dyn PsockSocket>> {
+    pub fn socket(&self) -> Option<narf_lib::tcb_arena::TcbArc<dyn PsockSocket>> {
         self.sock.upgrade()
     }
 
@@ -1076,8 +1080,8 @@ fn finish(psock: &Arc<Psock>, depth: u32, budget: &mut usize) {
 /// takes this path longer but is no more than that: nobody who drains a psock
 /// holds a lock, and the close leaves the backlog and the connection to the
 /// drainer it runs in.
-fn put_socket(psock: &Arc<Psock>, sock: Arc<dyn PsockSocket>) {
-    if Arc::strong_count(&sock) == 1 {
+fn put_socket(psock: &Arc<Psock>, sock: narf_lib::tcb_arena::TcbArc<dyn PsockSocket>) {
+    if narf_lib::tcb_arena::TcbArc::strong_count(&sock) == 1 {
         *psock.last_ref.lock() = Some(sock);
         schedule(psock, 0);
     }

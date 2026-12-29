@@ -14,7 +14,7 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
@@ -241,7 +241,7 @@ static SEEN_MEMFDS: IrqSafeSpinLock<VecDeque<(u64, TcbWeak<dyn FileOps>)>> =
 /// A program gets the handle of `file`, which is on `shm_mnt`.
 pub(crate) fn note_memfd(file: &TcbArc<dyn FileOps>) {
     let ino = file.ino();
-    let new = (ino, Arc::downgrade(file));
+    let new = (ino, TcbArc::downgrade(file));
     let mut seen = SEEN_MEMFDS.lock();
     let mut old = core::mem::take(&mut *seen);
     // What is dropped here is a weak reference, so no file goes with it.

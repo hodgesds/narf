@@ -347,7 +347,7 @@ pub(super) fn place_of(path: &str) -> Option<Arc<Place>> {
 pub(crate) fn open_file_at(path: &str) -> Option<(TcbArc<dyn FileOps>, Description)> {
     let place = place_of(path)?;
     let (file, opened) = place.open_file()?;
-    Some((Arc::clone(file), Arc::clone(opened)))
+    Some((TcbArc::clone(file), Arc::clone(opened)))
 }
 
 /// The place of `path`, for a lookup of the directory that its last component

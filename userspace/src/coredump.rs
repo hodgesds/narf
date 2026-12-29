@@ -301,7 +301,7 @@ fn write_metadata(
 /// way; the pipe write end is just a file that ignores the offset.
 pub(crate) enum DumpSink {
     File(TcbArc<dyn FileOps>),
-    Pipe(Arc<crate::pipe::PipeWrite>),
+    Pipe(TcbArc<crate::pipe::PipeWrite>),
 }
 
 /// What `emit_dump` reports: the write error, and whether it happened while
@@ -449,7 +449,7 @@ impl Drop for PipeDumpWrite<'_> {
 /// with the pipe's 0-means-full answered by parking instead of erroring.
 fn write_pipe(
     task: u64,
-    pipe: &Arc<crate::pipe::PipeWrite>,
+    pipe: &TcbArc<crate::pipe::PipeWrite>,
     buf: &[u8],
 ) -> Result<(), DumpWriteError> {
     let mut written = 0;
@@ -1504,7 +1504,7 @@ fn dump_to_pipe(
     let pidfd = needs_pidfd.then(|| {
         let leader = crate::handlers::pid_to_task_raw(pid).unwrap_or(0);
         let state = crate::pidfd::mint_for(pid, leader, true);
-        Arc::new(crate::pidfd::PidFdFile::new(state)) as TcbArc<dyn FileOps>
+        TcbArc::new(crate::pidfd::PidFdFile::new(state)) as TcbArc<dyn FileOps>
     });
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     match crate::umh::spawn_helper_with_stdio(

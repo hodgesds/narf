@@ -229,7 +229,7 @@ fn ioctl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
 
 /// Mint a real sync_file through EXECBUFFER(FENCE_FD_OUT).
 fn sync_file_for(fence: Option<TcbArc<TestFence>>) -> Result<i32, &'static str> {
-    let render = install_ops(Arc::new(FenceSource { fence }))?;
+    let render = install_ops(TcbArc::new(FenceSource { fence }))?;
     let mut execbuf = [0u8; 64];
     execbuf[0..4].copy_from_slice(&VIRTGPU_EXECBUF_FENCE_FD_OUT.to_ne_bytes());
     execbuf[28..32].copy_from_slice(&(-1i32).to_ne_bytes());
@@ -520,9 +520,9 @@ fn smoke_abi_sync_file_merge_errors() -> TestResult {
     with_setup(|| {
         let a = sync_file_for(Some(TestFence::new(0x600, 1)))?;
         let b = sync_file_for(Some(TestFence::new(0x700, 1)))?;
-        let plain = install_ops(Arc::new(Plain))? as i32;
+        let plain = install_ops(TcbArc::new(Plain))? as i32;
         let probe_next = || {
-            install_ops(Arc::new(Plain)).inspect(|&fd| {
+            install_ops(TcbArc::new(Plain)).inspect(|&fd| {
                 let _ = fd::with_table(FAKE_TASK, |table| table.close(fd));
             })
         };
@@ -589,7 +589,7 @@ kernel_test_in!("syscall_abi", smoke_abi_sync_file_set_deadline_and_unknown);
 
 fn new_dma_buf() -> Result<(i32, Arc<DmaBufObject>), &'static str> {
     let object = Arc::new(DmaBufObject::new());
-    let fd = install_ops(Arc::new(TestDmaBuf {
+    let fd = install_ops(TcbArc::new(TestDmaBuf {
         object: object.clone(),
     }))?;
     Ok((fd as i32, object))
@@ -807,7 +807,7 @@ fn smoke_abi_dma_buf_sync_file_ioctl_errors() -> TestResult {
     with_setup(|| {
         let (buf, _) = new_dma_buf()?;
         let sync = sync_file_for(Some(TestFence::new(0xF00, 1)))?;
-        let plain = install_ops(Arc::new(Plain))? as i32;
+        let plain = install_ops(TcbArc::new(Plain))? as i32;
         for flags in [0u32, 4, 8, 3 | 4] {
             if export_sync_file(buf, flags) != Err(Some(EINVAL)) {
                 return Err("EXPORT_SYNC_FILE with bad flags must be -EINVAL");
@@ -827,7 +827,7 @@ fn smoke_abi_dma_buf_sync_file_ioctl_errors() -> TestResult {
         if ioctl(buf, DMA_BUF_IOCTL_UNKNOWN, 1 << 47) != Some(ENOTTY) {
             return Err("an unknown dma-buf ioctl must be -ENOTTY");
         }
-        let next = install_ops(Arc::new(Plain))?;
+        let next = install_ops(TcbArc::new(Plain))?;
         let _ = fd::with_table(FAKE_TASK, |table| table.close(next));
         if !crate::handlers::__test_set_rlimit(FAKE_TASK, 7, next as u64, 4096) {
             return Err("lower RLIMIT_NOFILE");

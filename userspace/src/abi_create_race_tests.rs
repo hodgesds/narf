@@ -19,7 +19,6 @@
 //! (`core.inc.rs` `open_impl_reserved`, `sys_rename.rs` `rename_impl`).
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use narf_filesystem::{
@@ -75,8 +74,8 @@ const SOURCE_INO: u64 = 0x7261_6365_0002;
 /// them taken.
 struct RaceDir {
     /// `f`, once the racing create has made it.
-    winner: IrqSafeSpinLock<Option<Arc<RaceFile>>>,
-    source: Arc<RaceFile>,
+    winner: IrqSafeSpinLock<Option<TcbArc<RaceFile>>>,
+    source: TcbArc<RaceFile>,
     creates: AtomicUsize,
     plain_renames: AtomicUsize,
     rename_to_calls: AtomicUsize,
@@ -90,7 +89,7 @@ impl RaceDir {
     fn new(rename_to_answer: FsError) -> Self {
         Self {
             winner: IrqSafeSpinLock::new(None),
-            source: Arc::new(RaceFile { ino: SOURCE_INO }),
+            source: TcbArc::new(RaceFile { ino: SOURCE_INO }),
             creates: AtomicUsize::new(0),
             plain_renames: AtomicUsize::new(0),
             rename_to_calls: AtomicUsize::new(0),
@@ -133,7 +132,7 @@ impl DirOps for RaceDir {
         self.creates.fetch_add(1, Ordering::AcqRel);
         {
             let _mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            *self.winner.lock() = Some(Arc::new(RaceFile { ino: WINNER_INO }));
+            *self.winner.lock() = Some(TcbArc::new(RaceFile { ino: WINNER_INO }));
         }
         Box::pin(async { Err(FsError::Busy) })
     }
@@ -156,7 +155,7 @@ impl DirOps for RaceDir {
 }
 
 struct RaceFs {
-    root: Arc<RaceDir>,
+    root: TcbArc<RaceDir>,
 }
 
 impl FsInstance for RaceFs {
@@ -174,7 +173,7 @@ fn with_race_dir(
     rename_to_answer: FsError,
     body: impl FnOnce(&RaceDir) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    let root = Arc::new(RaceDir::new(rename_to_answer));
+    let root = TcbArc::new(RaceDir::new(rename_to_answer));
     let handle = registry()
         .mount_arc(
             &bootstrap_mount_authority(),

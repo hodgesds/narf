@@ -60,7 +60,7 @@ impl XfrmSock for SocketFile {
 
 impl SocketFile {
     /// This socket as the xfrm layer holds it.
-    pub(super) fn xfrm_weak(&self) -> Weak<dyn XfrmSock> {
+    pub(super) fn xfrm_weak(&self) -> narf_lib::tcb_arena::TcbWeak<dyn XfrmSock> {
         self.self_weak.clone()
     }
 
@@ -101,10 +101,10 @@ impl SocketFile {
     /// `xfrm_nlmsg_multicast`: queue a kernel event on every
     /// `NETLINK_XFRM` socket in `group` that hears `net_ns_id`. Whether any took it.
     pub(super) fn broadcast_netlink_xfrm(net_ns_id: u64, group: u32, message: &[u8]) -> bool {
-        let targets: Vec<Arc<Self>> = {
+        let targets: Vec<TcbArc<Self>> = {
             let mut sockets = NETLINK_SOCKETS.lock();
             sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
+            sockets.iter().filter_map(TcbWeak::upgrade).collect()
         };
         let mut delivered = false;
         for socket in targets {
@@ -121,7 +121,7 @@ impl SocketFile {
         delivered
     }
 
-    pub(super) fn dispatch_netlink_xfrm(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_netlink_xfrm(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),

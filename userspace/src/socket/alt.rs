@@ -64,14 +64,14 @@ pub(super) const LEVELS: u32 = narf_filesystem::POLL_IN
 /// Live `SocketFile`s by alt-protocol endpoint id, so a send /
 /// connect / shutdown / close can wake the peer socket's readiness
 /// cell (the registry itself knows endpoints, not files).
-static ALT_SOCKETS: IrqSafeSpinLock<Vec<(u32, Weak<SocketFile>)>> =
+static ALT_SOCKETS: IrqSafeSpinLock<Vec<(u32, TcbWeak<SocketFile>)>> =
     IrqSafeSpinLock::new(Vec::new());
 
 /// Register a freshly created (or accepted) alt-protocol socket.
-pub(super) fn register_alt_socket(id: u32, sock: &Arc<SocketFile>) {
+pub(super) fn register_alt_socket(id: u32, sock: &TcbArc<SocketFile>) {
     let mut g = ALT_SOCKETS.lock();
     g.retain(|(_, w)| w.strong_count() > 0);
-    g.push((id, Arc::downgrade(sock)));
+    g.push((id, TcbArc::downgrade(sock)));
 }
 
 /// Publish endpoint `id`'s current poll level on its socket's
@@ -467,7 +467,7 @@ impl SocketFile {
     }
 
     /// Dispatch one operation on an alt-protocol socket.
-    pub(super) fn dispatch_alt(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_alt(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         let Some(id) = self.alt_id() else {
             return SocketOpResult::Err(SockError::NotSupported);
         };

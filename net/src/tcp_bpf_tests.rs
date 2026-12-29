@@ -93,9 +93,10 @@ impl PsockProg for Verdict {
     }
 }
 
-fn psock_on(sock: &Arc<BpfSock>) -> Arc<Psock> {
-    let me: Weak<BpfSock> = Arc::downgrade(sock);
-    let me: Weak<dyn PsockSocket> = me;
+fn psock_on(sock: &narf_lib::tcb_arena::TcbArc<BpfSock>) -> Arc<Psock> {
+    let me: narf_lib::tcb_arena::TcbWeak<BpfSock> =
+        narf_lib::tcb_arena::Tcbnarf_lib::tcb_arena::TcbArc::downgrade(sock);
+    let me: narf_lib::tcb_arena::TcbWeak<dyn PsockSocket> = me;
     let p = Psock::new(me, u64::from(sock.tcb), false);
     let _ = tcp_bpf::attach(sock.tcb, &p);
     p
@@ -148,8 +149,8 @@ fn verdict_over_tcp() -> Result<(), &'static str> {
     reset();
     let c = open()?;
     settle();
-    let server = Arc::new(BpfSock { tcb: c.server });
-    let client = Arc::new(BpfSock { tcb: c.client });
+    let server = narf_lib::tcb_arena::TcbArc::new(BpfSock { tcb: c.server });
+    let client = narf_lib::tcb_arena::TcbArc::new(BpfSock { tcb: c.client });
     let (sp, cp) = (psock_on(&server), psock_on(&client));
     let map = Arc::new(CountMap {
         unlinked: AtomicU32::new(0),
@@ -299,7 +300,7 @@ fn reset_leaves_map() -> Result<(), &'static str> {
     reset();
     let c = open()?;
     settle();
-    let sock = Arc::new(BpfSock { tcb: c.server });
+    let sock = narf_lib::tcb_arena::TcbArc::new(BpfSock { tcb: c.server });
     let p = psock_on(&sock);
     let map = Arc::new(CountMap {
         unlinked: AtomicU32::new(0),
@@ -324,8 +325,9 @@ fn reset_leaves_map() -> Result<(), &'static str> {
             read_all(c.server) == Err(ECONNRESET),
             "the reset was not reported",
         )?;
-        let me: Weak<BpfSock> = Arc::downgrade(&sock);
-        let me: Weak<dyn PsockSocket> = me;
+        let me: narf_lib::tcb_arena::TcbWeak<BpfSock> =
+            narf_lib::tcb_arena::Tcbnarf_lib::tcb_arena::TcbArc::downgrade(&sock);
+        let me: narf_lib::tcb_arena::TcbWeak<dyn PsockSocket> = me;
         let listener = Psock::new(me, 1, true);
         link(&listener, &map, &progs)?;
         link(&listener, &map, &progs)?;
@@ -361,8 +363,8 @@ fn slow_redirect() -> Result<(), &'static str> {
     settle();
     small_buffers(&from)?;
     small_buffers(&to)?;
-    let from_sock = Arc::new(BpfSock { tcb: from.server });
-    let to_sock = Arc::new(BpfSock { tcb: to.server });
+    let from_sock = narf_lib::tcb_arena::TcbArc::new(BpfSock { tcb: from.server });
+    let to_sock = narf_lib::tcb_arena::TcbArc::new(BpfSock { tcb: to.server });
     let (fp, tp) = (psock_on(&from_sock), psock_on(&to_sock));
     let map = Arc::new(CountMap {
         unlinked: AtomicU32::new(0),
@@ -452,8 +454,8 @@ struct Gate {
 }
 
 impl Gate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             open: AtomicBool::new(false),
             sent: AtomicUsize::new(0),
         })
@@ -487,10 +489,11 @@ fn eof_after_backlog() -> Result<(), &'static str> {
     reset();
     let c = open()?;
     settle();
-    let sock = Arc::new(BpfSock { tcb: c.server });
+    let sock = narf_lib::tcb_arena::TcbArc::new(BpfSock { tcb: c.server });
     let p = psock_on(&sock);
     let gate = Gate::new();
-    let weak: Weak<Gate> = Arc::downgrade(&gate);
+    let weak: narf_lib::tcb_arena::TcbWeak<Gate> =
+        narf_lib::tcb_arena::Tcbnarf_lib::tcb_arena::TcbArc::downgrade(&gate);
     let (full, filler) = (
         Psock::new(weak.clone(), 1, false),
         Psock::new(weak, 2, false),
@@ -573,10 +576,11 @@ fn stream_judged_at_unhash() -> Result<(), &'static str> {
     reset();
     let c = open()?;
     settle();
-    let sock = Arc::new(BpfSock { tcb: c.server });
+    let sock = narf_lib::tcb_arena::TcbArc::new(BpfSock { tcb: c.server });
     let p = psock_on(&sock);
     let gate = Gate::new();
-    let weak: Weak<Gate> = Arc::downgrade(&gate);
+    let weak: narf_lib::tcb_arena::TcbWeak<Gate> =
+        narf_lib::tcb_arena::Tcbnarf_lib::tcb_arena::TcbArc::downgrade(&gate);
     let (full, filler) = (
         Psock::new(weak.clone(), 1, false),
         Psock::new(weak, 2, false),

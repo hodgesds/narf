@@ -7,10 +7,9 @@
 //! Files in flight: who they are counted for and up to where, and that
 //! sockets which are queued in each other all go when nobody has them.
 
-use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use core::sync::atomic::Ordering;
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use super::{collect, ScmRightsFile, SOCKETS_IN_FLIGHT};
 use crate::abi_test_support::*;
@@ -23,7 +22,7 @@ use crate::ucounts::{Counted, Ucounts};
 
 const RLIMIT_NOFILE: usize = 7;
 
-fn right(socket: &Arc<SocketFile>) -> ScmRightsFile {
+fn right(socket: &TcbArc<SocketFile>) -> ScmRightsFile {
     ScmRightsFile {
         ops: socket.clone(),
         status_flags: 0,
@@ -32,13 +31,16 @@ fn right(socket: &Arc<SocketFile>) -> ScmRightsFile {
 }
 
 /// Queue `passed` for the peer of `from`, with one byte.
-fn pass(from: &SocketFile, passed: &Arc<SocketFile>) -> Result<(), SockError> {
+fn pass(from: &SocketFile, passed: &TcbArc<SocketFile>) -> Result<(), SockError> {
     from.unix_sendmsg(b"x", vec![right(passed)], None)
         .map(|_| ())
 }
 
 /// Receive one message of `socket` and the files in it.
-fn receive(socket: &Arc<SocketFile>, flags: u32) -> Result<vec::Vec<ScmRightsFile>, &'static str> {
+fn receive(
+    socket: &TcbArc<SocketFile>,
+    flags: u32,
+) -> Result<vec::Vec<ScmRightsFile>, &'static str> {
     let mut byte = [0u8; 1];
     match socket.dispatch_op(SocketOp::Recv {
         buf: &mut byte,
@@ -119,7 +121,7 @@ fn smoke_unix_rights_in_flight_are_limited_for_each_user() -> TestResult {
             drop(to);
             check(
                 (in_flight_of(USER), in_flight_of(OTHER)) == (0, 0)
-                    && Arc::strong_count(&passed) == 1,
+                    && TcbArc::strong_count(&passed) == 1,
                 "closing the receiver left files in flight",
             )?;
         }
@@ -138,7 +140,7 @@ fn smoke_unix_nested_sockets_close_one_after_the_other() -> TestResult {
         let before = SOCKETS_IN_FLIGHT.load(Ordering::Acquire);
         for kind in [SOCK_STREAM, SOCK_SEQPACKET] {
             let mut outer = SocketFile::new(AF_UNIX, SOCK_STREAM);
-            let innermost = Arc::downgrade(&outer);
+            let innermost = TcbArc::downgrade(&outer);
             for _ in 0..DEPTH {
                 let (from, to) = SocketFile::unix_pair(kind);
                 pass(&from, &outer).map_err(|_| "could not queue a socket")?;
@@ -172,7 +174,7 @@ kernel_test_in!(
 );
 
 /// A descriptor for `socket`.
-fn install(socket: Arc<SocketFile>) -> Result<u64, &'static str> {
+fn install(socket: TcbArc<SocketFile>) -> Result<u64, &'static str> {
     let entry = FdEntry {
         ops: socket,
         offset: 0,
@@ -191,7 +193,7 @@ fn close(fd: u64) -> Result<(), &'static str> {
     )
 }
 
-fn gone(sockets: &[Weak<SocketFile>]) -> bool {
+fn gone(sockets: &[TcbWeak<SocketFile>]) -> bool {
     sockets.iter().all(|socket| socket.strong_count() == 0)
 }
 
@@ -203,7 +205,7 @@ fn smoke_unix_sockets_queued_in_each_other_are_collected() -> TestResult {
         for kind in [SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM] {
             let (a, b) = SocketFile::unix_pair(kind);
             let bystander = SocketFile::new(AF_UNIX, SOCK_STREAM);
-            let sockets = [Arc::downgrade(&a), Arc::downgrade(&b)];
+            let sockets = [TcbArc::downgrade(&a), TcbArc::downgrade(&b)];
             // Each end is in the queue of the other, one of them twice.
             let queued = pass(&a, &a).and(pass(&b, &b)).and(pass(&a, &a));
             check(
@@ -219,7 +221,7 @@ fn smoke_unix_sockets_queued_in_each_other_are_collected() -> TestResult {
             close(b)?;
             check(
                 gone(&sockets)
-                    && Arc::strong_count(&bystander) == 1
+                    && TcbArc::strong_count(&bystander) == 1
                     && SOCKETS_IN_FLIGHT.load(Ordering::Acquire) == before,
                 "sockets that only hold each other were left",
             )?;
@@ -240,7 +242,7 @@ fn smoke_unix_sockets_queued_in_each_other_are_collected() -> TestResult {
                 .is_ok(),
             "could not queue a datagram socket in itself",
         )?;
-        let socket = [Arc::downgrade(&own)];
+        let socket = [TcbArc::downgrade(&own)];
         close(install(own)?)?;
         check(
             gone(&socket) && SOCKETS_IN_FLIGHT.load(Ordering::Acquire) == before,
@@ -259,7 +261,7 @@ fn smoke_unix_collection_keeps_what_can_be_received() -> TestResult {
     with_setup(|| {
         let (open, peer) = SocketFile::unix_stream_pair();
         let (inner, inner_peer) = SocketFile::unix_stream_pair();
-        let socket = Arc::downgrade(&inner);
+        let socket = TcbArc::downgrade(&inner);
         check(
             pass(&peer, &inner).and(pass(&inner_peer, &open)).is_ok(),
             "could not queue the sockets",
@@ -275,7 +277,7 @@ fn smoke_unix_collection_keeps_what_can_be_received() -> TestResult {
         let back = receive(&inner, 0)?;
         let same: TcbArc<dyn narf_filesystem::FileOps> = open.clone();
         check(
-            matches!(&back[..], [file] if Arc::ptr_eq(&file.ops, &same)),
+            matches!(&back[..], [file] if TcbArc::ptr_eq(&file.ops, &same)),
             "the inner socket lost what was queued in it",
         )
     })

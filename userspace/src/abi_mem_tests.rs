@@ -1967,7 +1967,7 @@ kernel_test_in!(
 fn install_pidfd(pid: u64, alive: bool) -> Result<u32, &'static str> {
     let st = crate::pidfd::mint_for(pid, pid, alive);
     let ops: TcbArc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(st));
+        narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(st));
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -2001,9 +2001,9 @@ fn smoke_abi_mem_process_mrelease_validation() -> TestResult {
         let not_a_pidfd = match crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(
-                    4242, 4242, true,
-                ))) as TcbArc<dyn narf_filesystem::FileOps>,
+                ops: narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(
+                    crate::pidfd::mint_for(4242, 4242, true),
+                )) as TcbArc<dyn narf_filesystem::FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: 0,

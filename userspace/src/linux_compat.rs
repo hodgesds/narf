@@ -57,10 +57,10 @@ pub struct SignalFdFile {
 }
 
 impl SignalFdFile {
-    pub fn new(mask: u64, owner: u64) -> Arc<Self> {
+    pub fn new(mask: u64, owner: u64) -> TcbArc<Self> {
         let readiness = Arc::new(narf_lib::readiness::Readiness::new(0));
         crate::io_mux::register_signalfd_cell(owner, &readiness);
-        Arc::new(Self {
+        TcbArc::new(Self {
             mask: AtomicU64::new(mask),
             owner_task: owner,
             readiness,
@@ -360,7 +360,7 @@ impl MemFdFile {
     ///
     /// `shmem_file_setup` gives it S_IRWXUGO, and MFD_NOEXEC_SEAL takes the
     /// execute bits away.
-    pub fn new(flags: u32, name: &str) -> Arc<Self> {
+    pub fn new(flags: u32, name: &str) -> TcbArc<Self> {
         let noexec = flags & MFD_NOEXEC_SEAL != 0;
         Self::with_inode(
             flags,
@@ -373,7 +373,7 @@ impl MemFdFile {
 
     /// `memfd_secret(2)`: an inode on the `secretmem` kern_mount
     /// (`mm/secretmem.c::secretmem_file_create`).
-    pub fn new_secret() -> Arc<Self> {
+    pub fn new_secret() -> TcbArc<Self> {
         Self::with_inode(
             0,
             Mode::FILE_RW.perms,
@@ -389,7 +389,7 @@ impl MemFdFile {
         inode: narf_filesystem::inode_id::InodeId,
         name: alloc::string::String,
         xattrs: Option<MemFdXattrs>,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         // `memfd_alloc_file`: MFD_NOEXEC_SEAL allows sealing too, and its first
         // seal keeps the execute bits away.
         let noexec = flags & MFD_NOEXEC_SEAL != 0;
@@ -403,7 +403,7 @@ impl MemFdFile {
         } else {
             F_SEAL_SEAL
         };
-        Arc::new(Self {
+        TcbArc::new(Self {
             file: narf_filesystem::memfs::new_shmem_file(),
             change: Mutex::new(()),
             seals: AtomicU32::new(initial_seals),

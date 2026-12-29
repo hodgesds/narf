@@ -118,7 +118,7 @@ impl SocketFile {
     /// flag says a port was claimed here, for the caller to give back if the
     /// connect then fails.
     fn tcp_loopback_source(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         to: SocketAddr,
     ) -> Result<(SocketAddr, bool), SockError> {
         let bound = self.tcp_bound_name();
@@ -143,7 +143,7 @@ impl SocketFile {
 
     /// `tcp_v4_connect`, for an AF_INET6 socket to a v4-mapped address
     /// (`tcp_v6_connect` with `ipv6_mapped`).
-    pub(super) fn tcp_connect4(self: &Arc<Self>, ip: u32, port: u16) -> SocketOpResult {
+    pub(super) fn tcp_connect4(self: &TcbArc<Self>, ip: u32, port: u16) -> SocketOpResult {
         // `ip_route_connect` turns INADDR_ANY into loopback.
         let ip = if ip == 0 { INADDR_LOOPBACK } else { ip };
         let ns = self.net_ns_id();
@@ -190,7 +190,7 @@ impl SocketFile {
 
     /// `tcp_v6_connect`.
     pub(super) fn tcp_connect6(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         ip: [u8; 16],
         port: u16,
         scope_id: u32,
@@ -263,7 +263,7 @@ impl SocketFile {
 
     /// The answer to a connect to `to`, an address of this host, where nothing
     /// listens: a reset, if the netfilter hooks let it.
-    fn tcp_refused(self: &Arc<Self>, to: SocketAddr) -> SocketOpResult {
+    fn tcp_refused(self: &TcbArc<Self>, to: SocketAddr) -> SocketOpResult {
         if tcp_stack::loopback_is_hooked(self.net_ns_id(), to.ip()) {
             let (from, claimed) = match self.tcp_loopback_source(to) {
                 Ok(source) => source,
@@ -284,8 +284,8 @@ impl SocketFile {
     /// to `to` that arrive on device `dev`, by two rings. The end that it will
     /// accept is a socket of its own family (`tcp_v6_mapped_child`).
     fn tcp_join(
-        self: &Arc<Self>,
-        listener: &Arc<Self>,
+        self: &TcbArc<Self>,
+        listener: &TcbArc<Self>,
         to: SocketAddr,
         dev: u32,
     ) -> SocketOpResult {
@@ -345,7 +345,7 @@ impl SocketFile {
     /// The socket that this listener will accept for a connection within the
     /// host to `to` that arrives on device `dev` (`sk_clone_lock`): it starts
     /// with the listener's timestamping state, device and IPV6_V6ONLY.
-    fn tcp_child_within_host(&self, to: SocketAddr, dev: u32) -> Arc<Self> {
+    fn tcp_child_within_host(&self, to: SocketAddr, dev: u32) -> TcbArc<Self> {
         let child =
             Self::with_protocol_in(self.family(), SOCK_STREAM, 0, self.net_ns_id(), false, None);
         child.inherit_tstamp(self);
@@ -367,7 +367,7 @@ impl SocketFile {
 
     /// Put `child` into the accept queue of this listener, if it still listens
     /// and has room.
-    fn tcp_enqueue_child(&self, child: Arc<Self>) -> Result<(), SockError> {
+    fn tcp_enqueue_child(&self, child: TcbArc<Self>) -> Result<(), SockError> {
         let mut state = self.state.lock();
         let (SocketState::InetListener {
             listening: true,

@@ -17,7 +17,6 @@
 //! become node-agnostic).
 use crate::abi_test_support::*;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_filesystem::{FileOps, FsFuture, Mode, Stat};
 use narf_lib::tcb_arena::TcbArc;
@@ -62,7 +61,7 @@ impl FileOps for FakeRenderNode {
         if handle != FAKE_GEM_HANDLE {
             return Err(narf_filesystem::FsError::NotFound);
         }
-        Ok(Arc::new(FakeDmabuf))
+        Ok(TcbArc::new(FakeDmabuf))
     }
     fn ioctl(&self, cmd: u32, _arg: usize) -> Result<u64, narf_filesystem::FsError> {
         if cmd as u64 == DRM_IOCTL_VIRTGPU_EXECBUFFER {
@@ -228,8 +227,8 @@ fn virtgpu_execbuffer(flags: u32, fence_fd: i32) -> [u8; 64] {
 // The old card-only gate returned nothing here → EGL_BAD_ALLOC → black greeter.
 fn smoke_abi_drm_prime_fd_to_handle_on_render_node() -> TestResult {
     with_setup(|| {
-        let render_fd = install_ops(Arc::new(FakeRenderNode)).ok_or("install render node")?;
-        let dmabuf_fd = install_ops(Arc::new(FakeDmabuf)).ok_or("install dmabuf")?;
+        let render_fd = install_ops(TcbArc::new(FakeRenderNode)).ok_or("install render node")?;
+        let dmabuf_fd = install_ops(TcbArc::new(FakeDmabuf)).ok_or("install dmabuf")?;
         let mut s = drm_prime_handle(dmabuf_fd);
         let r = call(
             Syscall::Ioctl.raw(),
@@ -261,8 +260,8 @@ kernel_test_in!(
 // generic ioctl path rejects it. Guards against the gate becoming node-agnostic.
 fn smoke_abi_drm_prime_fd_to_handle_rejects_non_drm_fd() -> TestResult {
     with_setup(|| {
-        let plain_fd = install_ops(Arc::new(FakePlain)).ok_or("install plain fd")?;
-        let dmabuf_fd = install_ops(Arc::new(FakeDmabuf)).ok_or("install dmabuf")?;
+        let plain_fd = install_ops(TcbArc::new(FakePlain)).ok_or("install plain fd")?;
+        let dmabuf_fd = install_ops(TcbArc::new(FakeDmabuf)).ok_or("install dmabuf")?;
         let mut s = drm_prime_handle(dmabuf_fd);
         let r = call(
             Syscall::Ioctl.raw(),
@@ -290,7 +289,7 @@ kernel_test_in!(
 
 fn smoke_abi_drm_prime_export_preserves_access_and_cloexec() -> TestResult {
     with_setup(|| {
-        let render = install_ops(Arc::new(FakeRenderNode)).ok_or("install render node")?;
+        let render = install_ops(TcbArc::new(FakeRenderNode)).ok_or("install render node")?;
         for flags in [0u32, 2, 0x80000, 0x80002] {
             let mut request = [0u8; 12];
             request[..4].copy_from_slice(&FAKE_GEM_HANDLE.to_ne_bytes());
@@ -342,7 +341,7 @@ kernel_test_in!(
 fn smoke_abi_drm_virtgpu_execbuffer_signalled_out_fence() -> TestResult {
     with_setup(|| {
         EXECBUFFER_CALLS.store(0, Ordering::Relaxed);
-        let render_fd = install_ops(Arc::new(FakeRenderNode)).ok_or("install render node")?;
+        let render_fd = install_ops(TcbArc::new(FakeRenderNode)).ok_or("install render node")?;
         let mut execbuf = virtgpu_execbuffer(VIRTGPU_EXECBUF_FENCE_FD_OUT, -1);
         let r = call(
             Syscall::Ioctl.raw(),
@@ -406,7 +405,7 @@ fn smoke_abi_drm_virtgpu_execbuffer_async_out_fence() -> TestResult {
     with_setup(|| {
         EXECBUFFER_CALLS.store(0, Ordering::Relaxed);
         let fence = FakeDeviceFence::new(0xABCD);
-        let render_fd = install_ops(Arc::new(FakeFencedRenderNode {
+        let render_fd = install_ops(TcbArc::new(FakeFencedRenderNode {
             fence: fence.clone(),
         }))
         .ok_or("install fenced render node")?;
@@ -473,8 +472,8 @@ kernel_test_in!(
 fn smoke_abi_drm_virtgpu_execbuffer_bad_in_fence_is_einval() -> TestResult {
     with_setup(|| {
         EXECBUFFER_CALLS.store(0, Ordering::Relaxed);
-        let render_fd = install_ops(Arc::new(FakeRenderNode)).ok_or("install render node")?;
-        let plain_fd = install_ops(Arc::new(FakePlain)).ok_or("install plain fd")?;
+        let render_fd = install_ops(TcbArc::new(FakeRenderNode)).ok_or("install render node")?;
+        let plain_fd = install_ops(TcbArc::new(FakePlain)).ok_or("install plain fd")?;
         for bad_fd in [-1, plain_fd as i32] {
             let mut execbuf = virtgpu_execbuffer(VIRTGPU_EXECBUF_FENCE_FD_IN, bad_fd);
             let r = call(
@@ -506,7 +505,7 @@ kernel_test_in!(
 fn smoke_abi_drm_virtgpu_execbuffer_out_fence_emfile_before_submit() -> TestResult {
     with_setup(|| {
         EXECBUFFER_CALLS.store(0, Ordering::Relaxed);
-        let render_fd = install_ops(Arc::new(FakeRenderNode)).ok_or("install render node")?;
+        let render_fd = install_ops(TcbArc::new(FakeRenderNode)).ok_or("install render node")?;
         let limit = render_fd as u64 + 1;
         if !crate::handlers::__test_set_rlimit(FAKE_TASK, 7, limit, 4096) {
             return Err("lower RLIMIT_NOFILE for fence test");
@@ -586,7 +585,7 @@ fn smoke_abi_drm_driver_e2big_reaches_userspace() -> TestResult {
             ),
         ] {
             let render_fd =
-                install_ops(Arc::new(RefusingRenderNode(error))).ok_or("install render node")?;
+                install_ops(TcbArc::new(RefusingRenderNode(error))).ok_or("install render node")?;
             let mut request = [0u8; 56];
             let r = call(
                 Syscall::Ioctl.raw(),

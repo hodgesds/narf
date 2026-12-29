@@ -700,9 +700,9 @@ pub fn __test_push(dev: Arc<FingerprintDevice>) {
 #[doc(hidden)]
 pub fn __test_fp_node(
     dev: Arc<FingerprintDevice>,
-    transport: Arc<dyn FpTransport>,
+    transport: TcbArc<dyn FpTransport>,
 ) -> TcbArc<dyn narf_filesystem::FileOps> {
-    Arc::new(FpFileNode { dev, transport })
+    TcbArc::new(FpFileNode { dev, transport })
 }
 
 // ── Controller transport seam ────────────────────────────────────────
@@ -973,7 +973,7 @@ const FP_CTRL_MAX_LEN: u32 = 4096;
 /// exactly like the CCID bridge).
 struct FpFileNode {
     dev: Arc<FingerprintDevice>,
-    transport: Arc<dyn FpTransport>,
+    transport: TcbArc<dyn FpTransport>,
 }
 
 impl core::fmt::Debug for FpFileNode {
@@ -1210,7 +1210,7 @@ fn parse_fp_name(name: &str) -> Option<usize> {
 /// Always `None` outside fixtures; the smoke that sets it must
 /// clear it before returning (same discipline as the
 /// capability-hook swap in the open-gate smoke).
-static FP_TEST_TRANSPORT: IrqSafeSpinLock<Option<Arc<dyn FpTransport>>> =
+static FP_TEST_TRANSPORT: IrqSafeSpinLock<Option<TcbArc<dyn FpTransport>>> =
     IrqSafeSpinLock::new(None);
 
 /// Test-only: make `lookup_fp` build nodes over `transport`
@@ -1218,14 +1218,14 @@ static FP_TEST_TRANSPORT: IrqSafeSpinLock<Option<Arc<dyn FpTransport>>> =
 /// reader's controller. Pass `None` to restore production
 /// resolution.
 #[doc(hidden)]
-pub fn __test_set_fp_transport(transport: Option<Arc<dyn FpTransport>>) {
+pub fn __test_set_fp_transport(transport: Option<TcbArc<dyn FpTransport>>) {
     *FP_TEST_TRANSPORT.lock() = transport;
 }
 
 /// Resolve the transport a `lookup_fp` node talks through: the
 /// test override when one is installed, else the production
 /// `XhciFpTransport` for the reader's controller.
-fn transport_for(dev: &FingerprintDevice) -> Arc<dyn FpTransport> {
+fn transport_for(dev: &FingerprintDevice) -> TcbArc<dyn FpTransport> {
     if let Some(t) = FP_TEST_TRANSPORT.lock().as_ref() {
         return t.clone();
     }
@@ -2002,7 +2002,7 @@ mod tests {
         use narf_filesystem::{FileOps, FileType, Mode};
         let node = FpFileNode {
             dev: make_test_device(0),
-            transport: Arc::new(XhciFpTransport(0)),
+            transport: TcbArc::new(XhciFpTransport(0)),
         };
         let stat = node.stat();
         assert_eq!(
@@ -2015,7 +2015,7 @@ mod tests {
         assert_eq!(node.ino(), 0xf9_0001);
         let node1 = FpFileNode {
             dev: make_test_device(1),
-            transport: Arc::new(XhciFpTransport(0)),
+            transport: TcbArc::new(XhciFpTransport(0)),
         };
         assert_eq!(node1.ino(), 0xf9_0002);
     }
@@ -2034,7 +2034,7 @@ mod tests {
         // controller() is None and both directions fail with Io.
         let node = FpFileNode {
             dev: make_test_device(0),
-            transport: Arc::new(XhciFpTransport(0)),
+            transport: TcbArc::new(XhciFpTransport(0)),
         };
         let waker = Waker::from(Arc::new(NoopWaker));
         let mut cx = Context::from_waker(&waker);

@@ -144,7 +144,7 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
             let fd = crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::new(Device),
+                    ops: narf_lib::tcb_arena::TcbArc::new(Device),
                     offset: 0,
                     flags: 0,
                     status_flags: O_RDWR,
@@ -357,7 +357,7 @@ fn smoke_abi_device_mmap_write_combining() -> TestResult {
             let fd = crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::new(WcDevice),
+                    ops: narf_lib::tcb_arena::TcbArc::new(WcDevice),
                     offset: 0,
                     flags: 0,
                     status_flags: O_RDWR,
@@ -548,8 +548,8 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
         );
         *DEVICE_AS.lock() = Some(space.clone());
         crate::handlers::install_address_space_lookup(lookup_device_as);
-        let device = Arc::new(PfnDevice);
-        let install = |device: &Arc<PfnDevice>| {
+        let device = narf_lib::tcb_arena::TcbArc::new(PfnDevice);
+        let install = |device: &narf_lib::tcb_arena::TcbArc<PfnDevice>| {
             crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {
@@ -664,7 +664,7 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
             }
             // close(fd) while mapped: the VMA keeps the file and the pages.
             if call(Syscall::Close.raw(), a0(fd)) != Some(0)
-                || Arc::strong_count(&device) != 2
+                || narf_lib::tcb_arena::TcbArc::strong_count(&device) != 2
                 || translated(&space, base) != Some(frames[0])
             {
                 return Err("close dropped the mapped file");
@@ -678,7 +678,7 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
             }
             if call(Syscall::Munmap.raw(), a1(base, PAGE)) != Some(0)
                 || PFN_TOKENS_DROPPED.load(Ordering::Acquire) != 1
-                || Arc::strong_count(&device) != 1
+                || narf_lib::tcb_arena::TcbArc::strong_count(&device) != 1
             {
                 return Err("munmap did not release the file and page hold");
             }
@@ -701,7 +701,8 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
         *DEVICE_AS.lock() = None;
         drop(space);
         if outcome.is_ok()
-            && (PFN_TOKENS_DROPPED.load(Ordering::Acquire) != 2 || Arc::strong_count(&device) != 1)
+            && (PFN_TOKENS_DROPPED.load(Ordering::Acquire) != 2
+                || narf_lib::tcb_arena::TcbArc::strong_count(&device) != 1)
         {
             return Err("address-space teardown kept the page hold");
         }

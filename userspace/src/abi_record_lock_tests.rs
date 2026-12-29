@@ -12,6 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_filesystem::{FileOps, FsFuture, InodeAttrs, Stat};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Another thread of FAKE_TASK's process, and another process.
 const SIBLING: u64 = 0xE301;
@@ -308,7 +309,7 @@ fn smoke_abi_record_lock_race_with_close() -> TestResult {
             .flatten()
             .ok_or("no file")?;
         let racer = 40u32;
-        let wrapper = Arc::new(CloseOnAttrs {
+        let wrapper = TcbArc::new(CloseOnAttrs {
             inner,
             fd: AtomicU32::new(u32::MAX),
         });
@@ -380,7 +381,7 @@ fn smoke_abi_record_lock_server_wait_restarts() -> TestResult {
         fd::with_table(FAKE_TASK, |t| {
             let inner = t.get(file as u32)?.ops.clone();
             let entry = fd::FdEntry {
-                ops: Arc::new(InterruptedServer(inner)),
+                ops: TcbArc::new(InterruptedServer(inner)),
                 offset: 0,
                 flags: 0,
                 status_flags: fd::O_RDWR,

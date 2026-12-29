@@ -543,7 +543,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                     return None;
                 }
             };
-            let ops = alloc::sync::Arc::clone(&opened.0);
+            let ops = narf_lib::tcb_arena::TcbArc::clone(&opened.0);
             let interpreter = crate::handlers::executable_running(ops, &resolved, None);
             interpreter.opened_to_run();
             // A helper waits for nobody's answer: who starts it may be no task that can,
@@ -571,7 +571,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             (Some(bytes), _) => crate::parse_elf(bytes).map_err(LoadBytesError::Elf)?,
             (None, Some((file, size))) => {
                 let source = crate::handlers::ExecSource::File {
-                    ops: alloc::sync::Arc::clone(file),
+                    ops: narf_lib::tcb_arena::TcbArc::clone(file),
                     size: *size,
                 };
                 crate::elf::parse_from(&source).map_err(LoadBytesError::Elf)?
@@ -613,7 +613,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             let interp_entry = match interp_fs_owned.as_ref() {
                 Some((file, size)) => {
                     let source = crate::handlers::ExecSource::File {
-                        ops: alloc::sync::Arc::clone(file),
+                        ops: narf_lib::tcb_arena::TcbArc::clone(file),
                         size: *size,
                     };
                     // What `/proc/<pid>/maps` printed from the exec image
@@ -1802,7 +1802,7 @@ pub unsafe fn load_user_process_from_path(
         LoadBytesError::Elf(crate::ElfError::TooShort),
     ))?;
     let source = crate::handlers::ExecSource::File {
-        ops: alloc::sync::Arc::clone(&file),
+        ops: narf_lib::tcb_arena::TcbArc::clone(&file),
         size,
     };
     crate::handlers::accessed_at(&*file, abs_path);

@@ -68,7 +68,6 @@
 use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
-use alloc::sync::Arc;
 
 use crate::perf_event::bpf_link::PerfEventLinkFile;
 use narf_bpf::link::LinkFile;
@@ -256,8 +255,8 @@ pub(crate) fn bpf_obj_pin(attr_uptr: u64, size: usize) -> i64 {
     // closes, like the elements of a perf event array, must not wait for it.
     let pinned: TcbArc<dyn narf_filesystem::FileOps> =
         match ops.as_any().and_then(|any| any.downcast_ref::<MapFile>()) {
-            Some(file) => Arc::new(MapFile::with_access(file.map(), file.access())),
-            None => Arc::clone(&ops),
+            Some(file) => TcbArc::new(MapFile::with_access(file.map(), file.access())),
+            None => TcbArc::clone(&ops),
         };
     let made = with_bpf_parent(&path, |dir, leaf| {
         // `filename_create` looks the name up before `vfs_mkobj` asks for the
@@ -266,7 +265,7 @@ pub(crate) fn bpf_obj_pin(attr_uptr: u64, size: usize) -> i64 {
             return Err(-EEXIST);
         }
         may_create_in(dir, current_task_id())
-            .map(|()| dir.pin_object(leaf, Arc::clone(&pinned), current_fs_ids()))
+            .map(|()| dir.pin_object(leaf, TcbArc::clone(&pinned), current_fs_ids()))
     });
     match made.and_then(core::convert::identity) {
         Ok(Ok(_pin)) => 0,

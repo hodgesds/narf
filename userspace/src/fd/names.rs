@@ -56,7 +56,7 @@ use narf_lib::tcb_arena::TcbArc;
 pub(crate) struct Parent {
     pub(crate) key: InodeKey,
     /// Keeps the directory, or another one could get its key.
-    _hold: Option<Arc<InodeHold>>,
+    _hold: Option<TcbArc<InodeHold>>,
 }
 
 impl Parent {
@@ -64,7 +64,7 @@ impl Parent {
     fn of(dir: &TcbArc<dyn DirOps>, file: &OpenFileDescription) -> Self {
         let hold = file
             .mount_reference()
-            .map(|active| Arc::new(active.hold_inode(HeldInode::Dir(Arc::clone(dir)))));
+            .map(|active| TcbArc::new(active.hold_inode(HeldInode::Dir(TcbArc::clone(dir)))));
         Self {
             key: dir.inode_key(),
             _hold: hold,
@@ -389,7 +389,7 @@ impl FileName {
             parent: None,
             object: Inode::of_kind(&**ops, kind, file.mount_reference().as_deref()),
             held: matches!(kind, FileType::File | FileType::Dir)
-                .then(|| HeldInode::of_file(Arc::clone(ops))),
+                .then(|| HeldInode::of_file(TcbArc::clone(ops))),
             special: !matches!(kind, FileType::File | FileType::Dir | FileType::Symlink),
             directory: None,
             bound_name: None,
@@ -565,7 +565,7 @@ fn is_same_directory(one: &TcbArc<dyn DirOps>, two: &TcbArc<dyn DirOps>) -> bool
     if key.ino != 0 && other.ino != 0 {
         return key == other;
     }
-    HeldInode::Dir(Arc::clone(one)).is(&HeldInode::Dir(Arc::clone(two)))
+    HeldInode::Dir(TcbArc::clone(one)).is(&HeldInode::Dir(TcbArc::clone(two)))
 }
 
 impl CallerView {

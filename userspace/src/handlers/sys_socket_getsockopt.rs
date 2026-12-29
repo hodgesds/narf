@@ -243,7 +243,7 @@ fn peer_pidfd(sock: &crate::socket::SocketFile, val_ptr: u64, len_ptr: u64, in_l
     }
     let state = crate::pidfd::mint_for(peer, task.unwrap_or(peer), task.is_some());
     let file: TcbArc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
+        narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(state));
     let caller = current_task_id();
     let Some(pidfd) = fd::install(
         caller,

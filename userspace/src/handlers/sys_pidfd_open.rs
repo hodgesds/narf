@@ -71,7 +71,7 @@ pub(crate) fn sys_pidfd_open(ctx: &mut dyn TrapContext) {
     };
     let state = crate::pidfd::mint_for(pid_raw, target, true);
     let file: TcbArc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
+        narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(state));
     let new_fd = match fd::install(
         task,
         crate::fd::FdEntry {

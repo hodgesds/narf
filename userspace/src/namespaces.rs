@@ -2186,7 +2186,7 @@ impl Drop for UserNamespace {
     }
 }
 
-/// A namespace file descriptor. `Arc<NsFd>` is installed in the fd
+/// A namespace file descriptor. `TcbArc<NsFd>` is installed in the fd
 /// table; `setns` recovers it through `FileOps::as_any`.
 #[derive(Debug)]
 pub struct NsFd {
@@ -2194,8 +2194,8 @@ pub struct NsFd {
 }
 
 impl NsFd {
-    pub fn new(held: HeldNs) -> Arc<Self> {
-        Arc::new(Self { held })
+    pub fn new(held: HeldNs) -> TcbArc<Self> {
+        TcbArc::new(Self { held })
     }
     pub fn held(&self) -> &HeldNs {
         &self.held
@@ -2372,7 +2372,7 @@ pub fn task_is_in_namespace(task: u64, held: &HeldNs) -> bool {
 /// `None` for flavours NARF doesn't track per-task yet for `task`
 /// (e.g. a mount-ns the task hasn't unshared). Used by the
 /// `/proc/<pid>/ns/<flavour>` open path.
-pub fn ns_fd_for(task: u64, flavour: NsFlavour) -> Option<Arc<NsFd>> {
+pub fn ns_fd_for(task: u64, flavour: NsFlavour) -> Option<TcbArc<NsFd>> {
     let held = match flavour {
         NsFlavour::Uts => HeldNs::Uts(current_uts_ns(task)),
         // A task that has not unshared IS in the initial namespace, so the

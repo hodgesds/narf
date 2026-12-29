@@ -6,15 +6,15 @@
 
 use super::{SocketFile, SocketState, UnixAddr, AF_INET, AF_INET6, AF_UNIX, SOCK_RAW, SOCK_STREAM};
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 // Address family, socket type, IP protocol, inode.
 type SocketKey = (u16, u32, u32, u64);
 
-static SOCKETS: IrqSafeSpinLock<BTreeMap<SocketKey, Weak<SocketFile>>> =
+static SOCKETS: IrqSafeSpinLock<BTreeMap<SocketKey, TcbWeak<SocketFile>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
 pub(super) fn tracked(domain: u16, kind: u32) -> bool {
@@ -22,7 +22,7 @@ pub(super) fn tracked(domain: u16, kind: u32) -> bool {
         || (matches!(domain, AF_INET | AF_INET6) && matches!(kind, SOCK_RAW | SOCK_STREAM))
 }
 
-pub(super) fn track(socket: &Arc<SocketFile>) {
+pub(super) fn track(socket: &TcbArc<SocketFile>) {
     SOCKETS.lock().insert(
         (
             socket.family(),
@@ -30,7 +30,7 @@ pub(super) fn track(socket: &Arc<SocketFile>) {
             socket.protocol,
             socket.inode.ino,
         ),
-        Arc::downgrade(socket),
+        TcbArc::downgrade(socket),
     );
 }
 
@@ -65,7 +65,7 @@ fn sockets_in(
     namespace: u64,
     kind: Option<u32>,
     protocol: Option<u32>,
-) -> impl Iterator<Item = Arc<SocketFile>> {
+) -> impl Iterator<Item = TcbArc<SocketFile>> {
     // The last reference can run SocketFile::drop. Release the index lock
     // before upgrading weak references, inspecting socket state or dropping them.
     let first = (domain, kind.unwrap_or(0), protocol.unwrap_or(0), 0);
@@ -89,7 +89,7 @@ fn sockets_in(
 pub(super) fn raw_sockets_in(
     namespace: u64,
     protocol: u32,
-) -> impl Iterator<Item = Arc<SocketFile>> {
+) -> impl Iterator<Item = TcbArc<SocketFile>> {
     sockets_in(AF_INET, namespace, Some(SOCK_RAW), Some(protocol))
 }
 
@@ -279,7 +279,7 @@ pub(crate) fn render_unix(namespace: u64) -> Vec<u8> {
             }
         };
         // Mask the kernel address (%pK); exclude our temporary snapshot reference.
-        let refs = Arc::strong_count(&socket) - 1;
+        let refs = TcbArc::strong_count(&socket) - 1;
         let prefix = alloc::format!(
             "0000000000000000: {refs:08X} 00000000 {flags:08X} {:04X} {state:02X} {inode:5}",
             socket.kind

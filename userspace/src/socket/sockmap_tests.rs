@@ -12,7 +12,6 @@
 //! and cork bytes, SK_SKB parser and verdict redirects between two
 //! connections, and the exclusion of TLS and ESP-in-TCP sockets.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -838,7 +837,7 @@ fn smoke_sockmap_and_espintcp_exclude_each_other() -> TestResult {
         };
         (id, sock)
     };
-    let espintcp = |sock: &Arc<SocketFile>| {
+    let espintcp = |sock: &narf_lib::tcb_arena::TcbArc<SocketFile>| {
         sock.ulp_setsockopt(super::IPPROTO_TCP, super::TCP_ULP, b"espintcp\0")
     };
     let (id1, esp) = wired(31_301);

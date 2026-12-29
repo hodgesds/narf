@@ -90,7 +90,7 @@ pub(crate) fn sys_socketpair(ctx: &mut dyn TrapContext) {
     let fd_flags = if cloexec { crate::fd::FD_CLOEXEC } else { 0 };
     let status_flags = crate::fd::O_RDWR | if nonblock { crate::fd::O_NONBLOCK } else { 0 };
     let task = current_task_id();
-    let mk = |ops: alloc::sync::Arc<crate::socket::SocketFile>| crate::fd::FdEntry {
+    let mk = |ops: narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>| crate::fd::FdEntry {
         ops,
         offset: 0,
         flags: fd_flags,

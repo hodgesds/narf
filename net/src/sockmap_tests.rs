@@ -51,8 +51,8 @@ struct FakeSock {
 }
 
 impl FakeSock {
-    fn new(rx_cap: usize) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(rx_cap: usize) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             rx: IrqSafeSpinLock::new(Vec::new()),
             tx: IrqSafeSpinLock::new(Vec::new()),
             rx_cap,
@@ -192,9 +192,10 @@ impl PsockProg for TestProg {
     }
 }
 
-fn psock_for(sock: &Arc<FakeSock>) -> Arc<Psock> {
-    let w: Weak<FakeSock> = Arc::downgrade(sock);
-    let w: Weak<dyn PsockSocket> = w;
+fn psock_for(sock: &narf_lib::tcb_arena::TcbArc<FakeSock>) -> Arc<Psock> {
+    let w: narf_lib::tcb_arena::TcbWeak<FakeSock> =
+        narf_lib::tcb_arena::Tcbnarf_lib::tcb_arena::TcbArc::downgrade(sock);
+    let w: narf_lib::tcb_arena::TcbWeak<dyn PsockSocket> = w;
     Psock::new(w, 0, false)
 }
 
@@ -220,7 +221,7 @@ fn msg_progs(p: &Arc<TestProg>) -> PsockProgs {
 fn msg_psock(
     prog: &Arc<TestProg>,
     m: &Arc<FakeMap>,
-) -> Result<(Arc<FakeSock>, Arc<Psock>), &'static str> {
+) -> Result<(narf_lib::tcb_arena::TcbArc<FakeSock>, Arc<Psock>), &'static str> {
     let sock = FakeSock::new(1 << 20);
     let psock = psock_for(&sock);
     link(&psock, m, &msg_progs(prog)).map_err(|_| "linking an SK_MSG verdict failed")?;
@@ -584,7 +585,7 @@ fn stream(len: usize) -> Vec<u8> {
 
 /// A psock whose verdict redirects everything to the egress of `target`.
 fn forwarder(
-    sock: &Arc<FakeSock>,
+    sock: &narf_lib::tcb_arena::TcbArc<FakeSock>,
     psock: &Arc<Psock>,
     target: &Arc<Psock>,
     m: &Arc<FakeMap>,
@@ -813,7 +814,7 @@ kernel_test_in!("net/sockmap", smoke_skmsg_link_and_unlink_programs);
 /// A socket that lets go of the reference in `me` while it sends, as a
 /// close(2) on another CPU would.
 struct Closing {
-    me: IrqSafeSpinLock<Option<Arc<Closing>>>,
+    me: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<Closing>>>,
     sent: AtomicBool,
     drain: Arc<TheDrain>,
 }
@@ -871,12 +872,13 @@ fn smoke_skmsg_last_reference_waits_for_work() -> TestResult {
         runs: AtomicBool::new(false),
         destroyed: AtomicBool::new(false),
     });
-    let closing = Arc::new(Closing {
+    let closing = narf_lib::tcb_arena::TcbArc::new(Closing {
         me: IrqSafeSpinLock::new(None),
         sent: AtomicBool::new(false),
         drain: Arc::clone(&the_drain),
     });
-    let weak: Weak<Closing> = Arc::downgrade(&closing);
+    let weak: narf_lib::tcb_arena::TcbWeak<Closing> =
+        narf_lib::tcb_arena::Tcbnarf_lib::tcb_arena::TcbArc::downgrade(&closing);
     let target = Psock::new(weak.clone(), 0, false);
     let sock = FakeSock::new(1 << 20);
     let psock = psock_for(&sock);

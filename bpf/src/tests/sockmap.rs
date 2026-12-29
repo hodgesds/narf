@@ -99,9 +99,9 @@ impl PsockSocket for Sink {
     fn psock_detach(&self, _psock: &Psock) {}
 }
 
-fn sink_psock(sock: &Arc<Sink>, cookie: u64) -> Arc<Psock> {
-    let w: Weak<Sink> = Arc::downgrade(sock);
-    let w: Weak<dyn PsockSocket> = w;
+fn sink_psock(sock: &narf_lib::tcb_arena::TcbArc<Sink>, cookie: u64) -> Arc<Psock> {
+    let w: narf_lib::tcb_arena::TcbWeak<Sink> = narf_lib::tcb_arena::TcbArc::downgrade(sock);
+    let w: narf_lib::tcb_arena::TcbWeak<dyn PsockSocket> = w;
     Psock::new(w, cookie, false)
 }
 
@@ -343,7 +343,7 @@ fn smoke_sockmap_msg_program_runs() -> TestResult {
     let Some(sm) = map.sockmap() else {
         return TestResult::Fail("a SockMap map has no sockmap");
     };
-    let sock = Arc::new(Sink);
+    let sock = narf_lib::tcb_arena::TcbArc::new(Sink);
     let psock = sink_psock(&sock, 1);
     if sm.update(&1u32.to_le_bytes(), &psock, 0).is_err() {
         return TestResult::Fail("adding a psock to the sockmap failed");
@@ -444,7 +444,7 @@ fn smoke_sockmap_map_slots_and_links() -> TestResult {
         return TestResult::Fail("no sockmap behind the maps");
     };
     // Element flags and bounds (sock_map_update_common / sock_hash_update_common).
-    let sock = Arc::new(Sink);
+    let sock = narf_lib::tcb_arena::TcbArc::new(Sink);
     let a = sink_psock(&sock, 0xa);
     let b = sink_psock(&sock, 0xb);
     if sh.update(b"key-01", &a, 0).is_err()

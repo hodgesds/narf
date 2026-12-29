@@ -9,14 +9,14 @@
 
 use super::{SockError, SockOptions, SocketFile, INET6_LISTENERS, INET_LISTENERS};
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The listening sockets by (network namespace, address, port): several with
 /// SO_REUSEPORT, or bound to different devices.
-pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), Vec<Arc<SocketFile>>>;
+pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), Vec<TcbArc<SocketFile>>>;
 
 /// Where a connection within the host arrives.
 #[derive(Clone, Copy)]
@@ -35,11 +35,11 @@ fn listener_on<A: Ord>(
     addr: A,
     Arriving { ns, port, dev }: Arriving,
     serves: fn(&SockOptions) -> bool,
-) -> Option<Arc<SocketFile>> {
+) -> Option<TcbArc<SocketFile>> {
     let listeners = listeners.lock();
     let group = listeners.as_ref()?.get(&(ns, addr, port))?;
     // Whether it is bound to `dev`, or `None` if it is to another device.
-    let takes = |listener: &Arc<SocketFile>| {
+    let takes = |listener: &TcbArc<SocketFile>| {
         let options = listener.options.lock();
         let bound = options.bindtodevice_index;
         (serves(&options) && (bound == 0 || bound == dev)).then_some(bound != 0)
@@ -58,7 +58,7 @@ fn listener_on<A: Ord>(
 /// then of those on any, an AF_INET one before an AF_INET6 one
 /// (`compute_score`). That one is on a v4-mapped address, or on `::` without
 /// IPV6_V6ONLY.
-pub(super) fn listener4(ip: u32, to: Arriving) -> Option<Arc<SocketFile>> {
+pub(super) fn listener4(ip: u32, to: Arriving) -> Option<TcbArc<SocketFile>> {
     let mapped = |ip: u32| Ipv4Addr::from(ip).to_ipv6_mapped().octets();
     let inet = |ip| listener_on(&INET_LISTENERS, ip, to, |_| true);
     let inet6 = |ip| listener_on(&INET6_LISTENERS, ip, to, |options| !options.ipv6_v6only);
@@ -70,14 +70,14 @@ pub(super) fn listener4(ip: u32, to: Arriving) -> Option<Arc<SocketFile>> {
 }
 
 /// The listener for an IPv6 connection to `ip`.
-pub(super) fn listener6(ip: [u8; 16], to: Arriving) -> Option<Arc<SocketFile>> {
+pub(super) fn listener6(ip: [u8; 16], to: Arriving) -> Option<TcbArc<SocketFile>> {
     let inet6 = |ip| listener_on(&INET6_LISTENERS, ip, to, |_| true);
     inet6(ip).or_else(|| inet6([0; 16]))
 }
 
 /// `sk_acceptq_is_full`: a listener holds one connection more than its backlog,
 /// which `listen` limits to `net.core.somaxconn`.
-pub(super) fn accept_queue_is_full(pending: &VecDeque<Arc<SocketFile>>, backlog: u32) -> bool {
+pub(super) fn accept_queue_is_full(pending: &VecDeque<TcbArc<SocketFile>>, backlog: u32) -> bool {
     pending.len() > narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize)
 }
 
@@ -87,7 +87,7 @@ impl SocketFile {
     /// (`inet_csk_listen_start`). The caller holds this socket's state lock
     /// until it is a listener, so a connect that finds it here waits for that.
     pub(super) fn start_listening<A: Ord>(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         listeners: &IrqSafeSpinLock<Option<ListenerMap<A>>>,
         addr: A,
         port: u16,
@@ -117,7 +117,7 @@ impl SocketFile {
         };
         let key = (self.net_ns_id(), addr, port);
         if let Some(group) = map.get_mut(&key) {
-            group.retain(|l| !core::ptr::eq(Arc::as_ptr(l), self));
+            group.retain(|l| !core::ptr::eq(TcbArc::as_ptr(l), self));
             if group.is_empty() {
                 map.remove(&key);
             }

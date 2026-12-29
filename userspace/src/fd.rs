@@ -23,7 +23,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_lib::tcb_arena::TcbWeak;
@@ -286,7 +286,7 @@ pub(crate) fn open_without_descriptor(
     status_flags: u32,
 ) -> Description {
     let entry = FdEntry {
-        ops: Arc::clone(ops),
+        ops: TcbArc::clone(ops),
         offset: 0,
         flags: 0,
         status_flags,
@@ -329,7 +329,7 @@ fn append_lock_index(ops: &TcbArc<dyn FileOps>) -> usize {
     // weaken atomicity, and the fixed table avoids an unbounded global map.
     let mut key = ops.ino() as usize;
     if key == 0 {
-        key = Arc::as_ptr(ops) as *const () as usize;
+        key = TcbArc::as_ptr(ops) as *const () as usize;
     }
     key ^= key >> 17;
     key ^= key >> 9;
@@ -1125,7 +1125,7 @@ impl FdTable {
                 enabled: false,
             }),
             fasync_waiter_id: next_fasync_waiter_id(),
-            fasync_ops: Arc::downgrade(&entry.ops),
+            fasync_ops: TcbArc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             unnotified: AtomicBool::new(false),
             asked_about: AtomicBool::new(false),
@@ -1321,7 +1321,7 @@ impl FdTable {
     pub(crate) fn contains_ops(&self, ops: &TcbArc<dyn narf_filesystem::FileOps>) -> bool {
         self.slots.iter().any(|slot| {
             slot.as_ref()
-                .map(|entry| alloc::sync::Arc::ptr_eq(&entry.ops, ops))
+                .map(|entry| narf_lib::tcb_arena::TcbArc::ptr_eq(&entry.ops, ops))
                 .unwrap_or(false)
         })
     }
@@ -1484,7 +1484,7 @@ type Tables = BTreeMap<u64, Arc<TableBinding>>;
 /// kernel console (stdin reads EOF until a real backing lands).
 fn fresh_table() -> FdTable {
     let mut t = FdTable::new();
-    let console: TcbArc<dyn FileOps> = Arc::new(ConsoleFile::new());
+    let console: TcbArc<dyn FileOps> = TcbArc::new(ConsoleFile::new());
     for fd in 0..3u32 {
         t.set(
             fd,
@@ -1840,7 +1840,7 @@ pub fn open_fds(task_id: u64) -> Vec<u32> {
 /// instance owns its own foreground process group, so once `/dev/pts`
 /// lands a per-PTY TIOCSPGRP write only affects that one tty.
 ///
-/// The stdio fast-path (fd 0/1/2 sharing one `Arc<ConsoleFile>`) still
+/// The stdio fast-path (fd 0/1/2 sharing one `TcbArc<ConsoleFile>`) still
 /// shares fg_pgrp across the three slots — that matches POSIX: stdio
 /// inherits from the controlling tty, so tcsetpgrp on fd 0 is visible
 /// on fd 1/2 of the same shell.
@@ -2833,7 +2833,7 @@ pub fn ops_held_by_other_task(
             }
             let held = table.table.lock().slots.iter().any(|slot| {
                 slot.as_ref()
-                    .map(|entry| alloc::sync::Arc::ptr_eq(&entry.ops, ops))
+                    .map(|entry| narf_lib::tcb_arena::TcbArc::ptr_eq(&entry.ops, ops))
                     .unwrap_or(false)
             });
             if held {

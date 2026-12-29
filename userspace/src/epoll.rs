@@ -13,12 +13,11 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::TcbWeak;
-
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeTicketSpinLock, IrqSafeTicketSpinLockGuard};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use crate::errno::{to_ret, *};
 use crate::fd;
@@ -230,7 +229,7 @@ impl EpollRegistration {
             ready_state: AtomicU8::new(READY_IDLE),
             ready_prev: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             ready_next: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            file: Arc::downgrade(file),
+            file: TcbArc::downgrade(file),
             nests: as_epoll(file).is_some(),
             counted: None,
             memory: None,
@@ -248,7 +247,7 @@ impl EpollRegistration {
     /// The watched file in [`WATCHES`]. The registration's weak reference
     /// keeps the address from being used again.
     fn file_key(&self) -> usize {
-        Weak::as_ptr(&self.file).cast::<()>() as usize
+        TcbWeak::as_ptr(&self.file).cast::<()>() as usize
     }
 
     /// `collect_ready_pass`'s delivery decision for a registration that is
@@ -1207,9 +1206,9 @@ impl EpollInstance {
         }
     }
 
-    pub fn new() -> Arc<Self> {
+    pub fn new() -> TcbArc<Self> {
         let uid = crate::cred::read(current_task_id(), |cred| cred.ids.uid);
-        Arc::new(Self {
+        TcbArc::new(Self {
             inner: IrqSafeTicketSpinLock::new(EpollInner {
                 interest: BTreeMap::new(),
             }),
@@ -1576,7 +1575,7 @@ impl EpollInstance {
                     .interest
                     .get(&fd)
                     .and_then(|item| item.registration.file.upgrade())
-                    .is_some_and(|watched| Arc::ptr_eq(&watched, file));
+                    .is_some_and(|watched| TcbArc::ptr_eq(&watched, file));
                 if matches {
                     g.interest.remove(&fd)
                 } else {
@@ -1620,7 +1619,7 @@ impl EpollInstance {
                 .registration
                 .file
                 .upgrade()
-                .is_some_and(|watched| Arc::ptr_eq(&watched, file));
+                .is_some_and(|watched| TcbArc::ptr_eq(&watched, file));
             if !same_file {
                 return CtlModOutcome::NotFound;
             }
@@ -1739,7 +1738,7 @@ impl EpollInstance {
             unsafe { waiters.unlink_links(raw) };
         } else {
             node.owner.store(owner, Ordering::Release);
-            *node.owner_file.lock() = Some(Arc::downgrade(epfd_file));
+            *node.owner_file.lock() = Some(TcbArc::downgrade(epfd_file));
             // The queue owns one strong reference until task-context disarm or
             // instance destruction.
             let queued = Arc::into_raw(Arc::clone(node)) as *mut EpollWaitNode;
@@ -2636,7 +2635,7 @@ fn nests_too_deep(
     }
     // `ep_loop_check_proc`: the longest one that starts at `target`.
     let mut room = EP_MAX_NESTS - 1 - above;
-    let mut level = alloc::vec![Arc::clone(target)];
+    let mut level: Vec<TcbArc<dyn FileOps>> = alloc::vec![target.clone()];
     loop {
         let mut seen = BTreeSet::new();
         let mut next: Vec<TcbArc<dyn FileOps>> = Vec::new();
@@ -2887,7 +2886,7 @@ pub fn sys_epoll_ctl(ctx: &mut dyn TrapContext) {
     // Linux checks them only after both descriptors resolve. The comparison
     // is on the open file description (`fd_file(f) == fd_file(tf)`), not the
     // descriptor number, so a dup() of epfd is caught too.
-    if Arc::ptr_eq(&ops, &target_ops) {
+    if TcbArc::ptr_eq(&ops, &target_ops) {
         ctx.set_return(to_ret(EINVAL));
         return;
     }
@@ -3625,8 +3624,8 @@ mod tests {
         mask: AtomicU32,
     }
     impl MaskFile {
-        fn new(m: u32) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(m: u32) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 mask: AtomicU32::new(m),
             })
         }
@@ -3694,8 +3693,8 @@ mod tests {
     }
 
     impl RaceFile {
-        fn new(mask: u32, mutate_on_arm: bool, mutate_on_poll: bool) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(mask: u32, mutate_on_arm: bool, mutate_on_poll: bool) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 mask: AtomicU32::new(mask),
                 readiness: narf_lib::readiness::Readiness::new(mask),
                 registration: IrqSafeSpinLock::new(None),
@@ -3782,7 +3781,7 @@ mod tests {
         last_mask: u32,
         cell_backed: bool,
         in_ready: bool,
-    ) -> (Arc<EpollInstance>, Arc<MaskFile>) {
+    ) -> (TcbArc<EpollInstance>, TcbArc<MaskFile>) {
         let file = MaskFile::new(mask);
         let ep = EpollInstance::new();
         let file_ops = file.clone() as TcbArc<dyn FileOps>;
@@ -3905,7 +3904,7 @@ mod tests {
 
         let ep = EpollInstance::new();
         let ep_file: TcbArc<dyn FileOps> = ep.clone();
-        let file = Arc::new(RenotifyFile {
+        let file = TcbArc::new(RenotifyFile {
             readiness: narf_lib::readiness::Readiness::new(POLL_IN),
             polls: AtomicU32::new(0),
         });
@@ -4418,7 +4417,7 @@ mod tests {
         const DEADLINE: u64 = 0x1234_5678;
         let child = EpollInstance::new();
         let child_ops = child.clone() as TcbArc<dyn FileOps>;
-        let timer = Arc::new(DeadlineFile { deadline: DEADLINE });
+        let timer = TcbArc::new(DeadlineFile { deadline: DEADLINE });
         let timer_ops = timer as TcbArc<dyn FileOps>;
         if !child.ctl_add(FD, &timer_ops, 0, EPOLLIN, 0, &child_ops) {
             return TestResult::Fail("child CTL_ADD failed");
@@ -4441,12 +4440,16 @@ mod tests {
         smoke_nested_epoll_forwards_fallback_deadline
     );
 
-    fn watch(epoll: &Arc<EpollInstance>, fd: i32, file: &TcbArc<dyn FileOps>) -> Result<(), i64> {
+    fn watch(
+        epoll: &TcbArc<EpollInstance>,
+        fd: i32,
+        file: &TcbArc<dyn FileOps>,
+    ) -> Result<(), i64> {
         let epoll_ops = epoll.clone() as TcbArc<dyn FileOps>;
         epoll.insert(fd, file, 0, EPOLLIN, 0, &epoll_ops)
     }
 
-    fn ops(epoll: &Arc<EpollInstance>) -> TcbArc<dyn FileOps> {
+    fn ops(epoll: &TcbArc<EpollInstance>) -> TcbArc<dyn FileOps> {
         epoll.clone()
     }
 
@@ -4666,7 +4669,7 @@ mod tests {
         let (ep, _f) = one_fd(EPOLLIN, POLL_IN, 0, false, false);
         let ep_ops = ep.clone() as TcbArc<dyn FileOps>;
         let node = EpollWaitNode::new();
-        WAKE_PROBE_EP.store(Arc::as_ptr(&ep) as *mut EpollInstance, Ordering::Release);
+        WAKE_PROBE_EP.store(TcbArc::as_ptr(&ep) as *mut EpollInstance, Ordering::Release);
         ep.set_parked_waker(&node, &ep_ops, &wake_probe_waker());
         ep.push_ready(&ep.inner.lock().interest[&FD].registration);
         WAKE_PROBE_EP.store(core::ptr::null_mut(), Ordering::Release);
@@ -4878,7 +4881,7 @@ mod tests {
         // fresh; `with_table` seeds stdio at 0/1/2, so installs land at fd 3.
         let task: u64 = 0xE9_02;
 
-        let install = |ep: Arc<EpollInstance>| -> Option<u32> {
+        let install = |ep: TcbArc<EpollInstance>| -> Option<u32> {
             fd::install(
                 task,
                 crate::fd::FdEntry {
@@ -4959,8 +4962,8 @@ mod tests {
     }
 
     impl ParkProbeFile {
-        fn new(task: &Arc<crate::task::Task>, ready_after_resume: bool) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(task: &Arc<crate::task::Task>, ready_after_resume: bool) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 task: Arc::clone(task),
                 ready_after_resume,
                 resumed: AtomicBool::new(false),
@@ -5038,7 +5041,7 @@ mod tests {
     /// A registered task with an epoll fd installed in its table.
     struct ParkFixture {
         task: Arc<crate::task::Task>,
-        ep: Arc<EpollInstance>,
+        ep: TcbArc<EpollInstance>,
         ep_ops: TcbArc<dyn FileOps>,
         epfd: u32,
     }
@@ -5051,7 +5054,7 @@ mod tests {
             let epfd = fd::install(
                 tid,
                 crate::fd::FdEntry {
-                    ops: Arc::clone(&ep_ops),
+                    ops: TcbArc::clone(&ep_ops),
                     offset: 0,
                     flags: 0,
                     status_flags: crate::fd::O_RDWR,
@@ -5341,7 +5344,7 @@ mod tests {
         let next = EpollInstance::new();
         let next_ops = next.clone() as TcbArc<dyn FileOps>;
         next.set_parked_waker(&node, &next_ops, &test_waker(0));
-        let parked = node.owner.load(Ordering::Acquire) == Arc::as_ptr(&next) as usize;
+        let parked = node.owner.load(Ordering::Acquire) == TcbArc::as_ptr(&next) as usize;
         next.disarm_wait_node(&node);
         __test_reset();
         if !released {
@@ -5561,12 +5564,12 @@ mod tests {
         let ep = EpollInstance::new();
         let ep_ops = ep.clone() as TcbArc<dyn FileOps>;
         let file_ops = crate::io_mux::EventFd::new(0, 0) as TcbArc<dyn FileOps>;
-        let strong = Arc::strong_count(&ep_ops);
-        let weak = Arc::weak_count(&ep_ops);
+        let strong = TcbArc::strong_count(&ep_ops);
+        let weak = TcbArc::weak_count(&ep_ops);
         if !ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0x51, &ep_ops) {
             return TestResult::Fail("CTL_ADD failed");
         }
-        if Arc::strong_count(&ep_ops) != strong || Arc::weak_count(&ep_ops) != weak {
+        if TcbArc::strong_count(&ep_ops) != strong || TcbArc::weak_count(&ep_ops) != weak {
             return TestResult::Fail("an armed interest must hold no reference on the epoll file");
         }
         if !ep.ready_list_empty() {
@@ -5585,7 +5588,7 @@ mod tests {
         if ep.ready_list_empty() {
             return TestResult::Fail("the eventfd's wake must list its registration");
         }
-        if Arc::strong_count(&ep_ops) != strong || Arc::weak_count(&ep_ops) != weak {
+        if TcbArc::strong_count(&ep_ops) != strong || TcbArc::weak_count(&ep_ops) != weak {
             return TestResult::Fail("a wake must leave the epoll file's reference counts alone");
         }
         TestResult::Pass

@@ -1160,7 +1160,7 @@ pub(crate) fn shared_policy_files(
         let to = m.base.saturating_add(m.len).min(end);
         let first = m.file_offset.wrapping_add(base - m.base) >> 12;
         files.push(PolicyFile {
-            ops: Arc::clone(&m.ops),
+            ops: TcbArc::clone(&m.ops),
             base,
             first,
             last: first.saturating_add(to.saturating_sub(base) >> 12),
@@ -1193,7 +1193,7 @@ pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(TcbArc<d
     let owners = bucket.lock();
     let mapping = find_owner(&owners, va).filter(|m| !m.private_copy && m.pfn.is_none())?;
     Some((
-        Arc::clone(&mapping.ops),
+        TcbArc::clone(&mapping.ops),
         mapping.file_offset.checked_add(va - mapping.base)?,
     ))
 }
@@ -2234,7 +2234,7 @@ impl SharedFilePages {
         if was_dirty {
             slot.idle_dirty = slot.idle_dirty.saturating_sub(1);
         }
-        let entry_ops = Arc::downgrade(&slot.ops);
+        let entry_ops = TcbArc::downgrade(&slot.ops);
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.ops = entry_ops;
         }
@@ -2320,11 +2320,11 @@ impl SharedFilePages {
         let identity = page.identity;
         self.idle_dirty.insert(key);
         writeback::IDLE_DIRTY_PAGES.fetch_add(1, Ordering::Relaxed);
-        let Some(slot) = self.ensure_slot(identity, || Some(Arc::clone(ops))) else {
+        let Some(slot) = self.ensure_slot(identity, || Some(TcbArc::clone(ops))) else {
             return;
         };
         slot.idle_dirty += 1;
-        let entry_ops = Arc::downgrade(&slot.ops);
+        let entry_ops = TcbArc::downgrade(&slot.ops);
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.ops = entry_ops;
         }
@@ -2708,7 +2708,7 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
         }
         (
             owner.file_offset.checked_add(first_page - owner.base)?,
-            Arc::clone(&owner.ops),
+            TcbArc::clone(&owner.ops),
             owner.base,
             owner.len,
             // A row that does not say is taken to be writable.
@@ -2784,7 +2784,7 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
             // if it ever did.
             let page_offset = offset.saturating_add((index as u64).saturating_mul(4096));
             let outcome = match find_owner_mut(&mut owners, page).filter(|mapping| {
-                Arc::ptr_eq(&mapping.ops, &ops)
+                TcbArc::ptr_eq(&mapping.ops, &ops)
                     && mapping.file_offset.checked_add(page - mapping.base) == Some(page_offset)
             }) {
                 None => WritebackRegistration::Failed,
@@ -2949,7 +2949,7 @@ fn demand_frame_inner(
                 .file_offset
                 .checked_add(page - owner.base)
                 .ok_or(FileFaultError::Bus)?,
-            Arc::clone(&owner.ops),
+            TcbArc::clone(&owner.ops),
             owner.writeback.is_some(),
             owner.private_copy,
             owner.zero_from,
@@ -3087,7 +3087,7 @@ fn demand_frame_inner(
     let registration = {
         let mut owners = owner_bucket.lock_mut();
         match find_owner_mut(&mut owners, page).filter(|mapping| {
-            Arc::ptr_eq(&mapping.ops, &ops)
+            TcbArc::ptr_eq(&mapping.ops, &ops)
                 && mapping.file_offset.checked_add(page - mapping.base) == Some(offset)
         }) {
             None => WritebackRegistration::Failed,
@@ -3359,7 +3359,7 @@ pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) 
                     mapping.base,
                     mapping.len,
                     mapping.file_offset,
-                    Arc::clone(&mapping.ops),
+                    TcbArc::clone(&mapping.ops),
                 )
             })
             .collect()
@@ -3474,7 +3474,7 @@ fn insert_advice_record(records: &mut Vec<AdviceRecord>, mut record: AdviceRecor
         let existing = &records[index];
         let existing_end = existing.base.saturating_add(existing.len);
         let record_end = record.base.saturating_add(record.len);
-        if Arc::ptr_eq(&existing.ops, &record.ops)
+        if TcbArc::ptr_eq(&existing.ops, &record.ops)
             && existing.base <= record_end
             && record.base <= existing_end
         {
@@ -3520,7 +3520,7 @@ pub(crate) fn record_advice_range(address_space_id: u64, base: u64, len: u64) {
             .filter_map(|mapping| {
                 let start = base.max(mapping.base);
                 let stop = end.min(mapping.base.saturating_add(mapping.len));
-                (start < stop).then(|| (start, stop - start, Arc::clone(&mapping.ops)))
+                (start < stop).then(|| (start, stop - start, TcbArc::clone(&mapping.ops)))
             })
             .collect()
     };
@@ -3563,7 +3563,7 @@ pub(crate) fn scrub_advice_range(address_space_id: u64, base: u64, len: u64) {
                 AdviceRecord {
                     base: record.base,
                     len: base - record.base,
-                    ops: Arc::clone(&record.ops),
+                    ops: TcbArc::clone(&record.ops),
                 },
             );
         }
@@ -3667,7 +3667,7 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
         let Some(owner) = find_owner(&owners, fault_page).filter(|mapping| {
             mapping.writeback.is_some()
                 && !mapping.private_copy
-                && Arc::ptr_eq(&mapping.ops, &record.ops)
+                && TcbArc::ptr_eq(&mapping.ops, &record.ops)
         }) else {
             return false;
         };
@@ -3676,7 +3676,7 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
             owner.base,
             owner.base.saturating_add(owner.len),
             owner.file_offset,
-            Arc::clone(&owner.ops),
+            TcbArc::clone(&owner.ops),
         )
     };
     // FileOps::stat may enter the filesystem or block. The owner snapshot
@@ -3750,7 +3750,7 @@ fn classify_owner(address_space_id: u64, page: u64) -> OwnerClass {
             (
                 owner.private_copy,
                 owner.writeback.is_some(),
-                Arc::clone(&owner.ops),
+                TcbArc::clone(&owner.ops),
             )
         })
     };
@@ -4185,7 +4185,7 @@ pub(crate) fn publish_shared_file_pages_checked(
                         .insert(
                             phys,
                             SharedFilePage {
-                                ops: Arc::downgrade(ops),
+                                ops: TcbArc::downgrade(ops),
                                 identity,
                                 offset: page_offset,
                                 phys: candidate,
@@ -4677,7 +4677,7 @@ fn prepare_aliases_locked(
             len: alias_len,
             file_offset,
             mapper: mapping.mapper.clone(),
-            ops: Arc::clone(&mapping.ops),
+            ops: TcbArc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
@@ -4816,7 +4816,7 @@ fn prepare_relocated_owners_locked(
                 .checked_add(source_offset)
                 .ok_or(AddressSpaceError::OutOfRange)?,
             mapper: mapping.mapper.clone(),
-            ops: Arc::clone(&mapping.ops),
+            ops: TcbArc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
@@ -4917,7 +4917,7 @@ fn prepare_punch_suffixes_locked(
             len: mapping_end - end,
             file_offset: mapping.file_offset.saturating_add(end - mapping.base),
             mapper: mapping.mapper.clone(),
-            ops: Arc::clone(&mapping.ops),
+            ops: TcbArc::clone(&mapping.ops),
             futex_identity: mapping.futex_identity,
             lifetime: mapping.lifetime.clone(),
             private_copy: mapping.private_copy,
@@ -5052,7 +5052,7 @@ fn punch_locked(owners: &mut MappingOwnerGuard<'_>, base: u64, len: u64) {
                     // into the surviving half of a punched mapping.
                     file_offset: mapping.file_offset.saturating_add(end - original_base),
                     mapper: mapping.mapper.clone(),
-                    ops: Arc::clone(&mapping.ops),
+                    ops: TcbArc::clone(&mapping.ops),
                     futex_identity: mapping.futex_identity,
                     lifetime: mapping.lifetime.clone(),
                     private_copy: mapping.private_copy,
@@ -5126,7 +5126,7 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
                 base: mapping.base,
                 len: mapping.len,
                 file_offset: mapping.file_offset,
-                ops: Arc::clone(&mapping.ops),
+                ops: TcbArc::clone(&mapping.ops),
                 futex_identity: mapping.futex_identity,
                 lifetime: mapping.lifetime.clone(),
                 private_copy: mapping.private_copy,
@@ -5520,7 +5520,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
                 let low = base.max(mapping.base);
                 let high = end.min(mapping.base.saturating_add(mapping.len));
                 ranges.push((
-                    Arc::clone(&mapping.ops),
+                    TcbArc::clone(&mapping.ops),
                     mapping.file_offset.saturating_add(low - mapping.base),
                     mapping.file_offset.saturating_add(high - mapping.base),
                 ));
@@ -5528,9 +5528,9 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
             if !mapping.private_copy
                 && !files
                     .iter()
-                    .any(|(file, _)| Arc::ptr_eq(file, &mapping.ops))
+                    .any(|(file, _)| TcbArc::ptr_eq(file, &mapping.ops))
             {
-                files.push((Arc::clone(&mapping.ops), mapping.provenance.clone()));
+                files.push((TcbArc::clone(&mapping.ops), mapping.provenance.clone()));
             }
         }
         (ranges, files)
@@ -5910,7 +5910,7 @@ mod tests {
             AdviceRecord {
                 base: 0x1000,
                 len: 128 * 4096,
-                ops: Arc::new(FixedRemapOwner),
+                ops: TcbArc::new(FixedRemapOwner),
             },
         );
         let result = (|| {
@@ -5944,14 +5944,14 @@ mod tests {
         DROPS.store(0, Ordering::Relaxed);
         LIFETIME_DROPS.store(0, Ordering::Relaxed);
 
-        let owner: TcbArc<dyn FileOps> = Arc::new(TestOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(TestOwner);
         let lifetime: Arc<dyn MmapLifetime> = Arc::new(TestLifetime);
         register(
             PARENT,
             0x1000,
             0x3000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             Some(Arc::clone(&lifetime)),
             None,
         );
@@ -6010,7 +6010,7 @@ mod tests {
             0x1000,
             0x3000,
             0,
-            Arc::new(TestOwner),
+            TcbArc::new(TestOwner),
             Some(Arc::new(TestLifetime) as Arc<dyn MmapLifetime>),
             None,
         );
@@ -6081,7 +6081,15 @@ mod tests {
         const BASE: u64 = 0x1000;
         const LEN: u64 = 0x3000;
         let map = || {
-            register(WITNESSED, BASE, LEN, 0, Arc::new(LockWitness), None, None);
+            register(
+                WITNESSED,
+                BASE,
+                LEN,
+                0,
+                TcbArc::new(LockWitness),
+                None,
+                None,
+            );
         };
         let closed = || CLOSED.load(Ordering::Relaxed);
         drop_address_space(WITNESSED);
@@ -6140,13 +6148,13 @@ mod tests {
         const EARLY_FAILURE: u64 = 0x8000;
         const SPLIT: u64 = 0xc000;
         drop_address_space(ADDRESS_SPACE);
-        let owner: TcbArc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         register(
             ADDRESS_SPACE,
             POST_PUNCH,
             0x1000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6155,7 +6163,7 @@ mod tests {
             EARLY_FAILURE,
             0x1000,
             0x1000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6164,7 +6172,7 @@ mod tests {
             SPLIT,
             0x3000,
             0x2000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6224,13 +6232,13 @@ mod tests {
         const ADDRESS_SPACE: u64 = u64::MAX - 21;
         const BASE: u64 = 0x1_0000;
         drop_address_space(ADDRESS_SPACE);
-        let owner: TcbArc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         register(
             ADDRESS_SPACE,
             BASE,
             0x3000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             Some(FileWriteback {
                 offset: 0,
@@ -6434,7 +6442,7 @@ mod tests {
         // static whose address is this file's volume-anchored identity.
         static ANCHOR: AtomicU64 = AtomicU64::new(0);
         let identity = &ANCHOR as *const AtomicU64 as usize;
-        let owner = Arc::new(ZapRaceOwner {
+        let owner = TcbArc::new(ZapRaceOwner {
             size: AtomicU64::new(8192),
             generation: AtomicU64::new(11),
             store: IrqSafeSpinLock::new(alloc::vec![0xA1u8; 8192]),
@@ -6450,7 +6458,7 @@ mod tests {
             VB,
             8192,
             0,
-            Arc::clone(&ops),
+            TcbArc::clone(&ops),
             None,
             Some(FileWriteback {
                 offset: 0,
@@ -6602,13 +6610,13 @@ mod tests {
         const TARGET: u64 = 0x40_000;
         const DESTINATION: u64 = 0x60_000;
         drop_address_space(ADDRESS_SPACE);
-        let owner: TcbArc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         register(
             ADDRESS_SPACE,
             SOURCE,
             0x4000,
             0x80_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             Some(FileWriteback {
                 offset: 0x80_000,
@@ -6620,7 +6628,7 @@ mod tests {
             TARGET,
             0x3000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6705,13 +6713,13 @@ mod tests {
         const EARLY_TARGET: u64 = 0xc0_000;
         const POST_TARGET: u64 = 0x100_000;
         drop_address_space(ADDRESS_SPACE);
-        let owner: TcbArc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         register(
             ADDRESS_SPACE,
             SOURCE,
             0x4000,
             0x20_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             Some(FileWriteback {
                 offset: 0x20_000,
@@ -6756,7 +6764,7 @@ mod tests {
             FIXED - 0x1000,
             0x3000,
             0x30_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6767,7 +6775,7 @@ mod tests {
             EARLY_TARGET,
             0x1000,
             0x40_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6784,7 +6792,7 @@ mod tests {
             POST_TARGET,
             0x1000,
             0x50_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6845,15 +6853,15 @@ mod tests {
         const DESTINATION: u64 = 0x60_000;
         drop_address_space(GAP_AS);
         drop_address_space(OVERLAP_AS);
-        let owner: TcbArc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
 
-        register(GAP_AS, SOURCE, 0x1000, 0, Arc::clone(&owner), None, None);
+        register(GAP_AS, SOURCE, 0x1000, 0, TcbArc::clone(&owner), None, None);
         register(
             GAP_AS,
             SOURCE + 0x2000,
             0x1000,
             0x2000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6868,7 +6876,7 @@ mod tests {
             SOURCE,
             0x2000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6877,7 +6885,7 @@ mod tests {
             SOURCE + 0x1000,
             0x1000,
             0x1000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             None,
         );
@@ -6918,7 +6926,7 @@ mod tests {
     );
 
     fn smoke_shared_file_pending_publications_do_not_free_peer_page() -> TestResult {
-        let ops: TcbArc<dyn FileOps> = Arc::new(TestOwner);
+        let ops: TcbArc<dyn FileOps> = TcbArc::new(TestOwner);
         let first_candidate = match narf_memory::alloc_frame() {
             Ok(frame) => frame.start_address(),
             Err(_) => return TestResult::Skip("frame allocator drained"),
@@ -6977,7 +6985,7 @@ mod tests {
 
     fn smoke_shared_file_idle_cache_requires_current_generation() -> TestResult {
         const OFFSET: u64 = 0x7ffe_0000;
-        let owner = Arc::new(CacheableOwner {
+        let owner = TcbArc::new(CacheableOwner {
             generation: AtomicU64::new(1),
         });
         let ops: TcbArc<dyn FileOps> = owner.clone();
@@ -7059,7 +7067,7 @@ mod tests {
         static ANCHOR: AtomicU64 = AtomicU64::new(0);
         let identity = &ANCHOR as *const _ as usize;
         let generation = Arc::new(AtomicU64::new(7));
-        let open1: TcbArc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let open1: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0x12340001,
             identity,
             generation: generation.clone(),
@@ -7076,7 +7084,7 @@ mod tests {
             publish_shared_file_pages(&open1, 0, alloc::vec![candidate], Some(7));
         publication.commit();
         drop(open1);
-        let other: TcbArc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let other: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0x12340002,
             identity,
             generation,
@@ -7149,7 +7157,7 @@ mod tests {
             Ok(frame) => frame.start_address(),
             Err(_) => return TestResult::Skip("frame allocator drained"),
         };
-        let open1: TcbArc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let open1: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0,
             identity,
             generation: Arc::clone(&generation),
@@ -7171,7 +7179,7 @@ mod tests {
 
         // A fresh open of the same file (a new object, same anchored
         // identity and generation) must reuse the retained page.
-        let open2: TcbArc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let open2: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0,
             identity,
             generation: Arc::clone(&generation),
@@ -7213,7 +7221,7 @@ mod tests {
             Ok(frame) => frame.start_address(),
             Err(_) => return TestResult::Skip("frame allocator drained"),
         };
-        let plain: TcbArc<dyn FileOps> = Arc::new(TestOwner);
+        let plain: TcbArc<dyn FileOps> = TcbArc::new(TestOwner);
         let (plain_phys, plain_pub) =
             publish_shared_file_pages(&plain, OFFSET, alloc::vec![plain_candidate], None);
         let plain_canonical = plain_phys == alloc::vec![plain_candidate];

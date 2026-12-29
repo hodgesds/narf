@@ -186,7 +186,7 @@ impl core::fmt::Debug for ResolvedFd {
 impl ResolvedFd {
     fn from_table(table: &FdTable, fd: u32) -> Option<Self> {
         Some(Self {
-            ops: Arc::clone(&table.get(fd)?.ops),
+            ops: TcbArc::clone(&table.get(fd)?.ops),
             description: table.description(fd)?,
             flags: table.get(fd)?.flags,
         })
@@ -203,7 +203,7 @@ struct Slot {
 impl Slot {
     fn new(entry: &FdEntry, description: &Description) -> Self {
         Self {
-            ops: Arc::downgrade(&entry.ops),
+            ops: TcbArc::downgrade(&entry.ops),
             description: Arc::downgrade(description),
             flags: entry.flags,
         }
@@ -211,7 +211,7 @@ impl Slot {
 
     fn same_as(&self, other: &Self) -> bool {
         self.flags == other.flags
-            && Weak::ptr_eq(&self.ops, &other.ops)
+            && TcbWeak::ptr_eq(&self.ops, &other.ops)
             && Weak::ptr_eq(&self.description, &other.description)
     }
 }
@@ -431,7 +431,7 @@ mod tests {
     use crate::abi_test_support::*;
 
     fn file() -> TcbArc<dyn FileOps> {
-        Arc::new(crate::fd::ConsoleFile::new())
+        TcbArc::new(crate::fd::ConsoleFile::new())
     }
 
     fn entry(ops: TcbArc<dyn FileOps>) -> FdEntry {
@@ -451,8 +451,8 @@ mod tests {
 
     fn smoke_fd_rcu_mutation_and_reuse() -> TestResult {
         let first = file();
-        let table = table(Arc::clone(&first));
-        if !Arc::ptr_eq(&lookup(&table, 4).unwrap().ops, &first) {
+        let table = table(TcbArc::clone(&first));
+        if !TcbArc::ptr_eq(&lookup(&table, 4).unwrap().ops, &first) {
             return TestResult::Fail("initial lookup changed file identity");
         }
         {
@@ -463,9 +463,9 @@ mod tests {
             return TestResult::Fail("mutable descriptor flags were not published");
         }
         let second = file();
-        table.lock().set(4, entry(Arc::clone(&second)));
+        table.lock().set(4, entry(TcbArc::clone(&second)));
         let resolved = lookup(&table, 4).unwrap();
-        if !Arc::ptr_eq(&resolved.ops, &second) || resolved.flags != 0 {
+        if !TcbArc::ptr_eq(&resolved.ops, &second) || resolved.flags != 0 {
             return TestResult::Fail("reused slot retained the previous descriptor");
         }
         table.lock().take(4);
@@ -630,7 +630,7 @@ mod tests {
             let shared = FAKE_TASK + 1;
             let forked = FAKE_TASK + 2;
             let first = file();
-            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(Arc::clone(&first))));
+            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(TcbArc::clone(&first))));
             drop(crate::fd::lookup(FAKE_TASK, 4));
             crate::fd::share(FAKE_TASK, shared);
             drop(crate::fd::lookup(shared, 4));
@@ -643,9 +643,9 @@ mod tests {
                 return Err("forked table was skipped by the file alias check");
             }
             let second = file();
-            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(Arc::clone(&second))));
-            if !Arc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
-                || !Arc::ptr_eq(&crate::fd::lookup(forked, 4).unwrap().ops, &first)
+            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(TcbArc::clone(&second))));
+            if !TcbArc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
+                || !TcbArc::ptr_eq(&crate::fd::lookup(forked, 4).unwrap().ops, &first)
             {
                 return Err("fork/shared table read views have incorrect ownership");
             }
@@ -658,7 +658,7 @@ mod tests {
             drop(crate::fd::lookup(shared, 4));
             crate::fd::with_table(FAKE_TASK, |t| t.close_range(4, 4, false));
             if crate::fd::lookup(FAKE_TASK, 4).is_some()
-                || !Arc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
+                || !TcbArc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
             {
                 return Err("parent close changed the unshared read view");
             }

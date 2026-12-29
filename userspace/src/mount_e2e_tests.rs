@@ -3036,7 +3036,7 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
     }
 
     struct SlowDir {
-        file: Arc<SlowFile>,
+        file: TcbArc<SlowFile>,
     }
     impl DirOps for SlowDir {
         fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
@@ -3048,7 +3048,7 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
     }
 
     struct SlowFs {
-        root: Arc<SlowDir>,
+        root: TcbArc<SlowDir>,
     }
     impl FsInstance for SlowFs {
         fn root(&self) -> TcbArc<dyn DirOps> {
@@ -3070,8 +3070,8 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
     // ELF — so a COMPLETED read reaches ELF validation and fails InvalidOp
     // without ever building a user context.
     let fs: TcbArc<dyn FsInstance> = TcbArc::new(SlowFs {
-        root: Arc::new(SlowDir {
-            file: Arc::new(SlowFile {
+        root: TcbArc::new(SlowDir {
+            file: TcbArc::new(SlowFile {
                 data: alloc::vec![0xAAu8; 128],
             }),
         }),

@@ -241,8 +241,8 @@ struct NeverFile {
 }
 
 impl NeverFile {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             full_syncs: AtomicUsize::new(0),
@@ -355,7 +355,7 @@ fn smoke_killable_wait_leaves_pollable_descriptors_alone() -> TestResult {
     let _fixture = DetachFixture::new(SYSCALL_TASK);
     crate::handlers::install_task_id_lookup(syscall_task);
     let plain: TcbArc<dyn FileOps> = NeverFile::new();
-    let event = Arc::new(EventFile(AtomicUsize::new(0)));
+    let event = TcbArc::new(EventFile(AtomicUsize::new(0)));
     let pollable: TcbArc<dyn FileOps> = event.clone();
     if !stores_file_data(plain.as_ref()) || stores_file_data(pollable.as_ref()) {
         return TestResult::Fail("a pollable descriptor was classed as stored file data");
@@ -638,7 +638,7 @@ struct SyncState {
 struct StuckSync(Arc<SyncState>);
 
 impl StuckSync {
-    fn new(kill_at: usize, kill: fn()) -> (Arc<Self>, Arc<SyncState>) {
+    fn new(kill_at: usize, kill: fn()) -> (TcbArc<Self>, Arc<SyncState>) {
         let state = Arc::new(SyncState {
             polls: AtomicUsize::new(0),
             kill_at,
@@ -646,7 +646,7 @@ impl StuckSync {
             release: AtomicBool::new(false),
             finished: AtomicUsize::new(0),
         });
-        (Arc::new(Self(state.clone())), state)
+        (TcbArc::new(Self(state.clone())), state)
     }
 
     fn commit(&self) -> FsFuture<'static, ()> {

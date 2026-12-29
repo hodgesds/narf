@@ -3160,7 +3160,7 @@ fn smoke_abi_socket_message_scratch_boundaries() -> TestResult {
                 let received =
                     u32::from_ne_bytes(received_control[start..start + 4].try_into().unwrap());
                 let copy = fd::lookup(FAKE_TASK, received).ok_or("received fd missing")?;
-                if !Arc::ptr_eq(&copy.ops, &original.ops)
+                if !narf_lib::tcb_arena::TcbArc::ptr_eq(&copy.ops, &original.ops)
                     || !Arc::ptr_eq(&copy.description, &original.description)
                     || copy.flags != fd::FD_CLOEXEC
                     || copy.description.status_flags() & fd::O_NONBLOCK == 0

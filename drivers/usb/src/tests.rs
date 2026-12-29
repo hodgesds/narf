@@ -6323,7 +6323,8 @@ fn smoke_fp_ctrl_transfer_ioctl() -> TestResult {
             return TestResult::Fail("test device should be in the registry");
         }
     };
-    let transport = alloc::sync::Arc::new(FakeFpTransport::new(0, alloc::vec![0xAA, 0xBB]));
+    let transport =
+        narf_lib::tcb_arena::TcbArc::new(FakeFpTransport::new(0, alloc::vec![0xAA, 0xBB]));
     let node = __test_fp_node(dev, transport.clone());
     let ctx = MemCtx::new();
     let mut fail: Option<&str> = None;
@@ -6512,7 +6513,7 @@ fn smoke_fp_bind_fake_controller() -> TestResult {
     };
     use crate::xhci::EndpointKind;
     __reset_fp_for_test();
-    let fake = alloc::sync::Arc::new(FakeFpTransport::new(5, alloc::vec![]));
+    let fake = narf_lib::tcb_arena::TcbArc::new(FakeFpTransport::new(5, alloc::vec![]));
     let cfg = fp_cfg_bulk_pair();
     let cfg_intr = fp_cfg_intr_only();
     let mut fail: Option<&str> = None;
@@ -6718,7 +6719,7 @@ fn smoke_fp_node_read_write_via_devfs() -> TestResult {
         try_bind_fingerprint_already_addressed, with_device,
     };
     __reset_fp_for_test();
-    let fake = alloc::sync::Arc::new(FakeFpTransport::new(5, alloc::vec![]));
+    let fake = narf_lib::tcb_arena::TcbArc::new(FakeFpTransport::new(5, alloc::vec![]));
     let cfg = fp_cfg_bulk_pair();
     let cfg_intr = fp_cfg_intr_only();
     let mut fail: Option<&str> = None;
@@ -6892,7 +6893,7 @@ fn smoke_fp_wbdi_e2e_fake_controller() -> TestResult {
     set[14..22].copy_from_slice(b"WINUSB\0\0");
     set[22..30].copy_from_slice(b"WBDI\0\0\0\0");
 
-    let fake = alloc::sync::Arc::new(FakeFpTransport::new(5, alloc::vec![]));
+    let fake = narf_lib::tcb_arena::TcbArc::new(FakeFpTransport::new(5, alloc::vec![]));
     fake.script_control_in((0x80, 6, 0x0F00, 0, 5), bos_header.to_vec());
     fake.script_control_in((0x80, 6, 0x0F00, 0, 33), bos_blob.clone());
     fake.script_control_in((0xC0, 0x42, 0, 0x07, 30), set);

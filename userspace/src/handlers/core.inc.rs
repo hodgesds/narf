@@ -2040,7 +2040,7 @@ fn proc_namespace_fd_from_path(
     path: &str,
     proc_prefix: &str,
     creds: PtraceCreds,
-) -> Result<Option<alloc::sync::Arc<crate::namespaces::NsFd>>, i64> {
+) -> Result<Option<narf_lib::tcb_arena::TcbArc<crate::namespaces::NsFd>>, i64> {
     let Some((owner, flavour)) = proc_namespace_link(caller, path, proc_prefix) else {
         return Ok(None);
     };
@@ -2846,8 +2846,8 @@ fn open_impl_reserved(
     let mut open_parent: Option<TcbArc<dyn narf_filesystem::DirOps>> = None;
     let ops =
         if let Some(FastCreateResolution::Existing { node, parent, .. }) = fast_create.as_ref() {
-            open_parent = Some(Arc::clone(parent));
-            Some(Arc::clone(node))
+            open_parent = Some(TcbArc::clone(parent));
+            Some(TcbArc::clone(node))
         } else if fast_create.is_some() {
             None
         } else if mnt_len == 0 {
@@ -3206,7 +3206,7 @@ fn open_impl_reserved(
     // still -EBADF, as `fdget` masks FMODE_PATH — see sys_getdents_common).
     if flags & O_PATH != 0 {
         let ops = if let Some(dirops) = ops.as_dir() {
-            alloc::sync::Arc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
+            narf_lib::tcb_arena::TcbArc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
         } else {
             ops
         };
@@ -3242,7 +3242,7 @@ fn open_impl_reserved(
                 }
             }
             Some(id) => match narf_filesystem::devfs_pty::pty_by_id(id) {
-                Some(pty) => Arc::new(narf_filesystem::devfs_pty::PtySlave::new(pty)),
+                Some(pty) => TcbArc::new(narf_filesystem::devfs_pty::PtySlave::new(pty)),
                 None => {
                     ctx.set_return(errno_ret(ENXIO)); // -ENXIO
                     return;
@@ -3253,7 +3253,7 @@ fn open_impl_reserved(
                 return;
             }
         };
-        Arc::new(CurrentTtyFile {
+        TcbArc::new(CurrentTtyFile {
             inner: selected,
             inode: ops.ino(),
         }) as TcbArc<dyn narf_filesystem::FileOps>
@@ -3558,7 +3558,7 @@ fn open_impl_reserved(
                 return;
             }
         };
-        alloc::sync::Arc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
+        narf_lib::tcb_arena::TcbArc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
     } else {
         ops
     };
@@ -3578,7 +3578,7 @@ fn open_impl_reserved(
         open_fifo(
             ctx,
             shared,
-            Arc::clone(&ops),
+            TcbArc::clone(&ops),
             node_ino,
             perms,
             fifo_uid,
@@ -4135,7 +4135,7 @@ fn open_fifo(
 
     // Build + install the per-open handle. This registers the direction's
     // open count, which is exactly what the peer rendezvous observes.
-    let handle = Arc::new(narf_filesystem::fifo::FifoHandle::open_owned(
+    let handle = narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fifo::FifoHandle::open_owned(
         shared.clone(),
         inode_owner,
         node_ino,
@@ -5705,16 +5705,16 @@ fn stat_linux_path(
 static MEMFD_ARCS: ArcShardTable<crate::linux_compat::MemFdFile> =
     [const { ArcShard::new() }; ARC_SHARDS];
 
-fn memfd_arc_register(arc: &alloc::sync::Arc<crate::linux_compat::MemFdFile>) {
+fn memfd_arc_register(arc: &narf_lib::tcb_arena::TcbArc<crate::linux_compat::MemFdFile>) {
     arc_shard_register(&MEMFD_ARCS, arc);
 }
 
 pub(crate) fn memfd_arc_from_fd(
     task: u64,
     fd: u32,
-) -> Option<alloc::sync::Arc<crate::linux_compat::MemFdFile>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<crate::linux_compat::MemFdFile>> {
     let arc_ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone())).flatten()?;
-    let raw = alloc::sync::Arc::as_ptr(&arc_ops) as *const () as usize;
+    let raw = narf_lib::tcb_arena::TcbArc::as_ptr(&arc_ops) as *const () as usize;
     arc_shard_get(&MEMFD_ARCS, raw)
 }
 
@@ -17449,7 +17449,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // matching Linux copy_files followed by pidfd_prepare.
     if let (Some(st), Some(reserved_fd)) = (pidfd_state, reserved_pidfd) {
         let file: TcbArc<dyn narf_filesystem::FileOps> =
-            alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(st));
+            narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(st));
         let installed = crate::fd::with_table(parent_pid, |table| {
             table.install_reserved_batch(alloc::vec![(
                 reserved_fd,

@@ -407,7 +407,7 @@ fn rw_hint_key(ops: &TcbArc<dyn narf_filesystem::FileOps>) -> RwHintKey {
     if attrs.tracked && attrs.dev != 0 && ino != 0 {
         (attrs.dev, ino, 0)
     } else {
-        (0, 0, alloc::sync::Arc::as_ptr(ops) as *const () as usize)
+        (0, 0, narf_lib::tcb_arena::TcbArc::as_ptr(ops) as *const () as usize)
     }
 }
 
@@ -443,7 +443,7 @@ fn rw_hint_set(ops: &TcbArc<dyn narf_filesystem::FileOps>, hint: u64) {
             key,
             RwHintEntry {
                 hint,
-                witness: (key.2 != 0).then(|| alloc::sync::Arc::downgrade(ops)),
+                witness: (key.2 != 0).then(|| narf_lib::tcb_arena::TcbArc::downgrade(ops)),
             },
         );
     }

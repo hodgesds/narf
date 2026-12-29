@@ -169,7 +169,7 @@ impl Fixture {
             on_write: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
         });
-        let ops: TcbArc<dyn FileOps> = Arc::new(MemFile {
+        let ops: TcbArc<dyn FileOps> = TcbArc::new(MemFile {
             store: Arc::clone(&store),
             generation: AtomicU64::new(1),
             device: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
@@ -191,7 +191,7 @@ impl Fixture {
     /// Fault `count` pages in from `first`, as a `MAP_SHARED` mapping does:
     /// read each into a fresh frame, publish, take the mapping reference.
     fn map(&mut self, first: usize, count: usize) -> Option<Vec<PhysAddr>> {
-        let ops = Arc::clone(self.ops());
+        let ops = TcbArc::clone(self.ops());
         let mut candidates = Vec::new();
         for index in first..first + count {
             let frame = narf_memory::alloc_frame().ok()?.start_address();
@@ -1150,7 +1150,7 @@ fn smoke_fsync_yields_between_batches() -> TestResult {
     static FSYNC_OK: AtomicBool = AtomicBool::new(false);
     static YIELD_POINTS: AtomicU64 = AtomicU64::new(0);
     FSYNC_OK.store(false, Ordering::Release);
-    let ops = Arc::clone(fixture.ops());
+    let ops = TcbArc::clone(fixture.ops());
     narf_scheduler::__reset_queues_for_test();
     narf_scheduler::spawn(sibling());
     narf_scheduler::spawn_stackful(async move {
@@ -1776,7 +1776,7 @@ fn smoke_write2_waits_for_a_batch_in_flight() -> TestResult {
     };
     let mut cx = Context::from_waker(Waker::noop());
     let mut write = core::pin::pin!(write_and_note_with_options(
-        Arc::clone(fixture.ops()),
+        TcbArc::clone(fixture.ops()),
         64,
         b"locked write".to_vec(),
         narf_filesystem::WriteOptions::default()
@@ -1968,7 +1968,7 @@ fn smoke_read_of_an_unmapped_file_costs_the_cache_nothing() -> TestResult {
     if mapped.map(0, 1).is_none() {
         return TestResult::Fail("could not map the other test file");
     }
-    let file: TcbArc<dyn FileOps> = Arc::new(PatternFile);
+    let file: TcbArc<dyn FileOps> = TcbArc::new(PatternFile);
     if anchor_bucket(file.mmap_backing_identity()).load(Ordering::Acquire) != 0 {
         // The lock-free filter is shared by hash; this file landed in a
         // bucket another entry uses, which a later run will not repeat.
@@ -2541,7 +2541,7 @@ kernel_test_in!(
 fn smoke_fill_racing_a_truncate_is_read_again() -> TestResult {
     let fixture = Fixture::new(2);
     fixture.store.bytes.lock().fill(0x77);
-    let ops = Arc::clone(fixture.ops());
+    let ops = TcbArc::clone(fixture.ops());
     // The fault's read, before the truncate.
     let changes = content_changes(ops.mmap_backing_identity());
     let generation = ops.mmap_cache_generation();
@@ -2601,7 +2601,7 @@ kernel_test_in!(
 fn smoke_fill_racing_an_invalidation_is_read_again() -> TestResult {
     let fixture = Fixture::new(1);
     fixture.store.bytes.lock().fill(0x77);
-    let ops = Arc::clone(fixture.ops());
+    let ops = TcbArc::clone(fixture.ops());
     for (what, change) in [
         (
             "an invalidation",
@@ -2666,7 +2666,7 @@ fn smoke_write_to_object_without_file_pages_skips_cache_bookkeeping() -> TestRes
     }
     let mut cx = Context::from_waker(Waker::noop());
     let mut write = core::pin::pin!(write_and_note_with_options(
-        Arc::clone(&eventfd),
+        TcbArc::clone(&eventfd),
         0,
         1u64.to_ne_bytes().to_vec(),
         narf_filesystem::WriteOptions::default()

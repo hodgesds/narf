@@ -1475,7 +1475,10 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
             },
         )
     });
-    match install_fd(Arc::new(FsContextFile { id }), a.arg1 & FSOPEN_CLOEXEC != 0) {
+    match install_fd(
+        TcbArc::new(FsContextFile { id }),
+        a.arg1 & FSOPEN_CLOEXEC != 0,
+    ) {
         Some(n) => ctx.set_return(ok(n as u64)),
         None => {
             // `fs/namespace.c` and `fs/fsopen.c` publish these descriptors with
@@ -1936,7 +1939,7 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
         )
     });
     match install_fd(
-        Arc::new(MountObjectFile::new(mid, root)),
+        TcbArc::new(MountObjectFile::new(mid, root)),
         flags & FSMOUNT_CLOEXEC != 0,
     ) {
         Some(n) => ctx.set_return(ok(n as u64)),
@@ -2223,7 +2226,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
                 .filter(|_| !clone && same_reference(&selected.active, &base_mount.active))
                 .and_then(|(base, _file)| ATTACHED.lock().get(base).copied());
             with_mounts(|m| m.insert(mid, selected));
-            let file = Arc::new(MountObjectFile::new(mid, root));
+            let file = TcbArc::new(MountObjectFile::new(mid, root));
             if let Some(id) = on {
                 ATTACHED.lock().insert(mid, id);
             }
@@ -2336,7 +2339,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     let root = MountRoot::of(&mount.fs);
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| m.insert(mid, mount));
-    let file = Arc::new(MountObjectFile::new(mid, root));
+    let file = TcbArc::new(MountObjectFile::new(mid, root));
     // An `O_PATH` fd holds the mount it is on (`f_path.mnt`).
     if let Some(id) = current_mount_id_at(&path).filter(|_| !clone) {
         ATTACHED.lock().insert(mid, id);
@@ -2483,7 +2486,10 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
             },
         )
     });
-    match install_fd(Arc::new(FsContextFile { id }), flags & FSPICK_CLOEXEC != 0) {
+    match install_fd(
+        TcbArc::new(FsContextFile { id }),
+        flags & FSPICK_CLOEXEC != 0,
+    ) {
         Some(n) => ctx.set_return(ok(n as u64)),
         None => {
             // `fs/namespace.c` and `fs/fsopen.c` publish these descriptors with

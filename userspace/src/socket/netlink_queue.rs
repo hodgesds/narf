@@ -19,11 +19,11 @@ use crate::errno;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
 use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_net::netlink_dump::{Answer, Dump, Reader, LARGE};
 use narf_net::netlink_netfilter::Sender;
 use narf_net::netlink_route::link_ops::LinkNets;
@@ -161,14 +161,14 @@ impl<'a> CurrentTask<'a> {
     }
 
     /// The netfilter sockets in `group` that hear the socket's namespace.
-    fn members(&self, group: u32) -> Vec<(Arc<SocketFile>, Origin)> {
-        let sockets: Vec<Arc<SocketFile>> = {
+    fn members(&self, group: u32) -> Vec<(TcbArc<SocketFile>, Origin)> {
+        let sockets: Vec<TcbArc<SocketFile>> = {
             let mut sockets = NETLINK_SOCKETS.lock();
             sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
+            sockets.iter().filter_map(TcbWeak::upgrade).collect()
         };
         let namespace = self.socket.net_ns_id();
-        let as_member = |socket: Arc<SocketFile>| {
+        let as_member = |socket: TcbArc<SocketFile>| {
             if socket.protocol != NETLINK_NETFILTER
                 || !socket.netlink_memberships.lock().contains(&group)
             {
@@ -230,7 +230,7 @@ impl Sender for CurrentTask<'_> {
         for (echo, message) in datagrams {
             for (member, origin) in &members {
                 // `nlmsg_notify`: the sender hears of it once.
-                if !(*echo && core::ptr::eq(Arc::as_ptr(member), self.socket)) {
+                if !(*echo && core::ptr::eq(TcbArc::as_ptr(member), self.socket)) {
                     member.queue_netlink_multicast(*origin, message);
                 }
             }

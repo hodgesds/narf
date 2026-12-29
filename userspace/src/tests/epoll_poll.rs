@@ -4032,7 +4032,7 @@ fn smoke_epoll_maxevents_does_not_ack_undisclosed_source() -> TestResult {
         let epfd = call(Syscall::EpollCreate, SyscallArgs::default()).value as u32;
         let mut sources = alloc::vec::Vec::new();
         for userdata in [0x31u64, 0x32u64] {
-            let source = Arc::new(AckClearsReadyFile(AtomicU32::new(narf_filesystem::POLL_IN)));
+            let source = TcbArc::new(AckClearsReadyFile(AtomicU32::new(narf_filesystem::POLL_IN)));
             let fd = crate::fd::install(
                 task,
                 crate::fd::FdEntry {
@@ -4168,7 +4168,7 @@ fn smoke_epoll_epollet_change_edge_survives_back_to_back_changes() -> TestResult
     let task = setup_poll_test();
     let result = (|| {
         let epfd = call(Syscall::EpollCreate, SyscallArgs::default()).value as u32;
-        let source = Arc::new(ChangeEdgeFile {
+        let source = TcbArc::new(ChangeEdgeFile {
             generation: AtomicU32::new(0),
             seen: AtomicU32::new(0),
         });
@@ -4565,8 +4565,8 @@ fn smoke_poll_watchdog_reads_the_published_level() -> TestResult {
         level: Option<narf_lib::readiness::Readiness>,
     }
     impl Published {
-        fn new(level: Option<u32>) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(level: Option<u32>) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 level: level.map(narf_lib::readiness::Readiness::new),
             })
         }
@@ -4766,7 +4766,7 @@ fn smoke_poll_holds_files_across_sibling_close() -> TestResult {
     let fd = match crate::fd::install(
         TID,
         crate::fd::FdEntry {
-            ops: Arc::new(NeverReadable),
+            ops: TcbArc::new(NeverReadable),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -4875,7 +4875,7 @@ fn smoke_poll_death_releases_the_polled_files() -> TestResult {
     let Some(fd) = crate::fd::install(
         TID,
         crate::fd::FdEntry {
-            ops: Arc::new(SaysClosed),
+            ops: TcbArc::new(SaysClosed),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -4997,7 +4997,7 @@ fn smoke_poll_readiness_arm_coverage_preserves_legacy_wakes() -> TestResult {
     let Some(cell_fd) = crate::fd::install(
         TID,
         crate::fd::FdEntry {
-            ops: Arc::new(CellBackedFile {
+            ops: TcbArc::new(CellBackedFile {
                 readiness: narf_lib::readiness::Readiness::new(0),
             }),
             offset: 0,
@@ -5012,7 +5012,7 @@ fn smoke_poll_readiness_arm_coverage_preserves_legacy_wakes() -> TestResult {
     let Some(legacy_fd) = crate::fd::install(
         TID,
         crate::fd::FdEntry {
-            ops: Arc::new(LegacyFile),
+            ops: TcbArc::new(LegacyFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -5104,7 +5104,7 @@ fn smoke_installed_poll_files_ready_is_exact_per_fd() -> TestResult {
         let fd = crate::fd::install(
             tid,
             crate::fd::FdEntry {
-                ops: Arc::new(FixedReadiness(ready_mask)),
+                ops: TcbArc::new(FixedReadiness(ready_mask)),
                 offset: 0,
                 flags: 0,
                 status_flags: 0,
@@ -5377,7 +5377,7 @@ fn smoke_epoll_et_event_during_scan_is_not_lost() -> TestResult {
     }
 
     struct TriggerFile {
-        target: Arc<CellFile>,
+        target: TcbArc<CellFile>,
         armed: AtomicBool,
         polls: AtomicU32,
     }
@@ -5430,9 +5430,9 @@ fn smoke_epoll_et_event_during_scan_is_not_lost() -> TestResult {
     }
     let epfd = epfd_r.value as u32;
 
-    let b = Arc::new(CellFile(Readiness::new(0)));
-    let a = Arc::new(TriggerFile {
-        target: Arc::clone(&b),
+    let b = TcbArc::new(CellFile(Readiness::new(0)));
+    let a = TcbArc::new(TriggerFile {
+        target: TcbArc::clone(&b),
         armed: AtomicBool::new(false),
         polls: AtomicU32::new(0),
     });

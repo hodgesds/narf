@@ -110,7 +110,7 @@ pub(crate) fn rmdir_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastCo
             refused = Some(-EBUSY);
             return None;
         }
-        removed_from = Some(alloc::sync::Arc::clone(&parent));
+        removed_from = Some(narf_lib::tcb_arena::TcbArc::clone(&parent));
         watched = crate::fsnotify::hooks::victim(fs, &*parent, leaf);
         match poll_blocking(parent.rmdir(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.
