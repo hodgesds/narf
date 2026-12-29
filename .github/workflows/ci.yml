@@ -1600,6 +1600,12 @@ jobs:
           if [ -n "$GROUP_SUBSYSTEMS" ]; then
             args+=(--split --subsystem "$GROUP_SUBSYSTEMS")
           fi
+          # The runner has 4 CPUs. The interrupts of 16 emulated ones
+          # leave too little of them for the longest of the tests. No
+          # btrfs test needs more than 5 CPUs or a second NUMA node.
+          case "$GROUP_ARCH:$GROUP_SUBSYSTEMS" in
+            x86_64:*btrfs*) export NARF_QEMU_SMP=6 ;;
+          esac
           echo "kernel-test group $GROUP_LABEL ($GROUP_ARCH): subsystems=${GROUP_SUBSYSTEMS:-<all>} exclude=$GROUP_EXCLUDE"
           cargo narf test test "${args[@]}" 2>&1 | tee result/group.log
           rc=${PIPESTATUS[0]}
