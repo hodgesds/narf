@@ -451,7 +451,7 @@ impl PsockSocket for SocketFile {
         let Some((rx, _)) = self.loopback_rings() else {
             return narf_net::tcp_bpf::ingress(self.kernel_tcb_id()?, data);
         };
-        let Ok(n) = rx.write(data) else {
+        let Ok(n) = rx.write_judged(data) else {
             // sk_psock_backlog: -EAGAIN, again a jiffy later. No reader comes
             // to an empty ring.
             if let Some(psock) = self.psock() {

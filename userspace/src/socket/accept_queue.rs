@@ -29,6 +29,7 @@ use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_diag::DiagRequest;
 use narf_net::tcp::backlog::{self, Waiting, WithinHost};
 use narf_net::tcp::defer::secs_to_retrans;
+use narf_net::tcp::within_host::End;
 use narf_scheduler::narf_time::timer::{
     del_timer, jiffies, jiffies_to_ns, mod_timer_checked, ns_to_jiffies, TimerList, TimerRef,
 };
@@ -71,6 +72,8 @@ pub(super) struct HalfOpen {
     sent: AtomicBool,
     /// Where it counts.
     within: TcbArc<WithinHost>,
+    /// The listener's end, which has the counters.
+    end: End,
     net_ns_id: u64,
     listener: Weak<SocketFile>,
     /// Where the listener waits for connections.
@@ -116,8 +119,9 @@ fn timeout_ns(timeouts: u8) -> u64 {
 }
 
 impl HalfOpen {
-    /// For a connection to `listener`, whose state the caller has not locked.
-    pub(super) fn new(listener: &Arc<SocketFile>) -> Arc<Self> {
+    /// For a connection to `listener`, whose end is `end`. The caller has not locked the
+    /// state of the listener.
+    pub(super) fn new(listener: &Arc<SocketFile>, end: End) -> Arc<Self> {
         let within = match &*listener.state.lock() {
             SocketState::InetListener { pending, .. }
             | SocketState::Inet6Listener { pending, .. } => Some(pending.within.clone()),
@@ -130,6 +134,7 @@ impl HalfOpen {
             young: AtomicBool::new(false),
             answered: AtomicBool::new(false),
             sent: AtomicBool::new(false),
+            end,
             net_ns_id: listener.net_ns_id(),
             // One that does not listen any more takes no connection.
             within: within.unwrap_or_else(|| TcbArc::new(WithinHost::default())),
@@ -194,6 +199,7 @@ impl HalfOpen {
         backlog::dropped(self.net_ns_id, true, 1);
         let ctl = narf_lib::sysctl::tcp::of(self.net_ns_id);
         if ctl.abort_on_overflow.is_on() {
+            self.end.forgotten();
             self.drop_request();
         } else {
             self.answered.store(true, Ordering::Release);
@@ -214,6 +220,7 @@ impl HalfOpen {
             self.within.removed();
             return Err(other);
         }
+        self.end.established();
         self.request_over();
         self.readiness.set(POLL_IN, 0);
         self.readiness.notify(POLL_IN);
@@ -285,9 +292,13 @@ impl HalfOpen {
         let timer = self.within.synack_timer(syncnt, &ctl, defer);
         // `num_timeout` until now. The client has acknowledged the first SYN-ACK.
         let before = u32::from(timeouts) - 1;
+        let resends = timer.resends(before, true);
         if timer.expires(before, true) {
             self.expire();
-        } else if self.is_answered() || timer.resends(before, true) {
+        } else if self.is_answered() || resends {
+            if resends {
+                self.end.repeated();
+            }
             let _ = self.complete();
         }
         if self.turn.load(Ordering::Acquire) == NONE_YET {
@@ -300,6 +311,7 @@ impl HalfOpen {
     /// connection, of which its client learns once it sends something, or sends again what
     /// nobody has acknowledged.
     fn expire(self: &Arc<Self>) {
+        self.end.forgotten();
         if self.sent.load(Ordering::Acquire) {
             self.drop_request();
             return;
@@ -344,7 +356,10 @@ impl HalfOpen {
             Ordering::Acquire,
         );
         match gone {
-            Ok(_) => self.request_over(),
+            Ok(_) => {
+                self.end.forgotten();
+                self.request_over();
+            }
             // Forgotten just now.
             Err(LISTENER_GONE) => {}
             Err(other) => {

@@ -40,6 +40,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::SockMemcg;
 use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
 use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
+use narf_net::tcp::within_host::End;
 
 mod accept_queue;
 pub(crate) mod af_alg;
@@ -2719,28 +2720,51 @@ impl SocketFile {
         }
     }
 
-    /// The rings of a loopback TCP connection that this socket opens: the one it
-    /// writes to, and the one it reads. What waits in a ring is memory of the
-    /// socket that reads it. The other end has no cgroup until it is accepted.
-    fn tcp_loopback_rings(&self, half_open: Option<Arc<HalfOpen>>) -> (Arc<RingBuf>, Arc<RingBuf>) {
+    /// The rings of a loopback TCP connection that this socket opens, whose ends are
+    /// `ends`, its own first: the ring that it writes to, and the one it reads. What waits
+    /// in a ring is memory of the socket that reads it. The other end has no cgroup until
+    /// it is accepted.
+    fn tcp_loopback_rings(
+        &self,
+        [end, other]: [End; 2],
+        half_open: Option<Arc<HalfOpen>>,
+    ) -> (Arc<RingBuf>, Arc<RingBuf>) {
         let ns = self.net_ns_id();
         let mine = self.memcg.lock().clone();
         (
             Arc::new(RingBuf {
                 half_open,
-                ..RingBuf::new_tcp(ns, SockMemcg::default())
+                ..RingBuf::new_tcp(ns, SockMemcg::default(), end)
             }),
-            Arc::new(RingBuf::new_tcp(ns, mine)),
+            Arc::new(RingBuf::new_tcp(ns, mine, other)),
         )
+    }
+
+    /// Tell this end of a loopback connection whether, and when, it probes the
+    /// other one.
+    fn keepalive_within_host(&self) {
+        let Some((_, tx)) = self.loopback_rings() else {
+            return;
+        };
+        let (on, idle) = {
+            let opts = self.options.lock();
+            (opts.keepalive, opts.tcp_keepidle)
+        };
+        if let Some(end) = &tx.writer {
+            end.set_keepalive(on, idle);
+        }
     }
 
     /// `__inet_accept`: this end of a loopback connection, with what it holds
     /// by now, belongs to the cgroup of the task that accepts it.
     fn accepted_by_current(&self) {
         let memcg = SockMemcg::current();
-        if let SocketState::InetConnected { rx, .. } | SocketState::Inet6Connected { rx, .. } =
-            &*self.state.lock()
+        if let SocketState::InetConnected { rx, tx, .. }
+        | SocketState::Inet6Connected { rx, tx, .. } = &*self.state.lock()
         {
+            if let Some(end) = &tx.writer {
+                end.accepted();
+            }
             if let Some(mem) = rx.inner.lock().tcp.as_mut() {
                 mem.adopt(memcg.clone());
             }
@@ -10581,6 +10605,8 @@ impl SocketFile {
             (SOL_SOCKET, SO_KEEPALIVE) => match read_u32(value) {
                 Ok(v) => {
                     opts.keepalive = v != 0;
+                    drop(opts);
+                    self.keepalive_within_host();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10688,6 +10714,8 @@ impl SocketFile {
                 }
                 Ok(v) => {
                     opts.tcp_keepidle = v;
+                    drop(opts);
+                    self.keepalive_within_host();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -13028,6 +13056,9 @@ impl SocketFile {
                         // HUP, reporting a hangup for a mere SHUT_WR.
                         RingBuf::shutdown_tcp(&rx, &tx, how);
                         if how != SHUT_RD {
+                            if let Some(end) = &tx.writer {
+                                end.finish();
+                            }
                             Self::psock_loopback_fin(&rx, &tx, false);
                         }
                         narf_net::readiness::notify(0);
@@ -13192,6 +13223,7 @@ impl SocketFile {
                 ip: o.ip_fields(),
                 v6only: o.ipv6_v6only,
                 inet6: self.domain == AF_INET6,
+                refused: listener.is_none(),
                 ..Default::default()
             }
         };
@@ -13310,6 +13342,9 @@ impl SocketFile {
                 *state = self.tcp_closed_state();
                 drop(state);
                 // The peer gets the RST.
+                if let Some(end) = &tx.writer {
+                    end.close(true);
+                }
                 Self::psock_loopback_fin(&rx, &tx, true);
                 narf_net::readiness::notify(0);
             }
@@ -14408,6 +14443,9 @@ impl SocketFile {
                         // both directions are closed.
                         RingBuf::shutdown_tcp(&rx, &tx, how);
                         if how != SHUT_RD {
+                            if let Some(end) = &tx.writer {
+                                end.finish();
+                            }
                             Self::psock_loopback_fin(&rx, &tx, false);
                         }
                         narf_net::readiness::notify(0);
@@ -14610,6 +14648,9 @@ impl SocketFile {
             if let Some(sent) = Self::send_after_fin(&state, buf.len().min(sndbuf)) {
                 drop(state);
                 if sent != 0 {
+                    if let Some(end) = &tx.writer {
+                        end.sent_to_shut(sent);
+                    }
                     self.loopback_was_reset();
                 }
                 return Ok(sent);
@@ -14667,6 +14708,9 @@ impl SocketFile {
                 }
                 return Ok(normal);
             }
+            if let Some(end) = &tx.writer {
+                end.sent_urgent(normal);
+            }
             tx.set_urgent(buf[buf.len() - 1]);
             tx.wake_reader();
             return Ok(buf.len());
@@ -14679,6 +14723,10 @@ impl SocketFile {
             tx.write_stream(buf, automatic_cred)
         } else if let Some(r) = self.psock_peer_rx(&tx, buf, depth) {
             // The reading end runs a sockmap receive verdict.
+            if let (Some(end), Ok(n)) = (&tx.writer, &r) {
+                end.sent(*n);
+                end.was_read(true);
+            }
             r
         } else {
             tx.write(buf)
@@ -15264,6 +15312,9 @@ impl Drop for SocketFile {
             if reset {
                 RingBuf::reset_peer(&rx, &tx);
             }
+            if let Some(end) = &tx.writer {
+                end.close(reset);
+            }
             Self::psock_loopback_fin(&rx, &tx, reset);
         }
         let closed = match &*self.state.lock() {
@@ -15341,6 +15392,8 @@ pub struct RingBuf {
     /// Until something is written here, the reader is not a socket that `accept` returns
     /// (`TCP_DEFER_ACCEPT`).
     half_open: Option<Arc<HalfOpen>>,
+    /// Of a loopback TCP stream: the end of the connection that writes this ring.
+    writer: Option<End>,
     /// Durable per-ring readiness cell — the sole readiness mechanism (there is
     /// no edge token). A RingBuf is SHARED: it
     /// is one endpoint's `rx` and the peer's `tx`, so its cell carries the full
@@ -15601,6 +15654,7 @@ impl RingBuf {
             owner_task: AtomicU64::new(0),
             psock: sockmap::RingPsock::new(),
             half_open: None,
+            writer: None,
             // A fresh ring is empty: writable (has space), not readable, not
             // closed.
             readiness: narf_lib::readiness::Readiness::new(
@@ -15609,9 +15663,11 @@ impl RingBuf {
         }
     }
 
-    /// A ring for a loopback TCP stream whose reader is charged to `memcg`.
-    fn new_tcp(net_ns_id: u64, memcg: SockMemcg) -> Self {
-        let ring = Self::new();
+    /// A ring for a loopback TCP stream that `writer` writes and whose reader is
+    /// charged to `memcg`.
+    fn new_tcp(net_ns_id: u64, memcg: SockMemcg, writer: End) -> Self {
+        let mut ring = Self::new();
+        ring.writer = Some(writer);
         ring.inner.lock().tcp = Some(SkMem::new(&TCP_MEM, net_ns_id, memcg));
         ring
     }
@@ -15888,7 +15944,19 @@ impl RingBuf {
             .map(|ancillary| ancillary.cred)
     }
 
+    /// A write of the end that sends on this ring.
     fn write(&self, src: &[u8]) -> Result<usize, SockError> {
+        self.queue(src, self.writer.as_ref())
+    }
+
+    /// [`Self::write`] of data that came to the reading end before, and that its
+    /// sockmap verdict leaves to it.
+    fn write_judged(&self, src: &[u8]) -> Result<usize, SockError> {
+        self.queue(src, None)
+    }
+
+    /// Queue what there is room for, as segments of the end `from`.
+    fn queue(&self, src: &[u8], from: Option<&End>) -> Result<usize, SockError> {
         // Hold `publish` across the mutation so the sampled level and its
         // publication are one atomic step (see `publish_sampled`).
         let mut g = self.inner.lock();
@@ -15901,6 +15969,12 @@ impl RingBuf {
         g.stream_write_seq = g.stream_write_seq.saturating_add(n as u64);
         let sample = self.sample(&mut g);
         drop(g);
+        if let Some(end) = from {
+            end.sent(n);
+            if n < src.len() {
+                end.stalled();
+            }
+        }
         // Fire the readable wait-queue on EVERY write that adds bytes, not only
         // on the empty->non-empty transition (publish_sampled fires POLL_IN
         // unconditionally while a waiter is armed). Linux re-fires an
@@ -16165,6 +16239,9 @@ impl RingBuf {
         let sample = self.sample(&mut g);
         drop(g);
         if n != 0 {
+            if let Some(writer) = &self.writer {
+                writer.was_read(!sample.data);
+            }
             // Draining bytes can clear POLL_IN (ring now empty) and set POLL_OUT
             // (space freed); republish so a writer parked on this ring wakes.
             self.publish_sampled(narf_filesystem::POLL_OUT, sample);

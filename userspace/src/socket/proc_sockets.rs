@@ -194,6 +194,13 @@ pub fn tcp_established_within_host(namespace: u64) -> usize {
     [AF_INET, AF_INET6]
         .into_iter()
         .flat_map(|family| sockets_in(family, namespace, Some(SOCK_STREAM), None))
+        .inspect(|socket| {
+            if let Some((_, tx)) = socket.loopback_rings() {
+                if let Some(end) = &tx.writer {
+                    end.run_timers();
+                }
+            }
+        })
         .filter_map(|socket| tcp_diag::listed(&socket))
         .filter(|row| tcp_diag::is_open(row.state))
         .count()

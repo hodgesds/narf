@@ -597,6 +597,8 @@ pub struct Tcb {
     /// through ([`connect_unheard_in`]): its segments meet the hooks on `lo`
     /// and go nowhere.
     unheard: bool,
+    /// Nobody listens there: a reset is what answers a SYN that they let through.
+    refused: bool,
     /// `SO_TIMESTAMPING`: the requests of unacknowledged sends and the
     /// receive timestamps of unread data ([`super::tstamp`]).
     pub tstamp: Option<Box<super::tstamp::TcpTstamp>>,
@@ -859,7 +861,7 @@ fn emit_tcb_frame_on(
             tcb.is_ipv6,
             tcb.priority,
             tstamp,
-            tcb.unheard,
+            tcb.unheard.then_some(tcb.refused),
         )
     };
     // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
@@ -880,8 +882,11 @@ fn emit_tcb_frame_on(
         discard(frame);
         return Ok(());
     }
-    if unheard {
-        crate::netfilter::loopback_passes(net_ns_id, &frame.bytes()[crate::pkt::ETH_HDR_LEN..]);
+    if let Some(refused) = unheard {
+        let packet = &frame.bytes()[crate::pkt::ETH_HDR_LEN..];
+        if crate::netfilter::loopback_passes(net_ns_id, packet) {
+            super::within_host::answer_lost(net_ns_id, refused, true);
+        }
         discard(frame);
         return Ok(());
     }
@@ -1505,6 +1510,7 @@ impl Tcb {
             send_shutdown: false,
             egress: None,
             unheard: false,
+            refused: false,
             tstamp: None,
             tls_tx: None,
             urg_send_seq: None,
@@ -3446,6 +3452,8 @@ pub struct ConnectOptions {
     pub window_clamp: u32,
     /// `SO_RCVBUF` as `getsockopt` reports it, if the application set it.
     pub rcvbuf: Option<u32>,
+    /// For [`connect_unheard_in`]: nobody listens at the remote port.
+    pub refused: bool,
 }
 
 /// The ports of a namespace that sockets above this stack were bound to.
@@ -4090,7 +4098,11 @@ fn loopback_segment_passes(
         _ => return false,
     };
     fields.write(net_ns_id, &mut frame[ETH_HDR_LEN..]);
-    crate::netfilter::loopback_passes(net_ns_id, &frame[ETH_HDR_LEN..])
+    let passes = crate::netfilter::loopback_passes(net_ns_id, &frame[ETH_HDR_LEN..]);
+    if !passes && flags & FLAG_ACK != 0 {
+        super::within_host::answer_lost(net_ns_id, flags & FLAG_RST != 0, false);
+    }
+    passes
 }
 
 /// [`connect_start_in`] for a connection of this host to itself whose
@@ -4135,6 +4147,7 @@ pub fn connect_unheard_in(
         }
         tcb = tcb.with_net_ns(net_ns_id);
         tcb.unheard = true;
+        tcb.refused = options.refused;
         tcb.v4_mapped = options.inet6 && !tcb.is_ipv6;
         tcb.v6only = options.v6only;
         tcb.priority = options.priority;

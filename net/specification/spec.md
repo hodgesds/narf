@@ -4167,10 +4167,23 @@ CLOSE-WAIT for CLOSED (`tcp_set_state`). `InSegs` has every segment, bad ones to
 `InErrs` those with a wrong checksum or data offset and a SYN in ESTABLISHED,
 `OutSegs` every segment but repeated data and SYNs, a frame that a device cuts as
 the segments it makes, and `RetransSegs` the repeated ones, among them SYN-ACKs, which
-are in both. `CurrEstab` is counted when it is read. A connection within the host counts
-when it is opened or refused, and each end in `CurrEstab` while it is in ESTABLISHED or
-CLOSE-WAIT; its data moves without segments, and none are counted for it. What
-`tcp::tw` sends counts as the ACK or reset that it is (`tcp_v4_send_ack`).
+are in both. `CurrEstab` is counted when it is read. What `tcp::tw` sends counts as the
+ACK or reset that it is (`tcp_v4_send_ack`).
+
+A connection between two sockets of the host counts the segments that it takes on `lo`
+(`tcp::within_host`), each as sent and as received: a SYN, a SYN-ACK and an ACK, or the
+reset that refuses it; a write in segments of the MSS that the MTU of `lo` leaves; an ACK
+once the reader has taken all, or more than one segment, or half a window waits for it,
+unless the reader answers, whose data acknowledges then; a FIN and its ACK where an end
+shuts down or closes. A reset, with `OutRsts` and `EstabResets`, is what a close with
+unread data, one with SO_LINGER and no time, `connect(AF_UNSPEC)`, a listener that stops
+before it accepted, and data for a closed socket bring. One that TCP_DEFER_ACCEPT holds
+back counts in `PassiveOpens` once it is established, and a reset before that in
+`AttemptFails`. The probes of an idle connection
+with SO_KEEPALIVE, and of one whose reader leaves no room, are counted with their answers
+when it is used again, ends or the file is read. The connection holds its counters
+and its MSS, and looks at the MTU again only after some MTU has changed, so that data
+takes no lock for this.
 
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection

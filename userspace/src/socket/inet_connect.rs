@@ -12,7 +12,7 @@
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use narf_lib::sysctl::tcp_mib::TcpMib;
+use narf_net::tcp::within_host;
 use narf_net::tcp_stack::{self, ConnectOptions};
 
 use super::inet_listen::{listener4, listener6, Arriving};
@@ -304,11 +304,7 @@ impl SocketFile {
                 return result;
             }
         }
-        // `tcp_connect`, `tcp_v4_send_reset`, `tcp_reset`.
-        let ctl = self.tcp_sysctls();
-        ctl.mib.count(TcpMib::ActiveOpens);
-        ctl.mib.count(TcpMib::OutRsts);
-        ctl.mib.count(TcpMib::AttemptFails);
+        within_host::refused(self.net_ns_id());
         SocketOpResult::Err(SockError::ConnectionRefused)
     }
 
@@ -319,7 +315,7 @@ impl SocketFile {
     fn tcp_join(
         self: &Arc<Self>,
         listener: &Arc<Self>,
-        Arriving { dev, from, to, .. }: Arriving,
+        Arriving { ns, dev, from, to }: Arriving,
         claimed: bool,
     ) -> SocketOpResult {
         // #1995 staging seam (kernel-test only): an armed hook runs here, after
@@ -349,14 +345,18 @@ impl SocketFile {
             give_back();
             return result;
         }
+        // `tcp_mss_clamp` at both ends.
+        let maxseg = [self, listener].map(|socket| socket.options.lock().tcp_maxseg);
+        let maxseg = maxseg.into_iter().filter(|mss| *mss != 0).min();
+        let ends = End::pair(ns, to.ip(), RING_CAP, maxseg.unwrap_or(0));
         // `rskq_defer_accept`.
         let defers = listener.options.lock().tcp_defer_accept != 0;
-        let half_open = defers.then(|| HalfOpen::new(listener));
-        let (a_to_b, b_to_a) = self.tcp_loopback_rings(half_open.clone());
+        let half_open = defers.then(|| HalfOpen::new(listener, ends[1].clone()));
+        let (a_to_b, b_to_a) = self.tcp_loopback_rings(ends.clone(), half_open.clone());
         let child = listener.tcp_child_within_host(self, to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
-        if let Err(e) = listener.tcp_enqueue_child(child, half_open, self) {
+        if let Err(e) = listener.tcp_enqueue_child(child, &ends, half_open, self) {
             give_back();
             return SocketOpResult::Err(e);
         }
@@ -366,9 +366,7 @@ impl SocketFile {
             // (`inet_put_port` from `tcp_close`); see `Drop`.
             *state = self.joined_to(a_to_b, b_to_a, from, to);
             drop(state);
-            let ctl = self.tcp_sysctls();
-            ctl.mib.count(TcpMib::ActiveOpens);
-            ctl.mib.count(TcpMib::PassiveOpens);
+            self.keepalive_within_host();
             SocketOpResult::Ok(0)
         } else {
             drop(state);
@@ -423,10 +421,12 @@ impl SocketFile {
     }
 
     /// Put `child` into the accept queue of this listener, if it still listens
-    /// and has room. With `TCP_DEFER_ACCEPT` it is `half_open` at first.
+    /// and has room: the connection with `ends`, that of `client` first. With
+    /// `TCP_DEFER_ACCEPT` it is `half_open` at first.
     fn tcp_enqueue_child(
         &self,
         child: Arc<Self>,
+        ends: &[End; 2],
         half_open: Option<Arc<HalfOpen>>,
         client: &Self,
     ) -> Result<(), SockError> {
@@ -462,7 +462,14 @@ impl SocketFile {
             narf_net::tcp::backlog::dropped(self.net_ns_id(), overflow, syns);
             return Err(SockError::AcceptQueueFull);
         };
-        if !pending.push_back(child, half_open.filter(|_| waits)) {
+        let [ours, theirs] = ends;
+        ours.opened();
+        let half_open = half_open.filter(|_| waits);
+        match half_open {
+            Some(_) => theirs.requested(),
+            None => theirs.established(),
+        }
+        if !pending.push_back(child, half_open) {
             return Ok(());
         }
         // Durable accept wake; poll_readiness clears on accept.

@@ -40,6 +40,7 @@
 //! - `ts_offset` — what each pair of ends adds to the timestamp clock.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
 //! - `tunables` — what a connection takes from the sysctls of its namespace.
+//! - [`within_host`] — what a connection between two sockets of this host counts.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
 //!   `tcp_listen` / `tcp_connect` / `tcp_send` / etc. public API.
 //!
@@ -85,3 +86,4 @@ pub mod tstamp;
 mod tunables;
 pub mod tw;
 pub(crate) mod window;
+pub mod within_host;
