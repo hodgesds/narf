@@ -264,8 +264,9 @@ impl ProcessOomKiller {
         // zero and the reaper would correctly—but permanently—defer this mm.
         // The first signal marks its whole group fatal; the pending check then
         // suppresses duplicate group walks for sibling threads.
-        crate::task::for_each_identity(|candidate_tid, _| {
-            if crate::handlers::task_fatal_signal_pending(candidate_tid) {
+        // `init` stays, whose address space it may be (`is_global_init`).
+        crate::task::for_each_identity(|candidate_tid, candidate_pid| {
+            if candidate_pid <= 1 || crate::handlers::task_fatal_signal_pending(candidate_tid) {
                 return true;
             }
             let Some(candidate_mm) = narf_scheduler::address_space_of_live(TaskId(candidate_tid))
