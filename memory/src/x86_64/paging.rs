@@ -3591,10 +3591,10 @@ unsafe fn next_table(
 
 /// Store software-defined non-present leaves (swap entries) for user pages
 /// that have no leaf yet, building the page tables above them: `fork` copying
-/// a swap entry to the child, and mremap moving one. All of them are stored,
-/// or none: a failure clears the ones already written. Tables that a failed
-/// call built stay, empty, until the address space or a later unmap frees
-/// them.
+/// a swap entry to the child, mremap moving one, and swap-out of a page that
+/// `fork` left without a leaf. All of them are stored, or none: a failure clears
+/// the ones already written. Tables that a failed call built stay, empty, until
+/// the address space or a later unmap frees them.
 ///
 /// A page whose leaf is not empty fails the call with
 /// [`MapError::AlreadyMapped`]. No invalidation is needed: a not-present
@@ -3602,7 +3602,8 @@ unsafe fn next_table(
 ///
 /// # Safety
 /// `pml4_phys` must be a live, identity-reachable user root, and the caller
-/// must keep every named page's mapping stable (the owning region lock).
+/// must keep every named page's mapping stable (the owning region lock, or the
+/// record of a page on its way to swap).
 pub(crate) unsafe fn install_nonpresent_leaves(
     pml4_phys: PhysAddr,
     leaves: &[(VirtAddr, u64)],

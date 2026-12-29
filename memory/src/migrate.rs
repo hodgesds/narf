@@ -24,7 +24,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::address_space::AddressSpace;
 #[cfg(target_arch = "x86_64")]
 use crate::vmstat::{count_event, VmEvent};
-use crate::PhysAddr;
+use crate::{PhysAddr, VirtAddr};
 
 /// Resolve a page-table root (`pml4` phys) to its live address space. Implemented
 /// by the layer that owns the `Arc<AddressSpace>`es (the task/scheduler layer)
@@ -88,16 +88,45 @@ pub enum MigrateError {
 /// Single-owner frames take the fast path ([`AddressSpace::relocate_frame_at`],
 /// which re-checks under the region lock that `src` is still mapped where rmap
 /// named it → [`MigrateError::Raced`] rather than moving the wrong page). A
-/// COW-shared frame (more than one rmap owner) is migrated by
+/// COW-shared frame (more than one reference, of which a fork child that has not
+/// touched the page yet has one without an rmap owner) is migrated by
 /// [`migrate_frame_multi`]. [`MigrateError::MultiOwner`] is retained in the API
 /// but no longer returned here.
 #[cfg(target_arch = "x86_64")]
 pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => Err(MigrateError::NotMapped),
-        1 => migrate_frame_single(src),
-        _ => migrate_frame_multi(src).inspect_err(|error| count_failed(*error)),
+        1 if crate::frame::cow::count(src) <= 1 => migrate_frame_single(src),
+        _ => migrate_frame_multi(src, None, None).inspect_err(|error| count_failed(*error)),
     }
+}
+
+/// The frame of the private page at `va` of `space`, if other mappings have the page too
+/// (`folio_maybe_mapped_shared`). Not a page that something else holds, nor one that KSM
+/// merged, whose tree has a reference to it.
+pub fn shared_private_page(space: &AddressSpace, va: VirtAddr) -> Option<PhysAddr> {
+    use crate::frame::cow;
+    let (perms, phys) = space.page_backing(va)?;
+    let shared = phys.raw() != 0
+        && !perms.contains(crate::address_space::RegionPerms::SHARED)
+        && cow::count(phys) > 1
+        && !cow::is_pinned(phys)
+        && !crate::ksm::is_merged(phys);
+    shared.then_some(phys)
+}
+
+/// Move the page that [`shared_private_page`] gave for `va` of `space`, in frame `src`, to
+/// `node`, for everybody who has it (`MPOL_MF_MOVE_ALL`).
+#[cfg(target_arch = "x86_64")]
+pub fn migrate_shared_private_page(
+    space: &Arc<AddressSpace>,
+    va: VirtAddr,
+    src: PhysAddr,
+    node: usize,
+) -> Result<PhysAddr, MigrateError> {
+    let va = VirtAddr::new(va.as_u64() & !0xFFF);
+    migrate_frame_multi(src, Some((space, va)), Some(node))
+        .inspect_err(|error| count_failed(*error))
 }
 
 /// Count a page that was to move and did not (`PGMIGRATE_FAIL`). One that moves counts
@@ -138,14 +167,20 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     moved.inspect_err(|error| count_failed(*error))
 }
 
-/// Migrate a COW-shared frame (`> 1` rmap owner) to a fresh shared frame.
+/// Migrate a COW-shared frame to a fresh shared frame, on `node` or where it is.
 ///
-/// Copies `src` into a new `dst`, pre-counts `dst`'s COW refcount to the owner
+/// Its holders are the rmap owners, `seen`, who is known to have it, and those of
+/// their fork families that have it without a leaf
+/// ([`crate::address_space::fork_family`]; Linux `rmap_walk`). If they are fewer than
+/// the references of the frame, it stays (`folio_migrate_mapping`).
+///
+/// Copies `src` into a new `dst`, pre-counts `dst`'s COW refcount to the holder
 /// count BEFORE any owner can reach it — so a write during migration faults into
 /// a proper COW split against `dst` rather than corrupting a co-owner — then
 /// repoints each owner atomically under its own region lock with a READ-ONLY
-/// leaf ([`AddressSpace::repoint_shared_page`]). An owner that raced (COW-split /
-/// unmapped `src` first, or wrote to it as the only owner left) fails its
+/// leaf, or none where there was none ([`AddressSpace::repoint_shared_page`]). An
+/// owner that raced (COW-split / unmapped `src` first, or wrote to it as the only owner
+/// left) fails its
 /// repoint; its pre-counted `dst` reference is dropped and it keeps the frame it
 /// has. `src`'s refcount is then released once per
 /// moved owner, and the physical frame is freed by whichever caller drops its
@@ -159,16 +194,28 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// test runs before any copy, and each owner rechecks under its own region
 /// lock, the lock its pins are taken under, before it is repointed.
 #[cfg(target_arch = "x86_64")]
-fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
+fn migrate_frame_multi(
+    src: PhysAddr,
+    seen: Option<(&Arc<AddressSpace>, VirtAddr)>,
+    node: Option<usize>,
+) -> Result<PhysAddr, MigrateError> {
+    use crate::address_space::fork_family;
+
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
     }
     let mut owners: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
     crate::rmap::for_each_owner(src, |o| owners.push(o));
-    let n = owners.len();
-    if n < 2 {
-        // The count changed under us between the gate and the snapshot.
-        return Err(MigrateError::Raced);
+    let mut families = alloc::vec::Vec::new();
+    if let Some((space, va)) = seen {
+        let seen = crate::rmap::Owner {
+            root: space.root,
+            va,
+        };
+        if !owners.contains(&seen) {
+            owners.push(seen);
+        }
+        families.push(space.fork_family());
     }
 
     // Refuse to migrate a frame ANY owner maps SHARED (MAP_SHARED, SysV/native
@@ -189,12 +236,36 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
             {
                 return Err(MigrateError::Failed);
             }
+            families.push(aspace.fork_family());
         }
     }
 
-    // Allocate `dst` on `src`'s node and copy the contents.
+    let references = crate::frame::cow::count(src) as usize;
+    let mut members: alloc::vec::Vec<Arc<AddressSpace>> = alloc::vec::Vec::new();
+    if owners.len() < references {
+        families.sort_unstable();
+        families.dedup();
+        for family in families {
+            members.extend(fork_family::members(family));
+        }
+    }
+    let (all, _) = fork_family::find_holders(
+        src,
+        &mut owners,
+        references,
+        members.iter().map(|space| &**space),
+        crate::address_space::ASK_DIRECT,
+    );
+    let n = owners.len();
+    if !all || n < 2 {
+        // Somebody else has the page, or the count changed under us between the
+        // gate and the snapshot.
+        return Err(MigrateError::Raced);
+    }
+
+    // Allocate `dst` on `src`'s node, if no other is wanted, and copy the contents.
     // SAFETY: `src` is a live frame naming its node.
-    let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
+    let node = node.unwrap_or_else(|| unsafe { crate::frame::narf_phys_node(src.raw()) });
     let dst_frame =
         crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
     let dst = dst_frame.start_address();
@@ -217,7 +288,11 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     // Repoint each owner atomically under its region lock.
     let mut moved = 0usize;
     for owner in &owners {
-        let ok = match resolve_address_space(owner.root) {
+        let member = members.iter().find(|space| space.root == owner.root);
+        let ok = match member
+            .cloned()
+            .or_else(|| resolve_address_space(owner.root))
+        {
             // SAFETY: `dst` holds a copy of `src`; the AS is a live pinned root.
             Some(aspace) => unsafe { aspace.repoint_shared_page(owner.va, src, dst) }.is_ok(),
             None => false,

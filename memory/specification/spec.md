@@ -1335,6 +1335,10 @@ impl UserPagePin {
 ///     pinned source under the owner's region lock. It also refuses a
 ///     destination whose contents are not the source's any more: an owner that
 ///     the others left has written to the page, and keeps it.
+///     migrate::shared_private_page tells the frame of a private page that other
+///     mappings have too, and migrate::migrate_shared_private_page moves that to
+///     another node for all of them. A frame with more references than holders
+///     stays (MigrateError::Raced).
 /// These reclaim paths are x86_64-only; aarch64 MADV_FREE is eager
 /// MADV_DONTNEED.
 
@@ -1762,6 +1766,10 @@ impl AddressSpace {
     /// Ordinary child leaves may remain absent and fault in from retained
     /// Region backing; huge mappings are copied and installed eagerly.
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
+    /// Enter such a child in the family of its parent, by which reclaim and migration
+    /// find who has a page without a leaf (`fork_family`). O(log n) of the address
+    /// spaces that share a lock. The end of the last user takes it out.
+    pub fn join_fork_family(parent: &Arc<Self>, child: &Arc<Self>);
     /// What a memory cgroup is charged at least for that copy; `fork` has as much
     /// ready before (`kmem::charge_first`).
     pub fn fork_bytes(&self) -> u64;
@@ -3954,20 +3962,40 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   commit. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Fork gives the child a reference to each slot.
   Shared, file-backed and locked pages stay resident.
-- **A page that a fork shares leaves memory for all its owners or for none**
+- **A page that a fork shares leaves memory for all its holders or for none**
   (`SharedSwapOut`, `swap_shared`; Linux `folio_check_references` and
-  `try_to_unmap` over every mapping). The reverse map names the owners. Each
+  `try_to_unmap` over every mapping). The reverse map names those with a leaf, and
+  the fork family finds those without one. Each
   address space registers a swap batch and marks its page `Evicting`; a page
   that one of them has locked, pinned or used since the last look, or that has
-  more references than owners (a KSM page), stays for all of them. With every
-  owner's page marked the owners are settled: fork, mremap, munmap and mprotect
-  wait, migration refuses the page, and a COW break of it is made again later.
+  more references than holders (a KSM page), stays for all of them. With every
+  holder's page marked the holders are settled: fork, mremap, munmap and mprotect
+  wait, migration refuses the page, and a COW break of it or a first access to it
+  is made again later.
   Then `swap_out_shared_owned` puts the same swap entry, one slot with a
-  reference for each owner, into every leaf, retires all translations, writes
+  reference for each holder, into every leaf, building page tables where a fork
+  left none, retires all translations, writes
   the frame once, and asks again whether a pin or a kernel write reached it: if
-  so, every leaf comes back. Each owner then lets go under its region lock, and
+  so, every leaf is as it was, empty ones too. Each holder then lets go under its
+  region lock, and
   the references to the frame are dropped after the last one. The slot counts
   once in the swap of the cgroup that the frame is charged to.
+- **The holders of a private page are its owners in the reverse map and those of
+  their fork family that have it without a leaf** (`fork_family`; Linux `anon_vma`
+  and `rmap_walk_anon`). Fork does no work for each page of the child, so a page
+  there has neither leaf nor owner before its first access. It lies at the address
+  where the parent had it, since every move records an owner. Address spaces
+  that forked from one another are in one family from the first fork on until
+  their last user ends; `execve` makes one in none. Rows are weak references under a
+  leaf lock. Whoever needs all holders compares what the reverse map names with
+  the references of the frame, and only if there are more asks each member of the
+  family for its region's backing at the addresses known: those of the owners, and
+  the one where a walk through an address space met the page. These questions count
+  against the same limit of a pass as those to owners. The answer is a hint: every holder is checked
+  again under its region lock, and the references decide. A holder that is not in
+  the family yet, or came or went meanwhile, does not fit them, and the page stays.
+  A page that somebody has at an address which neither an owner nor the walk tells
+  stays too.
 - A COW break removes a leaf that still maps the shared frame, and retires its
   translations, before it drops this owner's reference (`ptep_clear_flush`);
   `remap_page` or a fault then installs the private copy.

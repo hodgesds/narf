@@ -12,8 +12,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{swap_out_of_all, AddressSpace, LateUser, SharedSwapOut};
+use super::{fork_family, swap_out_of_all, AddressSpace, LateUser, SharedSwapOut};
 use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
+use crate::frame::cow;
+use crate::migrate::{migrate_shared_private_page, shared_private_page, MigrateError};
 use crate::reclaim::AnonScan;
 use crate::x86_64::paging::{__set_accessed_for_test, translate};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
@@ -44,12 +46,8 @@ fn page(base: u64, index: u64) -> VirtAddr {
     VirtAddr::new(base + index * PAGE)
 }
 
-/// An address space with a private page for each of `patterns` at `base`, and a
-/// fork of it.
-fn family(
-    base: u64,
-    patterns: &[u8],
-) -> Result<(Arc<AddressSpace>, Arc<AddressSpace>), TestResult> {
+/// An address space with a private page for each of `patterns` at `base`.
+fn mapped(base: u64, patterns: &[u8]) -> Result<AddressSpace, TestResult> {
     // SAFETY: paging and the frame allocator are live in the kernel suite.
     let parent = unsafe { AddressSpace::new_for_user() }
         .map_err(|_| TestResult::Skip("new_for_user unavailable"))?;
@@ -72,9 +70,18 @@ fn family(
         .map_err(|_| TestResult::Fail("fixture mapping"))?;
     // SAFETY: the inactive root is live and owns the region just mapped.
     unsafe { parent.materialize() }.map_err(|_| TestResult::Fail("materialize"))?;
+    Ok(parent)
+}
+
+/// One that [`mapped`] makes, and a fork of it that has touched everything.
+fn family(
+    base: u64,
+    patterns: &[u8],
+) -> Result<(Arc<AddressSpace>, Arc<AddressSpace>), TestResult> {
+    let parent = mapped(base, patterns)?;
     // SAFETY: the parent is a live, inactive address space.
     let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
-    // SAFETY: as above. The child has its pages without leaves until it touches them.
+    // SAFETY: as above.
     unsafe { child.materialize() }.map_err(|_| TestResult::Fail("materialize the child"))?;
     Ok((Arc::new(parent), Arc::new(child)))
 }
@@ -102,11 +109,18 @@ fn reads(space: &AddressSpace, at: VirtAddr, byte: u8) -> bool {
 
 /// Whether both have the page in `phys`, with a leaf.
 fn both_have(both: [&AddressSpace; 2], at: VirtAddr, phys: PhysAddr) -> bool {
-    both.iter().all(|space| {
-        // SAFETY: the fixture's live root.
-        let leaf = unsafe { translate(space.root, at) };
-        leaf == Some(phys) && frame(space, at) == phys && !space.is_page_swapping(at)
-    })
+    both.iter()
+        .all(|space| leaf(space, at) == Some(phys) && has(space, at, phys))
+}
+
+fn leaf(space: &AddressSpace, at: VirtAddr) -> Option<PhysAddr> {
+    // SAFETY: the fixture's live root.
+    unsafe { translate(space.root, at) }
+}
+
+/// Whether the page is there, in `phys`, and not on its way out.
+fn has(space: &AddressSpace, at: VirtAddr, phys: PhysAddr) -> bool {
+    frame(space, at) == phys && !space.is_page_swapping(at)
 }
 
 /// Swap out the page at `at` for parent and child, used or not if `used`.
@@ -290,3 +304,337 @@ fn smoke_swap_shared_pass_takes_unused_pages() -> TestResult {
     })
 }
 kernel_test_in!("memory/swap", smoke_swap_shared_pass_takes_unused_pages);
+
+/// An address space with a user, which ends like that of a process.
+struct Process(Arc<AddressSpace>);
+
+impl Process {
+    fn new(space: AddressSpace) -> Self {
+        space.scheduler_attach_user_task();
+        Self(Arc::new(space))
+    }
+
+    /// A fork that touches nothing.
+    fn fork(&self) -> Result<Self, TestResult> {
+        // SAFETY: a live, inactive address space.
+        let child = unsafe { self.0.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+        let child = Self::new(child);
+        AddressSpace::join_fork_family(&self.0, &child.0);
+        Ok(child)
+    }
+}
+
+impl core::ops::Deref for Process {
+    type Target = AddressSpace;
+
+    fn deref(&self) -> &AddressSpace {
+        &self.0
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.scheduler_user_tasks() != 0 && self.scheduler_detach_user_task() {
+            self.exit_mmap();
+        }
+    }
+}
+
+const ANY: AnonScan = AnonScan {
+    used: true,
+    ..AnonScan::ALL
+};
+
+/// How many pages of `space` one pass frees that takes those in use too.
+fn pass(space: &AddressSpace) -> usize {
+    SharedSwapOut::new().swap_out_of(space, usize::MAX, ANY)
+}
+
+/// `run`, and nobody is left in the family that `body` returns.
+fn run_family(body: impl FnOnce() -> Result<u64, TestResult>) -> TestResult {
+    run(|| {
+        let family = body()?;
+        check(family != 0, "a fork made no family")?;
+        check(
+            fork_family::members(family).is_empty(),
+            "an address space that ended is in its family",
+        )
+    })
+}
+
+/// Pages that a fork child has not touched leave memory for both, without a leaf in
+/// the child before, and each finds what it had.
+fn smoke_swap_page_that_a_child_never_touched() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3440_0000;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x71, 0x72])?);
+        let child = parent.fork()?;
+        let (at, other) = (page(BASE, 0), page(BASE, 1));
+        let phys = frame(&parent, at);
+        check(has(&child, at, phys), "the fork shares no page")?;
+        check(leaf(&child, at).is_none(), "the fork made a leaf")?;
+        check(crate::rmap::owner_count(phys) == 1, "the child is an owner")?;
+        check(pass(&parent) == 2, "a page stayed for the child")?;
+        check(crate::swap_stats().resident == 2, "not one slot for both")?;
+        for space in [&parent, &child] {
+            check(space.is_page_swapping(at), "one of them kept the page")?;
+            check(frame(space, at).raw() == 0, "one of them kept the frame")?;
+        }
+        check(reads(&child, at, 0x71), "the child's contents")?;
+        check(reads(&parent, at, 0x71), "the parent's contents")?;
+        check(
+            frame(&parent, at) != frame(&child, at),
+            "swap-in shared a writable frame",
+        )?;
+        let family = parent.fork_family();
+        drop(parent);
+        check(reads(&child, other, 0x72), "contents went with the parent")?;
+        Ok(family)
+    })
+}
+kernel_test_in!("memory/swap", smoke_swap_page_that_a_child_never_touched);
+
+/// A page that nobody maps any more, since the process that did has ended, leaves
+/// memory for its child and grandchild.
+fn smoke_swap_page_that_nobody_maps() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3450_0000;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x73, 0x74])?);
+        let child = parent.fork()?;
+        let grandchild = child.fork()?;
+        let family = parent.fork_family();
+        let (at, other) = (page(BASE, 0), page(BASE, 1));
+        let phys = frame(&parent, at);
+        drop(parent);
+        check(crate::rmap::owner_count(phys) == 0, "an owner on record")?;
+        check(cow::count(phys) == 2, "not one reference for each")?;
+        check(reads(&grandchild, other, 0x74), "the grandchild's contents")?;
+        let taken = SharedSwapOut::new().swap_out_unlisted(&child, usize::MAX, ANY);
+        // The other page has an owner at its address, which leads to the child.
+        check(taken == 1, "not the one page that nobody maps")?;
+        let found = [frame(&grandchild, other).raw()];
+        let mut by_frame = SharedSwapOut::new();
+        // Tasks lead to their address spaces, and these have none.
+        by_frame.meet(family);
+        let taken = by_frame.swap_out_frames(&found, usize::MAX, ANY);
+        drop(by_frame);
+        check(taken == 1, "the owner did not lead to the child")?;
+        check(reads(&child, at, 0x73), "the child's contents")?;
+        check(reads(&grandchild, at, 0x73), "the grandchild's contents")?;
+        drop(grandchild);
+        // Alone with it, and still without a leaf.
+        check(reads(&child, other, 0x74), "the child's other contents")?;
+        let last = child.fork()?;
+        drop(child);
+        let phys = frame(&last, at);
+        check(cow::count(phys) <= 1, "somebody else has the page")?;
+        check(pass(&last) == 2, "a page of its last holder stayed")?;
+        check(reads(&last, at, 0x73), "the last contents")?;
+        check(reads(&last, other, 0x74), "the last other contents")?;
+        Ok(family)
+    })
+}
+kernel_test_in!("memory/swap", smoke_swap_page_that_nobody_maps);
+
+/// The page is found when one of them has moved it.
+fn smoke_swap_page_of_a_moved_mapping() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3460_0000;
+    const TO: u64 = 0x0000_0080_3470_0000;
+    for child_moves in [true, false] {
+        let moved = run_family(|| {
+            let parent = Process::new(mapped(BASE, &[0x75])?);
+            let child = parent.fork()?;
+            let (mover, other) = if child_moves {
+                (&child, &parent)
+            } else {
+                (&parent, &child)
+            };
+            let (from, to) = (page(BASE, 0), page(TO, 0));
+            // SAFETY: the fixture's live, inactive root.
+            unsafe { mover.relocate_region(from, PAGE, to, PAGE) }
+                .map_err(|_| TestResult::Fail("mremap"))?;
+            check(frame(mover, to) == frame(other, from), "not shared")?;
+            check(pass(other) == 1, "the page stayed")?;
+            check(mover.is_page_swapping(to), "the mover kept the page")?;
+            check(reads(mover, to, 0x75), "contents of the mover")?;
+            check(reads(other, from, 0x75), "contents of the other")?;
+            Ok(parent.fork_family())
+        });
+        if !matches!(moved, TestResult::Pass) {
+            return moved;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/swap", smoke_swap_page_of_a_moved_mapping);
+
+/// A child with a copy of its own, and one that unmapped the page, do not have it.
+fn smoke_swap_page_that_children_gave_up() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3480_0000;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x76])?);
+        let (writer, leaver, child) = (parent.fork()?, parent.fork()?, parent.fork()?);
+        let at = page(BASE, 0);
+        // SAFETY: the fixture's live root; what a store does.
+        unsafe { writer.cow_split_on_write(at) }.map_err(|_| TestResult::Fail("split"))?;
+        // SAFETY: as above.
+        unsafe { writer.remap_page(at) }.map_err(|_| TestResult::Fail("remap"))?;
+        let copy = frame(&writer, at);
+        // SAFETY: the writer's own frame, in the direct map.
+        unsafe { core::ptr::write_bytes(copy.kernel_mut_ptr::<u8>(), 0x77, PAGE as usize) };
+        leaver
+            .unmap_region(at)
+            .map_err(|_| TestResult::Fail("munmap"))?;
+        leaver.flush_deferred();
+        check(pass(&parent) == 1, "the page stayed")?;
+        check(has(&writer, at, copy), "the copy went too")?;
+        check(leaver.region_count() == 0, "the page is back")?;
+        check(reads(&child, at, 0x76), "the child's contents")?;
+        check(reads(&parent, at, 0x76), "the parent's contents")?;
+        check(reads(&writer, at, 0x77), "the writer's contents")?;
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!("memory/swap", smoke_swap_page_that_children_gave_up);
+
+/// Somebody gets hold of the page through the child while it is on its way out: it
+/// stays, and the child has it without a leaf as before.
+fn smoke_swap_page_held_through_a_child() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3490_0000;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x78])?);
+        let child = parent.fork()?;
+        let at = page(BASE, 0);
+        let phys = frame(&parent, at);
+        *RACE.lock() = Some((child.0.clone(), at.as_u64()));
+        crate::swap::__test_after_swap_commit(Some(write_and_hold));
+        let taken = pass(&parent);
+        crate::swap::__test_after_swap_commit(None);
+        *RACE.lock() = None;
+        let held = HELD.lock().take();
+        check(
+            !COPIED.load(Ordering::Relaxed),
+            "a write copied a page on its way out",
+        )?;
+        check(held.is_some(), "nobody got hold of the page")?;
+        check(taken == 0, "a page somebody holds was swapped out")?;
+        check(leaf(&parent, at) == Some(phys), "the parent's leaf")?;
+        check(leaf(&child, at).is_none(), "the child got a leaf")?;
+        for space in [&parent, &child] {
+            check(has(space, at, phys), "one of them lost the held page")?;
+        }
+        check(crate::swap_stats().resident == 0, "the slot stayed")?;
+        drop(held);
+        check(pass(&parent) == 1, "released, it stayed")?;
+        check(reads(&parent, at, 0x78), "the parent's contents")?;
+        check(reads(&child, at, 0x78), "the child's contents")?;
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!("memory/swap", smoke_swap_page_held_through_a_child);
+
+/// The only task of the process ends.
+fn end_task() {
+    let target = RACE.lock().take();
+    if let Some((space, _)) = target {
+        // Not the last user: the pass is one too.
+        space.scheduler_detach_user_task();
+    }
+}
+
+/// A child that ends while its page is on its way out goes once that is done, and its
+/// share of the slot with it.
+fn smoke_swap_page_of_a_child_that_ends() -> TestResult {
+    const BASE: u64 = 0x0000_0080_34a0_0000;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x79])?);
+        let child = parent.fork()?;
+        let at = page(BASE, 0);
+        *RACE.lock() = Some((child.0.clone(), at.as_u64()));
+        crate::swap::__test_after_swap_commit(Some(end_task));
+        let taken = pass(&parent);
+        crate::swap::__test_after_swap_commit(None);
+        *RACE.lock() = None;
+        // A worker may have it already.
+        for _ in 0..1_000_000 {
+            crate::put_last_users();
+            if child.region_count() == 0 && child.scheduler_user_tasks() == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        check(taken == 1, "the page stayed")?;
+        check(child.region_count() == 0, "the child did not end")?;
+        check(reads(&parent, at, 0x79), "the parent's contents")?;
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!("memory/swap", smoke_swap_page_of_a_child_that_ends);
+
+/// A page that somebody has who is in no family stays where it is.
+fn smoke_shared_page_with_an_unknown_holder_stays() -> TestResult {
+    const BASE: u64 = 0x0000_0080_34b0_0000;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x7a])?);
+        let child = parent.fork()?;
+        // SAFETY: a live, inactive address space.
+        let stray = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+        let at = page(BASE, 0);
+        let phys = frame(&parent, at);
+        check(pass(&parent) == 0, "swapped out behind a holder")?;
+        // SAFETY: a live frame.
+        let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
+        let moved = migrate_shared_private_page(&parent.0, at, phys, node);
+        check(
+            moved == Err(MigrateError::Raced),
+            "moved to another frame behind a holder",
+        )?;
+        for space in [&*parent, &*child, &stray] {
+            check(has(space, at, phys), "one of them lost the page")?;
+        }
+        drop(stray);
+        check(pass(&parent) == 1, "the page stayed for nobody")?;
+        check(reads(&child, at, 0x7a), "the child's contents")?;
+        check(reads(&parent, at, 0x7a), "the parent's contents")?;
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!(
+    "memory/swap",
+    smoke_shared_page_with_an_unknown_holder_stays
+);
+
+/// A page that a child has not touched moves to another frame for both, and the child
+/// has it there without a leaf.
+fn smoke_migrate_page_that_a_child_never_touched() -> TestResult {
+    const BASE: u64 = 0x0000_0080_34c0_0000;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x7b])?);
+        let child = parent.fork()?;
+        let at = page(BASE, 0);
+        let phys = frame(&parent, at);
+        check(
+            shared_private_page(&parent, at) == Some(phys)
+                && shared_private_page(&child, at) == Some(phys),
+            "the page does not count as shared",
+        )?;
+        // SAFETY: a live frame.
+        let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
+        // The one without a leaf asks.
+        let new = migrate_shared_private_page(&child.0, at, phys, node)
+            .map_err(|_| TestResult::Fail("the page did not move"))?;
+        check(new != phys, "the page is where it was")?;
+        check(leaf(&parent, at) == Some(new), "the parent's leaf")?;
+        check(leaf(&child, at).is_none(), "the child got a leaf")?;
+        for space in [&parent, &child] {
+            check(has(space, at, new), "one of them did not move")?;
+        }
+        check(cow::count(new) == 2, "not one reference for each")?;
+        check(crate::rmap::owner_count(new) == 1, "the owner on record")?;
+        check(reads(&child, at, 0x7b), "the child's contents")?;
+        check(reads(&parent, at, 0x7b), "the parent's contents")?;
+        check(frame(&child, at) == new, "reading made a copy")?;
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!("memory/swap", smoke_migrate_page_that_a_child_never_touched);

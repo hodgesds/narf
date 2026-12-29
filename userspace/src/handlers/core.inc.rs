@@ -16970,6 +16970,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // leaves whose backing became newly shared.
         let dup = alloc::sync::Arc::new(dup);
         narf_memory::ksm::fork(&parent_as, &dup);
+        narf_memory::AddressSpace::join_fork_family(&parent_as, &dup);
         narf_memory::as_origin::note_arc(&dup);
         dup
     };

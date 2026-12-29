@@ -2304,10 +2304,25 @@ pub(crate) unsafe fn swap_out_batch_owned(
     Ok(done)
 }
 
-/// Swap out the page in frame `phys`, which each of `owners` (an address space
-/// and its translation tag) maps, to one slot that all their swap entries name
-/// (Linux `try_to_unmap` over every mapping of the folio, with a
-/// `swap_duplicate` for each).
+/// One of those that share a page which [`swap_out_shared_owned`] swaps out.
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct SharedVictim {
+    pub(crate) page: SwapVictim,
+    /// The translation tag of the address space.
+    pub(crate) tag: u16,
+    /// Whether the page has a leaf there. After a fork it has none before the child's
+    /// first access.
+    pub(crate) mapped: bool,
+}
+
+/// Swap out the page in frame `phys`, which each of `owners` has, to one slot
+/// that all their swap entries name (Linux `try_to_unmap` over every mapping of
+/// the folio, with a `swap_duplicate` for each).
+///
+/// An owner without a leaf gets the entry into an empty one, for which it may
+/// need page tables, and has an empty one again if the page stays. No CPU has a
+/// translation of it.
 ///
 /// The order is that of [`swap_out_batch_owned`]: every leaf becomes the swap
 /// entry, every translation is retired, and only then is the frame read for the
@@ -2326,7 +2341,7 @@ pub(crate) unsafe fn swap_out_batch_owned(
 /// if it returns true.
 #[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn swap_out_shared_owned(
-    owners: &[(SwapVictim, u16)],
+    owners: &[SharedVictim],
     phys: PhysAddr,
     ready: impl FnOnce() -> bool,
     mut publish: impl FnMut(usize) -> bool,
@@ -2373,8 +2388,8 @@ pub(crate) unsafe fn swap_out_shared_owned(
     }
     let mut commits: Vec<SwapOutCommit> = owners
         .iter()
-        .map(|(victim, _)| SwapOutCommit {
-            virt: victim.virt,
+        .map(|owner| SwapOutCommit {
+            virt: owner.page.virt,
             expected_phys: phys,
             raw: entry.encode(),
             previous: 0,
@@ -2382,20 +2397,28 @@ pub(crate) unsafe fn swap_out_shared_owned(
         .collect();
 
     let mut unmapped = 0;
-    for ((victim, _), commit) in owners.iter().zip(commits.iter_mut()) {
-        let commit = core::slice::from_mut(commit);
-        // SAFETY: the caller's live root and the leaf that its record holds.
-        if unsafe { commit_swap_out_batch(victim.pml4_phys, commit) }.is_err() {
+    for (owner, commit) in owners.iter().zip(commits.iter_mut()) {
+        let root = owner.page.pml4_phys;
+        let committed = if owner.mapped {
+            // SAFETY: the caller's live root and the leaf that its record holds.
+            unsafe { commit_swap_out_batch(root, core::slice::from_mut(commit)) }.is_ok()
+        } else {
+            let leaf = [(commit.virt, commit.raw)];
+            // SAFETY: the caller's live root, and its record keeps everybody else
+            // from the empty leaf. `previous` stays 0, the empty leaf.
+            unsafe { crate::paging::install_nonpresent_leaves(root, &leaf) }.is_ok()
+        };
+        if !committed {
             break;
         }
         unmapped += 1;
     }
     let restore = |range: core::ops::Range<usize>| {
-        for ((victim, _), commit) in owners[range.clone()].iter().zip(&commits[range]) {
+        for (owner, commit) in owners[range.clone()].iter().zip(&commits[range]) {
             let commit = core::slice::from_ref(commit);
             // SAFETY: committed under this root above, and its owner still
             // holds the record.
-            unsafe { restore_swap_out_leaves(victim.pml4_phys, commit, &[true]) };
+            unsafe { restore_swap_out_leaves(owner.page.pml4_phys, commit, &[true]) };
         }
     };
     if unmapped != owners.len() {
@@ -2404,9 +2427,10 @@ pub(crate) unsafe fn swap_out_shared_owned(
         release_slots(swap_type, &slot);
         return Err(SwapError::MapFailed);
     }
-    if owners.len() <= FLUSH_EACH {
-        for (_, tag) in owners {
-            shootdown(ShootdownRequest::for_tag(*tag));
+    let mapped = || owners.iter().filter(|owner| owner.mapped);
+    if mapped().count() <= FLUSH_EACH {
+        for owner in mapped() {
+            shootdown(ShootdownRequest::for_tag(owner.tag));
         }
     } else {
         shootdown(ShootdownRequest::full());

@@ -152,9 +152,15 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
         for phys in frames.by_ref().take(LOOK) {
             looked += 1;
             last = Some(phys);
-            if let Some(owner) = narf_memory::rmap::sole_owner(PhysAddr::new(phys)) {
-                found.push((owner.root.as_u64(), owner.va.as_u64()));
-            } else if swap && narf_memory::rmap::owner_count(PhysAddr::new(phys)) > 1 {
+            let frame = PhysAddr::new(phys);
+            if let Some(owner) = narf_memory::rmap::sole_owner(frame) {
+                // A fork child that has not touched the page is no owner.
+                if swap && narf_memory::frame::cow::count(frame) > 1 {
+                    shared.push(phys);
+                } else {
+                    found.push((owner.root.as_u64(), owner.va.as_u64()));
+                }
+            } else if swap && narf_memory::rmap::owner_count(frame) > 1 {
                 shared.push(phys);
             }
         }
@@ -180,6 +186,37 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
             freed += swap_out_pages(ctx, scan, root, &pages, target - freed, first);
         }
         freed += of_all.swap_out_frames(&shared, target.saturating_sub(freed), scan);
+    }
+    if swap && freed < target && worker == 0 && (!direct || last_try) {
+        freed += swap_out_unlisted_pages(&mut of_all, target - freed, scan);
+    }
+    freed
+}
+
+/// Take up to `wanted` pages that no look through the frames finds: those that a fork
+/// left to a process which has not touched them, and that nobody maps, as after the end
+/// of its parent.
+#[cfg(target_arch = "x86_64")]
+fn swap_out_unlisted_pages(of_all: &mut SharedSwapOut, wanted: usize, scan: AnonScan) -> usize {
+    let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut freed = 0;
+    for (tid, pid) in crate::task::snapshot_identities() {
+        if freed >= wanted {
+            break;
+        }
+        if pid == 0 {
+            continue;
+        }
+        let Some(aspace) = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(tid))
+            .and_then(|aspace| LateUser::of(&aspace))
+        else {
+            continue;
+        };
+        // Threads share one.
+        if let Err(at) = seen.binary_search(&aspace.root.as_u64()) {
+            seen.insert(at, aspace.root.as_u64());
+            freed += of_all.swap_out_unlisted(&aspace, wanted - freed, scan);
+        }
     }
     freed
 }

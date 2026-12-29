@@ -32,6 +32,8 @@ mod demand_wait;
 #[path = "device_revoke.rs"]
 mod device_revoke;
 pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageWaitHook};
+#[path = "fork_family.rs"]
+pub(crate) mod fork_family;
 #[path = "guard_ranges.rs"]
 mod guard_ranges;
 #[path = "ksm_vm.rs"]
@@ -84,6 +86,8 @@ pub use shared_relocation::{migrate_shared_frame_locked, with_revoked_shared_fra
 pub use stack_growth::{set_stack_guard_gap, stack_guard_gap};
 #[cfg(target_arch = "x86_64")]
 pub use swap_shared::SharedSwapOut;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use swap_shared::ASK_DIRECT;
 pub use vma_advice::VmaAdvice;
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
@@ -3518,6 +3522,8 @@ pub struct AddressSpace {
     /// which are written ([`Self::clear_refs`]). Set once, and from then on a
     /// write fault in a writable mapping is one to resolve.
     soft_dirty: core::sync::atomic::AtomicBool,
+    /// Which address spaces forked from one another, see [`fork_family`]. 0: none yet.
+    fork_family: core::sync::atomic::AtomicU64,
 }
 
 /// A user reference to an address space (Linux `mmget`/`mmput`), from
@@ -3580,9 +3586,9 @@ impl Drop for MmUser {
 // placements add a lock and a Vec header, 32 bytes; the intervals
 // themselves live on the heap. 1248: the peak RSS and size, and the shmem,
 // stack and code counters of `/proc/<pid>/status`. 1264: what a memory cgroup
-// is charged for it.) A kernel that checks its
+// is charged for it. 1272: the family of its forks.) A kernel that checks its
 // lock orders keeps a few words more in each lock.
-const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1264);
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1272);
 
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;
@@ -3783,6 +3789,7 @@ impl AddressSpace {
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
             protection_keys: crate::pkeys::ProtectionKeys::new(),
             soft_dirty: core::sync::atomic::AtomicBool::new(false),
+            fork_family: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -5077,6 +5084,7 @@ impl AddressSpace {
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
             protection_keys: crate::pkeys::ProtectionKeys::new(),
             soft_dirty: core::sync::atomic::AtomicBool::new(false),
+            fork_family: core::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -5135,6 +5143,7 @@ impl AddressSpace {
             membarrier_task_state: core::sync::atomic::AtomicU32::new(0),
             protection_keys: crate::pkeys::ProtectionKeys::new(),
             soft_dirty: core::sync::atomic::AtomicBool::new(false),
+            fork_family: core::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -8777,6 +8786,7 @@ impl AddressSpace {
     /// together with the tables that map them. Returns the base pages removed.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn exit_mmap(&self) -> usize {
+        self.leave_fork_family();
         self.release_unused();
         if self.root.as_u64() == 0 {
             return 0;
@@ -15963,6 +15973,9 @@ impl AddressSpace {
     ///   that intrinsically outlives both aliases, or the installed address-
     ///   space fork hook clones its VMA-level owner before this function
     ///   releases the parent VMA transaction.
+    /// - The caller enters the child in the family of the parent
+    ///   ([`Self::join_fork_family`]) once it has an `Arc`. Without that the pages
+    ///   that the child has not touched stay in memory, where they are.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[track_caller]
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError> {
@@ -18606,6 +18619,8 @@ impl Drop for AddressSpace {
         // Retire interval notifiers before any frame is released (Linux
         // mmu_notifier_release). Idempotent after reclaim_unshared_on_exit.
         self.notify_release();
+        // A child that never had a user did not come through `exit_mmap`.
+        self.leave_fork_family();
         // Release any deferred-flush quarantine first: its regions own data
         // frames (and detached page tables) that the region-table walk below
         // will never see — without this drain they would leak at every

@@ -88,6 +88,31 @@ pub(crate) fn move_registry_frame(
     Ok(())
 }
 
+/// Move the page at `va` of `space`, in frame `phys`, which a fork shares, to `node` for
+/// everybody who has it.
+#[cfg(target_arch = "x86_64")]
+fn move_shared_page(
+    space: &Arc<AddressSpace>,
+    va: u64,
+    phys: narf_memory::PhysAddr,
+    node: usize,
+) -> Option<Result<(), narf_memory::migrate::MigrateError>> {
+    let va = VirtAddr::new(va);
+    let moved = narf_memory::migrate::migrate_shared_private_page(space, va, phys, node);
+    Some(moved.map(|_| ()))
+}
+
+/// LINUX-GAP: aarch64 moves the caller's mapping alone, which gets a copy.
+#[cfg(not(target_arch = "x86_64"))]
+fn move_shared_page(
+    _space: &Arc<AddressSpace>,
+    _va: u64,
+    _phys: narf_memory::PhysAddr,
+    _node: usize,
+) -> Option<Result<(), narf_memory::migrate::MigrateError>> {
+    None
+}
+
 /// `move_pages(pid, count, pages, nodes, status, flags)` — query or move
 /// pages across NUMA nodes. A null `nodes` array is the Linux query form:
 /// each status entry reports the SRAT node backing that virtual page.
@@ -220,8 +245,25 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                 (result, done) = (errno_ret(EACCES), i);
                 break;
             }
+            // A page that a fork shares, where the page is not there already.
+            let shared = narf_memory::migrate::shared_private_page(&as_ref, VirtAddr::new(va))
+                .filter(|phys| numa_node_for_phys(phys.raw()) != target as u32);
             if vm_flags.refuses_gup() {
                 -EFAULT as i32
+            } else if shared.is_some() && !all {
+                -EACCES as i32
+            } else if let Some(moved) =
+                shared.and_then(|phys| move_shared_page(&as_ref, va, phys, target as usize))
+            {
+                match moved {
+                    Ok(()) => target,
+                    Err(narf_memory::migrate::MigrateError::Pinned) => -EBUSY as i32,
+                    Err(_) => {
+                        // `migrate_pages` failed: this page and the rest.
+                        (result, done) = (SyscallReturn::ok((count - i) as u64), i);
+                        break;
+                    }
+                }
             } else {
                 // SAFETY: the live current AS owns its root and backing list.
                 match unsafe { as_ref.migrate_page_to_node(VirtAddr::new(va), target as usize) } {

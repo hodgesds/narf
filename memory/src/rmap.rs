@@ -1133,8 +1133,9 @@ pub(crate) fn count_mapped(phys: PhysAddr) {
     }
 }
 
-/// Number of distinct mappings recorded for `phys` (`0` if untracked). Should
-/// track `cow::count(phys)` once every map path is wired.
+/// Number of distinct mappings recorded for `phys` (`0` if untracked). Fewer than
+/// `cow::count(phys)` if a fork child has the page and has not touched it: whoever needs
+/// everybody asks [`crate::address_space::fork_family`] too.
 pub fn owner_count(phys: PhysAddr) -> usize {
     let key = phys.raw();
     if key == 0 {
