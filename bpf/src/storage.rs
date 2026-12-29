@@ -39,9 +39,28 @@ use crate::map::MapError;
 /// program stack/ctx are FRAME/BPF), and a future native consumer
 /// in a driver domain must stage through FRAME memory rather than
 /// hand the accessor a driver-heap buffer.
+///
+/// What the copy goes into, a list or a byte vector, is the caller's and
+/// outlives the scope, so heap memory allocated under the guard is shared:
+/// the BPF domain keeps nothing of its own on the kernel heap, only in the
+/// windows of `narf_memory` (map store, arena, text, stacks).
 #[inline]
-pub(crate) fn enter_storage() -> narf_scheduler::domain_scope::BuiltinDomainScope {
-    narf_scheduler::domain_scope::BuiltinDomainScope::enter(narf_lib::id::DomainId::BPF)
+pub(crate) fn enter_storage() -> StorageScope {
+    let domain =
+        narf_scheduler::domain_scope::BuiltinDomainScope::enter(narf_lib::id::DomainId::BPF);
+    StorageScope {
+        _shared: narf_lib::shared_alloc::SharedAllocScope::enter(),
+        _domain: domain,
+    }
+}
+
+/// An open BPF storage scope ([`enter_storage`]).
+#[derive(Debug)]
+#[must_use = "the storage scope ends when the guard is dropped"]
+pub(crate) struct StorageScope {
+    /// Before the domain scope, so that it closes first.
+    _shared: narf_lib::shared_alloc::SharedAllocScope,
+    _domain: narf_scheduler::domain_scope::BuiltinDomainScope,
 }
 
 /// A fixed-length array in BPF-keyed map storage.
@@ -233,3 +252,32 @@ impl<T> Drop for KeyedBox<T> {
         };
     }
 }
+
+/// What a program's run and a storage copy allocate leaves the BPF domain: a
+/// socket's queue, a list for the syscall. It is shared memory.
+#[cfg(feature = "kernel-test")]
+fn smoke_bpf_scopes_allocate_shared_memory() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    let copied = {
+        let _storage = enter_storage();
+        alloc::vec![1u8; 64]
+    };
+    let kept = {
+        let _confined = crate::domain::enter();
+        if narf_arch::current_domain_byte() != narf_lib::id::DomainId::BPF.raw() {
+            return TestResult::Fail("a program does not run in the BPF domain");
+        }
+        let _nested = enter_storage();
+        alloc::vec![2u8; 64]
+    };
+    if !narf_memory::is_shared(copied.as_slice()) {
+        return TestResult::Fail("a copy out of map storage is the BPF domain's memory");
+    }
+    if !narf_memory::is_shared(kept.as_slice()) {
+        return TestResult::Fail("what a program's run keeps is the BPF domain's memory");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("bpf", smoke_bpf_scopes_allocate_shared_memory);

@@ -405,8 +405,9 @@ pub struct NetIfaceInfo {
     /// The ifindex rtnetlink reports for this device (`lo` is 1), a number of its
     /// network namespace.
     pub ifindex: u32,
-    /// Loopback (`ARPHRD_LOOPBACK`) rather than Ethernet (`ARPHRD_ETHER`).
+    /// Loopback (`ARPHRD_LOOPBACK`) rather than what `link` says.
     pub loopback: bool,
+    pub link: NetLinkType,
     /// `dev->promiscuity != 0`: `IFF_PROMISC` is set in `dev->flags`.
     pub promisc: bool,
     /// `dev->allmulti != 0`: `IFF_ALLMULTI` is set in `dev->flags`.
@@ -433,6 +434,40 @@ pub struct NetIfaceInfo {
     pub is_wireless: bool,
     pub stats: NetIfaceStats,
     pub pci_parent: Option<NetPciParent>,
+}
+
+/// What kind of link an interface is. The default is Ethernet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetLinkType {
+    /// `dev->type`, one of `ARPHRD_*`.
+    pub arphrd: u16,
+    pub addr_len: u8,
+    /// `dev->flags` of a device that is down.
+    pub flags: u32,
+}
+
+impl Default for NetLinkType {
+    /// `ether_setup`: `IFF_BROADCAST` and `IFF_MULTICAST`.
+    fn default() -> Self {
+        Self {
+            arphrd: 1,
+            addr_len: 6,
+            flags: IFF_BROADCAST | 0x1000,
+        }
+    }
+}
+
+const IFF_BROADCAST: u32 = 0x2;
+
+/// `sysfs_format_mac` of an address that `link` says the length of.
+fn format_mac(addr: [u8; 6], link: NetLinkType) -> String {
+    let mut text = String::new();
+    for at in 0..usize::from(link.addr_len) {
+        let colon = if at == 0 { "" } else { ":" };
+        text.push_str(&format!("{colon}{:02x}", addr.get(at).unwrap_or(&0)));
+    }
+    text.push('\n');
+    text
 }
 
 /// Hook type: the interface of a [`NetIfaceInfo::key`].
@@ -1451,18 +1486,23 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
 /// writes the `/run/udev/data` entry userspace (libinput, kwin's DRM seat
 /// lookup) depends on. The `Weak` ref avoids a closure↔kobject refcount cycle.
 pub fn kobject_add_uevent_attr(kobj: &Arc<Kobject>, body: String) {
+    kobject_add_live_uevent_attr(kobj, move || body.clone());
+}
+
+/// [`kobject_add_uevent_attr`] for a device whose variables change
+/// (`uevent_ops->uevent` runs for each event and each read): `body` makes
+/// them.
+pub fn kobject_add_live_uevent_attr<F>(kobj: &Arc<Kobject>, body: F)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+{
     let weak = Arc::downgrade(kobj);
-    kobject_add_writable_attr(
-        kobj,
-        "uevent",
-        move || body.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(kobj, "uevent", body, move |data: &[u8]| {
+        if let Some(k) = weak.upgrade() {
+            kobject_emit_uevent_from_write(&k, data);
+        }
+        Ok(())
+    });
 }
 
 /// Emit a uevent for `kobj` with `action`.
@@ -3341,6 +3381,38 @@ pub(crate) fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
     *BONDING_ATTR_HOOKS.lock()
 }
 
+/// What `/sys/class/net/<dev>` asks the network stack for (frame wires it to
+/// `narf-net`). The devices go by their [`NetIfaceInfo::key`].
+#[derive(Clone, Copy, Debug)]
+pub struct NetDevAttrHooks {
+    /// `dev_change_carrier` for the task that writes `carrier`.
+    pub change_carrier: fn(&str, bool) -> Result<(), FsError>,
+    /// A file of `tun_attr_group`; `None` for a device that is no tun or tap.
+    pub tun_attr: fn(&str, &str) -> Option<String>,
+}
+
+static NET_DEV_ATTR_HOOKS: IrqSafeSpinLock<Option<NetDevAttrHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install the hooks of a network device's own files.
+pub fn install_net_dev_attrs(hooks: NetDevAttrHooks) {
+    *NET_DEV_ATTR_HOOKS.lock() = Some(hooks);
+}
+
+fn net_dev_attr_hooks() -> Option<NetDevAttrHooks> {
+    *NET_DEV_ATTR_HOOKS.lock()
+}
+
+/// `tun_attr_group`.
+fn publish_tun_attrs(kobj: &Arc<Kobject>, key: &str) {
+    let show = |key: &str, attr| net_dev_attr_hooks().and_then(|hooks| (hooks.tun_attr)(key, attr));
+    for attr in ["tun_flags", "owner", "group"] {
+        if show(key, attr).is_some() {
+            let key = String::from(key);
+            kobject_add_attr(kobj, attr, move || show(&key, attr).unwrap_or_default());
+        }
+    }
+}
+
 /// `bond_prepare_sysfs_group`: the `bonding` group of a bond device.
 fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
     let Some(hooks) = bonding_attr_hooks().filter(|hooks| (hooks.is_bond)(name)) else {
@@ -3855,6 +3927,7 @@ fn publish_net_iface_entry(
         ),
     };
     class_net.add_net_symlink(&name_owned, net_ns, class_target);
+    publish_tun_attrs(&kobj, &info.key);
     publish_bonding_attrs(&kobj, &info.key);
     publish_bonding_slave(&kobj, &info.key);
     publish_bridge_port(devices, &kobj, &info.key);
@@ -3919,8 +3992,10 @@ fn publish_net_iface_entry(
         let iflink = hook.and_then(|hook| hook(&live));
         format!("{}\n", iflink.unwrap_or(ifindex))
     });
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "type", move || {
-        format!("{}\n", if loopback { 772 } else { 1 })
+        let arphrd = net_snapshot(&live).unwrap_or_default().link.arphrd;
+        format!("{}\n", if loopback { 772 } else { arphrd })
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "name_assign_type", move || {
@@ -3936,7 +4011,11 @@ fn publish_net_iface_entry(
             net_snapshot(&live).map_or(0, |info| info.addr_assign_type)
         )
     });
-    kobject_add_attr(&kobj, "addr_len", || "6\n".to_string());
+    let live = info.key.clone();
+    kobject_add_attr(&kobj, "addr_len", move || {
+        let link = net_snapshot(&live).unwrap_or_default().link;
+        format!("{}\n", link.addr_len)
+    });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "dev_id", move || {
         format!("{:#x}\n", net_snapshot(&live).map_or(0, |info| info.dev_id))
@@ -3958,20 +4037,13 @@ fn publish_net_iface_entry(
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "address", move || {
-        net_snapshot(&live).map_or_else(String::new, |info| {
-            let mac = info.mac;
-            format!(
-                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-            )
-        })
+        net_snapshot(&live).map_or_else(String::new, |info| format_mac(info.mac, info.link))
     });
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "broadcast", move || {
-        if loopback {
-            "00:00:00:00:00:00\n".to_string()
-        } else {
-            "ff:ff:ff:ff:ff:ff\n".to_string()
-        }
+        let link = net_snapshot(&live).unwrap_or_default().link;
+        let ethernet = !loopback && link.flags & IFF_BROADCAST != 0;
+        format_mac(if ethernet { [0xff; 6] } else { [0; 6] }, link)
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "operstate", move || match net_snapshot(&live) {
@@ -3980,12 +4052,22 @@ fn publish_net_iface_entry(
         _ => "down\n".to_string(),
     });
     let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.carrier))
-        )
-    });
+    let key = info.key.clone();
+    kobject_add_writable_attr(
+        &kobj,
+        "carrier",
+        move || {
+            format!(
+                "{}\n",
+                u8::from(net_snapshot(&live).is_some_and(|info| info.carrier))
+            )
+        },
+        // `carrier_store`.
+        move |buf| {
+            let hooks = net_dev_attr_hooks().ok_or(crate::FsError::OperationNotSupported)?;
+            (hooks.change_carrier)(&key, kstrtoull10(buf)? != 0)
+        },
+    );
     let live = info.key.clone();
     kobject_add_attr(&kobj, "speed", move || {
         format!(
@@ -4080,8 +4162,8 @@ fn publish_net_iface_entry(
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "flags", move || {
-        // `dev->flags`: IFF_BROADCAST | IFF_MULTICAST (+ IFF_UP once
-        // up), or IFF_UP | IFF_LOOPBACK for `lo`. The volatile
+        // `dev->flags`: those of its kind of link (+ IFF_UP once up), or
+        // IFF_UP | IFF_LOOPBACK for `lo`. The volatile
         // IFF_RUNNING / IFF_LOWER_UP are never stored there — only
         // `dev_get_flags` (rtnetlink, SIOCGIFFLAGS) adds them.
         let snap = net_snapshot(&live);
@@ -4089,7 +4171,8 @@ fn publish_net_iface_entry(
         let mut flags: u32 = if loopback {
             0x1 | 0x8
         } else {
-            0x2 | 0x1000 | if up { 0x1 } else { 0 }
+            let kind = snap.as_ref().map(|i| i.link).unwrap_or_default();
+            kind.flags | if up { 0x1 } else { 0 }
         };
         // `__dev_set_promiscuity` / `__dev_set_allmulti` keep IFF_PROMISC
         // (0x100) / IFF_ALLMULTI (0x200) in `dev->flags` while their
