@@ -1161,6 +1161,8 @@ pub struct FuseConnection {
     /// Bytes of the FUSE_NOTIFY_REPLY messages in `pending`. Changes under its
     /// lock.
     notify_replies: AtomicUsize,
+    /// How many those are. Changes with them.
+    notify_replies_queued: AtomicUsize,
     notify_epoch: AtomicU64,
 }
 
@@ -1242,6 +1244,7 @@ impl FuseConnection {
             dev: crate::inode_id::LazyAnonDev::new(),
             page_cache: OnceLock::new(),
             notify_replies: AtomicUsize::new(0),
+            notify_replies_queued: AtomicUsize::new(0),
             notify_epoch: AtomicU64::new(0),
         }
     }
@@ -1460,19 +1463,22 @@ impl FuseConnection {
         self.connection_id
     }
 
+    /// `fuse_chan::num_waiting`: the requests that are not over, from when they
+    /// are made until their caller has the answer. A request does not go from one
+    /// of the three to another, so each is counted once whatever the daemon does
+    /// meanwhile.
     pub fn waiting_requests(&self) -> usize {
-        // One queue at a time: a lock taken within an expression is held to its
-        // end, and `promote_background` takes these in another order.
-        let pending = self.pending.lock().len();
-        let delivered = self.delivered.lock().len();
-        let deferred = self.background_deferred.lock().len();
-        pending + delivered + deferred
+        let awaited = self.replies.lock().len();
+        let notified = self.notify_replies_queued.load(Ordering::Relaxed);
+        awaited + notified + self.background_requests()
     }
 
+    /// The background requests, with the daemon and behind those.
     pub fn background_requests(&self) -> usize {
-        let active = self.background_active.lock().len();
-        let deferred = self.background_deferred.lock().len();
-        active + deferred
+        // Both locks, as `promote_background` moves them on, and in its order.
+        let active = self.background_active.lock();
+        let deferred = self.background_deferred.lock();
+        active.len() + deferred.len()
     }
 
     pub fn is_congested(&self) -> bool {
@@ -1713,6 +1719,7 @@ impl FuseConnection {
             let mut pending = self.pending.lock();
             pending.clear();
             self.notify_replies.store(0, Ordering::Relaxed);
+            self.notify_replies_queued.store(0, Ordering::Relaxed);
         }
         self.interrupts.lock().clear();
         self.delivered.lock().clear();
@@ -1971,6 +1978,7 @@ impl FuseConnection {
             if header.opcode == FuseOpcode::NotifyReply as u32 {
                 self.notify_replies
                     .fetch_sub(front.len(), Ordering::Relaxed);
+                self.notify_replies_queued.fetch_sub(1, Ordering::Relaxed);
             }
             let request = pending.pop_front();
             drop(pending);
@@ -2132,6 +2140,7 @@ impl FuseConnection {
             }
             self.notify_replies
                 .store(queued + request.len(), Ordering::Relaxed);
+            self.notify_replies_queued.fetch_add(1, Ordering::Relaxed);
             pending.push_back(request);
         }
         self.request_wait.wake(POLL_IN);
