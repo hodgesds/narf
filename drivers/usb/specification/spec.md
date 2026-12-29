@@ -1364,9 +1364,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
 - 32-bit programs use both nodes through `drivers/video/src/compat_ioctl32.rs`
   (`v4l2-compat-ioctl32.c`): the number of a request names its layout, with
   32-bit and 64-bit times.
-- An integer control, or the exposure mode, whose limits the camera does not tell is
-  listed with `V4L2_CTRL_FLAG_DISABLED`, and a request that needs them fails with the
-  errno that the camera's refusal gives (`__uvc_query_v4l2_ctrl`, `uvc_ctrl_clamp`).
+- The camera is asked for the default, the least and greatest value and the step of a
+  control by the first request that needs them, and not again once it told all of them
+  (`Field::limited`, `uvc_ctrl_populate_cache`). At bind it is asked for GET_INFO alone,
+  and for the items of the power line menu. A control whose limits it does not tell is
+  listed with `V4L2_CTRL_FLAG_DISABLED` from then on, a request that needs them fails with
+  the errno that the camera's refusal gives, and the next one asks again
+  (`__uvc_query_v4l2_ctrl`, `uvc_ctrl_clamp`).
   So is a switch or a power line filter whose default it does not tell, which can be set
   nevertheless. The step is one of the limits. They are listed as the camera says them,
   a least value above the greatest too, and a value is held to them with the arithmetic

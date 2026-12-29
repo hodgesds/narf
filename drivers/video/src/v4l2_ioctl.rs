@@ -34,8 +34,9 @@
 //!   (power-line frequency, auto exposure), as Linux `uvc_ctrl.c` maps
 //!   them; a menu control accepts only the items its mask lists. The control list is
 //!   built from the device's real PU/CT descriptors at bind (see
-//!   [`crate::uvc::control::supported_controls`]) with ranges read
-//!   from the hardware via GET_MIN/GET_MAX/GET_RES/GET_DEF. Each has the
+//!   [`crate::uvc::control::supported_controls`]), and the camera tells the
+//!   range of each when a request first needs it
+//!   (GET_MIN/GET_MAX/GET_RES/GET_DEF). Each has the
 //!   unit and the selector that it is at ([`Place`]), where G_CTRL and S_CTRL
 //!   read and set it ([`ExtensionUnits::query`]), and a failed transfer fails
 //!   the ioctl. The controls of a node without a camera keep what they are
@@ -109,8 +110,8 @@ pub use extension_unit::{is_refused, parameter, ExtensionUnit, ExtensionUnits, U
 pub(crate) use meta::complete as complete_metadata;
 pub use meta::{deliver_header, MetaStream, V4L2_META_FMT_D4XX, V4L2_META_FMT_UVC_MSXU_1_5};
 pub(crate) use unit_controls::Known;
-pub use unit_controls::Place;
 use unit_controls::{Changes, Dirty};
+pub use unit_controls::{Place, ASK_DEF, ASK_MAX, ASK_MIN, ASK_RES};
 
 // ── Linux errno values (asm-generic/errno-base.h, errno.h) ─────────────────
 
@@ -572,9 +573,10 @@ pub struct ControlState {
     /// Menu controls: bit *i* set when item *i* is usable (Linux
     /// `uvc_control_mapping::menu_mask`). 0 for other types.
     pub menu_mask: u64,
-    /// Why the camera does not tell the limits of a control that has
-    /// [`V4L2_CTRL_FLAG_DISABLED`], 0 for the others (`uvc_ctrl_clamp`).
-    pub errno: i64,
+    /// The requests by which the camera tells the limits and the default, [`ASK_DEF`] and
+    /// the like. The first request of a program that needs them has them sent. 0 if they
+    /// stand here.
+    pub asks: u8,
     /// Menu controls: item names indexed by value. Empty for other types.
     pub menu: &'static [&'static str],
     /// The bits of GET_INFO that no flag stands for: [`INFO_AUTO_UPDATE`] and
@@ -613,7 +615,7 @@ impl ControlState {
             default,
             value,
             menu_mask: 0,
-            errno: 0,
+            asks: 0,
             menu: &[],
             info: 0,
             place: None,
@@ -629,14 +631,8 @@ impl ControlState {
     /// `uvc_ctrl_clamp`: the value that the control gets for `value`. An integer goes to
     /// the nearest step and then into the limits, and a boolean is 0 or 1. An item that
     /// UVC does not give the menu is `ERANGE`, and one that this camera lacks `EINVAL`.
-    /// `Err` carries the positive errno, which is that of the limits if they are needed
-    /// and the camera does not tell them.
+    /// `Err` carries the positive errno.
     pub fn validate(&self, value: i32) -> Result<i32, i64> {
-        let limits = if self.errno == 0 {
-            Ok(())
-        } else {
-            Err(self.errno)
-        };
         match self.ctrl_type {
             V4L2_CTRL_TYPE_MENU => {
                 // The camera says which modes of the auto exposure it has.
@@ -649,22 +645,15 @@ impl ControlState {
                 {
                     return Err(ERANGE);
                 }
-                if items & (1u64 << item) == 0 {
-                    return Err(EINVAL);
-                }
-                if told {
-                    limits?;
-                }
                 if self.menu_mask & (1u64 << item) == 0 {
                     return Err(EINVAL);
                 }
                 Ok(value)
             }
             V4L2_CTRL_TYPE_BOOLEAN => Ok(value.clamp(0, 1)),
-            V4L2_CTRL_TYPE_BITMASK => limits.map(|()| value & self.max),
+            V4L2_CTRL_TYPE_BITMASK => Ok(value & self.max),
             V4L2_CTRL_TYPE_RECT => Ok(value),
             _ => {
-                limits?;
                 let signed = standard_of(self).is_none_or(ControlId::is_signed);
                 Ok(self.nearest(signed, value))
             }
@@ -3020,8 +3009,34 @@ fn listed(controls: &[ControlState], id: u32) -> Option<ControlState> {
     heading.or_else(|| controls.iter().find(|c| c.id == id).copied())
 }
 
-/// `__uvc_query_v4l2_ctrl`: `control` as an application sees it, marked where another
-/// one of its unit has it.
+/// `uvc_ctrl_populate_cache`: `control` with its limits, for which the camera is asked if
+/// it has not told them yet.
+async fn limited(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+) -> Result<ControlState, i64> {
+    let field = dev.lock().field_of(control);
+    match field {
+        Some(field) => field.limited(dev, *control).await,
+        None => Ok(*control),
+    }
+}
+
+/// `__uvc_queryctrl_boundaries`: [`limited`]. If something went wrong on the way, the
+/// camera is asked once more (`MAX_QUERY_RETRIES`).
+async fn boundaries(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+) -> Result<ControlState, i64> {
+    match limited(dev, control).await {
+        Err(EIO) => limited(dev, control).await,
+        told => told,
+    }
+}
+
+/// `__uvc_query_v4l2_ctrl`: `control` as an application sees it, with its limits, and
+/// marked where another one of its unit has it. One whose limits the camera did not tell
+/// is marked from then on, and has none until it tells them.
 async fn queried(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     mut control: ControlState,
@@ -3043,7 +3058,57 @@ async fn queried(
             Err(e) => return Err(e),
         }
     }
+    if control.ctrl_type == V4L2_CTRL_TYPE_RECT {
+        return Ok(control);
+    }
+    if let Ok(limited) = boundaries(dev, &control).await {
+        return Ok(limited);
+    }
+    let same = |own: &&mut ControlState| (own.id, own.place) == (control.id, control.place);
+    if let Some(own) = dev.lock().controls.iter_mut().find(same) {
+        own.flags |= V4L2_CTRL_FLAG_DISABLED;
+    }
+    control.flags |= V4L2_CTRL_FLAG_DISABLED;
+    (control.min, control.max, control.step, control.default) = (0, 0, 0, 0);
     Ok(control)
+}
+
+/// `uvc_ctrl_clamp`: the value that `control` gets for `value`. The camera is asked for
+/// the limits if they decide about that and it has not told them yet, and without an
+/// answer the error is its.
+async fn clamped(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+    value: i32,
+) -> Result<i32, i64> {
+    let mapping = dev.lock().mapping_of(control);
+    let clamp = |control: &ControlState| match &mapping {
+        Some(mapping) => mapping.clamp(control, value),
+        None => control.validate(value),
+    };
+    let by_camera = match control.ctrl_type {
+        V4L2_CTRL_TYPE_INTEGER | V4L2_CTRL_TYPE_BITMASK => true,
+        V4L2_CTRL_TYPE_MENU => {
+            // What is no item of the menu needs no answer of the camera.
+            clamp(control)?;
+            tells_items(control, mapping.as_deref())
+        }
+        _ => false,
+    };
+    if by_camera {
+        clamp(&limited(dev, control).await?)
+    } else {
+        clamp(control)
+    }
+}
+
+/// Whether the camera says which items of the menu `control` it has
+/// (`UVC_CTRL_DATA_TYPE_BITMASK`).
+fn tells_items(control: &ControlState, mapping: Option<&Mapping>) -> bool {
+    match mapping {
+        Some(mapping) => mapping.tells_items(),
+        None => standard_of(control) == Some(ControlId::AeMode),
+    }
 }
 
 /// What a control request does with the controls it names.
@@ -3176,9 +3241,9 @@ impl Payloads<'_> {
             return Err(ENOSPC);
         }
         let data = match which {
-            V4L2_CTRL_WHICH_DEF_VAL => field.limit(extension_unit::GET_DEF).await?,
-            V4L2_CTRL_WHICH_MIN_VAL => field.limit(extension_unit::GET_MIN).await?,
-            V4L2_CTRL_WHICH_MAX_VAL => field.limit(extension_unit::GET_MAX).await?,
+            V4L2_CTRL_WHICH_DEF_VAL => field.limit(dev, extension_unit::GET_DEF).await?,
+            V4L2_CTRL_WHICH_MIN_VAL => field.limit(dev, extension_unit::GET_MIN).await?,
+            V4L2_CTRL_WHICH_MAX_VAL => field.limit(dev, extension_unit::GET_MAX).await?,
             _ => field.load(dev).await?,
         };
         let rect = crate::uvc::control::region(&data).ok_or(EIO)?;
@@ -3215,18 +3280,10 @@ async fn read_control(
     if control.ctrl_type == V4L2_CTRL_TYPE_CTRL_CLASS {
         return Err(EACCES);
     }
-    let limits = [
-        V4L2_CTRL_WHICH_DEF_VAL,
-        V4L2_CTRL_WHICH_MIN_VAL,
-        V4L2_CTRL_WHICH_MAX_VAL,
-    ];
-    if control.errno != 0 && limits.contains(&which) {
-        return Err(control.errno);
-    }
     match which {
-        V4L2_CTRL_WHICH_DEF_VAL => Ok(control.default),
-        V4L2_CTRL_WHICH_MIN_VAL => Ok(control.min),
-        V4L2_CTRL_WHICH_MAX_VAL => Ok(control.max),
+        V4L2_CTRL_WHICH_DEF_VAL => Ok(boundaries(dev, &control).await?.default),
+        V4L2_CTRL_WHICH_MIN_VAL => Ok(boundaries(dev, &control).await?.min),
+        V4L2_CTRL_WHICH_MAX_VAL => Ok(boundaries(dev, &control).await?.max),
         _ => current_value(dev, &control).await,
     }
 }
@@ -3333,12 +3390,9 @@ async fn set_control(
     let (control, field) = {
         let g = dev.lock();
         let control = g.control_with(id).ok_or(EINVAL)?;
-        *value = match g.mapping_of(&control) {
-            Some(mapping) => mapping.clamp(&control, *value)?,
-            None => control.validate(*value)?,
-        };
         (control, g.field_of(&control))
     };
+    *value = clamped(dev, &control, *value).await?;
     let field = field.filter(|field| field.has_camera());
     let data = changes.data_of(dev, field.as_ref(), (at, id)).await?;
     match field {
@@ -3736,23 +3790,39 @@ async fn querymenu(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64
     let Some(_turn) = interruptible(turn.lock()).await else {
         return errno(ERESTARTSYS);
     };
-    let g = dev.lock();
-    let Some(control) = g.controls.iter().find(|c| c.id == id) else {
-        return errno(EINVAL);
+    let (control, mapped) = {
+        let g = dev.lock();
+        let Some(control) = g.control_with(id) else {
+            return errno(EINVAL);
+        };
+        (control, g.mapping_of(&control))
     };
-    let mapped = g.mapping_of(control);
+    // What is no item of the menu needs no answer of the camera.
+    if control.ctrl_type != V4L2_CTRL_TYPE_MENU
+        || index >= 64
+        || control.menu_mask & (1u64 << index) == 0
+    {
+        return errno(EINVAL);
+    }
+    let control = if tells_items(&control, mapped.as_deref()) {
+        match limited(dev, &control).await {
+            Ok(limited) => limited,
+            Err(e) => return errno(e),
+        }
+    } else {
+        control
+    };
+    let there = control.menu_mask & (1u64 << index) != 0;
     let name = match &mapped {
         Some(mapping) => mapping.item_name(index),
-        None => control.menu_item(index).ok_or(EINVAL),
+        None => control.menu_item(index),
     };
-    match name {
-        Ok(name) => {
-            b[8..].fill(0);
-            wr_cstr(b, 8, 32, name); // name[32]
-            0
-        }
-        Err(e) => errno(e),
-    }
+    let Some(name) = name.filter(|_| there) else {
+        return errno(EINVAL);
+    };
+    b[8..].fill(0);
+    wr_cstr(b, 8, 32, name); // name[32]
+    0
 }
 
 /// `check_ext_ctrls`: whether `which` goes with `op` and with the controls that

@@ -18,7 +18,7 @@ mod standard;
 pub use standard::map_standard;
 
 use super::extension_unit::{self as unit, CAP_GET, CAP_SET};
-use super::extension_unit::{GET_DEF, GET_MAX, GET_MIN, GET_RES};
+use super::unit_controls::Told;
 use super::*;
 
 pub(super) const UVCIOC_CTRL_MAP: u32 = 0xC060_7520;
@@ -62,12 +62,8 @@ pub struct Mapping {
     menu: Vec<(u32, Option<String>)>,
     /// Whether the camera may be asked for GET_RES.
     has_resolution: bool,
-    /// GET_RES, by which a menu of `DATA_BITMASK` says what it has.
-    resolution: i32,
     /// A camera that forgets its controls has it set again.
     restored: bool,
-    /// Why the camera does not tell the limits.
-    broken: Option<i64>,
 }
 
 impl Mapping {
@@ -117,26 +113,15 @@ impl Mapping {
         }
     }
 
-    /// Whether the camera has item `item` of the menu.
-    fn has_item(&self, item: u32) -> bool {
-        let Some((value, name)) = self.menu.get(item as usize) else {
-            return false;
-        };
-        // A gap in one of V4L2's own menus.
-        if *value == u32::MAX && name.is_none() {
-            return false;
-        }
-        self.data_type != DATA_BITMASK || self.resolution as u32 & value != 0
+    /// Whether the camera says by GET_RES which items of the menu it has.
+    pub(super) fn tells_items(&self) -> bool {
+        self.data_type == DATA_BITMASK
     }
 
-    /// The name of item `item`, if the camera has it (`uvc_query_v4l2_menu`).
-    pub(super) fn item_name(&self, item: u32) -> Result<&str, i64> {
-        let (_, name) = self.menu.get(item as usize).ok_or(EINVAL)?;
-        if let (DATA_BITMASK, Some(errno)) = (self.data_type, self.broken) {
-            return Err(errno);
-        }
-        let name = name.as_deref().filter(|_| self.has_item(item));
-        name.ok_or(EINVAL)
+    /// The name of item `item` of the menu.
+    pub(super) fn item_name(&self, item: u32) -> Option<&str> {
+        let (_, name) = self.menu.get(item as usize)?;
+        name.as_deref()
     }
 
     /// Whether it is what `control` stands for.
@@ -170,41 +155,36 @@ impl Mapping {
         &self.name
     }
 
-    /// `uvc_ctrl_clamp`: the value that the camera gets for `value`.
+    /// `uvc_ctrl_clamp`: the value that the camera gets for `value`, by the limits that
+    /// `limits` has.
     pub(super) fn clamp(&self, limits: &ControlState, value: i32) -> Result<i32, i64> {
         match self.kind {
-            V4L2_CTRL_TYPE_INTEGER => {
-                if let Some(errno) = self.broken {
-                    return Err(errno);
-                }
-                Ok(limits.nearest(self.data_type == DATA_SIGNED, value))
-            }
+            V4L2_CTRL_TYPE_INTEGER => Ok(limits.nearest(self.data_type == DATA_SIGNED, value)),
             V4L2_CTRL_TYPE_BOOLEAN => Ok(value.clamp(0, 1)),
             V4L2_CTRL_TYPE_MENU => {
                 if !(0..self.menu.len() as i32).contains(&value) {
                     return Err(ERANGE);
                 }
-                if let (DATA_BITMASK, Some(errno)) = (self.data_type, self.broken) {
-                    return Err(errno);
+                if limits.menu_mask & (1u64 << value) == 0 {
+                    return Err(EINVAL);
                 }
-                if self.has_item(value as u32) {
-                    Ok(value)
-                } else {
-                    Err(EINVAL)
-                }
+                Ok(value)
             }
             _ => Ok(value),
         }
     }
 
-    /// Ask the camera for the limits (`uvc_ctrl_populate_cache`), and tell what
-    /// the control is (`__uvc_query_v4l2_ctrl`).
-    async fn state(&mut self, units: &dyn ExtensionUnits) -> ControlState {
+    /// What the control is (`__uvc_query_v4l2_ctrl`), before the camera tells its limits.
+    fn state(&self) -> ControlState {
         let mut state = ControlState::integer(self.id, "", 0, 0, 0, 0, 0);
         state.place = Some(self.place());
         state.ctrl_type = self.kind;
         state.flags = V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
         state.info = self.info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
+        state.asks = ASK_DEF | ASK_MIN | ASK_MAX;
+        if self.has_resolution {
+            state.asks |= ASK_RES;
+        }
         if self.info & CAP_GET == 0 {
             state.flags |= V4L2_CTRL_FLAG_WRITE_ONLY;
         }
@@ -225,40 +205,30 @@ impl Mapping {
             V4L2_CTRL_TYPE_BOOLEAN => (state.max, state.step) = (1, 1),
             _ => {}
         }
-        let mut answer = self.limits(units).await;
-        if answer == Err(EIO) {
-            answer = self.limits(units).await;
-        }
-        match answer {
-            Ok([default, min, max, resolution]) => {
-                state.default = self.value(&default);
-                self.resolution = self.raw(&resolution);
-                if self.kind == V4L2_CTRL_TYPE_INTEGER {
-                    (state.min, state.max) = (self.raw(&min), self.raw(&max));
-                    state.step = self.resolution;
-                }
-            }
-            Err(errno) => {
-                self.broken = Some(errno);
-                (state.min, state.max, state.step) = (0, 0, 0);
-                state.flags |= V4L2_CTRL_FLAG_DISABLED;
-            }
-        }
         state
     }
 
-    async fn limits(&self, units: &dyn ExtensionUnits) -> Result<[Vec<u8>; 4], i64> {
-        let ask = |request: u8| units.query(request, self.unit, self.selector, vec![0; self.len]);
-        let default = ask(GET_DEF).await?;
-        let min = ask(GET_MIN).await?;
-        let max = ask(GET_MAX).await?;
-        // Some cameras choke on this one, and do without.
-        let resolution = if self.has_resolution {
-            ask(GET_RES).await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Ok([default, min, max, resolution])
+    /// `__uvc_queryctrl_boundaries`: `control`, which stands for this, with the limits that
+    /// the camera `told`.
+    pub(super) fn limits(&self, mut control: ControlState, told: &Told) -> ControlState {
+        let [default, min, max, resolution] = told;
+        control.default = self.value(default);
+        let resolution = self.raw(resolution);
+        match self.kind {
+            V4L2_CTRL_TYPE_INTEGER => {
+                (control.min, control.max) = (self.raw(min), self.raw(max));
+                control.step = resolution;
+            }
+            V4L2_CTRL_TYPE_MENU if self.tells_items() => {
+                for (at, (value, _)) in self.menu.iter().enumerate() {
+                    if resolution as u32 & value == 0 {
+                        control.menu_mask &= !(1 << at);
+                    }
+                }
+            }
+            _ => {}
+        }
+        control
     }
 }
 
@@ -394,7 +364,7 @@ async fn add(
             return Err(ENOMEM);
         }
     }
-    let mut mapping = Mapping {
+    let mapping = Mapping {
         id,
         name,
         kind,
@@ -407,11 +377,9 @@ async fn add(
         bits,
         menu,
         has_resolution: true,
-        resolution: 0,
         restored: false,
-        broken: None,
     };
-    let state = mapping.state(&*units).await;
+    let state = mapping.state();
     let mut g = dev.lock();
     g.mappings.push(Arc::new(mapping));
     g.controls.push(state);

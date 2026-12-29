@@ -152,7 +152,7 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
                     said.await.ok().and_then(|info| info.first().copied())
                 }
             };
-            let mut mapping = Mapping {
+            let mapping = Mapping {
                 id: field.id,
                 name: names::control(field.id).unwrap_or_default().into(),
                 kind: field.kind,
@@ -169,11 +169,9 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
                     Vec::new()
                 },
                 has_resolution: field.has_resolution,
-                resolution: 0,
                 restored: field.id == COLORFX,
-                broken: None,
             };
-            let state = mapping.state(&*units).await;
+            let state = mapping.state();
             let mut g = dev.lock();
             g.mappings.push(Arc::new(mapping));
             g.controls.push(state);

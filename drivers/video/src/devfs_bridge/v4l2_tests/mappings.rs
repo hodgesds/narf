@@ -323,10 +323,15 @@ fn known_units_have_their_controls() -> TestResult {
     set_extension_units(index, units.clone());
     set_controls(index, Vec::new());
     narf_scheduler::block_on(crate::v4l2_ioctl::map_standard(index, (0x046d, 0x0994)));
+    let m = Mock::new(true);
+    // The least and the greatest value, and what is known of the control.
     let limits = |id: u32| {
+        m.put_u32(0, id);
+        let asked = ioctl(&dev, &m, ioc(DIR_WR, 36, 68));
+        let (min, max) = (m.get_i32(40), m.get_i32(44));
         let g = dev.lock();
-        let control = g.controls.iter().find(|c| c.id == id);
-        control.map(|c| (c.min, c.max, c.menu_mask, c.info))
+        let control = g.controls.iter().find(|c| c.id == id && asked == 0);
+        control.map(|c| (min, max, c.menu_mask, c.info))
     };
     // What is known of this camera takes the place of GET_INFO.
     let auto_update = crate::v4l2_ioctl::INFO_AUTO_UPDATE;
@@ -336,7 +341,6 @@ fn known_units_have_their_controls() -> TestResult {
     if limits(COLORFX) != Some((0, 9, 1 << 9 | 1, 0)) {
         return TestResult::Fail("ChromeOS's unit has two of the effects");
     }
-    let m = Mock::new(true);
     let set = |id: u32, value: i32| {
         m.put_u32(0, id);
         m.put_u32(4, value as u32);

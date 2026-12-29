@@ -1265,6 +1265,7 @@ pub mod v4l2_tests {
     mod compat32;
     mod controls;
     mod formats;
+    mod limits;
     mod mappings;
     mod metadata;
     mod unit_controls;

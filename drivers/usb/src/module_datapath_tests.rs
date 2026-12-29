@@ -736,22 +736,17 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         {
             return TestResult::Fail("the control query never finished");
         }
-        let listed: Vec<(u32, u32, i32, i32, u64)> = dev
+        let listed: Vec<(u32, u32)> = dev
             .lock()
             .controls
             .iter()
-            .map(|c| (c.id, c.ctrl_type, c.min, c.max, c.menu_mask))
+            .map(|c| (c.id, c.ctrl_type))
             .collect();
-        let expect: Vec<(u32, u32, i32, i32, u64)> = alloc::vec![
-            (BRIGHTNESS, 1, -10, 10, 0),
-            (POWER_LINE, 3, 0, 2, 0b111),
-            // Auto (bit D1) is item 0, manual (D0) item 1.
-            (AE_MODE, 3, 0, 3, 0b11),
-        ];
-        if listed != expect {
+        if listed != [(BRIGHTNESS, 1), (POWER_LINE, 3), (AE_MODE, 3)] {
             return TestResult::Fail("relayed answers must build the node's typed controls");
         }
-        // The request `nr` (27 G_CTRL, 28 S_CTRL) for control `id`.
+        // The request `nr` (27 G_CTRL, 28 S_CTRL, 36 QUERYCTRL, 37 QUERYMENU) for control
+        // `id`.
         let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
             narf_drivers_video::v4l2_ioctl::FdEvents::new(),
         ));
@@ -759,7 +754,12 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         let mut ask = |nr: u32, id: u32, value: i32| {
             ctx.put_u32(0, id);
             ctx.put_i32(4, value);
-            let cmd = fixture_ioc(3, nr, 8);
+            let size = match nr {
+                36 => 68,
+                37 => 44,
+                _ => 8,
+            };
+            let cmd = fixture_ioc(3, nr, size);
             let ioctl = narf_drivers_video::v4l2_ioctl::dispatch(
                 dev.clone(),
                 cmd,
@@ -770,6 +770,23 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
             let (ret, sets) = drive(node, &mut cur, ioctl)?;
             Some((ret.ok()?, ctx.get_i32(4), sets))
         };
+        // The relay asks for the limits when a program does.
+        for (id, limits) in [
+            (BRIGHTNESS, [-10, 10]),
+            (POWER_LINE, [0, 2]),
+            (AE_MODE, [0, 3]),
+        ] {
+            if ask(36, id, 0).map(|(ret, ..)| ret) != Some(0)
+                || [40, 44].map(|at| ctx.get_i32(at)) != limits
+            {
+                return TestResult::Fail("relayed answers must give the controls their limits");
+            }
+        }
+        // Auto (bit D1) is item 0, manual (D0) item 1.
+        let items = [0, 1, 2].map(|item| ask(37, AE_MODE, item).map(|(ret, ..)| ret));
+        if items != [Some(0), Some(0), Some(fixture_eno(22))] {
+            return TestResult::Fail("the menu must have the modes that the camera tells");
+        }
         // Manual exposure goes to the module as the camera's bit D0.
         if ask(28, AE_MODE, 1) != Some((0, 1, alloc::vec![(1, 0x02, 1)])) {
             return TestResult::Fail("S_CTRL must reach the module as the camera's mode bit");

@@ -4,14 +4,16 @@
 
 //! The controls of a camera's units: a V4L2 control is a field of a UVC control, which
 //! is read and set as a whole. What a UVC control was when it was last read or set is
-//! kept, and the camera is asked again only for one that changes by itself.
+//! kept, and the camera is asked again only for one that changes by itself. Its limits are
+//! asked for when a request first needs them, and kept once the camera told all of them.
 //!
-//! Linux ref: `__uvc_ctrl_load_cur`, `__uvc_ctrl_get`, `uvc_ctrl_set` and
-//! `uvc_ctrl_commit_entity` in `drivers/media/usb/uvc/uvc_ctrl.c` (v7.4).
+//! Linux ref: `uvc_ctrl_populate_cache`, `__uvc_ctrl_load_cur`, `__uvc_ctrl_get`,
+//! `uvc_ctrl_set` and `uvc_ctrl_commit_entity` in `drivers/media/usb/uvc/uvc_ctrl.c`
+//! (v7.4).
 
-use super::extension_unit::{GET_CUR, GET_DEF, GET_MAX, GET_MIN, SET_CUR};
+use super::extension_unit::{GET_CUR, GET_DEF, GET_MAX, GET_MIN, GET_RES, SET_CUR};
 use super::*;
-use crate::uvc::control::ControlKind;
+use crate::uvc::control::{ae_mode_menu_mask, ControlKind};
 
 /// Which UVC control a V4L2 control is in, and which of its fields it is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -47,8 +49,18 @@ impl Place {
     }
 }
 
-/// What a control without a step is asked for.
-const LIMITS: [u8; 3] = [GET_DEF, GET_MIN, GET_MAX];
+/// The requests for the limits of a UVC control, in their order. Bit *i* of
+/// [`ControlState::asks`] stands for the one at *i*.
+const LIMITS: [u8; 4] = [GET_DEF, GET_MIN, GET_MAX, GET_RES];
+
+/// `UVC_CTRL_FLAG_GET_DEF` and the like, in [`ControlState::asks`].
+pub const ASK_DEF: u8 = 1 << 0;
+pub const ASK_MIN: u8 = 1 << 1;
+pub const ASK_MAX: u8 = 1 << 2;
+pub const ASK_RES: u8 = 1 << 3;
+
+/// What a camera answers to [`LIMITS`].
+pub(super) type Told = [Vec<u8>; 4];
 
 /// What is known of a UVC control (`struct uvc_control`).
 #[derive(Debug)]
@@ -59,6 +71,10 @@ pub(crate) struct Known {
     data: Vec<u8>,
     /// It is what `data` says, so the camera need not be asked.
     loaded: bool,
+    /// The limits, as far as the camera told them.
+    limits: Told,
+    /// It told all of them (`uvc_control::cached`).
+    cached: bool,
     /// An application set it, and a camera that forgets its controls has it set again
     /// (`uvc_control::modified`, `UVC_CTRL_FLAG_RESTORE`).
     restored: bool,
@@ -79,6 +95,8 @@ pub(super) struct Field {
     codec: Codec,
     /// `UVC_CTRL_FLAG_GET_CUR`
     readable: bool,
+    /// [`ControlState::asks`]
+    asks: u8,
     /// Who carries requests to the units. `None` without a camera.
     units: Option<Arc<dyn ExtensionUnits>>,
 }
@@ -98,6 +116,7 @@ impl VideoDevice {
             place: (place.unit, place.selector),
             codec,
             readable: control.flags & V4L2_CTRL_FLAG_WRITE_ONLY == 0,
+            asks: control.asks,
             units: self.extension_units.clone(),
         })
     }
@@ -130,6 +149,8 @@ impl VideoDevice {
                 place,
                 data: vec![0; size],
                 loaded: false,
+                limits: LIMITS.map(|_| vec![0; size]),
+                cached: false,
                 restored: false,
             });
             self.known.len() - 1
@@ -255,20 +276,61 @@ impl Field {
         Ok(data)
     }
 
-    /// `uvc_ctrl_populate_cache`: the answer to `request`, one of [`LIMITS`], for the UVC
-    /// control. All of them are asked for.
-    pub(super) async fn limit(&self, request: u8) -> Result<Vec<u8>, i64> {
+    /// `uvc_ctrl_populate_cache`: ask the camera for the limits that the UVC control has.
+    async fn populate(&self, dev: &IrqSafeSpinLock<VideoDevice>) -> Result<(), i64> {
         let units = self.units.as_ref().ok_or(EIO)?;
         let (unit, selector) = self.place;
-        let mut found = Err(EINVAL);
-        for limit in LIMITS {
-            let answer = units.query(limit, unit, selector, vec![0; self.size()]);
-            let answer = answer.await?;
-            if limit == request {
-                found = Ok(answer);
+        for (at, request) in LIMITS.into_iter().enumerate() {
+            if self.asks & (1 << at) == 0 {
+                continue;
             }
+            let answer = units.query(request, unit, selector, vec![0; self.size()]);
+            let answer = match answer.await {
+                // Some cameras choke on this one for a maker's control, and do without.
+                Err(_) if request == GET_RES && matches!(self.codec, Codec::Mapped(_)) => {
+                    vec![0; self.size()]
+                }
+                answer => answer?,
+            };
+            dev.lock().known_at(self.place, self.size()).limits[at] = answer;
         }
-        found
+        dev.lock().known_at(self.place, self.size()).cached = true;
+        Ok(())
+    }
+
+    /// `uvc_mapping_get_xctrl_compound`: the answer to `request`, one of [`LIMITS`], for
+    /// the UVC control. The camera is asked each time.
+    pub(super) async fn limit(
+        &self,
+        dev: &IrqSafeSpinLock<VideoDevice>,
+        request: u8,
+    ) -> Result<Vec<u8>, i64> {
+        self.populate(dev).await?;
+        let at = LIMITS.iter().position(|limit| *limit == request);
+        let at = at.ok_or(EINVAL)?;
+        Ok(dev.lock().known_at(self.place, self.size()).limits[at].clone())
+    }
+
+    /// `control`, which is this field, with its limits. The camera is asked for them if it
+    /// has not told them yet.
+    pub(super) async fn limited(
+        &self,
+        dev: &IrqSafeSpinLock<VideoDevice>,
+        control: ControlState,
+    ) -> Result<ControlState, i64> {
+        if self.asks == 0 || !self.has_camera() {
+            return Ok(control);
+        }
+        let cached = dev.lock().known_at(self.place, self.size()).cached;
+        if !cached {
+            self.populate(dev).await?;
+        }
+        let mut g = dev.lock();
+        let told = &g.known_at(self.place, self.size()).limits;
+        Ok(match &self.codec {
+            Codec::Standard(id) => standard_limits(*id, control, told),
+            Codec::Mapped(mapping) => mapping.limits(control, told),
+        })
     }
 
     /// `__uvc_ctrl_get`.
@@ -283,6 +345,34 @@ impl Field {
     pub(super) fn has_camera(&self) -> bool {
         self.units.is_some()
     }
+}
+
+/// `__uvc_queryctrl_boundaries`: `control`, which is `id` of the standard, with the limits
+/// that the camera `told`. They are listed as it says them, even if the least value is
+/// above the greatest.
+fn standard_limits(id: ControlId, mut control: ControlState, told: &Told) -> ControlState {
+    let [def, min, max, step] =
+        [0, 1, 2, 3].map(|at| id.field().get(LIMITS[at], &told[at]).unwrap_or(0));
+    // A mode with no menu item is as the camera says it.
+    control.default = id.uvc_to_v4l2(def).unwrap_or(def);
+    match id.kind() {
+        ControlKind::Integer => {
+            control.min = if id.is_speed() {
+                max.wrapping_neg()
+            } else {
+                min
+            };
+            (control.max, control.step) = (max, step);
+        }
+        // The bits that the camera has (`uvc_get_ctrl_bitmap`).
+        ControlKind::Bitmask => control.max = max,
+        // The menu has all four modes, and those that the camera lacks are gaps.
+        ControlKind::Menu if id == ControlId::AeMode => {
+            control.menu_mask = ae_mode_menu_mask(step);
+        }
+        ControlKind::Boolean | ControlKind::Menu | ControlKind::Rect => {}
+    }
+    control
 }
 
 /// A UVC control that a request changes (`uvc_control::dirty`).

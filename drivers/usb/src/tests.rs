@@ -11743,6 +11743,19 @@ kernel_test_in!(
     smoke_usb_uvc_stream_based_streamon_unmapped_e2e
 );
 
+/// VIDIOC_QUERYCTRL for control `id`: its id, type, minimum, maximum and default.
+fn fixture_queryctrl(
+    dev: &FixtureDevice,
+    events: &FixtureEvents,
+    ctx: &FixtureCtx,
+    id: u32,
+) -> Option<(u32, u32, i32, i32, i32)> {
+    ctx.put_u32(0, id);
+    let done = fixture_ioctl(dev, events, ctx, fixture_ioc(3, 36, 68)) == Ok(0);
+    let word = |at: usize| ctx.get_i32(at);
+    done.then(|| (ctx.get_u32(0), ctx.get_u32(4), word(40), word(44), word(52)))
+}
+
 /// V4L2 controls from real descriptors, end to end (#809): bind the
 /// modelled controls camera, assert the node advertises exactly the
 /// 9 descriptor-advertised controls with the hardware-reported
@@ -11752,7 +11765,6 @@ kernel_test_in!(
 /// control the descriptors lack must be rejected without touching
 /// the device.
 fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
-    use narf_drivers_video::v4l2_ioctl::V4L2_CTRL_FLAG_DISABLED;
     narf_drivers_video::devfs_bridge::__reset_for_test();
     crate::uvc::__reset_uvc_for_test();
     let transport = Arc::new(FixtureTransport::new(false, false, Vec::new()));
@@ -11783,19 +11795,42 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
         Some(dev) => dev,
         None => return TestResult::Fail("registered video device missing"),
     };
+    // The camera was asked once what each of its controls can do, and for nothing else:
+    // eight integers, the automatic focus, and the components of the white balance and pan
+    // and tilt, which have two values each.
+    let get_ctls = |request: Option<u8>| {
+        let log = transport.log();
+        let gets = log.iter().filter(|x| {
+            matches!(x, FixtureXfer::GetControl { request: r, unit, .. }
+                if *unit != 0 && request.is_none_or(|request| request == *r))
+        });
+        gets.count()
+    };
+    if (get_ctls(None), get_ctls(Some(0x86))) != (11, 11) {
+        return TestResult::Fail("bind must ask each control for GET_INFO alone");
+    }
+    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
+        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
+    ));
+    let ctx = FixtureCtx::new();
     // The node offers for use exactly the 9 controls that the camera answers
     // for, each unit's in the order of its descriptor. It describes the components of the
     // white balance and pan and tilt too, but gives no answer for them, and
     // the scanning mode is no V4L2 control. The invented default table's 4
     // controls are gone as a set: hue is here only because the PU bitmap sets
     // it, with the device's own range.
-    let listed: Vec<(u32, i32, i32, i32)> = dev
-        .lock()
-        .controls
-        .iter()
-        .filter(|c| c.flags & V4L2_CTRL_FLAG_DISABLED == 0)
-        .map(|c| (c.id, c.min, c.max, c.default))
-        .collect();
+    let ids: Vec<u32> = dev.lock().controls.iter().map(|c| c.id).collect();
+    let list = || {
+        let asked = ids.iter().filter_map(|id| {
+            let control = fixture_queryctrl(&dev, &events, &ctx, *id)?;
+            // One without limits is marked.
+            (ctx.get_u32(56) & 1 == 0).then_some(control)
+        });
+        asked
+            .map(|(id, _, min, max, default)| (id, min, max, default))
+            .collect::<Vec<(u32, i32, i32, i32)>>()
+    };
+    let listed = list();
     let expect: Vec<(u32, i32, i32, i32)> = alloc::vec![
         (0x0098_0900, -64, 64, 0),     // brightness
         (0x0098_0901, 0, 64, 32),      // contrast
@@ -11810,25 +11845,17 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
     if listed != expect {
         return TestResult::Fail("node must advertise exactly the descriptor controls + ranges");
     }
-    // The bind-time query must have asked the device for what every advertised control
-    // is: 5 queries per integer control (GET_MIN + GET_MAX + GET_RES + GET_DEF +
-    // GET_INFO), 2 for the boolean focus-auto (GET_DEF + GET_INFO: UVC defines no range
-    // for it) and GET_DEF + GET_INFO each for the white balance components and for pan
-    // and tilt, which the camera doesn't answer, though each has two values. The value
-    // itself is asked for when a program wants it.
-    let log = transport.log();
-    let get_ctls = log
-        .iter()
-        .filter(|x| matches!(x, FixtureXfer::GetControl { unit, .. } if *unit != 0))
-        .count();
-    if get_ctls != 8 * 5 + 2 + 2 * 2 {
-        return TestResult::Fail("bind must ask each control once for each part of its state");
+    // An integer has four requests for its limits, and the automatic focus has GET_DEF
+    // alone. What the camera did not answer is asked for again.
+    let limits = [0x87, 0x82, 0x83, 0x84].map(|request| get_ctls(Some(request)));
+    if limits[1..] != [8, 8, 8] || limits[0] < 9 {
+        return TestResult::Fail("a control must be asked once for each of its limits");
+    }
+    let asked = get_ctls(None);
+    if list() != expect || get_ctls(None) - asked != limits[0] - 9 {
+        return TestResult::Fail("limits that the camera told must not be asked for again");
     }
     // Drive the real dispatch.
-    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
-        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
-    ));
-    let ctx = FixtureCtx::new();
     const BRIGHTNESS: u32 = 0x0098_0900;
     const HUE: u32 = 0x0098_0903;
     const WB_TEMP: u32 = 0x0098_091a;
@@ -11970,24 +11997,35 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
     const WB_AUTO: u32 = 0x0098_090c;
     const AE_MODE: u32 = 0x009a_0901;
     const AE_PRIORITY: u32 = 0x009a_0903;
-    // (id, type, min, max, default, menu mask)
-    let listed: Vec<(u32, u32, i32, i32, i32, u64)> = dev
-        .lock()
-        .controls
+    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
+        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
+    ));
+    let ctx = FixtureCtx::new();
+    // (id, type, min, max, default)
+    let ids: Vec<u32> = dev.lock().controls.iter().map(|c| c.id).collect();
+    let listed: Vec<(u32, u32, i32, i32, i32)> = ids
         .iter()
-        .map(|c| (c.id, c.ctrl_type, c.min, c.max, c.default, c.menu_mask))
+        .filter_map(|id| fixture_queryctrl(&dev, &events, &ctx, *id))
         .collect();
-    let expect: Vec<(u32, u32, i32, i32, i32, u64)> = alloc::vec![
-        (BRIGHTNESS, 1, -64, 64, 0, 0),
-        (POWER_LINE, 3, 0, 3, 1, 0b1111),
-        (WB_AUTO, 2, 0, 1, 1, 0),
-        // The whole menu; manual (item 1) and aperture priority (item 3)
-        // offered, aperture priority the default.
-        (AE_MODE, 3, 0, 3, 3, 0b1010),
-        (AE_PRIORITY, 2, 0, 1, 0, 0),
+    let expect: Vec<(u32, u32, i32, i32, i32)> = alloc::vec![
+        (BRIGHTNESS, 1, -64, 64, 0),
+        (POWER_LINE, 3, 0, 3, 1),
+        (WB_AUTO, 2, 0, 1, 1),
+        // The whole menu, aperture priority the default.
+        (AE_MODE, 3, 0, 3, 3),
+        (AE_PRIORITY, 2, 0, 1, 0),
     ];
     if listed != expect {
         return TestResult::Fail("node must advertise the menus and booleans with their types");
+    }
+    // Manual (item 1) and aperture priority (item 3) are offered.
+    let item = |index: u32| {
+        ctx.put_u32(0, AE_MODE);
+        ctx.put_u32(4, index);
+        fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 37, 44)) == Ok(0)
+    };
+    if [0, 1, 2, 3].map(item) != [false, true, false, true] {
+        return TestResult::Fail("QUERYMENU must offer the modes that the camera has");
     }
     let asked = |request: u8, unit: u8, selector: u8| {
         transport.log().iter().any(|x| {
@@ -12001,10 +12039,6 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
     if asked(0x82, 2, 0x0B) || asked(0x82, 1, 0x03) {
         return TestResult::Fail("boolean controls must not ask for a range");
     }
-    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
-        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
-    ));
-    let ctx = FixtureCtx::new();
     let set = |id: u32, value: i32| {
         ctx.put_u32(0, id);
         ctx.put_i32(4, value);
