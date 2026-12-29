@@ -122,6 +122,8 @@ pub struct Waiter {
     pub reclaim: fn(&mut dyn FnMut(Caller)),
     /// Sleep until the cycle of the ticket is over, for so many milliseconds at most.
     pub pause: fn(ReclaimTicket, u64),
+    /// Let others have the CPU between two rounds (`cond_resched`).
+    pub resched: fn(),
     /// The pages of files that are not written yet, and those written since boot.
     pub writes: fn() -> (usize, u64),
     /// Have a process killed for an allocation, unless there is memory by now.
@@ -302,6 +304,8 @@ fn alloc_or_give_up(
             // together for a block, which may help the next time (`should_compact_retry`).
             if (order == 0 && !low) || without_a_block <= MAX_COMPACT_RETRIES {
                 retries.restart();
+                // Others may take all that is freed here, for long.
+                resched(waiter);
                 continue;
             }
         } else {
@@ -346,6 +350,11 @@ fn alloc_or_give_up(
 fn sleep(waiter: &Waiter, ticket: ReclaimTicket, ms: u64) {
     let _scope = MemallocScope::reclaim();
     (waiter.pause)(ticket, ms);
+}
+
+fn resched(waiter: &Waiter) {
+    let _scope = MemallocScope::reclaim();
+    (waiter.resched)();
 }
 
 fn kill(waiter: &Waiter, request: Request) -> Relief {
@@ -438,6 +447,7 @@ mod tests {
         pause: |_, _| {
             PAUSES.fetch_add(1, Ordering::Relaxed);
         },
+        resched: || {},
         writes: || (0, 0),
         kill: |_| {
             KILLS.fetch_add(1, Ordering::Relaxed);

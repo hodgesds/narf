@@ -970,8 +970,8 @@ pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
 /// most once in 10 seconds each (`check_alloc_stall_warn`, `warn_alloc`): size, restrictions,
 /// stack and the state of memory. `report` also ends the kernel where nobody is left.
 pub const slowpath::COSTLY_ORDER: u8 = 3;
-pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, is_realtime, reclaim, pause, writes,
-                                 kill, now, report */ }
+pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, is_realtime, reclaim, pause,
+                                 resched, writes, kill, now, report */ }
 pub struct slowpath::Request { pub order: u8, pub flags: AllocFlags, pub low: bool,
                                /* 0: the task that runs */ pub task: u64 }
 pub enum slowpath::Trouble { Stall(u64), Failure, Deadlock }
