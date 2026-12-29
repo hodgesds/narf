@@ -7,8 +7,12 @@ use super::*;
 
 pub(crate) fn sys_pipe(ctx: &mut dyn TrapContext) {
     let out_ptr = ctx.args().arg0;
-    let (rd, wr) = crate::pipe::pipe_pair();
     let task = current_task_id();
+    if let Err(errno) = crate::pipe::room_for_pipe(task) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
+    let (rd, wr) = crate::pipe::pipe_pair();
     // Access-mode status flags mirror `fs/pipe.c::create_pipe_files`:
     // the read end is O_RDONLY, the write end O_WRONLY (F_GETFL reports
     // them; the read/write direction checks live in the pipe FileOps).

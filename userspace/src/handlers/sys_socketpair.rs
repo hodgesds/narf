@@ -71,6 +71,12 @@ pub(crate) fn sys_socketpair(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     };
+    let task = current_task_id();
+    // `sock_alloc_file` for each.
+    if !fd::room_to_open(task, 2) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     let (a, b) = crate::socket::SocketFile::unix_pair(kind);
     a.set_memory(memory_a);
     b.set_memory(memory_b);
@@ -89,7 +95,6 @@ pub(crate) fn sys_socketpair(ctx: &mut dyn TrapContext) {
     crate::socket::SocketFile::cross_peer_creds(&a, &b);
     let fd_flags = if cloexec { crate::fd::FD_CLOEXEC } else { 0 };
     let status_flags = crate::fd::O_RDWR | if nonblock { crate::fd::O_NONBLOCK } else { 0 };
-    let task = current_task_id();
     let mk = |ops: alloc::sync::Arc<crate::socket::SocketFile>| crate::fd::FdEntry {
         ops,
         offset: 0,

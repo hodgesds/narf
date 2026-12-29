@@ -65,6 +65,12 @@ pub(crate) fn sys_memfd_create(ctx: &mut dyn TrapContext) {
     // is indistinguishable from the seal-permission failure this same
     // syscall's descriptors can produce later.
     let task = current_task_id();
+    // `__shmem_get_inode`: without memory for the inode, the first that the file needs, it is
+    // -ENOSPC.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(errno_ret(ENOSPC));
+        return;
+    }
     {
         let mfd = crate::linux_compat::MemFdFile::new(_flags, &name);
         memfd_arc_register(&mfd);

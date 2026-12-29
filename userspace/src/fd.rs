@@ -1641,8 +1641,18 @@ pub fn with_table_alloc<R>(task_id: u64, op: impl FnOnce(&mut FdTable) -> R) -> 
     })
 }
 
+/// `alloc_empty_file` for `count` files that a call is about to make, before it makes
+/// anything: whether the memory cgroup of the task has room for them, and `-ENOMEM` if not.
+/// Without a free descriptor this says yes, as [`install`] then has the errno for that,
+/// which goes first.
+#[must_use]
+pub(crate) fn room_to_open(task_id: u64, count: u64) -> bool {
+    narf_memory::kmem::charge_first(count * OPEN_FILE_BYTES) || !has_free_descriptor(task_id)
+}
+
 /// Have what `count` open files are charged for ready, before the lock of a table is taken.
 /// The files are there by now, so that they are charged past a limit if there is no room.
+/// Who can still fail asks [`room_to_open`] before.
 fn room_for_files(count: u64) {
     let _ = narf_memory::kmem::charge_first(count * OPEN_FILE_BYTES);
 }

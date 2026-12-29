@@ -5739,8 +5739,12 @@ are charged past the limit.
 
 Room is made before a lock is taken: `kmem::charge_first` keeps it ready on the
 CPU, and the object is charged as it is made. Without room the call is `ENOMEM`,
-before anything has changed. A task that changes its CPU in between is charged
-past the limit instead. Keys, eventfd, timerfd, signalfd and epoll instances are
+before anything has changed, or has the errno that Linux has there: `ENFILE` for a
+pipe, `EAGAIN` for a POSIX timer, `ENOSPC` for a memfd. The common calls that make
+a file ask with `fd::room_to_open`; without a free descriptor they are `EMFILE`
+first. A task that changes its CPU in between is charged past the limit instead, and
+so are the files of other calls, credentials, undo lists, and mappings that a call
+cuts in two. Keys, eventfd, timerfd, signalfd and epoll instances are
 charged to nobody by Linux; an epoll watch is charged.
 
 ### 3.7 IA-32 compat ABI (x86_64)
