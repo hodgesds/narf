@@ -8,10 +8,7 @@
 use crate::{
     drm::syncobj::{self as so, SyncObjTable},
     intel_gpu_exec::{ResidentBatch, VmMapping},
-    intel_gpu_gem::{
-        pages::{PageKind, SystemPages},
-        GemObject, GemState,
-    },
+    intel_gpu_gem::{GemObject, GemState, Placement},
     intel_gpu_render::DeviceInfo,
     intel_gpu_uapi::{put32, put64, u32_at, u64_at},
     intel_gpu_user::{UserBackend, UserBatch, UserContext},
@@ -164,60 +161,6 @@ struct PxpMembership {
 impl Drop for PxpMembership {
     fn drop(&mut self) {
         self.pxp.exec_queue_remove(&self.context);
-    }
-}
-
-/// What a GEM_CREATE in system memory asks for.
-struct CreateRequest {
-    wire: Vec<u8>,
-    size: u64,
-    kind: PageKind,
-    /// The verdict on the extension chain.
-    extensions: Result<(), FsError>,
-    key: u32,
-    owner: Option<u64>,
-    scanout: bool,
-    no_compression: bool,
-    wc_caching: bool,
-}
-
-impl CreateRequest {
-    /// Make the object of `pages` and report it at `address`.
-    fn publish(
-        self,
-        gem: &GemState,
-        pages: SystemPages,
-        address: u64,
-        user: &dyn IoctlContext,
-    ) -> Result<(), FsError> {
-        let Self {
-            mut wire,
-            extensions,
-            ..
-        } = self;
-        let handle = gem.create_from(pages, self.owner, None, |handle, _| {
-            // A refused extension drops the new object unpublished.
-            extensions?;
-            put32(&mut wire, 28, handle);
-            user.write(address, &wire)
-        })?;
-        if let Ok(object) = gem.object(handle) {
-            object.mark_xe();
-            if self.key != 0 {
-                object.set_pxp_key(self.key);
-            }
-            if self.scanout {
-                // XE_BO_FLAG_SCANOUT; ADDFB may also set it later.
-                object.mark_scanout();
-            }
-            if self.no_compression {
-                object.mark_no_compression();
-            }
-            if self.wc_caching {
-                object.mark_wc_caching();
-            }
-        }
-        Ok(())
     }
 }
 
@@ -519,9 +462,136 @@ impl XeFile {
         match cmd {
             abi::DEVICE_QUERY => crate::intel_gpu_xe_query::query(info, address, user),
             abi::GEM_CREATE => {
-                let request = self.create_request(info, address, user)?;
-                let pages = SystemPages::take(request.size, request.kind)?;
-                request.publish(gem, pages, address, user)
+                let mut wire = read(user, address, 56)?;
+                zero(&wire[34..56])?;
+                let size = u64_at(&wire, 8);
+                let placement = u32_at(&wire, 16);
+                let flags = u32_at(&wire, 20);
+                // Region bit 0 is system memory, bit 1 the published VRAM.
+                let regions = if info.vram.is_some() { 3 } else { 1 };
+                // SCANOUT (2) is admitted where a WC system object satisfies
+                // it: the iGPU. Arc display is not supported. An integrated
+                // Xe2/Xe3 function has no scanout (or FlatCCS) representation
+                // on its headless profile; the Lunar Lake display-20, Panther
+                // Lake display-30 and Nova Lake-S owned display-35 routes'
+                // display-preserving profiles take XE_BO_FLAG_SCANOUT
+                // (xe_bo.c::xe_gem_create_ioctl) as a WC system object.
+                let supported_flags = match info.platform {
+                    _ if info.platform.is_headless_integrated() => {
+                        if (info.platform.is_lnl()
+                            || info.platform.is_ptl()
+                            || info.platform == crate::intel_gpu_gt::GtPlatform::NovaLakeS)
+                            && info
+                                .backend
+                                .as_ref()
+                                .is_some_and(|backend| backend.display_preserving())
+                        {
+                            2
+                        } else {
+                            0
+                        }
+                    }
+                    crate::intel_gpu_gt::GtPlatform::Battlemage => {
+                        8 | if info.vram.is_some() { 4 } else { 0 }
+                    }
+                    crate::intel_gpu_gt::GtPlatform::Integrated(_)
+                    | crate::intel_gpu_gt::GtPlatform::Gen12(_)
+                    | crate::intel_gpu_gt::GtPlatform::Gen11(_) => 2,
+                    // Gen9 admits no SCANOUT flag: its display is
+                    // gated in Lane 1 (no KMS owner until Lane 5),
+                    // so no WC system object may satisfy it.
+                    crate::intel_gpu_gt::GtPlatform::Gen9(_) => 0,
+                    crate::intel_gpu_gt::GtPlatform::ArcticSoundM
+                    | crate::intel_gpu_gt::GtPlatform::Alchemist => {
+                        if info.vram.is_some() {
+                            4
+                        } else {
+                            0
+                        }
+                    }
+                    crate::intel_gpu_gt::GtPlatform::WildcatLake => 0,
+                    crate::intel_gpu_gt::GtPlatform::NovaLakeS => 0,
+                };
+                // xe_gem_create_ioctl's EINVAL classes, then refused features.
+                // NO_COMPRESSION (8) is a known flag everywhere, honoured on
+                // graphics 20+ (its object takes no compressed PAT) and
+                // EOPNOTSUPP below.
+                if size == 0
+                    || size % 4096 != 0
+                    || placement == 0
+                    || placement & !regions != 0
+                    || flags & !(supported_flags | 8) != 0
+                    || (flags & 4 != 0 && placement & 2 == 0)
+                {
+                    return Err(FsError::InvalidData);
+                }
+                if flags & 8 != 0 && !info.platform.is_xe2() {
+                    return Err(FsError::Unsupported);
+                }
+                let caching = u16::from_le_bytes(wire[32..34].try_into().unwrap());
+                // VRAM needs WC, and scanout is never coherent with WB.
+                if caching == 0
+                    || caching > 2
+                    || (placement & 2 != 0 && caching != 2)
+                    || (flags & 2 != 0 && caching == 1)
+                {
+                    return Err(FsError::InvalidData);
+                }
+                // xe_ttm_tt_create: dGPU system memory is always WB (PCIe
+                // snoops); an iGPU WC object's pages are write-combining.
+                let wc = caching == 2 && !info.platform.is_discrete();
+                // Read the extension chain before any lock; its verdict
+                // applies once the object exists, as xe_gem_create_ioctl
+                // runs gem_create_user_extensions after xe_bo_create_user.
+                let (extensions, key) =
+                    match gem_create_extensions(user, u64_at(&wire, 0), pxp_of(info).as_deref()) {
+                        Ok(key) => (Ok(()), key),
+                        Err(error) => (Err(error), 0),
+                    };
+                // `xe_vm_lookup`'s reference, without a lock over what may
+                // sleep: one that VM_DESTROY takes away from here on leaves
+                // an object that no VM can bind.
+                let vm = if u32_at(&wire, 24) != 0 {
+                    Some(self.vm(u32_at(&wire, 24))?)
+                } else {
+                    None
+                };
+                if let Some(vm) = &vm {
+                    vm.check()?;
+                }
+                let memory = match info.vram.as_ref().filter(|_| placement & 2 != 0) {
+                    Some(vram) => Placement::Vram(vram, placement & 1 != 0),
+                    None if wc => Placement::SystemWc,
+                    None => Placement::System,
+                };
+                let handle = gem.create_placed(
+                    size,
+                    vm.as_ref().map(|vm| vm.identity),
+                    memory,
+                    |handle, _| {
+                        // A refused extension drops the new object unpublished.
+                        extensions?;
+                        put32(&mut wire, 28, handle);
+                        user.write(address, &wire)
+                    },
+                )?;
+                if let Ok(object) = gem.object(handle) {
+                    object.mark_xe();
+                    if key != 0 {
+                        object.set_pxp_key(key);
+                    }
+                    if flags & 2 != 0 {
+                        // XE_BO_FLAG_SCANOUT; ADDFB may also set it later.
+                        object.mark_scanout();
+                    }
+                    if flags & 8 != 0 {
+                        object.mark_no_compression();
+                    }
+                    if caching == 2 && info.platform.is_discrete() {
+                        object.mark_wc_caching();
+                    }
+                }
+                Ok(())
             }
             abi::GEM_MMAP_OFFSET => {
                 let mut wire = read(user, address, 40)?;
@@ -956,11 +1026,6 @@ impl XeFile {
             abi::GEM_CREATE if info.platform.is_discrete() && info.vram.is_some() => {
                 Some(self.create_vram(info, address, user, gem).await.map(|_| 0))
             }
-            abi::GEM_CREATE => Some(
-                self.create_system(info, address, user, gem)
-                    .await
-                    .map(|_| 0),
-            ),
             abi::DEVICE_QUERY => Some(
                 crate::intel_gpu_xe_query::query_user(info, address, user)
                     .await
@@ -1035,146 +1100,6 @@ impl XeFile {
         }
     }
 
-    /// `xe_gem_create_ioctl`'s checks, up to the object of system memory.
-    fn create_request(
-        &self,
-        info: &DeviceInfo,
-        address: u64,
-        user: &dyn IoctlContext,
-    ) -> Result<CreateRequest, FsError> {
-        let wire = read(user, address, 56)?;
-        zero(&wire[34..56])?;
-        let size = u64_at(&wire, 8);
-        let placement = u32_at(&wire, 16);
-        let flags = u32_at(&wire, 20);
-        // Region bit 0 is system memory, bit 1 the published VRAM.
-        let regions = if info.vram.is_some() { 3 } else { 1 };
-        // SCANOUT (2) is admitted where a WC system object satisfies
-        // it: the iGPU. Arc display is not supported. An integrated
-        // Xe2/Xe3 function has no scanout (or FlatCCS) representation
-        // on its headless profile; the Lunar Lake display-20, Panther
-        // Lake display-30 and Nova Lake-S owned display-35 routes'
-        // display-preserving profiles take XE_BO_FLAG_SCANOUT
-        // (xe_bo.c::xe_gem_create_ioctl) as a WC system object.
-        let supported_flags = match info.platform {
-            _ if info.platform.is_headless_integrated() => {
-                if (info.platform.is_lnl()
-                    || info.platform.is_ptl()
-                    || info.platform == crate::intel_gpu_gt::GtPlatform::NovaLakeS)
-                    && info
-                        .backend
-                        .as_ref()
-                        .is_some_and(|backend| backend.display_preserving())
-                {
-                    2
-                } else {
-                    0
-                }
-            }
-            crate::intel_gpu_gt::GtPlatform::Battlemage => {
-                8 | if info.vram.is_some() { 4 } else { 0 }
-            }
-            crate::intel_gpu_gt::GtPlatform::Integrated(_)
-            | crate::intel_gpu_gt::GtPlatform::Gen12(_)
-            | crate::intel_gpu_gt::GtPlatform::Gen11(_) => 2,
-            // Gen9 admits no SCANOUT flag: its display is
-            // gated in Lane 1 (no KMS owner until Lane 5),
-            // so no WC system object may satisfy it.
-            crate::intel_gpu_gt::GtPlatform::Gen9(_) => 0,
-            crate::intel_gpu_gt::GtPlatform::ArcticSoundM
-            | crate::intel_gpu_gt::GtPlatform::Alchemist => {
-                if info.vram.is_some() {
-                    4
-                } else {
-                    0
-                }
-            }
-            crate::intel_gpu_gt::GtPlatform::WildcatLake => 0,
-            crate::intel_gpu_gt::GtPlatform::NovaLakeS => 0,
-        };
-        // xe_gem_create_ioctl's EINVAL classes, then refused features.
-        // NO_COMPRESSION (8) is a known flag everywhere, honoured on
-        // graphics 20+ (its object takes no compressed PAT) and
-        // EOPNOTSUPP below.
-        if size == 0
-            || size % 4096 != 0
-            || placement == 0
-            || placement & !regions != 0
-            || flags & !(supported_flags | 8) != 0
-            || (flags & 4 != 0 && placement & 2 == 0)
-        {
-            return Err(FsError::InvalidData);
-        }
-        if flags & 8 != 0 && !info.platform.is_xe2() {
-            return Err(FsError::Unsupported);
-        }
-        let caching = u16::from_le_bytes(wire[32..34].try_into().unwrap());
-        // VRAM needs WC, and scanout is never coherent with WB.
-        if caching == 0
-            || caching > 2
-            || (placement & 2 != 0 && caching != 2)
-            || (flags & 2 != 0 && caching == 1)
-        {
-            return Err(FsError::InvalidData);
-        }
-        // xe_ttm_tt_create: dGPU system memory is always WB (PCIe
-        // snoops); an iGPU WC object's pages are write-combining.
-        let wc = caching == 2 && !info.platform.is_discrete();
-        // Read the extension chain before any lock; its verdict
-        // applies once the object exists, as xe_gem_create_ioctl
-        // runs gem_create_user_extensions after xe_bo_create_user.
-        let (extensions, key) =
-            match gem_create_extensions(user, u64_at(&wire, 0), pxp_of(info).as_deref()) {
-                Ok(key) => (Ok(()), key),
-                Err(error) => (Err(error), 0),
-            };
-        // `xe_vm_lookup`'s reference, without a lock over what may
-        // sleep: one that VM_DESTROY takes away from here on leaves
-        // an object that no VM can bind.
-        let vm = if u32_at(&wire, 24) != 0 {
-            Some(self.vm(u32_at(&wire, 24))?)
-        } else {
-            None
-        };
-        if let Some(vm) = &vm {
-            vm.check()?;
-        }
-        // Local memory is cleared by the GPU, which only the asynchronous call
-        // waits for ([`Self::create_vram`]).
-        if placement & 2 != 0 {
-            return Err(FsError::Unsupported);
-        }
-        Ok(CreateRequest {
-            wire,
-            size,
-            kind: if wc {
-                PageKind::WriteCombined
-            } else {
-                PageKind::WriteBack
-            },
-            extensions,
-            key,
-            owner: vm.as_ref().map(|vm| vm.identity),
-            scanout: flags & 2 != 0,
-            no_compression: flags & 8 != 0,
-            wc_caching: caching == 2 && info.platform.is_discrete(),
-        })
-    }
-
-    /// GEM_CREATE in system memory. The pages come first, with no lock held, and
-    /// may have to wait for reclaim.
-    async fn create_system(
-        &self,
-        info: &DeviceInfo,
-        address: u64,
-        user: &dyn IoctlContext,
-        gem: &GemState,
-    ) -> Result<(), FsError> {
-        let request = self.create_request(info, address, user)?;
-        let pages = SystemPages::gather(request.size, request.kind).await?;
-        request.publish(gem, pages, address, user)
-    }
-
     async fn create_vram(
         &self,
         info: &DeviceInfo,
@@ -1241,8 +1166,7 @@ impl XeFile {
             }
         };
         if placement & 2 == 0 {
-            let pages = SystemPages::gather(size, PageKind::WriteBack).await?;
-            let handle = gem.create_from(pages, owner, None, |handle, _| {
+            let handle = gem.create_for_vm(size, owner, |handle, _| {
                 extensions?;
                 put32(&mut wire, 28, handle);
                 user.write(address, &wire)
@@ -1276,8 +1200,7 @@ impl XeFile {
                         if let Some(vm) = &vm {
                             vm.check()?;
                         }
-                        let pages = SystemPages::gather(size, PageKind::WriteBack).await?;
-                        let handle = gem.create_from(pages, owner, None, |handle, _| {
+                        let handle = gem.create_for_vm(size, owner, |handle, _| {
                             extensions?;
                             put32(&mut wire, 28, handle);
                             user.write(address, &wire)

@@ -17,7 +17,6 @@ use narf_filesystem::{FsError, IoctlContext};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::intel_gpu::Generation;
-use crate::intel_gpu_gem::pages::{PageKind, SystemPages};
 use crate::intel_gpu_gem::GemState;
 use crate::intel_gpu_gt::GtPlatform;
 use crate::intel_gpu_hwconfig::HardwareConfig;
@@ -1070,9 +1069,6 @@ impl RenderFile {
         if cmd == abi::GEM_WAIT {
             return Some(self.wait_ioctl(arg, user).await.map(|()| 0));
         }
-        if matches!(cmd, abi::GEM_CREATE | abi::GEM_CREATE_EXT) {
-            return Some(self.create_ioctl(info, cmd, arg, user).await.map(|()| 0));
-        }
         if matches!(cmd, abi::GEM_PREAD | abi::GEM_PWRITE) {
             return Some(self.copy_ioctl(info, cmd, arg, user).await.map(|()| 0));
         }
@@ -1145,36 +1141,6 @@ impl RenderFile {
             ));
         }
         self.dispatch(info, cmd, arg, user)
-    }
-
-    /// `i915_gem_create_ioctl` and `i915_gem_create_ext_ioctl`. The pages come
-    /// first, with no lock held, and may have to wait for reclaim.
-    async fn create_ioctl(
-        &self,
-        info: &DeviceInfo,
-        cmd: u32,
-        arg: u64,
-        user: &dyn IoctlContext,
-    ) -> Result<(), FsError> {
-        let request = CreateRequest::read(info, cmd, arg, user)?;
-        let pages = SystemPages::gather(request.size, PageKind::Charged).await?;
-        self.create_object(request, pages, arg, user)
-    }
-
-    fn create_object(
-        &self,
-        request: CreateRequest,
-        pages: SystemPages,
-        arg: u64,
-        user: &dyn IoctlContext,
-    ) -> Result<(), FsError> {
-        let CreateRequest { mut wire, pat, .. } = request;
-        self.gem.create_from(pages, None, pat, |handle, size| {
-            put64(&mut wire, 0, size);
-            put32(&mut wire, 8, handle);
-            user.write(arg, &wire)
-        })?;
-        Ok(())
     }
 
     async fn exec_ioctl(
@@ -1571,9 +1537,34 @@ impl RenderFile {
                 user.write(u64_at(&request, 8), &value.to_le_bytes())
             }
             abi::GEM_CREATE | abi::GEM_CREATE_EXT => {
-                let request = CreateRequest::read(info, cmd, arg, user)?;
-                let pages = SystemPages::take(request.size, PageKind::Charged)?;
-                self.create_object(request, pages, arg, user)
+                let mut request = read(user, arg, if cmd == abi::GEM_CREATE { 16 } else { 24 })?;
+                let mut pat = None;
+                if cmd == abi::GEM_CREATE_EXT {
+                    // i915_gem_create_ext_ioctl: unknown flags, then the
+                    // chain, then I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS,
+                    // which `n_placements == 1` refuses. SYSTEM is the only
+                    // region NARF reports, so every request has one.
+                    let flags = u32_at(&request, 12);
+                    if flags & !GEM_CREATE_EXT_NEEDS_CPU_ACCESS != 0 {
+                        return Err(FsError::InvalidData);
+                    }
+                    pat = create_extensions(info, user, u64_at(&request, 16))?;
+                    if flags & GEM_CREATE_EXT_NEEDS_CPU_ACCESS != 0 {
+                        return Err(FsError::InvalidData);
+                    }
+                }
+                self.gem.create_with_pat(
+                    u64_at(&request, 0),
+                    None,
+                    crate::intel_gpu_gem::Placement::System,
+                    pat,
+                    |handle, size| {
+                        put64(&mut request, 0, size);
+                        put32(&mut request, 8, handle);
+                        user.write(arg, &request)
+                    },
+                )?;
+                Ok(())
             }
             abi::GEM_USERPTR => {
                 let mut request = read(user, arg, 24)?;
@@ -2080,42 +2071,6 @@ fn read(user: &dyn IoctlContext, address: u64, size: usize) -> Result<Vec<u8>, F
     let mut bytes = vec![0; size];
     user.read(address, &mut bytes)?;
     Ok(bytes)
-}
-
-/// What a GEM_CREATE or GEM_CREATE_EXT asks for.
-struct CreateRequest {
-    wire: Vec<u8>,
-    /// In whole pages.
-    size: u64,
-    pat: Option<u8>,
-}
-
-impl CreateRequest {
-    fn read(
-        info: &DeviceInfo,
-        cmd: u32,
-        arg: u64,
-        user: &dyn IoctlContext,
-    ) -> Result<Self, FsError> {
-        let wire = read(user, arg, if cmd == abi::GEM_CREATE { 16 } else { 24 })?;
-        let mut pat = None;
-        if cmd == abi::GEM_CREATE_EXT {
-            // i915_gem_create_ext_ioctl: unknown flags, then the
-            // chain, then I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS,
-            // which `n_placements == 1` refuses. SYSTEM is the only
-            // region NARF reports, so every request has one.
-            let flags = u32_at(&wire, 12);
-            if flags & !GEM_CREATE_EXT_NEEDS_CPU_ACCESS != 0 {
-                return Err(FsError::InvalidData);
-            }
-            pat = create_extensions(info, user, u64_at(&wire, 16))?;
-            if flags & GEM_CREATE_EXT_NEEDS_CPU_ACCESS != 0 {
-                return Err(FsError::InvalidData);
-            }
-        }
-        let size = GemState::page_aligned(u64_at(&wire, 0))?;
-        Ok(Self { wire, size, pat })
-    }
 }
 
 /// I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS.
