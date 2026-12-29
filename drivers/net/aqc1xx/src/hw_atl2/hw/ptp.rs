@@ -31,6 +31,7 @@ use crate::hw_atl2::llh_internal::{
 };
 use crate::hw_atl2::utils_defs::{HW_ATL2_TXTS_DD, HW_ATL2_TXTS_TS_VALID};
 use crate::ring::AqRing;
+use narf_driver_macros::barrier::dma_rmb;
 
 /// `NSEC_PER_SEC`.
 const NSEC_PER_SEC: u64 = 1_000_000_000;
@@ -76,7 +77,7 @@ pub fn hw_atl2_hw_ring_tx_ptp_get_ts(ring: &AqRing) -> u64 {
     let ctrl = ring.read_desc_dword(ring.sw_head, 2);
     if ctrl & HW_ATL2_TXTS_DD != 0 && ctrl & HW_ATL2_TXTS_TS_VALID != 0 {
         // dma_rmb(): the timestamp is read only after the control word.
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        dma_rmb();
         let lo = ring.read_desc_dword(ring.sw_head, 0);
         let hi = ring.read_desc_dword(ring.sw_head, 1);
         return u64::from(lo) | (u64::from(hi) << 32);

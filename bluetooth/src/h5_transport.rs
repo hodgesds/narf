@@ -203,18 +203,13 @@ pub struct Uart8250BytePort {
 }
 
 impl Uart8250BytePort {
-    /// Rebuild the handle from a registry entry.
-    pub fn from_info(info: &UartInfo) -> Self {
-        let uart = match info.base {
-            UartBase::Io(port) => Uart8250::new(port, info.irq),
-            UartBase::Mmio(addr) => {
-                Uart8250::new_mmio(addr, info.irq, info.reg_shift, info.clock_hz)
-            }
-        };
-        Self {
-            uart,
+    /// Rebuild the handle from a registry entry. `None` for an MMIO
+    /// entry whose window was never claimed.
+    pub fn from_info(info: &UartInfo) -> Option<Self> {
+        Some(Self {
+            uart: Uart8250::from_entry(info)?,
             name: info.name,
-        }
+        })
     }
 }
 
@@ -255,19 +250,19 @@ impl Pl011BytePort {
     }
 
     /// Rebuild the handle from a registry entry. Returns `None`
-    /// when the entry carries no mapped VA, or when a PL011 entry
+    /// when the entry carries no claimed window, or when a PL011 entry
     /// carries an I/O base (PL011 is MMIO-only) — a corrupt entry
     /// binds nothing rather than poking the wrong address.
     pub fn from_info(info: &UartInfo) -> Option<Self> {
         let UartBase::Mmio(_) = info.base else {
             return None;
         };
-        let va = info.virt?;
-        // SAFETY: `va` is the probe-installed mapping for this
-        // entry (see `UartInfo::virt`); the handle lives only as
+        let regs = info.regs?;
+        // SAFETY: `regs` is the window this entry's probe claimed
+        // (see `UartInfo::regs`); the handle lives only as
         // long as the mapping does (ioremap mappings persist until
         // explicit iounmap, which no probe performs).
-        let uart = unsafe { Pl011::from_va(va, info.irq) };
+        let uart = unsafe { Pl011::from_va(regs.virt, info.irq) };
         Some(Self::new(uart, info.name))
     }
 }
@@ -417,7 +412,9 @@ impl H5Transport {
             UartFamily::Pl011 => {
                 Pl011BytePort::from_info(info).map(|p| Arc::new(p) as Arc<dyn BytePort>)
             }
-            UartFamily::Uart8250 => Some(Arc::new(Uart8250BytePort::from_info(info))),
+            UartFamily::Uart8250 => {
+                Uart8250BytePort::from_info(info).map(|p| Arc::new(p) as Arc<dyn BytePort>)
+            }
             // The mini-UART's divisor/line control are not
             // the 8250's; no byte port rebuilds it yet, so
             // H5 refuses the entry rather than misprogram
@@ -1989,7 +1986,7 @@ pub mod tests {
             name: "COM2",
             baud: 115_200,
             kind: UartFamily::Uart8250,
-            virt: None,
+            regs: None,
         };
         let Some(transport) = H5Transport::from_uart_info(&info) else {
             return TestResult::Fail("from_uart_info must build a transport for an 8250 entry");
@@ -2122,7 +2119,10 @@ pub mod tests {
             name: "test-PL011-0",
             baud: 115_200,
             kind: UartFamily::Pl011,
-            virt: Some(base as u64),
+            regs: Some(narf_bus::MmioRegion::over_memory(
+                base as u64,
+                core::mem::size_of_val(regs) as u64,
+            )),
         };
         let Some(port) = H5Transport::byte_port_for(&info) else {
             return TestResult::Fail("byte_port_for must build a port for a PL011 entry");
@@ -2151,9 +2151,9 @@ pub mod tests {
                 return TestResult::Fail("PL011 port read must be None when FR.RXFE is set");
             }
         }
-        // A PL011 entry with no mapped VA builds nothing rather
+        // A PL011 entry with no claimed window builds nothing rather
         // than poking the physical base.
-        let unmapped = UartInfo { virt: None, ..info };
+        let unmapped = UartInfo { regs: None, ..info };
         if H5Transport::byte_port_for(&unmapped).is_some() {
             return TestResult::Fail("byte_port_for must return None for an unmapped PL011 entry");
         }

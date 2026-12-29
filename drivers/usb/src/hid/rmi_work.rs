@@ -28,7 +28,7 @@ use narf_input_driver::hid_rmi::{
 };
 use narf_input_driver::rmi4_core::{Rmi4Transport, TransportError};
 use narf_lib::mutex::{Mutex, MutexGuard};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 use crate::hid::touchpad::{HID_REQ_SET_REPORT, RT_HOST_TO_DEV_CLASS_IFACE};
 use crate::xhci::{controller_by_id, Xhci};
@@ -147,6 +147,9 @@ impl Rmi4Transport for Registers {
     }
 }
 
+/// Reports for the worker. They are put in by the report pump in its domain
+/// and dropped by whoever suspends or unbinds the device, so they are shared
+/// memory, as [`ReadReports`] and [`Registers`] are.
 #[derive(Debug)]
 struct Queue {
     reports: VecDeque<Vec<u8>>,
@@ -219,7 +222,7 @@ impl RmiWork {
             return false;
         }
         if q.reports.len() < ATTN_FIFO {
-            q.reports.push_back(report.to_vec());
+            with_shared_alloc(|| q.reports.push_back(report.to_vec()));
         }
         !core::mem::replace(&mut q.running, true)
     }
@@ -261,7 +264,7 @@ impl RmiWork {
     pub fn read_data(&self, report: &[u8]) {
         let mut reads = self.reads.lock();
         if reads.pending && reads.reports.len() < ATTN_FIFO {
-            reads.reports.push_back(report.to_vec());
+            with_shared_alloc(|| reads.reports.push_back(report.to_vec()));
         }
     }
 
@@ -286,6 +289,7 @@ impl RmiWork {
 
     /// Set the registers for the report in hand.
     pub(crate) fn store(&self, blocks: Vec<(u16, Vec<u8>)>) {
+        let blocks = with_shared_alloc(|| blocks.clone());
         *self.registers.0.lock() = blocks;
     }
 

@@ -111,6 +111,7 @@ For Type = 0 (ITS), the type-specific block lists ITS-IDs.
 pub struct IortSmmuv3 {
     pub base:    u64,
     pub flags:   u32,
+    pub node:    u32,
 }
 
 pub struct IortIts {
@@ -121,7 +122,15 @@ pub unsafe fn parse_iort(rsdp_phys: PhysAddr) -> Result<u32, AcpiError>;
 pub fn is_iort_known() -> bool;
 pub fn copy_iort_smmuv3(out: &mut [IortSmmuv3]) -> usize;
 pub fn copy_iort_its(out: &mut [IortIts]) -> usize;
+pub fn copy_iort_id_mappings(out: &mut [IortIdMapping]) -> usize;
+pub fn copy_iort_rmrs(out: &mut [IortRmr]) -> usize;
 ```
+
+An ID mapping names its output node by the offset of the node in the table, which
+is `IortSmmuv3::node`, and the table has the number of IDs minus one, which
+`IortIdMapping::id_count` is not. Type 6 is a reserved memory range (revision 5 of
+the table on): `IortRmr` has one entry for each range and each mapping of the
+node, and those mappings are streams, not requesters.
 
 ## 3. DMAR
 

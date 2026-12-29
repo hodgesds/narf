@@ -503,15 +503,7 @@ fn available(depth: u16, wp: u16, index: u32) -> Option<u16> {
     Some((rp + depth - wp) % depth)
 }
 pub(super) fn barrier() {
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: device DMA ownership crosses the outer-shareable device domain.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 fn read(io: &mut impl Io, address: u32) -> Result<u32, power::Error> {
     let value = io.read32(address)?;

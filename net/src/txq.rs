@@ -96,7 +96,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString, TcbVec};
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 /// What the device reports for one transmit ring.
@@ -1808,7 +1808,9 @@ fn net_tx_action_work(r: WorkRef) {
         .iter()
         .position(|o| core::ptr::eq(&o.work, r.as_ptr()))
     {
-        net_tx_action(cpu);
+        // Packet taps queue copies on sockets, and a software device hands the
+        // frame back to the stack: shared memory, as when a task transmits.
+        with_shared_alloc(|| net_tx_action(cpu));
     }
 }
 

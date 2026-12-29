@@ -2718,13 +2718,19 @@ async fn run_rmi_work(binding: &RmiElanBinding, port: &impl RmiPort) {
 }
 
 /// Start the worker of `binding`, whose queue just got its first report.
+///
+/// In DRIVER_3, as the report pump that queued it and [`RESET_WORK`]: it
+/// decodes into the state that the pump keeps for the pad.
 fn start_rmi_work(binding: &Arc<RmiElanBinding>) {
     let RmiElanKind::Rmi { work, .. } = &binding.kind else {
         return;
     };
     let port = work.port();
     let binding = Arc::clone(binding);
-    narf_scheduler::spawn(async move { run_rmi_work(&binding, &port).await });
+    narf_scheduler::spawn_in_domain(
+        async move { run_rmi_work(&binding, &port).await },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 /// Take one report off the pump's hands. A report that has to wait for the
@@ -3545,6 +3551,45 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/hid/rmi-elan", smoke_classify_rmi_elan_tables);
+
+    /// The report pump queues in DRIVER_3; the supervisor that suspends or
+    /// unbinds the pad drops the queue in FRAME, which cannot read that
+    /// domain's memory.
+    fn smoke_rmi_elan_queued_report_is_shared() -> TestResult {
+        let work = RmiWork::new(
+            19,
+            UsbRmiPort {
+                controller: 0,
+                slot_id: 7,
+                generation: 0,
+                interface: 0,
+                out_dci: None,
+            },
+        );
+        let start = {
+            let _pump = narf_scheduler::domain_scope::NestedDomainScope::enter(
+                narf_lib::id::DomainId::DRIVER_3,
+            );
+            work.submit(&[0x0C, 1, 2])
+        };
+        if !start {
+            return TestResult::Fail("the first report did not ask for the worker");
+        }
+        let Some(report) = work.next() else {
+            return TestResult::Fail("the report was not queued");
+        };
+        if !matches!(
+            narf_memory::allocation_domain(report.as_ptr()),
+            None | Some(narf_lib::id::DomainId::FRAME)
+        ) {
+            return TestResult::Fail("a queued report is in the pump's own heap");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_elan_queued_report_is_shared
+    );
 
     /// Synthetic report descriptor for a group-routed RMI device
     /// (issue #1718): a Generic Desktop Pointer Application

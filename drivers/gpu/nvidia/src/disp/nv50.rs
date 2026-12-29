@@ -353,7 +353,6 @@ pub unsafe fn doorbell_kick(chan_mmio: &narf_driver_runtime::MmioRegion, byte_of
     unsafe {
         chan_mmio.write32(DISP_CHAN_PUT, v);
     }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 // ── Live mode-set sequence (HEAD `i`) ────────────────────────────

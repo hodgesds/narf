@@ -237,6 +237,9 @@ fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
         if narf_time::now_cycles() >= deadline {
             return false;
         }
+        // This CPU runs with interrupts masked, and a worker's TLB flush waits
+        // for its answer.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }

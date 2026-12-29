@@ -6302,6 +6302,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 )
             ))]
             {
+                // Before the first driver asks for a port.
+                narf_memory::ioport::note_standard();
+                narf_memory::ioport::note_fixed(0xCF8, 8, "PCI conf1");
                 init_hpet_and_calibrate_tsc();
 
                 // Anchor CLOCK_REALTIME to CMOS RTC now that the TSC timebase is
@@ -6742,7 +6745,10 @@ fn init_hpet_and_calibrate_tsc() {
             narf_memory::ioremap::MmioAttrs::Device,
         )
     } {
-        Ok(m) => narf_time::hpet::set_base_phys(m.virt),
+        Ok(m) => {
+            narf_memory::iomem::note_fixed(m.phys, m.len, "HPET 0");
+            narf_time::hpet::set_base_phys(m.virt);
+        }
         Err(e) => {
             let _ = writeln!(console::Writer, "  hpet: ioremap failed: {e:?}");
         }

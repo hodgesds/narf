@@ -10,6 +10,7 @@
 use super::*;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::id::DomainId;
 
 const LEVEL_LOW: Trigger = Trigger {
     level: true,
@@ -19,6 +20,20 @@ const EDGE_HIGH: Trigger = Trigger {
     level: false,
     active_low: false,
 };
+
+fn action(
+    name: &'static str,
+    cookie: u64,
+    handler: crate::dispatch::SyncHandler,
+    domain: DomainId,
+) -> IrqAction {
+    IrqAction {
+        name,
+        cookie,
+        handler,
+        domain,
+    }
+}
 
 fn smoke_interrupts_shared_intx_flags_and_chain() -> TestResult {
     static A: AtomicU32 = AtomicU32::new(0);
@@ -58,13 +73,19 @@ fn smoke_interrupts_shared_intx_flags_and_chain() -> TestResult {
             return Err("a trigger mismatch must refuse to share");
         }
         first
-            .request_irq("dev-a", 1, dev_a)
+            .request_irq(action("dev-a", 1, dev_a, DomainId::DRIVER_0))
             .map_err(|_| "request a")?;
         second
-            .request_irq("dev-b", 2, dev_b)
+            .request_irq(action("dev-b", 2, dev_b, DomainId::DRIVER_1))
             .map_err(|_| "request b")?;
         if first.actions() != 2 {
             return Err("both actions must be on the chain");
+        }
+        // Each runs in the domain its driver declared, not in FRAME's.
+        if crate::dispatch::installed_handler_domains(v)
+            != [DomainId::DRIVER_0.raw(), DomainId::DRIVER_1.raw()]
+        {
+            return Err("a shared action lost its domain");
         }
         // Every sharer's handler sees every delivery.
         A.store(0, Ordering::Release);

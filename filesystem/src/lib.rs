@@ -144,6 +144,7 @@ pub mod posix_acl;
 pub mod procfs;
 pub mod propagation;
 mod pstore;
+mod published;
 pub mod root_bootlog;
 pub mod root_mount;
 pub mod root_selector;

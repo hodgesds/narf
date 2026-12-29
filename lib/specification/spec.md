@@ -87,7 +87,14 @@ impl<T> IrqSafeSpinLock<T> {
 /// life: the scheduler installs a preemption hook at init
 /// (`set_plain_lock_preempt_hook`, Linux `spin_lock` disabling
 /// preemption), so migration cannot strand the count on the CPU a
-/// holder left and hide a held lock from the allocator.
+/// holder left and hide a held lock from the allocator. The pin is
+/// taken before the lock is won or the ticket drawn, and a failed
+/// `try_lock` gives it back: no holder is ever off the CPU while
+/// others spin. `Once::call_once` pins its claimer the same way for
+/// as long as `init` runs, so `init` must not sleep, and an interrupt
+/// handler must not be the one that waits for it.
+/// `Once::call_once_irqsafe` runs a short `init` with interrupts off,
+/// for handlers too (Linux `DO_ONCE`); `OnceLock` stores its value so.
 pub fn plain_spinlocks_held() -> Option<u32>;
 pub fn set_plain_lock_preempt_hook(hook: fn(bool));
 pub struct TicketSpinLock<T>(…);
@@ -107,8 +114,8 @@ impl<T> IrqSafeTicketSpinLock<T> {
 /// spinning, or zero when no throttled contention is active.
 pub fn contended_irq_lock(cpu: usize) -> usize;
 
-/// How many IRQ-safe locks this CPU holds; ask with IRQs off. Counted only on
-/// aarch64, where a system call has IRQs off without a lock; `None` elsewhere.
+/// How many IRQ-safe locks this CPU holds; ask with IRQs off. `None` in host
+/// builds, where many threads share one notional CPU.
 pub fn irq_safe_locks_held() -> Option<u32>;
 
 pub struct Mutex<T>(…);                    // async; await-safe, uses scheduler waker
@@ -649,8 +656,9 @@ Linux `smp_call_function_single(cpu, func, info, 1)`, the base of
 `RUNNING`, `DONE`). The caller reserves it, publishes the call and raises the
 membarrier IPI on the target. The target runs `func` with interrupts masked
 from `smp::service_pending_barriers`, which the IPI handler and the lock spin
-paths already call, and then hands back the result. A call on the caller's
-own CPU runs inline. Interrupts stay masked until the result is in: the
+paths already call, and then hands back the result. It runs with the
+kernel's own allocation routing, not that of the interrupted or spinning code.
+A call on the caller's own CPU runs inline, the same way. Interrupts stay masked until the result is in: the
 mailbox's owner must not be preempted or interrupted by another caller. It
 waits with `sync::service_masked_spin`, which serves its own mailbox,
 `membarrier` rendezvous and TLB shootdowns, so two CPUs that wait for each
