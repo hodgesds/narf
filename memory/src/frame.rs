@@ -10533,9 +10533,11 @@ fn phys_to_node(addr: u64) -> usize {
     if let Some(node) = cow::cached_node_for_phys(addr) {
         return node;
     }
-    if let Some(node) = hotplug_node_for_phys(addr) {
-        return node;
-    }
+    hotplug_node_for_phys(addr).unwrap_or_else(|| firmware_node(addr))
+}
+
+/// The node that the firmware's tables have for `addr`.
+fn firmware_node(addr: u64) -> usize {
     // SAFETY: narf-frame provides the `#[no_mangle]` definition.
     let n = unsafe { narf_phys_to_node(addr) } as usize;
     if n < MAX_NUMA_NODES {
@@ -10547,6 +10549,17 @@ fn phys_to_node(addr: u64) -> usize {
 
 pub fn node_for_phys(addr: u64) -> usize {
     phys_to_node(addr)
+}
+
+/// [`node_for_phys`] for a holder of an [`AllocLock`], which waits for no other lock.
+/// `None` if the list of the memory that was plugged in is in use, and the boot did not
+/// know the frame.
+pub(crate) fn try_node_for_phys(addr: u64) -> Option<usize> {
+    if let Some(node) = cow::cached_node_for_phys(addr) {
+        return Some(node);
+    }
+    let plugged = plugged_node_in(&HOTPLUG_RANGES.try_lock()?, addr);
+    Some(plugged.unwrap_or_else(|| firmware_node(addr)))
 }
 
 /// The memory that lies on `node`, as `(start, end)` in ascending order, for a walk
@@ -10766,8 +10779,11 @@ pub(crate) fn kernel_ram_intersects(start: u64, len: u64) -> bool {
 }
 
 pub fn hotplug_node_for_phys(addr: u64) -> Option<usize> {
-    HOTPLUG_RANGES
-        .lock()
+    plugged_node_in(&HOTPLUG_RANGES.lock(), addr)
+}
+
+fn plugged_node_in(ranges: &[HotplugRange], addr: u64) -> Option<usize> {
+    ranges
         .iter()
         .find(|range| addr >= range.start && addr < range.start + range.len)
         .map(|range| range.node)
@@ -11254,6 +11270,35 @@ narf_kernel_test::kernel_test_in!(
     "memory/tcb_arena",
     smoke_hotplug_ranges_can_grow_under_their_lock
 );
+
+/// Whoever holds a lock of the allocator is told the node of a frame at once, or that it
+/// cannot be told now. It does not wait for the list of the memory that was plugged in.
+fn smoke_node_of_a_frame_without_a_wait() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    // No memory is there, so only the list and the firmware can say something.
+    const NOWHERE: u64 = 1 << 51;
+    let Ok(frame) = alloc_frame() else {
+        return TestResult::Skip("no memory");
+    };
+    let phys = frame.start_address().raw();
+    let known = cow::cached_node_for_phys(phys).is_some();
+    let ranges = HOTPLUG_RANGES.lock();
+    let (nowhere, here) = (try_node_for_phys(NOWHERE), try_node_for_phys(phys));
+    drop(ranges);
+    let node = phys_to_node(phys);
+    free_frame(frame);
+    if nowhere.is_some() || (known && here != Some(node)) {
+        return TestResult::Fail("the node of a frame is not told as it is while the list is used");
+    }
+    if try_node_for_phys(NOWHERE) != Some(phys_to_node(NOWHERE))
+        || try_node_for_phys(phys) != Some(node)
+    {
+        return TestResult::Fail("the node of a frame is another one without a wait");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_node_of_a_frame_without_a_wait);
 
 fn smoke_boot_ranges_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
     crate::tcb_arena::grows_under(|| (BOOT_MEMORY_RANGES.lock(), BOOT_KNOWN_RAM.lock()))

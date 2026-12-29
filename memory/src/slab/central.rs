@@ -88,10 +88,11 @@ fn state(frame: usize) -> Option<*mut FrameState> {
     crate::frame::cow::slab_frame_state(physical_of(frame)?).map(|cell| cell.get())
 }
 
-/// Whether `frame` lies on `node`; any node will do for `None`.
+/// Whether `frame` lies on `node`; any node will do for `None`. Its class lock is held, so
+/// this waits for no other: a frame whose node cannot be told now is on no node.
 pub(super) fn is_on(frame: usize, node: Option<usize>) -> bool {
     node.is_none_or(|node| {
-        physical_of(frame).is_some_and(|at| crate::frame::node_for_phys(at.raw()) == node)
+        physical_of(frame).and_then(|at| crate::frame::try_node_for_phys(at.raw())) == Some(node)
     })
 }
 

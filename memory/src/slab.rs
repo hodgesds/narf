@@ -1338,7 +1338,8 @@ static LARGE_VMALLOC_LIVE: AtomicUsize = AtomicUsize::new(0);
 static LARGE_VMALLOC_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
 /// The heap has taken `pages` pages at `frame` from the frame allocator, or with a
-/// negative number is about to give them back (`account_slab`).
+/// negative number is about to give them back (`account_slab`). Call it with no lock of
+/// the allocator held: the node of memory that was plugged in is looked up under one.
 #[inline]
 pub(crate) fn count_pages(frame: PhysFrame, pages: i64) {
     crate::vmstat::mod_node_of(frame.start_address(), NodeItem::Slab, pages);
@@ -1889,6 +1890,7 @@ fn central_alloc_atomic(c: usize) -> Option<NonNull<FreeBlock>> {
     if unsafe { g.front() }.is_none() {
         drop(g);
         let frame = crate::frame::try_alloc_pages_atomic(0)?;
+        count_pages(frame, 1);
         // This CPU has just had the lock, so it is not what an NMI interrupted.
         g = class.head.lock();
         // SAFETY: a fresh frame, exclusively owned; class lock held.
@@ -1968,6 +1970,7 @@ fn try_park_large_atomic(ptr: NonNull<u8>, layout: Layout) -> bool {
 /// (maintenance refill only; sleepable, lock-free context).
 fn grow_shared_class_page(c: usize) -> Result<(), SlabError> {
     let frame = alloc_frame()?;
+    count_pages(frame, 1);
     narf_lib::sync::without_interrupts(|| {
         let mut g = CLASSES[c].head.lock();
         // SAFETY: fresh frame exclusively owned by this grow.
@@ -1977,12 +1980,12 @@ fn grow_shared_class_page(c: usize) -> Result<(), SlabError> {
     Ok(())
 }
 
-/// Cut `frame` into blocks of class `c` and put them all on the central list.
+/// Cut `frame`, which is counted already, into blocks of class `c` and put them all on the
+/// central list.
 ///
 /// # Safety
 /// `frame` is a fresh buddy frame the caller owns, and `g` guards class `c`.
 unsafe fn carve_central_page(g: &mut CentralList, c: usize, frame: PhysFrame) {
-    count_pages(frame, 1);
     let class = &CLASSES[c];
     let base = frame.start_address().kernel_mut_ptr::<u8>();
     let block_size = class_size(c);
