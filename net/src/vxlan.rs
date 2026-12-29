@@ -866,6 +866,10 @@ pub fn encap_rcv_v4(
     if params.learning {
         // `vxlan_snoop`.
         let src_mac: [u8; 6] = inner[6..12].try_into().unwrap();
+        if matches!(fdb.lookup(&src_mac), Some(Remote::Object { .. })) {
+            // SKB_DROP_REASON_VXLAN_ENTRY_EXISTS.
+            return true;
+        }
         if src_mac[0] & 1 == 0 {
             let remote = Remote::Ip(src_ip);
             fdb.learn(src_mac, remote, l2_fdb::now_ms(), limits(&params));

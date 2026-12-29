@@ -54,6 +54,8 @@ pub(crate) fn add(
     nlflags: u16,
     msg: &mut Option<&'static str>,
 ) -> Result<(), i32> {
+    // The object stays until the entry is in.
+    let _rtnl = crate::rtnl::rtnl_lock();
     let dev = DEVS.lock().iter().find(|d| d.name == name).cloned();
     let dev = dev.ok_or(ENODEV)?;
     let mut refuse = |(errno, text): (i32, &'static str)| {
