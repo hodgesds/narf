@@ -975,7 +975,7 @@ pub(crate) fn finish_output(
     ns: u64,
     mut frame: iface::TxBuf,
     iface: iface::NetIfaceSnapshot,
-    nexthop: [u8; 4],
+    nexthop: crate::route::Gateway,
     mac: Option<[u8; 6]>,
     mtu: u32,
     ignore_df: bool,

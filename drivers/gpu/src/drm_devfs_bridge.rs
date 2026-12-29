@@ -559,7 +559,21 @@ impl Drop for DriCardState {
     }
 }
 
+/// Whether Linux's driver for the device has `DRM_GEM_FOPS`, with
+/// `drm_gem_get_unmapped_area`. i915, xe and amdgpu have file operations of their own.
+fn has_gem_fops(index: u32) -> bool {
+    !matches!(
+        crate::drm_registry::driver_name(index),
+        Some("intel-gpu" | "amdgpu")
+    )
+}
+
 impl FileOps for DriCardFile {
+    fn chooses_mmap_address(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        has_gem_fops(self.index)
+    }
     fn mmap_backing(
         &self,
         offset: u64,
@@ -2408,6 +2422,11 @@ impl Drop for DriRenderState {
 }
 
 impl FileOps for DriRenderFile {
+    fn chooses_mmap_address(&self) -> bool {
+        let _instance_scope =
+            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        has_gem_fops(self.index)
+    }
     /// drm_show_fdinfo.
     fn show_fdinfo(&self, out: &mut String) {
         #[cfg(feature = "amdgpu")]

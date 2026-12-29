@@ -16,6 +16,7 @@ use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsError, FsFuture, IoctlContext, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::KernelCharge;
 
 use super::group::{Group, Kind, Priority, Put, Queue, Queued};
 use super::mark::{self, flags, Lifetime, Mark};
@@ -66,6 +67,7 @@ pub(crate) struct Record {
     mask: u32,
     cookie: u32,
     name: Option<Box<str>>,
+    _memory: KernelCharge,
 }
 
 impl Record {
@@ -100,7 +102,16 @@ impl Queued for Record {
             mask: bits::Q_OVERFLOW,
             cookie: 0,
             name: None,
+            _memory: KernelCharge::NONE,
         }
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.name.as_ref().map_or(0, |name| name.len())
+    }
+
+    fn hold(&mut self, memory: KernelCharge) {
+        self._memory = memory;
     }
 
     fn is_overflow(&self) -> bool {
@@ -170,6 +181,7 @@ impl Instance {
             mask,
             cookie,
             name: name.map(Box::from),
+            _memory: KernelCharge::NONE,
         };
         if matches!(self.queue.put(record), Put::Queued | Put::Overflowed) {
             group.wake();
@@ -187,6 +199,7 @@ impl Instance {
             mask: IN_IGNORED,
             cookie: 0,
             name: None,
+            _memory: KernelCharge::NONE,
         };
         let put = self.queue.put(record);
         let forgotten = self.descriptors.lock().marks.remove(&mark.wd);
@@ -450,13 +463,20 @@ fn init(ctx: &mut dyn TrapContext, flags: u32) {
         ctx.set_return(err(EMFILE));
         return;
     };
+    let Some(memory) = Group::memory() else {
+        ctx.set_return(err(ENOMEM));
+        return;
+    };
     let instance = Instance {
         held,
         descriptors: IrqSafeSpinLock::new(Descriptors {
             next: 1,
             marks: BTreeMap::new(),
         }),
-        queue: Queue::new(narf_filesystem::procfs::sys_fs::inotify_max_queued_events()),
+        queue: Queue::new(
+            narf_filesystem::procfs::sys_fs::inotify_max_queued_events(),
+            memory,
+        ),
     };
     let group = Group::new(Priority::Normal, Kind::Inotify(instance));
     let file: TcbArc<dyn FileOps> = TcbArc::new(InotifyFile { group });
@@ -555,7 +575,10 @@ fn add_watch(number: u32, path: u64, arg: u32) -> Result<i32, i64> {
             mark::recalculate(&object);
             return Ok(mark.wd);
         }
-        // `inotify_new_watch`: the user may have no more, in any instance.
+        // `inotify_new_watch`: its memory first. The user may have no more, in any instance.
+        if !narf_memory::kmem::charge_first(Mark::BYTES) {
+            return Err(ENOMEM);
+        }
         let held = instance.held.another(Held::InotifyWatches).ok_or(ENOSPC)?;
         let wd = instance.take_descriptor().ok_or(ENOSPC)?;
         let mark = Arc::new(Mark {
@@ -573,6 +596,7 @@ fn add_watch(number: u32, path: u64, arg: u32) -> Result<i32, i64> {
             hold: IrqSafeSpinLock::new(target.hold()),
             _held: Some(held),
             attached: AtomicBool::new(true),
+            _memory: KernelCharge::current_anyway(Mark::BYTES),
         });
         let watch = Arc::downgrade(&mark);
         instance.descriptors.lock().marks.insert(wd, watch);

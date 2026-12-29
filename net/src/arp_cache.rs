@@ -67,6 +67,7 @@ use narf_scheduler::narf_time;
 use crate::iface;
 use crate::ipv6::timer;
 use crate::netlink_route::neigh_event::{self, Event, Usage};
+use crate::nexthop::Gateway;
 use crate::pkt;
 use crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
 
@@ -316,11 +317,22 @@ fn get_or_create_cache<'g>(
 
 // ── Public API ─────────────────────────────────────────────────────────
 
-/// Look up `ip` in the named interface's ARP cache.
+/// Look up the next hop of an IPv4 packet in the named interface's ARP cache, or among
+/// its IPv6 neighbours where it is a router with an IPv6 address (`ip_neigh_for_gw`).
 ///
 /// A usable mapping is returned immediately. Its first use after expiry arms
 /// DELAY_PROBE_TIME, after which the timer sends unicast probes to its MAC.
-pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
+pub fn lookup(iface_name: &str, next_hop: impl Into<Gateway>) -> Option<[u8; 6]> {
+    match next_hop.into() {
+        Gateway::V4(ip) => lookup4(iface_name, ip.0),
+        Gateway::V6(router) => {
+            let net_ns_id = iface::net_ns_of(iface_name)?;
+            crate::ipv6::ndp::neigh_lookup_in(net_ns_id, iface_name, &router)
+        }
+    }
+}
+
+fn lookup4(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
     // `IFF_NOARP` (`arp_constructor`: NUD_NOARP with the device address).
     if let Some(ha) = crate::wireguard::device::noarp_ha(iface_name)
         .or_else(|| crate::xfrm::dev::noarp_ha(iface_name))
@@ -352,10 +364,22 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
     Some(mac)
 }
 
-/// `neigh_confirm`: somebody who sends to the neighbour `ip` knows that it is there. One that
-/// is reachable is so for another reachable time from now on, and one that waits to be asked
-/// is not asked ([`poll_resolution`]).
-pub fn confirm(iface_name: &str, ip: [u8; 4]) {
+/// `neigh_confirm`: somebody who sends to the neighbour `next_hop` knows that it is there. One
+/// that is reachable is so for another reachable time from now on, and one that waits to be
+/// asked is not asked ([`poll_resolution`]). One with an IPv6 address is among those of IPv6
+/// (`ipv4_confirm_neigh`).
+pub fn confirm(iface_name: &str, next_hop: impl Into<Gateway>) {
+    match next_hop.into() {
+        Gateway::V4(ip) => confirm4(iface_name, ip.0),
+        Gateway::V6(router) => {
+            if let Some(net_ns_id) = iface::net_ns_of(iface_name) {
+                crate::ipv6::ndp::neigh_confirm(net_ns_id, iface_name, &router);
+            }
+        }
+    }
+}
+
+fn confirm4(iface_name: &str, ip: [u8; 4]) {
     let now = now_ns();
     let mut g = CACHES.lock();
     let cache = g.iter_mut().find(|cache| cache.name == iface_name);
@@ -521,7 +545,7 @@ fn write_mapping(
         timer::arm_at(entry.expires_at);
     }
     if !usable {
-        crate::route::gateway_changed(iface_name, ip);
+        crate::route::gateway_changed(iface_name, ip.into());
     }
     let is_new = known.is_none_or(|known| known.state != state || known.mac != mac);
     let event = is_new.then(|| Event::of_ipv4(net_ns_id, iface_name, ip, &entry).held());
@@ -675,7 +699,7 @@ pub(crate) fn insert_permanent(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     };
     map.insert(ip, entry);
     drop(g);
-    crate::route::gateway_changed(iface_name, ip);
+    crate::route::gateway_changed(iface_name, ip.into());
 }
 
 /// `neigh_flush_dev`: the device forgets its neighbours and the packets that wait for
@@ -802,7 +826,7 @@ pub(crate) fn poll_resolution_with_failure(
         drop(g);
         neigh_event::tell(&event);
         ARP.add_stat(net_ns_id, Stat::ResFailed, 1);
-        crate::route::gateway_changed(iface_name, ip);
+        crate::route::gateway_changed(iface_name, ip.into());
         return ResolutionStep::GaveUp;
     }
     let event = is_suspected.then(|| Event::of_ipv4(net_ns_id, iface_name, ip, entry));
@@ -999,7 +1023,7 @@ pub fn remove(iface_name: &str, ip: [u8; 4]) -> bool {
         .is_some_and(|c| c.entries.remove(&ip).is_some());
     drop(g);
     if removed {
-        crate::route::gateway_changed(iface_name, ip);
+        crate::route::gateway_changed(iface_name, ip.into());
     }
     removed
 }

@@ -265,7 +265,7 @@ fn smoke_lookup_errors_btrfs_io_error_is_eio_and_not_cached() -> TestResult {
         let (_volume, handle) = mount_with_file(&device, EIO_MOUNT)?;
         let outcome = (|| {
             let root = mount_root(EIO_MOUNT)?;
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.set(FAIL_READS);
             let mut sb = [0u8; STAT_SIZE];
             let path = EIO_PATH.as_ptr() as u64;
@@ -316,7 +316,7 @@ fn smoke_lookup_errors_btrfs_transient_io_error_is_eio() -> TestResult {
             // (every copy, every retry): measured on a single walk, with the
             // error lasting.
             let root = mount_root(TRANSIENT_MOUNT)?;
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.failed.store(0, Ordering::Release);
             device.set(FAIL_READS);
             let walked = crate::handlers::poll_io_to_completion(
@@ -329,7 +329,7 @@ fn smoke_lookup_errors_btrfs_transient_io_error_is_eio() -> TestResult {
             // The stat's own walk fails; the error has cleared before
             // anything could walk the path again.
             let budget = device.failed.load(Ordering::Acquire);
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.fail_left.store(budget, Ordering::Release);
             device.set(FAIL_COUNTED);
             if call_stat(path, sb.as_mut_ptr() as u64) != Some(-narf_lib::errno::EIO) {
@@ -366,7 +366,7 @@ fn smoke_lookup_errors_btrfs_killed_lookup_is_eintr_and_not_cached() -> TestResu
         crate::handlers::signal_waker_init();
         let outcome = (|| {
             let root = mount_root(KILL_MOUNT)?;
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.set(STALL_READS);
 
             set_task(HOLDER_TASK);
@@ -500,7 +500,7 @@ fn smoke_lookup_errors_btrfs_killed_compressed_read_leaves_nothing_cached() -> T
         crate::handlers::signal_waker_init();
         let outcome = (|| {
             let expected = expected_big();
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.set(STALL_READS);
 
             // Another task's read gets the device first and holds it.
@@ -553,7 +553,7 @@ fn smoke_lookup_errors_btrfs_killed_compressed_read_leaves_nothing_cached() -> T
             if read_whole(&file, LATER_TASK).ok().as_deref() != Some(&expected[..]) {
                 return Err("a later reader did not get the real bytes");
             }
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             if read_whole(&file, LATER_TASK).ok().as_deref() != Some(&expected[..]) {
                 return Err("a later uncached reader did not get the real bytes");
             }
@@ -605,7 +605,7 @@ fn smoke_lookup_errors_abandoned_identity_is_task_local() -> TestResult {
             }
 
             let expected = expected_big();
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.set(STALL_READS);
             set_task(HOLDER_TASK);
             let mut holder_bytes = alloc::vec![0u8; 12000];

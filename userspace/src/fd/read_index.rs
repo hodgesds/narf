@@ -41,6 +41,7 @@ impl SharedTable {
         let id = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
         table.read_view = Some(Arc::clone(&view));
         table.owner_id = id;
+        table.charge_extent();
         Self {
             inner: IrqSafeSpinLock::new(table),
             view,
@@ -107,7 +108,7 @@ impl SharedTable {
     /// Take out the files that are left, in descriptor order, and end the record locks
     /// that the table holds. What a file has registered is still to be released
     /// ([`super::release_registration`]).
-    pub(super) fn take_left(&mut self) -> Vec<Arc<dyn FileOps>> {
+    pub(super) fn take_left(&mut self) -> Vec<TcbArc<dyn FileOps>> {
         let table =
             core::mem::replace(&mut self.inner, IrqSafeSpinLock::new(FdTable::new())).into_inner();
         let FdTable {
@@ -667,7 +668,7 @@ mod tests {
             let closed = crate::fd::with_table(FAKE_TASK, |t| t.take(first as u32))
                 .flatten()
                 .ok_or("the first socket has no file")?;
-            let held = table(Arc::clone(&closed.ops));
+            let held = table(TcbArc::clone(&closed.ops));
             drop(closed);
             if bind(second) == Some(0) {
                 return Err("a held table did not keep the name of its socket");

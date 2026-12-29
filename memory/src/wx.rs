@@ -143,22 +143,33 @@ pub fn classify_mprotect_range<I: Iterator<Item = RegionPerms>>(
     olds: I,
     new: RegionPerms,
 ) -> WxTransition {
-    let mut worst = WxTransition::Allow;
-    for old in olds {
-        let t = classify_mprotect(old.prot_only(), new);
-        // Strictness order: the two refusals outrank NeedsCapJit, which
-        // outranks Allow. `DenyXtoWX` is reported in preference to `DenyWX`
-        // because it names the more specific mistake.
-        worst = match (worst, t) {
-            (WxTransition::DenyXtoWX, _) | (_, WxTransition::DenyXtoWX) => WxTransition::DenyXtoWX,
-            (WxTransition::DenyWX, _) | (_, WxTransition::DenyWX) => WxTransition::DenyWX,
-            (WxTransition::NeedsCapJit, _) | (_, WxTransition::NeedsCapJit) => {
-                WxTransition::NeedsCapJit
-            }
-            (WxTransition::Allow, WxTransition::Allow) => WxTransition::Allow,
-        };
+    olds.map(|old| classify_mprotect(old.prot_only(), new))
+        .fold(WxTransition::Allow, strictest)
+}
+
+/// [`classify_mprotect_range`] for `protection`, by which mappings can get different
+/// access.
+#[must_use]
+pub fn classify_protection<I: Iterator<Item = RegionPerms>>(
+    olds: I,
+    protection: &crate::pkeys::Protection,
+) -> WxTransition {
+    olds.map(|old| classify_mprotect(old.prot_only(), protection.prot_for(old)))
+        .fold(WxTransition::Allow, strictest)
+}
+
+/// The stricter of two verdicts: the two refusals outrank `NeedsCapJit`, which outranks
+/// `Allow`. `DenyXtoWX` is reported in preference to `DenyWX` because it names the more
+/// specific mistake.
+fn strictest(one: WxTransition, other: WxTransition) -> WxTransition {
+    match (one, other) {
+        (WxTransition::DenyXtoWX, _) | (_, WxTransition::DenyXtoWX) => WxTransition::DenyXtoWX,
+        (WxTransition::DenyWX, _) | (_, WxTransition::DenyWX) => WxTransition::DenyWX,
+        (WxTransition::NeedsCapJit, _) | (_, WxTransition::NeedsCapJit) => {
+            WxTransition::NeedsCapJit
+        }
+        (WxTransition::Allow, WxTransition::Allow) => WxTransition::Allow,
     }
-    worst
 }
 
 /// `true` iff the permission set is RW (read + write, no exec) — the
@@ -401,7 +412,7 @@ pub fn jit_mprotect(
     if olds.is_empty() {
         return Err(WxError::Unmapped);
     }
-    match classify_mprotect_range(olds.into_iter(), new_perms.prot()) {
+    match classify_protection(olds.into_iter(), &new_perms) {
         WxTransition::DenyXtoWX => Err(WxError::DenyXtoWX),
         // No capability grants RWX.
         WxTransition::DenyWX => Err(WxError::DenyWX),
@@ -554,6 +565,59 @@ fn smoke_wx_jit_mprotect_rwx_needs_live_cap() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_wx_jit_mprotect_rwx_needs_live_cap);
+
+/// `READ_IMPLIES_EXEC`: one change of a range gives execution to each mapping that may
+/// have it and to no other, and not next to write access for one without a capability.
+fn smoke_wx_implied_exec_goes_by_the_mapping() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const BASE: u64 = 0x4000_0000;
+    let space = AddressSpace::empty();
+    let rw = RegionPerms::READ | RegionPerms::WRITE;
+    // One that may not be executed between two that may.
+    for (page, perms) in [
+        (0, RegionPerms::READ),
+        (1, RegionPerms::READ | RegionPerms::NO_MAY_EXEC),
+        (2, RegionPerms::READ),
+    ] {
+        let region = crate::address_space::Region {
+            base: VirtAddr::new(BASE + page * PAGE),
+            len: PAGE,
+            perms,
+            phys: alloc_crate::vec![crate::PhysAddr::new(0)].into(),
+        };
+        if space.map_region(region).is_err() {
+            return TestResult::Fail("map_region failed");
+        }
+    }
+    let base = VirtAddr::new(BASE);
+    let access = || {
+        [0, 1, 2].map(|page| {
+            space
+                .perms_covering(VirtAddr::new(BASE + page * PAGE), PAGE)
+                .map(|perms| perms.prot_only())
+        })
+    };
+    let implied =
+        |perms: RegionPerms| crate::pkeys::Protection::from(perms).with_implied_exec(true);
+    let (r, rx) = (RegionPerms::READ, RegionPerms::READ | RegionPerms::EXEC);
+    if space
+        .mprotect_range(base, 3 * PAGE, implied(RegionPerms::READ))
+        .is_err()
+        || access() != [Some(rx), Some(r), Some(rx)]
+    {
+        return TestResult::Fail("execution is not implied for just what may have it");
+    }
+    // The second gets what was asked for, the first and the third would be written and
+    // executed.
+    let second = VirtAddr::new(BASE + PAGE);
+    if space.mprotect_range(second, 2 * PAGE, implied(rw)) != Err(AddressSpaceError::AccessDenied)
+        || access() != [Some(rx), Some(rw), Some(rx)]
+    {
+        return TestResult::Fail("implied execution came with write access without a capability");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_wx_implied_exec_goes_by_the_mapping);
 
 #[cfg(test)]
 mod tests {

@@ -152,6 +152,8 @@ mod imp {
         page: Option<PhysAddr>,
         /// Whose count of time namespaces it is in.
         charged_to: Option<u32>,
+        /// `clone_time_ns` allocates it with GFP_KERNEL_ACCOUNT.
+        _memory: narf_memory::KernelCharge,
     }
 
     impl TimeNamespace {
@@ -171,6 +173,7 @@ mod imp {
                 boottime_ns: AtomicI64::new(0),
                 page,
                 charged_to,
+                _memory: narf_memory::KernelCharge::current_anyway(size_of::<Self>() as u64),
             });
             register_ns(&ns, ns_type::TIME, owner_id);
             ns

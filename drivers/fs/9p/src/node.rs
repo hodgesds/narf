@@ -267,7 +267,9 @@ impl NinepNode {
             encode_twalk(w, self.fid, newfid, &[])
         })
         .map_err(Self::map_err)?;
-        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let reply = narf_memory::context::nofs(self.transport.rpc(&req))
+            .await
+            .map_err(Self::map_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
         match mt {
@@ -294,7 +296,9 @@ impl NinepNode {
             encode_twalk(w, self.fid, newfid, &names)
         })
         .map_err(Self::map_err)?;
-        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let reply = narf_memory::context::nofs(self.transport.rpc(&req))
+            .await
+            .map_err(Self::map_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
         match mt {
@@ -324,7 +328,9 @@ impl NinepNode {
             encode_topen(w, fid, mode)
         })
         .map_err(Self::map_err)?;
-        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let reply = narf_memory::context::nofs(self.transport.rpc(&req))
+            .await
+            .map_err(Self::map_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
         match mt {
@@ -343,7 +349,9 @@ impl NinepNode {
             encode_twrite(w, fid, offset, data)
         })
         .map_err(Self::map_err)?;
-        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let reply = narf_memory::context::nofs(self.transport.rpc(&req))
+            .await
+            .map_err(Self::map_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
         match mt {
@@ -362,7 +370,9 @@ impl NinepNode {
             encode_tread(w, fid, offset, count)
         })
         .map_err(Self::map_err)?;
-        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let reply = narf_memory::context::nofs(self.transport.rpc(&req))
+            .await
+            .map_err(Self::map_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
         match mt {
@@ -381,7 +391,9 @@ impl NinepNode {
             encode_tstat(w, fid)
         })
         .map_err(Self::map_err)?;
-        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let reply = narf_memory::context::nofs(self.transport.rpc(&req))
+            .await
+            .map_err(Self::map_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
         match mt {
@@ -405,7 +417,9 @@ impl NinepNode {
             encode_twstat(w, fid, stat)
         })
         .map_err(Self::map_err)?;
-        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let reply = narf_memory::context::nofs(self.transport.rpc(&req))
+            .await
+            .map_err(Self::map_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
         match mt {
@@ -465,7 +479,9 @@ impl NinepNode {
             encode_tclunk(w, fid)
         })
         .map_err(Self::map_err)?;
-        let reply = self.transport.rpc(&req).await.map_err(Self::map_err)?;
+        let reply = narf_memory::context::nofs(self.transport.rpc(&req))
+            .await
+            .map_err(Self::map_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(Self::map_err)?;
         // Rclunk has no body. Errors are non-fatal — we lose track

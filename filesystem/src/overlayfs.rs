@@ -3800,6 +3800,9 @@ impl FileOps for OverlayFile {
     fn mmap_vm_flags(&self, offset: u64) -> crate::MmapVmFlags {
         self.active().mmap_vm_flags(offset)
     }
+    fn chooses_mmap_address(&self) -> bool {
+        self.active().chooses_mmap_address()
+    }
 
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
         self.active().mmap_fault(offset)

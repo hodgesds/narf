@@ -93,9 +93,14 @@ pub(crate) struct Mark {
     pub(crate) _held: Option<Holding>,
     /// `FSNOTIFY_MARK_FLAG_ATTACHED`.
     pub(crate) attached: AtomicBool,
+    /// `inotify_inode_mark_cachep`, `fanotify_mark_cache`: the memory cgroup of the task
+    /// that made it, which has room for [`Mark::BYTES`] before it takes a lock.
+    pub(crate) _memory: narf_memory::KernelCharge,
 }
 
 impl Mark {
+    pub(crate) const BYTES: u64 = size_of::<Self>() as u64;
+
     pub(crate) fn mask(&self) -> u32 {
         self.mask.load(Ordering::Acquire)
     }

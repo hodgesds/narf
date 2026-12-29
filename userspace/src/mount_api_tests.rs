@@ -54,6 +54,7 @@ fn context_file(released: &Arc<AtomicUsize>) -> TcbArc<dyn FileOps> {
                 uid: 0,
                 gid: 0,
                 phase: CtxPhase::AwaitingMount,
+                _memory: narf_memory::KernelCharge::NONE,
             },
         )
     });
@@ -343,6 +344,7 @@ fn smoke_fscontext_keeps_its_superblock() -> TestResult {
                 uid: 0,
                 gid: 0,
                 phase: CtxPhase::AwaitingMount,
+                _memory: narf_memory::KernelCharge::NONE,
             },
         )
     });

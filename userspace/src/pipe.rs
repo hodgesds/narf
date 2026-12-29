@@ -309,7 +309,13 @@ pub(crate) fn resize(ops: &dyn FileOps, arg: u32) -> Option<Result<usize, u64>> 
         if requested > narf_filesystem::procfs::sys_fs::pipe_max_size() as usize {
             return Err(EPERM as u64);
         }
-        lock_queue(endpoint.queue()).resize(requested / PIPE_BUF)?;
+        let slots = requested / PIPE_BUF;
+        let memory = narf_memory::KernelCharge::waiting(
+            narf_memory::kmem::KernelItem::SlabUnreclaimable,
+            PipeBufs::array_bytes(slots),
+        )
+        .ok_or(ENOMEM as u64)?;
+        lock_queue(endpoint.queue()).resize(slots, memory)?;
         endpoint.publish(queue::Transfer::RESIZED);
         Ok(requested)
     })())
@@ -523,6 +529,22 @@ struct PipeShared {
     /// Linux `pipe_inode_info::poll_usage`: once a persistent poll/epoll
     /// registration exists, same-level I/O events must continue firing.
     poll_usage: AtomicBool,
+    /// `alloc_pipe_info`: the memory cgroup of the task that made it.
+    _memory: narf_memory::KernelCharge,
+}
+
+/// Whether the memory cgroup of the task has room for a new pipe and its two files, asked
+/// before anything of it is made. The error is that of `create_pipe_files`: without a pipe it
+/// is `ENFILE`, and without a file `ENOMEM`.
+pub(crate) fn room_for_pipe(task: u64) -> Result<(), i64> {
+    const BYTES: u64 = size_of::<PipeShared>() as u64 + PipeBufs::NEW_ARRAY_BYTES;
+    if !narf_memory::kmem::charge_first(BYTES) {
+        return Err(ENFILE);
+    }
+    if !crate::fd::room_to_open(task, 2) {
+        return Err(ENOMEM);
+    }
+    Ok(())
 }
 
 /// A blocked reader or writer queues its own wait entry on the pipe's cell.
@@ -691,6 +713,7 @@ pub fn pipe_pair_flags(packetized: bool) -> (TcbArc<PipeRead>, TcbArc<PipeWrite>
         readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
         readiness_active: AtomicBool::new(false),
         poll_usage: AtomicBool::new(false),
+        _memory: narf_memory::KernelCharge::current_anyway(size_of::<PipeShared>() as u64),
     });
     (
         TcbArc::new(PipeRead {

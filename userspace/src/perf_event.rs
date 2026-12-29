@@ -4775,7 +4775,7 @@ fn cgroup_has_task(cgroup_id: u64, task: u64) -> bool {
 /// task, 0, has no process; to [`crate::handlers::task_to_pid_raw`] a 0 is the
 /// caller.
 #[cfg(feature = "cgroup")]
-fn cgroup_member_ids(task: u64) -> (Option<u64>, u64) {
+pub(crate) fn cgroup_member_ids(task: u64) -> (Option<u64>, u64) {
     if task == 0 {
         return (None, 0);
     }
@@ -7186,6 +7186,7 @@ impl FileOps for PerfEventFile {
             no_split: true,
             io: true,
             pfn_map: true,
+            own_address: false,
         }
     }
 

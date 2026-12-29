@@ -28,10 +28,12 @@ use narf_lib::id::DomainId;
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_map::{TcbChunks, TcbQueue};
+use narf_memory::reclaim::ReclaimCtx;
 
 use alloc::string::String;
 
 use crate::btree;
+use crate::cache_budget::{is_on_node, NodeBytes, LOOK};
 use crate::chunk::{ChunkMap, ChunkProfile};
 use crate::format::{self, BtrfsKey, Superblock};
 use crate::inode::InodeItem;
@@ -228,8 +230,10 @@ struct NodeCache {
     old: BTreeMap<u64, Arc<alloc::vec::Vec<u8>>>,
     dirty: BTreeMap<u64, Arc<alloc::vec::Vec<u8>>>,
     /// Bytes charged for `young` and `old` ([`node_charge`]).
-    young_bytes: usize,
-    old_bytes: usize,
+    young_bytes: NodeBytes,
+    old_bytes: NodeBytes,
+    /// Where a shrinker for one node goes on, that passed over many nodes of others.
+    look_from: u64,
     /// Most bytes both generations may hold together.
     budget: usize,
     epoch: u64,
@@ -288,16 +292,18 @@ impl NodeCache {
             young: BTreeMap::new(),
             old: BTreeMap::new(),
             dirty: BTreeMap::new(),
-            young_bytes: 0,
-            old_bytes: 0,
+            young_bytes: NodeBytes::new(),
+            old_bytes: NodeBytes::new(),
+            look_from: 0,
             budget,
             epoch: 0,
         }
     }
 
-    /// Bytes both generations hold.
+    /// Test-only: bytes both generations hold.
+    #[cfg(feature = "kernel-test")]
     fn bytes(&self) -> usize {
-        self.young_bytes + self.old_bytes
+        self.young_bytes.total() + self.old_bytes.total()
     }
 
     /// Drop `logical` and advance the epoch, so any fill already in flight for
@@ -316,7 +322,7 @@ impl NodeCache {
             return Some((hit.clone(), None));
         }
         let hit = self.old.remove(&logical)?;
-        self.old_bytes -= node_charge(&hit);
+        self.old_bytes.sub(&hit, node_charge(&hit));
         let retired = self.insert(logical, hit.clone());
         Some((hit, retired))
     }
@@ -329,24 +335,26 @@ impl NodeCache {
             return None;
         }
         if let Some(stale) = self.old.remove(&logical) {
-            self.old_bytes -= node_charge(&stale);
+            self.old_bytes.sub(&stale, node_charge(&stale));
         }
         let charge = node_charge(&node);
         if let Some(slot) = self.young.get_mut(&logical) {
+            self.young_bytes.add(&node, charge);
             let replaced = core::mem::replace(slot, node);
-            self.young_bytes = self.young_bytes - node_charge(&replaced) + charge;
+            self.young_bytes.sub(&replaced, node_charge(&replaced));
             return None;
         }
         // Turn over before the young generation outgrows half the budget, so
         // the two together never exceed it (a node bigger than half the
         // budget, which no floor allows, would still be kept alone).
-        let retired =
-            (!self.young.is_empty() && self.young_bytes + charge > self.budget / 2).then(|| {
-                self.old_bytes = core::mem::take(&mut self.young_bytes);
+        let retired = (!self.young.is_empty()
+            && self.young_bytes.total() + charge > self.budget / 2)
+            .then(|| {
+                self.old_bytes = core::mem::replace(&mut self.young_bytes, NodeBytes::new());
                 core::mem::replace(&mut self.old, core::mem::take(&mut self.young))
             });
+        self.young_bytes.add(&node, charge);
         self.young.insert(logical, node);
-        self.young_bytes += charge;
         retired
     }
 
@@ -380,11 +388,17 @@ impl NodeCache {
     /// its write-out ends, the cache is the only place it exists.
     fn remove(&mut self, logical: u64) {
         if let Some(node) = self.young.remove(&logical) {
-            self.young_bytes -= node_charge(&node);
+            self.young_bytes.sub(&node, node_charge(&node));
         }
         if let Some(node) = self.old.remove(&logical) {
-            self.old_bytes -= node_charge(&node);
+            self.old_bytes.sub(&node, node_charge(&node));
         }
+    }
+
+    /// Test-only: [`Self::shrink_on`] for every NUMA node.
+    #[cfg(feature = "kernel-test")]
+    fn shrink(&mut self, max_bytes: usize) -> usize {
+        self.shrink_on(&ReclaimCtx::global(0), max_bytes)
     }
 
     /// Give back at most `max_bytes` (the shrinker's share): the old
@@ -393,31 +407,41 @@ impl NodeCache {
     ///
     /// Allocation-free. Dropping an entry does not move the epoch: what is
     /// left is still current, and a fill in flight may still publish.
-    fn shrink(&mut self, max_bytes: usize) -> usize {
+    ///
+    /// With a NUMA node in `ctx` only of what lies there.
+    fn shrink_on(&mut self, ctx: &ReclaimCtx, max_bytes: usize) -> usize {
         let mut freed = 0;
-        for young in [false, true] {
-            loop {
-                let map = if young {
-                    &mut self.young
-                } else {
-                    &mut self.old
-                };
-                let Some(entry) = map.first_entry() else {
+        let mut looks = LOOK;
+        for (map, bytes) in [
+            (&mut self.old, &mut self.old_bytes),
+            (&mut self.young, &mut self.young_bytes),
+        ] {
+            let mut from = self.look_from;
+            while bytes.of(ctx) != 0 {
+                let Some((&at, node)) = map.range(from..).next() else {
                     break;
                 };
-                let charge = node_charge(entry.get());
+                if !is_on_node(ctx, node) {
+                    looks -= 1;
+                    if looks == 0 {
+                        self.look_from = at;
+                        return freed;
+                    }
+                    from = at + 1;
+                    continue;
+                }
+                let charge = node_charge(node);
                 if freed + charge > max_bytes {
                     return freed;
                 }
-                drop(entry.remove());
-                if young {
-                    self.young_bytes -= charge;
-                } else {
-                    self.old_bytes -= charge;
+                if let Some(node) = map.remove(&at) {
+                    bytes.sub(&node, charge);
                 }
+                from = at;
                 freed += charge;
             }
         }
+        self.look_from = 0;
         freed
     }
 
@@ -479,6 +503,7 @@ fn register_node_cache(cache: &Arc<IrqSafeSpinLock<NodeCache>>) {
     if !NODE_SHRINKER_REGISTERED.swap(true, core::sync::atomic::Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "btrfs-nodes",
+            holds: narf_memory::reclaim::Holds::Heap,
             count: node_shrinker_count,
             scan: node_shrinker_scan,
         });
@@ -486,20 +511,21 @@ fn register_node_cache(cache: &Arc<IrqSafeSpinLock<NodeCache>>) {
 }
 
 /// Shrinker `count`: base pages the node caches hold. Allocation-free.
-fn node_shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+fn node_shrinker_count(ctx: &ReclaimCtx) -> usize {
     let caches = NODE_CACHES.lock();
     let bytes = caches
         .iter()
         .filter_map(Weak::upgrade)
         .fold(0usize, |sum, cache| {
-            sum.saturating_add(cache.lock().bytes())
+            let cache = cache.lock();
+            sum.saturating_add(cache.young_bytes.of(ctx) + cache.old_bytes.of(ctx))
         });
     bytes / crate::cache_budget::PAGE
 }
 
 /// Shrinker `scan`: release at most `nr` base pages of cached nodes, never
 /// reporting more. Allocation-free.
-fn node_shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
+fn node_shrinker_scan(ctx: &ReclaimCtx, nr: usize) -> usize {
     let max = nr.saturating_mul(crate::cache_budget::PAGE);
     let mut freed = 0usize;
     let caches = NODE_CACHES.lock();
@@ -507,7 +533,7 @@ fn node_shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usi
         if freed >= max {
             break;
         }
-        freed += cache.lock().shrink(max - freed);
+        freed += cache.lock().shrink_on(ctx, max - freed);
     }
     freed / crate::cache_budget::PAGE
 }
@@ -593,15 +619,27 @@ pub(crate) fn __test_node_cache_bytes_and_shrink() -> Result<(), &'static str> {
             return Err("node cache outgrew its byte budget");
         }
     }
-    let (old, young) = (cache.old_bytes, cache.young_bytes);
+    let (old, young) = (cache.old_bytes.total(), cache.young_bytes.total());
     if old == 0 || young == 0 {
         return Err("node cache did not keep two generations");
     }
     if cache.shrink(charge - 1) != 0 {
         return Err("shrink released more than it was asked for");
     }
-    if cache.shrink(charge) != charge || cache.old_bytes != old - charge {
+    if cache.shrink(charge) != charge || cache.old_bytes.total() != old - charge {
         return Err("shrink did not release the old generation first");
+    }
+    // Each NUMA node gives up what lies there, and nothing else.
+    for node in 0..narf_memory::FRAME_MAX_NUMA_NODES {
+        let ctx = ReclaimCtx::for_node(node, 0);
+        let (there, all) = (
+            cache.old_bytes.of(&ctx) + cache.young_bytes.of(&ctx),
+            cache.bytes(),
+        );
+        let one = charge.min(there);
+        if cache.shrink_on(&ctx, charge) != one || cache.bytes() != all - one {
+            return Err("a shrink for one node went by another");
+        }
     }
     let rest = cache.bytes();
     if cache.shrink(usize::MAX) != rest || cache.bytes() != 0 {
@@ -4890,9 +4928,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// point where it holds nothing it read from the tree beyond what its
     /// inode and directory locks keep stable. With nothing joined it closes
     /// first (mount, unmount, tests).
+    ///
+    /// What `work` allocates does not enter a filesystem to be had, since that may want
+    /// the transaction (`GFP_NOFS`).
     pub(crate) async fn exclusive<T>(&self, work: impl core::future::Future<Output = T>) -> T {
         if self.txn_gate.closed_by_current() {
-            return work.await;
+            return narf_memory::context::nofs(work).await;
         }
         let upgrade = self
             .txn_gate
@@ -4903,8 +4944,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             // previous write-out first (`commit_txn_inner`), and a second
             // await before `work` would keep a third copy of it in every
             // caller's future.
+            // The scope is made here for the same reason.
             let _closed = self.txn_gate.close().await;
-            work.await
+            narf_memory::context::nofs(work).await
         };
         if let Some(upgrade) = upgrade {
             upgrade.step_in().await;
@@ -5857,7 +5899,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// otherwise sit in each of their frames.
     #[inline(never)]
     pub(crate) fn finish_write_out(&self) -> crate::write::BoxFut<'_, ()> {
-        Box::pin(self.finish_write_out_inner())
+        Box::pin(narf_memory::context::nofs(self.finish_write_out_inner()))
     }
 
     async fn finish_write_out_inner(&self) -> Result<(), FsError> {
@@ -6017,7 +6059,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         match logged {
             (Ok(Logged::Nothing), _joined) => return Ok(()),
             (Ok(Logged::InLog { gen, transid }), joined) => {
-                let synced = crate::write::tree_log::sync_log(self, gen, transid).await;
+                // Whoever waits for the log is behind this one (`btrfs_sync_log`).
+                let synced = narf_memory::context::nofs(crate::write::tree_log::sync_log(
+                    self, gen, transid,
+                ))
+                .await;
                 drop(joined);
                 match synced {
                     Ok(true) => return Ok(()),

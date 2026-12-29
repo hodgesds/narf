@@ -1219,6 +1219,7 @@ pub fn send_udp_tstamped(
             tos: traffic_class,
         },
         src: tx.route_src,
+        label: headers.flow_label & flowlabel::MASK,
         proto: NEXT_HEADER_UDP,
         sport: source_port,
         dport: destination_port,
@@ -3618,8 +3619,9 @@ fn handle_udp6(
         counters.udp(Udp6::InErrors);
         true
     };
-    // `udp6_csum_init`. Unlike over IPv4 a datagram without a checksum is for a socket that
-    // asks for such ones alone (RFC 8200 §8.1), whatever the device says of it.
+    // `udp6_csum_init`. Unlike over IPv4 a datagram without a checksum is for a socket or a
+    // tunnel that asks for such ones alone (RFC 8200 §8.1, RFC 6935), whatever the device
+    // says of it.
     let sum = if datagram[6..8] == [0, 0] {
         Some(UdpSum::Missing)
     } else if err_ctx.csum_unnecessary {
@@ -3633,16 +3635,25 @@ fn handle_udp6(
     let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
     let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
     let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
-    // `encap_rcv` of a UDP tunnel socket (a `wireguard` device's), after a look at the
-    // checksum.
-    if sum != UdpSum::Right
-        && crate::wireguard::device::owns_udp_port(net_ns_id, dst_port)
-        && !sum.is_right(payload)
-    {
-        return wrong();
+    // `encap_rcv` of a UDP tunnel socket (that of a `wireguard` or a `vxlan` device), after
+    // a look at the checksum.
+    let tunnel = || {
+        crate::wireguard::device::owns_udp_port(net_ns_id, dst_port)
+            || crate::vxlan::owns_udp_port(net_ns_id, dst_port, true)
+    };
+    if sum != UdpSum::Right && tunnel() && !sum.is_right(payload) {
+        let needs_none =
+            sum == UdpSum::Missing && crate::vxlan::v6::takes_zero_checksum(net_ns_id, datagram);
+        if !needs_none {
+            return wrong();
+        }
     }
     meta.sum = sum;
-    if crate::wireguard::device::encap_rcv_v6(net_ns_id, src_ip, dst_ip, datagram, ifindex) {
+    // `vxlan_rcv` drops what is for no network of its devices.
+    if crate::wireguard::device::encap_rcv_v6(net_ns_id, src_ip, dst_ip, datagram, ifindex)
+        || crate::vxlan::encap_rcv_v6(net_ns_id, src_ip, datagram)
+        || crate::vxlan::owns_udp_port(net_ns_id, dst_port, true)
+    {
         counters.udp(Udp6::InDatagrams);
         return true;
     }
@@ -4307,6 +4318,16 @@ pub(crate) fn path_mtus_forget(net_ns_id: u64, prefix: &[u8; 16], len: u8) {
         return;
     }
     let within = |dst: &[u8; 16]| crate::ipv6::route::match_prefix(dst, prefix, len);
+    let mut table = PMTU.lock();
+    table.retain(|(ns, dst), _| *ns != net_ns_id || !within(dst));
+}
+
+/// [`path_mtus_forget`] for the routes to `nets`.
+pub(crate) fn path_mtus_forget_within(net_ns_id: u64, nets: &crate::prefix_trie::Prefixes) {
+    if crate::ip_pmtu::generation() == 0 {
+        return;
+    }
+    let within = |dst: &[u8; 16]| nets.cover(u128::from_be_bytes(*dst));
     let mut table = PMTU.lock();
     table.retain(|(ns, dst), _| *ns != net_ns_id || !within(dst));
 }

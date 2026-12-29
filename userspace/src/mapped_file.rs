@@ -1468,6 +1468,7 @@ fn publish_mapping_owner(
         vm_flags.io = true;
         vm_flags.pfn_map = true;
     }
+    vm_flags.own_address = ops.chooses_mmap_address();
     // Enrolled before the VMA is published: a truncate of this file that
     // runs from here on finds this address space and waits for the
     // publication instead of missing the mapping. Dropped again if the
@@ -2051,6 +2052,29 @@ struct SharedFilePage {
     /// Unmapped, known clean, kept for reuse: listed in
     /// [`SharedFilePages::idle_clean`].
     idle_clean: bool,
+    /// As what the page is in the counters of its node ([`Self::count`]).
+    counted: narf_memory::vmstat::FilePageUse,
+}
+
+impl SharedFilePage {
+    /// Bring the counters of the page's node (`nr_mapped`, `nr_dirty`, `nr_writeback`) up
+    /// to what the page is now. Call it after each change of that. A page that a batch
+    /// holds and that is not dirty any more is being written.
+    fn count(&mut self) {
+        let dirty = self.dirty || (self.idle_dirty && self.wb_pins == 0);
+        self.count_as(narf_memory::vmstat::FilePageUse {
+            mapped: self.mappings != 0,
+            dirty,
+            writeback: self.wb_pins != 0 && !dirty,
+        });
+    }
+
+    fn count_as(&mut self, now: narf_memory::vmstat::FilePageUse) {
+        if now != self.counted {
+            narf_memory::vmstat::count_file_page_use(self.phys, self.counted, now);
+            self.counted = now;
+        }
+    }
 }
 
 // Pointer anchors and generation counters are only unique within a mounted
@@ -2176,7 +2200,8 @@ impl SharedFilePages {
     /// caller owns the frame — but see [`Self::retire_phys`], which is what
     /// every path that goes on to free it must use.
     fn remove_phys(&mut self, phys: u64) -> Option<SharedFilePage> {
-        let page = self.by_phys.remove(&phys)?;
+        let mut page = self.by_phys.remove(&phys)?;
+        page.count_as(Default::default());
         let key = Self::key_from_ptr(page.identity, page.offset);
         assert_eq!(
             self.by_file.remove(&key),
@@ -2245,6 +2270,7 @@ impl SharedFilePages {
     fn unpin(&mut self, phys: u64) -> (bool, Option<PhysAddr>) {
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.wb_pins = page.wb_pins.saturating_sub(1);
+            page.count();
             return (true, None);
         }
         match self.doomed.get_mut(&phys) {
@@ -2281,6 +2307,7 @@ impl SharedFilePages {
         let identity = page.identity;
         let key = Self::key_from_ptr(identity, page.offset);
         let was_dirty = core::mem::take(&mut page.idle_dirty);
+        page.count();
         let was_listed_clean = core::mem::take(&mut page.idle_clean);
         let recorded = page.ops.clone();
         if was_listed_clean {
@@ -2332,6 +2359,7 @@ impl SharedFilePages {
                 if let Some(page) = self.by_phys.get_mut(&phys) {
                     page.idle_dirty = true;
                     page.write_due = None;
+                    page.count();
                 }
                 self.idle_dirty.insert(key);
                 writeback::IDLE_DIRTY_PAGES.fetch_add(1, Ordering::Relaxed);
@@ -2373,6 +2401,7 @@ impl SharedFilePages {
             return;
         };
         page.dirty = true;
+        page.count();
         if page.idle_dirty || page.mappings != 0 || page.pending != 0 {
             return;
         }
@@ -2434,6 +2463,7 @@ impl SharedFilePages {
         if !core::mem::take(&mut page.idle_dirty) {
             return;
         }
+        page.count();
         let key = Self::key_from_ptr(page.identity, page.offset);
         let identity = page.identity;
         self.idle_dirty.remove(&key);
@@ -4206,6 +4236,7 @@ pub(crate) fn publish_shared_file_pages_checked(
                                 past_eof_passes: 0,
                                 dirty: false,
                                 idle_clean: false,
+                                counted: Default::default(),
                             },
                         )
                         .is_none(),
@@ -4375,6 +4406,7 @@ fn retain_page(phys: u64, writable: bool) -> bool {
         .mappings
         .checked_add(1)
         .expect("shared-file mapping hold overflow");
+    page.count();
     // Dirtiness is recorded by the write-notify fault, not by who maps it.
     let _ = writable;
     true
@@ -4456,6 +4488,7 @@ pub(crate) fn shared_page_write_fault(phys: u64) -> bool {
         return false;
     };
     page.dirty = true;
+    page.count();
     if page.wb_pins != 0 {
         page.redirtied = true;
     }
@@ -4503,6 +4536,7 @@ fn ghost_write_fault(pages: &mut SharedFilePages, phys: u64) -> bool {
     page.dirty = true;
     page.idle_dirty = false;
     page.idle_clean = false;
+    page.count();
     let identity = page.identity;
     let key = SharedFilePages::key(identity, page.offset);
     let owner = page.ops.clone();
@@ -4528,6 +4562,7 @@ pub(crate) fn release_shared_file_page(phys: u64) -> bool {
         };
         assert!(page.mappings != 0, "shared-file mapping hold underflow");
         page.mappings -= 1;
+        page.count();
         if page.mappings != 0 || page.pending != 0 {
             return true;
         }
@@ -5208,7 +5243,7 @@ pub(crate) fn unsplittable_cuts(
 /// `mbind`, `mseal`), and every `no_split` row is published or moved under
 /// one too. `mprotect` cannot: the address space takes that transaction
 /// itself, after the check. So `mprotect` holds this lock from its check to
-/// its last change, and `mmap` of a mapping that refuses splits and an
+/// its last change, and `mmap` of a mapping that refuses splits, `mseal` and an
 /// `mremap` that may move one take it around their VMA transaction.
 ///
 /// Order: a SysV mapping transaction, then this lock, then the VMA
@@ -5580,6 +5615,7 @@ pub(crate) fn note_file_written(
                     } else {
                         page.redirtied = true;
                         page.dirty = true;
+                        page.count();
                         now_idle_dirty = page.mappings == 0 && page.pending == 0;
                     }
                 }
@@ -5615,7 +5651,8 @@ pub(crate) fn cached_page_state_for_test(
 /// Used by the x86_64 `sys_mmap` tests only.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn reclaim_mapped_for_test(target: usize) -> usize {
-    writeback::reclaim_mapped(u64::MAX, target)
+    let pass = narf_memory::reclaim::ReclaimCtx::for_node(0, target);
+    writeback::reclaim_mapped(u64::MAX, &pass)
 }
 pub(crate) use writeback::shrink_all_for_test;
 /// Read by the x86_64 `sys_mmap` writeback tests only.
@@ -7047,6 +7084,80 @@ mod tests {
         "userspace/perf",
         smoke_shared_file_cache_survives_publisher_close
     );
+
+    /// A page of a file that only mappings brought in counts as mapped, as dirty and as
+    /// being written on its node (`nr_mapped`, `nr_dirty`, `nr_writeback`), like one of a
+    /// filesystem's own cache.
+    fn smoke_shared_file_pages_count_on_their_node() -> TestResult {
+        use narf_memory::vmstat::{node_pages, NodeItem};
+
+        const OFFSET: u64 = 0x7ffa_0000;
+        static ANCHOR: AtomicU64 = AtomicU64::new(0);
+        let candidate = match narf_memory::alloc_frame() {
+            Ok(frame) => frame.start_address(),
+            Err(_) => return TestResult::Skip("frame allocator drained"),
+        };
+        let node = narf_memory::frame::node_for_phys(candidate.raw());
+        let counts = || {
+            [
+                NodeItem::FileMapped,
+                NodeItem::FileDirty,
+                NodeItem::FileWriteback,
+            ]
+            .map(|item| node_pages(Some(node), item))
+        };
+        let file: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
+            device: 0,
+            identity: &ANCHOR as *const AtomicU64 as usize,
+            generation: Arc::new(AtomicU64::new(7)),
+        });
+        let before = counts();
+        let (_, publication) =
+            publish_shared_file_pages(&file, OFFSET, alloc::vec![candidate], Some(7));
+        let retained = retain_shared_file_page(candidate.raw());
+        publication.commit();
+        let mapped = counts();
+        let released = release_shared_file_page(candidate.raw());
+        let mut seen = [[0u64; 3]; 2];
+        // The flusher finds nothing to do for the page while the cache is locked.
+        let retired = {
+            let mut pages = SHARED_FILE_PAGES.lock();
+            if let Some(page) = pages.by_phys.get_mut(&candidate.raw()) {
+                page.dirty = true;
+                page.count();
+                seen[0] = counts();
+                page.dirty = false;
+                page.wb_pins = 1;
+                page.count();
+                seen[1] = counts();
+                page.wb_pins = 0;
+            }
+            pages.remove_phys(candidate.raw())
+        };
+        let gone = retired.is_some();
+        if gone {
+            narf_memory::free_frame(narf_memory::PhysFrame::new(candidate));
+        }
+        if !retained || !released || !gone {
+            return TestResult::Fail("the page of the test did not get into the cache");
+        }
+        let [at_first, dirty_at_first, written_at_first] = before;
+        if mapped != [at_first + 1, dirty_at_first, written_at_first] {
+            return TestResult::Fail("a mapped page of a file is not in nr_mapped");
+        }
+        if seen[0] != [at_first, dirty_at_first + 1, written_at_first] {
+            return TestResult::Fail("a dirty page of a file is not in nr_dirty");
+        }
+        if seen[1] != [at_first, dirty_at_first, written_at_first + 1] {
+            return TestResult::Fail("a page that is being written is not in nr_writeback");
+        }
+        if counts() != before {
+            return TestResult::Fail("a page that is gone is still counted");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!("userspace", smoke_shared_file_pages_count_on_their_node);
 
     /// Build the minimal ISO 9660 image the driver crate's own
     /// tests use (PVD at sector 16, terminator at 17, root

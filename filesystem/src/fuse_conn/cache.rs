@@ -156,6 +156,19 @@ impl FuseHandle {
             .ok_or(FsError::Interrupted)?
     }
 
+    /// `fuse_write_begin`, for a write to a part of the page `page`: the server is asked for
+    /// it if it is not here.
+    pub(super) async fn page_to_write(
+        self: &TcbArc<Self>,
+        page: u64,
+    ) -> Result<FileFolio, FsError> {
+        let pages = self.inode.mapping();
+        let folio = pages.get_or_fill_to_write(page, |folio| self.read_folio(page, folio));
+        crate::killable::killable(folio)
+            .await
+            .ok_or(FsError::Interrupted)?
+    }
+
     /// `fuse_do_readfolio`.
     async fn read_folio(&self, page: u64, mut folio: CacheFolio) -> Result<CacheFolio, FsError> {
         let inode = &self.inode;

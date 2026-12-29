@@ -53,9 +53,7 @@ impl VmaAdvice {
                 perms.contains(RegionPerms::SHARED) || perms.contains(RegionPerms::FILE_DEMAND)
             }
             Self::DoDump => {
-                perms.contains(RegionPerms::LOCK_EXEMPT)
-                    && !perms.contains(RegionPerms::SYSV_SHM)
-                    && !perms.contains(RegionPerms::STACK_GUARD)
+                perms.contains(RegionPerms::LOCK_EXEMPT) && !perms.contains(RegionPerms::SYSV_SHM)
             }
             _ => false,
         }

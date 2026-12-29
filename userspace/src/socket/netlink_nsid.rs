@@ -13,7 +13,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use narf_filesystem::uevent::UeventEar;
-use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_route::nsid::{peernet2id, peers_of, NOT_ASSIGNED};
 
 const CAP_NET_BROADCAST: u32 = 11;
@@ -193,6 +192,34 @@ mod tests {
             _ => None,
         }
     }
+
+    /// `nlmsg_notify` with NLM_F_ECHO: a sender that is told of its change by an answer
+    /// does not hear of it as a listener too.
+    fn smoke_netlink_echo_is_heard_once() -> TestResult {
+        let open = || {
+            let socket = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+            let group = 1u32.to_ne_bytes();
+            let joined = socket.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group);
+            matches!(joined, SocketOpResult::Ok(0)).then_some(socket)
+        };
+        let (Some(sender), Some(other)) = (open(), open()) else {
+            return TestResult::Fail("no group");
+        };
+        let port = sender.ensure_netlink_portid();
+        if port == other.ensure_netlink_portid() {
+            return TestResult::Fail("two sockets have one port");
+        }
+        SocketFile::broadcast_netlink_route_except(0, LINK, b"echo", port);
+        if received(&sender).is_some() || received(&other) != Some((4, None)) {
+            return TestResult::Fail("a sender heard its own change twice");
+        }
+        SocketFile::broadcast_netlink_route_except(0, LINK, b"all", 0);
+        if received(&sender) != Some((3, None)) || received(&other) != Some((3, None)) {
+            return TestResult::Fail("a listener did not hear of a change");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/socket", smoke_netlink_echo_is_heard_once);
 
     /// `do_one_broadcast`: a multicast reaches the sockets of its namespace, and
     /// one that listens to all if its namespace has an id for that one.

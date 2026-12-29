@@ -102,8 +102,7 @@ fn mm_stat(device: &ZramDevice) -> String {
         device.limit_pages() * 4096,
         s.max_used_pages * 4096,
         s.same_pages,
-        // Pages freed by compaction: the pool has nothing to compact.
-        0,
+        s.pages_compacted,
         s.huge_pages,
         s.huge_pages_since,
     )
@@ -143,7 +142,11 @@ pub(super) fn add_disk_attrs(kobj: &Kobject, device: &TcbArc<ZramDevice>) {
         }
         device.reset()
     });
-    store(kobj, device, "compact", |device, _| initialized(device));
+    store(kobj, device, "compact", |device, _| {
+        initialized(device)?;
+        device.compact();
+        Ok(())
+    });
     store(kobj, device, "mem_limit", |device, buf| {
         let (limit, found) = size(buf);
         if !found {

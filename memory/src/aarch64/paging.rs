@@ -555,6 +555,9 @@ pub enum MapError {
     AlreadyMapped,
     EncounteredBlock,
     NoFrame,
+    /// The memory cgroup of the task has no room for a page table: its `memory.max`. Only
+    /// [`map_4kb_demand`] says so. The ticket is that of the reclaim to wait for.
+    TableRefused(crate::reclaim::ReclaimTicket),
     /// No valid leaf covers the target virtual address. Raised by
     /// [`protect_4kb`], which rewrites an existing leaf rather than
     /// installing one.
@@ -584,6 +587,8 @@ pub unsafe fn new_user_ttbr0() -> Result<PhysAddr, PageTableAllocError> {
             core::mem::size_of::<PageTable>(),
         );
     }
+    // Never refused, and the caller makes up for it.
+    let _ = crate::kmem::charge_table(phys, false);
     Ok(phys)
 }
 
@@ -788,8 +793,26 @@ fn is_canonical(v: VirtAddr) -> bool {
 
 /// Install a next-level table descriptor at `entry`, allocating a
 /// fresh frame if the entry is currently empty. Returns the phys
-/// address of the next-level table.
-unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapError> {
+/// address of the next-level table. The memory cgroup of the current task is
+/// charged for one that maps `virt` for a program.
+unsafe fn ensure_next_table(
+    entry: &mut PageTableEntry,
+    virt: VirtAddr,
+) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe { next_table(entry, virt, false) }
+}
+
+/// [`ensure_next_table`]. With `refusable` a new table of a program that takes a memory
+/// cgroup past its `memory.max` is [`MapError::TableRefused`].
+///
+/// # Safety
+/// As [`ensure_next_table`].
+unsafe fn next_table(
+    entry: &mut PageTableEntry,
+    virt: VirtAddr,
+    refusable: bool,
+) -> Result<PhysAddr, MapError> {
     if entry.is_valid() {
         // Must be a TABLE (bit 1 = 1) — BLOCK entries stop the walk.
         if (entry.0 & 0b11) != 0b11 {
@@ -799,6 +822,12 @@ unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapE
     }
     let frame = crate::frame::alloc_frame().map_err(|_| MapError::NoFrame)?;
     let next = frame.start_address();
+    if virt.as_u64() >> 48 == 0 {
+        if let Err(ticket) = crate::kmem::charge_table(next, refusable) {
+            crate::frame::free_frame(frame);
+            return Err(MapError::TableRefused(ticket));
+        }
+    }
     // Zero the new table.
     // SAFETY: identity-mapped frame.
     unsafe {
@@ -851,9 +880,9 @@ pub(crate) unsafe fn map_2mb_locked(
     }
     let idx = WalkIndices::from_virt(virt);
     let l0 = unsafe { &mut *root.kernel_mut_ptr::<PageTable>() };
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt)? };
     let l1 = unsafe { &mut *l1_phys.kernel_mut_ptr::<PageTable>() };
-    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1])? };
+    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1], virt)? };
     let l2 = unsafe { &mut *l2_phys.kernel_mut_ptr::<PageTable>() };
     if l2.entries[idx.l2].is_valid() {
         return Err(MapError::AlreadyMapped);
@@ -904,7 +933,7 @@ pub(crate) unsafe fn map_1gb_locked(
     }
     let idx = WalkIndices::from_virt(virt);
     let l0 = unsafe { &mut *root.kernel_mut_ptr::<PageTable>() };
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt)? };
     let l1 = unsafe { &mut *l1_phys.kernel_mut_ptr::<PageTable>() };
     if l1.entries[idx.l1].is_valid() {
         return Err(MapError::AlreadyMapped);
@@ -1022,7 +1051,23 @@ pub unsafe fn map_4kb(
 ) -> Result<(), MapError> {
     let _guard = pt_lock_for(root).lock();
     // SAFETY: the public contract is forwarded while the root lock is held.
-    unsafe { map_4kb_locked(root, virt, phys, flags, true) }
+    unsafe { map_4kb_locked(root, virt, phys, flags, true, false) }
+}
+
+/// [`map_4kb`] for a page fault, which is tried again: if a page table that it needs takes
+/// a memory cgroup past its `memory.max`, it is [`MapError::TableRefused`].
+///
+/// # Safety
+/// As [`map_4kb`].
+pub(crate) unsafe fn map_4kb_demand(
+    root: PhysAddr,
+    virt: VirtAddr,
+    phys: PhysAddr,
+    flags: PtFlags,
+) -> Result<(), MapError> {
+    let _guard = pt_lock_for(root).lock();
+    // SAFETY: the public contract is forwarded while the root lock is held.
+    unsafe { map_4kb_locked(root, virt, phys, flags, true, true) }
 }
 
 /// Install one leaf with this root's mutation lock already held.
@@ -1035,6 +1080,7 @@ unsafe fn map_4kb_locked(
     phys: PhysAddr,
     flags: PtFlags,
     publish: bool,
+    refusable: bool,
 ) -> Result<(), MapError> {
     if !is_canonical(virt) {
         return Err(MapError::NonCanonical);
@@ -1054,21 +1100,21 @@ unsafe fn map_4kb_locked(
     // table just dereferenced; `ensure_next_table` only allocates an
     // identity-mapped frame and writes a table descriptor through it.
     // SAFETY: Valid memory or trusted environment
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { next_table(&mut l0.entries[idx.l0], virt, refusable)? };
 
     // SAFETY: `l1_phys` is the L1 table phys addr `ensure_next_table`
     // just returned — an identity-mapped, page-aligned `PageTable`.
     // SAFETY: Valid memory or trusted environment
     let l1 = unsafe { &mut *(l1_phys.kernel_mut_ptr::<PageTable>()) };
     // SAFETY: as above; borrows a live entry of the L1 table.
-    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1])? };
+    let l2_phys = unsafe { next_table(&mut l1.entries[idx.l1], virt, refusable)? };
 
     // SAFETY: `l2_phys` is the identity-mapped L2 table phys addr
     // returned by `ensure_next_table`.
     // SAFETY: Valid memory or trusted environment
     let l2 = unsafe { &mut *(l2_phys.kernel_mut_ptr::<PageTable>()) };
     // SAFETY: as above; borrows a live entry of the L2 table.
-    let l3_phys = unsafe { ensure_next_table(&mut l2.entries[idx.l2])? };
+    let l3_phys = unsafe { next_table(&mut l2.entries[idx.l2], virt, refusable)? };
 
     // SAFETY: `l3_phys` is the identity-mapped L3 table phys addr
     // returned by `ensure_next_table`.
@@ -1128,21 +1174,21 @@ unsafe fn map_4kb_scatter_range_locked(
 
             // SAFETY: each live table is identity-reachable and every missing
             // level is allocated while the root mutation lock remains held.
-            let l1_phys = match unsafe { ensure_next_table(&mut l0.entries[idx.l0]) } {
+            let l1_phys = match unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };
             // SAFETY: ensure_next_table returned a verified table descriptor.
             let l1 = unsafe { &mut *(l1_phys.kernel_mut_ptr::<PageTable>()) };
             // SAFETY: as above — `l1` is root-locked and identity-reachable.
-            let l2_phys = match unsafe { ensure_next_table(&mut l1.entries[idx.l1]) } {
+            let l2_phys = match unsafe { ensure_next_table(&mut l1.entries[idx.l1], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };
             // SAFETY: ensure_next_table returned a verified table descriptor.
             let l2 = unsafe { &mut *(l2_phys.kernel_mut_ptr::<PageTable>()) };
             // SAFETY: as above — `l2` is root-locked and identity-reachable.
-            let l3_phys = match unsafe { ensure_next_table(&mut l2.entries[idx.l2]) } {
+            let l3_phys = match unsafe { ensure_next_table(&mut l2.entries[idx.l2], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };
@@ -2020,6 +2066,42 @@ pub unsafe fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
         return None;
     }
     Some(e.addr())
+}
+
+/// Whether no page of `[lo, hi)`, both page aligned, is mapped. An entry without a
+/// table is passed over as a whole, so a large empty range is cheap.
+///
+/// # Safety
+/// As [`translate`].
+pub unsafe fn range_is_unmapped(root: PhysAddr, lo: u64, hi: u64) -> bool {
+    let mut at = lo;
+    while at < hi {
+        let idx = WalkIndices::from_virt(VirtAddr::new(at));
+        let mut table = root;
+        let absent = 'walk: {
+            for (index, bytes) in [
+                (idx.l0, 1u64 << 39),
+                (idx.l1, 1 << 30),
+                (idx.l2, 1 << 21),
+                (idx.l3, 1 << 12),
+            ] {
+                // SAFETY: the root by the caller's contract, and below it a table that
+                // a valid entry of the one above names.
+                let entry = unsafe { &*table.kernel_ptr::<PageTable>() }.entries[index];
+                if !entry.is_valid() {
+                    break 'walk bytes;
+                }
+                if (entry.0 & 0b11) != 0b11 {
+                    // A block.
+                    return false;
+                }
+                table = entry.addr();
+            }
+            return false;
+        };
+        at = (at & !(absent - 1)).saturating_add(absent);
+    }
+    true
 }
 
 /// Flags of whichever descriptor actually maps `virt` — 1 GiB or 2 MiB block,

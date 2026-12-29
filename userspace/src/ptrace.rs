@@ -1207,7 +1207,12 @@ pub(crate) fn ptrace_stop(
             crate::handlers::record_group_stop(task);
         }
     }
-    if !crate::user_task::stop_sleep(ctx, jobctl::TRACED) {
+    // A traced thread counts as frozen for its cgroup while it is in the trap, and
+    // does not any more once its tracer lets it go (`ptrace_stop`).
+    jobctl::enter_frozen(task);
+    let slept = crate::user_task::stop_sleep(ctx, jobctl::TRACED);
+    jobctl::leave_frozen(task, true);
+    if !slept {
         #[cfg(feature = "kernel-test")]
         if let Some(signum) = __test_next_answer() {
             jobctl::resume(task, signum);

@@ -502,13 +502,14 @@ kernel_test_in!(
 /// the socket was in, for an accepted one that of its listener, and a filter may ask for it.
 #[cfg(feature = "cgroup")]
 fn smoke_abi_sock_diag_tells_the_cgroup() -> TestResult {
-    use narf_filesystem::cgroupfs::{attach_by_path, cgroup_by_path, task_exited};
+    use narf_filesystem::cgroupfs::{attach_by_path, cgroup_by_path, task_exited, task_released};
     const PORT: u16 = 46_276;
     const DIR: &[u8] = b"/sys/fs/cgroup/t_sockcg\0";
     const INET_DIAG_CGROUP_ID: u16 = 21;
     const INET_DIAG_BC_CGROUP_COND: u8 = 13;
     with_setup(|| {
         task_exited(FAKE_TASK);
+        task_released(FAKE_TASK);
         let _ = call_rmdir(DIR.as_ptr() as u64);
         if call_mkdir(DIR.as_ptr() as u64, 0o755) != Some(0) {
             return Err("mkdir of the test cgroup failed");
@@ -564,6 +565,7 @@ fn smoke_abi_sock_diag_tells_the_cgroup() -> TestResult {
             Ok(())
         })();
         task_exited(FAKE_TASK);
+        task_released(FAKE_TASK);
         let _ = call_rmdir(DIR.as_ptr() as u64);
         outcome
     })

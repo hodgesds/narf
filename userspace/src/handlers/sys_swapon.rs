@@ -257,7 +257,10 @@ fn swapoff(name: u64) -> Result<(), i64> {
     // `security_vm_enough_memory_mm(current->mm, p->pages)`, given back at once: the
     // area does not count any more.
     let total_vm = crate::active_user_as().map(|aspace| aspace.total_vm());
-    if !narf_memory::commit::still_enough(total_vm) {
+    let area = (narf_memory::swap_area_descs().iter())
+        .find(|area| area.swap_type == swap_type)
+        .and_then(|area| area.capacity_pages);
+    if !narf_memory::commit::still_enough(area.unwrap_or(0), total_vm) {
         narf_memory::set_swap_area_writable(swap_type, true);
         return Err(ENOMEM);
     }

@@ -133,6 +133,7 @@ pub mod ioctl_domain;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
+mod node_stat;
 pub mod ntty;
 pub mod overlay_access;
 pub mod overlay_redirect;
@@ -144,6 +145,7 @@ pub mod pipe_buffer;
 /// Sleepable pipe ownership and lockless readiness snapshots.
 pub mod pipe_queue;
 pub mod posix_acl;
+mod proactive_reclaim;
 pub mod procfs;
 pub mod propagation;
 mod pstore;
@@ -156,6 +158,7 @@ pub mod rw_refusal;
 pub mod scsi_generic;
 pub mod scsi_ioctl;
 pub mod securityfs;
+pub mod show_mem;
 pub mod simple_xattr;
 pub mod super_active;
 pub mod super_magic;
@@ -1407,6 +1410,10 @@ pub struct MmapVmFlags {
     /// `can_madv_lru_vma`, `EINVAL`), and no growth by `mremap`
     /// (`mm/mremap.c::check_prep_vma`, as [`Self::dont_expand`]).
     pub pfn_map: bool,
+    /// Not a flag of `vm_flags`: [`FileOps::chooses_mmap_address`] of the file, for any
+    /// kind of mapping. `mremap` does not move it together with others (`EFAULT`,
+    /// `mm/mremap.c::vma_multi_allowed`).
+    pub own_address: bool,
 }
 
 impl MmapVmFlags {
@@ -2270,6 +2277,12 @@ pub struct WriteOptions {
 pub const SYNC_IO_MAX: usize = 64;
 
 pub trait FileOps: Send + Sync {
+    /// Whether the filesystem has charged a memory cgroup for the inode by itself. If not,
+    /// who looks the file up pays for this object while a name of it is cached.
+    fn inode_is_charged(&self) -> bool {
+        false
+    }
+
     /// This file without the ID mapping of the mount it was reached through
     /// ([`idmap`]); `None` where there is none.
     fn unmapped(&self) -> Option<TcbArc<dyn FileOps>> {
@@ -3332,6 +3345,13 @@ pub trait FileOps: Send + Sync {
         MmapVmFlags::default()
     }
 
+    /// Whether Linux's `f_op->get_unmapped_area` for the file is one of its own: not that
+    /// of tmpfs or hugetlbfs, and not `thp_get_unmapped_area`. BPF maps, ramfs and the DRM
+    /// devices with `DRM_GEM_FOPS` have one.
+    fn chooses_mmap_address(&self) -> bool {
+        false
+    }
+
     /// Called after shared device PTEs and their lifetime owner are published,
     /// while the address-space shared-mapping transaction remains held.
     fn mmap_published(&self, _lifetime: Option<&Arc<dyn MmapLifetime>>) {}
@@ -4164,6 +4184,11 @@ pub enum ModeCheck {
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// [`FileOps::inode_is_charged`] for a directory.
+    fn inode_is_charged(&self) -> bool {
+        false
+    }
+
     /// Whether the filesystem lets the calling task use it at all, whatever
     /// the mode and the capabilities say (`fuse_allow_current_process`; only
     /// FUSE has such a rule). The VFS asks ahead of every other permission
@@ -8678,6 +8703,8 @@ pub struct Mount {
     /// This mount's active reference on its superblock (`s_active`): the
     /// last one to go syncs the filesystem (see [`super_active`]).
     active: TcbArc<super_active::SuperActive>,
+    /// `mnt_cache` is SLAB_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// Every `MNT_*` bit that has ever been set on any mount, OR-ed together.
@@ -9007,6 +9034,14 @@ fn flags_with_superblock(flags: u64, fs: &TcbArc<dyn FsInstance>) -> u64 {
 }
 
 impl Mount {
+    const BYTES: u64 = core::mem::size_of::<Self>() as u64;
+
+    /// The charge of a new one. Mounts are copied with the table locked, so whoever has them
+    /// made has room for them made before ([`narf_memory::kmem::charge_first`]).
+    fn charge() -> narf_memory::KernelCharge {
+        narf_memory::KernelCharge::current_anyway(Self::BYTES)
+    }
+
     /// This mount attached again at `path`, as `pivot_root` reattaches the
     /// old root's tree: same filesystem, root dentry, `MNT_*` flags, peer
     /// group and source, under a new mount id. It is on what is at `path`, so
@@ -9036,6 +9071,7 @@ impl Mount {
             // is a new attachment over the same filesystem.
             module_pins: self.module_pins.clone(),
             active: TcbArc::clone(&self.active),
+            _memory: Self::charge(),
         }
     }
 
@@ -10197,6 +10233,8 @@ pub struct MountNamespace {
     /// The mounts copied from another namespace: theirs, and the copy's id.
     copied: TcbMap<u64, u64>,
     store: MountStore,
+    /// `alloc_mnt_ns` allocates with GFP_KERNEL_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// Every private mount namespace still alive, weakly. `sync(2)` and the
@@ -10360,6 +10398,7 @@ pub fn initial_mount_ns() -> Arc<MountNamespace> {
         owner: None,
         copied: TcbMap::new(),
         store: MountStore::Registry,
+        _memory: narf_memory::KernelCharge::NONE,
     });
     ns_tree_add(
         NS_INIT_ID_MNT,
@@ -10382,6 +10421,11 @@ impl MountNamespace {
             MountStore::Owned(v) => v,
             MountStore::Registry => &REGISTRY,
         }
+    }
+
+    /// What a copy of the table takes: whoever has one made has room for it made before.
+    pub fn copy_bytes(&self) -> u64 {
+        self.store().table().len() as u64 * Mount::BYTES
     }
 
     /// `copy_mnt_ns`: a namespace owned by `owner` holding a copy of each of
@@ -10447,6 +10491,7 @@ impl MountNamespace {
                 module_pins: m.module_pins.clone(),
                 // `clone_mnt` takes an `s_active` reference of its own.
                 active: TcbArc::clone(&m.active),
+                _memory: Mount::charge(),
             })
             .collect();
         let id = alloc_mount_ns_id();
@@ -10469,6 +10514,9 @@ impl MountNamespace {
                 user_ns: owner_id,
                 ns: id,
             })),
+            _memory: narf_memory::KernelCharge::current_anyway(
+                (core::mem::size_of::<Self>() + core::mem::size_of::<VfsRegistry>()) as u64,
+            ),
         });
         ns_tree_add(
             id,
@@ -12404,6 +12452,7 @@ impl VfsRegistry {
                 // hold on its owning module(s).
                 module_pins: covering_mount(&q[..], old_root).and_then(|m| m.module_pins.clone()),
                 active,
+                _memory: Mount::charge(),
             },
             None => {
                 let top = q

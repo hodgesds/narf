@@ -229,6 +229,9 @@ pub struct Task {
     /// in-flight wait by mutating those user buffers while this task sleeps.
     pub(crate) select_park:
         narf_lib::sync::IrqSafeSpinLock<Option<crate::select::SelectParkSnapshot>>,
+    /// `task_struct` and `signal_struct`: the memory cgroup of the task that made it. The
+    /// call that did had room made ([`narf_scheduler::stackful::UserStack::new`]).
+    _memory: narf_memory::KernelCharge,
 }
 
 #[cfg(feature = "native-ring")]
@@ -350,6 +353,7 @@ impl Task {
             uctx: UserTaskCtx::new(),
             poll_files: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             select_park: narf_lib::sync::IrqSafeSpinLock::new(None),
+            _memory: narf_memory::KernelCharge::current_anyway(size_of::<Task>() as u64),
         });
         // The kernel is the creator of a helper, and not the task that caused it.
         let creator = Some(crate::handlers::current_task_id())
@@ -614,6 +618,7 @@ pub(crate) fn count_current_faults(major: bool, count: u64) {
     with_task_local(crate::handlers::current_task_id(), |task| {
         task.cputime.count_faults(major, count);
     });
+    narf_memory::memcg::count_faults(major, count);
 }
 
 /// Read the current stackful task's process-group cache without cloning its

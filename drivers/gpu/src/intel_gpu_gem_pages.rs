@@ -26,6 +26,7 @@ use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 use narf_lib::tcb_map::{lock_with_chunk, TcbChunks};
+use narf_memory::commit::Committed;
 use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 use narf_memory::pageattr::{PageAttrError, WcPages};
 
@@ -59,6 +60,8 @@ pub(crate) struct SystemPages {
     frames: TcbChunks<PhysFrame>,
     wc: TcbVec<WcPages>,
     kind: PageKind,
+    /// What those of a shmem file count in `vm_committed_as`, from the start.
+    commit: Committed,
     /// The pages still to come.
     missing: usize,
     size: u64,
@@ -114,10 +117,18 @@ impl SystemPages {
             .ok()
             .filter(|pages| *pages <= narf_memory::frame::stats().total)
             .ok_or(FsError::OutOfMemory)?;
+        let commit = match kind {
+            // shmem_sg_alloc_table answers ENOMEM for the ENOSPC of a shmem file.
+            PageKind::Charged => {
+                Committed::of_shared_pages(missing as u64).map_err(|_| FsError::OutOfMemory)?
+            }
+            PageKind::WriteBack | PageKind::WriteCombined => Committed::new(),
+        };
         Ok(Self {
             frames: TcbChunks::new(),
             wc: TcbVec::new(),
             kind,
+            commit,
             missing,
             size,
         })
@@ -175,11 +186,12 @@ impl SystemPages {
             .try_reserve(batch)
             .map_err(|()| FsError::OutOfMemory)?;
         for _ in 0..batch {
+            narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
             let frame = alloc_frame_above_min().map_err(|_| FsError::OutOfMemory)?;
             if self.kind == PageKind::Charged {
                 // What the cgroup's side allocates is not of the driver's domain.
                 let charged = narf_lib::sync::with_shared_alloc(|| {
-                    narf_memory::frame::charge_shmem_frame_to_current(frame, 0)
+                    narf_memory::frame::charge_graphics_frame_to_current(frame, 0)
                 });
                 if charged.is_err() {
                     free_frame(frame);
@@ -223,10 +235,11 @@ impl SystemPages {
         self.size
     }
 
-    pub(super) fn into_parts(mut self) -> (TcbChunks<PhysFrame>, TcbVec<WcPages>) {
+    pub(super) fn into_parts(mut self) -> (TcbChunks<PhysFrame>, TcbVec<WcPages>, Committed) {
         (
             core::mem::take(&mut self.frames),
             core::mem::take(&mut self.wc),
+            core::mem::take(&mut self.commit),
         )
     }
 }
@@ -265,6 +278,7 @@ pub(super) fn register(table: &TcbArc<HandleTable>) -> Result<(), FsError> {
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "intel-gem",
+            holds: narf_memory::reclaim::Holds::Other,
             count: |_| UNNEEDED.load(Ordering::Acquire),
             // A piece of write-combining pages goes whole.
             scan: |_, pages| shrink(pages).min(pages),

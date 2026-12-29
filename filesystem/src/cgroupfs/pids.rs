@@ -9,9 +9,10 @@
 //! is the number of processes in that cgroup's subtree, and `max`
 //! caps it. A fork is counted before the child is made (`pids_can_fork`), so
 //! forks at the same moment cannot take the count past the limit. Moving tasks
-//! in, or a lower limit, can.
+//! in, or a lower limit, can. A process that has exited is counted until it is reaped
+//! (`pids_release`), since it has its pid until then.
 //!
-//! Linux ref: `kernel/cgroup/pids.c`,
+//! Linux ref: `kernel/cgroup/pids.c` (v7.4),
 //! `Documentation/admin-guide/cgroup-v2.rst` §"PID".
 //!
 //! Interface files:
@@ -25,12 +26,14 @@
 use alloc::format;
 use alloc::string::String;
 use core::any::Any;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState, ForkCharge};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -40,6 +43,9 @@ const FILES: &[&str] = &[
     "pids.events",
     "pids.events.local",
 ];
+
+/// `PIDS_MAX`, `PID_MAX_LIMIT + 1`: no limit is as high.
+const PIDS_MAX: u64 = 4 * 1024 * 1024 + 1;
 
 #[derive(Debug)]
 pub struct PidsController;
@@ -54,18 +60,23 @@ impl Controller for PidsController {
         _parent: Option<TcbArc<dyn ControllerState>>,
     ) -> TcbArc<dyn ControllerState> {
         TcbArc::new(PidsState {
-            current: AtomicU64::new(0),
+            css: CssRef::new(),
+            current: AtomicI64::new(0),
             peak: AtomicU64::new(0),
             limit: IrqSafeSpinLock::new(None),
             events_max: AtomicU64::new(0),
             events_local_max: AtomicU64::new(0),
+            has_failed: AtomicBool::new(false),
         })
     }
 }
 
 #[derive(Debug)]
 pub struct PidsState {
-    current: AtomicU64,
+    css: CssRef,
+    /// Below zero for a moment when a move and an exit take the same task out, before
+    /// the move finds that out.
+    current: AtomicI64,
     peak: AtomicU64,
     /// `pids.max`; `None` = "max" (unlimited).
     limit: IrqSafeSpinLock<Option<u64>>,
@@ -73,25 +84,46 @@ pub struct PidsState {
     events_max: AtomicU64,
     /// `pids.events.local` `max` counter.
     events_local_max: AtomicU64,
+    /// A fork from here has failed (`PIDCG_FORKFAIL` is not 0).
+    has_failed: AtomicBool,
 }
 
 impl PidsState {
-    /// `pids_uncharge`. Saturating: never underflow if a detach races a fresh
-    /// state.
-    fn uncharge(&self) {
-        let mut cur = self.current.load(Ordering::Acquire);
-        while cur > 0 {
-            match self.current.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+    /// `pids_charge`. Returns the new count.
+    fn charge(&self) -> u64 {
+        let now = self.current.fetch_add(1, Ordering::AcqRel) + 1;
+        u64::try_from(now).unwrap_or(0)
     }
+
+    /// `pids_uncharge`.
+    fn uncharge(&self) {
+        self.current.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// `pids_max_write`: `max` or a number up to the most pids that there can be.
+fn parse_max(buf: &[u8]) -> Result<Option<u64>, FsError> {
+    let text = core::str::from_utf8(buf)
+        .map_err(|_| FsError::InvalidData)?
+        .trim();
+    if text == "max" {
+        return Ok(None);
+    }
+    // `kstrtoll(buf, 0, &limit)`.
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text),
+    };
+    let is_decimal = !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
+    let number = match crate::fsopts::kstrtou64(digits, 0) {
+        Some(number) if i64::try_from(number).is_ok() => number,
+        None if !is_decimal => return Err(FsError::InvalidData),
+        _ => return Err(FsError::OutOfRange),
+    };
+    if (negative && number != 0) || number >= PIDS_MAX {
+        return Err(FsError::InvalidData);
+    }
+    Ok(Some(number))
 }
 
 impl ControllerState for PidsState {
@@ -101,7 +133,7 @@ impl ControllerState for PidsState {
 
     fn read(&self, file: &str) -> String {
         match file {
-            "pids.current" => format!("{}\n", self.current.load(Ordering::Acquire)),
+            "pids.current" => format!("{}\n", self.current.load(Ordering::Acquire).max(0)),
             "pids.peak" => format!("{}\n", self.peak.load(Ordering::Acquire)),
             "pids.max" => {
                 let limit = *self.limit.lock();
@@ -121,15 +153,8 @@ impl ControllerState for PidsState {
     fn write(&self, file: &str, buf: &[u8]) -> Result<(), FsError> {
         match file {
             "pids.max" => {
-                let text = core::str::from_utf8(buf)
-                    .map_err(|_| FsError::InvalidData)?
-                    .trim();
-                let v = if text == "max" {
-                    None
-                } else {
-                    Some(text.parse::<u64>().map_err(|_| FsError::InvalidData)?)
-                };
-                *self.limit.lock() = v;
+                let limit = parse_max(buf)?;
+                *self.limit.lock() = limit;
                 Ok(())
             }
             _ => Err(FsError::ReadOnly),
@@ -143,7 +168,7 @@ impl ControllerState for PidsState {
     /// `pids_can_fork` → `pids_try_charge`: count the task, unless that takes
     /// this level past `pids.max`.
     fn can_fork(&self) -> ForkCharge {
-        let now = self.current.fetch_add(1, Ordering::AcqRel) + 1;
+        let now = self.charge();
         let limit = *self.limit.lock();
         if limit.is_some_and(|max| now > max) {
             self.uncharge();
@@ -161,20 +186,43 @@ impl ControllerState for PidsState {
     fn on_fork(&self, _pid: u64) {}
 
     /// `pids_event`.
-    fn fork_refused(&self, here: bool) {
-        self.events_max.fetch_add(1, Ordering::Relaxed);
+    fn fork_refused(&self, here: bool) -> &'static [&'static str] {
         if here {
             self.events_local_max.fetch_add(1, Ordering::Relaxed);
         }
+        self.events_max.fetch_add(1, Ordering::Relaxed);
+        if here {
+            &["pids.events.local", "pids.events"]
+        } else {
+            &["pids.events"]
+        }
+    }
+
+    /// "Only log the first time limit is hit."
+    fn fork_failed(&self) -> bool {
+        !self.has_failed.swap(true, Ordering::Relaxed)
     }
 
     fn on_attach(&self, _pid: u64) {
-        let now = self.current.fetch_add(1, Ordering::AcqRel) + 1;
+        let now = self.charge();
         self.peak.fetch_max(now, Ordering::AcqRel);
+    }
+
+    fn counts_zombies(&self) -> bool {
+        true
+    }
+
+    /// `pids_release`.
+    fn on_release(&self, _pid: u64) {
+        self.uncharge();
     }
 
     fn on_detach(&self, _pid: u64) {
         self.uncharge();
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

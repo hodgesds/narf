@@ -1329,7 +1329,7 @@ impl BpfMap {
         // Charged before the allocation commits, so a task cannot pin
         // unbounded kernel memory behind an fd it owns: refused when a level
         // is over `memory.max`, exactly as a user page is.
-        let charge = KernelCharge::current(footprint_bytes(attr)).ok_or(MapError::NoMemory)?;
+        let charge = charge_footprint(attr).ok_or(MapError::NoMemory)?;
         let built = match attr.kind {
             // A cpumap is dense-`u32`-keyed storage of a 4-byte field — the array
             // backend verbatim (single value per key).
@@ -1679,6 +1679,38 @@ impl KernelCharge {
     }
 }
 
+/// Charge the memory cgroup of the task for `bytes` of whole pages (`__vmalloc`).
+pub(crate) fn charge_pages(bytes: u64) -> Option<KernelCharge> {
+    #[cfg(feature = "cgroup")]
+    {
+        KernelCharge::of(narf_memory::kmem::KernelItem::Vmalloc, bytes)
+    }
+    #[cfg(not(feature = "cgroup"))]
+    KernelCharge::current(bytes)
+}
+
+/// Charge the memory cgroup of the task for a map: per-CPU memory, or as
+/// `bpf_map_area_alloc` has it, a block of the heap up to 32 KiB and pages of the vmalloc
+/// area above.
+fn charge_footprint(attr: MapAttr) -> Option<KernelCharge> {
+    let bytes = footprint_bytes(attr);
+    #[cfg(feature = "cgroup")]
+    {
+        use narf_memory::kmem::KernelItem;
+
+        let item = if matches!(attr.kind, MapKind::PerCpuArray | MapKind::PerCpuHash) {
+            KernelItem::Percpu
+        } else if bytes > narf_memory::frame::PAGE_SIZE << 3 {
+            KernelItem::Vmalloc
+        } else {
+            KernelItem::SlabUnreclaimable
+        };
+        KernelCharge::of(item, bytes)
+    }
+    #[cfg(not(feature = "cgroup"))]
+    KernelCharge::current(bytes)
+}
+
 /// What a map of this shape allocates, for accounting.
 ///
 /// Computed from the shape rather than measured after the fact, because the
@@ -1878,6 +1910,11 @@ impl narf_filesystem::FileOps for MapFile {
         const PROT_READ: u32 = 0x1;
         const PROT_WRITE: u32 = 0x2;
         PROT_READ | (prot & PROT_WRITE)
+    }
+
+    /// `bpf_get_unmapped_area`.
+    fn chooses_mmap_address(&self) -> bool {
+        true
     }
 
     /// `mmap(2)` a ring buffer's shared pages — the zero-copy consumer surface.

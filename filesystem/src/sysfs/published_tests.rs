@@ -515,6 +515,67 @@ kernel_test_in!(
     smoke_a_driver_lists_and_publishes_the_pci_bus
 );
 
+/// The domain that the cache of the next test was asked in.
+static RECLAIMED_IN: AtomicU8 = AtomicU8::new(NEVER);
+
+/// Memory that is plugged in is announced from the domain of the driver that brings it.
+/// The files of its node are the kernel's, so a write to `nodeN/reclaim` does not go
+/// through all caches with the driver's rights and in its memory.
+fn smoke_files_of_a_node_are_the_kernels() -> TestResult {
+    use narf_memory::reclaim::{self, Holds, ReclaimCtx, Shrinker};
+
+    const CACHE: &str = "published-node-smoke";
+    /// More than all other caches have.
+    fn count(_ctx: &ReclaimCtx) -> usize {
+        1 << 40
+    }
+    fn scan(_ctx: &ReclaimCtx, pages: usize) -> usize {
+        RECLAIMED_IN.store(here(), Ordering::Relaxed);
+        pages
+    }
+
+    let before = here();
+    let Some(block) = narf_memory::memory_blocks()
+        .into_iter()
+        .find(|block| block.online)
+    else {
+        return TestResult::Skip("there are no memory blocks");
+    };
+    {
+        let _driver = BuiltinDomainScope::enter(DomainId::MEMORY_MGR);
+        refresh_memory_blocks();
+        if here() != DomainId::MEMORY_MGR.raw() {
+            return TestResult::Fail("announcing memory left the driver's domain");
+        }
+    }
+    let name = alloc::format!("node{}", block.node);
+    let node = ["devices", "system", "node", name.as_str()]
+        .into_iter()
+        .fold(get_root(), |dir, name| get_or_create_child(&dir, name));
+    if !reclaim::__register_shrinker_first_for_test(Shrinker {
+        name: CACHE,
+        holds: Holds::Heap,
+        count,
+        scan,
+    }) {
+        return TestResult::Fail("test shrinker registry was full");
+    }
+    RECLAIMED_IN.store(NEVER, Ordering::Relaxed);
+    let written = node.attr_store("reclaim", b"8K swappiness=0\n");
+    reclaim::__unregister_shrinker_for_test(CACHE);
+    if written != Some(Ok(())) {
+        return TestResult::Fail("a write to nodeN/reclaim failed");
+    }
+    if RECLAIMED_IN.load(Ordering::Relaxed) != before {
+        return TestResult::Fail("nodeN/reclaim ran in the domain of a driver");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/sysfs/published",
+    smoke_files_of_a_node_are_the_kernels
+);
+
 /// Whoever still has a directory of a removed tree in hand finds its files
 /// closed, however far down it is.
 fn smoke_a_removed_tree_is_closed_down_to_its_leaves() -> TestResult {

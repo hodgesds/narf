@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::bitmap::Bitmap;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_memory::kmem::{KernelCharge, KernelItem};
 
 use crate::tcb_map::ArenaString;
 use narf_rcu::{Atomic as RcuAtomic, Owned as RcuOwned, ReadGuard};
@@ -90,6 +91,59 @@ pub struct Dentry {
     /// root -- is never unhashed, so `hashed == false` does not mean it
     /// was dropped: it stays live for as long as it is referenced.
     in_dcache: bool,
+    /// Who pays for this and for the inode object it names ([`charge_dentry`]).
+    memory: KernelCharge,
+}
+
+/// The memory cgroup of the task that looks a name up is charged for the dentry, and for
+/// what the filesystem made of its inode for it (`__d_alloc`, `iget_locked`; both caches are
+/// `SLAB_RECLAIM_ACCOUNT` and `SLAB_ACCOUNT`). That object goes with the last dentry or open
+/// file. A filesystem whose inodes are nowhere else charges for them where it makes them.
+fn charge_dentry(target: &DentryTarget) -> KernelCharge {
+    let inode = match target {
+        DentryTarget::Positive {
+            file, directory, ..
+        } => {
+            let file = (file.as_deref())
+                .filter(|file| !file.inode_is_charged())
+                .map_or(0, core::mem::size_of_val);
+            let directory = (directory.as_deref())
+                .filter(|directory| !directory.inode_is_charged())
+                .map_or(0, core::mem::size_of_val);
+            file + directory
+        }
+        DentryTarget::Negative => 0,
+    };
+    let bytes = core::mem::size_of::<Dentry>() + inode;
+    KernelCharge::anyway(KernelItem::SlabReclaimable, bytes as u64)
+}
+
+/// `super_cache_scan` for memory cgroup `id` and those below it: let go of dentries that are
+/// charged there and that nobody uses, until `pages` pages are free. Returns how many are.
+/// Their memory is back when no lookup can still see them. Call it with no spinlock held.
+fn reclaim_dentries(id: u32, pages: usize) -> usize {
+    /// Where the next call goes on.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let wanted = pages.saturating_mul(narf_memory::PAGE_SIZE as usize);
+    let mut freed = 0;
+    for _ in 0..DENTRY_BUCKET_COUNT {
+        if freed >= wanted {
+            break;
+        }
+        let bucket = NEXT.fetch_add(1, Ordering::Relaxed) % DENTRY_BUCKET_COUNT;
+        let gone = evict_from_bucket(bucket, true, |dentry| dentry.memory.is_charged_to(id));
+        // Without the inodes that go with them.
+        freed += gone * core::mem::size_of::<Dentry>();
+    }
+    freed.div_ceil(narf_memory::PAGE_SIZE as usize)
+}
+
+/// Have [`reclaim_dentries`] called for a memory cgroup that is short of memory.
+fn register_reclaimer() {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.load(Ordering::Relaxed) && !REGISTERED.swap(true, Ordering::AcqRel) {
+        narf_memory::memcg::register_slab_reclaimer(reclaim_dentries);
+    }
 }
 
 impl core::fmt::Debug for Dentry {
@@ -137,15 +191,17 @@ impl Dentry {
     }
 
     fn new_root(directory: TcbArc<dyn DirOps>, hashed: bool) -> TcbArc<Self> {
+        let target = DentryTarget::Positive {
+            file: None,
+            directory: Some(directory),
+            file_type: FileType::Dir,
+            mountpoint_placeholder: false,
+        };
         TcbArc::new(Self {
+            memory: charge_dentry(&target),
             name: RcuAtomic::new(ArenaString::copy_from_str("/")),
             parent: None,
-            target: DentryTarget::Positive {
-                file: None,
-                directory: Some(directory),
-                file_type: FileType::Dir,
-                mountpoint_placeholder: false,
-            },
+            target,
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(hashed),
             in_dcache: hashed,
@@ -1084,6 +1140,7 @@ fn cache_with_token(
     token: Option<LookupToken>,
     target: DentryTarget,
 ) -> Option<TcbArc<Dentry>> {
+    register_reclaimer();
     parent.read_sequence()?;
     let directory = parent.directory_ref()?;
     if !directory.rcu_walkable() || token.is_some_and(|token| !token_valid(parent, token)) {
@@ -1123,6 +1180,7 @@ fn cache_with_token(
             .map(|index| merged_target(&entries[index].target, target.clone()))
             .unwrap_or_else(|| target.clone());
         let dentry = TcbArc::new(Dentry {
+            memory: charge_dentry(&merged),
             name: RcuAtomic::new(ArenaString::copy_from_str(name)),
             parent: Some(parent.clone()),
             target: merged,
@@ -1351,15 +1409,17 @@ pub(crate) fn reference_directory(
     name: &str,
     directory: TcbArc<dyn DirOps>,
 ) -> TcbArc<Dentry> {
+    let target = DentryTarget::Positive {
+        file: None,
+        directory: Some(directory),
+        file_type: FileType::Dir,
+        mountpoint_placeholder: false,
+    };
     TcbArc::new(Dentry {
+        memory: charge_dentry(&target),
         name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
-        target: DentryTarget::Positive {
-            file: None,
-            directory: Some(directory),
-            file_type: FileType::Dir,
-            mountpoint_placeholder: false,
-        },
+        target,
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
@@ -1435,15 +1495,17 @@ pub(crate) fn reference_mountpoint_placeholder(
     name: &str,
     directory: TcbArc<dyn DirOps>,
 ) -> TcbArc<Dentry> {
+    let target = DentryTarget::Positive {
+        file: None,
+        directory: Some(directory),
+        file_type: FileType::Dir,
+        mountpoint_placeholder: true,
+    };
     TcbArc::new(Dentry {
+        memory: charge_dentry(&target),
         name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
-        target: DentryTarget::Positive {
-            file: None,
-            directory: Some(directory),
-            file_type: FileType::Dir,
-            mountpoint_placeholder: true,
-        },
+        target,
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
@@ -1458,15 +1520,17 @@ pub(crate) fn reference_file(
     file: TcbArc<dyn FileOps>,
     file_type: FileType,
 ) -> TcbArc<Dentry> {
+    let target = DentryTarget::Positive {
+        file: Some(file),
+        directory: None,
+        file_type,
+        mountpoint_placeholder: false,
+    };
     TcbArc::new(Dentry {
+        memory: charge_dentry(&target),
         name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
-        target: DentryTarget::Positive {
-            file: Some(file),
-            directory: None,
-            file_type,
-            mountpoint_placeholder: false,
-        },
+        target,
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
@@ -1483,15 +1547,17 @@ pub(crate) fn reference_mountpoint_file(
     file: TcbArc<dyn FileOps>,
     file_type: FileType,
 ) -> TcbArc<Dentry> {
+    let target = DentryTarget::Positive {
+        file: Some(file),
+        directory: None,
+        file_type,
+        mountpoint_placeholder: true,
+    };
     TcbArc::new(Dentry {
+        memory: charge_dentry(&target),
         name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
-        target: DentryTarget::Positive {
-            file: Some(file),
-            directory: None,
-            file_type,
-            mountpoint_placeholder: true,
-        },
+        target,
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,

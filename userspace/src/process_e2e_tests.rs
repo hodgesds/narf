@@ -333,7 +333,7 @@ kernel_test_in!("userspace/process", smoke_process_fork_basic_wait4_reap);
 // distinction is load-bearing. This needs a LIVE address space (the abi_mem
 // harness installs none, so it can only exercise the no-AS arm); here a fresh
 // `AddressSpace::new_for_user()` has nothing mapped at the target, so
-// `mprotect_range` returns `Unmapped`, which `mprotect_core` maps to ENOMEM.
+// `mprotect_range` returns `Unmapped`, which `mprotect_unsplit` maps to ENOMEM.
 #[cfg(target_arch = "x86_64")]
 fn smoke_process_mprotect_unmapped_enomem() -> TestResult {
     use narf_memory::AddressSpace;

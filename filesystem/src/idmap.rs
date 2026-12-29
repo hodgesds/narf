@@ -1366,6 +1366,10 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_vm_flags(offset)
     }
 
+    fn chooses_mmap_address(&self) -> bool {
+        self.inner.chooses_mmap_address()
+    }
+
     fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<crate::MmapObject, FsError>> {
         self.inner.mmap_object(offset, len)
     }

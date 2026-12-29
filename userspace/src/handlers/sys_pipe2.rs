@@ -55,9 +55,13 @@ pub(crate) fn sys_pipe2(ctx: &mut dyn TrapContext) {
     // O_DIRECT never appears in the read fd's status flags and F_GETFL on the
     // read end must not report it.
     let packetized = flags & direct_bit != 0;
+    let task = current_task_id();
+    if let Err(errno) = crate::pipe::room_for_pipe(task) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let (rd, wr) = crate::pipe::pipe_pair_flags(packetized);
     let direct = if packetized { crate::fd::O_DIRECT } else { 0 };
-    let task = current_task_id();
     let fds = fd::install_pair(
         task,
         crate::fd::FdEntry {

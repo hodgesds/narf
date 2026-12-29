@@ -12,8 +12,7 @@
 //! the frame's final free uncharges that cgroup, whoever frees it. The kernel's
 //! allocators charge nothing by themselves (Linux charges kernel memory only
 //! with `__GFP_ACCOUNT`): an object that a task has the kernel make is charged
-//! by its owner with a `narf_memory::KernelCharge`. A pid-keyed charge hook
-//! remains for BPF maps and zswap payloads.
+//! by its owner (`narf_memory::kmem`).
 //!
 //! # What is enforced vs accounting-only
 //!
@@ -54,12 +53,22 @@
 //!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
 //!   (`file` and `shmem`, as in Linux), counted per NUMA node and moved with
 //!   a page that migrates between nodes. `kernel` is what else is charged
-//!   (what a `KernelCharge` holds, and the pid-keyed zswap-payload charges),
-//!   and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
-//!   With no per-cgroup
-//!   LRU aging every page reads as active. Keys NARF does not track per
-//!   cgroup (dirty/writeback, THP, slab, workingset, reclaim and fault
-//!   counters) read `0`, in Linux's order.
+//!   (what `narf_memory::kmem` is asked to charge), and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
+//!   Which of the pages are active is what reclaim goes by
+//!   (`narf_memory::active`), counted per node and cgroup like the pages.
+//!   So are the pages of files that a program has mapped, that are dirty, and
+//!   that are being written (`file_mapped`, `file_dirty`, `file_writeback`).
+//!   The locked ones are `unevictable`, beside shared memory; the reader counts
+//!   them (`crate::node_stat`).
+//!   Keys of what NARF does not have (those of zswap) read `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
+//!   takes (`pgsteal`) count in the cgroup they are charged to and its
+//!   ancestors, by who reclaims: kswapd, a task that needs the memory or
+//!   lowers a limit (`direct`), or `memory.reclaim` (`proactive`). So do those
+//!   that become active or inactive (`pgactivate`, `pgdeactivate`, `pgrefill`),
+//!   that come back after reclaim took them (`workingset_*`), that go to
+//!   swap and come from there (`pswpout`, `pswpin`), and that a program gives
+//!   up with `MADV_FREE` and reclaim takes then (`pglazyfree`, `pglazyfreed`).
+//!   Page faults (`pgfault`, `pgmajfault`) count for the cgroup of the process.
 //! * **`memory.events` / `memory.events.local` — Linux split.** An event
 //!   counts in `.local` of the cgroup it happened in and in `memory.events`
 //!   of that cgroup and every ancestor (`memcg_memory_event`). `oom_kill`
@@ -73,7 +82,8 @@
 //!   cgroup again. A page that would exceed `memory.swap.max` stays in memory
 //!   and counts as `max` and `fail` in `memory.swap.events`. Going over
 //!   `memory.swap.high` counts as `high` and has no other effect.
-//! * **zswap — accounting-only zero.** `memory.zswap.current` stays `0` and
+//! * **zswap — accounting-only zero.** No swap area is put behind
+//!   `narf_memory::zswap`, so `memory.zswap.current` stays `0` and
 //!   `memory.zswap.max` stores its limit without effect. (They are present so
 //!   systemd and container runtimes can read the knobs back rather than
 //!   seeing ENOENT.)
@@ -94,10 +104,14 @@ use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
-use narf_memory::memcg::{MemcgOps, MemcgUsage, ReclaimRounds};
+use narf_memory::kmem::KernelItem;
+use narf_memory::memcg::{FileUse, MemcgOps, MemcgUsage, ReclaimRounds};
+use narf_memory::reclaim::ReclaimFlags;
+use narf_memory::vmstat::VmEvent;
 use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
+use super::{memory_notify, Css, CssRef};
 use crate::killable::SignalWatch;
 use crate::FsError;
 
@@ -124,92 +138,102 @@ const FILES: &[&str] = &[
     "memory.zswap.writeback",
 ];
 
-/// `memory.stat` keys between `shmem` and the LRU lists that NARF does not
-/// track per cgroup (Linux `memory_stats[]`).
-const STAT_ZERO_MID: &[&str] = &[
-    "zswap",
-    "zswapped",
-    "file_mapped",
-    "file_dirty",
-    "file_writeback",
-    "swapcached",
-    "anon_thp",
-    "file_thp",
-    "shmem_thp",
-];
+/// `memory.stat` keys after `shmem` that NARF does not track per cgroup (Linux
+/// `memory_stats[]`).
+const STAT_ZERO_MID: &[&str] = &["zswap", "zswapped", "zswap_incomp"];
 
-/// `memory.stat` keys after the LRU lists: untracked state, then the event
-/// counters Linux appends (`memcg_vm_event_stat`).
-const STAT_ZERO_TAIL: &[&str] = &[
-    "unevictable",
+/// What is done with the pages of files ([`MemoryState::file_uses`]), in the order of
+/// [`FileUse`], for `memory.stat` and `memory.numa_stat`.
+const FILE_USES: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
+
+/// Memory of the kernel ([`MemoryState::kernel`]), in the order of [`KernelItem`].
+const KERNEL_ROWS: [&str; KernelItem::COUNT] = [
+    "kernel_stack",
+    "pagetables",
+    "sec_pagetables",
+    "percpu",
+    "vmalloc",
     "slab_reclaimable",
     "slab_unreclaimable",
-    "slab",
-    "hugetlb",
-    "workingset_refault_anon",
-    "workingset_refault_file",
-    "workingset_activate_anon",
-    "workingset_activate_file",
-    "workingset_restore_anon",
-    "workingset_restore_file",
-    "workingset_nodereclaim",
-    "pgdemote_kswapd",
-    "pgdemote_direct",
-    "pgdemote_khugepaged",
-    "pgpromote_success",
-    "pgscan",
-    "pgsteal",
-    "pgscan_kswapd",
-    "pgscan_direct",
-    "pgscan_khugepaged",
-    "pgsteal_kswapd",
-    "pgsteal_direct",
-    "pgsteal_khugepaged",
-    "pgfault",
-    "pgmajfault",
-    "pgrefill",
-    "pgactivate",
-    "pgdeactivate",
-    "pglazyfree",
-    "pglazyfreed",
-    "zswpin",
-    "zswpout",
-    "zswpwb",
-    "thp_fault_alloc",
-    "thp_collapse_alloc",
-    "thp_swpout",
-    "thp_swpout_fallback",
 ];
 
-/// `memory.numa_stat` keys between `shmem` and the LRU lists (node-level
-/// entries of `memory_stats[]` only).
-const NUMA_ZERO_MID: &[&str] = &[
-    "file_mapped",
-    "file_dirty",
-    "file_writeback",
-    "swapcached",
-    "anon_thp",
-    "file_thp",
-    "shmem_thp",
+/// The bytes that mlock(2) keeps in memory, by node: anonymous ones, and those of files.
+type LockedOnNodes = [[u64; 2]; MAX_NUMA_NODES];
+
+/// The keys after these, before the LRU lists. There is no swap cache, and no huge page
+/// of a program.
+const NO_SUCH_PAGES: &[&str] = &["swapcached", "anon_thp", "file_thp", "shmem_thp"];
+
+/// A counter of what happened to pages: its key, and the event that counts there. `None`
+/// is not tracked.
+type EventRow = (&'static str, Option<VmEvent>);
+
+/// The rest of `memory_stats[]`, which counts by node, for `memory.stat` and
+/// `memory.numa_stat`. All count pages and not bytes (`memcg_page_state_output_unit`).
+const NODE_EVENTS: [EventRow; 21] = [
+    (
+        "workingset_refault_anon",
+        Some(VmEvent::WorkingsetRefaultAnon),
+    ),
+    (
+        "workingset_refault_file",
+        Some(VmEvent::WorkingsetRefaultFile),
+    ),
+    (
+        "workingset_activate_anon",
+        Some(VmEvent::WorkingsetActivateAnon),
+    ),
+    (
+        "workingset_activate_file",
+        Some(VmEvent::WorkingsetActivateFile),
+    ),
+    (
+        "workingset_restore_anon",
+        Some(VmEvent::WorkingsetRestoreAnon),
+    ),
+    (
+        "workingset_restore_file",
+        Some(VmEvent::WorkingsetRestoreFile),
+    ),
+    ("workingset_nodereclaim", None),
+    ("pgdemote_kswapd", None),
+    ("pgdemote_direct", None),
+    ("pgdemote_khugepaged", None),
+    ("pgdemote_proactive", None),
+    ("pgsteal_kswapd", Some(VmEvent::PgstealKswapd)),
+    ("pgsteal_direct", Some(VmEvent::PgstealDirect)),
+    ("pgsteal_khugepaged", None),
+    ("pgsteal_proactive", Some(VmEvent::PgstealProactive)),
+    ("pgscan_kswapd", Some(VmEvent::PgscanKswapd)),
+    ("pgscan_direct", Some(VmEvent::PgscanDirect)),
+    ("pgscan_khugepaged", None),
+    ("pgscan_proactive", Some(VmEvent::PgscanProactive)),
+    ("pgrefill", Some(VmEvent::Pgrefill)),
+    ("pgpromote_success", None),
 ];
 
-/// `memory.numa_stat` keys after the LRU lists.
-const NUMA_ZERO_TAIL: &[&str] = &[
-    "unevictable",
-    "slab_reclaimable",
-    "slab_unreclaimable",
-    "hugetlb",
-    "workingset_refault_anon",
-    "workingset_refault_file",
-    "workingset_activate_anon",
-    "workingset_activate_file",
-    "workingset_restore_anon",
-    "workingset_restore_file",
-    "workingset_nodereclaim",
-    "pgdemote_kswapd",
-    "pgdemote_direct",
-    "pgdemote_khugepaged",
-    "pgpromote_success",
+/// `memcg_vm_event_stat`, which ends `memory.stat`.
+const VM_EVENTS: [EventRow; 20] = [
+    ("pswpin", Some(VmEvent::Pswpin)),
+    ("pswpout", Some(VmEvent::Pswpout)),
+    ("pgfault", Some(VmEvent::Pgfault)),
+    ("pgmajfault", Some(VmEvent::Pgmajfault)),
+    ("pgactivate", Some(VmEvent::Pgactivate)),
+    ("pgdeactivate", Some(VmEvent::Pgdeactivate)),
+    ("pglazyfree", Some(VmEvent::Pglazyfree)),
+    ("pglazyfreed", Some(VmEvent::Pglazyfreed)),
+    ("swpin_zero", None),
+    ("swpout_zero", None),
+    ("zswpin", None),
+    ("zswpout", None),
+    ("zswpwb", None),
+    ("thp_fault_alloc", None),
+    ("thp_collapse_alloc", None),
+    ("thp_swpout", None),
+    ("thp_swpout_fallback", None),
+    ("numa_pages_migrated", None),
+    ("numa_pte_updates", None),
+    ("numa_hint_faults", None),
 ];
 
 /// Guards the one-time install of the allocator charge hook. Set the
@@ -415,6 +439,7 @@ fn ensure_hook_installed() {
         .is_ok()
     {
         init_memcg_ids();
+        memory_notify::init();
         narf_memory::install_cgroup_charge_hook(charge_hook);
         narf_memory::install_page_charge_hooks(
             charge_page_hook,
@@ -529,10 +554,18 @@ fn register_memcg(
 /// Take `state`'s cgroup offline: it has been removed from the hierarchy.
 /// Its id is released now if nothing is charged to it, else by the uncharge
 /// that brings it to zero.
-pub(super) fn offline_memcg(state: &TcbArc<dyn ControllerState>) {
+///
+/// `css` says that the cgroup is dying and not gone. The sockets that are charged to it
+/// keep that so (`mem_cgroup_sk_alloc`). The pages do not: on Linux they are its parent's
+/// from now on (`memcg_reparent_objcgs`), which counts them already.
+pub(super) fn offline_memcg(state: &TcbArc<dyn ControllerState>, css: Option<Arc<Css>>) {
     let Some(memory) = state.as_any().downcast_ref::<MemoryState>() else {
         return;
     };
+    {
+        *memory.dying.lock() = css;
+    }
+    memory.gone_without_sockets();
     let id = memory.memcg_id();
     let Some(slots) = memcg_slots() else {
         return;
@@ -745,6 +778,14 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     sock_uncharge: uncharge_sock,
     sock_pressure,
     note_sock_pressure,
+    count_event,
+    count_task_event,
+    count_active,
+    count_file_use,
+    kernel_of,
+    kernel_charge,
+    kernel_uncharge,
+    count_kernel,
 };
 
 /// `mem_cgroup_is_descendant`.
@@ -773,11 +814,21 @@ fn memcg_usage(id: u32) -> Option<MemcgUsage> {
     let m = state.as_any().downcast_ref::<MemoryState>()?;
     let high = *m.high.lock();
     let max = *m.max.lock();
+    let row = KernelItem::SlabReclaimable as usize;
+    let mut slab: i64 = (m.kernel.iter())
+        .map(|rows| rows[row].load(Ordering::Relaxed) as i64)
+        .sum();
+    narf_memory::kmem::stocked(id, |_, item, bytes| {
+        if item == KernelItem::SlabReclaimable {
+            slab += bytes;
+        }
+    });
     Some(MemcgUsage {
         current: m.current_bytes(),
         high: high.unwrap_or(u64::MAX),
         max: max.unwrap_or(u64::MAX),
         file: m.total_pages(MemcgPageKind::File),
+        slab: slab.max(0) as u64,
     })
 }
 
@@ -916,6 +967,67 @@ fn swap_failed(id: u32, pages: u64) {
     }
 }
 
+/// `count_memcg_events` and `mod_memcg_lruvec_state`. Runs with any lock held.
+fn count_event(id: u32, node: usize, event: VmEvent, pages: u64) {
+    let row_in = |rows: &[EventRow]| rows.iter().position(|row| row.1 == Some(event));
+    let (of_node, of_all) = (row_in(&NODE_EVENTS), row_in(&VM_EVENTS));
+    let node = node.min(MAX_NUMA_NODES - 1);
+    walk_levels(id, |m| {
+        if let Some(row) = of_node {
+            m.node_events[node][row].fetch_add(pages, Ordering::Relaxed);
+        }
+        if let Some(row) = of_all {
+            m.vm_events[row].fetch_add(pages, Ordering::Relaxed);
+        }
+        true
+    });
+}
+
+/// `count_memcg_event_mm`, for the cgroup of `pid` and those above it. Runs with any lock
+/// held but those of who is in which cgroup.
+fn count_task_event(pid: u64, event: VmEvent, n: u64) {
+    let Some(row) = VM_EVENTS.iter().position(|row| row.1 == Some(event)) else {
+        return;
+    };
+    super::with_existing_chain_states(pid, "memory", |state| {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            m.vm_events[row].fetch_add(n, Ordering::Relaxed);
+        }
+    });
+}
+
+/// `mem_cgroup_update_lru_size` for the active lists. Runs with any lock held.
+fn count_active(id: u32, node: usize, kind: MemcgPageKind, pages: i64) {
+    let list = match kind {
+        MemcgPageKind::Anon => 0,
+        MemcgPageKind::File => 1,
+        // On neither list: no tmpfs has swap.
+        MemcgPageKind::Shmem => return,
+    };
+    let node = node.min(MAX_NUMA_NODES - 1);
+    let bytes = pages.unsigned_abs() * narf_memory::PAGE_SIZE;
+    walk_levels(id, |m| {
+        let counter = &m.active[node][list];
+        if pages >= 0 {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        } else {
+            counter.fetch_sub(bytes, Ordering::AcqRel);
+        }
+        true
+    });
+}
+
+/// `mod_memcg_lruvec_state` for the rows of [`FILE_USES`]. Runs with any lock held.
+fn count_file_use(id: u32, node: usize, file_use: FileUse, pages: i64) {
+    let node = node.min(MAX_NUMA_NODES - 1);
+    // Negative ones wrap round, and so does the sum, back to what it is.
+    let bytes = (pages as u64).wrapping_mul(narf_memory::PAGE_SIZE);
+    walk_levels(id, |m| {
+        m.file_uses[node][file_use as usize].fetch_add(bytes, Ordering::Relaxed);
+        true
+    });
+}
+
 // ── Socket memory (`narf_memory::sock_memcg`) ────────────────────────────
 
 /// `mem_cgroup_sk_alloc`: the memory cgroup of `pid` for a socket to be charged
@@ -979,8 +1091,9 @@ fn sock_put(id: u32) -> bool {
     memcg_by_id(id).is_some_and(|(_, offline)| offline)
 }
 
-/// `mem_cgroup_sk_charge`, without the stock of the CPU.
-fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
+/// Charge `bytes` of memory of the kernel to `id` and those above it, removed or not. With
+/// `force` past any `memory.max`. Returns how many levels there are.
+fn charge_levels(id: u32, bytes: u64, force: bool) -> Result<usize, u32> {
     let mut charged = 0usize;
     let mut breach = None;
     walk_levels(id, |m| {
@@ -1000,12 +1113,90 @@ fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
         undo_levels(id, charged, |m| m.uncharge(bytes));
         return Err(breach);
     }
+    Ok(charged)
+}
+
+/// `mem_cgroup_sk_charge`, without the stock of the CPU.
+fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
+    charge_levels(id, bytes, force)?;
     walk_levels(id, |m| {
         m.sock.fetch_add(bytes, Ordering::AcqRel);
         finish_charge(m, 0);
         true
     });
     Ok(())
+}
+
+/// The memory cgroup that `pid` is in, for memory of the kernel; 0 in the root cgroup.
+/// Runs with any lock held but those of who is in which cgroup.
+fn kernel_of(pid: u64) -> u32 {
+    let mut id = None;
+    super::with_existing_chain_states(pid, "memory", |state| {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            // Only the root cgroup has none above it.
+            id.get_or_insert(if m.parent.is_some() { m.memcg_id() } else { 0 });
+        }
+    });
+    id.unwrap_or(0)
+}
+
+/// `__obj_cgroup_charge`, without the stock of the CPU: whole pages are charged.
+fn kernel_charge(id: u32, bytes: u64, force: bool) -> Result<bool, u32> {
+    let pages = bytes.next_multiple_of(narf_memory::PAGE_SIZE);
+    if id == 0 || charge_levels(id, pages, force)? == 0 {
+        return Ok(false);
+    }
+    walk_levels(id, |m| {
+        finish_charge(m, 0);
+        true
+    });
+    if pages != bytes {
+        kernel_uncharge(id, pages - bytes);
+    }
+    Ok(true)
+}
+
+/// `obj_cgroup_uncharge_pages`, for what `drain_obj_stock_slot` has: whole pages go back,
+/// and the bytes that do not make one wait in the cgroup for others that do. Runs with any
+/// lock held.
+fn kernel_uncharge(id: u32, bytes: u64) {
+    const PAGE: u64 = narf_memory::PAGE_SIZE;
+    let mut pages = bytes - bytes % PAGE;
+    if bytes % PAGE != 0 {
+        let Some((state, _)) = memcg_by_id(id) else {
+            return;
+        };
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            let before = m
+                .loose
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |loose| {
+                    Some((loose + bytes % PAGE) % PAGE)
+                });
+            // It always succeeds.
+            if before.is_ok_and(|loose| loose + bytes % PAGE >= PAGE) {
+                pages += PAGE;
+            }
+        }
+    }
+    if pages != 0 {
+        walk_levels(id, |m| {
+            m.uncharge(pages);
+            true
+        });
+    }
+}
+
+/// `mod_lruvec_page_state` for the rows of [`KERNEL_ROWS`]. Runs with any lock held.
+fn count_kernel(id: u32, node: usize, item: KernelItem, bytes: i64) {
+    if item == KernelItem::Other {
+        return;
+    }
+    let node = node.min(MAX_NUMA_NODES - 1);
+    walk_levels(id, |m| {
+        // As in `count_file_use`.
+        m.kernel[node][item as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+        true
+    });
 }
 
 fn sock_refused(id: u32) {
@@ -1057,6 +1248,17 @@ fn note_sock_pressure(id: u32) {
             let until = narf_time::monotonic_ns().saturating_add(SOCK_PRESSURE_NS);
             m.sock_pressure_until.store(until, Ordering::Relaxed);
             SOCK_PRESSURE_UNTIL.fetch_max(until, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Tell the watchers of the event files of cgroup `id` that have changed. With no lock held.
+pub(super) fn tell_of_events(id: u32) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            for file in m.changed.take() {
+                m.css.notify(file);
+            }
         }
     }
 }
@@ -1215,6 +1417,7 @@ impl Controller for MemoryController {
             .and_then(|p| p.me.upgrade());
         let state: TcbArc<dyn ControllerState> =
             TcbArc::new_cyclic(|me: &TcbWeak<MemoryState>| MemoryState {
+                css: CssRef::new(),
                 id: AtomicU32::new(0),
                 me: me.clone(),
                 parent: above,
@@ -1224,6 +1427,7 @@ impl Controller for MemoryController {
                 swap_peak: AtomicU64::new(0),
                 sock: AtomicU64::new(0),
                 pins: AtomicU64::new(0),
+                dying: IrqSafeSpinLock::new(None),
                 sock_pressure_until: AtomicU64::new(0),
                 zswap_current: AtomicU64::new(0),
                 min: IrqSafeSpinLock::new(0),
@@ -1236,6 +1440,13 @@ impl Controller for MemoryController {
                 events: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
+                active: [const { [const { AtomicU64::new(0) }; 2] }; MAX_NUMA_NODES],
+                node_events: by_node(),
+                file_uses: by_node(),
+                kernel: by_node(),
+                loose: AtomicU64::new(0),
+                vm_events: [const { AtomicU64::new(0) }; VM_EVENTS.len()],
+                changed: memory_notify::Changed::new(),
                 oom_group: AtomicBool::new(false),
                 oom_victim: IrqSafeSpinLock::new(None),
                 zswap_writeback: AtomicBool::new(true),
@@ -1245,8 +1456,25 @@ impl Controller for MemoryController {
     }
 }
 
+/// How many of `all` pages are inactive, active and unevictable, if `active` were used
+/// again and `locked` are locked, whether these were used again or not.
+pub(crate) fn split_lists(all: u64, active: u64, locked: u64) -> [u64; 3] {
+    let locked = locked.min(all);
+    let active = active.min(all - locked);
+    [all - locked - active, active, locked]
+}
+
+/// `ROWS` counters for each node, of a new cgroup.
+fn by_node<const ROWS: usize>() -> TcbVec<[AtomicU64; ROWS]> {
+    let mut nodes = TcbVec::new();
+    nodes.reserve(MAX_NUMA_NODES);
+    nodes.resize_with(MAX_NUMA_NODES, || [const { AtomicU64::new(0) }; ROWS]);
+    nodes
+}
+
 #[derive(Debug)]
 pub struct MemoryState {
+    css: CssRef,
     /// This cgroup's `MemcgId` (0 = none: id table full, or released).
     id: AtomicU32,
     /// This state, for a child that is made to refer to it.
@@ -1265,6 +1493,8 @@ pub struct MemoryState {
     /// Sockets charged here or below, each of which keeps the id
     /// (`css_tryget`).
     pins: AtomicU64,
+    /// Once the cgroup was removed: that these sockets keep it from being gone.
+    dying: IrqSafeSpinLock<Option<Arc<Css>>>,
     /// `memcg->socket_pressure` (`CLOCK_MONOTONIC`, ns).
     sock_pressure_until: AtomicU64,
     /// `memory.zswap.current` — accounting-only (no zswap seam in the
@@ -1291,6 +1521,24 @@ pub struct MemoryState {
     /// Charged user-page bytes by node and [`MemcgPageKind`], this cgroup's
     /// and every descendant's: `memory.stat` and `memory.numa_stat`.
     pages: [[AtomicU64; PAGE_KINDS]; MAX_NUMA_NODES],
+    /// Bytes of `pages` that are active, by node: anonymous ones, and those of files.
+    active: [[AtomicU64; 2]; MAX_NUMA_NODES],
+    /// Bytes of `pages` by what is done with them, by node and by the row of
+    /// [`FILE_USES`].
+    file_uses: TcbVec<[AtomicU64; FILE_USES.len()]>,
+    /// Bytes of memory of the kernel charged here and below, by node and by the row of
+    /// [`KERNEL_ROWS`].
+    kernel: TcbVec<[AtomicU64; KERNEL_ROWS.len()]>,
+    /// `nr_charged_bytes`: bytes of `current` that no object has and no CPU keeps, less than
+    /// a page, since only whole pages are charged and given back.
+    loose: AtomicU64,
+    /// What happened to pages charged here and below, by node and by the row of
+    /// [`NODE_EVENTS`].
+    node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
+    /// The same on all nodes, by the row of [`VM_EVENTS`].
+    vm_events: [AtomicU64; VM_EVENTS.len()],
+    /// The event files whose watchers are yet to be told.
+    changed: memory_notify::Changed,
     /// `memory.oom.group` — kill the cgroup as a unit on OOM
     /// (systemd `OOMPolicy=kill`). Acted on in
     /// [`memcg_oom_hook`]: every member is queued for the OOM
@@ -1331,7 +1579,11 @@ const MEMORY_EVENTS: usize = MemoryEvent::SwapFail as usize + 1;
 const PAGE_KINDS: usize = 3;
 
 fn kind_index(kind: MemcgPageKind) -> usize {
-    kind as usize
+    match kind {
+        MemcgPageKind::Anon => 0,
+        MemcgPageKind::File => 1,
+        MemcgPageKind::Shmem => 2,
+    }
 }
 
 /// `narf_memory` page-statistics hook: a charged user page of `kind` on
@@ -1554,6 +1806,16 @@ impl MemoryState {
 
     fn unpin(&self) {
         self.pins.fetch_sub(1, Ordering::AcqRel);
+        self.gone_without_sockets();
+    }
+
+    /// Nothing says any more that a removed cgroup is dying, unless sockets are charged
+    /// to it. Asked after either has changed, so that the later one finds it.
+    fn gone_without_sockets(&self) {
+        if self.pins.load(Ordering::Acquire) == 0 {
+            let css = { self.dying.lock().take() };
+            drop(css);
+        }
     }
 
     /// Charge `amount` bytes of swap to this level, or return how many still
@@ -1651,28 +1913,13 @@ impl MemoryState {
         }
     }
 
-    /// `memory_reclaim`: "<size>[ swappiness=<0..=200>]". `EAGAIN` when less
-    /// than that much could be reclaimed.
+    /// `memory_reclaim` ([`crate::proactive_reclaim`]). `EAGAIN` when less
+    /// than what was asked for could be reclaimed.
     fn write_reclaim(&self, buf: &[u8]) -> Result<(), FsError> {
-        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-        let mut words = text.split_whitespace();
-        let bytes = words
-            .next()
-            .filter(|size| *size != "max")
-            .and_then(memory_parse_limit)
-            .ok_or(FsError::InvalidData)?;
-        let mut swappiness = None;
-        for word in words {
-            let value = word
-                .strip_prefix("swappiness=")
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|value| *value <= 200)
-                .ok_or(FsError::InvalidData)?;
-            swappiness = Some(value);
-        }
-        let mut left = usize::try_from(bytes / narf_memory::PAGE_SIZE).unwrap_or(usize::MAX);
+        let (mut left, swappiness) = crate::proactive_reclaim::parse(buf)?;
         let signals = SignalWatch::new();
-        let mut rounds = ReclaimRounds::new(self.memcg_id(), swappiness);
+        let mut rounds =
+            ReclaimRounds::new(self.memcg_id(), swappiness).with_flags(ReclaimFlags::PROACTIVE);
         while left != 0 {
             if signals.interrupted() {
                 return Err(FsError::Interrupted);
@@ -1699,11 +1946,21 @@ impl MemoryState {
 
     /// `count` of [`Self::memory_event`].
     fn memory_events(&self, event: MemoryEvent, count: u64) {
+        let file = match event {
+            MemoryEvent::SwapHigh | MemoryEvent::SwapMax | MemoryEvent::SwapFail => {
+                memory_notify::SWAP
+            }
+            _ => memory_notify::EVENTS,
+        };
         let event = event as usize;
         self.events_local[event].fetch_add(count, Ordering::Relaxed);
+        if file == memory_notify::EVENTS {
+            self.changed.note(self.memcg_id(), memory_notify::LOCAL);
+        }
         let mut level = Some(self);
         while let Some(m) = level {
             m.events[event].fetch_add(count, Ordering::Relaxed);
+            m.changed.note(m.memcg_id(), file);
             level = m.parent.as_deref();
         }
     }
@@ -1729,6 +1986,23 @@ impl MemoryState {
         (0..MAX_NUMA_NODES)
             .map(|node| self.node_pages(node, kind))
             .sum()
+    }
+
+    /// [`split_lists`] for the anonymous pages (`list` 0) or those of files (1) on `node`,
+    /// `locked` bytes of which are locked. The counters are read one after the other.
+    fn node_lists(&self, node: usize, list: usize, locked: u64) -> [u64; 3] {
+        let kind = [MemcgPageKind::Anon, MemcgPageKind::File][list];
+        let active = self.active[node][list].load(Ordering::Acquire);
+        split_lists(self.node_pages(node, kind), active, locked)
+    }
+
+    /// [`Self::node_lists`] of all nodes.
+    fn lists(&self, list: usize, locked: &LockedOnNodes) -> [u64; 3] {
+        (0..MAX_NUMA_NODES)
+            .map(|node| self.node_lists(node, list, locked[node][list]))
+            .fold([0u64; 3], |sum, more| {
+                core::array::from_fn(|at| sum[at] + more[at])
+            })
     }
 
     /// Charge (`delta > 0`) or uncharge (`delta < 0`) this single level,
@@ -1779,10 +2053,17 @@ impl MemoryState {
         let file = file_only + shmem;
         let current = self.current.load(Ordering::Acquire);
         let all_sock = self.sock.load(Ordering::Acquire);
-        // What is charged but is neither a user page nor socket memory: what a
-        // `KernelCharge` holds and the pid-keyed charges (zswap payloads).
-        // Linux counts such charges as kernel memory.
-        let kernel = current.saturating_sub(anon + file + all_sock);
+        // `MEMCG_KMEM`, in whole pages: what is charged but is neither a user page nor
+        // socket memory, and not kept ready by a CPU. That is stacks, page tables and
+        // what a `KernelCharge` holds.
+        let (kernel_on, ready) = self.kernel_on_nodes();
+        let kernel = current
+            .saturating_sub(anon + file + all_sock + ready)
+            .next_multiple_of(narf_memory::PAGE_SIZE);
+        let of_kernel = |item: KernelItem| -> u64 {
+            let sum: i64 = kernel_on.iter().map(|rows| rows[item as usize]).sum();
+            sum.max(0) as u64
+        };
         // `MEMCG_SOCK`: what sockets have, without what CPUs keep for them.
         let stocked = narf_memory::sock_memcg::stocked(self.memcg_id());
         let sock = all_sock.saturating_sub(stocked * narf_memory::PAGE_SIZE);
@@ -1795,26 +2076,88 @@ impl MemoryState {
         line("anon", anon);
         line("file", file);
         line("kernel", kernel);
-        for key in ["kernel_stack", "pagetables", "sec_pagetables", "percpu"] {
-            line(key, 0);
+        for item in [
+            KernelItem::Stack,
+            KernelItem::PageTables,
+            KernelItem::SecPageTables,
+            KernelItem::Percpu,
+        ] {
+            line(KERNEL_ROWS[item as usize], of_kernel(item));
         }
         line("sock", sock);
-        line("vmalloc", 0);
+        line("vmalloc", of_kernel(KernelItem::Vmalloc));
         line("shmem", shmem);
         for key in STAT_ZERO_MID {
             line(key, 0);
         }
-        // No per-cgroup LRU aging: every charged page reads as active, so the
-        // working set (usage minus inactive_file) stays the usage. Shmem is
-        // swap-backed and sits on the anon lists, as in Linux.
-        line("inactive_anon", 0);
-        line("active_anon", anon + shmem);
-        line("inactive_file", 0);
-        line("active_file", file_only);
-        for key in STAT_ZERO_TAIL {
+        for (row, key) in FILE_USES.iter().enumerate() {
+            line(
+                key,
+                (0..MAX_NUMA_NODES).map(|nid| self.file_use(nid, row)).sum(),
+            );
+        }
+        for key in NO_SUCH_PAGES {
             line(key, 0);
         }
+        let locked = crate::node_stat::locked_in_memcg(self.memcg_id());
+        let [inactive, active, locked_anon] = self.lists(0, &locked);
+        line("inactive_anon", inactive);
+        line("active_anon", active);
+        let [inactive, active, locked_file] = self.lists(1, &locked);
+        line("inactive_file", inactive);
+        line("active_file", active);
+        // Every tmpfs is mounted with `noswap`, so shmem is unevictable, as it is on
+        // Linux then.
+        line("unevictable", shmem + locked_anon + locked_file);
+        // `hugetlb` is a key only with the mount option `memory_hugetlb_accounting`
+        // (`memcg_accounts_hugetlb`), which there is not.
+        let reclaimable = of_kernel(KernelItem::SlabReclaimable);
+        let unreclaimable = of_kernel(KernelItem::SlabUnreclaimable);
+        line("slab_reclaimable", reclaimable);
+        line("slab_unreclaimable", unreclaimable);
+        line("slab", reclaimable + unreclaimable);
+        for (row, (key, _)) in NODE_EVENTS.iter().enumerate() {
+            line(key, self.node_event(row));
+        }
+        line("pgscan", self.node_events_of("pgscan_"));
+        line("pgsteal", self.node_events_of("pgsteal_"));
+        for ((key, _), count) in VM_EVENTS.iter().zip(&self.vm_events) {
+            line(key, count.load(Ordering::Relaxed));
+        }
         s
+    }
+
+    /// The bytes that `row` of [`FILE_USES`] has on `node`. While some come and go on
+    /// different CPUs their sum can be below 0 for a moment.
+    fn file_use(&self, node: usize, row: usize) -> u64 {
+        let bytes = self.file_uses[node][row].load(Ordering::Relaxed);
+        (bytes as i64).max(0) as u64
+    }
+
+    /// The bytes of memory of the kernel, by node and by the row of [`KERNEL_ROWS`], with
+    /// what the CPUs have not told `kernel` yet, and how many bytes they keep ready.
+    fn kernel_on_nodes(&self) -> (Vec<[i64; KERNEL_ROWS.len()]>, u64) {
+        let mut nodes: Vec<[i64; KERNEL_ROWS.len()]> = (self.kernel.iter())
+            .map(|rows| core::array::from_fn(|row| rows[row].load(Ordering::Relaxed) as i64))
+            .collect();
+        let ready = narf_memory::kmem::stocked(self.memcg_id(), |node, item, bytes| {
+            nodes[node][item as usize] += bytes;
+        });
+        (nodes, ready)
+    }
+
+    /// What `row` of [`NODE_EVENTS`] counts on all nodes.
+    fn node_event(&self, row: usize) -> u64 {
+        let nodes = self.node_events.iter();
+        nodes.map(|rows| rows[row].load(Ordering::Relaxed)).sum()
+    }
+
+    /// The sum of the rows of [`NODE_EVENTS`] whose keys begin with `prefix`.
+    fn node_events_of(&self, prefix: &str) -> u64 {
+        (0..NODE_EVENTS.len())
+            .filter(|row| NODE_EVENTS[*row].0.starts_with(prefix))
+            .map(|row| self.node_event(row))
+            .sum()
     }
 
     /// `memory.numa_stat`: each node-level `memory.stat` key, one ` N<nid>=`
@@ -1835,21 +2178,49 @@ impl MemoryState {
         let anon = |nid| self.node_pages(nid, MemcgPageKind::Anon);
         let file_only = |nid| self.node_pages(nid, MemcgPageKind::File);
         let shmem = |nid| self.node_pages(nid, MemcgPageKind::Shmem);
+        let (kernel_on, _) = self.kernel_on_nodes();
+        let of_kernel = |nid: usize, item: KernelItem| kernel_on[nid][item as usize].max(0) as u64;
         line("anon", &anon);
         line("file", &|nid| file_only(nid) + shmem(nid));
-        for key in ["kernel_stack", "pagetables", "sec_pagetables"] {
-            line(key, &|_| 0);
+        for item in [
+            KernelItem::Stack,
+            KernelItem::PageTables,
+            KernelItem::SecPageTables,
+            KernelItem::Vmalloc,
+        ] {
+            line(KERNEL_ROWS[item as usize], &|nid| of_kernel(nid, item));
         }
         line("shmem", &shmem);
-        for key in NUMA_ZERO_MID {
+        for (row, key) in FILE_USES.iter().enumerate() {
+            line(key, &|nid| self.file_use(nid, row));
+        }
+        for key in NO_SUCH_PAGES {
             line(key, &|_| 0);
         }
-        line("inactive_anon", &|_| 0);
-        line("active_anon", &|nid| anon(nid) + shmem(nid));
-        line("inactive_file", &|_| 0);
-        line("active_file", &file_only);
-        for key in NUMA_ZERO_TAIL {
-            line(key, &|_| 0);
+        let locked = crate::node_stat::locked_in_memcg(self.memcg_id());
+        let lists = |nid: usize, which: usize| self.node_lists(nid, which, locked[nid][which]);
+        for (which, keys) in [
+            ["inactive_anon", "active_anon"],
+            ["inactive_file", "active_file"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (list, key) in keys.into_iter().enumerate() {
+                line(key, &|nid| lists(nid, which)[list]);
+            }
+        }
+        line("unevictable", &|nid| {
+            shmem(nid) + lists(nid, 0)[2] + lists(nid, 1)[2]
+        });
+        for item in [KernelItem::SlabReclaimable, KernelItem::SlabUnreclaimable] {
+            line(KERNEL_ROWS[item as usize], &|nid| of_kernel(nid, item));
+        }
+        line("hugetlb", &|_| 0);
+        for (row, (key, _)) in NODE_EVENTS.iter().enumerate() {
+            line(key, &|nid: usize| {
+                self.node_events[nid][row].load(Ordering::Relaxed)
+            });
         }
         s
     }
@@ -1972,6 +2343,10 @@ impl ControllerState for MemoryState {
                 | "memory.zswap.max"
                 | "memory.zswap.writeback"
         )
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

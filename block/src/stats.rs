@@ -98,6 +98,17 @@ pub fn current_submitter() -> Option<Arc<ProcessStorageIo>> {
     SUBMITTER.get().and_then(|lookup| lookup())
 }
 
+/// `PGPGIN` and `PGPGOUT`: sectors that were read from and written to all disks.
+static SECTORS_IN: AtomicU64 = AtomicU64::new(0);
+static SECTORS_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// KiB that were read from disks since boot, and KiB that were written to them, as
+/// `/proc/vmstat` has them.
+pub fn paged_kb() -> (u64, u64) {
+    let kb = |sectors: &AtomicU64| sectors.load(Ordering::Relaxed) / 2;
+    (kb(&SECTORS_IN), kb(&SECTORS_OUT))
+}
+
 /// `task_io_account_read`: the calling task submits a read of `bytes`, or asks
 /// a file server for them.
 pub fn account_read(bytes: u64) {
@@ -275,10 +286,20 @@ impl Accounting {
         self.knobs.as_ref().is_none_or(|k| k.iostats())
     }
 
-    /// The calling task submits `bytes` of `op`.
+    /// The calling task submits `bytes` of `op` (`submit_bio`).
     pub(crate) fn charge(&self, op: Operation, bytes: u64) {
-        if self.charge_submitter && op == Operation::Read {
-            account_read(bytes);
+        if !self.charge_submitter {
+            return;
+        }
+        match op {
+            Operation::Read => {
+                account_read(bytes);
+                SECTORS_IN.fetch_add(bytes / 512, Ordering::Relaxed);
+            }
+            Operation::Write => {
+                SECTORS_OUT.fetch_add(bytes / 512, Ordering::Relaxed);
+            }
+            Operation::Discard | Operation::Flush => {}
         }
     }
 

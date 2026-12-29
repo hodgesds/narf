@@ -1433,12 +1433,12 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
         if !self.volume.opts.flush {
             return Box::pin(async { Ok(()) });
         }
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             if self.state.lock().metadata_dirty {
                 self.sync_metadata().await?;
             }
             self.volume.sync().await
-        })
+        }))
     }
 
     fn has_flush(&self) -> bool {
@@ -1451,16 +1451,16 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
         // and failed the entry write, and a bare volume sync would
         // then make the stale entry durable while reporting success
         // (#3687). Detached (unlinked) nodes no-op in sync_metadata.
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             if self.state.lock().metadata_dirty {
                 self.sync_metadata().await?;
             }
             self.volume.sync().await
-        })
+        }))
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync_fs())
+        Box::pin(narf_memory::context::nofs(self.volume.sync_fs()))
     }
 
     fn ino(&self) -> u64 {
@@ -1492,7 +1492,7 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let (size, cluster) = {
                 let g = self.state.lock();
                 (g.stat.size, g.first_cluster)
@@ -1565,11 +1565,11 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
                 *self.position.lock() = Some(pos);
             }
             Ok(total_read)
-        })
+        }))
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             if offset.saturating_add(buf.len() as u64) > u64::from(u32::MAX) {
                 return Err(FsError::FileTooLarge);
             }
@@ -1620,7 +1620,7 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
                 *self.position.lock() = Some(pos);
             }
             Ok(total_written)
-        })
+        }))
     }
 
     fn stat(&self) -> Stat {
@@ -1657,7 +1657,9 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
     }
 
     fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.truncate_async(len).await })
+        Box::pin(narf_memory::context::nofs(async move {
+            self.truncate_async(len).await
+        }))
     }
 
     /// Generic-fallback mmap opt-in: this file's bytes change only
@@ -1690,11 +1692,11 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
 
 impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync())
+        Box::pin(narf_memory::context::nofs(self.volume.sync()))
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(self.volume.sync_fs())
+        Box::pin(narf_memory::context::nofs(self.volume.sync_fs()))
     }
 
     fn ino(&self) -> u64 {
@@ -1772,7 +1774,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
     }
 
     fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _names = self.volume.names.lock().await;
             self.live_dir()?;
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
@@ -1792,7 +1794,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                 }
             }
             Err(FsError::NotFound)
-        })
+        }))
     }
 
     fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
@@ -1800,7 +1802,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
     }
 
     fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _names = self.volume.names.lock().await;
             self.live_dir()?;
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
@@ -1820,7 +1822,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                 }
             }
             Err(FsError::NotFound)
-        })
+        }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -1838,7 +1840,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         cursor: usize,
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             self.live_dir()?;
             let mut scanner = DirectoryScanner::new(self.volume.clone(), {
                 let g = self.state.lock();
@@ -1861,7 +1863,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                 count += 1;
             }
             Ok(out)
-        })
+        }))
     }
 
     /// `fat_readdir`: an entry's position is the byte offset of its first
@@ -1878,7 +1880,7 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
         pos: u64,
         max: usize,
     ) -> FsFuture<'a, Vec<narf_filesystem::ReaddirEntry>> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             self.live_dir()?;
             let start = if pos <= narf_filesystem::DIR_POS_FIRST {
                 0
@@ -1912,11 +1914,11 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                 });
             }
             Ok(out)
-        })
+        }))
     }
 
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let _names = self.volume.names.lock().await;
             self.live_dir()?;
@@ -1953,11 +1955,11 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                 self.times_from_entry(&template),
                 Some((sfn_lba, sfn_off_in_sector)),
             )) as TcbArc<dyn FileOps>)
-        })
+        }))
     }
 
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let _names = self.volume.names.lock().await;
             self.live_dir()?;
@@ -2012,11 +2014,11 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                 self.times_from_entry(&template),
                 Some((sfn_lba, sfn_off_in_sector)),
             )) as TcbArc<dyn DirOps>)
-        })
+        }))
     }
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let names = self.volume.names.lock().await;
             self.live_dir()?;
@@ -2038,11 +2040,11 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                 }
             }
             Err(FsError::NotFound)
-        })
+        }))
     }
 
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let names = self.volume.names.lock().await;
             self.live_dir()?;
@@ -2073,11 +2075,11 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                 }
             }
             Err(FsError::NotFound)
-        })
+        }))
     }
 
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
             let names = self.volume.names.lock().await;
             self.live_dir()?;
@@ -2210,6 +2212,6 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
             self.entry_removed();
             self.let_go(replaced, names).await;
             Ok(())
-        })
+        }))
     }
 }

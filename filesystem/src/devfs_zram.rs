@@ -312,6 +312,13 @@ impl ZramDevice {
         }
     }
 
+    /// `compact_store`.
+    pub(crate) fn compact(&self) {
+        if let Some(store) = self.store() {
+            store.compact();
+        }
+    }
+
     pub(crate) fn stats(&self) -> ZramStats {
         self.store().map(|store| store.stats()).unwrap_or_default()
     }

@@ -34,6 +34,7 @@ use narf_lib::tcb_arena::TcbArc;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &["rdma.current", "rdma.max"];
@@ -108,6 +109,7 @@ impl Controller for RdmaController {
         _parent: Option<TcbArc<dyn ControllerState>>,
     ) -> TcbArc<dyn ControllerState> {
         TcbArc::new(RdmaState {
+            css: CssRef::new(),
             max: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
@@ -115,6 +117,7 @@ impl Controller for RdmaController {
 
 #[derive(Debug)]
 pub struct RdmaState {
+    css: CssRef,
     /// Per-device stored limits. Absent device ⇒ both `max`.
     max: IrqSafeSpinLock<TcbMap<&'static str, RdmaLimits>>,
 }
@@ -183,6 +186,10 @@ impl ControllerState for RdmaState {
         file == "rdma.max"
     }
 
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -223,6 +230,7 @@ mod tests {
         // Unregistered device: write refused, files stay empty
         // of its row (no inert stored limit).
         let state = RdmaState {
+            css: CssRef::new(),
             max: IrqSafeSpinLock::new(TcbMap::new()),
         };
         if state

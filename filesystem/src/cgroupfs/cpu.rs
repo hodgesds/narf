@@ -63,6 +63,7 @@ use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -155,6 +156,7 @@ impl Controller for CpuController {
             .and_then(|p| p.as_any().downcast_ref::<CpuState>())
             .and_then(|p| p.me.upgrade());
         let state = TcbArc::new_cyclic(|me: &TcbWeak<CpuState>| CpuState {
+            css: CssRef::new(),
             id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             me: me.clone(),
             parent,
@@ -178,6 +180,7 @@ impl Controller for CpuController {
 
 #[derive(Debug)]
 pub struct CpuState {
+    css: CssRef,
     id: u64,
     /// This state, for a child that is made to refer to it.
     me: TcbWeak<CpuState>,
@@ -756,6 +759,10 @@ impl ControllerState for CpuState {
         if (was_leaf || self.parent.is_none()) && super::placement(pid).is_none() {
             publish(pid);
         }
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

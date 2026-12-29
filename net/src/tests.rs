@@ -6579,7 +6579,7 @@ fn smoke_route_lpm_specific_wins() -> TestResult {
             addr: Ipv4Addr([0, 0, 0, 0]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        gateway: Some(Ipv4Addr([10, 0, 2, 2]).into()),
         iface: String::from("eth0"),
         src_hint: None,
         metric: 100,
@@ -6651,7 +6651,7 @@ fn smoke_route_default_fallback() -> TestResult {
     route_add(Route {
         net_ns_id: 0,
         dst: default_net,
-        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        gateway: Some(Ipv4Addr([10, 0, 2, 2]).into()),
         iface: String::from("eth0"),
         src_hint: None,
         metric: 100,
@@ -6677,7 +6677,7 @@ fn smoke_route_default_fallback() -> TestResult {
     if r.dst.prefix_len != 0 {
         return TestResult::Fail("expected default route (prefix 0)");
     }
-    if r.gateway != Some(Ipv4Addr([10, 0, 2, 2])) {
+    if r.gateway != Some(Ipv4Addr([10, 0, 2, 2]).into()) {
         return TestResult::Fail("gateway mismatch on default route");
     }
     let r2 = match r2 {
@@ -6761,7 +6761,7 @@ fn smoke_src_selection_via_gateway() -> TestResult {
             addr: Ipv4Addr([0, 0, 0, 0]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr([192, 168, 1, 1])),
+        gateway: Some(Ipv4Addr([192, 168, 1, 1]).into()),
         iface: String::from("eth0"),
         src_hint: None,
         metric: 100,
@@ -6780,7 +6780,7 @@ fn smoke_src_selection_via_gateway() -> TestResult {
     if src.0 != [192, 168, 1, 10] {
         return TestResult::Fail("src should be 192.168.1.10");
     }
-    if gw != Some(Ipv4Addr([192, 168, 1, 1])) {
+    if gw != Some(Ipv4Addr([192, 168, 1, 1]).into()) {
         return TestResult::Fail("gateway mismatch");
     }
     TestResult::Pass
@@ -7000,7 +7000,7 @@ fn smoke_route_oif_lookup_takes_the_longest_prefix_on_the_device() -> TestResult
                 addr: Ipv4Addr([0; 4]),
                 prefix_len: 0,
             },
-            gateway: Some(Ipv4Addr(gateway)),
+            gateway: Some(Ipv4Addr(gateway).into()),
             iface: String::from(iface),
             src_hint: None,
             metric,
@@ -7023,13 +7023,13 @@ fn smoke_route_oif_lookup_takes_the_longest_prefix_on_the_device() -> TestResult
     let off_link = route_lookup_oif_in(0, Ipv4Addr([1, 1, 1, 1]), B);
     __reset_for_test();
     ifaddr_reset();
-    if lan.gateway.is_some() || lan.nexthop != Ipv4Addr([10, 48, 2, 9]) || lan.iface != B {
+    if lan.gateway.is_some() || lan.nexthop.v4() != Some([10, 48, 2, 9]) || lan.iface != B {
         return TestResult::Fail("a LAN destination bound to B went via B's default gateway");
     }
     if lan.src != Ipv4Addr(B_IP) {
         return TestResult::Fail("the on-link route through B did not source from B's address");
     }
-    if off_link.gateway != Some(Ipv4Addr([10, 48, 1, 253])) || off_link.iface != B {
+    if off_link.gateway != Some(Ipv4Addr([10, 48, 1, 253]).into()) || off_link.iface != B {
         return TestResult::Fail("B's lowest-metric default route was not chosen through B");
     }
     TestResult::Pass
@@ -8758,7 +8758,7 @@ fn smoke_net_loopback_dst_survives_fib_reset() -> TestResult {
     route_add(Route {
         net_ns_id: 0,
         dst: default_net,
-        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        gateway: Some(Ipv4Addr([10, 0, 2, 2]).into()),
         iface: alloc::string::String::from("eth0"),
         src_hint: None,
         metric: 100,
@@ -8872,7 +8872,7 @@ fn smoke_net_gateway_config_installs_default_route() -> TestResult {
             return TestResult::Fail("no route for an off-link address — no default route in FIB");
         }
     };
-    if r.nexthop != Ipv4Addr(GW) {
+    if r.nexthop.v4() != Some(GW) {
         return TestResult::Fail("default route did not carry the configured gateway as nexthop");
     }
     TestResult::Pass
@@ -9867,7 +9867,7 @@ fn smoke_route_metric_aliases_and_protocol() -> TestResult {
     let route = |metric: u32| Route {
         net_ns_id: NS,
         dst: default,
-        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        gateway: Some(Ipv4Addr([10, 0, 2, 2]).into()),
         iface: alloc::string::String::from("fib-alias-t0"),
         src_hint: None,
         metric,

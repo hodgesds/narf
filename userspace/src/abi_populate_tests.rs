@@ -481,6 +481,75 @@ kernel_test_in!(
     smoke_populate_write_breaks_cow
 );
 
+/// `mprotect_fixup`: a locked private mapping that becomes writable has pages of its own at
+/// once, and one that is locked as pages come in (`MLOCK_ONFAULT`) goes on sharing them
+/// until it is written, as one that is not locked does.
+fn smoke_mprotect_of_a_locked_mapping_breaks_cow() -> TestResult {
+    const MLOCK_ONFAULT: u64 = 1;
+    const PAGES: u64 = 4;
+    with_aspace(|parent| {
+        let base = map_anon(PAGES * PAGE, PROT_READ | PROT_WRITE)?;
+        let frames = |space: &Arc<AddressSpace>| {
+            [0, 1, 2, 3].map(|page| mapped_frame(space, base + page * PAGE))
+        };
+        for page in 0..PAGES {
+            fault(parent, base + page * PAGE)?;
+            let frame = mapped_frame(parent, base + page * PAGE).ok_or("a page is not there")?;
+            // SAFETY: the frame is the parent's alone until the fork below; the write goes
+            // through the direct map.
+            unsafe {
+                *narf_memory::PhysAddr::new(frame).kernel_mut_ptr::<u64>() = 0x5afe_0000 + page;
+            }
+        }
+        let protect = |pages: u64, prot: u64| {
+            call(Syscall::MProtect.raw(), a2(base, pages * PAGE, prot)) == Some(0)
+        };
+        // Two pages are locked, one is locked as it comes in, and one is not.
+        if call(Syscall::MLock.raw(), a1(base, 2 * PAGE)) != Some(0)
+            || call(
+                Syscall::Mlock2.raw(),
+                a2(base + 2 * PAGE, PAGE, MLOCK_ONFAULT),
+            ) != Some(0)
+            || !protect(PAGES, PROT_READ)
+        {
+            return Err("could not lock the test range");
+        }
+        // SAFETY: kernel tests run with paging enabled; the parent space is live and
+        // quiescent under the harness.
+        let child =
+            Arc::new(unsafe { parent.clone_for_fork() }.map_err(|_| "clone_for_fork failed")?);
+        let shared = frames(&child);
+        if shared.contains(&None) || frames(parent) != shared {
+            return Err("fork did not share the pages");
+        }
+        if !protect(PAGES, PROT_READ) || frames(parent) != shared {
+            return Err("mprotect to the same access copied pages");
+        }
+        if !protect(PAGES, PROT_READ | PROT_WRITE) {
+            return Err("mprotect to writable failed");
+        }
+        let now = frames(parent);
+        for (page, (now, shared)) in (0u64..2).zip(now.iter().zip(&shared)) {
+            let own = now.filter(|_| now != shared);
+            let own = own.ok_or("a locked page is still shared after mprotect")?;
+            // SAFETY: the frame backs the page in the live parent space; the read goes
+            // through the direct map.
+            let word = unsafe { *narf_memory::PhysAddr::new(own).kernel_ptr::<u64>() };
+            if word != 0x5afe_0000 + page {
+                return Err("the copy of a locked page has other contents");
+            }
+        }
+        if now[2..] != shared[2..] || frames(&child) != shared {
+            return Err("mprotect copied a page that is not locked for good");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/populate/mprotect_locked",
+    smoke_mprotect_of_a_locked_mapping_breaks_cow
+);
+
 /// A range running past the end of the mapping into unmapped space
 /// fails with ENOMEM — and the mapped prefix stays populated (Linux:
 /// pages populated before the failure remain; there is no rollback).

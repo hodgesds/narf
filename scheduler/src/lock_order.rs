@@ -15,6 +15,7 @@
 //! kernel that does not check ([`narf_lib::lockdep::CHECKED`]).
 
 use narf_lib::lockdep::{self, HeldSleeping, LockMap, SleepingStack};
+use narf_memory::slowpath::ReclaimClass;
 
 /// Of the executor's stack, per CPU.
 static EXECUTOR: [SleepingStack; narf_lib::percpu::MAX_CPUS] =
@@ -69,6 +70,36 @@ pub fn taken(map: &LockMap, nest: u8, waited: bool) -> HeldSleeping<'_> {
     unsafe { lockdep::taken_sleeping(list, map, nest, waited) }
 }
 
+/// What reclaim is in the order of locks (`__fs_reclaim_map`): every pass that may enter
+/// a filesystem holds it, and every allocation that could begin one takes it for a
+/// moment ([`narf_memory::slowpath`]). So whoever allocates with a lock held that reclaim
+/// takes is found out, whether memory is short or not.
+static FS_RECLAIM: LockMap = LockMap::new();
+
+/// The class for [`narf_memory::slowpath::install_reclaim_class`].
+pub static RECLAIM_CLASS: ReclaimClass = ReclaimClass {
+    hold: in_reclaim,
+    touch: might_reclaim,
+};
+
+fn in_reclaim(work: &mut dyn FnMut()) {
+    // Whoever keeps the CPU does not wait for memory. A stack that reclaims already may
+    // have polled a task on top, which is not in the middle of that.
+    if !crate::device_lock::may_run_others() || chained(&FS_RECLAIM) != 0 {
+        return work();
+    }
+    before(&FS_RECLAIM, 0);
+    let held = taken(&FS_RECLAIM, 0, true);
+    work();
+    drop(held);
+}
+
+fn might_reclaim() {
+    if lockdep::any_sleeping(own()) {
+        in_reclaim(&mut || {});
+    }
+}
+
 mod tests {
     use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -121,6 +152,42 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/lock_order", smoke_lock_order_of_sleeping_locks);
+
+    /// A lock that reclaim takes is not held by who allocates, unless a scope keeps
+    /// reclaim out of filesystems.
+    fn smoke_lock_order_of_reclaim() -> TestResult {
+        use narf_memory::context::MemallocScope;
+        use narf_memory::slowpath::as_reclaim;
+
+        static OF_RECLAIM: SleepingLock<()> = SleepingLock::new(());
+        static OF_A_CALLER: SleepingLock<()> = SleepingLock::new(());
+        if !CHECKED {
+            return TestResult::Skip("this kernel does not check the order of locks");
+        }
+        if !crate::device_lock::may_run_others() {
+            return TestResult::Skip("the tests keep the CPU");
+        }
+        narf_memory::slowpath::install_reclaim_class(&super::RECLAIM_CLASS);
+        let allocate = || drop(core::hint::black_box(alloc::boxed::Box::new([0u8; 64])));
+        as_reclaim(true, || drop(OF_RECLAIM.lock()));
+        let held = OF_A_CALLER.lock();
+        allocate();
+        drop(held);
+        let held = OF_RECLAIM.lock();
+        let scope = MemallocScope::nofs();
+        allocate();
+        drop(scope);
+        if take_report().is_some() {
+            return TestResult::Fail("an allocation that reclaim cannot wait for was reported");
+        }
+        allocate();
+        drop(held);
+        if take_report().is_none() {
+            return TestResult::Fail("memory was asked for with a lock of reclaim held, unseen");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/lock_order", smoke_lock_order_of_reclaim);
 
     /// A sleeping holder's lock is its own and not its CPU's: what another task
     /// takes there meanwhile is not ordered after it.

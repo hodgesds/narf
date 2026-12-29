@@ -68,6 +68,7 @@ use narf_block::IoDir;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -154,6 +155,7 @@ impl Controller for IoController {
     ) -> TcbArc<dyn ControllerState> {
         install_hook_once();
         TcbArc::new(IoState {
+            css: CssRef::new(),
             weight: IrqSafeSpinLock::new(DEFAULT_WEIGHT),
             stats: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
             limits: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
@@ -168,6 +170,7 @@ impl Controller for IoController {
 
 #[derive(Debug)]
 pub struct IoState {
+    css: CssRef,
     /// `io.weight` default (1..=10000).
     weight: IrqSafeSpinLock<u64>,
     /// Per-device charged counters, keyed by `dev` (MAJ:MIN packed).
@@ -484,6 +487,10 @@ impl ControllerState for IoState {
             file,
             "io.max" | "io.weight" | "io.latency" | "io.cost.qos" | "io.cost.model"
         )
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

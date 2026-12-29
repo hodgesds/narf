@@ -64,6 +64,8 @@ struct GemBacking {
     /// suspend ([`GemObject::backup_pinned`]): its data saved to system
     /// memory while `vram` stays reserved, until the resume copies it back.
     suspend_backup: Option<SuspendBackup>,
+    /// What `frames` count in `vm_committed_as` ([`PageKind::Charged`]).
+    commit: narf_memory::commit::Committed,
 }
 
 /// A pinned VRAM object's saved contents (`xe_bo_evict_pinned`): the data
@@ -316,6 +318,7 @@ impl GemObject {
                 foreign: narf_lib::tcb_arena::TcbVec::new(),
                 foreign_generation: 0,
                 suspend_backup: None,
+                commit: narf_memory::commit::Committed::new(),
             }),
             storage: AtomicU8::new(STORAGE_SYSTEM),
             vram_page_sz: AtomicU64::new(PAGE),
@@ -358,12 +361,13 @@ impl GemObject {
     fn from_pages(pages: SystemPages, offset: MmapOffset) -> Self {
         let mut object = Self::empty(offset);
         object.size = pages.size();
-        let (frames, wc) = pages.into_parts();
+        let (frames, wc, commit) = pages.into_parts();
         object.combined = !wc.is_empty();
         {
             let mut backing = object.backing.lock();
             backing.frames = frames;
             backing.wc = wc;
+            backing.commit = commit;
         }
         object
     }
@@ -599,7 +603,8 @@ impl GemObject {
     }
 
     /// Give an object that is used for the first time its pages
-    /// (`i915_gem_object_get_pages`), charged to the caller's memory cgroup. It
+    /// (`i915_gem_object_get_pages`), charged to the caller's memory cgroup and
+    /// counted in `vm_committed_as` until they go (its file has `VM_NORESERVE`). It
     /// waits for reclaim: call it with no lock held that spins.
     pub(crate) async fn populate(&self) -> Result<(), FsError> {
         if self.needs_pages() {
@@ -619,11 +624,12 @@ impl GemObject {
 
     /// Take `pages`, unless another use was first or the object was purged.
     fn adopt(&self, pages: SystemPages) {
-        let (mut frames, _) = pages.into_parts();
+        let (mut frames, _, mut commit) = pages.into_parts();
         {
             let mut backing = self.backing.lock();
             if !self.is_purged() && self.unpopulated.swap(false, Ordering::AcqRel) {
                 core::mem::swap(&mut backing.frames, &mut frames);
+                core::mem::swap(&mut backing.commit, &mut commit);
                 self.recount(&backing);
             }
         }
@@ -758,6 +764,9 @@ impl GemObject {
                 if taken[0].is_none() {
                     piece = backing.wc.pop();
                 }
+                // i915_gem_object_truncate: the pages leave the shmem file.
+                let left = backing.commit.pages().min(backing.frames.len() as u64);
+                backing.commit.settle(left);
                 self.recount(&backing);
             }
             let before = freed;
@@ -3204,6 +3213,58 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_gem",
         smoke_purgeable_shrinker_reclaims_dontneed
+    );
+
+    /// The pages of an i915 object count in `vm_committed_as` and as shared memory, as
+    /// those of its shmem file: from its first use until they are purged or the object
+    /// goes. Those of TTM do not.
+    fn smoke_shmem_object_counts_as_committed() -> TestResult {
+        use narf_memory::commit::memory_committed;
+        use narf_memory::vmstat::{node_pages, NodeItem};
+        /// More than the shared memory of others may change by meanwhile.
+        const PAGES: u64 = 512;
+        let gem = GemState::new();
+        let make = |pages: u64| {
+            gem.create_unpopulated(pages * PAGE, None, |_, _| Ok(()))
+                .unwrap()
+        };
+        let shmem = node_pages(None, NodeItem::Shmem);
+        let large = make(PAGES);
+        gem.object(large).unwrap().populate_now().unwrap();
+        let grown = node_pages(None, NodeItem::Shmem).saturating_sub(shmem);
+        gem.close(large).unwrap();
+        let left = node_pages(None, NodeItem::Shmem).saturating_sub(shmem);
+        if grown < PAGES / 2 || left > PAGES / 2 {
+            return TestResult::Fail("a shmem object does not count as shared memory");
+        }
+        let before = memory_committed();
+        let plain = gem.create(3 * PAGE, |_, _| Ok(())).unwrap();
+        let (first, second) = (make(3), make(3));
+        if memory_committed() != before {
+            return TestResult::Fail("pages that are of no shmem file, or not there, count");
+        }
+        for handle in [first, second, second] {
+            gem.object(handle).unwrap().populate_now().unwrap();
+        }
+        if memory_committed() != before + 6 {
+            return TestResult::Fail("the pages of a shmem object do not count");
+        }
+        assert!(gem.object(first).unwrap().madvise_purgeable(true));
+        assert_eq!(gem.fixture_shrink_purgeable(), 3 * PAGE);
+        if memory_committed() != before + 3 {
+            return TestResult::Fail("purged pages count");
+        }
+        for handle in [plain, first, second] {
+            gem.close(handle).unwrap();
+        }
+        if memory_committed() != before {
+            return TestResult::Fail("the pages of a closed object count");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_gem",
+        smoke_shmem_object_counts_as_committed
     );
 
     /// A purged object keeps its handle and size and has no pages: CPU
