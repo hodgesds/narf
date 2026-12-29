@@ -70,7 +70,9 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use narf_arch::barrier::dma_wmb;
 use narf_bus::{
@@ -573,7 +575,7 @@ pub struct Xhci {
     /// USB3 sibling and then fail Address Device.
     port_protocols: [u8; 256],
     /// What each root port can do with USB 2 link power management.
-    l1_ports: [L1Port; 256],
+    l1_ports: Box<[L1Port]>,
     /// Highest Minor Revision of the USB 3 Supported Protocol
     /// Capabilities (Linux `usb3_rhub.min_rev`): 0x10 / 0x20 for USB 3.1
     /// / 3.2 hosts, or 0x1 on early 3.1 hosts.
@@ -1647,7 +1649,7 @@ impl Xhci {
         // for cap id 2 (Supported Protocol) which describes a
         // contiguous range of port numbers + their USB version.
         let mut port_protocols = [0u8; 256];
-        let mut l1_ports = [L1Port::None; 256];
+        let mut l1_ports = vec![L1Port::None; 256].into_boxed_slice();
         let mut usb3_min_rev = 0u8;
         let mut port_siblings = [0u8; 256];
         // Up to four Supported Protocol caps in practice (USB2 +

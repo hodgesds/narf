@@ -33,9 +33,11 @@
 //! same register, and a bit of its own in the status register at 0xf4 (Linux
 //! v7.4 `drivers/pinctrl/pinctrl-amd.c`, `base_rgpio`).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -144,8 +146,9 @@ pub struct AmdFchGpio {
     irq_vector: Option<u8>,
     /// The pins, and the lock for their registers. IrqSafeSpinLock so
     /// the ISR can scan it without disabling interrupts on the kernel
-    /// side.
-    pins: IrqSafeSpinLock<[Pin; MAX_PINS]>,
+    /// side. On the heap from the start: the array is more than a stack frame
+    /// may have.
+    pins: IrqSafeSpinLock<Box<[Pin]>>,
 }
 
 impl core::fmt::Debug for AmdFchGpio {
@@ -169,7 +172,7 @@ impl AmdFchGpio {
             needs_vector: false,
             pin_count,
             irq_vector,
-            pins: IrqSafeSpinLock::new([Pin::NEW; MAX_PINS]),
+            pins: IrqSafeSpinLock::new(vec![Pin::NEW; MAX_PINS].into_boxed_slice()),
         }
     }
 
