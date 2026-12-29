@@ -142,8 +142,14 @@ impl Rate {
     }
 
     /// `tcp_rate_skb_delivered`, `tcp_rate_gen`: all that was sent is acknowledged, by an ACK
-    /// that goes at `now` and needs `rtt_us`. These are `delivered` segments and `bytes`.
+    /// that goes at `now` and needs `rtt_us`. These are `delivered` segments and `bytes`. One
+    /// for nothing new, as that of a FIN, says nothing of the rate.
     pub(super) fn acked(&self, delivered: u32, bytes: u64, rtt_us: u32, now: u64) {
+        // An ACK of another CPU may have been for more.
+        let acked = bytes.saturating_sub(self.acked_bytes.fetch_max(bytes, Relaxed));
+        if acked == 0 {
+            return;
+        }
         let now = now + u64::from(rtt_us) * 1000;
         let limited = self.app_limited.load(Relaxed);
         if limited != 0 && delivered.wrapping_sub(limited) as i32 > 0 {
@@ -157,19 +163,20 @@ impl Rate {
         let to_send = sent.saturating_sub(last.first_tx_ns.load(Relaxed));
         let to_hear = now.saturating_sub(last.delivered_ns.load(Relaxed));
         let interval_us = u32::try_from(to_send.max(to_hear) / 1000).unwrap_or(u32::MAX);
-        let segments = delivered.wrapping_sub(last.delivered.load(Relaxed));
+        // More was sent meanwhile if this is below 0.
+        let segments = delivered.wrapping_sub(last.delivered.load(Relaxed)) as i32;
+        let segments = u32::try_from(segments).unwrap_or(0);
         let is_app_limited = last.is_app_limited.load(Relaxed);
         let faster = || {
             let (best, in_us) = (self.delivered.load(Relaxed), self.interval_us.load(Relaxed));
             u64::from(segments) * u64::from(in_us) >= u64::from(best) * u64::from(interval_us)
         };
         // One that the program held back counts only if it is the fastest.
-        if interval_us >= rtt_us && (!is_app_limited || faster()) {
+        if segments != 0 && interval_us >= rtt_us && (!is_app_limited || faster()) {
             self.delivered.store(segments, Relaxed);
             self.interval_us.store(interval_us, Relaxed);
             self.is_full.store(!is_app_limited, Relaxed);
         }
-        let acked = bytes.saturating_sub(self.acked_bytes.swap(bytes, Relaxed));
         if self.has_model.load(Relaxed) {
             self.feed(acked, rtt_us, now);
         }
@@ -193,7 +200,8 @@ impl Rate {
     /// `tcp_compute_delivery_rate` in bytes a second, with segments of `mss`.
     pub(super) fn of(&self, mss: u32) -> u64 {
         let segments = u64::from(self.delivered.load(Relaxed));
-        (segments * u64::from(mss) * 1_000_000)
+        (segments * u64::from(mss))
+            .saturating_mul(1_000_000)
             .checked_div(self.interval_us.load(Relaxed).into())
             .unwrap_or(0)
     }
@@ -275,6 +283,11 @@ mod tests {
         let info = end.info(now);
         kt_assert!(!info.is_app_limited, "a writer that waits for room idles");
         kt_assert_eq!(info.delivery_rate, in_a_round_trip(1));
+        // The ACK of a FIN is for no data.
+        other.finish(None);
+        let after = end.info(now);
+        kt_assert_eq!(after.delivery_rate, info.delivery_rate);
+        kt_assert!(!after.is_app_limited && other.info(now).is_app_limited);
         TestResult::Pass
     }
     kernel_test_in!(

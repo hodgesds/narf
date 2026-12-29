@@ -1774,6 +1774,7 @@ fn timeout_mark_lost(t: &mut Tcb) {
     let reneging = t.retx_queue.front().is_some_and(|r| r.sacked);
     if reneging {
         stat(t, Mib::SackReneging);
+        super::delivery::reneges(t);
         t.scoreboard = SenderScoreboard::new();
     }
     t.loss.reno_sacked = 0;
@@ -2256,6 +2257,10 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
         let (una, high) = (t.snd_una, t.snd_nxt);
         super::rate::measured(t, rtt, false);
         t.rtt.sample_acked(rtt, una, high);
+    }
+    // A SYN-ACK is one of the request, and in no queue of the connection.
+    if let Some(syn) = syn.filter(|syn| syn.flags & crate::pkt_tcp::FLAG_ACK == 0) {
+        super::delivery::syn_acked(t, syn.sent_at_cycles, syn.mark);
     }
     t.loss.marked = false;
     clear_xmit_timer(t);
