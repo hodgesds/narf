@@ -153,7 +153,12 @@ impl SocketFile {
             ..Default::default()
         };
         match send_whole(ns, packet, &to, out.as_deref(), &flow) {
-            Ok(()) => SocketOpResult::Ok(packet.len() as u64),
+            Ok(()) => {
+                if ipc.way.confirm {
+                    let _ = self.confirm6(ipc.way, &to, oif, &flow);
+                }
+                SocketOpResult::Ok(packet.len() as u64)
+            }
             Err(SendError::TooLong(_)) => SocketOpResult::Err(SockError::MsgSize),
             Err(SendError::TooShort) => SocketOpResult::Err(SockError::InvalidArg),
             Err(SendError::NoRoute(errno)) => {

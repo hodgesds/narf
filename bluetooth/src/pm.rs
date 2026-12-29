@@ -65,7 +65,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Idle timeout (ms) a fresh controller reports, and the value the
 /// USB hub autosuspend pass effectively enforces.
@@ -105,7 +105,8 @@ impl Default for PmState {
 
 /// Per-controller PM state, keyed by HCI index. A missing entry
 /// reads as the default state (unparked, default idle timeout).
-static STATES: IrqSafeSpinLock<BTreeMap<usize, PmState>> = IrqSafeSpinLock::new(BTreeMap::new());
+static STATES: SharedRegistryLock<BTreeMap<usize, PmState>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 fn state(index: usize) -> PmState {
     *STATES.lock().entry(index).or_default()

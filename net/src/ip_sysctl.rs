@@ -30,31 +30,16 @@ pub enum Key {
     /// `net.ipv4.ip_default_ttl` of another namespace than the initial one, 0 until it
     /// is set ([`default_ttl`]).
     DefaultTtl,
-    /// `net.ipv6.auto_flowlabels`, one more than its value, 0 until it is set
-    /// ([`auto_flow_labels`]).
-    AutoFlowLabels,
-    /// `net.ipv6.flowlabel_state_ranges`: the flow labels that the kernel makes have the
-    /// highest bit, as those that nobody keeps a state for.
-    FlowLabelStateRanges,
-    /// `net.ipv6.flowlabel_reflect`: which answers have the flow label of what they answer
-    /// ([`crate::ipv6::flowlabel::Reflect`]).
-    FlowLabelReflect,
 }
 
-const KEYS: usize = 7;
+const KEYS: usize = 4;
 
 impl Key {
     /// The largest value that a write may set.
     fn most(self) -> u8 {
         match self {
-            Self::BindV6Only | Self::NoPmtuDisc | Self::DefaultTtl | Self::FlowLabelStateRanges => {
-                u8::MAX
-            }
+            Self::BindV6Only | Self::NoPmtuDisc | Self::DefaultTtl => u8::MAX,
             Self::TcpReflectTos => 1,
-            // `IP6_AUTO_FLOW_LABEL_MAX`.
-            Self::AutoFlowLabels => 3,
-            // `flowlabel_reflect_max`.
-            Self::FlowLabelReflect => 7,
         }
     }
 }
@@ -80,80 +65,8 @@ pub fn store(net_ns_id: u64, key: Key, text: &str) -> Result<(), i32> {
     let value = value
         .filter(|value| *value <= key.most())
         .ok_or(errno::EINVAL as i32)?;
-    let kept = match key {
-        Key::AutoFlowLabels => value + 1,
-        _ => value,
-    };
-    SET.lock().entry(net_ns_id).or_default()[key as usize] = kept;
-    if matches!(
-        key,
-        Key::AutoFlowLabels | Key::FlowLabelStateRanges | Key::FlowLabelReflect
-    ) {
-        LABELS_SET.store(true, Ordering::Relaxed);
-    }
+    SET.lock().entry(net_ns_id).or_default()[key as usize] = value;
     Ok(())
-}
-
-/// Whether a namespace was given one of the settings for flow labels. Until then no packet
-/// looks for them.
-static LABELS_SET: AtomicBool = AtomicBool::new(false);
-
-/// `net.ipv6.auto_flowlabels`: 0 for no flow labels but those that sockets name, 1 for some
-/// unless a socket does not want them, 2 only if one does, and 3 always.
-fn auto_flow_labels(net_ns_id: u64) -> u8 {
-    /// `IP6_DEFAULT_AUTO_FLOW_LABELS`.
-    const DEFAULT: u8 = 1;
-    if !LABELS_SET.load(Ordering::Relaxed) {
-        return DEFAULT;
-    }
-    match get(net_ns_id, Key::AutoFlowLabels) {
-        0 => DEFAULT,
-        set => set - 1,
-    }
-}
-
-/// What the file `auto_flowlabels` shows.
-pub fn show_auto_flow_labels(net_ns_id: u64) -> String {
-    format!("{}\n", auto_flow_labels(net_ns_id))
-}
-
-/// `net.ipv6.flowlabel_reflect`.
-pub(crate) fn reflected_flow_labels(net_ns_id: u64) -> u8 {
-    match LABELS_SET.load(Ordering::Relaxed) {
-        true => get(net_ns_id, Key::FlowLabelReflect),
-        false => 0,
-    }
-}
-
-/// `ip6_autoflowlabel`: what `IPV6_AUTOFLOWLABEL` reads for a socket of namespace
-/// `net_ns_id` that set it to `asked`, if it did.
-pub fn auto_flow_label(net_ns_id: u64, asked: Option<bool>) -> bool {
-    // `ip6_default_np_autolabel`.
-    asked.unwrap_or_else(|| matches!(auto_flow_labels(net_ns_id), 1 | 3))
-}
-
-/// `ip6_make_flowlabel`: whether a packet of such a socket that names no flow label gets one.
-pub(crate) fn makes_flow_label(net_ns_id: u64, asked: Option<bool>) -> bool {
-    match auto_flow_labels(net_ns_id) {
-        0 => false,
-        3 => true,
-        _ => auto_flow_label(net_ns_id, asked),
-    }
-}
-
-/// The flow label that a packet with the hash `hash` gets then.
-pub(crate) fn flow_label_of(net_ns_id: u64, hash: u32) -> u32 {
-    /// `IPV6_FLOWLABEL_STATELESS_FLAG`.
-    const STATELESS: u32 = 0x0008_0000;
-    let word = u32::from_be_bytes(hash.rotate_left(16).to_ne_bytes());
-    let label = word & crate::ipv6::tx_headers::FLOWLABEL_MASK;
-    let ranges =
-        LABELS_SET.load(Ordering::Relaxed) && get(net_ns_id, Key::FlowLabelStateRanges) != 0;
-    if ranges {
-        label | STATELESS
-    } else {
-        label
-    }
 }
 
 /// `IPDEFTTL`.

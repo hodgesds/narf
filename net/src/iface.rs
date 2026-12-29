@@ -134,17 +134,10 @@ pub struct DeviceConfig {
     pub mtu: u32,
     pub promiscuous: bool,
     pub all_multicast: bool,
+    /// Every multicast group that the stack listens to is among them, those of IPv4 and
+    /// IPv6 that sockets join as well.
     pub addresses: Vec<HwAddr>,
 }
-
-/// Whether [`DeviceConfig::addresses`] has every multicast group the stack
-/// listens to. LINUX-GAP: it has the ones of IPv6 addresses (all nodes,
-/// solicited node), but not 224.0.0.1 nor the groups sockets join
-/// (`ip_mc_inc_group`, `ipv6_sock_mc_join`). r8169, rtl8126, rtl8127, e1000 and
-/// i40e take all multicast as long as this is `false`. LINUX-GAP: igc, aqc1xx,
-/// e100, rtl8125, ax88179 and lan95xx filter by the list as it is, and do not
-/// hear the groups that are missing from it.
-pub const STACK_REGISTERS_MC_GROUPS: bool = false;
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
@@ -449,12 +442,18 @@ pub struct NetIfaceEntry {
 }
 
 /// What a device takes, its counters for each CPU included.
-const DEVICE_MEMORY: usize =
-    size_of::<NetIfaceEntry>() + size_of::<RxCounters>() + crate::ipv6::conf::DEVICE_MEMORY;
+const DEVICE_MEMORY: usize = size_of::<NetIfaceEntry>()
+    + size_of::<RxCounters>()
+    + narf_lib::sysctl::ipv4_conf::DEVICE_MEMORY
+    + crate::igmp::DEVICE_MEMORY
+    + crate::ipv6::conf::DEVICE_MEMORY;
 
-/// What the network keeps for a namespace from its start: its `lo`, and what IPv6 has.
+/// What the network keeps for a namespace from its start: its `lo`, and what IPv4 and IPv6
+/// have.
 pub(crate) const NAMESPACE_MEMORY: usize = size_of::<NamespaceLoopbackEntry>()
     + size_of::<RxCounters>()
+    + narf_lib::sysctl::ipv4_conf::NAMESPACE_MEMORY
+    + crate::igmp::DEVICE_MEMORY
     + crate::ipv6::conf::NAMESPACE_MEMORY;
 
 /// Have `register` make the device of a [`Claim::User`], which is charged to the
@@ -1180,8 +1179,9 @@ pub fn register_static(pattern: &str, mac: [u8; 6], send: SendFn) -> &'static st
 /// they go with the device (`devinet_sysctl_unregister`).
 static DEV_CONF_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// `fn(iface_name, present)` — publish an interface's conf keys, or remove them.
-pub type DevConfFn = fn(&str, bool);
+/// `fn(iface_name, v6, present)` — publish the conf keys that an interface has for IPv4, or
+/// for IPv6, or remove them.
+pub type DevConfFn = fn(&str, bool, bool);
 
 /// Install the procfs registration hook. Idempotent.
 pub fn install_dev_conf_hook(hook: DevConfFn) {
@@ -1249,23 +1249,32 @@ fn reset_dev_conf(iface_name: &str) {
 /// Seed interface `iface_name`'s conf values and publish their keys, or forget
 /// both.
 fn dev_conf_event(iface_name: &str, present: bool) {
+    for v6 in [false, true] {
+        family_event(iface_name, v6, present);
+    }
+}
+
+/// [`dev_conf_event`] for IPv4 alone, or for IPv6: a device has a family no more while its
+/// MTU is too small for it.
+pub(crate) fn family_event(iface_name: &str, v6: bool, present: bool) {
     let v = DEV_CONF_HOOK.load(Ordering::Acquire);
     if v == 0 {
         // No procfs yet — still seed the value so the datapath has one.
-        if present {
-            narf_lib::sysctl::ipv4::init_device_conf(iface_name);
-            let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
-            narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
-        } else {
-            narf_lib::sysctl::ipv4::forget_device_conf(iface_name);
-            narf_lib::sysctl::ipv6::forget_device_conf(iface_name);
+        let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
+        match (v6, present) {
+            (false, true) => narf_lib::sysctl::ipv4::init_device_conf(net_ns_id, iface_name),
+            (false, false) => narf_lib::sysctl::ipv4::forget_device_conf(iface_name),
+            (true, true) => {
+                narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
+            }
+            (true, false) => narf_lib::sysctl::ipv6::forget_device_conf(iface_name),
         }
         return;
     }
     // SAFETY: v was stored by install_dev_conf_hooks as a DevConfFn
     // fn-pointer; non-zero confirms it.
     let f: DevConfFn = unsafe { core::mem::transmute(v) };
-    f(iface_name, present);
+    f(iface_name, v6, present);
 }
 
 static OWNERSHIP_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -2884,12 +2893,14 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::arp_cache::remove_interface(key);
         crate::tcp_stack::neigh_del_timers_on(key);
     }
-    for (entry, _, retirement) in moved {
+    for (mut entry, _, retirement) in moved {
         retirement.notify();
         net_sysfs_notify(NetSysfsEvent::Updated(&entry.name));
         // `inetdev_destroy`, then `inetdev_init` and `ipv6_add_dev` in the initial
         // namespace, where it makes itself no address before it is set up.
         reset_dev_conf(&entry.name);
+        entry.link_up = false;
+        crate::igmp::is_there(0, &entry.name);
         crate::ipv6::conf::device_added(&entry);
     }
 }
@@ -2962,6 +2973,10 @@ struct NamespaceLoopbackEntry {
 #[derive(Debug)]
 struct LoopbackAddr {
     addr: ([u8; 4], u8),
+    /// `IFA_F_SECONDARY`. The primary ones come first.
+    secondary: bool,
+    /// The others of its flags ([`crate::ifaddr::kept_flags`]).
+    flags: u32,
     /// As for the addresses of other devices ([`crate::ifaddr`]).
     _memory: ObjMemory,
 }
@@ -2978,6 +2993,8 @@ pub struct NamespaceLoopback {
     pub up: bool,
     /// The IPv4 addresses, `(address, prefix length)`, in list order.
     pub ipv4: Vec<([u8; 4], u8)>,
+    /// Of each of them whether it is a secondary one, and its other flags.
+    pub(crate) flags: Vec<(bool, u32)>,
     pub mtu: u32,
     pub stats: IfaceCounterSnapshot,
 }
@@ -3043,6 +3060,7 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
         ifname: lo.entry.ifname.clone(),
         up: lo.entry.link_up,
         ipv4: lo.ipv4.iter().map(|a| a.addr).collect(),
+        flags: lo.ipv4.iter().map(|a| (a.secondary, a.flags)).collect(),
         mtu: lo.entry.mtu,
         stats: stats_of(&lo.entry),
     })
@@ -3053,9 +3071,9 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
 pub enum LoopbackChange {
     /// `dev_change_flags`: set or clear IFF_UP.
     Link(bool),
-    /// `__inet_insert_ifa` of `(address, prefix length)`.
-    AddIpv4([u8; 4], u8),
-    /// `devinet_ioctl`: set the primary without promoting a secondary.
+    /// `__inet_insert_ifa` of `(address, prefix length)` with `ifa_flags`.
+    AddIpv4([u8; 4], u8, u32),
+    /// `devinet_ioctl`: put this one in the place of the first.
     SetPrimaryIpv4([u8; 4], u8),
     /// `inet_del_ifa` of `(address, prefix length)`.
     DelIpv4([u8; 4], u8),
@@ -3074,6 +3092,11 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
         }
         _ => ObjMemory::default(),
     };
+    let promote = {
+        use narf_lib::sysctl::ipv4_conf::{all, device_in, Key};
+        let key = Key::PromoteSecondaries;
+        all(net_ns_id, key) != 0 || device_in(net_ns_id, "lo", key) != 0
+    };
     let changed = {
         let mut g = NAMESPACE_LOOPBACKS.lock();
         let lo = g
@@ -3087,32 +3110,31 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
                     // `inetdev_event(NETDEV_UP)`: a loopback device gets
                     // 127.0.0.1/8; `inet_insert_ifa` drops it when the same
                     // address is already configured.
-                    lo.insert_ipv4([127, 0, 0, 1], 8, memory);
+                    lo.insert_ipv4(([127, 0, 0, 1], 8), 0, memory);
                 }
                 changed
             }
-            LoopbackChange::AddIpv4(addr, prefix_len) => lo.insert_ipv4(addr, prefix_len, memory),
+            LoopbackChange::AddIpv4(addr, prefix_len, flags) => {
+                lo.insert_ipv4((addr, prefix_len), flags, memory)
+            }
             LoopbackChange::SetPrimaryIpv4(addr, prefix_len) => {
                 let new = (addr, prefix_len);
                 if lo.ipv4.first().is_some_and(|a| a.addr == new) {
                     return Ok(false);
                 }
+                let flags = lo.ipv4.first().map_or(0, |a| a.flags);
                 if !lo.ipv4.is_empty() {
-                    lo.ipv4.remove(0);
+                    lo.delete_ipv4(0, promote);
                 }
-                lo.ipv4.retain(|a| a.addr != new);
-                let first = LoopbackAddr {
-                    addr: new,
-                    _memory: memory,
-                };
-                lo.ipv4.insert(0, first);
-                lo.entry.ipv4 = addr;
+                // It may be there as one of the others.
+                let _ = lo.insert_ipv4(new, flags, memory);
+                lo.entry.ipv4 = lo.ipv4.first().map_or(addr, |a| a.addr.0);
                 true
             }
             LoopbackChange::DelIpv4(addr, prefix_len) => {
                 let at = lo.ipv4.iter().position(|a| a.addr == (addr, prefix_len));
                 if let Some(at) = at {
-                    lo.ipv4.remove(at);
+                    lo.delete_ipv4(at, promote);
                     lo.entry.ipv4 = lo.ipv4.first().map_or([0; 4], |a| a.addr.0);
                 }
                 at.is_some()
@@ -3131,32 +3153,87 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
     }
     match change {
         LoopbackChange::Link(false) => {
+            crate::igmp::down(net_ns_id, "lo");
             crate::ipv6::addrs::device_down(net_ns_id, "lo");
             if changed {
                 crate::route::device_down(net_ns_id, "lo");
             }
         }
         LoopbackChange::Link(true) if changed => {
+            crate::igmp::up(net_ns_id, "lo");
             crate::ipv6::addrs::device_up(net_ns_id, "lo");
         }
         _ => {}
     }
+    let link = match change {
+        LoopbackChange::Link(up) if changed => Some(up),
+        _ => None,
+    };
+    if let Some(up) = link.filter(|_| !crate::ipv6::conf::is_disabled(net_ns_id, "lo")) {
+        crate::ipv6::addrs::loopback_came_or_went(net_ns_id, up);
+    }
     Ok(changed)
 }
 
+/// Whether two addresses with the lengths of their prefixes are in one.
+fn same_prefix(a: ([u8; 4], u8), b: ([u8; 4], u8)) -> bool {
+    let mask = crate::ifaddr::prefix_to_mask(a.1);
+    a.1 == b.1 && (u32::from_be_bytes(a.0) ^ u32::from_be_bytes(b.0)) & mask == 0
+}
+
 impl NamespaceLoopbackEntry {
-    /// `__inet_insert_ifa`: append unless the same address and prefix is
-    /// already there; the first address is the primary.
-    fn insert_ipv4(&mut self, addr: [u8; 4], prefix_len: u8, memory: ObjMemory) -> bool {
-        if self.ipv4.iter().any(|a| a.addr == (addr, prefix_len)) {
+    /// Where a primary address goes: behind the last primary one.
+    fn behind_primary(&self) -> usize {
+        let last = self.ipv4.iter().rposition(|a| !a.secondary);
+        last.map_or(0, |at| at + 1)
+    }
+
+    /// A secondary address goes to the end.
+    fn place_ipv4(&mut self, addr: ([u8; 4], u8), flags: u32, memory: ObjMemory) {
+        let secondary = self.ipv4.iter().any(|a| same_prefix(a.addr, addr));
+        let at = if secondary {
+            self.ipv4.len()
+        } else {
+            self.behind_primary()
+        };
+        let own = LoopbackAddr {
+            addr,
+            secondary,
+            flags: crate::ifaddr::kept_flags(flags),
+            _memory: memory,
+        };
+        self.ipv4.insert(at, own);
+    }
+
+    /// `__inet_del_ifa`: the address at `at` goes. With a primary one go the secondary ones of
+    /// its prefix, or with `promote` the first of these takes its place.
+    fn delete_ipv4(&mut self, at: usize, promote: bool) {
+        let gone = self.ipv4.remove(at);
+        if gone.secondary {
+            return;
+        }
+        if !promote {
+            self.ipv4.retain(|a| !same_prefix(a.addr, gone.addr));
+            return;
+        }
+        let mut others = self.ipv4.iter();
+        let next = others.position(|a| same_prefix(a.addr, gone.addr));
+        if let Some(at) = next {
+            let mut next = self.ipv4.remove(at);
+            next.secondary = false;
+            let to = self.behind_primary();
+            self.ipv4.insert(to, next);
+        }
+    }
+
+    /// `__inet_insert_ifa`, unless the same address and prefix is already there.
+    fn insert_ipv4(&mut self, addr: ([u8; 4], u8), flags: u32, memory: ObjMemory) -> bool {
+        if self.ipv4.iter().any(|a| a.addr == addr) {
             return false;
         }
-        self.ipv4.push(LoopbackAddr {
-            addr: (addr, prefix_len),
-            _memory: memory,
-        });
+        self.place_ipv4(addr, flags, memory);
         if self.entry.ipv4 == [0; 4] {
-            self.entry.ipv4 = addr;
+            self.entry.ipv4 = addr.0;
         }
         true
     }
@@ -5693,18 +5770,23 @@ pub fn add_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
 /// IFA_F_NOPREFIXROUTE, which gets no kernel prefix route.
 pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_route: bool) {
     let memory = ObjMemory::default();
-    add_peer_addr(iface_name, addr, addr, prefix_len, prefix_route, memory);
+    let flags = if prefix_route {
+        0
+    } else {
+        crate::ipv6::addrs::IFA_F_NOPREFIXROUTE
+    };
+    add_peer_addr(iface_name, addr, addr, prefix_len, flags, memory);
 }
 
 /// [`add_addr_with`] for an address whose link leads to `peer`
-/// (`ip addr add ADDR peer PEER`), with the `memory` of
+/// (`ip addr add ADDR peer PEER`) and that has the `flags` (`IFA_F_*`), with the `memory` of
 /// [`crate::ifaddr::addr_memory`] if a program asked for it.
 pub(crate) fn add_peer_addr(
     iface_name: &str,
     addr: [u8; 4],
     peer: [u8; 4],
     prefix_len: u8,
-    prefix_route: bool,
+    flags: u32,
     memory: ObjMemory,
 ) {
     crate::ifaddr::iface_add_peer(
@@ -5712,7 +5794,7 @@ pub(crate) fn add_peer_addr(
         crate::ipv4::Ipv4Addr(addr),
         crate::ipv4::Ipv4Addr(peer),
         prefix_len,
-        prefix_route,
+        flags,
         memory,
     );
     // The first address a device gets is its primary: the source address
@@ -5747,28 +5829,40 @@ pub(crate) fn set_primary_ipv4(
         },
         memory,
     );
+    let first = crate::ifaddr::iface_primary_addr(&dev.name).map_or(addr, |first| first.addr.0);
     if let Some(entry) = IFACES.lock().as_mut().and_then(|ifaces| {
         ifaces
             .iter_mut()
             .find(|e| e.name == dev.name && e.net_ns_id == dev.net_ns_id)
     }) {
-        entry.ipv4 = addr;
+        entry.ipv4 = first;
     }
 }
 
-/// Remove an IPv4 address from the named interface. Removing the address
+/// Remove an IPv4 address from the named interface, and the secondary ones of its prefix
+/// with it ([`crate::ifaddr::iface_del_addr`]). Removing the address
 /// the stack sends from moves it to the next remaining address, or leaves
 /// the device with none.
 pub fn del_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
+    let before = crate::ifaddr::iface_addrs(iface_name);
     crate::ifaddr::iface_del_addr(iface_name, crate::ipv4::Ipv4Addr(addr), prefix_len);
-    let next = crate::ifaddr::iface_primary_addr(iface_name).map_or([0; 4], |next| next.addr.0);
+    let left = crate::ifaddr::iface_addrs(iface_name);
+    let next = left.first().map_or([0; 4], |next| next.addr.0);
     let mut g = IFACES.lock();
     if let Some(entry) = g
         .as_mut()
         .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == iface_name))
     {
-        if entry.ipv4 == addr {
+        if entry.ipv4 == addr || !left.iter().any(|held| held.addr.0 == entry.ipv4) {
             entry.ipv4 = next;
+        }
+    }
+    drop(g);
+    // `fib_del_ifaddr`: no packet leaves from an address that nobody has any more.
+    let net_ns_id = lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    for gone in before.iter().filter(|held| !left.contains(held)) {
+        if !is_local_addr_in(net_ns_id, gone.addr.0) {
+            crate::route::source_gone(net_ns_id, gone.addr);
         }
     }
 }

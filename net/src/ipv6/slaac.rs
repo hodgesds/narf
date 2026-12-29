@@ -95,19 +95,35 @@ pub fn process_pio(
     cfg: SlaacConfig,
     now_ns: u64,
 ) -> Vec<SlaacAddress> {
-    if !pio.autonomous || pio.prefix_len != 64 || !pio.usable() {
+    if !pio.autonomous || !pio.usable() {
         return Vec::new();
     }
     let net_ns_id = addrs::iface_namespace(iface);
+    let taken = take_prefix(net_ns_id, iface, mac, pio, cfg, now_ns);
+    taken.ok().flatten().into_iter().collect()
+}
+
+/// `addrconf_prefix_rcv_add_addr` with the address that `iface` has in the usable prefix
+/// `pio`. `None` where that is over and `iface` never had one; an error where `iface` can
+/// have none, since the prefix is not one of 64 bits, `iface` has no identifier, or no room.
+pub(super) fn take_prefix(
+    net_ns_id: u64,
+    iface: &str,
+    mac: [u8; 6],
+    pio: &RaPrefix,
+    cfg: SlaacConfig,
+    now_ns: u64,
+) -> Result<Option<SlaacAddress>, ()> {
+    if pio.prefix_len != 64 {
+        return Err(());
+    }
     let max_addresses = narf_lib::sysctl::ipv6::max_addresses(iface);
     let deadline = |lifetime_s: u32| match lifetime_s {
         u32::MAX => FOREVER_NS,
         s => now_ns.saturating_add(u64::from(s) * 1_000_000_000),
     };
     // With the identifier that the device has for it.
-    let Some(mut made) = ifid::for_prefix(net_ns_id, iface, mac, &pio.prefix) else {
-        return Vec::new();
-    };
+    let mut made = ifid::for_prefix(net_ns_id, iface, mac, &pio.prefix).ok_or(())?;
     if cfg.optimistic {
         made.flags |= addrs::IFA_F_OPTIMISTIC;
     }
@@ -122,17 +138,22 @@ pub fn process_pio(
         valid_deadline_ns: deadline(pio.valid_lifetime_s),
         temporary: false,
     };
-    if !addrs::autoconf_in(net_ns_id, addr, made, max_addresses, now_ns) {
-        return Vec::new();
-    }
-    // The lifetimes it has now may end before those it had.
-    super::timer::arm_at(deadline(pio.preferred_lifetime_s));
-    alloc::vec![SlaacAddress {
+    let taken = SlaacAddress {
         addr: made.addr,
         prefix_len: pio.prefix_len,
         preferred_lifetime_s: pio.preferred_lifetime_s,
         valid_lifetime_s: pio.valid_lifetime_s,
-    }]
+    };
+    if !addrs::autoconf_in(net_ns_id, addr, made, max_addresses, now_ns) {
+        return if pio.valid_lifetime_s == 0 {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    // The lifetimes it has now may end before those it had.
+    super::timer::arm_at(deadline(pio.preferred_lifetime_s));
+    Ok(Some(taken))
 }
 
 /// Mark an address as DAD-passed → Preferred.

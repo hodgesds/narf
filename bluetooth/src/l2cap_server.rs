@@ -182,6 +182,10 @@ pub struct Listener {
     /// `listen(2)` backlog. Like Linux's `sk_acceptq_is_full`, a channel
     /// is refused once more than this many wait.
     pub backlog: u32,
+    /// This side is to be the central of links that come in.
+    pub central: bool,
+    /// It is bound to the address of the controller, not to any.
+    pub exact: bool,
 }
 
 impl Listener {
@@ -198,6 +202,8 @@ impl Listener {
                 BT_SECURITY_LOW
             },
             backlog: u32::MAX,
+            central: false,
+            exact: false,
         }
     }
 }
@@ -275,6 +281,17 @@ impl ServerRegistry {
             .iter()
             .find(|(p, _)| *p == number)
             .map(|(_, listener)| *listener)
+    }
+
+    /// Whether anybody listens on L2CAP, and whether one of those that count
+    /// is to have this side be the central. With `exact`, or when a listener
+    /// is bound to the controller's own address, only such listeners count
+    /// (Linux `l2cap_connect_ind`).
+    pub fn asks_to_be_central(&self, exact: bool) -> (bool, bool) {
+        let all = || self.bredr.iter().chain(&self.le).map(|(_, l)| l);
+        let exact = exact || all().any(|l| l.exact);
+        let asks = all().any(|l| l.central && (l.exact || !exact));
+        (exact || all().next().is_some(), asks)
     }
 
     /// Release a `Generic` (socket-listener) registration. Service
