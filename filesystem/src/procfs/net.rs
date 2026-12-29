@@ -1124,8 +1124,10 @@ fn render_arp(namespace: u64) -> Vec<u8> {
     for e in arp_snapshot(namespace) {
         let _ = writeln!(
             s,
-            "{:<16} 0x1         0x{:X}         {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}     *        {}",
+            "{:<16} 0x{:x}         0x{:x}         {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}     *        {}",
             alloc::format!("{}.{}.{}.{}", e.ip[0], e.ip[1], e.ip[2], e.ip[3]),
+            // A proxy neighbour of every device has no type.
+            u8::from(e.iface != "*"),
             e.flags,
             e.mac[0], e.mac[1], e.mac[2], e.mac[3], e.mac[4], e.mac[5],
             e.iface,

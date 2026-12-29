@@ -87,6 +87,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     udp_sock::remove_namespace(net_ns_id);
     local_ports::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
+    arp_pneigh::remove_namespace(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     icmp_limit::remove_namespace(net_ns_id);
@@ -117,6 +118,7 @@ pub mod arp;
 pub mod arp_cache;
 #[cfg(any(test, feature = "kernel-test"))]
 mod arp_neigh_tests;
+mod arp_pneigh;
 mod arp_proxy;
 mod arp_rules;
 #[cfg(any(test, feature = "kernel-test"))]

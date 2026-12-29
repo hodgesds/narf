@@ -1159,7 +1159,22 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
             });
         }
     }
-    out
+    drop(g);
+    let neighbours = out.len();
+    // `arp_format_pneigh_entry`: ATF_PUBL and ATF_PERM.
+    loop {
+        let proxies = crate::arp_pneigh::list_from(net_ns_id, out.len() - neighbours);
+        if proxies.is_empty() {
+            return out;
+        }
+        out.extend(proxies.into_iter().map(|proxy| ArpSnapshot {
+            ip: proxy.ip,
+            mac: [0; 6],
+            iface: String::from(proxy.iface.as_deref().unwrap_or("*")),
+            flags: 0x0c,
+            state: ArpState::Failed,
+        }));
+    }
 }
 
 /// A neighbour for a listing: address, state now, MAC, and whether it is permanent.

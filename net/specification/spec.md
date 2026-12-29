@@ -5412,6 +5412,9 @@ References (public-only, all IETF documents):
   (`mcast_solicit`), `retrans_time_ms` apart; a known address is asked `ucast_solicit` times
   and then the link `mcast_resolicit` times; `app_solicit` questions go to programs. Two
   answers of different hosts within `locktime` (1 s) leave the first.
+- `arp_pneigh` has the addresses that this host answers ARP requests for although they are
+  another host's (NTF_PROXY entries, of a device or of all): on a device that forwards, if
+  packets for the address leave by another one, with the delay of `proxy_arp`.
 - `netlink_route::neightbl` shows both tables (RTM_GETNEIGHTBL, `ip ntable`), with
   `struct ndt_config` (a table is a list, so that what is said of a hash is 0) and
   `struct ndt_stats`, and changes them (RTM_SETNEIGHTBL): the values of a device, or of

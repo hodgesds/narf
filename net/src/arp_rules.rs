@@ -89,12 +89,13 @@ pub(crate) fn accepts_unasked(dev: &str, spa: [u8; 4]) -> bool {
     }
 }
 
-/// `arp_fwd_proxy`, `arp_fwd_pvlan`: whether `dev` answers a request of `spa` for `tpa`,
+/// `arp_fwd_proxy`, `arp_fwd_pvlan`, `pneigh_lookup`: whether `dev` answers a request of `spa` for `tpa`,
 /// which is not an address of this host but one that it forwards to.
 pub(crate) fn answers_for_another(net_ns_id: u64, dev: &str, spa: [u8; 4], tpa: [u8; 4]) -> bool {
     let proxy = conf::either(dev, Key::ProxyArp);
     let within = conf::either(dev, Key::ProxyArpPvlan);
-    if !(proxy || within)
+    let entered = crate::arp_pneigh::is_entered(net_ns_id, dev, tpa);
+    if !(proxy || within || entered)
         || !narf_lib::sysctl::ipv4::device_forwarding(dev)
         || crate::iface::is_broadcast_in(net_ns_id, tpa)
     {
@@ -116,7 +117,7 @@ pub(crate) fn answers_for_another(net_ns_id: u64, dev: &str, spa: [u8; 4], tpa: 
     if out == dev {
         return within && spa != tpa;
     }
-    proxy && other_medium(dev, out)
+    entered || (proxy && other_medium(dev, out))
 }
 
 /// `medium_id`: whether `dev` and `out` are not on one medium. 0 is a medium of its own,

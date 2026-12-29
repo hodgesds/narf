@@ -2028,7 +2028,26 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
     };
     let family = d.family;
     let mut numbers = Numbers::new(d.net_ns_id);
-    // `pneigh_dump_table`, for `nd_tbl` alone: IPv4 has no such entries.
+    // `pneigh_dump_table`, of `arp_tbl` and then of `nd_tbl`.
+    while proxy && (family == 0 || family == AF_INET) && !d.place.begun {
+        let entries = crate::arp_pneigh::list_from(d.net_ns_id, d.place.index);
+        if entries.is_empty() {
+            (d.place.index, d.place.begun) = (0, true);
+            break;
+        }
+        for entry in entries {
+            // One for every device has the number 0, which no filter lets through.
+            let ifindex = match entry.iface.as_deref() {
+                Some(iface) => numbers.of(iface),
+                None => Some(0),
+            };
+            if let Some(ifindex) = ifindex.filter(|ifindex| keep(*ifindex)) {
+                d.push(super::proxy_neigh::build4(&entry, ifindex, d.seq), flags)?;
+            }
+            d.place.index += 1;
+        }
+        d.reader.cond_resched();
+    }
     while proxy && (family == 0 || family == AF_INET6) {
         let entries = crate::ipv6::pneigh::list_from(d.net_ns_id, d.place.index);
         if entries.is_empty() {

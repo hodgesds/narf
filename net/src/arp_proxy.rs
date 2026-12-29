@@ -105,12 +105,14 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_CHANGE => {
             if dev.no_carrier() && conf::everywhere(&dev.name, Key::ArpEvictNocarrier) {
                 crate::arp_cache::flush(&dev.name, true);
+                crate::arp_pneigh::device_down(dev.net_ns_id, &dev.name, true);
                 forget_waiting(&dev.name);
             }
         }
         // `arp_ifdown`.
         nn::NETDEV_DOWN | nn::NETDEV_UNREGISTER => {
             crate::arp_cache::flush(&dev.name, false);
+            crate::arp_pneigh::device_down(dev.net_ns_id, &dev.name, false);
             forget_waiting(&dev.name);
         }
         _ => {}

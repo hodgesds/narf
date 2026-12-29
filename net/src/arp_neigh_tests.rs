@@ -264,3 +264,98 @@ fn arp_answers_for_others_wait_as_the_keys_say() -> TestResult {
     })
 }
 kernel_test_in!("net/arp_neigh", arp_answers_for_others_wait_as_the_keys_say);
+
+/// `pneigh_create`, `arp_process`: a router answers for the address that was entered for
+/// one device or for all, if it sends packets for it out of another one.
+fn arp_answers_for_proxy_neighbours() -> TestResult {
+    use crate::netlink_route as rt;
+    use narf_lib::sysctl::ipv4_conf::{self, Key};
+    const NET: u64 = 0x7636_00c5;
+    const A: &str = "v4proxy-a";
+    const B: &str = "v4proxy-b";
+    const NTF_PROXY: u8 = 0x08;
+    let ask = |kind: u16, flags: u16, ifindex: u32, ip: &[u8]| {
+        let mut request = Vec::new();
+        // `struct nlmsghdr`, `struct ndmsg` and NDA_DST.
+        request.extend_from_slice(&((32 + ip.len()) as u32).to_ne_bytes());
+        request.extend_from_slice(&kind.to_ne_bytes());
+        request.extend_from_slice(&(rt::NLM_F_REQUEST | flags).to_ne_bytes());
+        request.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        request.extend_from_slice(&[rt::AF_INET, 0, 0, 0]);
+        request.extend_from_slice(&ifindex.to_ne_bytes());
+        request.extend_from_slice(&[0, 0, NTF_PROXY, 0]);
+        request.extend_from_slice(&(4 + ip.len() as u16).to_ne_bytes());
+        request.extend_from_slice(&1u16.to_ne_bytes());
+        request.extend_from_slice(ip);
+        let options = rt::ReplyOptions {
+            net_admin: true,
+            ..Default::default()
+        };
+        rt::build_replies_with_options_in(NET, &request, None, options).unwrap_or_default()
+    };
+    let change = |kind: u16, ifindex: u32, ip: [u8; 4]| {
+        let replies = ask(kind, rt::NLM_F_ACK | rt::NLM_F_CREATE, ifindex, &ip);
+        let errno = replies.first().and_then(|reply| reply.get(16..20));
+        errno.map_or(i32::MIN, |e| -i32::from_ne_bytes([e[0], e[1], e[2], e[3]]))
+    };
+    with_net4(NET, &[A, B], || {
+        let index = |name| iface::ifindex_of_in(NET, name).ok_or("no device");
+        let (a, far) = (index(A)?, [10, 78, 1, 9]);
+        for name in [A, B] {
+            ipv4_conf::set_device(name, Key::Forwarding, 1);
+            ARP.set(NET, name, Var::ProxyDelay, 0);
+        }
+        let answers = |dev: &str, from: [u8; 4], target: [u8; 4]| {
+            let _ = sent4();
+            hears(NET, dev, ARP_OP_REQUEST, PEER, from, target);
+            let is_answer = |f: &Vec<u8>| {
+                f.get(20..22) == Some(&ARP_OP_REPLY.to_be_bytes()[..])
+                    && f.get(22..28) == Some(&MAC[..])
+                    && f.get(28..32) == Some(&target[..])
+            };
+            sent4().iter().any(is_answer)
+        };
+        let near = [10, 78, 0, 9];
+        if answers(A, near, far) {
+            return Err("an address is answered for that nobody entered");
+        }
+        if change(rt::RTM_NEWNEIGH, a, far) != 0 || !answers(A, near, far) {
+            return Err("a proxy neighbour is not answered for");
+        }
+        if answers(A, near, [10, 78, 1, 10]) {
+            return Err("another address is answered for");
+        }
+        if change(rt::RTM_NEWNEIGH, a, [10, 78, 0, 77]) != 0 || answers(A, near, [10, 78, 0, 77]) {
+            return Err("a neighbour on the same link is answered for");
+        }
+        if change(rt::RTM_NEWNEIGH, 0, near) != 0 || !answers(B, far, near) {
+            return Err("an entry without a device is not for every one");
+        }
+        let shown = ask(rt::RTM_GETNEIGH, rt::NLM_F_DUMP, 0, &[]);
+        let entries: Vec<_> = shown.iter().filter(|m| m[4..6] == [28, 0]).collect();
+        let first = entries.first().ok_or("no proxy neighbour is shown")?;
+        if entries.len() != 3 || first[26] != NTF_PROXY || attr(first, 12, 1) != Some(&far[..]) {
+            return Err("the proxy neighbours are not shown");
+        }
+        let listed = arp_cache::snapshot_in(NET);
+        if !listed
+            .iter()
+            .any(|e| e.ip == near && e.iface == "*" && e.flags == 0x0c)
+        {
+            return Err("/proc/net/arp has no proxy neighbours");
+        }
+        if change(rt::RTM_DELNEIGH, a, far) != 0
+            || change(rt::RTM_DELNEIGH, a, far) != rt::ENOENT
+            || answers(A, near, far)
+        {
+            return Err("a proxy neighbour does not go");
+        }
+        let _ = change(rt::RTM_NEWNEIGH, a, far);
+        iface::set_link_state(A, false);
+        if crate::arp_pneigh::is_entered(NET, A, far) {
+            return Err("a proxy neighbour outlasts its device");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", arp_answers_for_proxy_neighbours);
