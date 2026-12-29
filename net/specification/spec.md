@@ -960,8 +960,12 @@ Constructors default to plain TX and unchecked RX. `payload_mut()` invalidates
 RX checksum results; decomposition into DMA parts discards metadata.
 
 `Interface::offloads() -> OffloadCapabilities` reports the implemented frame-ring
-profile: TCP/UDP TX checksum, RX checksum reporting, maximum TSO frame bytes
-(zero means unsupported), and VLAN insertion. The default advertises none.
+profile: TCP/UDP TX checksum (`tx_checksum`, and `tx_udp_checksum` if the stack is
+to leave that of its UDP datagrams to the device too), RX checksum reporting, the
+longest frame that the device cuts itself (zero means unsupported) of TCP over
+IPv4 (`max_tso_bytes`), TCP over IPv6 (`max_tso6_bytes`) and UDP
+(`max_uso_bytes`), the same inside a UDP tunnel (`tunnel_gso`, `tunnel_gso_csum`),
+and VLAN insertion. The default advertises none.
 `TxMeta::xfrm` (`Option<xfrm::device::XfrmTxOffload>`, Linux `xfrm_offload`)
 is an IPsec offload request; the stack sets it only towards a device with
 `XfrmDevOps` and checks it on transmit (§3.6c), and the copy-mode transmit
@@ -969,9 +973,18 @@ paths refuse a frame that carries one.
 Producers must negotiate before setting `TxMeta`. Packets contain ordinary wire
 headers; drivers prepare hardware checksum seeds, validate lengths and reject
 unsupported requests rather than transmit partially checksummed packets.
-Until the capability contract grows protocol-specific TSO flags, the TCP stack
-consumes `max_tso_bytes` for IPv4 only; IPv6 remains software-segmented even
-when a device advertises the generic limit.
+`TxMeta::tso_mss` with `csum_l4` of UDP is `SKB_GSO_UDP_L4`, `TxMeta::tunnel` is
+where the headers of a packet inside a UDP tunnel are (`SKB_GSO_UDP_TUNNEL`), and
+`TxMeta::csum_valid` says of a forwarded frame that its checksum was found right.
+TCP sends long frames by `max_tso_bytes` over IPv4 and by `max_tso6_bytes` over
+IPv6. A `UDP_SEGMENT` datagram that fits `max_uso_bytes` goes to the device whole,
+and any datagram without its checksum by `tx_udp_checksum`, unless IPsec is in use
+or it leaves in fragments. A bridge, a router, a VLAN, bonding, macvlan or VXLAN
+device that hands a frame to a device that cannot do what it asks for has it done
+before (`vlan::sw_fallback`, `validate_xmit_skb`). ethtool shows and switches
+these as `tx-tcp-segmentation`, `tx-tcp6-segmentation` (one switch unless
+`tso6_apart`), `tx-udp-segmentation`, `tx-udp_tnl-segmentation` and
+`tx-udp_tnl-csum-segmentation`.
 `RxMeta::csum_l3` means a verified IPv4 header checksum; IPv6 never sets it.
 `csum_l4` means verified TCP/UDP. Consumers verify in software whenever a flag
 is false. `RxMeta::vlan_tag` carries the stripped 802.1Q tag (TCI: PCP + CFI +
@@ -4343,9 +4356,8 @@ link kind (`dummy::DUMMY_LINK_OPS`, default name `dummy%d`, driver info
 multicast/zero address is -EADDRNOTAVAIL, `eth_validate_addr`). There is
 no `IFLA_INFO_DATA` and no `changelink`. Transmit discards the frame and
 reports success, counted in the device statistics (`dummy_xmit`);
-nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
-`IFF_NOARP` / clearing `IFF_MULTICAST` (no per-device flags word in the
-registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
+nothing is ever received. `IFLA_CARRIER` sets the carrier. `RTM_DELLINK`
+unregisters the device. Not yet: `IFF_NOARP` / clearing `IFF_MULTICAST`, and
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/vxlan kinds).
 
@@ -4504,13 +4516,16 @@ the netlink option. The bridge's own directory `bridge/` is missing.
 the network namespace the tun file was opened in. A device of that namespace is
 attached to: -EBUSY with `IFF_TUN_EXCL`, -EINVAL for another kind or another
 `IFF_MULTI_QUEUE`, -EPERM when it was given to a user or group the caller is not
-(`tun_not_capable`; CAP_NET_ADMIN over the namespace passes, and a device given
-to nobody has no limit), -EBUSY when a single-queue device has its file, -E2BIG
+(`tun_permitted`; CAP_NET_ADMIN over the namespace passes, and a device given
+to nobody takes it), -EBUSY when a single-queue device has its file, -E2BIG
 past 256 files. Otherwise the device is created, which needs CAP_NET_ADMIN
 (-EPERM) and a name `dev_valid_name` takes (-EINVAL). The id is that of the
 attached file. `tun_detach(id)` ends an attachment: the packets queued for the
 file go, and with the last file the device unless `tun_set_persist` kept it; a
-kept device has no carrier until a file attaches again. The devices of a network namespace are deleted with it. `RTNLGRP_LINK`
+kept device has no carrier until a file attaches again. Flags that mean nothing are
+ignored, `TUNSETIFINDEX` asks for the number of a new device, and only the first
+file of a device says how its packets are framed and whether it has a carrier. The
+devices of a network namespace are deleted with it. `RTNLGRP_LINK`
 gets an `RTM_NEWLINK` for a device created and an `RTM_DELLINK` for one removed.
 
 Each attached file is one queue. A frame goes to the queue that the program of
@@ -4531,11 +4546,14 @@ program of `TUNATTACHFILTER` (taps only; not for a file attached with
 `TUNGETFEATURES` lists the `TUNSETIFF` flags there are.
 
 With `IFF_VNET_HDR` a `struct virtio_net_hdr` (`vnet_hdr`) stands before each
-packet, in the `TUNSETVNETHDRSZ` bytes (10 to 4096) and the byte order of
+packet, in the `TUNSETVNETHDRSZ` bytes (10 or more; those past the known part are
+skipped in a write, `tun_write_layout`, and zero in a read) and the byte order of
 `TUNSETVNETLE` / `TUNSETVNETBE`. `TUNSETOFFLOAD` says what the readers do
 themselves (`TunOffloads::new`: a bit that is unknown or lacks the one it builds on
 is -EINVAL). It sets the device's `OffloadCapabilities`; a frame that still asks for
 more than the readers take is cut (`gso::segment`) or summed before it is queued.
+A reader of UDP tunnels has a header of 24 bytes with the places of the headers. A
+forwarded frame whose checksum was verified is `VIRTIO_NET_HDR_F_DATA_VALID`.
 A writer's header is held against the packet (`VnetHdr::offload`,
 `__virtio_net_hdr_to_skb` and `virtio_net_hdr_tnl_to_skb`): -EINVAL for a length,
 offset, kind or size that does not fit. What it leaves to be done is done before
@@ -4550,15 +4568,28 @@ first is a fragment of 1 to 4096 bytes, at most 17 of them. `tun_set_queue` take
 file's queue away and gives it one again; without one it reads nothing and keeps
 the device, and its writes are -EBUSY with `IFF_NAPI`. `IFF_NO_CARRIER` and
 `tun_set_carrier` set the carrier. A write to a device that is down is -EIO. The
-first packet of an empty ring wakes who waits for the file.
+first packet of an empty ring wakes who waits for the file. A header that does not
+fit its packet counts in `rx_frame_errors`.
 
-LINUX-GAP, not there: `TUNSETIFINDEX`, `TUNGETSNDBUF` / `TUNSETSNDBUF`,
-`TUNSETLINK`, `TUNSETNOCSUM`, `TUNSETDEBUG`, `SIOCGIFHWADDR` / `SIOCSIFHWADDR` and
-`SIOCGSKNS` on the file (-EINVAL), and the sysfs files `tun_flags`, `owner` and
-`group`.
+What a file wrote and the stack is not done with counts against `TUNSETSNDBUF`
+(`WriteCharge`): a full buffer is -EAGAIN, a blocking writer waits, and `POLLOUT`
+takes half of it free. A packet with a time stamp request is stamped once it is
+past the filters (`skb_tx_timestamp`).
 
-A packet that software GRO merged is cut into as many segments again
-(`gso::unmerge`) when it is routed or bridged (`ip_finish_output_gso`).
+A tun device proper is `iface::DevType::POINT_TO_POINT` (`ARPHRD_NONE`, no
+address, no link header): packet sockets see its packets from the IP header on.
+`TUNSETLINK` changes the type while the device is down. `tun_dev` has the rest of
+what a device says of itself: `SIOCGIFHWADDR` / `SIOCSIFHWADDR`, the link kind
+`tun` (`IFLA_TUN_*`, deletable, -EOPNOTSUPP to make), the sysfs files `tun_flags`,
+`owner` and `group`, and `tun_ethtool_ops` (message level, channels, `rx-frames`,
+link settings). `iface::dev_change_carrier` (`IFLA_CARRIER`, and the sysfs file
+`carrier` of a device that is up) reaches `ndo_change_carrier` of tun and dummy
+devices and is -EOPNOTSUPP for any other.
+
+A packet that software GRO merged is routed or bridged whole
+(`gso::Merged::tx`) and cut into the segments it was made of by the device it
+leaves by, or for it if that cannot (`ip_finish_output_gso`). Each segment has to
+fit the MTU.
 
 `iface::try_register*` refuse a `%d` template whose name would pass `IFNAMSIZ`
 with -ENFILE.
