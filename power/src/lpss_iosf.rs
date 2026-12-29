@@ -240,11 +240,14 @@ mod tests {
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
+    /// A call of [`Chip::modify`]: unit, opcode, offset, value and mask.
+    type Write = (u8, u8, u32, u32, u32);
+
     /// A chip in memory. It keeps what goes through the mailbox.
     struct Model {
         absent: AtomicU32,
         sleeping: AtomicU32,
-        writes: IrqSafeSpinLock<Vec<(u8, u8, u32, u32, u32)>>,
+        writes: IrqSafeSpinLock<Vec<Write>>,
     }
 
     impl Chip for Arc<Model> {

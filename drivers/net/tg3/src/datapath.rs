@@ -982,6 +982,7 @@ impl core::fmt::Debug for Tg3 {
 }
 
 impl Tg3 {
+    #[cfg(feature = "module")]
     pub fn host(&self) -> &Host {
         &self.io.host
     }

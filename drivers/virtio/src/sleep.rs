@@ -238,16 +238,6 @@ pub(crate) struct Parked {
     queues: Vec<(u16, u16, Virtqueue)>,
 }
 
-impl Parked {
-    /// The queue `index`, for a driver that must take a request back.
-    pub(crate) fn queue_mut(&mut self, index: u16) -> Option<&mut Virtqueue> {
-        self.queues
-            .iter_mut()
-            .find(|(i, ..)| *i == index)
-            .map(|(.., queue)| queue)
-    }
-}
-
 /// Take the queues `slots` out of the driver and reset the device
 /// (`virtio_reset_device`). The driver has let its requests in progress end; the
 /// device answers none after this. On an error the queues are back in place.

@@ -279,8 +279,11 @@ fn smoke_dw_bay_trail_sleeps_in_the_noirq_phase() -> TestResult {
 }
 kernel_test_in!("drivers-i2c", smoke_dw_bay_trail_sleeps_in_the_noirq_phase);
 
+/// The model of a controller, its power management and the clock of that.
+type RuntimePm = (DwModel, DwPm<AmdFchI2c<DwModel>>, Arc<ManualEnv>);
+
 /// A controller with runtime power management on a clock of its own, idle now.
-fn runtime_pm() -> Result<(DwModel, DwPm<AmdFchI2c<DwModel>>, Arc<ManualEnv>), &'static str> {
+fn runtime_pm() -> Result<RuntimePm, &'static str> {
     let model = model();
     let pm = fch_pm(&model).map_err(|_| "enable failed against the DW model")?;
     let env = ManualEnv::new();

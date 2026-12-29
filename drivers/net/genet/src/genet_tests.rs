@@ -451,7 +451,7 @@ fn no_wait(_: u64) {}
 
 /// A `Genet` over plain memory in place of its registers.
 fn memory_genet() -> Option<(Genet, DmaBuffer)> {
-    let mut mem = narf_io::alloc_coherent(0x1_0000, DomainId::DRIVER_0).ok()?;
+    let mem = narf_io::alloc_coherent(0x1_0000, DomainId::DRIVER_0).ok()?;
     let region = MmioRegion {
         phys: mem.phys_addr(),
         virt: mem.as_mut_ptr() as u64,
