@@ -7,7 +7,7 @@
 
 //! What a received IPv6 packet has beside its addresses, traffic class and hop limit: the
 //! flow label and the extension headers, which control messages show (RFC 3542, and
-//! RFC 2292 before it).
+//! RFC 2292 before it). Of an IPv4 packet it is the options.
 //!
 //! The protocol handlers get the transport header alone. While they run for a packet, its
 //! headers are in [`current`] of the CPU, as its hardware timestamp is
@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::ip_options::RxOptions;
 use crate::ipv6::tx_headers::{flowinfo, TxHeaders};
 use crate::pkt_ipv6::{
     IPV6_HDR_LEN, NEXT_HEADER_DESTINATION_OPTIONS, NEXT_HEADER_HBH, NEXT_HEADER_ROUTING,
@@ -59,6 +60,8 @@ pub struct RxHeaders {
     /// `IP6CB(skb)->frag_max_size`, and that of `IPCB(skb)`: the length of the longest
     /// fragment that it came in, 0 for a packet that was whole.
     pub frag_max: u32,
+    /// The options of an IPv4 header.
+    pub options: RxOptions,
 }
 
 impl RxHeaders {
@@ -66,6 +69,7 @@ impl RxHeaders {
         flowinfo: 0,
         chain: None,
         frag_max: 0,
+        options: RxOptions::NONE,
     };
 
     /// Those of `packet`, whose transport header is at `transport`.
@@ -80,15 +84,17 @@ impl RxHeaders {
                 .filter(|chain| !chain.is_empty())
                 .map(|chain| (first, Arc::from(chain))),
             frag_max,
+            options: RxOptions::NONE,
         }
     }
 
     /// Those of an IPv4 packet whose longest fragment had the length `frag_max`, 0 for one
-    /// that was whole.
+    /// that was whole, with `options`.
     #[must_use]
-    pub fn of_ipv4(frag_max: u32) -> Self {
+    pub fn of_ipv4(frag_max: u32, options: RxOptions) -> Self {
         Self {
             frag_max,
+            options,
             ..Self::NONE
         }
     }

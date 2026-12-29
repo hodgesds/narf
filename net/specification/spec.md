@@ -2610,6 +2610,12 @@ is the source; `ttl`, `route_by.tos` and `ip_options` are what the header has,
 arrival device and destination (`EchoRxMeta`), which
 `icmp_echo_recv_reply_meta` returns for `ip_cmsg_recv` (IP_TTL, IP_TOS,
 IP_PKTINFO).
+The options of an IPv4 packet for this host are looked at before it is put together or
+delivered (`ip_options`, `__ip_options_compile`): each has to be as long as it says and to
+have room where its pointer leads. The host writes its address into a record of the route,
+and the time into timestamps, and counts itself where a timestamp has no room. What is wrong
+is told to the sender with the place of the byte (Parameter Problem).
+
 Received packets with a loopback address are martians unless they arrived on
 the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination
 after PRE_ROUTING, before the delivery-or-forward decision

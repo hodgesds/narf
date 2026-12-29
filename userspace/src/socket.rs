@@ -2375,6 +2375,8 @@ pub(crate) struct Inet4RxInfo {
     pub pkt_len: u32,
     /// `IPCB(skb)->frag_max_size`: the length of the longest fragment, 0 for none.
     pub frag_max: u32,
+    /// `IPCB(skb)->opt`.
+    pub options: narf_net::ip_options::RxOptions,
 }
 
 /// `ktime_get_real()` for a datagram being queued to a socket: what Linux's
@@ -2392,6 +2394,10 @@ pub(crate) struct Inet4CmsgOptions {
     pub pktinfo: bool,
     pub recvttl: bool,
     pub recvtos: bool,
+    pub recvopts: bool,
+    pub retopts: bool,
+    /// The namespace of the socket, which an answer would be from.
+    pub net_ns_id: u64,
     pub origdstaddr: bool,
     pub fragsize: bool,
 }
@@ -4392,11 +4398,15 @@ impl SocketFile {
     }
 
     pub(crate) fn inet4_cmsg_options(&self) -> Inet4CmsgOptions {
+        let net_ns_id = self.net_ns_id();
         let o = self.options.lock();
         Inet4CmsgOptions {
             pktinfo: o.ip_pktinfo,
             recvttl: o.ip_recvttl,
             recvtos: o.ext.ip_recvtos,
+            recvopts: o.ext.ip_recvopts,
+            retopts: o.ext.ip_retopts,
+            net_ns_id,
             origdstaddr: o.ext.ip_origdstaddr,
             fragsize: o.ext.ip_recvfragsize,
         }

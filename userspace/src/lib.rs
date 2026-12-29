@@ -241,6 +241,7 @@ mod abi_idmap_tests;
 mod abi_init_signal_tests;
 mod abi_inode_identity_tests;
 mod abi_ioerrno_tests;
+mod abi_ip_options_tests;
 mod abi_ipc_tests;
 mod abi_itimer_tests;
 mod abi_kallsyms_tests;

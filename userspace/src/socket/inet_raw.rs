@@ -6,6 +6,7 @@
 use super::send_ctl::{HeaderOptions, Ipc4};
 use super::*;
 use narf_net::icmp_sock::EchoSendOpts;
+use narf_net::ip_options::RxOptions;
 use narf_net::sock_tstamp::TxReq;
 
 impl SocketFile {
@@ -248,6 +249,7 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
                 hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
                 pkt_len: (narf_net::pkt::ETH_HDR_LEN + bytes.len()) as u32,
                 frag_max: narf_net::rx_headers::current().frag_max,
+                options: RxOptions::new(ip.src_ip, narf_net::ip_options::of(bytes)),
             }),
         });
         *rx_bytes += kept.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;

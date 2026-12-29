@@ -27,6 +27,7 @@
 use super::send_ctl::{HeaderOptions, Ipc4};
 use super::udp_demux::{copies4, lookup4, Arrival, BindView, DgramMap};
 use super::*;
+use narf_net::ip_options::RxOptions;
 use narf_net::netlink_diag::UserUdpPlace;
 use narf_net::route::SocketFlow;
 
@@ -512,6 +513,7 @@ pub(super) fn deliver_wire(
     } else {
         daddr
     };
+    let headers = narf_net::rx_headers::current();
     let rx = super::Inet4RxInfo {
         dst: daddr,
         dport,
@@ -524,7 +526,8 @@ pub(super) fn deliver_wire(
         hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
         // Ethernet + IPv4 + UDP headers and the payload.
         pkt_len: (14 + 20 + 8 + payload.len()) as u32,
-        frag_max: narf_net::rx_headers::current().frag_max,
+        frag_max: headers.frag_max,
+        options: headers.options,
     };
     let peer = (saddr, sport);
     let packet = Arrival {
@@ -1112,6 +1115,15 @@ impl SocketFile {
             to: dest,
             dev: 0,
         };
+        // `ip_rcv_options`: its options once this host has it at the address `here`.
+        let options_seen = |here: u32| {
+            RxOptions::looped(
+                ns,
+                ip_options.as_ref(),
+                from.to_be_bytes(),
+                here.to_be_bytes(),
+            )
+        };
         // A local destination is looped back in-process; everything else
         // leaves on the wire.
         let dest_local = dest.0.to_be_bytes()[0] == 127
@@ -1145,6 +1157,7 @@ impl SocketFile {
                 hwtstamp_ns: None,
                 pkt_len: 0,
                 frag_max: 0,
+                options: options_seen(from),
             };
             // A broadcast route's output (`ip_mc_output`,
             // `net/ipv4/ip_output.c:413`) loops a clone back to this host,
@@ -1280,6 +1293,7 @@ impl SocketFile {
                     hwtstamp_ns: None,
                     pkt_len: 0,
                     frag_max: 0,
+                    options: options_seen(dest.0),
                 };
                 enqueue_local(&d, looped.from, rx, buf, gso);
             }
@@ -1482,6 +1496,12 @@ impl SocketFile {
             hwtstamp_ns: None,
             pkt_len: 0,
             frag_max: 0,
+            options: RxOptions::looped(
+                ns,
+                ip_options.as_ref(),
+                from.to_be_bytes(),
+                from.to_be_bytes(),
+            ),
         };
         let joined = super::sockopt::host_joined_v4(ns, egress, dest.0);
         // What goes out of `lo`, or has a TTL of 0, meets the hooks also when

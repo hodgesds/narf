@@ -5385,7 +5385,9 @@ With an IPv4 datagram `recvmsg` on an AF_INET6 socket gives `IPV6_PKTINFO` with
 the v4-mapped destination, if asked for, and then the IPv4 control messages that
 the socket asked for with its `IPPROTO_IP` options, but not `IPV6_HOPLIMIT`,
 `IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
-(`udpv6_recvmsg`). An error about an IPv4 datagram, which the socket asks for
+(`udpv6_recvmsg`). For an IPv4 packet with options, `recvmsg` gives them as `IP_RECVOPTS`,
+and as `IP_RETOPTS` those to set for an answer; if there can be none, it sets `MSG_CTRUNC`
+(`ip_cmsg_recv_retopts`). An error about an IPv4 datagram, which the socket asks for
 with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
 (`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
 `bind`).

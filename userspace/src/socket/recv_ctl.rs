@@ -143,6 +143,7 @@ impl SocketFile {
                         hwtstamp_ns: None,
                         pkt_len: 0,
                         frag_max: 0,
+                        options: Default::default(),
                     };
                     if family == AF_INET6 {
                         let mapped = Inet6RecvAncillary {

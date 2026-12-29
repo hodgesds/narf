@@ -142,6 +142,8 @@ pub mod gro;
 pub mod gso;
 pub mod http;
 pub mod http2;
+#[cfg(any(test, feature = "kernel-test"))]
+mod icmp_answers_tests;
 pub mod icmp_err;
 pub mod icmp_sock;
 pub mod iface;

@@ -1004,6 +1004,17 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         }
     }
 
+    // `ip_rcv_options`.
+    if ctx.packet()[0] & 0x0f > 5 {
+        let mut packet = ctx.packet().to_vec();
+        let for_us = eth.dst[0] & 1 == 0;
+        if !crate::ip_options::receive(to_ns, to_dev, for_us, &mut packet) {
+            return;
+        }
+        // The packet says that it was here.
+        ctx.packet_mut().copy_from_slice(&packet);
+    }
+
     // ── ip_local_deliver: reassembly ──
     //
     // `ip_local_deliver` calls `ip_defrag(..., IP_DEFRAG_LOCAL_DELIVER)` when
@@ -1149,7 +1160,9 @@ fn local_deliver_finish(
         None => return,
     };
     let _headers = (ip.protocol != IP_PROTO_TCP).then(|| {
-        let headers = crate::rx_headers::RxHeaders::of_ipv4(frag_max_size as u32);
+        let options = crate::ip_options::of(body);
+        let options = crate::ip_options::RxOptions::new(ip.src_ip, options);
+        let headers = crate::rx_headers::RxHeaders::of_ipv4(frag_max_size as u32, options);
         crate::rx_headers::RxHeadersScope::enter(headers)
     });
     let ihl = usize::from(body[0] & 0xf) * 4;

@@ -50,11 +50,9 @@ impl SocketFile {
                 OK
             }
             IP_RECVOPTS | IP_RETOPTS | IP_PASSSEC | IP_RECVORIGDSTADDR => {
-                // recvmsg returns IP_ORIGDSTADDR for every datagram. Linux
-                // writes IP_RECVOPTS / IP_RETOPTS only for a packet carrying
-                // IP options and IP_PASSSEC only with an LSM peer label —
-                // neither of which NARF's IPv4 receive path produces — so
-                // like Linux for such packets they yield no cmsg.
+                // recvmsg returns IP_ORIGDSTADDR for every datagram, IP_RECVOPTS /
+                // IP_RETOPTS for a packet carrying IP options, and IP_PASSSEC only
+                // with an LSM peer label, which no packet has here.
                 match name {
                     IP_RECVOPTS => o.ext.ip_recvopts = on,
                     IP_RETOPTS => o.ext.ip_retopts = on,
