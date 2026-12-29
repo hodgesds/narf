@@ -23,6 +23,7 @@ use narf_io::pool::DmaPool;
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock, Roomy};
 
 use crate::obj_memory::ObjMemory;
+use crate::route::metrics::PacketMetrics;
 
 pub use crate::txq::TxSkbInfo;
 
@@ -3291,6 +3292,8 @@ pub(crate) struct Ipv4Egress {
     pub dev: NetIfaceSnapshot,
     pub nexthop: [u8; 4],
     pub src: [u8; 4],
+    /// What the route says of the MTU and the TTL.
+    pub metrics: PacketMetrics,
 }
 
 impl Ipv4Egress {
@@ -3304,6 +3307,7 @@ impl Ipv4Egress {
             dev,
             nexthop: route.nexthop.0,
             src,
+            metrics: route.metrics,
         }
     }
 }
@@ -3348,6 +3352,7 @@ pub(crate) fn ethernet_route_for(
         src: dev.ipv4,
         dev,
         nexthop: dst,
+        metrics: Default::default(),
     })
 }
 
@@ -3357,7 +3362,10 @@ pub struct OutputRoute {
     /// The source that they take where the socket has none.
     pub src: [u8; 4],
     pub ifindex: u32,
+    /// That of the device.
     pub mtu: u32,
+    /// What the route says of the MTU and the TTL.
+    pub metrics: PacketMetrics,
 }
 
 /// `ip_route_output_flow` for the datagrams `sent` to `dst`, out of the device
@@ -3373,6 +3381,7 @@ pub fn output_route_in(
         src: egress.src,
         ifindex: egress.dev.ifindex,
         mtu: egress.dev.mtu,
+        metrics: egress.metrics,
     })
 }
 
@@ -4163,6 +4172,7 @@ impl NetIfaceSnapshot {
         origin: TxOrigin<'_>,
     ) -> Result<(), ()> {
         let q = crate::xps::netdev_pick_tx(self.uid, driver.as_ref(), skb.bytes(), info);
+        let picked = info.picks_queue() && driver.tx_queue_count() > 1;
         let Some(txq) = driver.tx_queue(q) else {
             // No such queue: the hooks pick their own.
             return self.hook_xmit(skb, meta, protocol, origin.get());
@@ -4181,7 +4191,7 @@ impl NetIfaceSnapshot {
             return Ok(());
         }
         if kind == crate::txq::QdiscKind::Noqueue {
-            return self.noqueue_xmit(driver, &txq, q, skb, meta, protocol, origin);
+            return self.noqueue_xmit(driver, &txq, q, skb, meta, protocol, origin, picked);
         }
         // `qdisc_pkt_len_segs_init`.
         let (pkt_len, pkt_segs) = crate::txq::qdisc_pkt_len_segs(skb.bytes(), &meta);
@@ -4240,7 +4250,7 @@ impl NetIfaceSnapshot {
                 return rc;
             }
             crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin.get());
-            let (sent, requeue) = self.hard_start_xmit(driver, &txq, q, skb, meta);
+            let (sent, requeue) = self.hard_start_xmit(driver, &txq, q, skb, meta, picked);
             let rc = if let Some(frame) = requeue {
                 txq.qdisc_requeue(self, q, qdisc_skb(frame));
                 Ok(())
@@ -4266,7 +4276,8 @@ impl NetIfaceSnapshot {
 
     /// `dev_hard_start_xmit` for one frame that did not wait in the qdisc:
     /// whether the driver took it, and the frame to requeue when it
-    /// answered `NETDEV_TX_BUSY`.
+    /// answered `NETDEV_TX_BUSY`. `picked` is a frame whose queue the
+    /// driver cannot tell from it ([`TxSkbInfo::picks_queue`]).
     fn hard_start_xmit(
         &self,
         driver: &Arc<dyn crate::txq::TxBackpressure>,
@@ -4274,8 +4285,9 @@ impl NetIfaceSnapshot {
         q: u16,
         skb: TxSkb<'_>,
         meta: crate::TxMeta,
+        picked: bool,
     ) -> (bool, Option<crate::Frame>) {
-        if driver.tx_uses_picked_queue() {
+        if picked || driver.tx_uses_picked_queue() {
             match skb {
                 TxSkb::Lent(bytes) => match driver.try_xmit_copy(q, bytes, meta, None) {
                     Ok(()) => (true, None),
@@ -4332,11 +4344,12 @@ impl NetIfaceSnapshot {
         meta: crate::TxMeta,
         protocol: u16,
         origin: TxOrigin<'_>,
+        picked: bool,
     ) -> Result<(), ()> {
         let len = skb.bytes().len();
         if self.link_up && !txq.xmit_stopped() {
             crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin.get());
-            let (sent, refused) = self.hard_start_xmit(driver, txq, q, skb, meta);
+            let (sent, refused) = self.hard_start_xmit(driver, txq, q, skb, meta, picked);
             if let Some(frame) = refused {
                 self.tx_return(frame);
             }

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp.c (tcp_set_state, tcp_done), net/ipv4/tcp_output.c
 // (__tcp_transmit_skb, tcp_make_synack), net/ipv4/tcp_ipv4.c (tcp_v4_rcv,
-// tcp_v4_send_reset), net/ipv6/tcp_ipv6.c (tcp_v6_rcv) of v7.4.
+// tcp_v4_send_reset, tcp_v4_send_ack), net/ipv6/tcp_ipv6.c (tcp_v6_rcv) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! Where TCP counts for the `Tcp` line of `/proc/net/snmp`
@@ -63,11 +63,14 @@ pub(super) fn done(t: &Tcb) {
     closed(t);
 }
 
-/// A reset that answers a segment for no connection goes out.
-pub(super) fn stateless_reset(net_ns_id: u64) {
+/// `tcp_v4_send_reset`, `tcp_v4_send_ack`: a segment with `flags` goes out without a
+/// connection, a reset or an ACK of one that is over for its socket.
+pub(super) fn replied(net_ns_id: u64, flags: u8) {
     let ctl = of(net_ns_id);
     ctl.mib.count(TcpMib::OutSegs);
-    ctl.mib.count(TcpMib::OutRsts);
+    if flags & FLAG_RST != 0 {
+        ctl.mib.count(TcpMib::OutRsts);
+    }
 }
 
 /// `tcp_skb_pcount`: the segments that a device cuts out of a frame with `payload` bytes

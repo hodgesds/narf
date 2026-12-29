@@ -4,18 +4,35 @@
 // net/ipv4/inet_connection_sock.c (inet_rcv_saddr_equal), net/ipv6/tcp_ipv6.c
 // (tcp_v6_connect, tcp_v6_mapped_child), net/ipv6/udp.c (udpv6_sendmsg),
 // net/ipv6/datagram.c (__ip6_datagram_connect, ipv6_recv_error,
-// ip6_datagram_recv_common_ctl), net/ipv6/ipv6_sockglue.c (IPV6_ADDRFORM).
+// ip6_datagram_recv_common_ctl), net/ipv6/ipv6_sockglue.c (do_ipv6_setsockopt).
 // Linux kernel credits: see LICENSES.md.
 
 //! AF_INET6 sockets that serve IPv4 as well: the ports they share with AF_INET
 //! ones, `IPV6_V6ONLY`, the IPv4 connections they open and accept, the IPv4
-//! datagrams they send and get, what they read about those, and
-//! `IPV6_ADDRFORM`.
+//! datagrams they send and get, and what they read about those.
 
 use super::*;
 use crate::abi_proc2_tests::read_proc_file;
 use crate::socket::SocketFile;
 use alloc::vec::Vec;
+
+mod alt_proto;
+mod diag;
+mod error_queue;
+mod headers;
+mod listener;
+mod original_dst;
+mod path_mtu;
+mod ping6;
+mod pkt_options;
+mod raw;
+mod receive_headers;
+mod reset;
+mod reuseport;
+mod send_messages;
+mod timestamps;
+mod txhash;
+mod within_host;
 
 const ANY6: [u8; 16] = [0; 16];
 const LOOP6: [u8; 16] = IN6ADDR_LOOPBACK;
@@ -63,8 +80,9 @@ fn bind_at(fd: u64, at: At, port: u16) -> Option<i64> {
     }
 }
 
-/// A socket bound to `at` and `port`.
+/// A socket bound to `at` and `port`, which no connection from before holds any more.
 fn bound(at: At, kind: u64, port: u16) -> Result<u64, &'static str> {
+    narf_net::tcp::tw::__clear();
     let fd = socket_for(at, kind)?;
     match bind_at(fd, at, port) {
         Some(0) => Ok(fd),
@@ -653,12 +671,6 @@ fn tcp_with_a_peer() -> Result<(), &'static str> {
     if name(conn, false)? != (AF_INET6, mapped(NIC_ADDR), PORT) {
         return Err("the accepted socket does not have the v4-mapped address");
     }
-    if make_inet(conn)? != 0
-        || name(conn, true)? != (AF_INET, mapped(PEER), 700)
-        || name(conn, false)? != (AF_INET, mapped(NIC_ADDR), PORT)
-    {
-        return Err("IPV6_ADDRFORM did not make the connection an AF_INET one");
-    }
     segment((700, PORT), 101, 0, RST);
     sockopt_close(&[conn, listener]);
     let _ = sent(6);
@@ -1126,6 +1138,7 @@ fn port_unreachable(local_port: u16) {
         info: 0,
         offender_ip: PEER,
         payload: Vec::new(),
+        rx: Default::default(),
     });
 }
 
@@ -1353,38 +1366,13 @@ fn smoke_abi_dual_stack_error_queue() -> TestResult {
 }
 kernel_test_in!("syscall_abi/dual-stack", smoke_abi_dual_stack_error_queue);
 
-const SO_DOMAIN: u64 = 39;
-const IPV6_ADDRFORM: u64 = 1;
-
-/// `IPV6_ADDRFORM` with AF_INET.
-fn make_inet(fd: u64) -> Result<i64, &'static str> {
-    sockopt_set_int(fd, so::IPPROTO_IPV6, IPV6_ADDRFORM, AF_INET as i32)
-}
-
-/// The socket is an AF_INET one with the addresses 127.0.0.1 and the ports `own`
-/// and `peer`.
-fn expect_inet(fd: u64, own: u16, peer: u16) -> Result<(), &'static str> {
-    if sockopt_get_int(fd, SOL_SOCKET, SO_DOMAIN)? != AF_INET as i32
-        || name(fd, false)? != (AF_INET, mapped(LOOP4), own)
-        || name(fd, true)? != (AF_INET, mapped(LOOP4), peer)
-    {
-        return Err("IPV6_ADDRFORM did not make an AF_INET socket");
-    }
-    let mut only = [0u8; 4];
-    if sockopt_get(fd, so::IPPROTO_IPV6, so::IPV6_V6ONLY, &mut only)?.0 != EOPNOTSUPP
-        || make_inet(fd)? != ENOPROTOOPT
-    {
-        return Err("an AF_INET socket has IPv6 options");
-    }
-    Ok(())
-}
-
-/// `do_ipv6_setsockopt(IPV6_ADDRFORM)`: only a TCP or UDP socket that is
-/// connected to an IPv4 address becomes an AF_INET one, and only to that family.
-fn smoke_abi_dual_stack_addrform_errnos() -> TestResult {
+/// An AF_INET6 socket stays one, whoever its peer is: `do_ipv6_setsockopt` and
+/// `do_ipv6_getsockopt` have no `IPV6_ADDRFORM` (`ENOPROTOOPT`).
+fn smoke_abi_dual_stack_a_socket_keeps_its_family() -> TestResult {
     const PORT: u16 = 46_232;
+    const SO_DOMAIN: u64 = 39;
+    const IPV6_ADDRFORM: u64 = 1;
     const IPPROTO_ICMPV6: u64 = 58;
-    const TCP_ULP: u64 = 31;
     with_setup(|| {
         for kind in KINDS {
             let server = if kind == SOCK_STREAM {
@@ -1392,31 +1380,25 @@ fn smoke_abi_dual_stack_addrform_errnos() -> TestResult {
             } else {
                 bound(At::Inet6(ANY6), kind, PORT)?
             };
-            let fd = socket_for(At::Inet6(ANY6), kind)?;
-            if make_inet(fd)? != ENOTCONN || make_inet(server)? != ENOTCONN {
-                return Err("IPV6_ADDRFORM of an unconnected socket is not ENOTCONN");
-            }
-            if connect_at(fd, At::Inet6(LOOP6), PORT) != Some(0) {
-                return Err("connect to ::1 failed");
-            }
-            if make_inet(fd)? != EADDRNOTAVAIL || name(fd, true)? != (AF_INET6, LOOP6, PORT) {
-                return Err("IPV6_ADDRFORM of a socket with an IPv6 peer is not EADDRNOTAVAIL");
-            }
-            let to6 = sockopt_set_int(fd, so::IPPROTO_IPV6, IPV6_ADDRFORM, AF_INET6 as i32)?;
-            let short = sockopt_set(fd, so::IPPROTO_IPV6, IPV6_ADDRFORM, &[2, 0])?;
-            if (to6, short) != (EINVAL, EINVAL) {
-                return Err("IPV6_ADDRFORM takes another family than AF_INET");
-            }
-            sockopt_close(&[fd]);
-            if kind == SOCK_STREAM {
+            for ip in [LOOP6, mapped(LOOP4)] {
                 let fd = socket_for(At::Inet6(ANY6), kind)?;
-                if connect_at(fd, At::Inet6(mapped(LOOP4)), PORT) != Some(0)
-                    || sockopt_set(fd, IPPROTO_TCP, TCP_ULP, b"tls")? != 0
-                {
-                    return Err("TCP_ULP failed");
+                for connected in [false, true] {
+                    if connected && connect_at(fd, At::Inet6(ip), PORT) != Some(0) {
+                        return Err("connect failed");
+                    }
+                    let set = sockopt_set_int(fd, so::IPPROTO_IPV6, IPV6_ADDRFORM, AF_INET as i32)?;
+                    let short = sockopt_set(fd, so::IPPROTO_IPV6, IPV6_ADDRFORM, &[2, 0])?;
+                    let mut value = [0u8; 4];
+                    let got = sockopt_get(fd, so::IPPROTO_IPV6, IPV6_ADDRFORM, &mut value)?.0;
+                    if (set, short, got) != (ENOPROTOOPT, ENOPROTOOPT, ENOPROTOOPT) {
+                        return Err("IPV6_ADDRFORM is not ENOPROTOOPT");
+                    }
+                    if sockopt_get_int(fd, SOL_SOCKET, SO_DOMAIN)? != AF_INET6 as i32 {
+                        return Err("an AF_INET6 socket has another family");
+                    }
                 }
-                if make_inet(fd)? != EBUSY {
-                    return Err("IPV6_ADDRFORM of a socket with a TCP_ULP is not EBUSY");
+                if name(fd, true)? != (AF_INET6, ip, PORT) {
+                    return Err("an AF_INET6 socket has a peer of another family");
                 }
                 sockopt_close(&[fd]);
             }
@@ -1426,9 +1408,6 @@ fn smoke_abi_dual_stack_addrform_errnos() -> TestResult {
             fd if fd >= 0 => fd as u64,
             _ => return Err("cannot open a raw socket"),
         };
-        if make_inet(raw)? != ENOPROTOOPT {
-            return Err("IPV6_ADDRFORM of a raw socket is not ENOPROTOOPT");
-        }
         // `rawv6_bind`.
         if bind_at(raw, At::Inet6(mapped(LOOP4)), 0) != Some(EADDRNOTAVAIL) {
             return Err("a raw IPv6 socket is bound to an IPv4 address");
@@ -1439,121 +1418,5 @@ fn smoke_abi_dual_stack_addrform_errnos() -> TestResult {
 }
 kernel_test_in!(
     "syscall_abi/dual-stack",
-    smoke_abi_dual_stack_addrform_errnos
+    smoke_abi_dual_stack_a_socket_keeps_its_family
 );
-
-/// `IPV6_ADDRFORM` of a UDP socket: it keeps its port, its peer, the IPv4
-/// datagrams that wait and the one that is corked, and goes on as an AF_INET
-/// socket.
-fn smoke_abi_dual_stack_addrform_udp() -> TestResult {
-    const PORT: u16 = 46_233;
-    const IPPROTO_UDP: u64 = 17;
-    const UDP_CORK: u64 = 1;
-    with_setup(|| {
-        let own = At::Inet(LOOP4);
-        let to_own = sockaddr(own, PORT);
-        let peer = bound(own, SOCK_DGRAM, PORT + 1)?;
-        let native = bound(At::Inet6(LOOP6), SOCK_DGRAM, PORT + 1)?;
-        let fd = bound(At::Inet6(ANY6), SOCK_DGRAM, PORT)?;
-        if sockopt_sendto(native, b"six", &sockaddr(At::Inet6(LOOP6), PORT)) != Some(3)
-            || sockopt_sendto(peer, b"before", &to_own) != Some(6)
-            || connect_at(fd, At::Inet6(mapped(LOOP4)), PORT + 1) != Some(0)
-        {
-            return Err("cannot set the connected socket up");
-        }
-        let to_mapped = sockaddr(At::Inet6(mapped(LOOP4)), PORT + 1);
-        if sockopt_set_int(fd, IPPROTO_UDP, UDP_CORK, 1)? != 0
-            || sockopt_sendto(fd, b"corked", &to_mapped) != Some(6)
-        {
-            return Err("UDP_CORK failed");
-        }
-        if make_inet(fd)? != 0 {
-            return Err("IPV6_ADDRFORM of a UDP socket with an IPv4 peer failed");
-        }
-        expect_inet(fd, PORT, PORT + 1)?;
-        if sockopt_set_int(fd, IPPROTO_UDP, UDP_CORK, 0)? != 0 {
-            return Err("UDP_CORK failed");
-        }
-        expect_datagram(peer, b"corked", (AF_INET, mapped(LOOP4), PORT))?;
-        let from = (AF_INET, mapped(LOOP4), PORT + 1);
-        expect_datagram(fd, b"before", from)?;
-        if sockopt_sendto(peer, b"after", &to_own) != Some(5) {
-            return Err("sendto failed");
-        }
-        expect_datagram(fd, b"after", from)?;
-        if send_to(fd, b"answer", &[], &[]) != Some(6) {
-            return Err("send failed");
-        }
-        expect_datagram(peer, b"answer", (AF_INET, mapped(LOOP4), PORT))?;
-        if sockopt_sendto(fd, b"x", &to_mapped) != Some(EAFNOSUPPORT) {
-            return Err("an AF_INET socket takes an AF_INET6 address");
-        }
-        let late = socket_for(own, SOCK_DGRAM)?;
-        if bind_at(late, own, PORT) != Some(EADDRINUSE) {
-            return Err("IPV6_ADDRFORM gave the port away");
-        }
-        sockopt_close(&[fd]);
-        if bind_at(late, own, PORT) != Some(0) {
-            return Err("the closed socket kept its port");
-        }
-
-        // A datagram that came over IPv6 is gone, and with it what poll says.
-        let fd = bound(At::Inet6(ANY6), SOCK_DGRAM, PORT + 2)?;
-        if sockopt_sendto(native, b"six", &sockaddr(At::Inet6(LOOP6), PORT + 2)) != Some(3)
-            || connect_at(fd, At::Inet6(mapped(LOOP4)), PORT + 1) != Some(0)
-            || make_inet(fd)? != 0
-        {
-            return Err("cannot make the second socket an AF_INET one");
-        }
-        let mut pfd = [0u8; 8];
-        pfd[..4].copy_from_slice(&(fd as u32).to_ne_bytes());
-        pfd[4] = 1; // POLLIN
-        if call(Syscall::Poll.raw(), a2(pfd.as_mut_ptr() as u64, 1, 0)) != Some(0)
-            || receive(fd)?.is_some()
-        {
-            return Err("an AF_INET socket has a datagram that came over IPv6");
-        }
-        sockopt_close(&[fd, late, peer, native]);
-        Ok(())
-    })
-}
-kernel_test_in!("syscall_abi/dual-stack", smoke_abi_dual_stack_addrform_udp);
-
-/// `IPV6_ADDRFORM` of both ends of a TCP connection within the host: the names
-/// are IPv4 ones, and data goes on.
-fn smoke_abi_dual_stack_addrform_tcp() -> TestResult {
-    const PORT: u16 = 46_235;
-    with_setup(|| {
-        let listener = listening(At::Inet6(ANY6), PORT)?;
-        let client = bound(At::Inet6(ANY6), SOCK_STREAM, PORT + 1)?;
-        if connect_at(client, At::Inet6(mapped(LOOP4)), PORT) != Some(0) {
-            return Err("connect failed");
-        }
-        let (conn, _) = accept(listener)?;
-        for (fd, own, peer) in [(client, PORT + 1, PORT), (conn, PORT, PORT + 1)] {
-            if make_inet(fd)? != 0 {
-                return Err("IPV6_ADDRFORM of an IPv4 connection failed");
-            }
-            expect_inet(fd, own, peer)?;
-        }
-        let mut buf = [0u8; 8];
-        for (tx, rx) in [(client, conn), (conn, client)] {
-            let sent = call(
-                Syscall::SocketSend.raw(),
-                a3(tx, b"data".as_ptr() as u64, 4, 0),
-            );
-            if sent != Some(4) || sockopt_recv_nb(rx, &mut buf) != Some(4) || buf[..4] != *b"data" {
-                return Err("the connection does not carry data any more");
-            }
-        }
-        // It is bound to its port as an AF_INET socket once it is disconnected.
-        if connect_to(client, &[0u8; 16]) != Some(0)
-            || name(client, false)? != (AF_INET, mapped([0; 4]), PORT + 1)
-        {
-            return Err("a disconnected socket is not bound as an AF_INET one");
-        }
-        sockopt_close(&[client, conn, listener]);
-        Ok(())
-    })
-}
-kernel_test_in!("syscall_abi/dual-stack", smoke_abi_dual_stack_addrform_tcp);

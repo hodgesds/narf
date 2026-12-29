@@ -957,6 +957,7 @@ fn xmit(
                 dev,
                 nexthop: dst,
                 src: dst,
+                metrics: Default::default(),
             })
         } else {
             way.egress4(ns, dst)
@@ -1047,6 +1048,7 @@ fn xmit(
         priority: 0,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     if dev.xmit_meta_info(&frame, meta, info).is_err() {
         n.inc(Mib::OutError);
@@ -1079,6 +1081,7 @@ fn to_next_hop(
             priority: 0,
             rx_queue: None,
             edt_ns: 0,
+            ..Default::default()
         };
         let _ = crate::ip_output::ip_finish_output(ns, &frame, 14, mtu, local, |f| {
             if meta.xfrm.is_some() && f.len() != frame.len() {
@@ -1150,7 +1153,7 @@ pub(crate) fn local_out6(
     dst: &[u8; 16],
     next_header: u8,
     hop_limit: u8,
-    traffic_class: u8,
+    flowinfo: u32,
     body: &[u8],
     mtu: u32,
 ) -> bool {
@@ -1158,9 +1161,7 @@ pub(crate) fn local_out6(
         return false;
     }
     let mut pkt = Vec::with_capacity(40 + body.len());
-    pkt.push(0x60 | (traffic_class >> 4));
-    pkt.push(traffic_class << 4);
-    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&((6 << 28) | flowinfo).to_be_bytes());
     pkt.extend_from_slice(&(body.len() as u16).to_be_bytes());
     pkt.push(next_header);
     pkt.push(hop_limit);

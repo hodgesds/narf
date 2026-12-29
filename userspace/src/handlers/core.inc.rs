@@ -1734,6 +1734,7 @@ pub fn init_per_task_state() {
     crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
     crate::local_port_files::install();
+    crate::ip_sysctl_files::install();
     // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
     crate::file_caps::install();
     // `/proc/net/vlan` (8021q's `vlan_proc_init`); same reasoning.
@@ -1746,6 +1747,9 @@ pub fn init_per_task_state() {
         "net/unix",
         crate::socket::proc_sockets::render_unix,
     );
+    // `/proc/net/icmp` (`ping_proc_init`), `/proc/net/icmp6` (`pingv6_init`).
+    narf_filesystem::procfs::net::register_table("net/icmp", crate::socket::ping::render_icmp);
+    narf_filesystem::procfs::net::register_table("net/icmp6", crate::socket::ping::render_icmp6);
     // `/proc/net/tls_stat` (`tls_proc_init`).
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
     // `/proc/net/xfrm_stat` (`xfrm_proc_init`).
@@ -3118,6 +3122,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::ConnectionRefused => 111, // ECONNREFUSED
                         narf_filesystem::FsError::ConnectionAborted => 103, // ECONNABORTED
+                        narf_filesystem::FsError::ConnectionReset => 104, // ECONNRESET
                         narf_filesystem::FsError::AddressNotAvailable => 99, // EADDRNOTAVAIL
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
@@ -7425,6 +7430,19 @@ impl CopyFdEndpoint {
     }
 }
 
+/// A read or write of `ops` that ends with what it has done so far came upon `error`: a
+/// reset is for the next call then, as `sk_err` stays.
+fn keep_reset(
+    ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    error: narf_filesystem::FsError,
+) {
+    if error == narf_filesystem::FsError::ConnectionReset {
+        if let Some(sock) = socket_from_file_ops(ops.clone()) {
+            sock.keep_reset();
+        }
+    }
+}
+
 pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
     match error {
         narf_filesystem::FsError::NotFound => 2,
@@ -7485,6 +7503,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::ConnectionRefused => narf_lib::errno::ECONNREFUSED,
         narf_filesystem::FsError::ConnectionAborted => narf_lib::errno::ECONNABORTED,
+        narf_filesystem::FsError::ConnectionReset => narf_lib::errno::ECONNRESET,
         narf_filesystem::FsError::AddressNotAvailable => 99, // EADDRNOTAVAIL
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,

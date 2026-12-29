@@ -17,9 +17,12 @@
 
 use alloc::vec::Vec;
 
+use crate::clock::Host;
 use crate::commit::VsProbeCommit;
+use crate::messages::tell;
 use crate::payload::MAX_FRAME_BYTES;
-use crate::streaming::{FrameMode, PixelFmt, StreamFormat};
+use crate::quirks;
+use crate::streaming::{FrameMode, StreamFormat};
 
 /// The most a frame of the stream `accepted` may hold (Linux's
 /// `uvc_fixup_video_ctrl`), never more than [`MAX_FRAME_BYTES`].
@@ -34,7 +37,7 @@ pub fn negotiated_frame_limit(formats: &[StreamFormat], accepted: &VsProbeCommit
     let format = formats
         .iter()
         .find(|f| f.format_index == accepted.format_index);
-    let compressed = format.is_some_and(|f| f.pixel_fmt.is_compressed());
+    let compressed = format.is_some_and(StreamFormat::is_compressed);
     let frame = format.and_then(|f| {
         f.frames
             .iter()
@@ -44,10 +47,8 @@ pub fn negotiated_frame_limit(formats: &[StreamFormat], accepted: &VsProbeCommit
         (0, Some(m)) if compressed => m.max_frame_bytes,
         (size, _) => size,
     };
-    let limit = match (format.map(|f| f.pixel_fmt), frame) {
-        (Some(PixelFmt::Yuyv), Some(m)) => pixels(m) * 2,
-        (Some(PixelFmt::Nv12), Some(m)) => pixels(m) * 3 / 2,
-        (Some(PixelFmt::Raw(format)), Some(m)) => format.frame_bytes(pixels(m)),
+    let limit = match (format.and_then(StreamFormat::bits), frame) {
+        (Some(bits), Some(m)) => pixels(m) * u64::from(bits) / 8,
         (_, Some(m)) if told == 0 => pixels(m) * 2 + 4096,
         (_, None) if told == 0 => u64::from(MAX_FRAME_BYTES),
         _ => u64::from(told),
@@ -77,8 +78,69 @@ pub fn fixup_control(formats: &[StreamFormat], control: &mut VsProbeCommit) {
     }
 }
 
+/// What the bandwidth of a stream depends on beside its format.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Bandwidth {
+    /// The most that an alternate setting carries in an interval
+    /// (`uvc_streaming::maxpsize`). `None` where there is only one setting, for
+    /// a bulk endpoint, which has no such limit.
+    pub most: Option<u32>,
+    /// The device is on a bus of 480 Mbit/s or more, with 8000 intervals a
+    /// second. A slower one has 1000.
+    pub high_speed: bool,
+    pub quirks: u32,
+}
+
+/// `uvc_fixup_video_ctrl`: hold the bandwidth that `control` asks for to what
+/// there is, and estimate it for a camera that is known to ask for a wrong one.
+pub fn fit_bandwidth(formats: &[StreamFormat], limits: Bandwidth, control: &mut VsProbeCommit) {
+    let Some(most) = limits.most else {
+        return;
+    };
+    let mut formats = formats.iter();
+    let format = formats.find(|f| f.format_index == control.format_index);
+    let frame = format.and_then(|f| {
+        let mut frames = f.frames.iter();
+        frames.find(|m| m.frame_index == control.frame_index)
+    });
+    let (Some(format), Some(frame)) = (format, frame) else {
+        return;
+    };
+    if limits.quirks & quirks::FIX_BANDWIDTH != 0 && !format.is_compressed() {
+        let first = frame.frame_intervals.first().copied();
+        let first = first.or(frame.continuous_min).unwrap_or(1).max(1);
+        let interval = match control.frame_interval {
+            told @ 100_001.. => told,
+            _ => first,
+        };
+        let bytes = u64::from(negotiated_frame_limit(
+            core::slice::from_ref(format),
+            control,
+        ));
+        let intervals = if limits.high_speed { 8000 } else { 1000 };
+        // A header takes 12 bytes. Less than 1024 is too little for many
+        // cameras.
+        let needed = bytes * u64::from(10_000_000 / interval + 1) / intervals + 12;
+        control.max_payload_transfer_size = u32::try_from(needed.max(1024)).unwrap_or(u32::MAX);
+    }
+    control.max_payload_transfer_size = control.max_payload_transfer_size.min(most);
+}
+
 fn pixels(frame: &FrameMode) -> u64 {
     u64::from(frame.width) * u64::from(frame.height)
+}
+
+/// `UVC_MAX_PACKETS`: how many packets one transfer takes.
+const MAX_PACKETS: usize = 32;
+
+/// How much to ask a bulk endpoint with packets of `packet` bytes for at a time
+/// (`uvc_alloc_urb_buffers`): a payload of `max_payload` bytes, or as many
+/// packets of it as fit in `most` bytes.
+pub fn bulk_transfer_len(max_payload: u32, packet: u32, most: usize) -> usize {
+    let packet = packet.max(1) as usize;
+    let packets = (max_payload as usize).div_ceil(packet);
+    let fit = (most / packet).min(MAX_PACKETS);
+    packets.min(fit).max(1) * packet
 }
 
 /// One streaming alternate setting of the VideoStreaming interface.
@@ -88,14 +150,124 @@ pub struct StreamingAlt {
     pub endpoint: u8,
     /// Isochronous (`true`) or bulk (`false`).
     pub isoch: bool,
-    /// Bytes the endpoint can carry per service interval: `wMaxPacketSize`
-    /// bits 10:0 times (1 + the high-bandwidth multiplier in bits 12:11).
+    /// Bytes the endpoint can carry per service interval ([`interval_payload`]), or
+    /// the packet of a bulk endpoint.
     pub payload: u32,
 }
 
+/// What the payload of a setting depends on beside its descriptors
+/// (`usb_endpoint_max_periodic_payload`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Link {
+    /// The device is at SuperSpeedPlus.
+    pub plus: bool,
+    /// It is at high speed and its `bcdUSB` is 2.20, which an eUSB2 device with double
+    /// bandwidth has (`usb_endpoint_is_hs_isoc_double`).
+    pub double: bool,
+}
+
+impl Link {
+    const PLUS: u32 = 1 << 9;
+    const DOUBLE: u32 = 1 << 10;
+    /// The bits of [`Link::bits`], none of which is one of [`quirks::DECODING`].
+    pub const BITS: u32 = Self::PLUS | Self::DOUBLE;
+
+    /// How the kernel tells a loadable driver of it, with the start of a stream.
+    pub fn bits(self) -> u32 {
+        let plus = if self.plus { Self::PLUS } else { 0 };
+        let double = if self.double { Self::DOUBLE } else { 0 };
+        plus | double
+    }
+
+    /// What [`Link::bits`] says.
+    pub fn from_bits(bits: u32) -> Self {
+        Link {
+            plus: bits & Self::PLUS != 0,
+            double: bits & Self::DOUBLE != 0,
+        }
+    }
+}
+
+/// What the isochronous endpoint whose descriptor is at the start of `rest` carries in
+/// a service interval of `link` (`usb_endpoint_max_periodic_payload`): what the companion
+/// descriptor behind it says at SuperSpeed, where a burst has several packets, what the
+/// one behind that says at SuperSpeedPlus, what the companion of an eUSB2 endpoint with
+/// double bandwidth says, and else `wMaxPacketSize` times the transactions of a
+/// microframe.
+pub fn interval_payload(rest: &[u8], link: Link) -> u32 {
+    let [len, _, address, _, low, high, ..] = *rest else {
+        return 0;
+    };
+    let raw = u16::from_le_bytes([low, high]);
+    let packet = u32::from(raw & 0x07ff);
+    let behind = rest.get(usize::from(len)..).unwrap_or(&[]);
+    if raw == 0 && address & 0x80 != 0 && link.double {
+        return double_bandwidth(behind);
+    }
+    let [6..=255, 0x30, burst, attributes, low, high, ..] = *behind else {
+        return packet * (1 + u32::from((raw >> 11) & 0x3));
+    };
+    if link.plus && attributes & 0x80 != 0 {
+        let next = behind.get(usize::from(behind[0])..).unwrap_or(&[]);
+        if let [8..=255, 0x31, _, _, b0, b1, b2, b3, ..] = *next {
+            return u32::from_le_bytes([b0, b1, b2, b3]);
+        }
+    }
+    // `usb_parse_ss_endpoint_companion` holds it to the bursts.
+    let bursts = u32::from(attributes & 0x03).min(2) + 1;
+    let most = packet * (u32::from(burst.min(15)) + 1) * bursts;
+    u32::from(u16::from_le_bytes([low, high])).min(most)
+}
+
+/// What the eUSB2 companion says that is in `behind` before the next endpoint or
+/// interface (`usb_parse_eusb2_isoc_endpoint_companion`), 0 without one.
+fn double_bandwidth(mut behind: &[u8]) -> u32 {
+    while let [len, kind, ..] = *behind {
+        if matches!(kind, 0x04 | 0x05) {
+            break;
+        }
+        if let [8..=255, 0x12, _, _, b0, b1, b2, b3, ..] = *behind {
+            return u32::from_le_bytes([b0, b1, b2, b3]);
+        }
+        behind = behind.get(usize::from(len.max(2))..).unwrap_or(&[]);
+    }
+    0
+}
+
+/// What `uvc_video_start_transfer` has the log say of the setting `chosen` for a stream
+/// that the camera wants `required` bytes in an interval for.
+pub fn tell_choice(host: &impl Host, required: u32, chosen: Option<&StreamingAlt>) {
+    if chosen.is_some_and(|alt| !alt.isoch) {
+        return;
+    }
+    if required == 0 {
+        tell!(
+            host,
+            Video,
+            "Device requested null bandwidth, defaulting to lowest"
+        );
+    } else {
+        tell!(host, Video, "Device requested {required} B/frame bandwidth");
+    }
+    match chosen {
+        Some(alt) => tell!(
+            host,
+            Video,
+            "Selecting alternate setting {} ({} B/frame bandwidth)",
+            alt.alt,
+            alt.payload
+        ),
+        None => tell!(
+            host,
+            Video,
+            "No fast enough alt setting for requested bandwidth"
+        ),
+    }
+}
+
 /// Every alternate setting of interface `vs_iface` that carries an IN
-/// isochronous or bulk endpoint, in descriptor order.
-pub fn streaming_alts(config: &[u8], vs_iface: u8) -> Vec<StreamingAlt> {
+/// isochronous or bulk endpoint, in descriptor order, with what it carries on `link`.
+pub fn streaming_alts(config: &[u8], vs_iface: u8, link: Link) -> Vec<StreamingAlt> {
     let mut out = Vec::new();
     let mut current: Option<u8> = None;
     let mut offset = 0usize;
@@ -113,13 +285,15 @@ pub fn streaming_alts(config: &[u8], vs_iface: u8) -> Vec<StreamingAlt> {
                     let kind = d[3] & 0x03;
                     if address & 0x80 != 0 && (kind == 1 || kind == 2) {
                         let raw = u16::from_le_bytes([d[4], d[5]]);
-                        let size = u32::from(raw & 0x07ff);
-                        let mult = 1 + u32::from((raw >> 11) & 0x3);
                         out.push(StreamingAlt {
                             alt,
                             endpoint: address,
                             isoch: kind == 1,
-                            payload: if kind == 1 { size * mult } else { size },
+                            payload: if kind == 1 {
+                                interval_payload(&config[offset..], link)
+                            } else {
+                                u32::from(raw & 0x07ff)
+                            },
                         });
                     }
                 }
@@ -129,6 +303,22 @@ pub fn streaming_alts(config: &[u8], vs_iface: u8) -> Vec<StreamingAlt> {
         offset += len;
     }
     out
+}
+
+/// Whether interface `vs_iface` has a single setting. Such a stream begins and ends
+/// without SET_INTERFACE (`uvc_video_start_transfer`, `uvc_video_stop_streaming`).
+pub fn one_setting(config: &[u8], vs_iface: u8) -> bool {
+    let mut settings = 0usize;
+    let mut rest = config;
+    while let [len, kind, ..] = *rest {
+        let len = usize::from(len);
+        if len < 2 || len > rest.len() {
+            break;
+        }
+        settings += usize::from(kind == 0x04 && len >= 9 && rest[2] == vs_iface);
+        rest = &rest[len..];
+    }
+    settings == 1
 }
 
 /// The alternate setting to stream `required` payload bytes per interval:
@@ -167,8 +357,17 @@ mod tests {
     }
 
     #[test]
+    fn the_link_goes_to_a_module_and_back() {
+        assert_eq!(Link::BITS & quirks::DECODING, 0);
+        for (plus, double) in [(false, false), (true, false), (false, true)] {
+            let link = Link { plus, double };
+            assert_eq!(Link::from_bits(quirks::DECODING | link.bits()), link);
+        }
+    }
+
+    #[test]
     fn alternates_carry_the_high_bandwidth_multiplier() {
-        let alts = streaming_alts(&camera(), 1);
+        let alts = streaming_alts(&camera(), 1, Link::default());
         let payloads: Vec<(u8, u32)> = alts.iter().map(|a| (a.alt, a.payload)).collect();
         assert_eq!(payloads, [(1, 512), (2, 3072), (3, 1024)]);
         assert!(alts.iter().all(|a| a.isoch && a.endpoint == 0x81));
@@ -176,7 +375,7 @@ mod tests {
 
     #[test]
     fn least_bandwidth_alternate_that_fits() {
-        let alts = streaming_alts(&camera(), 1);
+        let alts = streaming_alts(&camera(), 1, Link::default());
         assert_eq!(select_alt(&alts, 400).map(|a| a.alt), Some(1));
         assert_eq!(select_alt(&alts, 900).map(|a| a.alt), Some(3));
         assert_eq!(select_alt(&alts, 2000).map(|a| a.alt), Some(2));

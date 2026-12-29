@@ -63,6 +63,12 @@ mod creator;
 // ── devfs / sysfs bridge ────────────────────────────────────────────
 pub mod devfs_bridge;
 
+/// What the camera drivers tell the log.
+pub mod trace;
+
+/// What the streams of cameras come to, in debugfs.
+pub mod stream_stats;
+
 // ── V4L2 VIDIOC_* ioctl surface + MMAP streaming ────────────────────
 pub mod v4l2_ioctl;
 
@@ -82,7 +88,9 @@ mod tests;
 /// reassembly), split out so the loadable `uvcvideo.ko` links the same code.
 pub use narf_drivers_video_uvcvideo as uvc;
 
+mod uvc_decode_tests;
 mod uvc_tests;
+mod uvc_topology_tests;
 
 // ── V4L2-compatible buffer-queue types ─────────────────────────────
 
