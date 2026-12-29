@@ -134,6 +134,10 @@ pub fn neigh_output_in(net_ns_id: u64, nexthop: [u8; 4], len: usize, cont: arp_c
 /// route with `flowi4_oif`): only that device's entry answers, and the
 /// request goes out that device. A router with an IPv6 address is one of its IPv6
 /// neighbours (`ip_neigh_for_gw`).
+///
+/// Inlined, as it only tells the two apart: what a neighbour's answer sends is received
+/// below this on a loopback device, where every frame on the way counts.
+#[inline(always)]
 pub fn neigh_output_on(
     net_ns_id: u64,
     iface_name: &str,
@@ -143,30 +147,34 @@ pub fn neigh_output_on(
 ) {
     match next_hop.into() {
         Gateway::V4(ip) => neigh_output4(net_ns_id, iface_name, ip.0, len, cont),
-        Gateway::V6(router) => neigh_output_gw6(net_ns_id, iface_name, router, len, cont),
+        Gateway::V6(router) => match router6(net_ns_id, iface_name, &router) {
+            Router6::Known(mac) => cont(Some(mac)),
+            Router6::AskFrom(source) => {
+                crate::ipv6_stack::neigh_output6(net_ns_id, iface_name, source, router, len, cont);
+            }
+            Router6::OutOfReach => cont(None),
+        },
     }
 }
 
-/// `ip_neigh_gw6`: an IPv4 packet goes to a router with an IPv6 address. The link has to
-/// have an address of its own to ask for it from.
+/// What is known of a router with an IPv6 address that an IPv4 packet goes to.
+enum Router6 {
+    /// Its link-layer address.
+    Known([u8; 6]),
+    /// The address of the link to ask for that from.
+    AskFrom([u8; 16]),
+    /// The link has no address to ask from.
+    OutOfReach,
+}
+
+/// `ip_neigh_gw6`, but for the question and the wait for its answer.
 #[inline(never)]
-fn neigh_output_gw6(
-    net_ns_id: u64,
-    iface_name: &str,
-    router: [u8; 16],
-    len: usize,
-    cont: arp_cache::NeighCont,
-) {
-    if let Some(mac) = arp_cache::lookup(iface_name, Gateway::V6(router)) {
-        cont(Some(mac));
-        return;
+fn router6(net_ns_id: u64, iface_name: &str, router: &[u8; 16]) -> Router6 {
+    if let Some(mac) = arp_cache::lookup(iface_name, Gateway::V6(*router)) {
+        return Router6::Known(mac);
     }
-    match crate::ipv6::addrs::pick_source_in(net_ns_id, iface_name, &router) {
-        Some(source) => {
-            crate::ipv6_stack::neigh_output6(net_ns_id, iface_name, source, router, len, cont)
-        }
-        None => cont(None),
-    }
+    crate::ipv6::addrs::pick_source_in(net_ns_id, iface_name, router)
+        .map_or(Router6::OutOfReach, Router6::AskFrom)
 }
 
 fn neigh_output4(

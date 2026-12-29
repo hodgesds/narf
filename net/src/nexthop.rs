@@ -1233,7 +1233,9 @@ fn ensure_notifier() {
     }
 }
 
-/// `nexthop_net_exit`.
+/// `nexthop_net_exit`. Out of line: the devices of a namespace are taken down below the
+/// function that calls this.
+#[inline(never)]
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     OBJECTS.remove(net_ns_id);
 }
