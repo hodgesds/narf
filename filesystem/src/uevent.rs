@@ -107,7 +107,7 @@ impl UeventAction {
     }
 
     /// The action of that name (`kobject_action_type`).
-    fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         const ALL: [UeventAction; 8] = [
             UeventAction::Add,
             UeventAction::Remove,

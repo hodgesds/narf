@@ -99,6 +99,7 @@ mod published_tests;
 mod rcutree;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
+mod synth_uevent;
 #[cfg(target_arch = "x86_64")]
 mod vulnerabilities;
 #[cfg(target_arch = "aarch64")]
@@ -1468,27 +1469,31 @@ pub fn kobject_add_uevent_attr(kobj: &Arc<Kobject>, body: String) {
 }
 
 /// `kobject_synth_uevent`: send the uevent of `kobj` that a program asks for by
-/// writing `data` to its `uevent` file. EINVAL for what names no action, and for
-/// arguments other than a UUID and variables.
+/// writing `data` to its `uevent` file. EINVAL, and a line in the log, for what names
+/// no action, and for arguments other than a UUID and variables.
 ///
 /// The UUID comes back in the event as `SYNTH_UUID`: udevd hands it on, and a
 /// program that waits for its own event (systemd-logind at a seat) knows it by
 /// that.
 pub(crate) fn kobject_synth_uevent(kobj: &Kobject, data: &[u8]) -> Result<(), crate::FsError> {
-    let (action, vars) = crate::uevent::parse_synth(data).ok_or(crate::FsError::InvalidData)?;
+    let Some((action, vars)) = crate::uevent::parse_synth(data) else {
+        synth_uevent::log_refusal(kobj, data);
+        return Err(crate::FsError::InvalidData);
+    };
     let vars: alloc::vec::Vec<(&str, &str)> = vars.iter().map(|(k, v)| (&**k, &**v)).collect();
     kobject_emit_uevent_env(kobj, action, &vars);
     Ok(())
 }
 
-/// `uevent_store`: what writing to the `uevent` file of `kobj` does. The file does
-/// not keep the object.
+/// `uevent_store`: what writing to the `uevent` file of the device `kobj` does. The file
+/// does not keep the object.
 pub(crate) fn uevent_store(
     kobj: &Arc<Kobject>,
 ) -> impl Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static {
     let weak = Arc::downgrade(kobj);
     move |data: &[u8]| match weak.upgrade() {
-        Some(kobj) => kobject_synth_uevent(&kobj, data),
+        Some(kobj) => kobject_synth_uevent(&kobj, data)
+            .inspect_err(|_| synth_uevent::log_device_refusal(&kobj)),
         None => Ok(()),
     }
 }
