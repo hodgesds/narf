@@ -1224,13 +1224,6 @@ fn global_ipc() -> Arc<IpcNamespace> {
     g.as_ref().expect("just inserted").clone()
 }
 
-fn ensure_uts_table() {
-    let mut g = UTS_BY_TASK.lock();
-    if g.is_none() {
-        *g = Some(BTreeMap::new());
-    }
-}
-
 fn ensure_net_table() {
     let mut g = NET_BY_TASK.lock();
     if g.is_none() {
@@ -1244,11 +1237,15 @@ fn ipc_task_shard(task: u64) -> &'static IpcTaskShard {
 }
 
 fn install_ipc_ns(task: u64, ns: Arc<IpcNamespace>) {
-    let mut g = ipc_task_shard(task).namespaces.lock();
-    if g.is_none() {
-        *g = Some(BTreeMap::new());
-    }
-    g.as_mut().expect("just inserted").insert(task, ns);
+    // Dropped after the table's lock is released: with its last reference a namespace takes
+    // the tables of the System V objects, and those are locked when a task's namespace is
+    // looked up here.
+    let old = ipc_task_shard(task)
+        .namespaces
+        .lock()
+        .get_or_insert_with(BTreeMap::new)
+        .insert(task, ns);
+    drop(old);
 }
 
 /// Look up the calling task's UTS namespace. Returns the global
@@ -1322,11 +1319,7 @@ pub fn unshare_uts(task: u64) {
     // `copy_utsname` stamps the creating task's user namespace onto the new
     // one; that is what the later CAP_SYS_ADMIN check is measured against.
     let fresh = UtsNamespace::clone_from_in(&cur, user_ns_of(task));
-    ensure_uts_table();
-    let mut g = UTS_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, fresh);
-    }
+    setns_uts(task, fresh);
 }
 
 /// Install a fresh per-task net namespace (just `lo`), with the memory that
@@ -1355,11 +1348,12 @@ pub fn unshare_ipc(task: u64) {
 // `Arc` through these shared install routines.
 
 pub fn setns_uts(task: u64, ns: Arc<UtsNamespace>) {
-    ensure_uts_table();
-    let mut g = UTS_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, ns);
-    }
+    // Dropped after the table's lock is released, as in `setns_net`.
+    let old = UTS_BY_TASK
+        .lock()
+        .get_or_insert_with(BTreeMap::new)
+        .insert(task, ns);
+    drop(old);
 }
 
 pub fn setns_net(task: u64, ns: Arc<NetNamespace>) {
@@ -1387,21 +1381,30 @@ fn setns_initial_net(task: u64) {
 }
 
 fn setns_initial_ipc(task: u64) {
-    if let Some(map) = ipc_task_shard(task).namespaces.lock().as_mut() {
-        map.remove(&task);
-    }
+    // Dropped after the table's lock is released, as in `install_ipc_ns`.
+    let old = ipc_task_shard(task)
+        .namespaces
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(&task));
+    drop(old);
+}
+
+fn setns_initial_uts(task: u64) {
+    // Dropped after the table's lock is released, as in `setns_net`.
+    let old = UTS_BY_TASK
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(&task));
+    drop(old);
 }
 
 /// Drop the task-owned references to namespaces. Namespace fds and sockets
 /// retain their own `Arc`, so final teardown occurs only after those close.
 pub fn release_task(task: u64) {
-    if let Some(map) = UTS_BY_TASK.lock().as_mut() {
-        map.remove(&task);
-    }
+    setns_initial_uts(task);
     setns_initial_net(task);
-    if let Some(map) = ipc_task_shard(task).namespaces.lock().as_mut() {
-        map.remove(&task);
-    }
+    setns_initial_ipc(task);
     crate::time_ns::release_task(task);
 }
 
@@ -2514,17 +2517,21 @@ pub fn install_held_ns(caller: u64, outer_pid: u64, held: &HeldNs, nstype: u64) 
 
 #[doc(hidden)]
 pub fn __test_reset_all() {
-    *UTS_BY_TASK.lock() = None;
-    let nets = NET_BY_TASK.lock().take();
-    drop(nets);
+    // What a namespace takes with it goes with no lock of these tables held.
+    fn clear<T>(slot: &IrqSafeSpinLock<Option<T>>) {
+        let old = slot.lock().take();
+        drop(old);
+    }
+    clear(&UTS_BY_TASK);
+    clear(&NET_BY_TASK);
     for shard in &IPC_BY_TASK {
-        *shard.namespaces.lock() = None;
+        clear(&shard.namespaces);
     }
     crate::time_ns::__test_reset();
     crate::cred::update_all(|cred| cred.user_ns = None);
-    *GLOBAL_UTS.lock() = None;
-    *GLOBAL_IPC.lock() = None;
-    *GLOBAL_USER.lock() = None;
+    clear(&GLOBAL_UTS);
+    clear(&GLOBAL_IPC);
+    clear(&GLOBAL_USER);
 }
 
 /// Namespace ucount limit domains (#4120; Linux kernel/ucount.c +
