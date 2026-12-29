@@ -12,7 +12,9 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::{for_each_member, AddressSpace, BATCH};
 use crate::address_space::{Region, RegionPerms};
 use crate::frame::cow;
-use crate::migrate::{migrate_shared_private_page, shared_private_page};
+use crate::migrate::{
+    migrate_misplaced_shared_page, migrate_shared_private_page, shared_private_page, MigrateError,
+};
 use crate::{PhysAddr, VirtAddr};
 
 type Check = Result<(), TestResult>;
@@ -88,6 +90,11 @@ const AT: VirtAddr = VirtAddr::new(0x0000_0080_34c0_0000);
 
 /// An address space with one page at [`AT`], full of `byte`.
 fn with_page(byte: u8) -> Result<(Arc<AddressSpace>, PhysAddr), TestResult> {
+    with_page_of(RegionPerms::READ | RegionPerms::WRITE, byte)
+}
+
+/// The same in a mapping with `perms`.
+fn with_page_of(perms: RegionPerms, byte: u8) -> Result<(Arc<AddressSpace>, PhysAddr), TestResult> {
     let parent = space()?;
     let phys = crate::alloc_frame()
         .map_err(|_| TestResult::Skip("frame allocator drained"))?
@@ -98,7 +105,7 @@ fn with_page(byte: u8) -> Result<(Arc<AddressSpace>, PhysAddr), TestResult> {
         .map_region(Region {
             base: AT,
             len: 4096,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
+            perms,
             phys: alloc::vec![phys].into(),
         })
         .map_err(|_| TestResult::Fail("fixture mapping"))?;
@@ -163,7 +170,16 @@ fn smoke_migrate_page_that_a_child_never_touched() -> TestResult {
         check(cow::count(phys) == 0, "the old frame is still in use")?;
         // SAFETY: the frame behind the page, in the direct map.
         let byte = unsafe { *new.kernel_ptr::<u8>() };
-        check(byte == 0x7b, "the contents stayed behind")
+        check(byte == 0x7b, "the contents stayed behind")?;
+        let again = migrate_misplaced_shared_page(&parent, AT, new, node_of(new))
+            .map_err(|_| TestResult::Fail("the page did not move in a page fault"))?;
+        for space in [&parent, &child, &sibling] {
+            check(
+                again != new && frame(space) == again,
+                "a page fault moved it for some",
+            )?;
+        }
+        Ok(())
     })
 }
 kernel_test_in!(
@@ -190,3 +206,77 @@ fn smoke_migrate_pages_leaves_a_shared_page() -> TestResult {
     })
 }
 kernel_test_in!("memory/migrate", smoke_migrate_pages_leaves_a_shared_page);
+
+/// The kernel keeps its own page in a private mapping, as that of the vDSO, and
+/// `migrate_pages` does not count it.
+fn smoke_migrate_leaves_a_page_of_the_kernel() -> TestResult {
+    run(|| {
+        let special = RegionPerms::READ | RegionPerms::COW | RegionPerms::LOCK_EXEMPT;
+        let (space, phys) = with_page_of(special, 0x7d)?;
+        // The kernel's reference, beside that of the mapping.
+        cow::inc_ref(phys);
+        let node = node_of(phys);
+        let other = (node + 1) % crate::frame::MAX_NUMA_NODES;
+        check(
+            migrate_shared_private_page(&space, AT, phys, node) == Err(MigrateError::Pinned),
+            "a page of the kernel moved",
+        )?;
+        // SAFETY: a live, inactive address space.
+        let left = unsafe { space.migrate_pages_between(1 << node, 1 << other, true) };
+        check(left == Ok(0), "a page that stays is a failure")?;
+        check(
+            frame(&space) == phys && cow::count(phys) == 2,
+            "the program got a copy",
+        )?;
+        drop(space);
+        crate::frame::free_frame(crate::frame::PhysFrame::new(phys));
+        Ok(())
+    })
+}
+kernel_test_in!("memory/migrate", smoke_migrate_leaves_a_page_of_the_kernel);
+
+/// A page is shared if several mappings have it, and not because a pipe holds it.
+fn smoke_migrate_shared_page_is_one_of_several_mappings() -> TestResult {
+    run(|| {
+        let (parent, phys) = with_page(0x7e)?;
+        check(
+            shared_private_page(&parent, AT).is_none(),
+            "shared with nobody",
+        )?;
+        check(cow::get_ref(phys), "the page can't be held")?;
+        let alone = shared_private_page(&parent, AT).is_none();
+        let child = fork(&parent);
+        let forked = shared_private_page(&parent, AT) == Some(phys);
+        cow::put_ref(phys);
+        check(alone, "shared with a pipe")?;
+        drop(child?);
+        check(forked, "a fork does not share a page that a pipe holds")?;
+        check(
+            shared_private_page(&parent, AT).is_none(),
+            "shared with a child that ended",
+        )
+    })
+}
+kernel_test_in!(
+    "memory/migrate",
+    smoke_migrate_shared_page_is_one_of_several_mappings
+);
+
+/// NUMA balancing samples no page that a fork shares.
+fn smoke_numa_sampling_passes_over_a_shared_page() -> TestResult {
+    run(|| {
+        let (parent, _) = with_page(0x7f)?;
+        let child = fork(&parent)?;
+        // SAFETY: a live, inactive address space.
+        let sample = || unsafe { parent.protect_numa_hint_page(AT) };
+        check(sample() == Ok(false), "a shared page was sampled")?;
+        check(leaf(&parent).is_some(), "the page lost its leaf")?;
+        drop(child);
+        check(sample() == Ok(true), "a page of one process was not")?;
+        check(parent.take_numa_hint(AT), "the sample left no hint")
+    })
+}
+kernel_test_in!(
+    "memory/migrate",
+    smoke_numa_sampling_passes_over_a_shared_page
+);

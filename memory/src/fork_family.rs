@@ -8,7 +8,8 @@
 //!
 //! A fork gives the child the pages of its parent without a leaf and without an
 //! owner in the reverse map, so that it does no work for each page there. Such a page
-//! lies in the child at the address that it had in the parent: a move records an owner.
+//! lies in the child at the address that it had in the parent: a move records an owner,
+//! but for `PROT_NONE`, where the page is found again once the program may use it.
 //! So whoever needs everybody who has a page asks the reverse map, and where that names
 //! fewer than the page has references, the family of those ([`find_holders`]), at the
 //! addresses that are known. Linux finds them through the `anon_vma` of the page and its
@@ -57,13 +58,13 @@ const BATCH: usize = 64;
 /// page that moves, or by a task that reclaims itself in one pass. Linux asks all.
 pub(crate) const ASK_DIRECT: usize = 1 << 15;
 
-/// Call `each` for the address spaces of `family` that are still there, going through
-/// `most` of them at the most. No lock is held meanwhile, and `each` may get the last
-/// reference. Returns how many it went through.
+/// Call `each` for the address spaces that are listed for `family`, going through
+/// `most` of them at the most. No lock is held meanwhile. Whoever upgrades the reference
+/// may have the last one then. Returns how many it went through.
 pub(crate) fn for_each_member(
     family: u64,
     most: usize,
-    mut each: impl FnMut(Arc<AddressSpace>),
+    mut each: impl FnMut(&Weak<AddressSpace>),
 ) -> usize {
     let mut batch: Vec<Weak<AddressSpace>> = Vec::with_capacity(BATCH);
     let mut from = 0;
@@ -82,9 +83,7 @@ pub(crate) fn for_each_member(
         }
         seen += batch.len();
         for space in batch.drain(..) {
-            if let Some(space) = space.upgrade() {
-                each(space);
-            }
+            each(&space);
         }
     }
     seen

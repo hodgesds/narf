@@ -7078,6 +7078,25 @@ pub mod cow {
         }
     }
 
+    /// How many hold the frame beside its mappings, with [`pin_ref`] or [`get_ref`]:
+    /// [`count`] has them too.
+    pub(crate) fn holds(phys: PhysAddr) -> u32 {
+        let (pins, gets) = match flat_entry(phys.raw()) {
+            Some(slot) => {
+                let word = slot.node_plus_one.load(Ordering::Acquire);
+                (
+                    slot.pins.load(Ordering::Acquire),
+                    (word & GET_MASK) / GET_UNIT,
+                )
+            }
+            None => {
+                let holds = spill_holds(phys.raw());
+                (holds.pins, holds.gets)
+            }
+        };
+        pins.saturating_add(gets)
+    }
+
     /// Whether anyone holds the frame beside its mappings, with [`pin_ref`] or
     /// [`get_ref`]. Reclaim and migration leave such a frame where it is.
     pub(crate) fn is_pinned(phys: PhysAddr) -> bool {

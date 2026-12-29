@@ -496,9 +496,11 @@ impl SharedSwapOut {
         let most = self.asks_left(scan);
         let (spaces, members) = (&mut self.spaces, &mut self.members);
         let met = fork_family::for_each_member(family, most, |space| {
-            let root = space.root.as_u64();
-            let user = LateUser::take(space);
-            if spaces.entry(root).or_insert(user).is_some() {
+            let Some(user) = LateUser::take(|| space.upgrade()) else {
+                return;
+            };
+            let root = user.root.as_u64();
+            if spaces.entry(root).or_insert(Some(user)).is_some() {
                 members.insert((family, root));
             }
         });
@@ -507,9 +509,9 @@ impl SharedSwapOut {
 
     /// Have the address space with the page tables at `root` in `spaces`.
     fn keep(&mut self, root: PhysAddr) {
-        self.spaces.entry(root.as_u64()).or_insert_with(|| {
-            crate::migrate::resolve_address_space(root).and_then(LateUser::take)
-        });
+        self.spaces
+            .entry(root.as_u64())
+            .or_insert_with(|| LateUser::take(|| crate::migrate::resolve_address_space(root)));
     }
 }
 

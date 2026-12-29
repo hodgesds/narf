@@ -17,12 +17,13 @@
 //! owning address space through this seam, and relocates via
 //! [`AddressSpace::relocate_page`](crate::address_space::AddressSpace::relocate_page).
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::address_space::AddressSpace;
+use crate::address_space::fork_family::{self, ASK_DIRECT};
+use crate::address_space::{AddressSpace, RegionPerms};
 use crate::vmstat::{count_event, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
@@ -78,7 +79,7 @@ pub enum MigrateError {
     /// The frame is pinned for device or kernel access (a `UserPagePin`), so
     /// it stays where it is, as Linux refuses folios that are
     /// `folio_maybe_dma_pinned` or carry extra references (`move_pages`
-    /// reports `-EBUSY`).
+    /// reports `-EBUSY`). Or the kernel keeps it, as a page of the vDSO.
     Pinned,
 }
 
@@ -98,40 +99,76 @@ pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => Err(MigrateError::NotMapped),
         1 if crate::frame::cow::count(src) <= 1 => migrate_frame_single(src),
-        _ => migrate_frame_multi(src, None, None).inspect_err(|error| count_failed(*error)),
+        _ => migrate_frame_multi(src, None, None, ASK_DIRECT)
+            .inspect_err(|error| count_failed(*error)),
     }
 }
 
 /// The frame of the private page at `va` of `space`, if other mappings have the page too
-/// (`folio_maybe_mapped_shared`). Not a page that something else holds.
+/// (`folio_maybe_mapped_shared`). What else holds the page does not count.
 pub fn shared_private_page(space: &AddressSpace, va: VirtAddr) -> Option<PhysAddr> {
     use crate::frame::cow;
     let (perms, phys) = space.page_backing(va)?;
-    if phys.raw() == 0 || perms.contains(crate::address_space::RegionPerms::SHARED) {
+    if phys.raw() == 0 || perms.contains(RegionPerms::SHARED) {
         return None;
     }
     let references = cow::count(phys);
-    if references <= 1 || cow::is_pinned(phys) {
+    if references <= 1 {
         return None;
     }
     // The tree of KSM has one too.
-    (references > 1 + u32::from(crate::ksm::is_merged(phys))).then_some(phys)
+    let others = cow::holds(phys).saturating_add(u32::from(crate::ksm::is_merged(phys)));
+    (references > others.saturating_add(1)).then_some(phys)
 }
 
 /// Move the page that [`shared_private_page`] gave for `va` of `space`, in frame `src`, to
-/// `node`, for everybody who has it (`MPOL_MF_MOVE_ALL`).
+/// `node`, for everybody who has it (`MPOL_MF_MOVE_ALL`). The kernel keeps its own pages,
+/// as those of the vDSO: [`MigrateError::Pinned`] (`folio_isolate_lru`).
+///
+/// The caller holds no lock: a holder that has ended meanwhile may go here.
 pub fn migrate_shared_private_page(
     space: &AddressSpace,
     va: VirtAddr,
     src: PhysAddr,
     node: usize,
 ) -> Result<PhysAddr, MigrateError> {
+    move_for_all(space, va, src, node, ASK_DIRECT)
+}
+
+/// [`migrate_shared_private_page`] in a page fault (`migrate_misplaced_folio`), which does
+/// not keep the program for long: a page that more than [`ASK_IN_FAULT`] processes may
+/// have stays.
+pub fn migrate_misplaced_shared_page(
+    space: &AddressSpace,
+    va: VirtAddr,
+    src: PhysAddr,
+    node: usize,
+) -> Result<PhysAddr, MigrateError> {
+    if crate::frame::cow::count(src) as usize > ASK_IN_FAULT {
+        return Err(MigrateError::Raced);
+    }
+    move_for_all(space, va, src, node, ASK_IN_FAULT)
+}
+
+/// How many address spaces a page fault asks at most for the holders of a page.
+const ASK_IN_FAULT: usize = 1 << 10;
+
+fn move_for_all(
+    space: &AddressSpace,
+    va: VirtAddr,
+    src: PhysAddr,
+    node: usize,
+    most: usize,
+) -> Result<PhysAddr, MigrateError> {
     if node >= crate::frame::MAX_NUMA_NODES {
         return Err(MigrateError::Failed);
     }
     let va = VirtAddr::new(va.as_u64() & !0xFFF);
-    migrate_frame_multi(src, Some((space, va)), Some(node))
-        .inspect_err(|error| count_failed(*error))
+    let moved = migrate_frame_multi(src, Some((space, va)), Some(node), most);
+    if moved == Err(MigrateError::Raced) && space.maps_kernel_pages(va) {
+        return Err(MigrateError::Pinned);
+    }
+    moved.inspect_err(|error| count_failed(*error))
 }
 
 /// Count a page that was to move and did not (`PGMIGRATE_FAIL`). One that moves counts
@@ -170,12 +207,43 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     moved.inspect_err(|error| count_failed(*error))
 }
 
+/// The address spaces of the fork families that a page which moves is looked for in.
+struct Families {
+    /// By page-table root.
+    spaces: BTreeMap<u64, Arc<AddressSpace>>,
+    met: BTreeSet<u64>,
+    /// How many more may be listed.
+    left: usize,
+}
+
+impl Families {
+    /// Have those of `family`.
+    fn meet(&mut self, family: u64) {
+        if family != 0 && self.met.insert(family) {
+            let spaces = &mut self.spaces;
+            self.left -= fork_family::for_each_member(family, self.left, |space| {
+                if let Some(space) = space.upgrade() {
+                    spaces.insert(space.root.as_u64(), space);
+                }
+            });
+        }
+    }
+
+    /// The address space with the page tables at `root`. One that is not in a family
+    /// here is looked for among all tasks.
+    fn space(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
+        let known = self.spaces.get(&root.as_u64()).cloned();
+        known.or_else(|| resolve_address_space(root))
+    }
+}
+
 /// Migrate a COW-shared frame to a fresh shared frame, on `node` or where it is.
 ///
 /// Its holders are the rmap owners, `seen`, who is known to have it, and those of
 /// their fork families that have it without a leaf
-/// ([`crate::address_space::fork_family`]; Linux `rmap_walk`). If they are fewer than
-/// the references of the frame, it stays (`folio_migrate_mapping`).
+/// ([`crate::address_space::fork_family`]; Linux `rmap_walk`), of whom it asks `most`
+/// at the most. If they are fewer than the references of the frame, it stays
+/// (`folio_migrate_mapping`).
 ///
 /// Copies `src` into a new `dst`, pre-counts `dst`'s COW refcount to the holder
 /// count BEFORE any owner can reach it — so a write during migration faults into
@@ -196,13 +264,13 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// `folio_migrate_mapping`'s expected-refcount test. Here the frame-level
 /// test runs before any copy, and each owner rechecks under its own region
 /// lock, the lock its pins are taken under, before it is repointed.
+#[inline(never)]
 fn migrate_frame_multi(
     src: PhysAddr,
     seen: Option<(&AddressSpace, VirtAddr)>,
     node: Option<usize>,
+    most: usize,
 ) -> Result<PhysAddr, MigrateError> {
-    use crate::address_space::fork_family::{self, ASK_DIRECT};
-
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
     }
@@ -211,7 +279,11 @@ fn migrate_frame_multi(
     }
     let mut owners: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
     crate::rmap::for_each_owner(src, |o| owners.push(o));
-    let mut families = alloc::vec::Vec::new();
+    let mut families = Families {
+        spaces: BTreeMap::new(),
+        met: BTreeSet::new(),
+        left: most,
+    };
     if let Some((space, va)) = seen {
         let seen = crate::rmap::Owner {
             root: space.root,
@@ -220,7 +292,8 @@ fn migrate_frame_multi(
         if !owners.contains(&seen) {
             owners.push(seen);
         }
-        families.push(space.fork_family());
+        // Mostly the owners are of its family, and are not looked for one by one.
+        families.meet(space.fork_family());
     }
 
     // Refuse to migrate a frame ANY owner maps SHARED (MAP_SHARED, SysV/native
@@ -234,32 +307,20 @@ fn migrate_frame_multi(
     // mixed owner set never leaves a SHARED owner mapping a freed `src`. The
     // compactor treats this as an unmovable block and moves on.
     for owner in &owners {
-        if let Some(aspace) = resolve_address_space(owner.root) {
+        if let Some(aspace) = families.space(owner.root) {
             if aspace
                 .perms_covering(owner.va, 1)
-                .is_some_and(|p| p.contains(crate::address_space::RegionPerms::SHARED))
+                .is_some_and(|p| p.contains(RegionPerms::SHARED))
             {
                 return Err(MigrateError::Failed);
             }
-            families.push(aspace.fork_family());
+            families.meet(aspace.fork_family());
         }
     }
 
     let references = crate::frame::cow::count(src) as usize;
-    // By page-table root.
-    let mut members: BTreeMap<u64, Arc<AddressSpace>> = BTreeMap::new();
-    if owners.len() < references {
-        families.sort_unstable();
-        families.dedup();
-        let mut most = ASK_DIRECT;
-        for family in families {
-            most -= fork_family::for_each_member(family, most, |space| {
-                members.insert(space.root.as_u64(), space);
-            });
-        }
-    }
-    let spaces = members.values().map(|space| &**space);
-    let (all, _) = fork_family::find_holders(src, &mut owners, references, spaces, ASK_DIRECT);
+    let spaces = families.spaces.values().map(|space| &**space);
+    let (all, _) = fork_family::find_holders(src, &mut owners, references, spaces, most);
     let n = owners.len();
     if !all || n < 2 {
         // Somebody else has the page, or the count changed under us between the
@@ -292,8 +353,7 @@ fn migrate_frame_multi(
     // Repoint each owner atomically under its region lock.
     let mut moved = 0usize;
     for owner in &owners {
-        let member = members.get(&owner.root.as_u64()).cloned();
-        let ok = match member.or_else(|| resolve_address_space(owner.root)) {
+        let ok = match families.space(owner.root) {
             // SAFETY: `dst` holds a copy of `src`; the AS is a live pinned root.
             Some(aspace) => unsafe { aspace.repoint_shared_page(owner.va, src, dst) }.is_ok(),
             None => false,

@@ -13296,11 +13296,16 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     let misplaced = policy.mode & MPOL_F_NUMA_BALANCING != 0
         && (targets >> local) & 1 != 0
         && before.is_some_and(|(_, node)| node != local);
-    // One that was shared by a fork since is no longer this program's to move.
-    if misplaced && narf_memory::migrate::shared_private_page(&as_ref, page).is_none() {
-        // SAFETY: the sampled page belongs to the active address space and
-        // remains resident/owned while its leaf is temporarily absent.
-        let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+    if misplaced {
+        use narf_memory::migrate::{migrate_misplaced_shared_page, shared_private_page};
+        if let Some(phys) = shared_private_page(&as_ref, page) {
+            // Shared by a fork since it was sampled: it moves for all who have it.
+            let _ = migrate_misplaced_shared_page(&as_ref, page, phys, local);
+        } else {
+            // SAFETY: the sampled page belongs to the active address space and
+            // remains resident/owned while its leaf is temporarily absent.
+            let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+        }
     }
     if let (Some((_, before)), Some((perms, node))) = (before, node()) {
         let scope = as_ref.identity();

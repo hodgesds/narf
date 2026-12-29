@@ -3074,7 +3074,9 @@ mapped by others, also while they have not touched it, and `MPOL_MF_MOVE_ALL` mo
 for all of them; of one that KSM merged the caller gets a copy. `migrate_pages(2)` moves
 the caller's resident private pages between node masks. There, and in `mbind(2)`, a page
 that a fork shares stays without `MPOL_MF_MOVE_ALL`, which is no failure
-(`migrate_folio_add`); `migrate_pages(2)` has that with `CAP_SYS_NICE`.
+(`migrate_folio_add`); `migrate_pages(2)` has that with `CAP_SYS_NICE`. The kernel's own
+page of the vDSO stays too, and is `-EBUSY` for `move_pages(2)`. A page that a fork shares
+since NUMA balancing sampled it moves for all of them at the fault (`do_numa_page`).
 `set_mempolicy(2)` and `mbind(2)` placement
 is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
 covers private anonymous pages, pages read back from swap, copy-on-write

@@ -17007,18 +17007,18 @@ impl AddressSpace {
     /// # Safety
     /// `self.root` must be a live root; `dst` must be a live frame holding a copy
     /// of `expected_src`'s contents; the direct map must be live.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub unsafe fn repoint_shared_page(
         &self,
         vaddr: VirtAddr,
         expected_src: PhysAddr,
         dst: PhysAddr,
     ) -> Result<(), ()> {
-        // The invalidation of `unmap_4kb` reaches every CPU.
+        // On aarch64 with its TLBI for all CPUs.
+        use crate::paging::map_4kb;
         #[cfg(target_arch = "aarch64")]
-        use crate::aarch64::paging::{map_4kb, unmap_4kb as unmap_4kb_local};
+        use crate::paging::unmap_4kb as unmap_4kb_local;
         #[cfg(target_arch = "x86_64")]
-        use crate::x86_64::paging::{map_4kb, unmap_4kb_local};
+        use crate::paging::unmap_4kb_local;
 
         if self.root.as_u64() == 0 {
             return Err(());
@@ -17065,6 +17065,18 @@ impl AddressSpace {
             core::slice::from_raw_parts(expected_src.kernel_ptr::<u8>(), size)
                 == core::slice::from_raw_parts(dst.kernel_ptr::<u8>(), size)
         };
+        // The caches for instructions hear of the copy, also of a page that is
+        // not run now, as in `relocate_leaf`.
+        #[cfg(target_arch = "aarch64")]
+        if unchanged {
+            // SAFETY: the kernel's mapping of a live frame, which is one page.
+            unsafe {
+                narf_arch::aarch64::asm::flush_icache_range(
+                    dst.kernel_ptr::<u8>() as u64,
+                    crate::frame::PAGE_SIZE,
+                );
+            }
+        }
         // Install a READ-ONLY leaf for `dst`: the page stays COW-shared, so a
         // write must fault into cow_split against dst's refcount.
         let flags = user_leaf_flags(perms, false, dst);
@@ -17092,20 +17104,6 @@ impl AddressSpace {
         // Before the region lock goes, or an unmap could release `dst` first.
         self.hand_on_owner(perms, page_va, expected_src, dst);
         Ok(())
-    }
-
-    /// Unsupported-architecture stub: moves nothing.
-    ///
-    /// # Safety
-    /// None: it touches no page table.
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    pub unsafe fn repoint_shared_page(
-        &self,
-        _vaddr: VirtAddr,
-        _expected_src: PhysAddr,
-        _dst: PhysAddr,
-    ) -> Result<(), ()> {
-        Err(())
     }
 
     /// Move one resident private page to the closest node in the next slower
@@ -17338,7 +17336,8 @@ impl AddressSpace {
 
     /// Move the page at `va` of a private mapping to `node` because the program asked
     /// for it. One that a fork shares moves for everybody who has it with `all`, and
-    /// else stays where it is (`migrate_folio_add`). `false`: it could not be moved.
+    /// else stays where it is (`migrate_folio_add`). The kernel's own pages, as those of
+    /// the vDSO, stay (`queue_folios_pte_range`). `false`: it could not be moved.
     ///
     /// # Safety
     /// As [`Self::migrate_page_to_node`].
@@ -17352,11 +17351,18 @@ impl AddressSpace {
             match migrate_shared_private_page(self, va, phys, node) {
                 // LINUX-GAP: of a page that KSM merged this address space gets a copy.
                 Err(MigrateError::MultiOwner) => {}
-                moved => return moved.is_ok(),
+                moved => return moved.is_ok() || self.maps_kernel_pages(va),
             }
         }
         // SAFETY: the caller's contract.
         unsafe { self.migrate_page_to_node(va, node) }.is_ok()
+    }
+
+    /// Whether the mapping at `va` shows pages that the kernel keeps, as that of the vDSO
+    /// does. The program may have copies of its own there.
+    pub(crate) fn maps_kernel_pages(&self, va: VirtAddr) -> bool {
+        self.page_backing(va)
+            .is_some_and(|(perms, _)| perms.contains(RegionPerms::LOCK_EXEMPT))
     }
 
     /// Count, or migrate, the resident pages in `[start, start + len)` whose

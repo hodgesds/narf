@@ -882,7 +882,8 @@ pub fn set_make_room_hook(hook: fn(RoomFor)) -> Option<fn(RoomFor)>;
 pub fn make_room_outside(what: RoomFor, may_swap: bool);
 /// Users of an address space that reclaim takes (`mmput_async`). One that turns out to be
 /// the last is left to a worker, which the hook has call `put_last_users`: closing the
-/// files that were mapped may need locks that the task which reclaims holds.
+/// files that were mapped may need locks that the task which reclaims holds. So is the
+/// last reference to an address space without a user that reclaim finds in a fork family.
 impl LateUser { pub fn of(space: &Arc<AddressSpace>) -> Option<LateUser>; }
 pub fn set_last_user_hook(hook: fn());
 pub fn put_last_users();
@@ -1396,12 +1397,16 @@ impl UserPagePin {
 ///     pinned source under the owner's region lock. It also refuses a
 ///     destination whose contents are not the source's any more: an owner that
 ///     the others left has written to the page, and keeps it.
+///     On aarch64 it tells the caches for instructions of the copy.
 ///     migrate::shared_private_page tells the frame of a private page that other
-///     mappings have too, and migrate::migrate_shared_private_page moves that to
-///     another node for all of them. A frame with more references than holders
-///     stays (MigrateError::Raced), and so does one that KSM merged (MultiOwner).
-/// These reclaim paths are x86_64-only, but for the last two functions; aarch64
-/// MADV_FREE is eager MADV_DONTNEED.
+///     mappings have too, whoever else holds it, and
+///     migrate::migrate_shared_private_page moves that to another node for all of
+///     them. A frame with more references than holders stays (MigrateError::Raced;
+///     Pinned for one that the kernel keeps, as of the vDSO), and so does one that
+///     KSM merged (MultiOwner). It asks 2^15 address spaces at most, and
+///     migrate_misplaced_shared_page, for the page fault of NUMA balancing, 2^10.
+/// These reclaim paths are x86_64-only, but for repoint_shared_page and the last
+/// three functions; aarch64 MADV_FREE is eager MADV_DONTNEED.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
 // Linux mm/mmu_notifier.c interval API for device mirrors of user memory.
@@ -4079,7 +4084,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   their fork family that have it without a leaf** (`fork_family`; Linux `anon_vma`
   and `rmap_walk_anon`). Fork does no work for each page of the child, so a page
   there has neither leaf nor owner before its first access. It lies at the address
-  where the parent had it, since every move records an owner. Address spaces
+  where the parent had it, since a move records an owner, except behind
+  `PROT_NONE`, where the page stays until the program may use it. Address spaces
   that forked from one another are in one family from the first fork on until
   their last user ends; `execve` makes one in none. Rows are weak references under a
   leaf lock. Whoever needs all holders compares what the reverse map names with

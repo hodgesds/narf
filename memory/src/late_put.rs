@@ -85,11 +85,13 @@ impl LateUser {
         Some(Self(Some(held)))
     }
 
-    /// [`Self::of`] with a reference that may be the last one: that of an address space
-    /// without a user, as a fork has it that fails late, goes to the worker.
+    /// [`Self::of`] what `find` gives, a reference that may be the last one: that of an
+    /// address space without a user, as a fork has it that fails late, goes to the worker.
+    /// `find` is asked once there is memory for that.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    pub(super) fn take(space: Arc<AddressSpace>) -> Option<Self> {
+    pub(super) fn take(find: impl FnOnce() -> Option<Arc<AddressSpace>>) -> Option<Self> {
         let mut held = Held::empty()?;
+        let space = find()?;
         held.user = space.mmget_not_zero();
         if held.user.is_some() {
             return Some(Self(Some(held)));
@@ -214,7 +216,7 @@ mod tests {
         let space = Arc::new(space);
         let watch = Arc::downgrade(&space);
         let (user, there) = __put_last_users_after(|| {
-            let user = LateUser::take(space);
+            let user = LateUser::take(|| Some(space));
             (user, watch.strong_count() == 1)
         });
         if user.is_some() {
