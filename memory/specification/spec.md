@@ -3594,10 +3594,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   null; with a spinlock held it never invokes a shrinker, sleeps, or retries.
 - **A sleeping lock that reclaim, writeback or the exit of an OOM victim takes is
   not held in an allocation that could wait for one of them.** Whoever holds one
-  is in a scope: `NO_FS` in the transactions of ext2 and btrfs and in calls to a
-  9P server, `NO_IO` below a block device and in the work of a loop device,
-  `MEMALLOC` in the threads of nbd. The class of reclaim (`slowpath`) finds the
-  others. The async `Mutex` is not in the classes.
+  is in a scope: `NO_FS` in the transactions of ext2 and btrfs, in the operations of
+  FAT and exFAT and in calls to a 9P server, `NO_IO` below a block device and in the
+  work of a loop device, `MEMALLOC` in the threads of nbd. The class of reclaim
+  (`slowpath`) finds the others. The async `Mutex` is not in the classes: its guard
+  belongs to a future, of which a stack may poll several and which may end on another
+  one, and the list of held locks belongs to a stack.
 - **GFP_ATOMIC equivalent (non-blocking allocation).** Flags are
   `context::Gfp` (= `AllocFlags`): `KERNEL` (sleepable, may reclaim),
   `NOFS`/`NOIO` (ambient `MemallocScope` restrictions), `ATOMIC`
