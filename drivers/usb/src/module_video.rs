@@ -67,7 +67,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::module_usb::{self, Completion, VideoFrameInfo};
-use narf_drivers_video::devfs_bridge;
+use narf_drivers_video::devfs_bridge::{self, VideoDevice};
 use narf_drivers_video::uvc::commit::VsProbeCommit;
 use narf_drivers_video::uvc::decode::DecoderConfig;
 use narf_drivers_video::uvc::negotiate::Bandwidth;
@@ -78,7 +78,7 @@ use narf_drivers_video::v4l2_ioctl::{
     ControlHookFuture, ControlOps, ExtensionUnit, ExtensionUnits, ProbeHookFuture, SetHookFuture,
     StreamHookFuture, StreamOps, UnitHookFuture,
 };
-use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::device::USBDevice;
 use crate::uvc_button::Button;
@@ -87,6 +87,7 @@ use crate::xhci::EndpointConfig;
 
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
+const ENFILE: i32 = -23;
 const EAGAIN: i32 = -11;
 const EPIPE: i32 = -32;
 const ETIMEDOUT: i32 = -110;
@@ -204,7 +205,7 @@ pub(crate) struct DeviceFacts {
 /// module-driven device whose configuration descriptor is `config`, with the
 /// controls of its chain. `-EINVAL` when `vs_iface` is not one that a camera of
 /// the device streams from ([`topology::cameras`]) or its descriptors advertise no
-/// format the V4L2 layer maps.
+/// format the V4L2 layer maps, `-ENFILE` when no node has a number left.
 pub(crate) fn register(
     owner: u64,
     token: u64,
@@ -271,6 +272,8 @@ pub(crate) fn register(
         device.known.quirks,
     );
     let node = devfs_bridge::register_camera(info, formats, None);
+    // Its number is of this camera until the task below is done with it.
+    let held = devfs_bridge::get_device(node).ok_or(ENFILE)?;
     // No synthetic default table: the controls the camera really has are
     // queried through the relay once the module can answer, and control
     // ioctls wait (bounded) for them, because applications enumerate
@@ -345,6 +348,7 @@ pub(crate) fn register(
             install_controls(node, device.ids, pu, ct).await;
         }
         start_from_defaults(node).await;
+        drop(held);
     });
     Ok(node)
 }
@@ -472,10 +476,11 @@ async fn start_from_defaults(node: u32) {
             let port = ports.iter().find(|p| p.node == node);
             port.map(|p| (p.owner, p.token, p.camera))
         };
-        let nodes = place.and_then(|(owner, token, camera)| nodes_of(owner, token, camera));
-        for node in nodes.unwrap_or_default() {
-            PORTS.lock().retain(|p| p.node as usize != node);
-            devfs_bridge::unregister_video(node);
+        let Some((owner, token, camera)) = place else {
+            return; // withdrawn
+        };
+        for node in nodes_of(owner, token, camera).unwrap_or_default() {
+            retire(owner, token, node as u32);
         }
     }
 }
@@ -517,6 +522,13 @@ fn owned<T>(
     f(port)
 }
 
+/// The device of `node`. As long as it is held, no other gets its number.
+fn own_device(owner: u64, token: u64, node: u32) -> Result<Arc<IrqSafeSpinLock<VideoDevice>>, i32> {
+    let dev = devfs_bridge::get_device(node as usize).ok_or(ENODEV)?;
+    // From here on the number stays with it, so that the port is its port.
+    owned(owner, token, node, |_| Ok(dev))
+}
+
 /// The request the module should act on: `[seq, op, payload, frame]`.
 /// `-EAGAIN` when none is waiting for an answer.
 pub(crate) fn request(owner: u64, token: u64, node: u32) -> Result<[u32; 4], i32> {
@@ -547,11 +559,9 @@ pub(crate) fn done(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> 
 
 /// Deliver one frame to the node's readers, or tell them that no more come.
 pub(crate) fn frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32 {
-    if let Err(e) = owned(owner, token, node, |_| Ok(())) {
-        return e;
-    }
-    let Some(dev) = devfs_bridge::get_device(node as usize) else {
-        return ENODEV;
+    let dev = match own_device(owner, token, node) {
+        Ok(dev) => dev,
+        Err(e) => return e,
     };
     let mut dev = dev.lock();
     if !info.ended {
@@ -571,9 +581,10 @@ pub(crate) fn header(
     usb_frame: u16,
     header: &[u8],
 ) -> i32 {
-    if let Err(e) = owned(owner, token, node, |_| Ok(())) {
-        return e;
-    }
+    let _held = match own_device(owner, token, node) {
+        Ok(dev) => dev,
+        Err(e) => return e,
+    };
     narf_drivers_video::v4l2_ioctl::deliver_header(node as usize, header, usb_frame, when);
     0
 }
