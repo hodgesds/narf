@@ -45,8 +45,8 @@ use narf_drivers_video::uvc::control::{
 };
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
-    ControlState, V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX, V4L2_CTRL_FLAG_READ_ONLY,
-    V4L2_CTRL_FLAG_WRITE_ONLY,
+    Committed, ControlState, INFO_ASYNCHRONOUS, INFO_AUTO_UPDATE, V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX,
+    V4L2_CTRL_FLAG_READ_ONLY, V4L2_CTRL_FLAG_WRITE_ONLY,
 };
 
 const EIO: i64 = 5;
@@ -267,6 +267,9 @@ pub async fn query_controls<P: UvcControlPipe>(
             if !id.has_value() {
                 state.flags |= V4L2_CTRL_FLAG_WRITE_ONLY;
             }
+            if let Some([info, ..]) = info {
+                state.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
+            }
             if id.kind() == ControlKind::Integer || id == ControlId::PowerLineFrequency {
                 state.flags |= V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
             }
@@ -386,32 +389,100 @@ pub async fn get_value<P: UvcControlPipe>(
     })
 }
 
-/// SET_CUR for one bound control from its (already validated) V4L2 value;
-/// returns the value the device took. What else the UVC control holds stays
-/// as the camera has it. The device echoes nothing on SET_CUR, so the value
-/// sent is the confirmed one.
-pub async fn set_value<P: UvcControlPipe>(
+/// One UVC control that a request changes, and the V4L2 controls in it.
+struct Write {
+    /// It is one of the Camera Terminal, not of the Processing Unit.
+    terminal: bool,
+    unit: u8,
+    selector: u8,
+    /// Its bit in `bmControls`.
+    bit: u32,
+    len: usize,
+    data: [u8; MAX_SIZE],
+    /// The place in the request of the first of `ids`.
+    first: usize,
+    ids: Vec<u32>,
+}
+
+/// Set the controls `values`, each a V4L2 id with an (already validated) value,
+/// as one request (`uvc_ctrl_set` of each, `__uvc_ctrl_commit`). `bound` has the
+/// camera's controls with their lengths.
+///
+/// What else a UVC control holds stays as the camera has it, and it goes to the
+/// camera once with all fields that the request changes. The Processing Unit's
+/// come first, each unit's in the order of its descriptor. What follows one that
+/// the camera refuses is not sent. Without `commit` nothing is.
+pub async fn set_values<P: UvcControlPipe>(
     pipe: &P,
-    control: ControlId,
-    len: u8,
-    pu_unit_id: u8,
-    ct_unit_id: u8,
-    value: i32,
-) -> Result<i32, i64> {
-    let (unit, selector) = route_control(control, pu_unit_id, ct_unit_id).ok_or(EIO)?;
-    let raw = control.v4l2_to_uvc(value).ok_or(EINVAL)?;
-    let field = control.field();
-    let len = usize::from(len);
-    let mut data = [0u8; MAX_SIZE];
-    if !field.is_whole() && control.has_value() {
-        data = read(pipe, GET_CUR, selector, unit, len).await?;
+    bound: &[(ControlId, u8)],
+    (pu_unit_id, ct_unit_id): (u8, u8),
+    values: &[(u32, i32)],
+    commit: bool,
+) -> Result<Committed, (i64, usize)> {
+    let mut writes: Vec<Write> = Vec::new();
+    for (at, &(id, value)) in values.iter().enumerate() {
+        let found = bound.iter().find(|(control, _)| control.v4l2_id() == id);
+        let &(control, len) = found.ok_or((EINVAL, at))?;
+        let route = route_control(control, pu_unit_id, ct_unit_id);
+        let (unit, selector) = route.ok_or((EIO, at))?;
+        let (_, terminal) = control.selector_and_is_ct();
+        let raw = control.v4l2_to_uvc(value).ok_or((EINVAL, at))?;
+        let field = control.field();
+        let len = usize::from(len);
+        let known = writes
+            .iter()
+            .position(|write| (write.terminal, write.selector) == (terminal, selector));
+        let known = match known {
+            Some(known) => known,
+            None => {
+                let data = if field.is_whole() || !control.has_value() {
+                    [0; MAX_SIZE]
+                } else {
+                    let now = read(pipe, GET_CUR, selector, unit, len).await;
+                    now.map_err(|e| (e, at))?
+                };
+                writes.push(Write {
+                    terminal,
+                    unit,
+                    selector,
+                    bit: control.bm_controls_bit(),
+                    len,
+                    data,
+                    first: at,
+                    ids: Vec::new(),
+                });
+                writes.len() - 1
+            }
+        };
+        let write = &mut writes[known];
+        let data = write.data.get_mut(..len).ok_or((EIO, at))?;
+        if !field.set(raw, data) {
+            return Err((EIO, at));
+        }
+        write.ids.push(id);
     }
-    let data = data.get_mut(..len).ok_or(EIO)?;
-    if !field.set(raw, data) {
-        return Err(EIO);
+    let mut committed = Committed::default();
+    if !commit {
+        return Ok(committed);
     }
-    query_ctrl(pipe, SET_CUR, unit, selector, data).await?;
-    Ok(value)
+    writes.sort_by_key(|write| (write.terminal, write.bit));
+    for terminal in [false, true] {
+        let begin = committed.taken.len();
+        for write in writes.iter_mut().filter(|write| write.terminal == terminal) {
+            let data = write.data.get_mut(..write.len).unwrap_or(&mut []);
+            let sent = query_ctrl(pipe, SET_CUR, write.unit, write.selector, data).await;
+            if let Err(errno) = sent {
+                committed.failed = Some((errno, write.first));
+                return Ok(committed);
+            }
+            let ids = write.ids.iter().map(|id| (*id, false));
+            committed.taken.extend(ids);
+        }
+        for (_, whole) in &mut committed.taken[begin..] {
+            *whole = true;
+        }
+    }
+    Ok(committed)
 }
 
 #[cfg(feature = "kernel-test")]
@@ -543,10 +614,14 @@ mod tests {
         for (code, errno) in codes {
             let camera = Refusing(Some(code));
             let get = get_value(&camera, ControlId::Gain, 2, 2, 1);
-            let set = set_value(&camera, ControlId::Gain, 2, 2, 1, 5);
-            if narf_scheduler::block_on(get) != Err(errno)
-                || narf_scheduler::block_on(set) != Err(errno)
-            {
+            let gain = (ControlId::Gain, 2);
+            let values = [(ControlId::Gain.v4l2_id(), 5)];
+            let set = narf_scheduler::block_on(set_values(&camera, &[gain], (2, 1), &values, true));
+            let refused = Committed {
+                taken: Vec::new(),
+                failed: Some((errno, 0)),
+            };
+            if narf_scheduler::block_on(get) != Err(errno) || set != Ok(refused) {
                 return TestResult::Fail("wrong errno for what the camera says");
             }
         }
@@ -588,8 +663,15 @@ mod tests {
             }
         }
         let tilt = ControlId::TiltAbsolute;
-        let set = narf_scheduler::block_on(set_value(&camera, tilt, 8, 2, 1, -4));
-        if set != Ok(-4) || *camera.place.lock() != [5, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff] {
+        let values = [(tilt.v4l2_id(), -4)];
+        let set = set_values(&camera, &[(tilt, 8)], (2, 1), &values, true);
+        let taken = Committed {
+            taken: alloc::vec![(tilt.v4l2_id(), true)],
+            failed: None,
+        };
+        if narf_scheduler::block_on(set) != Ok(taken)
+            || *camera.place.lock() != [5, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff]
+        {
             return TestResult::Fail("a new tilt must leave the pan");
         }
         let zoom = get_value(&camera, ControlId::ZoomContinuous, 3, 2, 1);
@@ -599,6 +681,96 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/uvc", smoke_uvc_fields_of_one_control);
+
+    /// A camera that notes what is set, and refuses one control.
+    struct Setting {
+        refused: (u8, u8),
+        sent: IrqSafeSpinLock<Vec<(u8, u8, Vec<u8>)>>,
+    }
+
+    impl UvcControlPipe for Setting {
+        async fn get(&self, _: u8, _: u8, _: u8, buf: &mut [u8]) -> Result<usize, i64> {
+            buf.fill(0);
+            Ok(buf.len())
+        }
+
+        async fn set(&self, selector: u8, unit: u8, data: &[u8]) -> Result<(), i64> {
+            if (unit, selector) == self.refused {
+                return Err(EPIPE);
+            }
+            self.sent.lock().push((unit, selector, data.to_vec()));
+            Ok(())
+        }
+
+        async fn refusal(&self) -> Result<u8, i64> {
+            Ok(4)
+        }
+    }
+
+    /// One request sends each UVC control once, with all of its fields, in the
+    /// order of the units and their descriptors, and stops at a refusal.
+    fn smoke_uvc_a_request_sets_controls_in_order() -> TestResult {
+        use ControlId::{Brightness, Contrast, Gain, PanAbsolute, TiltAbsolute, Zoom};
+        let bound = [
+            (Brightness, 2),
+            (Contrast, 2),
+            (Gain, 2),
+            (Zoom, 2),
+            (PanAbsolute, 8),
+            (TiltAbsolute, 8),
+        ];
+        let ids = [TiltAbsolute, Zoom, Gain, PanAbsolute, Contrast, Brightness];
+        let values: Vec<(u32, i32)> = (1..).zip(ids).map(|(v, id)| (id.v4l2_id(), v)).collect();
+        let run = |refused: (u8, u8), commit: bool| {
+            let camera = Setting {
+                refused,
+                sent: IrqSafeSpinLock::new(Vec::new()),
+            };
+            let set = set_values(&camera, &bound, (2, 1), &values, commit);
+            let set = narf_scheduler::block_on(set);
+            let sent: Vec<(u8, u8, Vec<u8>)> = camera.sent.lock().clone();
+            (set, sent)
+        };
+        // Units 2 and 1, by the bits of `bmControls`.
+        let all = [
+            (2, 0x02, alloc::vec![6, 0]),
+            (2, 0x03, alloc::vec![5, 0]),
+            (2, 0x04, alloc::vec![3, 0]),
+            (1, 0x0B, alloc::vec![2, 0]),
+            (1, PAN_TILT, alloc::vec![4, 0, 0, 0, 1, 0, 0, 0]),
+        ];
+        let (set, sent) = run((0, 0), true);
+        let whole = set.is_ok_and(|set| {
+            set.failed.is_none() && set.taken.len() == 6 && set.taken.iter().all(|t| t.1)
+        });
+        if !whole || sent != all {
+            return TestResult::Fail("each control must go once, in the order of the units");
+        }
+        let (set, sent) = run((0, 0), false);
+        if set != Ok(Committed::default()) || !sent.is_empty() {
+            return TestResult::Fail("a try must send nothing");
+        }
+        // The camera refuses pan and tilt, of which the tilt is named first.
+        let (set, sent) = run((1, PAN_TILT), true);
+        let Ok(set) = set else {
+            return TestResult::Fail("a refusal comes with what was set before");
+        };
+        let told: Vec<bool> = set.taken.iter().map(|taken| taken.1).collect();
+        if set.failed != Some((ERANGE, 0)) || told != [true, true, true, false] || sent != all[..4]
+        {
+            return TestResult::Fail("a refusal must name the control and end the request");
+        }
+        let (set, sent) = run((2, 0x03), true);
+        let after = set.is_ok_and(|set| set.failed == Some((ERANGE, 4)) && set.taken.len() == 1);
+        if !after || sent != all[..1] {
+            return TestResult::Fail("nothing must follow a refusal, of another unit either");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/uvc",
+        smoke_uvc_a_request_sets_controls_in_order
+    );
 
     /// The power line menu has what the camera takes, and the camera keeps
     /// its setting.

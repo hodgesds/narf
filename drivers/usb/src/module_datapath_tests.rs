@@ -644,10 +644,15 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
             return TestResult::Fail("module node has no control hooks");
         };
         // Manual exposure goes to the module as the camera's bit D0.
-        let Some((set, sets)) = drive(node, &mut cur, (ops.set)(node as usize, AE_MODE, 1)) else {
+        let set = (ops.set)(node as usize, alloc::vec![(AE_MODE, 1)], true);
+        let Some((set, sets)) = drive(node, &mut cur, set) else {
             return TestResult::Fail("S_CTRL never finished");
         };
-        if set != Ok(1) || sets != alloc::vec![(1, 0x02, 1)] {
+        let taken = narf_drivers_video::v4l2_ioctl::Committed {
+            taken: alloc::vec![(AE_MODE, true)],
+            failed: None,
+        };
+        if set != Ok(taken) || sets != alloc::vec![(1, 0x02, 1)] {
             return TestResult::Fail("S_CTRL must reach the module as the camera's mode bit");
         }
         let get = drive(node, &mut cur, (ops.get)(node as usize, AE_MODE)).map(|(v, _)| v);
@@ -660,9 +665,13 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         }
         // A transfer the camera refuses fails the ioctl with what the camera
         // says of it, which it is asked for at the interface itself.
-        let refused =
-            drive(node, &mut cur, (ops.set)(node as usize, BRIGHTNESS, 7)).map(|(v, _)| v);
-        if refused != Some(Err(34)) {
+        let set = (ops.set)(node as usize, alloc::vec![(BRIGHTNESS, 7)], true);
+        let refused = drive(node, &mut cur, set).map(|(v, _)| v);
+        let out_of_range = narf_drivers_video::v4l2_ioctl::Committed {
+            taken: Vec::new(),
+            failed: Some((34, 0)),
+        };
+        if refused != Some(Ok(out_of_range)) {
             return TestResult::Fail("a refused relayed SET_CUR must fail the ioctl");
         }
         // Nothing waits once every request was answered.

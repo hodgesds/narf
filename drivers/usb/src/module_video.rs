@@ -67,7 +67,7 @@ use narf_drivers_video::uvc::negotiate::Bandwidth;
 use narf_drivers_video::uvc::quirks;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
-    ControlHookFuture, ControlOps, ExtensionUnit, ExtensionUnits, ProbeHookFuture,
+    ControlHookFuture, ControlOps, ExtensionUnit, ExtensionUnits, ProbeHookFuture, SetHookFuture,
     StreamHookFuture, StreamOps, UnitHookFuture,
 };
 use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
@@ -730,11 +730,16 @@ fn control_get(node: usize, id: u32) -> ControlHookFuture {
     })
 }
 
-fn control_set(node: usize, id: u32, value: i32) -> ControlHookFuture {
+fn control_set(node: usize, values: Vec<(u32, i32)>, commit: bool) -> SetHookFuture {
     Box::pin(async move {
-        let (control, len, pu, ct) = bound_control(node, id)?;
+        let (units, bound) = {
+            let ports = PORTS.lock();
+            let port = ports.iter().find(|p| p.node as usize == node);
+            let port = port.ok_or((i64::from(-ENODEV), 0))?;
+            ((port.pu_unit_id, port.ct_unit_id), port.controls.clone())
+        };
         let pipe = RelayPipe::new(node as u32);
-        crate::uvc_ctrl::set_value(&pipe, control, len, pu, ct, value).await
+        crate::uvc_ctrl::set_values(&pipe, &bound, units, &values, commit).await
     })
 }
 

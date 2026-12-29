@@ -10587,12 +10587,12 @@ fn uvc_fixture_control_get(
 
 fn uvc_fixture_control_set(
     node: usize,
-    id: u32,
-    value: i32,
-) -> narf_drivers_video::v4l2_ioctl::ControlHookFuture {
+    values: Vec<(u32, i32)>,
+    commit: bool,
+) -> narf_drivers_video::v4l2_ioctl::SetHookFuture {
     Box::pin(async move {
-        let transport = UVC_FIXTURE_TRANSPORT.lock().clone().ok_or(19)?;
-        crate::uvc::control_set_with(&*transport, node, id, value).await
+        let transport = UVC_FIXTURE_TRANSPORT.lock().clone().ok_or((19, 0))?;
+        crate::uvc::control_set_with(&*transport, node, &values, commit).await
     })
 }
 

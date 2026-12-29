@@ -122,6 +122,9 @@ pub struct VideoDevice {
     /// nodes with no hardware behind them: G_CTRL/S_CTRL then keep
     /// their cache-only behaviour.
     pub control_ops: Option<crate::v4l2_ioctl::ControlOps>,
+    /// Whoever reads or sets controls has them to themselves
+    /// (`uvc_video_chain::ctrl_mutex`).
+    pub(crate) control_lock: Arc<narf_lib::mutex::Mutex<()>>,
     /// The camera's extension units ([`set_extension_units`]).
     pub(crate) extension_units: Option<Arc<dyn crate::v4l2_ioctl::ExtensionUnits>>,
     /// Whether `VIDIOC_STREAMON` is active.
@@ -199,6 +202,7 @@ impl VideoDevice {
             controls: crate::v4l2_ioctl::default_controls(),
             controls_pending: false,
             control_ops: None,
+            control_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             extension_units: None,
             streaming: false,
             stream_ops: None,
@@ -1106,6 +1110,7 @@ pub mod v4l2_tests {
     use narf_memory::frame::{alloc_frame, free_frame, PhysFrame};
 
     mod compat32;
+    mod controls;
     mod formats;
     mod metadata;
     mod units;
@@ -2075,14 +2080,29 @@ pub mod v4l2_tests {
         })
     }
 
-    fn fake_ctrl_set(_node: usize, id: u32, value: i32) -> crate::v4l2_ioctl::ControlHookFuture {
+    fn fake_ctrl_set(
+        _node: usize,
+        values: Vec<(u32, i32)>,
+        commit: bool,
+    ) -> crate::v4l2_ioctl::SetHookFuture {
+        use crate::v4l2_ioctl::Committed;
         Box::pin(async move {
-            let fail = FAKE_CTRL.lock().fail;
-            if fail {
-                return Err(5); // EIO
+            let mut s = FAKE_CTRL.lock();
+            if !commit {
+                return Ok(Committed::default());
             }
-            FAKE_CTRL.lock().sets.push((id, value));
-            Ok(value)
+            if s.fail {
+                return Ok(Committed {
+                    taken: Vec::new(),
+                    failed: Some((5, 0)), // EIO
+                });
+            }
+            let taken = values.iter().map(|(id, _)| (*id, true)).collect();
+            s.sets.extend(values);
+            Ok(Committed {
+                taken,
+                failed: None,
+            })
         })
     }
 
@@ -3274,7 +3294,9 @@ pub mod v4l2_tests {
             return TestResult::Fail("S_EXT_CTRLS of a class should set both");
         }
         let bad = [(BRIGHTNESS, 7), (UNKNOWN, 1)];
-        for (nr, index) in [(71, 2), (72, 2), (73, 1)] {
+        // A request to read looks no further ahead than the first control that
+        // can be read (`uvc_ctrl_check_access`).
+        for (nr, index) in [(71, 1), (72, 2), (73, 1)] {
             let (ret, _, at) = ext_ctrls(&dev, &m, nr, 0, &bad);
             if ret != eno(22) || at != index {
                 return TestResult::Fail("error_idx should say how far the request came");
@@ -3285,6 +3307,13 @@ pub mod v4l2_tests {
             return TestResult::Fail("G_EXT_CTRLS of a heading should be EACCES");
         }
         let both = [(BRIGHTNESS, 0), (CONTRAST, 0)];
+        // A control that does not tell its limits has none to ask for.
+        if ext_ctrls(&dev, &m, 71, 0x0f02_0000, &both) != (eno(22), vec![0, 0], 2) {
+            return TestResult::Fail("G_EXT_CTRLS of no minimum should be EINVAL");
+        }
+        for control in &mut dev.lock().controls {
+            control.flags |= crate::v4l2_ioctl::V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
+        }
         for (which, want) in [
             (0, [5, 64]),
             (0x0f00_0000, [0, 32]),  // default

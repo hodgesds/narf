@@ -657,7 +657,9 @@ use core::future::Future;
 
 use narf_drivers_video::uvc::decode::{Decoder, DecoderConfig, Frame};
 use narf_drivers_video::uvc::negotiate::Bandwidth;
-use narf_drivers_video::v4l2_ioctl::{ExtensionUnit, ExtensionUnits, UnitHookFuture};
+use narf_drivers_video::v4l2_ioctl::{
+    Committed, ExtensionUnit, ExtensionUnits, SetHookFuture, UnitHookFuture,
+};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc_probe::StreamingInterface;
@@ -1313,24 +1315,29 @@ pub async fn control_get_with<T: UvcTransport>(
     crate::uvc_ctrl::get_value(&pipe, control_id, len, pu_unit_id, ct_unit_id).await
 }
 
-/// Transport-generic SET_CUR for one V4L2 control id on `/dev/video<node>`.
-/// Same resolution as [`control_get_with`]; encodes the validated
-/// value (a menu index becomes the device's value) at the control's
-/// length and returns the value the transfer carried (the device
-/// echoes nothing on SET_CUR, so the sent value is the confirmed one).
+/// Transport-generic form of [`narf_drivers_video::v4l2_ioctl::ControlOps`]'s
+/// `set` ([`crate::uvc_ctrl::set_values`]) on `/dev/video<node>`.
 pub async fn control_set_with<T: UvcTransport>(
     transport: &T,
     node: usize,
-    id: u32,
-    value: i32,
-) -> Result<i32, i64> {
-    let (control_id, len, slot_id, vc_iface, pu_unit_id, ct_unit_id) = bound_control_for(node, id)?;
-    let pipe = UvcPipe {
-        transport,
-        slot_id,
-        interface: vc_iface,
+    values: &[(u32, i32)],
+    commit: bool,
+) -> Result<Committed, (i64, usize)> {
+    let idx = uvc_index_for_video_node(node).ok_or((ERRNO_ENODEV, 0))?;
+    let (pipe, units, bound) = {
+        let devices = UVC_DEVICES.lock();
+        let device = devices.get(idx).filter(|device| !device.detached);
+        let device = device.ok_or((ERRNO_ENODEV, 0))?;
+        let pipe = UvcPipe {
+            transport,
+            slot_id: device.slot_id,
+            interface: device.vc_iface,
+        };
+        let bound = device.controls.iter().map(|c| (c.id, c.len));
+        let bound: Vec<(narf_drivers_video::uvc::ControlId, u8)> = bound.collect();
+        (pipe, (device.pu_unit_id, device.ct_unit_id), bound)
     };
-    crate::uvc_ctrl::set_value(&pipe, control_id, len, pu_unit_id, ct_unit_id, value).await
+    crate::uvc_ctrl::set_values(&pipe, &bound, units, values, commit).await
 }
 
 /// What is known of the camera, by its device descriptor. Nothing if it does
@@ -2824,15 +2831,11 @@ fn video_control_get(node: usize, id: u32) -> narf_drivers_video::v4l2_ioctl::Co
     })
 }
 
-fn video_control_set(
-    node: usize,
-    id: u32,
-    value: i32,
-) -> narf_drivers_video::v4l2_ioctl::ControlHookFuture {
+fn video_control_set(node: usize, values: Vec<(u32, i32)>, commit: bool) -> SetHookFuture {
     Box::pin(async move {
-        let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-        let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
-        control_set_with(&*controller, node, id, value).await
+        let idx = uvc_index_for_video_node(node).ok_or((ERRNO_ENODEV, 0))?;
+        let controller = controller_of(idx).ok_or((ERRNO_ENODEV, 0))?;
+        control_set_with(&*controller, node, &values, commit).await
     })
 }
 

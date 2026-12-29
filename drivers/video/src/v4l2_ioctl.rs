@@ -551,7 +551,16 @@ pub struct ControlState {
     pub menu_mask: u64,
     /// Menu controls: item names indexed by value. Empty for other types.
     pub menu: &'static [&'static str],
+    /// The bits of GET_INFO that no flag stands for: [`INFO_AUTO_UPDATE`] and
+    /// [`INFO_ASYNCHRONOUS`].
+    pub info: u8,
 }
+
+/// `UVC_CONTROL_CAP_AUTOUPDATE`: the camera changes the control by itself.
+pub const INFO_AUTO_UPDATE: u8 = 1 << 3;
+/// `UVC_CONTROL_CAP_ASYNCHRONOUS`: the camera takes its time to set the control,
+/// and says at its status endpoint when it has.
+pub const INFO_ASYNCHRONOUS: u8 = 1 << 4;
 
 impl ControlState {
     /// An integer control with no flags.
@@ -576,6 +585,7 @@ impl ControlState {
             value,
             menu_mask: 0,
             menu: &[],
+            info: 0,
         }
     }
 
@@ -666,6 +676,21 @@ pub struct StreamOps {
 /// cannot complete the control transfer).
 pub type ControlHookFuture = Pin<Box<dyn Future<Output = Result<i32, i64>> + Send>>;
 
+/// What became of controls that a camera was to set (`__uvc_ctrl_commit`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Committed {
+    /// The controls that it took. With each goes whether their unit took all
+    /// that the request has for it, which is what files hear of.
+    pub taken: Vec<(u32, bool)>,
+    /// The errno for the first that it refused, and the place in the request of
+    /// the first control that was sent with it.
+    pub failed: Option<(i64, usize)>,
+}
+
+/// Future returned by [`ControlOps::set`]. `Err` carries the positive errno, and
+/// the place in the request, for which nothing at all was set.
+pub type SetHookFuture = Pin<Box<dyn Future<Output = Result<Committed, (i64, usize)>> + Send>>;
+
 /// Hardware control hooks for a video device, installed by the class
 /// driver that owns the hardware (e.g. the USB Video Class driver in
 /// `narf-drivers-usb`) via
@@ -682,12 +707,14 @@ pub type ControlHookFuture = Pin<Box<dyn Future<Output = Result<i32, i64>> + Sen
 ///   `VIDIOC_G_EXT_CTRLS` *before* the cached value is reported;
 ///   an `Err` fails the ioctl with that errno and the cache is left
 ///   untouched.
-/// - `set` clamps `value` into the descriptor-reported range first
-///   (the V4L2 layer does that before calling), issues a UVC
-///   SET_CUR, and returns the device-confirmed value. It is awaited
-///   by `VIDIOC_S_CTRL` / `VIDIOC_S_EXT_CTRLS`; an `Err` fails the
-///   ioctl and the cache is left untouched — a failed SET_CUR must
-///   never echo a value the hardware never took (that silent lie is
+/// - `set` carries out one request for the controls and values that it
+///   names, which the V4L2 layer has found good. It first reads what else
+///   the UVC controls hold that they are fields of, and with `commit`
+///   issues one UVC SET_CUR for each of these, in the order of the units
+///   and of their descriptors, until the camera refuses one. It is awaited
+///   by `VIDIOC_S_CTRL` / `VIDIOC_S_EXT_CTRLS` / `VIDIOC_TRY_EXT_CTRLS`,
+///   and only what the camera took goes into the cache — a failed SET_CUR
+///   must never echo a value the hardware never took (that silent lie is
 ///   what #809 removes).
 ///
 /// Devices with no hooks keep the historical cache-only behaviour
@@ -695,7 +722,7 @@ pub type ControlHookFuture = Pin<Box<dyn Future<Output = Result<i32, i64>> + Sen
 #[derive(Copy, Clone, Debug)]
 pub struct ControlOps {
     pub get: fn(node: usize, id: u32) -> ControlHookFuture,
-    pub set: fn(node: usize, id: u32, value: i32) -> ControlHookFuture,
+    pub set: fn(node: usize, values: Vec<(u32, i32)>, commit: bool) -> SetHookFuture,
 }
 
 /// A change of a control that a file has not heard of yet (`v4l2_kevent`).
@@ -742,6 +769,11 @@ impl Default for FdEvents {
 impl FdEvents {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether the file subscribed to control `id`.
+    fn hears(&self, id: u32) -> bool {
+        self.subs.iter().any(|sub| sub.id == id)
     }
 
     /// Whether the file subscribed to any event.
@@ -2883,36 +2915,74 @@ enum ExtCtrlOp {
     Try,
 }
 
+/// Whether V4L2 control `id` has no GET_DEF in UVC (`uvc_ctrls`).
+fn has_no_default(id: u32) -> bool {
+    use ControlId::{AePriority, IrisRelative, Privacy};
+    let id = ControlId::from_v4l2_id(id);
+    matches!(id, Some(AePriority | IrisRelative | Privacy))
+}
+
 /// `uvc_ctrl_is_accessible`: whether a request may do `op` to the control at
-/// `at` of `wanted`, the ids and values that it names.
-fn accessible(
-    controls: &[ControlState],
+/// `at` of `wanted`, the ids and values that it names. `Ok(true)` says that it
+/// can be read for `which`.
+async fn accessible(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     op: ExtCtrlOp,
+    which: u32,
     wanted: &[(u32, i32)],
     at: usize,
-) -> Result<(), i64> {
+) -> Result<bool, i64> {
     let id = wanted[at].0;
-    let control = listed(controls).find(|c| c.id == id).ok_or(EINVAL)?;
+    let limits = matches!(which, V4L2_CTRL_WHICH_MIN_VAL | V4L2_CTRL_WHICH_MAX_VAL);
+    let (control, master) = {
+        let g = dev.lock();
+        let control = listed(&g.controls).find(|c| c.id == id).ok_or(EINVAL)?;
+        let master = master_of(id).and_then(|(master, manual)| {
+            let found = g.controls.iter().find(|c| c.id == master)?;
+            Some((*found, manual))
+        });
+        (control, master)
+    };
     if control.ctrl_type == V4L2_CTRL_TYPE_CTRL_CLASS {
+        return Err(if limits { EINVAL } else { EACCES });
+    }
+    if limits && control.flags & V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX == 0 {
+        return Err(EINVAL);
+    }
+    if op == ExtCtrlOp::Get {
+        // `uvc_ctrl_is_readable`.
+        return Ok(match which {
+            V4L2_CTRL_WHICH_CUR_VAL => control.flags & V4L2_CTRL_FLAG_WRITE_ONLY == 0,
+            V4L2_CTRL_WHICH_DEF_VAL => !has_no_default(id),
+            V4L2_CTRL_WHICH_MIN_VAL | V4L2_CTRL_WHICH_MAX_VAL => true,
+            _ => control.ctrl_type != V4L2_CTRL_TYPE_INTEGER,
+        });
+    }
+    if control.flags & V4L2_CTRL_FLAG_READ_ONLY != 0 {
         return Err(EACCES);
     }
-    if op != ExtCtrlOp::Get && control.flags & V4L2_CTRL_FLAG_READ_ONLY != 0 {
-        return Err(EACCES);
+    if op != ExtCtrlOp::Set {
+        return Ok(false);
     }
-    if op == ExtCtrlOp::Set {
-        if let Some((master, manual)) = master_of(id) {
-            // The request may hand the control over itself.
-            let handed = wanted.iter().rev().find(|(id, _)| *id == master);
-            let inactive = match handed {
-                Some((_, value)) => *value != manual,
-                None => control.flags & V4L2_CTRL_FLAG_INACTIVE != 0,
-            };
-            if inactive {
-                return Err(EACCES);
-            }
+    let Some((master, manual)) = master else {
+        return Ok(false);
+    };
+    // The request may hand the control over itself.
+    let handed = wanted.iter().rev().find(|(id, _)| *id == master.id);
+    let value = match handed {
+        Some((_, value)) => *value,
+        None if master.flags & V4L2_CTRL_FLAG_WRITE_ONLY != 0 => manual,
+        // The camera may have changed it. Without an answer it is let through.
+        None if master.info & INFO_AUTO_UPDATE != 0 => {
+            current_value(dev, master.id).await.unwrap_or(manual)
         }
+        None => master.value,
+    };
+    if value == manual {
+        Ok(false)
+    } else {
+        Err(EACCES)
     }
-    Ok(())
 }
 
 /// The value that the camera has for control `id`, and where there is no
@@ -2934,12 +3004,35 @@ async fn current_value(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, id: u32) -> Resu
     Ok(value)
 }
 
+/// `uvc_ctrl_get`: what `which` asks of control `id`.
+async fn read_control(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    which: u32,
+    id: u32,
+) -> Result<i32, i64> {
+    let control = {
+        let g = dev.lock();
+        let control = listed(&g.controls).find(|c| c.id == id);
+        control.ok_or(EINVAL)?
+    };
+    if control.ctrl_type == V4L2_CTRL_TYPE_CTRL_CLASS {
+        return Err(EACCES);
+    }
+    match which {
+        V4L2_CTRL_WHICH_DEF_VAL => Ok(control.default),
+        V4L2_CTRL_WHICH_MIN_VAL => Ok(control.min),
+        V4L2_CTRL_WHICH_MAX_VAL => Ok(control.max),
+        _ => current_value(dev, id).await,
+    }
+}
+
 /// `uvc_ioctl_g_ext_ctrls` and `uvc_ioctl_s_try_ext_ctrls`: read or change the
 /// controls `wanted`, each an id and a value, and say what they are then. The
 /// error comes with the `error_idx` of the request.
 ///
 /// Nothing is sent to the camera ([`ControlOps`]) before all of the request is
-/// found good. What is remembered of a control is what the camera took.
+/// found good. What is remembered of a control is what the camera took. One
+/// request has all controls of the camera to itself.
 async fn access_controls(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     op: ExtCtrlOp,
@@ -2948,57 +3041,68 @@ async fn access_controls(
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<(), (i64, u32)> {
     let count = wanted.len() as u32;
+    let index = |at: usize| match op {
+        ExtCtrlOp::Try => at as u32,
+        _ => count,
+    };
+    let turn = dev.lock().control_lock.clone();
+    let _turn = turn.lock().await;
+    for at in 0..wanted.len() {
+        let readable = accessible(dev, op, which, wanted, at).await;
+        // `uvc_ctrl_check_access` looks no further than the first control that
+        // can be read.
+        if readable.map_err(|e| (e, index(at)))? {
+            break;
+        }
+    }
+    if op == ExtCtrlOp::Get {
+        for (at, (id, value)) in wanted.iter_mut().enumerate() {
+            let read = read_control(dev, which, *id).await;
+            *value = read.map_err(|e| (e, at as u32))?;
+        }
+        return Ok(());
+    }
     let (node, ops) = {
         let g = dev.lock();
-        let index = |at: usize| match op {
-            ExtCtrlOp::Try => at as u32,
-            _ => count,
-        };
-        for at in 0..wanted.len() {
-            accessible(&g.controls, op, wanted, at).map_err(|e| (e, index(at)))?;
-        }
-        if op != ExtCtrlOp::Get {
-            for (at, (id, value)) in wanted.iter_mut().enumerate() {
-                let control = g.controls.iter().find(|c| c.id == *id);
-                let valid = control.ok_or(EINVAL).and_then(|c| c.validate(*value));
-                *value = valid.map_err(|e| (e, index(at)))?;
-            }
+        for (at, (id, value)) in wanted.iter_mut().enumerate() {
+            let control = g.controls.iter().find(|c| c.id == *id);
+            let valid = control.ok_or(EINVAL).and_then(|c| c.validate(*value));
+            *value = valid.map_err(|e| (e, index(at)))?;
         }
         (g.index, g.control_ops)
     };
-    for at in 0..wanted.len() {
-        let (id, value) = wanted[at];
-        let index = at as u32;
-        wanted[at].1 = match op {
-            ExtCtrlOp::Try => value,
-            ExtCtrlOp::Get => {
-                let limits = {
-                    let g = dev.lock();
-                    let control = g.controls.iter().find(|c| c.id == id).copied();
-                    control.ok_or((EINVAL, index))?
-                };
-                match which {
-                    V4L2_CTRL_WHICH_DEF_VAL => limits.default,
-                    V4L2_CTRL_WHICH_MIN_VAL => limits.min,
-                    V4L2_CTRL_WHICH_MAX_VAL => limits.max,
-                    _ => current_value(dev, id).await.map_err(|e| (e, index))?,
-                }
-            }
-            ExtCtrlOp::Set => {
-                let taken = match ops {
-                    Some(ops) => (ops.set)(node, id, value).await.map_err(|e| (e, index))?,
-                    None => value,
-                };
-                let mut g = dev.lock();
-                if let Some(control) = g.controls.iter_mut().find(|c| c.id == id) {
-                    control.value = taken;
-                }
-                send_ctrl_events(&mut g, id, wanted, events);
-                taken
-            }
-        };
+    let commit = op == ExtCtrlOp::Set;
+    let committed = match ops {
+        Some(ops) => {
+            let set = (ops.set)(node, wanted.to_vec(), commit).await;
+            set.map_err(|(e, at)| (e, index(at)))?
+        }
+        None => Committed {
+            taken: wanted.iter().map(|(id, _)| (*id, true)).collect(),
+            failed: None,
+        },
+    };
+    if commit {
+        remember(dev, &committed.taken, wanted);
+        send_ctrl_events(dev, &committed.taken, wanted, events).await;
     }
-    Ok(())
+    match committed.failed {
+        Some((e, at)) => Err((e, at as u32)),
+        None => Ok(()),
+    }
+}
+
+/// The camera took the controls `taken`, with the values of `wanted`.
+fn remember(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, taken: &[(u32, bool)], wanted: &[(u32, i32)]) {
+    let mut g = dev.lock();
+    for (id, _) in taken {
+        // The last value for a control is the one that was sent.
+        let sent = wanted.iter().rev().find(|(other, _)| other == id);
+        let control = g.controls.iter_mut().find(|c| c.id == *id);
+        if let (Some(control), Some((_, value))) = (control, sent) {
+            control.value = *value;
+        }
+    }
 }
 
 /// `VIDIOC_G_CTRL` and `VIDIOC_S_CTRL`: a request for one control.
@@ -3019,47 +3123,87 @@ async fn one_ctrl(
     }
 }
 
-/// `uvc_ctrl_send_events`: the file `from` set control `id`, one of those that
-/// its request names.
-fn send_ctrl_events(
-    g: &mut VideoDevice,
-    id: u32,
+/// `uvc_ctrl_send_events`: the file `from` had the camera set the controls
+/// `taken`, by the request `wanted`. A control that the camera sets in its own
+/// time is not told of until then.
+async fn send_ctrl_events(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    taken: &[(u32, bool)],
     wanted: &[(u32, i32)],
     from: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) {
     let named = |id: u32| wanted.iter().any(|(other, _)| *other == id);
-    let master = |id: u32| master_of(id).map(|(master, _)| master);
-    let ids = g.controls.iter().map(|c| c.id);
-    let slaves = ids.filter(|slave| master(*slave) == Some(id) && !named(*slave));
-    let slaves: Vec<u32> = slaves.collect();
-    for slave in slaves {
-        let changes = V4L2_EVENT_CTRL_CH_FLAGS | V4L2_EVENT_CTRL_CH_VALUE;
-        send_ctrl_event(g, slave, changes, from);
+    let known = |id: u32| {
+        let g = dev.lock();
+        let control = g.controls.iter().find(|c| c.id == id);
+        control.is_some_and(|c| c.info & INFO_ASYNCHRONOUS == 0)
+    };
+    for &(id, _) in taken.iter().filter(|(id, whole)| *whole && known(*id)) {
+        for slave in slaves_of(dev, id) {
+            if !named(slave) {
+                send_slave_event(dev, slave, Some(from)).await;
+            }
+        }
+        let mut changes = V4L2_EVENT_CTRL_CH_VALUE;
+        if master_of(id).is_some_and(|(master, _)| named(master)) {
+            changes |= V4L2_EVENT_CTRL_CH_FLAGS;
+        }
+        send_ctrl_event(dev, id, None, changes, Some(from));
     }
-    let mut changes = V4L2_EVENT_CTRL_CH_VALUE;
-    if master(id).is_some_and(named) {
-        changes |= V4L2_EVENT_CTRL_CH_FLAGS;
-    }
-    send_ctrl_event(g, id, changes, from);
 }
 
-/// `uvc_ctrl_send_event`: tell every file that subscribed to control `id`. The
-/// file `from` knows the value that it set, but not what else came of that.
-fn send_ctrl_event(
-    g: &mut VideoDevice,
+/// The controls of the node that `master` decides about.
+fn slaves_of(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, master: u32) -> Vec<u32> {
+    let g = dev.lock();
+    let ids = g.controls.iter().map(|c| c.id);
+    ids.filter(|id| master_of(*id).is_some_and(|(of, _)| of == master))
+        .collect()
+}
+
+/// `uvc_ctrl_send_slave_event`: the control that decides about `id` changed, and
+/// with it perhaps the value that the camera has for this one.
+async fn send_slave_event(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     id: u32,
-    changes: u32,
-    from: &Arc<IrqSafeSpinLock<FdEvents>>,
+    from: Option<&Arc<IrqSafeSpinLock<FdEvents>>>,
 ) {
-    let Some(control) = listed(&g.controls).find(|c| c.id == id) else {
+    let heard = {
+        let g = dev.lock();
+        let mut files = g.listeners.iter().filter_map(|file| file.upgrade());
+        files.any(|file| file.lock().hears(id))
+    };
+    if !heard {
+        return;
+    }
+    let (value, changes) = match current_value(dev, id).await {
+        Ok(value) => (value, V4L2_EVENT_CTRL_CH_FLAGS | V4L2_EVENT_CTRL_CH_VALUE),
+        Err(_) => (0, V4L2_EVENT_CTRL_CH_FLAGS),
+    };
+    send_ctrl_event(dev, id, Some(value), changes, from);
+}
+
+/// `uvc_ctrl_send_event`: tell every file that subscribed to control `id` that
+/// it is `value`, or what is known of it. The file `from` knows the value that
+/// it set, but not what else came of that.
+fn send_ctrl_event(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    id: u32,
+    value: Option<i32>,
+    changes: u32,
+    from: Option<&Arc<IrqSafeSpinLock<FdEvents>>>,
+) {
+    let mut g = dev.lock();
+    let control = listed(&g.controls).find(|c| c.id == id);
+    let Some(mut control) = control else {
         return;
     };
+    control.value = value.unwrap_or(control.value);
     let payload = ctrl_event(&control, changes);
     let value_alone = changes & V4L2_EVENT_CTRL_CH_FLAGS == 0;
     g.listeners.retain(|file| {
         let file = file.upgrade();
         if let Some(file) = &file {
-            let own = Arc::ptr_eq(file, from);
+            let own = from.is_some_and(|from| Arc::ptr_eq(file, from));
             file.lock().queue(id, payload, own && value_alone);
         }
         file.is_some()
