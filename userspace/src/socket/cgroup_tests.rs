@@ -817,16 +817,26 @@ kernel_test_in!("userspace/socket", smoke_socket_keeps_its_cgroup_dying);
 
 fn new_tasks() -> Result<(), &'static str> {
     const SIGCHLD: u64 = 17;
+    const ENOMEM: i64 = -12;
+    // Without one there is nothing to copy, which is ENOMEM as well.
+    install_test_address_space()?;
     let before = current()?;
     write_file(MAX, b"0")?;
+    // The generic system call table has no `fork`.
+    #[cfg(target_arch = "x86_64")]
     let forked = as_member(|| call(Syscall::Fork.raw(), a0(0)));
     let cloned = as_member(|| call(Syscall::Clone.raw(), a1(SIGCHLD, 0)));
     write_file(MAX, b"max")?;
     // The reclaim that these asked for finds room.
     narf_memory::memcg::__run_requests_for_test();
+    #[cfg(target_arch = "x86_64")]
     check(
-        forked == Some(-12) && cloned == Some(-12),
-        "a process was made past memory.max, or refused with another errno",
+        forked == Some(ENOMEM),
+        "fork made a process past memory.max, or failed with another errno",
+    )?;
+    check(
+        cloned == Some(ENOMEM),
+        "clone made a process past memory.max, or failed with another errno",
     )?;
     check(
         current()? == before,
