@@ -745,7 +745,7 @@ pub fn icmp_echo_send_tstamped(
             },
         )
     };
-    sent.map_err(|e| match e {
+    crate::ip_mib::sent_or_discarded(sock.net_ns_id, sent).map_err(|e| match e {
         crate::ip_output::OutputError::MsgSize => IcmpError2::MsgTooLong,
         crate::ip_output::OutputError::Output => IcmpError2::NoInterface,
     })

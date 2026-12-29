@@ -1491,3 +1491,34 @@ fn a_device_without_ipv6_sends_nothing() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", a_device_without_ipv6_sends_nothing);
+
+/// `__ip6_append_data`, `ip6_send_skb`: a message that there is no memory for counts as
+/// discarded, but for one of neighbour discovery (`ndisc_send_skb`).
+fn a_lost_message_is_counted() -> TestResult {
+    use crate::ipv6::mib;
+    const ECHO_REQUEST: u8 = 128;
+    const SOLICITATION: u8 = 135;
+    with_wire("v6conf-lost", |name| {
+        iface::set_link_state(name, true);
+        let send = |kind: u8| {
+            let mut body = [0; 77];
+            body[0] = kind;
+            let to = addrs::ALL_NODES_MULTICAST;
+            let sent = crate::packet_memory::without_memory_for(body.len(), || {
+                crate::ipv6_stack::send_icmp6(name, link_local(1), to, &body, 255)
+            });
+            let text = mib::render(0, Some(name));
+            let discards = text.lines().find_map(|l| l.strip_prefix("Ip6OutDiscards"));
+            let discards = discards.and_then(|n| n.trim().parse::<u32>().ok());
+            (sent.is_err(), discards)
+        };
+        if send(SOLICITATION) != (true, Some(0)) {
+            return Err("a lost message of neighbour discovery is counted, or is not lost");
+        }
+        if send(ECHO_REQUEST) != (true, Some(1)) {
+            return Err("a lost message is not counted once");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", a_lost_message_is_counted);

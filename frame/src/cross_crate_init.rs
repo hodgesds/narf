@@ -993,6 +993,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         ip_in_hdr_errors: ip(Ip::InHdrErrors),
         ip_in_addr_errors: ip(Ip::InAddrErrors),
         ip_forwd_datagrams: ip(Ip::ForwDatagrams),
+        ip_in_discards: ip(Ip::InDiscards),
         ip_in_delivers: ip(Ip::InDelivers),
         ip_out_requests: ip(Ip::OutRequests),
         ip_out_discards: ip(Ip::OutDiscards),

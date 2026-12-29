@@ -22,6 +22,7 @@ pub enum Ip {
     InHdrErrors,
     InAddrErrors,
     ForwDatagrams,
+    InDiscards,
     InDelivers,
     OutRequests,
     OutDiscards,
@@ -88,6 +89,12 @@ pub(crate) fn add(net_ns_id: u64, what: Ip, n: usize) {
 /// `IP_INC_STATS`.
 pub fn count(net_ns_id: u64, what: Ip) {
     add(net_ns_id, what, 1);
+}
+
+/// `ip_send_skb`, `raw_send_hdrinc`: a packet that this host sends and that does not get out
+/// counts.
+pub(crate) fn sent_or_discarded<T, E>(net_ns_id: u64, sent: Result<T, E>) -> Result<T, E> {
+    sent.inspect_err(|_| count(net_ns_id, Ip::OutDiscards))
 }
 
 /// What namespace `net_ns_id` has counted.

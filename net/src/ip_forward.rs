@@ -637,15 +637,22 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
         tell.about.map(CtRef::of_error),
     );
     if verdict != crate::netfilter::Verdict::Accept {
+        if verdict == crate::netfilter::Verdict::Drop {
+            ip_mib::count(net_ns_id, Ip::OutDiscards);
+        }
         return;
     }
     let len = frame.len();
     let name = egress.name.clone();
     let source = crate::pkt::source_of(&frame);
+    // Whether one that waits for its neighbour leaves in the end is not told.
+    let at_once = crate::arp_cache::lookup(&name, nexthop.0).is_some();
     let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
         if let Some(mac) = mac {
             frame[..6].copy_from_slice(&mac);
-            let _ = egress.xmit(&frame);
+            if egress.xmit(&frame).is_err() && at_once {
+                ip_mib::count(net_ns_id, Ip::OutDiscards);
+            }
         }
     });
     crate::tcp_stack::neigh_output_for(net_ns_id, &name, nexthop.0, source, (len, send));

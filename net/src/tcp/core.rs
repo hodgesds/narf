@@ -8120,17 +8120,22 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
     let fields = (way.tos, 0, 0);
     ip_fields::stamp_answer(way.net_ns_id, fields, &route, &mut frame[ETH_HDR_LEN..]);
     snmp::replied(way.net_ns_id, flags);
-    if crate::tcp_stack::nf_tx_filter_in(
+    let verdict = crate::tcp_stack::nf_tx_filter_in(
         way.net_ns_id,
         &iface.name,
         &mut frame[crate::pkt::ETH_HDR_LEN..],
-    ) != crate::netfilter::Verdict::Accept
-    {
+    );
+    if verdict != crate::netfilter::Verdict::Accept {
+        if verdict == crate::netfilter::Verdict::Drop {
+            // `ip_send_skb`.
+            crate::ip_mib::count(way.net_ns_id, crate::ip_mib::Ip::OutDiscards);
+        }
         return;
     }
     let info = way.skb_info();
     if known.is_some() {
-        let _ = iface.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
+        let sent = iface.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
+        let _ = crate::ip_mib::sent_or_discarded(way.net_ns_id, sent);
         return;
     }
     // It waits for an unknown neighbour, as every packet does.

@@ -897,7 +897,9 @@ fn udp_send_inner(
             bytes
         }
         None => {
-            built = alloc::vec![0u8; frame_len];
+            // `__ip_append_data`.
+            let room = crate::packet_memory::zeroed(frame_len).ok_or(UdpError::NoInterface);
+            built = crate::ip_mib::sent_or_discarded(net_ns_id, room)?;
             &mut built
         }
     };
@@ -989,7 +991,8 @@ fn udp_send_inner(
             if let Some(req) = &options.tstamp {
                 crate::sock_tstamp::attach_tstamp(&iface, &mut f, req);
             }
-            return match iface.xmit_frame_info(f, crate::TxMeta::plain(), info) {
+            let sent = iface.xmit_frame_info(f, crate::TxMeta::plain(), info);
+            return match crate::ip_mib::sent_or_discarded(net_ns_id, sent) {
                 Ok(()) => Ok(payload.len()),
                 Err(()) => Err(UdpError::NoInterface),
             };
@@ -1024,7 +1027,10 @@ fn udp_send_inner(
                         Ok(())
                     },
                 )
-                .map_err(|_| UdpError::MsgTooLong)?;
+                .map_err(|_| {
+                    crate::ip_mib::count(net_ns_id, crate::ip_mib::Ip::OutDiscards);
+                    UdpError::MsgTooLong
+                })?;
             } else {
                 frames.push(frame);
             }
@@ -1041,7 +1047,7 @@ fn udp_send_inner(
     // The timestamp request rides the datagram's first frame.
     let mut tstamp = options.tstamp.as_ref();
     for frame in &out_frames {
-        match crate::ip_output::ip_finish_output(
+        let sent = crate::ip_output::ip_finish_output(
             net_ns_id,
             frame,
             ETH_HDR_LEN,
@@ -1056,7 +1062,8 @@ fn udp_send_inner(
                     tstamp.take(),
                 )
             },
-        ) {
+        );
+        match crate::ip_mib::sent_or_discarded(net_ns_id, sent) {
             Ok(()) => {}
             Err(crate::ip_output::OutputError::MsgSize) => return Err(UdpError::MsgTooLong),
             Err(crate::ip_output::OutputError::Output) => return Err(UdpError::NoInterface),

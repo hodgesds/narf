@@ -185,7 +185,9 @@ pub fn send(
             }
         }
     }
-    let mut frame = alloc::vec![0; ETH_HDR_LEN + total];
+    let room = crate::packet_memory::zeroed(ETH_HDR_LEN + total);
+    let room = room.ok_or(IcmpError2::NoInterface);
+    let mut frame = crate::ip_mib::sent_or_discarded(ns, room)?;
     write_eth_header(&mut frame, [0; 6], route.dev.mac, ETHERTYPE_IPV4);
     let ip = &mut frame[ETH_HDR_LEN..];
     if options.hdrincl {
@@ -314,7 +316,7 @@ pub fn send(
             tstamp,
         )
     };
-    sent.map_err(|e| match e {
+    crate::ip_mib::sent_or_discarded(ns, sent).map_err(|e| match e {
         crate::ip_output::OutputError::MsgSize => IcmpError2::MsgTooLong,
         crate::ip_output::OutputError::Output => IcmpError2::NoInterface,
     })

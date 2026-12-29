@@ -263,6 +263,7 @@ pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
 mod obj_memory;
+mod packet_memory;
 mod per_net;
 pub mod ping_table;
 pub mod pkt;

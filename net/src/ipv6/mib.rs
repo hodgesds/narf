@@ -313,6 +313,8 @@ pub(crate) fn within_host(
     );
     device.ip(Ip6::OutRequests, packets);
     let Some(received) = passed else {
+        // `ip6_send_skb`.
+        device.ip(Ip6::OutDiscards, packets);
         return;
     };
     device.ip(Ip6::OutTransmits, packets);

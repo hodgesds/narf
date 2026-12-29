@@ -116,3 +116,72 @@ fn packets_are_counted_on_their_way() -> TestResult {
     })
 }
 kernel_test_in!("net/ip-input", packets_are_counted_on_their_way);
+
+/// A device whose queue takes nothing.
+fn refuses(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
+    Err(())
+}
+
+/// `ip_send_skb`, `__ip_append_data`, `ip_rcv_options`: what does not get out, and what there
+/// is no memory for, counts.
+fn what_is_lost_here_is_counted() -> TestResult {
+    use crate::iface;
+    use crate::packet_memory::without_memory_for;
+    use crate::udp_sock::{udp_send_from, SocketAddrV4, UdpOptions};
+    const FULL: &str = "v4mib-full";
+    const BEHIND: [u8; 4] = [10, 79, 0, 2];
+    let send = |to, len: usize| {
+        let before = ip_mib::get(NET, Ip::OutDiscards);
+        let to = SocketAddrV4::new(to, 9);
+        let data = alloc::vec![7; len];
+        let sent = udp_send_from(NET, 40_381, to, &data, &UdpOptions::default(), None);
+        (
+            sent.is_ok(),
+            ip_mib::get(NET, Ip::OutDiscards) - before,
+            sent4().len(),
+        )
+    };
+    let run = || {
+        arp_cache::insert(DEV, OTHER, PEER);
+        arp_cache::insert(FULL, BEHIND, PEER);
+        if send(OTHER, 37) != (true, 0, 1) {
+            return Err("setup: a datagram did not leave");
+        }
+        if send(BEHIND, 37) != (false, 1, 0) {
+            return Err("a datagram that the device refuses is not counted");
+        }
+        let whole = ETH_HDR_LEN + IPV4_HDR_LEN + 8 + 37;
+        if without_memory_for(whole, || send(OTHER, 37)) != (false, 1, 0) {
+            return Err("a datagram without memory is not counted");
+        }
+        // 24 bytes of header with options that say nothing, and 41 of a datagram.
+        let mut frame = alloc::vec![0; ETH_HDR_LEN + 65];
+        let _ = write_eth_header(&mut frame, MAC, PEER, ETHERTYPE_IPV4);
+        let packet = &mut frame[ETH_HDR_LEN..];
+        packet[..4].copy_from_slice(&[0x46, 0, 0, 65]);
+        packet[8..10].copy_from_slice(&[64, 17]);
+        packet[12..16].copy_from_slice(&OTHER);
+        packet[16..20].copy_from_slice(&OURS);
+        packet[20..32].copy_from_slice(&[1, 1, 1, 0, 0, 7, 0, 9, 0, 41, 0, 0]);
+        let sum = ip_checksum(&packet[..24]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        let lost = [(Ip::InDiscards, 1), (Ip::InDelivers, 0)];
+        let taken = [(Ip::InDiscards, 0), (Ip::InDelivers, 1)];
+        let is_lost = without_memory_for(65, || counts(frame.clone(), &lost));
+        if !is_lost || !counts(frame, &taken) {
+            return Err("a packet with options that there is no memory for is not counted");
+        }
+        Ok(())
+    };
+    with_net4(NET, &[DEV], || {
+        iface::register(FULL, MAC, refuses);
+        iface::set_net_ns(FULL, NET);
+        iface::set_link_state(FULL, true);
+        iface::add_addr(FULL, [10, 79, 0, 1], 24);
+        let _ = sent4();
+        let outcome = run();
+        iface::unregister(FULL);
+        outcome
+    })
+}
+kernel_test_in!("net/ip-input", what_is_lost_here_is_counted);

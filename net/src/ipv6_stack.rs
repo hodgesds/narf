@@ -1113,12 +1113,12 @@ pub fn build_udp_segment(
         return Err(Udp6SendError::MessageTooLong);
     }
     let udp_len = UDP_HDR_LEN + payload.len();
-    let mut udp = Vec::with_capacity(udp_len);
-    udp.extend_from_slice(&source_port.to_be_bytes());
-    udp.extend_from_slice(&destination_port.to_be_bytes());
-    udp.extend_from_slice(&(udp_len as u16).to_be_bytes());
-    udp.extend_from_slice(&[0, 0]);
-    udp.extend_from_slice(payload);
+    let room = crate::packet_memory::zeroed(udp_len);
+    let mut udp = room.ok_or(Udp6SendError::DeviceFailure)?;
+    udp[..2].copy_from_slice(&source_port.to_be_bytes());
+    udp[2..4].copy_from_slice(&destination_port.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp[UDP_HDR_LEN..].copy_from_slice(payload);
     let checksum = pseudo_checksum(source, destination, NEXT_HEADER_UDP, &udp);
     let checksum = if checksum == 0 { 0xffff } else { checksum };
     udp[6..8].copy_from_slice(&checksum.to_be_bytes());
@@ -1275,19 +1275,22 @@ pub fn send_udp_tstamped(
     };
     // `__udp_gso_segment`: every segment is a datagram with its own UDP
     // header and full checksum.
+    let build = |data: &[u8]| {
+        let built = build_udp_segment(source, last, source_port, destination_port, data);
+        built.inspect_err(|why| {
+            // `__ip6_append_data`.
+            if *why == Udp6SendError::DeviceFailure {
+                mib::of(net_ns_id, &iface.name).ip(Ip6::OutDiscards, 1);
+            }
+        })
+    };
     let mut udps = Vec::new();
     if segment {
         for chunk in crate::udp_gso::segment_payload(payload, usize::from(tx.gso_size)) {
-            udps.push(build_udp_segment(
-                source,
-                last,
-                source_port,
-                destination_port,
-                chunk,
-            )?);
+            udps.push(build(chunk)?);
         }
     } else {
-        let mut udp = build_udp_segment(source, last, source_port, destination_port, payload)?;
+        let mut udp = build(payload)?;
         if tx.no_check6_tx {
             // `udp_v6_send_skb`: CHECKSUM_NONE leaves `uh->check` zero.
             udp[6..8].copy_from_slice(&[0, 0]);
@@ -1323,6 +1326,10 @@ pub fn send_udp_tstamped(
         })
     });
     if !passes {
+        // `__ip6_make_skb`, `ip6_send_skb`.
+        let counters = mib::of(net_ns_id, &iface.name);
+        counters.ip(Ip6::OutRequests, 1);
+        counters.ip(Ip6::OutDiscards, 1);
         return Err(Udp6SendError::NotPermitted);
     }
     let destination_mac = if destination[0] == 0xff {
@@ -1382,7 +1389,12 @@ pub fn send_udp_tstamped(
             tx.priority,
             tx.edt_ns,
             tstamp.take(),
-        )?;
+        )
+        .inspect_err(|why| {
+            if *why == Udp6SendError::DeviceFailure {
+                mib::of(net_ns_id, &iface.name).ip(Ip6::OutDiscards, 1);
+            }
+        })?;
     }
     Ok(payload.len())
 }
@@ -2010,6 +2022,11 @@ fn emit_icmp6_frame(
         0,
         None,
     )
+    .inspect_err(|why| {
+        if *why == Icmp6SendError::DeviceFailure {
+            icmp6_discarded(iface, true, &body);
+        }
+    })
 }
 
 /// A message that may leave through `iface`: one of `protocol` from a raw socket as it is, and
@@ -2031,7 +2048,10 @@ fn icmp6_out(
     {
         return Err(Icmp6SendError::MessageTooLong);
     }
-    let mut body = body.to_vec();
+    let Some(mut body) = crate::packet_memory::copy_of(body) else {
+        icmp6_discarded(iface, stamps, body);
+        return Err(Icmp6SendError::DeviceFailure);
+    };
     if stamps {
         // RFC 4443 §2.3 / RFC 8200 §8.1: the checksum covers the ICMPv6
         // message plus the IPv6 pseudo-header (next header 58), with the
@@ -2046,9 +2066,30 @@ fn icmp6_out(
         headers.whole(&src_ip, &dst_ip, protocol, hop_limit, traffic_class, &body)
     });
     if !passes {
+        let counters = mib::of(iface.net_ns_id, &iface.name);
+        counters.ip(Ip6::OutRequests, 1);
+        if protocol == NEXT_HEADER_ICMPV6 && !is_ndisc(stamps, &body) {
+            counters.icmp_message(body.first().copied().unwrap_or(0), true);
+        }
+        icmp6_discarded(iface, stamps, &body);
         return Err(Icmp6SendError::NotPermitted);
     }
     Ok(body)
+}
+
+/// Whether the message `body` is one of the kernel's own for neighbour discovery, for which
+/// `ndisc_send_skb` counts less: a raw socket's are not (`stamps` is off).
+fn is_ndisc(stamps: bool, body: &[u8]) -> bool {
+    /// From a router solicitation to a redirect.
+    const NDISC: core::ops::RangeInclusive<u8> = 133..=137;
+    stamps && body.first().is_some_and(|kind| NDISC.contains(kind))
+}
+
+/// `ip6_send_skb`: the message `body` does not get out of `iface`.
+fn icmp6_discarded(iface: &crate::iface::NetIfaceSnapshot, stamps: bool, body: &[u8]) {
+    if !is_ndisc(stamps, body) {
+        mib::of(iface.net_ns_id, &iface.name).ip(Ip6::OutDiscards, 1);
+    }
 }
 
 /// Send what [`icmp6_out`] made, in fragments if it exceeds the MTU
@@ -2439,6 +2480,11 @@ pub fn send_icmp6_headers_in(
         priority,
         tstamp.as_ref(),
     )
+    .inspect_err(|why| {
+        if *why == Icmp6SendError::DeviceFailure {
+            icmp6_discarded(&iface, tx.protocol.is_none(), &body);
+        }
+    })
 }
 
 /// Originate an ICMPv6 Echo Request (RFC 4443 §4.1) to `dst` from the

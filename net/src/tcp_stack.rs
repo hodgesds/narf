@@ -1117,7 +1117,10 @@ fn ip_rcv_finish(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHead
                     mark: ctx.mark,
                     about: ctx.ct.as_ref(),
                 };
-                let mut packet = decided.to_vec();
+                let Some(mut packet) = crate::packet_memory::copy_of(decided) else {
+                    ip_mib::count(to_ns, Ip::InDiscards);
+                    return;
+                };
                 let Some(received) = crate::ip_srr::receive(&arrival, &mut packet) else {
                     return;
                 };

@@ -199,7 +199,10 @@ pub(crate) fn forward(transit: Transit<'_>) -> Fate {
     let xfrm = crate::xfrm::active();
     if xfrm || crate::netfilter::filter::meets_ipv6(net_ns_id) {
         // `ip6_forward` and `ip6_output` show the hooks the packet as it leaves.
-        let mut leaving = packet.to_vec();
+        let Some(mut leaving) = crate::packet_memory::copy_of(packet) else {
+            outgoing.ip(Ip6::OutDiscards, 1);
+            return Fate::Dropped;
+        };
         leaving[7] = hop_limit;
         let points = [HookPoint::Forward, HookPoint::PostRouting];
         let passed = crate::netfilter::ipv6_hooks(

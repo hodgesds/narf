@@ -181,8 +181,9 @@ impl Question<'_> {
             return;
         }
         let info = iface::TxSkbInfo::default();
-        let _ = finish_output(
+        let sent = finish_output(
             net_ns_id, frame, dev, nexthop, dst_mac, mtu, true, info, None,
         );
+        let _ = crate::ip_mib::sent_or_discarded(net_ns_id, sent);
     }
 }

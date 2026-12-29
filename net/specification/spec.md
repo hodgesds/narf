@@ -1651,6 +1651,11 @@ header is looked at (`ip_rcv_core`), when no way in or on is found (`ip_error`),
 passed on, given to a protocol, sent by this host (`__ip_local_out`), refused by a rule on
 their way out, and when they leave (`ip_finish_output2`), each fragment for itself. Packets
 that this host sends to itself without a frame on `lo` count as if there were one.
+A packet of this host that a netfilter rule or the device refuses at once counts in
+`OutDiscards` (`ip_send_skb`, `ip6_send_skb`), but for those of TCP connections, IGMP and
+neighbour discovery, and so does one that there is no memory for (`packet_memory`;
+`__ip_append_data`). A received one with options that cannot be copied counts in `InDiscards`
+(`ip_rcv_options`).
 
 **Policy rules.** `fib_rules` keeps the rules of a namespace, for each address
 family with its routes and under their lock. A rule names packets by source and
