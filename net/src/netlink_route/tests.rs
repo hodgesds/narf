@@ -858,6 +858,7 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
         table: crate::route::TABLE_MAIN,
         kind: RTN_UNICAST,
         rtm_flags: 0,
+        metrics: Metrics::default(),
         mtu: None,
         hops: &[Hop6 {
             route: &route,

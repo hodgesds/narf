@@ -49,13 +49,27 @@ use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 // already rendered upstream) or a typed `Vec<…>` the local
 // renderer turns into a Linux-formatted line set.
 
-/// Snapshot of one TCB for /proc/net/tcp. Fields chosen to match
-/// the columns Linux emits in `tcp4_seq_show`.
+/// Which of the three kinds of entry a row of `/proc/net/tcp` is
+/// (`tcp4_seq_show`). The last two are no sockets, and their rows end after the
+/// reference count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpRow {
+    /// `get_tcp4_sock`.
+    Socket,
+    /// `get_openreq4`: a half-open connection of a listener.
+    Request,
+    /// `get_timewait4_sock`.
+    TimeWait,
+}
+
+/// Snapshot of one TCB for /proc/net/tcp, with addresses of the type `A`.
+/// Fields chosen to match the columns Linux emits in `tcp4_seq_show`.
 #[derive(Clone, Debug)]
-pub struct TcbSnapshot {
-    pub local_addr: [u8; 4],
+pub struct TcbSnapshot<A = [u8; 4]> {
+    pub row: TcpRow,
+    pub local_addr: A,
     pub local_port: u16,
-    pub remote_addr: [u8; 4],
+    pub remote_addr: A,
     pub remote_port: u16,
     /// TCP state code per Linux's tcp_state numbering
     /// (`include/net/tcp_states.h`): 01=ESTABLISHED, 02=SYN_SENT,
@@ -70,12 +84,16 @@ pub struct TcbSnapshot {
     pub probes_out: u32,
     pub rto: u32,
     pub ack_timeout: u32,
+    pub ack_mode: u32,
     pub snd_cwnd: u32,
     pub snd_ssthresh: i32,
     pub uid: u32,
     pub timeout: u32,
     pub inode: u64,
 }
+
+/// The same for /proc/net/tcp6.
+pub type Tcb6Snapshot = TcbSnapshot<[u8; 16]>;
 
 #[derive(Clone, Debug)]
 pub struct UdpSocketSnapshot {
@@ -335,21 +353,6 @@ type Igmp6Fn = fn(u64) -> Vec<Igmp6Snapshot>;
 type Tcp6SnapshotFn = fn(u64) -> Vec<Tcb6Snapshot>;
 type Udp6SnapshotFn = fn(u64) -> Vec<Udp6SocketSnapshot>;
 type Raw6SnapshotFn = fn(u64) -> Vec<Raw6SocketSnapshot>;
-
-#[derive(Clone, Debug)]
-pub struct Tcb6Snapshot {
-    pub local_addr: [u8; 16],
-    pub local_port: u16,
-    pub remote_addr: [u8; 16],
-    pub remote_port: u16,
-    pub state_code: u8,
-    pub tx_queue: u32,
-    pub rx_queue: u32,
-    pub retrnsmt: u32,
-    pub uid: u32,
-    pub timeout: u32,
-    pub inode: u64,
-}
 
 #[derive(Clone, Debug)]
 pub struct Udp6SocketSnapshot {
@@ -705,14 +708,28 @@ pub fn __test_with_tcp_hooks<T>(
 // ── ProcFile impls ──────────────────────────────────────────────
 
 fn render_tcp(namespace: u64) -> Vec<u8> {
+    render_tcp_rows(SOCK_HDR_LINE, tcp_snapshot(namespace), fmt_ipv4_port)
+}
+
+/// The rows behind `header`, with `name` for an address and a port.
+fn render_tcp_rows<A>(
+    header: &str,
+    rows: Vec<TcbSnapshot<A>>,
+    name: fn(A, u16) -> String,
+) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK_HDR_LINE);
-    for (i, tcb) in tcp_snapshot(namespace).into_iter().enumerate() {
-        let local = fmt_ipv4_port(tcb.local_addr, tcb.local_port);
-        let remote = fmt_ipv4_port(tcb.remote_addr, tcb.remote_port);
-        let _ = writeln!(
+    let mut s = String::from(header);
+    for (i, tcb) in rows.into_iter().enumerate() {
+        let local = name(tcb.local_addr, tcb.local_port);
+        let remote = name(tcb.remote_addr, tcb.remote_port);
+        let refcnt = match tcb.row {
+            TcpRow::Socket => 2,
+            TcpRow::Request => 0,
+            TcpRow::TimeWait => 3,
+        };
+        let _ = write!(
             s,
-            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5} {:>8} {} 2 0000000000000000 {:>8} {:>8} 0 {:>5} {:>5}",
+            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5} {:>8} {} {} 0000000000000000",
             i,
             local,
             remote,
@@ -725,11 +742,16 @@ fn render_tcp(namespace: u64) -> Vec<u8> {
             tcb.uid,
             tcb.probes_out,
             tcb.inode,
-            tcb.rto,
-            tcb.ack_timeout,
-            tcb.snd_cwnd,
-            tcb.snd_ssthresh,
+            refcnt,
         );
+        if tcb.row == TcpRow::Socket {
+            let _ = write!(
+                s,
+                " {:>8} {:>8} {} {:>5} {:>5}",
+                tcb.rto, tcb.ack_timeout, tcb.ack_mode, tcb.snd_cwnd, tcb.snd_ssthresh,
+            );
+        }
+        s.push('\n');
     }
     s.into_bytes()
 }
@@ -765,28 +787,7 @@ fn render_raw(namespace: u64) -> Vec<u8> {
 }
 
 fn render_tcp6(namespace: u64) -> Vec<u8> {
-    use core::fmt::Write as _;
-    let mut s = String::from(SOCK6_HDR_LINE);
-    for (i, tcb) in tcp6_snapshot(namespace).into_iter().enumerate() {
-        let local = fmt_ipv6_port(tcb.local_addr, tcb.local_port);
-        let remote = fmt_ipv6_port(tcb.remote_addr, tcb.remote_port);
-        let _ = writeln!(
-            s,
-            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} ",
-            i,
-            local,
-            remote,
-            tcb.state_code,
-            tcb.tx_queue,
-            tcb.rx_queue,
-            0u8,
-            0u32,
-            tcb.retrnsmt,
-            tcb.uid,
-            tcb.inode,
-        );
-    }
-    s.into_bytes()
+    render_tcp_rows(SOCK6_HDR_LINE, tcp6_snapshot(namespace), fmt_ipv6_port)
 }
 
 fn render_udp6(namespace: u64) -> Vec<u8> {
@@ -819,16 +820,21 @@ fn render_raw6(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+fn tcp_rows<A>(rows: &[TcbSnapshot<A>], kind: TcpRow) -> usize {
+    rows.iter().filter(|t| t.row == kind).count()
+}
+
 fn render_sockstat(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
     let tcp = tcp_snapshot(namespace);
     let udp = udp_snapshot(namespace);
     let raw = raw_snapshot(namespace);
     let mem = sock_mem(namespace);
-    let tcp_inuse = tcp.iter().filter(|t| t.state_code != 0x06).count();
-    let tcp_tw = tcp.len().saturating_sub(tcp_inuse);
-    let used = tcp
-        .len()
+    let tcp_inuse = tcp_rows(&tcp, TcpRow::Socket);
+    // `tcp_death_row.tw_refcount` is of both families.
+    let tcp_tw =
+        tcp_rows(&tcp, TcpRow::TimeWait) + tcp_rows(&tcp6_snapshot(namespace), TcpRow::TimeWait);
+    let used = tcp_inuse
         .saturating_add(udp.len())
         .saturating_add(raw.len());
     let mut s = String::new();
@@ -848,7 +854,8 @@ fn render_sockstat(namespace: u64) -> Vec<u8> {
 fn render_sockstat6(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
     let mut s = String::new();
-    let _ = writeln!(s, "TCP6: inuse {}", tcp6_snapshot(namespace).len());
+    let tcp6_inuse = tcp_rows(&tcp6_snapshot(namespace), TcpRow::Socket);
+    let _ = writeln!(s, "TCP6: inuse {tcp6_inuse}");
     let _ = writeln!(s, "UDP6: inuse {}", udp6_snapshot(namespace).len());
     let _ = writeln!(s, "UDPLITE6: inuse 0");
     let _ = writeln!(s, "RAW6: inuse {}", raw6_snapshot(namespace).len());
@@ -1712,8 +1719,8 @@ pub fn register_all() {
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-/// Helper: install a TCP-snapshot hook, render /proc/net/tcp, then
-/// uninstall. Restoring the hook to 0 between tests keeps the
+/// Helper: install a TCP-snapshot hook, with no IPv6 connection beside it, render
+/// /proc/net/tcp, then uninstall. Restoring the hooks between tests keeps the
 /// global state clean.
 fn install_tcp_then<F: FnOnce() -> bool>(snap: Vec<TcbSnapshot>, f: F) -> bool {
     // We can't capture the Vec in a fn pointer, so we stash a
@@ -1723,15 +1730,21 @@ fn install_tcp_then<F: FnOnce() -> bool>(snap: Vec<TcbSnapshot>, f: F) -> bool {
     fn fake_tcp_fn(_: u64) -> Vec<TcbSnapshot> {
         FAKE_TCP.lock().clone()
     }
+    fn no_tcp6_fn(_: u64) -> Vec<Tcb6Snapshot> {
+        Vec::new()
+    }
     let prev = TCP_HOOK.swap(fake_tcp_fn as usize, Ordering::AcqRel);
+    let prev6 = TCP6_HOOK.swap(no_tcp6_fn as usize, Ordering::AcqRel);
     let ok = f();
     TCP_HOOK.store(prev, Ordering::Release);
+    TCP6_HOOK.store(prev6, Ordering::Release);
     ok
 }
 
 fn smoke_tcp_one_socket_emits_one_line() -> TestResult {
     register_all();
     let snap = alloc::vec![TcbSnapshot {
+        row: TcpRow::Socket,
         local_addr: [127, 0, 0, 1],
         local_port: 80,
         remote_addr: [0, 0, 0, 0],
@@ -1745,6 +1758,7 @@ fn smoke_tcp_one_socket_emits_one_line() -> TestResult {
         probes_out: 0,
         rto: 100,
         ack_timeout: 0,
+        ack_mode: 0,
         snd_cwnd: 10,
         snd_ssthresh: -1,
         uid: 0,
@@ -1766,6 +1780,7 @@ kernel_test_in!("filesystem/procfs/net", smoke_tcp_one_socket_emits_one_line);
 
 fn smoke_tcp_linux_timer_and_tail_columns() -> TestResult {
     let snap = alloc::vec![TcbSnapshot {
+        row: TcpRow::Socket,
         local_addr: [10, 0, 0, 1],
         local_port: 0x1234,
         remote_addr: [10, 0, 0, 2],
@@ -1779,6 +1794,7 @@ fn smoke_tcp_linux_timer_and_tail_columns() -> TestResult {
         probes_out: 5,
         rto: 100,
         ack_timeout: 4,
+        ack_mode: 33,
         snd_cwnd: 10,
         snd_ssthresh: 7,
         uid: 42,
@@ -1794,7 +1810,7 @@ fn smoke_tcp_linux_timer_and_tail_columns() -> TestResult {
             .unwrap_or("");
         row.contains("0100000A:1234 0200000A:5678 01 00000011:00000022 01:00000044 00000003")
             && row.contains("   42        5 99 2 0000000000000000")
-            && row.ends_with("     100        4 0    10     7")
+            && row.ends_with("     100        4 33    10     7")
     });
     if ok {
         TestResult::Pass
@@ -1806,6 +1822,62 @@ kernel_test_in!(
     "filesystem/procfs/net",
     smoke_tcp_linux_timer_and_tail_columns
 );
+
+/// The rows of a half-open connection and of one in TIME-WAIT end after the
+/// reference count, and `sockstat` counts neither as a socket.
+fn smoke_tcp_rows_without_a_socket() -> TestResult {
+    let row = |row, state_code, timer_active| TcbSnapshot {
+        row,
+        local_addr: [10, 0, 0, 1],
+        local_port: 80,
+        remote_addr: [10, 0, 0, 2],
+        remote_port: 0x5678,
+        state_code,
+        tx_queue: 0,
+        rx_queue: 0,
+        retrnsmt: 1,
+        timer_active,
+        timer_expires: 0x44,
+        probes_out: 0,
+        rto: 100,
+        ack_timeout: 0,
+        ack_mode: 0,
+        snd_cwnd: 10,
+        snd_ssthresh: -1,
+        uid: 42,
+        timeout: 0,
+        inode: 0,
+    };
+    let snap = alloc::vec![
+        row(TcpRow::Request, 3, 1),
+        row(TcpRow::TimeWait, 6, 3),
+        row(TcpRow::Socket, 1, 0),
+    ];
+    let ok = install_tcp_then(snap, || {
+        let body = render_tcp(0);
+        let text = core::str::from_utf8(&body).unwrap_or("");
+        let ends = [
+            " 03 00000000:00000000 01:00000044 00000001    42        0 0 0 0000000000000000",
+            " 06 00000000:00000000 03:00000044 00000001    42        0 0 3 0000000000000000",
+            "    10    -1",
+        ];
+        let rows = text.lines().skip(1);
+        let sockstat = render_sockstat(0);
+        let sockstat = core::str::from_utf8(&sockstat).unwrap_or("");
+        rows.zip(ends)
+            .filter(|(row, end)| row.ends_with(end))
+            .count()
+            == 3
+            && sockstat.contains("\nTCP: inuse 1 orphan ")
+            && sockstat.contains(" tw 1 alloc ")
+    });
+    if ok {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("a row of /proc/net/tcp without a socket looks otherwise")
+    }
+}
+kernel_test_in!("filesystem/procfs/net", smoke_tcp_rows_without_a_socket);
 
 fn smoke_tcp_address_hex_little_endian() -> TestResult {
     // 127.0.0.1:80 should render as 0100007F:0050.
@@ -1820,6 +1892,7 @@ kernel_test_in!("filesystem/procfs/net", smoke_tcp_address_hex_little_endian);
 
 fn smoke_sockstat_linux_shape_and_counts() -> TestResult {
     let snap = alloc::vec![TcbSnapshot {
+        row: TcpRow::Socket,
         local_addr: [0; 4],
         local_port: 80,
         remote_addr: [0; 4],
@@ -1833,6 +1906,7 @@ fn smoke_sockstat_linux_shape_and_counts() -> TestResult {
         probes_out: 0,
         rto: 100,
         ack_timeout: 0,
+        ack_mode: 0,
         snd_cwnd: 10,
         snd_ssthresh: -1,
         uid: 0,

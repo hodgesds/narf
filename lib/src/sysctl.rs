@@ -458,6 +458,10 @@ pub mod ipv4 {
     /// secure value is the default and a fresh boot must already enforce it.
     pub static ICMP_ECHO_IGNORE_BROADCASTS: AtomicU32 = AtomicU32::new(1);
 
+    /// `net.ipv4.icmp_ratelimit`: how many milliseconds are between two ICMP errors to one
+    /// destination, 0 for no limit. Linux default 1000 (`icmp_sk_init`).
+    pub static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
+
     /// `net.ipv4.ip_default_ttl`. The TTL stamped on packets this host
     /// originates. Linux default 64 (`IPDEFTTL`), read through
     /// `ip4_dst_hoplimit()` when the route carries no hoplimit of its own.
@@ -843,6 +847,7 @@ pub mod ipv4 {
         IGNORE_LINKDOWN_DEVICES.store(0, Ordering::Release);
         ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
         ICMP_ECHO_IGNORE_BROADCASTS.store(1, Ordering::Relaxed);
+        ICMP_RATELIMIT.store(1000, Ordering::Relaxed);
     }
 }
 

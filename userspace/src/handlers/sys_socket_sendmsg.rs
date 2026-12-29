@@ -371,9 +371,10 @@ pub(super) fn sendmsg_on_socket(
     if let Some(priority) = ancillary.priority {
         sock.stash_send_priority(priority);
     }
-    // `SOL_IP` and `SOL_IPV6` records are the UDP send path's too, which takes
-    // them with the datagram that they are for: a corked one goes later.
-    if sock.is_udp() && ancillary.ip != crate::socket::SendIpCmsg::default() {
+    // `SOL_IP` and `SOL_IPV6` records, and the mark, are the send path's too, which
+    // takes them with the datagram that they are for: a corked one goes later.
+    let ip_cmsg = sock.takes_ip_cmsg() && !ancillary.ip.is_empty();
+    if ip_cmsg {
         sock.stash_send_ip_cmsg(ancillary.ip);
     }
     let tls_cmsg = sock.ktls_send_control(ctrl_len_u64 as usize, ancillary.tls);
@@ -396,6 +397,9 @@ pub(super) fn sendmsg_on_socket(
     }
     if ts_cmsg {
         let _ = sock.take_send_tscmsg();
+    }
+    if ip_cmsg && !sock.is_udp() {
+        let _ = sock.take_send_ip_cmsg();
     }
     match result {
         crate::socket::SocketOpResult::Ok(n) => SendMsgResult::Sent {

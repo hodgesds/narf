@@ -79,6 +79,7 @@ pub(super) fn answer(
         sport: sent.sport,
         dport: sent.dport,
         packet: None,
+        mp_hash: 0,
     };
     let taken = taken_in(net_ns_id, &dst, bound, &flow).map_err(no_route_errno)?;
     let kind = taken.whole.kind;
@@ -152,6 +153,7 @@ pub(super) fn answer(
         } else {
             0
         },
+        metrics: taken.whole.metrics,
         mtu: taken.mtu.filter(|_| !whole),
         hops: &hops,
         packets: Some(packets).filter(|_| !whole),

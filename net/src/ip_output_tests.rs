@@ -45,6 +45,8 @@ use crate::udp_sock::{
     SocketAddrV4, UdpError, UdpOptions, UdpSockOpt,
 };
 
+mod route_metrics;
+
 const IFACE: &str = "ipout0";
 const LOCAL: [u8; 4] = [10, 0, 92, 15];
 const GW: [u8; 4] = [10, 0, 92, 1];
