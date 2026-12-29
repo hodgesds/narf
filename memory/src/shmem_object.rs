@@ -308,6 +308,8 @@ impl HeldPage {
     pub fn let_go(self, dirty: bool) {
         if dirty {
             let phys = self.phys();
+            // A program can have it mapped, and may run it.
+            crate::icache::flush_dcache_page(phys);
             self.pages.with_page(self.index, &mut |page| {
                 if page.in_memory() == Some(phys) {
                     page.set_dirty();

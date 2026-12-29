@@ -121,6 +121,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
+use crate::region_backing::AnonPlace;
 use crate::swap_cache::Put;
 
 #[cfg(target_arch = "x86_64")]
@@ -718,6 +719,9 @@ struct SlotCluster {
     /// What the swap cache has for each slot: a word of [`crate::swap_cache`], 0 for
     /// nothing.
     pages: TcbVec<u64>,
+    /// For a slot that a page went to which KSM had merged: where the page of it that is in
+    /// memory belongs ([`crate::ksm`]). Empty while the cluster has no such slot.
+    homes: TcbVec<AnonPlace>,
     /// How many of these are a page.
     cached: u32,
     /// Slots of this cluster whose count is 0.
@@ -726,6 +730,14 @@ struct SlotCluster {
     bad: usize,
     discard: ClusterDiscard,
 }
+
+/// The slot has no page of KSM.
+const NOT_MERGED: AnonPlace = AnonPlace { area: 0, page: 0 };
+/// It has, and nobody has it mapped since it was read.
+const NO_HOME: AnonPlace = AnonPlace {
+    area: u64::MAX,
+    page: 0,
+};
 
 /// Where an unused cluster is on its way to being discarded.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -760,6 +772,7 @@ impl SlotCluster {
             memcgs,
             shadows,
             pages,
+            homes: TcbVec::new(),
             cached: 0,
             free: usable,
             bad: 0,
@@ -1071,6 +1084,77 @@ impl SlotAllocator {
             .get_mut((slot % SLOTS_PER_CLUSTER as u64) as usize)
     }
 
+    /// Have memory for what [`Self::set_merged`] notes of `slot`, which is in use. `false` if
+    /// there is none.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn reserve_homes(&mut self, slot: u64) -> bool {
+        let index = (slot / SLOTS_PER_CLUSTER as u64) as usize;
+        let Some(cluster) = self.clusters.get_mut(index) else {
+            return false;
+        };
+        if cluster.homes.is_empty() {
+            let slots = cluster.refs.len();
+            if cluster.homes.try_reserve_exact(slots).is_err() {
+                return false;
+            }
+            cluster.homes.resize(slots, NOT_MERGED);
+        }
+        true
+    }
+
+    /// A page that KSM merged went to `slot`: the entries that name it can be of areas that
+    /// have nothing to do with each other. [`Self::reserve_homes`] was called for it.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn set_merged(&mut self, slot: u64) {
+        let index = (slot / SLOTS_PER_CLUSTER as u64) as usize;
+        let homes = self
+            .clusters
+            .get_mut(index)
+            .map(|cluster| &mut cluster.homes);
+        let at = (slot % SLOTS_PER_CLUSTER as u64) as usize;
+        if let Some(home) = homes.and_then(|homes| homes.get_mut(at)) {
+            *home = NO_HOME;
+        }
+    }
+
+    /// Whether the page of `slot` belongs to `place`. That of a slot which no merged page
+    /// went to belongs to all who name it, which are forks of each other. Any other belongs
+    /// to who has it mapped first.
+    pub(crate) fn is_at_home(&mut self, slot: u64, place: AnonPlace) -> bool {
+        match self.home_mut(slot) {
+            Some(home) if *home == NO_HOME => {
+                *home = place;
+                true
+            }
+            Some(home) => *home == place,
+            None => true,
+        }
+    }
+
+    /// The page of `slot` left memory, or its cache. The next one that is read from there is
+    /// a new page.
+    pub(crate) fn forget_home(&mut self, slot: u64) {
+        if let Some(home) = self.home_mut(slot) {
+            *home = NO_HOME;
+        }
+    }
+
+    /// Whether a merged page went to `slot`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn is_merged(&mut self, slot: u64) -> bool {
+        self.home_mut(slot).is_some()
+    }
+
+    /// `None` if no merged page went to `slot`.
+    fn home_mut(&mut self, slot: u64) -> Option<&mut AnonPlace> {
+        let index = usize::try_from(slot / SLOTS_PER_CLUSTER as u64).ok()?;
+        self.clusters
+            .get_mut(index)?
+            .homes
+            .get_mut((slot % SLOTS_PER_CLUSTER as u64) as usize)
+            .filter(|home| **home != NOT_MERGED)
+    }
+
     /// The page of `slot` came into the cache, or left it.
     pub(crate) fn count_cached(&mut self, slot: u64, more: bool) {
         let index = (slot / SLOTS_PER_CLUSTER as u64) as usize;
@@ -1198,6 +1282,12 @@ impl SlotAllocator {
         debug_assert!(!crate::swap_cache::has_page(*page), "freed a cached slot");
         *page = 0;
         cluster.free += 1;
+        if let Some(home) = (cluster.homes).get_mut((slot % SLOTS_PER_CLUSTER as u64) as usize) {
+            *home = NOT_MERGED;
+        }
+        if cluster.is_unused() {
+            cluster.homes = TcbVec::new();
+        }
         if self.discard_clusters && cluster.is_unused() {
             cluster.discard = ClusterDiscard::Pending;
             self.pending_discards += 1;
@@ -2710,6 +2800,15 @@ pub(crate) unsafe fn swap_out_shared_owned(
         }
         None => put_back.all(),
     };
+    let merged = crate::ksm::is_merged(phys);
+    if merged {
+        let noted = (SWAP.lock().area_mut(swap_type))
+            .is_some_and(|area| area.slots.reserve_homes(entry.offset));
+        if !noted {
+            give_back(false);
+            return Err(SwapError::MapFailed);
+        }
+    }
     let mut commits: Vec<SwapOutCommit> = owners
         .iter()
         .map(|(victim, _)| SwapOutCommit {
@@ -2770,6 +2869,11 @@ pub(crate) unsafe fn swap_out_shared_owned(
     if backend.is_some() {
         slots_are_written(swap_type, entry.offset, 1);
         remember_pages(swap_type, entry.offset, &[phys]);
+    }
+    if merged {
+        if let Some(area) = SWAP.lock().area_mut(swap_type) {
+            area.slots.set_merged(entry.offset);
+        }
     }
     let mut gone = 0;
     for index in 0..owners.len() {
@@ -2937,6 +3041,7 @@ pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapEr
         map: true,
         free: true,
         ahead: &[],
+        owner: None,
     };
     swap_in_batch_owned(requests, how, |_| {}).map(|loaded| loaded.pages)
 }
@@ -2955,6 +3060,20 @@ pub(crate) struct SwapIn<'a> {
     pub(crate) free: bool,
     /// What to read into the cache at the same time.
     pub(crate) ahead: &'a [SwapPte],
+    /// Whose the pages are to be. `None`: whoever's they are.
+    pub(crate) owner: Option<SwapInOwner>,
+}
+
+/// The mapping that pages come back to.
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct SwapInOwner {
+    /// Its address space.
+    pub(crate) space: u64,
+    /// Where in which area the first page belongs. The others follow it there.
+    pub(crate) place: AnonPlace,
+    /// They come back for swapoff, and not because a task of this address space needs them.
+    pub(crate) for_swapoff: bool,
 }
 
 /// What came back.
@@ -2964,6 +3083,54 @@ pub(crate) struct SwappedIn {
     pub(crate) pages: Vec<PhysAddr>,
     /// Somebody had to read the first one: a major fault.
     pub(crate) major: bool,
+}
+
+/// Copies of those of `pages` that belong to another area than that of `owner`, which has
+/// them at the addresses of `requests` (`ksm_might_need_to_copy`). The result ends before
+/// the first page that finds no memory; if that is the very first, it is an error.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn copies_for(
+    owner: SwapInOwner,
+    requests: &[SwapInRequest],
+    pages: &[crate::swap_cache::CachedPage],
+) -> Result<Vec<Option<PhysAddr>>, SwapError> {
+    let mut copies = Vec::with_capacity(pages.len());
+    for (index, (request, page)) in requests.iter().zip(pages).enumerate() {
+        let place = AnonPlace {
+            page: owner.place.page.wrapping_add(index as u64),
+            ..owner.place
+        };
+        if !crate::ksm::needs_copy(page, place) {
+            copies.push(None);
+            continue;
+        }
+        let frame = if owner.for_swapoff {
+            crate::frame::alloc_swapped_in(crate::memcg::of_frame(page.phys()), index)
+        } else {
+            crate::mempolicy::alloc_cow_frame(owner.space, request.virt.as_u64())
+        };
+        let copy = match frame {
+            Ok(frame) => frame.start_address(),
+            Err(_) if index != 0 => break,
+            Err(crate::FrameAllocError::ReservePressure(ticket)) => {
+                return Err(SwapError::ReclaimPressure(ticket));
+            }
+            Err(_) => return Err(SwapError::MapFailed),
+        };
+        // SAFETY: a fresh frame that nobody else has, and a page that is held and that
+        // nobody writes to, both through the direct map.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                page.phys().kernel_ptr::<u8>(),
+                copy.kernel_mut_ptr::<u8>(),
+                ZPAGE_SIZE,
+            );
+        }
+        count_event(VmEvent::KsmSwpinCopy, 1);
+        copies.push(Some(copy));
+    }
+    Ok(copies)
 }
 
 /// Ownership-integrated implementation used by the AddressSpace fault path.
@@ -2976,7 +3143,7 @@ pub(crate) fn swap_in_batch_owned(
     how: SwapIn<'_>,
     publish: impl FnOnce(&[PhysAddr]),
 ) -> Result<SwappedIn, SwapError> {
-    use crate::swap_cache::{Beside, CachedPage};
+    use crate::swap_cache::Beside;
 
     if requests.is_empty() {
         return Ok(SwappedIn::default());
@@ -3011,9 +3178,9 @@ pub(crate) fn swap_in_batch_owned(
         entries
     };
 
-    // One address space never names a slot twice: fork puts the second
-    // reference in another address space. A repeat is a malformed batch. The
-    // SAME offset in two DIFFERENT areas is distinct backing, so key on the
+    // No batch names a slot twice: fork puts the second reference in another
+    // address space, and where KSM did not, the caller makes two batches of it.
+    // The SAME offset in two DIFFERENT areas is distinct backing, so key on the
     // pair.
     for (index, (_, entry)) in expected.iter().enumerate() {
         if expected[..index]
@@ -3029,8 +3196,13 @@ pub(crate) fn swap_in_batch_owned(
     // caller needs the first one. A cgroup close to its limit, or a limit below a
     // batch, does not fail the fault for the others.
     let mut entries: Vec<SwapPte> = expected.iter().map(|(_, entry)| *entry).collect();
-    let read = crate::swap_cache::read_in(&entries, how.ahead, Beside::Ahead)?;
-    entries.truncate(read.pages.len());
+    let mut read = crate::swap_cache::read_in(&entries, how.ahead, Beside::Ahead)?;
+    let copies = match how.owner {
+        Some(owner) => copies_for(owner, requests, &read.pages)?,
+        None => alloc_crate::vec![None; read.pages.len()],
+    };
+    read.pages.truncate(copies.len());
+    entries.truncate(copies.len());
 
     // Whether each page is this mapping's alone, though the cache may keep it. If not,
     // others find it there, so a write has to come through a fault.
@@ -3038,14 +3210,14 @@ pub(crate) fn swap_in_batch_owned(
     let commits: Vec<SwapInCommit> = requests
         .iter()
         .zip(expected.iter())
-        .zip(&read.pages)
-        .map(|((request, (raw, _)), page)| {
+        .zip(read.pages.iter().zip(&copies))
+        .map(|((request, (raw, _)), (page, copy))| {
             free |= crate::memcg::swap_full(crate::memcg::of_frame(page.phys()));
-            let alone = crate::swap_cache::make_private(page, free);
+            let alone = copy.is_some() || crate::swap_cache::make_private(page, free);
             SwapInCommit {
                 virt: request.virt,
                 expected_raw: *raw,
-                phys: page.phys(),
+                phys: copy.unwrap_or_else(|| page.phys()),
                 flags: if alone || crate::swap_cache::is_exclusive(page) {
                     request.flags
                 } else {
@@ -3058,6 +3230,9 @@ pub(crate) fn swap_in_batch_owned(
     // pages are held, and whoever else has one of them only reads it.
     if unsafe { commit_swap_in_batch(root, &commits, how.map) }.is_err() {
         // The slots have their entries and their data still.
+        for copy in copies.into_iter().flatten() {
+            crate::frame::free_frame(crate::frame::PhysFrame::new(copy));
+        }
         return Err(SwapError::MapFailed);
     }
     let major = read.major;
@@ -3067,8 +3242,18 @@ pub(crate) fn swap_in_batch_owned(
             crate::swap_cache::may_write(commit.phys);
         }
     }
-    let pages: Vec<PhysAddr> = (read.pages.into_iter())
-        .map(CachedPage::into_mapping)
+    let mut copied: Vec<SwapPte> = Vec::new();
+    let mut mapped: Vec<SwapPte> = Vec::with_capacity(entries.len());
+    let pages: Vec<PhysAddr> = (read.pages.into_iter().zip(copies).zip(entries))
+        .map(|((page, copy), entry)| {
+            if let Some(copy) = copy {
+                copied.push(entry);
+                copy
+            } else {
+                mapped.push(entry);
+                page.into_mapping()
+            }
+        })
         .collect();
 
     publish(&pages);
@@ -3076,7 +3261,12 @@ pub(crate) fn swap_in_batch_owned(
     // Drop the entry of each page. What nobody else has goes, the backend copy with
     // no lock held first and then the slot.
     let put = if free { Put::Free } else { Put::Mapped };
-    retire_slots_by_area(&entries, put);
+    retire_slots_by_area(&mapped, put);
+    // This mapping does without the page of these. If it was the last to name the slot, the
+    // page goes, unless somebody else has it.
+    if !copied.is_empty() {
+        retire_slots_by_area(&copied, Put::Unmapped);
+    }
     Ok(SwappedIn { pages, major })
 }
 
@@ -3683,6 +3873,14 @@ fn walk_to_leaf(pml4_phys: PhysAddr, virt: crate::VirtAddr) -> Option<*mut u64> 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn swap_entry_at(pml4_phys: PhysAddr, virt: crate::VirtAddr) -> Option<SwapPte> {
     SwapPte::decode(read_leaf_pte(pml4_phys, virt)?)
+}
+
+/// How many swap entries name the slot of `entry` (`swp_swapcount`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn entry_count(entry: SwapPte) -> u32 {
+    let mut swap = SWAP.lock();
+    swap.area_mut(entry.swap_type)
+        .map_or(0, |area| area.slots.refs(entry.offset))
 }
 
 /// Read the raw leaf PTE value at `virt`, or `None` if any intermediate

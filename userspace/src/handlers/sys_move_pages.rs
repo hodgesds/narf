@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use narf_memory::migrate::{migrate_shared_frame, MigrateError};
+
 #[allow(unused_imports)]
 use super::*;
 
@@ -239,8 +241,23 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                         let there = mapped_phys(&as_ref, va)
                             .is_some_and(|phys| numa_node_for_phys(phys) == target as u32);
                         let mappings = registry_page_mappings(&as_ref, va);
+                        // A page that KSM merged has other mappings, all of them private.
+                        let merged = mapped_phys(&as_ref, va)
+                            .map(narf_memory::PhysAddr::new)
+                            .filter(|phys| narf_memory::ksm::is_merged(*phys));
                         if there {
                             target
+                        } else if let Some(phys) = merged {
+                            let moved = if all {
+                                migrate_shared_frame(phys, target as usize)
+                            } else {
+                                Err(MigrateError::MultiOwner)
+                            };
+                            match moved {
+                                Ok(_) => target,
+                                Err(MigrateError::MultiOwner) => -EACCES as i32,
+                                Err(_) => -EBUSY as i32,
+                            }
                         } else if !all && mappings.is_some_and(|count| count != 1) {
                             -EACCES as i32
                         } else {

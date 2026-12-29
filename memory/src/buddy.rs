@@ -366,6 +366,18 @@ const ALLOC_ORDER_UNKNOWN: u64 = 0x3F;
 /// Word of a frame allocated before the index existed (order unknown).
 pub(crate) const STATE_LEGACY: u64 = STATE_ALLOC | (ALLOC_ORDER_UNKNOWN << ALLOC_ORDER_SHIFT);
 
+/// An allocated frame holds nothing that instruction caches could miss (Linux
+/// `PG_dcache_clean`, see [`crate::icache`]). A free frame's word uses the bit for its
+/// list, so it goes with the contents when the frame is freed.
+const STATE_ICACHE_SYNCED: u64 = 1 << STATE_PAYLOAD_SHIFT;
+const _: () = assert!(STATE_LEGACY < STATE_ICACHE_SYNCED);
+
+/// Whether `state` is the word of a frame that is handed out.
+#[cfg(target_arch = "aarch64")]
+const fn is_handed_out(state: u64) -> bool {
+    state & STATE_KIND_MASK == 0 && state & (STATE_ALLOC | STATE_TAIL) != 0
+}
+
 /// Word of the head of a live order-`order` block. An order the
 /// buddy cannot hand out encodes as [`STATE_LEGACY`] (order unknown)
 /// instead of spilling into the payload bits.
@@ -565,6 +577,36 @@ impl FrameStateIndex {
         }
     }
 
+    /// Whether the instruction caches are known to hold what `frame` contains.
+    /// `false` for a frame that is not handed out, or that has no word.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub(crate) fn icache_synced(&self, frame: u64) -> bool {
+        self.slot(frame).is_some_and(|word| {
+            let state = word.load(Ordering::Acquire);
+            is_handed_out(state) && state & STATE_ICACHE_SYNCED != 0
+        })
+    }
+
+    /// Say of `frame`, which the caller holds, what [`Self::icache_synced`] tells.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub(crate) fn set_icache_synced(&self, frame: u64, synced: bool) {
+        let Some(word) = self.slot(frame) else {
+            return;
+        };
+        if word.load(Ordering::Relaxed) & STATE_ICACHE_SYNCED == 0 && !synced {
+            return;
+        }
+        let _ = word.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |state| {
+            is_handed_out(state).then_some(if synced {
+                state | STATE_ICACHE_SYNCED
+            } else {
+                state & !STATE_ICACHE_SYNCED
+            })
+        });
+    }
+
     /// The free run a frame's word starts, for a hibernation snapshot's walk:
     /// `None` when the frame has no word, `Some(0)` when the word starts no
     /// free run (an allocated frame, the interior of a free block, or a frame
@@ -590,13 +632,15 @@ impl FrameStateIndex {
         let Some(head) = self.slot(frame) else {
             return Ok(());
         };
-        let state = head.load(Ordering::Acquire);
-        judge_free(state, order)?;
-        if head
-            .compare_exchange(state, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(FreeRefusal::AlreadyFree);
+        let mut state = head.load(Ordering::Acquire);
+        loop {
+            judge_free(state, order)?;
+            match head.compare_exchange(state, 0, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                // Only what is known of the contents changed.
+                Err(seen) if seen ^ state == STATE_ICACHE_SYNCED => state = seen,
+                Err(_) => return Err(FreeRefusal::AlreadyFree),
+            }
         }
         for tail in frame + 1..frame + order_frames(order) {
             if let Some(word) = self.slot(tail) {
@@ -3030,6 +3074,34 @@ mod index_tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/buddy", smoke_buddy_index_refuses_a_double_free);
+
+    /// What is known of a frame's contents goes when the frame does, and does not
+    /// keep it from being freed.
+    #[cfg(target_arch = "aarch64")]
+    fn smoke_buddy_index_forgets_icache_sync() -> TestResult {
+        const FIRST: u64 = 0x10_8C00;
+        if !cover(FIRST, 2) {
+            return OUT_OF_MEMORY;
+        }
+        // Not handed out: there are no contents to know of.
+        TEST_INDEX.set_icache_synced(FIRST, true);
+        kt_assert!(!TEST_INDEX.icache_synced(FIRST));
+        TEST_INDEX.mark_allocated(FIRST, 1);
+        kt_assert!(!TEST_INDEX.icache_synced(FIRST));
+        TEST_INDEX.set_icache_synced(FIRST, true);
+        TEST_INDEX.set_icache_synced(FIRST + 1, true);
+        kt_assert!(TEST_INDEX.icache_synced(FIRST) && TEST_INDEX.icache_synced(FIRST + 1));
+        TEST_INDEX.set_icache_synced(FIRST + 1, false);
+        kt_assert!(TEST_INDEX.icache_synced(FIRST) && !TEST_INDEX.icache_synced(FIRST + 1));
+        kt_assert_eq!(TEST_INDEX.claim_free(FIRST, 1), Ok(()));
+        kt_assert!(!TEST_INDEX.icache_synced(FIRST));
+        TEST_INDEX.mark_allocated(FIRST, 0);
+        kt_assert!(!TEST_INDEX.icache_synced(FIRST));
+        kt_assert_eq!(TEST_INDEX.claim_free(FIRST, 0), Ok(()));
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "aarch64")]
+    kernel_test_in!("memory/buddy", smoke_buddy_index_forgets_icache_sync);
 
     /// Two zones sharing one index must never merge each other's blocks,
     /// even for frames that are buddies: the node tag keeps a word written by
