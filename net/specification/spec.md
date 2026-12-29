@@ -2706,7 +2706,10 @@ Within a group the program decides (`Group::set_program`), which gets the packet
 from behind the header of TCP or UDP on, and answers with the number of the
 socket. Without one, or for a number that no socket has, a keyed hash of both ends
 does, among the sockets of this CPU first if any has `SO_INCOMING_CPU`
-(`reuseport_select_sock`). The `SO_INCOMING_CPU` of a connection is the CPU of its
+(`reuseport_select_sock`). While a group has a program, `reuseport::received` keeps the
+link, IP and transport headers of the packet that a CPU runs the protocol handlers for,
+so that the program reads the packet as it was received (`run_bpf_filter`); one that a
+socket of this host sent has headers made from its addresses. The `SO_INCOMING_CPU` of a connection is the CPU of its
 last segment (`tcp::core::incoming_cpu`, `sk_incoming_cpu_update`). The listener owns the connection from its SYN until it
 is accepted. Connections are told apart by
 addresses, ports and bound device, so the same four on two devices are two

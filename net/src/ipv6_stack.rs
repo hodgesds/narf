@@ -3041,9 +3041,10 @@ fn dispatch_l4(
     err_ctx: Icmp6ErrorCtx<'_>,
 ) -> bool {
     let csum_unnecessary = err_ctx.csum_unnecessary;
+    let transport = err_ctx.invoking.len().saturating_sub(l4.len());
+    let _received = crate::reuseport::received::packet(err_ctx.invoking, transport, proto);
     let asked = proto != NEXT_HEADER_TCP || crate::tcp::pkt_options::wanted();
     let _headers = asked.then(|| {
-        let transport = err_ctx.invoking.len().saturating_sub(l4.len());
         let headers = RxHeaders::of(err_ctx.invoking, transport, err_ctx.frag_max);
         crate::rx_headers::RxHeadersScope::enter(headers)
     });
