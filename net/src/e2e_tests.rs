@@ -2170,6 +2170,7 @@ fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
     }
     // A wrong nonzero checksum: dropped and counted.
     let errs = UDP_CSUM_ERRORS.load(Relaxed);
+    let before = crate::sk_mem::mib_in(0);
     let mut bad = with_checksum();
     let last = bad.len() - 1;
     bad[last] ^= 0x5a;
@@ -2180,6 +2181,21 @@ fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
     }
     if UDP_CSUM_ERRORS.load(Relaxed) != errs + 1 {
         return TestResult::Fail("a bad UDP checksum was not counted");
+    }
+    // One that says it is longer than it is: InErrors alone.
+    let mut short = with_checksum();
+    let len = (short.len() - udp_off + 1) as u16;
+    short[udp_off + 4..udp_off + 6].copy_from_slice(&len.to_be_bytes());
+    match deliver(&mut short) {
+        Ok(false) => {}
+        Ok(true) => return TestResult::Fail("a UDP datagram that is cut short was delivered"),
+        Err(e) => return TestResult::Fail(e),
+    }
+    let after = crate::sk_mem::mib_in(0);
+    if after.udp4_csum_errors != before.udp4_csum_errors + 1
+        || after.udp4_refused != before.udp4_refused + 2
+    {
+        return TestResult::Fail("InCsumErrors and InErrors of UDP do not count what is refused");
     }
     TestResult::Pass
 }

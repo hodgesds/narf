@@ -945,7 +945,8 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     let mut tcp_ext = narf_net::tcp::mib::snapshot(net_ns_id);
     tcp_ext.extend(mem.tcp_ext());
     narf_filesystem::procfs::net::SnmpMib {
-        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
+        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem + mem.udp4_refused,
+        udp_in_csum_errors: mem.udp4_csum_errors,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
         icmp_out_rate_limit_global: icmp_global,

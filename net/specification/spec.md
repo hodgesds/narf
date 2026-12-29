@@ -3530,6 +3530,10 @@ a packet writes nothing that CPUs share.
 (`mib_in`: `RcvbufErrors`, `MemErrors`), under UDP or, with `ipv6`, UDPv6: that
 goes by the datagram, not by the family of the socket. ICMP and raw sockets have `SO_RCVBUF`
 alone, as `ping_prot` and `raw_prot`.
+`mib_in` has what UDP over IPv4 refuses as it arrives too: a wrong checksum counts in
+`InCsumErrors` and `InErrors`, a datagram shorter than it says in `InErrors`, each in its
+namespace. LINUX-GAP: both families check the checksum as a datagram arrives and not as it
+is read, so one with a wrong checksum never waits for its reader.
 
 A TCP connection (`tcp::mem`) holds pages for the storage of its two buffers. A
 send without memory queues what fits, and up to `tcp_wmem[0]` in any case; a
