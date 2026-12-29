@@ -264,6 +264,15 @@ pub fn handle_pending() -> crate::dispatch::IrqStatus {
     }
 }
 
+/// Demultiplexing touches only this module's state; each child's handler
+/// runs in its own declared domain.
+const CHAINED_ACTION: crate::dispatch::IrqAction = crate::dispatch::IrqAction {
+    name: "bcm2835-armctrl-ic",
+    cookie: 0,
+    handler: chained_irq,
+    domain: narf_lib::id::DomainId::FRAME,
+};
+
 fn chained_irq(_cookie: u64) -> crate::dispatch::IrqStatus {
     handle_pending()
 }
@@ -322,6 +331,7 @@ fn probe_dt(blob: &'static [u8]) -> bool {
     }) else {
         return false;
     };
+    narf_memory::iomem::note_fixed(reg, size, &path);
     let mut state = State {
         va: mapping.va(),
         children: narf_lib::tcb_arena::TcbVec::new(),
@@ -348,10 +358,7 @@ fn probe_dt(blob: &'static [u8]) -> bool {
                 children: narf_lib::tcb_arena::TcbVec::new(),
                 parent: None,
             });
-            if line
-                .request_irq("bcm2835-armctrl-ic", 0, chained_irq)
-                .is_ok()
-            {
+            if line.request_irq(CHAINED_ACTION).is_ok() {
                 state.parent = Some(line);
             }
         }
@@ -369,23 +376,21 @@ fn probe_dt(blob: &'static [u8]) -> bool {
 
 /// Request interrupt `index` of the DT node at `path` through the
 /// ARMCTRL cascade: resolve its two-cell specifier, probe the
-/// controller, reserve a dispatch vector and install `handler`;
+/// controller, reserve a dispatch vector and install `action`;
 /// unmask the child unless `no_autoen` (Linux
 /// `IRQF_NO_AUTOEN`). One handler per hwirq (the Linux chip is
 /// not shared); a second request refuses.
 ///
 /// # Safety
-/// The GIC is initialized (parent cascade) and
-/// `handler`/`cookie` stay valid while the returned line lives;
+/// The GIC is initialized (parent cascade), and
+/// the action's cookie stays valid while the returned line lives;
 /// with `no_autoen == false` the handler quiesces its device
 /// before returning `Handled`.
 pub unsafe fn request_child(
     blob: &'static [u8],
     path: &str,
     index: usize,
-    name: &'static str,
-    cookie: u64,
-    handler: crate::dispatch::SyncHandler,
+    action: crate::dispatch::IrqAction,
     no_autoen: bool,
 ) -> Result<ChildLine, crate::of_irq::RequestError> {
     use crate::of_irq::RequestError;
@@ -408,7 +413,7 @@ pub unsafe fn request_child(
         mask(&mut MmioRegs { va: state.va }, hwirq);
         state.children.push(Child { hwirq, vector });
     }
-    crate::dispatch::install_handler_named(vector, name, cookie, handler);
+    action.install(vector);
     let line = ChildLine { hwirq, vector };
     if !no_autoen {
         line.enable();

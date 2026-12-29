@@ -27,7 +27,6 @@
 //! ownership of the handle.
 
 use core::fmt;
-use core::sync::atomic::{compiler_fence, Ordering};
 
 use narf_capabilities::{Cap, CapError, Write};
 use narf_memory::PhysAddr;
@@ -1153,16 +1152,13 @@ pub fn msix_entry_words(target: u32, vector_or_event: u8) -> [u32; 4] {
 /// be 2-byte aligned.
 #[inline]
 unsafe fn cfg_read16(cfg: PhysAddr, off: u64) -> u16 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller promises the word is readable + aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u16),
+            Some(p) => narf_arch::mmio::read16(p as u64),
             None => u16::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 /// Read an aligned 32-bit word out of an identity-mapped PCIe config
@@ -1173,16 +1169,13 @@ unsafe fn cfg_read16(cfg: PhysAddr, off: u64) -> u16 {
 /// be 4-byte aligned.
 #[inline]
 unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller promises the dword is readable + aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u32),
+            Some(p) => narf_arch::mmio::read32(p as u64),
             None => u32::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 /// Write an aligned 16-bit word into an identity-mapped PCIe config
@@ -1193,14 +1186,12 @@ unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
 /// be 2-byte aligned. Caller owns the device exclusively.
 #[inline]
 unsafe fn cfg_write16(cfg: PhysAddr, off: u64, value: u16) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller promises the slot is writable + aligned.
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p as *mut u16, value);
+            narf_arch::mmio::write16(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 #[cfg(feature = "kernel-test")]

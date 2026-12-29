@@ -228,38 +228,41 @@ fn smoke_virtio_gpu_pci_queue_layout() -> TestResult {
     use crate::queue::VirtqueueLayout;
     // controlq: idx 0, depth 16. VirtIO §3.2.1: desc=16*N, avail=6+2*N,
     // used 4-byte aligned with size 6+8*N.
-    let base = 0x1_0000u64;
-    let l = match VirtqueueLayout::new(CTRL_Q_DEPTH, base) {
+    let Ok(ring) = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::HOST) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let base = ring.dma_addr().raw();
+    let l = match VirtqueueLayout::new(CTRL_Q_DEPTH, &ring) {
         Some(l) => l,
         None => return TestResult::Fail("controlq layout returned None"),
     };
-    if l.capacity != CTRL_Q_DEPTH {
+    if l.capacity() != CTRL_Q_DEPTH {
         return TestResult::Fail("controlq capacity");
     }
-    if l.desc_table != base {
+    if l.desc_table().raw() != base {
         return TestResult::Fail("controlq desc base");
     }
     let desc_size = 16u64 * CTRL_Q_DEPTH as u64;
-    if l.avail_ring != base + desc_size {
+    if l.avail_ring().raw() != base + desc_size {
         return TestResult::Fail("controlq avail offset");
     }
-    let avail_end = l.avail_ring + 6 + 2 * CTRL_Q_DEPTH as u64;
+    let avail_end = l.avail_ring().raw() + 6 + 2 * CTRL_Q_DEPTH as u64;
     let used_expected = (avail_end + 3) & !3u64;
-    if l.used_ring != used_expected {
+    if l.used_ring().raw() != used_expected {
         return TestResult::Fail("controlq used not 4-byte aligned");
     }
     // cursorq: idx 1, depth 4 — exercises the small-depth path.
-    let l2 = match VirtqueueLayout::new(CURSOR_Q_DEPTH, base) {
+    let l2 = match VirtqueueLayout::new(CURSOR_Q_DEPTH, &ring) {
         Some(l) => l,
         None => return TestResult::Fail("cursorq layout returned None"),
     };
-    if l2.capacity != CURSOR_Q_DEPTH {
+    if l2.capacity() != CURSOR_Q_DEPTH {
         return TestResult::Fail("cursorq capacity");
     }
-    if l2.avail_ring != base + 16 * CURSOR_Q_DEPTH as u64 {
+    if l2.avail_ring().raw() != base + 16 * CURSOR_Q_DEPTH as u64 {
         return TestResult::Fail("cursorq avail offset");
     }
-    if (l2.used_ring & 3) != 0 {
+    if (l2.used_ring().raw() & 3) != 0 {
         return TestResult::Fail("cursorq used not 4-byte aligned");
     }
     // Both queue indices must differ — driver-side invariant.

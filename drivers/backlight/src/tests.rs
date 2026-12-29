@@ -379,7 +379,7 @@ mod smokes {
         let phys = narf_memory::PhysAddr::new(raw.as_ptr() as u64);
         let mmio = narf_driver_runtime::MmioRegion {
             phys,
-            virt: phys.raw(),
+            virt: raw.as_ptr() as u64,
             len: bar_len,
             kind: narf_driver_runtime::BarKind::Mmio32 {
                 prefetchable: false,
@@ -439,7 +439,7 @@ mod smokes {
         let phys = narf_memory::PhysAddr::new(raw.as_ptr() as u64);
         let mmio = narf_driver_runtime::MmioRegion {
             phys,
-            virt: phys.raw(),
+            virt: raw.as_ptr() as u64,
             len: bar_len,
             kind: narf_driver_runtime::BarKind::Mmio32 {
                 prefetchable: false,

@@ -30,7 +30,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -46,7 +46,7 @@ use crate::pci::{
     bring_up, discover, driver_ok, fail, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{keepable, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 
 pub const VIRTIO_GPIO_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_GPIO_PCI_DEVICE: u16 = 0x1069;
@@ -273,8 +273,8 @@ impl VirtioGpioPci {
         let rq_size = queue_depth(&common, REQUESTQ, 16)?;
         let requestq_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let rq_layout = VirtqueueLayout::new(rq_size, requestq_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let rq_layout =
+            VirtqueueLayout::new(rq_size, &requestq_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned; layout is coherent DMA. NO_VECTOR:
         // completion is polled (disclosed in the module docs).
         let requestq_notify_off = unsafe { setup_queue(&common, REQUESTQ, &rq_layout, 0xFFFF) }?;
@@ -283,8 +283,8 @@ impl VirtioGpioPci {
             let eq_size = queue_depth(&common, EVENTQ, 64)?;
             let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let layout = VirtqueueLayout::new(eq_size, buf.dma_addr().raw())
-                .ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout =
+                VirtqueueLayout::new(eq_size, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // SAFETY: caller-owned; layout is coherent DMA.
             let notify_off = unsafe { setup_queue(&common, EVENTQ, &layout, 0xFFFF) }?;
             let scratch = narf_io::dma_alloc_coherent(
@@ -402,7 +402,6 @@ impl VirtioGpioPci {
             let q = g.as_mut().ok_or(GpioError::BadHardware)?;
             q.add_buffer(&descs).ok_or(GpioError::BadHardware)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(
@@ -421,10 +420,15 @@ impl VirtioGpioPci {
             narf_time::Deadline::after_ms(1_000),
         );
         if !done {
-            // The device may still write the scratch: reset it
-            // before the scratch is freed and poison the controller
-            // (queue state is gone after reset; re-probe recovers).
+            // The device may still write the scratch: poison the
+            // controller (queue state is gone after reset; re-probe
+            // recovers) and, as the reset may not finish either, let
+            // the queue keep the scratch.
             self.poison();
+            let scratch = keepable(scratch);
+            if let Some(q) = self.requestq.lock().as_mut() {
+                q.abandon(head, Some(scratch));
+            }
             return Err(GpioError::BadHardware);
         }
         let mut resp = alloc::vec![0u8; resp_len];
@@ -506,7 +510,6 @@ impl VirtioGpioPci {
             q.add_buffer(&descs).ok_or(GpioError::BadHardware)?
         };
         self.pins.lock()[pin as usize].event_head = Some(head);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(

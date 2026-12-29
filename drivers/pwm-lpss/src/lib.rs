@@ -600,7 +600,7 @@ mod tests {
         let phys = narf_memory::PhysAddr::new(raw.as_ptr() as u64);
         let mmio = MmioRegion {
             phys,
-            virt: phys.raw(),
+            virt: raw.as_ptr() as u64,
             len: raw.len() as u64,
             kind: narf_bus::BarKind::Mmio32 {
                 prefetchable: false,

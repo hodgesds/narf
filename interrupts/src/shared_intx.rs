@@ -28,7 +28,7 @@
 //! [`crate::oneshot::Line`], or a live route this registry did not program
 //! — refuses ([`Error::Busy`]).
 
-use crate::dispatch::{self, IrqStatus, SyncHandler};
+use crate::dispatch::{self, IrqAction, IrqStatus};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Why a shared line could not be had.
@@ -402,29 +402,24 @@ impl SharedLine {
             .map_or(0, |d| d.actions_len)
     }
 
-    /// `request_irq(irq, handler, IRQF_SHARED, name, dev_id)`: `handler`
-    /// runs in hard-IRQ context with `cookie` on every delivery and must
-    /// quiesce its device before returning `Handled`, or return `None`
-    /// when the device did not interrupt. The first action unmasks the line
-    /// (`irq_startup`).
-    pub fn request_irq(
-        &self,
-        name: &'static str,
-        cookie: u64,
-        handler: SyncHandler,
-    ) -> Result<(), Error> {
+    /// `request_irq(irq, handler, IRQF_SHARED, name, dev_id)`: the handler
+    /// runs in hard-IRQ context, in its declared domain, on every delivery
+    /// and must quiesce its device before returning `Handled`, or return
+    /// `None` when the device did not interrupt. The first action unmasks
+    /// the line (`irq_startup`).
+    pub fn request_irq(&self, action: IrqAction) -> Result<(), Error> {
         let first = {
             let mut d = DESCS.lock();
             let desc = d
                 .iter_mut()
                 .find(|x| x.source == self.source)
                 .ok_or(Error::Route)?;
-            if !desc.push_action(name, cookie) {
+            if !desc.push_action(action.name, action.cookie) {
                 return Err(Error::Busy);
             }
             desc.actions_len == 1
         };
-        dispatch::install_handler_named(self.vector, name, cookie, handler);
+        action.install(self.vector);
         if first {
             hw_mask(self.source, false);
         }
@@ -437,22 +432,17 @@ impl SharedLine {
     /// (its mask register / datapath is a later slice): the vector and
     /// handler are bound, so enabling later is [`Self::enable`], but a
     /// level source nobody can clear cannot storm the CPU meanwhile.
-    pub fn request_irq_no_autoen(
-        &self,
-        name: &'static str,
-        cookie: u64,
-        handler: SyncHandler,
-    ) -> Result<(), Error> {
+    pub fn request_irq_no_autoen(&self, action: IrqAction) -> Result<(), Error> {
         let mut d = DESCS.lock();
         let desc = d
             .iter_mut()
             .find(|x| x.source == self.source)
             .ok_or(Error::Route)?;
-        if !desc.push_action(name, cookie) {
+        if !desc.push_action(action.name, action.cookie) {
             return Err(Error::Busy);
         }
         drop(d);
-        dispatch::install_handler_named(self.vector, name, cookie, handler);
+        action.install(self.vector);
         Ok(())
     }
 
