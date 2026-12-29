@@ -15204,6 +15204,9 @@ pub struct ShmemSyscallVtable {
     pub fault: fn(handle: u64, offset: u64) -> Result<u64, narf_memory::shmem::ShmemError>,
     /// How many of the pages `[first, end)` of a segment are in memory, and how many in swap.
     pub usage: fn(handle: u64, first: u64, end: u64) -> (u64, u64),
+    /// Call the function with the policies that a segment has for its pages. `false` if there
+    /// is no such segment.
+    pub policy: fn(handle: u64, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool,
     /// The page at `phys` is to move: nobody new maps it until `replace_frame` or
     /// `end_move`. `false` if it can't move now.
     pub begin_move: fn(phys: u64) -> bool,
@@ -26620,6 +26623,78 @@ pub(crate) fn shm_usage(as_key: u64, va: u64, pages: u64) -> (u64, u64) {
     shmem_vtable().map_or((0, 0), |vtable| {
         (vtable.usage)(handle, first, first.saturating_add(pages))
     })
+}
+
+/// [`FileOps::with_shared_policy`](narf_filesystem::FileOps::with_shared_policy) for the segment
+/// `handle`.
+pub(crate) fn with_shm_policy(
+    handle: u64,
+    f: &mut dyn FnMut(&narf_memory::SharedPolicy),
+) -> bool {
+    shmem_vtable().is_some_and(|vtable| (vtable.policy)(handle, f))
+}
+
+/// A part of a segment that is attached somewhere: the segment's handle, the address, and the
+/// pages `[first, last)` of the segment there.
+pub(crate) type ShmPolicyRange = (u64, u64, u64, u64);
+
+/// The segments that the address space `as_key` has attached in `[start, end)`. The error is no
+/// memory for the list.
+pub(crate) fn shm_policy_ranges(
+    as_key: u64,
+    start: u64,
+    end: u64,
+) -> Result<alloc::vec::Vec<ShmPolicyRange>, narf_memory::SharedPolicyFull> {
+    let mut found: alloc::vec::Vec<(ShmObjectKey, u64, u64, u64)> = alloc::vec::Vec::new();
+    {
+        let attachments = SHM_ATTACHMENTS.lock();
+        let Some(map) = attachments.as_ref() else {
+            return Ok(alloc::vec::Vec::new());
+        };
+        for (_, entries) in map.as_slice(as_key) {
+            for attachment in entries {
+                for &(at, len) in &attachment.fragments {
+                    let base = at.max(start);
+                    let to = at.saturating_add(len).min(end);
+                    if base >= to {
+                        continue;
+                    }
+                    found
+                        .try_reserve(1)
+                        .map_err(|_| narf_memory::SharedPolicyFull)?;
+                    let first = (attachment.offset + (base - attachment.base)) >> 12;
+                    found.push((
+                        (attachment.ipc_ns, attachment.shmid),
+                        base,
+                        first,
+                        first + ((to - base) >> 12),
+                    ));
+                }
+            }
+        }
+    }
+    let mut ranges = alloc::vec::Vec::new();
+    ranges
+        .try_reserve(found.len())
+        .map_err(|_| narf_memory::SharedPolicyFull)?;
+    let segments = SHM_SEGMENTS.lock();
+    ranges.extend(found.iter().filter_map(|&(object, base, first, last)| {
+        let segment = segments.as_ref()?.get(&object)?;
+        Some((segment.handle, base, first, last))
+    }));
+    Ok(ranges)
+}
+
+/// [`vma_policy_in`] for a program that asks: an attached segment has its policies itself, too
+/// (`shm_get_policy`).
+fn told_vma_policy(scope: u64, va: u64) -> Option<StoredPolicy> {
+    if let Some((handle, offset)) = shm_object_at(scope, va) {
+        let mut policy = None;
+        if with_shm_policy(handle, &mut |shared| policy = shared.at(offset >> 12)) {
+            return policy.map(StoredPolicy::from_range);
+        }
+    }
+    vma_policy_in(scope, va)
 }
 
 fn shm_attachment_intersects(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {

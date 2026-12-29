@@ -1218,24 +1218,44 @@ pub(crate) fn shared_policy_at(
     shared.then_some(policy)
 }
 
+/// What keeps the policies of its pages itself.
+enum PolicyKeeper {
+    File(Arc<dyn FileOps>),
+    /// A System V segment, by its handle.
+    Segment(u64),
+}
+
 /// The pages `[first, last)` of a file that keeps its own policies, and where
 /// they are mapped.
 pub(crate) struct PolicyFile {
-    ops: Arc<dyn FileOps>,
+    keeper: PolicyKeeper,
     base: u64,
     first: u64,
     last: u64,
 }
 
-/// The files mapped in `[start, end)` that keep their own policies, in address
-/// order, for [`set_shared_policy`]. The error is no memory for the list.
+/// The files mapped in `[start, end)` that keep their own policies, segments among
+/// them, in address order, for [`set_shared_policy`]. The error is no memory for the list.
 pub(crate) fn shared_policy_files(
     address_space_id: u64,
     start: u64,
     end: u64,
 ) -> Result<Vec<PolicyFile>, narf_memory::SharedPolicyFull> {
     let mut files = Vec::new();
+    let segments = crate::handlers::shm_policy_ranges(address_space_id, start, end)?;
+    files
+        .try_reserve(segments.len())
+        .map_err(|_| narf_memory::SharedPolicyFull)?;
+    files.extend(
+        (segments.into_iter()).map(|(handle, base, first, last)| PolicyFile {
+            keeper: PolicyKeeper::Segment(handle),
+            base,
+            first,
+            last,
+        }),
+    );
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        files.sort_unstable_by_key(|file| file.base);
         return Ok(files);
     };
     let owners = bucket.lock();
@@ -1251,12 +1271,14 @@ pub(crate) fn shared_policy_files(
         let to = m.base.saturating_add(m.len).min(end);
         let first = m.file_offset.wrapping_add(base - m.base) >> 12;
         files.push(PolicyFile {
-            ops: Arc::clone(&m.ops),
+            keeper: PolicyKeeper::File(Arc::clone(&m.ops)),
             base,
             first,
             last: first.saturating_add(to.saturating_sub(base) >> 12),
         });
     }
+    drop(owners);
+    files.sort_unstable_by_key(|file| file.base);
     Ok(files)
 }
 
@@ -1270,8 +1292,13 @@ pub(crate) fn set_shared_policy(
 ) -> Result<(), u64> {
     for file in files {
         let mut done = Ok(());
-        file.ops
-            .with_shared_policy(&mut |shared| done = shared.set(file.first, file.last, policy));
+        let set = &mut |shared: &narf_memory::SharedPolicy| {
+            done = shared.set(file.first, file.last, policy);
+        };
+        match &file.keeper {
+            PolicyKeeper::File(ops) => ops.with_shared_policy(set),
+            PolicyKeeper::Segment(handle) => crate::handlers::with_shm_policy(*handle, set),
+        };
         done.map_err(|narf_memory::SharedPolicyFull| file.base)?;
     }
     Ok(())

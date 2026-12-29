@@ -4964,6 +4964,71 @@ fn smoke_abi_ipc_mbind_moves_segment_pages() -> TestResult {
 }
 kernel_test_in!("syscall_abi/shmat", smoke_abi_ipc_mbind_moves_segment_pages);
 
+/// `shm_set_policy`: a segment keeps the policy that `mbind` gives a part of it, for all who
+/// have it attached, and for that part alone.
+fn smoke_abi_ipc_segment_keeps_its_policy() -> TestResult {
+    const MPOL_DEFAULT: i32 = 0;
+    const MPOL_LOCAL: i32 = 4;
+    const MPOL_F_ADDR: u64 = 2;
+    with_setup(|| {
+        with_ipc_shm_as(|_| {
+            let id = call(Syscall::Shmget.raw(), a2(0, 8192, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+                    .ok_or("setup: shmat failed")
+            };
+            let (first, second) = (attach()?, attach()?);
+            let bind = |mode: i32| {
+                call(
+                    Syscall::Mbind.raw(),
+                    SyscallArgs {
+                        arg0: first + 4096,
+                        arg1: 4096,
+                        arg2: mode as u64,
+                        ..SyscallArgs::default()
+                    },
+                )
+            };
+            let told = |va: u64| {
+                let mut mode = -1i32;
+                let done = call(
+                    Syscall::GetMempolicy.raw(),
+                    SyscallArgs {
+                        arg0: &mut mode as *mut i32 as u64,
+                        arg3: va,
+                        arg4: MPOL_F_ADDR,
+                        ..SyscallArgs::default()
+                    },
+                );
+                (done, mode)
+            };
+            let bound = bind(MPOL_LOCAL);
+            let of_two = [told(second), told(second + 4096)];
+            let unbound = bind(MPOL_DEFAULT);
+            let after = told(second + 4096);
+            for base in [first, second] {
+                let _ = call(Syscall::Shmdt.raw(), a0(base));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            if bound != Some(0) || unbound != Some(0) {
+                return Err("mbind of a segment failed");
+            }
+            if of_two != [(Some(0), MPOL_DEFAULT), (Some(0), MPOL_LOCAL)] {
+                return Err("another attachment does not have the segment's policy");
+            }
+            if after != (Some(0), MPOL_DEFAULT) {
+                return Err("the segment kept a policy that was taken back");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!("syscall_abi/shmat", smoke_abi_ipc_segment_keeps_its_policy);
+
 /// `folio_migrate_mapping` refuses a page with more references than the
 /// mappings it is about to move: `move_pages` leaves a segment's page alone
 /// while a fork's child that has no task yet maps it. With every mapping at

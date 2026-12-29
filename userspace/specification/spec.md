@@ -3060,9 +3060,8 @@ with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
 file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
 a file with 65536 ranges of different policies, the mappings before it bound.
 A file of a tmpfs mounted with `mpol=` starts with that policy. Each page of a
-System V segment is made at its first touch, by the policy of the mapping that is touched,
-else of the task. LINUX-GAP: an `mbind` of a segment is of that mapping alone, not of the
-segment (`shm_set_policy`).
+System V segment is made at its first touch, by the policy that an `mbind` in any process
+gave the segment there (`shm_set_policy`), else by that of the task which touches it.
 An interleaved segment starts its cycle at its own number, as tmpfs files do.
 A private or cached file mapping read at `mmap`, `mlock`, `mlockall`
 and the pages that `MCL_FUTURE` locks wait for a full node as a fault does.

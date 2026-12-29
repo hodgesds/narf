@@ -341,6 +341,15 @@ fn vt_usage(handle: u64, first: u64, end: u64) -> (u64, u64) {
     object_of(handle).map_or((0, 0), |object| object.usage(first, end))
 }
 
+/// `shm_set_policy` and `shm_get_policy`: the policies are the segment's, for all who attach it.
+fn vt_policy(handle: u64, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+    let object = object_of(handle);
+    if let Some(object) = &object {
+        f(object.policy());
+    }
+    object.is_some()
+}
+
 /// The page at `phys` is to move to another frame ([`vt_replace_frame`]). From now on nobody
 /// new maps it, until then or [`vt_end_move`]. `false` if it is on its way to swap.
 fn vt_begin_move(phys: u64) -> bool {
@@ -732,6 +741,7 @@ pub fn syscall_vtable() -> &'static narf_userspace::handlers::ShmemSyscallVtable
         create_segment: vt_create_segment,
         fault: vt_fault,
         usage: vt_usage,
+        policy: vt_policy,
         begin_move: vt_begin_move,
         end_move: vt_end_move,
         max_len: vt_max_len,
