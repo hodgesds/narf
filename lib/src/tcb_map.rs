@@ -279,17 +279,43 @@ const fn rows_of<T>(bytes: usize) -> usize {
     }
 }
 
+/// A row of more bytes than this is not held on the stack to move it.
+const LARGE_ROW: usize = 256;
+
+/// `mem::swap`, which may have copies of both rows on the stack: each inlined call for
+/// large ones adds its own to the frame of its caller.
+fn swap_rows<T>(one: &mut T, other: &mut T) {
+    let size = core::mem::size_of::<T>();
+    if size <= LARGE_ROW {
+        return core::mem::swap(one, other);
+    }
+    let (one, other) = (core::ptr::from_mut(one), core::ptr::from_mut(other));
+    // SAFETY: both are valid for `size` bytes, and they are exclusive references, so
+    // they do not overlap. Every byte of each value, initialized or not, goes to the
+    // other place, which leaves a whole `T` in both.
+    unsafe { swap_bytes(one.cast(), other.cast(), size) }
+}
+
+/// Swap `size` bytes, a few at a time.
+///
+/// # Safety
+/// Both are valid for reads and writes of `size` bytes, and do not overlap.
+#[inline(never)]
+unsafe fn swap_bytes(one: *mut u8, other: *mut u8, size: usize) {
+    // SAFETY: what the caller promises, and a `u8` has no alignment.
+    unsafe { core::ptr::swap_nonoverlapping(one, other, size) }
+}
+
 /// The last of `rows` goes to the front, and the others move up by one place. A
 /// rotation holds several rows on the stack, so a large row goes past the others one by
 /// one.
 fn last_to_front<T>(rows: &mut [T]) {
-    const LARGE: usize = 256;
-    if core::mem::size_of::<T>() <= LARGE {
+    if core::mem::size_of::<T>() <= LARGE_ROW {
         return rows.rotate_right(1);
     }
     for at in (1..rows.len()).rev() {
         let (ahead, behind) = rows.split_at_mut(at);
-        core::mem::swap(&mut ahead[at - 1], &mut behind[0]);
+        swap_rows(&mut ahead[at - 1], &mut behind[0]);
     }
 }
 
@@ -517,9 +543,14 @@ impl<T> TcbChunks<T> {
         let (first, second) = (a / Self::CHUNK, b / Self::CHUNK);
         let (in_first, in_second) = (first % Self::GROUP, second % Self::GROUP);
         let (group, other) = (first / Self::GROUP, second / Self::GROUP);
-        if first == second {
-            self.groups[group][in_first].swap(a % Self::CHUNK, b % Self::CHUNK);
+        if a == b {
+            assert!(a < self.len, "TcbChunks::swap out of bounds");
             return;
+        }
+        if first == second {
+            let rows = &mut self.groups[group][in_first];
+            let (before, after) = rows.split_at_mut(b % Self::CHUNK);
+            return swap_rows(&mut before[a % Self::CHUNK], &mut after[0]);
         }
         let (first, second) = if group == other {
             let (before, after) = self.groups[group].split_at_mut(in_second);
@@ -528,7 +559,7 @@ impl<T> TcbChunks<T> {
             let (before, after) = self.groups.split_at_mut(other);
             (&mut before[group][in_first], &mut after[0][in_second])
         };
-        core::mem::swap(&mut first[a % Self::CHUNK], &mut second[b % Self::CHUNK]);
+        swap_rows(&mut first[a % Self::CHUNK], &mut second[b % Self::CHUNK]);
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
