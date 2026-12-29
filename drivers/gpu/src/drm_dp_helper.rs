@@ -613,7 +613,7 @@ pub fn register(
     }
     crate::drm_dp_aux_dev::register_devnode(&aux, parent.as_deref())?;
     let bus = Arc::new(DpAuxI2c::new(key, aux.clone(), parent));
-    let Some(adapter) = crate::drm_i2c::register(card, bus) else {
+    let Some(adapter) = crate::drm_i2c::register_core_smbus(card, bus) else {
         crate::drm_dp_aux_dev::unregister_devnode(&aux);
         return None;
     };

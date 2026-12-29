@@ -79,6 +79,7 @@ impl Clock {
     pub fn disable_unprepare(&self);
 }
 
+// `provider` is shared memory (`narf_lib::sync::shared_arc`).
 pub fn register_provider(phandle: u32, provider: Arc<dyn ClockProvider>);
 pub fn unregister_provider(phandle: u32);
 pub fn lookup(phandle: u32, specifier: &[u32]) -> Result<Clock, ClockError>;

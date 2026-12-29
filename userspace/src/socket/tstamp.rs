@@ -657,8 +657,14 @@ impl SocketFile {
     /// A loopback TCP stream queued `payload`: `tcp_tx_timestamp` keys the
     /// send's request on its last byte, `lo` stamps the segment at once
     /// ([`loopback_xmit_tstamps`]) and the peer's stack, which acknowledges
-    /// on receipt, ends it with `SCM_TSTAMP_ACK`.
-    pub(crate) fn loopback_stream_tstamps(&self, flow: LoopbackFlow, payload: &[u8]) {
+    /// on receipt, ends it with `SCM_TSTAMP_ACK`. `end` has the statistics that go with
+    /// them.
+    pub(crate) fn loopback_stream_tstamps(
+        &self,
+        flow: LoopbackFlow,
+        payload: &[u8],
+        end: Option<End>,
+    ) {
         let n = payload.len() as u32;
         let start = self.loopback_tx_seq.fetch_add(n, Ordering::AcqRel);
         let sockc = self.send_sockc();
@@ -666,16 +672,30 @@ impl SocketFile {
             return;
         }
         let last = start.wrapping_add(n - 1);
-        let Some(req) = ts::TxReq::tcp_tx_timestamp(&self.tstamp, &sockc, last) else {
+        let Some(mut req) = ts::TxReq::tcp_tx_timestamp(&self.tstamp, &sockc, last) else {
             return;
         };
+        req.leaves_at(narf_scheduler::narf_time::monotonic_ns());
+        if let Some(end) = end {
+            let most = self.options.lock().ext.max_pacing_rate;
+            req = req.with_stats(ts::StatsFn(Arc::new(move |reported| {
+                let now = narf_scheduler::narf_time::monotonic_ns();
+                end.opt_stats(now, most, reported).encode()
+            })));
+        }
         if req.wants_tx() {
             let frame = loopback_frame(flow, narf_net::pkt::IP_PROTO_TCP, start, payload);
             loopback_xmit_tstamps(&req, &frame);
         }
-        ts::tcp_ack_tstamp(&ts::TcpTsMark {
+        let ns = self.net_ns_id();
+        let ttl = match flow {
+            LoopbackFlow::V4 { .. } => narf_net::ip_sysctl::default_ttl(ns),
+            LoopbackFlow::V6 { .. } => narf_lib::sysctl::ipv6::hop_limit(ns, "lo"),
+        };
+        let mark = ts::TcpTsMark {
             req,
             payload: payload.to_vec(),
-        });
+        };
+        ts::tcp_ack_tstamp(&mark, ttl);
     }
 }

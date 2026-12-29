@@ -14,18 +14,18 @@ use crate::pkt::IP_PROTO_TCP;
 use crate::route::metrics::{Metric, Metrics};
 use crate::route::{Flow4, RouteBy, SocketFlow};
 
-use super::core::{lookup_tcb, send_mss, Tcb};
+use super::core::{lookup_tcb, send_mss, tcp_info, Tcb};
 use super::options::TCP_MIN_MSS;
 use super::pmtu;
 use super::state_machine::TcpState;
 use super::tunables;
-use super::window;
+use super::{txhash, window};
 
 /// `TCP_INIT_CWND`.
 const INIT_CWND: u32 = 10;
 
 /// The metrics of the route that the segments from `here` to `peer` take, out of the
-/// device `oif` alone if that is not 0.
+/// device `oif` alone if that is not 0. `hash` is the transmit hash of the connection.
 #[inline(never)]
 pub(super) fn between(
     net_ns_id: u64,
@@ -33,6 +33,7 @@ pub(super) fn between(
     oif: u32,
     here: SocketAddr,
     peer: SocketAddr,
+    hash: u32,
 ) -> Metrics {
     let bound = match oif {
         0 => None,
@@ -63,6 +64,7 @@ pub(super) fn between(
                 proto: IP_PROTO_TCP,
                 sport,
                 dport,
+                mp_hash: txhash::path(hash),
                 ..Default::default()
             };
             crate::ipv6::route::metrics_in(net_ns_id, &destination.octets(), oif, &flow)
@@ -80,7 +82,7 @@ fn of_route(t: &Tcb) -> Metrics {
     };
     let here = SocketAddr::new(here, t.local_port);
     let peer = SocketAddr::new(peer, t.remote_port);
-    between(t.net_ns_id, t.route_by, t.oif, here, peer)
+    between(t.net_ns_id, t.route_by, t.oif, here, peer, t.txhash.hash)
 }
 
 /// The headers of a segment without options.
@@ -136,17 +138,18 @@ fn advmss(t: &Tcb, link: Option<u32>) -> u32 {
 pub(super) fn shown_mss(t: &Tcb) -> i32 {
     /// `TCP_MSS_DEFAULT`, which `mss_cache` begins with.
     const DEFAULT: u16 = 536;
-    match (t.state, t.opts.user_mss) {
-        (TcpState::Closed | TcpState::Listen, own) if own != 0 => i32::from(own),
-        (TcpState::Listen, _) => i32::from(DEFAULT),
+    let listens = t.state == TcpState::Listen;
+    match t.opts.user_mss {
+        own if own != 0 && (listens || t.is_over()) => i32::from(own),
+        _ if listens => i32::from(DEFAULT),
         _ => send_mss(t) as i32,
     }
 }
 
-/// `mss_cache` of connection `id`, which its socket keeps when it gives the connection up
-/// (`tcp_disconnect`).
+/// `mss_cache` of connection `id`, also once that is over. Its socket keeps it when it gives
+/// the connection up (`tcp_disconnect`).
 pub fn mss_cache(id: u32) -> Option<u32> {
-    lookup_tcb(id).map(|arc| send_mss(&arc.lock()))
+    tcp_info(id).map(|info| info.snd_mss)
 }
 
 /// `tcp_connect_init`, `tcp_openreq_init_rwin`: the connection is about to send its SYN

@@ -83,6 +83,7 @@ impl core::fmt::Debug for SysctlEntry {
 /// Linux ref: `register_sysctl_table` / `register_sysctl_paths`
 /// in `kernel/sysctl.c`.
 pub fn register_sysctl(entry: SysctlEntry) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let path = alloc::format!("sys/{}", entry.path.trim_matches('/'));
     register_proc(
         &path,

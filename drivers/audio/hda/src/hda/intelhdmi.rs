@@ -38,7 +38,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use narf_bus::BusDevice;
 use narf_drivers_sound::display_audio::{self as acomp, DisplayAudioCodec, DisplayAudioComponent};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// `AC_VERB_GET_PARAMETERS`, `AC_PAR_DEVLIST_LEN` and `AC_DEV_LIST_LEN_MASK`;
 /// `AC_VERB_SET_DEVICE_SEL`.
@@ -411,7 +411,7 @@ struct Binding {
     codec_id: u32,
 }
 
-static BOUND: IrqSafeSpinLock<Vec<Binding>> = IrqSafeSpinLock::new(Vec::new());
+static BOUND: SharedRegistryLock<Vec<Binding>> = SharedRegistryLock::new(Vec::new());
 
 /// `intel_audio_ops`.
 #[derive(Debug)]

@@ -141,7 +141,8 @@ queue with ICMP errors and are read with `MSG_ERRQUEUE`: `SCM_TIMESTAMPING{,_NEW
 (+ `SCM_TIMESTAMPING_OPT_STATS`) then `PACKET_TX_TIMESTAMP`, `IP_RECVERR`
 (with `ip_cmsg_recv` under `OPT_CMSG`) or `IPV6_RECVERR`, raising POLLERR.
 Datagrams the socket layer loops back in-process are stamped as `lo` stamps
-them (`SCHED`, `SND`; TCP's `ACK` at once). Receives report
+them (`SCHED`, `SND`; TCP's `ACK` at once), with the statistics of the connection
+within the host (`End::opt_stats`). Receives report
 `SCM_TIMESTAMPING` (software and driver hardware stamps,
 `SCM_TIMESTAMPING_PKTINFO`) per `__sock_recv_timestamp` / `tcp_recv_timestamp`.
 
@@ -5013,8 +5014,9 @@ and the reserved ports govern every port the kernel picks for a TCP, UDP, SCTP,
 DCCP or MPTCP socket of either family (`narf_net::local_ports`), and
 `IP_LOCAL_PORT_RANGE` narrows it for one socket.
 
-`/proc/sys/net/ipv4/tcp_*` and `/proc/sys/net/core/somaxconn` (`tcp_sysctl.rs`) are
-such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
+`/proc/sys/net/ipv4/tcp_*`, `/proc/sys/net/core/somaxconn` and
+`/proc/sys/net/core/txrehash`, which is what `SO_TXREHASH` of a new TCP socket is
+(`tcp_sysctl.rs`), are such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
 which the machine has once. Each takes what Linux's `proc_handler` for it takes, by
 `proc_get_long`; anything else is `EINVAL`. `tcp_congestion_control` is `ENOENT` for
 an algorithm that there is not. `tcp_available_congestion_control`,
@@ -5142,7 +5144,9 @@ never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
 honors short-buffer truncation, and fills transport metrics from the live TCB,
 with the segments and bytes that it sent and received, and its losses and timeouts
-(`narf_net::tcp::traffic`).
+(`narf_net::tcp::traffic`). The time since data was sent or came in last counts from
+when the connection opened if there was none, and without a connection from the start of
+the clock (`tcp_jiffies32` less 0).
 `narf_net::tcp::delivery` has the delivery rate, by a mark on each segment that is sent
 (`tcp_rate_gen`), and the times for which the connection was busy, or limited by the
 peer's window or by the send buffer (`tcp_chrono_start`). A socket without a connection

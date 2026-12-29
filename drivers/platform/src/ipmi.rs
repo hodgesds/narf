@@ -33,7 +33,7 @@ use narf_aml::oregion::{FieldAccessError, OpRegionInfo, SerialAccess, IPMI_BUFFE
 use narf_aml::resource::ResourceItem;
 use narf_bus::PortClaim;
 use narf_console::Writer;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // ── KCS registers (IPMI v2.0 §9.4, §9.7) ─────────────────────────────
 
@@ -388,7 +388,7 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
-static BMC: IrqSafeSpinLock<Option<Arc<Bmc>>> = IrqSafeSpinLock::new(None);
+static BMC: SharedRegistryLock<Option<Arc<Bmc>>> = SharedRegistryLock::new(None);
 
 /// The probed BMC, if any.
 pub fn bmc() -> Option<Arc<Bmc>> {

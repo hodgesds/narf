@@ -127,7 +127,7 @@ pub enum CongestionControlError {
 macro_rules! tunables {
     ($($(#[$doc:meta])* $field:ident = $default:expr;)*) => {
         /// What one network namespace has. The names are those of the files without
-        /// `tcp_`, and of `net.core.somaxconn`.
+        /// `tcp_`, and of `net.core.somaxconn` and `txrehash`.
         #[derive(Debug)]
         pub struct Tunables {
             $($(#[$doc])* pub $field: Value,)*
@@ -168,6 +168,8 @@ macro_rules! tunables {
 tunables! {
     /// `net.core.somaxconn`: the most that listen(2) takes for its backlog.
     somaxconn = 4096;
+    /// `net.core.txrehash`: what SO_TXREHASH of a new socket is.
+    txrehash = 1;
     /// `tcp_max_syn_backlog`: with [`syncookies`](Self::syncookies) 0, a listener
     /// keeps the last quarter of this many half-open connections for peers that it
     /// knows (`tcp_conn_request`). Set by [`Tunables::size_by`].

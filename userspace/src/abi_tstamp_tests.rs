@@ -31,6 +31,7 @@ const OPT_ID: u32 = 1 << 7;
 const TX_SCHED: u32 = 1 << 8;
 const TX_ACK: u32 = 1 << 9;
 const OPT_TSONLY: u32 = 1 << 11;
+const OPT_STATS: u32 = 1 << 12;
 const BIND_PHC: u32 = 1 << 15;
 
 const LO: [u8; 4] = [127, 0, 0, 1];
@@ -146,7 +147,7 @@ struct Msg {
 
 fn recvmsg(fd: &Fd, buf: &mut [u8], flags: u64) -> Result<Msg, &'static str> {
     let mut name = [0u8; 32];
-    let mut control = [0u8; 256];
+    let mut control = [0u8; 512];
     let mut iov = [0u8; 16];
     iov[..8].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
     iov[8..].copy_from_slice(&(buf.len() as u64).to_ne_bytes());
@@ -205,6 +206,20 @@ fn report(m: &Msg) -> Result<(u32, u32, i64), &'static str> {
     }
     let secs = i64::from_ne_bytes(ts.2[0..8].try_into().unwrap());
     Ok((u32_at(8), u32_at(12), secs))
+}
+
+/// The attribute `kind` of the statistics in `m` (`SCM_TIMESTAMPING_OPT_STATS`).
+fn stat(m: &Msg, kind: u16) -> Option<alloc::vec::Vec<u8>> {
+    let stats = m.cmsgs.iter().find(|c| (c.0, c.1) == (1, 54))?;
+    let mut rest = &stats.2[..];
+    while let [a, b, c, d, ..] = *rest {
+        let len = usize::from(u16::from_ne_bytes([a, b]));
+        if u16::from_ne_bytes([c, d]) == kind {
+            return rest.get(4..len).map(<[u8]>::to_vec);
+        }
+        rest = rest.get(len.next_multiple_of(4)..)?;
+    }
+    None
 }
 
 /// `sock_set_timestamping` through `setsockopt`: unknown bits are EINVAL,
@@ -380,7 +395,7 @@ fn smoke_abi_tstamp_tcp_loopback_send_and_ack() -> TestResult {
             .ok_or("accept failed")?;
         if set_ts(
             &client,
-            TX_SOFTWARE | TX_ACK | SOFTWARE | OPT_ID | OPT_TSONLY,
+            TX_SOFTWARE | TX_ACK | SOFTWARE | OPT_ID | OPT_TSONLY | OPT_STATS,
         ) != Some(0)
         {
             return Err("SO_TIMESTAMPING with OPT_ID on a connected socket failed");
@@ -389,10 +404,22 @@ fn smoke_abi_tstamp_tcp_loopback_send_and_ack() -> TestResult {
             return Err("send failed");
         }
         let mut buf = [0u8; 64];
-        let snd = report(&recvmsg(&client, &mut buf, MSG_ERRQUEUE)?)?;
-        let ack = report(&recvmsg(&client, &mut buf, MSG_ERRQUEUE)?)?;
+        let sent = recvmsg(&client, &mut buf, MSG_ERRQUEUE)?;
+        let acked = recvmsg(&client, &mut buf, MSG_ERRQUEUE)?;
+        let (snd, ack) = (report(&sent)?, report(&acked)?);
         if (snd.0, snd.1, ack.0, ack.1) != (0, 9, 2, 9) {
             return Err("the reports are not SND then ACK with key 9");
+        }
+        // TCP_NLA_BYTES_SENT, TCP_NLA_EDT and TCP_NLA_TTL.
+        let ten = Some(10u64.to_ne_bytes().to_vec());
+        if stat(&sent, 18) != ten || stat(&acked, 18) != ten {
+            return Err("the reports do not have the statistics of the connection");
+        }
+        if stat(&sent, 25).is_none_or(|edt| edt == [0; 8]) || stat(&sent, 25) != stat(&acked, 25) {
+            return Err("the reports do not tell when the segment left");
+        }
+        if stat(&sent, 26).is_some() || stat(&acked, 26) != Some(alloc::vec![64]) {
+            return Err("the report about the ACK alone does not tell its TTL");
         }
         let mut data = [0u8; 16];
         let m = recvmsg(&accepted, &mut data, 0)?;

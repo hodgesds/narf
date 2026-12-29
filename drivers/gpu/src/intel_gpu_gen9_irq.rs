@@ -1573,7 +1573,7 @@ pub(crate) fn install(
         return false;
     }
     *OWNER.lock() = Some(installed.clone());
-    narf_power::system_pm::register_async_system_pm(PM_NAME, alloc::sync::Arc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(PM_NAME, narf_lib::sync::shared_arc(SystemPm));
     // DRIVER_2: display IRQ service on this GPU's registers; the
     // HPD pass it may run is the same one the scoped HPD drain runs.
     let _ =
@@ -1692,6 +1692,9 @@ const PM_NAME: &str = "intel-gen9-irq";
 struct SystemPm;
 
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         alloc::boxed::Box::pin(async {
             if let Some(installed) = owner() {

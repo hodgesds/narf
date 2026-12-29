@@ -89,5 +89,6 @@ mod ts_offset;
 pub mod tstamp;
 mod tunables;
 pub mod tw;
+pub mod txhash;
 pub(crate) mod window;
 pub mod within_host;

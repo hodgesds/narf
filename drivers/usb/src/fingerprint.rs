@@ -51,7 +51,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::xhci::{EndpointConfig, EndpointKind};
 
@@ -442,8 +442,8 @@ fn require_full_transfer(transferred: usize, expected: usize) -> Result<(), FpEr
 
 /// Global registry of bound fingerprint readers, including WBDI-bridged
 /// devices. Per-slot detach and controller recovery remove entries here.
-pub static FP_DEVICES: IrqSafeSpinLock<Vec<Arc<FingerprintDevice>>> =
-    IrqSafeSpinLock::new(Vec::new());
+pub static FP_DEVICES: SharedRegistryLock<Vec<Arc<FingerprintDevice>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Number of bound fingerprint readers.
 pub fn attached_fp_count() -> usize {
@@ -626,7 +626,10 @@ impl narf_power::system_pm::AsyncSystemPm for FpSystemPm {
 /// crate's Stage::Subsys initcalls; registration is idempotent
 /// on the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("usb-fp", alloc::sync::Arc::new(FpSystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "usb-fp",
+        narf_lib::sync::shared_arc(FpSystemPm),
+    );
 }
 
 /// Registry probe that never claims: fingerprint binds through
@@ -1206,8 +1209,8 @@ fn parse_fp_name(name: &str) -> Option<usize> {
 /// Always `None` outside fixtures; the smoke that sets it must
 /// clear it before returning (same discipline as the
 /// capability-hook swap in the open-gate smoke).
-static FP_TEST_TRANSPORT: IrqSafeSpinLock<Option<Arc<dyn FpTransport>>> =
-    IrqSafeSpinLock::new(None);
+static FP_TEST_TRANSPORT: SharedRegistryLock<Option<Arc<dyn FpTransport>>> =
+    SharedRegistryLock::new(None);
 
 /// Test-only: make `lookup_fp` build nodes over `transport`
 /// instead of the production `XhciFpTransport` for the bound

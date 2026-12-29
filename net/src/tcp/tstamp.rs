@@ -30,7 +30,9 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::core::Tcb;
-use crate::sock_tstamp::{self as ts, SockTstamp, Sockcm, StatsFn, TcpOptStats, TcpTsMark, TxReq};
+use crate::sock_tstamp::{
+    self as ts, Reported, SockTstamp, Sockcm, StatsFn, TcpOptStats, TcpTsMark, TxReq,
+};
 
 /// Requests a connection keeps (unacknowledged `sendmsg` calls that asked
 /// for timestamps); the oldest go first past it.
@@ -58,13 +60,21 @@ pub struct TcpTstamp {
     /// `net_enable_timestamp` stamps arrivals only once some socket wants
     /// them, so a connection that never asks keeps no stamps.
     rx_enabled: bool,
+    /// The TTL or hop limit of the segment that is handled now.
+    ttl: u8,
+}
+
+/// A segment comes in for `t` with the TTL or hop limit `ttl`.
+pub(crate) fn arrived(t: &mut Tcb, ttl: u8) {
+    if let Some(st) = t.tstamp.as_mut() {
+        st.ttl = ttl;
+    }
 }
 
 /// `tcp_get_timestamping_opt_stats(sk, orig_skb, ack_skb)` from the
-/// connection's state. `TCP_NLA_TTL` is omitted (the ACK's TTL does not reach
-/// the ACK path).
+/// connection's state, and from what is `reported` of the two packets.
 #[must_use]
-pub fn opt_stats(t: &Tcb) -> TcpOptStats {
+pub fn opt_stats(t: &Tcb, reported: Reported) -> TcpOptStats {
     let write_seq = t
         .send_buf
         .unacked_head_seq
@@ -84,6 +94,8 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
         bytes_retrans: seen.bytes_retrans,
         dsack_dups: seen.dsack_dups,
         reord_seen: seen.reord_seen,
+        timeout_rehash: seen.rehash as u16,
+        rehash: seen.rehash,
         total_retrans: u64::from(t.total_retrans),
         pacing_rate: t.pacing_rate,
         snd_cwnd: t.cong.cwnd / mss,
@@ -99,15 +111,18 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
         ca_state: t.loss.ca_state as u8,
         srtt_us: (t.rtt.srtt_ns / 1_000).min(u64::from(u32::MAX)) as u32,
         bytes_notsent: (write_seq.wrapping_sub(t.snd_nxt) as i32).max(0) as u32,
-        ..TcpOptStats::default()
+        edt_ns: reported.edt_ns,
+        ack_ttl: reported.ack_ttl,
+        // No ECN.
+        delivered_ce: 0,
     }
 }
 
 /// The connection's statistics source for its reports.
 fn stats_fn(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> StatsFn {
     let weak: Weak<IrqSafeSpinLock<Tcb>> = Arc::downgrade(arc);
-    StatsFn(Arc::new(move || match weak.upgrade() {
-        Some(arc) => opt_stats(&arc.lock()).encode(),
+    StatsFn(Arc::new(move |reported| match weak.upgrade() {
+        Some(arc) => opt_stats(&arc.lock(), reported).encode(),
         None => TcpOptStats::default().encode(),
     }))
 }
@@ -138,8 +153,8 @@ pub(crate) fn tcp_tx_timestamp(
 /// The request the segment `[seq, seq + payload.len())` carries: that of
 /// the key it holds (with several, they merge into the newest). The
 /// segment's bytes become what an `SCM_TSTAMP_ACK` report of a
-/// non-`OPT_TSONLY` socket returns.
-pub(crate) fn segment_tstamp(t: &mut Tcb, seq: u32, payload: &[u8]) -> Option<TxReq> {
+/// non-`OPT_TSONLY` socket returns. It is to leave at `edt_ns`.
+pub(crate) fn segment_tstamp(t: &mut Tcb, seq: u32, payload: &[u8], edt_ns: u64) -> Option<TxReq> {
     let st = t.tstamp.as_mut()?;
     if payload.is_empty() || st.marks.is_empty() {
         return None;
@@ -158,7 +173,8 @@ pub(crate) fn segment_tstamp(t: &mut Tcb, seq: u32, payload: &[u8]) -> Option<Tx
         }
     }
     let first = first?;
-    let req = req?;
+    let mut req = req?;
+    req.leaves_at(edt_ns);
     // The merged request replaces those it absorbed.
     st.marks
         .retain(|m| !(seq_leq(seq, m.req.tskey()) && seq_lt(m.req.tskey(), end)));
@@ -173,15 +189,23 @@ pub(crate) fn segment_tstamp(t: &mut Tcb, seq: u32, payload: &[u8]) -> Option<Tx
     (req.wants_tx()).then_some(req)
 }
 
+/// The requests that an ACK ended, and its TTL or hop limit.
+#[derive(Debug, Default)]
+pub(crate) struct Acked {
+    pub(crate) marks: Vec<TcpTsMark>,
+    ttl: u8,
+}
+
 /// `tcp_clean_rtx_queue` → `tcp_ack_tstamp` for the cumulative ACK that
 /// moved `snd_una` from `prior_snd_una` to `snd_una`: the requests whose key
 /// it covered end; those that asked for `SCM_TSTAMP_ACK` come back for
 /// [`ts::tcp_ack_tstamp`] once the lock is dropped.
-pub(crate) fn ack_tstamps(t: &mut Tcb, prior_snd_una: u32, snd_una: u32) -> Vec<TcpTsMark> {
+pub(crate) fn ack_tstamps(t: &mut Tcb, prior_snd_una: u32, snd_una: u32) -> Acked {
+    let mut acked = Acked::default();
     let Some(st) = t.tstamp.as_mut() else {
-        return Vec::new();
+        return acked;
     };
-    let mut acked = Vec::new();
+    acked.ttl = st.ttl;
     while let Some(m) = st.marks.front() {
         let key = m.req.tskey();
         if !seq_lt(key, snd_una) {
@@ -190,16 +214,16 @@ pub(crate) fn ack_tstamps(t: &mut Tcb, prior_snd_una: u32, snd_una: u32) -> Vec<
         let m = st.marks.pop_front().expect("front");
         // `!before(tskey, prior_snd_una) && before(tskey, snd_una)`.
         if !seq_lt(key, prior_snd_una) && m.req.wants_ack() {
-            acked.push(m);
+            acked.marks.push(m);
         }
     }
     acked
 }
 
 /// Report the `SCM_TSTAMP_ACK` timestamps [`ack_tstamps`] returned.
-pub(crate) fn report_acked(acked: Vec<TcpTsMark>) {
-    for m in &acked {
-        ts::tcp_ack_tstamp(m);
+pub(crate) fn report_acked(acked: Acked) {
+    for m in &acked.marks {
+        ts::tcp_ack_tstamp(m, acked.ttl);
     }
 }
 

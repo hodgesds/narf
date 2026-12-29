@@ -80,6 +80,7 @@ pub(super) fn answer(
         dport: sent.dport,
         packet: None,
         prefs: 0,
+        mp_hash: 0,
     };
     let taken = taken_in(net_ns_id, &dst, bound, &flow).map_err(no_route_errno)?;
     let kind = taken.whole.kind;

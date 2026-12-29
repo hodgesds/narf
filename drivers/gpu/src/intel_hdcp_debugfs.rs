@@ -157,6 +157,8 @@ fn wanted() -> Vec<(u32, u32, String)> {
 /// drop the ones no longer attached, (re)create the files of the rest (the
 /// DRM core may have replaced a card's directory since).
 fn refresh() {
+    // The files' callbacks run in the domain that adds them.
+    let _scope = crate::domain::enter();
     let want = wanted();
     let stale: narf_lib::tcb_arena::TcbVec<(u32, u32, narf_lib::tcb_arena::TcbString)> = {
         let mut made = MADE.lock();

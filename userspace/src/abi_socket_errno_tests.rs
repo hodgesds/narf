@@ -2612,12 +2612,22 @@ fn smoke_abi_socket_tcp_info_linux_layout() -> TestResult {
         if info[7] != 1 || info[104..120].iter().any(|&byte| byte != 0xff) {
             return Err("a fresh socket has a pacing rate");
         }
-        if info[24..72]
+        if info[24..44]
             .iter()
+            .chain(&info[48..52])
+            .chain(&info[60..72])
             .chain(&info[120..148])
             .any(|&byte| byte != 0)
         {
             return Err("a fresh socket has counted something");
+        }
+        // The times since it sent or got something last, which it never did, are those
+        // since the clock started.
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let never = narf_net::tcp::traffic::since_never_ms(now);
+        let passed = [44, 52, 56].map(|at| never.wrapping_sub(word(&info, at)));
+        if passed.iter().any(|&ms| ms > 60_000) {
+            return Err("a fresh socket says that it has sent or got something");
         }
         let (r, _) = getsockopt(listener, IPPROTO_TCP, TCP_INFO, &mut info);
         let start = [8, 16, 72, 76, 80, 88, 148].map(|at| word(&info, at));

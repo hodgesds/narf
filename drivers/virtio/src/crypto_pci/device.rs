@@ -39,7 +39,8 @@ use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::waker_list::{WakerList, WakerSlot};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -108,7 +109,9 @@ pub fn negotiate(offered: u64) -> Option<u64> {
 
 // ── requests ────────────────────────────────────────────────────────
 
-/// One posted request: its buffer and how it ended.
+/// One posted request: its buffer and how it ended. Shared memory: the
+/// owner posts it in its own protection domain, the handler completes it in
+/// DRIVER_4, and whoever reaps the queue next may free it.
 struct ReqState {
     state: AtomicU8,
     used: AtomicU32,
@@ -157,10 +160,10 @@ struct HwQueue {
     notify_off: u64,
     vq: IrqSafeSpinLock<Option<Virtqueue>>,
     /// The posted request per chain-head descriptor.
-    slots: IrqSafeSpinLock<Vec<Option<Arc<ReqState>>>>,
+    slots: SharedRegistryLock<Vec<Option<Arc<ReqState>>>>,
     /// Requests the handler completed; their references are dropped in
     /// process context ([`HwQueue::reap`]).
-    done: IrqSafeSpinLock<Vec<Arc<ReqState>>>,
+    done: SharedRegistryLock<Vec<Arc<ReqState>>>,
     /// Owners waiting for descriptors.
     space: WakerList,
     irq: AtomicBool,
@@ -222,6 +225,7 @@ impl HwQueue {
         if total > MAX_REQUEST || out.is_empty() || in_len == 0 {
             return Err(XportError::TooLarge);
         }
+        let shared = SharedAllocScope::enter();
         let mut buf = self
             .regs
             .dma
@@ -247,7 +251,7 @@ impl HwQueue {
                 next: 0,
             },
         ];
-        let st = Arc::new(ReqState {
+        let st = shared_arc(ReqState {
             state: AtomicU8::new(POSTED),
             used: AtomicU32::new(0),
             waker: WakerSlot::new(),
@@ -255,6 +259,7 @@ impl HwQueue {
             out_len: out.len(),
             in_len,
         });
+        drop(shared);
         let mut g = self.vq.lock();
         let q = g.as_mut().ok_or(XportError::Dead)?;
         let Some(head) = q.add_buffer(&descs) else {
@@ -591,6 +596,9 @@ impl VirtioCryptoPci {
         device: BusDevice,
         cap: Cap<BusDeviceCap, Write>,
     ) -> Result<Self, VirtioPciError> {
+        // Every crypto user's domain walks the queues, and the handlers do
+        // in DRIVER_4.
+        let _shared = SharedAllocScope::enter();
         // SAFETY: bounded capability walk; caller owns the device.
         let caps = unsafe { discover(&device) }?;
         let dev_cap = caps
@@ -829,8 +837,8 @@ impl VirtioCryptoPci {
             regs: Arc::clone(regs),
             notify_off,
             vq: IrqSafeSpinLock::new(Some(vq)),
-            slots: IrqSafeSpinLock::new(slots),
-            done: IrqSafeSpinLock::new(Vec::with_capacity(size as usize)),
+            slots: SharedRegistryLock::new(slots),
+            done: SharedRegistryLock::new(Vec::with_capacity(size as usize)),
             space: WakerList::new(),
             irq: AtomicBool::new(irq),
             _ring: ring,

@@ -79,7 +79,6 @@
 //! calling into freed module text.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -89,7 +88,7 @@ use narf_crypto::api::{
     KemImpl, KemSizes, Kind, KppImpl, SigImpl, SkcipherImpl,
 };
 use narf_crypto::hwrng::{self, HwRng, HwRngError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use zeroize::Zeroize;
 
 #[path = "kabi_crypto_abi.rs"]
@@ -280,8 +279,13 @@ impl ModAlg {
             // Inside the owner's own export call.
             return Err(CALL_REFUSED);
         }
-        let mut req =
-            Vec::with_capacity(REQ_HEADER_LEN + parts.iter().map(|p| p.len()).sum::<usize>());
+        // Shared, both ways: the caller's own memory (KEYS, for dm-crypt) is
+        // closed to the module, and the module's to the caller. The key is in
+        // it only while the engine is asked, as it is in a DMA buffer on the
+        // way to a built-in one's.
+        let len = REQ_HEADER_LEN + parts.iter().map(|p| p.len()).sum::<usize>();
+        let (mut req, mut reply) =
+            with_shared_alloc(|| (Vec::with_capacity(len), vec![0u8; reply_cap]));
         for w in [
             hdr.key_len,
             hdr.iv_len,
@@ -295,7 +299,6 @@ impl ModAlg {
         for p in parts {
             req.extend_from_slice(p);
         }
-        let mut reply = vec![0u8; reply_cap];
         let mut out_len = 0usize;
         // SAFETY: `callback_ok` placed the address in the owner's
         // image at registration and the registration promised this
@@ -813,7 +816,7 @@ pub fn register_alg_v2(
         offload: true,
     };
     let live = narf_lib::tcb_arena::TcbArc::new(AtomicBool::new(true));
-    let adapter = Arc::new(ModAlg {
+    let adapter = narf_lib::sync::shared_arc(ModAlg {
         owner,
         callback,
         cookie,
@@ -846,6 +849,8 @@ fn queue(
     info: AlgInfo,
     imp: Imp,
 ) -> Result<u64, i32> {
+    // The self-test task, which reads it, is not the module.
+    let info = narf_lib::shared_alloc::shared_clone(&info);
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     {
         let mut algs = ALGS.lock();
@@ -922,7 +927,7 @@ pub fn register_alg_v3(
         offload: true,
     };
     let live = narf_lib::tcb_arena::TcbArc::new(AtomicBool::new(true));
-    let adapter = Arc::new(ModAlg {
+    let adapter = narf_lib::sync::shared_arc(ModAlg {
         owner,
         callback,
         cookie,
@@ -1125,7 +1130,7 @@ pub fn register_hwrng(owner: u64, name: &str, quality: u16, callback: usize, coo
         return EINVAL;
     }
     let live = narf_lib::tcb_arena::TcbArc::new(AtomicBool::new(true));
-    let rng = Arc::new(ModRng {
+    let rng = narf_lib::sync::shared_arc(ModRng {
         owner,
         callback,
         cookie,

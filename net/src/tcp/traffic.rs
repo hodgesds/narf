@@ -8,9 +8,10 @@
 //! The segments and bytes that a connection with another host has sent and received, and what
 //! else TCP_INFO tells of its past.
 
+use narf_lib::tcb_arena::TcbBox;
 use narf_scheduler::narf_time::{cycles_to_ns, monotonic_ns, now_cycles};
 
-use super::core::{lookup_tcb, send_mss, Tcb};
+use super::core::{ended, info_of, lookup_tcb, send_mss, Tcb, TcpInfoSnapshot};
 use super::delack::rcv_mss;
 use super::snmp::segments;
 use super::state_machine::TcpState;
@@ -29,6 +30,8 @@ pub struct Traffic {
     counted: Option<u32>,
     /// When the first segment came in, 0 before.
     opened_ns: u64,
+    /// When the connection opened, 0 before.
+    connected_ns: u64,
     /// How many segments the one that is handled now was joined from.
     joined: u32,
     rcv_ooopack: u32,
@@ -68,6 +71,8 @@ pub struct Info {
     pub dsack_dups: u32,
     pub reord_seen: u32,
     pub rcv_ooopack: u32,
+    /// How often a timeout changed the transmit hash.
+    pub rehash: u32,
     pub total_rto: u16,
     pub total_rto_recoveries: u16,
     pub total_rto_time_ms: u32,
@@ -144,6 +149,19 @@ pub(super) fn recovered(t: &mut Tcb) {
     t.traffic.rto_since_ns = 0;
 }
 
+/// The connection opened.
+pub(super) fn connected(t: &mut Tcb) {
+    t.traffic.connected_ns = monotonic_ns();
+}
+
+/// What `tcp_get_info` gives at `now` (nanoseconds) for the milliseconds since something that
+/// did not happen yet: `tcp_jiffies32` less 0. Jiffies start five minutes before they wrap
+/// (`INITIAL_JIFFIES`).
+pub fn since_never_ms(now: u64) -> u32 {
+    const INITIAL_MS: u32 = 300_000;
+    ((now / 1_000_000) as u32).wrapping_sub(INITIAL_MS)
+}
+
 /// How long timeouts took until `now`, with one that is not repaired.
 fn rto_time_ms(traffic: &Traffic, now: u64) -> u64 {
     let current = match traffic.rto_since_ns {
@@ -167,11 +185,56 @@ fn bytes_received(t: &Tcb) -> u64 {
     t.traffic.bytes_received + u64::from(t.rcv_nxt.wrapping_sub(counted))
 }
 
-/// `tcp_get_info` of connection `id`.
+/// What `tcp_get_info` tells of a connection that is over, while the socket that had it is
+/// open.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ended {
+    pub(super) tcp: TcpInfoSnapshot,
+    seen: Info,
+    at_ns: u64,
+}
+
+impl Ended {
+    /// `tcp_done`: `t` ends now.
+    // Not part of the frame of its caller, which a received segment can reach.
+    #[inline(never)]
+    pub(super) fn new(t: &mut Tcb) -> TcbBox<Self> {
+        super::delivery::over(t);
+        // `tcp_write_queue_purge`.
+        let tcp = TcpInfoSnapshot {
+            unacked: 0,
+            backoff: 0,
+            ..info_of(t)
+        };
+        TcbBox::new(Self {
+            tcp,
+            seen: of(t),
+            at_ns: monotonic_ns(),
+        })
+    }
+
+    /// Everything stays but for the times since the last segments.
+    fn now(&self) -> Info {
+        let since = monotonic_ns().saturating_sub(self.at_ns) / 1_000_000;
+        let since = u32::try_from(since).unwrap_or(u32::MAX);
+        let mut seen = self.seen;
+        for ms in [
+            &mut seen.last_data_sent_ms,
+            &mut seen.last_data_recv_ms,
+            &mut seen.last_ack_recv_ms,
+        ] {
+            *ms = ms.saturating_add(since);
+        }
+        seen
+    }
+}
+
+/// `tcp_get_info` of connection `id`, or of the one that its socket had.
 pub fn info(id: u32) -> Option<Info> {
-    let arc = lookup_tcb(id)?;
-    let t = arc.lock();
-    Some(of(&t))
+    match lookup_tcb(id) {
+        Some(arc) => Some(of(&arc.lock())),
+        None => ended(id).map(|last| last.now()),
+    }
 }
 
 /// The same of `t`, which the caller has locked.
@@ -179,11 +242,15 @@ pub(super) fn of(t: &Tcb) -> Info {
     let traffic = &t.traffic;
     let ms = |ns: u64| u32::try_from(ns / 1_000_000).unwrap_or(u32::MAX);
     let now = monotonic_ns();
-    // What did not happen yet counts from the first segment.
-    let age = now.saturating_sub(traffic.opened_ns.max(1));
     let since = |cycles: u64| match cycles {
-        0 => ms(age),
-        then => ms(cycles_to_ns(now_cycles().wrapping_sub(then)).min(age)),
+        0 => since_never_ms(now),
+        then => ms(cycles_to_ns(now_cycles().wrapping_sub(then))),
+    };
+    // `lsndtime` starts when the connection opens (`tcp_finish_connect`,
+    // `tcp_create_openreq_child`).
+    let last_data_sent_ms = match t.usage.sent_ns().max(traffic.connected_ns) {
+        0 => since_never_ms(now),
+        then => ms(now.saturating_sub(then)),
     };
     // `tcp_min_rtt` before the first sample is all ones.
     let min_rtt_us = match t.rtt.min_rtt_ns {
@@ -191,7 +258,7 @@ pub(super) fn of(t: &Tcb) -> Info {
         ns => ns / 1000,
     };
     Info {
-        last_data_sent_ms: ms(now.saturating_sub(t.usage.sent_ns()).min(age)),
+        last_data_sent_ms,
         last_data_recv_ms: since(t.last_data_cycles),
         last_ack_recv_ms: since(t.last_progress_cycles),
         rcv_rtt_us: t.rcv_space.rtt_us8 >> 3,
@@ -214,6 +281,7 @@ pub(super) fn of(t: &Tcb) -> Info {
         dsack_dups: t.loss.dsack_dups,
         reord_seen: t.rack.reord_seen,
         rcv_ooopack: traffic.rcv_ooopack,
+        rehash: t.txhash.timeouts,
         total_rto: traffic.total_rto as u16,
         total_rto_recoveries: traffic.total_rto_recoveries as u16,
         total_rto_time_ms: rto_time_ms(traffic, now) as u32,
@@ -281,4 +349,56 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/traffic", a_connection_counts_what_went_wrong);
+
+    /// `lsndtime`, `lrcvtime`, `rcv_tstamp`: a connection that sent nothing counts from when
+    /// it opened, and one that is not open from the start of the clock.
+    fn a_connection_that_sent_nothing_counts_from_its_opening() -> TestResult {
+        fn times(t: &Tcb) -> [u32; 3] {
+            let info = of(t);
+            [
+                info.last_data_sent_ms,
+                info.last_data_recv_ms,
+                info.last_ack_recv_ms,
+            ]
+        }
+        let (here, there) = ([10, 0, 139, 1], [10, 0, 139, 2]);
+        let id = __install_test_tcb(here, 40_451, there, 80, TcpState::SynSent);
+        let before = since_never_ms(monotonic_ns());
+        let seen = __with_tcb_mut(id, |t| {
+            (t.last_data_cycles, t.last_progress_cycles) = (0, 0);
+            let closed = times(t);
+            // A segment came long before the last ACK of the handshake.
+            t.traffic.opened_ns = 1;
+            super::super::keepalive::connected(t);
+            let open = times(t);
+            t.traffic.connected_ns = monotonic_ns().saturating_sub(5_000_000_000).max(1);
+            let later = times(t);
+            super::super::rate::sent(t, true);
+            (closed, open, later, times(t))
+        });
+        let after = since_never_ms(monotonic_ns());
+        remove_tcb(id);
+        let Some((closed, open, later, sent)) = seen else {
+            return TestResult::Fail("setup: no connection");
+        };
+        let span = after.wrapping_sub(before);
+        kt_assert!(
+            closed.iter().all(|ms| ms.wrapping_sub(before) <= span),
+            "a connection that is not open does not count from the start"
+        );
+        kt_assert!(
+            open[..2].iter().all(|ms| *ms <= span),
+            "an open connection does not count from its opening"
+        );
+        kt_assert!(
+            later[0] > span && later[0] <= 5_000 + span,
+            "the time without data is not that since the opening"
+        );
+        kt_assert!(sent[0] <= span, "data that was sent does not count");
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/tcp/traffic",
+        a_connection_that_sent_nothing_counts_from_its_opening
+    );
 }

@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbVec};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
@@ -179,6 +179,7 @@ use super::state_machine::{DropCause, Shutdown, TcpState};
 use super::syncookies;
 use super::tunables;
 use super::tw::{self, Flow};
+use super::txhash::{self, TxHash};
 use super::window::{self, Place};
 
 // ── Configuration constants ─────────────────────────────────────────
@@ -249,6 +250,7 @@ pub struct Tcb {
     /// How far it fills its congestion window.
     pub(super) usage: rate::Usage,
     pub(super) traffic: super::traffic::Traffic,
+    pub(crate) txhash: TxHash,
     pub(super) delivery: super::delivery::Delivery,
     /// What size of segment the path takes.
     pub(super) mtup: mtu_probe::Search,
@@ -654,6 +656,8 @@ pub(super) struct Way {
     pub(super) tos: u8,
     /// The flow label of an answer over IPv6, 0 for none of its own.
     pub(super) flow_label: u32,
+    /// The transmit hash of its connection, 0 for none.
+    pub(super) txhash: u32,
 }
 
 impl Way {
@@ -864,9 +868,13 @@ fn emit_tcb_frame_on(
 ) -> Result<(), TxRefusal> {
     let charge = sending == Sending::Charged;
     let iface_name = dev.name.as_str();
-    let (net_ns_id, is_ipv6, priority, tstamp, unheard) = {
+    let (net_ns_id, is_ipv6, priority, tstamp, unheard, now_ns) = {
         let mut tcb = arc.lock();
-        flow_label::stamp(&tcb, frame.bytes_mut());
+        // `tcp_clock_cache`, for what is stamped with it.
+        let now_ns = match charge || tcb.tstamp.is_some() {
+            true => narf_scheduler::narf_time::monotonic_ns(),
+            false => 0,
+        };
         if queued.is_none() {
             let again = sending == Sending::Again;
             snmp::sending(&tcb, frame.bytes(), meta.tso_mss, again);
@@ -876,8 +884,10 @@ fn emit_tcb_frame_on(
         // The `SO_TIMESTAMPING` request of the key this segment holds.
         let tstamp = if tcb.tstamp.is_some() {
             let v6 = tcb.is_ipv6;
+            let edt = tcb.wstamp_ns.max(now_ns);
             segment_span(frame.bytes(), v6).and_then(|(seq, off, len)| {
-                super::tstamp::segment_tstamp(&mut tcb, seq, &frame.bytes()[off..off + len])
+                let payload = &frame.bytes()[off..off + len];
+                super::tstamp::segment_tstamp(&mut tcb, seq, payload, edt)
             })
         } else {
             None
@@ -888,6 +898,7 @@ fn emit_tcb_frame_on(
             tcb.priority,
             tstamp,
             tcb.unheard.then_some((tcb.id, tcb.refused, tcb.on_syn)),
+            now_ns,
         )
     };
     // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
@@ -1024,12 +1035,7 @@ fn emit_tcb_frame_on(
         let rate = rate::pacing_rate(&tcb);
         tcb.pacing_rate = rate;
         wstamp_before = Some(tcb.wstamp_ns);
-        info.edt_ns = crate::txq::edt_stamp(
-            &mut tcb.wstamp_ns,
-            narf_scheduler::narf_time::monotonic_ns(),
-            frame.len() as u32,
-            rate,
-        );
+        info.edt_ns = crate::txq::edt_stamp(&mut tcb.wstamp_ns, now_ns, frame.len() as u32, rate);
     }
     let result = match (frame, queued) {
         (TxFrame::Dma(mut f), Some((driver, bind))) => {
@@ -1100,12 +1106,13 @@ fn emit_tcb_frame_on(
 
 /// The segments from port `sport` to port `dport`, of a connection bound to
 /// `src` (`tcp_v6_connect`, `inet6_csk_route_socket`). `by.tos` is IPV6_TCLASS as
-/// it was at connect(2).
+/// it was at connect(2), and `hash` the transmit hash of the connection.
 fn segments6(
     by: crate::route::RouteBy,
     src: [u8; 16],
     sport: u16,
     dport: u16,
+    hash: u32,
 ) -> crate::ipv6::route::Flow6<'static> {
     crate::ipv6::route::Flow6 {
         by,
@@ -1113,14 +1120,16 @@ fn segments6(
         proto: crate::pkt::IP_PROTO_TCP,
         sport,
         dport,
+        mp_hash: txhash::path(hash),
         ..Default::default()
     }
 }
 
 fn flow6(t: &Tcb) -> crate::ipv6::route::Flow6<'static> {
+    let (local, peer) = (t.local_port, t.remote_port);
     crate::ipv6::route::Flow6 {
         prefs: t.srcprefs6,
-        ..segments6(t.route_by, t.route_src6, t.local_port, t.remote_port)
+        ..segments6(t.route_by, t.route_src6, local, peer, t.txhash.hash)
     }
 }
 
@@ -1435,6 +1444,7 @@ impl Tcb {
             dst: Default::default(),
             usage: Default::default(),
             traffic: Default::default(),
+            txhash: Default::default(),
             delivery: Default::default(),
             mtup: Default::default(),
             removed: false,
@@ -2574,16 +2584,27 @@ fn returns_cookie(
 /// `child` afterwards (`tcp_conn_request`, `want_cookie`).
 #[inline(never)]
 fn send_cookie_synack(child: &Arc<IrqSafeSpinLock<Tcb>>, flow: syncookies::Flow) {
-    let tsval = {
+    let (tsval, way6) = {
         let mut t = child.lock();
         syncookies::clear_unkept_options(&mut t.opts);
         t.iss = flow.init_sequence(t.irs, t.opts.peer_mss);
+        // "Use the cookie as txhash so the SYN-ACK and the later full socket make the same
+        // egress choice."
+        t.txhash = TxHash::of(t.iss);
         // Nothing is open yet: a next hop that does not answer ends nothing.
         t.state = TcpState::Closed;
         t.opts.ts_offset = super::ts_offset::of(&t);
         let clock = syncookies::init_timestamp(&t.opts, tsval_now());
-        t.opts.tsval(clock)
+        let way6 = (t.net_ns_id, t.remote_addr6, t.oif, flow6(&t));
+        (t.opts.tsval(clock), t.is_ipv6.then_some(way6))
     };
+    // The route of that hash.
+    if let Some((ns, remote, oif, flow)) = way6 {
+        if let Ok((dev, neighbor)) = route6(ns, &remote, oif, &flow) {
+            let mac = crate::ipv6::ndp::neigh_lookup_in(ns, &dev.name, &neighbor);
+            child.lock().remote_mac = mac.unwrap_or([0; 6]);
+        }
+    }
     emit_syn(child, true, tsval);
 }
 
@@ -2599,6 +2620,7 @@ fn install_cookie_child(
 ) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
     child.irs = hdr.sequence.wrapping_sub(1);
     child.rcv_nxt = hdr.sequence;
+    child.txhash = TxHash::of(child.iss);
     // The SYN-ACK is sent and not outstanding: the ACK in hand covers it.
     child.snd_nxt = child.iss.wrapping_add(1);
     child.snd_wnd = u32::from(hdr.window) << opts.peer_wscale;
@@ -2877,7 +2899,8 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
 // timeout still reports why the connection died. NARF frees the TCB at
 // teardown, so what the socket API still needs is parked here, keyed by TCB
 // id, until the socket is closed (`close` / `release`): the error, the FIN,
-// and the received bytes the application had not read yet — `tcp_done`
+// what `tcp_get_info` tells of it, and the received bytes the application had
+// not read yet — `tcp_done`
 // leaves `sk_receive_queue` alone, and `tcp_recvmsg_locked` drains it before
 // it looks at `SOCK_DONE` or `sk_err`. Bounded: a connection nobody ever
 // accepts or closes cannot grow it without limit (the oldest entry is
@@ -2893,6 +2916,8 @@ struct Tombstone {
     unread: RecvBuf,
     /// What is held for them.
     mem: SkMem,
+    /// What TCP_INFO tells of it.
+    last: TcbBox<super::traffic::Ended>,
 }
 
 const MAX_TOMBSTONES: usize = 4096;
@@ -2904,25 +2929,26 @@ static TOMBSTONES: IrqSafeSpinLock<Option<TcbMap<u32, Tombstone>>> = IrqSafeSpin
 /// `narf_lib::errno`; 0 ends the connection without one. Unread received
 /// bytes stay readable until the socket is closed.
 pub(super) fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCause) {
-    let (id, owned, done, unread, mut mem, on_syn) = {
+    let (id, last, done, unread, mut mem, on_syn) = {
         let mut t = arc.lock();
         t.sk_err = err;
         t.drop_cause = Some(cause);
         snmp::done(&t);
         t.state = TcpState::Closed;
+        // No socket will ask about a child that was not accepted, or about a
+        // connection after its `close`.
+        let owned = t.parent_listener.is_none() && !t.orphan;
+        let last = owned.then(|| super::traffic::Ended::new(&mut t));
         // A closed (orphaned) socket has no reader left to drain it.
         let unread = match t.orphan {
             false => core::mem::take(&mut t.recv_buf),
             true => RecvBuf::default(),
         };
-        // No socket will ask about a child that was not accepted, or about a
-        // connection after its `close`.
-        let owned = t.parent_listener.is_none() && !t.orphan;
         let mem = t.mem.take();
-        (t.id, owned, t.fin_received, unread, mem, t.on_syn.take())
+        (t.id, last, t.fin_received, unread, mem, t.on_syn.take())
     };
     mem.release_to(unread.capacity(), 0);
-    if owned && (err != 0 || unread.has_data()) {
+    if let Some(last) = last {
         let mut g = TOMBSTONES.lock();
         let m = g.get_or_insert_with(TcbMap::new);
         if m.len() >= MAX_TOMBSTONES {
@@ -2935,6 +2961,7 @@ pub(super) fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCa
                 done,
                 unread,
                 mem,
+                last,
             },
         );
     }
@@ -2980,6 +3007,15 @@ fn inq_dead(id: u32) -> u32 {
         .as_ref()
         .and_then(|m| m.get(&id))
         .map_or(0, |t| t.unread.in_order_len().min(i32::MAX as usize) as u32)
+}
+
+/// What TCP_INFO tells of connection `id`, which is gone while its socket is open.
+pub(super) fn ended(id: u32) -> Option<super::traffic::Ended> {
+    TOMBSTONES
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&id))
+        .map(|t| *t.last)
 }
 
 /// Forget everything about `id`. Called when the owning socket closes.
@@ -3059,9 +3095,17 @@ pub struct TcpInfoSnapshot {
     pub rcv_ssthresh: u32,
 }
 
+/// `tcp_get_info` of connection `id`, or of how it was at its end while the socket that had
+/// it is open.
 pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
-    let arc = lookup_tcb(id)?;
-    let t = arc.lock();
+    match lookup_tcb(id) {
+        Some(arc) => Some(info_of(&arc.lock())),
+        None => ended(id).map(|last| last.tcp),
+    }
+}
+
+/// The same of `t`, which the caller has locked.
+pub(super) fn info_of(t: &Tcb) -> TcpInfoSnapshot {
     let mss = t.cong.mss.max(1);
     let mut options = 0u8;
     if t.opts.timestamps_active {
@@ -3073,7 +3117,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
     if t.opts.wscale_active {
         options |= 4;
     }
-    Some(TcpInfoSnapshot {
+    TcpInfoSnapshot {
         state: match t.is_over() {
             true => tcp_state_code(TcpState::Closed),
             false => tcp_state_code(t.state),
@@ -3095,10 +3139,10 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
         },
         rto_us: (t.rtt.current_rto() / 1_000).min(u32::MAX as u64) as u32,
         ato_us: t.ack.ato_us(),
-        snd_mss: send_mss(&t),
-        rcv_mss: rcv_mss(&t),
+        snd_mss: send_mss(t),
+        rcv_mss: rcv_mss(t),
         unacked: t.retx_queue.len().min(u32::MAX as usize) as u32,
-        pmtu: super::pmtu::mtu(&t).unwrap_or(1500),
+        pmtu: super::pmtu::mtu(t).unwrap_or(1500),
         rtt_us: (t.rtt.srtt_ns / 1_000).min(u32::MAX as u64) as u32,
         // `tp->mdev_us >> 2`.
         rttvar_us: (t.rtt.mdev_ns / 4_000).min(u32::MAX as u64) as u32,
@@ -3109,15 +3153,15 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
             t.cong.ssthresh / mss
         },
         snd_cwnd: t.cong.cwnd / mss,
-        advmss: window::advmss(&t),
+        advmss: window::advmss(t),
         reordering: t.rack.reordering,
         rcv_space: t.recv_buf.limit.min(u32::MAX as usize) as u32,
         total_retrans: t.total_retrans,
         notsent_bytes: t.send_buf.len().min(u32::MAX as usize) as u32,
         snd_wnd: t.snd_wnd,
         rcv_wnd: t.rcv_wnd,
-        rcv_ssthresh: t.rcv_ssthresh.min(window::clamp(&t)),
-    })
+        rcv_ssthresh: t.rcv_ssthresh.min(window::clamp(t)),
+    }
 }
 
 /// The byte counts Linux `tcp_ioctl` reports for one connection.
@@ -3969,10 +4013,12 @@ pub fn connect6_start_in(
     // A bound source address is kept (`sk->sk_v6_rcv_saddr`).
     let bound_addr = options.local_addr6.filter(|a| *a != [0; 16]);
     let route_src = bound_addr.unwrap_or([0; 16]);
+    let txhash = TxHash::default();
     let route = |local_port: u16| {
+        let by = options.route_by;
         let flow = crate::ipv6::route::Flow6 {
             prefs: options.srcprefs6,
-            ..segments6(options.route_by, route_src, local_port, remote_port)
+            ..segments6(by, route_src, local_port, remote_port, txhash.hash)
         };
         route6(net_ns_id, &remote_addr, options.oif, &flow)
     };
@@ -4037,6 +4083,7 @@ pub fn connect6_start_in(
         )
         .with_net_ns(net_ns_id);
         tcb.route_src6 = route_src;
+        tcb.txhash = txhash;
         tcb.v6only = options.v6only;
         tcb.srcprefs6 = options.srcprefs6;
         tcb.oif = options.oif;
@@ -5564,6 +5611,11 @@ fn way_of(t: &Tcb) -> Way {
         net_ns_id: t.net_ns_id,
         oif: t.oif,
         by: t.route_by,
+        // A listener has none.
+        txhash: match t.state {
+            TcpState::Listen => 0,
+            _ => t.txhash.hash,
+        },
         ..Way::default()
     }
 }
@@ -6650,6 +6702,10 @@ fn fire_retransmit(
             return;
         }
         RtoAction::Retransmit => {}
+    }
+    // A window that is closed is no reason to go another way.
+    if !t.loss.zero_window {
+        txhash::timed_out(&mut t);
     }
     let (una, stale) = (t.snd_una, t.loss.route_stale);
     let head = t.retx_queue.front();
@@ -7789,7 +7845,7 @@ pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHead
     let preferred = (oif != 0)
         .then(|| iface::by_index_in(net_ns_id, oif))
         .flatten();
-    let flow = segments6(by, dst, hdr.dst_port, hdr.src_port);
+    let flow = segments6(by, dst, hdr.dst_port, hdr.src_port, way.txhash);
     let next_hop = match &preferred {
         Some(dev) => crate::ipv6::route::find_preferring_in(net_ns_id, &src, &dev.name, &flow),
         None => crate::ipv6::route::find_in(net_ns_id, &src, None, &flow),
@@ -7821,7 +7877,7 @@ pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHead
         false,
         0,
     );
-    let fields = (way.tos, way.flow_label);
+    let fields = (way.tos, way.flow_label, way.txhash);
     ip_fields::stamp_answer(net_ns_id, fields, &route, &mut frame[ETH_HDR_LEN..]);
     snmp::replied(net_ns_id, flags);
     if !crate::netfilter::ipv6_passes(
@@ -7910,7 +7966,7 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
         false,
         0,
     );
-    let fields = (way.tos, 0);
+    let fields = (way.tos, 0, 0);
     ip_fields::stamp_answer(way.net_ns_id, fields, &route, &mut frame[ETH_HDR_LEN..]);
     snmp::replied(way.net_ns_id, flags);
     if crate::tcp_stack::nf_tx_filter_in(
@@ -8032,6 +8088,8 @@ struct ListenerParams {
     arrived: Arrived,
     /// `ir_mark`: the mark of the child.
     mark: u32,
+    /// Its transmit hash (`tcp_conn_request`).
+    txhash: TxHash,
     /// `TCP_SKB_CB(skb)->tcp_tw_isn`: our initial sequence number when the SYN
     /// reopens a TIME-WAIT connection.
     tw_isn: Option<u32>,
@@ -8062,6 +8120,7 @@ impl ListenerParams {
                 0 if l.ctl.fwmark_accept.is_on() => rx.mark,
                 own => own,
             },
+            txhash: TxHash::default(),
             priority: l.priority,
             max_pacing_rate: l.max_pacing_rate,
             window_clamp: l.window_clamp,
@@ -8081,6 +8140,7 @@ impl ListenerParams {
         child.route_by = self.way.by;
         child.label6 = self.label6;
         child.ip = self.ip;
+        child.txhash = self.txhash;
         let headers = crate::rx_headers::current();
         child.packets = Packets::of_syn(self.ip.wanted, child.is_ipv6, self.arrived, &headers);
         child.priority = self.priority;
@@ -8173,7 +8233,7 @@ fn answer_syn4(
     }
     let way = &listener.way;
     let (here, peer) = ((dst, hdr.dst_port).into(), (src, hdr.src_port).into());
-    let proven = || metrics::peer_is_proven(way.net_ns_id, way.by, way.oif, here, peer);
+    let proven = || metrics::peer_is_proven(way.net_ns_id, way.by, way.oif, here, peer, 0);
     let admission = admit_syn(listen_arc, listener.tw_isn.is_some(), &proven);
     if admission == SynAdmission::Drop {
         return;
@@ -8344,12 +8404,13 @@ fn answer_syn6(
         return;
     }
     let parsed = segment_options(hdr, segment);
-    let Some(mac) = nexthop_mac6(listener, src, dst, hdr) else {
+    let Some(mac) = nexthop_mac6(listener, src, dst, hdr, listener.txhash.hash) else {
         return listen_drop(listen_arc);
     };
     let way = &listener.way;
     let (here, peer) = ((dst, hdr.dst_port).into(), (src, hdr.src_port).into());
-    let proven = || metrics::peer_is_proven(way.net_ns_id, way.by, way.oif6(&src), here, peer);
+    let (oif, hash) = (way.oif6(&src), listener.txhash.hash);
+    let proven = || metrics::peer_is_proven(way.net_ns_id, way.by, oif, here, peer, hash);
     let admission = admit_syn(listen_arc, listener.tw_isn.is_some(), &proven);
     if admission == SynAdmission::Drop {
         return;
@@ -8374,8 +8435,8 @@ fn open_cookie_child6(
     hdr: &TcpHeader,
     opts: OptionsState,
 ) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
-    let mac = nexthop_mac6(listener, src, dst, hdr)?;
     let iss = hdr.acknowledgement.wrapping_sub(1);
+    let mac = nexthop_mac6(listener, src, dst, hdr, iss)?;
     let mut child = passive_child6(listener, mac, src, dst, hdr, iss);
     child.parent_listener = Some(listener.id);
     install_cookie_child(child, hdr, opts)
@@ -8384,15 +8445,16 @@ fn open_cookie_child6(
 /// The MAC of the next hop towards the peer at `src`, zero while the neighbour
 /// is not known: the SYN-ACK waits for it (`emit_tcb_frame_on`). `None` without
 /// a route out of the listener's device (`inet6_csk_route_req`): the SYN is
-/// dropped.
+/// dropped. `hash` is the transmit hash of the child.
 fn nexthop_mac6(
     listener: &ListenerParams,
     src: [u8; 16],
     dst: [u8; 16],
     hdr: &TcpHeader,
+    hash: u32,
 ) -> Option<[u8; 6]> {
     let way = &listener.way;
-    let flow = segments6(way.by, dst, hdr.dst_port, hdr.src_port);
+    let flow = segments6(way.by, dst, hdr.dst_port, hdr.src_port, hash);
     let (dev, neighbor) = route6(way.net_ns_id, &src, way.oif, &flow).ok()?;
     let mac = crate::ipv6::ndp::neigh_lookup_in(way.net_ns_id, &dev.name, &neighbor);
     Some(mac.unwrap_or([0; 6]))
@@ -8445,7 +8507,11 @@ fn process_in_state(
 
     // ── RST handling (RFC 9293 §3.10.7.3) ──
     if hdr.flags & FLAG_RST != 0 {
-        arc.lock().incoming_cpu = narf_lib::percpu::current_cpu() as i32;
+        {
+            let mut t = arc.lock();
+            super::traffic::received(&mut t, payload.len());
+            t.incoming_cpu = narf_lib::percpu::current_cpu() as i32;
+        }
         handle_rst(arc, hdr, payload.len(), parsed.timestamps);
         return;
     }
@@ -8457,6 +8523,8 @@ fn process_in_state(
         let mut t = arc.lock();
         super::traffic::received(&mut t, payload.len());
         t.rcv_tos = rx.tos;
+        t.txhash.arrived = rx.flow_label;
+        super::tstamp::arrived(&mut t, rx.ttl);
         // `sk_incoming_cpu_update`.
         t.incoming_cpu = narf_lib::percpu::current_cpu() as i32;
         if is_opened_by_listener(&t) {
@@ -8743,14 +8811,17 @@ fn answer_unacceptable(
     skipped: Mib,
 ) {
     let len = seg_len(hdr, payload_len);
-    let limited = {
+    let (limited, repath) = {
         let mut t = arc.lock();
         let limited = (hdr.flags & FLAG_SYN != 0 || len == 0) && oow_rate_limited(&mut t, skipped);
-        if !limited {
-            old_data_seen(&mut t, hdr.sequence, hdr.sequence.wrapping_add(len));
-        }
-        limited
+        let named = t.opts.sack_active && t.ctl.dsack.is_on();
+        let end = hdr.sequence.wrapping_add(len);
+        let repath = !limited && old_data_seen(&mut t, hdr.sequence, end, named);
+        (limited, repath)
     };
+    if repath {
+        dst_reset(arc);
+    }
     if !limited {
         send_ack(arc, 0);
     }
@@ -9553,7 +9624,7 @@ fn handle_ack(
         recovery::sacktag(&mut t, &fresh, now, &mut flags, &mut delivered);
     }
     // Cumulative ACK math.
-    let mut acked_tstamps = Vec::new();
+    let mut acked_tstamps = Default::default();
     if flags.advanced {
         t.snd_una = ack;
         t.bytes_acked = t
@@ -9829,13 +9900,18 @@ pub(super) fn dsack_set(t: &mut Tcb, block: SackBlock) {
 /// A segment `[seq, end)` starts below RCV.NXT and is not queued: our ACK for
 /// it was lost, or the peer resent it for nothing (`tcp_send_dupack`). The ACK
 /// of a half-open child carries no D-SACK (`tcp_v4_send_ack`).
-fn old_data_seen(t: &mut Tcb, seq: u32, end: u32) {
+///
+/// With `may_repath` it may show that our ACKs do not arrive. Whether they take another way
+/// from now on, for which the caller looks the route up ([`dst_reset`]).
+fn old_data_seen(t: &mut Tcb, seq: u32, end: u32, may_repath: bool) -> bool {
     if t.state == TcpState::SynReceived && t.in_syn_queue {
-        return;
+        return false;
     }
+    let mut repath = false;
     if seq_lt(seq, end) && seq_lt(seq, t.rcv_nxt) {
         mib::count(t, Mib::DelayedAckLost, 1);
         delack::enter_quickack_mode(t);
+        repath = may_repath && txhash::came_again(t);
         let right = if seq_lt(t.rcv_nxt, end) {
             t.rcv_nxt
         } else {
@@ -9843,6 +9919,7 @@ fn old_data_seen(t: &mut Tcb, seq: u32, end: u32) {
         };
         dsack_set(t, SackBlock { left: seq, right });
     }
+    repath
 }
 
 /// Queue an arrived payload. Returns `true` if it advanced `rcv_nxt`
@@ -9900,21 +9977,28 @@ fn enqueue_recv(
         let wnd = t.rcv_wnd;
         t.rcv_space.measure_window(new_rcv, wnd, mstamp_us());
         delack::data_received(&mut t, hdr, len);
+        t.txhash.keep_label();
         if len >= 128 {
             window::grow(&mut t, len);
         }
     } else if let Some((left, right)) = queued.sack {
         // Out-of-order segment: report what is held of it.
         delack::schedule(&mut t);
+        t.txhash.keep_label();
         t.sack_book.add_range(left, right);
         window::grow(&mut t, len);
     }
     t.rcv_nxt = new_rcv;
+    let mut repath = false;
     if !seq_lt(before, end) {
-        old_data_seen(&mut t, seq, end);
+        repath = old_data_seen(&mut t, seq, end, true);
         delack::schedule(&mut t);
     } else if let Some((left, right)) = queued.dup {
         dsack_set(&mut t, SackBlock { left, right });
+    }
+    drop(t);
+    if repath {
+        dst_reset(arc);
     }
     new_rcv != before
 }
@@ -9925,8 +10009,12 @@ fn seen_before_the_fin(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload
     let mut t = arc.lock();
     let (seq, len) = (hdr.sequence, seg_len(hdr, payload_len));
     if len != 0 && seq_lt(seq, t.rcv_nxt) {
-        old_data_seen(&mut t, seq, seq.wrapping_add(len));
+        let repath = old_data_seen(&mut t, seq, seq.wrapping_add(len), true);
         delack::schedule(&mut t);
+        drop(t);
+        if repath {
+            dst_reset(arc);
+        }
     }
 }
 

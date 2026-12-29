@@ -38,7 +38,6 @@ pub(super) fn of_connection(options: &SockOptions) -> SocketLabel {
     SocketLabel {
         auto: options.ext.ipv6_autoflowlabel.into(),
         reflects: options.ext.ipv6_repflow,
-        keeps: options.ext.txrehash == 0,
         own: options.ext.ipv6_flow_label,
     }
 }

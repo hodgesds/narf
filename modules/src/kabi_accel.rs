@@ -289,7 +289,7 @@ pub(crate) fn register(owner: u64, token: u64, units: u32, callback: usize) -> i
     // SAFETY: this is in the caller's live module image and it supplies the
     // documented function signature. The call gate pins the module for each upcall.
     let callback = unsafe { core::mem::transmute::<usize, JobCallback>(callback) };
-    let device = Arc::new(ModuleAccel {
+    let device = narf_lib::sync::shared_arc(ModuleAccel {
         owner,
         token,
         compute_units: units,

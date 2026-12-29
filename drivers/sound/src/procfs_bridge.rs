@@ -255,6 +255,7 @@ impl ProcFile for AsoundSubstreamFile {
 /// The `sub0` directory of one substream: `info` as the stream's, plus the
 /// three runtime files.
 fn register_substream_procfs(card_index: u32, device: u32, is_capture: bool) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let dir = format!(
         "asound/card{}/pcm{}{}/sub0",
         card_index,
@@ -290,6 +291,8 @@ fn register_substream_procfs(card_index: u32, device: u32, is_capture: bool) {
 
 /// Register `/proc/asound/card<N>/*` entries for a single card.
 pub fn register_card_procfs(card: &crate::CardInfo) {
+    // Read by every task, whichever domain brings the card up.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     register_proc(
         &format!("asound/card{}/id", card.index),
         Arc::new(AsoundCardIdFile {

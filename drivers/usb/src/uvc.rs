@@ -653,7 +653,7 @@ use alloc::boxed::Box;
 
 use core::future::Future;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::uvc_probe::StreamingInterface;
 
@@ -793,7 +793,7 @@ pub struct UvcDevice {
 
 /// System-wide registry of bound UVC devices (records carry their
 /// controller).
-pub static UVC_DEVICES: IrqSafeSpinLock<Vec<UvcDevice>> = IrqSafeSpinLock::new(Vec::new());
+pub static UVC_DEVICES: SharedRegistryLock<Vec<UvcDevice>> = SharedRegistryLock::new(Vec::new());
 
 impl UvcDevice {
     /// Reassembler configuration for the currently negotiated stream
@@ -2925,8 +2925,11 @@ impl narf_power::system_pm::AsyncSystemPm for UvcSystemPm {
 /// Stage::Subsys initcalls; both registrations are idempotent on
 /// the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("uvcvideo", alloc::sync::Arc::new(UvcSystemPm));
-    narf_power::device_pm::register_device_pm_ops("uvcvideo", alloc::sync::Arc::new(UvcPm));
+    narf_power::system_pm::register_async_system_pm(
+        "uvcvideo",
+        narf_lib::sync::shared_arc(UvcSystemPm),
+    );
+    narf_power::device_pm::register_device_pm_ops("uvcvideo", narf_lib::sync::shared_arc(UvcPm));
 }
 
 // ── UVC payload header (§2.4.3.3) ──────────────────────────────────

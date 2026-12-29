@@ -71,7 +71,12 @@ pub(crate) fn make(net_ns_id: u64, own: u32, auto: Auto, hash: impl FnOnce() -> 
     if own != 0 || !given {
         return own;
     }
-    let label = hash().rotate_left(16) & MASK;
+    of_hash(net_ns_id, hash())
+}
+
+/// The label that a packet with the hash `hash` is given then.
+pub(crate) fn of_hash(net_ns_id: u64, hash: u32) -> u32 {
+    let label = u32::from_be_bytes(hash.rotate_left(16).to_ne_bytes()) & MASK;
     if net6::is_on(net_ns_id, NetKey::FlowlabelStateRanges) {
         label | STATELESS
     } else {

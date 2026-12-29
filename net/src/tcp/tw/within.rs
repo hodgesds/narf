@@ -79,6 +79,7 @@ pub(in crate::tcp) fn enter(
         },
         tos: 0,
         flow_label: 0,
+        txhash: 0,
         inet6: left.inet6,
         v6only: left.v6only,
     };

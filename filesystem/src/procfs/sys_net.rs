@@ -941,6 +941,8 @@ pub fn dev_conf_event(iface: &str, v6: bool, present: bool) {
 
 /// The interface `iface` is there with both.
 pub fn register_dev_conf(iface: &str) {
+    // The interface's driver may register from its own domain.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     register_dev_conf4(iface);
     register_dev_conf6(iface);
 }

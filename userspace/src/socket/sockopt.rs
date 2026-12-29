@@ -211,10 +211,9 @@ const SOCK_RCVBUF_LOCK: i32 = 2;
 const SKF_AD_MAX: i32 = 64;
 /// `SK_MEMINFO_VARS` (`include/uapi/linux/sock_diag.h`).
 const SK_MEMINFO_VARS: usize = 9;
-/// `SOCK_TXREHASH_DEFAULT` and the `net.core.txrehash` default
-/// (`SOCK_TXREHASH_ENABLED`).
+/// `SOCK_TXREHASH_DEFAULT` and `SOCK_TXREHASH_ENABLED`.
 const SOCK_TXREHASH_DEFAULT: u8 = 255;
-const SYSCTL_TXREHASH: u8 = 1;
+const SOCK_TXREHASH_ENABLED: u8 = 1;
 
 /// Option state beyond what `SockOptions` already models. Defaults are
 /// Linux's (`sock_init_data_uid`, `inet_create`, `inet6_create`).
@@ -370,7 +369,7 @@ impl Default for SockOptExt {
             busy_poll_budget: 0,
             max_pacing_rate: u64::MAX,
             incoming_cpu: -1,
-            txrehash: SYSCTL_TXREHASH,
+            txrehash: SOCK_TXREHASH_ENABLED,
             buf_lock: 0,
             reserve_mem: 0,
             passsec: false,

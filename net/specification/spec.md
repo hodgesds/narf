@@ -3243,8 +3243,10 @@ The protocol-independent half of `SO_TIMESTAMPING` for every socket family
   Reports follow `__skb_tstamp_tx` / `__skb_complete_tx_timestamp`
   (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` via
   `set_tstamp_allow_data`) and reach the `ErrQueue` as `TstampSkb`.
-- `TcpTsMark` / `tcp_ack_tstamp(mark)` and `TcpOptStats::encode()`
-  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7).
+- `TcpTsMark` / `tcp_ack_tstamp(mark, ttl)` and `TcpOptStats::encode()`
+  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7). `Reported` has
+  what the statistics say of the packets: when the segment was to leave, by
+  `CLOCK_MONOTONIC`, and the TTL of the ACK in the report about that.
 - Receive: `sock_recv_timestamp(mode, tsflags, &RxSkbTstamp, data)` and
   `tcp_recv_timestamp(mode, tsflags, sw, hw)` return the control messages
   (`(level, type, data)`) Linux emits, in its order. The receive core holds
@@ -3745,7 +3747,7 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 
 ### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
 
-`net.ipv4.tcp_*` and `net.core.somaxconn` have a value for each network namespace
+`net.ipv4.tcp_*`, `net.core.somaxconn` and `net.core.txrehash` have a value for each network namespace
 (`struct netns_ipv4`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
 a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
 what a namespace changes holds for its connections at once, save what a connection
@@ -3912,6 +3914,19 @@ IPv4 segments are numbered one after another from a random start (`inet_id`), on
 number for each segment that the device makes of a large one, and only
 `IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. The SYN-ACK of a
 listener has DF and no number.
+
+Each connection has a transmit hash, a random number (`net/src/tcp/txhash.rs`,
+`sk_txhash`). A SYN-ACK and its connection have the same one, a SYN cookie is its own,
+and TIME-WAIT keeps that of the connection. Over IPv6 a segment that names no flow label
+gets one of the hash if `IPV6_AUTOFLOWLABEL` or `net.ipv6.auto_flowlabels` wants it
+(`ipv6::flowlabel::make`), with the highest bit set under `net.ipv6.flowlabel_state_ranges`.
+With `net.ipv6.fib_multipath_hash_policy` 0 the hash also picks one of several equal
+routes (`Flow6::mp_hash`). A timeout that does not end the connection changes the hash
+and looks the route up again, unless `SO_TXREHASH` is 0; `tcpi_rehash` and
+`TcpTimeoutRehash` count that. A peer that sends old data again with another flow label
+has not got the ACKs, so they go another way too (`TcpDuplicateDataRehash`). The transmit
+queue goes by addresses and ports, not by the hash, to be the one that the answers come
+in on.
 
 What no socket sends has DF, no number and the default TTL or hop limit: a reset
 that answers a segment, with the segment's type of service or traffic class; an ACK
@@ -4082,6 +4097,8 @@ its listener with `TCP_MAXSEG` (88 to 32767, 0 for none) announces and sends no 
 that (`tcp_mss_clamp`, `tcp_parse_options`). `TCP_MAXSEG` reads as the size of the
 connection's segments. Without a connection it reads as what was set, or else as the size
 that the last connection had (`tcp::dst::mss_cache`), or 536.
+A connection that is reset or given up leaves with its error and unread data what TCP_INFO
+tells of it (`tcp::traffic::info`), until its socket is closed.
 
 An ACK makes the congestion window larger only if the connection filled it, or half of
 it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With
@@ -5942,9 +5959,9 @@ References (public-only, all IETF documents):
   schema. The group `ioam6_events` hears of each trace.
 - `ipv6::flowlabel::make` gives a packet without a flow label one of its flow, as
   `net.ipv6.auto_flowlabels` and `IPV6_AUTOFLOWLABEL` say (`ip6_make_flowlabel`), but
-  none to neighbour discovery and to what a tunnel sends. That of a TCP connection
-  (`tcp::flow_label`) is random and changes when a segment times out, unless
-  `SO_TXREHASH` is off. `net.ipv6.flowlabel_reflect` gives connections (1), resets (2)
+  none to neighbour discovery and to what a tunnel sends. For a TCP segment
+  (`tcp::flow_label`) the transmit hash of its connection counts in place of the
+  addresses and ports. `net.ipv6.flowlabel_reflect` gives connections (1), resets (2)
   and echo replies (4) that of the packet they answer. With `IPV6_FLOWINFO_SEND` a
   socket names it in the address of a send or a connection (`fl6_sock_lookup`): one of its
   own, or any (else EINVAL) while nobody in the namespace has one that is not for all.

@@ -84,7 +84,7 @@ impl SocketFile {
                 }
                 let mut v = val as u8;
                 if v == SOCK_TXREHASH_DEFAULT {
-                    v = SYSCTL_TXREHASH;
+                    v = self.tcp_sysctls().txrehash.get() as u8;
                 }
                 self.options.lock().ext.txrehash = v;
                 self.give_label6();

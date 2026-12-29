@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_minisocks.c (tcp_time_wait),
-// net/ipv4/inet_timewait_sock.c (inet_twsk_alloc) of v6.17.
+// net/ipv4/inet_timewait_sock.c (inet_twsk_alloc) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What is left of a connection after its end.
@@ -77,7 +77,7 @@ fn smoke_tcp_e2e_unread_data_outlives_time_wait() -> TestResult {
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_unread_data_outlives_time_wait);
 
 fn segment_size_stays() -> Result<(), &'static str> {
-    use crate::tcp::core::{close_linger, getsockopt_int, setsockopt_int, TCP_MAXSEG};
+    use crate::tcp::core::{getsockopt_int, setsockopt_int, TCP_MAXSEG};
     reset();
     let c = open()?;
     settle();
@@ -86,9 +86,11 @@ fn segment_size_stays() -> Result<(), &'static str> {
     if mss <= 536 {
         return Err("the connection has no segment size of its own");
     }
-    close_linger(c.server, true).map_err(|()| "server close failed")?;
+    shutdown_errno(c.client, Shutdown::Write).map_err(|_| "client SHUT_WR failed")?;
     settle();
-    if state_of(c.client) != Some(TcpState::Closed) || shown()? != mss {
+    close(c.server).map_err(|_| "server close failed")?;
+    settle();
+    if state_of(c.client) != Some(TcpState::TimeWait) || shown()? != mss {
         return Err("the segment size is another once the connection is over");
     }
     setsockopt_int(c.client, TCP_MAXSEG, 1000).map_err(|_| "TCP_MAXSEG was refused")?;
@@ -105,11 +107,56 @@ fn smoke_tcp_e2e_maxseg_outlives_the_connection() -> TestResult {
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_maxseg_outlives_the_connection);
 
+fn info_stays_after_a_reset() -> Result<(), &'static str> {
+    use crate::tcp::core::{close_linger, tcp_info};
+    use crate::tcp::dst::mss_cache;
+    use crate::tcp::traffic::info;
+    const GONE: &str = "nothing is known of a connection that was reset";
+    reset();
+    let c = open()?;
+    settle();
+    expect(send_errno(c.client, b"count"), Ok(5), "client data")?;
+    settle();
+    let mss = mss_cache(c.client);
+    let before = info(c.client).ok_or("a connection has no counts")?;
+    close_linger(c.server, true).map_err(|()| "server close failed")?;
+    settle();
+    let (last, seen) = (tcp_info(c.client).ok_or(GONE)?, info(c.client).ok_or(GONE)?);
+    if last.state != 7 || last.unacked != 0 || mss.is_none() || mss_cache(c.client) != mss {
+        return Err("a connection that was reset is not closed, or has another segment size");
+    }
+    if (seen.bytes_sent, seen.data_segs_out) != (5, 1) || seen.segs_in != before.segs_in + 1 {
+        return Err("the counts of a connection that was reset are others");
+    }
+    if seen.delivery_rate != before.delivery_rate || seen.waited_us != before.waited_us {
+        return Err("a connection that was reset still waits for something");
+    }
+    let _ = close(c.client);
+    if tcp_info(c.client).is_some() || info(c.client).is_some() {
+        return Err("something is known of a connection whose socket is closed");
+    }
+    Ok(())
+}
+
+/// `tcp_get_info`: what a connection counted, and its segment size, stay with the socket when
+/// the peer resets it.
+fn smoke_tcp_e2e_info_outlives_a_reset() -> TestResult {
+    finish(info_stays_after_a_reset())
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_info_outlives_a_reset);
+
 fn counts_what_passes() -> Result<(), &'static str> {
     use crate::tcp::traffic::info;
     reset();
     let c = open()?;
     settle();
+    let rates = [c.client, c.server].map(|id| {
+        let seen = info(id)?;
+        Some((seen.delivery_rate != 0, seen.is_app_limited))
+    });
+    if rates != [Some((true, true)), Some((false, true))] {
+        return Err("the SYN has no delivery rate, or the SYN-ACK of a listener has one");
+    }
     expect(send_errno(c.client, b"count"), Ok(5), "client data")?;
     settle();
     let (Some(client), Some(server)) = (info(c.client), info(c.server)) else {

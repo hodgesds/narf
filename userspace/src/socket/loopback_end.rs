@@ -192,7 +192,13 @@ impl SocketFile {
         put(7, &[1]);
         put(104, &max_pacing_rate.to_ne_bytes());
         put(112, &max_pacing_rate.to_ne_bytes());
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let never = narf_net::tcp::traffic::since_never_ms(now);
         for (at, value) in [
+            // `tcpi_last_data_sent`, `tcpi_last_data_recv` and `tcpi_last_ack_recv`.
+            (44, never),
+            (52, never),
+            (56, never),
             // `tcpi_rto` of `TCP_TIMEOUT_INIT`, and `tcpi_rttvar` of a quarter of it.
             (8, 1_000_000),
             (72, 250_000),
@@ -244,6 +250,7 @@ impl SocketFile {
             (216, traffic.dsack_dups),
             (220, traffic.reord_seen),
             (224, traffic.rcv_ooopack),
+            (236, traffic.rehash),
             (244, traffic.total_rto_time_ms),
         ] {
             put(at, &value.to_ne_bytes());
@@ -288,11 +295,12 @@ impl SocketFile {
         }
     }
 
-    /// `mss_cache` of a socket that has given its connection up, or never had one.
+    /// `mss_cache` of a socket whose connection is gone, or that never had one.
     pub(super) fn last_mss(&self) -> u32 {
         /// `TCP_MSS_DEFAULT`.
         const DEFAULT: u32 = 536;
-        match self.mss_cache.load(Ordering::Relaxed) {
+        let of_connection = self.kernel_tcb_id().and_then(narf_net::tcp::dst::mss_cache);
+        match of_connection.unwrap_or_else(|| self.mss_cache.load(Ordering::Relaxed)) {
             0 => DEFAULT,
             mss => mss,
         }

@@ -351,20 +351,21 @@ fn is_proven(ends: &Ends, route: &dyn Fn() -> Metrics) -> bool {
 }
 
 /// `tcp_peer_is_proven`: a connection from `here` to `peer` was open in the last hour.
-/// `by` and `oif` are for the route to the peer ([`super::dst::between`]).
+/// `by`, `oif` and `hash` are for the route to the peer ([`super::dst::between`]).
 pub(super) fn peer_is_proven(
     net_ns_id: u64,
     by: RouteBy,
     oif: u32,
     here: SocketAddr,
     peer: SocketAddr,
+    hash: u32,
 ) -> bool {
     let ends = Ends {
         net_ns_id,
         source: here.ip(),
         destination: peer.ip(),
     };
-    let route = || super::dst::between(net_ns_id, by, oif, here, peer);
+    let route = || super::dst::between(net_ns_id, by, oif, here, peer, hash);
     is_proven(&ends, &route)
 }
 

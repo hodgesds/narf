@@ -391,6 +391,9 @@ pub struct Flow6<'a> {
     /// The packet itself if it came in, and for an ICMPv6 error from here the
     /// one that it is about: that goes the way of its flow (`mp_hash`).
     pub packet: Option<&'a [u8]>,
+    /// `mp_hash`: with `net.ipv6.fib_multipath_hash_policy` 0, what chooses between equal
+    /// routes instead of the rest; 0 for nothing.
+    pub mp_hash: u32,
 }
 
 impl<'a> Flow6<'a> {
@@ -441,11 +444,15 @@ impl<'a> Flow6<'a> {
             dport: keys.dport,
             prefs: 0,
             packet: Some(packet),
+            mp_hash: 0,
         }
     }
 
     /// `rt6_multipath_hash`, for the packets to `dst`.
     pub(super) fn multipath_hash(&self, net_ns_id: u64, dst: &[u8; 16]) -> u32 {
+        if self.mp_hash != 0 && narf_lib::sysctl::multipath::hash_policy(true).0 == 0 {
+            return self.mp_hash;
+        }
         let own = Keys {
             v6: true,
             src: key(&self.src),

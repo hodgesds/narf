@@ -1613,6 +1613,7 @@ impl ProcFile for OpenNetworkTable {
 
 /// Register a network table at its procfs registry path (e.g. `net/unix`).
 pub fn register_table(path: &str, render: fn(u64) -> Vec<u8>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     register_proc(path, Arc::new(NetworkTable(render)));
 }
 
@@ -1637,6 +1638,7 @@ impl ProcFile for PrivateNetworkTable {
 
 /// [`register_table`] for a mode-0600 table.
 pub fn register_private_table(path: &str, render: fn(u64) -> Vec<u8>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     register_proc(path, Arc::new(PrivateNetworkTable(NetworkTable(render))));
 }
 
@@ -1685,6 +1687,7 @@ impl ProcFile for NamedTable {
 /// Register the table of device `name` in namespace `net_ns_id` at `path`
 /// (registry path, e.g. `net/bonding/bond0`).
 pub fn register_named_table(path: &str, name: &str, net_ns_id: u64, render: fn(&str) -> String) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     register_proc(
         path,
         Arc::new(NamedTable {
@@ -2595,3 +2598,29 @@ fn smoke_subsystem_can_unregister_file() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/net", smoke_subsystem_can_unregister_file);
+
+/// A driver that brings a device up in its own domain registers the device's
+/// table there; whoever opens the file reads it, and drops it last.
+fn smoke_device_table_of_a_driver() -> TestResult {
+    use super::{lookup_registry, ProcNodeSnapshot};
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    {
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_0);
+        register_named_table("net/shared_smoke", "sr0", 0, |name| {
+            alloc::format!("table of {name}\n")
+        });
+    }
+    let _reader = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let found = lookup_registry(&["net", "shared_smoke"]);
+    unregister_named_table("net/shared_smoke");
+    match found {
+        Some(ProcNodeSnapshot::File(file))
+            if narf_memory::is_shared(&*file) && file.read() == b"table of sr0\n" =>
+        {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("the reader has no shared table of the device"),
+    }
+}
+kernel_test_in!("filesystem/procfs/net", smoke_device_table_of_a_driver);

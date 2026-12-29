@@ -128,6 +128,9 @@ pub(crate) fn load(
         return Ok(());
     }
     let allow_unsigned = policy.allow_unsigned();
+    // The driver that asks is in its own domain, and the read leaves inodes
+    // and page cache behind that every task uses.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let mut source = RootSource { root };
     let found = search::search(&mut source, name, MAX_FIRMWARE_BYTES, |bytes: Vec<u8>| {
         let kind = admission::admit(&bytes, allow_unsigned)

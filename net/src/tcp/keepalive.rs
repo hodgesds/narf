@@ -55,6 +55,7 @@ fn runs(t: &Tcb) -> bool {
 /// `tcp_create_openreq_child`).
 pub(super) fn connected(t: &mut Tcb) {
     t.last_data_cycles = narf_time::now_cycles();
+    super::traffic::connected(t);
     let idle = tunables::keepalive_idle_ns(t);
     if t.keepalive_enabled {
         expire_in(t, idle);

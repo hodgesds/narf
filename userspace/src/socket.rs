@@ -1884,12 +1884,13 @@ impl SockOptions {
         options
     }
 
-    /// `tcp_init_sock`: the buffers and the congestion control of a socket that is
-    /// made in the namespace of `sysctls`.
+    /// `inet_create`, `tcp_init_sock`: the buffers, the congestion control and
+    /// `SO_TXREHASH` of a socket that is made in the namespace of `sysctls`.
     fn take_tcp_sysctls(&mut self, sysctls: &narf_lib::sysctl::tcp::Tunables) {
         self.sndbuf = sysctls.wmem[1].unsigned();
         self.rcvbuf = sysctls.rmem[1].unsigned();
         self.tcp_congestion = String::from(sysctls.congestion_control_name());
+        self.ext.txrehash = sysctls.txrehash.get() as u8;
     }
 
     /// `ip_select_ttl`: the TTL of a packet over IPv4 to one host, of a socket of
@@ -1910,6 +1911,7 @@ impl SockOptions {
             tclass: self.ext.ipv6_tclass as u8,
             min_hop_limit: self.ext.ipv6_minhopcount as u8,
             label: flow_label::of_connection(self),
+            txrehash: self.ext.txrehash == 1,
             recverr: self.ext.ip_recverr,
             recverr6: self.ipv6_recverr,
             wanted: narf_net::tcp::pkt_options::Wanted {
@@ -14958,7 +14960,7 @@ impl SocketFile {
         // gives it at once.
         if let Some(flow) = loopback {
             if n > 0 {
-                self.loopback_stream_tstamps(flow, &buf[..n]);
+                self.loopback_stream_tstamps(flow, &buf[..n], tx.writer.clone());
                 if let tstamp::LoopbackFlow::V6 { dst, .. } = flow {
                     if inet6_dgram::mapped_v4(&dst).is_none() {
                         let ns = self.net_ns_id();
