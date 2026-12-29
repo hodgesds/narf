@@ -604,11 +604,11 @@ mod invalidation {
 
     use super::*;
     use crate::address_space::{
-        __test_fail_next_shared_alias_after_install,
+        __test_fail_fork_child_region_reserve_after, __test_fail_next_shared_alias_after_install,
         __test_fail_next_shared_relocation_after_install,
     };
     use crate::tlb_shootdown::{replace_completion_hook_for_test, ShootdownRequest};
-    use crate::SharedMremapMode;
+    use crate::{ClearRefs, SharedMremapMode};
 
     /// The address space, by its address, and the page of it that are watched.
     static WATCHED: IrqSafeSpinLock<Option<(usize, u64)>> = IrqSafeSpinLock::new(None);
@@ -867,5 +867,48 @@ mod invalidation {
     kernel_test_in!(
         "memory/leaf_owner",
         smoke_leaf_owner_repointed_page_invalidated_under_lock
+    );
+
+    /// No CPU writes through a leaf that is read-only once the region lock is free:
+    /// after a fork that fails half-way, and after `clear_refs`. The next fork
+    /// shares such a page and does not flush for it.
+    fn smoke_leaf_owner_write_protected_page_invalidated_under_lock() -> TestResult {
+        const BASE: u64 = 0x0000_4083_8000_0000;
+        run(|| {
+            let space = new_space()?;
+            let phys = frames(PAGES)?;
+            let at = va(BASE, 65);
+            let result = map(&space, BASE, rw(), &phys).and_then(|()| {
+                gone_by_unlock(&space, at, || {
+                    __test_fail_fork_child_region_reserve_after(1);
+                    // SAFETY: an inactive address space of this test.
+                    match unsafe { space.clone_for_fork() } {
+                        Ok(_) => Err("the fork did not fail as it was told to"),
+                        Err(_) => Ok(()),
+                    }
+                })?;
+                // A store: the page is the parent's alone again.
+                // SAFETY: the test's own live root maps the page.
+                unsafe {
+                    space
+                        .cow_split_on_write(at)
+                        .and_then(|()| space.remap_page(at))
+                }
+                .map_err(|_| "the page did not become writable again")?;
+                gone_by_unlock(&space, at, || {
+                    space.clear_refs(ClearRefs::SoftDirty);
+                    Ok(())
+                })?;
+                if leaves(&space, BASE, PAGES)? != PAGES {
+                    return Err("a page lost its leaf");
+                }
+                Ok(())
+            });
+            result.map_err(TestResult::Fail)
+        })
+    }
+    kernel_test_in!(
+        "memory/leaf_owner",
+        smoke_leaf_owner_write_protected_page_invalidated_under_lock
     );
 }

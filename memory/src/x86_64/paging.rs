@@ -2600,9 +2600,11 @@ pub unsafe fn lazyfree_cancel_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
 }
 
 /// Linux `clear_soft_dirty`: write-protect the present 4 KiB leaf mapping
-/// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. The caller invalidates the
-/// translation on every CPU before it reports the page as tracked; a store
-/// through a stale writable one until then is as if it came before the clear.
+/// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. Returns whether it was writable.
+/// The caller then invalidates the translation on every CPU before it releases
+/// the region lock: whoever finds a leaf read-only, as fork, takes it that no CPU
+/// writes through it. A store through a stale writable translation until then is
+/// as if it came before the clear.
 ///
 /// # Safety
 /// `pml4_phys` must be identity-reachable (same as `map_4kb`), and a write
@@ -2616,11 +2618,12 @@ pub unsafe fn mark_soft_clean_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
             // software looks at the leaf under this root lock in between, and
             // the hardware ignores the mark.
             let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
-            atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel);
+            let before = atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel);
             atomic.fetch_or(PtFlags::SOFT_CLEAN.bits(), Ordering::AcqRel);
+            before & PtFlags::WRITABLE.bits() != 0
         })
     }
-    .is_some()
+    .unwrap_or(false)
 }
 
 /// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such

@@ -1095,7 +1095,9 @@ impl UserPagePin {
 ///     pinned under the region lock.
 ///   - migrate::migrate_frame returns MigrateError::Pinned for a pinned
 ///     frame, single- or multi-owner, and repoint_shared_page refuses a
-///     pinned source under the owner's region lock.
+///     pinned source under the owner's region lock. It also refuses a
+///     destination whose contents are not the source's any more: an owner that
+///     the others left has written to the page, and keeps it.
 /// These reclaim paths are x86_64-only; aarch64 MADV_FREE is eager
 /// MADV_DONTNEED.
 
@@ -3191,11 +3193,14 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   - when the page stays in its object: munmap, MAP_FIXED, a truncate zap and
     `MADV_GUARD_INSTALL` over SHARED mappings;
   - when a fault may fill the address again and no VMA transaction is held:
-    reclaim of `MADV_FREE` pages.
+    reclaim of `MADV_FREE` pages;
+  - when a present leaf loses write access: fork, one that fails included, and
+    `clear_refs(SoftDirty)`.
 
   So the next holder of the lock takes an absent leaf for one that no CPU
-  caches, and has to invalidate a page only at the address where it finds it
-  (Linux `move_ptes`, and `zap_pte_range` for the dirty pages of a file, flush
+  caches, and a read-only one for one that no CPU writes through (fork does not
+  invalidate those again). It has to invalidate a page only at the address where
+  it finds it (Linux `move_ptes`, and `zap_pte_range` for the dirty pages of a file, flush
   before they drop the page-table lock). The wait cannot deadlock: on x86_64 a CPU
   that spins for an interrupt-safe lock answers shootdowns from its spin loop, and
   on aarch64 the helper that clears the leaf ends with the broadcast `TLBI`.
@@ -3651,8 +3656,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - **Soft-dirty tracking takes write access and nothing else.**
   `clear_refs(SoftDirty)` (x86_64 only, Linux `CONFIG_MEM_SOFT_DIRTY`) first
   sets the address space's `soft_dirty` flag, then write-protects each present
-  leaf of a writable page and marks it `PtFlags::SOFT_CLEAN`, and flushes the
-  translations on every CPU before it returns. The store that faults then is
+  leaf of a writable page and marks it `PtFlags::SOFT_CLEAN`. The translations
+  of the leaves that were writable are flushed on every CPU, a leaf table's worth
+  at a time, before the region lock goes. The store that faults then is
   resolved only if the region is logically writable, and gets a leaf without the
   mark; the region's `WRITE`, `COW` and write-notify rules come first and decide
   as they do without tracking. Nothing that installs a leaf sets the mark, so a

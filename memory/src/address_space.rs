@@ -9572,6 +9572,11 @@ impl AddressSpace {
                     );
                 }
                 granule = granule.saturating_add(PT_SPAN);
+                // Interrupts are off for the whole range: answer the CPUs that
+                // wait for this one to acknowledge a shootdown.
+                if granule & (512 * PT_SPAN - 1) == 0 {
+                    narf_lib::sync::service_masked_work();
+                }
             }
             if detached.is_empty() {
                 return None;
@@ -14176,10 +14181,13 @@ impl AddressSpace {
                 return Err(AddressSpaceError::Unmapped);
             }
         }
-        // A part at a time, so that neither the time with interrupts off nor the
-        // list of released frames grows with the length (Linux zaps in batches).
+        // A part at a time, so that neither the time with the regions locked nor
+        // the list of released frames grows with the length (Linux zaps in
+        // batches). The VMA transaction keeps interrupts off in between: answer
+        // the CPUs that wait for this one to acknowledge a shootdown.
         for (from, to) in dontneed_windows(lo, hi) {
             self.dontneed_window(from, to)?;
+            narf_lib::sync::service_masked_work();
         }
         Ok(())
     }
@@ -14451,12 +14459,10 @@ impl AddressSpace {
             }
             (spans, walk)
         };
-        let windows = || {
-            spans
-                .iter()
-                .flat_map(|&(start, end)| dontneed_windows(start, end))
-        };
-        for (from, to) in windows() {
+        let windows = spans
+            .iter()
+            .flat_map(|&(start, end)| dontneed_windows(start, end));
+        for (from, to) in windows {
             // Private pages, swapped ones included.
             if let Err(error) = self.dontneed_window(from, to) {
                 // Never leave a marker over a page that is still mapped.
@@ -14466,11 +14472,10 @@ impl AddressSpace {
                 }
                 return Err(error);
             }
-        }
-        if self.root.as_u64() != 0 {
-            for (from, to) in windows() {
+            if self.root.as_u64() != 0 {
                 self.zap_shared_window(from, to);
             }
+            narf_lib::sync::service_masked_work();
         }
         walk
     }
@@ -16020,13 +16025,20 @@ impl AddressSpace {
             // SAFETY: the VMA transaction, region lock, and shared-owner
             // transaction are held, and `self.root` is live by the function
             // contract.
-            unsafe {
+            let shared = unsafe {
                 self.fork_share_regions_into(
                     &g,
                     &mut child_regions,
                     fork_child_reserve_failure_injected,
                 )
-            }?;
+            };
+            if shared.is_err() {
+                // It may have stopped short of the one flush at its end, and the
+                // next fork takes a read-only leaf for one that no CPU writes
+                // through any more. Linux `dup_mmap` flushes in both cases.
+                self.flush_region_broadcast(VirtAddr::new(0), Self::USER_HALF_END >> 12);
+            }
+            shared?;
             // A swapped-out page has no frame to share above: the child gets
             // its own reference to the swap slot instead.
             // SAFETY: the parent's region lock is held with nothing in
@@ -16866,12 +16878,15 @@ impl AddressSpace {
     /// pre-copied, shared `dst` frame — one step of multi-owner
     /// [`crate::migrate::migrate_frame`]. Under the region lock: verifies the
     /// page still maps `expected_src` (else the owner raced — COW-split or
-    /// unmapped — and `Err(())` is returned so the caller drops this owner)
-    /// and that `expected_src` is not pinned (same `Err(())`),
-    /// installs a READ-ONLY leaf for `dst` where there was one (so a later write
+    /// unmapped — and `Err(())` is returned so the caller drops this owner),
+    /// that `expected_src` is not pinned (same `Err(())`) and that `dst` still
+    /// has the same contents: an owner that the others left writes to the page in
+    /// place, and keeps it (same `Err(())`). Then installs a READ-ONLY leaf for
+    /// `dst` where there was one (so a later write
     /// still faults into a proper COW split against `dst`'s shared refcount; a
-    /// page without a leaf gets none), repoints `Region.phys`
-    /// and the reverse map, and flushes. Does NOT copy, allocate, free, or touch
+    /// page without a leaf gets none) and repoints `Region.phys`
+    /// and the reverse map. Every CPU has forgotten the old leaf before the
+    /// contents are compared. Does NOT copy, allocate, free, or touch
     /// the COW refcount — the caller owns `dst`'s content and the src→dst
     /// refcount move.
     ///
@@ -16885,6 +16900,8 @@ impl AddressSpace {
         expected_src: PhysAddr,
         dst: PhysAddr,
     ) -> Result<(), ()> {
+        use crate::x86_64::paging::{map_4kb, unmap_4kb_local};
+
         if self.root.as_u64() == 0 {
             return Err(());
         }
@@ -16911,23 +16928,39 @@ impl AddressSpace {
             }
             (page_idx, region.perms)
         };
+        // Off every CPU before the contents are compared, and so before the
+        // region lock goes: whoever finds `dst` here next takes it that no CPU
+        // reads the source through this page any more.
+        // SAFETY: live root; page_va currently has expected_src.
+        let mapped = unsafe { unmap_4kb_local(self.root, page_va) }.is_ok();
+        if mapped {
+            self.flush_region_broadcast(page_va, 1);
+        }
+        // The caller copied the source while every owner still mapped it. If the
+        // others are gone since, this one may have written to it. Linux takes the
+        // page from every owner before it copies (`try_to_migrate`).
+        // SAFETY: two live 4 KiB frames in the direct map. No CPU writes to the
+        // source: this owner has no leaf, others have read-only ones, and it is
+        // not pinned. `dst` has no writable mapping before every owner moved.
+        let unchanged = unsafe {
+            let size = crate::frame::PAGE_SIZE as usize;
+            core::slice::from_raw_parts(expected_src.kernel_ptr::<u8>(), size)
+                == core::slice::from_raw_parts(dst.kernel_ptr::<u8>(), size)
+        };
         // Install a READ-ONLY leaf for `dst`: the page stays COW-shared, so a
         // write must fault into cow_split against dst's refcount.
-        // SAFETY: live root; page_va currently has expected_src.
-        let installed = unsafe {
-            use crate::x86_64::paging::{map_4kb, unmap_4kb_local};
-            let flags = user_leaf_flags(perms, false, dst);
-            unmap_4kb_local(self.root, page_va).is_err()
-                || map_4kb(self.root, page_va, dst, flags).is_ok()
-        };
+        let flags = user_leaf_flags(perms, false, dst);
+        // SAFETY: live root; the leaf was removed above.
+        let installed =
+            unchanged && (!mapped || unsafe { map_4kb(self.root, page_va, dst, flags) }.is_ok());
         if !installed {
-            // Best-effort restore of the original mapping so the page stays valid.
-            // SAFETY: same live-root / backing contract.
-            unsafe {
-                use crate::x86_64::paging::map_4kb;
+            if mapped {
+                // Best-effort restore of the original mapping so the page stays
+                // valid.
                 let flags =
                     user_leaf_flags(perms, user_page_writable(perms, expected_src), expected_src);
-                let _ = map_4kb(self.root, page_va, expected_src, flags);
+                // SAFETY: same live-root / backing contract.
+                let _ = unsafe { map_4kb(self.root, page_va, expected_src, flags) };
             }
             return Err(());
         }
@@ -16938,11 +16971,8 @@ impl AddressSpace {
             .containing_backing_mut(v)
             .expect("region vanished under its own lock")
             .phys[page_idx] = dst;
-        // Both before the region lock goes. An unmap could release `dst` before
-        // it has its owner, and whoever finds `dst` here takes it that no CPU
-        // reads the source through this page any more.
+        // Before the region lock goes, or an unmap could release `dst` first.
         self.hand_on_owner(page_va, expected_src, dst);
-        self.flush_region_broadcast(page_va, 1);
         Ok(())
     }
 
