@@ -1242,15 +1242,14 @@ impl Hub {
     }
 
     fn wake_subscribers(&self) {
-        let wakers: Vec<Waker> = {
+        let mut wakers = [const { None }; SLOTS];
+        {
             let mut table = self.table.lock();
-            table
-                .slots
-                .iter_mut()
-                .filter_map(|s| s.waker.take())
-                .collect()
-        };
-        wakers.into_iter().for_each(Waker::wake);
+            for (dst, slot) in wakers.iter_mut().zip(&mut table.slots) {
+                *dst = slot.waker.take();
+            }
+        }
+        wakers.into_iter().flatten().for_each(Waker::wake);
     }
     /// First terminal reason wins; every parked waiter is woken.
     fn close(&self, reason: Closed) {
@@ -1297,7 +1296,9 @@ impl Hub {
         }
     }
     fn dispatch(&self, ivs: &[Iv]) {
-        let mut wakers = Vec::new();
+        // Dispatch can take each slot's waker only once under this lock.
+        let mut wakers = [const { None }; SLOTS];
+        let mut vacant = wakers.iter_mut();
         {
             let mut table = self.table.lock();
             for iv in ivs {
@@ -1312,11 +1313,13 @@ impl Hub {
                 }
                 slot.queue.push_back(*iv);
                 if let Some(waker) = slot.waker.take() {
-                    wakers.push(waker);
+                    if let Some(dst) = vacant.next() {
+                        *dst = Some(waker);
+                    }
                 }
             }
         }
-        wakers.into_iter().for_each(Waker::wake);
+        wakers.into_iter().flatten().for_each(Waker::wake);
     }
     fn stats(&self) -> Stats {
         let load = |v: &AtomicU64| v.load(Ordering::Relaxed);

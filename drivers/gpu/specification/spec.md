@@ -57,7 +57,11 @@ device addresses. The image owner retains both tables and image backing.
 
 The built-in AMDGPU driver's single selected PCI function owns one immutable
 `DmaDevice` configuration. PCI probe enters D0 and attaches that requester
-before granting bus mastering. AMDGPU coherent allocations (firmware, rings,
+before granting bus mastering. Probe serializes selection, enables BAR
+decoding for discovery and leaves bus mastering parked until discovery
+succeeds. A repeat probe must match the selected PCI address and device.
+A production allocation without a configured requester fails.
+AMDGPU coherent allocations (firmware, rings,
 writeback, GART and command staging) use its IOMMU domain and the supported
 GPUs' 44-bit DMA mask (Linux `gmc_v9_0` before GC9.4.2, and
 `gmc_v10_0`/`gmc_v11_0`/`gmc_v12_0`);
@@ -67,6 +71,18 @@ system chunks, pinned user pages and foreign dma-buf pages are mapped into
 that same requester domain; CPU mappings continue to use physical frames.
 Each placement retains its IOVAs through its final address lease and GART
 retirement. Failed invalidation retains the backing pages/pins/exporter lease.
+
+The GART window reserves space for the mapping, future frees and deferred
+backing before writing an entry. A binding becomes live only after its HDP
+flush. A failed write or flush keeps the owner until translation retirement.
+Settlement releases owners in bounded batches outside the window lock.
+VM range removal reserves the full retirement list before the first edit.
+Final handle cleanup rechecks object identity after reserving batch storage.
+
+DRM atomic commits reserve request lists ahead of the card and event locks.
+Each object can add its old and new CRTC to the event set. A single scanout
+pin fits inline. Preparation can return ENOMEM before changing display state.
+Connector publication rechecks inventory bounds after unlocked allocation.
 
 `GemPlacement::gpu_run(offset)` supplies a device address and a contiguous
 run verified against the retained per-page requester IOVAs. User GEM_VA,
@@ -100,10 +116,18 @@ verified mapping and lifetime protocol before that handoff is supported.
 Native AMD scheduler fences expose cancellable progress notifications for
 DRM timeline waits, KMS input fences and imported or exported sync files.
 A waiting syncobj subscribes to the current payload under its publication
-lock. Replacement wakes its waiters after lock release. Point-indexed eventfd registrations attach to the published fence.
+lock. A missing readiness cell is allocated outside that lock and installed
+with a fresh payload sample. If hint allocation fails, the waiter uses the
+bounded retry. Replacement wakes its waiters after lock release.
+Point-indexed eventfd registrations attach to the published fence.
 Availability signals directly. Completion follows the captured fence across
 reset or replacement. WAIT_ANY arms all pending points. WAIT_ALL can park on
 one missing point at a time. Both retain a bounded retry for foreign fences.
+
+RDNA2 queues its first GFX workload hint on a driver task. Submission
+does not wait for the PMFW reply. The task checks the engine generation
+after acquiring the mailbox, and the SMU drains any outstanding reply
+before issuing another command.
 
 On RDNA2 and Navi31, an active FULLSCREEN_3D workload hint stays in effect
 for at least one second after the most recent GFX submission and while a GFX
@@ -13862,10 +13886,13 @@ decode IBs (at most
 (8-byte alignment, 4 dwords, header and create buffers inside the mapping,
 buffer indices inside the claimed length; `NeedsVcn0` when VCN0 is
 harvested and the codec is not H.264/HEVC/VP9), on every instance; decode
-sessions follow `amdgpu_uvd_cs_msg`'s handle rules per client (create: free
-handle or EINVAL/ENOSPC, `MAX_SESSIONS` 40; decode/destroy: own handle or
-EINVAL/ENOENT), all or nothing per job and rolled back when the job never
-reaches the ring, and forgotten when the client's `VmState` drops; JPEG IBs
+sessions follow the per-client handle rules of `amdgpu_uvd_cs_msg` with
+up to 40 sessions. Create requires a free handle. Decode and destroy reject
+another client's handle. The media owner publishes a staged batch only on
+successful ring submission. Closing a VM removes its sessions from both
+views. Withdrawal discards pending edits. A missed fence IRQ triggers a
+writeback recheck within the one-millisecond polling budget, subject to the
+existing throttle deadline. JPEG IBs
 pass `amdgpu_jpeg_dec_parse_cs` on the kernel copy and, stricter than Linux,
 name none but the decoder's registers (`check_jpeg_ib` refuses GPCOM, the
 address configuration, the encoder, JRBC ring and IB, VMIDs, LMI addresses,
@@ -14269,6 +14296,9 @@ first pass reports its streams again. It is a no-op before the first
 modeset. `Pipeline::disable` and `Group::disable` run it
 (`modeset::zero_streams`) after a completed teardown, once every OTG is off;
 a refusal is logged and the teardown stands, as DC only logs DAL failures.
+A timed-out zero-stream notification leaves the clock floors intact. The
+next DAL transaction must drain the late reply before writing the mailbox.
+Clock programming failures remain terminal.
 Before this, PMFW still counted the stopped stream while the display was
 dark. DCN30's bounding box uses DCFCLK as its fabric clock; separate
 SOC/FCLK floors and the unused DF C-state message are not sent. Refused display-count/deep-sleep notifications are logged
@@ -14961,14 +14991,14 @@ console's publication on the owned front is withdrawn; lastclose
 (`amdgpu_native_kms::restore_displays` →
 `amdgpu_navi22_platform::release_client_scanout_async`) flips back to the
 owned front (`ColdBoot::return_display_to_owned`), releases the pin and
-republishes the console. Every presenter flip is armed under the owner and
-its latch awaited without it, as amdgpu_dm's commit worker waits for
-flip_done holding no display lock: `ColdBoot::arm_display_flip(kind,
-external)` → `Scanout::arm(ArmedKind::{Back, External}, ..) -> Armed`
-programs the surface, then `ColdBoot::poll_display_flip(&armed)` →
-`Scanout::poll_armed` (one non-blocking pflip/VUPDATE acknowledge and
-pending check, retaking the owner every `POLL_US`) completes it. Each
-`Scanout` has an epoch: a relight, recovery, stop or withdraw while armed
+republishes the console. The presenter arms the flip and calls
+`Scanout::poll_armed` immediately with the owner held. If the hardware
+latch is pending, it releases the owner while waiting for a flip interrupt
+or a timer. The fallback interval is 50 µs for an immediate flip and
+100 µs for a synchronized flip. On wake it reacquires the owner and checks
+the epoch and hardware state before retiring any pin. The render wait
+reuses the WRITE fence set until the reservation generation changes.
+Each `Scanout` has an epoch: a relight, recovery, stop or withdraw while armed
 makes `poll_armed` refuse (`Busy`) and the frame is dropped with its event
 completed; timeout and device loss fail the present. A pinned GEM frame that
 cannot be scanned out in place has its SRC rectangle copied by the GPU, not

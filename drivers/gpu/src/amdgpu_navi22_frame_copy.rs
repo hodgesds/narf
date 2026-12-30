@@ -312,14 +312,24 @@ fn error(e: narf_filesystem::FsError) -> ScanError {
 /// since polling stays the mandatory completion path.
 pub(super) async fn wait_rendered(pin: &crate::amdgpu_gem::ScanoutPin) -> Result<(), ScanError> {
     let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
+    let resv = &pin.object().dma_buf().resv;
+    // Sample before snapshotting so a writer that races the snapshot
+    // forces a refresh. An unrelated ring IRQ need only resample signals.
+    let mut generation = resv.generation();
+    let mut fences = resv.fences(narf_filesystem::dma_buf::DmaResvUsage::Write);
     loop {
         let observed = crate::amdgpu_fence_navi22::change_sequence();
-        let fences = pin
-            .object()
-            .dma_buf()
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Write);
-        if fences.iter().all(|f| f.is_signalled()) {
+        let ready = fences.iter().all(|f| f.is_signalled());
+        let current = resv.generation();
+        if generation != current {
+            if narf_time::monotonic_ns() >= deadline {
+                return Err(ScanError::Timeout);
+            }
+            generation = current;
+            fences = resv.fences(narf_filesystem::dma_buf::DmaResvUsage::Write);
+            continue;
+        }
+        if ready {
             return Ok(());
         }
         let now = narf_time::monotonic_ns();

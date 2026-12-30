@@ -925,15 +925,14 @@ impl Hub {
     }
 
     fn wake_subscribers(&self) {
-        let wakers: Vec<Waker> = {
+        let mut wakers = [const { None }; SLOTS];
+        {
             let mut table = self.table.lock();
-            table
-                .slots
-                .iter_mut()
-                .filter_map(|s| s.waker.take())
-                .collect()
-        };
-        wakers.into_iter().for_each(Waker::wake);
+            for (dst, slot) in wakers.iter_mut().zip(&mut table.slots) {
+                *dst = slot.waker.take();
+            }
+        }
+        wakers.into_iter().flatten().for_each(Waker::wake);
     }
     /// First terminal reason wins; every parked waiter is woken.
     fn close(&self, reason: Closed) {
@@ -980,7 +979,9 @@ impl Hub {
         }
     }
     fn dispatch(&self, ivs: &[Iv], inline: Option<&Waker>) {
-        let mut wakers = Vec::new();
+        // Dispatch can take each slot's waker only once under this lock.
+        let mut wakers = [const { None }; SLOTS];
+        let mut vacant = wakers.iter_mut();
         {
             let mut table = self.table.lock();
             for iv in ivs {
@@ -1003,11 +1004,13 @@ impl Hub {
                     }
                 }
                 if let Some(waker) = slot.waker.take() {
-                    wakers.push(waker);
+                    if let Some(dst) = vacant.next() {
+                        *dst = Some(waker);
+                    }
                 }
             }
         }
-        wakers.into_iter().for_each(Waker::wake);
+        wakers.into_iter().flatten().for_each(Waker::wake);
     }
     fn stats(&self) -> Stats {
         let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
@@ -1326,7 +1329,68 @@ impl core::fmt::Debug for Subscription {
             .finish_non_exhaustive()
     }
 }
+/// Detached single-source wait for the presenter while it lends OWNER
+/// to other users. Leave the IV queued for Scanout::poll_armed, which
+/// checks the display epoch and the hardware latch under OWNER.
+pub(crate) struct FlipWake {
+    port: Arc<dyn Port>,
+    generation: u64,
+    armed: Option<Waker>,
+}
+
+impl Future for FlipWake {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let hub = this.port.hub();
+        let mut table = hub.table.lock();
+        let Some(slot) = table
+            .slots
+            .iter_mut()
+            .find(|s| s.generation == this.generation)
+        else {
+            return Poll::Ready(());
+        };
+        if !slot.queue.is_empty() || hub.closed().is_err() {
+            return Poll::Ready(());
+        }
+        if !slot.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            let prior = slot.waker.replace(cx.waker().clone());
+            drop(table);
+            drop(prior);
+            this.armed = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for FlipWake {
+    fn drop(&mut self) {
+        let Some(w) = self.armed.as_ref() else { return };
+        let mut table = self.port.hub().table.lock();
+        if let Some(slot) = table
+            .slots
+            .iter_mut()
+            .find(|s| s.generation == self.generation)
+        {
+            if slot.waker.as_ref().is_some_and(|old| old.will_wake(w)) {
+                let prior = slot.waker.take();
+                drop(table);
+                drop(prior);
+            }
+        }
+    }
+}
+
 impl Subscription {
+    pub(crate) fn flip_wake(&self) -> FlipWake {
+        FlipWake {
+            port: self.inbox.port.clone(),
+            generation: self.generation(),
+            armed: None,
+        }
+    }
+
     pub fn source(&self) -> Source {
         self.source
     }

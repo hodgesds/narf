@@ -713,6 +713,10 @@ impl Scanout {
         pipeline.optimize_plane().await.map_err(pipeline_error)?;
         Ok(Some(FlipDone { front, back, frame }))
     }
+    pub(crate) fn flip_wake(&self) -> Option<crate::amdgpu_ih_navi22::FlipWake> {
+        self.irq.flip.as_ref().map(|sub| sub.flip_wake())
+    }
+
     /// One non-blocking check of an armed flip: acknowledge pending
     /// pflip/VUPDATE vectors, and once the HUBP no longer reports the flip
     /// pending, complete it with the same bookkeeping as `flip` /
