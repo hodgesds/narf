@@ -666,7 +666,6 @@ impl Submitter {
             return Err(FsError::InvalidData);
         }
         self.jobs.lock().prepare_emit(id)?;
-        let ibs: Vec<Ib> = submission.ibs.iter().map(Ib::from).collect();
         let page_table_base = vm.root_pde().ok_or(FsError::InvalidData)?;
         let pasid = vm.pasid().ok_or(FsError::NoSpace)?;
         let index = ring_index(self.epoch, id);
@@ -693,6 +692,24 @@ impl Submitter {
         if !fence_slot(id).is_some_and(|slot| self.reader.present(slot)) {
             return Err(FsError::InvalidData);
         }
+        // RADV often submits a preamble and a small number of commands.
+        // Convert those inline once, before any throttle retries. Media
+        // queues above already perform their own conversion.
+        let mut inline = [Ib::default(); 4];
+        let mut overflow = Vec::new();
+        let count = submission.ibs.len();
+        let ibs = if count <= inline.len() {
+            for (dst, src) in inline.iter_mut().zip(&submission.ibs) {
+                *dst = Ib::from(src);
+            }
+            &inline[..count]
+        } else {
+            overflow
+                .try_reserve_exact(count)
+                .map_err(|_| FsError::OutOfMemory)?;
+            overflow.extend(submission.ibs.iter().map(Ib::from));
+            overflow.as_slice()
+        };
         // The IB runs in the client's VMID, but the outer ring runs in
         // VMID 0: what it writes for the job is at kernel addresses
         // (`amdgpu_gart::writes`).
@@ -763,13 +780,7 @@ impl Submitter {
                 let result = {
                     let mut ring_state = self.rings[id].lock();
                     ring_state.set_writes(writes);
-                    boot.submit(
-                        ring,
-                        &mut ring_state,
-                        vm_ref(&request, grant),
-                        context,
-                        &ibs,
-                    )
+                    boot.submit(ring, &mut ring_state, vm_ref(&request, grant), context, ibs)
                 };
                 match result {
                     Ok(seq) => {
@@ -903,6 +914,26 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             if vm.geometry() != crate::amdgpu_vm::Geometry::GMC11 {
                 return Err(FsError::InvalidData);
             }
+            // Uses NARF's QueuedJob split (https://github.com/hodgesds/narf,
+            // drivers/gpu/src/amdgpu_cs.rs at 3b27c6607e).
+            // The ioctl has resolved the BO list, syncobjs and legacy waits.
+            // Only the IBs and user fence go to the native queues. Keep the
+            // dependencies on QueuedJob and the reservation updates in the
+            // ioctl. Finish the fallible copy before reserving a ticket.
+            let mut ibs = Vec::new();
+            ibs.try_reserve_exact(submission.ibs.len())
+                .map_err(|_| FsError::OutOfMemory)?;
+            ibs.extend_from_slice(&submission.ibs);
+            let submission = crate::amdgpu_cs::Submission {
+                ctx_id: submission.ctx_id,
+                ibs,
+                in_syncobjs: Vec::new(),
+                out_syncobjs: Vec::new(),
+                bo_handles: None,
+                dependencies: Vec::new(),
+                user_fence: submission.user_fence,
+                fence_buffer: submission.fence_buffer.clone(),
+            };
             let ticket = self.jobs.lock().reserve(id, health)?;
             let deps = crate::amdgpu_cs::elide_ordered_deps(
                 health.timeline((ticket >> 32) as u32, false),
@@ -912,7 +943,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             let job = crate::amdgpu_cs::QueuedJob {
                 order: None,
                 vm: vm.clone(),
-                submission: submission.clone(),
+                submission,
                 health: health.clone(),
                 deps,
                 update: vm.last_update(),
