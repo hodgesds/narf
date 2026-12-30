@@ -315,6 +315,28 @@ pub fn caps() -> Caps {
     caps
 }
 
+/// Ranges of the statics that a copy, a fill or a move of 32 bytes or
+/// more reads, for `FRAME_TCB` tagging (frame/ `tcb`): the compiler
+/// calls `memcpy` for the move of a large value, code that runs with
+/// FRAME closed included, and such a scope reads only its own key and
+/// the TCB key. They are written in FRAME rights, which leave the TCB
+/// key read-write: `CAPS` by the first large copy, `GUARD` by
+/// [`register_simd_guard`].
+pub fn tcb_ranges() -> [(&'static str, u64, u64); 2] {
+    [
+        (
+            "copy capabilities",
+            core::ptr::addr_of!(CAPS) as u64,
+            core::mem::size_of_val(&CAPS) as u64,
+        ),
+        (
+            "copy SIMD guard",
+            core::ptr::addr_of!(GUARD) as u64,
+            core::mem::size_of_val(&GUARD) as u64,
+        ),
+    ]
+}
+
 /// Probe and cache capabilities now. Call once from boot after
 /// CR4.OSXSAVE/XCR0 are set; copies before this still work (scalar
 /// and `rep` paths, lazy probe).

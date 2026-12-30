@@ -32,6 +32,8 @@
 //!   taken with FRAME closed, recursively;
 //! * the guard value of the stack canaries is tagged too, since
 //!   functions with a canary run and return with FRAME closed;
+//! * so is what `memcpy` and its kin choose their path by, since
+//!   the compiler has them move large values there too;
 //! * only when every one of those ranges tagged successfully
 //!   are the domain trap-stack swap hooks installed and the
 //!   trap-table half of the FRAME-close gate recorded
@@ -179,6 +181,10 @@ pub fn tag_bsp_trap_tables() {
     // function returns with, those of a closed scope included.
     let guard = core::ptr::addr_of!(crate::bare::canary::__stack_chk_guard) as u64;
     all_tagged &= tag_range("stack guard", guard, 8);
+    // So do the copies that it emits, of what decides how they copy.
+    for (what, va, len) in narf_arch::x86_64::memops::tcb_ranges() {
+        all_tagged &= tag_range(what, va, len);
+    }
     if !all_tagged {
         // Fail closed: no swap hooks, no live verification, so
         // gated entry downgrades instead of closing FRAME over
