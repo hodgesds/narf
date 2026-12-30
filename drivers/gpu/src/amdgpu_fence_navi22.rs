@@ -36,13 +36,27 @@ pub(crate) const ENGINES: usize = 10; // linux: n/a (NARF hook slot count)
 /// Interval between memory samples when no interrupt arrives.
 pub const POLL_US: u64 = 1000; // linux: n/a (NARF poll policy)
 
-static WAKERS: [WakerSlot; ENGINES] = [const { WakerSlot::new() }; ENGINES];
-static INTERRUPTS: [AtomicU64; ENGINES] = [const { AtomicU64::new(0) }; ENGINES];
+// NARF (https://github.com/hodgesds/narf), drivers/gpu/src/amdgpu_fence_navi22.rs
+// at cf4190e6f4. Keep each engine's IRQ writes off the other engines'
+// cache lines, and off the sequence read by waiters on every CPU.
+#[repr(align(64))]
+struct EngineSignal {
+    interrupts: AtomicU64,
+    waker: WakerSlot,
+}
+static SIGNALS: [EngineSignal; ENGINES] = [const {
+    EngineSignal {
+        interrupts: AtomicU64::new(0),
+        waker: WakerSlot::new(),
+    }
+}; ENGINES];
+
+#[repr(align(64))]
+struct ChangeSequence(AtomicU64);
+static CHANGE: ChangeSequence = ChangeSequence(AtomicU64::new(0));
 /// Bumped when the device is reset or lost: work emitted before it can
 /// never signal, so every waiter that started earlier completes with error.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static CHANGE: AtomicU64 = AtomicU64::new(0);
-static NEXT_CHANGE_WAITER: AtomicU64 = AtomicU64::new(1);
 /// Change waiters in fixed storage. Never a heap buffer: waiters
 /// register from whichever domain polls the future (a DRM syscall
 /// in USERSPACE_K, a DRIVER_2 service task) and `notify_change`
@@ -51,12 +65,21 @@ static NEXT_CHANGE_WAITER: AtomicU64 = AtomicU64::new(1);
 /// on (the shared-allocation sweep). Past the cap a waiter is not
 /// registered and completes on its hard deadline instead — the
 /// polling path that is always mandatory here.
-pub const MAX_CHANGE_WAITERS: usize = 128;
-static CHANGE_WAITERS: SharedRegistryLock<[Option<(u64, Waker)>; MAX_CHANGE_WAITERS]> =
-    SharedRegistryLock::new([const { None }; MAX_CHANGE_WAITERS]);
+pub const MAX_CHANGE_WAITERS: usize = u128::BITS as usize;
+
+struct ChangeWaiters {
+    // Each bit belongs to one Changed future until Drop. Notification
+    // only borrows its waker, so the index survives migration and re-poll.
+    active: u128,
+    slots: [Option<Waker>; MAX_CHANGE_WAITERS],
+}
+static CHANGE_WAITERS: SharedRegistryLock<ChangeWaiters> = SharedRegistryLock::new(ChangeWaiters {
+    active: 0,
+    slots: [const { None }; MAX_CHANGE_WAITERS],
+});
 
 pub(crate) fn change_sequence() -> u64 {
-    CHANGE.load(Ordering::Acquire)
+    CHANGE.0.load(Ordering::Acquire)
 }
 
 /// Wake every VMID/job waiter on any fence IRQ, or its hard deadline.
@@ -64,27 +87,43 @@ pub(crate) fn change_sequence() -> u64 {
 /// other's wakers. Capturing the sequence before sampling prevents lost IRQs.
 pub(crate) async fn wait_change(observed: u64, deadline_ns: u64) {
     struct Changed {
-        id: u64,
+        slot: Option<usize>,
         observed: u64,
         sleep: narf_time::SleepUntil,
     }
     impl Future for Changed {
         type Output = ();
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            {
-                let mine = (self.id, cx.waker().clone());
-                let old = {
-                    let mut waiters = CHANGE_WAITERS.lock();
-                    let slot = waiters
-                        .iter()
-                        .position(|slot| matches!(slot, Some((id, _)) if *id == self.id))
-                        .or_else(|| waiters.iter().position(Option::is_none));
-                    slot.and_then(|slot| waiters[slot].replace(mine))
-                };
-                // Dropped with the list unlocked, like every waker of it.
-                drop(old);
+            if change_sequence() != self.observed {
+                return Poll::Ready(());
             }
-            if CHANGE.load(Ordering::Acquire) != self.observed {
+            // As in NARF lib/src/waker_list.rs::WakerSlot::set, avoid a
+            // pair of task refcount writes on an unrelated re-poll.
+            let known = self.slot.is_some_and(|i| {
+                let waiters = CHANGE_WAITERS.lock();
+                waiters.slots[i]
+                    .as_ref()
+                    .is_some_and(|w| w.will_wake(cx.waker()))
+            });
+            if !known {
+                let mut incoming = Some(cx.waker().clone());
+                let mut waiters = CHANGE_WAITERS.lock();
+                if self.slot.is_none() && waiters.active != u128::MAX {
+                    let i = waiters.active.trailing_ones() as usize;
+                    waiters.active |= 1u128 << i;
+                    self.slot = Some(i);
+                }
+                if let Some(i) = self.slot {
+                    core::mem::swap(&mut waiters.slots[i], &mut incoming);
+                }
+                // Drop the guard before the replaced (or overflow) waker,
+                // which may hold the last reference to a task.
+                drop(waiters);
+                drop(incoming);
+            }
+            // An IRQ between the initial sample and registration must
+            // complete this wait even if it saw no registered waker.
+            if change_sequence() != self.observed {
                 return Poll::Ready(());
             }
             Pin::new(&mut self.sleep).poll(cx)
@@ -92,16 +131,19 @@ pub(crate) async fn wait_change(observed: u64, deadline_ns: u64) {
     }
     impl Drop for Changed {
         fn drop(&mut self) {
-            let old = CHANGE_WAITERS
-                .lock()
-                .iter_mut()
-                .find(|slot| matches!(slot, Some((id, _)) if *id == self.id))
-                .and_then(Option::take);
+            let Some(i) = self.slot else {
+                return;
+            };
+            let old = {
+                let mut waiters = CHANGE_WAITERS.lock();
+                waiters.active &= !(1u128 << i);
+                waiters.slots[i].take()
+            };
             drop(old);
         }
     }
     Changed {
-        id: NEXT_CHANGE_WAITER.fetch_add(1, Ordering::Relaxed),
+        slot: None,
         observed,
         sleep: narf_time::SleepUntil::new(
             narf_time::Deadline::after_ns(deadline_ns.saturating_sub(narf_time::monotonic_ns()))
@@ -124,29 +166,34 @@ pub fn generation() -> u64 {
 
 /// Publish one change to the shared fence and service-loop waiters.
 pub(crate) fn notify_change() {
-    CHANGE.fetch_add(1, Ordering::AcqRel);
-    // One at a time, each woken with the list unlocked.
-    let mut next = 0;
-    loop {
-        let found = {
+    CHANGE.0.fetch_add(1, Ordering::AcqRel);
+    // Bound IRQ stack usage and lock hold time. Each occupied index is
+    // visited at most once, even if a wake immediately registers again.
+    // A reused slot can get a harmless extra wake, never a lost change.
+    let mut remaining = u128::MAX;
+    while remaining != 0 {
+        let mut batch = [const { None }; 8];
+        {
             let waiters = CHANGE_WAITERS.lock();
-            waiters
-                .iter()
-                .enumerate()
-                .skip(next)
-                .find_map(|(i, slot)| slot.as_ref().map(|(_, waker)| (i, waker.clone())))
-        };
-        let Some((i, waker)) = found else {
-            return;
-        };
-        waker.wake();
-        next = i + 1;
+            remaining &= waiters.active;
+            for slot in &mut batch {
+                if remaining == 0 {
+                    break;
+                }
+                let i = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                *slot = waiters.slots[i].clone();
+            }
+        }
+        for waker in batch.into_iter().flatten() {
+            waker.wake();
+        }
     }
 }
 
 fn notify_engine(index: usize) {
-    INTERRUPTS[index].fetch_add(1, Ordering::AcqRel);
-    WAKERS[index].wake();
+    SIGNALS[index].interrupts.fetch_add(1, Ordering::AcqRel);
+    SIGNALS[index].waker.wake();
 }
 
 /// IH hook for an engine completion, in the interrupt.
@@ -164,7 +211,7 @@ pub fn notify_all() {
 }
 /// Observability: notifications delivered for `engine` since boot.
 pub fn interrupts(engine: Engine) -> u64 {
-    INTERRUPTS[engine as usize].load(Ordering::Relaxed)
+    SIGNALS[engine as usize].interrupts.load(Ordering::Relaxed)
 }
 /// Wrap-safe "fence value `current` has reached `target`".
 pub fn signaled(current: u32, target: u32) -> bool {
@@ -181,25 +228,18 @@ pub fn signaled(current: u32, target: u32) -> bool {
 struct Tick {
     engine: Engine,
     sleep: narf_time::SleepUntil,
-    /// `INTERRUPTS[engine]` when the tick was armed.
-    seen: Option<u64>,
+    /// The engine's interrupt count before sampling writeback.
+    seen: u64,
 }
 impl Future for Tick {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let interrupts = &INTERRUPTS[self.engine as usize];
-        let seen = match self.seen {
-            Some(seen) => seen,
-            None => {
-                // Snapshot before publishing the waker: an interrupt between
-                // the two still changes the counter checked below.
-                let seen = interrupts.load(Ordering::Acquire);
-                self.seen = Some(seen);
-                seen
-            }
-        };
-        WAKERS[self.engine as usize].set(cx.waker());
-        if interrupts.load(Ordering::Acquire) != seen {
+        let signal = &SIGNALS[self.engine as usize];
+        if signal.interrupts.load(Ordering::Acquire) != self.seen {
+            return Poll::Ready(());
+        }
+        signal.waker.set(cx.waker());
+        if signal.interrupts.load(Ordering::Acquire) != self.seen {
             return Poll::Ready(());
         }
         Pin::new(&mut self.sleep).poll(cx)
@@ -228,6 +268,9 @@ pub(crate) async fn wait<T, E>(
     let mut polls = _poll_limit;
     loop {
         let expired = deadline.expired();
+        // An IRQ during or just after the sample must trigger another
+        // sample immediately, even before Tick publishes its waker.
+        let seen = SIGNALS[engine as usize].interrupts.load(Ordering::Acquire);
         if let Some(value) = sample()? {
             return Ok(value);
         }
@@ -245,7 +288,7 @@ pub(crate) async fn wait<T, E>(
         Tick {
             engine,
             sleep: narf_time::SleepUntil::new(narf_time::Deadline::after_us(POLL_US).as_instant()),
-            seen: None,
+            seen,
         }
         .await;
     }
@@ -374,7 +417,7 @@ mod change_tests {
         let mut cb = Context::from_waker(&wb);
         let sequence = change_sequence();
         let deadline = narf_time::monotonic_ns().saturating_add(1_000_000_000);
-        let before = CHANGE_WAITERS.lock().len();
+        let before = CHANGE_WAITERS.lock().active.count_ones();
         let mut fa = alloc::boxed::Box::pin(wait_change(sequence, deadline));
         let mut fb = alloc::boxed::Box::pin(wait_change(sequence, deadline));
         if fa.as_mut().poll(&mut ca).is_ready() || fb.as_mut().poll(&mut cb).is_ready() {
@@ -396,8 +439,52 @@ mod change_tests {
         if raced.as_mut().poll(&mut ca).is_pending() {
             return TestResult::Fail("IRQ between sampling and registration was lost");
         }
-        if CHANGE_WAITERS.lock().len() != before {
+        // Cross a wake batch boundary, replace a waker and leave a hole
+        // in the first batch by cancelling a still-pending future.
+        let sequence = change_sequence();
+        let mut pending = core::array::from_fn::<_, 10, _>(|_| {
+            alloc::boxed::Box::pin(wait_change(sequence, deadline))
+        });
+        for waiter in &mut pending {
+            if waiter.as_mut().poll(&mut ca).is_ready() {
+                return TestResult::Fail("initial batch registration");
+            }
+        }
+        if pending[9].as_mut().poll(&mut cb).is_ready() {
+            return TestResult::Fail("changed waker completed a pending wait");
+        }
+        let [cancelled, rest @ ..] = pending;
+        drop(cancelled);
+        let count_a = a.0.load(Ordering::Relaxed);
+        let count_b = b.0.load(Ordering::Relaxed);
+        notify_change();
+        if a.0.load(Ordering::Relaxed) != count_a + 8 || b.0.load(Ordering::Relaxed) != count_b + 1
+        {
+            return TestResult::Fail("sparse broadcast skipped or duplicated a waiter");
+        }
+        drop(rest);
+        if CHANGE_WAITERS.lock().active.count_ones() != before {
             return TestResult::Fail("completed/cancelled fence wait retained a waker");
+        }
+        // Model a completion just after a stale read. The first poll must
+        // re-sample without yielding to the fallback timer.
+        let mut first = true;
+        let mut irq = core::pin::pin!(wait(
+            Engine::Gfx,
+            narf_time::Deadline::after_ms(1000),
+            (),
+            None,
+            || {
+                if core::mem::take(&mut first) {
+                    notify(Engine::Gfx);
+                    Ok(None)
+                } else {
+                    Ok(Some(()))
+                }
+            },
+        ));
+        if !matches!(irq.as_mut().poll(&mut ca), Poll::Ready(Ok(()))) {
+            return TestResult::Fail("IRQ during sample waited for the poll timer");
         }
         TestResult::Pass
     }
