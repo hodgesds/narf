@@ -33,7 +33,7 @@ mod ksm_tests;
 
 use alloc::vec::Vec;
 
-use super::fork_family::{self, Budget};
+use super::fork_family::{Budget, Places};
 use super::{vma_lock, AddressSpace, SwapPageState};
 use crate::frame::cow;
 use crate::leaf::{missing_tables, test_and_clear_accessed_for_reclaim};
@@ -150,7 +150,7 @@ impl AddressSpace {
 pub(crate) struct SharedSwapOut<'a> {
     /// The holders met so far, each kept from exiting.
     pub(crate) spaces: &'a mut Spaces,
-    /// What the pass may still do to find them and to build page tables for them.
+    /// What the pass may still do to build page tables for them.
     pub(crate) budget: &'a mut Budget,
 }
 
@@ -210,35 +210,23 @@ impl SharedSwapOut<'_> {
     }
 
     /// Everybody who has the page in `phys`: the owners in the reverse map, and those that
-    /// have it without a leaf, in the families of the owners, in the one that a fork left it
-    /// to, and in those that ksmd knows of a merged page. `None` if they are not as many as
-    /// the references of the frame.
+    /// have it without a leaf, in the family that a fork left it to, and in those that ksmd
+    /// knows of a merged page. `None` if they are not as many as the references of the frame.
     #[inline(never)]
     fn holders(&mut self, phys: PhysAddr) -> Option<Vec<Owner>> {
-        let Self { spaces, budget } = self;
+        let spaces = &mut *self.spaces;
         let mut holders: Vec<Owner> = Vec::new();
         holders.try_reserve(crate::rmap::owner_count(phys)).ok()?;
         crate::rmap::for_each_owner(phys, |owner| holders.push(owner));
         spaces.meet_all(holders.iter().copied());
         let references = || cow::count_beside_cache(phys).max(1) as usize;
-        // Nobody is looked for if there are more than the pass may ask.
-        let missing = references().saturating_sub(holders.len());
-        if missing != 0 && missing <= budget.asks() {
-            let known = (holders.iter())
-                .filter_map(|holder| Some((spaces.there(holder.root)?.fork_family(), holder.va)));
-            let (places, asked) = fork_family::places(phys, known, budget.asks());
-            budget.asked(asked);
-            for (family, _) in fork_family::by_family(&places) {
-                let met = spaces.meet_family(family, budget.asks());
-                budget.asked(met);
-            }
-            let met = &**spaces;
-            let members = |family| met.members(family);
-            // Fewer by now if one of them had given the page back and kept it for a batch.
-            let all = references();
-            let most = budget.asks();
-            let asked = fork_family::find_holders(phys, &mut holders, all, &places, members, most);
-            budget.asked(asked);
+        if holders.len() < references() {
+            let known =
+                (holders.iter()).filter_map(|holder| Some((spaces.there(holder.root)?, holder.va)));
+            let places = Places::of(phys, known);
+            places.find_others(phys, &mut holders, references, |root, space, look| {
+                spaces.ask(root, space, look);
+            });
         }
         (holders.len() == references()).then_some(holders)
     }

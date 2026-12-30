@@ -46,6 +46,8 @@ mod late_put;
 mod map_count;
 #[path = "mlock.rs"]
 mod mlock;
+#[path = "moved_ranges.rs"]
+mod moved_ranges;
 #[path = "nofault.rs"]
 mod nofault;
 #[path = "page_age.rs"]
@@ -1554,6 +1556,9 @@ struct RegionTable {
     /// For each mapping that had a page read back from swap, by its base, what
     /// [`crate::swap_cache::addresses_around`] remembers (`vma->swap_readahead_info`).
     swap_readahead: BTreeMap<u64, u64>,
+    /// The private mappings that `mremap` moved, by where their pages belong. `None` until
+    /// there is one.
+    moved: Option<Box<moved_ranges::MovedRanges>>,
 }
 
 #[derive(Debug)]
@@ -1569,10 +1574,11 @@ impl RegionEntry {
     /// ([`VMA_BYTES`]).
     #[inline]
     fn new(region: Region, mapping_id: u64) -> Self {
+        let bytes = VMA_BYTES + moved_ranges::bytes_of(&region);
         Self {
             region,
             mapping_id,
-            _memory: crate::KernelCharge::current_anyway(VMA_BYTES),
+            _memory: crate::KernelCharge::current_anyway(bytes),
         }
     }
 }
@@ -1880,6 +1886,7 @@ impl RegionTable {
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
             swap_readahead: BTreeMap::new(),
+            moved: None,
         })
     }
 
@@ -1921,6 +1928,7 @@ impl RegionTable {
             changes: Cell::new(0),
             settled: map_count::Settled::default(),
             swap_readahead: BTreeMap::new(),
+            moved: None,
         }
     }
 
@@ -2152,6 +2160,7 @@ impl RegionTable {
     fn insert_reserved(&mut self, region: Region) -> Option<Region> {
         self.invalidate_region_caches();
         self.acct.add_region(&region);
+        self.note_moved(&region);
         let base = region.base.as_u64();
         let id = self.next_mapping_id;
         self.next_mapping_id = self
@@ -2164,6 +2173,9 @@ impl RegionTable {
             .map(|entry| entry.region);
         if let Some(replaced) = &replaced {
             self.acct.sub_region(replaced);
+            self.forget_moved(replaced);
+            // Both may have the same place.
+            self.note_moved_at(base);
         }
         replaced
     }
@@ -2171,6 +2183,7 @@ impl RegionTable {
     fn push_sorted_reserved(&mut self, region: Region) {
         self.invalidate_region_caches();
         self.acct.add_region(&region);
+        self.note_moved(&region);
         let base = region.base.as_u64();
         let id = self.next_mapping_id;
         self.next_mapping_id = self
@@ -2190,6 +2203,7 @@ impl RegionTable {
         self.invalidate_region_caches();
         let region = self.by_base.remove(base)?.region;
         self.acct.sub_region(&region);
+        self.forget_moved(&region);
         let end = region.base.as_u64().saturating_add(region.len);
         self.demand_pages.retain_outside(region.base.as_u64(), end);
         self.cow_pages
@@ -2268,6 +2282,8 @@ impl RegionTable {
         if !current_perms.contains(RegionPerms::ANON_MERGEABLE) {
             return;
         }
+        // The pages of one mapping belong side by side (`can_vma_merge_after`).
+        let offset = current.phys.home_offset();
 
         let predecessor_base = self
             .by_base
@@ -2275,10 +2291,13 @@ impl RegionTable {
             .filter(|(_, entry)| {
                 entry.region.base.as_u64().saturating_add(entry.region.len) == base
                     && Self::anonymous_merge_compatible(entry.region.perms, current_perms)
+                    && entry.region.phys.home_offset() == offset
             })
             .map(|(predecessor_base, _)| predecessor_base);
         let successor_base = self.get(current_end).and_then(|successor| {
-            Self::anonymous_merge_compatible(current_perms, successor.perms).then_some(current_end)
+            (Self::anonymous_merge_compatible(current_perms, successor.perms)
+                && successor.phys.home_offset() == offset)
+                .then_some(current_end)
         });
         if predecessor_base.is_none() && successor_base.is_none() {
             return;
@@ -2351,6 +2370,7 @@ impl RegionTable {
         let destination = self
             .get_mut(destination_base)
             .expect("anonymous merge destination disappeared after source removal");
+        let len_before = destination.len;
         let absorb = |destination: &mut Region, source: &mut Region| {
             debug_assert_eq!(
                 destination.base.as_u64().saturating_add(destination.len),
@@ -2377,6 +2397,7 @@ impl RegionTable {
         if let Some(source) = successor.as_mut() {
             absorb(destination, source);
         }
+        self.resize_moved(destination_base, len_before);
         self.invalidate_mapping(destination_base);
     }
 
@@ -3653,8 +3674,9 @@ impl Drop for MmUser {
 // stack and code counters of `/proc/<pid>/status`. 1264: what a memory cgroup
 // is charged for it. 1296: the header of the map with what swap readahead
 // remembers for each mapping, and the count of the pages that swap lost. The
-// family of its forks took the place of what reclaim remembered here.) A kernel
-// that checks its lock orders keeps a few words more in each lock.
+// family of its forks took the place of what reclaim remembered here, and the
+// pointer to the table of the mappings that `mremap` moved has room below that.)
+// A kernel that checks its lock orders keeps a few words more in each lock.
 const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1296);
 
 /// How many address spaces give their memory back right now.
@@ -5056,7 +5078,8 @@ impl AddressSpace {
                 let ignored =
                     RegionPerms::COW.0 | RegionPerms::SOFT_CLEAN.0 | RegionPerms::HAD_PAGES.0;
                 let perms_match = (p.perms.0 & !ignored) == (tail_perms.0 & !ignored);
-                adjacent && perms_match
+                // One that `mremap` put there has pages that belong elsewhere.
+                adjacent && perms_match && p.phys.home_offset() == 0
             }
             None => false,
         };
@@ -6706,6 +6729,7 @@ impl AddressSpace {
         regions
             .acct
             .add_flat(region_perms, rl.saturating_sub(region_len));
+        regions.resize_moved(region_base, region_len);
         self.settle_commit(&mut regions, charge);
         drop(regions);
         drop(huge);
@@ -7246,6 +7270,13 @@ impl AddressSpace {
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
         if !sparse {
             moved_phys.resize(new_pages, PhysAddr::new(0));
+        }
+        // `copy_vma`: whoever has a page of it since a fork looks for it where it belongs. A
+        // mapping without one belongs where it is, and can join its neighbours there.
+        if regions.is_untouched(source_region_base) {
+            moved_phys.settle_here();
+        } else {
+            moved_phys.move_from(old_lo, new_lo);
         }
         let moved = Region {
             base: new_base,
@@ -8013,6 +8044,9 @@ impl AddressSpace {
         // A fixed wrapper preserves this slot across target retirement.
         regions.try_reserve_nodes(1)?;
 
+        // What the source has from now on belongs where it is (`dontunmap_complete`).
+        let untouched = regions.is_untouched(old_lo);
+        regions.forget_moved_at(old_lo);
         let source = regions
             .get_mut(old_lo)
             .expect("DONTUNMAP source disappeared under region lock");
@@ -8044,6 +8078,7 @@ impl AddressSpace {
                     .expect("DONTUNMAP rollback source disappeared")
                     .phys = core::mem::take(&mut moved.phys);
                 regions.acct.add_resident(source_perms, acct_moved_resident);
+                regions.note_moved_at(old_lo);
                 // x86 leaf removal above is deliberately local so normal
                 // teardown can batch shootdowns. Rollback is returning now,
                 // so invalidate every temporary destination translation
@@ -8086,6 +8121,12 @@ impl AddressSpace {
                     | RegionPerms::HAD_PAGES.0),
         );
         regions.invalidate_mapping(old_lo);
+        // As in `relocate_region_locked`.
+        if untouched {
+            moved.phys.settle_here();
+        } else {
+            moved.phys.move_from(old_lo, new_lo);
+        }
         assert!(regions.insert_reserved(moved).is_none());
         self.settle_commit(&mut regions, charge);
         // MREMAP_DONTUNMAP moves the page tables, guard markers included; the
@@ -14958,7 +14999,7 @@ impl AddressSpace {
             }
         }
         let mut retain = crate::frame::cow::begin_fork_retain();
-        let family = self.family_of_forks();
+        let (family, own) = (self.family_of_forks(), self.identity());
         let root_live = self.root.as_u64() != 0;
 
         #[cfg(target_arch = "x86_64")]
@@ -15013,6 +15054,7 @@ impl AddressSpace {
         };
 
         for region in parent.iter().filter(copied) {
+            let home_offset = region.phys.home_offset();
             let phys = if vma_advice::wiped_on_fork(region.perms) {
                 Ok(crate::region_backing::RegionBacking::new())
             } else if shmem_on_demand(region.perms) {
@@ -15098,7 +15140,8 @@ impl AddressSpace {
                                 // mapping, so more than one owner does not say
                                 // that the parent's leaf is read-only already.
                                 let alone = retain.retain(*page);
-                                crate::lru::note_fork(*page, word, family, at, alone);
+                                let home = at.wrapping_add(home_offset);
+                                crate::lru::note_fork(*page, word, family, home, alone, own);
                                 (alone || got) && writable
                             }
                         };
@@ -15867,6 +15910,8 @@ impl AddressSpace {
         // floor into construction avoids consuming serialized entropy for a
         // value that fork would immediately overwrite.
         let parent_floor = self.mmap_floor.load(core::sync::atomic::Ordering::Relaxed);
+        // The number of the child is to be the larger one ([`crate::lru::ForkNote::oldest`]).
+        self.identity();
         // SAFETY: caller's contract says paging is live. The parent's floor is
         // immutable after address-space construction and satisfies the helper's
         // mmap-window invariant.

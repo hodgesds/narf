@@ -20,11 +20,13 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::address_space::fork_family::{self, ASK_DIRECT};
+use crate::address_space::fork_family::{self, Places};
 use crate::address_space::{AddressSpace, RegionPerms};
+use crate::rmap::Owner;
 use crate::vmstat::{count_event, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
@@ -145,8 +147,7 @@ pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => migrate_frame_cached(src),
         1 if crate::frame::cow::count_beside_cache(src) <= 1 => migrate_frame_single(src),
-        _ => migrate_frame_multi(src, None, None, ASK_DIRECT)
-            .inspect_err(|error| count_failed(*error)),
+        _ => migrate_frame_multi(src, None, None).inspect_err(|error| count_failed(*error)),
     }
 }
 
@@ -164,49 +165,23 @@ pub fn shared_private_page(space: &AddressSpace, va: VirtAddr) -> Option<PhysAdd
 }
 
 /// Move the page that [`shared_private_page`] gave for `va` of `space`, in frame `src`, to
-/// `node`, for everybody who has it (`MPOL_MF_MOVE_ALL`). The kernel keeps its own pages,
-/// as those of the vDSO and the zero page: [`MigrateError::Pinned`] (`folio_isolate_lru`).
+/// `node`, for everybody who has it (`MPOL_MF_MOVE_ALL`, `migrate_misplaced_folio`). The kernel
+/// keeps its own pages, as those of the vDSO and the zero page: [`MigrateError::Pinned`]
+/// (`folio_isolate_lru`).
 ///
-/// The caller holds no lock: a holder that has ended meanwhile may go here.
+/// The caller holds no lock: a holder that has ended meanwhile may go here, and others get the
+/// CPU if there are many.
 pub fn migrate_shared_private_page(
     space: &AddressSpace,
     va: VirtAddr,
     src: PhysAddr,
     node: usize,
 ) -> Result<PhysAddr, MigrateError> {
-    move_for_all(space, va, src, node, ASK_DIRECT)
-}
-
-/// [`migrate_shared_private_page`] in a page fault (`migrate_misplaced_folio`), which does
-/// not keep the program for long: a page that more than [`ASK_IN_FAULT`] processes may
-/// have stays.
-pub fn migrate_misplaced_shared_page(
-    space: &AddressSpace,
-    va: VirtAddr,
-    src: PhysAddr,
-    node: usize,
-) -> Result<PhysAddr, MigrateError> {
-    if crate::frame::cow::count(src) as usize > ASK_IN_FAULT {
-        return Err(MigrateError::Raced);
-    }
-    move_for_all(space, va, src, node, ASK_IN_FAULT)
-}
-
-/// How often a page fault asks at most for the holders of a page.
-const ASK_IN_FAULT: usize = 1 << 10;
-
-fn move_for_all(
-    space: &AddressSpace,
-    va: VirtAddr,
-    src: PhysAddr,
-    node: usize,
-    most: usize,
-) -> Result<PhysAddr, MigrateError> {
     if node >= crate::frame::MAX_NUMA_NODES {
         return Err(MigrateError::Failed);
     }
     let va = VirtAddr::new(va.as_u64() & !0xFFF);
-    let moved = migrate_frame_multi(src, Some((space, va)), Some(node), most);
+    let moved = migrate_frame_multi(src, Some((space, va)), Some(node));
     if moved == Err(MigrateError::Raced) && space.maps_kernel_pages(va) {
         return Err(MigrateError::Pinned);
     }
@@ -282,43 +257,117 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     moved.inspect_err(|error| count_failed(*error))
 }
 
-/// The address spaces of the fork families that a page which moves is looked for in.
-struct Families {
-    /// By page-table root.
+/// Who has a page that moves.
+struct Holders {
+    owners: Vec<Owner>,
+    /// Their address spaces, by page-table root.
     spaces: BTreeMap<u64, Arc<AddressSpace>>,
-    /// The roots of each family.
-    members: BTreeMap<u64, Vec<u64>>,
-    /// How many more may be listed.
-    left: usize,
 }
 
-impl Families {
-    /// Have those of `family`.
-    fn meet(&mut self, family: u64) {
-        if family != 0 && !self.members.contains_key(&family) {
-            let spaces = &mut self.spaces;
-            let mut roots = Vec::new();
-            self.left -= fork_family::for_each_member(family, self.left, |space| {
-                if let Some(space) = space.upgrade() {
-                    roots.push(space.root.as_u64());
-                    spaces.insert(space.root.as_u64(), space);
-                }
-            });
-            self.members.insert(family, roots);
+impl Holders {
+    /// Those whom the reverse map names for the page in `src`, and `seen`.
+    fn known(src: PhysAddr, seen: Option<(&AddressSpace, VirtAddr)>) -> Self {
+        let mut owners: Vec<Owner> = Vec::new();
+        crate::rmap::for_each_owner(src, |owner| owners.push(owner));
+        if let Some((space, va)) = seen {
+            let seen = Owner {
+                root: space.root,
+                va,
+            };
+            if !owners.contains(&seen) {
+                owners.push(seen);
+            }
         }
+        let mut holders = Self {
+            owners,
+            spaces: BTreeMap::new(),
+        };
+        if let Some((space, _)) = seen {
+            // Mostly the others are of its family.
+            holders.meet(space.fork_family());
+        }
+        holders
     }
 
-    /// Those of `family`, once it was met.
-    fn members(&self, family: u64) -> impl Iterator<Item = &AddressSpace> {
-        (self.members.get(&family).into_iter().flatten())
-            .filter_map(move |root| self.spaces.get(root).map(|space| &**space))
+    /// Have the address spaces of those owners who are in `family`. One by one each would be
+    /// looked for among all tasks.
+    fn meet(&mut self, family: u64) {
+        let mut roots: Vec<u64> = (self.owners.iter())
+            .map(|owner| owner.root.as_u64())
+            .filter(|root| !self.spaces.contains_key(root))
+            .collect();
+        if family == 0 || roots.is_empty() {
+            return;
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        let mut left = roots.len();
+        let spaces = &mut self.spaces;
+        let wants = |root: PhysAddr| roots.binary_search(&root.as_u64()).is_ok();
+        fork_family::for_each_member(family, 0, wants, |root, space| {
+            if let Some(space) = space.upgrade() {
+                spaces.insert(root.as_u64(), space);
+            }
+            left = left.saturating_sub(1);
+            if left == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
     }
 
-    /// The address space with the page tables at `root`. One that is not in a family
-    /// here is looked for among all tasks.
-    fn space(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
-        let known = self.spaces.get(&root.as_u64()).cloned();
-        known.or_else(|| resolve_address_space(root))
+    /// The address space of `owner`.
+    fn space(&mut self, owner: Owner) -> Option<Arc<AddressSpace>> {
+        let root = owner.root.as_u64();
+        if let Some(space) = self.spaces.get(&root) {
+            return Some(space.clone());
+        }
+        let space = resolve_address_space(owner.root)?;
+        self.spaces.insert(root, space.clone());
+        Some(space)
+    }
+
+    /// Whether one of them has the page in a shared mapping. Has the address spaces of all.
+    fn has_shared_mapping(&mut self) -> bool {
+        for index in 0..self.owners.len() {
+            let owner = self.owners[index];
+            let known = self.spaces.contains_key(&owner.root.as_u64());
+            let Some(space) = self.space(owner) else {
+                continue;
+            };
+            if (space.perms_covering(owner.va, 1))
+                .is_some_and(|perms| perms.contains(RegionPerms::SHARED))
+            {
+                return true;
+            }
+            if !known {
+                self.meet(space.fork_family());
+            }
+        }
+        false
+    }
+
+    /// Add those who have the page in `src` without a leaf (`rmap_walk`), until there are as many
+    /// as `references`. Those who have unmapped it let go of it: their references may wait for a
+    /// batch only.
+    fn find_others(&mut self, src: PhysAddr, references: impl Fn() -> usize) {
+        let Self { owners, spaces } = self;
+        for space in spaces.values() {
+            space.flush_deferred();
+        }
+        let known = (owners.iter())
+            .filter_map(|owner| Some((&**spaces.get(&owner.root.as_u64())?, owner.va)));
+        let places = Places::of(src, known);
+        places.find_others(src, owners, references, |root, space, look| {
+            let Some(space) = space.upgrade() else {
+                return;
+            };
+            space.flush_deferred();
+            if look(&space) {
+                spaces.insert(root.as_u64(), space);
+            }
+        });
     }
 }
 
@@ -326,9 +375,9 @@ impl Families {
 ///
 /// Its holders are the rmap owners, `seen`, who is known to have it, and those that have
 /// it without a leaf, in their fork families and in those that ksmd knows of a merged page
-/// ([`crate::address_space::fork_family`]; Linux `rmap_walk`), of whom it asks `most`
-/// at the most. If they are fewer than the references of the frame, it stays
-/// (`folio_migrate_mapping`). So does the zero page, which KSM keeps.
+/// ([`crate::address_space::fork_family`]; Linux `rmap_walk`). If they are fewer than the
+/// references of the frame, it stays (`folio_migrate_mapping`). So does the zero page, which
+/// KSM keeps.
 ///
 /// Copies `src` into a new `dst`, pre-counts `dst`'s COW refcount to the holder
 /// count BEFORE any owner can reach it — so a write during migration faults into
@@ -355,7 +404,6 @@ fn migrate_frame_multi(
     src: PhysAddr,
     seen: Option<(&AddressSpace, VirtAddr)>,
     node: Option<usize>,
-    most: usize,
 ) -> Result<PhysAddr, MigrateError> {
     if crate::frame::cow::is_pinned(src) || crate::ksm::is_zero_page(src) {
         return Err(MigrateError::Pinned);
@@ -365,24 +413,7 @@ fn migrate_frame_multi(
     let Some(_ksm) = crate::ksm_pages::try_lock(src) else {
         return Err(MigrateError::Raced);
     };
-    let mut owners: Vec<crate::rmap::Owner> = Vec::new();
-    crate::rmap::for_each_owner(src, |o| owners.push(o));
-    let mut families = Families {
-        spaces: BTreeMap::new(),
-        members: BTreeMap::new(),
-        left: most,
-    };
-    if let Some((space, va)) = seen {
-        let seen = crate::rmap::Owner {
-            root: space.root,
-            va,
-        };
-        if !owners.contains(&seen) {
-            owners.push(seen);
-        }
-        // Mostly the owners are of its family, and are not looked for one by one.
-        families.meet(space.fork_family());
-    }
+    let mut holders = Holders::known(src, seen);
 
     // Refuse to migrate a frame ANY owner maps SHARED (MAP_SHARED, SysV/native
     // shmem, device buffers, the vvar page): those frames are owned by an external
@@ -394,34 +425,19 @@ fn migrate_frame_multi(
     // multi-owner path must too. Refuse the WHOLE migration (not per owner) so a
     // mixed owner set never leaves a SHARED owner mapping a freed `src`. The
     // compactor treats this as an unmovable block and moves on.
-    let mut known: Vec<(u64, VirtAddr)> = Vec::new();
-    for owner in &owners {
-        if let Some(aspace) = families.space(owner.root) {
-            if aspace
-                .perms_covering(owner.va, 1)
-                .is_some_and(|p| p.contains(RegionPerms::SHARED))
-            {
-                return Err(MigrateError::Failed);
-            }
-            families.meet(aspace.fork_family());
-            known.push((aspace.fork_family(), owner.va));
-        }
+    if holders.has_shared_mapping() {
+        return Err(MigrateError::Failed);
     }
 
-    let references = crate::frame::cow::count_beside_cache(src) as usize;
-    if owners.len() < references && references - owners.len() <= most {
-        let (places, _) = fork_family::places(src, known.into_iter(), most);
-        for (family, _) in fork_family::by_family(&places) {
-            families.meet(family);
-        }
-        let members = |family| families.members(family);
-        fork_family::find_holders(src, &mut owners, references, &places, members, most);
+    let references = || crate::frame::cow::count_beside_cache(src).max(1) as usize;
+    if holders.owners.len() < references() {
+        holders.find_others(src, references);
     }
-    let n = owners.len();
-    if n != references || n < 2 {
+    let n = holders.owners.len();
+    if n != references() {
         // Somebody has the page who is neither a holder that is known nor the swap cache
         // (`folio_migrate_mapping`), or the count changed under us between the gate and
-        // the snapshot.
+        // the snapshot. One holder may be left by now, and has the page moved like several.
         return Err(MigrateError::Raced);
     }
 
@@ -451,7 +467,7 @@ fn migrate_frame_multi(
     let moving = crate::swap_cache::start_move(src, dst, n as u32);
     if moving.is_none() {
         crate::swap_cache::give_up(src);
-        if crate::frame::cow::count(src) as usize != n {
+        if crate::frame::cow::count(src).max(1) as usize != n {
             // Somebody found it in the cache just now, and is about to map it.
             for _ in 0..n {
                 crate::frame::cow::dec_ref(dst);
@@ -463,8 +479,9 @@ fn migrate_frame_multi(
 
     // Repoint each owner atomically under its region lock.
     let mut moved = 0usize;
-    for owner in &owners {
-        let ok = match families.space(owner.root) {
+    for index in 0..n {
+        let owner = holders.owners[index];
+        let ok = match holders.space(owner) {
             // SAFETY: `dst` holds a copy of `src`; the AS is a live pinned root.
             Some(aspace) => unsafe { aspace.repoint_shared_page(owner.va, src, dst) }.is_ok(),
             None => false,

@@ -117,6 +117,11 @@ impl RegionTable {
         {
             return Err(AddressSpaceError::StackLimit);
         }
+        // `expand_downwards`: no page belongs below address 0, though the mapping may have
+        // been moved up from there.
+        if old_base.wrapping_add(stack.phys.home_offset()) < growth {
+            return Err(AddressSpaceError::StackLimit);
+        }
         if stack.perms.contains(RegionPerms::LOCKED)
             && !limits.bypass_memlock
             && self.locked_bytes().saturating_add(growth) > limits.memlock_bytes
@@ -482,6 +487,34 @@ mod tests {
     kernel_test_in!(
         "memory/stack",
         smoke_stack_growth_has_the_limits_of_the_task
+    );
+
+    /// A stack that `mremap` moved up from the first pages of an address space grows as far down
+    /// as it could have there (`expand_downwards`).
+    fn smoke_stack_that_moved_grows_as_far_as_before() -> TestResult {
+        with_space(|space| {
+            const PAGES_BELOW: i64 = 32;
+            let from = PAGES_BELOW as u64 * PAGE_SIZE;
+            map(space, from, 1, stack() | RegionPerms::HAD_PAGES)?;
+            let (from, to) = (VirtAddr::new(from), VirtAddr::new(at(0)));
+            // SAFETY: the test's own live root, and both ranges are aligned and apart.
+            unsafe { space.relocate_region(from, PAGE_SIZE, to, PAGE_SIZE) }
+                .map_err(|_| "the stack did not move")?;
+            if grow(space, at(-PAGES_BELOW - 1)) != Err(AddressSpaceError::StackLimit)
+                || mappings(space) != [(at(0), 1)]
+            {
+                return Err("the stack grew to where no page can belong");
+            }
+            grow(space, at(-PAGES_BELOW)).map_err(|_| "the stack did not grow")?;
+            if mappings(space) != [(at(-PAGES_BELOW), PAGES_BELOW as u64 + 1)] {
+                return Err("the stack is not as large as it should be");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/stack",
+        smoke_stack_that_moved_grows_as_far_as_before
     );
 
     /// The limits are asked for once, only where there is a stack, and without a lock:

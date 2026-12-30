@@ -6,15 +6,14 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use super::{for_each_member, AddressSpace, BATCH};
+use super::{for_each_member, AddressSpace, __count_members as members, BATCH};
 use crate::address_space::{Conform, Region, RegionPerms};
 use crate::frame::cow;
-use crate::migrate::{
-    migrate_misplaced_shared_page, migrate_shared_private_page, shared_private_page, MigrateError,
-};
+use crate::migrate::{migrate_shared_private_page, shared_private_page, MigrateError};
 use crate::{PhysAddr, VirtAddr};
 
 type Check = Result<(), TestResult>;
@@ -43,15 +42,23 @@ fn fork(parent: &Arc<AddressSpace>) -> Result<Arc<AddressSpace>, TestResult> {
     Ok(child)
 }
 
-/// How many are in `family`, of which `most` are gone through.
-fn count(family: u64, most: usize) -> usize {
+/// How many are in `family` whose number is not below `oldest`. It breaks off after `most`.
+fn count(family: u64, oldest: u64, most: usize) -> usize {
     let mut met = 0;
-    for_each_member(family, most, |_| met += 1);
+    let everybody = |_| true;
+    for_each_member(family, oldest, everybody, |root, space| {
+        met += usize::from(space.upgrade().is_some_and(|space| space.root == root));
+        if met < most {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    });
     met
 }
 
 /// A family has everybody who came from a fork in it, however many, and nobody who
-/// ended.
+/// ended. A child comes after its parent.
 fn smoke_fork_family_has_who_is_there() -> TestResult {
     run(|| {
         const CHILDREN: usize = BATCH + 6;
@@ -68,20 +75,25 @@ fn smoke_fork_family_has_who_is_there() -> TestResult {
             grandchild.fork_family() == family,
             "the grandchild is in another family",
         )?;
+        check(members(family) == CHILDREN + 2, "not everybody is there")?;
         check(
-            count(family, usize::MAX) == CHILDREN + 2,
-            "not everybody is there",
+            count(family, 0, BATCH + 1) == BATCH + 1,
+            "it does not break off",
         )?;
-        check(count(family, BATCH + 1) == BATCH + 1, "went on too far")?;
+        check(
+            count(family, children[0].identity(), usize::MAX) == CHILDREN + 1,
+            "the parent does not come before its children",
+        )?;
+        check(
+            count(family, grandchild.identity(), usize::MAX) == 1,
+            "somebody comes after the last",
+        )?;
         children.truncate(1);
-        check(count(family, usize::MAX) == 3, "who ended is still there")?;
+        check(members(family) == 3, "who ended is still there")?;
         drop(parent);
-        check(
-            count(family, usize::MAX) == 2,
-            "the family went with the first",
-        )?;
+        check(members(family) == 2, "the family went with the first")?;
         drop((children, grandchild));
-        check(count(family, usize::MAX) == 0, "somebody is left")
+        check(members(family) == 0, "somebody is left")
     })
 }
 kernel_test_in!("memory/migrate", smoke_fork_family_has_who_is_there);
@@ -171,14 +183,6 @@ fn smoke_migrate_page_that_a_child_never_touched() -> TestResult {
         // SAFETY: the frame behind the page, in the direct map.
         let byte = unsafe { *new.kernel_ptr::<u8>() };
         check(byte == 0x7b, "the contents stayed behind")?;
-        let again = migrate_misplaced_shared_page(&parent, AT, new, node_of(new))
-            .map_err(|_| TestResult::Fail("the page did not move in a page fault"))?;
-        for space in [&parent, &child, &sibling] {
-            check(
-                again != new && frame(space) == again,
-                "a page fault moved it for some",
-            )?;
-        }
         Ok(())
     })
 }
@@ -186,6 +190,38 @@ kernel_test_in!(
     "memory/migrate",
     smoke_migrate_page_that_a_child_never_touched
 );
+
+/// A page moves too when all others who had it have unmapped it just now, and a write goes to it
+/// at its new place.
+fn smoke_migrate_page_that_others_unmapped() -> TestResult {
+    run(|| {
+        let (parent, phys) = with_page(0x7b)?;
+        let (child, sibling) = (fork(&parent)?, fork(&parent)?);
+        for space in [&child, &sibling] {
+            // The reference may wait in a batch still.
+            space
+                .unmap_region(AT)
+                .map_err(|_| TestResult::Fail("munmap"))?;
+        }
+        let new = migrate_shared_private_page(&parent, AT, phys, node_of(phys))
+            .map_err(|_| TestResult::Fail("the page did not move"))?;
+        check(
+            new != phys && frame(&parent) == new && leaf(&parent) == Some(new),
+            "the page is where it was",
+        )?;
+        check(
+            cow::count(phys) == 0 && cow::count(new) <= 1,
+            "somebody has it who is gone, or the old frame",
+        )?;
+        // SAFETY: the fixture's live root; what a store does.
+        unsafe { parent.cow_split_on_write(AT) }.map_err(|_| TestResult::Fail("write fault"))?;
+        check(
+            frame(&parent) == new && child.region_count() == 0,
+            "a page of one process is copied, or the child has it again",
+        )
+    })
+}
+kernel_test_in!("memory/migrate", smoke_migrate_page_that_others_unmapped);
 
 /// Code that moves while nobody maps it is known to the instruction caches once somebody can
 /// run it.
