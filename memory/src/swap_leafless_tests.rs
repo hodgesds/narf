@@ -5,12 +5,15 @@
 //! Pages that have no leaf go to swap, and their swap entries stay with them until somebody
 //! needs the page: behind `PROT_NONE`, and in a fork child that has touched nothing.
 
+use alloc::vec::Vec;
+
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::tests::{
     check, frame, leaf, mapped, mapped_as, page, pass, reads, run, run_family, Check, Process,
 };
 use super::AddressSpace;
+use crate::address_space::swap_leafless::BATCH;
 use crate::address_space::{MremapLimits, RegionPerms};
 use crate::leaf::walk_to_leaf;
 use crate::{PageView, VirtAddr, ZapOutcome};
@@ -193,6 +196,48 @@ fn smoke_swap_entry_goes_with_its_page() -> TestResult {
     })
 }
 kernel_test_in!("memory/swap", smoke_swap_entry_goes_with_its_page);
+
+/// More pages than are handled at once, which a child that has touched nothing has in swap: a
+/// fork copies all of them, a core dump goes as far as the last one, and munmap drops them all.
+fn smoke_swap_entries_of_many_pages() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3590_0000;
+    const PAGES: usize = 2 * BATCH + 3;
+    const LEN: u64 = PAGES as u64 * PAGE;
+    run_family(|| {
+        let bytes: Vec<u8> = (1..=PAGES as u8).collect();
+        let parent = Process::new(mapped(BASE, &bytes)?);
+        let child = parent.fork()?;
+        check(pass(&parent) == PAGES, "a page stayed")?;
+        let grandchild = child.fork()?;
+        let first = page(BASE, 0);
+        for space in [&child, &grandchild] {
+            check(
+                space.memory_stats().swapped_pages == PAGES as u64,
+                "a page is not in swap, or a fork lost one",
+            )?;
+            check(
+                space.swapped_extent(first, LEN) == LEN,
+                "a dump would end too early",
+            )?;
+        }
+        child
+            .punch_fixed(page(BASE, 1), LEN - PAGE)
+            .map_err(|_| TestResult::Fail("munmap"))?;
+        check(
+            child.memory_stats().swapped_pages == 1 && child.swapped_extent(first, LEN) == PAGE,
+            "not just the page that is left is in swap",
+        )?;
+        check(reads(&child, first, 1), "the page that is left")?;
+        for (index, byte) in (0u64..).zip(bytes) {
+            check(
+                reads(&grandchild, page(BASE, index), byte),
+                "the contents of the grandchild",
+            )?;
+        }
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!("memory/swap", smoke_swap_entries_of_many_pages);
 
 /// swapoff finds the pages of those who have no leaf for them, and what nobody may use is
 /// still not mapped then.

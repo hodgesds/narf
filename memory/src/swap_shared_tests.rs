@@ -21,7 +21,6 @@ use crate::leaf::{__set_accessed_for_test, walk_to_leaf};
 use crate::migrate::{migrate_shared_private_page, MigrateError};
 use crate::paging::{flags_at, translate};
 use crate::reclaim::AnonScan;
-use crate::vmstat::{kind_of, PageKind};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
@@ -354,11 +353,6 @@ impl Drop for Process {
         }
     }
 }
-
-const ANY: AnonScan = AnonScan {
-    used: true,
-    ..AnonScan::ALL
-};
 
 /// How many pages of `space` go that one pass takes off the lists, in use or not.
 pub(super) fn pass(space: &AddressSpace) -> usize {

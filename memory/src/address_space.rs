@@ -17272,8 +17272,9 @@ impl AddressSpace {
         use crate::migrate::{migrate_shared_private_page, shared_private_page};
         let for_all = |phys: PhysAddr| {
             // SAFETY: narf-frame supplies the topology hook.
-            !all || crate::ksm::is_zero_page(phys)
-                || unsafe { crate::frame::narf_phys_node(phys.raw()) } == node
+            let there = unsafe { crate::frame::narf_phys_node(phys.raw()) } == node;
+            !all || there
+                || crate::ksm::is_zero_page(phys)
                 || migrate_shared_private_page(self, va, phys, node).is_ok()
                 || self.maps_kernel_pages(va)
         };

@@ -22,15 +22,15 @@
 //!
 //! All of this is under the region lock.
 
-use super::{
-    demand_map_error, AddressSpace, AddressSpaceError, RegionTable, SwapPageState, SWAP_LEAF_BATCH,
-};
+use super::{demand_map_error, AddressSpace, AddressSpaceError, RegionTable, SwapPageState};
 use crate::region_backing::{RegionBacking, Slot};
 use crate::swap::{SwapPte, SwapSlot};
 use crate::{VirtAddr, PAGE_SIZE};
 
 /// Slots and mappings that [`RegionTable::next_kept`] goes through at once.
 const LOOK: usize = 4096;
+/// Entries that are handled at once. They lie on the stack of a fork, a fault or an exit.
+pub(super) const BATCH: usize = 32;
 
 impl RegionTable {
     /// The swap entry that the page at `va` has in the place of its frame.
@@ -148,7 +148,7 @@ impl RegionTable {
 
 /// Drop the references that `entries` have to their slots in swap.
 fn discard(entries: &mut [SwapPte]) {
-    let mut slots = [SwapSlot::NONE; SWAP_LEAF_BATCH];
+    let mut slots = [SwapSlot::NONE; BATCH];
     crate::swap::swap_discard_batch_noalloc(entries, &mut slots);
 }
 
@@ -157,12 +157,12 @@ fn discard(entries: &mut [SwapPte]) {
 /// all taken out of `copy`.
 #[inline(never)]
 pub(super) fn duplicate_entries(copy: &mut RegionBacking) -> Result<(), AddressSpaceError> {
-    let mut entries = [SwapPte::NONE; SWAP_LEAF_BATCH];
+    let mut entries = [SwapPte::NONE; BATCH];
     let mut from = 0;
     loop {
         let mut count = 0;
         let mut next = from;
-        for (index, entry) in copy.swap_entries(from, copy.len()).take(SWAP_LEAF_BATCH) {
+        for (index, entry) in copy.swap_entries(from, copy.len()).take(BATCH) {
             entries[count] = entry;
             count += 1;
             next = index + 1;
@@ -182,7 +182,7 @@ pub(super) fn duplicate_entries(copy: &mut RegionBacking) -> Result<(), AddressS
 /// their slots, which goes.
 #[inline(never)]
 fn drop_entries(copy: &mut RegionBacking, owned: usize) {
-    let mut entries = [SwapPte::NONE; SWAP_LEAF_BATCH];
+    let mut entries = [SwapPte::NONE; BATCH];
     let mut count = 0;
     let mut from = 0;
     loop {
@@ -196,7 +196,7 @@ fn drop_entries(copy: &mut RegionBacking, owned: usize) {
             entries[count] = entry;
             count += 1;
         }
-        if count == SWAP_LEAF_BATCH {
+        if count == BATCH {
             discard(&mut entries);
             count = 0;
         }
@@ -221,9 +221,20 @@ impl AddressSpace {
     pub fn swapped_extent(&self, base: VirtAddr, len: u64) -> u64 {
         let lo = base.as_u64();
         let hi = lo.saturating_add(len);
+        let (mut kept, mut cursor) = (None, lo);
+        while cursor < hi {
+            // The program decides how much there is to go through, and the lock keeps interrupts
+            // off.
+            let table = self.regions.lock();
+            for _ in 0..BATCH {
+                let Some((va, _)) = table.next_kept(&mut cursor, hi, |_| true) else {
+                    break;
+                };
+                kept = Some(va);
+            }
+        }
         let table = self.regions.lock();
         let recorded = (table.swap_pages.range(lo..hi).next_back()).map(|(&va, _)| va);
-        let kept = table.kept_entries(lo, hi).last().map(|(va, _)| va);
         recorded.max(kept).map_or(0, |va| va + PAGE_SIZE - lo)
     }
 
@@ -260,12 +271,12 @@ impl AddressSpace {
     #[cold]
     #[inline(never)]
     pub(super) fn discard_kept_entries(regions: &mut RegionTable, lo: u64, hi: u64) {
-        let mut pages = [0u64; SWAP_LEAF_BATCH];
-        let mut entries = [SwapPte::NONE; SWAP_LEAF_BATCH];
+        let mut pages = [0u64; BATCH];
+        let mut entries = [SwapPte::NONE; BATCH];
         let mut from = lo;
         loop {
             let mut count = 0;
-            for (va, _) in regions.kept_entries(from, hi).take(SWAP_LEAF_BATCH) {
+            for (va, _) in regions.kept_entries(from, hi).take(BATCH) {
                 pages[count] = va;
                 count += 1;
             }
@@ -273,7 +284,7 @@ impl AddressSpace {
                 *entry = (regions.take_kept(*va)).expect("found under the same lock");
             }
             discard(&mut entries[..count]);
-            if count < SWAP_LEAF_BATCH {
+            if count < BATCH {
                 return;
             }
             from = pages[count - 1] + PAGE_SIZE;

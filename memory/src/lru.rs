@@ -1206,13 +1206,6 @@ pub(crate) fn fork_note(phys: PhysAddr) -> Option<ForkNote> {
     })
 }
 
-/// The page at `from` is in two frames from now on, and `to` is the other one.
-pub(crate) fn copy_fork_note(from: PhysAddr, to: PhysAddr) {
-    if let Some(note) = fork_note(from) {
-        set_file_key(to, [note.family, note.home, note.oldest]);
-    }
-}
-
 /// Whether reclaim leaves the page at `phys` alone from now on, because it is locked in
 /// memory (`mlock_folio`, `munlock_folio`). For any context.
 pub(crate) fn set_unevictable(phys: PhysAddr, stays: bool) {

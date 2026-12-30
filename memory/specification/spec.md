@@ -962,8 +962,6 @@ pub fn lru::set_file_key(phys: PhysAddr, key: FileKey);
 pub(crate) struct lru::ForkNote { pub(crate) family: u64, pub(crate) home: u64, pub(crate) oldest: u64 }
 pub(crate) fn lru::note_fork(phys: PhysAddr, word: u32, family: u64, home: u64, alone: bool, own: u64);
 pub(crate) fn lru::fork_note(phys: PhysAddr) -> Option<ForkNote>;
-/// The page at `from` is in two frames from now on, and `to` is the other one.
-pub(crate) fn lru::copy_fork_note(from: PhysAddr, to: PhysAddr);
 /// Use of a page through a file (`folio_mark_accessed`): the first one marks it, the second
 /// one makes it active. A mapping of shared pages that ends, gets guard markers there, or lets
 /// go of them (`MADV_DONTNEED`), counts as one use of each that was used through it
