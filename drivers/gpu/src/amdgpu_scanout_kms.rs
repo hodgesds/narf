@@ -590,23 +590,22 @@ fn atomic_fbs(
             }
             let index = object.checked_sub(crate::drm_native_planes::PRIMARY_PLANE_ID_BASE)?;
             let crtc = card.crtcs.get(index as usize)?;
-            Some(crate::drm::atomic::PlaneState {
-                id: object,
-                crtc_id: Some(crtc.id),
-                fb_id: crtc.primary_fb,
-                ..Default::default()
-            })
+            Some((Some(crtc.id), crtc.primary_fb))
         };
-        if let Some(mut p) = crate::drm_native_planes::plane_state(card, object).or_else(primary) {
+        let binding = card
+            .native_plane(object)
+            .and_then(|plane| crate::drm_native_planes::plane_binding(card, plane))
+            .or_else(primary);
+        if let Some((mut crtc, mut fb)) = binding {
             for (&prop, &value) in req.props[at..end].iter().zip(&req.values[at..end]) {
                 if prop == PLANE_FB_ID_PROP_ID {
-                    p.fb_id = (value != 0).then_some(value as u32)
+                    fb = (value != 0).then_some(value as u32);
                 }
                 if prop == PLANE_CRTC_ID_PROP_ID {
-                    p.crtc_id = (value != 0).then_some(value as u32)
+                    crtc = (value != 0).then_some(value as u32);
                 }
             }
-            if let (Some(fb), Some(_)) = (p.fb_id, p.crtc_id) {
+            if let (Some(fb), Some(_)) = (fb, crtc) {
                 emit(fb)?;
             }
         }

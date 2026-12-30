@@ -388,6 +388,21 @@ pub fn cursor_of(card: &Card, crtc_id: u32) -> Option<&NativePlane> {
         .find(|p| p.cursor_of == Some(crtc_id))
 }
 
+/// Just the inherited (CRTC_ID, FB_ID) for prepare_fb and the old-CRTC
+/// check. As in plane_state, a native primary follows the CRTC's actual
+/// front, including after a legacy flip. Geometry is irrelevant here.
+pub(crate) fn plane_binding(
+    card: &Card,
+    plane: &NativePlane,
+) -> Option<(Option<u32>, Option<u32>)> {
+    if let Some(id) = plane.primary_of {
+        let fb = card.crtc(id).ok()?.primary_fb;
+        Some((fb.map(|_| id), fb))
+    } else {
+        Some((plane.crtc_id, plane.fb_id))
+    }
+}
+
 /// Plane `id`'s current state as an atomic request starts from it
 /// (drm_atomic_get_plane_state): a primary's CRTC and framebuffer are its
 /// CRTC's, and an unplaced primary shows the framebuffer at the mode.
@@ -402,17 +417,14 @@ pub fn plane_state(card: &Card, id: u32) -> Option<PlaneState> {
             } else {
                 // drm_atomic_helper_set_config: the mode's size, at the
                 // CRTC's framebuffer offset.
-                let f = fb.and_then(|id| card.framebuffer(id).ok());
-                let w = crtc
+                let (w, h) = crtc
                     .mode
-                    .map(|m| m.width)
-                    .or(f.map(|f| f.width))
-                    .unwrap_or(0);
-                let h = crtc
-                    .mode
-                    .map(|m| m.height)
-                    .or(f.map(|f| f.height))
-                    .unwrap_or(0);
+                    .map(|m| (m.width, m.height))
+                    .or_else(|| {
+                        let fb = card.framebuffer(fb?).ok()?;
+                        Some((fb.width, fb.height))
+                    })
+                    .unwrap_or_default();
                 ((crtc.x, crtc.y, w, h), (0, 0, w, h))
             };
             (fb.map(|_| c), fb, src, dst)
@@ -816,7 +828,7 @@ pub(crate) fn check_into(
             let Some(native) = card.native_plane(p.id).filter(|n| n.is_cursor()) else {
                 continue;
             };
-            let old = plane_state(card, p.id).and_then(|s| s.crtc_id);
+            let old = plane_binding(card, native).and_then(|(crtc, _)| crtc);
             if old.is_some() && p.crtc_id.is_some() && old != p.crtc_id {
                 return Err(refused(
                     "cursor plane CRTC_ID: moved straight to another CRTC (drm_atomic_plane_check)",
@@ -835,7 +847,7 @@ pub(crate) fn check_into(
         let Some(native) = card.native_plane(p.id) else {
             continue;
         };
-        let old = plane_state(card, p.id).and_then(|s| s.crtc_id);
+        let old = plane_binding(card, native).and_then(|(crtc, _)| crtc);
         // drm_atomic_plane_check: no direct move between CRTCs, and a
         // primary only on its own CRTC.
         if old.is_some() && p.crtc_id.is_some() && old != p.crtc_id {
@@ -896,8 +908,6 @@ pub(crate) fn check_into(
             return Err(refused("cursor plane on an enabled CRTC without its primary plane (dm_crtc_helper_atomic_check)"));
         }
     }
-    out.try_reserve_exact(crtcs.len().min(card.crtcs.len()))
-        .map_err(|_| FsError::OutOfMemory)?;
     for &crtc_id in crtcs {
         let Ok(crtc) = card.crtc(crtc_id) else {
             continue;
@@ -910,7 +920,13 @@ pub(crate) fn check_into(
         if !enabled {
             continue;
         }
-        out.push(checked_display(card, state, crtc_id, mode_of(crtc_id))?);
+        // Atomic commits preallocate every potentially enabled CRTC.
+        // Standalone callers of check() need room only for enabled ones.
+        let display = checked_display(card, state, crtc_id, mode_of(crtc_id))?;
+        if out.len() == out.capacity() {
+            out.try_reserve_exact(1).map_err(|_| FsError::OutOfMemory)?;
+        }
+        out.push(display);
     }
     Ok(())
 }

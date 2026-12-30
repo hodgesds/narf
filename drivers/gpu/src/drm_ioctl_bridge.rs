@@ -6356,8 +6356,8 @@ pub(crate) fn check_async_properties(
 /// The framebuffer plane `id` shows now (its committed FB_ID).
 fn committed_plane_fb(card: &crate::drm::card::Card, id: u32) -> Option<u32> {
     #[cfg(feature = "amdgpu")]
-    if card.native_plane(id).is_some() {
-        return crate::drm_native_planes::plane_state(card, id)?.fb_id;
+    if let Some(plane) = card.native_plane(id) {
+        return crate::drm_native_planes::plane_binding(card, plane)?.1;
     }
     card.crtcs.get(primary_plane_index(card, id)?)?.primary_fb
 }
@@ -6447,10 +6447,19 @@ impl NativeCommitBuffers {
     ) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'a, crate::drm::card::Card>, FsError> {
         loop {
             let card = mode.lock();
-            let displays = if card.has_native_kms_planes() || atomic.is_none() {
-                card.crtcs.len()
-            } else {
-                0
+            let displays = match atomic {
+                // SETCRTC also snapshots the committed state of other outputs.
+                None => card.crtcs.len(),
+                Some(_) if !card.has_native_kms_planes() => 0,
+                // check_into emits only enabled CRTCs. A disabled CRTC
+                // can become enabled only if this request names it. As
+                // with routes, recompute this bound after every unlock.
+                Some(req) => card
+                    .crtcs
+                    .iter()
+                    .filter(|crtc| crtc.enabled || req.objects.contains(&crtc.id))
+                    .count()
+                    .min(req.objects.len()),
             };
             // A Navi22 plane-only flip never needs HDMI format selection.
             let search = card.native.iter().any(|n| {
