@@ -141,7 +141,7 @@ pub fn register() {
     // phase before the interrupt-gated device fan-out.
     narf_power::system_pm::register_async_system_pm(
         "brcmfmac",
-        narf_lib::sync::shared_arc(SystemPm),
+        narf_lib::tcb_arena::TcbArc::new(SystemPm),
     );
 }
 

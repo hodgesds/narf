@@ -31,6 +31,7 @@ use crate::hw::{AqHw, RegIo, AQ_HW_IRQ_MSIX};
 use crate::netdev::{AqNetIf, AQ_GSO_MAX_SIZE};
 use crate::nic::{AqNic, AqNicInner};
 use crate::vec::AqVec;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A register file that remembers writes (the hardware semaphores at
 /// `0x3A0..0x3C0` read free).
@@ -64,10 +65,10 @@ const TX_HEAD0: u64 = 0x7C0C;
 /// An AQC107 (B0 ops), one vector, one TC, a `txds`-descriptor TX ring at
 /// queue 0 initialised as `aq_nic_init` does, its pools made as a
 /// registered device's are, and the TX queues started.
-fn b0_nic(regs: &Arc<Regs>, txds: u32) -> Option<Arc<AqNic>> {
+fn b0_nic(regs: &Arc<Regs>, txds: u32) -> Option<TcbArc<AqNic>> {
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x07B1, 0)?;
     let r: Arc<dyn RegIo + Send + Sync> = regs.clone();
-    let nic = Arc::new(AqNic::new(board, AqHw::new(r, board.caps), None, 1));
+    let nic = TcbArc::new(AqNic::new(board, AqHw::new(r, board.caps), None, 1));
     nic.disable_timer_tasks();
     {
         let mut g = nic.lock();
@@ -142,7 +143,7 @@ fn smoke_aqc_w3_txmap_pool_frames_mapped_in_place() -> TestResult {
         ring0(&nic, |r| r
             .tx_pool
             .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(p, &pool)))
+            .is_some_and(|p| TcbArc::ptr_eq(p, &pool)))
             == Some(true),
         "the ring is not bound to its queue's pool"
     );
@@ -300,7 +301,7 @@ kernel_test_in!(
 // ── timestamps: skb_tx_timestamp, aq_ptp_xmit mapping the frame ─────
 
 /// The fixture NIC the timestamp tests' interface sends through.
-static TSTAMP_NIC: IrqSafeSpinLock<Option<Arc<AqNic>>> = IrqSafeSpinLock::new(None);
+static TSTAMP_NIC: IrqSafeSpinLock<Option<TcbArc<AqNic>>> = IrqSafeSpinLock::new(None);
 
 /// The interface's owned-frame hook: `dev_hard_start_xmit` →
 /// `aq_ndev_start_xmit` on the fixture NIC.
@@ -319,15 +320,15 @@ fn tstamp_copy(_: &[u8], _: TxMeta) -> Result<(), ()> {
 fn tstamp_setup(
     regs: &Arc<Regs>,
 ) -> Option<(
-    Arc<AqNic>,
+    TcbArc<AqNic>,
     alloc::string::String,
-    Arc<narf_net::raw_sock::PacketSock>,
+    narf_lib::tcb_arena::TcbArc<narf_net::raw_sock::PacketSock>,
 )> {
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0)?;
     let r: Arc<dyn RegIo + Send + Sync> = regs.clone();
     let mut hw = AqHw::new(r, board.caps);
     hw.chip_features = 0x0800_0000; // ATL_HW_CHIP_ANTIGUA
-    let nic = Arc::new(AqNic::new(board, hw, None, 2));
+    let nic = TcbArc::new(AqNic::new(board, hw, None, 2));
     nic.disable_timer_tasks();
     {
         let mut g = nic.lock();
@@ -350,7 +351,7 @@ fn tstamp_setup(
         }
         ndev.real_num_tx_queues = aq_vec.len() as u32;
         ndev.real_num_rx_queues = ndev.real_num_tx_queues;
-        crate::ptp::aq_ptp_init(&mut g, 1, Arc::downgrade(&nic)).ok()?;
+        crate::ptp::aq_ptp_init(&mut g, 1, TcbArc::downgrade(&nic)).ok()?;
         crate::ptp::aq_ptp_ring_alloc(&mut g).ok()?;
         crate::ptp::aq_ptp_ring_init(&mut g).ok()?;
         crate::ptp::aq_ptp_ring_start(&mut g).ok()?;
@@ -369,7 +370,10 @@ fn tstamp_setup(
     Some((nic, name, socket))
 }
 
-fn tstamp_teardown(name: &str, socket: &Arc<narf_net::raw_sock::PacketSock>) {
+fn tstamp_teardown(
+    name: &str,
+    socket: &narf_lib::tcb_arena::TcbArc<narf_net::raw_sock::PacketSock>,
+) {
     socket.release();
     narf_net::iface::unregister(name);
     *TSTAMP_NIC.lock() = None;

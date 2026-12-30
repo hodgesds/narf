@@ -9,6 +9,7 @@
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 static FAKE_MSRS: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -26,7 +27,7 @@ fn set_msrs(regs: &[(u32, u64)]) {
     g.extend_from_slice(regs);
 }
 
-fn dir(root: &Arc<Kobject>, path: &[&str]) -> Result<Arc<Kobject>, &'static str> {
+fn dir(root: &TcbArc<Kobject>, path: &[&str]) -> Result<TcbArc<Kobject>, &'static str> {
     let mut k = root.clone();
     for p in path {
         k = k.get_child(p).ok_or("zone directory missing")?;

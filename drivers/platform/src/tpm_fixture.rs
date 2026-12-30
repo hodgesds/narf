@@ -108,6 +108,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
 
 use crate::tpm::{self, CrbRegs};
@@ -4075,7 +4076,7 @@ fn smoke_tpm_userspace_publication_conversation() -> TestResult {
 
         // Open both nodes the way `sys_open` does: the looked-up
         // node is the prototype; the fd is its per-open clone.
-        let open = |node: &Arc<dyn FileOps>| -> Result<Arc<dyn FileOps>, &'static str> {
+        let open = |node: &TcbArc<dyn FileOps>| -> Result<TcbArc<dyn FileOps>, &'static str> {
             match node.open_instance_checked(false) {
                 Ok(Some(instance)) => Ok(instance),
                 Ok(None) => Ok(node.clone()),
@@ -4084,7 +4085,7 @@ fn smoke_tpm_userspace_publication_conversation() -> TestResult {
         };
         let fd_a = open(&node)?;
         let fd_b = open(&node)?;
-        if Arc::ptr_eq(&fd_a, &fd_b) {
+        if TcbArc::ptr_eq(&fd_a, &fd_b) {
             return Err("two opens of /dev/tpm0 share one instance (per-fd state broken)");
         }
 

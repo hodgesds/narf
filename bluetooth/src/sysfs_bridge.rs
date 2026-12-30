@@ -22,7 +22,6 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::sysfs::{
@@ -32,6 +31,7 @@ use narf_filesystem::FsError;
 use narf_lib::sync::SharedRegistryLock;
 
 use crate::controller::ControllerInfo;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Snapshot of one active connection for sysfs population.
 #[derive(Clone, Debug)]
@@ -55,15 +55,15 @@ pub struct ConnInfo {
 /// (overwriting any stale slot, e.g. after a sysfs test reset);
 /// a missing slot means "no controller published at this ordinal"
 /// and the index-keyed helpers below become no-ops.
-static HCI_KOBJS: SharedRegistryLock<Vec<Option<Arc<Kobject>>>> =
+static HCI_KOBJS: SharedRegistryLock<Vec<Option<TcbArc<Kobject>>>> =
     SharedRegistryLock::new(Vec::new());
 
 /// Controller kobject for `index`, if one has been published.
-pub fn hci_kobject(index: usize) -> Option<Arc<Kobject>> {
+pub fn hci_kobject(index: usize) -> Option<TcbArc<Kobject>> {
     HCI_KOBJS.lock().get(index).cloned().flatten()
 }
 
-fn store_hci_kobject(index: usize, kobj: &Arc<Kobject>) {
+fn store_hci_kobject(index: usize, kobj: &TcbArc<Kobject>) {
     let mut slots = HCI_KOBJS.lock();
     while slots.len() <= index {
         slots.push(None);
@@ -109,7 +109,7 @@ pub fn register_hci_controller(
     index: usize,
     info: ControllerInfo,
     conns: &[ConnInfo],
-) -> Arc<Kobject> {
+) -> TcbArc<Kobject> {
     // /sys/class/bluetooth/  — Linux: class_register(&bt_class)
     let bt_class = class_register("bluetooth");
 
@@ -241,7 +241,7 @@ pub fn register_hci_controller(
 ///
 /// Linux ref: `hci_conn_add_sysfs` — `dev_set_name(&conn->dev, "%s:%d", …)`
 ///            (`net/bluetooth/hci_sysfs.c:46`).
-pub fn add_connection(hci_kobj: &Arc<Kobject>, controller_index: usize, conn: &ConnInfo) {
+pub fn add_connection(hci_kobj: &TcbArc<Kobject>, controller_index: usize, conn: &ConnInfo) {
     use narf_filesystem::sysfs::Kobject;
 
     let child_name = format!("hci{}:{}", controller_index, conn.handle);
@@ -277,7 +277,7 @@ pub fn add_connection(hci_kobj: &Arc<Kobject>, controller_index: usize, conn: &C
 /// controller kobject. Returns true if a child was removed.
 ///
 /// Linux ref: `hci_conn_del_sysfs` (`net/bluetooth/hci_sysfs.c`).
-pub fn remove_connection(hci_kobj: &Arc<Kobject>, controller_index: usize, handle: u16) -> bool {
+pub fn remove_connection(hci_kobj: &TcbArc<Kobject>, controller_index: usize, handle: u16) -> bool {
     hci_kobj.remove_child(&format!("hci{}:{}", controller_index, handle))
 }
 

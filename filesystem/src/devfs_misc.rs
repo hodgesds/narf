@@ -28,6 +28,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
@@ -265,7 +266,8 @@ impl FileOps for DevBtrfsControl {
 
 /// `tun_set_ebpf(id, steering, program)` hook signature: `program` is the file
 /// that the fd names, which may be no program (-EINVAL).
-pub type TunSetEbpfFn = fn(u64, bool, Option<alloc::sync::Arc<dyn FileOps>>) -> Result<(), i32>;
+pub type TunSetEbpfFn =
+    fn(u64, bool, Option<narf_lib::tcb_arena::TcbArc<dyn FileOps>>) -> Result<(), i32>;
 
 /// `tun_set_owner_group(id, owner, group)` hook signature.
 pub type SetOwnerGroupFn = fn(u64, Option<u32>, Option<u32>) -> Result<(), i32>;
@@ -430,9 +432,8 @@ fn errno_to_fs(errno: i32) -> FsError {
 pub struct DevNetDir;
 
 impl crate::DirOps for DevNetDir {
-    fn lookup(&self, name: &str) -> Option<alloc::sync::Arc<dyn FileOps>> {
-        (name == "tun")
-            .then(|| alloc::sync::Arc::new(DevTun::new(None)) as alloc::sync::Arc<dyn FileOps>)
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
+        (name == "tun").then(|| TcbArc::new(DevTun::new(None)) as TcbArc<dyn FileOps>)
     }
     fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
         alloc::boxed::Box::new(core::iter::once(crate::DirEntry {
@@ -779,8 +780,8 @@ impl FileOps for DevTun {
         &self,
         _flags: u32,
         context: &dyn crate::IoctlContext,
-    ) -> Result<Option<alloc::sync::Arc<dyn FileOps>>, FsError> {
-        Ok(Some(alloc::sync::Arc::new(DevTun::new(context.net_ns()))))
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(DevTun::new(context.net_ns()))))
     }
 
     fn stat(&self) -> Stat {

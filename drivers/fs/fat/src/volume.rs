@@ -30,6 +30,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
@@ -143,7 +144,7 @@ pub struct FatVolume<B: BlockDevice> {
     /// `sbi->max_cluster - FAT_START_ENT`, fixed at mount.
     data_clusters: u32,
     pub domain: DomainId,
-    pub self_weak: Weak<FatVolume<B>>,
+    pub self_weak: TcbWeak<FatVolume<B>>,
     /// Per-volume scratch buffer + cap. Serialised by an async
     /// mutex held across the whole submit + copy window in
     /// `read_sector` / `write_sector` (#1988): the buffer is shared
@@ -536,7 +537,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// Mount a FAT volume by reading sector 0 (the BPB), validating
     /// its geometry, detecting FAT12/16/32 by cluster count, and (for
     /// FAT32) loading the FSInfo sector.
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         // A kernel-internal mount (the root-mount walker) has no mounting
         // task: `init_fs.umask` is 0022 and init's ids are 0, which is the
         // state Linux's own early mounts get.
@@ -553,7 +554,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         device: Arc<B>,
         domain: DomainId,
         opts: crate::mount_opts::FatOpts,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let lbs = device.logical_block_size() as usize;
         // One buffer of `FAT_IO_BYTES`, or one sector when that much
         // contiguous DMA memory is not to be had.
@@ -681,7 +682,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         );
 
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
-        let volume = Arc::new_cyclic(|self_weak: &Weak<Self>| FatVolume {
+        let volume = TcbArc::new_cyclic(|self_weak: &TcbWeak<Self>| FatVolume {
             device,
             bpb,
             fat32_ext,
@@ -894,7 +895,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         let Some(volume) = self.self_weak.upgrade() else {
             return false;
         };
-        let volume: Arc<dyn FsInstance> = volume;
+        let volume: TcbArc<dyn FsInstance> = volume;
         sb_flags::of(&volume) & sb_flags::RDONLY != 0
     }
 
@@ -1515,7 +1516,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for FatVolume<B> {
 }
 
 impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
-    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<BackingDevInfo>> {
         Some(self.removed.late_inodes.bdi())
     }
 
@@ -1553,13 +1554,13 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
         }))
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let first_cluster = if self.version == super::FatVersion::Fat32 {
             self.fat32_ext.as_ref().unwrap().root_clus
         } else {
             0 // FAT12/16: root sits in the fixed root directory region.
         };
-        Arc::new(super::node::FatNode::new(
+        TcbArc::new(super::node::FatNode::new(
             self.self_weak
                 .upgrade()
                 .expect("FatVolume root called after drop"),

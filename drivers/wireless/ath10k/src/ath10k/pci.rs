@@ -1203,7 +1203,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         "ath10k-pci-pm",
         cap,
         device,
-        alloc::sync::Arc::new(|| WOW.lock().is_some()),
+        narf_lib::tcb_arena::TcbArc::new(|| WOW.lock().is_some()),
     );
     crate::ath10k::platform::spawn(crate::ath10k::platform::future_heap::build(move || {
         boot_task(device, cap, mmio, hw_rev, revision)

@@ -9,7 +9,6 @@
 //! (`__dev_xmit_skb`, `__dev_direct_xmit`, `__netif_schedule`,
 //! `net_tx_action`).
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -18,6 +17,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{QdiscKind, TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 use crate::iface::{self, TxSkbInfo};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Frames the interface's ordinary copy hook was handed.
 static HOOKED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
@@ -25,7 +25,7 @@ static HOOKED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 static HOOK_REFUSES: AtomicBool = AtomicBool::new(false);
 /// The queue a refusing hook stops first (`netif_tx_stop_queue` before
 /// `NETDEV_TX_BUSY`).
-static STOP_ON_REFUSE: IrqSafeSpinLock<Option<Arc<TxQueue>>> = IrqSafeSpinLock::new(None);
+static STOP_ON_REFUSE: IrqSafeSpinLock<Option<TcbArc<TxQueue>>> = IrqSafeSpinLock::new(None);
 
 fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     if HOOK_REFUSES.load(Ordering::SeqCst) {
@@ -43,7 +43,7 @@ fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
 /// answers busy (`NETDEV_TX_BUSY` after `netif_tx_stop_queue`).
 #[derive(Debug)]
 struct QdiscNic {
-    queue: IrqSafeSpinLock<Arc<TxQueue>>,
+    queue: IrqSafeSpinLock<TcbArc<TxQueue>>,
     posted: IrqSafeSpinLock<Vec<Vec<u8>>>,
     room: AtomicU32,
     hand_back: AtomicBool,
@@ -63,8 +63,8 @@ struct QdiscNic {
 }
 
 impl QdiscNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             queue: IrqSafeSpinLock::new(TxQueue::new(TxQueueGeometry {
                 ring_len: 64,
                 max_frame_descs: 2,
@@ -80,7 +80,7 @@ impl QdiscNic {
             bql: AtomicBool::new(false),
         })
     }
-    fn q(&self) -> Arc<TxQueue> {
+    fn q(&self) -> TcbArc<TxQueue> {
         self.queue.lock().clone()
     }
     fn take(&self, bytes: &[u8]) -> Result<(), TxRefusal> {
@@ -106,7 +106,7 @@ impl TxBackpressure for QdiscNic {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         (q == 0).then(|| self.q())
     }
     fn tx_select_queue(&self, _frame: &[u8]) -> u16 {
@@ -189,7 +189,7 @@ impl Drop for InlineTxAction {
 fn setup(
     name: &str,
 ) -> (
-    Arc<QdiscNic>,
+    TcbArc<QdiscNic>,
     iface::NetIfaceSnapshot,
     alloc::string::String,
 ) {
@@ -787,13 +787,13 @@ kernel_test_in!(
 /// picks (`frame[14] % 4`).
 #[derive(Debug)]
 struct MqNic {
-    queues: Vec<Arc<TxQueue>>,
+    queues: Vec<TcbArc<TxQueue>>,
     posted: IrqSafeSpinLock<Vec<(u16, u8)>>,
 }
 
 impl MqNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             queues: (0..4)
                 .map(|_| {
                     TxQueue::new(TxQueueGeometry {
@@ -811,7 +811,7 @@ impl TxBackpressure for MqNic {
     fn tx_queue_count(&self) -> u16 {
         4
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         self.queues.get(usize::from(q)).cloned()
     }
     fn tx_select_queue(&self, frame: &[u8]) -> u16 {
@@ -953,7 +953,7 @@ fn qdiscs(ifindex: u32) -> Vec<(alloc::string::String, u32, u32, u32)> {
         .collect()
 }
 
-fn mq_device() -> (Arc<MqNic>, alloc::string::String, u32) {
+fn mq_device() -> (TcbArc<MqNic>, alloc::string::String, u32) {
     let name = iface::register("tcmq%d", [2, 0, 0, 0, 0, 7], hook);
     let nic = MqNic::new();
     let _ = iface::set_tx_backpressure(&name, nic.clone());
@@ -1925,7 +1925,7 @@ kernel_test_in!("net/txq/tc", tc_txqueuelen_resizes_pfifo_fast);
 fn txq_pool_grows_when_it_runs_dry() -> TestResult {
     let _inline = InlineTxAction::new();
     let name = iface::register("txpool%d", [2, 0, 0, 0, 0, 9], hook);
-    let pool = Arc::new(narf_io::pool::DmaPool::new(
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(
         2048,
         narf_lib::id::DomainId::DRIVER_0,
         12,
@@ -1988,7 +1988,7 @@ const SKB_SRC: [u8; 4] = [10, 78, 0, 99];
 
 /// A clean stack with one transmit-queue device on 10.78.0.0/24 whose
 /// gateway, peer and a transit sender are resolved.
-fn skb_router() -> (Arc<QdiscNic>, alloc::string::String) {
+fn skb_router() -> (TcbArc<QdiscNic>, alloc::string::String) {
     crate::tcp::core::__reset_for_test();
     crate::route::__reset_for_test();
     crate::arp_cache::__reset_for_test();
@@ -2141,7 +2141,7 @@ fn no_owned(_: crate::Frame, _: crate::TxMeta) -> Result<(), ()> {
 fn tx_skb_udp_datagram_built_in_the_pool() -> TestResult {
     let (nic, name) = skb_router();
     nic.picked.store(true, Ordering::SeqCst);
-    let pool = Arc::new(narf_io::pool::DmaPool::new(
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(
         4096,
         narf_lib::id::DomainId::DRIVER_0,
         4,
@@ -2256,7 +2256,7 @@ fn tx_skb_arp_and_forward_built_in_the_pool() -> TestResult {
     let (nic, name) = skb_router();
     nic.picked.store(true, Ordering::SeqCst);
     narf_lib::sysctl::ipv4::set_device_forwarding(&name, true);
-    let pool = Arc::new(narf_io::pool::DmaPool::new(
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(
         4096,
         narf_lib::id::DomainId::DRIVER_0,
         4,

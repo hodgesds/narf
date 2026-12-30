@@ -1505,7 +1505,9 @@ pub fn register_initcalls() {
         if fbdev_info().is_none() {
             return InitResult::NotPresent;
         }
-        narf_filesystem::devfs::register_fb0(alloc::sync::Arc::new(crate::fbdev::DevFb0));
+        narf_filesystem::devfs::register_fb0(narf_lib::tcb_arena::TcbArc::new(
+            crate::fbdev::DevFb0,
+        ));
         InitResult::Ok
     });
 }

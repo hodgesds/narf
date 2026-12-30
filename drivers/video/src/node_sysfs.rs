@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::num::IntErrorKind;
 use core::sync::atomic::{AtomicU16, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::{
     class_device_unregister,
@@ -61,7 +62,7 @@ fn cut_name(name: &str) -> &str {
 }
 
 /// Publish `video<number>`, which is node `index` of its camera.
-pub(super) fn publish(number: usize, index: usize, name: &str, parent: Option<&Arc<Kobject>>) {
+pub(super) fn publish(number: usize, index: usize, name: &str, parent: Option<&TcbArc<Kobject>>) {
     // Who reads the files is of another domain than the camera's driver.
     let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let node = format!("video{number}");
@@ -96,7 +97,7 @@ pub(super) fn publish(number: usize, index: usize, name: &str, parent: Option<&A
 }
 
 /// The directory that has the devices of the class with this parent.
-fn directory(parent: Option<&Arc<Kobject>>) -> Option<Arc<Kobject>> {
+fn directory(parent: Option<&TcbArc<Kobject>>) -> Option<TcbArc<Kobject>> {
     if let Some(parent) = parent {
         return parent.get_child(CLASS);
     }
@@ -105,7 +106,7 @@ fn directory(parent: Option<&Arc<Kobject>>) -> Option<Arc<Kobject>> {
 }
 
 /// Take `video<number>` away again.
-pub(super) fn withdraw(number: usize, parent: Option<&Arc<Kobject>>) {
+pub(super) fn withdraw(number: usize, parent: Option<&TcbArc<Kobject>>) {
     let node = format!("video{number}");
     let char_devices = sysfs_root()
         .get_child("dev")

@@ -9,6 +9,7 @@ use crate::drm_devfs_bridge::{open_node, BochsCard, DriCardFile, DriDir, IntelGp
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DirOps, FileOps};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn register(device: u16) -> u32 {
     crate::drm_registry::register_drm_card(Arc::new(IntelGpuCard::new(
@@ -20,11 +21,11 @@ fn register(device: u16) -> u32 {
     )))
 }
 
-fn primary(index: u32) -> Option<Arc<dyn FileOps>> {
+fn primary(index: u32) -> Option<TcbArc<dyn FileOps>> {
     DriDir.lookup(&format!("card{index}")).and_then(open_node)
 }
 
-fn render(index: u32) -> Option<Arc<dyn FileOps>> {
+fn render(index: u32) -> Option<TcbArc<dyn FileOps>> {
     DriDir
         .lookup(&format!("renderD{}", index + 128))
         .and_then(open_node)
@@ -188,7 +189,7 @@ fn smoke_ccs_real_sysfs_requires_current_admin_and_queues_without_hardware() -> 
     // The already-created callbacks resolve the backend when invoked, rather
     // than capturing its absence before asynchronous GT bring-up.
     let control = Control::new(index).unwrap();
-    card.install_user_backend(Arc::new(Backend(control.clone())))
+    card.install_user_backend(TcbArc::new(Backend(control.clone())))
         .unwrap();
     control.publish(41, (0xf, 1)).unwrap();
     assert_eq!(node.attr_show("num_cslices").as_deref(), Some("4\n"));

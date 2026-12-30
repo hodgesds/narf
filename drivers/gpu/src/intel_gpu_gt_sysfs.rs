@@ -37,13 +37,14 @@
 //! `throttle_reason_*`; where the register has no source they read
 //! empty, never a constant zero.
 
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String};
 use narf_filesystem::{
     sysfs::{get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Kobject},
     FsError,
 };
 
 use crate::intel_gpu_user::UserBackend;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Telemetry metrics snapshot for the main graphics GT (GT0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,8 +159,8 @@ pub(crate) fn throttle_bool(reasons: Option<u32>, mask: u32) -> String {
 /// Populate GT0 telemetry attributes on the card's sysfs nodes.
 pub(crate) fn populate_card(
     card_index: u32,
-    card_node: &Arc<Kobject>,
-    dev_node: Option<&Arc<Kobject>>,
+    card_node: &TcbArc<Kobject>,
+    dev_node: Option<&TcbArc<Kobject>>,
 ) {
     let resolve = move || {
         let card = crate::drm_registry::card(card_index)?;

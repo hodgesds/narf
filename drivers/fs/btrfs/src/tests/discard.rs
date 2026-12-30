@@ -11,20 +11,21 @@ use super::*;
 use crate::mount_opts::Discard;
 use crate::write::drop_tree::drop_step;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
-fn mount(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 
-fn create(dir: &Arc<dyn DirOps>, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn create(dir: &TcbArc<dyn DirOps>, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     poll_once(dir.create(name))
         .and_then(|r| r.ok())
         .ok_or("create failed")
 }
 
-fn put(file: &Arc<dyn FileOps>, data: &[u8]) -> Result<(), &'static str> {
+fn put(file: &TcbArc<dyn FileOps>, data: &[u8]) -> Result<(), &'static str> {
     match poll_once(file.write(0, data)) {
         Some(Ok(n)) if n == data.len() => Ok(()),
         _ => Err("write failed"),
@@ -400,7 +401,7 @@ fn a_trim_at_the_device_keeps_its_range() -> Result<(), &'static str> {
     let device = super::sg_io::LatencyDevice::new(narf_block::SyncBlock::new(writable_sparse(
         FIXTURE_FST_SPARSE,
     )
-        as Arc<dyn narf_block::BlockDeviceSync>));
+        as TcbArc<dyn narf_block::BlockDeviceSync>));
     let vol = poll_once(BtrfsVolume::mount(device.clone(), DomainId::DRIVER_0))
         .and_then(|r| r.ok())
         .ok_or("the image did not mount")?;

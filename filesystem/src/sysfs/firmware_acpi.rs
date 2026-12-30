@@ -32,7 +32,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -71,21 +71,21 @@ struct Source {
     dsdt: Option<u64>,
     read: PhysRead,
     /// Run-time tables installed before the first publication.
-    early: TcbVec<Arc<[u8]>>,
+    early: TcbVec<TcbArc<[u8]>>,
     /// Run-time tables installed since, in install order.
-    dynamic: TcbVec<Arc<[u8]>>,
+    dynamic: TcbVec<TcbArc<[u8]>>,
 }
 
 static SOURCE: IrqSafeSpinLock<Option<Source>> = IrqSafeSpinLock::new(None);
 
 /// Installs reported before [`publish_acpi_tables`] stored its source.
-static PENDING: IrqSafeSpinLock<TcbVec<Arc<[u8]>>> = IrqSafeSpinLock::new(TcbVec::new());
+static PENDING: IrqSafeSpinLock<TcbVec<TcbArc<[u8]>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Publish the firmware's ACPI tables: `xsdt_entries` are the RSDT/XSDT
 /// child pointers in table order, `dsdt` the DSDT address chosen from the
 /// FADT (`acpi_tb_select_address`), `early` the run-time tables installed
 /// so far. Later installs go to [`table_installed`].
-pub fn publish_acpi_tables(xsdt_entries: &[u64], dsdt: Option<u64>, early: Vec<Arc<[u8]>>) {
+pub fn publish_acpi_tables(xsdt_entries: &[u64], dsdt: Option<u64>, early: Vec<TcbArc<[u8]>>) {
     publish_with(xsdt_entries, dsdt, Arc::new(direct_map_read), early);
     super::register_provider(super::SysfsProvider {
         name: "acpi-tables",
@@ -95,7 +95,7 @@ pub fn publish_acpi_tables(xsdt_entries: &[u64], dsdt: Option<u64>, early: Vec<A
 
 /// The `ACPI_TABLE_EVENT_INSTALL` handler (`acpi_sysfs_table_handler`):
 /// add `table` to `tables/dynamic/`.
-pub fn table_installed(table: Arc<[u8]>) {
+pub fn table_installed(table: TcbArc<[u8]>) {
     let name = {
         let mut source = SOURCE.lock();
         let Some(s) = source.as_mut() else {
@@ -139,7 +139,7 @@ fn republish() {
     }
 }
 
-fn publish_with(xsdt_entries: &[u64], dsdt: Option<u64>, read: PhysRead, early: Vec<Arc<[u8]>>) {
+fn publish_with(xsdt_entries: &[u64], dsdt: Option<u64>, read: PhysRead, early: Vec<TcbArc<[u8]>>) {
     let source = {
         let mut slot = SOURCE.lock();
         let source = Source {
@@ -293,7 +293,7 @@ fn add_region(dir: &Kobject, name: &str, phys: u64, size: u64, read: &PhysRead) 
 }
 
 /// A root-only binary file holding a run-time table's own copy.
-fn add_bytes(dir: &Kobject, name: &str, bytes: Arc<[u8]>) {
+fn add_bytes(dir: &Kobject, name: &str, bytes: TcbArc<[u8]>) {
     let size = bytes.len() as u64;
     kobject_add_sized_bin_attr(
         dir,
@@ -479,7 +479,8 @@ narf_kernel_test::kernel_test_in!("filesystem/sysfs/firmware-acpi", smoke_sysfs_
 /// is kept for it.
 fn smoke_sysfs_acpi_dynamic_tables() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    let mem = |sig: &[u8; 4], tag: u8| -> Arc<[u8]> { fake_table(sig, 37, |t| t[36] = tag).into() };
+    let mem =
+        |sig: &[u8; 4], tag: u8| -> TcbArc<[u8]> { fake_table(sig, 37, |t| t[36] = tag).into() };
     let read = fake_memory(alloc::vec![
         (0x1000, fake_table(b"SSDT", 40, |_| {})),
         (0x2000, fake_table(b"SSDT", 40, |t| t[39] = 1)),

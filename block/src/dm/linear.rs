@@ -9,8 +9,8 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     parse_sector, split_args, Discards, Span, StatusType, TableDevice, Target, TargetContext,
@@ -19,7 +19,7 @@ use crate::dm_crypt::{errno, CtrError};
 use crate::registry::BlockIoError;
 
 struct Linear {
-    device: Arc<TableDevice>,
+    device: TcbArc<TableDevice>,
     start: u64,
     len: u64,
 }

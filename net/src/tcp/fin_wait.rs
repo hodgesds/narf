@@ -16,7 +16,7 @@
 //! Nobody reads what arrives after `close` or `shutdown(SHUT_RD)`: RFC 1122 §4.2.2.13
 //! wants a reset then, or the peer would believe that its data was received.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::errno;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -30,7 +30,7 @@ use super::tunables::fin_time_ns;
 use super::tw;
 use crate::pkt_tcp::{TcpHeader, FLAG_FIN};
 
-type SharedTcb = Arc<IrqSafeSpinLock<Tcb>>;
+type SharedTcb = TcbArc<IrqSafeSpinLock<Tcb>>;
 
 /// `tcp_reset_keepalive_timer`: go on waiting with the socket, until [`tick`]. The timer
 /// has no other use from now on.

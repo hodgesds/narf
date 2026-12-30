@@ -11,8 +11,9 @@
 //! acknowledgement timestamps (`tcp_ack_tstamp`), `ptp_classify_raw` and the
 //! PHY timestamping hooks. Expected values are Linux 7.4's.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -35,9 +36,9 @@ impl Queue {
     }
 }
 
-fn sock(tcp: bool) -> (Arc<Queue>, Arc<SockTstamp>) {
-    let q = Arc::new(Queue(IrqSafeSpinLock::new(Vec::new())));
-    let sink: Weak<dyn ErrQueue> = Arc::downgrade(&q) as Weak<dyn ErrQueue>;
+fn sock(tcp: bool) -> (TcbArc<Queue>, Arc<SockTstamp>) {
+    let q = TcbArc::new(Queue(IrqSafeSpinLock::new(Vec::new())));
+    let sink: TcbWeak<dyn ErrQueue> = TcbArc::downgrade(&q) as TcbWeak<dyn ErrQueue>;
     (q, Arc::new(SockTstamp::new(tcp, false, sink)))
 }
 
@@ -583,7 +584,7 @@ fn tstamp_tcp_marks_and_receive() -> TestResult {
     sk.store_tsflags(
         SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_TX_ACK | SOF_TIMESTAMPING_OPT_ID,
     );
-    let arc = Arc::new(IrqSafeSpinLock::new(Tcb::new_active(
+    let arc = TcbArc::new(IrqSafeSpinLock::new(Tcb::new_active(
         0,
         [10, 0, 0, 1],
         4000,

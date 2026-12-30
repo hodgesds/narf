@@ -5,6 +5,7 @@
 //! Preserve crash identity even when a large dump cannot be completed.
 use super::*;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::{FsFuture, Mode, Stat};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -93,7 +94,7 @@ fn smoke_coredump_interrupted_metadata_preserves_notes() -> TestResult {
     // The physical greeter's dump stopped after 822 of 853 headers, before
     // any registers or identity were saved. Simulate an even earlier stop.
     let (ehdr, phdrs, notes) = fixture(853);
-    let file = Arc::new(Capture::new(4096, usize::MAX));
+    let file = narf_lib::tcb_arena::TcbArc::new(Capture::new(4096, usize::MAX));
     if write_metadata(
         0,
         &DumpSink::File(file.clone()),
@@ -120,7 +121,7 @@ kernel_test_in!(
 
 fn smoke_coredump_metadata_batches_writes_and_retries_short_writes() -> TestResult {
     let (ehdr, phdrs, notes) = fixture(853);
-    let full = Arc::new(Capture::new(usize::MAX, usize::MAX));
+    let full = narf_lib::tcb_arena::TcbArc::new(Capture::new(usize::MAX, usize::MAX));
     if write_metadata(
         0,
         &DumpSink::File(full.clone()),
@@ -134,7 +135,7 @@ fn smoke_coredump_metadata_batches_writes_and_retries_short_writes() -> TestResu
     {
         return TestResult::Fail("core metadata still needs a write per mapping");
     }
-    let short = Arc::new(Capture::new(usize::MAX, 317));
+    let short = narf_lib::tcb_arena::TcbArc::new(Capture::new(usize::MAX, 317));
     if write_metadata(
         0,
         &DumpSink::File(short.clone()),
@@ -159,7 +160,7 @@ kernel_test_in!(
 );
 
 fn smoke_coredump_zero_write_is_an_error() -> TestResult {
-    let file = Arc::new(Capture::new(4096, 0));
+    let file = narf_lib::tcb_arena::TcbArc::new(Capture::new(4096, 0));
     if write_at(0, &DumpSink::File(file.clone()), u64::MAX, 0, b"core").is_ok() {
         return TestResult::Fail("a zero-length write reported a completed core");
     }
@@ -379,7 +380,7 @@ fn smoke_coredump_pages_are_the_process_own() -> TestResult {
             ..Default::default()
         }];
         let dump = || -> Result<[u8; 4], &'static str> {
-            let file = Arc::new(Capture::new(usize::MAX, usize::MAX));
+            let file = narf_lib::tcb_arena::TcbArc::new(Capture::new(usize::MAX, usize::MAX));
             let sink = DumpSink::File(file.clone());
             write_segments(0, &space, &snapshot, &loads, &sink, u64::MAX)
                 .map_err(|_| "writing the segments failed")?;
@@ -605,7 +606,7 @@ kernel_test_in!(
 
 fn smoke_coredump_large_metadata_uses_bounded_writes() -> TestResult {
     let (ehdr, phdrs, notes) = fixture(3000);
-    let file = Arc::new(Capture::new(usize::MAX, usize::MAX));
+    let file = narf_lib::tcb_arena::TcbArc::new(Capture::new(usize::MAX, usize::MAX));
     if write_metadata(
         0,
         &DumpSink::File(file.clone()),

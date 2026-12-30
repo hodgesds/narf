@@ -62,7 +62,7 @@ struct Binding {
 /// One socket's bind. The owner is weak: a socket dropped without
 /// `unregister` holds nothing any more.
 struct TcpBind {
-    owner: Weak<SocketFile>,
+    owner: TcbWeak<SocketFile>,
     binding: Binding,
     /// 0 with an address alone (IP_BIND_ADDRESS_NO_PORT).
     port: u16,
@@ -184,7 +184,7 @@ impl SocketFile {
     /// binds: `inet_csk_find_open_port`, or with `peer`, the far end of an
     /// active open, `__inet_hash_connect`.
     pub(super) fn tcp_claim_port(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         addr: TcpAddr,
         port: u16,
         peer: Option<(TcpAddr, u16)>,
@@ -243,7 +243,7 @@ impl SocketFile {
             binds.retain(|held| !held.is_of(self));
         }
         binds.push(TcpBind {
-            owner: Arc::downgrade(self),
+            owner: TcbArc::downgrade(self),
             binding,
             port: chosen,
             named: port != 0,
@@ -258,7 +258,7 @@ impl SocketFile {
     /// the address and leaves the port to listen(2) or connect(2)
     /// (`__inet_bind`).
     pub(super) fn tcp_bind_port(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         addr: TcpAddr,
         port: u16,
     ) -> Result<u16, SockError> {
@@ -268,7 +268,7 @@ impl SocketFile {
         let mut binds = BINDS.lock();
         binds.retain(|held| held.is_live() && !held.is_of(self));
         binds.push(TcpBind {
-            owner: Arc::downgrade(self),
+            owner: TcbArc::downgrade(self),
             binding: Binding::of(self, self.net_ns_id(), addr),
             port: 0,
             named: false,
@@ -325,7 +325,7 @@ impl SocketFile {
     /// Give this end of a connection within the host the port of `listener`,
     /// at whose address `addr` it was made.
     pub(super) fn tcp_inherit_port(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         listener: &SocketFile,
         addr: TcpAddr,
         port: u16,
@@ -349,7 +349,7 @@ impl SocketFile {
             ..held.binding
         };
         binds.push(TcpBind {
-            owner: Arc::downgrade(self),
+            owner: TcbArc::downgrade(self),
             binding,
             port,
             named: false,

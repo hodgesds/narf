@@ -31,6 +31,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -990,7 +991,9 @@ fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
     recompute_features(bridge_name);
     sysfs::sync(port_name);
     iface::netdev_rx_handler_unregister(port_name);
-    if let Some(port) = iface::lookup_uid(uid) {
+    // Boxed snapshots: by value they are KiB of this frame,
+    // on the frame gate's worst path.
+    if let Some(port) = iface::lookup_uid(uid).map(Box::new) {
         // Files closed for a task that is no more take a tap device away where
         // nothing can yield to the holder of rtnl. Without the lock the link
         // is left to `netdev_unregistered`.
@@ -999,7 +1002,10 @@ fn del_nbp(bridge_name: &str, port_name: &str, stay: bool) -> Result<(), i32> {
         } else {
             wait_for(100, rtnl_trylock)
         };
-        if let Some(bridge_dev) = iface::lookup(bridge_name).filter(|_| rtnl.is_some()) {
+        if let Some(bridge_dev) = iface::lookup(bridge_name)
+            .map(Box::new)
+            .filter(|_| rtnl.is_some())
+        {
             crate::netdev_adj::netdev_upper_dev_unlink(&port, &bridge_dev);
         }
         drop(rtnl);

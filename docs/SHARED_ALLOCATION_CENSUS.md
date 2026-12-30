@@ -170,15 +170,17 @@ caller-routed heap:
   it never reallocates through the caller's heap, so growing
   inside a domain cannot re-key a structure to that domain.
   With confinement off the pages stay FRAME-keyed dedicated
-  pages; on aarch64 there is no spare MTE tag for the TCB,
-  so they stay untagged Normal memory. Both are stated
-  degradations (`tcb_arena::stats`), not silent claims.
+  pages, and so they do on an aarch64 CPU without MTE, where
+  they are untagged. Both are stated
+  degradations (`tcb_arena::stats`), not silent claims. With
+  MTE they carry tag 14 (see the follow-up below).
   Buffers allocated before the provider installs, and those the
   provider refuses later, are flagged fallbacks on the shared heap,
   whatever domain asks, and migrate into the arena on first growth.
   The arena's own lock is a leaf: it is not held while pages are
-  allocated and keyed, so a registry may grow under any lock that
-  the frame allocator and the page-attribute code do not take.
+  allocated, mapped and keyed, so a registry may grow under any lock
+  that the frame allocator, the page-attribute code and, on aarch64,
+  the kernel's page tables do not take.
 - Migrated: `CapTable` slot buffers (birth and doubling
   growth), the scheduler authority `OWNERS` registry (heap
   `BTreeMap` → `narf_lib::tcb_map::TcbMap`, a tree in the arena), the
@@ -276,6 +278,8 @@ A new entrance into the stack that can run in a driver's domain starts with
 `into_stack`. A driver task that shares its state with system calls wraps its
 future in `SharedAllocFuture`.
 
+## No-gaps follow-up (same PR, redispatch)
+
 ## Device classes, block devices and algorithms
 
 A class registry is filled by a driver from its own domain and used by system
@@ -283,7 +287,6 @@ calls, sysfs, workers and other drivers. What it takes in is shared memory, and
 its publish function says so with `narf_memory::debug_assert_shared`: a driver
 that builds the object with a plain `Arc::new` stops there, at its own call, and
 not in some later reader.
-
 | Registry | What is shared | Publish function |
 |---|---|---|
 | block devices, partitions, SCSI units | device, name, identity, metadata, statistics | `block::registry`, `partition`, `scsi_device::add` |
@@ -300,21 +303,172 @@ not in some later reader.
 | firmware blobs | name, version, backing | `firmware::registry::publish` |
 | bound drivers | names, firmware records | `drivers::bound` |
 | devfs, debugfs, procfs, cgroup, RTC nodes | the file or directory | their `register*` |
-
 Key material is the opposite case. It is never shared, and whatever holds it
 enters its owner's domain to read, use, wipe and free it: `KeyBytes`,
 `CryptEngine` and the `KeyedTfm` of the blk-crypto fallback do that in KEYS.
 `narf_memory::OwnAllocScope` closes the windows that callers have open. The
 session cache of virtio-crypto recognises a key by a salted SHA-256 and keeps
 none.
-
 ## Published attributes
 
+- `TcbArc`/`TcbBox`/`TcbWeak` are `?Sized` with unsize
+  coercion, so trait-object registry payloads
+  (`TcbArc<dyn Fan/HotplugListener/Controller/Governor/
+  PowerSource/SuspendStateHook>`) and concrete payloads
+  behind the migrated registries (loop/zram/dm/scsi-generic/
+  writeback BDI, coherent pools, kabi accel/module-pm, bond,
+  raw-sock/fanout, devfreq/driver-pm) are arena-backed
+  recursively — no plain `Arc` payload behind a `TcbVec`
+  registry in acpi/bus/filesystem/io/modules/net/power.
+  Remaining `TcbVec<Arc<..>>` shapes are interior queues/
+  caches whose payload type is shared with non-registry
+  owners (fence/job/dentry/Kobject families); those types
+  migrate with their owning subsystem, not by registry
+  storage alone.
+- aarch64 partitions the tag space instead of giving the
+  TCB up: confinement reclaims tag 14 (SCRATCH's; domains
+  1..=15 map to tags 0..=14, FRAME is untagged 15), arena
+  pages map Tagged Normal in a dedicated window (slot 282)
+  and pointers carry tag 14. Confinement off / no MTE:
+  dedicated untagged pages, stated in `stats`, never
+  caller-tagged. x86_64 confinement off is the same shape
+  with FRAME-keyed dedicated pages.
+- Pre-install fallback buffers are censused
+  (`fallback_stats`: total/live/at-install), flagged in
+  their owner, and migrate on first growth or explicit
+  `TcbVec::migrate_to_arena`; pre-install birth context is
+  FRAME boot code (no domain scope exists before the MMU
+  handoff install), and post-install fallback happens only
+  on provider refusal. `TcbBox`/`TcbArc` fallbacks cannot
+  move and stay FRAME-heap for life.
+- PKS verification gains the `tcb-arena-keyed` step
+  (WD-only key 15: arena read ok, write `PF_PK`), skipping
+  honestly with the census when confinement is off.
+- Census grep-audit (plain-heap `static` registries,
+  `Vec`/`BTreeMap`/`Arc` storage): modules 0, bus 0,
+  scheduler 0. Tree-wide remainder is concentrated in
+  drivers/bluetooth/wireless device-private registries and
+  test capture statics — device-private storage keyed to
+  its owning domain is correct ownership; the cross-domain
+  subset is the sibling shared-registry programme, not
+  silently claimed here. `frame_tcb_tagged` stays false
+  until FRAME closure + PKS hardware verification.
+
+## No-gaps final closure (same PR, cap/registry)
+
+- **Interior census zero.** Tree-wide `TcbVec<Arc<..>>` is 0
+  (was 34). Every interior payload migrated to
+  `TcbArc`/`TcbWeak` with its owning type: block dispatch
+  `Entry` and `ScsiDevice`; bus `AerListener`; GPU
+  `JobFence`, `DmaFence`, `DrmFence`; filesystem `Dentry`,
+  `Kobject`, `FsInstance`, `SuperActive`, `HidrawList`,
+  `SgFile`, firmware `TcbArc<[u8]>`; net `TxQueue`, `DmaPool`,
+  netfilter `Live`, wireguard `Peer`, TCP `Tcb` cells; power
+  `AcpiDevice`, `PowerSupplyExt`; device-private registries
+  `Igc`, asix `Port`, ath11k `PciNetdev`.
+- **NIC device objects are arena-backed, not PM wrappers
+  only.** The controller objects themselves moved to
+  `TcbArc` (atheros/e100/e1000/ena/forcedeth/i40e/igb/igc/
+  ixgbe/realtek/tg3 NICs, ath11k/asix ports, iwlwifi
+  devices); the PM wrapper now holds a `TcbArc` device, so
+  no plain `Arc` device object sits behind the registry.
+- **aarch64 alias-complete.** Arena frames are carved from
+  2 MiB superchunks whose direct-map block descriptor is
+  retyped Tagged Normal (break-before-make, whole block
+  exclusively arena-owned) before publication, and the
+  adopted early pool's image blocks get the same treatment.
+  The direct-map alias is therefore tag-checked exactly
+  like the window; `stats.alias_blocks` is the census. The
+  earlier "direct-map alias remains Normal" remainder is
+  closed, not documented around.
+- **No for-life FRAME-heap fallback.** Pre-install
+  allocations are bump-carved from a dedicated static early
+  pool (4 MiB, 2 MiB aligned) with bucket free lists, never
+  the global heap; provider refusal post-install fails the
+  allocation instead of spilling to a caller-keyed heap. At
+  install the provider tags the pool pages, drains its free
+  lists into the arena, and carves its remainder as chunk
+  space — live `TcbBox`/`TcbArc` payloads migrate into the
+  arena by ownership transfer (bytes cannot move under live
+  shared pointers; pages become TCB-tagged and frees recycle
+  as arena blocks). `early_pool_stats` is the census;
+  `stats.early_tagged` states whether tagging succeeded.
+  aarch64 install moved after the MMU handoff and kernel-slot
+  reservation so the provider can map/tag at install.
+- **`frame_tcb_tagged` is census-backed, not asserted.**
+  `narf_lib::boundary::frame_tcb_tagged()` reads the
+  live-verified bit frame records only after every
+  trap-table range tagged `FRAME_TCB` on every alias
+  (x86_64 frame confinement); any tagging failure clears
+  it. It stays false on aarch64, where FRAME is the untagged
+  domain by design and the gate refuses closure, and with
+  confinement off. The stale "stays false until FRAME
+  closure + PKS hardware verification" line is superseded:
+  tagging is implemented and live-verified in software;
+  PKS silicon behaviour remains the verification fixture's
+  verdict, not this bit's.
+- **Fence/net/wireless seams.** `DrmFence`/`DmaFence`
+  payloads are `TcbArc<dyn ..>`; `completion_hint` and
+  `drm_leaves` take the fence's own `&TcbArc<dyn ..>`
+  explicitly because a `TcbArc<Self>` receiver breaks dyn
+  compatibility. Net `DeviceControl`/`TxBackpressure`
+  payloads and `NetdevWatchdog` weaks, and the wireless
+  `WirelessNetIface` registry payload, moved to
+  `TcbArc`/`TcbWeak` with their device objects (ath11k
+  netdevs, iwlwifi devices/children).
+- **Inode seam closed.** Inode nodes are
+  `TcbArc<dyn FileOps>`/`TcbArc<dyn DirOps>` tree-wide —
+  creation, dentry/inode caches (ext2 icache and ordered
+  list, FUSE inode table, memfs/overlay/bpffs trees, btrfs/
+  fat/exfat/minix/iso9660/9p/jffs2/ubifs/squashfs/udf nodes),
+  singleton devfs/procfs/sysfs/debugfs/cgroupfs roots, and
+  every fd-table/epoll/fasync/mapped-file weak
+  (`TcbWeak<dyn FileOps>`). Plain/qualified
+  `Arc<dyn FileOps|DirOps>` and `Weak<dyn FileOps|DirOps>`
+  greps over `*.rs` are 0, test and host code included — no
+  exceptions. Clone/drop touches only the arena refcount
+  block, so it is safe from any domain; that is also the
+  installed-file header contract (`ioctl_domain::shared_file`
+  is now just the explicit spelling, no FRAME crossing, and
+  install refuses only a non-arena header). Writeback hosts
+  are `WritebackOpsRef(TcbWeak<dyn InodeWritebackOps>)` —
+  arena volumes and arena inode nodes (ext2/FUSE) alike, the
+  plain-`Weak` variant deleted — and `WbInode` itself is
+  `TcbArc` on the superblock dirty lists. Interior shared
+  objects a node retains moved with it: the FUSE connection
+  (with its handles, backing files, entry cache and reply
+  slots), the page cache and its folios, the memfs
+  superblock, and the `DirStream` state a directory open
+  keeps (`TcbArc<dyn Any>`, recovered with
+  `TcbArc::downcast`).
+## Timers and waits
+
+A task that sleeps, waits or defers a free enters something into a structure
+that every CPU and every domain follows: the timer queues, a wait list, the RCU
+retirement lists. What it enters is shared, whichever domain the task runs in:
+
+| Structure | Entry | Where it comes from |
+|---|---|---|
+| hrtimer queue, timer wheel | the timer of a sleep or timeout (`SleepHandle`, `TimeoutHandle`) | `Box<_, SharedAlloc>` |
+| timer wheel | a driver's own timer | `narf_time::device_timer::DeviceTimer` |
+| timer wheel, workqueues | an object that embeds a timer or a delayed work (network, writeback, devfreq, Wi-Fi watchdog) | made in `with_shared_alloc` |
+| `narf_lib::mutex::Mutex`, `Readiness`/`WaitQueue` | the waiters | the TCB arena, or a shared-allocation window for the map |
+| a list of wakers of a driver | the wakers | `narf_lib::waker_list::WakerList`, or `TcbVec`/`TcbDeque` where the list has more in it |
+| RCU retirement lists | the header, with the object behind it | made in `with_shared_alloc` |
+| block layer stage | the entry of a request, with its wakers | made in `with_shared_alloc` |
+
+A timer callback runs in the round of whatever task is on the CPU, so what it
+allocates is shared as well: both expiry paths open the window around it.
+
+A new driver uses `DeviceTimer` and `WakerList` rather than a `TimerList` or a
+`Vec<Waker>` of its own. Besides the allocation they settle the two ways in
+which such code deadlocked: waiting for a timer callback inside that callback
+(the last reference to the device went away there), and waking or dropping a
+waker with the list locked.
+## Published attributes
 A driver publishes sysfs and debugfs files from its own domain, and system
 calls, uevents and other drivers use them.
-
 | Structure | Memory | Used by |
-|---|---|---|
 | `Kobject`, `AttrEvents`, debugfs directory, file and link nodes | shared (`shared_arc`), their tables in the TCB arena | every reader, any domain |
 | `show` / `store` / `read` / `write` / `mmap` callbacks | the box is shared; what it captured is the publisher's | run and dropped in the publisher's domain (`filesystem::published::Published`) |
 | the text of a `show` | shared copy | the reader |
@@ -322,25 +476,20 @@ calls, uevents and other drivers use them.
 | USB device records, interface, port, bus and authorization tables | shared (`SharedRegistryLock`) | the enumeration (FRAME), the supervisor (HOST), usbfs and sysfs writes (DRIVER_3 or the caller) |
 | Thunderbolt authorization and publication tables | shared (`SharedRegistryLock`) | the connection manager (HOST) and `authorized`, `key`, `boot_acl` writes |
 | `drm_dp_aux_dev` file | the file is shared; its channel is the registering driver's | transfers and the last drop run in the driver's domain |
-
 ## Loadable modules
-
 Every `kernel_abi!` export runs in a shared-allocation window
 (`modules::kabi::KabiCrossing`), whoever calls it and on every backend. What it
 registers (driver matches, netdevs, blocks, algorithms, clocks, PM layers,
 their names and boxed callbacks) is read by system calls and by other drivers
 long after the module's scope is left. The exports that hand memory to the
 module itself take the domain from `caller_domain()`:
-
 | Export | Memory |
 |---|---|
 | `narf_kmalloc` | the caller's `domain_heap` window |
 | `narf_dma_alloc`, `narf_dma_alloc_mapped`, `narf_accel_dma_alloc` | pages labelled with the caller's domain |
 | `narf_txpool_create`, `narf_txpool_create_for`, `narf_netif_set_tx_frame_callback`, `narf_netif_publish_rings` | the frame pools of the caller's domain |
-
 A callback from an export into a module goes through the call gate. Its scope
 sets the window aside, so the module's allocations there are its own.
-
 Registries that built-in drivers use as well hold shared memory by type or at
 the constructor: the clock providers and handles, the per-interface sysctl
 values, the ends of an IPC ring, and the default IOMMU domain of a group.

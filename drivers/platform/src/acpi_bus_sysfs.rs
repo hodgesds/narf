@@ -24,7 +24,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_aml::acpi_scan::{self, AcpiDevice, Evaluated};
@@ -34,6 +33,7 @@ use narf_filesystem::sysfs::acpi_bus::{
     AcpiSysfsDevice,
 };
 use narf_filesystem::sysfs::{get_root, install_pci_function_hook, Kobject};
+use narf_lib::tcb_arena::TcbArc;
 
 fn recorded<T: Clone>(e: &Evaluated<T>) -> Option<Option<T>> {
     match e {
@@ -138,7 +138,7 @@ pub fn pci_companion(devices: &[AcpiDevice], device: &BusDevice) -> Option<usize
 
 /// The PCI function hook: `acpi_bind_one` for the function and, on a root
 /// bus, for its host bridge (`acpi_pci_root_create`).
-fn bind_pci_function(kobj: &Arc<Kobject>, device: BusDevice) {
+fn bind_pci_function(kobj: &TcbArc<Kobject>, device: BusDevice) {
     let Some(devices) = acpi_scan::scanned() else {
         return;
     };
@@ -182,7 +182,7 @@ pub fn device_modalias(handle: &str) -> Option<String> {
 
 /// `acpi_create_platform_device`'s parent: the primary physical node of the
 /// ACPI parent of `handle`, when it has one.
-pub fn platform_parent(handle: &str) -> Option<Arc<Kobject>> {
+pub fn platform_parent(handle: &str) -> Option<TcbArc<Kobject>> {
     let devices = acpi_scan::scanned()?;
     let i = acpi_scan::find(&devices, handle)?;
     let parent = devices[i].parent?;

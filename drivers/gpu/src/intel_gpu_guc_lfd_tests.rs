@@ -6,6 +6,7 @@
 //! vectors from Linux b90c984d xe_guc_log.c + guc_{lic,lfd,log}_abi.h.
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn configure(memory: &Memory) {
     for (offset, value) in [
@@ -29,12 +30,12 @@ fn configure(memory: &Memory) {
         memory.put(offset, 0);
     }
 }
-fn lfd_node(backend: &Arc<Backend>, index: u32) -> Node {
+fn lfd_node(backend: &TcbArc<Backend>, index: u32) -> Node {
     let mut node = backend.node(index);
     node.format = Format::Lfd;
     node
 }
-fn contents(file: &Arc<dyn FileOps>) -> Vec<u8> {
+fn contents(file: &TcbArc<dyn FileOps>) -> Vec<u8> {
     let mut bytes = alloc::vec![0xcd; lfd::MAX_BYTES];
     let count = ready(file.read(0, &mut bytes)).unwrap();
     assert!(count <= bytes.len());

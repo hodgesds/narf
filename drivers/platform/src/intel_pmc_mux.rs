@@ -72,6 +72,7 @@ use narf_lib::errno::{
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::intel_scu_ipc::{self, IntelScuIpcDev};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `pmc_usb_acpi_ids`.
 pub const PMC_USB_ACPI_HID: &str = "INTC105C";
@@ -843,7 +844,7 @@ fn port_debugfs_init(dir: &DebugDir, port: &Arc<PmcUsbPort>) {
 pub struct PmcUsbDesc {
     pub name: String,
     pub fwnode: Fwnode,
-    pub parent: Option<Arc<Kobject>>,
+    pub parent: Option<TcbArc<Kobject>>,
 }
 
 impl core::fmt::Debug for PmcUsbDesc {

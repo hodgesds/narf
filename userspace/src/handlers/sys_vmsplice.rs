@@ -46,7 +46,7 @@ pub(crate) fn sys_vmsplice(ctx: &mut dyn TrapContext) {
     // I/O. O_RDWR has FMODE_WRITE and therefore selects ITER_SOURCE first.
     let resolved = fd::with_table(task_id, |t| {
         let entry = t.get(fd)?;
-        Some((alloc::sync::Arc::clone(&entry.ops), t.status_flags(fd)?))
+        Some((narf_lib::tcb_arena::TcbArc::clone(&entry.ops), t.status_flags(fd)?))
     })
     .flatten();
     let Some((ops, status_flags)) = resolved else {

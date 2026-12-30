@@ -496,8 +496,8 @@ fn smoke_xe2lpd_gt_scanout_create_flag_follows_display_profile() -> TestResult {
         topology: None,
         vram: None,
         backend: display.map(|display| {
-            alloc::sync::Arc::new(ProfileBackend(display))
-                as alloc::sync::Arc<dyn crate::intel_gpu_user::UserBackend>
+            narf_lib::tcb_arena::TcbArc::new(ProfileBackend(display))
+                as narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>
         }),
     };
     let lnl = GtPlatform::Integrated(Generation::LunarLake);

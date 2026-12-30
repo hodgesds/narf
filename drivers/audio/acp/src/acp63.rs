@@ -22,6 +22,7 @@ use narf_drivers_sound::{
     SoundError,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_time::Deadline;
 
 pub const VENDOR: u16 = crate::codec::VENDOR;
@@ -776,10 +777,7 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     // System power management (#779): one registry entry for the
     // single PDM controller. Registration is idempotent on the
     // name, so re-probe is safe.
-    narf_power::device_pm::register_device_pm_ops(
-        "acp63-pdm",
-        narf_lib::sync::shared_arc(AcpSystemPm),
-    );
+    narf_power::device_pm::register_device_pm_ops("acp63-pdm", TcbArc::new(AcpSystemPm));
     Ok(())
 }
 pub fn register_pci_driver() {
@@ -1151,10 +1149,7 @@ mod tests {
             old: CONTROLLER.lock().clone(),
         };
         *CONTROLLER.lock() = Some((dev.clone(), 0));
-        narf_power::device_pm::register_device_pm_ops(
-            "acp63-pdm",
-            narf_lib::sync::shared_arc(AcpSystemPm),
-        );
+        narf_power::device_pm::register_device_pm_ops("acp63-pdm", TcbArc::new(AcpSystemPm));
         if !narf_power::device_pm::suspend_all_devices().ok()
             || !dev.suspended.load(Ordering::Acquire)
         {

@@ -15,8 +15,8 @@ use narf_filesystem::{DirOps, FileOps, FileType, FsInstance};
 const RENAME_NOREPLACE: u32 = 1;
 const RENAME_EXCHANGE: u32 = 2;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
-type Dir = Arc<dyn DirOps>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
+type Dir = TcbArc<dyn DirOps>;
 
 fn done<T>(r: Option<Result<T, FsError>>, why: &'static str) -> Result<T, &'static str> {
     r.and_then(|r| r.ok()).ok_or(why)
@@ -34,7 +34,7 @@ fn dir_in(dir: &Dir, name: &str) -> Result<Dir, &'static str> {
 }
 
 /// A file called `name` that holds its name.
-fn create(dir: &Dir, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn create(dir: &Dir, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     let file = done(poll_once(dir.create(name)), "create failed")?;
     match poll_once(file.write(0, name.as_bytes())) {
         Some(Ok(n)) if n == name.len() => Ok(file),
@@ -68,7 +68,7 @@ fn lists(dir: &Dir, want: &[(&str, FileType)]) -> Result<bool, &'static str> {
         && (have.iter().zip(want)).all(|(have, want)| have.0 == want.0 && have.1 == want.1))
 }
 
-fn after_a_crash(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn after_a_crash(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(crash_image(device)).map_err(|_| "the crashed image did not mount")
 }
 

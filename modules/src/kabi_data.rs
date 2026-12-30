@@ -55,6 +55,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::txq::{TxQueue, TxQueueGeometry, TxRefusal, TxSkbInfo};
 
 pub(crate) const ENODEV: i32 = -19;
@@ -194,8 +195,8 @@ pub(crate) fn next_handle() -> u64 {
 }
 
 pub(crate) enum OwnerObj {
-    TxQueue(Arc<TxQueue>),
-    Pool(Arc<narf_io::pool::DmaPool>),
+    TxQueue(TcbArc<TxQueue>),
+    Pool(narf_lib::tcb_arena::TcbArc<narf_io::pool::DmaPool>),
     Prog(crate::kabi_data_xdp::ProgEntry),
     /// An `xdp_do_redirect` target the module holds until `xdp_do_flush`.
     Target(narf_net::bypass::classifier::XdpRedirectTarget),
@@ -230,7 +231,7 @@ pub(crate) fn owner_release(owner: u64, h: u64) -> bool {
 }
 
 /// Kernel TX queue `h` of `owner`.
-pub(crate) fn owner_txq(owner: u64, h: u64) -> Option<Arc<TxQueue>> {
+pub(crate) fn owner_txq(owner: u64, h: u64) -> Option<TcbArc<TxQueue>> {
     let g = OWNER_OBJS.lock();
     match g.iter().find(|(k, _)| *k == h).map(|(_, e)| e) {
         Some(OwnerEntry {
@@ -242,7 +243,10 @@ pub(crate) fn owner_txq(owner: u64, h: u64) -> Option<Arc<TxQueue>> {
 }
 
 /// Kernel TX pool `h` of `owner`.
-pub(crate) fn owner_pool(owner: u64, h: u64) -> Option<Arc<narf_io::pool::DmaPool>> {
+pub(crate) fn owner_pool(
+    owner: u64,
+    h: u64,
+) -> Option<narf_lib::tcb_arena::TcbArc<narf_io::pool::DmaPool>> {
     let g = OWNER_OBJS.lock();
     match g.iter().find(|(k, _)| *k == h).map(|(_, e)| e) {
         Some(OwnerEntry {
@@ -381,7 +385,7 @@ pub fn pool_create(owner: u64, buf_len: usize, cap: usize, domain: DomainId) -> 
     if !narf_io::iommu::mode().identity_dma_allowed() {
         return 0;
     }
-    let pool = Arc::new(narf_io::pool::DmaPool::new(buf_len, domain, cap));
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(buf_len, domain, cap));
     owner_insert(owner, OwnerObj::Pool(pool))
 }
 
@@ -399,7 +403,7 @@ pub fn pool_create_for(
     let Ok(dma) = narf_bus::driver_match::module_dma_device(owner, device, 32) else {
         return 0;
     };
-    let pool = Arc::new(narf_io::pool::DmaPool::new_for(dma, buf_len, domain, cap));
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new_for(dma, buf_len, domain, cap));
     owner_insert(owner, OwnerObj::Pool(pool))
 }
 
@@ -602,7 +606,9 @@ pub(crate) struct ModuleTx {
     /// The module's effective domain (a copied frame's buffer).
     domain: DomainId,
     /// The pools of [`set_tx_pools`], in queue order (`try_xmit_copy`).
-    pools: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<narf_io::pool::DmaPool>>>,
+    pools: IrqSafeSpinLock<
+        narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<narf_io::pool::DmaPool>>,
+    >,
 }
 
 impl core::fmt::Debug for ModuleTx {
@@ -933,7 +939,7 @@ impl narf_net::txq::TxBackpressure for ModuleTxBackpressure {
     fn tx_queue_count(&self) -> u16 {
         self.query(QUERY_QUEUE_COUNT, 0) as u16
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         match self.query(QUERY_QUEUE, u32::from(q)) {
             0 => None,
             h => owner_txq(self.tx.owner, h),
@@ -1024,7 +1030,7 @@ pub fn set_tx_backpressure(
         Err(e) => return e,
     };
     let name = tx.name.clone();
-    let bp = Arc::new(ModuleTxBackpressure {
+    let bp = TcbArc::new(ModuleTxBackpressure {
         tx,
         query,
         select,

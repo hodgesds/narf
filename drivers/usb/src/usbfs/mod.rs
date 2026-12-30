@@ -35,9 +35,10 @@ mod tests;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_filesystem::ioctl_domain::{self, InstanceOwned};
 use narf_filesystem::{
@@ -46,7 +47,9 @@ use narf_filesystem::{
 };
 use narf_lib::id::DomainId;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+#[cfg(feature = "kernel-test")]
+use narf_lib::sync::shared_arc;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::domain_scope::{finish_release, DomainTask};
 
@@ -437,23 +440,23 @@ fn bus_exists(busnum: u8) -> bool {
 }
 
 /// The node `/dev/bus/usb/<busnum>/<devnum>` names, if any.
-pub fn lookup_node(busnum: u8, devnum: u8) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_node(busnum: u8, devnum: u8) -> Option<TcbArc<dyn FileOps>> {
     let target = if devnum == 1 {
         Target::RootHub(*usbdev::root_hubs().iter().find(|h| h.busnum == busnum)?)
     } else {
         Target::Device(usbdev::find_by_number(busnum, devnum)?)
     };
     let meta = meta_for(&target);
-    Some(Arc::new(UsbfsNode { target, meta }))
+    Some(TcbArc::new(UsbfsNode { target, meta }))
 }
 
 macro_rules! sync_dir_async {
     () => {
-        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
         }
 
-        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
             Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
         }
 
@@ -479,12 +482,12 @@ impl DirOps for BusDir {
         INO_BUS
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        (name == "usb").then(|| Arc::new(UsbDir) as Arc<dyn DirOps>)
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
+        (name == "usb").then(|| TcbArc::new(UsbDir) as TcbArc<dyn DirOps>)
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
@@ -506,13 +509,13 @@ impl DirOps for UsbDir {
         INO_USB
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let busnum = three_digits(name)?;
-        bus_exists(busnum).then(|| Arc::new(BusNumDir(busnum)) as Arc<dyn DirOps>)
+        bus_exists(busnum).then(|| TcbArc::new(BusNumDir(busnum)) as TcbArc<dyn DirOps>)
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
@@ -537,7 +540,7 @@ impl DirOps for BusNumDir {
         INO_BUS_N | u64::from(self.0)
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         lookup_node(self.0, three_digits(name)?)
     }
 
@@ -561,12 +564,13 @@ impl DirOps for BusNumDir {
     sync_dir_async!();
 }
 
-fn provider_lookup(_name: &str) -> Option<Arc<dyn FileOps>> {
+fn provider_lookup(_name: &str) -> Option<TcbArc<dyn FileOps>> {
     None
 }
 
-fn provider_lookup_dir(name: &str) -> Option<Arc<dyn DirOps>> {
-    (name == "bus" && !usbdev::root_hubs().is_empty()).then(|| Arc::new(BusDir) as Arc<dyn DirOps>)
+fn provider_lookup_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
+    (name == "bus" && !usbdev::root_hubs().is_empty())
+        .then(|| TcbArc::new(BusDir) as TcbArc<dyn DirOps>)
 }
 
 fn provider_enumerate() -> Vec<(String, FileType)> {
@@ -718,9 +722,9 @@ impl FileOps for UsbfsNode {
     }
 
     /// `usbdev_open`: `-ENODEV` once the device is gone.
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         UsbfsFile::open(self.target.clone(), self.meta.clone(), write, true)
-            .map(|f| Some(f as Arc<dyn FileOps>))
+            .map(|f| Some(f as TcbArc<dyn FileOps>))
     }
 
     node_metadata!();
@@ -763,7 +767,7 @@ impl core::fmt::Debug for Shared {
 pub struct Shared {
     target: Target,
     meta: SharedMeta,
-    pipe: Option<Arc<dyn Pipe>>,
+    pipe: Option<TcbArc<dyn Pipe>>,
     id: u64,
     writable: bool,
     /// Spawn a completion pump while URBs are in flight (off in smokes,
@@ -780,22 +784,22 @@ pub struct Shared {
 
 /// The file description: dropping it is `usbdev_release`.
 #[derive(Debug)]
-pub struct UsbfsFile(Arc<Shared>);
+pub struct UsbfsFile(TcbArc<Shared>);
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
-static OPEN: SharedRegistryLock<TcbChunks<Weak<Shared>>> =
+static OPEN: SharedRegistryLock<TcbChunks<TcbWeak<Shared>>> =
     SharedRegistryLock::new(TcbChunks::new());
 
 /// Port claims (`hub->ports[i]->port_owner`): hub, port, owning file.
 static PORT_OWNERS: SharedRegistryLock<Vec<(NodeKey, u8, u64)>> =
     SharedRegistryLock::new(Vec::new());
 
-fn open_files() -> Vec<Arc<Shared>> {
+fn open_files() -> Vec<TcbArc<Shared>> {
     OPEN.lock().retain(|w| w.strong_count() > 0);
     narf_lib::sync::snapshot_pre_reserved(
         || OPEN.lock(),
         |open| open.len(),
-        |open, files| files.extend(open.iter().filter_map(Weak::upgrade)),
+        |open, files| files.extend(open.iter().filter_map(TcbWeak::upgrade)),
     )
 }
 
@@ -833,11 +837,11 @@ impl UsbfsFile {
         meta: SharedMeta,
         write: bool,
         autopump: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         if !target.attached() {
             return Err(FsError::NoDevice);
         }
-        let pipe: Option<Arc<dyn Pipe>> = match &target {
+        let pipe: Option<TcbArc<dyn Pipe>> = match &target {
             Target::RootHub(_) => None,
             Target::Device(d) => {
                 let dev = crate::device::in_slot(d.controller, d.slot, d.root_port, d.speed)
@@ -845,7 +849,7 @@ impl UsbfsFile {
                 if dev.generation() != d.generation {
                     return Err(FsError::NoDevice);
                 }
-                Some(shared_arc(XhciPipe::new(dev)))
+                Some(TcbArc::new(XhciPipe::new(dev)))
             }
         };
         Ok(Self::with_pipe(target, meta, pipe, write, autopump))
@@ -854,11 +858,11 @@ impl UsbfsFile {
     fn with_pipe(
         target: Target,
         meta: SharedMeta,
-        pipe: Option<Arc<dyn Pipe>>,
+        pipe: Option<TcbArc<dyn Pipe>>,
         write: bool,
         autopump: bool,
-    ) -> Arc<Self> {
-        let shared = shared_arc(Shared {
+    ) -> TcbArc<Self> {
+        let shared = TcbArc::new(Shared {
             target,
             meta,
             pipe,
@@ -886,12 +890,12 @@ impl UsbfsFile {
             readiness: Readiness::new(0),
             refresh: IrqSafeSpinLock::new(()),
         });
-        OPEN.lock().push(Arc::downgrade(&shared));
-        shared_arc(UsbfsFile(shared))
+        OPEN.lock().push(TcbArc::downgrade(&shared));
+        TcbArc::new(UsbfsFile(shared))
     }
 
     /// The per-open state (smokes inspect it).
-    pub fn shared(&self) -> &Arc<Shared> {
+    pub fn shared(&self) -> &TcbArc<Shared> {
         &self.0
     }
 
@@ -1011,7 +1015,7 @@ impl Shared {
     }
 
     /// Keep a pump running while URBs are in flight.
-    fn ensure_pump(self: &Arc<Self>) {
+    fn ensure_pump(self: &TcbArc<Self>) {
         if !self.autopump || self.pipe.is_none() {
             return;
         }
@@ -1022,7 +1026,7 @@ impl Shared {
             }
             st.pump_running = true;
         }
-        let weak = Arc::downgrade(self);
+        let weak = TcbArc::downgrade(self);
         // Completes the requests that the ioctls made, in their domain.
         narf_scheduler::spawn_in_domain(
             async move {
@@ -1284,7 +1288,11 @@ impl Shared {
     /// Submit a URB the caller waits for (CONTROL/BULK ioctls), then wait
     /// up to `timeout_ms` (0 = forever) as `usbfs_start_wait_urb`.
     /// Returns `(status, urb)`; a URB the deadline killed is `-ETIMEDOUT`.
-    async fn run_sync(self: &Arc<Self>, mut s: Submit, timeout_ms: u32) -> Result<(i32, Urb), i32> {
+    async fn run_sync(
+        self: &TcbArc<Self>,
+        mut s: Submit,
+        timeout_ms: u32,
+    ) -> Result<(i32, Urb), i32> {
         let sync = {
             let mut st = self.state.lock();
             let sync = st.next_sync;
@@ -1454,7 +1462,7 @@ fn driver_of(owner: &Owner) -> &'static str {
 
 impl Shared {
     async fn ioctl(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         cmd: u32,
         arg: u64,
         ctx: &dyn IoctlContext,
@@ -1540,7 +1548,11 @@ impl Shared {
         r
     }
 
-    async fn proc_control(self: &Arc<Self>, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
+    async fn proc_control(
+        self: &TcbArc<Self>,
+        arg: u64,
+        ctx: &dyn IoctlContext,
+    ) -> Result<u64, i32> {
         let mut b = [0u8; 24];
         get(ctx, arg, &mut b)?;
         let (rt, req, value, index, length) = (b[0], b[1], le16(&b, 2), le16(&b, 4), le16(&b, 6));
@@ -1587,7 +1599,7 @@ impl Shared {
         r
     }
 
-    async fn proc_bulk(self: &Arc<Self>, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
+    async fn proc_bulk(self: &TcbArc<Self>, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
         let mut b = [0u8; 24];
         get(ctx, arg, &mut b)?;
         let (ep, len, timeout, data) = (le32(&b, 0), le32(&b, 4), le32(&b, 8), le64(&b, 16));
@@ -1898,7 +1910,7 @@ impl Shared {
     }
 
     async fn proc_submiturb(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         arg: u64,
         ctx: &dyn IoctlContext,
     ) -> Result<u64, i32> {
@@ -2489,7 +2501,11 @@ pub fn __reset_for_test() {
 
 /// Open `target` over a model pipe, no pump task (smokes).
 #[doc(hidden)]
-pub fn __open_for_test(target: Target, pipe: Option<Arc<dyn Pipe>>, write: bool) -> Arc<UsbfsFile> {
+pub fn __open_for_test(
+    target: Target,
+    pipe: Option<TcbArc<dyn Pipe>>,
+    write: bool,
+) -> TcbArc<UsbfsFile> {
     let meta = meta_for(&target);
     UsbfsFile::with_pipe(target, meta, pipe, write, false)
 }

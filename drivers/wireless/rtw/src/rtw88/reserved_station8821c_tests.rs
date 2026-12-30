@@ -12,6 +12,7 @@ use crate::rtw88::{
     station_power8821c::{Request as StationRequest, Source as StationSource},
 };
 use core::sync::atomic::AtomicU64;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Interface, TxMeta};
 use narf_wireless::reg::db::Database;
 use narf_wireless::{AssociateRequest, ScanRequest, SecurityConfig, WirelessNetIface};
@@ -374,7 +375,7 @@ impl Environment for Env {
     }
 }
 type TestDevice = Device<Backend<Port, Block>>;
-static ACTIVE: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 fn send(frame: &[u8], meta: TxMeta) -> Result<(), ()> {
     ACTIVE.lock().clone().ok_or(())?.enqueue(frame, meta)
 }
@@ -394,7 +395,7 @@ fn complete<T>(future: impl Future<Output = T>) -> Result<T, &'static str> {
     Err("C21 retained native fixture did not complete in bounded polls")
 }
 struct Harness {
-    device: Arc<TestDevice>,
+    device: TcbArc<TestDevice>,
     lifecycle: Arc<Lifecycle<Backend<Port, Block>>>,
     port: Port,
     peer: Arc<IrqSafeSpinLock<Peer>>,
@@ -438,7 +439,7 @@ impl Harness {
         };
         let lifecycle = Arc::new(f.lifecycle);
         let name = narf_net::iface::reserve_name("c21-native%d");
-        let device = Arc::new(Device::new(
+        let device = TcbArc::new(Device::new(
             name,
             OWN,
             lifecycle.clone(),

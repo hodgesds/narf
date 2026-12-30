@@ -7,10 +7,11 @@ use crate::drm::syncobj as so;
 use crate::intel_gpu_user::UserOutput;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DrmFence, InstallFdError, IoctlContext};
+use narf_lib::tcb_arena::TcbArc;
 
 struct Fds {
     user: User,
-    files: SharedRegistryLock<BTreeMap<i32, Vec<Arc<dyn DrmFence>>>>,
+    files: SharedRegistryLock<BTreeMap<i32, Vec<TcbArc<dyn DrmFence>>>>,
     fail_report: AtomicBool,
     full: AtomicBool,
 }
@@ -39,12 +40,12 @@ impl IoctlContext for Fds {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         self.files.lock().get(&fd).cloned()
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
         if self.full.load(Ordering::Relaxed) {
@@ -103,8 +104,8 @@ fn smoke_explicit_output_transaction_and_real_terminal_fence() -> TestResult {
         (17u64 << 32) | 0x76543210
     );
     let exported = user.sync_file_fences(17).unwrap().pop().unwrap();
-    let exact: Arc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&fence);
-    assert!(Arc::ptr_eq(&exported, &exact));
+    let exact: TcbArc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&fence);
+    assert!(TcbArc::ptr_eq(&exported, &exact));
     assert!(!exported.is_signalled());
     user.files.lock().clear();
     complete(&mut gt, &w, &fence, 101, 0xc01dcafe, 0x12345678);
@@ -127,8 +128,8 @@ kernel_test_in!(
     smoke_explicit_output_transaction_and_real_terminal_fence
 );
 
-fn setup(platform: GtPlatform, gt: &GuCGt<Window, Arena>) -> (Arc<Mailbox>, DeviceInfo) {
-    let backend = Arc::new(Mailbox {
+fn setup(platform: GtPlatform, gt: &GuCGt<Window, Arena>) -> (TcbArc<Mailbox>, DeviceInfo) {
+    let backend = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,

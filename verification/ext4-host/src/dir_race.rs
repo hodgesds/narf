@@ -23,12 +23,11 @@
 //! driver's `ext4fs_dirhash`, checked first against the hashes `debugfs`
 //! printed for the names already there.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use narf_block::BlockDeviceSync;
 use narf_drivers_fs_ext2::htree;
 use narf_drivers_fs_ext2::volume::dir_seq::test_hooks;
 use narf_filesystem::{DirOps, FsError, ReaddirEntry, DIR_POS_FIRST};
@@ -168,9 +167,9 @@ fn run_io<T>(
 /// paused create `names` in `dir`; then let the read go and return what it
 /// returned.
 fn race<T: Send + 'static>(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     names: &[String],
-    read: impl FnOnce(Arc<dyn DirOps>) -> T + Send + 'static,
+    read: impl FnOnce(TcbArc<dyn DirOps>) -> T + Send + 'static,
 ) -> Result<T, String> {
     test_hooks::pause_next_dir_read(dir.ino() as u32);
     let reader = {
@@ -266,8 +265,8 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     let other = 1;
     let readdir_names = names_into(&hash_seed, version, leaves[other].start, end(other), "r")?;
 
-    let image = Arc::new(ImageDev::open(&fx.image, 512));
-    let fs = crate::narf::mount(image as Arc<dyn BlockDeviceSync>)?;
+    let image = TcbArc::new(ImageDev::open(&fx.image, 512));
+    let fs = crate::narf::mount(image as TcbArc<dyn narf_block::BlockDeviceSync>)?;
     let result = (|| -> Result<String, String> {
         let lib = run_io("open /usr/lib", crate::narf::dir_at(&fs.root(), "/usr/lib"))?;
         // Unraced first: the name is there.

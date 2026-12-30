@@ -37,6 +37,7 @@ use super::descriptor::{
 };
 use super::dir::{read_directory_record, DirectoryRecord};
 use super::SECTOR_SIZE;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Cap → DmaBuffer pair owned by an `Iso9660Volume`. Minted once at
 /// `mount()` via `narf_io::register_with_cap`; every sector read
@@ -67,7 +68,7 @@ pub struct Iso9660Volume<B: BlockDevice> {
     pub device: Arc<B>,
     pub pvd: PrimaryVolumeDescriptor,
     pub domain: DomainId,
-    pub self_weak: Weak<Iso9660Volume<B>>,
+    pub self_weak: TcbWeak<Iso9660Volume<B>>,
     /// Per-volume registered DMA scratch buffer + cap. See
     /// `VolumeIo` doc for why this is minted once at mount time.
     /// Held inside an `IrqSafeSpinLock` because every sector op
@@ -171,7 +172,7 @@ impl<B: BlockDevice + 'static> Iso9660Volume<B> {
     ///
     /// Requires `device.logical_block_size() == 2048` (the standard
     /// LBS, see `lib.rs` doc).
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         Self::mount_with_opts(device, domain, crate::mount_opts::IsoOpts::default()).await
     }
 
@@ -180,7 +181,7 @@ impl<B: BlockDevice + 'static> Iso9660Volume<B> {
         device: Arc<B>,
         domain: DomainId,
         opts: crate::mount_opts::IsoOpts,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         match device.logical_block_size() as usize {
             SECTOR_SIZE => {}
             // The disk's blocks are above the volume's: EINVAL.
@@ -261,7 +262,7 @@ impl<B: BlockDevice + 'static> Iso9660Volume<B> {
         Self::read_sector_into(&*device, &io, root_dot, &mut sector_buf).await?;
         let root_date = crate::node::dot_record_date(&sector_buf)?;
 
-        Ok(Arc::new_cyclic(|self_weak| Iso9660Volume {
+        Ok(TcbArc::new_cyclic(|self_weak| Iso9660Volume {
             device,
             pvd,
             domain,
@@ -339,7 +340,7 @@ impl<B: BlockDevice + 'static> Iso9660Volume<B> {
         Ok(())
     }
 
-    /// `read_sector` variant usable before the `Arc<Iso9660Volume>`
+    /// `read_sector` variant usable before the `TcbArc<Iso9660Volume>`
     /// exists — `mount()` calls this through a `&VolumeIo` directly.
     async fn read_sector_into(
         device: &B,
@@ -398,7 +399,7 @@ impl<B: BlockDevice + 'static> FsInstance for Iso9660Volume<B> {
         true
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let record = self.root_record();
         let volume = self
             .self_weak
@@ -406,7 +407,7 @@ impl<B: BlockDevice + 'static> FsInstance for Iso9660Volume<B> {
             .expect("Iso9660Volume::root called after drop");
         // The root is a directory, whose inode number comes from its own
         // extent, so it needs no record position.
-        Arc::new(
+        TcbArc::new(
             super::node::Iso9660Node::from_record(volume, &record, (0, 0))
                 .with_date(&self.root_date),
         )

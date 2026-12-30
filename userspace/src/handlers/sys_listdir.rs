@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 #[inline]
@@ -25,7 +26,7 @@ fn fail(errno: i64) -> SyscallReturn {
 /// drives the future to completion via the same internally-polled
 /// NVMe/virtio-blk driver path that sys_open and sys_read rely on.
 fn enumerate_with_fallback(
-    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
     from: usize,
     max: usize,
 ) -> Option<alloc::vec::Vec<(alloc::string::String, narf_filesystem::FileType)>> {
@@ -56,7 +57,7 @@ fn enumerate_with_fallback(
 const MERGE_CURSOR_CAP: usize = 4096;
 
 fn listdir_entry(
-    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
     path: &str,
     cursor: usize,
 ) -> Option<alloc::vec::Vec<(alloc::string::String, narf_filesystem::FileType)>> {

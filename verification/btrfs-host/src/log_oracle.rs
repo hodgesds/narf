@@ -25,8 +25,8 @@
 //! `NARF_BTRFS_LINUX_LOG_ONLY=1`); there is no such fixture in-tree yet,
 //! so this scenario covers the NARF-written half only.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::Path;
-use std::sync::Arc;
 
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 
@@ -41,7 +41,7 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn put(file: &Arc<dyn FileOps>, data: &[u8]) -> Result<(), String> {
+fn put(file: &TcbArc<dyn FileOps>, data: &[u8]) -> Result<(), String> {
     block_on(async {
         let n = file
             .write(0, data)
@@ -54,11 +54,11 @@ fn put(file: &Arc<dyn FileOps>, data: &[u8]) -> Result<(), String> {
     })
 }
 
-fn fsync_file(file: &Arc<dyn FileOps>) -> Result<(), String> {
+fn fsync_file(file: &TcbArc<dyn FileOps>) -> Result<(), String> {
     block_on(file.fsync(false)).map_err(|e| format!("fsync: {e:?}"))
 }
 
-fn sync_dir(dir: &Arc<dyn DirOps>) -> Result<(), String> {
+fn sync_dir(dir: &TcbArc<dyn DirOps>) -> Result<(), String> {
     block_on(dir.fsync(false)).map_err(|e| format!("sync: {e:?}"))
 }
 
@@ -70,8 +70,8 @@ pub fn run(args: &Args) -> Result<String, String> {
     fixture::unsparse(&fixture::testdata().join("fixture-fst.img.sparse"), &img);
     linux::check(&img, true).map_err(|e| format!("pristine FST fixture: {e}"))?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let mount = |path: &Path| -> Result<Arc<dyn FsInstance>, String> {
-        let dev = Arc::new(RecDev::open(path, 512, fsid, nodesize));
+    let mount = |path: &Path| -> Result<TcbArc<dyn FsInstance>, String> {
+        let dev = TcbArc::new(RecDev::open(path, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
         // Not a production-root shape (mixed block groups): mounted under
         // the default policy, where the gate accepts what the writer can

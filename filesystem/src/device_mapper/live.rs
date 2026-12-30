@@ -8,11 +8,12 @@
 //! suspension closes on its I/O, and its events.
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_block::dm::{EventSink, Limits, Table, TableError, SECTOR};
 use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError, HeldBack};
@@ -55,7 +56,7 @@ struct State {
 /// See the module docs.
 pub(super) struct LiveDevice {
     /// The device itself, for what outlives a borrow of it.
-    this: Weak<LiveDevice>,
+    this: TcbWeak<LiveDevice>,
     state: IrqSafeSpinLock<State>,
     /// `dm-<minor>`, once it is registered.
     name: IrqSafeSpinLock<Option<&'static str>>,
@@ -97,7 +98,7 @@ fn waiter_id() -> u64 {
 
 /// Until the device lets requests in, or is removed.
 struct GateWait {
-    live: Arc<LiveDevice>,
+    live: TcbArc<LiveDevice>,
     id: u64,
 }
 
@@ -179,8 +180,8 @@ impl Drop for Reopen<'_> {
 
 impl LiveDevice {
     /// A device without a table.
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new_cyclic(|this| Self {
+    pub(super) fn new() -> TcbArc<Self> {
+        TcbArc::new_cyclic(|this| Self {
             this: this.clone(),
             state: IrqSafeSpinLock::new(State::default()),
             name: IrqSafeSpinLock::new(None),
@@ -306,7 +307,7 @@ impl LiveDevice {
         {
             return refuse("logical block size changes under an open device");
         }
-        let live: Weak<dyn EventSink> = self.this.clone();
+        let live: TcbWeak<dyn EventSink> = self.this.clone();
         table.set_event_sink(Some(live));
         let bound = Bound {
             rotational: table.is_rotational(),

@@ -83,7 +83,6 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::ops::Range;
@@ -101,6 +100,7 @@ use crate::amdgpu_pm4_defs as pm4;
 use crate::amdgpu_uapi as uapi;
 use crate::amdgpu_vm::{Geometry, VmState};
 use crate::amdgpu_vmid::{GrabRequest, Grant, VmidManager};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Errors the encoder and the ring backend report; mapped to [`FsError`]
 /// at the [`Submitter`](crate::amdgpu_cs::Submitter) boundary.
@@ -938,7 +938,7 @@ pub struct Navi31Submitter {
     die: Gfx11Die,
     layout: Gfx11Layout,
     hub: GfxHubRegs,
-    backend: Arc<dyn RingBackend>,
+    backend: narf_lib::tcb_arena::TcbArc<dyn RingBackend>,
     /// Recovery epoch. 0 until a recovery owner exists: a recovery
     /// registers a new submitter with a fresh manager, so every VMID is
     /// flushed and remapped before its next use.
@@ -1045,7 +1045,7 @@ impl Navi31Submitter {
     pub fn new(
         card: u32,
         config: SubmitterConfig,
-        backend: Arc<dyn RingBackend>,
+        backend: narf_lib::tcb_arena::TcbArc<dyn RingBackend>,
     ) -> narf_lib::tcb_arena::TcbArc<Self> {
         Self::new_epoch(card, config, backend, 0)
     }
@@ -1057,7 +1057,7 @@ impl Navi31Submitter {
     pub(crate) fn new_epoch(
         card: u32,
         config: SubmitterConfig,
-        backend: Arc<dyn RingBackend>,
+        backend: narf_lib::tcb_arena::TcbArc<dyn RingBackend>,
         epoch: u64,
     ) -> narf_lib::tcb_arena::TcbArc<Self> {
         let mut rings = [RingState::new(), RingState::new()];
@@ -1097,7 +1097,7 @@ impl Navi31Submitter {
     pub fn register(
         card: u32,
         config: SubmitterConfig,
-        backend: Arc<dyn RingBackend>,
+        backend: narf_lib::tcb_arena::TcbArc<dyn RingBackend>,
     ) -> narf_lib::tcb_arena::TcbArc<Self> {
         let submitter = Self::new(card, config, backend);
         *CURRENT.lock() = Some(narf_lib::tcb_arena::TcbArc::downgrade(&submitter));
@@ -2043,7 +2043,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         vm: &'a VmState,
         submission: &'a crate::amdgpu_cs::Submission,
         health: &'a narf_lib::tcb_arena::TcbArc<Health>,
-        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
             if health.lost_vram() {

@@ -14,6 +14,7 @@
 //! unaffected.
 
 #![no_std]
+#![feature(arbitrary_self_types)]
 
 extern crate alloc;
 

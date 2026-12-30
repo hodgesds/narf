@@ -6,6 +6,7 @@
 //! current-capability controls. Firmware/radio execution stays modeled.
 use super::*;
 use narf_capabilities::Invoke;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredReplySink;
 use narf_wireless::ap_control::RadioControlAuthority;
 use narf_wireless::{NetDetectMatch, NetDetectScanPlan, SchedScanRequest};
@@ -288,7 +289,7 @@ impl Control {
         self.harness.as_ref().unwrap()
     }
     fn authority(&self) -> R<RadioControlAuthority> {
-        let iface: Arc<dyn WirelessNetIface> = self.h().device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.h().device.clone();
         RadioControlAuthority::bind(
             self.admin.clone(),
             &iface,
@@ -813,7 +814,7 @@ fn smoke_mvm_scheduled_cache_callback_is_linearized_with_native_uid_retirement()
             false,
         )?;
         control.start()?;
-        let weak = Arc::downgrade(&control.h().device);
+        let weak = TcbArc::downgrade(&control.h().device);
         let audit = Arc::new(super::super::super::scheduled_epoch::Audit::new(
             control.h().device.scan_generation.clone(),
             move || weak.upgrade().is_some_and(|d| d.state.try_lock().is_some()),

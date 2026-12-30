@@ -86,6 +86,7 @@ mod imp {
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, InodeAttrs, Mode, Stat};
     use narf_lib::errno::{EINVAL, ENOMEM};
     use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+    use narf_lib::tcb_arena::TcbArc;
     use narf_memory::frame::PhysFrame;
     use narf_memory::{alloc_frame, free_frame, AddressSpace, PhysAddr};
     use narf_scheduler::narf_time::hrtimer::{clock_now, ClockId};
@@ -550,8 +551,8 @@ mod imp {
 
     /// Open `/proc/<pid>/timens_offsets`, with the inode number and the owners
     /// the path has.
-    pub fn proc_offsets_open(pid: u64, ino: u64, owners: (u32, u32)) -> Arc<dyn FileOps> {
-        Arc::new(TimensOffsets {
+    pub fn proc_offsets_open(pid: u64, ino: u64, owners: (u32, u32)) -> TcbArc<dyn FileOps> {
+        TcbArc::new(TimensOffsets {
             pid,
             ino,
             owners,

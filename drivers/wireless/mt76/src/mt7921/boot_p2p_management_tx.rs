@@ -4,9 +4,10 @@
 
 //! Published management work survives dropping the external request future.
 use super::*;
+use narf_lib::tcb_arena::TcbWeak;
 
 pub(crate) async fn transmit(
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     authority: Arc<RadioControlAuthority>,
     cookie: u64,
     request: narf_wireless::MgmtTxRequest,
@@ -51,7 +52,7 @@ pub(crate) async fn transmit(
 /// Hardware and native fixtures execute this same concrete owner body.
 pub(in crate::mt7921::firmware_transport) async fn run_session<B: Backend>(
     session: &mut Session<B>,
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     authority: Arc<RadioControlAuthority>,
     cookie: u64,
     request: narf_wireless::MgmtTxRequest,

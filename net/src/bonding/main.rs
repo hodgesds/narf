@@ -10,8 +10,8 @@
 //! `BondDev::state` only while it reads or writes it.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{ad, alb, arp, monitor, sysfs, xmit};
 use super::{
@@ -544,7 +544,7 @@ fn choose_primary_or_current(s: &mut BondState) -> Option<DevUid> {
 /// `bond_slave_netdev_event(NETDEV_CHANGENAME)`: the primary slave is the one
 /// with the name that was set, so a renamed slave stops or starts to be it.
 #[inline(never)]
-pub(super) fn bond_slave_renamed(bond: &Arc<BondDev>, dev: &NetIfaceSnapshot) {
+pub(super) fn bond_slave_renamed(bond: &TcbArc<BondDev>, dev: &NetIfaceSnapshot) {
     let primary = {
         let mut s = bond.state.lock();
         if !s.params.uses_primary() || s.params.primary.is_empty() {
@@ -628,7 +628,7 @@ pub(super) fn bond_peer_notify_may_events(bond: &BondDev, force: bool) {
 
 /// `bond_change_active_slave`: make `new_active` the active slave
 /// ([`DevUid::NONE`]: none).
-pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: DevUid) {
+pub(super) fn bond_change_active_slave(bond: &TcbArc<BondDev>, new_active: DevUid) {
     let up = slaves_up(bond);
     let mut actions = ad::Actions::default();
     let (old_active, mode, policy, primary_mode, came_up, changed) = {
@@ -722,7 +722,7 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: DevUid) 
 /// `bond_select_active_slave`: called when the active slave was released or
 /// lost its link, the primary came back, or a slave came up while there was
 /// no active one.
-pub(super) fn bond_select_active_slave(bond: &Arc<BondDev>) {
+pub(super) fn bond_select_active_slave(bond: &TcbArc<BondDev>) {
     let up = slaves_up(bond);
     let (best, curr) = {
         let mut s = bond.state.lock();
@@ -818,7 +818,7 @@ const NO_SET_MAC: &str =
 
 /// `bond_enslave`: the checks, in Linux's order, then the steps with their
 /// undoing.
-pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), i32> {
+pub(super) fn bond_enslave(bond: &TcbArc<BondDev>, slave_name: &str) -> Result<(), i32> {
     let bond_dev = bond.dev().ok_or(ENODEV)?;
     let slave = iface::lookup(slave_name).ok_or(ENODEV)?;
     if slave.hatype() == crate::raw_sock::ARPHRD_CAN {
@@ -883,7 +883,7 @@ pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), 
 
 /// The part of `bond_enslave` that changes the slave.
 fn bond_enslave_dev(
-    bond: &Arc<BondDev>,
+    bond: &TcbArc<BondDev>,
     slave: &NetIfaceSnapshot,
     bond_dev: &NetIfaceSnapshot,
 ) -> Result<(), i32> {
@@ -1163,13 +1163,13 @@ pub fn release_slave(bond_name: &str, slave_name: &str) -> Result<(), i32> {
 /// were when one of them already left the registry; `all` is set while the
 /// bond is destroyed (no new active slave is chosen).
 pub(super) fn bond_release_one(
-    bond: &Arc<BondDev>,
+    bond: &TcbArc<BondDev>,
     uid: DevUid,
     slave_gone: Option<&NetIfaceSnapshot>,
     bond_gone: Option<&NetIfaceSnapshot>,
     all: bool,
 ) -> Result<(), i32> {
-    if bond_of_uid(uid).is_none_or(|b| !Arc::ptr_eq(&b, bond)) {
+    if bond_of_uid(uid).is_none_or(|b| !TcbArc::ptr_eq(&b, bond)) {
         return Err(EINVAL);
     }
     let slave_dev = iface::lookup_uid(uid).or_else(|| slave_gone.cloned());
@@ -1277,7 +1277,7 @@ pub(super) fn bond_open_stop(name: &str, up: bool) -> Result<(), i32> {
 }
 
 /// `bond_open`.
-fn bond_open(bond: &Arc<BondDev>) {
+fn bond_open(bond: &TcbArc<BondDev>) {
     let up = slaves_up(bond);
     let params = bond.state.lock().params.clone();
     // `bond_alb_initialize`, for a mode that has tables.
@@ -1326,7 +1326,7 @@ fn bond_open(bond: &Arc<BondDev>) {
 
 /// `bond_close`. Works that run already find the bond closed and end; this
 /// does not wait for them, because they may be waiting for this CPU.
-pub(super) fn bond_close(bond: &Arc<BondDev>) {
+pub(super) fn bond_close(bond: &TcbArc<BondDev>) {
     {
         let mut s = bond.state.lock();
         s.open = false;

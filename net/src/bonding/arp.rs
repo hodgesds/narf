@@ -13,8 +13,8 @@
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::timer::{jiffies, msecs_to_jiffies};
@@ -479,7 +479,7 @@ fn neighbour_discovery(packet: &[u8]) -> Option<([u8; 16], [u8; 16])> {
 
 /// `bond_arp_monitor`: one round. The next one is due after the returned
 /// jiffies; `None` when the bond is closed or `arp_interval` is 0.
-pub(super) fn bond_arp_monitor(bond: &Arc<BondDev>) -> Option<u64> {
+pub(super) fn bond_arp_monitor(bond: &TcbArc<BondDev>) -> Option<u64> {
     let up = slaves_up(bond);
     let (interval, active_backup) = {
         let s = bond.state.lock();
@@ -504,7 +504,7 @@ pub(super) fn bond_arp_monitor(bond: &Arc<BondDev>) -> Option<u64> {
 
 /// `bond_loadbalance_arp_mon`: a slave is up while it both sent and received
 /// something within the last intervals; each one sends its own probes.
-fn loadbalance_arp_mon(bond: &Arc<BondDev>, up: &UpSet) {
+fn loadbalance_arp_mon(bond: &TcbArc<BondDev>, up: &UpSet) {
     let mut do_failover = false;
     let mut state_changed = false;
     let probers: TcbChunks<DevUid> = {
@@ -577,7 +577,7 @@ fn loadbalance_arp_mon(bond: &Arc<BondDev>, up: &UpSet) {
 }
 
 /// `bond_activebackup_arp_mon`. `false`: rtnl is taken, come back at once.
-fn activebackup_arp_mon(bond: &Arc<BondDev>, up: &UpSet) -> bool {
+fn activebackup_arp_mon(bond: &TcbArc<BondDev>, up: &UpSet) -> bool {
     let commit = ab_arp_inspect(&mut bond.state.lock());
     if commit {
         let Some(_rtnl) = rtnl_trylock() else {
@@ -640,7 +640,7 @@ fn ab_arp_inspect(s: &mut BondState) -> bool {
 }
 
 /// `bond_ab_arp_commit`. rtnl held.
-fn ab_arp_commit(bond: &Arc<BondDev>) {
+fn ab_arp_commit(bond: &TcbArc<BondDev>) {
     let mut do_failover = false;
     let changed = {
         let mut guard = bond.state.lock();

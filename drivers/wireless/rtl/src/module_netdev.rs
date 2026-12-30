@@ -33,7 +33,6 @@
 //! One netdev per module (the bridge's TX callback carries no identity).
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -41,6 +40,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_wireless::scan::BssSecurity;
 use narf_wireless::{AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessError};
 
+use crate::platform::lib::tcb_arena::TcbArc;
 use crate::platform::wireless::WirelessNetIface;
 use crate::platform::{self, Console, IrqSafeSpinLock};
 
@@ -156,7 +156,7 @@ struct Netdev {
     session: u64,
     /// The station's TX entry (none: diagnostic).
     send: Option<Send>,
-    device: Option<Arc<Station>>,
+    device: Option<TcbArc<Station>>,
     /// Carrier, as the device reports it.
     up: AtomicBool,
     /// Centre frequency of the current association.
@@ -165,9 +165,9 @@ struct Netdev {
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
 }
 
-static NETDEV: IrqSafeSpinLock<Option<Arc<Netdev>>> = IrqSafeSpinLock::new(None);
+static NETDEV: IrqSafeSpinLock<Option<TcbArc<Netdev>>> = IrqSafeSpinLock::new(None);
 
-fn netdev() -> Option<Arc<Netdev>> {
+fn netdev() -> Option<TcbArc<Netdev>> {
     NETDEV.lock().clone()
 }
 
@@ -615,7 +615,7 @@ fn encode_register_wiphy(ifindex: u32, mac: [u8; 6], device: Option<&Station>) -
 /// Session, netdev (`wlan%d`), then its wiphy.
 fn register(
     mac: [u8; 6],
-    device: Option<Arc<Station>>,
+    device: Option<TcbArc<Station>>,
     send: Option<Send>,
 ) -> Result<Published, Error> {
     let dev = platform::device();
@@ -649,7 +649,7 @@ fn register(
         return Err(Error::Netdev(rc));
     }
     let wiphy = encode_register_wiphy(ifindex, mac, device.as_deref());
-    *NETDEV.lock() = Some(Arc::new(Netdev {
+    *NETDEV.lock() = Some(TcbArc::new(Netdev {
         ifindex,
         usb: false,
         session,
@@ -675,7 +675,7 @@ pub fn publish_diagnostic(mac: [u8; 6]) -> Result<Published, Error> {
 
 /// A station's publication in the module (the drivers' `publish` /
 /// `attach`): its netdev and wiphy, TX entering through `send`.
-pub(crate) fn attach(device: Arc<Station>, send: Send) -> Result<Published, Error> {
+pub(crate) fn attach(device: TcbArc<Station>, send: Send) -> Result<Published, Error> {
     if netdev().is_some() {
         return Err(Error::Netdev(-16));
     }
@@ -708,7 +708,7 @@ pub fn describe() -> String {
 /// as `rtw88.ko` does: [`autoconnect`] scans for the SSID and associates
 /// through the station's own `WirelessNetIface` methods, and reconnects
 /// after a link loss.
-pub(crate) fn attach_usb(device: Arc<Station>, send: Send) -> Result<Published, Error> {
+pub(crate) fn attach_usb(device: TcbArc<Station>, send: Send) -> Result<Published, Error> {
     if netdev().is_some() {
         return Err(Error::Netdev(-16));
     }
@@ -727,7 +727,7 @@ pub(crate) fn attach_usb(device: Arc<Station>, send: Send) -> Result<Published, 
     if rc != 0 {
         return Err(Error::Netdev(rc));
     }
-    let netdev = Arc::new(Netdev {
+    let netdev = TcbArc::new(Netdev {
         ifindex,
         usb: true,
         session: 0,
@@ -789,7 +789,7 @@ fn security_from_params(ssid: &[u8]) -> Option<SecurityConfig> {
 /// Retry interval of the parameter-driven SME.
 const AUTOCONNECT_RETRY_NS: u64 = 5_000_000_000;
 
-async fn autoconnect(netdev: Arc<Netdev>, device: Arc<Station>) {
+async fn autoconnect(netdev: TcbArc<Netdev>, device: TcbArc<Station>) {
     let ssid = param("ssid");
     if ssid.is_empty() {
         log(format_args!(

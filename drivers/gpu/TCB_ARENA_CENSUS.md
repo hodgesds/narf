@@ -51,7 +51,7 @@ their room before the lock is taken: `make_room`, `lock_with_room`).
   remain for `Arc<dyn DrmCard>`, `Arc<dyn Submitter>` (concrete
   submitter inside is arena-backed), `Arc<dyn VramTransfer/VramClear>`,
   `Arc<dyn DrmFence/DmaFence>` (incl. `JobFence`/`Completion`/`Moved`),
-  `Arc<dyn MmapLifetime/DmaBufVmap>`, `Arc<dyn FileOps>`,
+  `Arc<dyn MmapLifetime/DmaBufVmap>`, `TcbArc<dyn FileOps>`,
   `Arc<dyn RemoteMm/MmuIntervalNotifierOps>`, backend dyn objects,
   `Box<dyn Any + Send + Sync>` deferred holds, `Weak<dyn Send + Sync>`
   wipes, and the outer `Box<dyn Send + Sync>` foreign-lease wrapper

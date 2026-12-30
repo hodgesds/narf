@@ -6,6 +6,7 @@
 //! `genl_family_rcv_msg` applies each `nl80211_ops` entry's `.flags`.
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{build_replies_with_context, ReplyOptions};
 
 const PERM_NAME: &str = "wlan-perm";
@@ -73,7 +74,7 @@ fn advertised_flags(command: u8) -> Option<u32> {
 
 fn smoke_nl80211_command_permissions() -> TestResult {
     register();
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(super::InterfaceStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(super::InterfaceStub {
         name: PERM_NAME,
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),

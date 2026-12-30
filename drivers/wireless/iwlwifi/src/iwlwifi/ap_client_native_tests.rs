@@ -5,6 +5,7 @@
 //! Actual original CLIENT8/STA7, retained peer P2P IEs and MAC CTWindow ACK.
 use super::*;
 use crate::iwlwifi::p2p_client_fixture as p2p;
+use narf_lib::tcb_arena::TcbArc;
 /// A quiet wire round can still retain MAC7 control or a receive prefix.
 /// This RAM target has no IRQ: poll that actual owner across its Activity
 /// timer instead of declaring completion before its native receipt. Keep
@@ -454,7 +455,7 @@ fn receive_retirement() -> R {
 fn late_source(f: &Fixture) -> R {
     use core::future::Future;
     let actual = narf_net::iface::lookup(f.device().name()).ok_or("CLIENT late source IFINDEX")?;
-    let iface: Arc<dyn WirelessNetIface> = f.device().clone();
+    let iface: TcbArc<dyn WirelessNetIface> = f.device().clone();
     let authority = narf_wireless::ap_control::RadioControlAuthority::bind(
         f.admin.clone(),
         &iface,

@@ -36,6 +36,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::dir::{read_directory_record, DirectoryRecord};
 use super::volume::Iso9660Volume;
 use super::SECTOR_SIZE;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Per-node state. ISO 9660 files/directories are immutable — a
 /// node only needs its starting extent + size + cached `Stat`.
@@ -49,7 +50,7 @@ pub struct Iso9660NodeState {
 /// A file or directory in an ISO 9660 volume.
 #[derive(Debug)]
 pub struct Iso9660Node<B: BlockDevice> {
-    pub volume: Arc<Iso9660Volume<B>>,
+    pub volume: TcbArc<Iso9660Volume<B>>,
     pub state: IrqSafeSpinLock<Iso9660NodeState>,
     /// `st_ino`: see [`isofs_get_ino`].
     ino: u64,
@@ -84,7 +85,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
     /// (the record's logical block and byte offset in it; ignored for a
     /// directory — see [`isofs_get_ino`]).
     pub fn from_record(
-        volume: Arc<Iso9660Volume<B>>,
+        volume: TcbArc<Iso9660Volume<B>>,
         record: &DirectoryRecord,
         (block, offset): (u64, u64),
     ) -> Self {
@@ -159,7 +160,7 @@ impl<B: BlockDevice + 'static> Iso9660Node<B> {
     /// Node for a record found while scanning a directory. A directory's
     /// times come from its own "." record, as Linux reads it.
     async fn from_scanned(
-        volume: &Arc<Iso9660Volume<B>>,
+        volume: &TcbArc<Iso9660Volume<B>>,
         record: &DirectoryRecord,
         pos: (u64, u64),
     ) -> Result<Self, FsError> {
@@ -382,14 +383,18 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
     }
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
-        (Arc::as_ptr(&self.volume) as *const () as usize, 0, self.ino)
+        (
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
+            0,
+            self.ino,
+        )
     }
 
     fn rcu_walkable(&self) -> bool {
         true
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Disk-backed FS — synchronous lookup is unsupported. The
         // VFS prefers `lookup_async` automatically.
         None
@@ -397,35 +402,35 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 
     // No synchronous answer: `lookup`'s `None` is not proof of absence, so
     // the fallible forms say so and the VFS caches nothing from them.
-    fn try_lookup(&self, _name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn try_lookup_dir(&self, _name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (record, pos) = self
                 .find_record(|found, _| names_match(found, name))
                 .await?;
             let node = Iso9660Node::from_scanned(&self.volume, &record, pos).await?;
-            Ok(Arc::new(node) as Arc<dyn FileOps>)
+            Ok(TcbArc::new(node) as TcbArc<dyn FileOps>)
         })
     }
 
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let (record, pos) = self
                 .find_record(|found, record| names_match(found, name) && record.is_directory())
                 .await?;
             let node = Iso9660Node::from_scanned(&self.volume, &record, pos).await?;
-            Ok(Arc::new(node) as Arc<dyn DirOps>)
+            Ok(TcbArc::new(node) as TcbArc<dyn DirOps>)
         })
     }
 
@@ -474,11 +479,11 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
@@ -486,7 +491,11 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(
+        &'a self,
+        _name: &'a str,
+        _target: &'a str,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
@@ -512,7 +521,7 @@ impl<B: BlockDevice + 'static> DirOps for Iso9660Node<B> {
 /// directory records carry the same `(extent_lba, data_length)`
 /// pair for their own bodies.
 async fn scan_directory<B: BlockDevice + 'static>(
-    volume: &Arc<Iso9660Volume<B>>,
+    volume: &TcbArc<Iso9660Volume<B>>,
     state: &IrqSafeSpinLock<Iso9660NodeState>,
     visit: &mut (dyn FnMut(String, DirectoryRecord, (u64, u64)) -> bool + Send),
 ) -> Result<(), FsError> {

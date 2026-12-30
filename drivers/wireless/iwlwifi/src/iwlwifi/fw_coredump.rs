@@ -14,6 +14,7 @@ use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `DEVCD_TIMEOUT`.
 const TIMEOUT_NS: u64 = 5 * 60 * 1_000_000_000;
@@ -55,7 +56,7 @@ pub(in crate::iwlwifi) fn publish(device: String, bytes: Vec<u8>) -> bool {
             narf_filesystem::debugfs::alloc_ino_range(INO_SPAN),
             Ordering::Release,
         );
-        let _ = narf_filesystem::debugfs::register_dir("iwlwifi", Arc::new(Root));
+        let _ = narf_filesystem::debugfs::register_dir("iwlwifi", TcbArc::new(Root));
     }
     let now = narf_time::wall::monotonic_ns();
     let mut dumps = DUMPS.lock();
@@ -116,12 +117,12 @@ impl DirOps for Root {
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         narf_filesystem::debugfs::attrs()
     }
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let (slot, device) = devices().into_iter().find(|(_, d)| d == name)?;
-        Some(Arc::new(DeviceDir { slot, device }))
+        Some(TcbArc::new(DeviceDir { slot, device }))
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(devices().into_iter().map(|(_, device)| DirEntry {
@@ -148,12 +149,12 @@ impl DirOps for DeviceDir {
     fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
         narf_filesystem::debugfs::attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         (name == FILE).then(|| {
-            Arc::new(Node {
+            TcbArc::new(Node {
                 slot: self.slot,
                 device: self.device.clone(),
-            }) as Arc<dyn FileOps>
+            }) as TcbArc<dyn FileOps>
         })
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -192,13 +193,13 @@ struct Node {
 }
 
 impl FileOps for Node {
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         capable()?;
         if write {
             return Err(FsError::ReadOnly);
         }
         let (_, bytes) = current(&self.device).ok_or(FsError::NotFound)?;
-        Ok(Some(Arc::new(File { bytes })))
+        Ok(Some(TcbArc::new(File { bytes })))
     }
     fn read<'a>(&'a self, _offset: u64, _output: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Err(FsError::OperationNotPermitted) })

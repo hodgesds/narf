@@ -19,9 +19,9 @@
 //! intent is that only the bus driver (TCB) calls it, and Stage-4's
 //! PCIe-bridge IRQ handler will be the sole caller on real hardware.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::PhysAddr;
 
 use narf_capabilities::{Cap, CapError, Grant};
@@ -80,7 +80,7 @@ impl From<CapError> for HotplugError {
 // the same contention argument that justifies it in `net/` and
 // `drivers/` applies. Stage-4 moves this behind the `rcu/` reader path
 // so dispatch never blocks on a registration.
-static LISTENERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<dyn HotplugListener>>> =
+static LISTENERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TcbArc<dyn HotplugListener>>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a hot-plug listener.
@@ -92,7 +92,7 @@ static LISTENERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<dyn HotplugLis
 /// of every device that appears on the bus.
 pub fn register_listener(
     authority: &Cap<BusRegistryCap, Grant>,
-    listener: Arc<dyn HotplugListener>,
+    listener: TcbArc<dyn HotplugListener>,
 ) -> Result<(), HotplugError> {
     authority.check_live()?;
     LISTENERS.lock().push(listener);
@@ -108,7 +108,7 @@ pub fn register_listener(
 pub fn dispatch_event(ev: HotplugEvent) {
     // Copy the Arc list out of the lock so listeners can themselves
     // call back into `register_listener` without deadlocking.
-    let list: Vec<Arc<dyn HotplugListener>> = {
+    let list: Vec<TcbArc<dyn HotplugListener>> = {
         let g = LISTENERS.lock();
         g.clone().into()
     };
@@ -204,7 +204,7 @@ impl HotplugListener for DefaultDispatcher {
 /// IRQ or a test) drives the framework end-to-end.
 pub fn install_default_dispatcher() -> Result<(), HotplugError> {
     let auth = crate::registry::bootstrap_registry_authority();
-    register_listener(&auth, Arc::new(DefaultDispatcher))
+    register_listener(&auth, TcbArc::new(DefaultDispatcher))
 }
 
 // ── PCIe Express cap walker + slot-control surface ─────────────────

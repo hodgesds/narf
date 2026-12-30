@@ -22,6 +22,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::{udp_ipv4, DhcpServer, NetworkPlan};
 
 #[path = "power_save_tests.rs"]
@@ -157,7 +158,7 @@ impl PacketTransport for Bus {
 }
 
 type ModelDevice = Device<Runtime<Bus>>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<ModelDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<ModelDevice>>> = IrqSafeSpinLock::new(None);
 
 fn send(bytes: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
@@ -181,7 +182,7 @@ fn ready<F: Future>(future: F) -> Result<F::Output, &'static str> {
 }
 
 struct Harness {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     bus: Bus,
     name: String,
     association_ies: Vec<u8>,
@@ -272,7 +273,7 @@ impl Harness {
         let (rx, rx_consumer) = narf_ipc::channel();
         let (tx_producer, tx) = narf_ipc::channel();
         let name = narf_net::iface::register("wlan%d", OWN, send);
-        let device = Arc::new(Device {
+        let device = TcbArc::new(Device {
             state: Mutex::new(State {
                 station,
                 rx,

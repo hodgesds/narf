@@ -17,7 +17,7 @@ use crate::net_owner;
 use crate::tcb_map::ArenaString;
 use crate::{FsError, FsFuture};
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The name under which a directory keeps its own [`NodeAttrs`].
 pub(super) const SELF: &str = "";
@@ -38,7 +38,7 @@ pub(super) fn first_owner(parent: &Kobject, net_ns: Option<u64>) -> (u32, u32) {
 
 /// A directory below a network device whose ktype has no `get_ownership`: the
 /// host's root's, with all that is in it.
-pub(super) fn get_or_create_host_child(parent: &Arc<Kobject>, name: &str) -> Arc<Kobject> {
+pub(super) fn get_or_create_host_child(parent: &TcbArc<Kobject>, name: &str) -> TcbArc<Kobject> {
     let dir = super::get_or_create_child(parent, name);
     *dir.owner.lock() = (0, 0);
     dir

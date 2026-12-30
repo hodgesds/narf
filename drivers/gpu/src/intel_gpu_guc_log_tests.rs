@@ -13,6 +13,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 struct Memory {
@@ -348,8 +349,8 @@ struct Backend {
     incarnation: AtomicU64,
 }
 impl Backend {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             memory: Memory::new(),
             calls: AtomicUsize::new(0),
             pending: AtomicBool::new(false),
@@ -359,7 +360,7 @@ impl Backend {
             incarnation: AtomicU64::new(99),
         })
     }
-    fn node(self: &Arc<Self>, index: u32) -> Node {
+    fn node(self: &TcbArc<Self>, index: u32) -> Node {
         Node {
             index,
             backend: self.clone(),
@@ -406,7 +407,7 @@ impl UserBackend for Backend {
         })
     }
 }
-fn open(node: &Node) -> Arc<dyn FileOps> {
+fn open(node: &Node) -> TcbArc<dyn FileOps> {
     node.open_instance_checked(false).unwrap().unwrap()
 }
 

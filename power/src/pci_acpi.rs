@@ -22,7 +22,7 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -40,6 +40,7 @@ use crate::acpi_device_pm::{
 use crate::pci_pm::{PciPlatformWake, PciState};
 use crate::pci_wake::{self, Namespace, PowerOp, Topology, WakeError};
 use crate::Power;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 const ENODEV: i32 = 19;
 const EPERM: i32 = 1;
@@ -70,10 +71,10 @@ pub struct AcpiPciPlatform {
     platform: Cap<Power, Grant>,
     device: BusDevice,
     /// `ACPI_COMPANION(&pdev->dev)`.
-    companion: Option<Arc<AcpiDevice>>,
+    companion: Option<TcbArc<AcpiDevice>>,
     /// The companions `acpi_pci_propagate_wakeup` walks: the upstream
     /// bridges' (nearest first), then the host bridge's.
-    upstream: TcbVec<Arc<AcpiDevice>>,
+    upstream: TcbVec<TcbArc<AcpiDevice>>,
 }
 
 impl fmt::Debug for AcpiPciPlatform {
@@ -93,7 +94,7 @@ impl AcpiPciPlatform {
     /// The function's ACPI platform over the machine's firmware
     /// ([`AcpiPm::firmware`]): `None` without the delegated Power grant or
     /// an ACPI root bridge for its segment and root bus.
-    pub fn new(endpoint: &Cap<BusDeviceCap, Write>, device: BusDevice) -> Option<Arc<Self>> {
+    pub fn new(endpoint: &Cap<BusDeviceCap, Write>, device: BusDevice) -> Option<TcbArc<Self>> {
         let platform = pci_wake::delegated_authority().ok()?;
         let (segment, root_bus, hops) = endpoint.invoke(Topology(&device)).ok()?.ok()?;
         Self::with_pm(
@@ -115,7 +116,7 @@ impl AcpiPciPlatform {
         segment: u16,
         root_bus: u8,
         hops: &[u8],
-    ) -> Option<Arc<Self>> {
+    ) -> Option<TcbArc<Self>> {
         let matched = platform
             .invoke(PowerOp(|| {
                 pci_wake::match_namespace(&FwNamespace(pm.fw().as_ref()), segment, root_bus, hops)
@@ -146,7 +147,7 @@ impl AcpiPciPlatform {
                     .collect::<Vec<_>>()
             }))
             .ok()?;
-        Some(Arc::new(Self {
+        Some(TcbArc::new(Self {
             pm,
             platform,
             device,
@@ -156,7 +157,7 @@ impl AcpiPciPlatform {
     }
 
     /// `ACPI_COMPANION(&pdev->dev)`.
-    pub fn companion(&self) -> Option<&Arc<AcpiDevice>> {
+    pub fn companion(&self) -> Option<&TcbArc<AcpiDevice>> {
         self.companion.as_ref()
     }
 
@@ -370,7 +371,7 @@ pub struct DeferredAcpiPciPlatform {
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     /// `None` until resolved; then the platform, if the firmware has one.
-    resolved: IrqSafeSpinLock<Option<Option<Arc<AcpiPciPlatform>>>>,
+    resolved: IrqSafeSpinLock<Option<Option<TcbArc<AcpiPciPlatform>>>>,
     /// `pci_acpi_setup`'s power-resource dependent, added at resolution.
     dependent: IrqSafeSpinLock<Option<(u64, crate::acpi_device_pm::DependentResume)>>,
     /// `pci_acpi_setup`'s PM notifier, added at resolution.
@@ -386,12 +387,12 @@ impl fmt::Debug for DeferredAcpiPciPlatform {
     }
 }
 
-static PENDING: IrqSafeSpinLock<TcbVec<Weak<DeferredAcpiPciPlatform>>> =
+static PENDING: IrqSafeSpinLock<TcbVec<TcbWeak<DeferredAcpiPciPlatform>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 
 impl DeferredAcpiPciPlatform {
-    pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self> {
-        let me = Arc::new(Self {
+    pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> TcbArc<Self> {
+        let me = TcbArc::new(Self {
             cap,
             device,
             resolved: IrqSafeSpinLock::new(None),
@@ -403,7 +404,7 @@ impl DeferredAcpiPciPlatform {
         } else {
             let mut pending = PENDING.lock();
             pending.retain(|p| p.strong_count() > 0);
-            pending.push(Arc::downgrade(&me));
+            pending.push(TcbArc::downgrade(&me));
         }
         me
     }
@@ -414,14 +415,14 @@ impl DeferredAcpiPciPlatform {
         self.resolved.lock().is_some()
     }
 
-    fn get(&self) -> Option<Arc<AcpiPciPlatform>> {
+    fn get(&self) -> Option<TcbArc<AcpiPciPlatform>> {
         if let Some(p) = self.resolved.lock().as_ref() {
             return p.clone();
         }
         self.resolve()
     }
 
-    fn resolve(&self) -> Option<Arc<AcpiPciPlatform>> {
+    fn resolve(&self) -> Option<TcbArc<AcpiPciPlatform>> {
         if pci_wake::delegated_authority().is_err() {
             return None;
         }
@@ -456,7 +457,7 @@ impl DeferredAcpiPciPlatform {
 /// the grant is installed).
 pub fn resolve_pending() {
     let pending = core::mem::take(&mut *PENDING.lock());
-    for p in pending.iter().filter_map(Weak::upgrade) {
+    for p in pending.iter().filter_map(TcbWeak::upgrade) {
         let _ = p.get();
     }
 }

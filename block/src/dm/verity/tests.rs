@@ -8,8 +8,9 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_crypto::api;
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -74,7 +75,7 @@ fn byte_of(block: usize) -> u8 {
 /// A data device (`8:0`), its hash device (`8:1`) and a parity device
 /// (`8:2`).
 struct Image {
-    disks: [Arc<Disk>; 3],
+    disks: [TcbArc<Disk>; 3],
     root: String,
     alg: &'static str,
     version: u8,
@@ -129,7 +130,7 @@ impl Image {
         let start = HASH_START * shape.hash;
         let hash = Disk::new((start + tree.len()) / 512, 512);
         hash.bytes.lock()[start..].copy_from_slice(&tree);
-        let disks = [data, hash, Disk::new(32, 512)].map(Arc::new);
+        let disks = [data, hash, Disk::new(32, 512)].map(TcbArc::new);
         let root = below[0].iter().map(|b| format!("{b:02x}")).collect();
         Some(Self {
             disks,
@@ -352,9 +353,9 @@ impl EventSink for Uevents {
 
 fn corruption() -> Result<(), &'static str> {
     let image = Image::new("sha256", 1).ok_or("sha256")?;
-    let events = Arc::new(Uevents(IrqSafeSpinLock::new(Vec::new())));
+    let events = TcbArc::new(Uevents(IrqSafeSpinLock::new(Vec::new())));
     let table = image.table("")?;
-    let sink: Weak<Uevents> = Arc::downgrade(&events);
+    let sink: TcbWeak<Uevents> = TcbArc::downgrade(&events);
     table.set_event_sink(Some(sink));
     image.damage(0, 5);
     check!(
@@ -370,7 +371,7 @@ fn corruption() -> Result<(), &'static str> {
     );
     // The seventeenth lowest hash block, for data blocks 256 to 259.
     let table = image.table("")?;
-    let sink: Weak<Uevents> = Arc::downgrade(&events);
+    let sink: TcbWeak<Uevents> = TcbArc::downgrade(&events);
     table.set_event_sink(Some(sink));
     let hash_block = HASH_START + 1 + 2 + 16;
     image.damage(1, hash_block);

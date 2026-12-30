@@ -42,15 +42,12 @@ use crate::brcmfmac::{
 };
 use crate::cyw43439::station::Station;
 use crate::cyw43439::{fullmac::Family, ioctl::Direction, runtime::Error};
-use alloc::{
-    boxed::Box,
-    string::String,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_ipc::{Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
     AssociateRequest, BssInfo, ScanRequest, WirelessConfig, WirelessError, WirelessIfaceInfo,
@@ -73,7 +70,7 @@ const CLOSING: u8 = 3;
 const GONE: u8 = 4;
 
 /// Every published secondary shell, across both families.
-static SHELLS: IrqSafeSpinLock<Vec<Arc<VifDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static SHELLS: IrqSafeSpinLock<Vec<TcbArc<VifDevice>>> = IrqSafeSpinLock::new(Vec::new());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
 
 #[path = "interface_p2p.rs"]
@@ -128,7 +125,7 @@ pub(super) trait Roles: Send + Sync {
     /// secondary `ifp`).
     async fn vif_ap_control(
         &self,
-        shell: Arc<VifDevice>,
+        shell: TcbArc<VifDevice>,
         authority: &narf_wireless::ap_control::ApControlAuthority,
         operation: vif_ap::Operation,
     ) -> Result<bool, WirelessError>;
@@ -153,20 +150,20 @@ pub(super) trait Roles: Send + Sync {
 }
 
 /// Published primaries, for a shell to reach its wiphy's role owner.
-static PRIMARIES: IrqSafeSpinLock<Vec<Weak<dyn Roles>>> = IrqSafeSpinLock::new(Vec::new());
+static PRIMARIES: IrqSafeSpinLock<Vec<TcbWeak<dyn Roles>>> = IrqSafeSpinLock::new(Vec::new());
 
-pub(super) fn register_primary<R: Fullmac + 'static>(device: &Arc<Device<R>>) {
-    let weak: Weak<dyn Roles> = Arc::downgrade(device) as Weak<dyn Roles>;
+pub(super) fn register_primary<R: Fullmac + 'static>(device: &TcbArc<Device<R>>) {
+    let weak: TcbWeak<dyn Roles> = TcbArc::downgrade(device) as TcbWeak<dyn Roles>;
     let mut primaries = PRIMARIES.lock();
     primaries.retain(|primary| primary.strong_count() > 0);
     primaries.push(weak);
 }
 
-fn primary(wiphy: u64) -> Option<Arc<dyn Roles>> {
+fn primary(wiphy: u64) -> Option<TcbArc<dyn Roles>> {
     PRIMARIES
         .lock()
         .iter()
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
         .find(|primary| primary.wiphy() == wiphy)
 }
 
@@ -401,16 +398,16 @@ impl VifDevice {
         }
     }
     /// A live STA shell (role operations are refused otherwise).
-    fn station_role(&self) -> Result<Arc<dyn Roles>, WirelessError> {
+    fn station_role(&self) -> Result<TcbArc<dyn Roles>, WirelessError> {
         if !station_like(self.role) || self.phase() != LIVE || self.closing.load(Ordering::Acquire)
         {
             return Err(WirelessError::NotSupported);
         }
         primary(self.wiphy).ok_or(WirelessError::HardwareError)
     }
-    fn finish(self: &Arc<Self>) {
+    fn finish(self: &TcbArc<Self>) {
         self.phase.store(GONE, Ordering::Release);
-        SHELLS.lock().retain(|shell| !Arc::ptr_eq(shell, self));
+        SHELLS.lock().retain(|shell| !TcbArc::ptr_eq(shell, self));
     }
     fn enqueue(&self, bytes: &[u8]) -> Result<(), ()> {
         let mac = self.mac();
@@ -448,7 +445,7 @@ fn send_vif(cookie: u64, bytes: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
     shell.enqueue(bytes)
 }
 
-fn shells(family: Family) -> Vec<Arc<VifDevice>> {
+fn shells(family: Family) -> Vec<TcbArc<VifDevice>> {
     SHELLS
         .lock()
         .iter()
@@ -561,7 +558,7 @@ impl<R: Fullmac + 'static> Device<R> {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<VifDevice>, WirelessError> {
+    ) -> Result<TcbArc<VifDevice>, WirelessError> {
         let role = role_of(iftype).ok_or(WirelessError::NotSupported)?;
         if self.withdrawn() || self.closing.load(Ordering::Acquire) {
             return Err(WirelessError::HardwareError);
@@ -607,7 +604,7 @@ impl<R: Fullmac + 'static> Device<R> {
         };
         let (rx_producer, rx_consumer) = narf_ipc::channel();
         let (tx_producer, tx_consumer) = narf_ipc::channel();
-        let shell = Arc::new(VifDevice {
+        let shell = TcbArc::new(VifDevice {
             name: name.into(),
             family: R::FAMILY,
             wiphy: self.wiphy_id(),
@@ -660,7 +657,7 @@ impl<R: Fullmac + 'static> Device<R> {
             return;
         }
         let pending = shells(R::FAMILY);
-        let mut delivered: Vec<(Arc<VifDevice>, Vec<u8>)> = Vec::new();
+        let mut delivered: Vec<(TcbArc<VifDevice>, Vec<u8>)> = Vec::new();
         let mut ap_delivered: Vec<vif_ap::Delivery> = Vec::new();
         let mut p2p_notices: Vec<crate::brcmfmac::p2p::Notice> = Vec::new();
         {
@@ -959,7 +956,7 @@ impl<R: Fullmac + 'static> Roles for Device<R> {
     }
     async fn vif_ap_control(
         &self,
-        shell: Arc<VifDevice>,
+        shell: TcbArc<VifDevice>,
         authority: &narf_wireless::ap_control::ApControlAuthority,
         operation: vif_ap::Operation,
     ) -> Result<bool, WirelessError> {
@@ -1020,7 +1017,7 @@ fn vif_transmit<R: Fullmac>(runtime: &mut R, shell: &VifDevice, ifidx: u8) {
     }
 }
 
-struct Registered(Arc<VifDevice>);
+struct Registered(TcbArc<VifDevice>);
 
 impl Interface for Registered {
     fn name(&self) -> &str {
@@ -1108,7 +1105,7 @@ impl WirelessNetIface for VifDevice {
         let shell = SHELLS
             .lock()
             .iter()
-            .find(|shell| core::ptr::eq(Arc::as_ptr(shell), self))
+            .find(|shell| core::ptr::eq(TcbArc::as_ptr(shell), self))
             .cloned()
             .ok_or(WirelessError::NotSupported)?;
         match shell

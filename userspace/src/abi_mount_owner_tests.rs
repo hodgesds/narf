@@ -16,6 +16,7 @@ use narf_filesystem::{FileSystemType, FsError, FsInstance, MountRequest};
 
 use crate::abi_test_support::*;
 use crate::namespaces::{global_user, HeldNs, IdMapEntry, NsFd, UserNamespace};
+use narf_lib::tcb_arena::TcbArc;
 
 const CLONE_FS: u64 = 0x0000_0200;
 const CLONE_NEWNS: u64 = 0x0002_0000;
@@ -51,9 +52,9 @@ const FIXTURE: &CStr = c"abi-mount-owner-fs";
 /// How often the fixture's constructor ran.
 static BUILDS: AtomicUsize = AtomicUsize::new(0);
 
-fn build_fixture(_request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn build_fixture(_request: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     BUILDS.fetch_add(1, Ordering::Relaxed);
-    Ok(Arc::new(MemFs::new("abi-mount-owner-fs")))
+    Ok(TcbArc::new(MemFs::new("abi-mount-owner-fs")))
 }
 
 fn mount_at(target: &CStr, fs_type: &CStr, flags: u64, data: &CStr) -> Option<i64> {
@@ -484,7 +485,7 @@ fn smoke_abi_mount_owner_exec_honours_whose_set_id_bits() -> TestResult {
     let image = crate::abi_execve_pagein_tests::build_exec_elf(1, 1, 1);
 
     let run = |case: &Case| -> Result<[bool; 2], &'static str> {
-        let fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds(
+        let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds(
             "abi-mount-owner-fs",
             &[("prog", image.as_slice())],
         ));
@@ -977,7 +978,7 @@ fn beside_sysfs(
             "the host could not make a root with a sysfs",
         )?;
         if let Some(over) = over {
-            let fs = Arc::new(MemFs::new("abi-mount-owner-fs"));
+            let fs = TcbArc::new(MemFs::new("abi-mount-owner-fs"));
             let auth = bootstrap_mount_authority();
             crate::handlers::current_mount_arc(&auth, over, fs)
                 .map_err(|_| "the host could not mount on a sysfs")?;

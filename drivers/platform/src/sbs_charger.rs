@@ -9,8 +9,9 @@
 use super::{
     IchSmbusTransport, SbsError, SbsTransport, ADDR_CHARGER, CHARGER_SPEC_INFO_SELECTOR_SUPPORT,
 };
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String};
 use narf_filesystem::sysfs::{class_glue, kobject_add_attr, kobject_add_fallible_attr, Kobject};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SpecInfo(pub(super) u16);
@@ -45,7 +46,7 @@ fn status_text(word: u16) -> &'static str {
 }
 
 fn attach(
-    node: &Arc<Kobject>,
+    node: &TcbArc<Kobject>,
     info: SpecInfo,
     read: impl Fn() -> Result<u16, SbsError> + Copy + Send + Sync + 'static,
 ) {

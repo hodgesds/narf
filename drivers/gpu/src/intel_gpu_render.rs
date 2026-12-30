@@ -165,7 +165,7 @@ pub struct DeviceInfo {
     pub hwconfig: Option<Arc<HardwareConfig>>,
     pub topology: Option<Arc<crate::intel_gpu_topology::GtTopology>>,
     pub vram: Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>>,
-    pub backend: Option<Arc<dyn crate::intel_gpu_user::UserBackend>>,
+    pub backend: Option<narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>>,
 }
 
 impl DeviceInfo {
@@ -928,8 +928,9 @@ impl Drop for PendingContext<'_> {
 #[derive(Debug)]
 pub struct RenderFile {
     pub gem: GemState,
-    pub(crate) syncobjs:
-        narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    pub(crate) syncobjs: narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
+    >,
     /// Shared (not merely borrowed) so the i915 OA pin's release callback
     /// — built during PERF_OPEN dispatch — can outlive the dispatch and
     /// unpin the context when the stream closes. Every other use goes
@@ -949,7 +950,7 @@ impl RenderFile {
         Self {
             gem: GemState::new(),
             xe: crate::intel_gpu_xe::XeFile::new(),
-            syncobjs: narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(
+            syncobjs: narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::SharedRegistryLock::new(
                 crate::drm::syncobj::SyncObjTable::new(),
             )),
             namespaces: Arc::new(IrqSafeSpinLock::new(Namespaces::new())),
@@ -4584,7 +4585,7 @@ pub(crate) mod tests {
                 media_timestamp: None,
             };
             let mut info_oa = info(Generation::MeteorLake);
-            info_oa.backend = Some(Arc::new(OaBackend { device: oa_dev }));
+            info_oa.backend = Some(TcbArc::new(OaBackend { device: oa_dev }));
 
             // GETPARAM 54 with OA published -> returns 1
             file.dispatch(&info_oa, abi::GETPARAM, 64, &user)
@@ -4942,7 +4943,7 @@ pub(crate) mod tests {
                 hwconfig: None,
                 topology: None,
                 vram: None,
-                backend: Some(Arc::new(Legacy(topology))),
+                backend: Some(TcbArc::new(Legacy(topology))),
             };
             if info.native_xe() || !info.submission_ready() {
                 return Err("an execlists backend publishes the i915 node");

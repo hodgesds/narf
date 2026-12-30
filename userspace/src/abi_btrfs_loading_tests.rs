@@ -8,6 +8,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_memory::{AddressSpace, VirtAddr};
 
@@ -48,7 +49,7 @@ fn image() -> Result<Vec<u8>, &'static str> {
     Ok(image)
 }
 
-fn map_then_close(file: Arc<dyn FileOps>, len: u64) -> Result<u64, &'static str> {
+fn map_then_close(file: TcbArc<dyn FileOps>, len: u64) -> Result<u64, &'static str> {
     let fd = crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {

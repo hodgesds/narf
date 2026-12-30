@@ -7,6 +7,7 @@
 use super::*;
 use crate::registry::ControlWdev;
 use narf_capabilities::Write;
+use narf_lib::tcb_arena::TcbArc;
 type RecordedManagementTx = (u64, u32, Vec<u8>, bool, u32, bool);
 
 struct ControlRadio {
@@ -224,7 +225,7 @@ impl WirelessNetIface for ControlRadio {
         self.terminal_callback(authority).await
     }
 }
-struct RegisteredControl(Arc<ControlRadio>);
+struct RegisteredControl(TcbArc<ControlRadio>);
 impl Interface for RegisteredControl {
     fn name(&self) -> &str {
         self.0.name()
@@ -249,8 +250,8 @@ impl Interface for RegisteredControl {
     }
 }
 struct Child {
-    radio: Arc<ControlRadio>,
-    iface: Arc<dyn WirelessNetIface>,
+    radio: TcbArc<ControlRadio>,
+    iface: TcbArc<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
     admin: AdminHandle,
     registration: ControlWdev,
@@ -277,7 +278,7 @@ fn child_at(
     let name = name
         .map(String::from)
         .unwrap_or_else(|| alloc::format!("p2p-ctl{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-    let radio = Arc::new(ControlRadio {
+    let radio = TcbArc::new(ControlRadio {
         inner: Radio::new(name),
         namespace,
         physical: parent.iface.wiphy_id(),
@@ -302,7 +303,7 @@ fn child_at(
         narf_net::registry().register_control(&grant, RegisteredControl(radio.clone()))
     }
     .map_err(|_| "actual control-interface grant registration")?;
-    let iface: Arc<dyn WirelessNetIface> = radio.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = radio.clone();
     let registration = crate::registry::register_control(&parent.iface, iface.clone())
         .map_err(|_| "actual parent-bound control wdev registration")?;
     *radio.metadata.lock() = Some((cap, registration));

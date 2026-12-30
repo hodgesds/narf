@@ -25,6 +25,7 @@ use alloc::sync::Arc;
 use alloc::{format, vec, vec::Vec};
 use narf_filesystem::{FileOps, FsError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const CRTC: u32 = 0x4170;
 const PRIMARY: u32 = crate::drm_native_planes::PRIMARY_PLANE_ID_BASE;
@@ -230,7 +231,7 @@ fn import_fb(
     kms: &DriCardFile,
     owner: &dyn FileOps,
     handle: u32,
-) -> Result<(u32, Arc<dyn FileOps>), FsError> {
+) -> Result<(u32, TcbArc<dyn FileOps>), FsError> {
     let dmabuf = owner.drm_prime_export_file(handle)?;
     let imported = kms.drm_prime_import_file(&dmabuf)?;
     let fb = addfb2(kms, imported);

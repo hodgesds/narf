@@ -27,6 +27,7 @@ use core::{
 use narf_drivers_usb::device::UsbError;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::Interface;
 use narf_wifi_fixtures::{dhcp_message_type, udp_ipv4, ApPhase, DhcpServer, FakeAp, NetworkPlan};
 use narf_wireless::eapol::{KeyFrame, KeyMgmt, Ptk};
@@ -570,7 +571,7 @@ impl Environment for Env {
     }
 }
 type ModelDevice = Device<Fake, Link, Env>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<ModelDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<ModelDevice>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -590,7 +591,7 @@ fn complete<T>(future: impl Future<Output = T>) -> Result<T, &'static str> {
     Err("native EU fixture conversation did not complete")
 }
 struct Harness {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     link: Link,
     env: Env,
     name: String,
@@ -652,7 +653,7 @@ impl Harness {
         .map_err(|_| "EU fixture native service initialization")?;
         let name = narf_net::iface::register("wlan%d", factory.mac, send);
         narf_net::iface::set_link_state(&name, true); // operator IFF_UP
-        let device = Arc::new(Device::new(&name, service));
+        let device = TcbArc::new(Device::new(&name, service));
         *ACTIVE_TEST.lock() = Some(device.clone());
         narf_net::iface::install_rx_handler(narf_net::tcp_stack::rx_handler);
         narf_net::iface::install_rx_drain(drain);

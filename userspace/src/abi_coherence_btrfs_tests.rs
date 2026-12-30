@@ -24,6 +24,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -41,17 +42,17 @@ fn lookup_coh_as() -> Option<Arc<AddressSpace>> {
 struct Fixture {
     /// The first open, read directly: the filesystem's own answer, with no
     /// file-cache overlay.
-    ops1: Arc<dyn FileOps>,
+    ops1: TcbArc<dyn FileOps>,
     aspace: Arc<AddressSpace>,
     fd1: u64,
     fd2: u64,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: Arc::clone(ops),
+            ops: TcbArc::clone(ops),
             offset: 0,
             flags: 0,
             status_flags: O_RDWR,
@@ -94,7 +95,7 @@ fn with_btrfs(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
                 aspace,
                 fd1,
                 fd2,
-                ops1: Arc::clone(&ops1),
+                ops1: TcbArc::clone(&ops1),
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
@@ -1023,7 +1024,7 @@ fn killed_reader(device: &Arc<HangDevice>) -> Result<(), &'static str> {
     const LEN: usize = 64 * 1024;
     let want: alloc::vec::Vec<u8> = (0..LEN).map(|i| (i % 253) as u8).collect();
     type Volume = narf_drivers_fs_btrfs::volume::BtrfsVolume<HangDevice>;
-    let mount = || -> Result<Arc<Volume>, &'static str> {
+    let mount = || -> Result<TcbArc<Volume>, &'static str> {
         crate::handlers::poll_io_to_completion(Volume::mount(
             device.clone(),
             narf_lib::id::DomainId::DRIVER_0,

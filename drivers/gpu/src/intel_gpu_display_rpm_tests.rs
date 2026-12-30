@@ -8,6 +8,7 @@
 
 use super::*;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -27,7 +28,7 @@ const BAR: u64 = 0xdead_0000_0000;
 struct Pci {
     power: SharedRegistryLock<PciPowerState>,
     accesses: AtomicU32,
-    env: Arc<ManualEnv>,
+    env: TcbArc<ManualEnv>,
 }
 impl PciPmIo for Pci {
     fn power_state(&self) -> Result<Option<PciPowerState>, PciError> {
@@ -102,9 +103,9 @@ impl RuntimePmOps for Owner {
 }
 
 struct Fixture {
-    env: Arc<ManualEnv>,
+    env: TcbArc<ManualEnv>,
     pci: Arc<Pci>,
-    owner: Arc<Owner>,
+    owner: TcbArc<Owner>,
     node: PciRuntimeNode,
     registry: Arc<Registry>,
 }
@@ -122,7 +123,7 @@ impl Fixture {
             accesses: AtomicU32::new(0),
             env: env.clone(),
         });
-        let owner = Arc::new(Owner {
+        let owner = TcbArc::new(Owner {
             registry: registry.clone(),
             parks: AtomicU32::new(0),
             refused: AtomicU32::new(0),

@@ -5,9 +5,10 @@
 //! Actual control-only P2P-device registration and retained physical owner.
 //! The metadata object has no Ethernet entry, IFINDEX, UP bit or frame rings.
 use super::*;
-use alloc::sync::Weak;
 use core::num::NonZeroU64;
 use narf_capabilities::{Cap, Grant, Write};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_wireless::ap_control::{RadioControlAuthority, RadioInterfaceIdentity};
 
 #[derive(Debug)]
@@ -15,7 +16,7 @@ pub(crate) struct P2pDeviceIface {
     name: String,
     namespace: u64,
     mac: [u8; 6],
-    parent: Weak<Mt76Iface>,
+    parent: TcbWeak<Mt76Iface>,
     physical: u64,
     parent_epoch: u64,
     allocation: crate::mt7921::vif_slots::Allocation,
@@ -51,13 +52,13 @@ impl Mt76Iface {
     /// Metadata publication only. The caller supplies the current source
     /// authority and actual registration grant; START is a separate operation.
     pub(crate) fn create_p2p_device(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         authority: &RadioControlAuthority,
         registration_grant: &Cap<narf_net::NetIface, Grant>,
         namespace: u64,
         name: &str,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<P2pDeviceIface>, WirelessError> {
+    ) -> Result<TcbArc<P2pDeviceIface>, WirelessError> {
         authority.check_for(self.as_ref())?;
         if !authority.has_reservation() {
             return Err(WirelessError::Denied);
@@ -82,7 +83,7 @@ impl Mt76Iface {
         if !ACTIVE
             .lock()
             .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, self))
+            .is_some_and(|current| TcbArc::ptr_eq(current, self))
             || metadata.net_ns_id != namespace
             || metadata.ownership_epoch == 0
         {
@@ -94,11 +95,11 @@ impl Mt76Iface {
             allocation,
             committed: false,
         };
-        let actual = Arc::new(P2pDeviceIface {
+        let actual = TcbArc::new(P2pDeviceIface {
             name: name.into(),
             namespace,
             mac,
-            parent: Arc::downgrade(self),
+            parent: TcbArc::downgrade(self),
             physical: self.wiphy_id(),
             parent_epoch: metadata.ownership_epoch,
             allocation,
@@ -123,8 +124,8 @@ impl Mt76Iface {
                 narf_net::ControlRegisterError::DuplicateName => WirelessError::Busy,
                 narf_net::ControlRegisterError::NotControl => WirelessError::InvalidArgs,
             })?;
-        let parent: Arc<dyn WirelessNetIface> = self.clone();
-        let iface: Arc<dyn WirelessNetIface> = actual.clone();
+        let parent: TcbArc<dyn WirelessNetIface> = self.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = actual.clone();
         let wdev = match narf_wireless::registry::register_control(&parent, iface.clone()) {
             Ok(wdev) => wdev,
             Err(_) => {
@@ -155,7 +156,7 @@ impl Mt76Iface {
         authority: &RadioControlAuthority,
         name: &str,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         authority.check_for(self)?;
         let parent = ACTIVE
             .lock()
@@ -169,7 +170,7 @@ impl Mt76Iface {
         let grant = narf_net::trusted_net_authority().ok_or(WirelessError::Denied)?;
         parent
             .create_p2p_device(authority, &grant, namespace, name, mac)
-            .map(|child| child as Arc<dyn WirelessNetIface>)
+            .map(|child| child as TcbArc<dyn WirelessNetIface>)
     }
     pub(super) fn withdraw_p2p_metadata(&self) {
         let child = { self.p2p_device.lock().take() };
@@ -194,7 +195,7 @@ impl Mt76Iface {
                 let mut slot = self.p2p_device.lock();
                 if slot
                     .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &child))
+                    .is_some_and(|current| TcbArc::ptr_eq(current, &child))
                 {
                     *slot = None;
                 }
@@ -204,7 +205,7 @@ impl Mt76Iface {
         let Some(_control) = self.control.try_lock() else {
             return Ok(true);
         };
-        crate::mt7921::firmware_transport::boot_p2p::maintenance(Arc::downgrade(&child))
+        crate::mt7921::firmware_transport::boot_p2p::maintenance(TcbArc::downgrade(&child))
             .await
             .map_err(map_error)?;
         // The control-only child has its own BSS. Its completed maintenance
@@ -227,7 +228,7 @@ impl P2pDeviceIface {
         if !ACTIVE
             .lock()
             .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, &parent))
+            .is_some_and(|active| TcbArc::ptr_eq(active, &parent))
             || !parent
                 .p2p_device
                 .lock()
@@ -245,7 +246,7 @@ impl P2pDeviceIface {
             .map(|parent| parent.mac())
             .ok_or(WirelessError::Denied)
     }
-    pub(crate) fn current(&self) -> Result<Arc<Mt76Iface>, WirelessError> {
+    pub(crate) fn current(&self) -> Result<TcbArc<Mt76Iface>, WirelessError> {
         let parent = self.parent.upgrade().ok_or(WirelessError::Denied)?;
         // Copy local observations before entering any other registry or
         // interface callback. Retirement takes these same locks separately;
@@ -256,7 +257,7 @@ impl P2pDeviceIface {
             ACTIVE
                 .lock()
                 .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &parent))
+                .is_some_and(|active| TcbArc::ptr_eq(active, &parent))
         };
         let child_current = {
             parent
@@ -292,13 +293,13 @@ impl P2pDeviceIface {
         authority.check_for(self)?;
         authority.require_mode(10)
     }
-    fn weak(&self) -> Result<Weak<Self>, WirelessError> {
+    fn weak(&self) -> Result<TcbWeak<Self>, WirelessError> {
         let parent = self.current()?;
         let child = parent.p2p_device.lock();
         child
             .as_ref()
             .filter(|child| core::ptr::eq(child.as_ref(), self))
-            .map(Arc::downgrade)
+            .map(TcbArc::downgrade)
             .ok_or(WirelessError::Denied)
     }
     pub(crate) fn work_started(&self) {
@@ -414,7 +415,7 @@ impl Interface for P2pDeviceIface {
     }
 }
 #[derive(Debug)]
-struct Registered(Arc<P2pDeviceIface>);
+struct Registered(TcbArc<P2pDeviceIface>);
 impl Interface for Registered {
     fn name(&self) -> &str {
         self.0.name()

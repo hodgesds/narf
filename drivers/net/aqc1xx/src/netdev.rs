@@ -27,7 +27,7 @@
 
 #![allow(dead_code)]
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -48,6 +48,8 @@ use crate::hw::{
     IFF_PROMISC,
 };
 use crate::nic::{AqNic, AqSkb, CarrierEvent};
+use crate::os::narf_lib::tcb_arena::TcbArc;
+use crate::os::narf_lib::tcb_arena::TcbWeak;
 use crate::ring::AqRxFrame;
 
 /// `NETIF_MSG_DRV` / `NETIF_MSG_LINK`.
@@ -55,7 +57,7 @@ pub const NETIF_MSG_DRV: u32 = 0x0001;
 pub const NETIF_MSG_LINK: u32 = 0x0004;
 
 /// One TX queue's zero-copy pool: its buffer size and the pool.
-type TxPoolSlot = (u32, Arc<narf_io::pool::DmaPool>);
+type TxPoolSlot = (u32, TcbArc<narf_io::pool::DmaPool>);
 
 /// The `net_device` fields the driver programs.
 #[derive(Clone, Debug, Default)]
@@ -111,7 +113,7 @@ pub struct AqNdev {
     tx_enabled: AtomicBool,
     /// The `AQ_HW_QUEUES_MAX` `netdev_queue`s (`alloc_etherdev_mq`): queue
     /// `q`'s `__QUEUE_STATE_DRV_XOFF` is `txq[q].is_stopped()`.
-    txq: IrqSafeSpinLock<Vec<Arc<TxQueue>>>,
+    txq: IrqSafeSpinLock<Vec<TcbArc<TxQueue>>>,
     /// Each `netdev_queue`'s zero-copy TX pool and the ring length it was
     /// sized for ([`aq_tx_pool_bufs`]), made when a registered device's
     /// queues start.
@@ -224,16 +226,16 @@ impl Default for AqNdev {
 
 impl AqNdev {
     /// `netdev_get_tx_queue(ndev, q)`.
-    pub fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    pub fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         self.txq.lock().get(usize::from(q)).cloned()
     }
 
-    fn tx_queues(&self) -> Vec<Arc<TxQueue>> {
+    fn tx_queues(&self) -> Vec<TcbArc<TxQueue>> {
         self.txq.lock().clone()
     }
 
     /// Queue `q`'s zero-copy TX pool.
-    pub(crate) fn tx_pool(&self, q: u16) -> Option<Arc<narf_io::pool::DmaPool>> {
+    pub(crate) fn tx_pool(&self, q: u16) -> Option<TcbArc<narf_io::pool::DmaPool>> {
         self.tx_pools
             .lock()
             .get(usize::from(q))
@@ -481,7 +483,7 @@ pub(crate) fn aq_ndev_alloc_tx_pools(nic: &AqNic) {
             continue;
         }
         let n = aq_tx_pool_bufs(size);
-        let pool = Arc::new(narf_io::pool::DmaPool::new_for(
+        let pool = TcbArc::new(narf_io::pool::DmaPool::new_for(
             dev.clone(),
             AQ_GSO_MAX_SIZE as usize,
             DomainId::DRIVER_0,
@@ -528,7 +530,7 @@ fn aq_ndev_publish_tx_pools(nic: &AqNic) {
 /// `net_tx_action`; the TSQ handler for connections whose bytes the clean
 /// just completed), after its NAPI poll and with the NIC lock released.
 pub fn aq_ndev_tx_wakeups(nic: &AqNic, idx: usize) {
-    let queues: Vec<Arc<TxQueue>> = {
+    let queues: Vec<TcbArc<TxQueue>> = {
         let g = nic.lock();
         g.aq_vec.get(idx).map_or_else(Vec::new, |v| {
             v.tx.iter().filter_map(|r| r.txq.clone()).collect()
@@ -579,7 +581,7 @@ pub fn aq_nic_update_ndev_stats(nic: &AqNic, s: &AqStats) {
 /// controller's send cookie, register the stack adapter, the device
 /// control hook, the owned-frame send hook and the transmit-queue
 /// contract, and start the IPC TX pump.
-pub fn register_netdev(nic: &Arc<AqNic>) -> AqResult {
+pub fn register_netdev(nic: &TcbArc<AqNic>) -> AqResult {
     let cookie = nic.ndev.cookie.load(Ordering::Acquire);
     if cookie == usize::MAX {
         return Err(NicError::Invalid);
@@ -618,7 +620,7 @@ pub fn register_netdev(nic: &Arc<AqNic>) -> AqResult {
     }
     let _ = narf_net::iface::set_device_control(
         nic.ndev.ifname.get(),
-        Arc::new(AqNetIf { nic: nic.clone() }),
+        TcbArc::new(AqNetIf { nic: nic.clone() }),
     );
     // The owned-frame send hook (no zero-copy pools: the stack builds its
     // own frames in memory and the driver copies them) and the per-queue
@@ -631,7 +633,7 @@ pub fn register_netdev(nic: &Arc<AqNic>) -> AqResult {
         0,
         false,
     );
-    let _ = narf_net::iface::set_tx_backpressure(name, Arc::new(AqNetIf { nic: nic.clone() }));
+    let _ = narf_net::iface::set_tx_backpressure(name, TcbArc::new(AqNetIf { nic: nic.clone() }));
     aq_ndev_install_admin_target(nic);
     // netdev_ops->ndo_bpf / ndo_xdp_xmit.
     aq_xdp_register(nic);
@@ -647,7 +649,7 @@ pub fn register_netdev(nic: &Arc<AqNic>) -> AqResult {
 
 /// `unregister_netdev`: close a running device, publish the link
 /// down, clear the RX-mirror note and unregister the name.
-pub fn unregister_netdev(nic: &Arc<AqNic>) {
+pub fn unregister_netdev(nic: &TcbArc<AqNic>) {
     if !nic.ndev.registered.load(Ordering::Acquire) {
         return;
     }
@@ -695,7 +697,7 @@ pub fn free_netdev(nic: &AqNic) {
 
 /// `aq_ndev_open`: `aq_nic_init` + `aq_nic_start`; a failed start is
 /// stopped, and any failure deinitialises with the link down.
-pub fn aq_ndev_open(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_ndev_open(nic: &TcbArc<AqNic>) -> AqResult {
     let mut err = nic.aq_nic_init();
     if err.is_ok() {
         err = nic.aq_nic_start();
@@ -712,7 +714,7 @@ pub fn aq_ndev_open(nic: &Arc<AqNic>) -> AqResult {
 }
 
 /// `aq_ndev_close`: `aq_nic_stop` + `aq_nic_deinit(link down)`.
-pub fn aq_ndev_close(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_ndev_close(nic: &TcbArc<AqNic>) -> AqResult {
     nic.ndev.running.store(false, Ordering::Release);
     let err = nic.aq_nic_stop();
     nic.aq_nic_deinit(true);
@@ -760,7 +762,7 @@ pub fn aq_ndev_start_xmit(nic: &AqNic, frame: &[u8], meta: &TxMeta) -> AqResult 
 pub fn aq_ndev_start_xmit_frame(nic: &AqNic, frame: Frame, meta: &TxMeta) -> AqResult {
     aq_ndev_xmit(
         nic,
-        AqSkb::Owned(narf_lib::tcb_arena::TcbBox::new(frame)),
+        AqSkb::Owned(crate::os::narf_lib::tcb_arena::TcbBox::new(frame)),
         meta,
         None,
     )
@@ -925,7 +927,7 @@ pub fn aq_ndev_fix_features(nic: &AqNic, mut features: u64) -> u64 {
 /// change (`hw_set_offload`), track VLAN strip / insert, and restart a
 /// running device when LRO or a VLAN offload changed (close + open,
 /// their results ignored as in Linux).
-pub fn aq_ndev_set_features(nic: &Arc<AqNic>, features: u64) -> AqResult {
+pub fn aq_ndev_set_features(nic: &TcbArc<AqNic>, features: u64) -> AqResult {
     let need_restart = {
         let mut g = nic.lock();
         let old = g.ndev.features;
@@ -996,7 +998,7 @@ pub(crate) fn aq_xdp_locking_count() -> u32 {
 /// layout; replacing one program with another swaps without a restart —
 /// the running rings keep the program they were allocated with
 /// (`rx_ring->xdp_prog`) until they are reallocated.
-pub fn aq_xdp_setup(nic: &Arc<AqNic>, prog: Option<crate::nic::AqXdpProg>) -> AqResult {
+pub fn aq_xdp_setup(nic: &TcbArc<AqNic>, prog: Option<crate::nic::AqXdpProg>) -> AqResult {
     let running = netif_running(nic);
     let (need_update, lro_off) = {
         let mut g = nic.lock();
@@ -1056,7 +1058,7 @@ pub fn aq_xdp_setup(nic: &Arc<AqNic>, prog: Option<crate::nic::AqXdpProg>) -> Aq
 /// `unregister_netdev` drops the entry, and `xdp_features` as
 /// `aq_nic_ndev_init` set them: `__xdp_enqueue` reads them for a redirect
 /// the RX clean makes under the NIC lock, so reading them must not take it.
-pub struct AqXdpDev(Weak<AqNic>, u64);
+pub struct AqXdpDev(TcbWeak<AqNic>, u64);
 
 impl narf_net::bypass::classifier::XdpDevice for AqXdpDev {
     /// `aq_xdp` → `aq_xdp_setup` for `XDP_SETUP_PROG`, under rtnl
@@ -1102,13 +1104,13 @@ impl narf_net::bypass::classifier::XdpDevice for AqXdpDev {
 
 /// Register the device's `ndo_bpf` / `ndo_xdp_xmit` under its name (a
 /// program already attached to the name is handed to `aq_xdp_setup`).
-pub fn aq_xdp_register(nic: &Arc<AqNic>) {
+pub fn aq_xdp_register(nic: &TcbArc<AqNic>) {
     let name = nic.ifname();
     if name.is_empty() {
         return;
     }
     let features = nic.lock().ndev.xdp_features;
-    let dev = Arc::new(AqXdpDev(Arc::downgrade(nic), features));
+    let dev = Arc::new(AqXdpDev(TcbArc::downgrade(nic), features));
     let _ = narf_net::bypass::classifier::register_xdp_device(name, dev);
 }
 
@@ -1156,7 +1158,7 @@ pub fn aq_ndo_vlan_rx_kill_vid(nic: &AqNic, proto: u16, vid: u16) -> AqResult {
 ///
 /// Holds the original NIC weakly: a stale UP (a later registration of
 /// the name) is ignored, a stale DOWN may still stop this device.
-pub struct AqAdminTarget(Weak<AqNic>);
+pub struct AqAdminTarget(TcbWeak<AqNic>);
 
 impl core::fmt::Debug for AqAdminTarget {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1180,11 +1182,11 @@ impl narf_net::iface::OpenStopTarget for AqAdminTarget {
 /// `netdev_ops` binding). A re-registered name may keep an earlier
 /// `IFF_UP` without a transition; that preserved state is observed and
 /// applied once.
-pub fn aq_ndev_install_admin_target(nic: &Arc<AqNic>) {
+pub fn aq_ndev_install_admin_target(nic: &TcbArc<AqNic>) {
     let Some(registration) = narf_net::iface::lookup(nic.ifname()) else {
         return;
     };
-    let target = Arc::new(AqAdminTarget(Arc::downgrade(nic)));
+    let target = Arc::new(AqAdminTarget(TcbArc::downgrade(nic)));
     if !narf_net::iface::set_open_stop_target(&registration, target.clone()) {
         return;
     }
@@ -1196,7 +1198,7 @@ pub fn aq_ndev_install_admin_target(nic: &Arc<AqNic>) {
 }
 
 /// Record the requested `IFF_UP` and schedule the admin worker.
-pub fn aq_ndev_admin_request(nic: &Arc<AqNic>, up: bool) {
+pub fn aq_ndev_admin_request(nic: &TcbArc<AqNic>, up: bool) {
     nic.admin_up.store(up, Ordering::Release);
     // SeqCst on both flags here and in the worker below: either this sees the
     // worker gone, or the worker sees the request before it goes.
@@ -1224,7 +1226,7 @@ pub fn aq_ndev_admin_request(nic: &Arc<AqNic>, up: bool) {
 /// `IFF_UP` and `dev_set_rx_mode` (→ `ndo_set_rx_mode`,
 /// `aq_ndev_set_multicast_settings`), which programs the first real
 /// packet filter.
-fn __dev_open(nic: &Arc<AqNic>) -> AqResult {
+fn __dev_open(nic: &TcbArc<AqNic>) -> AqResult {
     aq_ndev_open(nic)?;
     nic.lock().ndev.flags |= crate::hw::IFF_UP;
     aq_ndev_set_multicast_settings(nic);
@@ -1232,7 +1234,7 @@ fn __dev_open(nic: &Arc<AqNic>) -> AqResult {
 }
 
 /// `__dev_close` (rtnl held): `ndo_stop`, then `IFF_UP` off.
-fn __dev_close(nic: &Arc<AqNic>) -> AqResult {
+fn __dev_close(nic: &TcbArc<AqNic>) -> AqResult {
     let r = aq_ndev_close(nic);
     nic.lock().ndev.flags &= !crate::hw::IFF_UP;
     r
@@ -1241,7 +1243,7 @@ fn __dev_close(nic: &Arc<AqNic>) -> AqResult {
 /// `dev_close` from inside the driver (rtnl held): `ndo_stop` on a
 /// running device, then `IFF_UP` off and the DOWN transition published
 /// (the admin target's own pass then finds nothing to do).
-pub fn dev_close(nic: &Arc<AqNic>) {
+pub fn dev_close(nic: &TcbArc<AqNic>) {
     nic.admin_up.store(false, Ordering::Release);
     if netif_running(nic) {
         let _ = __dev_close(nic);
@@ -1255,7 +1257,7 @@ pub fn dev_close(nic: &Arc<AqNic>) {
 /// `dev_open` from inside the driver (rtnl held): `-ENODEV` on a
 /// detached device, `ndo_open`, and only on success `IFF_UP` and the UP
 /// transition.
-pub fn dev_open(nic: &Arc<AqNic>) -> AqResult {
+pub fn dev_open(nic: &TcbArc<AqNic>) -> AqResult {
     if !netif_device_present(nic) {
         return Err(NicError::NoDevice);
     }
@@ -1275,7 +1277,7 @@ pub fn dev_open(nic: &Arc<AqNic>) -> AqResult {
 /// requested and the device is not running, `dev_close` when it is
 /// running and `IFF_UP` was dropped. A failed open clears the request
 /// and takes the interface back down.
-pub fn aq_ndev_admin_work(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_ndev_admin_work(nic: &TcbArc<AqNic>) -> AqResult {
     let rtnl = nic.rtnl_lock();
     let up = nic.admin_up.load(Ordering::Acquire);
     let running = netif_running(nic);
@@ -1354,7 +1356,7 @@ pub fn aq_ndev_try_xmit_requeue(
     };
     match aq_ndev_xmit_skb(
         nic,
-        AqSkb::Owned(narf_lib::tcb_arena::TcbBox::new(frame)),
+        AqSkb::Owned(crate::os::narf_lib::tcb_arena::TcbBox::new(frame)),
         &meta,
         Some(q),
     ) {
@@ -1420,7 +1422,7 @@ pub fn aq_ndev_try_xmit_copy(
 
 /// Queue `q` of the real TX queues (`dev->real_num_tx_queues`, at least
 /// one while the device has not started).
-fn aq_ndev_backpressure_queue(nic: &AqNic, q: u16) -> Option<Arc<TxQueue>> {
+fn aq_ndev_backpressure_queue(nic: &AqNic, q: u16) -> Option<TcbArc<TxQueue>> {
     if u32::from(q) >= aq_ndev_real_tx_queues(nic) {
         return None;
     }
@@ -1529,7 +1531,7 @@ pub fn aq_ndev_rx(nic: &AqNic, frames: Vec<AqRxFrame>) {
 /// The IPC TX ring's consumer: `ndo_start_xmit` for frames a ring
 /// producer posted, each owned frame mapped in place with the offloads
 /// and timing its producer attached.
-async fn aq_ndev_tx_pump(nic: Arc<AqNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn aq_ndev_tx_pump(nic: TcbArc<AqNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         if !nic.ndev.registered.load(Ordering::Acquire) {
             break;
@@ -1661,7 +1663,7 @@ impl AqNetIf {
 /// The stack-facing adapter for one Atlantic port.
 #[derive(Debug)]
 pub struct AqNetIf {
-    pub nic: Arc<AqNic>,
+    pub nic: TcbArc<AqNic>,
 }
 
 impl narf_net::Interface for AqNetIf {
@@ -1765,7 +1767,7 @@ impl narf_net::txq::TxBackpressure for AqNetIf {
     fn tx_queue_count(&self) -> u16 {
         aq_ndev_real_tx_queues(&self.nic) as u16
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         aq_ndev_backpressure_queue(&self.nic, q)
     }
     fn tx_select_queue(&self, frame: &[u8]) -> u16 {

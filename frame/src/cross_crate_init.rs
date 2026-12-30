@@ -426,7 +426,7 @@ fn install_net_stack() {
 /// What sysfs shows of the device `nic`.
 fn net_iface_info(
     nic: narf_net::iface::NetIfaceSnapshot,
-    wireless: &[alloc::sync::Arc<dyn narf_wireless::WirelessNetIface>],
+    wireless: &[narf_lib::tcb_arena::TcbArc<dyn narf_wireless::WirelessNetIface>],
 ) -> narf_filesystem::sysfs::NetIfaceInfo {
     let pci_parent =
         narf_net::iface::driver_info(&nic.name).and_then(|(driver, _version, bus_info)| {

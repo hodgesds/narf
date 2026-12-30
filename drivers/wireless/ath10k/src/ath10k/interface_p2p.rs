@@ -22,6 +22,7 @@ use super::offchannel::Side;
 use super::*;
 use core::num::NonZeroU64;
 use narf_capabilities::{Cap, Write};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::{
     ap_control::{
         ApControlReservation, RadioControlAuthority, RadioControlRetirement,
@@ -53,7 +54,7 @@ pub(in crate::ath10k) struct P2pWdev {
     namespace: u64,
     parent_name: String,
     parent_epoch: u64,
-    parent: alloc::sync::Weak<Native>,
+    parent: narf_lib::tcb_arena::TcbWeak<Native>,
     info: WirelessIfaceInfo,
     subscriptions: Arc<wmi_runtime::offchannel::Subscriptions>,
     registration: IrqSafeSpinLock<Option<Registration>>,
@@ -86,7 +87,7 @@ impl narf_capabilities::CapOp<narf_net::NetIface, Write> for Observed {
 }
 
 #[derive(Debug)]
-struct Registered(Arc<P2pWdev>);
+struct Registered(TcbArc<P2pWdev>);
 
 /// `cfg80211` P2P_DEVICE address rule: the requested address, else the
 /// netdev address with the locally administered bit (as Linux userspace
@@ -100,7 +101,7 @@ fn device_address(primary: [u8; 6], requested: Option<[u8; 6]>) -> [u8; 6] {
 }
 
 impl Native {
-    pub(super) fn p2p_wdev(&self) -> Option<Arc<P2pWdev>> {
+    pub(super) fn p2p_wdev(&self) -> Option<TcbArc<P2pWdev>> {
         self.p2p_wdev.lock().clone()
     }
     /// Software-only withdrawal of the wdev metadata (netdev close/retire,
@@ -117,7 +118,7 @@ impl Native {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         if !P2P_ADVERTISED || !self.p2p_capable || iftype != 10 {
             return Err(WirelessError::NotSupported);
         }
@@ -134,16 +135,16 @@ impl Native {
         if mac.is_some_and(|mac| mac == [0; 6] || mac[0] & 1 != 0 || mac == self.mac) {
             return Err(WirelessError::InvalidArgs);
         }
-        let this = Arc::downgrade(
+        let this = TcbArc::downgrade(
             &active_for(&self.radio)
                 .filter(|active| core::ptr::eq(active.as_ref(), self))
                 .ok_or(WirelessError::Denied)?,
         );
-        let parent: Arc<dyn WirelessNetIface> = narf_wireless::registry::list()
+        let parent: TcbArc<dyn WirelessNetIface> = narf_wireless::registry::list()
             .into_iter()
             .find(|iface| {
                 core::ptr::eq(
-                    Arc::as_ptr(iface).cast::<()>(),
+                    TcbArc::as_ptr(iface).cast::<()>(),
                     core::ptr::from_ref(self).cast::<()>(),
                 )
             })
@@ -163,7 +164,7 @@ impl Native {
         info.base_name = name.into();
         info.base_mac = address;
         info.modes = narf_wireless::iface::WirelessModes::empty();
-        let wdev = Arc::new(P2pWdev {
+        let wdev = TcbArc::new(P2pWdev {
             name: name.into(),
             mac: address,
             namespace: metadata.net_ns_id,
@@ -280,9 +281,9 @@ impl Native {
 
 impl P2pWdev {
     fn publish(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         authority: &RadioControlAuthority,
-        parent: &Arc<dyn WirelessNetIface>,
+        parent: &TcbArc<dyn WirelessNetIface>,
         grant: &Cap<narf_net::NetIface, narf_capabilities::Grant>,
         parent_cap: &Cap<narf_net::NetIface, Write>,
     ) -> Result<(), WirelessError> {
@@ -293,7 +294,7 @@ impl P2pWdev {
                 narf_net::ControlRegisterError::DuplicateName => WirelessError::Busy,
                 narf_net::ControlRegisterError::NotControl => WirelessError::InvalidArgs,
             })?;
-        let iface: Arc<dyn WirelessNetIface> = self.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.clone();
         let wdev = match narf_wireless::registry::register_control(parent, iface.clone()) {
             Ok(wdev) => wdev,
             Err(_) => {
@@ -309,14 +310,14 @@ impl P2pWdev {
 
     /// The parent netdev generation, its ownership/namespace and this exact
     /// registration are all current.
-    fn current(&self) -> Result<Arc<Native>, WirelessError> {
+    fn current(&self) -> Result<TcbArc<Native>, WirelessError> {
         let parent = self.parent.upgrade().ok_or(WirelessError::Denied)?;
         let registered = { *self.registration.lock() };
         let listed = parent
             .p2p_wdev
             .lock()
             .as_ref()
-            .is_some_and(|wdev| core::ptr::eq(Arc::as_ptr(wdev), self));
+            .is_some_and(|wdev| core::ptr::eq(TcbArc::as_ptr(wdev), self));
         if parent.closed.load(Ordering::Acquire)
             || parent.retired.load(Ordering::Acquire)
             || !listed
@@ -335,7 +336,7 @@ impl P2pWdev {
     fn request_current(
         &self,
         authority: &RadioControlAuthority,
-    ) -> Result<Arc<Native>, WirelessError> {
+    ) -> Result<TcbArc<Native>, WirelessError> {
         let parent = self.current()?;
         authority.check_for(self)?;
         authority.require_mode(10)?;
@@ -724,7 +725,7 @@ impl WirelessNetIface for P2pWdev {
             let mut slot = parent.p2p_wdev.lock();
             if slot
                 .as_ref()
-                .is_some_and(|wdev| core::ptr::eq(Arc::as_ptr(wdev), self))
+                .is_some_and(|wdev| core::ptr::eq(TcbArc::as_ptr(wdev), self))
             {
                 *slot = None;
             }

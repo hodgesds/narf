@@ -60,9 +60,9 @@
 //! derivations ([`derive_hook_key`], [`derive_hook_anchor_key`])
 //! stay inside the service.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 mod anchor;
 mod custody;
@@ -417,7 +417,7 @@ impl<E: KeyEntropy> SuspendService<E> {
         store: &mut dyn ImageStore,
         policy: RecordedPolicy,
         image: &[u8],
-        hooks: &[Arc<dyn SuspendStateHook>],
+        hooks: &[TcbArc<dyn SuspendStateHook>],
     ) -> Result<([u8; 16], SealFanoutReport), ServiceError> {
         self.seal_image_hooked(store, policy, &image, hooks)
     }
@@ -452,7 +452,7 @@ impl<E: KeyEntropy> SuspendService<E> {
         store: &mut dyn ImageStore,
         policy: RecordedPolicy,
         image: &dyn ImageSource,
-        hooks: &[Arc<dyn SuspendStateHook>],
+        hooks: &[TcbArc<dyn SuspendStateHook>],
     ) -> Result<([u8; 16], SealFanoutReport), ServiceError> {
         let smk = Secret32::mint(self.draw::<32>()?);
         let image_id = self.draw::<16>()?;
@@ -569,7 +569,7 @@ impl<E: KeyEntropy> SuspendService<E> {
 /// failing hook's identity available to callers that run the
 /// fan-out through [`hooks::run_seal_fanout`]'s own channel.
 fn run_hooks(
-    hooks: &[Arc<dyn SuspendStateHook>],
+    hooks: &[TcbArc<dyn SuspendStateHook>],
     smk: &Secret32,
     sms: &Secret32,
     image_id: &[u8; 16],

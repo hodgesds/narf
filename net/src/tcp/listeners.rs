@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::IpAddr;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -20,7 +21,7 @@ use super::ip_fields::Arrived;
 use crate::pkt_tcp::TcpHeader;
 use crate::reuseport::{self, Candidate, Group, Packet};
 
-type Shared = Arc<IrqSafeSpinLock<Tcb>>;
+type Shared = TcbArc<IrqSafeSpinLock<Tcb>>;
 
 /// What a listener is chosen by among others, besides what it is bound to.
 #[derive(Clone, Debug)]
@@ -96,7 +97,7 @@ pub(super) fn others_of_group(listener: &Shared) -> Vec<Shared> {
         true => listen_index6_group(net_ns_id, place.addr6, port),
         false => listen_index_group(net_ns_id, place.addr, port),
     };
-    group.retain(|other| !Arc::ptr_eq(other, listener) && bound_to(other) == place);
+    group.retain(|other| !TcbArc::ptr_eq(other, listener) && bound_to(other) == place);
     group
 }
 

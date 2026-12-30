@@ -113,13 +113,13 @@
 //! is read-only, a store before the write-protect is in the bytes writeback
 //! reads, and a store after it faults and dirties the folio again.
 
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::ops::Bound;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::TcbVec;
@@ -159,7 +159,7 @@ pub const PAGE_SIZE: usize = 4096;
 /// Arena-backed: it is written at mount and read by whoever is short of memory.
 /// The lock is not held across a call into a cache, whose last `Arc` the reader
 /// may have.
-static PAGE_CACHE_REGISTRY: IrqSafeSpinLock<TcbVec<Weak<PageCache>>> =
+static PAGE_CACHE_REGISTRY: IrqSafeSpinLock<TcbVec<TcbWeak<PageCache>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 static SHRINKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -168,8 +168,8 @@ static SHRINKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// hooks; the first offered alias takes the strong `hold`, and the last PTE
 /// release drops it.
 struct MappedFileFolio {
-    folio: Weak<CacheFolio>,
-    hold: Option<Arc<CacheFolio>>,
+    folio: TcbWeak<CacheFolio>,
+    hold: Option<TcbArc<CacheFolio>>,
     aliases: usize,
     /// Set when the page was offered through [`FileMapping::mmap_frame`] of
     /// a mapping with writeback: stores to it are tracked.
@@ -190,7 +190,7 @@ struct MappedOwner {
 /// whichever domain is current, so its buffer must never key
 /// itself to the domain that offered a folio. The `Arc`/`Weak`
 /// folio payloads are the escaping-Arc remainder (public
-/// `Arc<CacheFolio>` surface); their frames are buddy pages,
+/// `TcbArc<CacheFolio>` surface); their frames are buddy pages,
 /// not slab.
 static MAPPED_FILE_FOLIOS: IrqSafeSpinLock<TcbMap<u64, MappedFileFolio>> =
     IrqSafeSpinLock::new(TcbMap::new());
@@ -243,7 +243,7 @@ pub fn release_mapped_folio(phys: u64) -> bool {
 /// Let reclaim find the pages of `cache`. Call once per cache after it is wrapped in
 /// its owning `Arc` (e.g. at filesystem mount). Pages that are in it by then get
 /// their name now.
-pub fn register_for_reclaim(cache: &Arc<PageCache>) {
+pub fn register_for_reclaim(cache: &TcbArc<PageCache>) {
     if !SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
         workingset::init();
         vmscan::register_file_owner(FileCache::Filesystems, &FILE_OWNER);
@@ -259,11 +259,11 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
         let mut caches = narf_lib::sync::lock_with_spare(|| PAGE_CACHE_REGISTRY.lock(), 1);
         match caches.iter().position(|cache| cache.strong_count() == 0) {
             Some(free) => {
-                caches[free] = Arc::downgrade(cache);
+                caches[free] = TcbArc::downgrade(cache);
                 free
             }
             None => {
-                caches.push(Arc::downgrade(cache));
+                caches.push(TcbArc::downgrade(cache));
                 caches.len() - 1
             }
         }
@@ -275,8 +275,8 @@ pub fn register_for_reclaim(cache: &Arc<PageCache>) {
 /// for one that is gone. The registry's lock is free before the caller touches the
 /// cache, so nothing that it drops, this `Arc` itself included, drops under it. A
 /// cache that registers or goes away during a walk may be missed or seen twice.
-fn page_cache_at(place: usize) -> Option<Option<Arc<PageCache>>> {
-    PAGE_CACHE_REGISTRY.lock().get(place).map(Weak::upgrade)
+fn page_cache_at(place: usize) -> Option<Option<TcbArc<PageCache>>> {
+    PAGE_CACHE_REGISTRY.lock().get(place).map(TcbWeak::upgrade)
 }
 
 /// Do `f` with the folio that has the name `key`, if it is in the frame at `phys`,
@@ -320,7 +320,7 @@ fn folio_state(key: FileKey, phys: PhysAddr) -> Option<FilePageState> {
                 writeback,
                 ..
             }) => {
-                let held = Arc::strong_count(folio) > 1;
+                let held = TcbArc::strong_count(folio) > 1;
                 (folio.page_count(), *dirty, *writeback, held)
             }
             _ => (0, false, false, false),
@@ -570,7 +570,7 @@ impl CacheFolio {
             return None;
         }
         Some(FolioSlice {
-            data: Arc::new(self),
+            data: TcbArc::new(self),
             offset,
             len,
         })
@@ -644,7 +644,7 @@ impl core::fmt::Debug for CacheFolio {
 #[derive(Clone, Debug)]
 pub struct FolioRef {
     base: PageKey,
-    data: Arc<CacheFolio>,
+    data: TcbArc<CacheFolio>,
     page_index: usize,
 }
 
@@ -688,7 +688,7 @@ impl FolioRef {
 /// An owned, zero-copy byte view into a retained cache folio.
 #[derive(Clone, Debug)]
 pub struct FolioSlice {
-    data: Arc<CacheFolio>,
+    data: TcbArc<CacheFolio>,
     offset: usize,
     len: usize,
 }
@@ -720,7 +720,7 @@ impl core::ops::Deref for FolioSlice {
 enum SlotState {
     /// Uptodate folio.
     Resident {
-        folio: Arc<CacheFolio>,
+        folio: TcbArc<CacheFolio>,
         /// `PG_dirty`: the folio owes a writeback.
         dirty: bool,
         /// `PG_writeback`: the folio is being written to the device.
@@ -764,13 +764,13 @@ impl Slot {
     }
 
     /// The folio, if a user mapping was offered it.
-    fn mapped_folio(&self) -> Option<Arc<CacheFolio>> {
+    fn mapped_folio(&self) -> Option<TcbArc<CacheFolio>> {
         match &self.state {
             SlotState::Resident {
                 folio,
                 mapped: true,
                 ..
-            } => Some(Arc::clone(folio)),
+            } => Some(TcbArc::clone(folio)),
             _ => None,
         }
     }
@@ -778,13 +778,13 @@ impl Slot {
 
 /// Folios that left the cache while user mappings may have them, with the first
 /// page of each.
-type MappedFolios = Vec<(u64, Arc<CacheFolio>)>;
+type MappedFolios = Vec<(u64, TcbArc<CacheFolio>)>;
 
 /// Arena-backed throughout (#5565): fills, faults, writeback
 /// and reclaim all grow/shrink this index from different
 /// domains; no buffer here may key to any of them. Folio
 /// payloads are buddy frames behind the public
-/// `Arc<CacheFolio>` (escaping-Arc remainder).
+/// `TcbArc<CacheFolio>` (escaping-Arc remainder).
 #[derive(Debug)]
 struct Inner {
     folios: TcbMap<PageKey, Slot>,
@@ -898,7 +898,7 @@ impl Inner {
     /// The resident slot at `key` left the index: drop its tags. Returns
     /// whether it was dirty (a cancelled writeback) and the tasks waiting
     /// for its writeback, which the caller wakes once the lock is dropped.
-    fn untag(&mut self, key: PageKey, state: SlotState) -> (Option<Arc<CacheFolio>>, Untagged) {
+    fn untag(&mut self, key: PageKey, state: SlotState) -> (Option<TcbArc<CacheFolio>>, Untagged) {
         match state {
             SlotState::Resident {
                 folio,
@@ -961,7 +961,7 @@ pub(crate) enum WritebackGet {
     /// user mapping was offered it.
     Got {
         key: PageKey,
-        folio: Arc<CacheFolio>,
+        folio: TcbArc<CacheFolio>,
         mapped: bool,
     },
 }
@@ -1082,7 +1082,7 @@ struct TrackedFrame {
     /// The file page.
     page: u64,
     anchor: usize,
-    folio: Weak<CacheFolio>,
+    folio: TcbWeak<CacheFolio>,
 }
 
 /// The tracked owner of mapped frame `phys`, if it has one.
@@ -1163,7 +1163,7 @@ pub struct PageCache {
     next_ticket: AtomicU64,
     /// The writeback context of the superblock this cache belongs to, once
     /// attached. Dirty and writeback pages are accounted to it.
-    bdi: OnceLock<Arc<BackingDevInfo>>,
+    bdi: OnceLock<TcbArc<BackingDevInfo>>,
 }
 
 /// What a page that is not in the cache yet is made for, which decides whether it may have
@@ -1231,7 +1231,7 @@ impl PageCache {
     /// cache; returns `false` if either already has a partner. Folios of an
     /// attached cache must be dirtied through a [`FileMapping`] built with
     /// [`FileMapping::with_host`], so their inode is queued for writeback.
-    pub fn attach_bdi(self: &Arc<Self>, bdi: &Arc<BackingDevInfo>) -> bool {
+    pub fn attach_bdi(self: &TcbArc<Self>, bdi: &TcbArc<BackingDevInfo>) -> bool {
         if self.bdi.get().is_some() || !bdi.set_cache(self) {
             return false;
         }
@@ -1239,7 +1239,7 @@ impl PageCache {
     }
 
     /// The attached writeback context.
-    pub fn bdi(&self) -> Option<&Arc<BackingDevInfo>> {
+    pub fn bdi(&self) -> Option<&TcbArc<BackingDevInfo>> {
         self.bdi.get()
     }
 
@@ -1433,7 +1433,7 @@ impl PageCache {
         // Not waited for: the caller may hold locks that writeback needs. It goes on
         // without the cache, or waits outside them ([`wait_for_folio`]).
         let folio = CacheFolio::alloc_order_zeroed(order).ok_or(FsError::OutOfMemory)?;
-        let folio = Arc::new(fill(folio).await?);
+        let folio = TcbArc::new(fill(folio).await?);
         let published = guard.publish(made_for, folio.clone());
         Ok(Filled {
             folio: FolioRef {
@@ -1452,7 +1452,7 @@ impl PageCache {
         made_for: MadeFor,
         head: PageKey,
         ticket: u64,
-        folio: Arc<CacheFolio>,
+        folio: TcbArc<CacheFolio>,
     ) -> bool {
         let page_count = folio.page_count();
         let node = folio.node();
@@ -1599,7 +1599,7 @@ impl PageCache {
 
         let node = folio.node();
         g.name_folio(key, &folio);
-        let folio = Arc::new(folio);
+        let folio = TcbArc::new(folio);
         let fresh = SlotState::Resident {
             folio,
             dirty: false,
@@ -1661,7 +1661,7 @@ impl PageCache {
                 !*dirty
                     && !*writeback
                     && folio.page_count() <= max_pages
-                    && Arc::strong_count(folio) == 1
+                    && TcbArc::strong_count(folio) == 1
             }
             SlotState::Filling { .. } => false,
         }
@@ -1694,14 +1694,15 @@ impl PageCache {
     /// `folio_account_dirtied`. Returns the pages newly dirtied (0 for a
     /// folio that was dirty already), or `None` when no resident folio
     /// covers `key` — or, with `same`, when the folio there is another one.
-    fn set_dirty(&self, key: PageKey, same: Option<&Weak<CacheFolio>>) -> Option<usize> {
+    fn set_dirty(&self, key: PageKey, same: Option<&TcbWeak<CacheFolio>>) -> Option<usize> {
         // Held until it is counted: that is for the cgroup that its frame is charged to.
         let newly = {
             let mut g = self.inner.lock();
             let base = Self::containing_key(&g, key)?;
             let newly = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
                 Some(SlotState::Resident { folio, dirty, .. }) => {
-                    if same.is_some_and(|same| !core::ptr::eq(same.as_ptr(), Arc::as_ptr(folio))) {
+                    if same.is_some_and(|same| !core::ptr::eq(same.as_ptr(), TcbArc::as_ptr(folio)))
+                    {
                         return None;
                     }
                     let newly = (!*dirty).then(|| folio.clone());
@@ -1737,12 +1738,12 @@ impl PageCache {
 
     /// Whether the folio at `key` is `same` and dirty; `None` when it is not
     /// `same` (or not resident).
-    fn folio_dirty(&self, key: PageKey, same: &Weak<CacheFolio>) -> Option<bool> {
+    fn folio_dirty(&self, key: PageKey, same: &TcbWeak<CacheFolio>) -> Option<bool> {
         let g = self.inner.lock();
         let base = Self::containing_key(&g, key)?;
         match g.folios.get(&base).map(|slot| &slot.state) {
             Some(SlotState::Resident { folio, dirty, .. })
-                if core::ptr::eq(same.as_ptr(), Arc::as_ptr(folio)) =>
+                if core::ptr::eq(same.as_ptr(), TcbArc::as_ptr(folio)) =>
             {
                 Some(*dirty)
             }
@@ -1751,7 +1752,7 @@ impl PageCache {
     }
 
     /// Note that the folio `folio` at `key` was offered to a user mapping.
-    fn set_mapped(&self, key: PageKey, folio: &Arc<CacheFolio>) {
+    fn set_mapped(&self, key: PageKey, folio: &TcbArc<CacheFolio>) {
         let mut g = self.inner.lock();
         let Some(base) = Self::containing_key(&g, key) else {
             return;
@@ -1762,7 +1763,7 @@ impl PageCache {
             ..
         }) = g.folios.get_mut(&base).map(|slot| &mut slot.state)
         {
-            if Arc::ptr_eq(current, folio) {
+            if TcbArc::ptr_eq(current, folio) {
                 *mapped = true;
             }
         }
@@ -1996,7 +1997,7 @@ impl PageCache {
     /// a sync that tagged the folio must still come to it. A folio
     /// truncated away meanwhile has left its tags and waiters behind
     /// already and only the accounting remains.
-    fn writeback_end(&self, key: PageKey, folio: &Arc<CacheFolio>, redirty: bool) {
+    fn writeback_end(&self, key: PageKey, folio: &TcbArc<CacheFolio>, redirty: bool) {
         let mut redirtied = false;
         let waiters = {
             let mut g = self.inner.lock();
@@ -2008,7 +2009,7 @@ impl PageCache {
                     writeback,
                     wb_waiters,
                     ..
-                }) if Arc::ptr_eq(current, folio) => {
+                }) if TcbArc::ptr_eq(current, folio) => {
                     *writeback = false;
                     if redirty && !*dirty {
                         *dirty = true;
@@ -2192,7 +2193,7 @@ impl PageCache {
         let mut walk = self.walk_folios(lo, hi);
         while !walk.done {
             let mut wake: Vec<TcbChunks<Waker>> = Vec::with_capacity(WALK_STEP);
-            let mut removed: Vec<Arc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
+            let mut removed: Vec<TcbArc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
             mapped.reserve(WALK_STEP);
             let mut g = self.inner.lock();
             walk.take(g.folios.range(walk.next..walk.hi).map(|(key, _)| key));
@@ -2286,7 +2287,7 @@ impl PageCache {
         let mut walk = self.walk_folios(lo, hi);
         while !walk.done {
             let mut wake: Vec<TcbChunks<Waker>> = Vec::with_capacity(WALK_STEP);
-            let mut removed: Vec<Arc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
+            let mut removed: Vec<TcbArc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
             mapped.reserve(WALK_STEP);
             let mut g = self.inner.lock();
             walk.take(g.folios.range(walk.next..walk.hi).map(|(key, _)| key));
@@ -2358,7 +2359,7 @@ impl PageCache {
         let mut dropped = 0;
         let mut walk = self.walk_folios(lo, hi);
         while !walk.done {
-            let mut removed: Vec<Arc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
+            let mut removed: Vec<TcbArc<CacheFolio>> = Vec::with_capacity(WALK_STEP);
             let mut g = self.inner.lock();
             walk.take(g.folios.range(walk.next..walk.hi).map(|(key, _)| key));
             for key in walk.keys.drain(..) {
@@ -2551,7 +2552,7 @@ struct FillTicket<'a> {
 }
 
 impl FillTicket<'_> {
-    fn publish(self, made_for: MadeFor, folio: Arc<CacheFolio>) -> bool {
+    fn publish(self, made_for: MadeFor, folio: TcbArc<CacheFolio>) -> bool {
         let this = core::mem::ManuallyDrop::new(self);
         this.cache.publish(made_for, this.head, this.ticket, folio)
     }
@@ -2607,18 +2608,18 @@ impl Future for WaitForFill<'_> {
 /// [`Self::writeback_iter`].
 #[derive(Clone, Debug)]
 pub struct FileMapping {
-    cache: Arc<PageCache>,
+    cache: TcbArc<PageCache>,
     fs_id: u32,
     inode: u64,
     /// `mapping->host`, for a mapping whose dirty pages the flusher writes.
-    host: Option<Arc<WbInode>>,
+    host: Option<TcbArc<WbInode>>,
 }
 
 impl FileMapping {
     /// A mapping over `cache` for `inode`, which must not be 0 (the block
     /// device mapping's key). Its dirty pages are written only when the
     /// filesystem collects them itself ([`Self::take_dirty`]).
-    pub fn new(cache: Arc<PageCache>, fs_id: u32, inode: u64) -> Self {
+    pub fn new(cache: TcbArc<PageCache>, fs_id: u32, inode: u64) -> Self {
         assert!(inode != 0, "inode 0 is the block-device mapping");
         Self {
             cache,
@@ -2632,7 +2633,7 @@ impl FileMapping {
     /// id and inode number `host` was created with. Dirtying one of its
     /// pages marks `host` dirty ([`WbInode::mark_dirty`] with
     /// [`I_DIRTY_PAGES`]), so background writeback finds it.
-    pub fn with_host(host: Arc<WbInode>) -> Self {
+    pub fn with_host(host: TcbArc<WbInode>) -> Self {
         assert!(host.ino() != 0, "inode 0 is the block-device mapping");
         Self {
             cache: host.cache().clone(),
@@ -2642,12 +2643,12 @@ impl FileMapping {
         }
     }
 
-    pub fn cache(&self) -> &Arc<PageCache> {
+    pub fn cache(&self) -> &TcbArc<PageCache> {
         &self.cache
     }
 
     /// `mapping->host`.
-    pub fn host(&self) -> Option<&Arc<WbInode>> {
+    pub fn host(&self) -> Option<&TcbArc<WbInode>> {
         self.host.as_ref()
     }
 
@@ -2789,11 +2790,11 @@ impl FileMapping {
     /// cache: `false` if another one took its place, which does not have what was
     /// written to this one.
     pub fn mark_folio_dirty(&self, folio: &FileFolio) -> bool {
-        self.dirty_folio(folio.page, Some(&Arc::downgrade(&folio.data)))
+        self.dirty_folio(folio.page, Some(&TcbArc::downgrade(&folio.data)))
     }
 
     /// [`Self::mark_dirty`], restricted with `same` to one particular folio.
-    fn dirty_folio(&self, page: u64, same: Option<&Weak<CacheFolio>>) -> bool {
+    fn dirty_folio(&self, page: u64, same: Option<&TcbWeak<CacheFolio>>) -> bool {
         match self.cache.set_dirty(self.key(page), same) {
             None => false,
             Some(newly) => {
@@ -2838,7 +2839,7 @@ impl FileMapping {
     /// after it does. Linux holds the folio's lock until the PTE is there.
     pub fn mmap_cached_frame(&self, folio: &FileFolio, anchor: usize) -> Option<u64> {
         let phys = self.mmap_frame(folio, anchor);
-        let same = Arc::downgrade(&folio.data);
+        let same = TcbArc::downgrade(&folio.data);
         if self
             .cache
             .folio_dirty(self.key(folio.page), &same)
@@ -2915,7 +2916,7 @@ impl FileMapping {
 
     /// Take `folios`, which are out of the cache, away from user mappings. Call
     /// it without a spinlock.
-    fn unmap_folios(folios: &[(u64, Arc<CacheFolio>)]) {
+    fn unmap_folios(folios: &[(u64, TcbArc<CacheFolio>)]) {
         let Some(hook) = unmap_hook().filter(|_| !folios.is_empty()) else {
             return;
         };
@@ -3013,7 +3014,7 @@ impl PageFills {
             }
             let key = self.mapping.key(first + index as u64);
             let cache = &self.mapping.cache;
-            cache.publish(self.made_for, key, ticket, Arc::new(folio));
+            cache.publish(self.made_for, key, ticket, TcbArc::new(folio));
         }
     }
 }
@@ -3034,7 +3035,7 @@ impl Drop for PageFills {
 #[derive(Clone, Debug)]
 pub struct FileFolio {
     page: u64,
-    data: Arc<CacheFolio>,
+    data: TcbArc<CacheFolio>,
     /// Byte offset of this page within `data`.
     offset: usize,
     published: bool,
@@ -3073,7 +3074,7 @@ impl FileFolio {
     fn offer(&self, mut owner: Option<MappedOwner>) -> u64 {
         assert!(self.published, "cannot map an unpublished file folio");
         let phys = self.data.frame.start_address().raw() + self.offset as u64;
-        let weak = Arc::downgrade(&self.data);
+        let weak = TcbArc::downgrade(&self.data);
         {
             let mut mapped = MAPPED_FILE_FOLIOS.lock();
             match mapped.get_mut(&phys) {
@@ -3187,7 +3188,7 @@ impl FileFolio {
 #[derive(Debug)]
 pub struct WritebackIter<'a> {
     mapping: &'a FileMapping,
-    host: Option<&'a Arc<WbInode>>,
+    host: Option<&'a TcbArc<WbInode>>,
     /// The next page to look at.
     index: u64,
     /// The last page of the walk, inclusive.
@@ -3310,7 +3311,7 @@ impl WritebackIter<'_> {
 pub struct WritebackFolio {
     mapping: FileMapping,
     key: PageKey,
-    data: Arc<CacheFolio>,
+    data: TcbArc<CacheFolio>,
     mapped: bool,
     ended: bool,
 }
@@ -3418,16 +3419,16 @@ impl Drop for WritebackFolio {
 /// ([`FolioRef`], [`FolioSlice`]) of them are sound.
 #[derive(Clone, Debug)]
 pub struct BlockMapping {
-    cache: Arc<PageCache>,
+    cache: TcbArc<PageCache>,
     fs_id: u32,
 }
 
 impl BlockMapping {
-    pub fn new(cache: Arc<PageCache>, fs_id: u32) -> Self {
+    pub fn new(cache: TcbArc<PageCache>, fs_id: u32) -> Self {
         Self { cache, fs_id }
     }
 
-    pub fn cache(&self) -> &Arc<PageCache> {
+    pub fn cache(&self) -> &TcbArc<PageCache> {
         &self.cache
     }
 

@@ -19,15 +19,16 @@
 //! - OSDev Wiki, "Ext2": <https://wiki.osdev.org/Ext2>
 
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDevice, BlockFeature, BlockOp, BlockRequest, LbaRange, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
-use narf_filesystem::writeback::{self, BackingDevInfo, InodeWritebackOps, WbInode, WbReason};
+use narf_filesystem::writeback::{self, BackingDevInfo, WbInode, WbReason};
 use narf_filesystem::{
     BlockMapping, DirOps, FolioSlice, FsError, FsInstance, PageCache, PAGE_SIZE,
 };
@@ -58,6 +59,7 @@ pub(crate) mod uninit;
 pub(crate) mod xattr;
 
 use map_seq::MapError;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// Cap → DmaBuffer pair owned by an Ext2Volume. The cap is minted
 /// once at `mount()` via `narf_io::register_with_cap` and is the
@@ -114,7 +116,7 @@ impl VolumeIo {
 impl Drop for VolumeIo {
     fn drop(&mut self) {
         // Every buffer is back in the pool by the time the volume drops (an
-        // in-flight op holds an Arc<Ext2Volume>, so the volume outlives it).
+        // in-flight op holds an TcbArc<Ext2Volume>, so the volume outlives it).
         for &cap in &self.pool {
             unregister(cap);
         }
@@ -327,7 +329,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// ([`Self::setup_system_zone`]), sorted and disjoint.
     system_zone: IrqSafeSpinLock<Arc<Vec<super::extent::ZoneRange>>>,
     pub domain: DomainId,
-    pub self_weak: Weak<Ext2Volume<B>>,
+    pub self_weak: TcbWeak<Ext2Volume<B>>,
     /// Per-volume scratch buffer pool + free list. Wrapped in a spinlock
     /// guarding only the pop/push of the free list and the synchronous
     /// byte-copy — never held across an `await` (the lock would otherwise
@@ -343,25 +345,25 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// shrinker. The fill protocol (miss coalescing, per-page invalidation of
     /// in-flight fills) lives in the cache itself; see
     /// `narf_filesystem::page_cache`.
-    page_cache: Arc<PageCache>,
+    page_cache: TcbArc<PageCache>,
     /// Linux's `bdev` inode mapping over `page_cache`. Device writes
     /// (`write_byte_range`) invalidate exactly the device pages they cover.
     bdev_mapping: BlockMapping,
     /// The superblock's writeback context (Linux `sb->s_bdi`): the dirty
     /// inode lists and the flusher that writes buffered file data.
-    bdi: Arc<BackingDevInfo>,
+    bdi: TcbArc<BackingDevInfo>,
     /// `data=ordered`: the inodes that had blocks allocated under buffered
     /// data in the running transaction (jbd2's `t_inode_list`). Their dirty
     /// pages are written before that transaction commits
     /// ([`Self::write_ordered_data`]).
-    ordered: IrqSafeSpinLock<TcbChunks<Weak<super::node::Ext2Node<B>>>>,
+    ordered: IrqSafeSpinLock<TcbChunks<TcbWeak<super::node::Ext2Node<B>>>>,
     /// The inode cache (Linux `fs/inode.c` icache): at most one live
     /// `Ext2Node` per on-disk inode, so every lookup, open, hard link and
     /// `FsInstance::root` of one inode shares one in-memory inode — and,
     /// through it, one page-cache mapping. Weak, so an unreferenced node is
     /// evicted when its last `Arc` drops (`Ext2Node::drop` removes its own
     /// entry). Never held while a node is dropped or across an `.await`.
-    icache: IrqSafeSpinLock<BTreeMap<u32, Weak<super::node::Ext2Node<B>>>>,
+    icache: IrqSafeSpinLock<BTreeMap<u32, TcbWeak<super::node::Ext2Node<B>>>>,
     /// Writes of inodes, counted per bucket of inode numbers
     /// ([`Self::note_inode_write`]).
     inode_writes: [core::sync::atomic::AtomicU64; 64],
@@ -842,7 +844,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///
     /// A device that reports [`BlockDevice::is_read_only`] is mounted as by
     /// [`Self::mount_read_only`].
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         Self::mount_with(device, domain, false, false, Default::default()).await
     }
 
@@ -853,7 +855,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// replayed to the device and marked empty, and the superblock's
     /// `RECOVER` cleared. On a device that cannot be written that recovery
     /// fails the mount with EROFS instead, and nothing is written at all.
-    pub async fn mount_read_only(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount_read_only(
+        device: Arc<B>,
+        domain: DomainId,
+    ) -> Result<TcbArc<Self>, FsError> {
         Self::mount_with(device, domain, true, false, Default::default()).await
     }
 
@@ -870,7 +875,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         read_only: bool,
         noload: bool,
         policy: super::mount_opts::PolicyOptions,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         Self::mount_with(device, domain, read_only, noload, policy).await
     }
 
@@ -967,7 +972,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         read_only_requested: bool,
         noload: bool,
         policy: super::mount_opts::PolicyOptions,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let read_only_requested = read_only_requested || device.is_read_only();
         let lbs = device.logical_block_size() as usize;
         if lbs == 0 || 1024 % lbs != 0 && lbs % 1024 != 0 {
@@ -1085,7 +1090,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             Some(dummy) => dummy,
         };
         let block_size = superblock.block_size() as usize;
-        let page_cache = Arc::new(PageCache::new());
+        let page_cache = TcbArc::new(PageCache::new());
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
         let bdi = BackingDevInfo::register(&alloc::format!("ext2-{dev}"));
         page_cache.attach_bdi(&bdi);
@@ -1093,7 +1098,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             .iter()
             .map(|gd| u64::from(gd.free_blocks_count))
             .sum();
-        let volume = Arc::new_cyclic(|self_weak| Ext2Volume {
+        let volume = TcbArc::new_cyclic(|self_weak| Ext2Volume {
             device,
             superblock,
             group_descs,
@@ -1342,7 +1347,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         Ok((wrote, (journal, jio.inode)))
     }
 
-    /// Static block-map walk usable before the `Arc<Ext2Volume>`
+    /// Static block-map walk usable before the `TcbArc<Ext2Volume>`
     /// exists. Mirrors `map_block` but takes all state by reference.
     /// Only used during the journal-replay path at mount.
     async fn map_block_static(
@@ -1932,8 +1937,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// The live node of `inode_no`, if any (no I/O).
-    pub(crate) fn icache_get(&self, inode_no: u32) -> Option<Arc<super::node::Ext2Node<B>>> {
-        self.icache.lock().get(&inode_no).and_then(Weak::upgrade)
+    pub(crate) fn icache_get(&self, inode_no: u32) -> Option<TcbArc<super::node::Ext2Node<B>>> {
+        self.icache.lock().get(&inode_no).and_then(TcbWeak::upgrade)
     }
 
     /// The authoritative inode for `inode_no`: the live node's cached
@@ -1961,7 +1966,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Linux `iget_locked`: the one in-memory inode for `inode_no`, reading
     /// it from disk only when no node is live. A damaged one is recorded as
     /// a filesystem error.
-    pub async fn iget(&self, inode_no: u32) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
+    pub async fn iget(&self, inode_no: u32) -> Result<TcbArc<super::node::Ext2Node<B>>, FsError> {
         let found = self.iget_unrecorded(inode_no).await;
         self.record_bad_inode(inode_no, found).await
     }
@@ -1990,7 +1995,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) async fn iget_unrecorded(
         &self,
         inode_no: u32,
-    ) -> Result<Arc<super::node::Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<super::node::Ext2Node<B>>, FsError> {
         loop {
             if let Some(node) = self.icache_get(inode_no) {
                 return Ok(node);
@@ -2054,7 +2059,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// [`Self::iget`] when the caller has just read or written `inode`. A
     /// node that became live meanwhile wins (its cached inode was refreshed
     /// by the write funnel), so two racing lookups still share one node.
-    pub(crate) fn iget_with(&self, inode_no: u32, inode: Inode) -> Arc<super::node::Ext2Node<B>> {
+    pub(crate) fn iget_with(
+        &self,
+        inode_no: u32,
+        inode: Inode,
+    ) -> TcbArc<super::node::Ext2Node<B>> {
         self.iget_if(inode_no, inode, None)
             .expect("no stamp to fail")
     }
@@ -2066,21 +2075,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode_no: u32,
         mut inode: Inode,
         stamp: Option<u64>,
-    ) -> Option<Arc<super::node::Ext2Node<B>>> {
+    ) -> Option<TcbArc<super::node::Ext2Node<B>>> {
         inode.ino = inode_no;
         let volume = self
             .self_weak
             .upgrade()
             .expect("ext2 iget on a volume being dropped");
         let mut icache = self.icache.lock();
-        if let Some(node) = icache.get(&inode_no).and_then(Weak::upgrade) {
+        if let Some(node) = icache.get(&inode_no).and_then(TcbWeak::upgrade) {
             return Some(node);
         }
         if stamp.is_some_and(|stamp| stamp != self.inode_write_stamp(inode_no)) {
             return None;
         }
         let node = super::node::Ext2Node::new_cached(volume, inode_no, inode);
-        icache.insert(inode_no, Arc::downgrade(&node));
+        icache.insert(inode_no, TcbArc::downgrade(&node));
         Some(node)
     }
 
@@ -2093,8 +2102,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) fn new_wb_inode(
         &self,
         inode_no: u32,
-        ops: Weak<dyn InodeWritebackOps>,
-    ) -> Arc<WbInode> {
+        ops: impl Into<narf_filesystem::writeback::WritebackOpsRef>,
+    ) -> TcbArc<WbInode> {
         let incarnation = self
             .incarnations
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2111,7 +2120,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// device before the running transaction commits. The caller has just
     /// started the node's ordered range
     /// ([`super::node::Ext2Node::queue_ordered_range`]).
-    pub(crate) fn ordered_add(&self, node: Weak<super::node::Ext2Node<B>>) {
+    pub(crate) fn ordered_add(&self, node: TcbWeak<super::node::Ext2Node<B>>) {
         self.ordered.lock().push(node);
     }
 
@@ -2126,7 +2135,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     pub(crate) async fn write_ordered_data(&self) -> Result<(), FsError> {
         let nodes = core::mem::take(&mut *self.ordered.lock());
         let mut result = Ok(());
-        for node in nodes.iter().filter_map(Weak::upgrade) {
+        for node in nodes.iter().filter_map(TcbWeak::upgrade) {
             if let Err(error) = node.write_ordered_data().await {
                 if result.is_ok() {
                     result = Err(error);
@@ -2166,7 +2175,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let nodes = narf_lib::sync::snapshot_pre_reserved(
             || self.ordered.lock(),
             |ordered| ordered.len(),
-            |ordered, nodes| nodes.extend(ordered.iter().filter_map(Weak::upgrade)),
+            |ordered, nodes| nodes.extend(ordered.iter().filter_map(TcbWeak::upgrade)),
         );
         for node in nodes {
             node.prewrite_ordered().await;
@@ -2186,11 +2195,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// The nodes in the inode cache that are in use. Room for them is allocated
     /// with its lock free, and they are let go of without it.
-    pub(crate) fn live_nodes(&self) -> Vec<Arc<super::node::Ext2Node<B>>> {
+    pub(crate) fn live_nodes(&self) -> Vec<TcbArc<super::node::Ext2Node<B>>> {
         narf_lib::sync::snapshot_pre_reserved(
             || self.icache.lock(),
             |nodes| nodes.len(),
-            |nodes, live| live.extend(nodes.values().filter_map(Weak::upgrade)),
+            |nodes, live| live.extend(nodes.values().filter_map(TcbWeak::upgrade)),
         )
     }
 
@@ -4562,7 +4571,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 }
 
 impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let inode =
             (*self.root_inode.lock()).expect("mounted ext2 volume lost root inode metadata");
         self.iget_with(super::EXT2_ROOT_INO, inode)
@@ -4681,7 +4690,7 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         self.is_read_only()
     }
 
-    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<BackingDevInfo>> {
         Some(self.bdi.clone())
     }
 

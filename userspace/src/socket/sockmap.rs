@@ -250,7 +250,7 @@ impl SocketFile {
     /// `inet_csk_has_ulp`), kTLS and `"espintcp"` alike. A socket that has a
     /// psock keeps it: Linux only asks `sk_psock_init` for a new one.
     pub(crate) fn psock_for_map(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         precheck: impl FnOnce() -> Result<(), i32>,
     ) -> Result<Arc<Psock>, i32> {
         let tcp = matches!(self.domain, AF_INET | AF_INET6)
@@ -279,8 +279,8 @@ impl SocketFile {
             if let Some(p) = g.as_ref().filter(|p| p.is_live()) {
                 return Ok(Arc::clone(p));
             }
-            let me: Weak<SocketFile> = Arc::downgrade(self);
-            let me: Weak<dyn PsockSocket> = me;
+            let me: TcbWeak<SocketFile> = TcbArc::downgrade(self);
+            let me: TcbWeak<dyn PsockSocket> = me;
             let p = Psock::new(me, cookie, listener);
             // The receive and send paths know the psock before another
             // update can find it here and link its programs (Linux holds the
@@ -312,9 +312,9 @@ impl SocketFile {
     /// [`Self::psock_for_map`]'s checks, to reach the paths Linux guards
     /// against a psock appearing under an upper-layer protocol.
     #[cfg(feature = "kernel-test")]
-    pub(super) fn psock_attach_for_test(self: &Arc<Self>) -> Arc<Psock> {
-        let me: Weak<SocketFile> = Arc::downgrade(self);
-        let me: Weak<dyn PsockSocket> = me;
+    pub(super) fn psock_attach_for_test(self: &TcbArc<Self>) -> Arc<Psock> {
+        let me: TcbWeak<SocketFile> = TcbArc::downgrade(self);
+        let me: TcbWeak<dyn PsockSocket> = me;
         let p = Psock::new(me, self.sock_cookie(), false);
         *self.psock.psock.lock() = Some(Arc::clone(&p));
         self.psock.on.store(true, Ordering::Release);

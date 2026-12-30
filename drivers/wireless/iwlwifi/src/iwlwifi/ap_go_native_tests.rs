@@ -5,6 +5,7 @@
 //! Public GO9 and actual MAC0/NoA/probe/key/data ownership, all native ABIs.
 use super::*;
 use crate::iwlwifi::p2p_go_fixture as wire;
+use narf_lib::tcb_arena::TcbArc;
 #[inline(never)]
 fn into_go(f: &Fixture) -> R {
     require(
@@ -92,7 +93,7 @@ fn public_probe(f: &Fixture, both: bool, index: u8) -> R {
     let actual = narf_net::iface::lookup(f.device().name()).ok_or("GO public IFINDEX")?;
     let wiphy =
         narf_wireless::registry::wiphy_index(f.device().wiphy_id()).ok_or("GO public wiphy")?;
-    let iface: Arc<dyn WirelessNetIface> = f.device().clone();
+    let iface: TcbArc<dyn WirelessNetIface> = f.device().clone();
     // A valid unreserved original Radio guard still cannot become an AP
     // operation. The actual native serialization receipt remains mandatory.
     let unreserved = narf_wireless::ap_control::RadioControlAuthority::bind(

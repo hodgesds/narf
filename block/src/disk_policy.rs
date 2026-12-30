@@ -79,6 +79,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::shared_alloc::{shared_future, SharedAllocScope};
@@ -1006,7 +1007,7 @@ pub struct PolicyGuard {
     name: &'static str,
     disk: DiskId,
     dev: DevId,
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     warned: AtomicBool,
     pub(crate) write_parent: Option<DevId>,
     pub(crate) accounting: Accounting,
@@ -1040,7 +1041,7 @@ impl core::fmt::Debug for PolicyGuard {
 
 impl PolicyGuard {
     /// Wrap `inner`; the guard gets a fresh, never-reused [`DevId`].
-    pub fn new(name: &'static str, disk: DiskId, inner: Arc<dyn BlockDeviceSync>) -> Self {
+    pub fn new(name: &'static str, disk: DiskId, inner: TcbArc<dyn BlockDeviceSync>) -> Self {
         Self {
             name,
             disk,

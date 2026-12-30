@@ -12,9 +12,10 @@ use super::{
 };
 use alloc::{boxed::Box, sync::Arc};
 use narf_bus::pci::{PciPowerState, SavedPciConfig};
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::device_pm::DevicePmError as Error;
 pub(super) struct Native {
-    owner: Arc<Rtw88Device>,
+    owner: TcbArc<Rtw88Device>,
     /// A system transition changes PCI D-state. IPS keeps D0 and reserves
     /// only its original function; neither path fabricates DMA retirement.
     barrier: Option<Arc<Barrier>>,
@@ -49,14 +50,18 @@ pub(super) struct Wow {
     config: SavedPciConfig,
 }
 impl Native {
-    pub(super) fn new(owner: Arc<Rtw88Device>, barrier: Arc<Barrier>, wow_allowed: bool) -> Self {
+    pub(super) fn new(
+        owner: TcbArc<Rtw88Device>,
+        barrier: Arc<Barrier>,
+        wow_allowed: bool,
+    ) -> Self {
         Self {
             owner,
             barrier: Some(barrier),
             wow_allowed,
         }
     }
-    pub(super) fn idle(owner: Arc<Rtw88Device>) -> Self {
+    pub(super) fn idle(owner: TcbArc<Rtw88Device>) -> Self {
         Self {
             owner,
             barrier: None,
@@ -96,12 +101,12 @@ impl Native {
         }
         Ok(())
     }
-    async fn abort_fresh(fresh: &Arc<Rtw88Device>) {
+    async fn abort_fresh(fresh: &TcbArc<Rtw88Device>) {
         if let Some(interface) = &fresh.interface {
             interface.cancel_control();
         }
         if let Some(removed) = super::functions::begin_remove(fresh.bus_addr) {
-            if Arc::ptr_eq(&removed, fresh) && super::pci::remove_owner(fresh).await {
+            if TcbArc::ptr_eq(&removed, fresh) && super::pci::remove_owner(fresh).await {
                 super::functions::reclaimed(fresh);
             }
         }
@@ -210,7 +215,7 @@ impl Native {
     /// failed, so the caller takes the existing cold path.
     async fn prepare_wow(
         &mut self,
-        interface: &Arc<super::interface::Native>,
+        interface: &TcbArc<super::interface::Native>,
         claim: ResetClaim,
     ) -> Result<Parked, ResetClaim> {
         if self.owner.device_id != 0xc822
@@ -266,7 +271,7 @@ impl Native {
     /// regardless (the normal image and receipts are re-earned there).
     async fn unwind_wow(
         &mut self,
-        interface: &Arc<super::interface::Native>,
+        interface: &TcbArc<super::interface::Native>,
         wow: Wow,
     ) -> ResetClaim {
         let Wow { claim, armed, .. } = wow;
@@ -278,7 +283,7 @@ impl Native {
     /// cold path must run; `Err(None)`: the original function is gone.
     async fn resume_wow(
         &mut self,
-        interface: &Arc<super::interface::Native>,
+        interface: &TcbArc<super::interface::Native>,
         wow: Wow,
     ) -> Result<(), Option<ResetClaim>> {
         let Wow {
@@ -325,7 +330,7 @@ impl Native {
     /// for rebind, retire the original owner, MAC-off (and the RFE6 pad).
     async fn prepare_cold(
         &mut self,
-        interface: &Arc<super::interface::Native>,
+        interface: &TcbArc<super::interface::Native>,
         lifecycle: &super::firmware_lifecycle::Lifecycle<super::pci_firmware::Transport>,
         claim: ResetClaim,
         operating: bool,
@@ -454,7 +459,7 @@ impl Native {
         } = parked;
         // SAFETY: original claim + actual card-off/D3/D0/config/retirement
         // receipts; no old native producer or mapping remains live.
-        let fresh = Arc::new(
+        let fresh = TcbArc::new(
             unsafe {
                 super::pci::bring_up_resume(
                     &origin.device,

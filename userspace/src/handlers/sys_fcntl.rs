@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use super::*;
 use crate::syscall::Ia32Flock;
 
@@ -390,7 +391,7 @@ struct RwHintEntry {
     /// cannot inherit an old hint. Stable `(dev, ino)` keys deliberately keep
     /// the hint after the opening FileOps is dropped: Linux stores it in the
     /// inode, whose lifetime is not tied to an open file description.
-    witness: Option<alloc::sync::Weak<dyn narf_filesystem::FileOps>>,
+    witness: Option<TcbWeak<dyn narf_filesystem::FileOps>>,
 }
 
 type RwHintKey = (u64, u64, usize);
@@ -399,14 +400,14 @@ static RW_HINTS: [narf_lib::sync::IrqSafeSpinLock<
     Option<alloc::collections::BTreeMap<RwHintKey, RwHintEntry>>,
 >; RW_HINT_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; RW_HINT_SHARDS];
 
-fn rw_hint_key(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> RwHintKey {
+fn rw_hint_key(ops: &TcbArc<dyn narf_filesystem::FileOps>) -> RwHintKey {
     let attrs = ops.inode_attrs();
     let ino = ops.ino();
     // Without a device number the inode number says nothing.
     if attrs.tracked && attrs.dev != 0 && ino != 0 {
         (attrs.dev, ino, 0)
     } else {
-        (0, 0, alloc::sync::Arc::as_ptr(ops) as *const () as usize)
+        (0, 0, narf_lib::tcb_arena::TcbArc::as_ptr(ops) as *const () as usize)
     }
 }
 
@@ -414,7 +415,7 @@ fn rw_hint_shard(key: RwHintKey) -> usize {
     (key.0 as usize ^ key.1 as usize ^ key.2) & (RW_HINT_SHARDS - 1)
 }
 
-fn rw_hint_get(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> u64 {
+fn rw_hint_get(ops: &TcbArc<dyn narf_filesystem::FileOps>) -> u64 {
     let key = rw_hint_key(ops);
     let mut guard = RW_HINTS[rw_hint_shard(key)].lock();
     let Some(map) = guard.as_mut() else {
@@ -431,7 +432,7 @@ fn rw_hint_get(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> u64 {
     map.get(&key).map_or(0, |entry| entry.hint)
 }
 
-fn rw_hint_set(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, hint: u64) {
+fn rw_hint_set(ops: &TcbArc<dyn narf_filesystem::FileOps>, hint: u64) {
     let key = rw_hint_key(ops);
     let mut guard = RW_HINTS[rw_hint_shard(key)].lock();
     let map = guard.get_or_insert_with(alloc::collections::BTreeMap::new);
@@ -442,7 +443,7 @@ fn rw_hint_set(ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, hint: u64) 
             key,
             RwHintEntry {
                 hint,
-                witness: (key.2 != 0).then(|| alloc::sync::Arc::downgrade(ops)),
+                witness: (key.2 != 0).then(|| narf_lib::tcb_arena::TcbArc::downgrade(ops)),
             },
         );
     }

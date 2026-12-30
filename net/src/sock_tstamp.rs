@@ -39,10 +39,10 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbVec, TcbWeak};
 
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
@@ -296,7 +296,7 @@ pub struct SockTstamp {
     net_raw: bool,
     /// `sock_net(sk)`.
     net_ns_id: AtomicU64,
-    sink: Weak<dyn ErrQueue>,
+    sink: TcbWeak<dyn ErrQueue>,
 }
 
 impl core::fmt::Debug for SockTstamp {
@@ -313,7 +313,7 @@ impl SockTstamp {
     /// whether the socket's opener had `CAP_NET_RAW`, `sink` its error
     /// queue.
     #[must_use]
-    pub fn new(tcp: bool, net_raw: bool, sink: Weak<dyn ErrQueue>) -> Self {
+    pub fn new(tcp: bool, net_raw: bool, sink: TcbWeak<dyn ErrQueue>) -> Self {
         Self {
             tsflags: AtomicU32::new(0),
             tskey: AtomicU32::new(0),

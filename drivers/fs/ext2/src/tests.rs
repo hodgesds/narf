@@ -15,6 +15,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::dir::{ftype, parse_entry};
 use super::group_desc::GroupDesc;
@@ -3466,8 +3467,8 @@ fn mount_ext4_data(
     device: alloc::sync::Arc<narf_block::ram::RamBlockDevice>,
 ) -> Result<
     (
-        alloc::sync::Arc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
-        alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
+        TcbArc<dyn narf_filesystem::FileOps>,
     ),
     &'static str,
 > {
@@ -7314,7 +7315,7 @@ fn build_ext2_image_nested(deep_data: &[u8]) -> Vec<u8> {
     img
 }
 
-fn mount_root(img: Vec<u8>) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+fn mount_root(img: Vec<u8>) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
     use crate::volume::Ext2Volume;
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
@@ -7510,7 +7511,6 @@ kernel_test_in!(
 /// inode's page cache be shared. ext2 used to build a fresh node per
 /// lookup, so two names of one file were two unrelated in-memory inodes.
 fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
-    use alloc::sync::Arc;
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
     use narf_lib::id::DomainId;
@@ -7531,20 +7531,20 @@ fn smoke_ext2_icache_one_node_per_inode() -> TestResult {
         (Some(Ok(data)), Some(Ok(link))) => (data, link),
         _ => return TestResult::Fail("lookup of the two names failed"),
     };
-    if !Arc::ptr_eq(&data, &link) {
+    if !TcbArc::ptr_eq(&data, &link) {
         return TestResult::Fail("two names of one inode resolved to two in-memory inodes");
     }
     let again = match poll_once(root.lookup_async("data")) {
         Some(Ok(node)) => node,
         _ => return TestResult::Fail("second lookup failed"),
     };
-    if !Arc::ptr_eq(&data, &again) {
+    if !TcbArc::ptr_eq(&data, &again) {
         return TestResult::Fail("a repeated lookup built a second in-memory inode");
     }
     let root_again = volume.root();
     if !core::ptr::eq(
-        Arc::as_ptr(&root) as *const (),
-        Arc::as_ptr(&root_again) as *const (),
+        TcbArc::as_ptr(&root) as *const (),
+        TcbArc::as_ptr(&root_again) as *const (),
     ) {
         return TestResult::Fail("root() built a second in-memory root inode");
     }
@@ -8809,25 +8809,24 @@ fn smoke_ext4_collapse_and_insert_range_shift_the_file() -> TestResult {
     {
         return TestResult::Fail("seeding the file failed");
     }
-    let blocks_of = |file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
-                     n: u64|
-     -> Option<alloc::vec::Vec<u8>> {
-        let mut buf = alloc::vec![0u8; (n * BS) as usize];
-        match poll_once(file.read(0, &mut buf)) {
-            Some(Ok(got)) if got == buf.len() => Some(
-                buf.chunks(BS as usize)
-                    .map(|c| {
-                        if c.iter().all(|&b| b == c[0]) {
-                            c[0]
-                        } else {
-                            0xff
-                        }
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        }
-    };
+    let blocks_of =
+        |file: &TcbArc<dyn narf_filesystem::FileOps>, n: u64| -> Option<alloc::vec::Vec<u8>> {
+            let mut buf = alloc::vec![0u8; (n * BS) as usize];
+            match poll_once(file.read(0, &mut buf)) {
+                Some(Ok(got)) if got == buf.len() => Some(
+                    buf.chunks(BS as usize)
+                        .map(|c| {
+                            if c.iter().all(|&b| b == c[0]) {
+                                c[0]
+                            } else {
+                                0xff
+                            }
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
     let before = file.stat().blocks;
     // Unaligned, and reaching EOF: EINVAL.
     if !matches!(
@@ -10133,8 +10132,8 @@ struct CountingMemDisk {
 }
 
 impl CountingMemDisk {
-    fn new(image: Vec<u8>) -> alloc::sync::Arc<Self> {
-        alloc::sync::Arc::new(Self {
+    fn new(image: Vec<u8>) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             bytes: narf_lib::sync::IrqSafeSpinLock::new(image),
             writes: core::sync::atomic::AtomicUsize::new(0),
         })
@@ -10200,18 +10199,18 @@ fn mount_through_boot_only_guard(
     image: Vec<u8>,
 ) -> (
     Result<
-        alloc::sync::Arc<crate::volume::Ext2Volume<narf_block::SyncBlock>>,
+        narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<narf_block::SyncBlock>>,
         narf_filesystem::FsError,
     >,
-    alloc::sync::Arc<CountingMemDisk>,
+    narf_lib::tcb_arena::TcbArc<CountingMemDisk>,
 ) {
     use narf_block::disk_policy::{DiskPolicy, PolicyGuard};
     let disk = CountingMemDisk::new(image);
-    let guard = alloc::sync::Arc::new(PolicyGuard::new(
+    let guard = narf_lib::tcb_arena::TcbArc::new(PolicyGuard::new(
         "ext-ro-test",
         u64::MAX - 0x5afe,
-        disk.clone() as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
-    )) as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
+        disk.clone() as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
+    )) as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>;
     narf_block::disk_policy::__set_policy_for_test(Some(DiskPolicy::BootOnly));
     let mounted = poll_once(crate::volume::Ext2Volume::mount(
         narf_block::SyncBlock::new(guard),
@@ -10230,7 +10229,7 @@ fn smoke_ext3_stale_recover_writable_mount_repairs_superblock() -> TestResult {
     let disk = CountingMemDisk::new(build_ext3_stale_recover_image());
     let mounted = poll_once(crate::volume::Ext2Volume::mount(
         narf_block::SyncBlock::new(
-            disk.clone() as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
+            disk.clone() as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>
         ),
         narf_lib::id::DomainId::DRIVER_0,
     ));
@@ -10354,7 +10353,7 @@ impl narf_block::BlockDevice for RecordingDiscardBlock {
 /// ranges) and the mounted volume.
 fn fitrim_fixture() -> Option<(
     alloc::sync::Arc<RecordingDiscardBlock>,
-    alloc::sync::Arc<crate::volume::Ext2Volume<RecordingDiscardBlock>>,
+    narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<RecordingDiscardBlock>>,
 )> {
     use narf_block::ram::RamBlockDevice;
     use narf_lib::id::DomainId;
@@ -11453,7 +11452,7 @@ fn smoke_ext4_fs_error_does_not_leak_uncommitted_counters() -> TestResult {
     let disk = CountingMemDisk::new(img);
     let volume = match poll_once(Ext2Volume::mount(
         narf_block::SyncBlock::new(
-            disk.clone() as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
+            disk.clone() as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>
         ),
         DomainId::DRIVER_0,
     )) {
@@ -13001,7 +13000,7 @@ kernel_test_in!(
 fn mount_2553(
     img: Vec<u8>,
 ) -> Result<
-    alloc::sync::Arc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
+    narf_lib::tcb_arena::TcbArc<crate::volume::Ext2Volume<narf_block::ram::RamBlockDevice>>,
     &'static str,
 > {
     use narf_block::ram::RamBlockDevice;

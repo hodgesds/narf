@@ -68,7 +68,7 @@ fn cursor(
     cpu: &Cpu,
     gem: &crate::intel_gpu_gem::GemState,
     handle: u32,
-) -> Arc<queue::Completion> {
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     let bytes: Vec<u8> = [3u32, 1, 5, 2, 64, 64, handle, 0, 0]
         .into_iter()
         .flat_map(u32::to_le_bytes)

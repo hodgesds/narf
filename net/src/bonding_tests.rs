@@ -2291,7 +2291,7 @@ impl iface::DeviceControl for NotesMac {
 fn smoke_bond_tlb_release_restores_hardware_address() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_TLB)?;
-        iface::set_device_control(S1, alloc::sync::Arc::new(NotesMac));
+        iface::set_device_control(S1, narf_lib::tcb_arena::TcbArc::new(NotesMac));
         enslave_and_up()?;
         if mac_of(S1) != MAC1 || *HW_MAC.lock() != MAC0 {
             return Err("the backup's hardware does not have the bond's address");
@@ -2314,7 +2314,7 @@ kernel_test_in!(
 fn smoke_bond_tlb_release_of_the_bonds_address() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_TLB)?;
-        iface::set_device_control(S1, alloc::sync::Arc::new(NotesMac));
+        iface::set_device_control(S1, narf_lib::tcb_arena::TcbArc::new(NotesMac));
         enslave_and_up()?;
         iface::try_set_mac(BOND, MAC1).map_err(|_| "set the bond's address")?;
         if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC1, MAC1, MAC0] {
@@ -3048,7 +3048,7 @@ fn smoke_bond_vlan_id_refused_by_a_slave() -> TestResult {
     result((|| {
         iface::unregister(VLAN);
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
-        iface::set_device_control(S1, alloc::sync::Arc::new(NoVlan));
+        iface::set_device_control(S1, narf_lib::tcb_arena::TcbArc::new(NoVlan));
         iface::set_hw_features(S1, CTAG_FILTER, CTAG_FILTER);
         bonding::enslave(BOND, S0).map_err(|_| "enslave s0")?;
         bonding::enslave(BOND, S1).map_err(|_| "enslave s1")?;
@@ -3131,7 +3131,7 @@ impl iface::DeviceControl for JoinsBond {
 fn smoke_bond_joins_a_group_during_an_mtu_change() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
-        let driver = alloc::sync::Arc::new(JoinsBond(AtomicBool::new(false)));
+        let driver = narf_lib::tcb_arena::TcbArc::new(JoinsBond(AtomicBool::new(false)));
         iface::set_device_control(S0, driver.clone());
         enslave_and_up()?;
         let bond = iface::ifindex_of(BOND).ok_or("bond gone")?;
@@ -3165,7 +3165,7 @@ kernel_test_in!("net/bonding", smoke_bond_joins_a_group_during_an_mtu_change);
 fn smoke_bond_busy_slave_gets_the_receive_mode_later() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
-        let driver = [0, 1].map(|_| alloc::sync::Arc::new(BusyDriver::default()));
+        let driver = [0, 1].map(|_| narf_lib::tcb_arena::TcbArc::new(BusyDriver::default()));
         iface::set_device_control(S0, driver[0].clone());
         iface::set_device_control(S1, driver[1].clone());
         enslave_and_up()?;

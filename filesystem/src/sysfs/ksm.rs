@@ -8,7 +8,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use core::future::{poll_fn, Future};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
@@ -22,6 +21,7 @@ use super::{
 };
 use crate::fsopts::{kstrtoint, kstrtou64, kstrtouint};
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 fn utf8(buf: &[u8]) -> Result<&str, FsError> {
     core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)
@@ -167,7 +167,7 @@ fn stat(f: fn(&KsmStats) -> String) -> impl Fn() -> String {
 }
 
 /// `ksm_init` → `sysfs_create_group(mm_kobj, &ksm_attr_group)`.
-pub(super) fn populate(mm: &Arc<Kobject>) {
+pub(super) fn populate(mm: &TcbArc<Kobject>) {
     let dir = get_or_create_child(mm, "ksm");
     kobject_add_writable_attr(
         &dir,

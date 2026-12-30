@@ -29,7 +29,7 @@
 //! rights, so objects they allocate for the caller (fd reservations,
 //! pins, sync files) are not charged to — or keyed for — the
 //! instance. Services whose argument is instance memory (an
-//! `Arc<dyn FileOps>` being installed, a fence vector) cross with
+//! `TcbArc<dyn FileOps>` being installed, a fence vector) cross with
 //! the instance key unioned, like copies, so the service can touch
 //! the argument while allocating caller objects in the caller's
 //! domain. Driver-supplied closures (`install_sync_file`'s report,
@@ -70,7 +70,7 @@
 //! clone. Creation therefore goes through [`shared_file`], which
 //! allocates the `Arc` in FRAME/shared memory (the memory
 //! `narf_memory::alloc_shared` serves; an `Arc<T, SharedAlloc>`
-//! cannot coerce to the fd table's `Arc<dyn FileOps>`, so the
+//! cannot coerce to the fd table's `TcbArc<dyn FileOps>`, so the
 //! allocation is made under a FRAME crossing instead of through an
 //! allocator parameter), and the install services refuse a file
 //! whose allocation is domain-owned, so a handler that forgets
@@ -109,6 +109,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use narf_lib::id::DomainId;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     DrmFence, FileOps, FsError, FsFuture, InstallFdError, IoctlContext, NetNs, OpenedFile,
@@ -285,7 +286,7 @@ impl ReservedFd for ScopedReservedFd {
     }
     fn install(
         mut self: Box<Self>,
-        file: Arc<dyn FileOps>,
+        file: TcbArc<dyn FileOps>,
         status_flags: u32,
     ) -> Result<i32, FsError> {
         check_shared_file(&file)?;
@@ -387,7 +388,7 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     fn remote_mm(&self) -> Option<Arc<dyn RemoteMm>> {
         self.service(|inner| inner.remote_mm())
     }
-    fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.service(|inner| inner.file(fd))
     }
     fn file_opened(&self, fd: i32) -> Result<OpenedFile, FsError> {
@@ -396,7 +397,7 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     fn process_id(&self) -> u32 {
         self.service(|inner| inner.process_id())
     }
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         check_shared_file(&file)?;
         self.service_instance(|inner| inner.install_file(file, cloexec))
     }
@@ -410,19 +411,19 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     }
     fn install_file_flags(
         &self,
-        file: Arc<dyn FileOps>,
+        file: TcbArc<dyn FileOps>,
         cloexec: bool,
         status_flags: u32,
     ) -> Result<i32, FsError> {
         check_shared_file(&file)?;
         self.service_instance(|inner| inner.install_file_flags(file, cloexec, status_flags))
     }
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         self.service(|inner| inner.sync_file_fences(fd))
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
         // Re-home each fence behind a shared header before the
@@ -476,9 +477,8 @@ impl IoctlContext for ScopedIoctlContext<'_> {
 /// installs after the instance scope closes. The value is moved
 /// in; its retained fields keep whatever keying they already have
 /// and are reached through the file's scoped entry points.
-pub fn shared_file<T: FileOps + 'static>(file: T) -> Arc<dyn FileOps> {
-    let _crossing = CrossingScope::enter(DomainId::FRAME, None);
-    Arc::new(file)
+pub fn shared_file<T: FileOps + 'static>(file: T) -> TcbArc<dyn FileOps> {
+    TcbArc::new(file)
 }
 
 /// What a file of `instance` keeps, dropped inside `instance`.
@@ -637,11 +637,11 @@ pub fn shared_mmap_backing(
 /// domain instead of [`shared_file`]. Fail closed here, in the
 /// instance domain where dropping the refused file is safe,
 /// rather than faulting at dup/close.
-fn check_shared_file(file: &Arc<dyn FileOps>) -> Result<(), FsError> {
-    match narf_memory::allocation_domain(Arc::as_ptr(file) as *const () as *const u8) {
-        None => Ok(()),
-        Some(domain) if domain == DomainId::FRAME || domain == DomainId::USERSPACE_K => Ok(()),
-        Some(_) => Err(FsError::InvalidData),
+fn check_shared_file(file: &TcbArc<dyn FileOps>) -> Result<(), FsError> {
+    if file.is_arena_backed() {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
     }
 }
 
@@ -651,7 +651,7 @@ fn check_shared_file(file: &Arc<dyn FileOps>) -> Result<(), FsError> {
 /// names are copied out at wrap time so no `&str` into instance
 /// memory escapes.
 struct SharedFence {
-    inner: Option<Arc<dyn DrmFence>>,
+    inner: Option<TcbArc<dyn DrmFence>>,
     instance: DomainId,
     driver_name: alloc::string::String,
     timeline_name: alloc::string::String,
@@ -666,7 +666,7 @@ impl core::fmt::Debug for SharedFence {
 }
 
 impl SharedFence {
-    fn inner(&self) -> &Arc<dyn DrmFence> {
+    fn inner(&self) -> &TcbArc<dyn DrmFence> {
         self.inner.as_ref().expect("fence present")
     }
 }
@@ -685,14 +685,18 @@ impl DrmFence for SharedFence {
         let _scope = enter_instance(self.instance);
         self.inner().is_signalled()
     }
-    fn completion_hint(self: Arc<Self>, deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+    fn completion_hint(
+        &self,
+        _this: &TcbArc<dyn DrmFence>,
+        deadline_ns: u64,
+    ) -> Option<FsFuture<'static, bool>> {
         let inner = {
             let _scope = enter_instance(self.instance);
             self.inner().clone()
         };
         let hint = {
             let _scope = enter_instance(self.instance);
-            inner.completion_hint(deadline_ns)
+            inner.completion_hint(&inner, deadline_ns)
         };
         hint.map(|hint| scope_future(self.instance, hint))
     }
@@ -737,9 +741,9 @@ impl DrmFence for SharedFence {
 /// and its copied names allocate under a FRAME crossing with the
 /// instance key unioned, so reading the inner names is rights-safe
 /// while nothing retained lands in the instance window.
-pub fn shared_fence(fence: Arc<dyn DrmFence>, instance: DomainId) -> Arc<dyn DrmFence> {
+pub fn shared_fence(fence: TcbArc<dyn DrmFence>, instance: DomainId) -> TcbArc<dyn DrmFence> {
     let _crossing = CrossingScope::enter(DomainId::FRAME, Some(instance));
-    Arc::new(SharedFence {
+    TcbArc::new(SharedFence {
         driver_name: alloc::string::String::from(fence.driver_name()),
         timeline_name: alloc::string::String::from(fence.timeline_name()),
         inner: Some(fence),
@@ -1078,8 +1082,8 @@ mod tests {
     /// installed files/fences for the shared-header assertions.
     struct RecordingContext {
         copy_domain: Arc<AtomicU64>,
-        installed: narf_lib::sync::IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
-        fences: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<dyn DrmFence>>>,
+        installed: narf_lib::sync::IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>>,
+        fences: narf_lib::sync::IrqSafeSpinLock<Vec<TcbArc<dyn DrmFence>>>,
     }
     impl RecordingContext {
         fn new(copy_domain: Arc<AtomicU64>) -> Self {
@@ -1105,13 +1109,13 @@ mod tests {
         fn nonblocking(&self) -> bool {
             false
         }
-        fn install_file(&self, file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
+        fn install_file(&self, file: TcbArc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
             *self.installed.lock() = Some(file);
             Ok(3)
         }
         fn install_sync_file(
             &self,
-            fences: Vec<Arc<dyn DrmFence>>,
+            fences: Vec<TcbArc<dyn DrmFence>>,
             report: &mut dyn FnMut(i32) -> Result<(), FsError>,
         ) -> Result<i32, InstallFdError> {
             self.copy_domain.store(
@@ -1410,7 +1414,7 @@ mod tests {
             let shared = shared_file(TestFile {
                 cell: narf_lib::readiness::Readiness::new(crate::POLL_IN),
             });
-            if narf_memory::allocation_domain(Arc::as_ptr(&shared) as *const () as *const u8)
+            if narf_memory::allocation_domain(TcbArc::as_ptr(&shared) as *const () as *const u8)
                 == Some(DomainId::DRIVER_2)
             {
                 return TestResult::Fail("shared_file header is instance-owned");
@@ -1418,13 +1422,13 @@ mod tests {
             if scoped.install_file(shared, true) != Ok(3) {
                 return TestResult::Fail("shared-header file refused at install");
             }
-            let plain: Arc<dyn FileOps> = Arc::new(TestFile {
+            let plain: TcbArc<dyn FileOps> = TcbArc::new(TestFile {
                 cell: narf_lib::readiness::Readiness::new(0),
             });
             // Only a domain-slab allocation reports an owner; on a
             // shared/bootstrap heap the plain header is already
             // reachable and install legitimately succeeds.
-            if narf_memory::allocation_domain(Arc::as_ptr(&plain) as *const () as *const u8)
+            if narf_memory::allocation_domain(TcbArc::as_ptr(&plain) as *const () as *const u8)
                 == Some(DomainId::DRIVER_2)
                 && scoped.install_file(plain, true) != Err(FsError::InvalidData)
             {
@@ -1461,7 +1465,7 @@ mod tests {
         let fence_drop = Arc::new(AtomicU64::new(u64::MAX));
         {
             let _instance = enter_instance(DomainId::DRIVER_2);
-            let fence: Arc<dyn DrmFence> = Arc::new(TestFence(fence_drop.clone()));
+            let fence: TcbArc<dyn DrmFence> = TcbArc::new(TestFence(fence_drop.clone()));
             let mut report = |_fd: i32| Ok(());
             if scoped.install_sync_file(alloc::vec![fence], &mut report) != Ok(4) {
                 return TestResult::Fail("install_sync_file refused");

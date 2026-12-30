@@ -2023,6 +2023,111 @@ pub unsafe fn protect_4kb(root: PhysAddr, virt: VirtAddr, flags: PtFlags) -> Res
     Ok(())
 }
 
+/// Retype the 2 MiB block descriptor covering `virt` to Tagged
+/// Normal (`ATTR_TAGGED`), break-before-make: clear the L2
+/// descriptor, broadcast-invalidate, then install the same
+/// block with only the AttrIndx field changed. This is the
+/// alias-closure mechanism for whole-block owners (the TCB
+/// arena's superchunks and its adopted early pool): the direct
+/// -map alias of a tagged window page must itself be Tagged
+/// Normal, or an untagged pointer through the alias reaches
+/// the bytes unchecked and the window tagging is decorative.
+///
+/// Refuses (false, nothing changed) unless `virt` is 2 MiB
+/// aligned and covered by a valid L2 block descriptor whose
+/// output address is the block `virt` names in the direct map
+/// shape the caller established. Idempotent when the block is
+/// already Tagged Normal.
+///
+/// # Safety
+/// `root` is the live kernel root and the caller exclusively
+/// owns every page of the 2 MiB block: during the break half
+/// the block is unmapped on every CPU, so no other code may
+/// access any neighbour page in it, and no pointer into it may
+/// be published until this returns. The caller stores the
+/// allocation tags (`stg`) after this returns and before
+/// publishing tagged pointers.
+pub unsafe fn retag_block_2mb_tagged(root: PhysAddr, virt: VirtAddr) -> bool {
+    let va = virt.as_u64();
+    if va & ((1 << 21) - 1) != 0 {
+        return false;
+    }
+    let _guard = pt_lock_for(root).lock();
+    let idx = WalkIndices::from_virt(virt);
+    // SAFETY: root is kernel-reachable and the mutation lock
+    // is held; table descriptors name kernel-reachable tables.
+    let l0 = unsafe { &*root.kernel_mut_ptr::<PageTable>() };
+    let l0e = l0.entries[idx.l0];
+    if !entry_is_table(l0e) {
+        return false;
+    }
+    // SAFETY: as above.
+    let l1 = unsafe { &*l0e.addr().kernel_mut_ptr::<PageTable>() };
+    let l1e = l1.entries[idx.l1];
+    if !entry_is_table(l1e) {
+        return false;
+    }
+    // SAFETY: as above.
+    let l2 = unsafe { &mut *l1e.addr().kernel_mut_ptr::<PageTable>() };
+    let block = l2.entries[idx.l2];
+    // Valid block: bit0 set, bit1 clear. A table descriptor
+    // here means the block was split; retyping per-page is a
+    // different operation and this helper refuses it.
+    if !block.is_valid() || (block.raw() & 0b10) != 0 {
+        return false;
+    }
+    if block.raw() & PtFlags::ATTR_MASK.bits() == PtFlags::ATTR_TAGGED.bits() {
+        return true;
+    }
+    // Break: clear the descriptor and retire every cached
+    // translation of the block before the make half. The
+    // caller owns the whole block, so the transient hole is
+    // unobservable to any legitimate access.
+    l2.entries[idx.l2] = PageTableEntry::EMPTY;
+    // SAFETY: descriptor cleared above; broadcast TLBI is
+    // unconditional at EL1.
+    unsafe {
+        publish_table_write();
+        narf_arch::aarch64::sysreg::tlbi_all_inner_shareable();
+    }
+    // Make: same block, Tagged Normal attribute.
+    let tagged = (block.raw() & !PtFlags::ATTR_MASK.bits()) | PtFlags::ATTR_TAGGED.bits();
+    l2.entries[idx.l2] = PageTableEntry::from_raw(tagged);
+    // SAFETY: publish the new descriptor before any access
+    // through the block.
+    unsafe { publish_table_write() };
+    true
+}
+
+/// AttrIndx field of the L2 block descriptor covering `virt`,
+/// or `None` when it is not a valid block. Read-only census
+/// for alias-closure smokes.
+///
+/// # Safety
+/// `root` is a live kernel-reachable root.
+pub unsafe fn block_2mb_attr(root: PhysAddr, virt: VirtAddr) -> Option<u64> {
+    let idx = WalkIndices::from_virt(virt);
+    // SAFETY: caller contract; read-only walk.
+    let l0 = unsafe { &*root.kernel_mut_ptr::<PageTable>() };
+    let l0e = l0.entries[idx.l0];
+    if !entry_is_table(l0e) {
+        return None;
+    }
+    // SAFETY: as above.
+    let l1 = unsafe { &*l0e.addr().kernel_mut_ptr::<PageTable>() };
+    let l1e = l1.entries[idx.l1];
+    if !entry_is_table(l1e) {
+        return None;
+    }
+    // SAFETY: as above.
+    let l2 = unsafe { &*l1e.addr().kernel_mut_ptr::<PageTable>() };
+    let block = l2.entries[idx.l2];
+    if !block.is_valid() || (block.raw() & 0b10) != 0 {
+        return None;
+    }
+    Some(block.raw() & PtFlags::ATTR_MASK.bits())
+}
+
 /// If the last-level (L3) table covering `virt` in `root` holds no valid
 /// entries, free it and clear its L2 descriptor. The frame-backed vmalloc free
 /// path calls this to FULLY reclaim page tables rather than retaining them; the

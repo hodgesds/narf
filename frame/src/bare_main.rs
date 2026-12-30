@@ -2043,13 +2043,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         unsafe {
             aarch64::init_traps();
         }
-        // Dynamic TCB arena (cap-table slots, registries): no
-        // spare MTE tag exists for the TCB, so arena pages stay
-        // untagged Normal memory — reachable like FRAME, never
-        // tagged to a registering domain. Provider allocation
-        // fails over to the flagged global fallback until the
-        // frame allocator is up.
-        narf_memory::tcb_arena::install(false);
+        // Dynamic TCB arena installs after the MMU handoff and
+        // kernel-slot reservation below: before that, Tcb*
+        // allocations are early-pool storage (never heap),
+        // adopted and tagged at install.
         let _ = writeln!(
             console::Writer,
             "  vbar_el1: loaded — 16 EL1 vectors routed"
@@ -3101,6 +3098,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // from FADT), and a refused publication
                         // leaves the DT description authoritative.
                         #[cfg(target_arch = "aarch64")]
+                        // SAFETY: same RSDP, validated above.
                         match unsafe { narf_acpi::parse_madt_gic_tables(p) } {
                             Ok(d) => {
                                 let gicd =
@@ -3957,6 +3955,34 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  bpf: slot reservation failed: {e:?}");
                     }
                 }
+                // Dynamic TCB arena (cap-table slots, registries):
+                // frame confinement reclaims tag 14 (SCRATCH's)
+                // for the TCB, so arena pages map Tagged Normal
+                // in the TCB window with tag-14 pointers and
+                // their direct-map blocks are retyped Tagged
+                // Normal too (alias closure); with
+                // `frame_confinement=off` or no MTE they stay
+                // untagged dedicated pages — reachable like
+                // FRAME, never tagged to a registering domain
+                // either way. Installed here, after the MMU
+                // handoff and slot reservation, so the provider
+                // can map and tag immediately; pre-install
+                // allocations are early-pool storage adopted
+                // and tagged by this install, never heap.
+                narf_memory::tcb_arena::install({
+                    let mut on = true;
+                    for token in narf_boot::cmdline().split_whitespace() {
+                        if token == "frame_confinement" {
+                            on = true;
+                        } else if let Some(v) = token
+                            .strip_prefix("frame_confinement")
+                            .and_then(|r| r.strip_prefix('='))
+                        {
+                            on = !matches!(v, "off" | "0" | "no" | "false");
+                        }
+                    }
+                    on
+                });
                 // The kernel-stack slot is reserved now; give the boot CPU its
                 // overflow and IRQ stacks before the first task stack exists.
                 crate::aarch64::trap::init_percpu_stacks();
@@ -5218,7 +5244,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             //
             // 2. fs-factory registry walk — every FS driver
             //    (ext2/3/4, FAT, future) registers an
-            //    `Arc<dyn BlockDeviceSync> -> Arc<dyn FsInstance>`
+            //    `TcbArc<dyn BlockDeviceSync> -> TcbArc<dyn FsInstance>`
             //    factory at `Stage::Subsys`. `try_mount_root` walks
             //    `narf_block::block_devices()`, runs
             //    `detect_filesystem` on each, looks up the matching
@@ -7514,13 +7540,13 @@ fn boot_userspace_init() {
     // 16 MiB to bound the kernel-heap allocation in case the disk
     // returns a huge stat.
     async fn try_load_from_root(name: &'static str) -> Option<alloc::vec::Vec<u8>> {
-        use alloc::sync::Arc;
         use narf_filesystem::{registry, resolve_async, DirOps};
+        use narf_lib::tcb_arena::TcbArc;
 
         let abs = alloc::format!("/{}", name);
         // Pull `(root_dir, rel_path)` out under the registry lock so
         // we don't hold it across awaits.
-        let pair: Option<(Arc<dyn DirOps>, alloc::string::String)> = registry()
+        let pair: Option<(TcbArc<dyn DirOps>, alloc::string::String)> = registry()
             .resolve_absolute(&abs, |fs, rel| {
                 (fs.root(), alloc::string::String::from(rel))
             });

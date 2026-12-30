@@ -102,7 +102,11 @@ fn read_store(mode: &ModeState, cpu: &Cpu) -> Vec<u16> {
     }
     store
 }
-fn submit(queue: &queue::Queue, cpu: &Cpu, open: u64) -> Arc<queue::Completion> {
+fn submit(
+    queue: &queue::Queue,
+    cpu: &Cpu,
+    open: u64,
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     run(admit(
         queue,
         open,

@@ -18,6 +18,7 @@
 //! NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK, then RTM_NEWLINK IFF_UP with
 //! NLM_F_ACK, each acknowledged with error 0 to the bound port id.
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::string::String;
 
@@ -929,7 +930,7 @@ fn smoke_abi_netns_new_device_in_a_named_namespace() -> TestResult {
     with_setup(|| {
         let _dummy = Dummy;
         let initial = crate::namespaces::initial_net_ns().clone();
-        let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
+        let ops: TcbArc<dyn narf_filesystem::FileOps> =
             crate::namespaces::NsFd::new(crate::namespaces::HeldNs::Net(initial));
         let entry = crate::fd::FdEntry {
             ops,

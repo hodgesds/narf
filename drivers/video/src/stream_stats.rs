@@ -111,21 +111,21 @@ pub(crate) fn withdraw(name: &str) {
 mod tests {
     use super::*;
     use crate::devfs_bridge::{register_camera, unregister_video, CameraInfo};
-    use alloc::sync::Arc;
     use alloc::vec::Vec;
     use narf_filesystem::debugfs::DebugFs;
     use narf_filesystem::{FileOps, FsInstance};
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
 
     /// The file `stats` of the stream with the directory `name`, opened.
-    fn open(name: &str) -> Option<Arc<dyn FileOps>> {
+    fn open(name: &str) -> Option<TcbArc<dyn FileOps>> {
         let usb = DebugFs::new().root().lookup_dir("usb")?;
         let dir = usb.lookup_dir("uvcvideo")?.lookup_dir(name)?;
         let file = dir.lookup("stats")?;
         file.open_instance_checked(false).ok()?
     }
 
-    fn text(file: &Arc<dyn FileOps>) -> String {
+    fn text(file: &TcbArc<dyn FileOps>) -> String {
         let mut buf = alloc::vec![0u8; 1024];
         let len = narf_scheduler::block_on(file.read(0, &mut buf)).unwrap_or(0);
         String::from_utf8_lossy(&buf[..len]).into_owned()

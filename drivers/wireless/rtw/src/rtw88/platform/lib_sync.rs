@@ -26,3 +26,10 @@ pub mod id {
         pub const DRIVER_0: DomainId = DomainId;
     }
 }
+
+/// `narf_lib::tcb_arena`: a module has no arena, and what it
+/// shares stays with its own domain, so these are on the
+/// module's heap.
+pub mod tcb_arena {
+    pub use alloc::sync::{Arc as TcbArc, Weak as TcbWeak};
+}

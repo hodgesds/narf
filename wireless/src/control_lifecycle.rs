@@ -7,6 +7,7 @@ use super::*;
 use core::sync::atomic::{AtomicU8, Ordering};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 pub(super) struct TerminalSlot {
@@ -41,7 +42,7 @@ pub struct RadioControlRetirement {
 }
 struct Retired {
     authority: RadioControlAuthority,
-    iface: Arc<dyn WirelessNetIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
     control: crate::registry::ControlWdev,
     net: narf_net::ControlRetirement,
 }
@@ -107,7 +108,7 @@ impl RadioControlAuthority {
             || !guard.target.current(iface.as_ref(), guard.namespace, false)
             || !crate::registry::list()
                 .iter()
-                .any(|actual| Arc::ptr_eq(actual, &iface))
+                .any(|actual| TcbArc::ptr_eq(actual, &iface))
             || !guard.has_reservation()
             || guard
                 .reservation

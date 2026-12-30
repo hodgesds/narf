@@ -20,6 +20,7 @@ use narf_filesystem::FsError;
 use super::{PortDataCaps, TypecConnector, TypecDataRole};
 use crate::usb_role::sysfs::store_error;
 use crate::usb_role::sysfs_streq;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `typec_data_roles[]`, indexed by `enum typec_data_role`.
 pub const TYPEC_DATA_ROLES: [&str; 2] = ["device", "host"];
@@ -63,7 +64,7 @@ pub fn data_role_store(conn: &TypecConnector, buf: &[u8]) -> Result<(), i64> {
 /// changes are announced on it. It is writable (0644) only on a DRD port
 /// whose driver can swap (`typec_attr_is_visible`); otherwise 0444, and a
 /// write fails at open as it does on Linux.
-pub fn add_data_role_attr(port: &Arc<Kobject>, conn: &Arc<TypecConnector>, writable: bool) {
+pub fn add_data_role_attr(port: &TcbArc<Kobject>, conn: &Arc<TypecConnector>, writable: bool) {
     conn.set_kobject(port);
     let show = Arc::downgrade(conn);
     let show = move || match show.upgrade() {

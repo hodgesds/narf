@@ -7,11 +7,11 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -281,11 +281,11 @@ fn check_root_hubs() -> Result<(), &'static str> {
     {
         return Err("USB 3 root hub");
     }
-    let usb: Arc<dyn DirOps> = narf_filesystem::debugfs::DebugFs::new()
+    let usb: TcbArc<dyn DirOps> = narf_filesystem::debugfs::DebugFs::new()
         .root()
         .lookup_dir("usb")
         .ok_or("usb/ missing")?;
-    let file: Arc<dyn FileOps> = usb.lookup("devices").ok_or("usb/devices missing")?;
+    let file: TcbArc<dyn FileOps> = usb.lookup("devices").ok_or("usb/devices missing")?;
     if file.stat().mode.perms != 0o444 {
         return Err("usb/devices mode");
     }

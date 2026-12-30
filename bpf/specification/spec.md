@@ -1496,7 +1496,7 @@ and the perf event layer, all of which are closed.
 
     **The fix.** `userspace/src/mapped_file.rs`'s owner table — Linux's
     VMA-held file reference, kept outside the memory TCB so regions stay free of
-    filesystem types — holds an `Arc<dyn FileOps>` per mapping, registered by
+    filesystem types — holds an `TcbArc<dyn FileOps>` per mapping, registered by
     `sys_mmap` and released by `sys_munmap` and by process exit. For an arena
     that `Arc` is an `ArenaFile`, which owns the `Arc<ProgArena>`, which owns the
     `Arena`. So a live mapping makes `Arena::drop` unreachable, and reaching it

@@ -26,6 +26,7 @@ use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use crate::format::*;
 use crate::fs::{Inode, S_IFCHR, S_IFIFO, S_IFLNK, S_IFMT};
 use crate::{open_ubi, parse_options, AssertAction, MountOpts, UbifsVolume};
+use narf_lib::tcb_arena::TcbArc;
 
 mod crypt;
 
@@ -97,7 +98,7 @@ fn aligned_volume(
     Ok(u)
 }
 
-fn mount_opts(u: &Ubi, opts: &str) -> Result<Arc<UbifsVolume>, FsError> {
+fn mount_opts(u: &Ubi, opts: &str) -> Result<TcbArc<UbifsVolume>, FsError> {
     let d = u
         .dev
         .open_volume(u.vol, VolumeMode::ReadOnly)
@@ -105,12 +106,12 @@ fn mount_opts(u: &Ubi, opts: &str) -> Result<Arc<UbifsVolume>, FsError> {
     UbifsVolume::mount(d, opts)
 }
 
-fn mount(u: &Ubi) -> Result<Arc<UbifsVolume>, FsError> {
+fn mount(u: &Ubi) -> Result<TcbArc<UbifsVolume>, FsError> {
     mount_opts(u, "")
 }
 
 /// Mount `lebs` on a volume of `LEB_CNT` LEBs.
-fn mount_lebs(lebs: &Lebs) -> Result<(Ubi, Result<Arc<UbifsVolume>, FsError>), &'static str> {
+fn mount_lebs(lebs: &Lebs) -> Result<(Ubi, Result<TcbArc<UbifsVolume>, FsError>), &'static str> {
     let u = volume(lebs, LEB_CNT)?;
     let m = mount(&u);
     Ok((u, m))

@@ -51,10 +51,10 @@ impl FileOps for Card {
 struct Cards(IrqSafeSpinLock<Vec<(&'static str, u32)>>);
 
 impl DirOps for Cards {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let cards = self.0.lock().clone();
         let (_, minor) = cards.into_iter().find(|(have, _)| *have == name)?;
-        Some(Arc::new(Card(minor)))
+        Some(TcbArc::new(Card(minor)))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -68,12 +68,12 @@ impl DirOps for Cards {
 
 /// Run `test` with `cards` in the place of the real driver behind `slot`.
 fn with_cards(
-    slot: &IrqSafeSpinLock<Option<Arc<dyn DirOps>>>,
+    slot: &IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>>,
     cards: &[(&'static str, u32)],
     test: impl FnOnce(&Cards) -> Outcome,
 ) -> TestResult {
     let previous = slot.lock().clone();
-    let cards = Arc::new(Cards(IrqSafeSpinLock::new(cards.to_vec())));
+    let cards = TcbArc::new(Cards(IrqSafeSpinLock::new(cards.to_vec())));
     __reset_mknod_for_test();
     *slot.lock() = Some(cards.clone());
     let result = test(&cards);
@@ -85,28 +85,31 @@ fn with_cards(
     }
 }
 
-fn dir_in(dir: &Arc<DynamicDirectory>, name: &str) -> Result<Arc<DynamicDirectory>, &'static str> {
+fn dir_in(
+    dir: &TcbArc<DynamicDirectory>,
+    name: &str,
+) -> Result<TcbArc<DynamicDirectory>, &'static str> {
     dir.directory(name).ok_or("a directory is missing")
 }
 
 /// How often `dir` lists `name`.
-fn times_listed(dir: &Arc<DynamicDirectory>, name: &str) -> usize {
+fn times_listed(dir: &TcbArc<DynamicDirectory>, name: &str) -> usize {
     let all = dir.enumerate(0, usize::MAX);
     all.iter().filter(|(have, _)| have == name).count()
 }
 
 /// Whether `name` of `dir` is, once, the device `rdev`, with its driver.
-fn is_device(dir: &Arc<DynamicDirectory>, name: &str, rdev: u64) -> bool {
+fn is_device(dir: &TcbArc<DynamicDirectory>, name: &str, rdev: u64) -> bool {
     times_listed(dir, name) == 1
         && (dir.lookup(name))
             .is_some_and(|node| node.rdev() == rdev && node.open_instance_checked(false).is_ok())
 }
 
-fn is_free(dir: &Arc<DynamicDirectory>, name: &str) -> bool {
+fn is_free(dir: &TcbArc<DynamicDirectory>, name: &str) -> bool {
     times_listed(dir, name) == 0 && dir.lookup(name).is_none() && dir.lookup_dir(name).is_none()
 }
 
-fn link_is(dir: &Arc<DynamicDirectory>, name: &str, want: &str) -> bool {
+fn link_is(dir: &TcbArc<DynamicDirectory>, name: &str, want: &str) -> bool {
     let link = dir
         .lookup(name)
         .and_then(|node| block_on(read_link(&*node)));
@@ -228,7 +231,7 @@ fn directories(cards: &Cards) -> Outcome {
         return Err("a directory of the kernel did not get another name");
     }
     let gpu = dir_in(&root, "gpu")?;
-    if !Arc::ptr_eq(&gpu, &dri)
+    if !TcbArc::ptr_eq(&gpu, &dri)
         || !is_free(&root, "dri")
         || !is_device(&gpu, "card0", card(0))
         || !link_is(&dir_in(&gpu, "by-path")?, "pci-0", "../card0")

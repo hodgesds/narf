@@ -12,6 +12,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsError, FsFuture, IoctlContext, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -478,14 +479,14 @@ fn init(ctx: &mut dyn TrapContext, flags: u32) {
         ),
     };
     let group = Group::new(Priority::Normal, Kind::Inotify(instance));
-    let file: Arc<dyn FileOps> = Arc::new(InotifyFile { group });
+    let file: TcbArc<dyn FileOps> = TcbArc::new(InotifyFile { group });
     ctx.set_return(install(file, fd::O_RDONLY, flags));
 }
 
 /// Give the calling task a descriptor of `file` with the access mode `access` and
 /// those of `O_CLOEXEC` and `O_NONBLOCK` that are in `flags`; `EMFILE` without a
 /// free one.
-pub(super) fn install(file: Arc<dyn FileOps>, access: u32, flags: u32) -> SyscallReturn {
+pub(super) fn install(file: TcbArc<dyn FileOps>, access: u32, flags: u32) -> SyscallReturn {
     let entry = fd::FdEntry {
         ops: file,
         offset: 0,

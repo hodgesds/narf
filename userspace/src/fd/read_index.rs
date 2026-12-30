@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::FileOps;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 const COLD: u8 = 0;
 const LIVE: u8 = 1;
@@ -107,7 +108,7 @@ impl SharedTable {
     /// Take out the files that are left, in descriptor order, and end the record locks
     /// that the table holds. What a file has registered is still to be released
     /// ([`super::release_registration`]).
-    pub(super) fn take_left(&mut self) -> Vec<Arc<dyn FileOps>> {
+    pub(super) fn take_left(&mut self) -> Vec<TcbArc<dyn FileOps>> {
         let table =
             core::mem::replace(&mut self.inner, IrqSafeSpinLock::new(FdTable::new())).into_inner();
         let FdTable {
@@ -184,7 +185,7 @@ impl Drop for TableGuard<'_> {
 
 /// Owned fdget result. No RCU borrow escapes into I/O or a park boundary.
 pub(crate) struct ResolvedFd {
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     pub description: Description,
     pub flags: u32,
 }
@@ -201,7 +202,7 @@ impl core::fmt::Debug for ResolvedFd {
 impl ResolvedFd {
     fn from_table(table: &FdTable, fd: u32) -> Option<Self> {
         Some(Self {
-            ops: Arc::clone(&table.get(fd)?.ops),
+            ops: TcbArc::clone(&table.get(fd)?.ops),
             description: table.description(fd)?,
             flags: table.get(fd)?.flags,
         })
@@ -210,7 +211,7 @@ impl ResolvedFd {
 
 #[derive(Debug)]
 struct Slot {
-    ops: Weak<dyn FileOps>,
+    ops: TcbWeak<dyn FileOps>,
     description: Weak<OpenFileDescription>,
     flags: u32,
 }
@@ -218,7 +219,7 @@ struct Slot {
 impl Slot {
     fn new(entry: &FdEntry, description: &Description) -> Self {
         Self {
-            ops: Arc::downgrade(&entry.ops),
+            ops: TcbArc::downgrade(&entry.ops),
             description: Arc::downgrade(description),
             flags: entry.flags,
         }
@@ -226,7 +227,7 @@ impl Slot {
 
     fn same_as(&self, other: &Self) -> bool {
         self.flags == other.flags
-            && Weak::ptr_eq(&self.ops, &other.ops)
+            && TcbWeak::ptr_eq(&self.ops, &other.ops)
             && Weak::ptr_eq(&self.description, &other.description)
     }
 }
@@ -445,11 +446,11 @@ mod tests {
     use super::*;
     use crate::abi_test_support::*;
 
-    fn file() -> Arc<dyn FileOps> {
-        Arc::new(crate::fd::ConsoleFile::new())
+    fn file() -> TcbArc<dyn FileOps> {
+        TcbArc::new(crate::fd::ConsoleFile::new())
     }
 
-    fn entry(ops: Arc<dyn FileOps>) -> FdEntry {
+    fn entry(ops: TcbArc<dyn FileOps>) -> FdEntry {
         FdEntry {
             ops,
             offset: 0,
@@ -458,7 +459,7 @@ mod tests {
         }
     }
 
-    fn table(ops: Arc<dyn FileOps>) -> Arc<SharedTable> {
+    fn table(ops: TcbArc<dyn FileOps>) -> Arc<SharedTable> {
         let mut table = FdTable::new();
         table.set(4, entry(ops));
         Arc::new(SharedTable::new(table, 0))
@@ -466,8 +467,8 @@ mod tests {
 
     fn smoke_fd_rcu_mutation_and_reuse() -> TestResult {
         let first = file();
-        let table = table(Arc::clone(&first));
-        if !Arc::ptr_eq(&lookup(&table, 4).unwrap().ops, &first) {
+        let table = table(TcbArc::clone(&first));
+        if !TcbArc::ptr_eq(&lookup(&table, 4).unwrap().ops, &first) {
             return TestResult::Fail("initial lookup changed file identity");
         }
         {
@@ -478,9 +479,9 @@ mod tests {
             return TestResult::Fail("mutable descriptor flags were not published");
         }
         let second = file();
-        table.lock().set(4, entry(Arc::clone(&second)));
+        table.lock().set(4, entry(TcbArc::clone(&second)));
         let resolved = lookup(&table, 4).unwrap();
-        if !Arc::ptr_eq(&resolved.ops, &second) || resolved.flags != 0 {
+        if !TcbArc::ptr_eq(&resolved.ops, &second) || resolved.flags != 0 {
             return TestResult::Fail("reused slot retained the previous descriptor");
         }
         table.lock().take(4);
@@ -667,7 +668,7 @@ mod tests {
             let closed = crate::fd::with_table(FAKE_TASK, |t| t.take(first as u32))
                 .flatten()
                 .ok_or("the first socket has no file")?;
-            let held = table(Arc::clone(&closed.ops));
+            let held = table(TcbArc::clone(&closed.ops));
             drop(closed);
             if bind(second) == Some(0) {
                 return Err("a held table did not keep the name of its socket");
@@ -696,7 +697,7 @@ mod tests {
             let shared = FAKE_TASK + 1;
             let forked = FAKE_TASK + 2;
             let first = file();
-            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(Arc::clone(&first))));
+            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(TcbArc::clone(&first))));
             drop(crate::fd::lookup(FAKE_TASK, 4));
             crate::fd::share(FAKE_TASK, shared);
             drop(crate::fd::lookup(shared, 4));
@@ -709,9 +710,9 @@ mod tests {
                 return Err("forked table was skipped by the file alias check");
             }
             let second = file();
-            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(Arc::clone(&second))));
-            if !Arc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
-                || !Arc::ptr_eq(&crate::fd::lookup(forked, 4).unwrap().ops, &first)
+            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(TcbArc::clone(&second))));
+            if !TcbArc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
+                || !TcbArc::ptr_eq(&crate::fd::lookup(forked, 4).unwrap().ops, &first)
             {
                 return Err("fork/shared table read views have incorrect ownership");
             }
@@ -724,7 +725,7 @@ mod tests {
             drop(crate::fd::lookup(shared, 4));
             crate::fd::with_table(FAKE_TASK, |t| t.close_range(4, 4, false));
             if crate::fd::lookup(FAKE_TASK, 4).is_some()
-                || !Arc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
+                || !TcbArc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
             {
                 return Err("parent close changed the unshared read view");
             }

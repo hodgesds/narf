@@ -790,7 +790,7 @@ fn with_racer(body: impl FnOnce(u64) -> Result<(), &'static str>) -> TestResult 
         let racer = crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(Racer),
+                ops: narf_lib::tcb_arena::TcbArc::new(Racer),
                 offset: 0,
                 flags: 0,
                 status_flags: 2, // O_RDWR

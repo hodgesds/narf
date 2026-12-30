@@ -24,8 +24,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::procfs::kallsyms::{kallsyms_show_value, CAP_SYSLOG};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -106,12 +106,12 @@ impl narf_filesystem::procfs::ProcFile for ProcModulesFile {
         render_all(&(self.snapshot)(), false).into_bytes()
     }
 
-    fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open(&self, ino: u64, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         // `modules_open`: `m->private = kallsyms_show_value(file->f_cred)
         // ? NULL : (void *)8ul`. This runs in the opener's context, so
         // `caller_capable` is the opener's credential.
         let show_value = kallsyms_show_value(|| narf_filesystem::caller_capable(CAP_SYSLOG));
-        Ok(Some(Arc::new(ProcModulesOpenFile {
+        Ok(Some(TcbArc::new(ProcModulesOpenFile {
             ino,
             snapshot: self.snapshot,
             show_value,
@@ -175,7 +175,7 @@ impl FileOps for ProcModulesOpenFile {
 /// the file.
 pub fn install_proc_modules() {
     use crate::registry;
-    let f = Arc::new(ProcModulesFile::new(registry::snapshot));
+    let f = alloc::sync::Arc::new(ProcModulesFile::new(registry::snapshot));
     narf_filesystem::procfs::register_proc("modules", f);
     // /proc/kallsyms module phase (#4161): the loader retained
     // each module's defined symtab; publish it under the same

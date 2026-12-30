@@ -27,6 +27,7 @@ use narf_block::{
 use narf_filesystem::{Dentry, FsError, FsInstance};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PASS: u8 = 0;
 const FAIL_READS: u8 = 1;
@@ -190,7 +191,7 @@ type MountHandle = Cap<MountPoint, narf_capabilities::Write>;
 fn mount_with_file(
     device: &Arc<FaultyDevice>,
     at: &str,
-) -> Result<(Arc<Volume>, MountHandle), &'static str> {
+) -> Result<(TcbArc<Volume>, MountHandle), &'static str> {
     let volume = crate::handlers::poll_io_to_completion(Volume::mount(
         Arc::clone(device),
         narf_lib::id::DomainId::DRIVER_0,
@@ -210,13 +211,13 @@ fn mount_with_file(
         .mount_arc(
             &bootstrap_mount_authority(),
             at,
-            Arc::clone(&volume) as Arc<dyn FsInstance>,
+            TcbArc::clone(&volume) as TcbArc<dyn FsInstance>,
         )
         .map_err(|_| "mounting the volume in the VFS failed")?;
     Ok((volume, handle))
 }
 
-fn mount_root(at: &str) -> Result<Arc<Dentry>, &'static str> {
+fn mount_root(at: &str) -> Result<TcbArc<Dentry>, &'static str> {
     registry()
         .resolve_absolute_with_root(at, |_fs, root, _rel| root)
         .ok_or("the mount has no root dentry")
@@ -224,9 +225,9 @@ fn mount_root(at: &str) -> Result<Arc<Dentry>, &'static str> {
 
 /// Whether the dcache answers `name` under `root` as absent without asking
 /// the filesystem.
-fn cached_negative(root: &Arc<Dentry>, name: &str) -> bool {
+fn cached_negative(root: &TcbArc<Dentry>, name: &str) -> bool {
     matches!(
-        narf_filesystem::resolve_cached_dentry(Arc::clone(root), name),
+        narf_filesystem::resolve_cached_dentry(TcbArc::clone(root), name),
         Some(Err(FsError::NotFound))
     )
 }
@@ -370,7 +371,7 @@ fn smoke_lookup_errors_btrfs_killed_lookup_is_eintr_and_not_cached() -> TestResu
 
             set_task(HOLDER_TASK);
             let mut holder: Pin<Box<_>> = Box::pin(narf_filesystem::resolve_async_dentry(
-                Arc::clone(&root),
+                TcbArc::clone(&root),
                 "narf.txt",
             ));
             if poll_now(holder.as_mut()).is_ready() {
@@ -380,7 +381,7 @@ fn smoke_lookup_errors_btrfs_killed_lookup_is_eintr_and_not_cached() -> TestResu
             set_task(FAKE_TASK);
             crate::handlers::raise_signal_pending(FAKE_TASK, 9);
             let mut killed = Box::pin(narf_filesystem::resolve_async_dentry(
-                Arc::clone(&root),
+                TcbArc::clone(&root),
                 "narf.txt",
             ));
             let result = poll_now(killed.as_mut());
@@ -426,7 +427,7 @@ fn smoke_lookup_errors_btrfs_killed_lookup_is_eintr_and_not_cached() -> TestResu
             }
             set_task(LATER_TASK);
             match crate::handlers::poll_io_to_completion(narf_filesystem::resolve_async_dentry(
-                Arc::clone(&root),
+                TcbArc::clone(&root),
                 "narf.txt",
             )) {
                 Some(Ok(_)) => Ok(()),
@@ -461,7 +462,7 @@ fn expected_big() -> alloc::vec::Vec<u8> {
 
 /// Read all of `file` from offset 0 as `task`, driving the read by hand.
 fn read_whole(
-    file: &Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     task: u64,
 ) -> Result<alloc::vec::Vec<u8>, FsError> {
     set_task(task);

@@ -6,6 +6,7 @@
 //! architectures. Only its hardware session is substituted with Device.
 use super::*;
 use narf_filesystem::DrmFence;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Worker {
     device: Device,
@@ -51,7 +52,7 @@ fn submit(
     request: Request,
     cpu: &Cpu,
     events: &Events,
-) -> (Arc<queue::Completion>, bool, bool) {
+) -> (TcbArc<queue::Completion>, bool, bool) {
     let geometry = Geometry {
         width: 64,
         height: 32,
@@ -228,7 +229,7 @@ fn intel_kms_queued_close_and_worker_cancel_release_owned_lifetimes() -> TestRes
     for armed in [false, true] {
         let mode = mode();
         let fb = framebuffer(&mode, 7, false).unwrap();
-        let weak = narf_lib::tcb_arena::TcbArc::downgrade(
+        let weak = TcbArc::downgrade(
             &mode
                 .lock()
                 .framebuffer(fb)
@@ -461,8 +462,8 @@ fn intel_kms_input_fences_are_owned_and_wait_without_display_transaction() -> Te
     let queue = queue::Queue::new(mode.clone());
     let events = Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default()));
     let cpu = Cpu::new();
-    let dependency: Arc<dyn DrmFence> = Arc::new(InputFence);
-    let weak = Arc::downgrade(&dependency);
+    let dependency: TcbArc<dyn DrmFence> = TcbArc::new(InputFence);
+    let weak = TcbArc::downgrade(&dependency);
     cpu.inputs.lock().push(dependency);
     let request = Request::Atomic(OwnedAtomic {
         flags: NONBLOCK | EVENT,

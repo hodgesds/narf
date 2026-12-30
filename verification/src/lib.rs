@@ -158,6 +158,8 @@ static __FORCE_LINK_LEDS_GPIO: fn() -> usize = narf_drivers_leds_gpio::smoke_anc
 static __FORCE_LINK_LEDS_PWM: fn() -> usize = narf_drivers_leds_pwm::smoke_anchor;
 
 use core::fmt::Write;
+#[cfg(target_arch = "x86_64")]
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_console::Writer;
 
@@ -6086,7 +6088,6 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
     // a real VFS path from CPL=3.
     {
         use alloc::boxed::Box;
-        use alloc::sync::Arc;
         use narf_capabilities::{Cap, Grant};
         use narf_filesystem::{
             bootstrap_mount_authority, registry, DirEntry, DirOps, FileOps, FsFuture, FsInstance,
@@ -6121,9 +6122,9 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
         }
         struct StubDir;
         impl DirOps for StubDir {
-            fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+            fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
                 if name == "f" {
-                    Some(Arc::new(StubFile))
+                    Some(TcbArc::new(StubFile))
                 } else {
                     None
                 }
@@ -6134,8 +6135,8 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
         }
         struct StubFs;
         impl FsInstance for StubFs {
-            fn root(&self) -> Arc<dyn DirOps> {
-                Arc::new(StubDir)
+            fn root(&self) -> TcbArc<dyn DirOps> {
+                TcbArc::new(StubDir)
             }
             fn name(&self) -> &str {
                 "testbin_stub"
@@ -6921,7 +6922,6 @@ kernel_test!(smoke_firmware_install_syscall_round_trip);
 /// owning task is preempted mid-operation.
 #[cfg(target_arch = "x86_64")]
 fn smoke_fdtable_concurrent_open_close_per_task() -> TestResult {
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::pin::Pin;
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -6978,7 +6978,7 @@ fn smoke_fdtable_concurrent_open_close_per_task() -> TestResult {
                 return Poll::Ready(());
             }
             let entry = FdEntry {
-                ops: Arc::new(NoopOps) as Arc<dyn FileOps>,
+                ops: TcbArc::new(NoopOps) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: 0,

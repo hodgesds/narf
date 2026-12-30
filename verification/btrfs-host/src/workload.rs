@@ -5,6 +5,7 @@
 //! Seeded random namespace/data workload against mounted NARF subvolumes,
 //! mirrored op-for-op into a [`Model`].
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -87,7 +88,7 @@ pub fn gen_data(rng: &mut Rng, len: usize) -> Vec<u8> {
 /// One mounted subvolume being exercised.
 pub struct Sub {
     pub name: String,
-    pub root: Arc<dyn DirOps>,
+    pub root: TcbArc<dyn DirOps>,
     pub model: Model,
     /// Nested subvolumes under this one (never touched by the workload).
     pub nested: Vec<String>,
@@ -1167,7 +1168,7 @@ impl<'a> Workload<'a> {
 
     fn narf_file<T, F, Fut>(&self, sub: usize, path: &str, f: F) -> Result<T, String>
     where
-        F: FnOnce(Arc<dyn FileOps>) -> Fut,
+        F: FnOnce(TcbArc<dyn FileOps>) -> Fut,
         Fut: std::future::Future<Output = Result<T, FsError>>,
     {
         let root = self.subs[sub].root.clone();
@@ -1188,7 +1189,7 @@ impl<'a> Workload<'a> {
     }
 }
 
-async fn write_full(f: &Arc<dyn FileOps>, off: u64, data: &[u8]) -> Result<(), FsError> {
+async fn write_full(f: &TcbArc<dyn FileOps>, off: u64, data: &[u8]) -> Result<(), FsError> {
     let mut done = 0;
     while done < data.len() {
         let n = f.write(off + done as u64, &data[done..]).await?;
@@ -1208,12 +1209,12 @@ pub fn tail(s: &str, lines: usize) -> String {
 /// Build a model from a NARF walk of `root` (the initial state, which the
 /// caller cross-checks against Linux's view). Hard links in the fixture are
 /// reconstructed from inode numbers.
-pub fn model_from_narf(root: &Arc<dyn DirOps>) -> Result<(Model, Vec<String>), String> {
+pub fn model_from_narf(root: &TcbArc<dyn DirOps>) -> Result<(Model, Vec<String>), String> {
     let (_, nested) = crate::narf::walk(root)?;
     let mut m = Model::new(root.dir_mode());
     let mut by_ino: BTreeMap<u64, u64> = BTreeMap::new();
     block_on(async {
-        let mut stack: Vec<(u64, Arc<dyn DirOps>, String)> =
+        let mut stack: Vec<(u64, TcbArc<dyn DirOps>, String)> =
             vec![(ROOT, root.clone(), String::new())];
         while let Some((mino, dir, path)) = stack.pop() {
             let entries = dir

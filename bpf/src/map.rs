@@ -1747,7 +1747,7 @@ fn footprint_bytes(attr: MapAttr) -> u64 {
 /// A map behind an fd.
 ///
 /// The anon-fd pattern `sys_eventfd` / `sys_memfd_create` use: an
-/// `Arc<dyn FileOps>` with no backing file. `read`/`write` are `Unsupported` —
+/// `TcbArc<dyn FileOps>` with no backing file. `read`/`write` are `Unsupported` —
 /// a map fd is a handle, not a stream, and Linux answers `read(2)` on one with
 /// `EINVAL` as well.
 ///

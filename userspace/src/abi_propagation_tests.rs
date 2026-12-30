@@ -16,6 +16,7 @@ use alloc::sync::Arc;
 use narf_filesystem::{FsInstance, MountNamespace};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const CLONE_NEWNS: u64 = 0x0002_0000;
 const MS_BIND: u64 = 1 << 12;
@@ -114,7 +115,7 @@ fn statmount_propagation(id: u64) -> Option<(u64, u64, u64)> {
 /// namespace.
 fn attach(ns: Option<&MountNamespace>, path: &str) -> Result<(), &'static str> {
     let auth = narf_filesystem::bootstrap_mount_authority();
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("abi-prop"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("abi-prop"));
     match ns {
         Some(ns) => ns.mount_arc_on_top(&auth, path, fs, 0, None),
         None => narf_filesystem::registry().mount_arc_on_top(&auth, path, fs, 0, None),

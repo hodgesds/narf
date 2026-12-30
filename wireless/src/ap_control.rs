@@ -16,6 +16,8 @@ use narf_net::{netlink_generic::DeferredReplySink, AdminHandle};
 use crate::{WirelessError, WirelessNetIface};
 #[path = "control_target.rs"]
 mod target;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use target::Target;
 
 #[path = "ap_event.rs"]
@@ -65,7 +67,7 @@ mod tests;
 #[derive(Clone)]
 pub struct ApControlAuthority {
     kind: ControlKind,
-    iface: Weak<dyn WirelessNetIface>,
+    iface: TcbWeak<dyn WirelessNetIface>,
     admin: AdminHandle,
     namespace: u64,
     target: Target,
@@ -101,7 +103,7 @@ impl ApControlAuthority {
     /// No administrative capability is minted or exported.
     pub fn bind(
         admin: AdminHandle,
-        iface: &Arc<dyn WirelessNetIface>,
+        iface: &TcbArc<dyn WirelessNetIface>,
         namespace: u64,
         ifindex: u32,
         reply: Arc<dyn DeferredReplySink>,
@@ -110,7 +112,7 @@ impl ApControlAuthority {
     }
     fn bind_radio(
         admin: AdminHandle,
-        iface: &Arc<dyn WirelessNetIface>,
+        iface: &TcbArc<dyn WirelessNetIface>,
         namespace: u64,
         ifindex: u32,
         reply: Arc<dyn DeferredReplySink>,
@@ -119,7 +121,7 @@ impl ApControlAuthority {
     }
     fn bind_kind(
         admin: AdminHandle,
-        iface: &Arc<dyn WirelessNetIface>,
+        iface: &TcbArc<dyn WirelessNetIface>,
         namespace: u64,
         ifindex: u32,
         reply: Arc<dyn DeferredReplySink>,
@@ -131,7 +133,7 @@ impl ApControlAuthority {
         let target = Target::netdev(iface.name(), namespace, ifindex)?;
         let authority = Self {
             kind,
-            iface: Arc::downgrade(iface),
+            iface: TcbArc::downgrade(iface),
             admin,
             namespace,
             target,
@@ -158,7 +160,7 @@ impl ApControlAuthority {
     }
     fn bind_control_wdev(
         admin: AdminHandle,
-        iface: &Arc<dyn WirelessNetIface>,
+        iface: &TcbArc<dyn WirelessNetIface>,
         namespace: u64,
         id: u64,
         reply: Arc<dyn DeferredReplySink>,
@@ -168,7 +170,7 @@ impl ApControlAuthority {
         }
         let authority = Self {
             kind: ControlKind::Radio,
-            iface: Arc::downgrade(iface),
+            iface: TcbArc::downgrade(iface),
             admin,
             namespace,
             target: Target::control(iface.as_ref(), namespace, id)?,
@@ -239,13 +241,13 @@ impl ApControlAuthority {
             return Err(WirelessError::Denied);
         }
         let iface = self.iface.upgrade().ok_or(WirelessError::Denied)?;
-        if receiver.is_some_and(|pointer| pointer != Arc::as_ptr(&iface).cast::<()>())
+        if receiver.is_some_and(|pointer| pointer != TcbArc::as_ptr(&iface).cast::<()>())
             || iface.current_iftype() != self.mode
             || self.kind.generation(iface.as_ref()) != Some(self.generation)
             || !self.target.current(iface.as_ref(), self.namespace, false)
             || !crate::registry::list()
                 .iter()
-                .any(|registered| Arc::ptr_eq(registered, &iface))
+                .any(|registered| TcbArc::ptr_eq(registered, &iface))
         {
             return Err(WirelessError::Denied);
         }
@@ -261,7 +263,7 @@ impl ApControlAuthority {
 #[derive(Clone)]
 pub struct ApInterfaceIdentity {
     kind: ControlKind,
-    iface: Weak<dyn WirelessNetIface>,
+    iface: TcbWeak<dyn WirelessNetIface>,
     namespace: u64,
     target: Target,
     mode: u32,
@@ -340,7 +342,7 @@ impl ApInterfaceIdentity {
         require_up: bool,
     ) -> Result<(), WirelessError> {
         let iface = self.iface.upgrade().ok_or(WirelessError::Denied)?;
-        if receiver.is_some_and(|pointer| pointer != Arc::as_ptr(&iface).cast::<()>())
+        if receiver.is_some_and(|pointer| pointer != TcbArc::as_ptr(&iface).cast::<()>())
             || iface.current_iftype() != self.mode
             || self.kind.generation(iface.as_ref()) != Some(self.generation)
             || iface.mac() != self.mac
@@ -349,7 +351,7 @@ impl ApInterfaceIdentity {
                 .current(iface.as_ref(), self.namespace, require_up)
             || !crate::registry::list()
                 .iter()
-                .any(|registered| Arc::ptr_eq(registered, &iface))
+                .any(|registered| TcbArc::ptr_eq(registered, &iface))
         {
             return Err(WirelessError::Denied);
         }

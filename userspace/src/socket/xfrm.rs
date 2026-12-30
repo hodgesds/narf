@@ -60,7 +60,7 @@ impl XfrmSock for SocketFile {
 
 impl SocketFile {
     /// This socket as the xfrm layer holds it.
-    pub(super) fn xfrm_weak(&self) -> Weak<dyn XfrmSock> {
+    pub(super) fn xfrm_weak(&self) -> narf_lib::tcb_arena::TcbWeak<dyn XfrmSock> {
         self.self_weak.clone()
     }
 
@@ -128,7 +128,7 @@ impl SocketFile {
         delivered
     }
 
-    pub(super) fn dispatch_netlink_xfrm(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_netlink_xfrm(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),

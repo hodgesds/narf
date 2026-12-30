@@ -22,11 +22,11 @@
 //! The lock of a [`Shard`] is taken with a connection locked, never the other way
 //! round.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::tcp::{self as sysctls, Tunables};
@@ -284,7 +284,7 @@ fn least_wait_ns(t: &Tcb) -> u64 {
 /// waits in `state`, FIN-WAIT-2 for `wait_ns` and TIME-WAIT for 2 MSL. A closed socket
 /// is gone with this. Another stays until the application closes it.
 #[inline(never)]
-pub(super) fn enter(arc: &Arc<IrqSafeSpinLock<Tcb>>, state: TcpState, wait_ns: u64) {
+pub(super) fn enter(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, state: TcpState, wait_ns: u64) {
     let (id, orphan) = {
         let mut t = arc.lock();
         if t.removed || matches!(t.state, TcpState::TimeWait | TcpState::Closed) {

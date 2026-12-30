@@ -35,6 +35,7 @@ use narf_net::macsec::{
 use super::*;
 use crate::hw::{AqHw, RegIo, ATL_HW_CHIP_ATLANTIC, ATL_HW_CHIP_REVISION_B1};
 use crate::nic::AqNic;
+use narf_lib::tcb_arena::TcbArc;
 
 /// One LUT row write: `(egress, table select, row, data words)`.
 type Lut = (bool, u16, u16, &'static [u16]);
@@ -282,11 +283,11 @@ fn k3() -> [u8; 32] {
 /// An AQC107 (B1, FW 2.x) NIC over `fake` with carrier up, after
 /// `aq_macsec_init`, registered as an interface with its MACsec ops
 /// (`aq_macsec_register_ops`, the probe path).
-pub(crate) fn fake_nic(fake: &Arc<FakeMss>) -> Result<(Arc<AqNic>, String), &'static str> {
+pub(crate) fn fake_nic(fake: &Arc<FakeMss>) -> Result<(TcbArc<AqNic>, String), &'static str> {
     let board =
         crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x07B1, 0).ok_or("no AQC107 board")?;
     let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
-    let nic = Arc::new(AqNic::new(board, AqHw::new(regs, board.caps), None, 1));
+    let nic = TcbArc::new(AqNic::new(board, AqHw::new(regs, board.caps), None, 1));
     nic.disable_timer_tasks();
     {
         let mut g = nic.lock();
@@ -391,7 +392,7 @@ fn peer2() -> Sci {
 /// Steps add_secy0 .. enable of the oracle; `check` compares each
 /// step's LUT writes with Linux's.
 fn setup_secys(
-    nic: &Arc<AqNic>,
+    nic: &TcbArc<AqNic>,
     fake: &FakeMss,
     name: &str,
     check: bool,

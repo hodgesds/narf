@@ -144,7 +144,11 @@ pub(super) fn admission(
         1,
     ))
 }
-pub(super) fn submit(queue: &queue::Queue, cpu: &Cpu, events: &Events) -> Arc<queue::Completion> {
+pub(super) fn submit(
+    queue: &queue::Queue,
+    cpu: &Cpu,
+    events: &Events,
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     let mut future = Box::pin(admit(
         queue,
         7,

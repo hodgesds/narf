@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::scsi as t10;
 use narf_block::scsi_device::ResetScope;
@@ -1398,10 +1399,10 @@ impl Published {
     fn register(&self) {
         let handle = ScsiBlock::new(Arc::clone(&self.disk));
         self.medium.store(handle.medium, Ordering::Release);
-        let surface: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(handle);
+        let surface: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(handle);
         narf_block::register_block_device_with_identity(
             self.name,
-            Arc::clone(&surface),
+            surface.clone(),
             self.identity.clone(),
         );
         // As Linux: no partitions on optical media.

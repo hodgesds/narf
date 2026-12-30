@@ -9,10 +9,10 @@
 //! per-controller teardown on the real driver.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_block::{BlockDeviceSync, BlockIoError};
@@ -31,8 +31,8 @@ struct MemDisk {
 }
 
 impl MemDisk {
-    fn new(image: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(image: Vec<u8>) -> TcbArc<Self> {
+        TcbArc::new(Self {
             data: IrqSafeSpinLock::new(image),
             lba: 512,
             writes: AtomicU64::new(0),
@@ -150,7 +150,7 @@ fn ns_info(nsid: u32, ids: NsIds) -> NamespaceInfo {
 struct ModelCtrl {
     ident: ControllerIdentity,
     namespaces: Vec<NamespaceInfo>,
-    disks: Vec<Arc<MemDisk>>,
+    disks: Vec<TcbArc<MemDisk>>,
 }
 
 fn model_controllers() -> (ModelCtrl, ModelCtrl) {
@@ -232,7 +232,7 @@ fn register_model(c: &ModelCtrl, instance: u32) -> Vec<&'static str> {
     let nsids: Vec<u32> = c.namespaces.iter().map(|n| n.nsid).collect();
     ns::register_namespaces(&ident, &c.namespaces, |nsid| {
         let i = nsids.iter().position(|&n| n == nsid).unwrap_or(0);
-        disks[i].clone() as Arc<dyn BlockDeviceSync>
+        disks[i].clone() as TcbArc<dyn BlockDeviceSync>
     })
 }
 
@@ -388,8 +388,8 @@ fn two_controller_policy_guard() -> TestResult {
     let (sabrent, wd) = model_controllers();
     let a = register_model(&sabrent, 70);
     let b = register_model(&wd, 71);
-    narf_filesystem::devfs::register_nvme_controller(70, Arc::new(NullNode), a.clone());
-    narf_filesystem::devfs::register_nvme_controller(71, Arc::new(NullNode), b.clone());
+    narf_filesystem::devfs::register_nvme_controller(70, TcbArc::new(NullNode), a.clone());
+    narf_filesystem::devfs::register_nvme_controller(71, TcbArc::new(NullNode), b.clone());
     let block = vec![0x5Au8; 512];
     let ours = |name: &str| name.starts_with("nvme70") || name.starts_with("nvme71");
     let entries: Vec<_> = narf_block::block_devices()
@@ -444,7 +444,7 @@ fn two_controller_policy_guard() -> TestResult {
     if narf_filesystem::devfs::__nvme_passthrough_allowed_for_test(71, ADMIN_CMD) != Some(false) {
         return TestResult::Fail("passthrough opened with an untrusted namespace on it");
     }
-    narf_filesystem::devfs::register_nvme_controller(71, Arc::new(NullNode), vec!["nvme71n1"]);
+    narf_filesystem::devfs::register_nvme_controller(71, TcbArc::new(NullNode), vec!["nvme71n1"]);
     if narf_filesystem::devfs::__nvme_passthrough_allowed_for_test(71, ADMIN_CMD) != Some(true)
         || narf_filesystem::devfs::__nvme_passthrough_allowed_for_test(70, ADMIN_CMD) != Some(false)
     {

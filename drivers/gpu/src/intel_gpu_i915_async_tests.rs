@@ -10,6 +10,7 @@ use super::*;
 use crate::intel_gpu_exec::ExecRequest;
 use crate::intel_gpu_gem::{reserve_gpu, reserve_gpu_mixed, GemObject, GemState};
 use narf_filesystem::dma_buf::DmaResvUsage;
+use narf_lib::tcb_arena::TcbArc;
 
 fn raw(user: &User, handles: [u32; 2], context: u32, asynchronous: u8) {
     legacy_exec(user, handles, context);
@@ -471,7 +472,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     old.signal(Ok(()));
     new.signal(Ok(()));
     let interfering = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
-    let mutator = Arc::new(MutateOther {
+    let mutator = TcbArc::new(MutateOther {
         target: a.clone(),
         fence: interfering.clone(),
         fired: core::sync::atomic::AtomicBool::new(true),
@@ -492,9 +493,9 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     assert!(mutator.fired.load(core::sync::atomic::Ordering::Acquire));
     assert_eq!(proposed.result(), None);
     let live = a.dma_buf.resv.fences(DmaResvUsage::Read);
-    let foreign: Arc<dyn DrmFence> = CompletionFence::as_drm_fence(&interfering);
+    let foreign: TcbArc<dyn DrmFence> = CompletionFence::as_drm_fence(&interfering);
     assert_eq!(live.len(), 1);
-    assert!(Arc::ptr_eq(&live[0], &foreign));
+    assert!(TcbArc::ptr_eq(&live[0], &foreign));
     assert_eq!(
         b.busy(),
         0,
@@ -508,7 +509,7 @@ fn smoke_i915_object_async_mixed_atomic_alias_and_read_write_matrix() -> TestRes
     // The same interleaving is valid for ASYNC A. A stale snapshot must not
     // prune the new foreign fence inserted after it was sampled.
     let later = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
-    let mutator = Arc::new(MutateOther {
+    let mutator = TcbArc::new(MutateOther {
         target: a.clone(),
         fence: later.clone(),
         fired: core::sync::atomic::AtomicBool::new(true),
@@ -541,7 +542,7 @@ kernel_test_in!(
 
 struct Fds {
     wire: User,
-    files: SharedRegistryLock<BTreeMap<i32, Vec<Arc<dyn DrmFence>>>>,
+    files: SharedRegistryLock<BTreeMap<i32, Vec<TcbArc<dyn DrmFence>>>>,
     fail_report: core::sync::atomic::AtomicBool,
 }
 impl Fds {
@@ -568,12 +569,12 @@ impl IoctlContext for Fds {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         self.files.lock().get(&fd).cloned()
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         report(17).map_err(narf_filesystem::InstallFdError::Report)?;
@@ -772,9 +773,9 @@ fn smoke_i915_object_async_publication_output_failure_and_exact_fence() -> TestR
             },
         )
         .unwrap();
-    let exact: Arc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
+    let exact: TcbArc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
     let exported = fds.sync_file_fences(17).unwrap().pop().unwrap();
-    assert!(Arc::ptr_eq(&exact, &exported));
+    assert!(TcbArc::ptr_eq(&exact, &exported));
     assert_eq!(
         u64_at(&fds.wire.load(120, 8), 0),
         (17u64 << 32) | 0x12345678

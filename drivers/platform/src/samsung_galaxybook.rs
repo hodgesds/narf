@@ -32,6 +32,7 @@ use narf_filesystem::FsError;
 use narf_power::power_supply_ext::{self as ext, PowerSupplyExt, Prop};
 
 use crate::battery_hook::{method_path, AcpiMethods, Battery, BatteryHook, HookId};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `DRIVER_NAME`, the extension's name.
 pub const DRIVER_NAME: &str = "samsung-galaxybook";
@@ -257,7 +258,7 @@ impl PowerSupplyExt for Galaxybook {
 
 /// The galaxybook `battery_hook`: the extension on every battery.
 #[derive(Debug)]
-pub struct Hook(pub Arc<Galaxybook>);
+pub struct Hook(pub TcbArc<Galaxybook>);
 
 impl BatteryHook for Hook {
     fn name(&self) -> &'static str {
@@ -278,7 +279,7 @@ impl BatteryHook for Hook {
 
 /// `galaxybook_battery_threshold_init`: the hook registers once the
 /// threshold reads.
-pub fn battery_threshold_init(gb: Arc<Galaxybook>) -> Option<HookId> {
+pub fn battery_threshold_init(gb: TcbArc<Galaxybook>) -> Option<HookId> {
     if let Err(e) = gb.end_threshold_acpi_get() {
         log(format_args!(
             "failed to get initial battery charge end threshold, error -{e}"
@@ -292,7 +293,7 @@ pub fn battery_threshold_init(gb: Arc<Galaxybook>) -> Option<HookId> {
 
 /// `galaxybook_probe` for the device at `device` (battery half).
 pub fn probe(acpi: Arc<dyn AcpiMethods>, device: &str) -> Result<Option<HookId>, i32> {
-    let gb = Arc::new(Galaxybook::new(acpi, device));
+    let gb = TcbArc::new(Galaxybook::new(acpi, device));
     if let Err(e) = gb.acpi_init() {
         log(format_args!("failed to initialize ACPI device: -{e}"));
         return Err(e);

@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_drivers_i2c::client::{self, I2cClient};
 use narf_drivers_i2c::smbus::{I2cFunc, SmbusOp};
@@ -133,7 +134,7 @@ fn teardown() {
     narf_filesystem::sysfs::__reset_for_test();
 }
 
-fn hwmon0() -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+fn hwmon0() -> Option<TcbArc<narf_filesystem::sysfs::Kobject>> {
     narf_filesystem::sysfs::sysfs_root()
         .get_child("class")
         .and_then(|c| c.get_child("hwmon"))

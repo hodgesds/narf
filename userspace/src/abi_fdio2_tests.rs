@@ -15,6 +15,7 @@
 //! Every case here pins the Linux errno itself, so an assertion that only
 //! required "some failure" is a bug in the case, not a divergence to note.
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Local helpers (mirrors abi_fdio_tests.rs; kept private to this file) ──
 
@@ -1020,7 +1021,7 @@ fn new_fd(what: &'static str, r: Option<i64>) -> Result<u64, &'static str> {
     }
 }
 
-fn install_ops(ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> Result<u64, &'static str> {
+fn install_ops(ops: TcbArc<dyn narf_filesystem::FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -1140,9 +1141,9 @@ fn smoke_abi_inode_pidfd_one_inode_per_process_pos() -> TestResult {
     const PID_B: u64 = 0x7f_1d02;
     with_setup(|| {
         let open = |pid: u64| {
-            install_ops(alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(
-                crate::pidfd::mint_for(pid, 0, true),
-            )))
+            install_ops(narf_lib::tcb_arena::TcbArc::new(
+                crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(pid, 0, true)),
+            ))
         };
         let a_first = fstat_id(open(PID_A)?)?;
         let a_second = fstat_id(open(PID_A)?)?;

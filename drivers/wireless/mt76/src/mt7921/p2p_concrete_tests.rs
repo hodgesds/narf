@@ -6,6 +6,7 @@
 //! Session body as Hardware. The model supplies only native MCU/DMA events.
 use super::*;
 use crate::mt7921::firmware_transport::boot_p2p::{self, Request as P2pRequest};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::ap_control::RadioControlAuthority;
 #[path = "p2p_coexist_tests.rs"]
 mod coexist;
@@ -55,8 +56,8 @@ impl DeferredReplySink for Source {
 }
 struct Concrete {
     binding: crate::iface::ap_tests::Binding,
-    child: Arc<crate::iface::p2p::P2pDeviceIface>,
-    iface: Arc<dyn WirelessNetIface>,
+    child: TcbArc<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
     source: Arc<Source>,
 }
 impl Concrete {
@@ -108,7 +109,7 @@ fn setup_features(features: u8) -> Result<(NativeSession, Concrete), &'static st
         .p2p_profile()
         .map_err(|_| "actual immutable WM profile")?;
     let binding = crate::iface::ap_tests::bind_profile(info, Some(profile))?;
-    let parent: Arc<dyn WirelessNetIface> = binding.iface.clone();
+    let parent: TcbArc<dyn WirelessNetIface> = binding.iface.clone();
     let index = narf_net::iface::lookup(parent.name())
         .ok_or("actual physical parent index")?
         .ifindex;
@@ -134,7 +135,7 @@ fn setup_features(features: u8) -> Result<(NativeSession, Concrete), &'static st
             Some([2, 0, 0, 0, 0x79, 0xa1]),
         )
         .map_err(|_| "actual concrete control-only producer")?;
-    let iface: Arc<dyn WirelessNetIface> = child.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = child.clone();
     Ok((
         session,
         Concrete {
@@ -153,7 +154,7 @@ fn execute(
     let authority = concrete.authority().map_err(|_| Error::Authority)?;
     run(Box::pin(boot_p2p::run_session(
         session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         authority,
         request,
         Arc::new(AtomicBool::new(true)),
@@ -326,7 +327,7 @@ fn finite_roc() -> Result<(), &'static str> {
     session.backend.ticks.set(expires);
     run(Box::pin(boot_p2p::maintain_session(
         &mut session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         concrete.binding.iface.mac(),
     )))
     .map_err(|_| "actual concrete background expiry")?;
@@ -413,7 +414,7 @@ fn pending() -> Result<(), &'static str> {
         let authority = concrete.authority()?;
         let mut native = Box::pin(boot_p2p::run_session(
             &mut session,
-            Arc::downgrade(&concrete.child),
+            TcbArc::downgrade(&concrete.child),
             authority,
             P2pRequest::Start,
             alive.clone(),

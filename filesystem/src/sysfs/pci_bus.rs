@@ -28,7 +28,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbVec;
@@ -47,6 +46,7 @@ use super::{
 };
 use crate::uevent::UeventAction;
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The registry authority for the PCI writes userspace makes through
 /// sysfs. Every such file is root-only (0200 / 0220 / 0644); sysfs brokers
@@ -249,7 +249,7 @@ fn removed(d: &BusDevice) {
 }
 
 /// `/sys/bus/pci/drivers/<driver>/`, created with the driver's link.
-fn driver_dir(driver: &str) -> Arc<Kobject> {
+fn driver_dir(driver: &str) -> TcbArc<Kobject> {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
     let pci = get_or_create_child(&bus, "pci");

@@ -22,7 +22,6 @@ extern crate alloc;
 
 use crate::class;
 use crate::typec_class;
-
 // ── Extcon class ──────────────────────────────────────────────────────
 
 /// Make sure `/sys/class/extcon` exists and every registered extcon device
@@ -58,6 +57,8 @@ mod tests {
     use narf_filesystem::FsInstance;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_usbpd::tcpc::{CcState, CcStatus};
+
+    use narf_lib::tcb_arena::TcbArc;
 
     use super::{populate_extcon_class, populate_typec_class};
     use crate::cable::Cable;
@@ -396,10 +397,10 @@ mod tests {
 
     /// Walk an array of path components from a DirOps root.
     fn descend_path(
-        root: &Arc<dyn narf_filesystem::DirOps>,
+        root: &TcbArc<dyn narf_filesystem::DirOps>,
         parts: &[&str],
-    ) -> Option<Arc<dyn narf_filesystem::DirOps>> {
-        let mut cur: Arc<dyn narf_filesystem::DirOps> = root.clone();
+    ) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
+        let mut cur: TcbArc<dyn narf_filesystem::DirOps> = root.clone();
         for &part in parts {
             cur = cur.lookup_dir(part)?;
         }

@@ -162,7 +162,7 @@ pub(super) fn probe(
             device,
             pm_suspend,
             pm_resume,
-            alloc::sync::Arc::new(|| false),
+            narf_lib::tcb_arena::TcbArc::new(|| false),
         );
     }
     result

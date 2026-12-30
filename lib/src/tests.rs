@@ -961,8 +961,8 @@ kernel_test_in!(
 fn smoke_tcb_vec_growth_and_retain() -> TestResult {
     // Dynamic TCB arena container: growth copies into a fresh
     // arena buffer (never the caller's heap), retain/remove
-    // preserve order, and a pre-install fallback buffer is
-    // flagged as such rather than claimed arena-backed.
+    // preserve order, and a pre-install buffer is early-pool
+    // storage adopted at install, never heap.
     use crate::tcb_arena::TcbVec;
     let mut v: TcbVec<u32> = TcbVec::new();
     for i in 0..300u32 {
@@ -988,12 +988,12 @@ fn smoke_tcb_vec_growth_and_retain() -> TestResult {
 }
 kernel_test_in!("lib", smoke_tcb_vec_growth_and_retain);
 
-fn smoke_tcb_dyn_payload_and_fallback_census() -> TestResult {
+fn smoke_tcb_dyn_payload_and_early_census() -> TestResult {
     // Trait-object registry payloads coerce into the arena
     // types (no caller-keyed Arc/Box behind a registry), weak
     // upgrade survives coercion, migrate_to_arena is a no-op
-    // once arena-backed, and the fallback census is monotone.
-    use crate::tcb_arena::{fallback_stats, TcbArc, TcbBox, TcbVec, TcbWeak};
+    // once arena-backed, and the early-pool census is monotone.
+    use crate::tcb_arena::{early_pool_stats, TcbArc, TcbBox, TcbVec, TcbWeak};
     trait Greeter: Send + Sync {
         fn value(&self) -> u32;
     }
@@ -1022,18 +1022,87 @@ fn smoke_tcb_dyn_payload_and_fallback_census() -> TestResult {
     v.extend_from_slice(b"registry");
     let backed = v.migrate_to_arena();
     if crate::tcb_arena::tcb_arena_installed() && !backed {
-        return TestResult::Fail("migrate_to_arena did not move fallback buffer");
+        return TestResult::Fail("migrate_to_arena buffer not arena-backed");
     }
     if v.as_slice() != b"registry" {
         return TestResult::Fail("migrate_to_arena lost elements");
     }
-    let (total, live, _at_install) = fallback_stats();
+    let (total, live, _at_install) = early_pool_stats();
     if live > total {
-        return TestResult::Fail("fallback census live exceeds total");
+        return TestResult::Fail("early-pool census live exceeds total");
     }
     TestResult::Pass
 }
-kernel_test_in!("lib", smoke_tcb_dyn_payload_and_fallback_census);
+kernel_test_in!("lib", smoke_tcb_dyn_payload_and_early_census);
+
+fn smoke_tcb_arc_cyclic_raw_and_unique() -> TestResult {
+    // `Arc` parity: a payload under construction cannot be reached
+    // through its own weak reference, a raw strong count keeps it
+    // alive, and `get_mut` wants the only reference of either kind.
+    use crate::tcb_arena::{TcbArc, TcbWeak};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Node {
+        me: TcbWeak<Node>,
+        early: bool,
+        value: u32,
+    }
+    impl Drop for Node {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    DROPS.store(0, Ordering::Relaxed);
+    let node = TcbArc::new_cyclic(|me| Node {
+        me: me.clone(),
+        early: me.upgrade().is_some(),
+        value: 7,
+    });
+    if node.early {
+        return TestResult::Fail("a payload could be reached before it was there");
+    }
+    match node.me.upgrade() {
+        Some(up) if TcbArc::ptr_eq(&up, &node) && up.value == 7 => {}
+        _ => return TestResult::Fail("the weak reference of new_cyclic does not upgrade"),
+    }
+    if (TcbArc::strong_count(&node), TcbArc::weak_count(&node)) != (1, 1) {
+        return TestResult::Fail("new_cyclic left the wrong counts");
+    }
+    let raw = TcbArc::as_ptr(&node);
+    // SAFETY: `node` is live; the count is given up right below.
+    unsafe { TcbArc::increment_strong_count(raw) };
+    let weak = TcbArc::downgrade(&node);
+    drop(node);
+    if DROPS.load(Ordering::Relaxed) != 0 || weak.upgrade().is_none() {
+        return TestResult::Fail("a raw strong count did not keep the payload");
+    }
+    // SAFETY: the count that was taken above.
+    unsafe { TcbArc::decrement_strong_count(raw) };
+    if DROPS.load(Ordering::Relaxed) != 1 || weak.upgrade().is_some() {
+        return TestResult::Fail("the last strong count did not drop the payload once");
+    }
+
+    let mut only = TcbArc::new(1u32);
+    let other = only.clone();
+    if TcbArc::get_mut(&mut only).is_some() {
+        return TestResult::Fail("get_mut with a second strong reference");
+    }
+    let weak = TcbArc::downgrade(&other);
+    drop(other);
+    if TcbArc::get_mut(&mut only).is_some() {
+        return TestResult::Fail("get_mut with a weak reference");
+    }
+    drop(weak);
+    match TcbArc::get_mut(&mut only) {
+        Some(value) => *value = 2,
+        None => return TestResult::Fail("get_mut refused the only reference"),
+    }
+    if (*only, TcbArc::weak_count(&only)) != (2, 0) {
+        return TestResult::Fail("get_mut left the wrong state");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("lib", smoke_tcb_arc_cyclic_raw_and_unique);
 
 /// A table that gets longer whenever its lock is free must not make the list of
 /// its rows grow with the lock held.

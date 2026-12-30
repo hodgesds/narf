@@ -340,7 +340,7 @@ impl crate::WirelessNetIface for ExtStub {
 }
 
 struct Rig {
-    stub: Arc<ExtStub>,
+    stub: narf_lib::tcb_arena::TcbArc<ExtStub>,
     ifindex: u32,
 }
 
@@ -362,8 +362,8 @@ fn rig() -> Result<Rig, &'static str> {
     Ok(Rig { stub, ifindex })
 }
 
-fn ext_stub() -> Arc<ExtStub> {
-    Arc::new(ExtStub {
+fn ext_stub() -> narf_lib::tcb_arena::TcbArc<ExtStub> {
+    narf_lib::tcb_arena::TcbArc::new(ExtStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         connected: AtomicBool::new(false),
@@ -373,7 +373,7 @@ fn ext_stub() -> Arc<ExtStub> {
     })
 }
 
-fn replace_owner_netdev() -> (Arc<ExtStub>, u32) {
+fn replace_owner_netdev() -> (narf_lib::tcb_arena::TcbArc<ExtStub>, u32) {
     crate::registry::unregister(NAME);
     narf_net::iface::unregister(NAME);
     let stub = ext_stub();

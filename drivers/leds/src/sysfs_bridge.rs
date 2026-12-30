@@ -59,6 +59,7 @@ use narf_filesystem::FsError;
 
 use crate::class::{led_devices, LedDevice};
 use crate::triggers::Trigger;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Trigger ↔ name conversion ─────────────────────────────────────────
 //
@@ -166,7 +167,7 @@ pub fn populate_leds_class() {
     sync_publication();
 }
 
-fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDevice>) {
+fn register_one(class: TcbArc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDevice>) {
     let name = dev.name();
     let kobj = class_device_register(class, name);
 

@@ -759,7 +759,7 @@ pub struct PhoenixColdBoot {
     doorbells: Doorbells,
     gfx: Option<GfxContext>,
     compute: Option<ComputeContext>,
-    client: Option<alloc::sync::Arc<crate::amdgpu_phoenix_client::Backend>>,
+    client: Option<narf_lib::tcb_arena::TcbArc<crate::amdgpu_phoenix_client::Backend>>,
     client_heap: Option<ClientHeap>,
     mes_sched: MesQueue,
     mes_kiq: MesQueue,
@@ -1269,7 +1269,7 @@ impl PhoenixColdBoot {
         &mut self,
     ) -> Result<
         (
-            alloc::sync::Arc<crate::amdgpu_phoenix_client::Backend>,
+            narf_lib::tcb_arena::TcbArc<crate::amdgpu_phoenix_client::Backend>,
             crate::amdgpu_gfx11_submit::SubmitterConfig,
             crate::amdgpu_gem::VramHeap,
         ),

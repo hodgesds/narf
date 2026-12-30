@@ -116,7 +116,7 @@ pub(super) fn note_read_for_readahead(endpoint: &super::CopyFdEndpoint, start: u
     // later faults look up (the `sys_readahead` discipline).
     let pinned = endpoint
         .ops
-        .mmap_pinned_file(alloc::sync::Arc::clone(&endpoint.ops));
+        .mmap_pinned_file(narf_lib::tcb_arena::TcbArc::clone(&endpoint.ops));
     if pinned.supports_mmap_fault() || pinned.mmap_cache_generation().is_none() {
         return;
     }

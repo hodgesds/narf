@@ -4,8 +4,9 @@
 
 //! Per-generation netdev dispatch. Cookies are never reused during a boot;
 //! a copied send hook from a retired shell cannot target its replacement.
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) const MAX_FUNCTIONS: usize = 4;
 pub(super) trait Endpoint: Send + Sync {
@@ -15,7 +16,7 @@ pub(super) trait Endpoint: Send + Sync {
 struct Entry {
     cookie: u64,
     name: String,
-    endpoint: Arc<dyn Endpoint>,
+    endpoint: TcbArc<dyn Endpoint>,
 }
 struct Pool {
     next: u64,
@@ -28,7 +29,7 @@ impl Pool {
             entries: Vec::new(),
         }
     }
-    fn insert(&mut self, name: &str, endpoint: Arc<dyn Endpoint>) -> Result<u64, ()> {
+    fn insert(&mut self, name: &str, endpoint: TcbArc<dyn Endpoint>) -> Result<u64, ()> {
         if self.entries.len() == MAX_FUNCTIONS
             || self.entries.iter().any(|entry| entry.name == name)
         {
@@ -43,7 +44,7 @@ impl Pool {
         });
         Ok(cookie)
     }
-    fn get(&self, cookie: u64) -> Option<Arc<dyn Endpoint>> {
+    fn get(&self, cookie: u64) -> Option<TcbArc<dyn Endpoint>> {
         self.entries
             .iter()
             .find(|entry| entry.cookie == cookie)
@@ -51,12 +52,12 @@ impl Pool {
     }
     fn remove(&mut self, endpoint: *const ()) {
         self.entries
-            .retain(|entry| Arc::as_ptr(&entry.endpoint) as *const () != endpoint);
+            .retain(|entry| TcbArc::as_ptr(&entry.endpoint) as *const () != endpoint);
     }
 }
 static ENDPOINTS: IrqSafeSpinLock<Pool> = IrqSafeSpinLock::new(Pool::new());
 
-pub(super) fn insert(name: &str, endpoint: Arc<dyn Endpoint>) -> Result<u64, ()> {
+pub(super) fn insert(name: &str, endpoint: TcbArc<dyn Endpoint>) -> Result<u64, ()> {
     ENDPOINTS.lock().insert(name, endpoint)
 }
 pub(super) fn remove(endpoint: *const ()) {

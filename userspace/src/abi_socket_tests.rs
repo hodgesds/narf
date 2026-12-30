@@ -3162,7 +3162,7 @@ fn smoke_abi_socket_message_scratch_boundaries() -> TestResult {
                 let received =
                     u32::from_ne_bytes(received_control[start..start + 4].try_into().unwrap());
                 let copy = fd::lookup(FAKE_TASK, received).ok_or("received fd missing")?;
-                if !Arc::ptr_eq(&copy.ops, &original.ops)
+                if !narf_lib::tcb_arena::TcbArc::ptr_eq(&copy.ops, &original.ops)
                     || !Arc::ptr_eq(&copy.description, &original.description)
                     || copy.flags != fd::FD_CLOEXEC
                     || copy.description.status_flags() & fd::O_NONBLOCK == 0
@@ -4229,7 +4229,7 @@ fn smoke_abi_socket_notify_sendmsg_across_cloned_mount_namespace() -> TestResult
             .mount_arc(
                 &auth,
                 MOUNT,
-                alloc::sync::Arc::new(MemFs::with_seeds("notify-shared", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("notify-shared", &[])),
             )
             .map_err(|_| "shared notify mount setup failed")?;
         let result = (|| {
@@ -4345,14 +4345,14 @@ fn smoke_abi_socket_notify_survives_recursive_bind_root_swap() -> TestResult {
             .mount_arc(
                 &auth,
                 SOURCE_ROOT,
-                alloc::sync::Arc::new(MemFs::with_seeds("notify-rbind-root", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("notify-rbind-root", &[])),
             )
             .map_err(|_| "recursive-bind root setup failed")?;
         let source_run = registry()
             .mount_arc(
                 &auth,
                 SOURCE_RUN,
-                alloc::sync::Arc::new(MemFs::with_seeds("notify-rbind-run", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("notify-rbind-run", &[])),
             )
             .map_err(|_| "recursive-bind /run setup failed")?;
         let result = (|| {
@@ -4493,14 +4493,14 @@ fn smoke_abi_socket_connect_through_symlinked_parent_dir() -> TestResult {
             .mount_arc(
                 &auth,
                 VAR_MOUNT,
-                alloc::sync::Arc::new(MemFs::with_seeds("unix-symvar", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("unix-symvar", &[])),
             )
             .map_err(|_| "var mount setup failed")?;
         let run = registry()
             .mount_arc(
                 &auth,
                 RUN_MOUNT,
-                alloc::sync::Arc::new(MemFs::with_seeds("unix-symrun", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("unix-symrun", &[])),
             )
             .map_err(|_| "run mount setup failed")?;
 
@@ -4576,14 +4576,14 @@ fn smoke_abi_socket_notify_sendmsg_through_stacked_file_bind() -> TestResult {
             .mount_arc(
                 &auth,
                 SOURCE_MOUNT,
-                alloc::sync::Arc::new(MemFs::with_seeds("notify-file-source", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("notify-file-source", &[])),
             )
             .map_err(|_| "notify source mount setup failed")?;
         let private = registry()
             .mount_arc(
                 &auth,
                 PRIVATE_MOUNT,
-                alloc::sync::Arc::new(MemFs::with_seeds("notify-file-private", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("notify-file-private", &[])),
             )
             .map_err(|_| "notify private mount setup failed")?;
 
@@ -4640,7 +4640,7 @@ fn smoke_abi_socket_notify_sendmsg_through_stacked_file_bind() -> TestResult {
                 // `graft_tree` then compares dir-ness of the two ends. This
                 // case previously relied on NARF attaching a mount at a path
                 // with no node.
-                alloc::sync::Arc::new(MemFs::with_seeds(
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds(
                     "notify-private-overmount",
                     &[("notify", b"")],
                 )),
@@ -4755,7 +4755,7 @@ fn smoke_abi_socket_bind_pathname_isolated_by_mount_namespace() -> TestResult {
             .mount_arc(
                 &auth,
                 MOUNT,
-                alloc::sync::Arc::new(MemFs::with_seeds("notify-global", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("notify-global", &[])),
             )
             .map_err(|_| "global notify mount setup failed")?;
         let result = (|| {
@@ -4780,7 +4780,7 @@ fn smoke_abi_socket_bind_pathname_isolated_by_mount_namespace() -> TestResult {
                 .mount_arc(
                     &auth,
                     MOUNT,
-                    alloc::sync::Arc::new(MemFs::with_seeds("notify-private", &[])),
+                    narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("notify-private", &[])),
                 )
                 .map_err(|_| "private notify mount setup failed")?;
 

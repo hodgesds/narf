@@ -48,7 +48,7 @@ pub(crate) fn install_hooks() {
 }
 
 /// The event of `list` with the lowest id above `after`.
-fn next_event(list: EventList, after: u64) -> Option<Arc<PerfEventFile>> {
+fn next_event(list: EventList, after: u64) -> Option<TcbArc<PerfEventFile>> {
     let registry = PERF_EVENT_REGISTRY.lock();
     registry
         .lists
@@ -226,7 +226,7 @@ pub(crate) fn cpu_up_for_test(cpu: usize) {
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 pub(crate) fn move_event_for_test(fd_num: u32, to: usize) -> bool {
     let file = fd::with_table(current_task_id(), |table| {
-        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd_num).map(|entry| TcbArc::clone(&entry.ops))
     })
     .flatten();
     let Some(event) = file.as_ref().and_then(as_perf_event) else {

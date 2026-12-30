@@ -48,6 +48,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_capabilities::{Cap, Write};
 use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     alloc_mount_id, attach_child_dentry, attach_index, build_bind_fs, build_clone_fs,
@@ -382,7 +383,7 @@ pub struct TreeMount {
     /// Where it is relative to the tree's root: empty for the root itself,
     /// else `/`-led.
     pub path: String,
-    pub fs: Arc<dyn FsInstance>,
+    pub fs: TcbArc<dyn FsInstance>,
     /// `MNT_*`, locks included. The root is not [`mnt_flags::LOCKED`].
     pub flags: u64,
     /// `mnt_devname`.
@@ -390,7 +391,7 @@ pub struct TreeMount {
     pub propagation: MountPropagation,
     /// Keeps the superblock active, if it is already: a filesystem that was
     /// never mounted becomes active with its first mount.
-    pub active: Option<Arc<super_active::SuperActive>>,
+    pub active: Option<TcbArc<super_active::SuperActive>>,
 }
 
 impl fmt::Debug for TreeMount {
@@ -494,7 +495,7 @@ fn table_parents(mounts: &[Mount]) -> Vec<Option<usize>> {
 /// before the root is. A walk finds a mount by its parent, so it would not find
 /// a second one at /tmp, stacked on a first that has none. Their mountpoints
 /// are in another filesystem, or absent, and a walk looks those up by path.
-fn adopt(mounts: &mut [Mount], new: Range<usize>, displaced: &mut Vec<Arc<Dentry>>) {
+fn adopt(mounts: &mut [Mount], new: Range<usize>, displaced: &mut Vec<TcbArc<Dentry>>) {
     if new.end == mounts.len() {
         return;
     }
@@ -610,10 +611,10 @@ fn join(base: &str, rel: &str) -> String {
 /// when a component cannot be resolved. See
 /// [`VfsRegistry::mountpoint_for_attach`].
 pub(crate) fn graft_dentry(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     rel: &str,
     fs: &dyn FsInstance,
-) -> Option<Arc<Dentry>> {
+) -> Option<TcbArc<Dentry>> {
     let mut components = rel.split('/').filter(|c| !c.is_empty()).peekable();
     let mut current = root;
     while let Some(component) = components.next() {
@@ -784,7 +785,7 @@ struct Receiver {
     group: u64,
     /// The mountpoint relative to this mount.
     rel: String,
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     /// Whether something is mounted at the mountpoint: the copy goes beneath
     /// it.
     covered: bool,
@@ -949,8 +950,11 @@ impl Survey {
             }
             if let Some(root) = copy.first_mut() {
                 root.parent = Some(receiver.mount);
-                root.mountpoint =
-                    graft_dentry(Arc::clone(&receiver.root), &receiver.rel, root.fs.as_ref());
+                root.mountpoint = graft_dentry(
+                    TcbArc::clone(&receiver.root),
+                    &receiver.rel,
+                    root.fs.as_ref(),
+                );
             }
             copies[index] = copy;
         }
@@ -966,7 +970,7 @@ impl Survey {
         own: &VfsRegistry,
         superblock: usize,
         copies: &mut [Vec<Mount>],
-        displaced: &mut Vec<Arc<Dentry>>,
+        displaced: &mut Vec<TcbArc<Dentry>>,
     ) {
         for (index, table) in self.tables.iter().enumerate() {
             if self.receivers.iter().all(|r| r.table != index) {
@@ -1025,7 +1029,7 @@ fn lock_tree(tree: &[Mount]) {
 fn insert_copies<'a>(
     mounts: &mut narf_lib::tcb_arena::TcbVec<Mount>,
     copies: impl Iterator<Item = (&'a Receiver, &'a mut Vec<Mount>)>,
-    displaced: &mut Vec<Arc<Dentry>>,
+    displaced: &mut Vec<TcbArc<Dentry>>,
 ) {
     let parents = table_parents(mounts);
     let by_id: BTreeMap<u64, usize> = (mounts.iter().enumerate())
@@ -1059,7 +1063,7 @@ fn insert_copies<'a>(
             slot = slot.min(cover);
             let cover = &mut mounts[cover];
             cover.parent = Some(root.id);
-            displaced.extend(cover.mountpoint.replace(Arc::clone(&root.root)));
+            displaced.extend(cover.mountpoint.replace(TcbArc::clone(&root.root)));
         }
         for mount in copy.iter_mut() {
             mount.path = join(&path, &mount.path);
@@ -1170,7 +1174,7 @@ fn propagated_cut(mounts: &[Mount], victims: &[usize], sites: &[(Site, usize)]) 
 fn remove_cut(
     mounts: &mut narf_lib::tcb_arena::TcbVec<Mount>,
     cut: &[usize],
-    displaced: &mut Vec<Arc<Dentry>>,
+    displaced: &mut Vec<TcbArc<Dentry>>,
 ) -> Vec<Mount> {
     let gone: BTreeMap<u64, usize> = cut.iter().map(|&index| (mounts[index].id, index)).collect();
     for index in 0..mounts.len() {
@@ -1316,7 +1320,7 @@ impl VfsRegistry {
                     covered: (latest.get(join(&mount.path, rel).as_str()))
                         .is_some_and(|&top| top > index),
                     rel: String::from(rel),
-                    root: Arc::clone(&mount.root),
+                    root: TcbArc::clone(&mount.root),
                     spared: false,
                 });
             }
@@ -1383,7 +1387,7 @@ impl VfsRegistry {
                 Some(parent) => {
                     let on = &source[parent];
                     let rel = &paths[index][paths[parent].len()..];
-                    let mountpoint = graft_dentry(Arc::clone(&on.root), rel, node.fs.as_ref());
+                    let mountpoint = graft_dentry(TcbArc::clone(&on.root), rel, node.fs.as_ref());
                     (mountpoint, Some(on.id))
                 }
             };
@@ -1396,7 +1400,7 @@ impl VfsRegistry {
                 handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
                     .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
-                flags: Arc::new(AtomicU64::new(flags)),
+                flags: TcbArc::new(AtomicU64::new(flags)),
                 propagation: node.propagation,
                 devname: node.devname,
                 module_pins,
@@ -1470,7 +1474,7 @@ impl VfsRegistry {
             let _topology = topology();
             self.survey(target, graft)?
         };
-        let mut displaced: Vec<Arc<Dentry>> = Vec::new();
+        let mut displaced: Vec<TcbArc<Dentry>> = Vec::new();
         let mut vacated = None;
         for surveys in 1.. {
             if plan.full {
@@ -1590,8 +1594,8 @@ impl VfsRegistry {
     /// on is shared, the copies in the mounts that receive from that one.
     pub(crate) fn detach(&self, path: &str, whole: bool) -> Result<(), FsError> {
         let mut gone: Vec<Mount> = Vec::new();
-        let mut vacated: Vec<Arc<Dentry>> = Vec::new();
-        let mut displaced: Vec<Arc<Dentry>> = Vec::new();
+        let mut vacated: Vec<TcbArc<Dentry>> = Vec::new();
+        let mut displaced: Vec<TcbArc<Dentry>> = Vec::new();
         let topology = topology();
         let cuts = self.cut(path, whole)?;
         for (table, cut) in &cuts {
@@ -1768,18 +1772,18 @@ impl VfsRegistry {
                 let mount = &mounts[index];
                 TreeMount {
                     path: String::from(below(&mount.path, path).unwrap_or("")),
-                    fs: Arc::clone(&mount.fs),
+                    fs: TcbArc::clone(&mount.fs),
                     flags: mount.flags() & !(mnt_flags::LEFT_BEHIND | mnt_flags::PIVOTED),
                     devname: mount.devname.clone(),
                     propagation: mount.propagation.copied(),
                     // A walk's snapshot stands for one mount, and keeps none of
                     // those on it.
                     active: (purpose != CloneFor::Walk || index == source)
-                        .then(|| Arc::clone(&mount.active)),
+                        .then(|| TcbArc::clone(&mount.active)),
                 }
             })
             .collect();
-        let root = Arc::clone(&mounts[source].root);
+        let root = TcbArc::clone(&mounts[source].root);
         let rel = String::from(below(path, &mounts[source].path).unwrap_or(""));
         drop(mounts);
         drop(topology);

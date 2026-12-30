@@ -4,14 +4,13 @@
 
 //! A seeded random workload, applied to NARF and mirrored into the model.
 
-use std::sync::Arc;
-
 use narf_filesystem::{DirOps, FileOps, FsError, FsInstance};
 
 use crate::host::block_on;
 use crate::model::{join, parent, Model, Node};
 use crate::narf::dir_at;
 use crate::rng::Rng;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Debug)]
 pub enum Op {
@@ -114,7 +113,7 @@ pub struct Params {
 pub struct Workload {
     rng: Rng,
     pub model: Model,
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     /// The filesystem's block size (`f_bsize`).
     block_size: usize,
     pub trace: Vec<String>,
@@ -126,7 +125,7 @@ fn fs(what: &str, path: &str, e: FsError) -> String {
     format!("{what} {path}: {e:?}")
 }
 
-async fn write_all(f: &Arc<dyn FileOps>, mut off: u64, mut data: &[u8]) -> Result<(), FsError> {
+async fn write_all(f: &TcbArc<dyn FileOps>, mut off: u64, mut data: &[u8]) -> Result<(), FsError> {
     while !data.is_empty() {
         let n = f.write(off, data).await?;
         if n == 0 {
@@ -143,7 +142,7 @@ fn name_of(path: &str) -> &str {
 }
 
 impl Workload {
-    pub fn new(seed: u64, model: Model, fs: &Arc<dyn FsInstance>) -> Self {
+    pub fn new(seed: u64, model: Model, fs: &TcbArc<dyn FsInstance>) -> Self {
         let block_size = block_on(fs.statfs()).expect("statfs").block_size as usize;
         Self {
             rng: Rng::new(seed),

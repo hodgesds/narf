@@ -98,7 +98,7 @@ fn fixture() -> Result<Fixture, &'static str> {
         child_admin,
     })
 }
-fn socket(portid: u32) -> Result<(Arc<SocketFile>, GenericReplyEndpoint), &'static str> {
+fn socket(portid: u32) -> Result<(TcbArc<SocketFile>, GenericReplyEndpoint), &'static str> {
     let socket = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
     if !matches!(
         socket.dispatch_op(SocketOp::Bind {

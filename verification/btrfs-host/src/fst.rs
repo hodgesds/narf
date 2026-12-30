@@ -18,8 +18,8 @@
 //! extent tree and fails on any difference) with and without data checksums,
 //! `dump-tree` to confirm the shape was really reached, and a NARF remount.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::Path;
-use std::sync::Arc;
 
 use narf_filesystem::{DirOps, FsInstance};
 
@@ -82,12 +82,12 @@ fn fst_shape(img: &Path) -> Result<Shape, String> {
     Ok(shape)
 }
 
-fn sync(dir: &Arc<dyn DirOps>) -> Result<(), String> {
+fn sync(dir: &TcbArc<dyn DirOps>) -> Result<(), String> {
     block_on(dir.fsync(false)).map_err(|e| format!("sync: {e:?}"))
 }
 
 /// Create `count` files of one 4 KiB data extent each under `dir`.
-fn fill(dir: &Arc<dyn DirOps>, prefix: &str, count: usize) -> Result<(), String> {
+fn fill(dir: &TcbArc<dyn DirOps>, prefix: &str, count: usize) -> Result<(), String> {
     block_on(async {
         for i in 0..count {
             let name = format!("{prefix}{i}");
@@ -114,7 +114,7 @@ fn fill(dir: &Arc<dyn DirOps>, prefix: &str, count: usize) -> Result<(), String>
 
 /// Remove every `step`-th file `{prefix}{i}` below `count`, from `first`.
 fn punch(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     prefix: &str,
     count: usize,
     first: usize,
@@ -131,7 +131,7 @@ fn punch(
     })
 }
 
-fn entries(dir: &Arc<dyn DirOps>) -> Result<usize, String> {
+fn entries(dir: &TcbArc<dyn DirOps>) -> Result<usize, String> {
     block_on(dir.enumerate_async(0, usize::MAX))
         .map(|e| e.len())
         .map_err(|e| format!("readdir: {e:?}"))
@@ -141,7 +141,7 @@ fn entries(dir: &Arc<dyn DirOps>) -> Result<usize, String> {
 /// finds `want` entries in `dir_name`.
 fn judge(
     img: &Path,
-    mount: &dyn Fn() -> Result<Arc<dyn FsInstance>, String>,
+    mount: &dyn Fn() -> Result<TcbArc<dyn FsInstance>, String>,
     dir_name: &str,
     want: usize,
 ) -> Result<(), String> {
@@ -185,8 +185,8 @@ fn run_large(args: &Args, nodesize: u32, files: usize) -> Result<String, String>
     )?;
     let before = fst_shape(&img)?;
     let (fsid, node, _) = dev::image_identity(&img);
-    let mount = || -> Result<Arc<dyn FsInstance>, String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, node));
+    let mount = || -> Result<TcbArc<dyn FsInstance>, String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, node));
         narf::register_root(dev, &fsid)?;
         Ok(narf::mount_root_rw(&fsid, "@", &[])?.remove(0))
     };
@@ -236,8 +236,8 @@ fn run_bitmap(args: &Args) -> Result<String, String> {
         return Err("bitmap fixture has no FREE_SPACE_BITMAP".into());
     }
     let (fsid, node, _) = dev::image_identity(&img);
-    let mount = || -> Result<Arc<dyn FsInstance>, String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, node));
+    let mount = || -> Result<TcbArc<dyn FsInstance>, String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, node));
         narf::register_root(dev, &fsid)?;
         // Not a production-root shape (mixed block groups): mounted under
         // the default policy, where the gate accepts what the writer can

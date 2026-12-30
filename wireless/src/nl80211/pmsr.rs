@@ -19,6 +19,7 @@ use crate::pmsr::{
     PREAMBLE_HE, STATUS_FAILURE, TYPE_FTM, WIDTH_10, WIDTH_160, WIDTH_20, WIDTH_20_NOHT, WIDTH_320,
     WIDTH_40, WIDTH_5, WIDTH_80, WIDTH_80P80,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_map::TcbChunks;
 
 pub(super) const PEER_MEASUREMENT_START: u8 = 131;
@@ -486,7 +487,10 @@ pub(super) fn parse(
 }
 
 /// The wdev the request names: NL80211_ATTR_IFINDEX, else NL80211_ATTR_WDEV.
-fn target(attrs: &[(u16, &[u8])], namespace: u64) -> Result<Arc<dyn crate::WirelessNetIface>, i32> {
+fn target(
+    attrs: &[(u16, &[u8])],
+    namespace: u64,
+) -> Result<TcbArc<dyn crate::WirelessNetIface>, i32> {
     if attr(attrs, 3).is_some() {
         return netdev_from_attrs(attrs, namespace).map(|(_, iface)| iface);
     }

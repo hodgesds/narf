@@ -6,8 +6,9 @@
 //! original generation, and removal/cancellation cannot admit a cold producer.
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
-fn owner(function: u8) -> Arc<Rtw88Device> {
-    Arc::new(Rtw88Device {
+use narf_lib::tcb_arena::TcbArc;
+fn owner(function: u8) -> TcbArc<Rtw88Device> {
+    TcbArc::new(Rtw88Device {
         bus_addr: BusAddr::Pcie(narf_bus::PcieAddr::new(0xfffb, 0xfa, 0x17, function)),
         registers: narf_bus::MmioRegion {
             phys: narf_memory::PhysAddr::new(0),
@@ -31,7 +32,7 @@ fn owner(function: u8) -> Arc<Rtw88Device> {
         reset_origin: None,
     })
 }
-struct Cleanup(Vec<Arc<Rtw88Device>>);
+struct Cleanup(Vec<TcbArc<Rtw88Device>>);
 impl Drop for Cleanup {
     fn drop(&mut self) {
         for owner in &self.0 {
@@ -62,7 +63,7 @@ fn smoke_rtw88_operating_reset_exact_original_function_and_new_generation() -> T
         return TestResult::Fail("foreign reset claimed original BDF");
     }
     if reset.publish(fresh.clone()).is_err()
-        || !get(fresh.bus_addr).is_some_and(|current| Arc::ptr_eq(&current, &fresh))
+        || !get(fresh.bus_addr).is_some_and(|current| TcbArc::ptr_eq(&current, &fresh))
         || ResetClaim::acquire(&old).is_ok()
     {
         return TestResult::Fail("fresh publication aliased original generation");

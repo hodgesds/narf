@@ -11,7 +11,7 @@
 //! a value outside the file's range is `EINVAL`, and changes nothing.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_scheduler::{BoostTunable, BOOST_TUNABLES};
 
@@ -32,9 +32,9 @@ impl DirOps for BoostDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::debugfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let index = BOOST_TUNABLES.iter().position(|t| t.name() == name)?;
-        Some(Arc::new(BoostFile {
+        Some(TcbArc::new(BoostFile {
             tunable: BOOST_TUNABLES[index],
             ino: INO + 1 + index as u64,
         }))

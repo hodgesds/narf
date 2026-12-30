@@ -42,7 +42,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_arch::x86_64::cpuid::cpuid;
@@ -53,6 +52,7 @@ use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cpufreq::{backend, Backend};
+use narf_lib::tcb_arena::TcbArc;
 
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 
@@ -446,7 +446,7 @@ pub fn no_turbo() -> bool {
 /// The driver-level files: `cpufreq/boost` (`define_one_global_rw(boost)`,
 /// created with the driver when it has `set_boost`), or intel_pstate's
 /// `intel_pstate/{status,no_turbo}`.
-pub fn register_global(cpu_dir: &Arc<Kobject>) {
+pub fn register_global(cpu_dir: &TcbArc<Kobject>) {
     driver_init();
     if driver_has_boost() {
         let dir = get_or_create_child(cpu_dir, "cpufreq");

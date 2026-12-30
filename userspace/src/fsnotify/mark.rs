@@ -16,6 +16,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::InodeHold;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -47,9 +48,9 @@ pub(crate) enum Lifetime {
     Told,
     /// A pipe or a socket, which is on no mount, or a file that is known by the
     /// object which is kept for it. As long as this is here no other has its place.
-    File(Weak<dyn narf_filesystem::FileOps>),
+    File(TcbWeak<dyn narf_filesystem::FileOps>),
     /// Such a directory.
-    Directory(Weak<dyn narf_filesystem::DirOps>),
+    Directory(TcbWeak<dyn narf_filesystem::DirOps>),
     Mount(narf_filesystem::WeakMountView),
     #[cfg_attr(not(feature = "container"), allow(dead_code))]
     Namespace(Weak<narf_filesystem::MountNamespace>),

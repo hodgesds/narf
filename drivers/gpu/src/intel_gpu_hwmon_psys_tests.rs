@@ -7,6 +7,7 @@
 //! xe_hwmon.c, xe_pcode_api.h and regs/xe_mchbar_regs.h.
 use super::*;
 use narf_filesystem::sysfs::Kobject;
+use narf_lib::tcb_arena::TcbArc;
 
 const CARD_FW: [u32; 2] = [0x5a54_8960, 0x2456_8c80]; //300W/400W,1250/2500ms
 const CARD_READ_FW: u32 = 0x01067c;
@@ -15,7 +16,7 @@ const CARD_WRITE: u32 = 0x077c;
 
 struct Published {
     monitor: Arc<Monitor>,
-    node: Arc<Kobject>,
+    node: TcbArc<Kobject>,
 }
 impl Published {
     fn new(card: u32, platform: GtPlatform) -> Self {

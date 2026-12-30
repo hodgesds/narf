@@ -21,10 +21,10 @@ use narf_net::udp_sock::RxIpMeta;
 /// Every datagram socket of a family bound to a port, per `(net_ns_id, port)`,
 /// newest first. A lookup goes by their places in the hash chain (`InChain`). Any
 /// number of them may share one, and get the copies of a datagram to a group.
-pub(super) type DgramMap = BTreeMap<(u64, u16), TcbQueue<Arc<SocketFile>>>;
+pub(super) type DgramMap = BTreeMap<(u64, u16), TcbQueue<TcbArc<SocketFile>>>;
 
 /// Sockets that were found under the lock of a table.
-pub(super) type Found = TcbChunks<Arc<SocketFile>>;
+pub(super) type Found = TcbChunks<TcbArc<SocketFile>>;
 
 type DgramTable = IrqSafeSpinLock<Option<DgramMap>>;
 
@@ -109,7 +109,7 @@ fn choose(
     from: (IpAddr, u16),
     to: (IpAddr, u16),
     datagram: Option<Datagram<'_>>,
-) -> Option<Arc<SocketFile>> {
+) -> Option<TcbArc<SocketFile>> {
     let len = datagram.map_or(0, |(_, payload)| payload.len());
     let mut header = [0; 8];
     header[..2].copy_from_slice(&from.1.to_be_bytes());
@@ -152,7 +152,7 @@ fn copies_of<A: Copy + PartialEq + Default>(
 pub(super) fn lookup4(
     packet: &Arrival<u32>,
     datagram: Option<Datagram<'_>>,
-) -> Option<Arc<SocketFile>> {
+) -> Option<TcbArc<SocketFile>> {
     let mut found = Candidates::new();
     let score = BindView::<u32>::score;
     let (inet, inet6): (View<u32>, View<u32>) = (inet_dgram::view_of, inet6_dgram::view4_of);
@@ -182,7 +182,7 @@ pub(super) fn copies4(packet: &Arrival<u32>) -> Found {
 pub(super) fn lookup6(
     packet: &Arrival<[u8; 16]>,
     datagram: Option<Datagram<'_>>,
-) -> Option<Arc<SocketFile>> {
+) -> Option<TcbArc<SocketFile>> {
     let mut found = Candidates::new();
     let score = BindView::<[u8; 16]>::score;
     let view: View<[u8; 16]> = inet6_dgram::view_of;

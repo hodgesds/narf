@@ -9,9 +9,10 @@ use super::commit_handover::crash_image;
 use super::snapshots::check_ref_counts;
 use super::*;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
-type File = Arc<dyn FileOps>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
+type File = TcbArc<dyn FileOps>;
 type Outcome = Result<(), &'static str>;
 
 fn result(r: Outcome) -> TestResult {
@@ -25,7 +26,7 @@ fn done<T>(r: Option<Result<T, FsError>>, why: &'static str) -> Result<T, &'stat
     r.and_then(|r| r.ok()).ok_or(why)
 }
 
-fn mount(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 

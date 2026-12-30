@@ -31,6 +31,7 @@ use super::intel_xhci::*;
 use crate::xhci::ext_caps::{
     find_next_ext_cap, has_intel_usb_role_sw_quirk, CapSpace, XHCI_EXT_CAPS_VENDOR_INTEL,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 // ── fakes ────────────────────────────────────────────────────────────
 
@@ -137,7 +138,7 @@ fn wait<F: Future>(f: F) -> F::Output {
     narf_filesystem::wait_sync(f)
 }
 
-fn fake_pci_node() -> Arc<Kobject> {
+fn fake_pci_node() -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     get_or_create_child(&get_or_create_child(&devices, "pci0000:fe"), "0000:fe:14.0")
 }

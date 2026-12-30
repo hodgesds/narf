@@ -16,8 +16,8 @@
 //! `write_backward` events.
 
 use super::*;
-use alloc::sync::Arc;
 use narf_filesystem::{FileOps, FsError, MmapBacking};
+use narf_lib::tcb_arena::TcbArc;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_WRITE_BACKWARD, PERF_COUNT_SW_DUMMY, PERF_SAMPLE_IP,
     PERF_TYPE_SOFTWARE,
@@ -50,7 +50,7 @@ fn open_event(flags: u64, cpu: i32) -> Result<u32, &'static str> {
     }
 }
 
-fn ops_of(fd: u32) -> Result<Arc<dyn FileOps>, &'static str> {
+fn ops_of(fd: u32) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::fd::with_table(FAKE_TASK, |t| t.get(fd).map(|entry| entry.ops.clone()))
         .flatten()
         .ok_or("perf fd was absent from the fd table")
@@ -329,7 +329,7 @@ fn smoke_abi_perf_set_output_does_not_hold_the_target() -> TestResult {
         let owner = open_event(0, -1)?;
         let source = open_event(0, -1)?;
         let owner_ops = ops_of(owner)?;
-        let gone = Arc::downgrade(&owner_ops);
+        let gone = TcbArc::downgrade(&owner_ops);
         let ring = owner_ops
             .mmap_backing(0, RING)
             .map_err(|_| "owner mmap failed")?;

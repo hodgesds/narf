@@ -4,6 +4,7 @@
 
 //! Actual native BSS stop/WTBL receipt before exact control withdrawal.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 fn held() -> Result<(), &'static str> {
     let (mut session, concrete) = setup()?;
     execute(&mut session, &concrete, P2pRequest::Start).map_err(|_| "native START before DEL")?;
@@ -21,7 +22,7 @@ fn held() -> Result<(), &'static str> {
     // while BOOT_OWNER's equivalent publication mutex remains unavailable.
     let result = Arc::new(IrqSafeSpinLock::new(None));
     let target = result.clone();
-    let iface = Arc::downgrade(&concrete.child);
+    let iface = TcbArc::downgrade(&concrete.child);
     let original = authority.clone();
     let expected_mac = concrete.binding.iface.mac();
     let owner = narf_lib::mutex::Mutex::new(None::<NativeSession>);
@@ -108,7 +109,7 @@ fn held() -> Result<(), &'static str> {
             "DEL invented retirement, disabled home BSS or restored live child administration",
         );
     }
-    let parent: Arc<dyn WirelessNetIface> = concrete.binding.iface.clone();
+    let parent: TcbArc<dyn WirelessNetIface> = concrete.binding.iface.clone();
     let index = narf_net::iface::lookup(parent.name())
         .ok_or("actual parent during terminal ACK")?
         .ifindex;
@@ -185,7 +186,7 @@ fn cancelled() -> Result<(), &'static str> {
         session.backend.p2p_hold = Some(hold.clone());
         let mut owned = Box::pin(boot_p2p::delete_session(
             &mut session,
-            Arc::downgrade(&concrete.child),
+            TcbArc::downgrade(&concrete.child),
             authority,
             alive.clone(),
             concrete.binding.iface.mac(),
@@ -242,7 +243,7 @@ fn idle() -> Result<(), &'static str> {
     let authority = concrete.authority()?;
     let retired = run(Box::pin(boot_p2p::delete_session(
         &mut session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         authority,
         Arc::new(AtomicBool::new(true)),
         concrete.binding.iface.mac(),

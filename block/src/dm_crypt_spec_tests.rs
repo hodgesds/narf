@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 #[cfg(not(test))]
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::api::{self, AlgInfo, CryptoFuture, Dir, Imp, Kind, SkcipherImpl};
 use narf_crypto::sha256::Sha256;
@@ -43,12 +44,12 @@ struct Disk {
 }
 
 impl Disk {
-    fn with(bytes: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
+    fn with(bytes: Vec<u8>) -> TcbArc<Self> {
+        TcbArc::new(Self {
             bytes: IrqSafeSpinLock::new(bytes),
         })
     }
-    fn zeroed(len: usize) -> Arc<Self> {
+    fn zeroed(len: usize) -> TcbArc<Self> {
         Self::with(alloc::vec![0u8; len])
     }
 }
@@ -122,9 +123,9 @@ fn feature_args(sector_size: u32, large: bool) -> String {
 }
 
 fn on_disk<'a>(
-    disk: &'a Arc<Disk>,
-) -> impl FnOnce(&str) -> Result<(Arc<dyn BlockDeviceSync>, ()), CtrError> + 'a {
-    move |_| Ok((disk.clone() as Arc<dyn BlockDeviceSync>, ()))
+    disk: &'a TcbArc<Disk>,
+) -> impl FnOnce(&str) -> Result<(TcbArc<dyn BlockDeviceSync>, ()), CtrError> + 'a {
+    move |_| Ok((disk.clone() as TcbArc<dyn BlockDeviceSync>, ()))
 }
 
 /// `(spec, key bytes, sector size, iv_large_sectors, cc_sector of the first
@@ -838,7 +839,7 @@ fn smoke_dm_crypt_table_errors() -> TestResult {
         let lookup = |path: &str| {
             lookups.fetch_add(1, Ordering::Relaxed);
             if path == "7:0" {
-                Ok((disk.clone() as Arc<dyn BlockDeviceSync>, ()))
+                Ok((disk.clone() as TcbArc<dyn BlockDeviceSync>, ()))
             } else {
                 Err(CtrError::new(DEVICE_LOOKUP, errno::ENODEV))
             }

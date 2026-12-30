@@ -47,6 +47,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -364,8 +365,8 @@ struct FakeTpmFileOps {
 }
 
 impl FakeTpmFileOps {
-    fn new(canned_resp: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(canned_resp: Vec<u8>) -> TcbArc<Self> {
+        TcbArc::new(Self {
             response: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
             response_ready: AtomicBool::new(false),
             canned_resp,
@@ -415,14 +416,14 @@ fn smoke_tpm_devfs_roundtrip() -> TestResult {
         0xDE, 0xAD, // body bytes
     ];
 
-    let fake_tpm0: Arc<FakeTpmFileOps> = FakeTpmFileOps::new(canned.clone());
-    let fake_tpmrm0: Arc<FakeTpmFileOps> = FakeTpmFileOps::new(Vec::new());
+    let fake_tpm0: TcbArc<FakeTpmFileOps> = FakeTpmFileOps::new(canned.clone());
+    let fake_tpmrm0: TcbArc<FakeTpmFileOps> = FakeTpmFileOps::new(Vec::new());
 
     // Install both nodes into the devfs global slots.
     // This mirrors what tpm::devfs_bridge::register_dev_nodes() does.
     crate::devfs::register_tpm(
-        fake_tpm0.clone() as Arc<dyn FileOps>,
-        fake_tpmrm0 as Arc<dyn FileOps>,
+        fake_tpm0.clone() as TcbArc<dyn FileOps>,
+        fake_tpmrm0 as TcbArc<dyn FileOps>,
     );
 
     // Resolve /dev/tpm0 through DevDir.
@@ -1053,19 +1054,19 @@ struct FakeSndDir {
 }
 
 impl FakeSndDir {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             resolved: AtomicBool::new(false),
         })
     }
 }
 
 impl DirOps for FakeSndDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.resolved.store(true, Ordering::Release);
         // Return a minimal file node for recognised names.
         if name == "controlC0" || name == "pcmC0D0p" {
-            Some(Arc::new(DevNullStub) as Arc<dyn FileOps>)
+            Some(TcbArc::new(DevNullStub) as TcbArc<dyn FileOps>)
         } else {
             None
         }
@@ -1149,7 +1150,7 @@ fn smoke_sound_sysfs_and_devfs_hook_e2e() -> TestResult {
     // Install a FakeSndDir via the register_snd_dir hook (same as
     // narf-drivers-sound::devfs_bridge::register_devfs_snd does).
     let fake_snd = FakeSndDir::new();
-    crate::devfs::register_snd_dir(fake_snd.clone() as Arc<dyn DirOps>);
+    crate::devfs::register_snd_dir(fake_snd.clone() as TcbArc<dyn DirOps>);
 
     // Verify DevDir routes "snd" to our delegate.
     use crate::FsInstance;
@@ -1177,7 +1178,7 @@ fn smoke_sound_sysfs_and_devfs_hook_e2e() -> TestResult {
 
     // Uninstall the fake delegate (best-effort; no unregister_snd_dir API).
     // Reinstall with None to avoid polluting other tests.
-    // (The static SND_DIR is IrqSafeSpinLock<Option<Arc<dyn DirOps>>>;
+    // (The static SND_DIR is IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>>;
     //  register_snd_dir overwrites it on every call — calling with a
     //  different delegate is idempotent.)
 

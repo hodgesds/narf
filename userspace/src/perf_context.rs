@@ -179,7 +179,7 @@ impl Entries {
     }
 }
 
-fn add(list: &List<PerfEventFile>, owner: u64, event: &Arc<PerfEventFile>) {
+fn add(list: &List<PerfEventFile>, owner: u64, event: &TcbArc<PerfEventFile>) {
     if list.insert(owner, event.id, NonNull::from(&**event)) {
         event.entries.0.fetch_add(1, Ordering::Release);
     }
@@ -192,7 +192,7 @@ fn take(list: &List<PerfEventFile>, owner: u64, id: u64) {
 }
 
 /// `list_add_event` for an event of the CPU `cpu`.
-pub(super) fn add_to_cpu(cpu: usize, event: &Arc<PerfEventFile>) {
+pub(super) fn add_to_cpu(cpu: usize, event: &TcbArc<PerfEventFile>) {
     add(&CPUS[cpu], OF_CPU, event);
 }
 
@@ -203,12 +203,12 @@ pub(super) fn take_from_cpu(cpu: usize, id: u64) {
 }
 
 /// `list_add_event` for an event of a cgroup on the CPU `cpu`.
-pub(super) fn add_to_cgroups(cpu: usize, event: &Arc<PerfEventFile>) {
+pub(super) fn add_to_cgroups(cpu: usize, event: &TcbArc<PerfEventFile>) {
     add(&CPUS[cpu], OF_CGROUPS, event);
 }
 
 /// `list_add_event` for an event that tracks `task`.
-pub(super) fn add_to_task(task: u64, event: &Arc<PerfEventFile>) {
+pub(super) fn add_to_task(task: u64, event: &TcbArc<PerfEventFile>) {
     add(list_of_task(task), task, event);
 }
 

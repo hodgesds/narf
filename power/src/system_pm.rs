@@ -15,7 +15,6 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
@@ -26,6 +25,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 use crate::device_pm::DevicePmError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Object-safe future returned by an asynchronous system-PM driver hook.
 pub type SystemPmFuture<'a> = Pin<Box<dyn Future<Output = Result<(), DevicePmError>> + Send + 'a>>;
@@ -99,7 +99,7 @@ pub trait AsyncSystemPm: Send + Sync {
 #[derive(Clone)]
 struct Entry {
     name: TcbString,
-    ops: Arc<dyn AsyncSystemPm>,
+    ops: TcbArc<dyn AsyncSystemPm>,
     domain: DomainId,
 }
 
@@ -118,7 +118,7 @@ static REGISTRY: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::n
 /// ordering. The coordinator clones and drops `ops` under its own rights, so
 /// a driver that registers from its own domain builds it with
 /// `narf_lib::sync::shared_arc`.
-pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>) {
+pub fn register_async_system_pm(name: &str, ops: TcbArc<dyn AsyncSystemPm>) {
     narf_memory::debug_assert_shared(&*ops);
     let entry = Entry {
         name: TcbString::copy_from_str(name),

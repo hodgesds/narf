@@ -6,6 +6,8 @@
 //! The private shared identity code creates no additional grant.
 use super::*;
 use alloc::{vec, vec::Vec};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// Denial-only proof retained after a real native FRAME terminal completion.
 /// Implementations must use only the original retained capability invokes,
@@ -46,7 +48,7 @@ impl RadioControlAuthority {
     /// AP-only binding remains a separate constructor with its own modes.
     pub fn bind(
         admin: AdminHandle,
-        iface: &Arc<dyn WirelessNetIface>,
+        iface: &TcbArc<dyn WirelessNetIface>,
         namespace: u64,
         ifindex: u32,
         reply: Arc<dyn DeferredReplySink>,
@@ -61,7 +63,7 @@ impl RadioControlAuthority {
     /// netdev/ifindex argument and no synthetic administrative UP state.
     pub fn bind_wdev(
         admin: AdminHandle,
-        iface: &Arc<dyn WirelessNetIface>,
+        iface: &TcbArc<dyn WirelessNetIface>,
         namespace: u64,
         wdev: u64,
         reply: Arc<dyn DeferredReplySink>,
@@ -129,7 +131,7 @@ impl RadioControlAuthority {
     /// A source sink, name or observed WDEV cannot manufacture authority.
     pub fn retain_control_child(
         &self,
-        child: &Arc<dyn WirelessNetIface>,
+        child: &TcbArc<dyn WirelessNetIface>,
         cap: &narf_capabilities::Cap<narf_net::NetIface, narf_capabilities::Write>,
     ) -> Result<(), WirelessError> {
         self.current()?;
@@ -234,7 +236,7 @@ impl RadioControlAuthority {
         self.require_link()?;
         identity.current()?;
         let retained = &identity.identity;
-        if !Weak::ptr_eq(&self.guard.iface, &retained.iface)
+        if !TcbWeak::ptr_eq(&self.guard.iface, &retained.iface)
             || self.guard.namespace != retained.namespace
             || self.guard.target != retained.target
             || self.guard.mode != retained.mode

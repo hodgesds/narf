@@ -2942,7 +2942,7 @@ static CTX_SCALARS: [narf_bpf_verifier::ArgDesc; MAX_CTX_WORDS] =
 /// A loaded program behind an fd.
 ///
 /// Anon-fd pattern, as `sys_eventfd` / `sys_memfd_create` use: an
-/// `Arc<dyn FileOps>` in an `FdEntry` with no backing file. Reads and writes are
+/// `TcbArc<dyn FileOps>` in an `FdEntry` with no backing file. Reads and writes are
 /// `Unsupported` — a prog fd is a handle, not a stream, and `read(2)` on one
 /// returns `-EINVAL` on Linux too.
 ///
