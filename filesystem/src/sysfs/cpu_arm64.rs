@@ -19,18 +19,14 @@ use super::{
     arch_topology, cacheinfo_arm64, flat_cpu_locations, get_or_create_child, get_root,
     kobject_add_attr, populate_cpu_devices_with, vulnerabilities_arm64, Kobject,
 };
-use alloc::{format, sync::Arc};
+use alloc::format;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_arch::aarch64::cpu_facts::{self, CpuFacts};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::smp;
-use narf_scheduler::cpu_hotplug::{register_step, Step};
-use alloc::format;
-use narf_arch::aarch64::cpu_facts::{self, CpuFacts};
-use narf_lib::cpumask::CpuMask;
-use narf_lib::smp;
 use narf_lib::tcb_arena::TcbArc;
+use narf_scheduler::cpu_hotplug::{register_step, Step};
 
 /// `cpu<N>/regs/identification/` (arch/arm64/kernel/cpuinfo.c
 /// `cpuregs_attr_group`). perf chooses its event tables by `midr_el1`.
@@ -67,7 +63,7 @@ pub(super) fn populate(cpu_dir: &TcbArc<Kobject>, n: u32, online_mask: fn() -> C
 }
 
 /// `/sys/devices/system/cpu/cpu<N>/`.
-fn device(cpu: u32) -> Arc<Kobject> {
+fn device(cpu: u32) -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let system = get_or_create_child(&devices, "system");
     let cpu_dir = get_or_create_child(&system, "cpu");

@@ -86,8 +86,8 @@ use narf_firmware::scmi::{
 use narf_firmware::scmi_provider::{protocol_id, Discovery, ProviderRegistry};
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::SharedRegistryLock;
-use narf_scheduler::device_lock::DeviceLock;
 use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock};
+use narf_scheduler::device_lock::DeviceLock;
 
 #[path = "scmi_cpufreq.rs"]
 pub mod cpufreq;
@@ -137,6 +137,9 @@ pub trait MailboxDoorbell: Send + Sync + core::fmt::Debug {
         Err(ScmiError::Transport)
     }
 }
+
+/// What a channel calls in its interrupt.
+pub type Received = Arc<dyn Fn() + Send + Sync>;
 
 static DOORBELLS: SharedRegistryLock<Vec<(u32, Arc<dyn MailboxDoorbell>)>> =
     SharedRegistryLock::new(Vec::new());

@@ -22,16 +22,13 @@
 //! The capacities of a machine with ACPI come from its `_CPC`
 //! (`narf_power::cppc_cpufreq::init_capacities`).
 
-use super::{add_cpu_capacity, get_or_create_child, Kobject};
+use super::{add_cpu_capacity, get_or_create_child, kobject_add_attr, Kobject};
 use alloc::{format, vec, vec::Vec};
 use narf_bus::of_cpu;
 use narf_lib::cpumask::CpuMask;
 use narf_lib::sync::SharedRegistryLock;
-use narf_lib::tcb_arena::TcbVec;
-use super::{get_or_create_child, kobject_add_attr, Kobject};
-use alloc::{format, vec, vec::Vec};
-use narf_bus::of_cpu;
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbVec;
 
 /// `SCHED_CAPACITY_SHIFT`.
 const SCHED_CAPACITY_SHIFT: u32 = 10;
@@ -162,6 +159,18 @@ pub fn policy_created(cpus: &CpuMask, khz: u32) {
         capacities
     };
     publish_capacities(&capacities);
+}
+
+/// Every logical CPU's `cpu_scale` from the devicetree alone, for the
+/// sysfs files; the scheduler's values may since have been refined by
+/// clock rates and policies ([`init_capacities`]).
+fn capacities(blob: Option<&[u8]>, n: u32, aff_of: &dyn Fn(u32) -> Option<u32>) -> Vec<u64> {
+    match blob.and_then(|blob| raw_capacities(blob, n, aff_of)) {
+        Some(raw) => normalize(&raw, &vec![0; raw.len()]),
+        None => vec![SCHED_CAPACITY_SCALE; n as usize],
+    }
+}
+
 /// `cpu<N>/cpu_capacity` for every CPU.
 pub(super) fn populate(cpu_dir: &TcbArc<Kobject>, n: u32) {
     let caps = capacities(

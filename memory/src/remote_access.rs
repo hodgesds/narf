@@ -140,6 +140,9 @@ fn sync_icache_after_write(_perms: RegionPerms, _ptr: *mut u8, _len: usize) {
         // SAFETY: `ptr..ptr+len` lies in the kernel direct map of a frame the
         // caller still holds under the region lock.
         unsafe { narf_arch::aarch64::asm::sync_icache_aliases(_ptr as u64, _len as u64) };
+    }
+}
+
 /// Run `f`, which goes through the kernel's own alias of a frame that a region with
 /// `perms` maps, with the right to do so. A page of [`RegionPerms::BPF_RAM`] has the
 /// protection key of the BPF domain there, and the rights of the kernel outside that

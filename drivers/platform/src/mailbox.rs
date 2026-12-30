@@ -206,7 +206,14 @@ pub(crate) fn interrupts(blob: &[u8], path: &str, name: &'static str) -> (u64, R
             return false;
         };
         let cookie = (number << INDEX_BITS) | index as u64;
-        let requested = line.request_irq(name, cookie, handle).is_ok();
+        let requested = line
+            .request_irq(narf_interrupts::IrqAction {
+                name,
+                cookie,
+                handler: handle,
+                domain: narf_lib::id::DomainId::FRAME,
+            })
+            .is_ok();
         if requested {
             LINES.lock().push(line);
         }

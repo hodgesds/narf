@@ -125,6 +125,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_arch::x86_64::cpuid::cpuid;
 use narf_arch::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp, wrmsr_safe_on_cpu};
@@ -400,7 +401,7 @@ pub fn start_workers() {
         return;
     }
     if backend() == Backend::IntelHwp {
-        crate::system_pm::register_async_system_pm("intel_pstate", Arc::new(HwpPm));
+        crate::system_pm::register_async_system_pm("intel_pstate", TcbArc::new(HwpPm));
     }
     let cpus = (narf_lib::smp::cpu_count() as usize).min(MAX_CPUS);
     // All of them before the first worker runs, which looks for the others.

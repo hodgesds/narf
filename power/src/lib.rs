@@ -39,9 +39,9 @@ pub mod autosleep;
 pub mod battery;
 pub mod battery_quirks;
 pub mod button;
+mod callback;
 pub mod cppc_acpi;
 pub mod cppc_cpufreq;
-mod callback;
 #[cfg(target_arch = "x86_64")]
 pub mod cpu_frequency;
 #[cfg(target_arch = "x86_64")]

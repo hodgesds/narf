@@ -19,6 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::{
     get_or_create_child, kobject_add_attr, kobject_add_attr_mode, kobject_add_fallible_attr,
@@ -170,7 +171,7 @@ impl Stats {
 }
 
 /// `stats_attr_group`, below the directory of the policy.
-pub(super) fn add_files(policy_dir: &Arc<Kobject>, policy: &Arc<super::CpuPolicy>) {
+pub(super) fn add_files(policy_dir: &TcbArc<Kobject>, policy: &Arc<super::CpuPolicy>) {
     if policy.stats.is_none() {
         return;
     }

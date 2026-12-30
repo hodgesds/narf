@@ -24,6 +24,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::{SharedString, Value};
 use narf_filesystem::sysfs::{kobject_add_fallible_writable_attr, kobject_remove_attr, Kobject};
@@ -172,8 +173,8 @@ impl DevicePmOps for X3dDev {
 
 impl DriverData for X3dDev {
     /// `amd_x3d_groups`.
-    fn add_groups(self: &Arc<Self>, node: &Kobject) {
-        let (show, store) = (self.clone(), self.clone());
+    fn add_groups(this: &TcbArc<Self>, node: &Kobject) {
+        let (show, store) = (this.clone(), this.clone());
         kobject_add_fallible_writable_attr(
             node,
             MODE_ATTR,
@@ -306,9 +307,9 @@ mod tests {
         let Ok(data) = probe(&fw, "frequency") else {
             return TestResult::Fail("the device did not bind");
         };
-        let data = Arc::new(data);
+        let data = TcbArc::new(data);
         let node = Kobject::new_root("test-amd-x3d");
-        data.add_groups(&node);
+        <X3dDev as DriverData>::add_groups(&data, &node);
         let read = || node.attr_show(MODE_ATTR);
         let write = |text: &str| node.attr_store(MODE_ATTR, text.as_bytes());
         if read().as_deref() != Some("frequency\n") {

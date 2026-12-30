@@ -511,8 +511,7 @@ fn update_misfit_status(cpu: usize, task: u64, now: u64) -> Option<CpuMask> {
     let id = TaskId(task);
     let allowed = crate::TASK_AFFINITY[crate::task_affinity_shard(id)]
         .try_lock()?
-        .iter()
-        .find(|entry| entry.id == id)
+        .get(&id)
         .map_or(CpuMask::EMPTY, |entry| entry.affinity.allowed.mask());
     let online = narf_lib::smp::online_bitmap();
     let others = crate::isolation::balanced((allowed & online).without(cpu));

@@ -50,7 +50,7 @@ use narf_interrupts::{dispatch, IrqStatus, VECTOR_THERMAL};
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::smp_call::call_on_cpu;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use narf_scheduler::affinity::CpuId;
 use narf_scheduler::cpu_hotplug::{register_step, Step};
 use narf_scheduler::workqueue::{
@@ -723,7 +723,7 @@ fn mask_here(masked: u64) -> u64 {
 }
 
 /// `/sys/devices/system/cpu/cpu<N>`.
-fn cpu_device(cpu: usize) -> Arc<Kobject> {
+fn cpu_device(cpu: usize) -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let system = get_or_create_child(&devices, "system");
     let cpus = get_or_create_child(&system, "cpu");
@@ -742,7 +742,7 @@ fn show(cpu: &Cpu, value: fn(&State) -> u64) -> String {
 }
 
 /// `thermal_throttle_add_dev`.
-fn add_files(device: &Arc<Kobject>, cpu: &'static Cpu, power_limits: bool) {
+fn add_files(device: &TcbArc<Kobject>, cpu: &'static Cpu, power_limits: bool) {
     const CORE: usize = Level::Core as usize;
     const PACKAGE: usize = Level::Package as usize;
     let group = get_or_create_child(device, GROUP);
@@ -964,7 +964,7 @@ pub fn init() -> bool {
         offline: |cpu| cpu_offline(cpu.0 as usize),
         dead: |_| {},
     });
-    register_async_system_pm("thermal_throttle", Arc::new(SystemSleep));
+    register_async_system_pm("thermal_throttle", TcbArc::new(SystemSleep));
     if features.directed {
         // `directed_pkg_intr_syscore_shutdown`.
         crate::system::register_shutdown_hook("thermal_throttle", direct_none);

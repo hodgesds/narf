@@ -244,7 +244,6 @@ kernel_test_in!(
     smoke_debugfs_sched_llc_size_bias
 );
 
-fn migration_knob_checks(cost: &Arc<dyn FileOps>, nr: &Arc<dyn FileOps>) -> TestResult {
 fn migration_knob_checks(cost: &TcbArc<dyn FileOps>, nr: &TcbArc<dyn FileOps>) -> TestResult {
     use narf_scheduler::tunables;
     if cost.stat().mode.perms != 0o644 || nr.stat().mode.perms != 0o644 {

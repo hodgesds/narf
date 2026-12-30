@@ -10,6 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sync_wait::wait_sync;
 use narf_filesystem::sysfs::Kobject;
@@ -43,7 +44,7 @@ impl Follow for Nobody {
 /// One at a time.
 pub struct Bench {
     pub(super) core: Arc<Core>,
-    root: Arc<Kobject>,
+    root: TcbArc<Kobject>,
     this: CpuMask,
 }
 
@@ -86,7 +87,7 @@ impl Bench {
 
     /// `cpufreq/policy<N>/` of the policy that came with the CPU at `at`, or
     /// `cpufreq/` itself.
-    pub fn dir(&self, at: Option<usize>) -> Option<Arc<Kobject>> {
+    pub fn dir(&self, at: Option<usize>) -> Option<TcbArc<Kobject>> {
         let all = self.root.get_child("cpufreq")?;
         match at {
             Some(at) => all.get_child(&format!("policy{}", Self::cpu(at))),

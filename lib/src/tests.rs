@@ -1041,7 +1041,7 @@ fn smoke_tcb_arc_as_a_raw_pointer() -> TestResult {
     use crate::tcb_arena::TcbArc;
     #[repr(align(64))]
     struct Line(u32);
-    let Some(arc) = TcbArc::try_new(Line(42)) else {
+    let Ok(arc) = TcbArc::try_new(Line(42)) else {
         return TestResult::Skip("no memory");
     };
     let raw = TcbArc::into_raw(arc.clone());

@@ -20,6 +20,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_drivers_extcon::fwnode::relative_link;
 use narf_filesystem::sysfs::{
@@ -45,7 +46,7 @@ type Probe<D> = Box<dyn Fn() -> Result<D, ProbeError> + Send + Sync>;
 /// What a driver keeps for a device it is bound to (`dev_get_drvdata`).
 pub(crate) trait DriverData: DevicePmOps + Sized + 'static {
     /// `driver.dev_groups`: put the driver's files in the device's directory.
-    fn add_groups(self: &Arc<Self>, node: &Kobject);
+    fn add_groups(this: &TcbArc<Self>, node: &Kobject);
 
     /// `device_remove`: take the files out again. A file operation that is still
     /// running must not reach the device once this returns.
@@ -56,15 +57,15 @@ pub(crate) trait DriverData: DevicePmOps + Sized + 'static {
 pub(crate) struct PlatformDevice<D> {
     name: String,
     modalias: String,
-    node: Arc<Kobject>,
+    node: TcbArc<Kobject>,
     probe: Probe<D>,
     /// `device_lock`, and the driver's data while the device is bound.
-    data: Mutex<Option<Arc<D>>>,
+    data: Mutex<Option<TcbArc<D>>>,
 }
 
 impl<D: DriverData> PlatformDevice<D> {
     /// The device at `node`, which no driver has yet.
-    pub(crate) fn new(node: Arc<Kobject>, modalias: String, probe: Probe<D>) -> Self {
+    pub(crate) fn new(node: TcbArc<Kobject>, modalias: String, probe: Probe<D>) -> Self {
         let device = Self {
             name: String::from(node.name()),
             modalias,
@@ -76,7 +77,7 @@ impl<D: DriverData> PlatformDevice<D> {
         device
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<Arc<D>>> {
+    fn lock(&self) -> MutexGuard<'_, Option<TcbArc<D>>> {
         (self.data.try_lock()).unwrap_or_else(|| wait_sync(self.data.lock()))
     }
 
@@ -97,7 +98,7 @@ impl<D: DriverData> PlatformDevice<D> {
             return Err(EBUSY);
         }
         let bound = match (self.probe)() {
-            Ok(bound) => Arc::new(bound),
+            Ok(bound) => TcbArc::new(bound),
             // `call_driver_probe`: no word about a device that is not there.
             Err((ENODEV, _)) => return Err(ENODEV),
             Err((errno, why)) => {
@@ -113,7 +114,7 @@ impl<D: DriverData> PlatformDevice<D> {
         driver.add_symlink(self.name.clone(), relative_link(driver, &self.node));
         (self.node).add_symlink("driver", relative_link(&self.node, driver));
         self.set_uevent(Some(driver.name()));
-        bound.add_groups(&self.node);
+        D::add_groups(&bound, &self.node);
         device_pm::register_device_pm_ops(&self.name, bound.clone());
         *data = Some(bound);
         kobject_emit_uevent(&self.node, UeventAction::Bind);
@@ -155,12 +156,12 @@ pub(crate) fn platform_driver_register<D: DriverData>(
 
 /// `bind_store` and `unbind_store`: run `op` on the device whose name is written.
 fn add_driver_file<D: DriverData>(
-    driver: &Arc<Kobject>,
+    driver: &TcbArc<Kobject>,
     file: &'static str,
     devices: &Arc<Vec<PlatformDevice<D>>>,
     op: fn(&PlatformDevice<D>, &Kobject) -> Result<(), i32>,
 ) {
-    let (dir, devices) = (Arc::downgrade(driver), devices.clone());
+    let (dir, devices) = (TcbArc::downgrade(driver), devices.clone());
     kobject_add_store_attr(driver, file, 0o200, move |buf: &[u8]| {
         let driver = dir.upgrade().ok_or(FsError::NoDevice)?;
         let device = (devices.iter())

@@ -11,7 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_scheduler::cache_aware::{self, Tunable, TUNABLES};
 
@@ -33,7 +33,7 @@ impl DirOps for LlcDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::debugfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let file = if name == "enabled" {
             LlcFile {
                 tunable: None,
@@ -46,7 +46,7 @@ impl DirOps for LlcDir {
                 ino: INO + 2 + index as u64,
             }
         };
-        Some(Arc::new(file))
+        Some(TcbArc::new(file))
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         let names = core::iter::once("enabled").chain(TUNABLES.iter().map(|t| t.name()));
@@ -126,7 +126,7 @@ mod tests {
     use crate::FsInstance;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    fn read(file: &Arc<dyn FileOps>) -> String {
+    fn read(file: &TcbArc<dyn FileOps>) -> String {
         let mut buf = [0u8; 32];
         match poll_once(file.read(0, &mut buf)) {
             Some(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
@@ -134,7 +134,7 @@ mod tests {
         }
     }
 
-    fn write(file: &Arc<dyn FileOps>, text: &str) -> Option<Result<usize, FsError>> {
+    fn write(file: &TcbArc<dyn FileOps>, text: &str) -> Option<Result<usize, FsError>> {
         poll_once(file.write(0, text.as_bytes()))
     }
 

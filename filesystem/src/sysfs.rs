@@ -1568,24 +1568,6 @@ pub fn kobject_add_uevent_attr(kobj: &TcbArc<Kobject>, body: String) {
     kobject_add_live_uevent_attr(kobj, move || body.clone());
 }
 
-/// Emit a uevent for `kobj` with `action`.
-/// Linux ref: `kobject_uevent` (lib/kobject_uevent.c:639).
-/// Map the string written to a `uevent` file ("add" / "change" / "remove"
-/// / "online" / "offline" …) to a [`UeventAction`]. Unknown verbs fall
-/// back to `Change` (matches Linux's `kobject_action_type` leniency for
-/// the common trigger verbs). Linux ref: `kobject_synth_uevent`.
-pub(crate) fn uevent_action_from_write(data: &[u8]) -> UeventAction {
-    let s = core::str::from_utf8(data).unwrap_or("").trim();
-    let verb = s.split_whitespace().next().unwrap_or("");
-    match verb {
-        "add" => UeventAction::Add,
-        "remove" => UeventAction::Remove,
-        "bind" => UeventAction::Bind,
-        "unbind" => UeventAction::Unbind,
-        "move" => UeventAction::Move,
-        "online" => UeventAction::Online,
-        "offline" => UeventAction::Offline,
-        _ => UeventAction::Change,
 /// [`kobject_add_uevent_attr`] for a device whose variables change
 /// (`uevent_ops->uevent` runs for each event and each read): `body` makes
 /// them.

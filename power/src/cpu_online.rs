@@ -15,6 +15,7 @@
 
 use alloc::format;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_capabilities::{Cap, Invoke};
 use narf_filesystem::sysfs::{
@@ -55,10 +56,10 @@ fn store(device: &Kobject, cpu: CpuId, data: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
-fn add(cpu_dir: &Arc<Kobject>, cpu: u32) {
+fn add(cpu_dir: &TcbArc<Kobject>, cpu: u32) {
     let device = get_or_create_child(cpu_dir, &format!("cpu{cpu}"));
     // The attribute is the device's own, which must not keep itself alive.
-    let weak = Arc::downgrade(&device);
+    let weak = TcbArc::downgrade(&device);
     kobject_add_writable_attr(
         &device,
         "online",
@@ -72,7 +73,7 @@ fn add(cpu_dir: &Arc<Kobject>, cpu: u32) {
 
 /// A CPU that the architecture cannot stop has no `online` file
 /// (`arch_cpu_is_hotpluggable`, `offline_disabled`).
-fn remove(cpu_dir: &Arc<Kobject>, cpu: u32) {
+fn remove(cpu_dir: &TcbArc<Kobject>, cpu: u32) {
     let device = get_or_create_child(cpu_dir, &format!("cpu{cpu}"));
     kobject_remove_attr(&device, "online");
 }

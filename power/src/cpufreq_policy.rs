@@ -69,7 +69,7 @@ use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::{OnceLock, SharedRegistryLock};
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 
 use crate::cpufreq_common::{policy_from_linux_name, wait_for, Worker};
 pub use crate::cpufreq_common::{CpuFreqError, Policy as Governor};
@@ -236,7 +236,7 @@ pub struct CpuPolicy {
     driver_max: AtomicU32,
     state: Mutex<State>,
     /// `policy<N>/`, whose files hold the policy.
-    dir: OnceLock<Weak<Kobject>>,
+    dir: OnceLock<TcbWeak<Kobject>>,
 }
 
 impl core::fmt::Debug for CpuPolicy {
@@ -776,7 +776,7 @@ struct Core {
     driver: Arc<dyn Driver>,
     flags: Flags,
     /// `/sys/devices/system/cpu`.
-    cpu_dir: Arc<Kobject>,
+    cpu_dir: TcbArc<Kobject>,
     /// `cpufreq_driver->boost_enabled`.
     boost: AtomicBool,
     /// `cpufreq_boost_mutex`.
@@ -796,7 +796,7 @@ struct Core {
 impl Core {
     fn new(
         driver: Arc<dyn Driver>,
-        cpu_dir: Arc<Kobject>,
+        cpu_dir: TcbArc<Kobject>,
         is_online: fn(u32) -> bool,
         tasks: bool,
     ) -> Arc<Self> {
@@ -1229,7 +1229,7 @@ fn bring_up(core: &Arc<Core>) -> Result<(), CpuFreqError> {
     if !HOOKED.swap(true, Ordering::AcqRel) {
         follow::install_hooks();
         register_hotplug();
-        crate::system_pm::register_async_system_pm("cpufreq", Arc::new(SystemPm));
+        crate::system_pm::register_async_system_pm("cpufreq", TcbArc::new(SystemPm));
     }
     // The drivers of this module set the frequencies.
     freq_scale::set_by_cpufreq(true);

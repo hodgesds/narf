@@ -1884,8 +1884,15 @@ fn smoke_aarch64_user_leaves_are_not_global() -> TestResult {
                 }
             }
             protect_4kb(root, VirtAddr::new(PAGE), read_only).map_err(|_| "protect_4kb failed")?;
-            rewrite_4kb_scatter_range(root, VirtAddr::new(RANGE), &backing, |_, _| read_only)
-                .map_err(|_| "rewrite_4kb_scatter_range failed")?;
+            rewrite_4kb_scatter_range(
+                root,
+                VirtAddr::new(RANGE),
+                &backing,
+                |_, _| read_only,
+                |_| {},
+                |_| {},
+            )
+            .map_err(|_| "rewrite_4kb_scatter_range failed")?;
             for va in [PAGE, RANGE, RANGE + 0x1000] {
                 if not_global(leaf_flags_at(root, VirtAddr::new(va))) != Some(true) {
                     return Err("a changed user leaf is global");

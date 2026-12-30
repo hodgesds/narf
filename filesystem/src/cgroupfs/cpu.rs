@@ -65,9 +65,8 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_scheduler::uclamp::Limits;
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_scheduler::uclamp::Limits;
 
 use super::controller::{Controller, ControllerState};
 use super::CssRef;

@@ -2949,14 +2949,14 @@ fn smoke_cgroup_cpu_uclamp() -> TestResult {
     use narf_scheduler::uclamp::Limits;
 
     const PID: u64 = 4_100_371_104;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpu::CpuController));
     let root = root_dir();
-    let write = |dir: &Arc<dyn DirOps>, file: &str, text: &str| {
+    let write = |dir: &TcbArc<dyn DirOps>, file: &str, text: &str| {
         dir.lookup(file)
             .and_then(|file| poll_once(file.write(0, text.as_bytes())))
             .unwrap_or(Err(FsError::NotFound))
     };
-    let shows = |dir: &Arc<dyn DirOps>, file: &str, text: &str| {
+    let shows = |dir: &TcbArc<dyn DirOps>, file: &str, text: &str| {
         read_attr(dir, file).is_some_and(|got| got.trim_end() == text)
     };
     let limits = || {

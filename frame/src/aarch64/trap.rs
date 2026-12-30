@@ -1382,6 +1382,7 @@ fn new_percpu_stacks() -> *mut PerCpuStacks {
             options(nomem, nostack)
         );
     }
+    stacks
 }
 
 /// `vec.S` `__narf_kstack_overflow`: an exception was taken with SP below the

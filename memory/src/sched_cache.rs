@@ -67,6 +67,7 @@ impl SchedCacheGroup {
             preferred: AtomicU32::new(0),
             threads: AtomicU32::new(0),
         })
+        .ok()
     }
 
     /// A CPU of the last-level cache that the process should run on.
