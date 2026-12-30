@@ -1461,6 +1461,49 @@ kernel_test_in!(
     kms_plane_admission_sees_the_committed_mode
 );
 
+/// A connector-only HDMI update includes the unchanged DP routes too.
+/// Test-only validation needs both lists, but no presentation storage.
+fn kms_reserves_all_routes_before_checking_hdmi() -> TestResult {
+    let mut card = Card::new("amdgpu", "HDMI route sizing", (3, 0, 0));
+    for connector in 1..=6 {
+        card.native.push(crate::drm::card::NativeOutput {
+            connector,
+            color_format: (connector == 1).then_some(crate::amdgpu_hdr::ColorFormat::Auto),
+            edid: None,
+            timings: narf_lib::tcb_arena::TcbVec::new(),
+            broadcast_rgb: None,
+            vrr_capable: None,
+            colorspace: None,
+            hdr_output_metadata: None,
+            max_bpc: None,
+        });
+    }
+    let mode = narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::IrqSafeSpinLock::new(card));
+    let req = AtomicRequest {
+        flags: 0x100,
+        user_data: 0,
+        objects: &[1],
+        prop_counts: &[1],
+        props: &[0x81],
+        values: &[0],
+    };
+    let mut buffers = NativeCommitBuffers::default();
+    let Ok(card) = buffers.lock(&mode, Some(&req), false) else {
+        return TestResult::Fail("reserving HDMI validation storage");
+    };
+    if buffers.routes.capacity() < card.native.len()
+        || buffers.outputs.capacity() < card.native.len()
+        || buffers.presentations.capacity() != 0
+    {
+        return TestResult::Fail("incomplete HDMI route or output storage");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    kms_reserves_all_routes_before_checking_hdmi
+);
+
 /// A commit the check accepts is one the presenter shows
 /// (dc_validate_global_state admits what dc_commit_streams programs): an
 /// overlay on a CRTC driving HDMI skips the display's own admission only

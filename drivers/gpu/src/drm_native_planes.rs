@@ -797,6 +797,19 @@ pub fn check(
     state: &AtomicState,
     mode_of: impl Fn(u32) -> Option<crate::Mode>,
 ) -> Result<Vec<DisplayPlanes>, FsError> {
+    let mut out = Vec::new();
+    check_into(card, state, mode_of, &mut out)?;
+    Ok(out)
+}
+
+/// Atomic commits supply room for one result per CRTC before locking the card.
+pub(crate) fn check_into(
+    card: &Card,
+    state: &AtomicState,
+    mode_of: impl Fn(u32) -> Option<crate::Mode>,
+    out: &mut Vec<DisplayPlanes>,
+) -> Result<(), FsError> {
+    out.clear();
     // Cursor planes alone: drm_atomic_plane_check and the cursor checks;
     // the synthesized primaries are checked by the bridge.
     if !card.has_native_kms_planes() {
@@ -812,7 +825,7 @@ pub fn check(
             }
             check_cursor_plane(card, native, p)?;
         }
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut crtcs: Vec<u32> = state.crtcs.iter().map(|c| c.id).collect();
     // The CRTCs only a cursor plane brings in.
@@ -878,7 +891,8 @@ pub fn check(
             return Err(refused("cursor plane on an enabled CRTC without its primary plane (dm_crtc_helper_atomic_check)"));
         }
     }
-    let mut out = Vec::new();
+    out.try_reserve_exact(crtcs.len().min(card.crtcs.len()))
+        .map_err(|_| FsError::OutOfMemory)?;
     for crtc_id in crtcs {
         let Ok(crtc) = card.crtc(crtc_id) else {
             continue;
@@ -888,41 +902,51 @@ pub fn check(
             .iter()
             .find(|c| c.id == crtc_id)
             .map_or(crtc.enabled, |c| c.enable);
-        let primary_id = card
-            .native_planes
-            .iter()
-            .find(|p| p.primary_of == Some(crtc_id))
-            .map(|p| p.id);
-        let primary = primary_id.and_then(|id| final_state(card, state, id));
-        let overlays: Vec<PlaneState> = overlay_ids(card)
-            .into_iter()
-            .filter_map(|id| final_state(card, state, id))
-            .filter(|p| p.crtc_id == Some(crtc_id) && p.fb_id.is_some())
-            .collect();
-        let primary = primary.filter(|p| p.fb_id.is_some());
         if !enabled {
-            // amdgpu_dm leaves a disabled CRTC's planes out of DC (it adds
-            // none for a CRTC that is not enabled); nothing to check.
             continue;
         }
-        // dm_crtc_helper_atomic_check: an enabled CRTC needs its primary.
-        let Some(primary) = primary else {
-            return Err(refused("enabled CRTC without a framebuffer on its primary plane (dm_crtc_helper_atomic_check)"));
-        };
-        let mode =
-            mode_of(crtc_id).ok_or_else(|| refused("enabled CRTC has no mode after the commit"))?;
-        for p in core::iter::once(&primary).chain(&overlays) {
-            check_plane(p, (mode.width, mode.height))?;
-        }
-        out.push(display_planes(
-            card,
-            crtc_id,
-            &primary,
-            &overlays,
-            (mode.width, mode.height),
-        )?);
+        out.push(checked_display(card, state, crtc_id, mode_of(crtc_id))?);
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Check an enabled CRTC, including a connector-only update that needs its
+/// committed planes while the rest of the atomic state is already checked.
+pub(crate) fn checked_display(
+    card: &Card,
+    state: &AtomicState,
+    crtc_id: u32,
+    mode: Option<crate::Mode>,
+) -> Result<DisplayPlanes, FsError> {
+    let primary_id = card
+        .native_planes
+        .iter()
+        .find(|p| p.primary_of == Some(crtc_id))
+        .map(|p| p.id);
+    let primary = primary_id.and_then(|id| final_state(card, state, id));
+    let overlays: Vec<PlaneState> = overlay_ids(card)
+        .into_iter()
+        .filter_map(|id| final_state(card, state, id))
+        .filter(|p| p.crtc_id == Some(crtc_id) && p.fb_id.is_some())
+        .collect();
+    let primary = primary.filter(|p| p.fb_id.is_some());
+    // dm_crtc_helper_atomic_check: an enabled CRTC needs its primary.
+    let Some(primary) = primary else {
+        return Err(refused(
+            "enabled CRTC without a framebuffer on its primary plane (dm_crtc_helper_atomic_check)",
+        ));
+    };
+    let mode = mode.ok_or_else(|| refused("enabled CRTC has no mode after the commit"))?;
+    for p in core::iter::once(&primary).chain(&overlays) {
+        check_plane(p, (mode.width, mode.height))?;
+    }
+    display_planes(
+        card,
+        crtc_id,
+        &primary,
+        &overlays,
+        (mode.width, mode.height),
+    )
 }
 
 /// A cursor plane's framebuffer as dm_check_cursor_fb reads it: its size,
@@ -1105,8 +1129,6 @@ pub fn cursor_content(
     }
     let row = u64::from(w) * 4;
     let end = u64::from(fb.offsets[0]) + u64::from(h - 1) * u64::from(fb.pitch) + row;
-    let mut pixels = Vec::with_capacity((w * h) as usize);
-    let mut line = alloc::vec![0u8; row as usize];
     if fb.bo.is_some() {
         let pin = pin?;
         if end > pin.byte_len() {
@@ -1126,6 +1148,11 @@ pub fn cursor_content(
     if end > backing.byte_len as u64 {
         return None;
     }
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact((w * h) as usize).ok()?;
+    let mut line = Vec::new();
+    line.try_reserve_exact(row as usize).ok()?;
+    line.resize(row as usize, 0u8);
     for y in 0..h {
         let at = backing.phys + u64::from(fb.offsets[0]) + u64::from(y) * u64::from(fb.pitch);
         // SAFETY: the dumb buffer's frames are kernel-owned and mapped; the
@@ -1446,11 +1473,15 @@ pub fn setcrtc_planes(
 /// Each enabled CRTC's planes as the card now holds them (after a commit,
 /// a framebuffer removal or a SETCRTC), for the displays to light with.
 pub fn displays(card: &Card) -> Vec<DisplayPlanes> {
+    committed_displays(card).collect()
+}
+
+pub(crate) fn committed_displays(card: &Card) -> impl Iterator<Item = DisplayPlanes> + '_ {
     let empty = AtomicState::default();
     card.crtcs
         .iter()
         .filter(|c| c.enabled)
-        .filter_map(|c| {
+        .filter_map(move |c| {
             let mode = c.mode?;
             let primary_id = card
                 .native_planes
@@ -1465,7 +1496,6 @@ pub fn displays(card: &Card) -> Vec<DisplayPlanes> {
                 .collect();
             display_planes(card, c.id, &primary, &overlays, (mode.width, mode.height)).ok()
         })
-        .collect()
 }
 
 #[cfg(feature = "kernel-test")]

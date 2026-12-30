@@ -51,7 +51,29 @@ use crate::drm_uapi::{
 // of, so without the driver the request types are uninhabited and
 // the collections are empty by construction.
 #[cfg(feature = "amdgpu")]
-type CrtcColorRequest = crate::amdgpu_native_kms::CrtcColorRequest;
+type ColorBlob = narf_lib::tcb_arena::TcbArc<narf_lib::tcb_arena::TcbVec<u8>>;
+#[cfg(feature = "amdgpu")]
+struct CrtcColorRequest {
+    ctm: Option<ColorBlob>,
+    gamma_lut: Option<ColorBlob>,
+    degamma_lut: Option<ColorBlob>,
+}
+#[cfg(feature = "amdgpu")]
+impl CrtcColorRequest {
+    /// The two 4096-entry LUTs can each fill a 32 KiB allocation. Retain
+    /// the exact committed blobs and copy them only after dropping the lock.
+    fn send(self, display: u8) {
+        let bytes = |blob: ColorBlob| blob.as_slice().to_vec();
+        crate::amdgpu_native_kms::request_crtc_color(
+            display,
+            crate::amdgpu_native_kms::CrtcColorRequest {
+                ctm: self.ctm.map(bytes),
+                gamma_lut: self.gamma_lut.map(bytes),
+                degamma_lut: self.degamma_lut.map(bytes),
+            },
+        );
+    }
+}
 #[cfg(not(feature = "amdgpu"))]
 type CrtcColorRequest = core::convert::Infallible;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4314,15 +4336,10 @@ fn apply_crtc_color(
     // into a native request is the amdgpu KMS's business alone.
     #[cfg(feature = "amdgpu")]
     {
-        let bytes = |id: u32| {
-            (id != 0)
-                .then(|| card.property_blob(id).map(<[u8]>::to_vec))
-                .flatten()
-        };
-        let request = crate::amdgpu_native_kms::CrtcColorRequest {
-            ctm: bytes(ctm),
-            gamma_lut: bytes(gamma_lut),
-            degamma_lut: bytes(degamma_lut),
+        let request = CrtcColorRequest {
+            ctm: card.shared_property_blob(ctm),
+            gamma_lut: card.shared_property_blob(gamma_lut),
+            degamma_lut: card.shared_property_blob(degamma_lut),
         };
         (crate::drm_registry::driver_name(card_index) == Some("amdgpu"))
             .then(|| crate::amdgpu_native_kms::crtc_display(crtc))
@@ -4359,14 +4376,16 @@ fn native_output_on_crtc(
 #[cfg(feature = "amdgpu")]
 fn setcrtc_output_format_supported(
     card: &crate::drm::card::Card,
+    buffers: &mut NativeCommitBuffers,
     display: u8,
     connector: u32,
     mode: Option<crate::drm::ioctl::DrmModeModeInfo>,
     fourcc: u32,
     setup: crate::amdgpu_navi48_boot::PlaneSetup,
 ) -> bool {
-    let committed = crate::drm_native_planes::displays(card);
-    let mut routes = Vec::new();
+    let committed = &mut buffers.displays;
+    committed.extend(crate::drm_native_planes::committed_displays(card));
+    let routes = &mut buffers.routes;
     for n in &card.native {
         if n.connector == connector {
             routes.push(crate::amdgpu_native_kms::OutputRoute {
@@ -4406,21 +4425,18 @@ fn setcrtc_output_format_supported(
             planes,
         });
     }
-    let requests: Vec<_> = routes
-        .iter()
-        .filter_map(|r| {
-            let native = card.native_output(r.connector)?;
-            Some(crate::amdgpu_native_kms::OutputFormatRequest {
-                display: r.display,
-                connector: r.connector,
-                mode: r.mode,
-                planes: r.planes,
-                max_bpc: native.max_bpc,
-                color_format: native.color_format?,
-            })
+    buffers.outputs.extend(routes.iter().filter_map(|r| {
+        let native = card.native_output(r.connector)?;
+        Some(crate::amdgpu_native_kms::OutputFormatRequest {
+            display: r.display,
+            connector: r.connector,
+            mode: r.mode,
+            planes: r.planes,
+            max_bpc: native.max_bpc,
+            color_format: native.color_format?,
         })
-        .collect();
-    crate::amdgpu_native_kms::output_formats_supported(&requests, &routes)
+    }));
+    crate::amdgpu_native_kms::output_formats_supported(&buffers.outputs, routes)
 }
 
 /// A connector's Colorspace / HDR_OUTPUT_METADATA values from one request.
@@ -4848,7 +4864,7 @@ fn handle_set_property(
             drop(card);
             #[cfg(feature = "amdgpu")]
             if let Some((display, request)) = _request {
-                crate::amdgpu_native_kms::request_crtc_color(display, request);
+                request.send(display);
             }
             return Ok(0);
         }
@@ -5079,7 +5095,7 @@ fn handle_gamma(
     drop(card);
     #[cfg(feature = "amdgpu")]
     if let Some((display, request)) = _request {
-        crate::amdgpu_native_kms::request_crtc_color(display, request);
+        request.send(display);
     }
     Ok(0)
 }
@@ -6383,6 +6399,65 @@ struct AtomicRequest<'a> {
     values: &'a [u64],
 }
 
+/// An output route includes the complete plane setup. Growing even an empty
+/// Vec of these under the card lock can exhaust the driver's atomic reserve.
+/// Keep the large arrays local to the ioctl and size them before validation.
+#[cfg(feature = "amdgpu")]
+#[derive(Default)]
+struct NativeCommitBuffers {
+    displays: Vec<crate::drm_native_planes::DisplayPlanes>,
+    routes: Vec<crate::amdgpu_native_kms::OutputRoute>,
+    outputs: Vec<crate::amdgpu_native_kms::OutputFormatRequest>,
+    presentations: Vec<NativePresentation>,
+}
+
+#[cfg(feature = "amdgpu")]
+impl NativeCommitBuffers {
+    /// As in NARF's snapshot_pre_reserved (https://github.com/hodgesds/narf,
+    /// lib/src/sync.rs at 1ccb4531c2), recheck the bounds after unlocking.
+    /// Admission and the commit see only the final locked card.
+    fn lock<'a>(
+        &mut self,
+        mode: &'a ModeState,
+        atomic: Option<&AtomicRequest<'_>>,
+        present: bool,
+    ) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'a, crate::drm::card::Card>, FsError> {
+        loop {
+            let card = mode.lock();
+            let displays = if card.has_native_kms_planes() || atomic.is_none() {
+                card.crtcs.len()
+            } else {
+                0
+            };
+            // A Navi22 plane-only flip never needs HDMI format selection.
+            let search = card.native.iter().any(|n| {
+                n.color_format.is_some()
+                    && atomic.is_none_or(|req| {
+                        req.objects.contains(&n.connector)
+                            || req.props.contains(&CRTC_MODE_ID_PROP_ID)
+                            || crate::amdgpu_native_kms::output_search_admits_planes()
+                    })
+            });
+            let routes = if search { card.native.len() } else { 0 };
+            let presentations = if present { displays } else { 0 };
+            if self.displays.capacity() >= displays
+                && self.routes.capacity() >= routes
+                && self.outputs.capacity() >= routes
+                && self.presentations.capacity() >= presentations
+            {
+                return Ok(card);
+            }
+            drop(card);
+            self.displays
+                .try_reserve_exact(displays)
+                .and_then(|()| self.routes.try_reserve_exact(routes))
+                .and_then(|()| self.outputs.try_reserve_exact(routes))
+                .and_then(|()| self.presentations.try_reserve_exact(presentations))
+                .map_err(|_| FsError::OutOfMemory)?;
+        }
+    }
+}
+
 /// drm_atomic_commit for a decoded request: decode each object's
 /// properties into the atomic state, check it, then commit and present
 /// (or stop after the check for TEST_ONLY).
@@ -6423,8 +6498,24 @@ fn atomic_commit(
         allow_modeset: req.flags & ALLOW_MODESET != 0,
         ..Default::default()
     };
+    // Each decoded object adds at most one state. The ioctl bounds the
+    // object count, including repeated ids, before copying the arrays.
+    state
+        .planes
+        .try_reserve_exact(objects.len())
+        .and_then(|()| state.crtcs.try_reserve_exact(objects.len()))
+        .and_then(|()| state.connectors.try_reserve_exact(objects.len()))
+        .map_err(|_| FsError::OutOfMemory)?;
     let policy = crate::drm::atomic::AtomicCheckPolicy::default();
     let test_only = req.flags & TEST_ONLY != 0;
+    // An unscaled fullscreen primary takes the per-plane presentation
+    // path even on a native card. It needs at most one row per object.
+    let mut presentations = Vec::new();
+    if !test_only {
+        presentations
+            .try_reserve_exact(objects.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+    }
     let mut prop_index = 0usize;
     // Native VRR changes, requested once the card lock is released.
     let mut vrr_requests: Vec<VrrRequest> = Vec::new();
@@ -6442,7 +6533,12 @@ fn atomic_commit(
     let mut protection_requests: Vec<(u32, u8, u8)> = Vec::new();
     // The dumb buffers this commit shows, held until they are copied.
     let mut shown_dumb: Vec<DumbPin> = Vec::new();
+    #[cfg(feature = "amdgpu")]
+    let mut buffers = NativeCommitBuffers::default();
     let presentation = {
+        #[cfg(feature = "amdgpu")]
+        let mut card = buffers.lock(mode_state, Some(&req), !test_only)?;
+        #[cfg(not(feature = "amdgpu"))]
         let mut card = mode_state.lock();
         if let Some(a) = admission {
             a.check(&card)?;
@@ -6876,10 +6972,8 @@ fn atomic_commit(
         // amdgpu_dm's plane checks on a card with its native planes, and
         // each touched display's planes after this commit.
         #[cfg(feature = "amdgpu")]
-        let native_displays: Vec<crate::drm_native_planes::DisplayPlanes> =
-            if card.native_planes.is_empty() {
-                Vec::new()
-            } else {
+        let native_displays = {
+            if !card.native_planes.is_empty() {
                 let mode_of = |crtc_id: u32| {
                     state
                         .crtcs
@@ -6888,8 +6982,15 @@ fn atomic_commit(
                         .map(|c| c.mode)
                         .unwrap_or_else(|| card.crtc(crtc_id).ok().and_then(|c| c.mode))
                 };
-                crate::drm_native_planes::check(&card, &state, mode_of)?
-            };
+                crate::drm_native_planes::check_into(
+                    &card,
+                    &state,
+                    mode_of,
+                    &mut buffers.displays,
+                )?;
+            }
+            buffers.displays
+        };
         // A native MODE_ID is a timing of the connector the CRTC drives
         // after this commit: one routed to it here, else its current one.
         #[cfg(feature = "amdgpu")]
@@ -7007,8 +7108,8 @@ fn atomic_commit(
             });
         #[cfg(feature = "amdgpu")]
         if hdmi_touched && crate::drm_registry::driver_name(card_index) == Some("amdgpu") {
-            let mut outputs = Vec::new();
-            let mut routes = Vec::new();
+            let mut outputs = buffers.outputs;
+            let mut routes = buffers.routes;
             for native in &card.native {
                 let connector = native.connector;
                 let crtc = state
@@ -7050,29 +7151,14 @@ fn atomic_commit(
                 } else if card.has_native_kms_planes() {
                     // A connector-only color-format change still needs the
                     // committed primary/overlays, including pending DRM state.
-                    let mut snapshot = state.clone();
-                    if !snapshot.crtcs.iter().any(|c| c.id == crtc) {
-                        let c = card.crtc(crtc).map_err(|_| invalid_at(line!()))?;
-                        snapshot.crtcs.push(crate::drm::atomic::CrtcState {
-                            id: crtc,
-                            enable: c.enabled,
-                            active: c.enabled,
-                            mode: c.mode,
-                            ..Default::default()
-                        });
-                    }
-                    let planes = crate::drm_native_planes::check(&card, &snapshot, |id| {
-                        snapshot
-                            .crtcs
-                            .iter()
-                            .find(|c| c.id == id)
-                            .map(|c| c.mode)
-                            .unwrap_or_else(|| card.crtc(id).ok().and_then(|c| c.mode))
-                    })?;
-                    planes
-                        .iter()
-                        .find(|d| d.crtc_id == crtc)
-                        .map(|d| (d.primary_format, d.setup))
+                    let current = card.crtc(crtc).map_err(|_| invalid_at(line!()))?;
+                    let d = crate::drm_native_planes::checked_display(
+                        &card,
+                        &state,
+                        crtc,
+                        current.mode,
+                    )?;
+                    Some((d.primary_format, d.setup))
                 } else {
                     None
                 };
@@ -7384,33 +7470,36 @@ fn atomic_commit(
                 native_plane_frame(card, state.planes.iter().find(|p| p.id == id)?, &prepared)
             };
             #[cfg(feature = "amdgpu")]
-            let native_presentations: Vec<NativePresentation> = native_displays
-                .iter()
-                .filter(|_| amdgpu)
-                .filter(|dp| dp.setup.overlay_count() > 0 || dp.setup.primary.is_some())
-                .map(|dp| {
-                    let primary = card
-                        .native_planes
-                        .iter()
-                        .find(|p| p.primary_of == Some(dp.crtc_id))
-                        .and_then(|p| native_frame(&card, p.id))
-                        .map(|f| placed_primary_frame(&card, f, dp));
-                    let overlays = core::array::from_fn(|k| {
-                        dp.overlays[k]
-                            .and_then(|id| native_frame(&card, id))
-                            .map(|f| placed_overlay_frame(&card, f, dp, k))
-                    });
-                    let ticket = flip_tickets
-                        .iter()
-                        .find(|(id, _)| *id == dp.crtc_id)
-                        .map(|(_, t)| *t);
-                    (dp.crtc_id, primary, overlays, ticket)
-                })
-                .collect();
+            let mut native_presentations = buffers.presentations;
+            #[cfg(feature = "amdgpu")]
+            native_presentations.extend(
+                native_displays
+                    .iter()
+                    .filter(|_| amdgpu)
+                    .filter(|dp| dp.setup.overlay_count() > 0 || dp.setup.primary.is_some())
+                    .map(|dp| {
+                        let primary = card
+                            .native_planes
+                            .iter()
+                            .find(|p| p.primary_of == Some(dp.crtc_id))
+                            .and_then(|p| native_frame(&card, p.id))
+                            .map(|f| placed_primary_frame(&card, f, dp));
+                        let overlays = core::array::from_fn(|k| {
+                            dp.overlays[k]
+                                .and_then(|id| native_frame(&card, id))
+                                .map(|f| placed_overlay_frame(&card, f, dp, k))
+                        });
+                        let ticket = flip_tickets
+                            .iter()
+                            .find(|(id, _)| *id == dp.crtc_id)
+                            .map(|(_, t)| *t);
+                        (dp.crtc_id, primary, overlays, ticket)
+                    }),
+            );
             #[cfg(not(feature = "amdgpu"))]
             let native_presentations: Vec<NativePresentation> = Vec::new();
             // ... the others each plane on its own, as before.
-            let presentations: Vec<_> = active_planes
+            let frames = active_planes
                 .iter()
                 .filter(|&&(crtc_id, _)| {
                     !native_presentations
@@ -7440,8 +7529,8 @@ fn atomic_commit(
                             .map(|(_, t)| *t),
                         placement,
                     ))
-                })
-                .collect();
+                });
+            presentations.extend(frames);
             Some((presentations, native_presentations, flip_tickets))
         }
     };
@@ -7461,7 +7550,7 @@ fn atomic_commit(
     }
     #[cfg(feature = "amdgpu")]
     for (display, request) in color_requests {
-        crate::amdgpu_native_kms::request_crtc_color(display, request);
+        request.send(display);
     }
     for request in connector_requests {
         match request {
@@ -8636,7 +8725,12 @@ fn handle_setcrtc_decoded(
     let intel: Option<IntelFrame>;
     // A dumb framebuffer's buffer, held until it is copied.
     let _shown_dumb: Option<DumbPin>;
+    #[cfg(feature = "amdgpu")]
+    let mut buffers = NativeCommitBuffers::default();
     {
+        #[cfg(feature = "amdgpu")]
+        let mut card = buffers.lock(mode_state, None, false)?;
+        #[cfg(not(feature = "amdgpu"))]
         let mut card = mode_state.lock();
         if let Some(a) = admission {
             a.check(&card)?;
@@ -8738,6 +8832,7 @@ fn handle_setcrtc_decoded(
                         .map_or(crate::amdgpu_navi48_boot::PlaneSetup::NONE, |p| p.setup);
                     if !setcrtc_output_format_supported(
                         &card,
+                        &mut buffers,
                         d,
                         native.connector,
                         native_wire,

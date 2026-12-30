@@ -8193,7 +8193,13 @@ amdgpu always offers atomic; CURSOR_PLANE_HOTSPOT stays VirtGPU-only.
 Navi22's native card still uses legacy KMS.
 An atomic MODE_ID blob is held to the same gate (`accepts_mode_blob`, at
 check time, so TEST_ONLY probes see it). Cards without native outputs are
-unaffected. A DRM client switching the CRTC off (SETCRTC without a
+unaffected. Native HDMI validation reserves space for the routes of all
+outputs, including unchanged DP connectors, and the format requests outside
+the card spinlock. After hotplug it rechecks capacity against the locked
+card before admission. TEST_ONLY needs no presentation buffers. Committed
+CRTC color blobs stay referenced until their bytes can be copied unlocked.
+
+A DRM client switching the CRTC off (SETCRTC without a
 framebuffer, or an atomic commit changing ACTIVE) records the request with
 `platform::request_display_active`; KMS shows the CRTC disabled with the sink
 still connected. The display monitor converges on its next pass: off
