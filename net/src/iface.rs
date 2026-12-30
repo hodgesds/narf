@@ -6605,7 +6605,15 @@ pub fn install_rx_drain(f: DrainFn) {
 /// iff any drain produced a frame. We snapshot the fn list under
 /// the lock and release before invoking so a drain callback can
 /// safely re-enter the registry (e.g. to register another iface).
+///
+/// The callers wait for a frame, some of them deep in a system call, and the
+/// receive path is as deep again: it runs on the CPU's stack for received
+/// frames ([`crate::softnet::poll_devices`]).
 pub fn drain_pump() -> bool {
+    crate::softnet::poll_devices(drain_devices)
+}
+
+fn drain_devices() -> bool {
     let fns: Vec<DrainFn> = DRAIN_FNS.lock().iter().copied().collect();
     let mut any = false;
     for f in fns {

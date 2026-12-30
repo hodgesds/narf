@@ -796,9 +796,6 @@ fn worst_path(best: &Longest<'_>, from: impl Fn(&str) -> bool) -> (u64, Vec<Stri
     while let Some((_, Some(next))) = best.get(cur) {
         path.push((*next).to_string());
         cur = next;
-        if path.len() > 64 {
-            break;
-        }
     }
     (*bytes, path)
 }

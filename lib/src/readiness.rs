@@ -599,14 +599,6 @@ impl Readiness {
         let _ = self.set_event_with_exclusive_id(add, clear, event);
     }
 
-    /// [`set_event`](Self::set_event) of a cell whose event another cell made at the
-    /// same place may be passing on, with its lock held: an epoll that is watched by
-    /// another epoll. The caller says with this that no cell is reached from itself.
-    pub fn set_event_chained(&self, add: u32, clear: u32, event: u32) {
-        let mut g = self.inner.lock_chained();
-        self.event_locked(&mut g, add, clear, event, |_, waker| waker.wake_by_ref());
-    }
-
     /// [`set_event`](Self::set_event), additionally returning the id of the
     /// exclusive waiter selected by this event. The waker has already fired
     /// before this returns. Providers with synchronous producer/consumer
@@ -697,6 +689,16 @@ impl Readiness {
         let _ = self.publish_sample_with_exclusive_wake(sample, add, clear, event, |_, waker| {
             waker.wake_by_ref();
         });
+    }
+
+    /// [`publish_sample`](Self::publish_sample) of a cell whose event another
+    /// cell made at the same place may be passing on, with its lock held: an
+    /// epoll that is watched by another epoll. The caller says with this that no
+    /// cell is reached from itself.
+    pub fn publish_sample_chained(&self, sample: u64, add: u32, clear: u32, event: u32) {
+        let mut g = self.inner.lock_chained();
+        let (add, clear) = g.admit(sample, add, clear);
+        self.event_locked(&mut g, add, clear, event, |_, waker| waker.wake_by_ref());
     }
 
     /// [`publish_sample`](Self::publish_sample) with the exclusive wake of

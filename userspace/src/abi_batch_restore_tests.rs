@@ -160,7 +160,7 @@ fn with_fat_file(
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *BR_AS.lock() = Some(Arc::clone(&aspace));
+        drop(BR_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_br_as);
         let result = (|| {
             let device = Arc::new(CountingBlockDevice {
@@ -195,7 +195,7 @@ fn with_fat_file(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *BR_AS.lock() = None;
+        drop(BR_AS.replace(None));
         result
     })
 }

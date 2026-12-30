@@ -159,7 +159,7 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
         );
-        *DEVICE_AS.lock() = Some(space.clone());
+        drop(DEVICE_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(lookup_device_as);
         let outcome = (|| -> Result<(), &'static str> {
             let fd = crate::fd::install(
@@ -248,7 +248,7 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *DEVICE_AS.lock() = None;
+        drop(DEVICE_AS.replace(None));
         outcome
     });
     FRAMES.lock().clear();
@@ -376,7 +376,7 @@ fn smoke_abi_device_mmap_write_combining() -> TestResult {
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
         );
-        *DEVICE_AS.lock() = Some(space.clone());
+        drop(DEVICE_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(lookup_device_as);
         let outcome = (|| -> Result<(), &'static str> {
             let fd = crate::fd::install(
@@ -438,7 +438,7 @@ fn smoke_abi_device_mmap_write_combining() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *DEVICE_AS.lock() = None;
+        drop(DEVICE_AS.replace(None));
         outcome
     });
     WC_FRAMES.lock().clear();
@@ -571,7 +571,7 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
         );
-        *DEVICE_AS.lock() = Some(space.clone());
+        drop(DEVICE_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(lookup_device_as);
         let device = narf_lib::tcb_arena::TcbArc::new(PfnDevice);
         let install = |device: &narf_lib::tcb_arena::TcbArc<PfnDevice>| {
@@ -723,7 +723,7 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *DEVICE_AS.lock() = None;
+        drop(DEVICE_AS.replace(None));
         drop(space);
         if outcome.is_ok()
             && (PFN_TOKENS_DROPPED.load(Ordering::Acquire) != 2
@@ -884,11 +884,11 @@ fn smoke_abi_device_mmap_object_faults_and_unmaps() -> TestResult {
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
         );
-        *DEVICE_AS.lock() = Some(space.clone());
+        drop(DEVICE_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(lookup_device_as);
         let outcome = object_mapping(&space, &frames);
         crate::handlers::restore_address_space_lookup(None);
-        *DEVICE_AS.lock() = None;
+        drop(DEVICE_AS.replace(None));
         outcome
     });
     OBJECT_FRAMES.lock().clear();

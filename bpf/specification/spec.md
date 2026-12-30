@@ -215,6 +215,7 @@ between polls without moving a CPU-local lease.
 ```rust
 // bpf/src/domain.rs — execution confinement
 pub fn enter() -> Confined; // CPU-local, !Send + preempt-disabled atomic scope
+pub fn is_open() -> bool; // whether the caller is inside such a scope
 pub async fn run_sleepable<F: Future>(future: F) -> F::Output;
 ```
 

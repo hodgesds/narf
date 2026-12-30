@@ -2375,7 +2375,7 @@ mod tests {
 
     fn smoke_mmap_linux_validation_errno_order() -> TestResult {
         let aspace = Arc::new(AddressSpace::empty());
-        *USER_AS.lock() = Some(aspace);
+        drop(USER_AS.replace(Some(aspace)));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -2431,7 +2431,7 @@ mod tests {
             arg4: u64::MAX,
             ..SyscallArgs::default()
         });
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if unaligned_offset != Some(22)
             || bad_fd_precedes_zero_len != Some(9)
@@ -2467,7 +2467,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -2494,7 +2494,7 @@ mod tests {
             install(crate::fd::O_RDWR),
         ) else {
             crate::fd::__test_reset();
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("could not install test file descriptors");
         };
 
@@ -2525,7 +2525,7 @@ mod tests {
             crate::mapped_file::unmap_current(base);
         }
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         let is_errno = |ret: Option<SyscallReturn>, errno: i64| {
             ret.is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value as i64 == -errno)
@@ -2593,7 +2593,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -2620,7 +2620,7 @@ mod tests {
             install(TcbArc::new(NoexecFile), crate::fd::O_WRONLY),
         ) else {
             crate::fd::__test_reset();
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("could not install test file descriptors");
         };
         let invoke = |fd: u32, prot: u64, flags: u64| {
@@ -2665,7 +2665,7 @@ mod tests {
         let may_write = mapped.is_some_and(|perms| perms.may(RegionPerms::WRITE));
         unmap();
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if validate_unknown != Some(-EOPNOTSUPP)
             || validate_noreplace != Some(-EOPNOTSUPP)
@@ -2705,7 +2705,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -2723,7 +2723,7 @@ mod tests {
             },
         ) else {
             crate::fd::__test_reset();
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("could not install a test file descriptor");
         };
         let invoke = |offset: u64, len: u64, flags: u64| {
@@ -2752,7 +2752,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(BASE));
         crate::mapped_file::unmap_current(BASE);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if [shared, two_pages, private, no_type] != [Some(-EOVERFLOW); 4] {
             return TestResult::Fail("a file range past 2^64 was not refused with EOVERFLOW");
@@ -2822,7 +2822,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -2842,7 +2842,7 @@ mod tests {
                 status_flags: crate::fd::O_RDWR,
             },
         ) else {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("could not install the probe descriptor");
         };
         let mut ctx = TestCtx {
@@ -2860,7 +2860,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(BASE));
         crate::mapped_file::unmap_current(BASE);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if probe.calls.load(Ordering::Relaxed) != 1 {
             return TestResult::Fail("MAP_FIXED did not prepare the shared backing once");
@@ -2961,7 +2961,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3003,7 +3003,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(BASE));
         crate::mapped_file::unmap_current(BASE);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if idle != Some((Some(EINVAL), 1)) {
             return TestResult::Fail("device memory with nothing pending was not asked for once");
@@ -3032,7 +3032,7 @@ mod tests {
         const MAP_FIXED_NOREPLACE: u64 = 0x0010_0000;
 
         let aspace = Arc::new(AddressSpace::empty());
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3084,7 +3084,7 @@ mod tests {
             .lookup(VirtAddr::new(BASE + 4096))
             .is_some_and(|region| region.perms.contains(RegionPerms::WRITE));
 
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         if !initial_ok || occupied_errno != Some(17) || !original_intact {
             return TestResult::Fail("MAP_FIXED_NOREPLACE replaced an occupied mapping");
         }
@@ -3107,7 +3107,7 @@ mod tests {
         const MAP_FIXED_NOREPLACE: u64 = 0x0010_0000;
 
         let aspace = Arc::new(AddressSpace::empty());
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3155,7 +3155,7 @@ mod tests {
             arg4: u64::MAX,
             ..SyscallArgs::default()
         });
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         if !arena_ok || !arena_registered {
             return TestResult::Fail("MAP_FIXED_NOREPLACE at 1 GiB was refused");
         }
@@ -3248,7 +3248,7 @@ mod tests {
         {
             return TestResult::Fail("could not register the unrelated VMA");
         }
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3267,21 +3267,21 @@ mod tests {
         let base = match mmap.ret {
             Some(ret) if ret.status == SyscallReturn::OK && (ret.value as i64) > 0 => ret.value,
             _ => {
-                *USER_AS.lock() = None;
+                drop(USER_AS.replace(None));
                 return TestResult::Fail("an unrelated VMA poisoned sys_mmap");
             }
         };
         if aspace.lookup(narf_memory::VirtAddr::new(base)).is_none() {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("sys_mmap returned an unregistered range");
         }
         // The control proves why this catches a regression to `materialize()`.
         // SAFETY: the test-owned user root is still live.
         if unsafe { aspace.materialize() } != Err(narf_memory::AddressSpaceError::Overlap) {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("control VMA no longer rejects a full materialization");
         }
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         TestResult::Pass
     }
     kernel_test_in!("userspace", smoke_sys_mmap_does_not_revisit_unrelated_vmas);
@@ -3359,7 +3359,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3375,7 +3375,7 @@ mod tests {
         } else {
             TestResult::Skip("no free 2 MiB buddy blocks to grow the pool")
         };
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         drop(aspace);
         resize(before.nr);
         verdict
@@ -3402,7 +3402,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3465,7 +3465,7 @@ mod tests {
                 .is_none()
         };
 
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         if !populated_ok || !populated_backed || !populated_mapped {
             return TestResult::Fail("MAP_POPULATE left accessible anonymous pages lazy");
         }
@@ -3495,7 +3495,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3527,7 +3527,7 @@ mod tests {
                     .is_some()
         };
 
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         if !ok || !backed || !mapped {
             return TestResult::Fail("MAP_POPULATE left anonymous shared pages lazy");
         }
@@ -3655,7 +3655,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3674,7 +3674,7 @@ mod tests {
         let base = match mmap.ret {
             Some(ret) if ret.status == SyscallReturn::OK && (ret.value as i64) > 0 => ret.value,
             _ => {
-                *USER_AS.lock() = None;
+                drop(USER_AS.replace(None));
                 return TestResult::Fail("anonymous MAP_SHARED mmap failed");
             }
         };
@@ -3684,14 +3684,14 @@ mod tests {
                 && region.phys.is_empty()
         });
         if !initially_lazy || aspace.memory_stats().resident_pages != 0 {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("anonymous MAP_SHARED eagerly allocated data pages");
         }
 
         // SAFETY: the test owns this live user root and the address is inside
         // the VMA just published above.
         if unsafe { aspace.demand_alloc_page(VirtAddr::new(base + 4096)) }.is_err() {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("anonymous MAP_SHARED middle-page fault failed");
         }
         let phys = match aspace.lookup(VirtAddr::new(base)) {
@@ -3704,12 +3704,12 @@ mod tests {
                 region.phys[1]
             }
             _ => {
-                *USER_AS.lock() = None;
+                drop(USER_AS.replace(None));
                 return TestResult::Fail("anonymous MAP_SHARED fault did not stay sparse");
             }
         };
         if aspace.memory_stats().resident_pages != 1 {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("one shared-anonymous fault charged more than one page");
         }
         // SAFETY: `phys` is the live allocator frame owned by the mapping's
@@ -3718,16 +3718,16 @@ mod tests {
             .iter()
             .any(|byte| *byte != 0)
         {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("fresh shared-anonymous page was not zeroed");
         }
 
         if aspace.unmap_region(VirtAddr::new(base)).is_err() {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("anonymous MAP_SHARED unmap failed");
         }
         crate::mapped_file::unmap_current(base);
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         TestResult::Pass
     }
     kernel_test_in!(
@@ -3742,7 +3742,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3847,7 +3847,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(base));
         crate::mapped_file::unmap_current(base);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         TestResult::Pass
     }
     kernel_test_in!(
@@ -3867,7 +3867,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -4048,7 +4048,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -4250,7 +4250,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(base));
         crate::mapped_file::unmap_current(base);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         TestResult::Pass
     }
     kernel_test_in!(
@@ -4279,7 +4279,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err(TestResult::Fail("new_for_user failed")),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -4307,7 +4307,7 @@ mod tests {
 
     fn fallback_test_teardown() {
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
     }
 
@@ -5279,7 +5279,7 @@ mod tests {
                 return TestResult::Fail("second new_for_user failed");
             }
         };
-        *USER_AS.lock() = Some(other);
+        drop(USER_AS.replace(Some(other)));
         if call_syscall(crate::handlers::sys_sync, SyscallArgs::default()).is_err() {
             fallback_test_teardown();
             return TestResult::Fail("sync(2) failed");
@@ -5373,7 +5373,7 @@ mod tests {
         // SAFETY: the syscall runs with paging active; this allocates an
         // independent user address space without switching the active one.
         let aspace = Arc::new(unsafe { AddressSpace::new_for_user() }.ok()?);
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(ARENA_TASK, Ordering::Relaxed);
@@ -5385,7 +5385,7 @@ mod tests {
     fn arena_test_teardown() {
         crate::fd::__test_reset();
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
     }
 
     fn install_fd(ops: TcbArc<dyn FileOps>) -> Option<u32> {
@@ -5766,7 +5766,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);

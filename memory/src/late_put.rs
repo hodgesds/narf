@@ -13,6 +13,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -23,7 +24,9 @@ use super::{AddressSpace, MmUser};
 #[derive(Debug)]
 struct Held {
     user: Option<MmUser>,
-    next: Option<Box<Held>>,
+    /// The next one in [`LAST_USERS`], which does not go with this one: the list can be
+    /// long, and [`put_last_users`] takes it apart one by one. `None` outside the list.
+    next: ManuallyDrop<Option<Box<Held>>>,
 }
 
 /// A user of an address space ([`AddressSpace::mmget_not_zero`]) which may be let go of
@@ -49,7 +52,7 @@ impl LateUser {
         let mut held = narf_lib::sync::with_shared_alloc(|| {
             Box::try_new(Held {
                 user: None,
-                next: None,
+                next: ManuallyDrop::new(None),
             })
         })
         .ok()?;
@@ -83,7 +86,7 @@ impl Drop for LateUser {
         }
         {
             let mut last = LAST_USERS.lock();
-            held.next = last.take();
+            held.next = ManuallyDrop::new(last.take());
             *last = Some(held);
         }
         // SAFETY: only `set_last_user_hook` stores there, a `fn()`.
@@ -158,5 +161,42 @@ mod tests {
     kernel_test_in!(
         "memory/sparse-teardown",
         smoke_memory_late_user_leaves_the_exit_to_a_worker
+    );
+
+    /// The worker ends every address space that waits for it, not the first alone.
+    fn smoke_memory_late_users_are_all_let_go() -> TestResult {
+        let mut spaces = alloc::vec::Vec::new();
+        let mut users = alloc::vec::Vec::new();
+        for _ in 0..3 {
+            // SAFETY: as in the test above.
+            let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+                return TestResult::Skip("no memory for an address space");
+            };
+            let space = Arc::new(space);
+            space.scheduler_attach_user_task();
+            let Some(user) = LateUser::of(&space) else {
+                return TestResult::Fail("a live address space got no user");
+            };
+            if space.scheduler_detach_user_task() {
+                return TestResult::Fail("the exit of the task was counted as the last user");
+            }
+            users.push(user);
+            spaces.push(space);
+        }
+        // As above: they are all in the list before a worker looks at it.
+        let hook = HOOK.load(Ordering::Acquire);
+        fn nobody() {}
+        HOOK.store(nobody as fn() as usize, Ordering::Release);
+        drop(users);
+        HOOK.store(hook, Ordering::Release);
+        put_last_users();
+        if spaces.iter().any(|space| space.scheduler_user_tasks() != 0) {
+            return TestResult::Fail("an address space in the list was not ended");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/sparse-teardown",
+        smoke_memory_late_users_are_all_let_go
     );
 }

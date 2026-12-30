@@ -7382,13 +7382,6 @@ static TASK_MOUNT_NS: narf_lib::sync::IrqSafeSpinLock<
 static TASK_MOUNT_NS_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-fn task_mount_ns_init() {
-    let mut g = TASK_MOUNT_NS.lock();
-    if g.is_none() {
-        *g = Some(alloc::collections::BTreeMap::new());
-    }
-}
-
 /// Look up the calling task's mount namespace. None means the task
 /// shares the global registry (the default).
 pub fn current_mount_namespace() -> Option<alloc::sync::Arc<narf_filesystem::MountNamespace>> {
@@ -7453,7 +7446,9 @@ pub(crate) fn clear_current_mount_namespace_for_test() {
 /// left installed.
 #[doc(hidden)]
 pub fn __test_mount_namespaces_reset() {
-    *TASK_MOUNT_NS.lock() = Some(alloc::collections::BTreeMap::new());
+    // Dropped after the table's lock is released.
+    let old = TASK_MOUNT_NS.lock().take();
+    drop(old);
     TASK_MOUNT_NS_COUNT.store(0, core::sync::atomic::Ordering::Release);
 }
 
@@ -8192,14 +8187,17 @@ pub fn install_initial_mount_namespace(task: u64) {
 /// any existing entry. Used by `setns` and the fork-inheritance
 /// path.
 pub fn install_mount_namespace(task: u64, ns: alloc::sync::Arc<narf_filesystem::MountNamespace>) {
-    task_mount_ns_init();
     let mut g = TASK_MOUNT_NS.lock();
-    if let Some(m) = g.as_mut() {
-        if m.insert(task, alloc::sync::Arc::clone(&ns)).is_none() {
-            TASK_MOUNT_NS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
-        }
+    let old = g
+        .get_or_insert_with(alloc::collections::BTreeMap::new)
+        .insert(task, alloc::sync::Arc::clone(&ns));
+    if old.is_none() {
+        TASK_MOUNT_NS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
     drop(g);
+    // With its last reference a namespace lets go of its mounts, which take locks of
+    // their own.
+    drop(old);
     // Only now is the task found to be in it.
     ns.store().set_entered();
 }
@@ -8208,12 +8206,12 @@ fn remove_mount_namespace(task: u64) {
     if TASK_MOUNT_NS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    if TASK_MOUNT_NS
+    // Dropped after the table's lock is released, as in `install_mount_namespace`.
+    let old = TASK_MOUNT_NS
         .lock()
         .as_mut()
-        .and_then(|namespaces| namespaces.remove(&task))
-        .is_some()
-    {
+        .and_then(|namespaces| namespaces.remove(&task));
+    if old.is_some() {
         TASK_MOUNT_NS_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
     }
 }

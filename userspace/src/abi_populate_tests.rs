@@ -124,7 +124,7 @@ fn lookup_pop_as() -> Option<Arc<AddressSpace>> {
 /// test swaps this from parent to child mid-test, the way a real
 /// context switch would change which space the syscall acts on.
 fn set_current_as(aspace: &Arc<AddressSpace>) {
-    *POP_AS.lock() = Some(Arc::clone(aspace));
+    drop(POP_AS.replace(Some(Arc::clone(aspace))));
 }
 
 fn fresh_aspace() -> Result<Arc<AddressSpace>, &'static str> {
@@ -144,7 +144,7 @@ fn with_aspace(body: impl FnOnce(&Arc<AddressSpace>) -> Result<(), &'static str>
         crate::handlers::install_address_space_lookup(lookup_pop_as);
         let result = body(&aspace);
         crate::handlers::restore_address_space_lookup(None);
-        *POP_AS.lock() = None;
+        drop(POP_AS.replace(None));
         result
     })
 }
@@ -199,7 +199,7 @@ fn with_fat_file(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *POP_AS.lock() = None;
+        drop(POP_AS.replace(None));
         result
     })
 }

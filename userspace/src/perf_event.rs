@@ -6274,36 +6274,41 @@ pub(crate) fn sample_from_irq_for_test(task: u64, ip: u64) {
     }
 }
 
-pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
-    let owner = crate::handlers::current_task_id();
-    fd::with_table(owner, |table| {
-        if let Some(event) = table
-            .get(fd_num)
-            .and_then(|entry| entry.ops.as_any())
-            .and_then(|any| any.downcast_ref::<PerfEventFile>())
-        {
-            if !event.enabled.load(Ordering::Acquire) || !event.tracks_task(task) {
-                return false;
-            }
-            let mut context = SampledContext::kernel_at(&ip);
-            context.period = event.sample_period.load(Ordering::Acquire);
-            let _ = event.sample_record(
-                &context,
-                task,
-                RecordIdentity::of(task, event.clock.now()),
-                narf_lib::percpu::current_cpu(),
-                &[],
-                task_cgroup_id(task),
-            );
-            deliver_sigtrap(event, task, 0);
-            if event.overflow() {
-                narf_net::readiness::bump_generation();
-            }
-            return true;
-        }
-        false
+/// The file `fd_num` of the current task. Its table is not locked any more: what
+/// a test does to an event may wake a poller, and no table is held for that.
+fn file_for_test(fd_num: u32) -> Option<TcbArc<dyn FileOps>> {
+    fd::with_table(crate::handlers::current_task_id(), |table| {
+        table.get(fd_num).map(|entry| TcbArc::clone(&entry.ops))
     })
-    .unwrap_or(false)
+    .flatten()
+}
+
+pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
+    let file = file_for_test(fd_num);
+    let Some(event) = file.as_ref().and_then(as_perf_event) else {
+        return false;
+    };
+    if !event.enabled.load(Ordering::Acquire) || !event.tracks_task(task) {
+        return false;
+    }
+    // As the interrupt that takes a sample.
+    narf_lib::sync::without_interrupts(|| {
+        let mut context = SampledContext::kernel_at(&ip);
+        context.period = event.sample_period.load(Ordering::Acquire);
+        let _ = event.sample_record(
+            &context,
+            task,
+            RecordIdentity::of(task, event.clock.now()),
+            narf_lib::percpu::current_cpu(),
+            &[],
+            task_cgroup_id(task),
+        );
+        deliver_sigtrap(event, task, 0);
+        if event.overflow() {
+            narf_net::readiness::bump_generation();
+        }
+    });
+    true
 }
 
 /// How many events a hook about `task` on `cpu` looks at: those of the task's
@@ -6439,45 +6444,40 @@ pub(crate) fn end_tick_for_test() {
 
 #[cfg(feature = "kernel-test")]
 pub(crate) fn expire_software_clock_for_test(fd_num: u32) -> bool {
-    fd::with_table(current_task_id(), |table| {
-        let Some(event) = table
-            .get(fd_num)
-            .and_then(|entry| entry.ops.as_any())
-            .and_then(|any| any.downcast_ref::<PerfEventFile>())
-        else {
-            return false;
-        };
-        let Some(clock) = &event.software_clock else {
-            return false;
-        };
-        clock.expire_for_test(narf_lib::percpu::current_cpu());
-        true
-    })
-    .unwrap_or(false)
+    file_for_test(fd_num).is_some_and(|file| expire_clock_of_for_test(&file))
+}
+
+/// [`expire_software_clock_for_test`] for a caller that has the file already, and
+/// may hold locks under which no descriptor table is taken.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn expire_clock_of_for_test(file: &TcbArc<dyn FileOps>) -> bool {
+    let Some(clock) = as_perf_event(file).and_then(|event| event.software_clock.as_ref()) else {
+        return false;
+    };
+    clock.expire_for_test(narf_lib::percpu::current_cpu());
+    true
 }
 
 /// The task context that holds the cgroup event at `fd_num` leaves the event's
 /// CPU, in a switch that read the clock at `now`.
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 pub(crate) fn cgroup_ctx_out_at_for_test(fd_num: u32, now: u64) -> bool {
-    fd::with_table(current_task_id(), |table| {
-        let Some(event) = table
-            .get(fd_num)
-            .and_then(|entry| entry.ops.as_any())
-            .and_then(|any| any.downcast_ref::<PerfEventFile>())
-            .filter(|event| event.is_cgroup_event())
-        else {
-            return false;
-        };
-        let cpu = event.target_cpu() as usize;
-        let task = event.sched.lock().ctx_task[cpu];
-        if task == NO_TASK {
-            return false;
-        }
-        event.task_ctx_out(cpu, task, now);
-        true
-    })
-    .unwrap_or(false)
+    let file = file_for_test(fd_num);
+    let Some(event) = file
+        .as_ref()
+        .and_then(as_perf_event)
+        .filter(|event| event.is_cgroup_event())
+    else {
+        return false;
+    };
+    let cpu = event.target_cpu() as usize;
+    let task = event.sched.lock().ctx_task[cpu];
+    if task == NO_TASK {
+        return false;
+    }
+    // As the switch.
+    narf_lib::sync::without_interrupts(|| event.task_ctx_out(cpu, task, now));
+    true
 }
 
 /// `__perf_event_read_size`: the bytes a read of an event with `read_format`

@@ -352,7 +352,8 @@ impl VideoDevice {
         // `vb2_buffer_done` wakes for every frame, not for the first alone.
         self.readiness.set_event(READABLE, 0, READABLE);
         if let Some(meta) = self.meta_node.as_ref().filter(|_| timestamp != 0) {
-            let mut meta = meta.lock();
+            // The video node comes first, then its metadata node.
+            let mut meta = meta.lock_nested(1);
             if crate::v4l2_ioctl::complete_metadata(&mut meta, timestamp, sequence, failed) {
                 meta.readiness.set_event(READABLE, 0, READABLE);
             }
@@ -3567,7 +3568,9 @@ pub mod v4l2_tests {
         if ext_ctrls(&dev, &m, 72, 0, &both) != (0, vec![1, 21], 0) || inactive() {
             return TestResult::Fail("a request may take the exposure over");
         }
-        for (value, taken) in [(-5, 1), (15, 11), (16, 21), (99, 100), (200, 100)] {
+        // An exposure time has no sign, so that one below 0 is a large one
+        // (`clamp_t(u32, …)` in `uvc_ctrl_clamp`).
+        for (value, taken) in [(-5, 100), (0, 1), (15, 11), (16, 21), (99, 100), (200, 100)] {
             if ext_ctrls(&dev, &m, 72, 0, &[(EXPOSURE, value)]) != (0, vec![taken], 0) {
                 return TestResult::Fail("a value should go to the nearest step");
             }

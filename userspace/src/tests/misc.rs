@@ -155,7 +155,7 @@ fn smoke_userspace_shared_ring_kick_round_trip() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user"),
     };
-    *USER_AS_SR.lock() = Some(addr_space);
+    drop(USER_AS_SR.replace(Some(addr_space)));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -311,7 +311,7 @@ fn smoke_userspace_shared_ring_kick_round_trip() -> TestResult {
         return TestResult::Fail("wrong-domain completion was not Forbidden");
     }
 
-    *USER_AS_SR.lock() = None;
+    drop(USER_AS_SR.replace(None));
     crate::fd::__test_reset();
     crate::handlers::__test_bootstrap_reset();
     __test_clear_global();
@@ -359,7 +359,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    *USER_AS_RT.lock() = Some(addr_space);
+    drop(USER_AS_RT.replace(Some(addr_space)));
 
     install_address_space_lookup(rt_as_lookup);
     install_task_id_lookup(rt_task_lookup);
@@ -399,7 +399,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
     };
     kernel_syscall_entry(Syscall::Bootstrap.raw(), &mut ctx);
     if !matches!(ctx.ret, Some(r) if r.status == SyscallReturn::OK) {
-        *USER_AS_RT.lock() = None;
+        drop(USER_AS_RT.replace(None));
         __test_clear_global();
         crate::handlers::__test_bootstrap_reset();
         return TestResult::Fail("Bootstrap returned non-Ok");
@@ -410,7 +410,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
     let kernel_ends = match crate::take_kernel_ends(FAKE_TASK) {
         Some(e) => e,
         None => {
-            *USER_AS_RT.lock() = None;
+            drop(USER_AS_RT.replace(None));
             __test_clear_global();
             crate::handlers::__test_bootstrap_reset();
             return TestResult::Fail("kernel ring ends missing post-Bootstrap");
@@ -419,7 +419,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
     let user_ends = match crate::take_user_ends(FAKE_TASK) {
         Some(e) => e,
         None => {
-            *USER_AS_RT.lock() = None;
+            drop(USER_AS_RT.replace(None));
             __test_clear_global();
             crate::handlers::__test_bootstrap_reset();
             return TestResult::Fail("user ring ends missing post-Bootstrap");
@@ -454,7 +454,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
 
     narf_scheduler::run_until_empty();
 
-    *USER_AS_RT.lock() = None;
+    drop(USER_AS_RT.replace(None));
     __test_clear_global();
     crate::handlers::__test_bootstrap_reset();
 
@@ -3727,7 +3727,7 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    *USER_AS_ABI.lock() = Some(addr_space);
+    drop(USER_AS_ABI.replace(Some(addr_space)));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -3851,7 +3851,7 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
 
     narf_scheduler::run_until_empty();
 
-    *USER_AS_ABI.lock() = None;
+    drop(USER_AS_ABI.replace(None));
     crate::fd::__test_reset();
     crate::handlers::__test_bootstrap_reset();
     __test_clear_global();
@@ -3902,7 +3902,7 @@ fn smoke_abi_dispatcher_serves_mmap() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    *USER_AS_MMAP.lock() = Some(addr_space);
+    drop(USER_AS_MMAP.replace(Some(addr_space)));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -4013,7 +4013,7 @@ fn smoke_abi_dispatcher_serves_mmap() -> TestResult {
 
     narf_scheduler::run_until_empty();
 
-    *USER_AS_MMAP.lock() = None;
+    drop(USER_AS_MMAP.replace(None));
     crate::fd::__test_reset();
     crate::handlers::__test_bootstrap_reset();
     __test_clear_global();

@@ -239,7 +239,7 @@ impl<I: Io> Engine<I> {
         let result = async {
             let running = self.enable_blank(blank, timeout_us).await?;
             let l = self.layout;
-            for (at, mask) in l.idle {
+            for (at, mask) in l.idle() {
                 // A fused OTG's witnesses are (0, 0): never read.
                 if mask != 0
                     && at != l.otg(pipe, CONTROL)

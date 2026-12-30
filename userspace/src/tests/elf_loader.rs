@@ -4335,7 +4335,7 @@ fn smoke_userspace_exec_demand_pages_text_from_file() -> TestResult {
     let root = proc.address_space.root;
     let text_va = proc.program_bias.wrapping_add(SEG_FOFF);
     let resident = proc.address_space.memory_stats().resident_pages;
-    *DEMAND_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(DEMAND_AS.replace(Some(Arc::clone(&proc.address_space))));
     install_address_space_lookup(demand_as_lookup);
     {
         // Printed next to `BENCH exec-load`'s eager figure so the saving is a
@@ -4415,7 +4415,7 @@ fn smoke_userspace_exec_demand_pages_text_from_file() -> TestResult {
         Ok(())
     };
     let verdict = checks();
-    *DEMAND_AS.lock() = None;
+    drop(DEMAND_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);
@@ -4541,7 +4541,7 @@ fn smoke_userspace_exec_demand_zero_fills_split_bss_page() -> TestResult {
     };
     let root = proc.address_space.root;
     let seg_va = proc.program_bias.wrapping_add(SEG_FOFF);
-    *SPLIT_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(SPLIT_AS.replace(Some(Arc::clone(&proc.address_space))));
     install_address_space_lookup(split_as_lookup);
 
     let checks = || -> Result<(), &'static str> {
@@ -4602,7 +4602,7 @@ fn smoke_userspace_exec_demand_zero_fills_split_bss_page() -> TestResult {
         Ok(())
     };
     let verdict = checks();
-    *SPLIT_AS.lock() = None;
+    drop(SPLIT_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);
@@ -4741,7 +4741,7 @@ fn smoke_userspace_exec_reads_headers_not_whole_file() -> TestResult {
     };
     let after_load = READ_BYTES.load(Ordering::Relaxed);
     let text_va = proc.program_bias.wrapping_add(SEG_FOFF);
-    *EXEC_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(EXEC_AS.replace(Some(Arc::clone(&proc.address_space))));
     install_address_space_lookup(exec_as_lookup);
 
     let checks = || -> Result<(), &'static str> {
@@ -4771,7 +4771,7 @@ fn smoke_userspace_exec_reads_headers_not_whole_file() -> TestResult {
         Ok(())
     };
     let verdict = checks();
-    *EXEC_AS.lock() = None;
+    drop(EXEC_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);
@@ -4921,7 +4921,7 @@ fn smoke_userspace_exec_loads_multi_gigabyte_binary() -> TestResult {
     let root = proc.address_space.root;
     let text_va = proc.program_bias.wrapping_add(SEG_FOFF);
     let resident = proc.address_space.memory_stats().resident_pages;
-    *HUGE_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(HUGE_AS.replace(Some(Arc::clone(&proc.address_space))));
     install_address_space_lookup(huge_as_lookup);
 
     let checks = || -> Result<(), &'static str> {
@@ -4981,7 +4981,7 @@ fn smoke_userspace_exec_loads_multi_gigabyte_binary() -> TestResult {
         Ok(())
     };
     let verdict = checks();
-    *HUGE_AS.lock() = None;
+    drop(HUGE_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);

@@ -89,11 +89,11 @@ fn with_ipc_shm_as(
         Ok(as_ref) => Arc::new(as_ref),
         Err(_) => return Err("failed to create shared-memory test address space"),
     };
-    *IPC_SHM_AS.lock() = Some(Arc::clone(&as_ref));
+    drop(IPC_SHM_AS.replace(Some(Arc::clone(&as_ref))));
     crate::handlers::install_address_space_lookup(lookup_ipc_shm_as);
     let result = body(&as_ref);
     crate::handlers::restore_address_space_lookup(None);
-    *IPC_SHM_AS.lock() = None;
+    drop(IPC_SHM_AS.replace(None));
     result
 }
 
@@ -4685,6 +4685,57 @@ fn smoke_abi_sysvipc_namespace_share_and_isolation() -> TestResult {
 kernel_test_in!(
     "syscall_abi/sysvipc_namespace",
     smoke_abi_sysvipc_namespace_share_and_isolation
+);
+
+/// A namespace ends, and the semaphores and queues in it, when its last task unshares,
+/// joins another one or exits. The tables of these objects are locked then, and a task's
+/// namespace is looked up with them locked: the lock checker of the kernel tests fails this
+/// one if a namespace ends with the lock of that lookup held.
+#[cfg(feature = "container")]
+fn smoke_abi_sysvipc_objects_end_with_their_namespace() -> TestResult {
+    with_setup(|| {
+        use crate::namespaces::{
+            current_ipc_ns, release_task, setns_ipc, unshare_ipc, IpcNamespace,
+        };
+        /// How a task leaves its namespace, where it may go to another one.
+        type Leave = fn(u64, &Arc<IpcNamespace>);
+        let other = IpcNamespace::new();
+        let ways: [(Leave, &'static str); 3] = [
+            (
+                |task, _| unshare_ipc(task),
+                "a namespace outlasts the unshare of its only task",
+            ),
+            (
+                |task, other| setns_ipc(task, other.clone()),
+                "a namespace outlasts the setns of its only task",
+            ),
+            (
+                |task, _| release_task(task),
+                "a namespace outlasts the exit of its only task",
+            ),
+        ];
+        for (leave, outlasts) in ways {
+            unshare_ipc(FAKE_TASK);
+            let namespace = current_ipc_ns(FAKE_TASK)
+                .map(|ns| Arc::downgrade(&ns))
+                .ok_or("no private namespace")?;
+            let set = call(Syscall::Semget.raw(), a2(0, 1, IPC_CREAT | 0o600));
+            let queue = call(Syscall::Msgget.raw(), a1(0, IPC_CREAT | 0o600));
+            if !matches!((set, queue), (Some(0..), Some(0..))) {
+                return Err("no semaphores or no queue in a new namespace");
+            }
+            leave(FAKE_TASK, &other);
+            if namespace.upgrade().is_some() {
+                return Err(outlasts);
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/sysvipc_namespace",
+    smoke_abi_sysvipc_objects_end_with_their_namespace
 );
 
 // ── Shmat ───────────────────────────────────────────────────────────

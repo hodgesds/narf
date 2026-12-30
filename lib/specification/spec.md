@@ -70,6 +70,9 @@ pub struct IrqSafeSpinLock<T>(…);
 impl<T> IrqSafeSpinLock<T> {
     /// Disables IRQs around the critical section; safe from any context.
     pub fn lock(&self) -> SpinLockGuard<'_, T, IrqsDisabled>;
+    /// Returns the old value, so that the caller drops it with the lock
+    /// released; `*lock.lock() = value` drops it with the lock held.
+    pub fn replace(&self, value: T) -> T;
 }
 
 /// FIFO-fair ticket variants of the spinlocks above: waiters take
@@ -407,6 +410,7 @@ impl Readiness {
     ) -> Option<u64>;
     pub fn set_wake_all(&self, add: u32, clear: u32);
     pub fn publish_sample(&self, sample: u64, add: u32, clear: u32, event: u32);
+    pub fn publish_sample_chained(&self, sample: u64, add: u32, clear: u32, event: u32);
     pub fn publish_sample_with_exclusive_wake(
         &self, sample: u64, add: u32, clear: u32, event: u32,
         wake_exclusive: impl FnOnce(u64, &Waker),
@@ -452,7 +456,9 @@ needs no lock of its own around the publication: the wake runs holding the
 cell's lock and nothing else, which is what Linux holds in `__wake_up` when
 `sk_data_ready` runs after `unix_state_unlock` (net/unix/af_unix.c). A cell
 takes its levels through the numbered calls or the unnumbered ones, not both.
-AF_UNIX rings publish this way.
+AF_UNIX rings publish this way, and so does an epoll that another epoll
+watches. `publish_sample_chained` is for that epoll's event, which arrives with
+the cell below it locked; the caller says that no cell is reached from itself.
 
 `set_event_with_continuation` publishes directed provider events and relays
 remaining work to one exclusive waiter in the other direction. Pipes use OUT

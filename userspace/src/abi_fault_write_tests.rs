@@ -77,7 +77,7 @@ fn with_two_opens<S>(
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *FW_AS.lock() = Some(Arc::clone(&aspace));
+        drop(FW_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_fw_as);
         let result = (|| {
             let state = setup()?;
@@ -88,7 +88,7 @@ fn with_two_opens<S>(
             body(&TwoOpens { aspace, fd1, fd2 })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *FW_AS.lock() = None;
+        drop(FW_AS.replace(None));
         result
     })
 }

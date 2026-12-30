@@ -26,11 +26,11 @@ fn with_mem_test_as(
         Ok(as_ref) => Arc::new(as_ref),
         Err(_) => return Err("failed to create memory-test address space"),
     };
-    *MEM_TEST_AS.lock() = Some(Arc::clone(&as_ref));
+    drop(MEM_TEST_AS.replace(Some(Arc::clone(&as_ref))));
     crate::handlers::install_address_space_lookup(lookup_mem_test_as);
     let result = body(&as_ref);
     crate::handlers::restore_address_space_lookup(None);
-    *MEM_TEST_AS.lock() = None;
+    drop(MEM_TEST_AS.replace(None));
     result
 }
 
@@ -2065,7 +2065,7 @@ fn smoke_abi_mem_process_mrelease_only_dying() -> TestResult {
         }
         let dying = call(Syscall::ProcessMrelease.raw(), a1(fd as u64, 0));
 
-        *VICTIM_AS.lock() = None;
+        drop(VICTIM_AS.replace(None));
         crate::handlers::__test_swap_as_for_task_lookup(prev);
 
         if live != Some(EINVAL) {

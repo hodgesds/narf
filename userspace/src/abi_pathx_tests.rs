@@ -5031,15 +5031,17 @@ fn call_statx(dirfd: u64, path: u64, flags: u64, mask: u64, buf: u64) -> Option<
 }
 
 // A `statx` request is a metadata read, but on ext2 its path walk can still
-// queue block I/O.  The generic `poll_blocking` fallback gives up after four
-// million polls; that used to turn a healthy, slow lookup into ENOENT.  eza
-// then prints its error fallback (`.--------- 0 root -`) for every entry.
+// queue block I/O.  The generic `poll_blocking` fallback gives up after
+// `FALLBACK_POLLS` polls; that used to turn a healthy, slow lookup into ENOENT.
+// eza then prints its error fallback (`.--------- 0 root -`) for every entry.
 //
 // Match eza's real request shape: an absolute path, AT_SYMLINK_NOFOLLOW, and
 // STATX_BASIC_STATS | STATX_BTIME.  The lookup completes one poll after the
-// short budget, so this pins the stat path to the I/O completion driver.
+// short budget, so this pins the stat path to the I/O completion driver.  Each
+// poll runs a round of the executor, so the test makes that budget small.
 fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
     use alloc::boxed::Box;
+    use core::sync::atomic::Ordering;
     use narf_filesystem::{
         DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat,
     };
@@ -5062,7 +5064,8 @@ fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
         }
     }
 
-    const SLOW_LOOKUP_PENDS: u64 = 4_000_001;
+    const BUDGET: u64 = 1_000;
+    const SLOW_LOOKUP_PENDS: u64 = BUDGET + 1;
 
     struct SlowStatFile;
     impl FileOps for SlowStatFile {
@@ -5150,6 +5153,7 @@ fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
         let outcome = (|| {
             let path = b"/statx-slow/probe\0";
             let mut out = crate::handlers::linux_compat::Statx::default();
+            let budget = crate::handlers::FALLBACK_POLLS.swap(BUDGET, Ordering::Relaxed);
             let result = call_statx(
                 AT_FDCWD,
                 path.as_ptr() as u64,
@@ -5157,6 +5161,7 @@ fn smoke_abi_pathx_statx_slow_lookup_preserves_metadata() -> TestResult {
                 STATX_BASIC_STATS | 0x0800,
                 &mut out as *mut _ as u64,
             );
+            crate::handlers::FALLBACK_POLLS.store(budget, Ordering::Relaxed);
             if result != Some(0) {
                 return Err("statx gave up on a slow but successful lookup");
             }

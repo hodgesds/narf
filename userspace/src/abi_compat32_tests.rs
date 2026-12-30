@@ -642,12 +642,12 @@ fn compat_as_lookup() -> Option<alloc::sync::Arc<narf_memory::AddressSpace>> {
 
 /// Make `proc`'s address space the harness task's current one.
 fn install_compat_as(proc: &crate::UserProcess) {
-    *COMPAT_AS.lock() = Some(alloc::sync::Arc::clone(&proc.address_space));
+    drop(COMPAT_AS.replace(Some(alloc::sync::Arc::clone(&proc.address_space))));
     crate::handlers::install_address_space_lookup(compat_as_lookup);
 }
 
 fn clear_compat_as() {
-    *COMPAT_AS.lock() = None;
+    drop(COMPAT_AS.replace(None));
 }
 
 /// `arch_pick_mmap_layout` / `arch_get_unmapped_area` and `load_elf_binary`'s
