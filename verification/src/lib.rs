@@ -348,6 +348,7 @@ fn run_test(run: fn() -> TestResult) -> TestResult {
     let before = lock_reports("before this test");
     let result = run();
     narf_userspace::handlers::__test_reset_task_id_lookup();
+    free_deferred_memory();
     if lock_reports("in this test") || before {
         if let TestResult::Fail(why) = result {
             let _ = writeln!(Writer, "  (and it failed: {why})");
@@ -355,6 +356,15 @@ fn run_test(run: fn() -> TestResult) -> TestResult {
         return TestResult::Fail("locks were taken in an order that can deadlock (printed above)");
     }
     result
+}
+
+/// Free what the test freed under a spinlock. Such a block waits in a queue of
+/// its CPU, which the executor empties between two tasks, and the runner is no
+/// task of an executor: here the memory would be gone until the end of the boot.
+fn free_deferred_memory() {
+    while narf_memory::heap::drain_deferred_irq_frees() != 0 {}
+    narf_memory::deferred_free::drain();
+    narf_memory::slab::drain_over_watermark();
 }
 
 /// Print what the checker of lock orders found. Whether it found anything.
