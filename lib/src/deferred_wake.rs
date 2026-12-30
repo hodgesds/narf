@@ -92,8 +92,14 @@ pub enum Work {
     /// Wake allocation waiters whose node free memory crossed back
     /// above its high watermark on a free (not a reclaim cycle).
     AllocWaiters = 4,
+    /// Write what `vm.overcommit_memory` refused to the kernel log, which it did
+    /// under the lock of an address space.
+    CommitLog = 5,
+    /// Tell the watchers of `memory.events` of events, which happen where a page is
+    /// charged, under any lock.
+    MemcgEvents = 6,
 }
-const WORK_KINDS: usize = 5;
+const WORK_KINDS: usize = 7;
 static WORK: [OnceLock<fn()>; WORK_KINDS] = [const { OnceLock::new() }; WORK_KINDS];
 
 /// Set what [`raise_work`] has done, once.

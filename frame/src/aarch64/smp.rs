@@ -243,6 +243,30 @@ unsafe fn spin_table_release(logical: u32, release_addr: u64) {
     unsafe { core::arch::asm!("sev", options(nomem, nostack, preserves_flags)) };
 }
 
+/// Whether this kernel was started after a crash of the one before (Linux
+/// `is_kdump_kernel`): that one's ELF core header is named in `/chosen` or on the command
+/// line.
+///
+/// # Safety
+/// `dtb_phys`, when given, is the DTB `boot::aarch64` validated, in the direct map.
+pub unsafe fn is_kdump_kernel(dtb_phys: Option<u64>) -> bool {
+    if narf_boot::args().value("elfcorehdr").is_some() {
+        return true;
+    }
+    // SAFETY: the caller's contract; `discover` caps the read.
+    let blob =
+        dtb_phys.and_then(|p| unsafe { narf_firmware_fdt::discover(p as usize, MAX_DTB_BYTES) });
+    let mut named = false;
+    if let Some(blob) = blob {
+        narf_firmware_fdt::walk_nodes(blob, |path, mut props| {
+            if path.matches(&["chosen"]) {
+                named |= props.any(|(name, _)| name == "linux,elfcorehdr");
+            }
+        });
+    }
+    named
+}
+
 /// Spin until `logical` marks itself online, or give up.
 fn wait_online(logical: u32) -> bool {
     let mut spins = 0u32;
@@ -401,7 +425,7 @@ fn finalize_cpu_features() {
 /// the others run. One that cannot stays out (`cpu_hotplug::die_early`).
 fn can_join() -> bool {
     let cpu = narf_lib::percpu::current_cpu();
-    if !narf_memory::aarch64::context::cpu_has_enough_asids() {
+    if narf_memory::aarch64::context::verify_cpu(cpu).is_err() {
         let _ = writeln!(Writer, "CPU{cpu}: smaller ASID size than boot CPU");
         return false;
     }
@@ -492,6 +516,17 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
         cpu_hotplug::die_early();
     }
 
+    // Linux `verify_cpu_asid_bits` and `verify_local_cpu_caps`: this CPU could take two
+    // address spaces for one, run older instructions than the others wrote, or lack CnP
+    // where they use it.
+    if let Err(why) = narf_memory::aarch64::context::verify_cpu(logical_id as usize)
+        .and_then(|()| narf_arch::aarch64::cache::record_current_cpu())
+        .and_then(|()| narf_memory::aarch64::cnp::start_cpu())
+    {
+        let _ = writeln!(Writer, "  smp: AP {logical_id}: {why}");
+        narf_arch::halt_forever();
+    }
+
     // 2. Zero TPIDR_EL1 (UNKNOWN at reset) so entry code's
     //    no-per-CPU-stacks fallback is sound from the first vector,
     //    then install the EL1 vector table — APs share the BSP's
@@ -543,6 +578,8 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
     unsafe {
         narf_lib::smp::mark_online(logical_id as u32);
     }
+    // The boot CPU may have turned CnP on between `start_cpu` and here.
+    narf_memory::aarch64::cnp::catch_up();
 
     // 5. Start this CPU's generic timer + unmask DAIF for IRQ
     //    delivery. With the timer firing the AP-side trap path

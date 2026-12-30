@@ -16,7 +16,6 @@
 //! hand back descriptors without racing it.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -30,11 +29,13 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::iface::LinkDuplex;
 use narf_power::pci_intx::Intx;
 use narf_power::pci_wake::{PciWake, SleepState};
-use narf_scheduler::{responsive_spin_until, sleep_pumps};
+use narf_scheduler::device_lock::{SleepingGuard, SleepingLock};
+use narf_scheduler::responsive_spin_until;
 use narf_time::Deadline;
 
 use crate::chip::{self, mii, msleep, udelay, Chip, ChipError};
 use crate::hw::{self, cb, eeprom, rfd, scb, Config, Dump, Loopback, Mac};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Every address the chip takes is 32 bits.
 const DMA_MASK: u64 = 0xFFFF_FFFF;
@@ -284,41 +285,9 @@ impl DumpTotals {
     }
 }
 
-/// An owner flag taken without a lock, so its holder may wait and call out.
-#[derive(Debug, Default)]
-struct Claim(AtomicBool);
-
-struct Claimed<'a>(&'a Claim);
-
-impl Claim {
-    fn try_take(&self) -> Option<Claimed<'_>> {
-        // Lazily: a `Claimed` dropped here would free the holder's claim.
-        (!self.0.swap(true, Ordering::Acquire)).then(|| Claimed(self))
-    }
-}
-
-impl Drop for Claimed<'_> {
-    fn drop(&mut self) {
-        self.0 .0.store(false, Ordering::Release);
-    }
-}
-
-/// Losing the race for a claim must leave it with its holder.
-#[cfg(any(test, feature = "kernel-test"))]
-pub fn __claim_excludes_for_test() -> bool {
-    let c = Claim::default();
-    let held = c.try_take();
-    let excluded = held.is_some() && c.try_take().is_none() && c.try_take().is_none();
-    drop(held);
-    excluded && c.try_take().is_some()
-}
-
 /// The right to take the device up or down. The waits under it run no task
 /// that could want it too.
-struct Gate<'a> {
-    _claim: Claimed<'a>,
-    _block: sleep_pumps::NestedBlock,
-}
+type Gate<'a> = SleepingGuard<'a, ()>;
 
 #[derive(Debug)]
 pub struct E100 {
@@ -339,14 +308,14 @@ pub struct E100 {
     rfds: Slots,
 
     commands: IrqSafeSpinLock<Commands>,
-    /// Held by whoever empties the receive ring.
-    receiving: Claim,
+    /// Held by whoever empties the receive ring. The stack may wait with it.
+    receiving: SleepingLock<()>,
     /// Next descriptor to look at; the stop sits two before it.
     rx_next: AtomicUsize,
     ru: AtomicU8,
 
     /// Held across bring-up, take-down and the periodic service.
-    gate: Claim,
+    gate: SleepingLock<()>,
     up: AtomicBool,
     /// It should be up: a start that failed is tried again.
     wanted: AtomicBool,
@@ -374,7 +343,7 @@ impl E100 {
         mmio: narf_bus::MmioRegion,
         revision: u8,
         ich: bool,
-    ) -> Result<Arc<Self>, E100Error> {
+    ) -> Result<TcbArc<Self>, E100Error> {
         let dma_device =
             narf_bus::dma::configure_masked(&device, DMA_MASK).map_err(|_| E100Error::Pci)?;
         let mac = Mac::new(revision, ich);
@@ -393,7 +362,7 @@ impl E100 {
         let wol = mac >= Mac::D101_A4 && eeprom[eeprom::ID] & eeprom::ID_WOL != 0;
         let ucode = Self::ucode(mac, ich)?;
         let e = || E100Error::NoMemory;
-        Ok(Arc::new(Self {
+        Ok(TcbArc::new(Self {
             addr: device.addr,
             device,
             cap,
@@ -412,10 +381,10 @@ impl E100 {
             tx_bufs: Slots::new(&dma_device, COMMANDS, 2048).ok_or_else(e)?,
             rfds: Slots::new(&dma_device, RFDS, 2048).ok_or_else(e)?,
             commands: IrqSafeSpinLock::new(Commands::new()),
-            receiving: Claim::default(),
+            receiving: SleepingLock::new(()),
             rx_next: AtomicUsize::new(0),
             ru: AtomicU8::new(RU_STOPPED),
-            gate: Claim::default(),
+            gate: SleepingLock::new(()),
             up: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
             filter: IrqSafeSpinLock::new(Filter {
@@ -477,7 +446,13 @@ impl E100 {
         cookie: u64,
         handler: fn(u64) -> narf_interrupts::dispatch::IrqStatus,
     ) -> bool {
-        let Some(irq) = Intx::request(&self.cap, &self.device, "e100", cookie, handler) else {
+        let action = narf_interrupts::IrqAction {
+            name: "e100",
+            cookie,
+            handler,
+            domain: DomainId::DRIVER_0,
+        };
+        let Some(irq) = Intx::request(&self.cap, &self.device, action) else {
             return false;
         };
         self.vector.store(irq.vector(), Ordering::Release);
@@ -486,18 +461,9 @@ impl E100 {
     }
 
     fn enter(&self) -> Result<Gate<'_>, E100Error> {
-        let mut claim = None;
-        responsive_spin_until(
-            || {
-                claim = self.gate.try_take();
-                claim.is_some()
-            },
-            Deadline::after_ms(5_000),
-        );
-        Ok(Gate {
-            _claim: claim.ok_or(E100Error::Busy)?,
-            _block: sleep_pumps::block_nested(),
-        })
+        self.gate
+            .lock_until(Deadline::after_ms(5_000))
+            .ok_or(E100Error::Busy)
     }
 
     // ── command ring ──────────────────────────────────────────────
@@ -734,10 +700,7 @@ impl E100 {
     /// were taken and whether to look again. A caller that comes while
     /// another one is at it gets nothing.
     pub fn receive(&self, budget: usize, mut deliver: impl FnMut(&mut [u8])) -> (u32, bool) {
-        // The stack may wait below. A task polled on top of that could take
-        // the device down, which waits for this claim.
-        let _block = sleep_pumps::block_nested();
-        let Some(_claim) = self.receiving.try_take() else {
+        let Some(_claim) = self.receiving.try_lock() else {
             return (0, false);
         };
         if !self.is_up() {
@@ -941,10 +904,7 @@ impl E100 {
             self.up.store(false, Ordering::Release);
         }
         // A poll that saw the device up is still handing out frames.
-        while !responsive_spin_until(
-            || self.receiving.try_take().is_some(),
-            Deadline::after_ms(1_000),
-        ) {}
+        drop(self.receiving.lock());
         self.chip.reset();
         self.ru.store(RU_STOPPED, Ordering::Release);
         *self.sample.lock() = LinkSample::DOWN;
@@ -984,10 +944,7 @@ impl E100 {
     /// again: Linux waits for the administrator to do that, and an
     /// interface here has no such switch.
     pub fn service(&self) -> Option<LinkSample> {
-        let gate = Gate {
-            _claim: self.gate.try_take()?,
-            _block: sleep_pumps::block_nested(),
-        };
+        let gate = self.gate.try_lock()?;
         if !self.is_up() && (!self.wanted.load(Ordering::Acquire) || self.up_locked(&gate).is_err())
         {
             return None;

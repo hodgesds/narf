@@ -114,6 +114,44 @@ pub(crate) fn local_out(net_ns_id: u64, pkt: &[u8], mtu: u32) -> Out {
     }
 }
 
+/// `DST_NOXFRM`: what becomes of an IPv4 packet that leaves by `iface_out` if that has
+/// `disable_xfrm`, as `lo` has from the start: no policy is looked for, and what counts is
+/// whether the namespace lets out what has none. `None` where policies are looked for.
+fn exempt(net_ns_id: u64, iface_out: &str) -> Option<Out> {
+    use narf_lib::sysctl::ipv4_conf::{either_in, Key};
+    if !either_in(net_ns_id, iface_out, Key::NoXfrm) {
+        return None;
+    }
+    let blocked = iface_out != "lo"
+        && super::net_if_exists(net_ns_id)
+            .is_some_and(|n| n.spd.lock().default_for(XFRM_POLICY_OUT) == XFRM_USERPOLICY_BLOCK);
+    Some(if blocked { Out::Consumed } else { Out::Pass })
+}
+
+/// [`local_out`] for an IPv4 packet that leaves by `iface_out`. The policy of its socket
+/// comes first.
+pub(crate) fn local_out4(net_ns_id: u64, iface_out: &str, pkt: &[u8], mtu: u32) -> Out {
+    if !in_guard() {
+        if let Some(out) = exempt(net_ns_id, iface_out) {
+            let fl = flow_of(pkt);
+            let own =
+                fl.and_then(|fl| super::sock::sock_policy(net_ns_id, XFRM_POLICY_OUT, &fl, 0));
+            if own.is_none() {
+                return out;
+            }
+        }
+    }
+    local_out(net_ns_id, pkt, mtu)
+}
+
+/// [`forward`] for an IPv4 packet that leaves by `iface_out`.
+pub(crate) fn forward4(net_ns_id: u64, iface_out: &str, pkt: &[u8]) -> Out {
+    match exempt(net_ns_id, iface_out) {
+        Some(out) if !in_guard() => out,
+        _ => forward(net_ns_id, pkt),
+    }
+}
+
 /// The forwarding hook (`xfrm_lookup` on a forwarded packet's route,
 /// after the FORWARD hook): the FWD policy check is [`super::input`]'s.
 pub(crate) fn forward(net_ns_id: u64, pkt: &[u8]) -> Out {
@@ -276,8 +314,14 @@ impl Way {
         } else {
             (smark.v & smark.m) | (self.mark & !smark.m)
         };
+        // XFRM_TYPE_LOCAL_COADDR, XFRM_TYPE_REMOTE_COADDR.
+        let src = match x.proto {
+            IPPROTO_DSTOPTS => x.dynm.lock().coaddr.unwrap_or(x.saddr),
+            IPPROTO_ROUTING => self.src,
+            _ => x.saddr,
+        };
         Self {
-            src: x.saddr,
+            src,
             mark,
             proto,
             sport,
@@ -675,7 +719,7 @@ fn transport_split(pkt: &[u8]) -> Option<(usize, u8)> {
 
 /// `ipv6_find_tlv(skb, off, IPV6_TLV_HAO) >= 0` for the options header at
 /// `off` (a malformed header has none).
-fn has_hao(pkt: &[u8], off: usize) -> bool {
+pub(super) fn has_hao(pkt: &[u8], off: usize) -> bool {
     let Some(&hl) = pkt.get(off + 1) else {
         return false;
     };
@@ -776,6 +820,12 @@ fn output_x(x: &XfrmState, pkt: Vec<u8>, hw: bool) -> Result<(Vec<u8>, Option<Hw
     }
     if x.check_expire().is_err() {
         return Err(Mib::OutStateExpired);
+    }
+    if super::mobility::is_mobile(x) {
+        let len = pkt.len();
+        let out = super::mobility::output(x, pkt)?;
+        x.account(len);
+        return Ok((out, None));
     }
     let inner_v6 = pkt[0] >> 4 == 6;
     let outer_v6 = x.family == AF_INET6;
@@ -955,8 +1005,9 @@ fn xmit(
         let route = if crate::iface::is_local_addr_in(ns, dst) {
             crate::iface::lookup_in(ns, "lo").map(|dev| crate::iface::Ipv4Egress {
                 dev,
-                nexthop: dst,
+                nexthop: dst.into(),
                 src: dst,
+                metrics: Default::default(),
             })
         } else {
             way.egress4(ns, dst)
@@ -969,12 +1020,13 @@ fn xmit(
         if !local && inner_df && pkt.len() > mtu as usize {
             if let Some(inner) = inner {
                 let overhead = pkt.len() - inner_len;
-                let src = crate::ipv4::Ipv4Addr([inner[12], inner[13], inner[14], inner[15]]);
+                let src = [inner[12], inner[13], inner[14], inner[15]];
                 let body = crate::pkt_icmp_extra::build_fragmentation_needed(
                     (mtu as usize).saturating_sub(overhead) as u16,
                     inner,
                 );
-                crate::ip_forward::send_icmp_error_nonblocking(ns, src, None, body);
+                let tell = crate::ip_forward::Tell::to_sender(ns, src);
+                crate::ip_forward::send_icmp_error(&tell, body);
             }
             n.inc(Mib::OutError);
             return false;
@@ -997,34 +1049,7 @@ fn xmit(
             crate::softnet::netif_rx(&route.dev, frame, crate::softnet::Entry::Loopback);
             return true;
         }
-        let dev = route.dev;
-        let name = dev.name.clone();
-        let len = frame.len();
-        let send = move |mac: Option<[u8; 6]>| {
-            let Some(mac) = mac else {
-                return;
-            };
-            frame[..6].copy_from_slice(&mac);
-            let info = crate::iface::TxSkbInfo {
-                priority: 0,
-                rx_queue: None,
-                edt_ns: 0,
-            };
-            let _ = crate::ip_output::ip_finish_output(ns, &frame, 14, mtu, local, |f| {
-                if meta.xfrm.is_some() && f.len() != frame.len() {
-                    // A fragment of a packet the device was to transform.
-                    return Err(());
-                }
-                dev.xmit_meta_info(f, meta, info)
-            });
-        };
-        crate::tcp_stack::neigh_output_on(
-            ns,
-            &name,
-            route.nexthop,
-            len,
-            alloc::boxed::Box::new(send),
-        );
+        to_next_hop(ns, route, frame, meta, local);
         return true;
     }
     let mut dst = [0u8; 16];
@@ -1074,12 +1099,52 @@ fn xmit(
         priority: 0,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     if dev.xmit_meta_info(&frame, meta, info).is_err() {
         n.inc(Mib::OutError);
         return false;
     }
     true
+}
+
+/// Send `frame`, whose Ethernet header lacks only the address of the next hop of
+/// `route`, once that is known. Out of line: a packet to an own address is received
+/// below [`xmit`], where what this holds is no use.
+#[inline(never)]
+fn to_next_hop(
+    ns: u64,
+    route: crate::iface::Ipv4Egress,
+    mut frame: Vec<u8>,
+    meta: crate::TxMeta,
+    local: bool,
+) {
+    let dev = route.dev;
+    let mtu = dev.mtu;
+    let name = dev.name.clone();
+    let len = frame.len();
+    let source = crate::pkt::source_of(&frame);
+    let send = move |mac: Option<[u8; 6]>| {
+        let Some(mac) = mac else {
+            return;
+        };
+        frame[..6].copy_from_slice(&mac);
+        let info = crate::iface::TxSkbInfo {
+            priority: 0,
+            rx_queue: None,
+            edt_ns: 0,
+            ..Default::default()
+        };
+        let _ = crate::ip_output::ip_finish_output(ns, &frame, 14, mtu, local, |f| {
+            if meta.xfrm.is_some() && f.len() != frame.len() {
+                // A fragment of a packet the device was to transform.
+                return Err(());
+            }
+            dev.xmit_meta_info(f, meta, info)
+        });
+    };
+    let packet: (usize, crate::arp_cache::NeighCont) = (len, alloc::boxed::Box::new(send));
+    crate::tcp_stack::neigh_output_for(ns, &name, route.nexthop, source, packet);
 }
 
 /// NAT keepalives (RFC 3948 §2.3, `XFRMA_NAT_KEEPALIVE_INTERVAL`): one
@@ -1141,7 +1206,7 @@ pub(crate) fn local_out6(
     dst: &[u8; 16],
     next_header: u8,
     hop_limit: u8,
-    traffic_class: u8,
+    flowinfo: u32,
     body: &[u8],
     mtu: u32,
 ) -> bool {
@@ -1149,9 +1214,7 @@ pub(crate) fn local_out6(
         return false;
     }
     let mut pkt = Vec::with_capacity(40 + body.len());
-    pkt.push(0x60 | (traffic_class >> 4));
-    pkt.push(traffic_class << 4);
-    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&((6 << 28) | flowinfo).to_be_bytes());
     pkt.extend_from_slice(&(body.len() as u16).to_be_bytes());
     pkt.push(next_header);
     pkt.push(hop_limit);

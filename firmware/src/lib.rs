@@ -42,12 +42,13 @@
 extern crate alloc;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_capabilities::{Cap, CapKind, CapType, Read, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 mod creator;
 /// Loadable-module firmware blob fetch broker (`narf_firmware_*` exports).
@@ -299,8 +300,8 @@ pub fn bootstrap_authority() -> (Cap<FirmwareRegistry, Write>, Cap<FirmwareRegis
 /// In-kernel callers should NOT touch this static; they bootstrap
 /// their own cap pair via `bootstrap_authority()` and revoke at
 /// will. The static is for the syscall layer only.
-static TRUSTED_LOADER: IrqSafeSpinLock<Option<Cap<FirmwareRegistry, Write>>> =
-    IrqSafeSpinLock::new(None);
+static TRUSTED_LOADER: SharedRegistryLock<Option<Cap<FirmwareRegistry, Write>>> =
+    SharedRegistryLock::new(None);
 
 /// Install (idempotently) the trusted-loader authority used by the
 /// `sys_firmware_install` syscall. The first caller wins;
@@ -336,8 +337,9 @@ pub fn trusted_loader_authority() -> Option<Cap<FirmwareRegistry, Write>> {
 // (`grant_firmware_authority` / `firmware_authority_of`) replaces
 // them as call sites move over to cap-typed grants.
 
-static LOADER_AUTHORITIES: IrqSafeSpinLock<alloc::vec::Vec<(u64, Cap<FirmwareRegistry, Write>)>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static LOADER_AUTHORITIES: SharedRegistryLock<
+    alloc::vec::Vec<(u64, Cap<FirmwareRegistry, Write>)>,
+> = SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Grant `task_id` a fresh `Cap<FirmwareRegistry, Write>` minted
 /// from the trusted-loader authority. The trap handler for
@@ -723,7 +725,7 @@ async fn read_rootfs_blob(
 /// original starting directory so the canonical name reconstructed
 /// here matches the name a driver would pass to `open()`.
 fn walk_and_register_dir(
-    dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
     path_prefix: alloc::string::String,
     source: BlobSource,
     auth: &Cap<FirmwareRegistry, Write>,

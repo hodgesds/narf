@@ -84,15 +84,44 @@ pub fn unregister(name: &str) {
 
 /// Snapshot of the registered DT drivers.
 pub fn registered() -> Vec<DtMatch> {
-    REGISTRY.lock().iter().cloned().collect()
+    narf_lib::sync::tcb_vec_snapshot_pre_reserved(&REGISTRY)
 }
 
 /// Snapshot of `(node path, driver name)` bindings.
 pub fn bound() -> Vec<(String, &'static str)> {
-    BOUND
-        .lock()
-        .iter()
-        .map(|(path, name)| (String::from(path.as_str()), *name))
+    // The paths go into one buffer that was allocated before the lock was
+    // taken, and into strings of their own after it.
+    let mut paths = String::new();
+    let mut ends: Vec<(usize, &'static str)> = Vec::new();
+    loop {
+        let (count, bytes) = {
+            let bound = BOUND.lock();
+            (
+                bound.len(),
+                bound.iter().map(|(path, _)| path.as_str().len()).sum(),
+            )
+        };
+        ends.reserve(count);
+        paths.reserve(bytes);
+        let bound = BOUND.lock();
+        let bytes: usize = bound.iter().map(|(path, _)| path.as_str().len()).sum();
+        if bound.len() > ends.capacity() || bytes > paths.capacity() {
+            // A probe bound another node meanwhile.
+            continue;
+        }
+        for (path, name) in bound.iter() {
+            paths.push_str(path.as_str());
+            ends.push((paths.len(), *name));
+        }
+        break;
+    }
+    let mut start = 0;
+    ends.into_iter()
+        .map(|(end, name)| {
+            let path = String::from(&paths[start..end]);
+            start = end;
+            (path, name)
+        })
         .collect()
 }
 
@@ -178,7 +207,11 @@ fn probe_blob_filtered(blob: &'static [u8], only: Option<&str>) -> usize {
             continue;
         }
         for m in claimants {
-            match (m.probe)(blob, &path) {
+            // A network device is told of when its driver has set it up.
+            let setup = narf_net::iface::DriverSetup::begin();
+            let probed = (m.probe)(blob, &path);
+            drop(setup);
+            match probed {
                 Ok(()) => {
                     BOUND
                         .lock()

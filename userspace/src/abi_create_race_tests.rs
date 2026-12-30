@@ -19,7 +19,6 @@
 //! (`core.inc.rs` `open_impl_reserved`, `sys_rename.rs` `rename_impl`).
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use narf_filesystem::{
@@ -28,6 +27,7 @@ use narf_filesystem::{
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const O_WRONLY: u64 = 0o1;
@@ -74,8 +74,8 @@ const SOURCE_INO: u64 = 0x7261_6365_0002;
 /// them taken.
 struct RaceDir {
     /// `f`, once the racing create has made it.
-    winner: IrqSafeSpinLock<Option<Arc<RaceFile>>>,
-    source: Arc<RaceFile>,
+    winner: IrqSafeSpinLock<Option<TcbArc<RaceFile>>>,
+    source: TcbArc<RaceFile>,
     creates: AtomicUsize,
     plain_renames: AtomicUsize,
     rename_to_calls: AtomicUsize,
@@ -89,7 +89,7 @@ impl RaceDir {
     fn new(rename_to_answer: FsError) -> Self {
         Self {
             winner: IrqSafeSpinLock::new(None),
-            source: Arc::new(RaceFile { ino: SOURCE_INO }),
+            source: TcbArc::new(RaceFile { ino: SOURCE_INO }),
             creates: AtomicUsize::new(0),
             plain_renames: AtomicUsize::new(0),
             rename_to_calls: AtomicUsize::new(0),
@@ -103,14 +103,14 @@ impl DirOps for RaceDir {
     fn ino(&self) -> u64 {
         0x7261_6365_0000
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         match name {
             "f" => self
                 .winner
                 .lock()
                 .clone()
-                .map(|file| file as Arc<dyn FileOps>),
-            "src" => Some(self.source.clone() as Arc<dyn FileOps>),
+                .map(|file| file as TcbArc<dyn FileOps>),
+            "src" => Some(self.source.clone() as TcbArc<dyn FileOps>),
             _ => None,
         }
     }
@@ -128,11 +128,11 @@ impl DirOps for RaceDir {
         _perms: u16,
         _uid: u32,
         _gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.creates.fetch_add(1, Ordering::AcqRel);
         {
             let _mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            *self.winner.lock() = Some(Arc::new(RaceFile { ino: WINNER_INO }));
+            *self.winner.lock() = Some(TcbArc::new(RaceFile { ino: WINNER_INO }));
         }
         Box::pin(async { Err(FsError::Busy) })
     }
@@ -155,11 +155,11 @@ impl DirOps for RaceDir {
 }
 
 struct RaceFs {
-    root: Arc<RaceDir>,
+    root: TcbArc<RaceDir>,
 }
 
 impl FsInstance for RaceFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {
@@ -173,12 +173,12 @@ fn with_race_dir(
     rename_to_answer: FsError,
     body: impl FnOnce(&RaceDir) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    let root = Arc::new(RaceDir::new(rename_to_answer));
+    let root = TcbArc::new(RaceDir::new(rename_to_answer));
     let handle = registry()
         .mount_arc(
             &bootstrap_mount_authority(),
             at,
-            Arc::new(RaceFs { root: root.clone() }),
+            TcbArc::new(RaceFs { root: root.clone() }),
         )
         .map_err(|_| "fixture: mounting the racing directory failed")?;
     let result = body(&root);

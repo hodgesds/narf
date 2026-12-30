@@ -593,6 +593,8 @@ mod memory {
     }
 
     fn current() -> Result<u64, &'static str> {
+        // The CPUs keep some for the next charge.
+        narf_memory::kmem::__drain_for_test();
         let fd = call_open(CURRENT.as_ptr() as u64, crate::fd::O_RDONLY as u64)
             .filter(|fd| *fd >= 0)
             .ok_or("opening memory.current failed")? as u64;
@@ -614,6 +616,7 @@ mod memory {
         let mut built_in = true;
         let result = with_setup(|| {
             narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+            narf_filesystem::cgroupfs::task_released(FAKE_TASK);
             let _ = call_rmdir(GROUP.as_ptr() as u64);
             if call_mkdir(GROUP.as_ptr() as u64, 0o755) != Some(0) {
                 return Err("mkdir of the test cgroup failed");
@@ -661,6 +664,7 @@ mod memory {
             })();
             narf_scheduler::install_memory_pid_provider();
             narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+            narf_filesystem::cgroupfs::task_released(FAKE_TASK);
             let _ = write_file(CONTROL, b"-memory");
             let _ = call_rmdir(GROUP.as_ptr() as u64);
             outcome

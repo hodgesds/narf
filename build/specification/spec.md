@@ -265,7 +265,8 @@ kernel IPC. CI checks both native-ring feature configurations.
   suite) selects; the two filters compose, and both thread onto the kernel
   cmdline (`test_subsystem=` / `test_subsystem_exclude=`). CI's primary
   kernel-test invocation always excludes `drivers/gpu`; that group runs in
-  the dedicated `kernel-test-gpu` job, gated by the affected plan's
+  the dedicated `kernel-test-gpu` job (three boots, the last of which is the
+  exact complement of the other two), gated by the affected plan's
   `run_gpu_tests` output, so an intermittent GPU-fixture hang cannot stall
   the primary suite.
 - `cargo narf test test --arch=x86_64 --split` — run the kernel-test phase as
@@ -276,7 +277,8 @@ kernel IPC. CI checks both native-ring feature configurations.
   result is lost. Each split boot is capped by
   `XTASK_QEMU_GROUP_TIMEOUT_SECS` (default 900; the slowest group, the
   btrfs subtree on x86_64 TCG, needs about 1300 s on GitHub's runners,
-  so the CI workflow sets 1800). Groups are the `--subsystem` entries when one is given, else a
+  so the CI workflow sets 1800, and gives that group 6 CPUs instead of 16,
+  since the runner has 4). Groups are the `--subsystem` entries when one is given, else a
   fixed partition of the suite whose final group is the exact complement
   of the others, so coverage is unchanged; caller excludes apply to every
   group. A boot killed at the cap, or one that dies without a summary,
@@ -450,6 +452,10 @@ kernel IPC. CI checks both native-ring feature configurations.
 - `cargo narf test host-test` — run the fast host unit-test allowlist.
   Only hardware-independent crates belong here; privileged, linker-script,
   and device integration coverage remains under `cargo narf test test`.
+  `cargo-narf`'s own tests include the source guards, which read every `.rs`
+  file of the repository: no device address is cast to a pointer, and no lock
+  taken in the head of an `if let`, `while let`, `match` or `for` is held over
+  a body that does not need it or that takes it again (`dev/lock_heads.rs`).
 - `cargo narf ci crate-release list|bump|check` manages crates.io preparation
   without uploading. A publishable package opts in with an explicit
   `[package].version` and `package.metadata.narf.release-managed = true`;

@@ -10,7 +10,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::pci_resources::{IORESOURCE_IO, IORESOURCE_MEM, IORESOURCE_PREFETCH};
@@ -20,8 +19,9 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::sysfs::pci_dev::{device_kobj, kstrtoul0, sriov_caps_with, sriov_errno};
 use crate::sysfs::{bin_ops, get_root, pci_config_read, Kobject};
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
-fn pci_functions() -> Vec<(BusDevice, PcieAddr, Arc<Kobject>)> {
+fn pci_functions() -> Vec<(BusDevice, PcieAddr, TcbArc<Kobject>)> {
     crate::sysfs::populate_pci_devices();
     narf_bus::snapshot()
         .into_iter()
@@ -601,10 +601,11 @@ kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_deferred_updates);
 /// written to a `uevent` file name those actions.
 fn smoke_sysfs_pci_bind_uevents() -> TestResult {
     use crate::uevent::{UeventAction, UeventReader};
+    let action_of = |data| crate::uevent::parse_synth(data).map(|(action, _)| action);
     if UeventAction::Bind.as_str() != "bind"
         || UeventAction::Unbind.as_str() != "unbind"
-        || crate::sysfs::uevent_action_from_write(b"bind\n") != UeventAction::Bind
-        || crate::sysfs::uevent_action_from_write(b"unbind") != UeventAction::Unbind
+        || action_of(b"bind\n") != Some(UeventAction::Bind)
+        || action_of(b"unbind") != Some(UeventAction::Unbind)
     {
         return TestResult::Fail("bind / unbind action strings");
     }

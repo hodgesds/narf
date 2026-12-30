@@ -206,20 +206,20 @@ fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
     with_space(|| {
         let space = crate::handlers::current_address_space().ok_or("no test address space")?;
         let base = anon(0, 8, false)?;
-        // A guard page under one page of stack, with free room below.
-        if call(Syscall::Munmap.raw(), a1(base, 7 * PAGE)) != Some(0) {
+        // One page of stack, with free room below.
+        if call(Syscall::Munmap.raw(), a1(base, 8 * PAGE)) != Some(0) {
             return Err("setup: munmap failed");
         }
-        let (guard, stack) = (base + 6 * PAGE, base + 7 * PAGE);
+        let (below, stack) = (base + 6 * PAGE, base + 7 * PAGE);
         space
             .map_region(Region {
-                base: VirtAddr::new(guard),
+                base: VirtAddr::new(stack),
                 len: PAGE,
-                perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-                phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT,
+                phys: alloc::vec::Vec::new().into(),
             })
-            .map_err(|_| "setup: no guard page")?;
-        if mbind(stack, 1, MPOL_BIND, NODE0) != Some(0) || bound(guard) {
+            .map_err(|_| "setup: no stack")?;
+        if mbind(stack, 1, MPOL_BIND, NODE0) != Some(0) || bound(below) {
             return Err("mbind of the stack failed");
         }
         if call(Syscall::Mseal.raw(), a2(stack, PAGE, 0)) != Some(0) {
@@ -227,16 +227,16 @@ fn smoke_abi_mbind_policy_follows_a_growing_stack() -> TestResult {
         }
         // SAFETY: the test's address space has a live root of its own, and the
         // allocator and the direct map are up.
-        if unsafe { space.try_grow_stack(VirtAddr::new(guard - PAGE)) }.is_err() {
+        if unsafe { space.try_grow_stack(VirtAddr::new(below - PAGE)) }.is_err() {
             return Err("the stack did not grow");
         }
-        if !bound(guard) || !bound(guard - PAGE) || !bound(stack) {
+        if !bound(below) || !bound(below - PAGE) || !bound(stack) {
             return Err("the grown part of a stack lost the stack's policy");
         }
-        if bound(guard - 2 * PAGE) || bound(stack + PAGE) {
+        if bound(below - 2 * PAGE) || bound(stack + PAGE) {
             return Err("the stack's policy reaches past the stack");
         }
-        if call(Syscall::Munmap.raw(), a1(guard, PAGE)) != Some(EPERM) {
+        if call(Syscall::Munmap.raw(), a1(below, PAGE)) != Some(EPERM) {
             return Err("the grown part of a sealed stack was not sealed");
         }
         Ok(())

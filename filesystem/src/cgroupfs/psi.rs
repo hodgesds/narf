@@ -23,6 +23,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_scheduler::psi::PsiGroup;
 pub use narf_scheduler::psi::Resource;
@@ -73,11 +74,11 @@ pub(super) fn publish(pid: u64, cg: Option<&Arc<super::Cgroup>>) {
 /// changed, so their stalls stop (or start) counting there
 /// (`psi_cgroup_restart`).
 pub(super) fn republish_subtree(cg: &Arc<super::Cgroup>) {
-    let members: Vec<(u64, Arc<super::Cgroup>)> = super::TASK_CGROUP
-        .lock()
-        .iter()
-        .map(|(pid, c)| (*pid, Arc::clone(c)))
-        .collect();
+    let members: Vec<(u64, Arc<super::Cgroup>)> = narf_lib::sync::snapshot_pre_reserved(
+        || super::TASK_CGROUP.lock(),
+        |tasks| tasks.len(),
+        |tasks, members| members.extend(tasks.iter().map(|(pid, c)| (*pid, Arc::clone(c)))),
+    );
     for (pid, member) in members {
         let mut cur = Some(&member);
         while let Some(c) = cur {
@@ -120,7 +121,7 @@ pub fn file_names() -> &'static [&'static str] {
 /// chownable like any other cgroup attribute file, and its owner has to
 /// live somewhere that outlives this handle. It shares the cgroup's
 /// `file_owners` map, keyed by this file's own inode.
-pub fn pressure_file(name: &str, cg: &Arc<super::Cgroup>) -> Option<Arc<dyn FileOps>> {
+pub fn pressure_file(name: &str, cg: &Arc<super::Cgroup>) -> Option<TcbArc<dyn FileOps>> {
     if !files_visible(cg) {
         return None;
     }
@@ -130,7 +131,7 @@ pub fn pressure_file(name: &str, cg: &Arc<super::Cgroup>) -> Option<Arc<dyn File
         "io.pressure" => (Resource::Io, "io.pressure"),
         _ => return None,
     };
-    Some(Arc::new(PsiFile {
+    Some(TcbArc::new(PsiFile {
         resource,
         ino: cg.attr_ino(stable_name),
         cg: Arc::clone(cg),

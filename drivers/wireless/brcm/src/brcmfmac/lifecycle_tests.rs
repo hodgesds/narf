@@ -177,7 +177,7 @@ fn smoke_brcmf_fwhalt_reset_reboots_replays_and_rejoins_same_netdev() -> TestRes
         return TestResult::Fail("no generation after reset");
     };
     let (watchdogs, _, _) = harness.bus.resets();
-    if Arc::ptr_eq(&device, &harness.device)
+    if narf_lib::tcb_arena::TcbArc::ptr_eq(&device, &harness.device)
         || !harness.device.withdrawn()
         || device.withdrawn()
         || device.interface_name() != harness.name
@@ -288,7 +288,7 @@ fn smoke_brcmf_reset_failures_stay_terminal_or_pinned() -> TestResult {
         || generation.resets() != 0
         || generation
             .current()
-            .is_none_or(|device| !Arc::ptr_eq(&device, &harness.device))
+            .is_none_or(|device| !narf_lib::tcb_arena::TcbArc::ptr_eq(&device, &harness.device))
     {
         return TestResult::Fail("healthy generation was reset");
     }
@@ -388,7 +388,7 @@ fn smoke_brcmf_cold_resume_swaps_generation_and_keeps_netdev() -> TestResult {
         return TestResult::Fail("no generation after cold resume");
     };
     let (watchdogs, _, _) = harness.bus.resets();
-    if Arc::ptr_eq(&device, &harness.device)
+    if narf_lib::tcb_arena::TcbArc::ptr_eq(&device, &harness.device)
         || generation.resets() != 1
         || watchdogs < 1
         || !harness.bus.dma_enabled()

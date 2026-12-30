@@ -47,8 +47,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
-
+use narf_driver_macros::barrier::dma_wmb;
 use narf_driver_runtime::{DmaBuffer, DomainId};
 use narf_net::bypass::classifier::{
     XdpBuff, XdpFrame, XdpFrameBuf, XdpFrameInfo, XdpFrameSeg, XdpMemType, XdpRedirectTarget,
@@ -57,6 +56,8 @@ use narf_net::bypass::xdp_buff::XDP_MAX_FRAGS;
 
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::narf_lib::cpumask::CpuMask;
+use crate::os::narf_lib::sync::with_shared_alloc;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use crate::os::{narf_driver_runtime, narf_io, narf_net};
 
 use crate::hw::{
@@ -161,7 +162,7 @@ impl AqPage {
                 core::ptr::write_volatile(self.buf.cpu_mut_ptr_at::<u8>((off + i) as u64), *b)
             };
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 
     /// The kernel address of byte `off` of the page.
@@ -459,21 +460,17 @@ impl AqRxFrame {
             len: f.len,
         };
         let data = seg(&self.head);
-        let frags = self.frags.iter().map(seg).collect();
+        // Another device or CPU returns the frame, in whichever domain.
+        let (frags, mem) = with_shared_alloc(|| {
+            let frags: Vec<XdpFrameSeg> = self.frags.iter().map(seg).collect();
+            (frags, alloc::boxed::Box::new(self))
+        });
         // SAFETY: each segment (and the head's headroom, inside the same
         // `frame_sz` window) lies in a page this frame holds a reference
         // on, which moves into the `xdp_frame`; the ring never reposts a
         // referenced window (`aq_get_rxpages` flips past it), so nothing
         // else touches the bytes until the frame is returned.
-        unsafe {
-            XdpFrameBuf::from_parts(
-                data,
-                frags,
-                info,
-                XdpMemType::PageShared,
-                alloc::boxed::Box::new(self),
-            )
-        }
+        unsafe { XdpFrameBuf::from_parts(data, frags, info, XdpMemType::PageShared, mem) }
     }
 
     /// The frame as `ndo_xdp_xmit` reads an `xdp_frame`: the head and the
@@ -591,14 +588,14 @@ pub struct AqRing {
     /// The ring's `netdev_queue` (`netdev_get_tx_queue(ndev,
     /// AQ_NIC_RING2QMAP(ring->idx))`), bound by the netdev when the TX
     /// queues start; its stopped flag is `__netif_subqueue_stopped`.
-    pub(crate) txq: Option<Arc<narf_net::txq::TxQueue>>,
+    pub(crate) txq: Option<TcbArc<narf_net::txq::TxQueue>>,
     /// `__netif_subqueue_stopped` of a ring no netdev queue is bound to
     /// (fixture-built rings).
     xoff: bool,
     /// The zero-copy pool of the ring's `netdev_queue`, bound with
     /// [`Self::txq`]: a frame the stack built in a pool buffer returns it
     /// here when the clean frees the frame.
-    pub(crate) tx_pool: Option<Arc<narf_io::pool::DmaPool>>,
+    pub(crate) tx_pool: Option<TcbArc<narf_io::pool::DmaPool>>,
     /// `aq_nic_get_dev(aq_nic)` for this ring's page allocations, kept by
     /// [`Self::alloc`] (`None`: the fixture device).
     pub(crate) dma: Option<narf_io::DmaDevice>,
@@ -1451,7 +1448,7 @@ impl AqRing {
             for f in &frame.frags {
                 // SAFETY: as above.
                 let b = unsafe { f.page.bytes_mut(f.off, f.len) };
-                xb.frags.push(b, f.len);
+                with_shared_alloc(|| xb.frags.push(b, f.len));
             }
             let act = classifier::bpf_prog_run_xdp(&prog, ctx.iface, &mut xb);
             let nr = xb.nr_frags();

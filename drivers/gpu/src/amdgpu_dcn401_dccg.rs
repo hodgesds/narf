@@ -119,7 +119,9 @@ pub struct Status {
 struct Layout {
     base: u64,
     dio: u64,
-    idle: [(u64, u32); clocks::IDLE_REG_COUNT],
+    /// Where [`Self::idle`] finds the idle witnesses. Not their list: this
+    /// value is copied for each register address.
+    display: clocks::Layout,
     /// The resource pool: a pipe's DPPCLK DTO is its DPP's instance, its
     /// pixel DTO, DTBCLK_P and dividers its OTG's (dccg401_set_dp_dto).
     pool: crate::amdgpu_rdna4::PipePool,
@@ -147,9 +149,13 @@ impl Layout {
                 GATE3 as u32,
             )
             .map_err(|_| Error::Unsupported)?,
-            idle: display.idle_registers(),
+            display,
             pool: crate::amdgpu_rdna4::pipe_pool(),
         })
+    }
+    /// The idle witnesses; a fused OTG's are `(0, 0)` and never read.
+    fn idle(self) -> [(u64, u32); clocks::IDLE_REG_COUNT] {
+        self.display.on_pool(self.pool).idle_registers()
     }
     fn reg(self, index: u64) -> u64 {
         self.base + index * 4
@@ -317,7 +323,7 @@ impl<I: Io> Engine<I> {
         self.idle_except(&|_| false)
     }
     fn idle_except(&mut self, held: &dyn Fn(u64) -> bool) -> Result<(), Error> {
-        for (at, mask) in self.layout.idle {
+        for (at, mask) in self.layout.idle() {
             // A fused OTG's witnesses are (0, 0): never read.
             if mask != 0 && !held(at) && self.read(at)? & mask != 0 {
                 return Err(Error::Busy);

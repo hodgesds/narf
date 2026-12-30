@@ -24,9 +24,10 @@
 
 extern crate alloc;
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use narf_lib::tcb_arena::TcbWeak;
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
@@ -49,7 +50,7 @@ pub trait NetdevWatchdog: Send + Sync + 'static {
 struct Inner {
     timer: TimerList,
     work: WorkStruct,
-    dev: Weak<dyn NetdevWatchdog>,
+    dev: TcbWeak<dyn NetdevWatchdog>,
     timeo_jiffies: u64,
     /// Recoveries queued (diagnostic, tests).
     fired: AtomicU64,
@@ -121,10 +122,13 @@ fn watchdog_timer_fn(r: TimerRef) {
 
 /// The reset task: `ndo_tx_timeout`'s recovery in task context.
 fn watchdog_work_fn(r: WorkRef) {
+    let _stack = crate::crossing::into_stack();
     // SAFETY: only watchdogs use this work; the queued work held this
     // strong reference.
     let inner = unsafe { Arc::from_raw(from_work(r)) };
     if let Some(dev) = inner.dev.upgrade() {
+        // The rings and tables of the reset device are used by every task that
+        // transmits: shared memory, as when `ethtool` resets it.
         dev.tx_timeout();
     }
 }
@@ -132,7 +136,7 @@ fn watchdog_work_fn(r: WorkRef) {
 impl DevWatchdog {
     /// `dev_activate` → `dev_watchdog_up`: watch `dev` every `timeo_ns`
     /// (`dev->watchdog_timeo`; Linux's default is 5 s).
-    pub fn start(dev: Weak<dyn NetdevWatchdog>, timeo_ns: u64) -> Self {
+    pub fn start(dev: TcbWeak<dyn NetdevWatchdog>, timeo_ns: u64) -> Self {
         Self(Self::start_inner(dev, timeo_ns))
     }
 
@@ -140,11 +144,11 @@ impl DevWatchdog {
     /// kept, so its only references are the pending timer's and a queued
     /// recovery's, and it frees itself at the first period after the device
     /// is gone.
-    pub fn start_for_device(dev: Weak<dyn NetdevWatchdog>, timeo_ns: u64) {
+    pub fn start_for_device(dev: TcbWeak<dyn NetdevWatchdog>, timeo_ns: u64) {
         drop(Self::start_inner(dev, timeo_ns));
     }
 
-    fn start_inner(dev: Weak<dyn NetdevWatchdog>, timeo_ns: u64) -> Arc<Inner> {
+    fn start_inner(dev: TcbWeak<dyn NetdevWatchdog>, timeo_ns: u64) -> Arc<Inner> {
         // Shared: the wheel and the workqueue link it, whichever protection
         // domain the driver starts it from.
         let inner = narf_lib::sync::with_shared_alloc(|| {

@@ -9,6 +9,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_capabilities::Write;
+use narf_lib::tcb_arena::TcbArc;
 struct WakeCount(AtomicU32);
 impl alloc::task::Wake for WakeCount {
     fn wake(self: Arc<Self>) {
@@ -114,7 +115,7 @@ impl WirelessNetIface for Control {
         Err(WirelessError::NotSupported)
     }
 }
-struct RegisteredControl(Arc<Control>);
+struct RegisteredControl(TcbArc<Control>);
 impl Interface for RegisteredControl {
     fn name(&self) -> &str {
         self.0.name()
@@ -139,8 +140,8 @@ impl Interface for RegisteredControl {
     }
 }
 struct Child {
-    radio: Arc<Control>,
-    iface: Arc<dyn WirelessNetIface>,
+    radio: TcbArc<Control>,
+    iface: TcbArc<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
     registration: crate::registry::ControlWdev,
     admin: AdminHandle,
@@ -153,11 +154,11 @@ impl Child {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         inner.mode.store(10, Ordering::Release);
-        let radio = Arc::new(Control {
+        let radio = TcbArc::new(Control {
             inner,
             physical: parent.iface.wiphy_id(),
         });
-        let iface: Arc<dyn WirelessNetIface> = radio.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = radio.clone();
         let cap = narf_net::registry()
             .register_control_child(
                 &narf_net::bootstrap_authority(),

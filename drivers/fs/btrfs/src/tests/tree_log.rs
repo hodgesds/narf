@@ -10,8 +10,9 @@
 use super::commit_handover::{crash_image, poll_n, HoldWriteOut};
 use super::*;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// `(transactions committed, log syncs)`.
 fn counters(vol: &Vol) -> (u64, u64) {
@@ -51,30 +52,30 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn mount(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn mount(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     mount_writable(device.clone()).map_err(|_| "the image did not mount")
 }
 
-fn create(dir: &Arc<dyn DirOps>, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn create(dir: &TcbArc<dyn DirOps>, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     poll_once(dir.create(name))
         .and_then(|r| r.ok())
         .ok_or("create failed")
 }
 
-fn lookup(vol: &Vol, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn lookup(vol: &Vol, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     poll_once(vol.root().lookup_async(name))
         .and_then(|r| r.ok())
         .ok_or("lookup failed")
 }
 
-fn put(file: &Arc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), &'static str> {
+fn put(file: &TcbArc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), &'static str> {
     match poll_once(file.write(offset, data)) {
         Some(Ok(n)) if n == data.len() => Ok(()),
         _ => Err("write failed"),
     }
 }
 
-fn fsync(file: &Arc<dyn FileOps>) -> Result<(), &'static str> {
+fn fsync(file: &TcbArc<dyn FileOps>) -> Result<(), &'static str> {
     match poll_once(file.fsync(false)) {
         Some(Ok(())) => Ok(()),
         Some(Err(_)) => Err("fsync failed"),
@@ -91,7 +92,7 @@ fn sync(vol: &Vol) -> Result<(), &'static str> {
 
 /// The file holds exactly `want`, and every sector of it matches its
 /// checksum in the committed checksum tree.
-fn holds(vol: &Vol, file: &Arc<dyn FileOps>, want: &[u8]) -> Result<(), &'static str> {
+fn holds(vol: &Vol, file: &TcbArc<dyn FileOps>, want: &[u8]) -> Result<(), &'static str> {
     if file.stat().size != want.len() as u64 {
         return Err("the file has the wrong size");
     }
@@ -113,8 +114,46 @@ fn holds(vol: &Vol, file: &Arc<dyn FileOps>, want: &[u8]) -> Result<(), &'static
         file.ino(),
     )) {
         Some(Ok(true)) => Ok(()),
-        _ => Err("the file's data does not match its committed checksums"),
+        _ => Err(poll_once(csum_fault(vol, csum_root, file.ino()))
+            .and_then(|fault| fault.ok())
+            .unwrap_or("the file's checksums could not be read")),
     }
+}
+
+/// What is wrong with the first sector of inode `ino`'s extents that fails its
+/// checksum, and whether the file still has that sector.
+async fn csum_fault(vol: &Vol, csum_root: u64, ino: u64) -> Result<&'static str, FsError> {
+    let vol = &**vol;
+    let sector = u64::from(vol.sectorsize());
+    let (fs_root, _) = vol.fs_tree_root();
+    for (_, body) in btree::collect_for(vol, fs_root, ino, format::EXTENT_DATA_KEY).await? {
+        if body.len() < 53 || body[20] != format::FILE_EXTENT_REG {
+            continue;
+        }
+        let (start, len) = (format::le64(&body, 21)?, format::le64(&body, 29)?);
+        let (skip, has) = (format::le64(&body, 37)?, format::le64(&body, 45)?);
+        if start == 0 {
+            continue;
+        }
+        for off in (0..len).step_by(sector as usize) {
+            let kept = off >= skip && off - skip < has;
+            let at = start + off;
+            let Some(stored) = crate::csum::find_csum(vol, csum_root, at, sector).await? else {
+                return Ok(match kept {
+                    true => "a sector of the file has no checksum",
+                    false => "a sector cut out of the file has no checksum",
+                });
+            };
+            let read = vol.read_logical_checked(at, sector as usize, &stored, None);
+            if read.await.is_err() {
+                return Ok(match kept {
+                    true => "a sector of the file does not match its checksum",
+                    false => "a sector cut out of the file does not match its checksum",
+                });
+            }
+        }
+    }
+    Ok("the checksums match when they are read again")
 }
 
 /// One field of inode `ino`'s item in the mounted tree.
@@ -134,8 +173,8 @@ const INODE_NLINK: usize = 40;
 /// Mount `image`, a device as a crash left it with a log named: the mount
 /// replays the log and commits, and its superblock no longer names one.
 fn replay(
-    image: Arc<WritableSparseDevice>,
-) -> Result<(Arc<WritableSparseDevice>, Vol), &'static str> {
+    image: TcbArc<WritableSparseDevice>,
+) -> Result<(TcbArc<WritableSparseDevice>, Vol), &'static str> {
     if log_root(&image) == 0 {
         return Err("no log on the device to replay");
     }
@@ -152,12 +191,12 @@ fn replay(
 
 /// [`replay`] of the device as a crash now would leave it.
 fn crash_and_mount(
-    device: &Arc<WritableSparseDevice>,
-) -> Result<(Arc<WritableSparseDevice>, Vol), &'static str> {
+    device: &TcbArc<WritableSparseDevice>,
+) -> Result<(TcbArc<WritableSparseDevice>, Vol), &'static str> {
     replay(crash_image(device))
 }
 
-fn after_crash(device: &Arc<WritableSparseDevice>) -> Result<Vol, &'static str> {
+fn after_crash(device: &TcbArc<WritableSparseDevice>) -> Result<Vol, &'static str> {
     crash_and_mount(device).map(|(_, vol)| vol)
 }
 
@@ -929,8 +968,8 @@ kernel_test_in!(
 /// logs a directory.
 fn log_a_directory_index(
     vol: &Vol,
-    root: &Arc<dyn DirOps>,
-    file: &Arc<dyn FileOps>,
+    root: &TcbArc<dyn DirOps>,
+    file: &TcbArc<dyn FileOps>,
 ) -> Result<(), &'static str> {
     let (fs_root, _) = vol.fs_tree_root();
     let index = poll_once(btree::collect_for(
@@ -1326,7 +1365,7 @@ kernel_test_in!(
 
 /// Whether the read-write gate would replay the log `device` names, asked
 /// of the device as a crash now would leave it.
-fn gate_admits(device: &Arc<WritableSparseDevice>) -> Result<bool, &'static str> {
+fn gate_admits(device: &TcbArc<WritableSparseDevice>) -> Result<bool, &'static str> {
     let image = crash_image(device);
     let probe = mount_writable_ro(image).map_err(|_| "read-only mount failed")?;
     let verdict = poll_once(crate::write::log_replay::replayable(&probe));
@@ -1468,7 +1507,7 @@ kernel_test_in!(
 
 /// `mount(2)` of `device`, under `narf.disks=root-rw` or without a policy.
 fn mount_as(
-    device: &Arc<WritableSparseDevice>,
+    device: &TcbArc<WritableSparseDevice>,
     root_rw: bool,
     read_only: bool,
 ) -> Result<Vol, FsError> {
@@ -1477,20 +1516,20 @@ fn mount_as(
 
 /// [`mount_as`] with `ro,rescue=nologreplay`.
 fn mount_without_the_log(
-    device: &Arc<WritableSparseDevice>,
+    device: &TcbArc<WritableSparseDevice>,
     root_rw: bool,
 ) -> Result<Vol, FsError> {
     mount_with(device, root_rw, true, true)
 }
 
 fn mount_with(
-    device: &Arc<WritableSparseDevice>,
+    device: &TcbArc<WritableSparseDevice>,
     root_rw: bool,
     read_only: bool,
     nologreplay: bool,
 ) -> Result<Vol, FsError> {
     use narf_block::disk_policy::{DiskPolicy, __set_policy_for_test};
-    let source = device.clone() as Arc<dyn narf_block::BlockDeviceSync>;
+    let source = device.clone() as TcbArc<dyn narf_block::BlockDeviceSync>;
     let members = alloc::vec![narf_block::SyncBlock::new(source.clone())];
     __set_policy_for_test(root_rw.then_some(DiskPolicy::RootRw));
     let mounted = poll_once(crate::registry::mount_with(
@@ -1765,7 +1804,7 @@ fn replace_device_keeps_a_synced_log() -> Result<(), &'static str> {
     }
     let replacement = blank_writable(device.total);
     let replacement_async =
-        narf_block::SyncBlock::new(replacement.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(replacement.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(
         poll_once(vol.replace_device(1, replacement_async)),
         Some(Ok(()))

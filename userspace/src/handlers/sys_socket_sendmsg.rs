@@ -63,6 +63,9 @@ pub(crate) fn sys_socket_sendmsg(ctx: &mut dyn TrapContext) {
         SendMsgResult::WouldBlock => {
             handler_sys_socket_send::socket_send_would_block(ctx, fd, flags, sock.as_ref(), resumed)
         }
+        SendMsgResult::Error(narf_lib::errno::ERESTARTSYS) => {
+            handler_sys_read::restart_read(ctx);
+        }
         SendMsgResult::Error(errno) => {
             // Broken-pipe sendmsg raises SIGPIPE to the sender unless
             // MSG_NOSIGNAL is set (Linux sk_stream_error net/core/stream.c:194,
@@ -83,7 +86,7 @@ pub(crate) fn sys_socket_sendmsg(ctx: &mut dyn TrapContext) {
 /// socket. `allow_msg_eor` is true only for sendmmsg, matching Linux's
 /// `allowed_msghdr_flags` argument.
 pub(super) fn sendmsg_on_socket(
-    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    sock: &narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>,
     msg_ptr: u64,
     mut flags: u32,
     allow_msg_eor: bool,
@@ -368,9 +371,10 @@ pub(super) fn sendmsg_on_socket(
     if let Some(priority) = ancillary.priority {
         sock.stash_send_priority(priority);
     }
-    // `SOL_IP` and `SOL_IPV6` records are the UDP send path's too, which takes
-    // them with the datagram that they are for: a corked one goes later.
-    if sock.is_udp() && ancillary.ip != crate::socket::SendIpCmsg::default() {
+    // `SOL_IP` and `SOL_IPV6` records, and the mark, are the send path's too, which
+    // takes them with the datagram that they are for: a corked one goes later.
+    let ip_cmsg = sock.takes_ip_cmsg() && !ancillary.ip.is_empty();
+    if ip_cmsg {
         sock.stash_send_ip_cmsg(ancillary.ip);
     }
     let tls_cmsg = sock.ktls_send_control(ctrl_len_u64 as usize, ancillary.tls);
@@ -394,6 +398,9 @@ pub(super) fn sendmsg_on_socket(
     if ts_cmsg {
         let _ = sock.take_send_tscmsg();
     }
+    if ip_cmsg && !sock.is_udp() {
+        let _ = sock.take_send_ip_cmsg();
+    }
     match result {
         crate::socket::SocketOpResult::Ok(n) => SendMsgResult::Sent {
             written: n as usize,
@@ -401,6 +408,9 @@ pub(super) fn sendmsg_on_socket(
         },
         crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
             SendMsgResult::WouldBlock
+        }
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::Restart) => {
+            SendMsgResult::Error(narf_lib::errno::ERESTARTSYS)
         }
         crate::socket::SocketOpResult::Err(error) => SendMsgResult::Error(error.errno() as i64),
         _ => SendMsgResult::Error(22),
@@ -415,7 +425,7 @@ pub(super) fn sendmsg_on_socket(
 /// ordinary blocking syscall supplies a trap context and enters this loop.
 fn unix_stream_sendmsg_all(
     ctx: &mut dyn TrapContext,
-    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    sock: &narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>,
     total: &[u8],
     fds: alloc::vec::Vec<crate::socket::ScmRightsFile>,
     explicit_cred: Option<crate::socket::Ucred>,

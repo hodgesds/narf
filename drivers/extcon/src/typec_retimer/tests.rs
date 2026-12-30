@@ -35,6 +35,7 @@ use crate::typec_mux::{
     USB_TYPEC_DP_MODE, USB_TYPEC_DP_SID,
 };
 use crate::usb_role::{install_work_spawner, UsbRoleWork};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A provider recording every state it is given.
 struct Fake {
@@ -104,7 +105,7 @@ fn finish(r: Result<(), &'static str>) -> TestResult {
     }
 }
 
-fn path(parts: &[&str]) -> Option<Arc<Kobject>> {
+fn path(parts: &[&str]) -> Option<TcbArc<Kobject>> {
     let mut cur = get_root();
     for p in parts {
         cur = cur.get_child(p)?;

@@ -18,6 +18,7 @@ use super::{
     cpu_list, get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr, Kobject,
 };
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `DEVICE_ATTR_RW(perf_event_mux_interval_ms)`.
 pub(super) fn add_mux_interval_attr(dir: &Kobject, interval: &'static MuxInterval) {
@@ -46,7 +47,7 @@ fn store_mux_interval(interval: &MuxInterval, buf: &[u8]) -> Result<(), FsError>
 /// own PMUs have an interval that the perf core uses (each of arm64's its own,
 /// which its directory gets with the rest); nothing waits for a turn on the
 /// others, where Linux keeps the value too.
-pub(super) fn add_common_attrs(devices: &Arc<Kobject>) {
+pub(super) fn add_common_attrs(devices: &TcbArc<Kobject>) {
     use narf_lib::perf_pmu::{ATOM_MUX_INTERVAL, CORE_MUX_INTERVAL};
     static SOFTWARE: MuxInterval = MuxInterval::new();
     static NARF_TRACE: MuxInterval = MuxInterval::new();
@@ -65,7 +66,7 @@ pub(super) fn add_common_attrs(devices: &Arc<Kobject>) {
 }
 
 /// `pmu_dev_alloc` for one PMU under `devices`.
-fn publish_under(devices: &Arc<Kobject>, pmu: &Arc<Pmu>) {
+fn publish_under(devices: &TcbArc<Kobject>, pmu: &Arc<Pmu>) {
     let dir = get_or_create_child(devices, pmu.name());
     let type_id = pmu.type_id();
     kobject_add_attr(&dir, "type", move || format!("{type_id}\n"));
@@ -98,7 +99,7 @@ fn publish_under(devices: &Arc<Kobject>, pmu: &Arc<Pmu>) {
 }
 
 /// The registered PMUs, below `devices`.
-pub(super) fn publish_registered(devices: &Arc<Kobject>) {
+pub(super) fn publish_registered(devices: &TcbArc<Kobject>) {
     for pmu in narf_lib::perf_pmu::all() {
         publish_under(devices, &pmu);
     }

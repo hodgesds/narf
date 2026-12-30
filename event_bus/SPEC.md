@@ -557,7 +557,7 @@ impl<T: Event, const N: usize> WildcardSubscriber<T, N> {
 /// `POLL_IN` when the cursor is behind head.
 pub fn into_file<T: Event + IntoBytes, const N: usize>(
     sub: Subscriber<T, N>,
-) -> Arc<dyn FileOps>;
+) -> TcbArc<dyn FileOps>;
 
 // ── Topic name ──────────────────────────────────────────────────────
 

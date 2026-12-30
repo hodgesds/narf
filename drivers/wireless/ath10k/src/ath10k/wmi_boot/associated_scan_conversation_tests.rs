@@ -8,6 +8,7 @@ use super::super::super::associated_scan_tests as firmware_scan;
 use super::*;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use core::{
     future::Future,
     pin::Pin,
@@ -580,7 +581,7 @@ fn smoke_ath10k_associated_scan_final_callback_rechecks_probe_permission() -> Te
         let remaining = Arc::new(AtomicUsize::new(usize::MAX));
         let scripted = remaining.clone();
         let policy = h.policy.clone();
-        let device = Arc::new(Device::for_test(
+        let device = TcbArc::new(Device::for_test(
             &h.name,
             OWN,
             h.device.radio.clone(),

@@ -22,6 +22,7 @@ use crate::firmware_asset::Asset;
 use crate::iwlwifi::module::kernel::*;
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::reg::RegulatoryDomain;
 
 const RECORD_LEN: usize = 64;
@@ -233,7 +234,7 @@ impl Context {
 
 pub(in crate::iwlwifi) struct Prepared {
     pub(super) emission: Emission,
-    client: Option<Arc<super::super::p2p_client::Native>>,
+    client: Option<TcbArc<super::super::p2p_client::Native>>,
     /// The signed qualification; `None` for [`TxPowerSource::Linux`].
     source: Option<Asset>,
     /// The qualification's SET_CHAINS table; `None` keeps the BIOS SAR.
@@ -292,7 +293,7 @@ pub(super) fn span_power(domain: &RegulatoryDomain, channel: u8, span: Option<Sp
 impl Prepared {
     pub(super) fn bind_client(
         &mut self,
-        client: Option<Arc<super::super::p2p_client::Native>>,
+        client: Option<TcbArc<super::super::p2p_client::Native>>,
     ) -> Result<(), &'static str> {
         if (self.emission == Emission::P2pClient) != client.is_some() {
             return Err("MVM client/ordinary power purpose differs");
@@ -691,7 +692,7 @@ pub(super) fn validate_record(
 /// native power owner. It retains the actual signed source, not a ready bit.
 #[derive(Clone)]
 pub(in crate::iwlwifi) struct Fence {
-    client: Option<Arc<super::super::p2p_client::Native>>,
+    client: Option<TcbArc<super::super::p2p_client::Native>>,
     /// The signed qualification's capability; `None` for a Linux source.
     cap: Option<narf_capabilities::Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>>,
     maximum: i16,

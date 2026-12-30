@@ -33,14 +33,15 @@
 //! blocked by cgroup policies". Only a fork is ([`ControllerState::can_fork`]).
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::CssRef;
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A globally-registered resource controller. Stateless itself; it is
 /// a factory for per-cgroup [`ControllerState`].
@@ -52,7 +53,8 @@ pub trait Controller: Send + Sync + 'static {
     /// Create per-cgroup state. `parent` is the same controller's state
     /// on the nearest ancestor cgroup that also has it active, for
     /// value inheritance (`None` if this is the topmost active level).
-    fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState>;
+    fn new_state(&self, parent: Option<TcbArc<dyn ControllerState>>)
+        -> TcbArc<dyn ControllerState>;
 }
 
 /// What a level says to one more task that is about to be forked into it.
@@ -116,14 +118,33 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
     /// member of this level, can be reached now and has not run yet.
     fn post_fork(&self, _tid: u64) {}
 
-    /// A fork was refused, by this level (`here`) or by one below it.
-    fn fork_refused(&self, _here: bool) {}
+    /// A fork was refused, by this level (`here`) or by one below it. Returns the files
+    /// that say something new now.
+    fn fork_refused(&self, _here: bool) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// A fork from this level, or from one below it that does not have the controller,
+    /// was refused by some level. Returns whether that is to be logged.
+    fn fork_failed(&self) -> bool {
+        false
+    }
 
     /// Commit: a process joined this cgroup level. Charge counters here.
     fn on_attach(&self, _pid: u64) {}
 
     /// A process left this cgroup level. Uncharge counters here.
     fn on_detach(&self, _pid: u64) {}
+
+    /// Whether a process that exits is counted here until it is reaped, and hears of
+    /// [`Self::on_release`] then in place of [`Self::on_detach`].
+    fn counts_zombies(&self) -> bool {
+        false
+    }
+
+    /// Linux `cgroup_subsys::release`: a process that was counted here when it exited
+    /// was reaped. The controller may have been turned off for this level since.
+    fn on_release(&self, _pid: u64) {}
 
     /// The controller was turned on for this level, which is new, and the task
     /// `id` is in it: `cgroup_update_dfl_csses` moves the tasks over. The levels
@@ -138,9 +159,9 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
         self.on_detach(id);
     }
 
-    /// Whether the task `id` is at this level, if the state knows its tasks by
-    /// name.
-    fn has(&self, _id: u64) -> Option<bool> {
+    /// Where the state keeps the reference that says how long it is there for
+    /// `cgroup.stat`. `None` for a controller that is not told there.
+    fn css(&self) -> Option<&CssRef> {
         None
     }
 
@@ -150,13 +171,14 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
 
 // ── Registry ────────────────────────────────────────────────────────
 
-static CONTROLLERS: IrqSafeSpinLock<TcbVec<Arc<dyn Controller>>> =
+static CONTROLLERS: IrqSafeSpinLock<TcbVec<TcbArc<dyn Controller>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register a controller. Call at boot (e.g. from an initcall) before
 /// userspace mounts cgroupfs. Idempotent on name: a second registration
 /// of the same name is ignored.
-pub fn register_controller(c: Arc<dyn Controller>) {
+pub fn register_controller(c: TcbArc<dyn Controller>) {
+    narf_memory::debug_assert_shared(&*c);
     let mut g = CONTROLLERS.lock();
     if g.iter().any(|existing| existing.name() == c.name()) {
         return;
@@ -165,12 +187,12 @@ pub fn register_controller(c: Arc<dyn Controller>) {
 }
 
 /// Snapshot of every registered controller.
-pub(crate) fn registered() -> Vec<Arc<dyn Controller>> {
+pub(crate) fn registered() -> Vec<TcbArc<dyn Controller>> {
     CONTROLLERS.lock().iter().cloned().collect()
 }
 
 /// Look up a registered controller by name.
-pub(crate) fn find(name: &str) -> Option<Arc<dyn Controller>> {
+pub(crate) fn find(name: &str) -> Option<TcbArc<dyn Controller>> {
     CONTROLLERS
         .lock()
         .iter()

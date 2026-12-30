@@ -41,6 +41,10 @@ ring IRQ declare HOST, and the `usb4-nhi` module declares
 `target_domain: "host"` (registered in `install_standard_domains`).
 Downstream PCIe/USB/DP tunnel devices bind in their own families;
 tbnet payload staging labels DRIVER_0 at the net seam.
+What the connection manager puts into the router, tunnel, retimer, XDomain and
+security registries is read by sysfs and by the drivers behind a tunnel, so
+every poll of that task allocates shared memory, and the registries are
+`SharedRegistryLock`s.
 
 
 - `nhi::matches_controller(vendor, device, class)` accepts the USB4 class and

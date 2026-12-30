@@ -58,22 +58,27 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_input::hid_device::{
     self, Change, HidDevice, HidIoError, ReportType, HID_MAX_BUFFER_SIZE, HID_MAX_DESCRIPTOR_SIZE,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{
+    lock_with_room, lock_with_spare, shared_arc, with_shared_alloc, IrqSafeSpinLock,
+    SharedRegistryLock,
+};
 
 use crate::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_bin_attr,
-    kobject_add_uevent_attr, kobject_emit_uevent, Kobject,
+    kobject_add_uevent_attr, kobject_emit_uevent, Kobject, SettleRemovals,
 };
 use crate::uevent::{uevent_value, UeventAction};
 use crate::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN,
     POLL_OUT, POLL_RDNORM, POLL_WRNORM,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// The hidraw character major. Linux takes a dynamic one
 /// (`alloc_chrdev_region` in `hidraw_init`); 243 is what that allocation
@@ -268,7 +273,7 @@ struct NodeState {
     exist: bool,
     /// `hidraw->open`.
     open: u32,
-    lists: narf_lib::tcb_arena::TcbVec<Arc<HidrawList>>,
+    lists: TcbChunks<TcbArc<HidrawList>>,
 }
 
 /// One hidraw minor (`struct hidraw`).
@@ -293,8 +298,8 @@ impl core::fmt::Debug for HidrawNode {
 /// `hidraw_table[HIDRAW_MAX_DEVICES]`. A slot is taken at connect and
 /// freed only once the device is gone *and* its last open has closed
 /// (`drop_ref`), so a minor is never reused under an open fd.
-static TABLE: IrqSafeSpinLock<[Option<Arc<HidrawNode>>; HIDRAW_MAX_DEVICES]> =
-    IrqSafeSpinLock::new([const { None }; HIDRAW_MAX_DEVICES]);
+static TABLE: SharedRegistryLock<[Option<Arc<HidrawNode>>; HIDRAW_MAX_DEVICES]> =
+    SharedRegistryLock::new([const { None }; HIDRAW_MAX_DEVICES]);
 
 impl HidrawNode {
     /// The minor (`/dev/hidraw<minor>`).
@@ -329,8 +334,8 @@ impl HidrawNode {
     }
 
     /// `hidraw_open`: `-ENODEV` once the device is gone.
-    fn open_list(self: &Arc<Self>) -> Result<Arc<dyn FileOps>, FsError> {
-        let list = Arc::new(HidrawList::new());
+    fn open_list(self: &Arc<Self>) -> Result<TcbArc<dyn FileOps>, FsError> {
+        let list = TcbArc::new(HidrawList::new());
         {
             let mut st = self.state.lock();
             if !st.exist {
@@ -340,17 +345,17 @@ impl HidrawNode {
             st.lists.push(list.clone());
         }
         self.hid.hw_open();
-        Ok(Arc::new(HidrawFile {
+        Ok(TcbArc::new(HidrawFile {
             node: self.clone(),
             list: Some(list),
         }))
     }
 
     /// `hidraw_release` + `drop_ref(hidraw, 0)`.
-    fn release(&self, list: &Arc<HidrawList>) {
+    fn release(&self, list: &TcbArc<HidrawList>) {
         let free = {
             let mut st = self.state.lock();
-            st.lists.retain(|l| !Arc::ptr_eq(l, list));
+            st.lists.retain(|l| !TcbArc::ptr_eq(l, list));
             st.open = st.open.saturating_sub(1);
             st.open == 0 && !st.exist
         };
@@ -438,7 +443,7 @@ impl HidrawNode {
 /// own.
 pub struct HidrawFile {
     node: Arc<HidrawNode>,
-    list: Option<Arc<HidrawList>>,
+    list: Option<TcbArc<HidrawList>>,
 }
 
 impl core::fmt::Debug for HidrawFile {
@@ -460,7 +465,7 @@ impl Drop for HidrawFile {
 }
 
 impl HidrawFile {
-    fn list(&self) -> Result<&Arc<HidrawList>, FsError> {
+    fn list(&self) -> Result<&TcbArc<HidrawList>, FsError> {
         // Only an O_PATH descriptor has no list, and the syscall layer
         // refuses I/O on those first.
         self.list.as_ref().ok_or(FsError::BadFd)
@@ -780,7 +785,8 @@ impl FileOps for HidrawFile {
                     .lock()
                     .access_acl
                     .as_ref()
-                    .map(|acl| acl.as_slice().to_vec())
+                    // For the caller, which has its own rights.
+                    .map(|acl| with_shared_alloc(|| acl.as_slice().to_vec()))
                     .ok_or(FsError::NotFound)
             } else {
                 Err(FsError::NotFound)
@@ -808,11 +814,15 @@ impl FileOps for HidrawFile {
     fn list_xattr<'a>(&'a self) -> FsFuture<'a, Vec<u8>> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let __inner = {
-            let mut out = Vec::new();
-            if self.node.meta.lock().access_acl.is_some() {
-                out.extend_from_slice(ACL_XATTR.as_bytes());
-                out.push(0);
-            }
+            let has_acl = self.node.meta.lock().access_acl.is_some();
+            let out = with_shared_alloc(|| {
+                let mut out = Vec::new();
+                if has_acl {
+                    out.extend_from_slice(ACL_XATTR.as_bytes());
+                    out.push(0);
+                }
+                out
+            });
             Box::pin(async move { Ok(out) })
         };
         crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
@@ -831,11 +841,11 @@ impl FileOps for HidrawFile {
         crate::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_3, __inner)
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         self.node.open_list().ok()
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         self.node.open_list().map(Some)
     }
 
@@ -871,7 +881,7 @@ impl FileOps for HidrawFile {
 
 // ── devfs ──────────────────────────────────────────────────────────────
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let minor: usize = name.strip_prefix("hidraw")?.parse().ok()?;
     // Exactly `hidraw%d`: no `hidraw01` alias of `hidraw1`.
     if format!("hidraw{minor}") != name {
@@ -882,7 +892,7 @@ fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
     if !node.exist() {
         return None;
     }
-    Some(Arc::new(HidrawFile { node, list: None }))
+    Some(TcbArc::new(HidrawFile { node, list: None }))
 }
 
 fn enumerate() -> Vec<(String, FileType)> {
@@ -906,7 +916,7 @@ pub fn node_of(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
 }
 
 /// `&hid->dev.kobj`: where `hid` is in sysfs, once it is there.
-pub fn kobject_of(hid: &Arc<HidDevice>) -> Option<Arc<Kobject>> {
+pub fn kobject_of(hid: &Arc<HidDevice>) -> Option<TcbArc<Kobject>> {
     PUBLISHED
         .lock()
         .iter()
@@ -921,8 +931,8 @@ struct Published {
     hid: Arc<HidDevice>,
     node: Option<Arc<HidrawNode>>,
     /// The `BBBB:VVVV:PPPP.NNNN` kobject and the parent it hangs off.
-    kobj: Arc<Kobject>,
-    parent: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
+    parent: TcbArc<Kobject>,
 }
 
 static PUBLISHED: IrqSafeSpinLock<TcbVec<Published>> = IrqSafeSpinLock::new(TcbVec::new());
@@ -940,7 +950,7 @@ fn to_sys_root(kobj: &Kobject) -> String {
     "../".repeat(sys_rel(kobj).split('/').count())
 }
 
-fn bus_hid_devices() -> Arc<Kobject> {
+fn bus_hid_devices() -> TcbArc<Kobject> {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
     let hid = get_or_create_child(&bus, "hid");
@@ -951,7 +961,7 @@ fn bus_hid_devices() -> Arc<Kobject> {
 /// transport has no sysfs node of its own: a platform device, so udev's
 /// `path_id` finds a subsystem on the parent walk (see the `narf-input`
 /// parent in `sysfs::publish_input_device`).
-fn platform_parent() -> Arc<Kobject> {
+fn platform_parent() -> TcbArc<Kobject> {
     let root = get_root();
     let devices = get_or_create_child(&root, "devices");
     let platform = get_or_create_child(&devices, "platform");
@@ -970,7 +980,7 @@ fn platform_parent() -> Arc<Kobject> {
 /// The kobject at `path` below `/sys` (created as plain directories where
 /// missing — the transport owns the real ones), or the platform fallback
 /// when `path` is empty.
-fn resolve_parent(path: &str) -> Arc<Kobject> {
+fn resolve_parent(path: &str) -> TcbArc<Kobject> {
     let path = path.trim_start_matches('/');
     let path = path.strip_prefix("sys/").unwrap_or(path);
     if path.is_empty() {
@@ -996,7 +1006,7 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
             state: IrqSafeSpinLock::new(NodeState {
                 exist: true,
                 open: 0,
-                lists: narf_lib::tcb_arena::TcbVec::new(),
+                lists: TcbChunks::new(),
             }),
             sink: AtomicU64::new(0),
             meta: IrqSafeSpinLock::new(NodeMeta::DEFAULT),
@@ -1005,7 +1015,7 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
         node
     };
     let weak = Arc::downgrade(&node);
-    let handle = hid.subscribe(Arc::new(move |data: &[u8]| {
+    let handle = hid.subscribe(shared_arc(move |data: &[u8]| {
         if let Some(node) = weak.upgrade() {
             node.report_event(data);
         }
@@ -1016,9 +1026,9 @@ fn connect(hid: &Arc<HidDevice>) -> Option<Arc<HidrawNode>> {
 
 /// The sysfs objects one publication built.
 struct Built {
-    parent: Arc<Kobject>,
-    kobj: Arc<Kobject>,
-    raw: Option<Arc<Kobject>>,
+    parent: TcbArc<Kobject>,
+    kobj: TcbArc<Kobject>,
+    raw: Option<TcbArc<Kobject>>,
 }
 
 /// Build the sysfs subtree of `hid` (and of `node`, its hidraw minor).
@@ -1146,21 +1156,26 @@ fn remove_sysfs(entry: &Published) {
 
 /// `hid_add_device` + `hidraw_connect`, as the publisher sees them.
 fn publish(hid: &Arc<HidDevice>) {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     // A device the registry dropped without a `Removed` (its test-only
     // reset) would otherwise hold its minor forever.
     let dead: Vec<Published> = {
-        let mut published = PUBLISHED.lock();
         let mut dead = Vec::new();
-        let mut live = TcbVec::new();
-        for entry in core::mem::take(&mut *published) {
-            if entry.hid.is_alive() {
-                live.push(entry);
-            } else {
-                dead.push(entry);
-            }
+        let is_dead = |entry: &Published| !entry.hid.is_alive();
+        let mut published = lock_with_room(
+            || PUBLISHED.lock(),
+            &mut dead,
+            |all| all.iter().filter(|entry| is_dead(entry)).count(),
+        );
+        // One that dies from here on waits for the next device.
+        while dead.len() < dead.capacity() {
+            let Some(at) = published.iter().position(is_dead) else {
+                break;
+            };
+            dead.push(published.remove(at));
         }
-        *published = live;
+        drop(published);
         dead
     };
     for entry in &dead {
@@ -1175,7 +1190,7 @@ fn publish(hid: &Arc<HidDevice>) {
     }
     let node = connect(hid);
     let built = build_sysfs(hid, node.as_ref());
-    PUBLISHED.lock().push(Published {
+    lock_with_spare(|| PUBLISHED.lock(), 1).push(Published {
         hid: hid.clone(),
         node,
         kobj: built.kobj.clone(),
@@ -1186,6 +1201,7 @@ fn publish(hid: &Arc<HidDevice>) {
 
 /// `hidraw_disconnect` + `hid_destroy_device`.
 fn unpublish(hid: &Arc<HidDevice>) {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     let entry = {
         let mut published = PUBLISHED.lock();
@@ -1230,6 +1246,7 @@ pub fn populate_hidraw_class() {
 /// fixtures that rebuild sysfs or the HID registry start clean.
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = PUBLICATION.lock();
     let entries = core::mem::take(&mut *PUBLISHED.lock());
     for entry in &entries {

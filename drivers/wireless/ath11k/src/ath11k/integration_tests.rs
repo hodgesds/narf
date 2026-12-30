@@ -1056,7 +1056,8 @@ fn bring_up<D: CoreHooks<CeHif<Io, DevIrq>, TestQmi>>(
 
 static RX_SEEN: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 static LINK_SEEN: IrqSafeSpinLock<Vec<bool>> = IrqSafeSpinLock::new(Vec::new());
-static TEST_DEV: IrqSafeSpinLock<Option<Arc<TNetdev>>> = IrqSafeSpinLock::new(None);
+static TEST_DEV: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<TNetdev>>> =
+    IrqSafeSpinLock::new(None);
 
 fn rx_sink(name: &str, f: &mut [u8]) {
     RX_SEEN.lock().push(f.to_vec());
@@ -1082,7 +1083,8 @@ fn admin_sink(name: &str, up: bool) {
 }
 
 fn test_open_stop(_name: &str, up: bool) {
-    if let Some(dev) = TEST_DEV.lock().clone() {
+    let dev = TEST_DEV.lock().clone();
+    if let Some(dev) = dev {
         dev.request_admin(up);
     }
 }
@@ -1124,7 +1126,7 @@ fn test_send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
 struct Up {
     dev: Arc<Dev>,
     shared: Arc<TShared>,
-    netdev: Arc<TNetdev>,
+    netdev: narf_lib::tcb_arena::TcbArc<TNetdev>,
     tx_cons: narf_ipc::Consumer<narf_net::Frame, { narf_net::TX_RING_N }>,
     name: &'static str,
 }
@@ -1265,7 +1267,7 @@ fn up_down_caps_for_rev_sizes(
             control_port: control_port_sink,
         },
     );
-    let netdev = Arc::new(nd);
+    let netdev = narf_lib::tcb_arena::TcbArc::new(nd);
     *TEST_DEV.lock() = Some(netdev.clone());
     narf_net::iface::register(name, caps.mac_addr, test_send);
     narf_net::iface::set_offloads(name, super::tx_offload::OFFLOADS);

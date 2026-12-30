@@ -18,6 +18,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{ContextInfo, ContextPhase, Report, Snapshot, MAX_CARDS, MAX_REPORT_BYTES};
 use crate::{intel_gpu_guc_log::Identity, intel_gpu_rcs::GpuBacking};
@@ -716,13 +717,13 @@ fn stat(size: u64) -> Stat {
     }
 }
 impl FileOps for Node {
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         self.gate.check()?;
         if write {
             self.gate.check_admin()?;
         }
         let dump = snapshot(self.index).ok_or(FsError::WouldBlock)?;
-        Ok(Some(Arc::new(File {
+        Ok(Some(TcbArc::new(File {
             dump,
             gate: self.gate,
             writable: write,
@@ -782,12 +783,12 @@ pub(crate) fn visible(index: u32) -> bool {
         && crate::drm_registry::card(index)
             .is_some_and(|card| card.vendor_id() == 0x8086 && card.intel_user_backend().is_some())
 }
-pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let index = name.strip_prefix("devcoredump")?.parse::<u32>().ok()?;
     if name != alloc::format!("devcoredump{index}") || !visible(index) {
         return None;
     }
-    Some(Arc::new(Node {
+    Some(TcbArc::new(Node {
         index,
         gate: Gate::PHYSICAL,
     }))
@@ -806,7 +807,7 @@ pub(crate) fn open_for_test(
     capable: fn() -> bool,
     admin: fn() -> bool,
     write: bool,
-) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
     Node {
         index,
         gate: Gate {

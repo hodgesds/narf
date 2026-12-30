@@ -17,13 +17,14 @@ use narf_boot::bgrt::Bgrt;
 
 use super::super::{get_or_create_child, kobject_add_attr, kobject_add_sized_bin_attr, Kobject};
 use super::PhysRead;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Publish `bgrt/` under `acpi` for the BGRT the boot handoff accepted.
-pub(super) fn populate(acpi: &Arc<Kobject>, read: &PhysRead) {
+pub(super) fn populate(acpi: &TcbArc<Kobject>, read: &PhysRead) {
     populate_with(acpi, read, narf_boot::bgrt::accepted());
 }
 
-fn populate_with(acpi: &Arc<Kobject>, read: &PhysRead, bgrt: Option<Bgrt>) {
+fn populate_with(acpi: &TcbArc<Kobject>, read: &PhysRead, bgrt: Option<Bgrt>) {
     acpi.remove_child("bgrt");
     let Some(b) = bgrt else {
         return;

@@ -7,6 +7,7 @@ use super::control::*;
 use super::*;
 use crate::IoctlContext;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[path = "device_mapper/control_tests.rs"]
 mod control_tests;
@@ -80,7 +81,7 @@ impl Drop for Cleanup {
 }
 fn lifecycle() -> Result<(), &'static str> {
     let _cleanup = Cleanup;
-    let ram = Arc::new(Ram(IrqSafeSpinLock::new(vec![0x5a; 1024 * 1024])));
+    let ram = TcbArc::new(Ram(IrqSafeSpinLock::new(vec![0x5a; 1024 * 1024])));
     narf_block::register_block_device("dm-test-backing", ram.clone());
     let mut b = request("narf-dm-test");
     text_field(&mut b, 176, 129, "CRYPT-LUKS2-test");
@@ -173,7 +174,7 @@ fn lifecycle() -> Result<(), &'static str> {
     Ok(())
 }
 fn dm_crypt_lifecycle() -> TestResult {
-    struct Restore(u8);
+    struct Restore(narf_arch::AllocRouting);
     impl Drop for Restore {
         fn drop(&mut self) {
             narf_scheduler::exit_domain_scope(self.0);
@@ -193,6 +194,7 @@ kernel_test_in!("filesystem/device_mapper", dm_crypt_lifecycle);
 struct Context(IrqSafeSpinLock<Vec<u8>>);
 impl IoctlContext for Context {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let g = self.0.lock();
         destination.copy_from_slice(
             g.get(address as usize..address as usize + destination.len())
@@ -201,6 +203,7 @@ impl IoctlContext for Context {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0
             .lock()
             .get_mut(address as usize..address as usize + source.len())
@@ -217,6 +220,7 @@ impl IoctlContext for Context {
 struct FaultingReadContext(Context);
 impl IoctlContext for FaultingReadContext {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address >= FIXED as u64 && !destination.is_empty() {
             let prefix = destination.len().min(8);
             self.0.read(address, &mut destination[..prefix])?;
@@ -225,6 +229,7 @@ impl IoctlContext for FaultingReadContext {
         self.0.read(address, destination)
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.write(address, source)
     }
     fn nonblocking(&self) -> bool {
@@ -313,7 +318,7 @@ impl BootRootFixture {
         policy::__set_root_arg_for_test(Some(Some("UUID=01234567-89ab-cdef-0123-456789abcdef")));
         registry::register_block_device(
             "dmroot-disk",
-            Arc::new(Ram(IrqSafeSpinLock::new(vec![0; 512 * 1024]))),
+            TcbArc::new(Ram(IrqSafeSpinLock::new(vec![0; 512 * 1024]))),
         );
         registry::register_partition_device(
             "dmroot-diskp2",
@@ -349,7 +354,7 @@ impl Drop for BootRootFixture {
         if let Some((dm, _)) = boot_root() {
             release_boot_root(dm);
         }
-        MAPPER_LINKS.lock().clear();
+        crate::devfs::__reset_mknod_for_test();
         policy::__reset_root_for_test();
         policy::__set_policy_for_test(None);
         policy::__set_root_arg_for_test(None);
@@ -363,7 +368,7 @@ impl Drop for BootRootFixture {
 fn dm_count() -> usize {
     DEVICES.lock().len()
 }
-fn link_target(file: &Arc<dyn FileOps>) -> String {
+fn link_target(file: &TcbArc<dyn FileOps>) -> String {
     let mut buf = [0u8; 256];
     let n = narf_scheduler::block_on_spin(file.read(0, &mut buf)).unwrap_or(0);
     String::from_utf8_lossy(&buf[..n]).into_owned()
@@ -757,7 +762,11 @@ fn boot_root_udev() -> Result<(), &'static str> {
     }
 
     // /dev/mapper: the synthesized link, then udev's atomic replacement.
-    let mapper = MapperDir;
+    let mapper = {
+        use crate::FsInstance;
+        let root = crate::devfs::DevFs::new().root();
+        root.lookup_dir("mapper").ok_or("no /dev/mapper")?
+    };
     let link = mapper.lookup(BOOT_NAME).ok_or("mapper link")?;
     if link_target(&link) != format!("/dev/{dm}") {
         return Err("synthesized mapper link target");
@@ -766,7 +775,7 @@ fn boot_root_udev() -> Result<(), &'static str> {
     let relative = format!("../{dm}");
     if !matches!(
         narf_scheduler::block_on_spin(mapper.symlink(BOOT_NAME, &relative)),
-        Err(FsError::AlreadyExists)
+        Err(FsError::Busy)
     ) {
         return Err("symlink over a live mapping name is EEXIST");
     }

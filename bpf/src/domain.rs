@@ -65,8 +65,9 @@ use core::future::Future;
 pub struct Confined {
     /// Domain this CPU was in before the guard, restored on drop. Scopes nest
     /// -- a BPF program can run from inside a module's `init()` -- so this
-    /// restores rather than resetting to FRAME.
-    prev_domain: u8,
+    /// restores rather than resetting to FRAME. With it go the
+    /// shared-allocation windows that were open around the program.
+    prev_domain: narf_arch::AllocRouting,
     /// The saved domain state to restore on exit, or `None` when no backend is
     /// live (then this guard is inert). On x86_64 the unified `Pks` enforcer's
     /// `SavedState` opaquely carries either a PKRS value (PKS) or a `CR3` value
@@ -78,6 +79,12 @@ pub struct Confined {
     /// A saved hardware rights register belongs to the CPU that captured it.
     /// Prevent a guard from crossing an executor migration by construction.
     _not_send: core::marker::PhantomData<*mut ()>,
+    /// What a helper or kfunc keeps is the kernel's: a socket's queue, a
+    /// map's reference, a timer. The BPF domain has nothing of its own on
+    /// the kernel heap (map values, arenas, text and stacks have windows of
+    /// their own), so heap memory allocated while a program runs is shared.
+    /// Taken before the domain is left.
+    shared: Option<narf_lib::shared_alloc::SharedAllocScope>,
     /// The program does not see where the one that it interrupted was called.
     /// Before the next field, which keeps the guard on its CPU.
     _run: crate::perf::Run,
@@ -97,13 +104,14 @@ pub struct Confined {
 /// reads under MTE, and a plain construction when no backend is live.
 #[inline]
 pub fn enter() -> Confined {
-    // Record the scope before narrowing. `current_domain()` must be true for
-    // the whole guard, and BPF is a domain like any other: code that asks
-    // which domain it is running in should get BPF here, not FRAME.
+    // Record the scope before narrowing: the reported domain is BPF for the
+    // whole guard ([`is_open`]). `current_domain()`, which says whose memory an
+    // allocation is, is FRAME all the same, for the window opened below.
     let prev_domain = narf_scheduler::enter_domain_scope(narf_lib::id::DomainId::BPF.raw());
     let preempt = narf_scheduler::preempt_disable();
     let run = crate::perf::Run::begin();
     let guard_cleanup = Some(crate::types::GuardCleanupScope::enter());
+    let shared = Some(narf_lib::shared_alloc::SharedAllocScope::enter());
     #[cfg(target_arch = "x86_64")]
     {
         use narf_arch::x86_64::{pcid, pks, Pks};
@@ -123,6 +131,7 @@ pub fn enter() -> Confined {
                 prev_domain,
                 saved: Some(saved),
                 _not_send: core::marker::PhantomData,
+                shared,
                 _run: run,
                 _preempt: preempt,
                 guard_cleanup,
@@ -132,6 +141,7 @@ pub fn enter() -> Confined {
             prev_domain,
             saved: None,
             _not_send: core::marker::PhantomData,
+            shared,
             _run: run,
             _preempt: preempt,
             guard_cleanup,
@@ -152,6 +162,7 @@ pub fn enter() -> Confined {
                 prev_domain,
                 saved: Some(saved),
                 _not_send: core::marker::PhantomData,
+                shared,
                 _run: run,
                 _preempt: preempt,
                 guard_cleanup,
@@ -161,6 +172,7 @@ pub fn enter() -> Confined {
             prev_domain,
             saved: None,
             _not_send: core::marker::PhantomData,
+            shared,
             _run: run,
             _preempt: preempt,
             guard_cleanup,
@@ -171,11 +183,18 @@ pub fn enter() -> Confined {
         // No domain primitive on this target; execution is unconfined.
         Confined {
             _not_send: core::marker::PhantomData,
+            shared,
             _run: run,
             _preempt: preempt,
             guard_cleanup,
         }
     }
+}
+
+/// Whether the caller runs inside the BPF domain on this CPU.
+#[must_use]
+pub fn is_open() -> bool {
+    narf_arch::current_routing().domain() == narf_lib::id::DomainId::BPF.raw()
 }
 
 /// Poll a sleepable BPF computation inside the BPF domain.
@@ -187,8 +206,10 @@ pub fn enter() -> Confined {
 /// state and re-enters on whichever CPU performs the next poll.
 pub async fn run_sleepable<F: Future>(future: F) -> Option<F::Output> {
     let mut future = core::pin::pin!(future);
+    let windows = narf_scheduler::domain_scope::CarriedWindows::new();
     core::future::poll_fn(|cx| {
         let _confined = enter();
+        let _windows = windows.resume();
         match run_guarded(|| future.as_mut().poll(cx)) {
             Ok(core::task::Poll::Ready(out)) => core::task::Poll::Ready(Some(out)),
             Ok(core::task::Poll::Pending) => core::task::Poll::Pending,
@@ -260,6 +281,7 @@ impl Drop for Confined {
         // still active. Normal release disarmed the slot; an abnormal program
         // termination leaves it armed and releases here.
         drop(self.guard_cleanup.take());
+        drop(self.shared.take());
         narf_scheduler::exit_domain_scope(self.prev_domain);
         #[cfg(target_arch = "x86_64")]
         if let Some(saved) = self.saved {

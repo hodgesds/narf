@@ -287,7 +287,7 @@ fn probe_with_policy(
         "mt76-pci-pm",
         cap,
         device,
-        alloc::sync::Arc::new(super::firmware_transport::wow_armed),
+        narf_lib::tcb_arena::TcbArc::new(super::firmware_transport::wow_armed),
     );
     // A reprobe after the boot-time firmware initcall starts provisioning
     // itself (Linux queues mt7921_init_work from every probe).

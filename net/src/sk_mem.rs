@@ -29,10 +29,10 @@
 //! (`proto_memory_pcpu_drain`), so a packet writes no line that CPUs share. The
 //! count is off by as much for each CPU.
 
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sysctl::{core as net_core, ipv4 as ctl};
+use narf_lib::sysctl::{core as net_core, ipv4 as ctl, tcp};
 use narf_memory::{SockMemcg, PAGE_SIZE};
 
 use crate::per_net::PerNet;
@@ -66,9 +66,10 @@ pub struct ProtoMem {
     allocated: AtomicI64,
     /// `sysctl_mem`.
     limits: &'static [AtomicU64; 3],
-    /// `sysctl_rmem` and `sysctl_wmem`: what a socket gets under pressure.
-    rmem_min: &'static AtomicU32,
-    wmem_min: &'static AtomicU32,
+    /// `sk_get_rmem0` and `sk_get_wmem0`: what a socket of a namespace gets under
+    /// pressure.
+    rmem_min: fn(u64) -> u32,
+    wmem_min: fn(u64) -> u32,
     /// `memory_pressure`, for a protocol that has it.
     pressure: Option<Pressure>,
 }
@@ -94,8 +95,8 @@ pub static TCP_MEM: ProtoMem = ProtoMem {
     index: TCP,
     allocated: AtomicI64::new(0),
     limits: &ctl::TCP_MEM,
-    rmem_min: &ctl::TCP_RMEM_MIN,
-    wmem_min: &ctl::TCP_WMEM_MIN,
+    rmem_min: |net_ns_id| tcp::of(net_ns_id).rmem[0].unsigned(),
+    wmem_min: |net_ns_id| tcp::of(net_ns_id).wmem[0].unsigned(),
     pressure: Some(Pressure {
         since: AtomicU64::new(0),
         sockets: Apart(AtomicI64::new(0)),
@@ -107,8 +108,8 @@ pub static UDP_MEM: ProtoMem = ProtoMem {
     index: UDP,
     allocated: AtomicI64::new(0),
     limits: &ctl::UDP_MEM,
-    rmem_min: &ctl::UDP_RMEM_MIN,
-    wmem_min: &ctl::UDP_WMEM_MIN,
+    rmem_min: |_| ctl::UDP_RMEM_MIN.load(Ordering::Relaxed),
+    wmem_min: |_| ctl::UDP_WMEM_MIN.load(Ordering::Relaxed),
     pressure: None,
 };
 
@@ -239,6 +240,14 @@ pub struct SkMem {
     pages: u32,
     /// It is one of [`ProtoMem::sockets`].
     counted: bool,
+    /// `sk_bypass_prot_mem`: the pages count for the cgroup alone.
+    bypass: bool,
+}
+
+/// `sk_alloc`: whether a new socket of namespace `net_ns_id` bypasses the limits of its
+/// protocol.
+fn bypasses(net_ns_id: u64) -> bool {
+    tcp::of(net_ns_id).bypass_prot_mem.is_on()
 }
 
 impl SkMem {
@@ -253,6 +262,7 @@ impl SkMem {
             net_ns_id,
             pages: 0,
             counted: true,
+            bypass: bypasses(net_ns_id),
         }
     }
 
@@ -264,6 +274,7 @@ impl SkMem {
             net_ns_id: self.net_ns_id,
             pages: core::mem::take(&mut self.pages),
             counted: core::mem::take(&mut self.counted),
+            bypass: self.bypass,
         }
     }
 
@@ -277,9 +288,12 @@ impl SkMem {
         self.memcg.clone()
     }
 
-    /// `net` of the socket, which it may get after it was made.
+    /// `net` of the socket, which it may get after it was made. It holds nothing yet.
     pub fn set_net_ns(&mut self, net_ns_id: u64) {
         self.net_ns_id = net_ns_id;
+        if self.pages == 0 {
+            self.bypass = bypasses(net_ns_id);
+        }
     }
 
     /// The socket of a connection that has just been accepted belongs to
@@ -291,9 +305,8 @@ impl SkMem {
         }
     }
 
-    /// The socket is closed, and only its connection goes on (TIME-WAIT, whose
-    /// sockets `sockets_allocated` does not have).
-    pub(crate) fn uncount(&mut self) {
+    /// The socket is not one of `sockets_allocated` any more.
+    fn uncount(&mut self) {
         if let (true, Some(p)) = (self.counted, self.proto.pressure.as_ref()) {
             p.sockets.0.fetch_sub(1, Ordering::Relaxed);
         }
@@ -303,7 +316,7 @@ impl SkMem {
     /// `tcp_under_memory_pressure`: the protocol or the cgroup is short of
     /// memory.
     pub fn under_pressure(&self) -> bool {
-        self.proto.under_pressure() || self.memcg.under_pressure()
+        self.memcg.under_pressure() || (!self.bypass && self.proto.under_pressure())
     }
 
     /// `__sk_mem_schedule`: hold as many pages as `total` bytes need. `false`,
@@ -319,7 +332,9 @@ impl SkMem {
         let missing = pages_of(total).saturating_sub(self.pages);
         if missing != 0 {
             let _ = self.memcg.charge(missing, true);
-            self.proto.add(i64::from(missing));
+            if !self.bypass {
+                self.proto.add(i64::from(missing));
+            }
             self.pages += missing;
         }
     }
@@ -337,8 +352,11 @@ impl SkMem {
 
     /// `__sk_mem_reduce_allocated`.
     fn reduce(&self, pages: u32) {
-        let allocated = self.proto.add(-i64::from(pages));
         self.memcg.uncharge(pages);
+        if self.bypass {
+            return;
+        }
+        let allocated = self.proto.add(-i64::from(pages));
         if self.proto.under_pressure() && allocated < self.proto.limit(0) {
             self.proto.leave_pressure(self.net_ns_id);
         }
@@ -346,11 +364,11 @@ impl SkMem {
 
     /// `__sk_mem_raise_allocated`.
     fn raise(&mut self, pages: u32, want: Want<'_>) -> bool {
-        let proto = self.proto;
-        let allocated = proto.add(i64::from(pages));
+        let count = i64::from(pages);
+        let allocated = (!self.bypass).then(|| self.proto.add(count));
         let arrived = matches!(want, Want::Receive { .. });
         let charged = self.memcg.charge(pages, arrived);
-        if !charged || !self.may_raise(allocated, pages, &want) {
+        if !charged || allocated.is_some_and(|all| !self.may_raise(all, pages, &want)) {
             return self.suppress(pages, want, charged);
         }
         self.pages += pages;
@@ -375,7 +393,7 @@ impl SkMem {
             Want::Receive { queued } => (*queued, proto.rmem_min),
             Want::Send { queued, .. } => (*queued, proto.wmem_min),
         };
-        if queued < least.load(Ordering::Relaxed) as usize {
+        if queued < least(self.net_ns_id) as usize {
             return true;
         }
         if proto.pressure.is_none() {
@@ -412,7 +430,9 @@ impl SkMem {
                 return true;
             }
         }
-        self.proto.add(-i64::from(pages));
+        if !self.bypass {
+            self.proto.add(-i64::from(pages));
+        }
         if charged {
             self.memcg.uncharge(pages);
         }
@@ -571,13 +591,12 @@ mod tests {
         AtomicU64::new(2000),
         AtomicU64::new(3000),
     ];
-    static LEAST: AtomicU32 = AtomicU32::new(4096);
     static PROTO: ProtoMem = ProtoMem {
         index: TEST,
         allocated: AtomicI64::new(0),
         limits: &LIMITS,
-        rmem_min: &LEAST,
-        wmem_min: &LEAST,
+        rmem_min: |_| 4096,
+        wmem_min: |_| 4096,
         pressure: Some(Pressure {
             since: AtomicU64::new(0),
             sockets: Apart(AtomicI64::new(0)),
@@ -673,4 +692,23 @@ mod tests {
         "net/sk_mem",
         smoke_socket_memory_ends_at_the_protocols_limits
     );
+
+    /// `sk_alloc` with `net.core.bypass_prot_mem`: the socket gets more than the protocol
+    /// may have, and the protocol does not count it, now or when it goes.
+    fn smoke_socket_memory_bypasses_the_protocol() -> TestResult {
+        let bypass_prot_mem = &tcp::INITIAL.bypass_prot_mem;
+        let before = PROTO.__settle_for_test();
+        bypass_prot_mem.set(1);
+        let mut mem = SkMem::new(&PROTO, 0, SockMemcg::default());
+        bypass_prot_mem.set(0);
+        let got = receive(&mut mem, 5000, 1 << 20) && mem.pages() == 5000;
+        mem.hold_anyway(6000 * PAGE_SIZE as usize);
+        let held = (mem.pages(), PROTO.__settle_for_test());
+        drop(mem);
+        if !got || held != (6000, before) || PROTO.__settle_for_test() != before {
+            return TestResult::Fail("a socket that bypasses the protocol is counted there");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/sk_mem", smoke_socket_memory_bypasses_the_protocol);
 }

@@ -60,7 +60,7 @@ impl XfrmSock for SocketFile {
 
 impl SocketFile {
     /// This socket as the xfrm layer holds it.
-    pub(super) fn xfrm_weak(&self) -> Weak<dyn XfrmSock> {
+    pub(super) fn xfrm_weak(&self) -> narf_lib::tcb_arena::TcbWeak<dyn XfrmSock> {
         self.self_weak.clone()
     }
 
@@ -80,11 +80,20 @@ impl SocketFile {
         narf_net::xfrm::sock::user_policy(
             &self.xfrm_weak(),
             self.net_ns_id(),
-            self.family(),
+            self.domain,
             optname,
             data,
         )
-        .map_err(|e| e as u32)
+        .map_err(|e| e as u32)?;
+        if let SocketState::Inet6Raw {
+            icmp6_sock_id: Some(id),
+            ..
+        } = &*self.state.lock()
+        {
+            // A raw ICMPv6 socket is with the network stack.
+            narf_net::ipv6::icmp6_sock::set_owner(*id, self.xfrm_weak());
+        }
+        Ok(())
     }
 
     /// `setsockopt(UDP_ENCAP)`.
@@ -101,11 +110,9 @@ impl SocketFile {
     /// `xfrm_nlmsg_multicast`: queue a kernel event on every
     /// `NETLINK_XFRM` socket in `group` that hears `net_ns_id`. Whether any took it.
     pub(super) fn broadcast_netlink_xfrm(net_ns_id: u64, group: u32, message: &[u8]) -> bool {
-        let targets: Vec<Arc<Self>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
+        // The readers are system calls, the publisher may be in any domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+        let targets = live_sockets(&NETLINK_SOCKETS);
         let mut delivered = false;
         for socket in targets {
             if socket.protocol != NETLINK_XFRM
@@ -121,7 +128,7 @@ impl SocketFile {
         delivered
     }
 
-    pub(super) fn dispatch_netlink_xfrm(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_netlink_xfrm(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
             SocketOp::Bind { addr } => self.bind_netlink(&addr),
             SocketOp::Connect { addr } => self.connect_netlink(&addr),

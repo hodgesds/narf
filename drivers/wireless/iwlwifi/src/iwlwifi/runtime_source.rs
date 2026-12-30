@@ -79,7 +79,7 @@ pub(in crate::iwlwifi) struct Fence {
     ap: Option<alloc::sync::Arc<super::super::ap_owner::Owner>>,
     ap_request: Option<alloc::sync::Arc<super::super::ap_owner::Request>>,
     p2p: Option<alloc::sync::Arc<super::super::p2p_owner::Gate>>,
-    client: Option<alloc::sync::Arc<super::super::p2p_client::Native>>,
+    client: Option<narf_lib::tcb_arena::TcbArc<super::super::p2p_client::Native>>,
     client_request: Option<alloc::sync::Arc<super::super::p2p_client_request::Request>>,
 }
 impl Fence {

@@ -16,6 +16,7 @@ use super::*;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_capabilities::{Cap, Write};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
 /// One fresh (owner, token, session id, MAC) per session test.
@@ -144,7 +145,7 @@ fn report(id: u64, opcode: u32, request: &[u8]) -> i32 {
     }
 }
 
-fn register(f: &Fixture) -> Option<Arc<dyn WirelessNetIface>> {
+fn register(f: &Fixture) -> Option<TcbArc<dyn WirelessNetIface>> {
     if report(f.id, OP_REGISTER_WIPHY, &valid_request(f.ifindex, f.mac)) != 0 {
         return None;
     }
@@ -154,7 +155,7 @@ fn register(f: &Fixture) -> Option<Arc<dyn WirelessNetIface>> {
 /// Like [`register`], but with the caller's mode bits — a monitor-capable
 /// module advertises STATION | MONITOR (0x5); a P2P-capable one STATION |
 /// MONITOR | P2P (0xD).
-fn register_modes(f: &Fixture, modes: u32) -> Option<Arc<dyn WirelessNetIface>> {
+fn register_modes(f: &Fixture, modes: u32) -> Option<TcbArc<dyn WirelessNetIface>> {
     let mut request = valid_request(f.ifindex, f.mac);
     request[10..14].copy_from_slice(&modes.to_le_bytes());
     if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
@@ -163,7 +164,7 @@ fn register_modes(f: &Fixture, modes: u32) -> Option<Arc<dyn WirelessNetIface>> 
     find_shell(f.mac)
 }
 
-fn find_shell(mac: [u8; 6]) -> Option<Arc<dyn WirelessNetIface>> {
+fn find_shell(mac: [u8; 6]) -> Option<TcbArc<dyn WirelessNetIface>> {
     registry::list()
         .into_iter()
         .find(|iface| iface.get_wireless_info().base_mac == mac)
@@ -171,7 +172,7 @@ fn find_shell(mac: [u8; 6]) -> Option<Arc<dyn WirelessNetIface>> {
 
 /// Like [`register_modes`], but advertising AP (modes STATION | AP |
 /// MONITOR = 0x7) with `ext::AP`.
-fn register_ap(f: &Fixture) -> Option<Arc<dyn WirelessNetIface>> {
+fn register_ap(f: &Fixture) -> Option<TcbArc<dyn WirelessNetIface>> {
     let mut request = register_request(
         f.ifindex,
         f.mac,

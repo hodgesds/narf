@@ -43,6 +43,7 @@ use crate::typec_mux::{
     TypecMuxState, TYPEC_STATE_MODAL, TYPEC_STATE_SAFE,
 };
 use crate::usb_role::{install_work_spawner, SysfsParent, UsbRoleWork};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A test SVID (no in-tree driver binds it).
 const SVID: u16 = 0x1234;
@@ -86,7 +87,7 @@ fn finish(r: Result<(), &'static str>) -> TestResult {
     }
 }
 
-fn node(parts: &[&str]) -> Option<Arc<Kobject>> {
+fn node(parts: &[&str]) -> Option<TcbArc<Kobject>> {
     let mut cur = get_root();
     for p in parts {
         cur = cur.get_child(p)?;
@@ -94,7 +95,7 @@ fn node(parts: &[&str]) -> Option<Arc<Kobject>> {
     Some(cur)
 }
 
-fn port_node(extra: &[&str]) -> Option<Arc<Kobject>> {
+fn port_node(extra: &[&str]) -> Option<TcbArc<Kobject>> {
     let mut v = vec!["devices", "virtual", "typec", "port0"];
     v.extend_from_slice(extra);
     node(&v)

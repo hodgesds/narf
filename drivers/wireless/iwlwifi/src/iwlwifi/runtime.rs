@@ -9,7 +9,7 @@
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
 use alloc::{vec, vec::Vec};
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::Ordering;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 
@@ -54,15 +54,7 @@ const D3_PERSISTENCE: u32 = 0x4000_0000;
 const GP_CNTRL_MAC_ACCESS_REQ: u32 = 1 << 3;
 
 pub fn dma_barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: an outer-shareable barrier changes no memory or registers.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags))
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 /// CPU-only staging for net-stack `Frame`s (copied in/out by the bridge;
@@ -783,7 +775,7 @@ pub struct Hardware {
     #[cfg(feature = "builtin")]
     p2p_go: Option<alloc::sync::Arc<super::p2p_go::Native>>,
     #[cfg(feature = "builtin")]
-    p2p_client: Option<alloc::sync::Arc<super::p2p_client::Native>>,
+    p2p_client: Option<narf_lib::tcb_arena::TcbArc<super::p2p_client::Native>>,
     #[cfg(feature = "builtin")]
     client_request: Option<alloc::sync::Arc<super::p2p_client_request::Request>>,
     #[cfg(feature = "builtin")]

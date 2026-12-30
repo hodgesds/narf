@@ -12,6 +12,33 @@
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
 
+/// Interrupts are on until this is dropped. The harness masks them, kernel
+/// tasks run with them on, and with them masked nobody waits for another task.
+#[derive(Debug)]
+pub(crate) struct InterruptsOn {
+    were_on: bool,
+}
+
+impl InterruptsOn {
+    /// The caller has no lock.
+    pub(crate) fn new() -> Self {
+        let were_on = narf_arch::interrupts_enabled();
+        // SAFETY: the test has no lock and nothing half done; `drop` restores
+        // the harness's mask.
+        unsafe { narf_arch::enable_interrupts() };
+        Self { were_on }
+    }
+}
+
+impl Drop for InterruptsOn {
+    fn drop(&mut self) {
+        if !self.were_on {
+            // SAFETY: back to what the harness had.
+            unsafe { narf_arch::disable_interrupts() };
+        }
+    }
+}
+
 fn smoke_scheduler_direct_handoff_is_local_only() -> TestResult {
     if !crate::direct_handoff_is_local(3, 3)
         || crate::direct_handoff_is_local(3, 4)
@@ -402,6 +429,8 @@ fn smoke_scheduler_reader_on_woken_cpu_holds_grace_period() -> TestResult {
     fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
         let deadline = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
         loop {
+            // This CPU may run masked, and a peer may wait for its answer.
+            narf_lib::sync::service_masked_spin();
             if done() {
                 return true;
             }
@@ -526,6 +555,7 @@ fn smoke_scheduler_guards_count_on_the_cpu_a_moved_task_runs_on() -> TestResult 
         while !done() {
             // The workers' grace periods wait for this CPU, too.
             narf_rcu::report_quiescent();
+            narf_lib::sync::service_masked_spin();
             if narf_time::monotonic_ns() >= deadline {
                 return false;
             }
@@ -711,7 +741,8 @@ fn smoke_scheduler_respects_waker() -> TestResult {
         // been re-polled many times by now; with per-task wakers it
         // must have been polled exactly once so far.
         crate::yield_now().await;
-        if let Some(w) = PARKED_WAKER.lock().take() {
+        let w = PARKED_WAKER.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     });
@@ -4811,7 +4842,8 @@ fn smoke_scheduler_maintained_task_counts() -> TestResult {
     }
 
     READY.store(true, Ordering::Relaxed);
-    if let Some(w) = PARKED_WAKER.lock().take() {
+    let w = PARKED_WAKER.lock().take();
+    if let Some(w) = w {
         w.wake();
     }
     // The wake lands on this CPU's wake list; a round or two folds it in,
@@ -9108,6 +9140,40 @@ kernel_test_in!(
     smoke_responsive_spin_until_rechecks_after_the_deadline
 );
 
+/// A timer that is due during `responsive_spin_until` is served in time even if each look at
+/// the condition takes long: the timers go by time, not by the number of looks.
+fn smoke_responsive_spin_until_serves_timers_between_slow_looks() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_time::device_timer::DeviceTimer;
+    use narf_time::{timer, Deadline};
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let alarm = DeviceTimer::new(
+        Arc::downgrade(&fired),
+        |fired: &AtomicBool| fired.store(true, Ordering::Release),
+        timer::TIMER_PINNED,
+    );
+    // The clock of a wheel that has not run lately lags, and what is armed then is late.
+    timer::run_timer_softirq();
+    alarm.arm(timer::jiffies() + 5);
+    let slow_look = || {
+        let until = Deadline::after_us(300);
+        while !until.expired() {
+            core::hint::spin_loop();
+        }
+        fired.load(Ordering::Acquire)
+    };
+    if !crate::responsive_spin_until(slow_look, Deadline::after_ms(600)) {
+        return TestResult::Fail("a timer that was due was not served");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/spin",
+    smoke_responsive_spin_until_serves_timers_between_slow_looks
+);
+
 // ── per-task capability tables (#1363 wiring) ───────────────────────
 
 fn smoke_scheduler_logical_domain_survives_suspension() -> TestResult {
@@ -9135,7 +9201,10 @@ fn smoke_scheduler_logical_domain_survives_suspension() -> TestResult {
                 },
             );
         } else {
-            crate::spawn_with_spec_in_domain(
+            // Reports the domain from its first poll on and enters no scope of
+            // its own: `spawn_with_spec_in_domain` opens one for each poll,
+            // which never spans an await.
+            crate::spawn_with_spec_reported_domain(
                 future,
                 crate::TaskSpec::default(),
                 DomainId::USERSPACE_K,

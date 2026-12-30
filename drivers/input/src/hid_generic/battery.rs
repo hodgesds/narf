@@ -26,6 +26,7 @@ use narf_filesystem::FsError;
 use narf_hid::descriptor::{Field, FieldKind};
 use narf_hid::quirks::{BUS_BLUETOOTH, BUS_USB};
 use narf_input::hid_device::{HidDevice, HidInfo, ReportType};
+use narf_lib::tcb_arena::TcbArc;
 
 const DG_STYLUS: (u16, u16) = (0x0d, 0x20);
 
@@ -73,7 +74,7 @@ pub(super) struct Battery {
     state: Arc<State>,
     /// The class device and the device it hangs off, if the HID device is in
     /// sysfs.
-    place: Option<(Arc<Kobject>, Arc<Kobject>)>,
+    place: Option<(TcbArc<Kobject>, TcbArc<Kobject>)>,
 }
 
 struct State {
@@ -270,7 +271,7 @@ impl State {
 }
 
 /// `hidinput_battery_props`.
-fn publish(node: &Arc<Kobject>, state: &Arc<State>) {
+fn publish(node: &TcbArc<Kobject>, state: &Arc<State>) {
     fn with(state: &Weak<State>, show: impl FnOnce(Arc<State>) -> String) -> String {
         state.upgrade().map_or_else(String::new, show)
     }

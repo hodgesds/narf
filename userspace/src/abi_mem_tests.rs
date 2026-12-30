@@ -4,6 +4,7 @@
 
 //! Linux syscall ABI conformance — mem group.
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, RegionPerms, VirtAddr};
@@ -25,11 +26,11 @@ fn with_mem_test_as(
         Ok(as_ref) => Arc::new(as_ref),
         Err(_) => return Err("failed to create memory-test address space"),
     };
-    *MEM_TEST_AS.lock() = Some(Arc::clone(&as_ref));
+    drop(MEM_TEST_AS.replace(Some(Arc::clone(&as_ref))));
     crate::handlers::install_address_space_lookup(lookup_mem_test_as);
     let result = body(&as_ref);
     crate::handlers::restore_address_space_lookup(None);
-    *MEM_TEST_AS.lock() = None;
+    drop(MEM_TEST_AS.replace(None));
     result
 }
 
@@ -1965,8 +1966,8 @@ kernel_test_in!(
 /// Install a pidfd for `pid` in the harness task's table.
 fn install_pidfd(pid: u64, alive: bool) -> Result<u32, &'static str> {
     let st = crate::pidfd::mint_for(pid, pid, alive);
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(st));
+    let ops: TcbArc<dyn narf_filesystem::FileOps> =
+        narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(st));
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -2000,9 +2001,9 @@ fn smoke_abi_mem_process_mrelease_validation() -> TestResult {
         let not_a_pidfd = match crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(
-                    4242, 4242, true,
-                ))) as alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+                ops: narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(
+                    crate::pidfd::mint_for(4242, 4242, true),
+                )) as TcbArc<dyn narf_filesystem::FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: 0,
@@ -2064,7 +2065,7 @@ fn smoke_abi_mem_process_mrelease_only_dying() -> TestResult {
         }
         let dying = call(Syscall::ProcessMrelease.raw(), a1(fd as u64, 0));
 
-        *VICTIM_AS.lock() = None;
+        drop(VICTIM_AS.replace(None));
         crate::handlers::__test_swap_as_for_task_lookup(prev);
 
         if live != Some(EINVAL) {

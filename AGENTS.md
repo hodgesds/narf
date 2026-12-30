@@ -209,8 +209,41 @@ hardware registers**. Use the right primitive from `narf_scheduler`:
 | `yield_now().await` | Cooperative yield from inside an async task | yes | yields |
 | `block_on(fut)` | Sync caller bridging to async path; **no IrqSafeSpinLock held** | **no** (halts on IRQ) | idles between IRQs |
 | `block_on_spin(fut)` | Same as above but caller holds an `IrqSafeSpinLock`, is in an IRQ handler, or runs in a panic / SMP-startup path with IRQs disabled | yes | 100% spin |
+| `block_on_any(fut)` | A driver's synchronous callback that does not choose its caller (a transmit hook, a register accessor, a block read): it may be inside an executor poll, or under a `DeviceLock`. The future must not depend on another task of this CPU | yes | gives way to other tasks, else 100% spin |
 | `sleep_pumps::run()` | Inside any waiting loop (or as a periodic tick) — drives FB drain, cursor pump, future audio drain | yes | trivial |
-| `sleep_pumps::block_nested()` | Hold for as long as you hold a lock another task may take (a driver request gate) across a sync wait: that CPU's waits then run IO/timer pumps only, never a nested executor step that could poll the contender on top of your stack | yes | trivial |
+| `sleep_pumps::block_nested()` | Hold for as long as you hold a lock another task may take (a driver request gate) across a sync wait: your waits then run IO/timer pumps only, never a nested executor step that could poll the contender on top of your stack. It counts for the task that took it, on whatever CPU that goes on | yes | trivial |
+| `device_lock::DeviceLock` / `DeviceGate` | Hold a device across its command: a request slot, a flash erase, a codec access. Interrupts stay on, the holder keeps its CPU and busy-waits | is the lock | holder and waiters spin |
+| `device_lock::SleepingLock` | The same where the holder may sleep (ACPI methods, `block_on`). Not with a spin lock or a `DeviceLock` held, nor in an interrupt handler | is the lock | waiters let the holder go on |
+| `device_lock::wait_for_holder()` | One step of the wait for a lock made of an owner word whose holder may sleep. The holder keeps a `HolderMark` or a `NestedBlock`, so that a waiter of its own CPU finds it | the holder's lock only | gives way, else spins |
+
+**Never hold a spin lock while a device works**, not even a polled one: it
+masks interrupts on the holder's CPU and on each CPU that waits. Take a
+`DeviceLock`, or a `SleepingLock` if the holder may sleep. Don't write another
+request gate or `busy` flag.
+
+**A lock in the head of `if let`, `while let`, `match` or `for` is held for the
+whole body**, and through every `else`. Bind the value with its own `let`
+first. `cargo narf test host-test` refuses a head whose value does not borrow
+from the lock and whose body calls something, and a body that takes the lock of
+its head again (`build/cargo-narf/src/dev/lock_heads.rs`).
+
+**The order of locks is checked** in debug and kernel-test builds
+(`narf_lib::lockdep`, as Linux's lockdep). All locks made at one place in the
+source are one class. A wrapper around a single lock marks its `new` with
+`#[track_caller]`, so that each user of it has a class of its own. Two locks of
+one class are held at a time only in an order that something keeps, such as their
+addresses or parent before child, and the second one is taken with
+`lock_nested(1)`; say what keeps it. All locks of a table are taken with
+`narf_lib::sync::lock_all`, which also keeps interrupts masked until the last one is
+let go: an array of guards drops its first guard first. `*a.x.lock() = *b.x.lock()` holds both. A
+kernel test in which an order is found wrong fails, with the places of both locks
+and of the acquisitions printed above it.
+
+**Call subscribers with nothing locked.** `narf_scheduler::notifier::NotifierChain`
+is the list of callbacks for an event: a callback may sleep if the caller may,
+and may register or unregister. **Taking a callback back waits** until nobody is
+in it (`callback_gate::CallbackGate`), but not where the caller has a lock. So take
+it back with nothing locked that it may want.
 
 **`block_on` takes interrupts.** Entered with IRQs masked from process
 context (only the kernel-test harness, on the BSP), it unmasks them for
@@ -264,9 +297,9 @@ in sync code.
 A sync wrapper (`BlockDeviceSync::read`, future `FsOps` sync paths,
 etc.) needs `block_on` ONLY when its underlying driver path
 **waits on an IRQ**. If the driver polls a hardware register
-(MMIO read of a "done" bit) without IRQ involvement, the existing
-hold-lock-across-busy-spin pattern is correct — no IRQ wake means
-no deadlock risk under IrqSafeSpinLock.
+(MMIO read of a "done" bit) without IRQ involvement, it can hold a
+`DeviceLock` across the busy wait: no IRQ wake means that it needs no
+executor and no `block_on`.
 
 | Sync wrapper | Underlying path | Migration? |
 |---|---|---|

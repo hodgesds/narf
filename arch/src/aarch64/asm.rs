@@ -8,7 +8,7 @@
 use core::arch::asm;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use super::cpufeature::{ctr_el0, icache_is_aliasing, CTR_DIC, CTR_IDC};
+use super::cache::{icache_is_aliasing, system_ctr, CTR_DIC, CTR_IDC};
 
 /// Mask IRQs via `MSR DAIFSET, #0x2`.
 ///
@@ -31,6 +31,7 @@ pub unsafe fn disable_interrupts() {
 /// prepared for IRQ delivery once the I-bit clears.
 #[inline(always)]
 pub unsafe fn enable_interrupts() {
+    narf_lib::lockdep::irqs_on();
     compiler_fence(Ordering::SeqCst);
     // SAFETY: DAIFCLR with I-bit (0x2) unmasks IRQs.
     unsafe {
@@ -249,48 +250,44 @@ pub unsafe fn patch_word(addr: *mut u32, new: u32) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Cache-line size (bytes) for `DC CVAU` / `IC IVAU`, from the `CTR_EL0` that all
-/// CPUs have in common.
+/// The smallest cache line in bytes, for `DC CVAU` and `IC IVAU`.
 ///
 /// `CTR_EL0.DminLine` (bits 19:16) and `IminLine` (bits 3:0) are
 /// log2(words), i.e. the line size is `4 << field`. We take the smaller of
 /// the two so a single stride is safe for both maintenance ops.
 #[inline]
-fn cache_line_bytes() -> u64 {
-    let ctr = ctr_el0();
+const fn cache_line_bytes(ctr: u64) -> u64 {
     let dmin = 4u64 << ((ctr >> 16) & 0xF);
     let imin = 4u64 << (ctr & 0xF);
-    dmin.min(imin).max(4)
+    if dmin < imin {
+        dmin
+    } else {
+        imin
+    }
 }
 
-/// Whether new instructions need no cache maintenance on any CPU, only barriers.
-#[inline]
-pub fn icache_is_coherent() -> bool {
-    ctr_el0() & (CTR_IDC | CTR_DIC) == CTR_IDC | CTR_DIC
-}
-
-/// Make code in `[base, base + len)` visible to instruction fetch through any
-/// address of the same memory (Linux `sync_icache_aliases`). `IC IVAU` through
-/// this address misses an alias in a VIPT instruction cache, which is then
-/// invalidated whole.
+/// `dcache_clean_pou`: what was stored to `[base, base + len)` is where every CPU
+/// fetches instructions from, unless an instruction cache has older bytes.
 ///
 /// # Safety
-/// As [`flush_icache_range`].
-pub unsafe fn sync_icache_aliases(base: u64, len: u64) {
-    // SAFETY: forwarded caller contract.
-    unsafe { flush_icache_range(base, len) };
-    if icache_is_aliasing() {
-        compiler_fence(Ordering::SeqCst);
-        // SAFETY: always legal at EL1; drops only clean instruction lines.
-        unsafe {
-            asm!(
-                "ic ialluis",
-                "dsb ish",
-                "isb",
-                options(nostack, preserves_flags)
-            )
-        };
-        compiler_fence(Ordering::SeqCst);
+/// As for [`flush_icache_range`].
+unsafe fn clean_dcache_pou(ctr: u64, base: u64, len: u64) {
+    if ctr & CTR_IDC == 0 {
+        let line = cache_line_bytes(ctr);
+        let mut p = base & !(line - 1);
+        while p < base + len {
+            // SAFETY: cache maintenance by VA over a mapped range.
+            unsafe {
+                asm!("dc cvau, {a}", a = in(reg) p, options(nostack, preserves_flags));
+            }
+            p += line;
+        }
+    }
+    // The `DSB` is required even when `DC CVAU` was elided: it orders the
+    // *stores* that produced the new instructions ahead of the invalidate.
+    // SAFETY: `DSB` is always legal at EL1.
+    unsafe {
+        asm!("dsb ish", options(nostack, preserves_flags));
     }
 }
 
@@ -300,17 +297,11 @@ pub unsafe fn sync_icache_aliases(base: u64, len: u64) {
 /// The architecturally required sequence for self-modifying code
 /// (Arm ARM DDI0487, B2.4.4 "Concurrent modification and execution") is
 /// **`DC CVAU` per line → `DSB ISH` → `IC IVAU` per line → `DSB ISH` →
-/// `ISB`**. NARF's `patch_word` previously skipped the `DC CVAU` step
-/// entirely, which is only legal when `CTR_EL0.IDC == 1`. It happened to
-/// work on QEMU (`-cpu max` reports IDC) and on cores whose caches are
-/// PoU-coherent, and would have failed on a core that is not — silently,
-/// by executing stale bytes. A bulk JIT publish writes megabytes rather
-/// than a single word, so it hits that far harder than a probe patch does;
-/// hence the fix lands here rather than being deferred.
+/// `ISB`**.
 ///
 /// `DC CVAU` is elided when `CTR_EL0.IDC` is set, and `IC IVAU` when
-/// `CTR_EL0.DIC` is set, exactly as Linux's `__flush_cache_user_range`
-/// does (`arch/arm64/mm/cache.S`).
+/// `CTR_EL0.DIC` is set, exactly as Linux's `caches_clean_inval_pou`
+/// does (`arch/arm64/mm/cache.S`): if they are set on every CPU.
 ///
 /// `IC IVAU` is broadcast to the inner-shareable domain by the hardware, so
 /// no IPI plumbing is needed — an asymmetry with x86_64 worth remembering.
@@ -325,31 +316,14 @@ pub unsafe fn flush_icache_range(base: u64, len: u64) {
     }
     compiler_fence(Ordering::SeqCst);
 
-    let ctr = ctr_el0();
-    let line = cache_line_bytes();
-    let start = base & !(line - 1);
-    let end = base + len;
-
-    if ctr & CTR_IDC == 0 {
-        let mut p = start;
-        while p < end {
-            // SAFETY: cache maintenance by VA over a mapped range.
-            unsafe {
-                asm!("dc cvau, {a}", a = in(reg) p, options(nostack, preserves_flags));
-            }
-            p += line;
-        }
-    }
-    // The `DSB` is required even when `DC CVAU` was elided: it orders the
-    // *stores* that produced the new instructions ahead of the invalidate.
-    // SAFETY: `DSB` is always legal at EL1.
-    unsafe {
-        asm!("dsb ish", options(nostack, preserves_flags));
-    }
+    let ctr = system_ctr();
+    // SAFETY: the caller's contract.
+    unsafe { clean_dcache_pou(ctr, base, len) };
 
     if ctr & CTR_DIC == 0 {
-        let mut p = start;
-        while p < end {
+        let line = cache_line_bytes(ctr);
+        let mut p = base & !(line - 1);
+        while p < base + len {
             // SAFETY: cache maintenance by VA over a mapped range.
             unsafe {
                 asm!("ic ivau, {a}", a = in(reg) p, options(nostack, preserves_flags));
@@ -365,6 +339,38 @@ pub unsafe fn flush_icache_range(base: u64, len: u64) {
     // SAFETY: `ISB` is always legal at EL1.
     unsafe {
         asm!("isb", options(nostack, preserves_flags));
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// [`flush_icache_range`] for bytes that are run through other addresses than
+/// `base`, as those of a program are (Linux `sync_icache_aliases`). An instruction
+/// cache that is indexed by virtual address can have them where `IC IVAU` of `base`
+/// does not look, so all of it is invalidated.
+///
+/// # Safety
+/// As for [`flush_icache_range`].
+pub unsafe fn sync_icache_aliases(base: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let ctr = system_ctr();
+    if !icache_is_aliasing(ctr) || ctr & CTR_DIC != 0 {
+        // SAFETY: the caller's contract.
+        unsafe { flush_icache_range(base, len) };
+        return;
+    }
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: the caller's contract; the instruction and the barriers are always
+    // legal at EL1.
+    unsafe {
+        clean_dcache_pou(ctr, base, len);
+        asm!(
+            "ic ialluis",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        );
     }
     compiler_fence(Ordering::SeqCst);
 }

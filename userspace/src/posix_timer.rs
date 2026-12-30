@@ -13,7 +13,7 @@
 //! every timer has one entry of its own in its pending set's queue, also for
 //! a standard signal, and whoever takes it gets its siginfo (`si_timerid`,
 //! `si_overrun`, `si_value`). The entry lives in the timer
-//! ([`SignalTimers::queue`]) and [`PendingQueue`] orders it among the siginfo
+//! ([`SignalTimers`]) and [`PendingQueue`] orders it among the siginfo
 //! that senders queue. `timer_settime` and `timer_delete` take it back.
 //!
 //! Expiry is driven by hrtimers, as in Linux: every POSIX timer owns an
@@ -47,10 +47,11 @@
 //! waiting for it.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbMap;
 use narf_lib::tracepoint::{enabled, SignalResult, Tp};
 use narf_scheduler::narf_time::hrtimer::{
     self, ClockId, HrTimer, HrTimerFn, HrtimerMode, HrtimerRestart,
@@ -326,7 +327,7 @@ struct PosixTimer {
     /// `sigev_value`, which the signal carries as `si_value`.
     value: u64,
     status: Status,
-    /// The timer's signal is pending: it is in [`SignalTimers::queue`].
+    /// The timer's signal is pending: it is in [`SignalTimers`].
     queued: bool,
     /// Absolute deadline on `clock` (ns) for the next fire; 0 = disarmed. The
     /// deadline that expired while the timer waits to restart.
@@ -356,6 +357,8 @@ struct PosixTimer {
     /// Its signal has room for as long as the timer exists
     /// (`posixtimer_init_sigqueue`).
     _signal_charge: crate::ucounts::Charge,
+    /// `posix_timers_cache`: the memory cgroup of the task that made it.
+    _memory: narf_memory::KernelCharge,
 }
 
 impl PosixTimer {
@@ -464,20 +467,82 @@ struct TimerTable {
     by_id: BTreeMap<u32, PosixTimer>,
 }
 
+/// `(owner, timerid)`.
+type TimerKey = (u64, u32);
+
+/// A timer whose signal is pending, among those of its [`SignalTimers`].
+#[derive(Debug)]
+struct Link {
+    /// Its place among what senders queued ([`PendingQueue::next_place`]).
+    place: u64,
+    before: Option<TimerKey>,
+    after: Option<TimerKey>,
+}
+
 /// The timers that raise one signal in one pending set.
+///
+/// Those whose signal is pending are a list, the oldest first, that changes under
+/// the pending set's lock too. The list goes through the rows of the timers, as a
+/// `sigqueue` is part of its `k_itimer`: a program has any number of timers, and
+/// an expiry, from an interrupt, allocates nothing.
 #[derive(Debug, Default)]
 struct SignalTimers {
-    /// `(owner, timerid)`.
-    ids: BTreeSet<(u64, u32)>,
-    /// Those whose signal is pending, the oldest first, each with its place
-    /// among what senders queued ([`PendingQueue::next_place`]). Changes under
-    /// that queue's lock too. Has room for all of `ids`, so that an expiry
-    /// never allocates.
-    queue: VecDeque<(u64, (u64, u32))>,
+    ids: BTreeMap<TimerKey, Option<Link>>,
+    first: Option<TimerKey>,
+    last: Option<TimerKey>,
     /// The signal was pending already, sent without siginfo, when the first of
-    /// `queue` came along. That instance goes first. Means nothing while
-    /// `queue` is empty.
+    /// the list came along. That instance goes first. Means nothing while the
+    /// list is empty.
     bare: bool,
+}
+
+impl SignalTimers {
+    fn link(&mut self, key: TimerKey) -> Option<&mut Link> {
+        self.ids.get_mut(&key)?.as_mut()
+    }
+
+    /// Put the timer at the end of the list, unless it is in it.
+    fn queue(&mut self, key: TimerKey, place: u64) {
+        let Some(link @ None) = self.ids.get_mut(&key) else {
+            return;
+        };
+        let before = self.last.replace(key);
+        *link = Some(Link {
+            place,
+            before,
+            after: None,
+        });
+        match before.and_then(|before| self.link(before)) {
+            Some(before) => before.after = Some(key),
+            None => self.first = Some(key),
+        }
+    }
+
+    /// Take the timer off the list.
+    fn unqueue(&mut self, key: TimerKey) {
+        let Some(link) = self.ids.get_mut(&key).and_then(Option::take) else {
+            return;
+        };
+        match link.before.and_then(|before| self.link(before)) {
+            Some(before) => before.after = link.after,
+            None => self.first = link.after,
+        }
+        match link.after.and_then(|after| self.link(after)) {
+            Some(after) => after.before = link.before,
+            None => self.last = link.before,
+        }
+    }
+
+    /// The timers in the list with their places, the oldest first.
+    fn queued(&self) -> impl Iterator<Item = (u64, TimerKey)> + '_ {
+        let mut next = self.first;
+        core::iter::from_fn(move || {
+            let key = next?;
+            let link = self.ids.get(&key)?.as_ref()?;
+            next = link.after;
+            Some((link.place, key))
+        })
+    }
 }
 
 /// What a taker of a signal gets: see [`dequeue_signal`].
@@ -508,9 +573,7 @@ impl Timers {
         let Destination { key, signum, .. } = timer.signal;
         if signum != 0 {
             let timers = self.by_signal.entry((key, signum)).or_default();
-            timers.ids.insert((owner, id));
-            let room = timers.ids.len() - timers.queue.len();
-            timers.queue.reserve(room);
+            timers.ids.entry((owner, id)).or_default();
         }
         let table = self.tables.entry(owner).or_default();
         table.by_id.insert(id, timer);
@@ -523,6 +586,7 @@ impl Timers {
         let timer = self.tables.get_mut(&owner)?.by_id.remove(&id)?;
         let Destination { key, signum, .. } = timer.signal;
         if let Some(timers) = self.by_signal.get_mut(&(key, signum)) {
+            timers.unqueue((owner, id));
             timers.ids.remove(&(owner, id));
             if timers.ids.is_empty() {
                 self.by_signal.remove(&(key, signum));
@@ -556,10 +620,10 @@ impl Timers {
         let timer = self.tables.get_mut(&owner)?.by_id.get_mut(&id)?;
         let Destination { key, signum, .. } = timer.signal;
         let timers = self.by_signal.get_mut(&(key, signum))?;
-        if timers.queue.is_empty() {
+        if timers.first.is_none() {
             timers.bare = queue.is_pending(signum) && queue.oldest(signum).is_none();
         }
-        timers.queue.push_back((queue.next_place(), (owner, id)));
+        timers.queue((owner, id), queue.next_place());
         timer.set_queued(true);
         queue.raise(signum)
     }
@@ -576,8 +640,8 @@ impl Timers {
         let Some(timers) = self.by_signal.get_mut(&(key, signum)) else {
             return false;
         };
-        timers.queue.retain(|&(_, entry)| entry != (owner, id));
-        let last = timers.queue.is_empty() && !timers.bare && queue.oldest(signum).is_none();
+        timers.unqueue((owner, id));
+        let last = timers.first.is_none() && !timers.bare && queue.oldest(signum).is_none();
         if last {
             queue.clear(signum);
         }
@@ -589,7 +653,7 @@ impl Timers {
         let Some(timers) = self.by_signal.get_mut(&(queue.key(), signum)) else {
             return (Turn::Sender, false);
         };
-        let Some(&(place, (owner, id))) = timers.queue.front() else {
+        let Some((place, (owner, id))) = timers.queued().next() else {
             return (Turn::Sender, false);
         };
         if core::mem::take(&mut timers.bare) {
@@ -598,8 +662,8 @@ impl Timers {
         if queue.oldest(signum).is_some_and(|sent| sent < place) {
             return (Turn::Sender, true);
         }
-        timers.queue.pop_front();
-        let more = !timers.queue.is_empty();
+        timers.unqueue((owner, id));
+        let more = timers.first.is_some();
         match self.get_mut(owner, id) {
             Some(timer) => (Turn::Timer(timer.deliver(now)), more),
             None => (Turn::Sender, more),
@@ -609,19 +673,17 @@ impl Timers {
     /// [`queued_siginfos`]. A queued signal shows the overrun that its timer's
     /// last one was taken with, which is what its siginfo holds until it is
     /// taken in turn.
-    fn queued_siginfos(&self, key: u64) -> Vec<(u64, u32, QueuedSiginfo)> {
-        let mut queued = Vec::new();
+    fn queued_siginfos(&self, key: u64, queued: &mut TcbMap<u64, (u32, QueuedSiginfo)>) {
         for (&(_, signum), timers) in self.by_signal.range((key, 0)..=(key, u32::MAX)) {
-            for &(place, (owner, id)) in &timers.queue {
+            for (place, (owner, id)) in timers.queued() {
                 let table = self.tables.get(&owner);
                 if let Some(timer) = table.and_then(|table| table.by_id.get(&id)) {
                     let overrun = overrun_to_int(timer.overrun_last);
                     let info = QueuedSiginfo::timer(timer.id, timer.value, overrun);
-                    queued.push((place, signum, info));
+                    queued.insert(place, (signum, info));
                 }
             }
         }
-        queued
     }
 
     /// [`discard_signal`].
@@ -630,7 +692,8 @@ impl Timers {
         let Some(timers) = by_signal.get_mut(&(key, signum)) else {
             return;
         };
-        for (_, (owner, id)) in timers.queue.drain(..) {
+        while let Some((owner, id)) = timers.first {
+            timers.unqueue((owner, id));
             let table = tables.get_mut(&owner);
             if let Some(timer) = table.and_then(|table| table.by_id.get_mut(&id)) {
                 timer.set_queued(false);
@@ -644,7 +707,7 @@ impl Timers {
     /// A timer that expired while `signum` was ignored in pending set `key`.
     fn ignored(&self, key: u64, signum: u32) -> Option<(u64, u32)> {
         let timers = self.by_signal.get(&(key, signum))?;
-        let mut ids = timers.ids.iter().copied();
+        let mut ids = timers.ids.keys().copied();
         ids.find(|&(owner, id)| {
             let table = self.tables.get(&owner);
             let timer = table.and_then(|table| table.by_id.get(&id));
@@ -905,13 +968,15 @@ pub(crate) fn sigalrm_dequeued(key: u64, signum: u32, now: Option<u64>) {
 }
 
 /// The signals that timers have queued in `queue`'s pending set, with their
-/// places and the siginfo that each would be taken with, for
+/// places and the siginfo that each would be taken with, are added to `queued` for
 /// PTRACE_PEEKSIGINFO. Nothing is taken.
-pub(crate) fn queued_siginfos(queue: &PendingQueue) -> Vec<(u64, u32, QueuedSiginfo)> {
-    if QUEUED.load(Ordering::Acquire) == 0 {
-        return Vec::new();
+pub(crate) fn queued_siginfos(
+    queue: &PendingQueue,
+    queued: &mut TcbMap<u64, (u32, QueuedSiginfo)>,
+) {
+    if QUEUED.load(Ordering::Acquire) != 0 {
+        with_timers(|timers| timers.queued_siginfos(queue.key(), queued));
     }
-    with_timers(|timers| timers.queued_siginfos(queue.key()))
 }
 
 /// Pending instances of `signum` are being discarded because the process
@@ -932,16 +997,22 @@ pub(crate) fn signal_unignored(task: u64, signum: u32) {
     if IGNORED.load(Ordering::Acquire) == 0 {
         return;
     }
-    let keys: Vec<u64> = with_timers(|timers| {
-        let table = timers.tables.get(&owner_of(task));
-        let timers = table.into_iter().flat_map(|table| table.by_id.values());
-        timers
-            .filter(|timer| timer.status == Status::Ignored && timer.signal.signum == signum)
-            .map(|timer| timer.signal.key)
-            .collect()
-    });
-    for key in keys {
+    let owner = owner_of(task);
+    let mut from = Some(0);
+    while let Some(start) = from {
+        let next = with_timers(|timers| {
+            let table = timers.tables.get(&owner)?;
+            let mut timers = table.by_id.range(start..);
+            timers.find_map(|(&id, timer)| {
+                (timer.status == Status::Ignored && timer.signal.signum == signum)
+                    .then_some((id, timer.signal.key))
+            })
+        });
+        let Some((id, key)) = next else {
+            return;
+        };
         raise_ignored(key, signum);
+        from = id.checked_add(1);
     }
 }
 
@@ -1045,12 +1116,17 @@ fn with_signal_withdrawn<R>(
 /// pending signals carry over.
 pub(crate) fn exit_itimers(task: u64) {
     let owner = owner_of(task);
-    let ids: Vec<u32> = with_timers(|timers| {
-        let table = timers.tables.get(&owner);
-        table.map_or_else(Vec::new, |table| table.by_id.keys().copied().collect())
-    });
-    for id in ids {
+    let mut from = Some(0);
+    while let Some(start) = from {
+        let next = with_timers(|timers| {
+            let mut ids = timers.tables.get(&owner)?.by_id.range(start..);
+            ids.next().map(|(&id, _)| id)
+        });
+        let Some(id) = next else {
+            return;
+        };
         delete_timer(owner, id);
+        from = id.checked_add(1);
     }
 }
 
@@ -1318,7 +1394,12 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // `alloc_posix_timer` takes the room for its signal, for SIGEV_NONE too.
+    // `alloc_posix_timer`: without memory for the timer it is -EAGAIN.
+    if !narf_memory::kmem::charge_first(size_of::<PosixTimer>() as u64) {
+        ctx.set_return(err(EAGAIN));
+        return;
+    }
+    // It takes the room for its signal too, for SIGEV_NONE as well.
     let Some(signal_charge) = crate::handlers::charge_signal(current_task_id()) else {
         ctx.set_return(err(EAGAIN));
         return;
@@ -1482,6 +1563,7 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         overrun: 0,
         overrun_last: 0,
         _signal_charge: signal_charge,
+        _memory: narf_memory::KernelCharge::current_anyway(size_of::<PosixTimer>() as u64),
     };
     with_timers(|timers| timers.insert(owner, id, timer));
     ctx.set_return(SyscallReturn::ok(0));
@@ -2248,11 +2330,16 @@ impl RealTimer {
         (left, self.interval_ns)
     }
 
+    /// Whether the timer expires at `now`.
+    fn is_due(&self, now: u64) -> bool {
+        self.next_fire_ns != 0 && !self.raised && now >= self.next_fire_ns
+    }
+
     /// One expiry check at `now`. Returns whether SIGALRM is due. A deadline
     /// still ahead is one that `setitimer` stored while the old one's callback
     /// was on its way.
     fn expire(&mut self, now: u64) -> bool {
-        if self.next_fire_ns == 0 || self.raised || now < self.next_fire_ns {
+        if !self.is_due(now) {
             return false;
         }
         if self.interval_ns == 0 {
@@ -2694,26 +2781,55 @@ fn posix_timer_pump_at(now: u64) {
 /// every ITIMER_REAL at `itimer_now`.
 fn pump_timers(timer_now: impl Fn(&Clock) -> Option<u64>, itimer_now: u64) {
     let due = |timer: &PosixTimer| timer_now(&timer.clock) >= Some(timer.next_fire_ns);
-    let expired: Vec<(u64, u32, Destination)> = with_timers(|timers| {
-        let all = timers.tables.iter();
-        all.flat_map(|(&owner, table)| table.by_id.iter().map(move |(&id, t)| (owner, id, t)))
-            .filter(|(_, _, timer)| timer.status == Status::Armed && due(timer))
-            .map(|(owner, id, timer)| (owner, id, timer.signal))
-            .collect()
-    });
+    // A program decides how many timers expire together: the list gets its room
+    // with the timers' lock free, and is made anew if it was too short.
+    let mut expired: Vec<(u64, u32, Destination)> = Vec::new();
+    loop {
+        let complete = with_timers(|timers| {
+            let all = timers.tables.iter();
+            all.flat_map(|(&owner, table)| table.by_id.iter().map(move |(&id, t)| (owner, id, t)))
+                .filter(|(_, _, timer)| timer.status == Status::Armed && due(timer))
+                .all(|(owner, id, timer)| {
+                    let room = expired.len() < expired.capacity();
+                    if room {
+                        expired.push((owner, id, timer.signal));
+                    }
+                    room
+                })
+        });
+        if complete {
+            break;
+        }
+        expired.clear();
+        expired.reserve((2 * expired.capacity()).max(16));
+    }
     for (owner, id, signal) in expired {
         expire_timer(owner, id, signal, due);
     }
-    let expired: Vec<Destination> = {
+    // One that has expired is not due again at the same time, so what does not
+    // fit is left for another round.
+    loop {
+        let room = {
+            let table = IT_REAL.lock();
+            table
+                .values()
+                .filter(|real| real.is_due(itimer_now))
+                .count()
+        };
+        if room == 0 {
+            return;
+        }
+        let mut expired: Vec<Destination> = Vec::with_capacity(room);
         let mut table = IT_REAL.lock();
         let due = table.values_mut().filter_map(|real| {
             let due = real.expire(itimer_now);
             due.then_some(real.node.signal)
         });
-        due.collect()
-    };
-    for signal in expired {
-        raise_sigalrm(signal);
+        expired.extend(due.take(room));
+        drop(table);
+        for signal in expired {
+            raise_sigalrm(signal);
+        }
     }
 }
 
@@ -2930,4 +3046,47 @@ fn smoke_itimer_real_hrtimer_raises_sigalrm() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!(
     "userspace/posix_timer",
     smoke_itimer_real_hrtimer_raises_sigalrm
+);
+
+/// `sigpending->list`: the timers of a signal are taken in the order they
+/// expired in, whichever of them are stopped meanwhile.
+fn smoke_posix_timer_signals_keep_their_order() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const TIMERS: u32 = 5000;
+    let mut timers = SignalTimers::default();
+    for id in 0..TIMERS {
+        timers.ids.insert((1, id), None);
+    }
+    // 7 and the number of timers have no common divisor.
+    let nth = |n: u32| (1, n * 7 % TIMERS);
+    for n in 0..TIMERS {
+        timers.queue(nth(n), u64::from(n));
+        // It is pending already, and keeps its place.
+        timers.queue(nth(n / 2), u64::MAX);
+    }
+    let taken = |n: &u32| *n != 0 && *n != TIMERS - 1 && n % 3 != 0;
+    for n in (0..TIMERS).filter(|n| !taken(n)) {
+        timers.unqueue(nth(n));
+        timers.unqueue(nth(n));
+    }
+    let left = (0..TIMERS).filter(taken);
+    if !timers.queued().eq(left.map(|n| (u64::from(n), nth(n)))) {
+        return TestResult::Fail("the timers left are not in the order they expired in");
+    }
+    // One that expires again comes last.
+    timers.queue(nth(0), u64::from(TIMERS));
+    if timers.queued().last() != Some((u64::from(TIMERS), nth(0))) {
+        return TestResult::Fail("a timer that expired again is not the last");
+    }
+    while let Some(key) = timers.first {
+        timers.unqueue(key);
+    }
+    if timers.last.is_some() || timers.ids.values().any(Option::is_some) {
+        return TestResult::Fail("a timer is still queued");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "userspace/posix_timer",
+    smoke_posix_timer_signals_keep_their_order
 );

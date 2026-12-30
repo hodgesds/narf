@@ -16,11 +16,12 @@
 //! work: it checks `open` under the state lock, and only tries rtnl.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef, Workqueue};
 
@@ -50,7 +51,7 @@ pub(super) fn alloc_workqueue() -> &'static Workqueue {
 /// `destroy_workqueue` of `bond_uninit`, when the last reference on the bond
 /// is gone and with it the last work.
 pub(super) fn free_workqueue(wq: &'static Workqueue) {
-    FREE_WQS.lock().push(wq);
+    lock_with_spare(|| FREE_WQS.lock(), 1).push(wq);
 }
 
 /// Workqueues that no bond has (tests).
@@ -102,7 +103,7 @@ fn manual() -> bool {
 /// work already pending keeps its time. The state lock is held across it so
 /// that nothing is queued behind `bond_close`, which clears `open` and then
 /// cancels.
-fn queue(bond: &Arc<BondDev>, dw: &DelayedWork, delay_jiffies: u64) {
+fn queue(bond: &TcbArc<BondDev>, dw: &DelayedWork, delay_jiffies: u64) {
     if manual() {
         return;
     }
@@ -115,16 +116,16 @@ fn queue(bond: &Arc<BondDev>, dw: &DelayedWork, delay_jiffies: u64) {
     if unsafe { workqueue::queue_delayed_work(bond.wq, dw, delay_jiffies) } {
         // SAFETY: the caller holds a strong reference, so the count is not
         // zero even if the work ran and gave this one back already.
-        unsafe { Arc::increment_strong_count(Arc::as_ptr(bond)) };
+        unsafe { TcbArc::increment_strong_count(TcbArc::as_ptr(bond)) };
     }
 }
 
 /// `cancel_delayed_work` for one of `bond`'s works, without waiting.
-fn cancel(bond: &Arc<BondDev>, dw: &DelayedWork) {
+fn cancel(bond: &TcbArc<BondDev>, dw: &DelayedWork) {
     if workqueue::cancel_delayed_work(dw) {
         // SAFETY: the pending work's reference; its function will not run to
         // give it back. `bond` is another one.
-        unsafe { Arc::decrement_strong_count(Arc::as_ptr(bond)) };
+        unsafe { TcbArc::decrement_strong_count(TcbArc::as_ptr(bond)) };
     }
 }
 
@@ -133,51 +134,51 @@ fn cancel(bond: &Arc<BondDev>, dw: &DelayedWork) {
 /// # Safety
 /// `work` must be the work of the `DelayedWork` at `offset` in a [`BondDev`]
 /// that [`queue`] queued.
-unsafe fn from_work(work: WorkRef, offset: usize) -> Arc<BondDev> {
+unsafe fn from_work(work: WorkRef, offset: usize) -> TcbArc<BondDev> {
     let dw = work.as_ptr() as *const u8;
     // SAFETY: `work` is the first field of the repr(C) `DelayedWork`, which is
     // `offset` bytes into the `BondDev` whose strong reference this takes over
     // (caller contract).
-    unsafe { Arc::from_raw(dw.sub(offset) as *const BondDev) }
+    unsafe { TcbArc::from_raw(dw.sub(offset) as *const BondDev) }
 }
 
 /// Queue the MII monitor.
-pub(super) fn queue_mii_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+pub(super) fn queue_mii_work(bond: &TcbArc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.mii_work, delay_jiffies);
 }
 
 /// Queue the ARP monitor.
-pub(super) fn queue_arp_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+pub(super) fn queue_arp_work(bond: &TcbArc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.arp_work, delay_jiffies);
 }
 
 /// Queue the load balancing.
-pub(super) fn queue_alb_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+pub(super) fn queue_alb_work(bond: &TcbArc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.alb_work, delay_jiffies);
 }
 
 /// Queue the 802.3ad state machines.
-pub(super) fn queue_ad_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+pub(super) fn queue_ad_work(bond: &TcbArc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.ad_work, delay_jiffies);
 }
 
 /// Queue the IGMP resend.
-pub(super) fn queue_mcast_work(bond: &Arc<BondDev>, delay_jiffies: u64) {
+pub(super) fn queue_mcast_work(bond: &TcbArc<BondDev>, delay_jiffies: u64) {
     queue(bond, &bond.mcast_work, delay_jiffies);
 }
 
 /// Take the MII monitor off its timer.
-pub(super) fn cancel_mii_work(bond: &Arc<BondDev>) {
+pub(super) fn cancel_mii_work(bond: &TcbArc<BondDev>) {
     cancel(bond, &bond.mii_work);
 }
 
 /// Take the ARP monitor off its timer.
-pub(super) fn cancel_arp_work(bond: &Arc<BondDev>) {
+pub(super) fn cancel_arp_work(bond: &TcbArc<BondDev>) {
     cancel(bond, &bond.arp_work);
 }
 
 /// `bond_work_cancel_all`.
-pub(super) fn bond_work_cancel_all(bond: &Arc<BondDev>) {
+pub(super) fn bond_work_cancel_all(bond: &TcbArc<BondDev>) {
     cancel_mii_work(bond);
     cancel_arp_work(bond);
     cancel(bond, &bond.alb_work);
@@ -225,7 +226,7 @@ fn mcast_work_fn(work: WorkRef) {
 
 /// `bond_resend_igmp_join_requests_delayed`: `NETDEV_RESEND_IGMP` on the
 /// bond, `resend_igmp` times, 200 ms apart.
-fn bond_resend_igmp_join_requests_delayed(bond: &Arc<BondDev>) {
+fn bond_resend_igmp_join_requests_delayed(bond: &TcbArc<BondDev>) {
     let Some(_rtnl) = rtnl_trylock() else {
         queue_mcast_work(bond, 1);
         return;
@@ -315,9 +316,9 @@ fn bond_miimon_inspect(s: &mut BondState, up: &UpSet) -> bool {
 /// `bond_miimon_commit`: take over what [`bond_miimon_inspect`] proposed
 /// (`up`: the slaves whose device is up), choose another active slave where
 /// that calls for it, and set the bond's carrier. rtnl held.
-fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
+fn bond_miimon_commit(bond: &TcbArc<BondDev>, up: &UpSet) {
     let mut devs: Vec<iface::NetIfaceSnapshot> = {
-        let ids: Vec<iface::DevUid> = {
+        let ids: TcbChunks<iface::DevUid> = {
             let s = bond.state.lock();
             s.slaves
                 .iter()
@@ -329,13 +330,13 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
     };
     devs.sort_unstable_by_key(|dev| dev.uid);
     let mut actions = ad::Actions::default();
-    let mut lb_changes: Vec<(iface::DevUid, bool)> = Vec::new();
+    let mut lb_changes: TcbChunks<(iface::DevUid, bool)> = TcbChunks::new();
     let (do_failover, hashes, changed) = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let mut do_failover = false;
-        let mut changed: Vec<String> = Vec::new();
-        let mut ad_changes: Vec<(usize, bool)> = Vec::new();
+        let mut changed: TcbChunks<String> = TcbChunks::new();
+        let mut ad_changes: TcbChunks<(usize, bool)> = TcbChunks::new();
         let mode = s.params.mode;
         let active_prio = s.slave(s.curr_active).map(|sl| sl.prio);
         for at in 0..s.slaves.len() {
@@ -426,7 +427,7 @@ fn bond_miimon_commit(bond: &Arc<BondDev>, up: &UpSet) {
 
 /// `bond_mii_monitor`: one round. The next one is due after the returned
 /// jiffies; `None` when the bond is closed or `miimon` is 0.
-fn bond_mii_monitor(bond: &Arc<BondDev>) -> Option<u64> {
+fn bond_mii_monitor(bond: &TcbArc<BondDev>) -> Option<u64> {
     let up = slaves_up(bond);
     let (miimon, commit, notify) = {
         let mut s = bond.state.lock();

@@ -7,7 +7,6 @@
 //! Filesystem blocks larger than a page, on disks whose blocks may be as
 //! large, and block sizes that a disk or a feature does not allow.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -22,6 +21,7 @@ use crate::htree::{
     dx_node_limit, dx_root_limit, hash_version, DX_NODE_HEAD_OFF, DX_ROOT_HEAD_OFF,
 };
 use crate::volume::Ext2Volume;
+use narf_lib::tcb_arena::TcbArc;
 
 const BS: usize = 65536;
 
@@ -108,14 +108,14 @@ fn indexed_image() -> Vec<u8> {
     img
 }
 
-type Volume = Arc<Ext2Volume<RamBlockDevice>>;
+type Volume = TcbArc<Ext2Volume<RamBlockDevice>>;
 
 fn mount(lbs: u32, img: Vec<u8>) -> Option<Result<Volume, FsError>> {
     let device = RamBlockDevice::from_image(lbs, img);
     poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0))
 }
 
-fn data_file(volume: &Volume) -> Result<Arc<dyn FileOps>, &'static str> {
+fn data_file(volume: &Volume) -> Result<TcbArc<dyn FileOps>, &'static str> {
     match poll_once(volume.root().lookup_async("data")) {
         Some(Ok(file)) => Ok(file),
         _ => Err("lookup failed"),

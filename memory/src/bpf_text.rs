@@ -87,7 +87,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{CapKind, CapType, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::{PhysAddr, VirtAddr};
 
@@ -411,6 +411,9 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             // BPF map storage (`bpf_map_store`): BPF-keyed map bytes,
             // confined to FRAME+BPF clones under PCID like text/arena.
             crate::bpf_map_store::MAP_STORE_L0_SLOT,
+            // TCB arena window (aarch64 tagged pages; reserved
+            // on x86_64 too so the slot map is arch-uniform).
+            crate::tcb_arena::TCB_L0_SLOT,
         ] {
             // SAFETY: `root` is the live kernel PML4, identity-reachable
             // (page tables live in low RAM), and we are single-threaded on the
@@ -438,6 +441,9 @@ pub fn reserve_kernel_slots() -> Result<(), TextError> {
             crate::kstack::KSTACK_L0_SLOT,
             crate::slab::domain::SLAB_L0_SLOT,
             crate::bpf_map_store::MAP_STORE_L0_SLOT,
+            // TCB arena window (aarch64 tagged pages; reserved
+            // on x86_64 too so the slot map is arch-uniform).
+            crate::tcb_arena::TCB_L0_SLOT,
         ] {
             // SAFETY: same as x86_64 — live kernel root, single-threaded BSP.
             unsafe { reserve_slot_aarch64(root, slot)? };
@@ -787,7 +793,7 @@ pub fn alloc(cap: &JitCap, len: usize, node: usize) -> Result<TextAlloc, TextErr
     }
     let want = len.div_ceil(CHUNK_BYTES);
 
-    let mut packs = PACKS.lock();
+    let mut packs = lock_with_spare(|| PACKS.lock(), 1);
 
     // First fit across existing packs.
     for p in packs.iter_mut() {
@@ -804,6 +810,9 @@ pub fn alloc(cap: &JitCap, len: usize, node: usize) -> Result<TextAlloc, TextErr
         }
     }
 
+    if packs.try_reserve(1).is_err() {
+        return Err(TextError::Exhausted);
+    }
     // No room — build a new pack. Try a hugepage first; fall back to 4 KiB
     // frames rather than failing the load (`hugepage.rs`: 2 MiB allocations
     // never spill to the buddy).
@@ -1012,11 +1021,12 @@ pub fn free(a: TextAlloc) {
     // here means the pack is already gone.
     let _ = fill_traps(&a);
 
-    if let Some(hook) = RECLAIM_HOOK.lock().as_ref().copied() {
+    let hook = RECLAIM_HOOK.lock().as_ref().copied();
+    if let Some(hook) = hook {
         hook(a);
         return;
     }
-    QUARANTINE.lock().push(a);
+    lock_with_spare(|| QUARANTINE.lock(), 1).push(a);
 }
 
 /// Actually release a quarantined allocation's chunks.

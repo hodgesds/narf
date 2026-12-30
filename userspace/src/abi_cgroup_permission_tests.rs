@@ -9,7 +9,9 @@
 use alloc::string::ToString;
 use core::ffi::CStr;
 
-use narf_filesystem::cgroupfs::{attach_by_path, cgroup_by_path, task_cgroup, task_exited};
+use narf_filesystem::cgroupfs::{
+    attach_by_path, cgroup_by_path, task_cgroup, task_exited, task_released,
+};
 
 use crate::abi_test_support::*;
 use crate::fd::{O_PATH, O_WRONLY};
@@ -69,6 +71,7 @@ fn remove_tree() {
     restore_ipc_privilege(FAKE_TASK);
     for pid in [CHILD, MOVED, FAKE_TASK] {
         task_exited(pid);
+        task_released(pid);
     }
     for path in [USER_A, USER_B, USER, OTHER, BASE] {
         let _ = call_rmdir(path.as_ptr() as u64);
@@ -205,6 +208,7 @@ fn smoke_abi_cgroup_clone_into_needs_write_permission() -> TestResult {
             return Err("the owner of a delegated cgroup could not start a child in it");
         }
         task_exited(CHILD);
+        task_released(CHILD);
         if place(OTHER)? != NOT_PERMITTED {
             return Err("a child left the delegated cgroup");
         }

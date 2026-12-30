@@ -48,6 +48,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_observability::kallsyms::{self, NameBuf, Table, MAX_NAME};
@@ -142,13 +143,13 @@ impl ProcFile for KallsymsNode {
         0o444
     }
 
-    fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open(&self, ino: u64, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         // `kallsyms_open`: `iter->show_value = kallsyms_show_value(file->f_cred)`.
         // This runs in the opener's context, so `caller_capable` is the
         // opener's credential.
         let show_value = kallsyms_show_value(|| crate::caller_capable(CAP_SYSLOG));
         let modules = Arc::new(module_snapshot());
-        Ok(Some(Arc::new(KallsymsFile {
+        Ok(Some(TcbArc::new(KallsymsFile {
             ino,
             show_value,
             modules: modules.clone(),

@@ -22,13 +22,14 @@
 
 use crate::tcb_map::TcbMap;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -58,8 +59,12 @@ impl Controller for MiscController {
         "misc"
     }
 
-    fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
-        Arc::new(MiscState {
+    fn new_state(
+        &self,
+        _parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
+        TcbArc::new(MiscState {
+            css: CssRef::new(),
             max: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
             current: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
             peak: IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new()),
@@ -69,6 +74,7 @@ impl Controller for MiscController {
 
 #[derive(Debug)]
 pub struct MiscState {
+    css: CssRef,
     /// Per-key `max`. Absent key ⇒ "max" (capacity).
     max: IrqSafeSpinLock<crate::tcb_map::TcbMap<&'static str, u64>>,
     /// Per-key current usage.
@@ -165,6 +171,10 @@ impl ControllerState for MiscState {
 
     fn writable(&self, file: &str) -> bool {
         file == "misc.max"
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

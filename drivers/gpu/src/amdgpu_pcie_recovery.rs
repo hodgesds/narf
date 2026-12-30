@@ -194,11 +194,11 @@ impl ErrorCallback for AmdgpuRecovery {
 #[cfg(target_arch = "x86_64")]
 mod smoke_tests {
     use super::*;
-    use alloc::sync::Arc;
+
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    fn rec() -> Arc<AmdgpuRecovery> {
-        Arc::new(AmdgpuRecovery::new(
+    fn rec() -> narf_lib::tcb_arena::TcbArc<AmdgpuRecovery> {
+        narf_lib::tcb_arena::TcbArc::new(AmdgpuRecovery::new(
             0,
             BusAddr::Pcie(narf_bus::PcieAddr::new(0, 1, 0, 0)),
         ))

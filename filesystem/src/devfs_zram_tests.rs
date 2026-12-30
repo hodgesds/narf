@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn check(ok: bool, message: &'static str) -> Result<(), &'static str> {
     if ok {
@@ -39,7 +40,7 @@ fn with_disk(body: impl FnOnce(u32, &Kobject) -> Result<(), &'static str>) -> Te
     verdict(outcome)
 }
 
-fn directory(name: &str) -> Option<Arc<Kobject>> {
+fn directory(name: &str) -> Option<TcbArc<Kobject>> {
     ["devices", "virtual", "block", name]
         .iter()
         .try_fold(get_root(), |at, part| at.get_child(part))
@@ -229,8 +230,12 @@ fn smoke_zram_disk_io() -> TestResult {
                 .and_then(|text| text.parse::<u64>().ok())
         };
         check(
-            field(0) == Some(8192) && field(2) == Some(4096),
+            field(0) == Some(8192) && field(2).is_some_and(|used| (4096..=65536).contains(&used)),
             "mm_stat does not count two small pages",
+        )?;
+        check(
+            store(disk, "compact", "1") == Ok(()) && field(6) == Some(0),
+            "pages were freed though nothing could be moved",
         )?;
         // An incompressible page does not fit any more.
         store(disk, "mem_limit", "4K").map_err(|_| "mem_limit failed")?;

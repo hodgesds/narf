@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use crate::skmsg::{
     self, Psock, PsockMap, PsockProg, PsockProgs, PsockSocket, Redirect, SkMeta, SkMsg, SkSkb,
@@ -51,8 +52,8 @@ struct FakeSock {
 }
 
 impl FakeSock {
-    fn new(rx_cap: usize) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(rx_cap: usize) -> TcbArc<Self> {
+        TcbArc::new(Self {
             rx: IrqSafeSpinLock::new(Vec::new()),
             tx: IrqSafeSpinLock::new(Vec::new()),
             rx_cap,
@@ -192,9 +193,9 @@ impl PsockProg for TestProg {
     }
 }
 
-fn psock_for(sock: &Arc<FakeSock>) -> Arc<Psock> {
-    let w: Weak<FakeSock> = Arc::downgrade(sock);
-    let w: Weak<dyn PsockSocket> = w;
+fn psock_for(sock: &TcbArc<FakeSock>) -> Arc<Psock> {
+    let w: TcbWeak<FakeSock> = TcbArc::downgrade(sock);
+    let w: TcbWeak<dyn PsockSocket> = w;
     Psock::new(w, 0, false)
 }
 
@@ -220,7 +221,7 @@ fn msg_progs(p: &Arc<TestProg>) -> PsockProgs {
 fn msg_psock(
     prog: &Arc<TestProg>,
     m: &Arc<FakeMap>,
-) -> Result<(Arc<FakeSock>, Arc<Psock>), &'static str> {
+) -> Result<(TcbArc<FakeSock>, Arc<Psock>), &'static str> {
     let sock = FakeSock::new(1 << 20);
     let psock = psock_for(&sock);
     link(&psock, m, &msg_progs(prog)).map_err(|_| "linking an SK_MSG verdict failed")?;
@@ -584,7 +585,7 @@ fn stream(len: usize) -> Vec<u8> {
 
 /// A psock whose verdict redirects everything to the egress of `target`.
 fn forwarder(
-    sock: &Arc<FakeSock>,
+    sock: &TcbArc<FakeSock>,
     psock: &Arc<Psock>,
     target: &Arc<Psock>,
     m: &Arc<FakeMap>,
@@ -813,7 +814,7 @@ kernel_test_in!("net/sockmap", smoke_skmsg_link_and_unlink_programs);
 /// A socket that lets go of the reference in `me` while it sends, as a
 /// close(2) on another CPU would.
 struct Closing {
-    me: IrqSafeSpinLock<Option<Arc<Closing>>>,
+    me: IrqSafeSpinLock<Option<TcbArc<Closing>>>,
     sent: AtomicBool,
     drain: Arc<TheDrain>,
 }
@@ -871,12 +872,12 @@ fn smoke_skmsg_last_reference_waits_for_work() -> TestResult {
         runs: AtomicBool::new(false),
         destroyed: AtomicBool::new(false),
     });
-    let closing = Arc::new(Closing {
+    let closing = TcbArc::new(Closing {
         me: IrqSafeSpinLock::new(None),
         sent: AtomicBool::new(false),
         drain: Arc::clone(&the_drain),
     });
-    let weak: Weak<Closing> = Arc::downgrade(&closing);
+    let weak: TcbWeak<Closing> = TcbArc::downgrade(&closing);
     let target = Psock::new(weak.clone(), 0, false);
     let sock = FakeSock::new(1 << 20);
     let psock = psock_for(&sock);
@@ -885,7 +886,7 @@ fn smoke_skmsg_last_reference_waits_for_work() -> TestResult {
     {
         return TestResult::Fail("setup");
     }
-    *closing.me.lock() = Some(Arc::clone(&closing));
+    *closing.me.lock() = Some(TcbArc::clone(&closing));
     drop(closing);
     the_drain.runs.store(true, Ordering::Relaxed);
     let taken = skmsg::rx_input(&psock, b"last", 0);

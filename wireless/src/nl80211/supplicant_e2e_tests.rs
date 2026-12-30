@@ -15,6 +15,7 @@ use crate::eapol::{
     derive_ptk, eapol_key_mic, HmacPrimitive, KeyFrame, Supplicant, KEY_DESCRIPTOR_RSN, KI_INSTALL,
     KI_KEY_ACK, KI_KEY_MIC, KI_KEY_TYPE_PAIRWISE, KI_SECURE, KI_VERSION_HMAC_SHA1_AES,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{build_replies_with_context, install_event_sink, ReplyOptions};
 
 const E2E_NAME: &str = "wlan-wpas";
@@ -328,7 +329,7 @@ fn bss_status(replies: &[Vec<u8>]) -> Option<Option<u32>> {
 fn smoke_nl80211_wpa_supplicant_wpa2_psk_end_to_end() -> TestResult {
     register();
     let _restore = Restore(install_event_sink(capture));
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(PskStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(PskStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         connected: IrqSafeSpinLock::new(None),
@@ -820,7 +821,7 @@ fn smoke_nl80211_wpa_supplicant_wpa3_sae_offload_end_to_end() -> TestResult {
         }
     }
     let _cleanup = Cleanup(install_event_sink(capture));
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(SaeStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(SaeStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         connected: IrqSafeSpinLock::new(None),
@@ -959,7 +960,7 @@ fn rfkill_register(name: &str) -> usize {
     names.len() - 1
 }
 fn rfkill_unregister(_: usize) {}
-fn rfkill_set_hard(_: usize, _: bool) {}
+fn rfkill_set_hard(_: usize, _: bool, _: u8) {}
 
 /// The SAE station's wiphy is one rfkill radio. Soft-blocked, the
 /// supplicant's CONNECT and TRIGGER_SCAN are -ERFKILL (its interfaces are
@@ -969,7 +970,7 @@ fn smoke_nl80211_rfkill_blocked_wiphy_refuses_scan_and_connect() -> TestResult {
     register();
     crate::rfkill::__test_reset();
     RFKILL_HANDLES.lock().clear();
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(SaeStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(SaeStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
         connected: IrqSafeSpinLock::new(None),

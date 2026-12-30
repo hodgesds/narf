@@ -271,6 +271,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.data_err_abort.load(Ordering::Acquire)
     }
 
+    /// Whether the volume is mounted as `ext2`: it takes the rename flags of
+    /// `ext2_rename`, not those of `ext4_rename2`.
+    pub fn is_ext2_type(&self) -> bool {
+        self.ext2_type
+    }
+
     /// Apply the policies a mount/remount named; an unnamed one keeps
     /// its current value.
     pub(crate) fn apply_policy(&self, policy: PolicyOptions) {
@@ -412,7 +418,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `Drop`): the lock is released before the superblock write, so a
     /// writer starting in between would strand its transaction behind
     /// the cleared `RECOVER`.
-    pub(crate) async fn mark_clean(&self) -> Result<(), FsError> {
+    pub(crate) fn mark_clean(
+        &self,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.mark_clean_in_scope())
+    }
+
+    /// [`Self::mark_clean`], with reclaim kept out of filesystems.
+    async fn mark_clean_in_scope(&self) -> Result<(), FsError> {
         if !self.dirty_marked.load(Ordering::Acquire) {
             return Ok(());
         }

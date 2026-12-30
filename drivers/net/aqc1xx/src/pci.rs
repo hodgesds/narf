@@ -20,6 +20,7 @@
 
 #![allow(dead_code)]
 
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -666,13 +667,18 @@ pub struct AqPciDev {
     /// The INTx line (aarch64 GIC SPI, x86_64 IOAPIC GSI): built in, the
     /// shared descriptor (`pdev->irq`); in the module build a oneshot line
     /// masked by its hard half until the handler task has run.
-    pub intx_line: IrqSafeSpinLock<Option<IntxLine>>,
+    pub intx_line: IrqSafeSpinLock<Option<Arc<IntxLine>>>,
     /// The `aq_vec_isr_legacy` action requested on the shared INTx line.
     #[cfg(feature = "builtin")]
     intx_isr: IrqSafeSpinLock<Option<Arc<LegacyIsr>>>,
 }
 
 impl AqPciDev {
+    /// The INTx line, to use with nothing locked.
+    fn intx_line(&self) -> Option<Arc<IntxLine>> {
+        self.intx_line.lock().clone()
+    }
+
     /// A PCI function with no interrupt allocated yet. Runs the PCI
     /// core's `pci_pm_init` wake setup (`PciDevPm::new`).
     pub fn new(device: BusDevice, cap: Cap<BusDeviceCap, Write>, dma: narf_io::DmaDevice) -> Self {
@@ -911,7 +917,7 @@ fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
         .ok()?
     };
     let v = line.vector();
-    *p.intx_line.lock() = Some(line);
+    *p.intx_line.lock() = Some(Arc::new(line));
     Some(v)
 }
 
@@ -983,7 +989,7 @@ fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
     }
     .ok()?;
     let v = line.vector();
-    *p.intx_line.lock() = Some(line);
+    *p.intx_line.lock() = Some(Arc::new(line));
     Some(v)
 }
 
@@ -997,7 +1003,7 @@ fn pci_intx_vector(_p: &AqPciDev) -> Option<u8> {
 /// build). A shared line is never masked by its handlers.
 #[cfg(not(feature = "builtin"))]
 fn intx_unmask(p: &AqPciDev, vector: u8) {
-    if let Some(line) = p.intx_line.lock().as_ref() {
+    if let Some(line) = p.intx_line() {
         if line.vector() == vector {
             line.unmask();
         }
@@ -1017,24 +1023,24 @@ fn request_irq_legacy(nic: &AqNic, p: &AqPciDev, idx: u32) -> AqResult {
             .get(idx as usize)
             .map(|v| v.aq_ring_param.vec_idx)
             .ok_or(NicError::Invalid)?;
-        let a0 = core::ptr::addr_eq(
-            g.aq_hw_ops as *const dyn crate::hw::HwOps,
-            &HW_ATL_OPS_A0 as *const crate::hw_atl::a0::HwAtlA0,
-        );
         Arc::new(LegacyIsr {
             mmio: g.hw.mmio_handle(),
             alive_addr: g.hw.caps().hw_alive_check_addr,
             vec_mask: 1u32.checked_shl(vec_idx).unwrap_or(0),
-            a0,
+            a0: g.aq_hw_ops.is_a0(),
             pending: core::sync::atomic::AtomicBool::new(false),
         })
     };
-    let line = p.intx_line.lock();
-    let Some(line) = line.as_ref() else {
+    let Some(line) = p.intx_line() else {
         return Err(NicError::Invalid);
     };
-    line.request_irq("aqc1xx", Arc::as_ptr(&isr) as u64, aq_vec_isr_legacy_hard)
-        .map_err(|_| NicError::Busy)?;
+    line.request_irq(narf_interrupts::IrqAction {
+        name: "aqc1xx",
+        cookie: Arc::as_ptr(&isr) as u64,
+        handler: aq_vec_isr_legacy_hard,
+        domain: narf_lib::id::DomainId::DRIVER_0,
+    })
+    .map_err(|_| NicError::Busy)?;
     *p.intx_isr.lock() = Some(isr);
     Ok(())
 }
@@ -1045,7 +1051,8 @@ fn free_irq_legacy(p: &AqPciDev) {
     let Some(isr) = p.intx_isr.lock().take() else {
         return;
     };
-    if let Some(line) = p.intx_line.lock().as_ref() {
+    // This waits for a handler that runs on another CPU.
+    if let Some(line) = p.intx_line() {
         let _ = line.free_irq("aqc1xx", Arc::as_ptr(&isr) as u64);
     }
     drop(isr);
@@ -1098,11 +1105,13 @@ pub fn aq_pci_probe_numvecs(caps: &AqHwCaps, online_cpus: u32) -> u32 {
 /// `aq_pci_free_irq_vectors` (`pci_free_irq_vectors`): MSI-X / MSI off,
 /// INTx disabled again, every vector returned.
 pub fn aq_pci_free_irq_vectors(p: &AqPciDev) {
-    if let Some(mut t) = p.msix.lock().take() {
+    let t = p.msix.lock().take();
+    if let Some(mut t) = t {
         // SAFETY: the driver owns the function's MSI-X table.
         unsafe { t.disable() };
     }
-    if let Some(cfg) = p.msi.lock().take() {
+    let cfg = p.msi.lock().take();
+    if let Some(cfg) = cfg {
         // SAFETY: the driver owns the function's configuration space.
         let _ = unsafe { narf_bus::msi::disable(&cfg) };
     }
@@ -1115,7 +1124,8 @@ pub fn aq_pci_free_irq_vectors(p: &AqPciDev) {
     free_irq_legacy(p);
     let line = p.intx_line.lock().take();
     let owned = line.as_ref().map(|l| l.vector());
-    for v in core::mem::take(&mut *p.vectors.lock()) {
+    let vectors = core::mem::take(&mut *p.vectors.lock());
+    for v in vectors {
         if Some(v) != owned {
             let _ = narf_interrupts::vector::free(v);
         }
@@ -1135,7 +1145,7 @@ pub enum AqIrqHandler {
     /// `aq_linkstate_threaded_isr`, `irq_arg = self`.
     LinkState,
     /// Any other NIC-level handler (lane ptp's `aq_ptp_isr`).
-    Nic(fn(&Arc<AqNic>)),
+    Nic(fn(&TcbArc<AqNic>)),
 }
 
 impl core::fmt::Debug for AqIrqHandler {
@@ -1154,7 +1164,7 @@ impl core::fmt::Debug for AqIrqHandler {
 /// [`free_irq`] (NARF delivers device interrupts to tasks; the handler
 /// body is Linux's, run in task context like a threaded handler, on the
 /// CPU the vector is delivered to).
-pub fn request_irq(nic: &Arc<AqNic>, nr: u32, handler: AqIrqHandler) -> AqResult {
+pub fn request_irq(nic: &TcbArc<AqNic>, nr: u32, handler: AqIrqHandler) -> AqResult {
     let Some(p) = nic.pdev.as_ref() else {
         return Err(NicError::NotSupported);
     };
@@ -1203,7 +1213,7 @@ fn irq_live(nic: &AqNic, nr: u32, gen: u32) -> bool {
 /// The interrupt thread of one requested vector. The wait is bounded
 /// so a freed vector's task notices its generation moved even when no
 /// interrupt fires.
-async fn aq_irq_thread(nic: Arc<AqNic>, nr: u32, v: u8, gen: u32, handler: AqIrqHandler) {
+async fn aq_irq_thread(nic: TcbArc<AqNic>, nr: u32, v: u8, gen: u32, handler: AqIrqHandler) {
     loop {
         let fired = narf_interrupts::wait_for_irq_until(v, narf_time::Deadline::after_ms(1000))
             .await
@@ -1245,7 +1255,7 @@ async fn aq_irq_thread(nic: Arc<AqNic>, nr: u32, v: u8, gen: u32, handler: AqIrq
 /// vector's affinity hint (`irq_update_affinity_hint`; the vector stays
 /// where the interrupt core placed it, as a hint does not move it).
 pub fn aq_pci_func_alloc_irq(
-    nic: &Arc<AqNic>,
+    nic: &TcbArc<AqNic>,
     i: u32,
     _name: &str,
     irq_handler: AqIrqHandler,
@@ -1343,7 +1353,7 @@ unsafe fn aq_pci_map_mmio(
 /// Every probed function, by probe order. The index is the send-path
 /// cookie; the vec never shrinks (removal marks the entry), so a live
 /// controller's cookie is stable.
-static CONTROLLERS: IrqSafeSpinLock<Vec<Arc<AqNic>>> = IrqSafeSpinLock::new(Vec::new());
+static CONTROLLERS: IrqSafeSpinLock<Vec<TcbArc<AqNic>>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Bound (not removed). A suspended or shut-down function is detached
 /// but still bound. The NIC-side unplug bit is set by
@@ -1355,7 +1365,7 @@ fn is_live(n: &AqNic) -> bool {
 }
 
 /// The live controller with send cookie `index`.
-pub fn controller(index: usize) -> Option<Arc<AqNic>> {
+pub fn controller(index: usize) -> Option<TcbArc<AqNic>> {
     CONTROLLERS
         .lock()
         .get(index)
@@ -1364,7 +1374,7 @@ pub fn controller(index: usize) -> Option<Arc<AqNic>> {
 }
 
 /// The `i`-th controller (by probe order) of `family`, live or not.
-pub fn family_entry(family: AqFamily, i: usize) -> Option<Arc<AqNic>> {
+pub fn family_entry(family: AqFamily, i: usize) -> Option<TcbArc<AqNic>> {
     CONTROLLERS
         .lock()
         .iter()
@@ -1374,7 +1384,7 @@ pub fn family_entry(family: AqFamily, i: usize) -> Option<Arc<AqNic>> {
 }
 
 /// The live `i`-th controller of `family`.
-pub fn family_controller(family: AqFamily, i: usize) -> Option<Arc<AqNic>> {
+pub fn family_controller(family: AqFamily, i: usize) -> Option<TcbArc<AqNic>> {
     family_entry(family, i).filter(|c| is_live(c))
 }
 
@@ -1498,7 +1508,7 @@ pub fn aq_pci_probe(
     // no routable INTx line) the probe continues with one notional
     // vector in the Linux polling mode instead of failing -ENOSPC.
     let irqvecs = pci_alloc_irq_vectors(&pdev, 1, numvecs).unwrap_or(1);
-    let nic = Arc::new(AqNic::new(board, hw, Some(pdev), irqvecs));
+    let nic = TcbArc::new(AqNic::new(board, hw, Some(pdev), irqvecs));
 
     nic.aq_nic_cfg_start();
     nic.aq_nic_ndev_init();
@@ -1536,7 +1546,7 @@ pub fn aq_pci_probe(
         narf_power::pci_pm::register_pci_driver_pm(
             nic.ifname(),
             p.pm.clone(),
-            Arc::new(AqPmOps(Arc::downgrade(&nic))),
+            TcbArc::new(AqPmOps(TcbArc::downgrade(&nic))),
         );
     }
 
@@ -1566,7 +1576,7 @@ pub fn aq_pci_remove(index: usize) {
 /// also withdraws what probe registered (device PM). The register window
 /// (`iounmap`) and `aq_hw_s` live as long as the controller-table slot,
 /// which stays so other send cookies remain valid. Idempotent.
-pub fn aq_pci_remove_nic(nic: &Arc<AqNic>) {
+pub fn aq_pci_remove_nic(nic: &TcbArc<AqNic>) {
     if nic.removed.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -1779,7 +1789,7 @@ const AQ_PM_RTNL_WAIT_MS: u64 = 1000;
 /// WoL is configured, then `aq_nic_set_power` (the firmware's
 /// `set_power(D3, dev_addr)`, which arms WoL). Always 0 in Linux; here
 /// `-EBUSY` when rtnl cannot be taken.
-pub fn aq_suspend_common(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_suspend_common(nic: &TcbArc<AqNic>) -> AqResult {
     let Some(_rtnl) = nic.rtnl_lock_timeout(AQ_PM_RTNL_WAIT_MS) else {
         return Err(NicError::Busy);
     };
@@ -1801,7 +1811,7 @@ pub fn aq_suspend_common(nic: &Arc<AqNic>) -> AqResult {
 /// running device is re-initialised and restarted (`aq_nic_init` +
 /// `aq_nic_start`); on success the device is attached and its TX queues
 /// started, on failure deinitialised with the link down.
-pub fn atl_resume_common(nic: &Arc<AqNic>) -> AqResult {
+pub fn atl_resume_common(nic: &TcbArc<AqNic>) -> AqResult {
     let Some(_rtnl) = nic.rtnl_lock_timeout(AQ_PM_RTNL_WAIT_MS) else {
         return Err(NicError::Busy);
     };
@@ -1825,22 +1835,22 @@ pub fn atl_resume_common(nic: &Arc<AqNic>) -> AqResult {
 }
 
 /// `aq_pm_freeze`.
-pub fn aq_pm_freeze(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_pm_freeze(nic: &TcbArc<AqNic>) -> AqResult {
     aq_suspend_common(nic)
 }
 
 /// `aq_pm_suspend_poweroff`.
-pub fn aq_pm_suspend_poweroff(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_pm_suspend_poweroff(nic: &TcbArc<AqNic>) -> AqResult {
     aq_suspend_common(nic)
 }
 
 /// `aq_pm_thaw`.
-pub fn aq_pm_thaw(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_pm_thaw(nic: &TcbArc<AqNic>) -> AqResult {
     atl_resume_common(nic)
 }
 
 /// `aq_pm_resume_restore`.
-pub fn aq_pm_resume_restore(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_pm_resume_restore(nic: &TcbArc<AqNic>) -> AqResult {
     atl_resume_common(nic)
 }
 
@@ -1855,7 +1865,7 @@ pub fn aq_pm_resume_restore(nic: &Arc<AqNic>) -> AqResult {
 /// `pci_prepare_to_sleep` (PME per `device_may_wakeup`, D3hot) after
 /// suspend / poweroff, the save after freeze, and D0 + `pci_restore_state`
 /// + `pci_pme_restore` before resume / restore / thaw.
-pub struct AqPmOps(pub alloc::sync::Weak<AqNic>);
+pub struct AqPmOps(pub crate::os::narf_lib::tcb_arena::TcbWeak<AqNic>);
 
 /// A `dev_pm_ops` callback's result.
 type PmResult = Result<(), narf_power::device_pm::DevicePmError>;
@@ -1867,14 +1877,14 @@ impl core::fmt::Debug for AqPmOps {
 }
 
 impl AqPmOps {
-    fn quiesce(&self, f: fn(&Arc<AqNic>) -> AqResult) -> PmResult {
+    fn quiesce(&self, f: fn(&TcbArc<AqNic>) -> AqResult) -> PmResult {
         let Some(nic) = self.0.upgrade() else {
             return Ok(());
         };
         f(&nic).map_err(aq_pm_error)
     }
 
-    fn wake(&self, f: fn(&Arc<AqNic>) -> AqResult) -> PmResult {
+    fn wake(&self, f: fn(&TcbArc<AqNic>) -> AqResult) -> PmResult {
         let Some(nic) = self.0.upgrade() else {
             return Ok(());
         };

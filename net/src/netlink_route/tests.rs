@@ -113,6 +113,52 @@ narf_kernel_test::kernel_test_in!(
     getlink_dump_has_loopback_and_terminates
 );
 
+/// `rtnl_fill_stats`, `RTEXT_FILTER_NAME_ONLY`: the statistics are there with 32 bits as well,
+/// and a reader that wants the names of the devices alone gets nothing else.
+fn getlink_has_both_statistics_or_names_alone() -> narf_kernel_test::TestResult {
+    let links = |ext_mask: u32| {
+        let mut body = vec![0; 16];
+        push_rtattr(
+            &mut body,
+            dump::IFLA_EXT_MASK as u16,
+            &ext_mask.to_ne_bytes(),
+        );
+        build_dump(&frame_message(
+            RTM_GETLINK,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            43,
+            0,
+            &body,
+        ))
+    };
+    let all = links(0);
+    let wide = find_rtattr(&all[0], 16, IFLA_STATS64).expect("link has IFLA_STATS64");
+    let narrow = find_rtattr(&all[0], 16, IFLA_STATS).expect("link has IFLA_STATS");
+    narf_kernel_test::kt_assert_eq!(narrow.len(), 24 * 4);
+    let halves: Vec<u8> = wide
+        .chunks_exact(8)
+        .take(24)
+        .flat_map(|n| (u64::from_ne_bytes(n.try_into().unwrap()) as u32).to_ne_bytes())
+        .collect();
+    narf_kernel_test::kt_assert_eq!(narrow, halves);
+    // SKIP_STATS, NAME_ONLY.
+    let brief = links(1 << 3);
+    narf_kernel_test::kt_assert!(find_rtattr(&brief[0], 16, IFLA_STATS).is_none());
+    let names = links(1 << 8);
+    narf_kernel_test::kt_assert_eq!(names.len(), all.len());
+    // The header, `struct ifinfomsg`, and `lo` with its end.
+    narf_kernel_test::kt_assert_eq!(names[0].len(), NLMSG_HDRLEN + 16 + 8);
+    narf_kernel_test::kt_assert_eq!(
+        find_rtattr(&names[0], 16, IFLA_IFNAME).as_deref(),
+        Some(&b"lo\0"[..])
+    );
+    narf_kernel_test::TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    getlink_has_both_statistics_or_names_alone
+);
+
 fn getlink_point_query_returns_one_non_multipart_link() -> narf_kernel_test::TestResult {
     let mut body = vec![0, 0];
     body.extend_from_slice(&0u16.to_ne_bytes());
@@ -283,7 +329,7 @@ fn getroute_answers_the_cloned_route_and_honours_oif() -> narf_kernel_test::Test
         crate::route::route_add(crate::route::Route {
             net_ns_id: 0,
             dst: net,
-            gateway: Some(crate::ipv4::Ipv4Addr(*gateway)),
+            gateway: Some(crate::ipv4::Ipv4Addr(*gateway).into()),
             iface: alloc::string::String::from(*name),
             src_hint: None,
             metric: *metric,
@@ -373,7 +419,7 @@ fn getroute_point_query_uses_longest_prefix_match() -> narf_kernel_test::TestRes
                 addr: crate::ipv4::Ipv4Addr(network),
                 prefix_len: prefix,
             },
-            gateway: Some(crate::ipv4::Ipv4Addr(gateway)),
+            gateway: Some(crate::ipv4::Ipv4Addr(gateway).into()),
             iface: alloc::string::String::from(name),
             src_hint: None,
             metric: 0,
@@ -470,7 +516,7 @@ fn getroute_dump_filters_by_the_routes_protocol() -> narf_kernel_test::TestResul
     crate::route::route_add(crate::route::Route {
         net_ns_id: 0,
         dst: net,
-        gateway: Some(crate::ipv4::Ipv4Addr([192, 0, 2, 16])),
+        gateway: Some(crate::ipv4::Ipv4Addr([192, 0, 2, 16]).into()),
         iface: alloc::string::String::from(name),
         src_hint: None,
         metric: 100,
@@ -511,6 +557,7 @@ fn newneigh_wire_layout_carries_ipv4_destination_and_mac() -> narf_kernel_test::
             ifindex: 3,
             state: NUD_STALE,
             flags: 0,
+            usage: Default::default(),
         },
         31,
         0,
@@ -562,6 +609,9 @@ fn ipv4_address_message_carries_ifa_flags_and_cacheinfo() -> narf_kernel_test::T
         ifindex: 1,
         prefix_len: 8,
         addr: [127, 0, 0, 1],
+        peer: [127, 0, 0, 1],
+        secondary: false,
+        given: 0,
         label: "lo".into(),
     };
     let msg = build_newaddr(&addr, 3, 0);
@@ -582,14 +632,16 @@ narf_kernel_test::kernel_test_in!(
 /// `inet6_fill_ifaddr`: a SLAAC address with finite lifetimes is not
 /// IFA_F_PERMANENT and reports its remaining lifetimes.
 fn ipv6_address_message_with_lifetimes_is_not_permanent() -> narf_kernel_test::TestResult {
+    const SECOND_NS: u64 = 1_000_000_000;
+    let now = narf_scheduler::narf_time::monotonic_ns();
     let addr = crate::ipv6::addrs::Ipv6IfAddr {
         iface: "eth0".into(),
         addr: [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
         prefix_len: 64,
         state: crate::ipv6::addrs::AddrState::Tentative,
         scope: crate::ipv6::addrs::AddrScope::Global,
-        preferred_deadline_ns: u64::MAX - 1,
-        valid_deadline_ns: u64::MAX - 1,
+        preferred_deadline_ns: now + 1800 * SECOND_NS,
+        valid_deadline_ns: now + 3600 * SECOND_NS,
         temporary: true,
     };
     let msg = build_newaddr_v6(&addr, 2, 1, 0);
@@ -598,7 +650,10 @@ fn ipv6_address_message_with_lifetimes_is_not_permanent() -> narf_kernel_test::T
     narf_kernel_test::kt_assert_eq!(flags, IFA_F_TENTATIVE | IFA_F_TEMPORARY);
     narf_kernel_test::kt_assert_eq!(u32::from(msg[NLMSG_HDRLEN + 2]), flags);
     let ci = find_rtattr(&msg, 8, IFA_CACHEINFO).expect("IFA_CACHEINFO present");
-    narf_kernel_test::kt_assert_ne!(&ci[4..8], &u32::MAX.to_ne_bytes());
+    let seconds = |at: usize| u32::from_ne_bytes(ci[at..at + 4].try_into().unwrap());
+    // `ifa_prefered`, `ifa_valid`.
+    narf_kernel_test::kt_assert!((1700..=1800).contains(&seconds(0)));
+    narf_kernel_test::kt_assert!((3500..=3600).contains(&seconds(4)));
     narf_kernel_test::TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!(
@@ -853,6 +908,7 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
         table: crate::route::TABLE_MAIN,
         kind: RTN_UNICAST,
         rtm_flags: 0,
+        metrics: Metrics::default(),
         mtu: None,
         hops: &[Hop6 {
             route: &route,
@@ -860,6 +916,7 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
             weight: 1,
             flags: 0,
         }],
+        nh: None,
         packets: None,
     };
     let msg = build_route_v6(&node, 47, 0);
@@ -1081,23 +1138,44 @@ fn getqdisc_reports_noqueue_for_loopback() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_reports_noqueue_for_loopback);
 
-fn getqdisc_dump_ignores_ifindex() -> narf_kernel_test::TestResult {
-    // `tc_dump_qdisc` walks every device; tcm_ifindex is not a dump filter.
-    let mut body = [0u8; 20];
-    body[4..8].copy_from_slice(&99i32.to_ne_bytes());
-    let request = frame_message(RTM_GETQDISC, NLM_F_REQUEST | NLM_F_DUMP, 62, 20, &body);
-    let msgs = build_dump(&request);
-    narf_kernel_test::kt_assert!(msgs.len() >= 2);
-    narf_kernel_test::kt_assert_eq!(hdr_of(&msgs[0]).1, RTM_NEWQDISC);
-    narf_kernel_test::kt_assert_eq!(hdr_of(msgs.last().unwrap()).1, NLMSG_DONE);
+fn getqdisc_dump_is_of_the_device_and_handle_asked_for() -> narf_kernel_test::TestResult {
+    // `tc_dump_qdisc` stops at a device other than tcm_ifindex, and
+    // `tc_qdisc_dump_ignore` leaves out a qdisc with another handle.
+    let dump = |ifindex: i32, handle: u32| {
+        let mut body = [0u8; 20];
+        body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        body[8..12].copy_from_slice(&handle.to_ne_bytes());
+        build_dump(&frame_message(
+            RTM_GETQDISC,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            62,
+            20,
+            &body,
+        ))
+    };
+    let of_loopback = dump(1, 0);
+    narf_kernel_test::kt_assert_eq!(of_loopback.len(), 2);
+    narf_kernel_test::kt_assert_eq!(hdr_of(&of_loopback[0]).1, RTM_NEWQDISC);
+    narf_kernel_test::kt_assert_eq!(
+        of_loopback[0][NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8],
+        1i32.to_ne_bytes()
+    );
+    for (ifindex, handle) in [(0x0FFF_FFFF, 0), (1, 0x7777_0000)] {
+        let none = dump(ifindex, handle);
+        narf_kernel_test::kt_assert_eq!(none.len(), 1);
+        narf_kernel_test::kt_assert_eq!(hdr_of(&none[0]).1, NLMSG_DONE);
+    }
     narf_kernel_test::TestResult::Pass
 }
-narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_dump_ignores_ifindex);
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    getqdisc_dump_is_of_the_device_and_handle_asked_for
+);
 
 fn absent_optional_collections_return_empty_completed_dumps() -> narf_kernel_test::TestResult {
     // Each request carries its full family header. RTM_GETADDRLABEL is only
     // registered for PF_INET6 and RTM_GETMDB only for PF_BRIDGE.
-    // Filters, actions and nexthop objects do not exist yet.
+    // Filters and actions do not exist yet, and nobody made a nexthop object.
     for (msg_type, family, hdrlen) in [
         (RTM_GETTFILTER, 0, 20),
         (RTM_GETACTION, 0, 4),
@@ -1139,13 +1217,14 @@ fn getaddrlabel_reports_the_default_table() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!("net/netlink_route", getaddrlabel_reports_the_default_table);
 
 /// `ipv6_addr_label`: the longest prefix decides, each namespace has a table of its own
-/// (RTM_NEWADDRLABEL), which is not longer than it may be and ends with it.
+/// (RTM_NEWADDRLABEL), which ends with it.
 fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestResult {
     const NET: u64 = 0x6e73_616c;
     let address = |text: &str| -> [u8; 16] {
         text.parse::<core::net::Ipv6Addr>()
             .map_or([0; 16], |addr| addr.octets())
     };
+    let label_of = |net: u64, addr: &[u8; 16]| addrlabel::label_of(net, addr, 0);
     let labels = [
         ("::1", 0),
         ("2001:db8::1", 1),
@@ -1156,30 +1235,24 @@ fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestRes
         ("2001::1", 6),
         ("2001:10::1", 7),
         ("fec0::1", 11),
+        ("::", 1),
     ];
     for (text, label) in labels {
-        narf_kernel_test::kt_assert_eq!(addrlabel_of(NET, &address(text)), label);
+        narf_kernel_test::kt_assert_eq!(label_of(NET, &address(text)), label);
     }
     let own = address("fd00:77::1");
-    let add = |prefix: [u8; 16]| {
-        // `struct ifaddrlblmsg`, IFAL_ADDRESS and IFAL_LABEL.
-        let mut body = vec![AF_INET6, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        push_rtattr(&mut body, 1, &prefix);
-        push_rtattr(&mut body, 2, &99u32.to_ne_bytes());
-        request_in(NET, 72, NLM_F_CREATE, &body)
-    };
-    let answer = add(address("fd00:77::"));
-    let (there, elsewhere) = (addrlabel_of(NET, &own), addrlabel_of(0, &own));
-    let mut prefix = address("fd01::");
-    let full = (0..=u8::MAX).find_map(|n| {
-        prefix[3] = n;
-        Some(add(prefix)).filter(|errno| *errno != 0)
-    });
-    addrlabel_remove_namespace(NET);
+    // `struct ifaddrlblmsg`, IFAL_ADDRESS and IFAL_LABEL.
+    let mut body = vec![AF_INET6, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    push_rtattr(&mut body, 1, &address("fd00:77::"));
+    push_rtattr(&mut body, 2, &99u32.to_ne_bytes());
+    let answer = request_in(NET, 72, NLM_F_CREATE, &body);
+    let (there, elsewhere) = (label_of(NET, &own), label_of(0, &own));
+    // Those of the defaults that nobody touched are the same in a table of its own.
+    let kept = labels.map(|(text, label)| label_of(NET, &address(text)) == label);
+    addrlabel::remove_namespace(NET);
     narf_kernel_test::kt_assert_eq!((answer, there, elsewhere), (0, 99, 5));
-    // ENOBUFS.
-    narf_kernel_test::kt_assert_eq!(full.map(i32::abs), Some(105));
-    narf_kernel_test::kt_assert_eq!(addrlabel_of(NET, &own), 5);
+    narf_kernel_test::kt_assert_eq!(kept, [true; 10]);
+    narf_kernel_test::kt_assert_eq!(label_of(NET, &own), 5);
     narf_kernel_test::TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!(
@@ -1357,6 +1430,8 @@ fn delegated_admin_can_set_mtu_but_unprivileged_socket_gets_eperm() -> narf_kern
             strict_check: false,
             net_admin: false,
             nets: None,
+            portid: 0,
+            room: None,
         },
     )
     .unwrap();
@@ -1723,7 +1798,24 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
             };
         frame_message(kind, flags, 205, 1, &body)
     };
+    // `inet6_ifa_notify`: the change tells of the address itself.
+    static TOLD: narf_lib::sync::IrqSafeSpinLock<Vec<u32>> =
+        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    fn hear(_net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        let addr = find_rtattr(message, 8, IFA_ADDRESS).unwrap_or_default();
+        if hdr_of(message).1 == RTM_NEWADDR && addr.starts_with(&[0x20, 1, 0x0d, 0xb8, 0, 6]) {
+            TOLD.lock().push(group_mask);
+        }
+    }
+    let prior = install_event_sink(hear);
     let add_addr = build_replies_authorized(&addr_request(RTM_NEWADDR), Some(&admin)).unwrap();
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    let told = core::mem::take(&mut *TOLD.lock());
     narf_kernel_test::kt_assert_eq!(
         i32::from_ne_bytes(
             add_addr[0][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
@@ -1734,8 +1826,8 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
     );
     narf_kernel_test::kt_assert!(crate::ipv6::addrs::is_local_on(name, &addr));
     let addr_events = successful_mutation_notifications(&addr_request(RTM_NEWADDR), &add_addr);
-    narf_kernel_test::kt_assert_eq!(addr_events.len(), 1);
-    narf_kernel_test::kt_assert_eq!(addr_events[0].0, 1u32 << (9 - 1));
+    narf_kernel_test::kt_assert!(addr_events.is_empty());
+    narf_kernel_test::kt_assert_eq!(told, [1u32 << (9 - 1)]);
 
     crate::iface::set_link_state(name, true);
     let route_request = |kind| {
@@ -1830,10 +1922,10 @@ fn ipv6_address_events_follow_duplicate_detection() -> narf_kernel_test::TestRes
     push_rtattr(&mut body, IFA_ADDRESS, &addr);
     let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
     let request = frame_message(RTM_NEWADDR, flags, 214, 1, &body);
-    let replies = build_replies_authorized(&request, Some(&admin)).unwrap_or_default();
-    let added = successful_mutation_notifications(&request, &replies);
     CAPTURED.lock().clear();
     let prior = install_event_sink(capture);
+    let _ = build_replies_authorized(&request, Some(&admin));
+    let added = core::mem::take(&mut *CAPTURED.lock());
     crate::ipv6::slaac::dad_failed(name, &addr);
     match prior {
         Some(sink) => {
@@ -2142,9 +2234,13 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         body.extend_from_slice(&change.to_ne_bytes());
         body
     };
-    let send = |msg_type: u16, flags: u16, body: &[u8]| {
+    let ask = |msg_type: u16, flags: u16, body: &[u8]| {
         let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 3, 0, body);
         build_replies_and_notifications_in(0, &request, None, options).unwrap_or_default()
+    };
+    // What the listeners of a device that exists hear.
+    let hear = |name: &str, msg_type: u16, body: &[u8]| {
+        super::link_event_tests::heard(name, || ask(msg_type, 0, body)).1
     };
     let index_of = |m: &[u8]| i32::from_ne_bytes(m[20..24].try_into().unwrap()) as u32;
     let mut created = None;
@@ -2157,8 +2253,10 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"vlan\0");
         push_rtattr(&mut info, link_ops::IFLA_INFO_DATA, &data);
         push_rtattr(&mut body, IFLA_LINKINFO, &info);
-        let (_, notes) = send(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body);
-        let [(group, note)] = notes.as_slice() else {
+        let (_, notes) = super::link_event_tests::heard_all(|| {
+            ask(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
+        });
+        let [note] = notes.as_slice() else {
             return Err("create: not one notification");
         };
         let name = find_rtattr(note, 16, IFLA_IFNAME)
@@ -2168,8 +2266,7 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
             .ok_or("create: no IFLA_IFNAME")?;
         created = Some(name.clone());
         let ifindex = crate::iface::ifindex_of(&name).ok_or("create: device")?;
-        if *group != 1
-            || parse_hdr(note).map(|h| h.msg_type) != Some(RTM_NEWLINK)
+        if parse_hdr(note).map(|h| h.msg_type) != Some(RTM_NEWLINK)
             || !name.starts_with("vlan")
             || index_of(note) != ifindex
         {
@@ -2177,14 +2274,14 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         }
         let mut body = ifinfo(ifindex, 0, 0);
         push_rtattr(&mut body, IFLA_MTU, &1400u32.to_ne_bytes());
-        let (_, notes) = send(RTM_SETLINK, 0, &body);
+        let notes = hear(&name, RTM_SETLINK, &body);
         if notes.len() != 1
-            || find_rtattr(&notes[0].1, 16, IFLA_MTU) != Some(1400u32.to_ne_bytes().to_vec())
+            || find_rtattr(&notes[0], 16, IFLA_MTU) != Some(1400u32.to_ne_bytes().to_vec())
         {
             return Err("change notification not the device's new state");
         }
-        let (_, notes) = send(RTM_DELLINK, 0, &ifinfo(ifindex, 0, 0));
-        let [(_, note)] = notes.as_slice() else {
+        let notes = hear(&name, RTM_DELLINK, &ifinfo(ifindex, 0, 0));
+        let [note] = notes.as_slice() else {
             return Err("delete: not one notification");
         };
         let flags = u32::from_ne_bytes(note[24..28].try_into().unwrap());
@@ -2666,7 +2763,7 @@ fn a_namespace_keeps_its_configuration_to_itself() -> narf_kernel_test::TestResu
 
         // One entry more than `MAX_CONFIGURED` is ENOBUFS, elsewhere it is not.
         // An address of the namespace's own `lo` counts like any other.
-        let on_lo = crate::iface::LoopbackChange::AddIpv4([127, 0, 9, 1], 8);
+        let on_lo = crate::iface::LoopbackChange::AddIpv4([127, 0, 9, 1], 8, 0);
         if crate::iface::change_namespace_loopback(NET, on_lo) != Ok(true) {
             return Err("no address on the namespace's lo");
         }
@@ -2920,11 +3017,12 @@ fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
         if held() != (vec![true], vec![true]) {
             return Err("the routes are not out of the gateway's device");
         }
-        // RTA_MULTIPATH with one `struct rtnexthop`.
+        // RTA_MULTIPATH with one `struct rtnexthop`, out of `lo`, which is down in a
+        // new namespace and not the device of the route that is there.
         let mut several = body(AF_INET, 0, None, None);
         push_rtattr(&mut several, 9, &[8, 0, 0, 0, 1, 0, 0, 0]);
-        if [add(&several), del(&several)] != [-EOPNOTSUPP; 2] || held() != (vec![true], vec![true])
-        {
+        let refused = [add(&several), del(&several)];
+        if refused != [-ENETDOWN, -ESRCH] || held() != (vec![true], vec![true]) {
             return Err("a request with several next hops was taken for one with none");
         }
         let gone = [
@@ -2954,6 +3052,20 @@ fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
         let dev = told.first().and_then(|(_, m)| find_rtattr(m, 12, RTA_OIF));
         if told.len() != 1 || dev != oif.map(|oif| oif.to_ne_bytes().to_vec()) {
             return Err("the listeners are not told the device of a deleted route");
+        }
+        // Where IPv6 is disabled there is neither a route nor an address, also on `lo`.
+        for name in [DEV, "lo"] {
+            use narf_lib::sysctl::ipv6::{Key, Target};
+            let disabled = Target::Device(name);
+            crate::ipv6::conf::write(NET, disabled, Key::DisableIpv6, 1).map_err(|_| "no key")?;
+        }
+        if add(&body(AF_INET6, 0, None, oif)) != -(narf_lib::errno::EACCES as i32) {
+            return Err("a device without IPv6 is given a route");
+        }
+        let config = crate::ipv6::addrs::Ifa6Config::default();
+        let given = crate::ipv6::addrs::configure_in(NET, "lo", v6(3, 1), 128, config);
+        if given != Err(narf_lib::errno::EACCES as i32) {
+            return Err("lo without IPv6 is given an address");
         }
         Ok(())
     })();

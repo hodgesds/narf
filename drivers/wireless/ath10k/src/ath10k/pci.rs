@@ -733,7 +733,8 @@ async fn initialize_htt(
 }
 
 // Build the radio in its permanent owner before polling the start. Keep
-// the by-value radio and the mutex that receives it in separate frames.
+// the by-value radio, the mutex that receives it and the session in
+// separate frames.
 #[inline(never)]
 fn share_radio(
     radio: super::wmi_runtime::Radio<super::boot::PciBoot>,
@@ -742,19 +743,28 @@ fn share_radio(
 }
 
 #[inline(never)]
-fn radio_session(
-    htt: HttSession,
+fn new_radio(
+    htt: super::htt_runtime::Runtime<super::boot::PciBoot>,
     dialect: super::wmi_boot::Dialect,
-) -> alloc::boxed::Box<RadioSession> {
+    features: u64,
+) -> alloc::sync::Arc<RadioMutex> {
     // Linux's default `cryptmode=0` (ATH10K_CRYPT_MODE_HW): station
     // PTK/GTK are offloaded once the firmware confirms them. Under RAW decap
     // software CCMP/BIP stays the per-frame fallback; native-WiFi decap (TLV
     // firmware without RAW_MODE_SUPPORT) has no software data crypto.
-    let mut radio = super::wmi_runtime::Radio::new(htt.htt, dialect, htt.image.features);
+    let mut radio = super::wmi_runtime::Radio::new(htt, dialect, features);
     radio.set_hardware_keys(true);
+    share_radio(radio)
+}
+
+#[inline(never)]
+fn radio_session(
+    htt: HttSession,
+    dialect: super::wmi_boot::Dialect,
+) -> alloc::boxed::Box<RadioSession> {
     alloc::boxed::Box::new(RadioSession {
         quarantine: alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false)),
-        radio: share_radio(radio),
+        radio: new_radio(htt.htt, dialect, htt.image.features),
         image: htt.image,
         profile: htt.profile,
     })
@@ -1193,7 +1203,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         "ath10k-pci-pm",
         cap,
         device,
-        alloc::sync::Arc::new(|| WOW.lock().is_some()),
+        narf_lib::tcb_arena::TcbArc::new(|| WOW.lock().is_some()),
     );
     crate::ath10k::platform::spawn(crate::ath10k::platform::future_heap::build(move || {
         boot_task(device, cap, mmio, hw_rev, revision)

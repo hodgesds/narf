@@ -520,12 +520,27 @@ group_mask, message)`. The socket layer installs its sink when a
 `NETLINK_ROUTE` socket is created, and queues the message on every route
 socket of `net_ns_id` subscribed to the group (Linux `rtnl_notify` →
 `netlink_broadcast`). `netlink_route::rtmsg_ifinfo(net_ns_id, name,
-msg_type)` builds the device's current ifinfo and publishes it to
-`RTNLGRP_LINK`. `iface` calls it for a driver's carrier change on an up
-device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
+msg_type)` builds the current ifinfo of a device that comes or goes and publishes
+it to `RTNLGRP_LINK`; `rtmsg_ifinfo_change(net_ns_id, name, changed)` does for one
+whose flags `changed`, or 0. `iface` calls that for a driver's carrier change on an
+up device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
 such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. A carrier change
 on a down device is not announced; it shows when the device opens.
 
+There is one message for each change, whoever makes it: `call_netdevice_notifiers`
+calls `rtnetlink_event` for every event (`rtnetlink_dev_notifier`), `register` and
+`unregister` tell that a device came (`ifi_change` ~0), closed and went,
+`try_set_link_state` tells of `IFF_UP` and `IFF_RUNNING` (`netif_open`,
+`netif_close_many`), `flags::change` of all the flags at once (`__dev_notify_flags`), and `iface::netdev_state_change` of what has no event. While
+`iface::flags::Setup` is held, which takes the RTNL, the devices that register are
+quiet (`rtnl_link_initializing`): the first message about one is the `rtmsg_ifinfo`
+of whoever makes it. A device that is up or down now is told of before NETDEV_UP or
+NETDEV_DOWN is raised (`admin::LinkNotice`), so before what the notifiers make of it: the
+addresses, and the devices on top. A driver registers its device
+first and sets it up by further calls; while an `iface::DriverSetup` of its task is held,
+nobody is told of the device, and dropping it sends the one uevent and the one
+`RTM_NEWLINK` (`register_netdev` at the end of a probe). The bus holds one around every
+probe; a driver that registers later holds its own.
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside
 queue-local recycling. `Frame::tx_timing` carries an optional hardware timestamp
@@ -658,12 +673,16 @@ unknown ifindex, then `__xdp_enqueue` — `-EOPNOTSUPP` without
 `NETDEV_XDP_ACT_NDO_XMIT` in the target's `xdp_features` (a device without an
 `XdpDevice` has none; its send hook is never used) or without
 `_NDO_XMIT_SG` for a multi-buffer frame, then `xdp_ok_fwd_dev` (`-ENETDOWN`,
-`-EMSGSIZE` past MTU + `ETH_HLEN` + `VLAN_HLEN`); `xdp_do_flush(target,
+`-EMSGSIZE` past MTU + `hard_header_len` + `VLAN_HLEN`); `xdp_do_flush(target,
 frames)` is `bq_xmit_all` (frames the driver did not take count as XDP send
 drops); `xdp_redirect` / `xdp_redirect_frame` do both; `xdp_do_redirect_multi`
 is `dev_map_enqueue_multi` (`is_valid_dst` ports only). The stack's own
 (generic XDP) redirect is `xdp_do_generic_redirect` (`-EINVAL`, `xdp_ok_fwd_dev`,
-then the target's ordinary transmit, as Linux's `generic_xdp_tx` does).
+then the target's ordinary transmit, as Linux's `generic_xdp_tx` does). A device of
+the type `ARPHRD_NONE` runs programs here alone (`run_xdp`), which have its packets
+without a header of the link (`mac_len` 0). Redirected to another device, and from an
+AF_XDP socket to such a device (`xsk_generic_xmit`), the data goes out as the program
+has it, with nothing taken off or put on.
  Packet timestamp requests remain bound to their sending socket and
 interface; completion/error reports wake its error queue.
 
@@ -924,8 +943,9 @@ pub fn tx_ring(iface: &Cap<NetIface, Tx>, queue: u16) -> Ring<Frame>;
   (`NetIfaceSnapshot::tx_acquire_on_queue`); an empty bound pool falls back to
   the copy path, never to another queue's pool, so each pool covers exactly
   the frames its own ring holds in flight. Before the binding exists (the
-  handshake and the first data segment) the pool is the queue the driver posts
-  the flow on: on an egress with a transmit-queue contract,
+  handshake and the first data segment) the pool is the queue the frame is
+  posted on: on an egress with a transmit-queue contract that of the
+  connection's transmit hash (`xps::netdev_pick_tx`), or without a hash
   `TxBackpressure::tx_select_queue` of the flow, placed through
   `rss::flow_probe_ipv4` / `rss::flow_probe_ipv6` (the shortest frame whose
   `flow_tuple` is the flow), so the binding then made from the first frame
@@ -960,8 +980,12 @@ Constructors default to plain TX and unchecked RX. `payload_mut()` invalidates
 RX checksum results; decomposition into DMA parts discards metadata.
 
 `Interface::offloads() -> OffloadCapabilities` reports the implemented frame-ring
-profile: TCP/UDP TX checksum, RX checksum reporting, maximum TSO frame bytes
-(zero means unsupported), and VLAN insertion. The default advertises none.
+profile: TCP/UDP TX checksum (`tx_checksum`, and `tx_udp_checksum` if the stack is
+to leave that of its UDP datagrams to the device too), RX checksum reporting, the
+longest frame that the device cuts itself (zero means unsupported) of TCP over
+IPv4 (`max_tso_bytes`), TCP over IPv6 (`max_tso6_bytes`) and UDP
+(`max_uso_bytes`), the same inside a UDP tunnel (`tunnel_gso`, `tunnel_gso_csum`),
+and VLAN insertion. The default advertises none.
 `TxMeta::xfrm` (`Option<xfrm::device::XfrmTxOffload>`, Linux `xfrm_offload`)
 is an IPsec offload request; the stack sets it only towards a device with
 `XfrmDevOps` and checks it on transmit (§3.6c), and the copy-mode transmit
@@ -969,9 +993,19 @@ paths refuse a frame that carries one.
 Producers must negotiate before setting `TxMeta`. Packets contain ordinary wire
 headers; drivers prepare hardware checksum seeds, validate lengths and reject
 unsupported requests rather than transmit partially checksummed packets.
-Until the capability contract grows protocol-specific TSO flags, the TCP stack
-consumes `max_tso_bytes` for IPv4 only; IPv6 remains software-segmented even
-when a device advertises the generic limit.
+`TxMeta::tso_mss` with `csum_l4` of UDP is `SKB_GSO_UDP_L4`, `TxMeta::tunnel` is
+where the headers of a packet inside a UDP tunnel are (`SKB_GSO_UDP_TUNNEL`), and
+`TxMeta::csum_valid` says of a forwarded frame that its checksum was found right.
+TCP sends long frames by `max_tso_bytes` over IPv4 and by `max_tso6_bytes` over
+IPv6. A `UDP_SEGMENT` datagram that fits `max_uso_bytes` goes to the device whole,
+and any datagram without its checksum by `tx_udp_checksum`, unless IPsec is in use,
+it leaves in fragments, or it is a short one behind IPv6 extension headers. Both may
+have IP options or extension headers before them. A bridge, a router, a VLAN, bonding, macvlan or VXLAN
+device that hands a frame to a device that cannot do what it asks for has it done
+before (`vlan::sw_fallback`, `validate_xmit_skb`). ethtool shows and switches
+these as `tx-tcp-segmentation`, `tx-tcp6-segmentation` (one switch unless
+`tso6_apart`), `tx-udp-segmentation`, `tx-udp_tnl-segmentation` and
+`tx-udp_tnl-csum-segmentation`.
 `RxMeta::csum_l3` means a verified IPv4 header checksum; IPv6 never sets it.
 `csum_l4` means verified TCP/UDP. Consumers verify in software whenever a flag
 is false. `RxMeta::vlan_tag` carries the stripped 802.1Q tag (TCI: PCP + CFI +
@@ -1032,6 +1066,12 @@ New interfaces default to disabled. A driver opts in only when every RX path
 feeding that interface flushes the current CPU's GRO table at poll completion.
 Enabling one interface never changes receive semantics for another interface;
 `NetIfaceSnapshot::software_gro` records the selected state.
+
+A driver may hand its frames over, and flush GRO, from its own protection
+domain. The stack allocates shared memory for as long as it has the frame
+(`tcp_stack::rx_handler*`, `gro_flush`), because what it keeps belongs to a socket
+that any task may read. `net_tx_action`, the CAN timer and a transmit watchdog's
+reset do the same.
 
 `gro::napi_gro_receive(dev, name, net_ns_id, frame, meta, queue)` is where
 every received frame whose XDP verdict was PASS enters the stack
@@ -1121,10 +1161,11 @@ Admin is deliberately separate from Rx/Tx: a stack daemon needs Rx+Tx but
 usually not Admin. `AdminHandle` binds the revocable authority to exactly one
 interface; every operation checks current cap validity before mutation.
 
-`set_primary_ipv4` replaces the transmit address and prefix under RTNL.
-It preserves secondary bindings and the primary's prefix-route policy,
-updates the connected routes for the affected prefixes, and leaves the
-gateway unchanged. A non-initial namespace stores its own loopback primary
+`set_primary_ipv4` replaces the first address and its prefix under RTNL
+(`devinet_ioctl`): the old one is deleted as any other (its secondary
+addresses go with it, see below), and the new one keeps its prefix-route
+policy. It updates the connected routes for the affected prefixes, leaves the
+gateway unchanged and tells the listeners of RTNLGRP_IPV4_IFADDR. A non-initial namespace stores its own loopback primary
 through `LoopbackChange::SetPrimaryIpv4`.
 
 The legacy Linux-compatibility registry retains the `register_netdevice`
@@ -1174,13 +1215,11 @@ sysfs, and rtnetlink consume the same snapshots rather than constructing
 compatibility-only values.
 
 Wired drivers may install `iface::set_device_control(name,
-Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
+TcbArc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
 hardware-address lists) with the registry lock released. The multicast list has
-the groups of IPv6 addresses, but not 224.0.0.1 nor those of sockets
-(`STACK_REGISTERS_MC_GROUPS`), so r8169, rtl8126, rtl8127, e1000 and i40e take all
-multicast. LINUX-GAP: igc, aqc1xx, e100, rtl8125, ax88179 and lan95xx filter by
-the list as it is and do not hear the missing groups. Control transactions
+every IPv4 and IPv6 group that the device is in, so a driver takes no other
+multicast than what is on it. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and
@@ -1345,9 +1384,10 @@ RX. Used by `verification/` to test the contract without hardware.
 
 Every network namespace has its own `lo` (Linux `loopback_net_init`). The
 initial namespace's is the `iface::register_loopback_iface` registration.
-`create_network_namespace(net_ns_id)` is the `setup_net` hook the namespace
-constructor calls, before the namespace is published; it gives the new
-namespace a `lo` at `iface::LOOPBACK_IFINDEX` (1) that is down, has
+`create_network_namespace_from(net_ns_id, creator)` is the `setup_net` hook the
+namespace constructor calls, before the namespace is published, with the namespace
+of the task that asks for it (`create_network_namespace` is the same for the initial
+one). It gives the new namespace its TCP sysctls (§3.7a) and a `lo` at `iface::LOOPBACK_IFINDEX` (1) that is down, has
 `IFF_LOOPBACK` only and no address, with a 64 KiB MTU.
 `release_network_namespace` removes it. `iface::lookup_in(ns, "lo")` and
 `iface::by_index_in(ns, 1)` resolve to it, and so do the device ioctls and
@@ -1435,7 +1475,10 @@ caches, the canonical local/main/default IPv4 policy rules, and each
 interface's direct-ring `noqueue` discipline respectively,
 echo the request sequence, identify the kernel sender with port ID zero, carry
 `NLM_F_MULTI`, and terminate with `NLMSG_DONE`. Unsupported request types return
-`NLMSG_ERROR(-EOPNOTSUPP)`. An IPv6 address's scope and flags have one
+`NLMSG_ERROR(-EOPNOTSUPP)`. A dump of qdiscs is of the device `tcm_ifindex` and
+the handle `tcm_handle` where they are not 0. A dump of classes (`RTM_GETTCLASS`)
+is always of the device `tcm_ifindex`, and with a `tcm_parent` of the qdisc with
+its major number. An IPv6 address's scope and flags have one
 source, `ipv6::addrs`: `ipv6_addr_scope(addr)` is Linux's IPV6_ADDR_* scope
 bits (0x10 `::1`, 0x20 fe80::/10, 0x40 fec0::/10, 0 otherwise, ULAs
 included), `rt_scope()` maps them to the `RT_SCOPE_*` value RTM_NEWADDR
@@ -1466,13 +1509,16 @@ address removes only the kernel's own prefix route (metric 0,
 RTPROT_KERNEL), never another owner's route to the prefix
 (`fib_del_ifaddr`). For addresses sharing a prefix on one
 interface, the first address owns its kernel route and preferred source.
-Removing a secondary preserves that route. Removing the primary promotes
-the first remaining address in the same prefix, respecting its prefix-route
-flag. `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
+The others are secondary ones: they come behind all primary addresses and
+have IFA_F_SECONDARY in RTM_NEWADDR. Removing a secondary preserves the route.
+With the primary go the secondary ones of its prefix (RTM_DELADDR for each,
+theirs first), unless `net.ipv4.conf.{all,<dev>}.promote_secondaries` is set:
+then the first of them is the primary now (RTM_NEWADDR), respecting its
+prefix-route flag. `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
 IPv6 NDP state through the same interface-bound authority. IPv4 neighbours
 live in `arp_cache`, the table resolution uses: the RTM_GETNEIGH dump lists
-it with each entry's NUD state (NDA_LLADDR only for a valid entry,
-`neigh_fill_info`), as `/proc/net/arp` does, and RTM_NEWNEIGH /
+it with each entry's NUD state (NDA_LLADDR only for a valid entry, NDA_PROBES,
+NDA_CACHEINFO, `neigh_fill_info`), as `/proc/net/arp` does, and RTM_NEWNEIGH /
 RTM_DELNEIGH write it (`arp_cache::insert` / `arp_cache::remove`), with the
 namespace's next-hop cache, releasing frames queued on the neighbour.
 The stack-daemon launcher performs delegation as a kernel-held transfer from a
@@ -1488,15 +1534,84 @@ operstate, carrier, address, MTU, queue metadata, and statistics), rather than
 echoing the caller's partial `RTM_SETLINK` request. Only sockets subscribed
 through `nl_groups` or `NETLINK_ADD_MEMBERSHIP` receive them.
 `build_replies_and_notifications_in(net_ns_id, datagram, admin, options) ->
-(replies, notifications)` builds the link ones while the mutation runs
-(`rtmsg_ifinfo`): a created device's RTM_NEWLINK names the device it made
-(also from a `"<kind>%d"` pattern), and an RTM_DELLINK is the deleted device's
+(replies, notifications)` builds the one of a create once the device is set up
+(`rtmsg_ifinfo`), which names the device it made (also from a `"<kind>%d"`
+pattern). With `IFLA_MASTER` that one goes to the event sink before the device gets its
+master, and the master is a change of its own (`rtnl_newlink_create`). Every other change of a link, and its end, goes to the event sink as it
+is made: a request with several changes sends a message for each, and
+`netif_state_change` at its end for a group, options of the device's kind,
+`IFLA_AF_SPEC` or `IFLA_XDP`, also where a later attribute was refused
+(`do_setlink`). An RTM_DELLINK is the deleted device's
 ifinfo, closed (`unregister_netdevice_many_notify`), not the request. The
 older `successful_mutation_notifications_in(net_ns_id, datagram, replies)`
-re-derives every notification from the requests. LINUX-GAP: only rtnetlink
-mutations multicast link messages; kernel-originated changes (carrier,
-driver MTU / feature changes, NETDEV_CHANGEUPPER, registrations by drivers)
-send none, and a SETLINK that changes nothing still sends one.
+re-derives every notification from the requests. What asks for the state that the
+device has already sends none.
+
+`iface::flags` has the flags of a device. An entry holds those that nothing else
+tells: which of `IFF_BROADCAST`, `IFF_LOOPBACK` and `IFF_POINTOPOINT` it was set up
+with (`flags::setup_as`), `IFF_MULTICAST`,
+`IFF_NOARP`, `IFF_DEBUG` and the others that `__dev_change_flags` takes over,
+and which of `IFF_PROMISC` and `IFF_ALLMULTI`
+programs have set (`dev->gflags`). `NetIfaceSnapshot::flags()` is `dev->flags`,
+where these two tell of any reference, and `get_flags()` is `netif_get_flags`,
+where they tell of programs only; `bonding::dev_flags` adds `IFF_MASTER` and
+`IFF_SLAVE`. `flags::change(admin, LinkFlags)` is `netif_change_flags` for
+RTM_SETLINK, RTM_NEWLINK and `SIOCSIFFLAGS` (`change_loopback` for the `lo` of a
+namespace): the noted flags, then `IFF_UP`, then one reference each on the
+receive mode. `ifi_change` names the flags a request is about, and 0 is all of
+them unless `ifi_flags` is 0 as well. It returns the flags that changed, which the
+RTM_NEWLINK that it sends has in `ifi_change`; replies have 0 there, and a message about a
+device that comes or goes has ~0. If the device does not open, its errno is the
+answer, the noted flags stay and nobody is told. A device with `IFF_NOARP`
+(`flags::is_noarp`) asks for no neighbours and detects no duplicate addresses: each
+neighbour has the device's own address, unless one was set by hand. A change of the
+flag forgets all neighbours of the device (`neigh_changeaddr`).
+
+Tun, WireGuard and xfrm devices have the flags of their Linux drivers and the type
+`ARPHRD_NONE` (`flags::setup_headerless`, `NetIfaceSnapshot::is_headerless`): no
+link-layer header and no address, which `NetIfaceSnapshot::dev_addr()`, link messages,
+`SIOCGIFHWADDR` and sysfs show; to set one is `EOPNOTSUPP`. `iface::DevType` holds the
+type, the length of the address and whether there is a header; `set_dev_type` gives a
+device the flags of its type as well. `TUNSETLINK` changes the type of a tun device but
+not that it has no header. In the stack a frame of such a device still begins with an
+Ethernet header, which the device takes off and puts on. Packet sockets see the
+packet without it: SOCK_RAW and SOCK_DGRAM get the same bytes, `sll_halen` is 0, a
+received packet is `PACKET_HOST`, a classic filter has both headers at the start of the
+packet, and `packet_snd` takes a packet as the device sends it, with the protocol of the
+sockaddr or, for SOCK_RAW without one, of the packet (`ip_tunnel_parse_protocol`).
+A bridge, macvlan, ipvlan and MACsec take only devices of the type `ARPHRD_ETHER`. A
+bond is of the type of its slaves (Bonding devices). The multicast groups of a device have
+hardware addresses, by which it filters, if it is of the type `ARPHRD_ETHER`, and are
+loaded again when its type changes (`ip_mc_remap`, `ipv6_mc_remap`); one without
+`IFF_MULTICAST` joins no group of the routers.
+
+`iface::attrs::store(key, attr, data, asks)` is a write to a file of
+`/sys/class/net/<dev>/` (`netdev_store`): `data` is a number as `kstrtoul` reads it, or
+the bytes of `ifalias` (`netif_set_alias`; at most 255, up to a NUL). `asks` says
+whether the writer has CAP_NET_ADMIN over the network namespace of the device, and,
+with `None`, over the host, which `tx_queue_len`, `gro_flush_timeout` and
+`napi_defer_hard_irqs` need as well. The rest runs under the RTNL. `flags` are taken as
+`dev_change_flags` takes them, `carrier` is for devices with `ndo_change_carrier`
+(`set_change_carrier`: dummy, tun and tap) and `proto_down` for macvlan and VXLAN devices; another device
+says `EOPNOTSUPP`. `gro_flush_timeout`, `napi_defer_hard_irqs` and `threaded` are set for
+the device and for each of its NAPI instances, and a new instance begins with them.
+`napi::CompletionDeferral::complete` is `napi_complete_done`: it hands the stack what GRO
+holds of the CPU, says whether the driver may enable the interrupt, and after how long the
+instance is to be polled again without one. After a poll that did something,
+`napi_defer_hard_irqs` completions leave the interrupt off for `gro_flush_timeout`
+nanoseconds each; with the timeout alone there is one such poll while GRO holds a flow. A
+timer to come leaves in GRO what is held since this jiffy (`gro_flush_normal`). The
+Atlantic driver, which registers its instances, completes them so; as in Linux it enables
+the interrupt whatever the answer is, and the timer's polls come on top.
+RTM_SETLINK takes `IFLA_IFALIAS`, `IFLA_CARRIER` and `IFLA_PROTO_DOWN` through the same
+functions, and a link message has the alias.
+
+`iface::link_settings(name)` is the speed and duplex that a device's driver tells
+(`netif_get_link_ksettings`), which `/sys/class/net/<dev>/speed` and `duplex` show. A
+network card has what its driver told last, veth and tun 10 Gbit/s, a bond the sum of its
+slaves, a bridge the speed of its fastest port that is up, and VLAN, macvlan, ipvlan and
+VXLAN devices those of the device below. `lo`, dummy, WireGuard, xfrm, MACsec and wireless
+devices have none (`None`, and `EINVAL` in sysfs).
 
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:
@@ -1512,8 +1627,7 @@ a request without `RTA_OIF` is for the device that the gateway is reached throug
 or a delete for the first route that it names. The connected route of an address
 with a peer (`IFA_ADDRESS`) leads to the peer (`fib_add_ifaddr`), which can be a
 gateway then. The preferred source of an IPv4 route has to be an address of the
-namespace (`EINVAL`), and several next hops, a next hop object, an encapsulation
-or `RTA_VIA` are `EOPNOTSUPP`. A new IPv4 route needs
+namespace (`EINVAL`), and an encapsulation is `EOPNOTSUPP`. A new IPv4 route needs
 `NLM_F_CREATE` (`ENOENT`) while a new address or IPv6 route does not (only an IPv6
 `NLM_F_REPLACE` of a missing route is `ENOENT`); a missing neighbor needs
 `NLM_F_CREATE` (`ENOENT`) and an existing one is `EEXIST` only under
@@ -1558,6 +1672,48 @@ table exists from its first route until its namespace ends; where there are 256,
 Table numbers have 32 bits
 (`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
 
+**Metrics of a route.** `route::metrics::Metrics` are the values of RTA_METRICS, each
+with a lock (`RTAX_LOCK`). A route of either family keeps those of its RTM_NEWROUTE,
+within the bounds of `ip_metrics_convert`, which refuses an unknown one (`EINVAL`),
+and dumps and RTM_GETROUTE show them. RTM_DELROUTE of an IPv4 route compares the ones
+that it names (`fib_metrics_match`), and two IPv4 routes that differ in them are two
+routes (`fib_find_info`). `tcp::dst` gives them to the connections that take the
+route: `RTAX_ADVMSS` and `RTAX_MTU` bound the segments, `RTAX_INITCWND` is the first
+window that is sent and `RTAX_INITRWND` bounds the first one that is offered, both in
+segments, `RTAX_WINDOW` is the most that is ever offered unless `TCP_WINDOW_CLAMP` says
+it, `RTAX_QUICKACK` has every segment acknowledged, a locked `RTAX_RTO_MIN` is the
+shortest timeout, and `RTAX_CC_ALGO` is the congestion control, which a socket may
+change unless it is locked (`EPERM`).
+Two count for every packet of the host that takes the route
+(`route::metrics::PacketMetrics`), datagrams, ICMP messages and segments alike.
+`RTAX_MTU` is the MTU of the way instead of that of the device
+(`ip_dst_mtu_maybe_forward`, `ip6_mtu`): an ICMP error that says less counts before it,
+and a locked one changes with no error for IPv4 and lets its packets be fragmented on
+their way, 576 bytes through a gateway if it has no number. What an IPv4 route says
+holds for forwarded packets too, over IPv6 only a locked MTU does. When the MTU of a
+device changes, an IPv6 route through it that had all of the old one, or has more than the
+new one, takes the new one, and so do the path MTUs of single destinations
+(`ipv6::route::mtu`, `rt6_mtu_change`); a locked one stays. `RTAX_HOPLIMIT` is
+the TTL or hop limit where the socket names none (`ip4_dst_hoplimit`,
+`ip6_dst_hoplimit`).
+
+**What is known of a path.** `tcp::metrics` keeps, by namespace, source and
+destination, what the last connections between two addresses found out
+(`tcp_metrics_hash`): the round trip and its variation, the congestion window, its
+threshold and the reordering. A connection says so when `tcp::tw` takes it over or it
+closes from LAST-ACK (`tcp_update_metrics`), and only one that was open has a say. The
+next connection takes the threshold and the reordering, and its first timeout from the
+round trip if that is longer than the one of its handshake (`tcp_init_metrics`). The
+values begin with those of the route; one that the route locks stays, and a locked
+`RTAX_CWND` is the most that the window may be. The table has 16384 chains (8192 on
+a machine with less than 512 MiB) of six entries at most, of which the oldest goes for
+a new one, and an entry holds for an hour. With `net.ipv4.tcp_no_metrics_save` a
+connection neither adds nor changes one, and with `tcp_no_ssthresh_metrics_save`, which
+is on, none keeps or takes a threshold. The generic netlink family `tcp_metrics` (id
+0x1C, resolved by name) shows the entries of the caller's namespace (`GET`, also as a
+dump) to anyone, and deletes those about one address or all of them (`DEL`) for a
+caller with CAP_NET_ADMIN in the initial user namespace.
+
 **Routes with several next hops.** RTA_MULTIPATH gives a route next hops, each
 with a device or a gateway that is checked as that of a route with one, its own
 RTNH_F_ONLINK and a weight of 1 to 256. An IPv4 one is one route (`route::Hop`):
@@ -1577,8 +1733,130 @@ compared with the first. To IPv6 the request adds one sibling for each next hop,
 each of which needs a gateway (`ip6_route_multipath_add`); if one is refused,
 those before it go again. All this needs CAP_NET_ADMIN over the namespace: a
 handle delegated for one interface neither adds, replaces nor deletes such a
-route. LINUX-GAP: next hop objects (RTM_NEWNEXTHOP, RTA_NH_ID) are `EOPNOTSUPP`,
-as are tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA).
+route. LINUX-GAP: tunnels (RTA_ENCAP) are `EOPNOTSUPP`.
+
+**IPv4 routes through a router with an IPv6 address.** RTA_VIA names the router with its
+family (`fib_gw_from_via`), for the route, for one of its next hops, and in messages if
+it has an IPv6 address; RTA_GATEWAY beside it is `EINVAL`, and so is RTA_VIA for an IPv6
+route. The device and the router are checked as for an IPv6 route
+(`fib_check_nh_v6_gw`). An object with an IPv6 gateway serves IPv4 routes too. Packets
+get the hardware address of the IPv6 neighbour (`ip_neigh_gw6`), and their source address
+is one of another device if the link has none (`inet_select_addr`). `/proc/net/route`
+shows no gateway for such a route. Routes, what a lookup returns, connections and all
+who send IPv4 packets have the next hop with its family (`route::Gateway`), and the
+neighbour is looked for among those of that family (`arp_cache::lookup`,
+`tcp_stack::neigh_output_on`: `ip_neigh_for_gw`). No IPv4 address has another meaning:
+255.0.0.1 to 255.255.255.254 are gateways and destinations like others.
+
+**Who hears of a change** (`nlmsg_notify`). The messages about the routes, rules, IPv4
+addresses, namespace ids and next hop objects that a request changed have the port of
+its sender and its sequence number. With NLM_F_ECHO the sender gets them as answers,
+before the ACK, and does not hear them as a listener too; so it is for a device that the
+request made or deleted. Messages about neighbours, IPv6 addresses and a device that
+only changed name nobody and are not echoed, as in Linux. As many answers are kept as the
+sender's receive buffer holds, and one more, for which it hears `ENOBUFS`. RTNLGRP_TC
+hears of qdiscs (`qdisc_notify`), in one datagram: RTM_DELQDISC of the one that went and
+RTM_NEWQDISC of the one that came in its place, with NLM_F_REPLACE, or of the one whose
+parameters changed. The default qdiscs that a device gets by itself are told of to nobody.
+Classes are those of `mq`, which no request changes, and there are no filters.
+
+**Next hop objects** (`nexthop`, `ip nexthop`). RTM_NEWNEXTHOP makes one with a
+number of the namespace, or the next free one if it asks for none: a device with or
+without a gateway, a blackhole, the other end of a tunnel (NHA_FDB), or a group of
+others with a weight of 1 to 65535 each (NHA_GROUP). A group is not in a group, a
+blackhole only alone, and the ends of tunnels only with each other. The device has
+to be up and to have carrier, and the gateway is checked as that of a route.
+NLM_F_REPLACE has an object say something else, in its groups too; a group never
+takes the place of an object that is none, nor the other way round. RTM_DELNEXTHOP
+takes the object out of its groups, and a group goes with its last member. So do the
+objects of a device that is set down, loses its carrier or is unregistered
+(`nh_netdev_event`), without a message, and all with their namespace. RTM_GETNEXTHOP
+answers for one number, or dumps them in the order of these, by family, device,
+master (NHA_MASTER) or groups alone (NHA_GROUPS), with the packets of each member if
+asked (NHA_OP_FLAGS); where these are more than an attribute holds, the request is
+`EMSGSIZE`, and so ends a dump. RTNLGRP_NEXTHOP hears of what is made, changed and deleted: of an
+object that goes, then of the groups that lose it, first of the one that got its members
+or lost one last (`remove_nexthop_from_groups`), and of the IPv6 routes of each right
+behind it. All but the reading needs CAP_NET_ADMIN over the namespace. An object counts
+towards the 65536 addresses, routes and rules that a namespace other than the initial
+one has at most, and so does each member of a group. Linux has only the memory for a
+bound; here the number bounds the time that a change of a table takes with interrupts
+off, beside the charge to the memory cgroup.
+LINUX-GAP: tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
+
+**Groups that keep a flow where it is** (`nexthop::resilient`, NHA_GROUP_TYPE 1). The
+hash of a flow names one of the 1 to 65535 buckets of the group (NHA_RES_GROUP, only
+given when the group is made), and the bucket leads to a member. Each member is to have
+as many buckets as its weight says. When members or weights change, those without a
+member move at once, and so do idle ones of a member with too many: the ones no packet
+took for the idle timer (120 s) or since they moved last. A bucket in use moves only once
+the group was unbalanced for longer than the unbalanced timer, if that is not 0. Later
+moves are made by one delayed work, at the first time that a bucket may move but not
+within half a second, and RTNLGRP_NEXTHOP hears of each (RTM_NEWNEXTHOPBUCKET).
+RTM_GETNEXTHOPBUCKET shows one bucket, or dumps them by group, member, device or master.
+A packet reads its bucket without a lock. The buckets change with the lock of the
+namespace's objects held, one group at a time.
+
+**Tunnels over IPv6** (`vxlan::v6`, `vxlan_xmit_one`). A vxlan device with an IPv6
+address of its own (IFLA_VXLAN_LOCAL6) or of the other end (IFLA_VXLAN_GROUP6) sends and
+receives over IPv6, any other over IPv4. It has no address of the other family, and only
+one over IPv6 has a flow label (`EINVAL`); an entry of its forwarding table with an
+address of the other family is `EAFNOSUPPORT`. A device that sends to a group, or from a
+link-local address, needs the device to send out of (`EINVAL`), on which IPv6 is not
+disabled (`EPERM`), and two devices of a namespace do not get the frames of one VNI on one
+port over one family (`EEXIST`). The MTU is no more than that of the device below less 50
+bytes, or 70 over IPv6 (`vxlan_config_apply`). The packet around a frame has the
+device's address as its source, or the one that the route gives; the device's TTL, or the
+hop limit of the route or else of the device below, or 1 for a group; the device's flow
+label, or that of the frame's packet (IFLA_VXLAN_LABEL_POLICY); and the
+device's traffic class, or that of the frame's packet if the device has 1. The congestion
+bits are those of the frame's packet, over IPv4 too (`INET_ECN_encapsulate`). The UDP
+checksum is sent, unless the device has IFLA_VXLAN_UDP_ZERO_CSUM6_TX, and a datagram
+without one is taken only for the port of a device with IFLA_VXLAN_UDP_ZERO_CSUM6_RX.
+A packet that does not fit the path is dropped, not cut into fragments.
+
+**Addresses behind a tunnel** (`vxlan::object`). An entry of a vxlan device's forwarding
+table leads to a group of the other ends of tunnels in place of a remote (NDA_NH_ID,
+`bridge fdb add ... nhid`), of the family of the device's own remote (`EAFNOSUPPORT`).
+Each flow goes to the end that its hash falls to, and to the UDP port of that if it has
+one (NHA_DST_PORT). The entry is not learned over, and a device that learns drops frames
+from its address (`vxlan_snoop`), but notes that this was seen. An entry with neither
+NUD_PERMANENT nor NUD_NOARP ages like a learned one, and goes when the device is set down.
+A request without NLM_F_REPLACE for one that is there changes its state, and one with it
+the group; another remote never takes its place. Listeners hear of all this, but not of
+the entries that go with their group (`vxlan_nexthop_event`, `vxlan_fdb_nh_flush`).
+
+**Routes through an object.** RTA_NH_ID gives a route of either family the next hops
+of an object, in place of a device, a gateway or RTA_MULTIPATH; with one of these, or
+where there is no such object, the request is `EINVAL`, as it is for an object that
+cannot serve the route (`fib_check_nexthop`, `fib6_check_nexthop`): the end of a
+tunnel, an IPv4 one for IPv6, a group or a gateway for a route of scope host. An
+object is not replaced by one that its routes, or those of its groups, cannot take. A
+packet takes the member of a group that its hash falls to by the weights
+(`nexthop_select_path_hthr`), or another one while the neighbour of that one does not
+answer, and one for a device a member out of that device. An object that is a
+blackhole refuses the packets with `EINVAL`. An IPv6 route none of whose routers
+answers is passed by while there is another one; the neighbours tell it when one
+fails or answers, as they tell a route with a gateway of its own, and
+`router_probe_interval` is that of the device of each. When an object says something else
+or goes, whoever keeps a way of its routes looks it up again (`nh_rt_cache_flush`), and the
+path MTUs behind those and what the next hop redirected are forgotten
+(`fib_nh_common_release`). A route goes with
+its object, whatever its type, and is deleted by the number of the object or without
+a next hop; it needs CAP_NET_ADMIN over the namespace. What is done for all routes
+looks at the members of an object once, however many of the routes lead through it,
+and a lookup finds a member by its device without looking at each. A lookup asks the
+route and its object alone: `FibAlias::nh` and `Group::nh` hold that, and what a
+lookup returns has the one next hop instead. Messages have RTA_NH_ID, and with
+`net.ipv4.nexthop_compat_mode` (1, and each namespace has its own) also what the object
+says. The metrics are those of the route, whatever the object. A group with more next
+hops than fit one attribute ends a dump with `EMSGSIZE` (`nexthop_mpath_fill_node`), and
+is without them in what the listeners are told. In that mode RTM_NEWROUTE with
+NLM_F_REPLACE tells each route through an object that was replaced, and RTM_DELROUTE
+each IPv6 one through an object that is gone. The routes of the object come first, then
+those of its groups, from the one on that got its members last; of each the IPv4 ones, and
+then the IPv6 ones, of which the one that was added last is the first (`f6i_list`). The
+objects of a device go from the one on that was made last (`nexthop_flush_dev`).
 
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or
@@ -1592,6 +1870,18 @@ destination is then on the link. Dumps show `rtm_type` as the request gave it,
 RTM_DELROUTE of an IPv4 route compares it, `/proc/net/route` marks unreachable
 and prohibit with RTF_REJECT and `*` as the device, and `/proc/net/ipv6_route`
 each with RTF_REJECT.
+
+**Counters.** Each network namespace counts its IPv4 packets where v7.4 does (`ip_mib`, the
+lines `Ip` of `/proc/net/snmp` and `IpExt` of `/proc/net/netstat`): as they come in and their
+header is looked at (`ip_rcv_core`), when no way in or on is found (`ip_error`), when they are
+passed on, given to a protocol, sent by this host (`__ip_local_out`), refused by a rule on
+their way out, and when they leave (`ip_finish_output2`), each fragment for itself. Packets
+that this host sends to itself without a frame on `lo` count as if there were one.
+A packet of this host that a netfilter rule or the device refuses at once counts in
+`OutDiscards` (`ip_send_skb`, `ip6_send_skb`), but for those of TCP connections, IGMP and
+neighbour discovery, and so does one that there is no memory for (`packet_memory`;
+`__ip_append_data`). A received one with options that cannot be copied counts in `InDiscards`
+(`ip_rcv_options`).
 
 **Policy rules.** `fib_rules` keeps the rules of a namespace, for each address
 family with its routes and under their lock. A rule names packets by source and
@@ -1710,7 +2000,7 @@ the new device is made in.
 its addresses and routes, the old namespace gets `RTM_DELLINK` and the new one
 `RTM_NEWLINK`. `lo`, bridges, bonds and the devices of a wiphy
 (`install_wireless_dev_hook`) do not move (`EINVAL`). The move, `RTM_DELLINK` and
-the address requests hold `rtnl_lock`. A process that has exited has no
+the address requests hold `rtnl_lock`, and so does RTM_NEWROUTE. A process that has exited has no
 namespaces but its PID and user ones: `IFLA_NET_NS_PID` is `ESRCH`, its
 `/proc/<pid>/ns` files cannot be opened, and its pidfd's namespace ioctls are
 `ESRCH`.
@@ -1741,6 +2031,8 @@ names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
 which must have no other `rx_handler` (`EBUSY`). A `macvlan` goes with its lower device,
 and a `vxlan` device when the one of `IFLA_VXLAN_LINK` ends or leaves the namespace.
+That one is in the multicast group that the `vxlan` device sends to while the latter is
+up (`vxlan/group.rs`); a group without it is `EINVAL`.
 
 Each network namespace has its own lists of routes, rules and IPv6 addresses
 (`per_net::PerNet`), so what one configures costs the others' packets nothing, and
@@ -1750,6 +2042,22 @@ rules together (`ENOBUFS`) and 4,096 devices (`ENOMEM`), for the length of the
 lists that are walked with interrupts off (§3.6e). The settings of a device
 below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
 moves to another namespace or returns to the initial one.
+
+The settings of IPv4 on a device are `narf_lib::sysctl::ipv4_conf`'s, by the numbers of
+IPV4_DEVCONF_*; each has a file below `net.ipv4.conf`. Each network
+namespace has its `all`, its `default` and its `lo`, and starts with what
+`net.core.devconf_inherit_init_net` says (`devinet_init_net`); `forwarding` for all, which
+is `ip_forward`, is written to its devices. A write to
+`conf.default` reaches those too whose value nobody has set, until they have an
+address (`devinet_copy_dflt_conf`, `ipv4_devconf_setall`). IFLA_AF_SPEC of a link message
+has all 33 in the nest of AF_INET, before that of AF_INET6, and a link request sets them
+after everything in the attribute has been checked (`netlink_route::af_spec`), each within
+its bounds (`inet_devconf_policy`).
+RTM_GETNETCONF for AF_INET (`netlink_route::netconf4`) answers for a device, `all` or
+`default`, and `RTNLGRP_IPV4_NETCONF` hears of `forwarding`, `rp_filter`, `proxy_arp` and
+`ignore_routes_with_linkdown` when a file or a link request changes them, and of a device that comes, gets
+another name or goes; a dump for no family has IPv4 and then IPv6. A device whose MTU is
+below 68 has no IPv4: its addresses and settings go.
 
 Every device of a link kind goes with its network namespace, through its kind's
 `dellink` (`default_device_exit_batch`), so a `veth` pair goes with the namespace
@@ -1862,8 +2170,8 @@ output device (only its routes count, else on-link there; an unknown index
 is `ENODEV`) and `RTA_SRC` as the source, and answers the cloned route as
 `rt_fill_info` does: rtm_dst_len 32, `RTM_F_CLONED`, `RTPROT_UNSPEC`,
 `RTA_TABLE`, `RTA_DST`, `RTA_OIF`, `RTA_PREFSRC` (unless `RTA_SRC` fixed
-the source), `RTA_GATEWAY`, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local
-destination is an
+the source), `RTA_GATEWAY` or `RTA_VIA`, `RTA_METRICS` with the path MTU if an ICMP error said
+one, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local destination is an
 `RTN_LOCAL` route through lo in the local table. With `RTM_F_FIB_MATCH` it
 answers the matched FIB entry instead. No route is `ENETUNREACH`. For packets
 that came in by `RTA_IIF` the user is shown only if the request named one. For IPv6
@@ -1874,8 +2182,8 @@ gateway of a redirect and the path MTU with `RTM_F_CLONED` where there is one. A
 address of this host is an `RTN_LOCAL` route through lo and a group an
 `RTN_MULTICAST` one, both in the local table. Without a source, or to a group or a
 link-local address, only a route out of `RTA_OIF` will do (`ENETUNREACH`), else one
-out of it is preferred. With `RTM_F_FIB_MATCH` a route with more than 1024 next hops
-is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
+out of it is preferred. With `RTM_F_FIB_MATCH` a route of either family whose message is
+longer than `NLMSG_GOODSIZE` is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
 IPv6 routes carry `ipv6::route::Route::{protocol, pref}`: an RA's default
 route is `RTPROT_RA` at metric 1024 with the RA's router preference
 (`rt6_add_dflt_router`), a PIO prefix route `RTPROT_KERNEL` at 256, and an
@@ -1890,7 +2198,7 @@ only, and nothing else, when it sets `RTM_F_CLONED`.
 Address dumps honor `ifa_family`, and `ifa_index` only under strict checking;
 route dumps honor `rtm_family`, and under strict checking `rtm_table` /
 `RTA_TABLE`, `RTA_OIF`, `rtm_protocol`, and `rtm_type`; neighbor dumps filter
-by `NDA_IFINDEX` / `NDA_MASTER`; qdisc dumps cover every device. A valid
+by `NDA_IFINDEX` / `NDA_MASTER`; qdisc and class dumps by `tcm_ifindex`. A valid
 filter with no matching objects returns an empty dump terminated by
 `NLMSG_DONE`.
 
@@ -1903,12 +2211,14 @@ remain at their authoritative initial value until a driver reports an event.
 Traffic-class dumps report an `mq` root's classes, one a queue;
 bridge-family neighbor dumps report bridge and vxlan forwarding
 tables; multicast-database dumps report a bridge's snooped and
-permanent groups by group address; address-label dumps report the
+permanent groups by group and source; address-label dumps report the
 namespace's label table, seeded with Linux's defaults. The matching
-add/delete requests work. Filters, actions, and nexthop objects do
+add/delete requests work. Filters and actions do
 not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
-A dump's first datagram is sized by the table's largest message
-(`min_dump_alloc`), a namespace's devices are kept together so its
+A dump's datagrams have room for `NLMSG_GOODSIZE`, or for as much as the
+reader's last buffer had, and more only for a message that is longer, so
+that a reader with a buffer of a page misses nothing.
+A namespace's devices are kept together so its
 listing looks at no other namespace's, a WireGuard listing ends when
 the peer it stopped at was removed, and PF_KEY dumps walk the SAD/SPD
 a batch at a time instead of copying the table.
@@ -1941,7 +2251,7 @@ when the generation moved between passes; a dumpit error ends the dump in
 that advertises `GENL_CMD_CAP_DUMP` needs a dumpit (`EOPNOTSUPP` without one); the
 request callback only gets do-requests. `answer(request, options, context,
 endpoint)` is the `Answer` to one request. All families here (MACsec, WireGuard,
-ethtool, netdev, `nlctrl`) and nl80211 list this way.
+ethtool, netdev, `tcp_metrics`, `nlctrl`) and nl80211 list this way.
 Generic control errors honor `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` with the
 same capped echo and diagnostic-TLV rules as rtnetlink.
 
@@ -2126,8 +2436,8 @@ NETDEV_CHANGENAME (NARF has no rename) and driver rebinds
 `RtnlGuard` (`rtnl_unlock` on drop), with `rtnl_trylock`,
 `rtnl_is_locked`, `rtnl_is_held` (`lockdep_rtnl_is_held`) and
 `assert_rtnl` (`ASSERT_RTNL`). It masks no interrupts, so driver ops may
-wait on hardware under it; a waiter yields its stackful task
-(`cooperative_yield`) or runs the sleep pumps, and the holder keeps
+wait on hardware under it; a waiter lets the holder go on
+(`device_lock::wait_for_holder`), and the holder keeps
 `sleep_pumps::block_nested()` for the hold. It is re-entrant for its owner
 (the current task, else the CPU), and must not be taken under an
 `IrqSafeSpinLock` or from an interrupt handler. The MACsec core
@@ -2169,9 +2479,30 @@ Linux socket-state mask and emits `inet_diag_msg` records from the
 transport tables of the namespace, a few at a time as they are read, followed by
 `NLMSG_DONE`. `netlink_diag::answer(net_ns_id, request, user)` answers one
 request; `UserSockets::udp` gives it the sockets of programs behind a
-`UserUdpPlace`. Aligned requests may be batched, their sequences remain
+`UserUdpPlace`, and `UserSockets::tcp` those TCP sockets that the stack does not
+know, the ends of connections within the host and listeners that only it reaches,
+behind a `UserTcpPlace`. A listener has the number of connections that wait for
+accept(2) as its receive queue and its backlog as its send queue. A dump lists the
+sockets with `idiag_sport` and `idiag_dport`, where these are not 0, that the
+attribute `INET_DIAG_REQ_BYTECODE` picks (`netlink_diag/filter.rs`): the program is
+checked first (`inet_diag_bc_audit`, `EINVAL`; a mark needs CAP_NET_ADMIN, else
+`EPERM`). A request that is no dump gives one socket, the connection between the
+addresses or else the unconnected socket that takes what is sent to the local one,
+or `ENOENT`. Aligned requests may be batched, their sequences remain
 independent, and `NLM_F_ACK` adds a zero-error acknowledgement after a
 successful query that is no dump. Messages without `NLM_F_REQUEST` return `EINVAL`.
+An answer has the socket's cookie, and as attributes what shutdown(2) and the FINs
+closed, its options (`INET_DIAG_SOCKOPT`), its mark for `CAP_NET_ADMIN`, and of the type
+of service, the traffic class and `sk_priority`, the memory, `TCP_INFO` and the name of
+the congestion control those that `idiag_ext` asks for: the socket layer says them
+(`UserSockets::describe`, `inet_diag_msg_attrs_fill`, `inet_sk_diag_fill`). A connection
+without a socket has its mark alone. A dump lists the states in `idiag_states` and no
+others; with the bit of `TCP_BOUND_INACTIVE` it lists TCP sockets that are only bound. A
+request for one socket with the cookie of another is `ENOENT`, for UDP `ESTALE`.
+
+`INET_DIAG_CGROUP_ID` is the cgroup that the maker of a socket was in, of an
+accepted one that of its listener (`DiagTraits::cgroup`, `cgroup_sk_alloc`), and
+`INET_DIAG_BC_CGROUP_COND` picks sockets by it.
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and
 families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a
@@ -2463,6 +2794,9 @@ filters begins it and the others are dropped. One that was translated in another
 way than the first has an entry of its own by its reply alone, for a second or
 until the answer (`nf_ct_resolve_clash`).
 `/proc/net/nf_conntrack` lists the flows as `ct_seq_show` does.
+`original_dst::original_dst` and `original_dst6` find the flow that a socket is an
+end of by its two names, and give the destination of its first packet, for
+`SO_ORIGINAL_DST`.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
@@ -2505,11 +2839,18 @@ holds a registry lock while waking a waiter. This permits unrelated echo flows
 to complete concurrently on distinct RX CPUs while retaining namespace-safe
 lookup when a flow moves between NIC queues.
 `icmp_sock::ping_group_range(ns)` is the namespace's `net.ipv4.ping_group_range`,
-nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` is
+nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` and
+`socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6)` are
 `EACCES` unless the caller's effective or a supplementary group is in it,
 whatever its capabilities (`ping_init_sock`). The 0644 file shows and takes ids
 of the caller's user namespace: one that has no group there is `EINVAL`, and an
 upper bound below the lower one means nobody (`ipv4_ping_group_range`).
+`ping_table` has the identifiers, which the sockets of both families have from one
+space in each namespace. `get_port` gives a socket the one that it asks for, which
+others may have if all of them set `SO_REUSEADDR`, or one that nobody has;
+`lookup` finds the socket for a reply by its family, the address and the device that
+it came to, the last one first (`ping_lookup`), and `unhash` takes the identifier back.
+`IcmpEchoSocket::set_filter` is the socket filter: it sees the ICMP message.
 `icmp_sock::icmp_echo_open()` / `icmp_echo_open_in(ns)` return `None` when
 every identifier of the namespace is held (`ping_get_port`); identifier 0 is
 never given out. The socket ABI reports that as `EADDRINUSE` from bind(2) and
@@ -2525,7 +2866,8 @@ payload.
 `ping_v4_sendmsg`'s routing: with an `oif` (SO_BINDTODEVICE, else
 IP_UNICAST_IF) only that device's routes count and its neighbour table
 resolves the next hop (`tcp_stack::neigh_output_on`), and a bound address
-is the source. `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
+is the source; `ttl`, `route_by.tos` and `ip_options` are what the header has,
+`onlink` leaves out routes with a gateway (`SO_DONTROUTE`). `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
 arrival device and destination (`EchoRxMeta`), which
 `icmp_echo_recv_reply_meta` returns for `ip_cmsg_recv` (IP_TTL, IP_TOS,
 IP_PKTINFO).
@@ -2550,8 +2892,67 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
-ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process` with the
-defaults arp_ignore=0 and arp_filter=0: a request for a multicast or
+A packet for this host of a protocol that has neither a receiver here nor a raw socket is
+answered with Protocol Unreachable (`ip_unknown`, `ip_protocol_deliver_rcu`), or over IPv6
+with a Parameter Problem, and counted (`InUnknownProtos`).
+
+The options of an IPv4 packet that comes in are looked at before anything else is done with
+it (`ip_options`, `__ip_options_compile`): each has to be as long as it says and to have room
+where its pointer leads. The host writes its address into a record of the route, and the time
+into timestamps, and counts itself where a timestamp has no room; a router writes the address
+by which the packet leaves. What is wrong is told to the sender with the place of the byte.
+ICMP answers and errors carry the options of the packet that they are about, as
+`__ip_options_echo` makes them: the source route turned around, the record and the timestamps
+with this host, and the label of CIPSO. A packet to be passed on with a Router Alert goes to
+the raw sockets of its protocol that ask for it instead (`raw::on_alert`), whole.
+
+A wrong source route is answered with a Parameter Problem too, and one is taken (`ip_srr`)
+only if `accept_source_route` is set in `net.ipv4.conf.all` and for the device. It is
+followed as by `ip_options_rcv_srr`: from one address of this host to the next, and on to
+the first that is of another, where forwarding is on, with the address of this host in its
+place. A strict one takes no gateway (Source Route Failed) and does not pass through a host
+that it does not name. `ip_input_rules::takes` drops with `drop_unicast_in_l2_multicast` a
+packet that came for a single host in a frame for many. No packet in such a frame is
+passed on (PACKET_HOST in `ip_forward`). With `bc_forwarding` for all and
+the device a packet to all hosts of a subnet of this host goes to that subnet. Packets that
+come in by a device with `disable_policy`, and those that leave by one with `disable_xfrm`,
+meet no IPsec policy but that of their socket; `lo` has both set. A better first hop is told
+(`ip_forward::maybe_send_redirect`) to a sender that no gateway leads to; without
+`shared_media` only if it is in a subnet of the device with that hop.
+A Redirect that comes in (`route::redirect`, `__ip_do_redirect`) changes the first hop of
+its destination alone, for five minutes or until the route goes: it has to come from the
+gateway that the packets go by, be about a datagram that a UDP socket has sent or a segment
+of a connection with a number that is still about (or about ICMP), name a host that is no
+address of this one, no broadcast and no group, and that has answered ARP (if not, it is
+asked, and the next Redirect counts). `accept_redirects` has to be set for all or for the
+device, on a device that forwards for both. Without `shared_media` both gateways have to be
+in one subnet of the device, and with `secure_redirects` the new one has to be the gateway
+of a route there. A namespace remembers 5120 destinations, the newest ones.
+`/proc/sys/net/ipv4/conf/{all,default,<dev>}` has a file for each of the 33 settings of
+Linux v7.4 with its default and bounds (`sysctl::ipv4_conf::Key`), those without an
+effect here too. An RTM_NEWLINK message has IFLA_STATS beside IFLA_STATS64; with
+RTEXT_FILTER_NAME_ONLY a dump has the names of the devices alone.
+ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process`; what
+`net.ipv4.conf.{all,<dev>}` says is in `arp_rules`. `arp_ignore` (the larger value:
+1 for addresses of the device only, 2 to senders in their subnet only, 3 not for those
+of the host's scope, 8 never) and `arp_filter` (only by the device that leads back to
+the sender) leave a request without an answer and without a neighbour. `arp_accept`
+makes neighbours of announcements and unsolicited replies (2: in a subnet of the
+device), `drop_gratuitous_arp` drops the announcements. A device that forwards answers
+with `proxy_arp` for what another device leads to, unless `medium_id` says that both are
+on one medium, and with `proxy_arp_pvlan` for what is on its own link. The answer to a
+request that was sent to this host alone goes out at once, any other after a random time
+below 800 ms (`arp_proxy`, `proxy_delay` of `arp_tbl`; not more than 65 wait on a device).
+A request that `rp_filter` or a check for impossible addresses would not let in as a
+packet from the sender to the target gets no answer and makes no neighbour. A request of
+this host has the source of the packet that waits for it if that is an address of this
+host, with `arp_announce` 1 only if one subnet of the device has it and the target, with
+2 (or without such a source) the best address of the device. A device without carrier
+forgets its neighbours if `arp_evict_nocarrier` is set for all and for it, but for those
+entered with NUD_PERMANENT or NUD_NOARP, which no ARP message changes and which are never
+collected; one that is down or has another hardware address forgets all. With `arp_notify`
+a device that comes up, or has another hardware address, announces its addresses.
+With the defaults, a request for a multicast or
 (without `route_localnet`) loopback target is dropped; a request for any
 address local to the namespace is answered from the device it arrived on, with that device's MAC
 (so two NICs on one subnet each answer for both addresses, as Linux does);
@@ -2613,47 +3014,92 @@ and the one `connect_start_in` opens with `ConnectOptions::inet6`, are AF_INET6
 sockets over IPv4 (`Tcb::v4_mapped`, `Tcb::is_inet6`): `endpoints6`,
 `snapshot6_in` and `sock_diag` give their addresses v4-mapped, and `endpoints`
 still gives the IPv4 ones. An IPv6 connection from a link-local
-peer to an unbound listener is bound to the device its SYN arrived on. Of the
-listeners that share address, port and binding (`SO_REUSEPORT`) the flow hash
-picks one, which owns the connection from its SYN until it is accepted; one on
-the address goes before one on any address, and for IPv4 an AF_INET listener
-before an AF_INET6 one on the same address (`compute_score`). A `SO_REUSEPORT`
-group has listeners of one family and one `v6only` setting. Connections are told
-apart by
+peer to an unbound listener is bound to the device its SYN arrived on.
+
+Which listener takes a SYN is for `tcp::listeners` and `reuseport::lookup`, which
+UDP sockets go by too (`udp4_lib_lookup2`). Those on the address go before those
+on any. Of these the highest score wins, and of equal ones the first in the hash
+chain: a point each for being bound to the device, for AF_INET over IPv4, and for
+a `SO_INCOMING_CPU` that is this CPU (`compute_score`). `reuseport::next_place`
+gives a new socket the head of the chain, and an AF_INET6 one with `SO_REUSEPORT`
+the tail. A socket with `SO_REUSEPORT` is in a `reuseport::Group` with those of
+its family, `v6only` setting, address, device and uid, and the first group that
+the lookup comes to takes the packet, unless one of its sockets is connected.
+Within a group the program decides (`Group::set_program`), which gets the packet
+from behind the header of TCP or UDP on, and answers with the number of the
+socket. Without one, or for a number that no socket has, a keyed hash of both ends
+does, among the sockets of this CPU first if any has `SO_INCOMING_CPU`
+(`reuseport_select_sock`). While a group has a program, `reuseport::received` keeps the
+link, IP and transport headers of the packet that a CPU runs the protocol handlers for,
+so that the program reads the packet as it was received (`run_bpf_filter`), without a link
+header from a device of the type `ARPHRD_NONE`; one that a
+socket of this host sent has headers made from its addresses. The `SO_INCOMING_CPU` of a connection is the CPU of its
+last segment (`tcp::core::incoming_cpu`, `sk_incoming_cpu_update`). The listener owns the connection from its SYN until it
+is accepted. Connections are told apart by
 addresses, ports and bound device, so the same four on two devices are two
 connections. `set_bound_device(id, oif)` changes the binding of a listener or a
 connection; a connection takes a new route and next hop with it.
 `bound_device(id)` reads it, and `inet_diag` reports it as `idiag_if`.
 Passive-open children are bounded and owned until accepted. A listener's SYN
-queue (SYN-RECEIVED children, and those that `TCP_DEFER_ACCEPT` holds back) and
+queue (SYN-RECEIVED children, those that wait for data among them) and
 accept queue are each full with more entries than its `listen(2)` backlog, which
-a later `listen(2)` changes (`set_backlog`). A SYN that finds the SYN queue full
+a later `listen(2)` changes (`set_backlog`). The connections from within the host,
+which have no segments, count in both with the others (`tcp::backlog`): the socket
+layer keeps their number in the `WithinHost` that `backlog::share(id, within)` gives
+to the listener. A SYN that finds the SYN queue full
 is answered with a SYN cookie (below), one that finds the accept queue full is
 dropped. Without SYN cookies the last quarter of `net.ipv4.tcp_max_syn_backlog`
-is not given out either (`tcp_conn_request`). A handshake that completes while
+is only for peers a connection was open to in the last hour (`tcp_conn_request`,
+`tcp_peer_is_proven`). A handshake that completes while
 the accept queue is full leaves the child SYN-RECEIVED for the peer's next ACK,
-or resets it with `net.ipv4.tcp_abort_on_overflow`; a `TCP_DEFER_ACCEPT` child
-whose data finds the queue full is reset and reaped. Under `TCP_DEFER_ACCEPT` a
-child that completed without data keeps its place in the SYN queue until data or
-a FIN arrives or its time is over; one that a SYN cookie opened has no such
-place and goes to the accept queue at once. Dead accept-queue ids are pruned by
-`accept`/`listen_has_pending`, and removing a listener (close, shutdown,
-disconnect) resets and reaps every not-yet-accepted child while accepted
-connections are untouched.
+or resets it with `net.ipv4.tcp_abort_on_overflow`.
+`TCP_DEFER_ACCEPT` (`tcp::defer`) is kept as a number of timeouts of the SYN-ACK
+(`secs_to_retrans`) and reads as the seconds that these take. Until as many have
+passed, an answer to the SYN-ACK without data or a FIN is counted
+(`TCPDeferAcceptDrop`) and dropped: the child stays SYN-RECEIVED in the SYN queue,
+and its timer sends nothing. The last timeout sends the SYN-ACK once more, and the
+answer to that completes the handshake (`tcp_check_req`, `syn_ack_recalc`). A
+connection that a SYN cookie opens has no place in the SYN queue and is not held
+back, and one that `accept` returns does not have the option. A connecting socket
+with the option leaves the last ACK of its handshake to its first data, for
+200 ms at most. Connections within the host wait in the same way, in the socket
+layer (`socket/accept_queue.rs`).
+Dead accept-queue ids are pruned by `accept`/`listen_has_pending`. Removing a
+listener (close, shutdown, disconnect) resets and reaps the connections in its
+accept queue and drops the half-open ones without a segment
+(`inet_csk_listen_stop`), while accepted connections are untouched. With
+`net.ipv4.tcp_migrate_req` another listener of its `SO_REUSEPORT` group takes the
+children over (`tcp::migrate`), those that wait for `accept` in their order.
+`tcp::core::snapshot_in`, `snapshot6_in` and `connections_from` give the rows of
+`/proc/net/tcp`, `tcp6` and `sock_diag` (`tcp::listing::TcbSnapshot`). Its `kind`
+tells a socket from a half-open connection of a listener (`RowKind::Request`:
+`TCP_SYN_RECV`, the SYN-ACK timer, no queues, no inode) and from one without a socket
+in TIME-WAIT or FIN-WAIT-2 (`RowKind::TimeWait`: the time it waits yet);
+of a listener the queues are the connections that wait for `accept` and, in
+`sock_diag`, the most that may.
 Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
 disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
 own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
 stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
-`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch
-(`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
+`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch, if an eighth
+of `sk_rcvbuf` was queued since it last did (`tp->rcv_collapse_credit`,
+`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
 runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
-was dropped. The peer's FIN drops all of them.
+was dropped. A FIN past a gap, with data or without, is held and named like the
+data before it (`tcp::peer_fin`), and the segment that fills the gap ends the
+stream (`tcp_ofo_queue`). The peer's FIN drops all that is still held. The in-order
+data of both buffers is in pages (`ByteQueue`, lib spec §3.20) and a run is of at
+most 16 KiB, as segments come under the connection lock: what there is no memory for
+at the moment is left out, neither acknowledged nor reported, and the peer sends it
+again.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
-64 KiB window the SYN-ACK advertised, with a timestamp that fails PAWS or with
+window field of the SYN-ACK, with a timestamp that fails PAWS or with
 an echo no SYN-ACK of ours carried with an ACK, a RST that fails any check is
-ignored, and none of these changes the child. A peer that sends its SYN again
+ignored, and none of these changes the child. The acknowledgement number of a RST
+does not count: at exactly the sequence number that comes next it ends the child,
+elsewhere in the window it gets a challenge ACK. A peer that sends its SYN again
 gets the SYN-ACK again at once; another SYN in the window, with or without an
 ACK, is answered with a reset and ends the child (`embryonic_reset`).
 Random bytes come through `ip_output::install_random_hook(fill, ready, stir)`;
@@ -2664,6 +3110,12 @@ from the seeded pool, and `random_ready` whether that is seeded. The hash keys
 behind initial sequence numbers, SYN cookies, ephemeral ports, IP IDs and RPS are
 drawn once (`OnceKey`); one drawn before the pool is seeded is replaced when it
 is.
+The TSval of a segment is a clock of milliseconds plus an offset (`tcp::ts_offset`,
+`OptionsState::ts_offset`), the upper half of the hash whose lower half is in the
+initial sequence number (`secure_tcp_seq_and_ts_off`): two ends of a connection
+always have the same one, SYN cookies and TIME-WAIT included. It is taken off a
+TSecr before that is compared with the clock. `net.ipv4.tcp_timestamps` 1 stands for
+this, 2 for timestamps without the offset and 0 for none.
 With its SYN queue full a listener answers a SYN with a cookie and keeps
 nothing for it (`tcp::syncookies`, Linux `net/ipv4/syncookies.c`): the
 SYN-ACK's sequence number is a keyed hash over the namespace, both ends and
@@ -2692,23 +3144,51 @@ SYN, or an echo of a timestamp none of its SYNs carried, and goes on waiting
 (`tcp_rcv_synsent_state_process`); the first wrong acknowledgement brings the
 next SYN forward to two jiffies from then. Every other segment without RST
 passes `tcp_validate_incoming`'s checks before it is processed, for IPv4 and
-IPv6 alike: PAWS, a sequence number within the advertised window (and no data
-past it while there is data left to read), no SYN, and an acknowledgement
-number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
+IPv6 alike: PAWS, a sequence number within the receive window (and no data
+past it while there is data left to read, `tcp_sequence`), no SYN, and an
+acknowledgement number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
 highest sequence number sent (RFC 5961 §5.2). A segment that fails changes
-nothing, `ts_recent` included, and is answered with the current ACK. Dropped in
-silence are a late ACK without data that fails PAWS and, in ESTABLISHED, an
-acknowledgement of data never sent; an ACK that only repeats the latest ACK,
-older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
+nothing, `ts_recent` included, and is answered with the current ACK, one that
+acknowledges data never sent with a challenge ACK (`tcp_ack`). A late ACK without
+data that fails PAWS is dropped in silence; an ACK that only repeats the latest ACK,
+older by up to an RTO, is processed (`tcp_disordered_ack_check`). The receive window
+that counts here ends at the furthest edge that was ever offered
+(`tcp_max_receive_window`, `window::place`), though data is taken only within the
+present one. Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
-limit) a second for the host. TIME-WAIT answers every segment but a reset and a
-bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
-end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
-ACKs and the answers held back. The advertised window ends at the furthest edge
-any ACK of ours carried (`Tcb::rcv_adv`): a smaller `SO_RCVBUF` since does not
-move it back. The peer's window in a SYN or SYN-ACK is taken as it stands, never
+limit) a second for the network namespace: from half the limit to one and a half
+times it, drawn for each second, in the arithmetic of a `u32` as in Linux, so that 0
+stands for a number of all of them.
+`tcp::tw` has what is left of a connection that is over for its socket
+(`tcp_time_wait`): one in TIME-WAIT, for a minute, and one in FIN-WAIT-2 whose socket is
+closed, for as long as below. It is found by its two ends and its device, answers
+without a socket and keeps the local port, and the connection's memory is given back. A
+socket that is still open is TCP_CLOSE then, with what is left to read. In TIME-WAIT every
+segment but a reset and a bare ACK at `RCV.NXT` is acknowledged, one without data within
+`tcp_invalid_ratelimit` only once; a SYN that is no old duplicate goes to the listener;
+and a reset at `RCV.NXT` ends it, unless it fails PAWS or `net.ipv4.tcp_rfc1337` is set. In
+FIN-WAIT-2 a segment out of the window is acknowledged within the same limit
+(`TCPACKSkippedFinWait2`), new data and a SYN in the window are reset, the peer's FIN leads
+to TIME-WAIT, and a reset in the window ends the wait (`tcp_timewait_state_process`). A
+network namespace has `net.ipv4.tcp_max_tw_buckets` of them at most, by default one for each
+256 KiB of memory up to 262144; a connection past that is over at once
+(`TCPTimeWaitOverflow`). An active open takes over the ends of one in TIME-WAIT if that had
+timestamps (`tcp_twsk_unique`): from a bound port always, and from one that the kernel picks
+as `net.ipv4.tcp_tw_reuse` says (2: on the loopback device alone), after
+`tcp_tw_reuse_delay` milliseconds. A connection within the host leaves the same
+(`tcp::tw::within`): the end that sent the first FIN, in FIN-WAIT-2 once its socket is closed
+and in TIME-WAIT after the other end's FIN. A connect within the host takes it over by the
+same rules, and a listener that takes the connect ends it at the other end (`TCP_TW_SYN`).
+`tcp::mib` counts refusals, challenge
+ACKs and the answers held back. The receive window is what is left of the last
+window that was sent (`Tcb::rcv_adv` is its edge, `tcp::window`). A segment that
+starts in it is taken whole, also past the edge when there is nothing left to
+read: `RCV.NXT` is beyond the edge then and the window closed until the next one is
+sent, so a connection holds no more than `sk_rcvbuf` and one segment. With a closed
+window data is dropped (`TCPZeroWindowDrop`) and answered at once; a FIN without data
+is taken. The peer's window in a SYN or SYN-ACK is taken as it stands, never
 scaled (RFC 7323 §2.2), and one without an MSS option stands for 536 bytes, over
 IPv6 for 1220.
 A pure ACK is numbered with the highest sequence number sent, or with the end
@@ -2778,12 +3258,12 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 `IcmpError2::MsgTooLong` (Linux `EMSGSIZE`).
 
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
-socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
+socket `IPV6_MTU`, and learned destination PMTU, which from
+`IPV6_PMTUDISC_PROBE` on does not count. An ICMPv6 Packet Too Big
 message sets the last one when it quotes a packet that a UDP socket of the
 namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`), a WireGuard
 device's, a TCP segment on its way (`tcp::core::packet_too_big6`,
-`tcp_v6_err`) or one of the last 64 ICMPv6 messages above 1280 bytes that are
-no echo replies, and
+`tcp_v6_err`) or any ICMPv6 message, whether this host sent it or not (`icmpv6_err`), and
 reports an MTU of at least 1280 that is smaller than the known
 one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
 destinations per namespace; the oldest makes room. An IPv6 TCP connection
@@ -2811,9 +3291,13 @@ had it; with DF that one has to fit the egress MTU. Queues are keyed by
 `inet_frag_queue_insert`: an overlapping fragment discards the whole queue,
 one wholly inside an existing run is a dropped duplicate, a non-final
 fragment's length is truncated to a multiple of 8, and a datagram longer
-than 65535 bytes fails. Over `IPFRAG_HIGH_THRESH` (4 MiB per namespace) every
+than 65535 bytes fails. A fragment that came through other IPsec SAs than those
+before it, or through none, discards the queue too (`IPFRAG_MIXED_SECPATH`). Over `IPFRAG_HIGH_THRESH` (4 MiB per namespace) every
 fragment is refused. The runs of a queue are an ordered map, so a fragment
-costs one lookup whatever is queued. A queue older than `IPFRAG_TIME_NS` (30 s)
+costs one lookup whatever is queued. A run is held in pieces of at most 16 KiB, since
+fragments come under a spinlock; one that there is no memory for is lost, and the
+datagram is put together in one buffer once the lock is free. IPv6 reassembly holds
+its fragments the same way. A queue older than `IPFRAG_TIME_NS` (30 s)
 is freed by `ip_fragment::tick` from the net timer pump, sending ICMP Time
 Exceeded code 1 quoting the first fragment when offset 0 had arrived.
 `ip_fragment::ip_defrag_csum(ns, iface, packet, csum_unnecessary) ->
@@ -2821,7 +3305,7 @@ Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
 checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
 `CHECKSUM_UNNECESSARY` only when every queued fragment had it, else its
 transport checksum is verified in software over the whole payload. IPv6
-reassembly (`ipv6_stack::process_fragment_in`) follows the same rule. Its
+reassembly (`ipv6_stack::reassemble_in`) follows the same rule. Its
 queues are keyed by (namespace, saddr, daddr, id), and by the arrival
 interface for a link-local or multicast destination. Overlapping fragments
 discard the datagram (RFC 5722); a packet that is whole despite its Fragment
@@ -2839,7 +3323,8 @@ table includes its loopback and interfaces owned by it. Driver-only interfaces
 without a namespace assignment belong to the initial namespace.
 TCP snapshots expose Linux `get_tcp4_sock` transport fields rather than
 placeholders: the active timer and USER_HZ deadline, retransmit/probe counts,
-RTO and delayed-ACK deadline, congestion window, and slow-start threshold.
+RTO, how long an ACK waits (`icsk_ack.ato`), quick and ping-pong mode,
+congestion window, and slow-start threshold.
 `tcp_info(id)` snapshots the authoritative live TCB fields used by Linux
 `TCP_INFO`: state, congestion state, negotiated options/scales, timer and RTT
 metrics, MSS/window values, queue depth, and retransmission state. Metrics the
@@ -2851,8 +3336,8 @@ Per-TCB transport controls are effective, not passive metadata:
 `TCP_NOTSENT_LOWAT` backpressures writes at the unsent-byte threshold;
 `TCP_THIN_LINEAR_TIMEOUTS` suppresses exponential RTO growth for thin flights;
 `TCP_THIN_DUPACK` is retained as Linux's accepted no-op (and reads back zero);
-and `TCP_DEFER_ACCEPT` holds ACK-only children off the accept queue until
-data arrives or the configured deadline expires.
+and `TCP_DEFER_ACCEPT` keeps connections half-open until data arrives or the
+configured time is over.
 DHCP reply and DNS side channels are keyed by the ingress interface's network
 namespace. The final namespace reference reclaims its TCP, UDP, raw, ICMP,
 ARP-resolution, DHCP, route, and netfilter state; physical interfaces return
@@ -3006,10 +3491,13 @@ The protocol-independent half of `SO_TIMESTAMPING` for every socket family
   `complete_tx_timestamp(name, event)` is `skb_tstamp_tx` with
   `skb_hwtstamps` by cookie; an `event.error` frees the request silently.
   Reports follow `__skb_tstamp_tx` / `__skb_complete_tx_timestamp`
-  (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` via
-  `set_tstamp_allow_data`) and reach the `ErrQueue` as `TstampSkb`.
-- `TcpTsMark` / `tcp_ack_tstamp(mark)` and `TcpOptStats::encode()`
-  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7).
+  (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` of the socket's
+  namespace) and reach the `ErrQueue` as `TstampSkb`.
+- `TcpTsMark` / `tcp_ack_tstamp(mark, ttl)` and `TcpOptStats::encode()`
+  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7). `Reported` has
+  what the statistics say of the packets: when the segment was to leave, by
+  `CLOCK_MONOTONIC`, and the TTL of the ACK in the report about that, which
+  within the host is the one that the other socket has (`End::ttl_of_other`).
 - Receive: `sock_recv_timestamp(mode, tsflags, &RxSkbTstamp, data)` and
   `tcp_recv_timestamp(mode, tsflags, sw, hw)` return the control messages
   (`(level, type, data)`) Linux emits, in its order. The receive core holds
@@ -3091,9 +3579,10 @@ replaces the other and `SO_DETACH_FILTER` removes either.
 `PacketSock::set_sk_filter`; `run_filter` hands an eBPF program a
 `raw_sock::SkFilterSkb` (`data` from the socket's data offset, protocol,
 packet type, ifindex) and its return is the snap length, 0 dropping.
-LINUX-GAP: other socket families keep an attached filter but do not run it
-on receive (`sk_filter` in `tcp_v4_rcv` / `udp_queue_rcv_skb`), as for
-classic filters.
+Raw, ping and UDP sockets of both address families run theirs too, that of UDP
+(`udp_rx::Filtered`) from the UDP header on.
+LINUX-GAP: TCP sockets keep an attached filter but do not run it
+on receive (`tcp_filter` in `tcp_v4_rcv`), as for classic filters.
 
 Monitor capture takes a separate `raw_sock::monitor_receive` path from the
 current `MonitorRxToken` publisher. It uses `ETH_P_802_2`, `PACKET_OTHERHOST`,
@@ -3222,7 +3711,12 @@ encapsulations).
   `dispatch_l4` (`input::dispatch6`), and IPv6 UDP, ICMPv6 and TCP
   transmit (`output::local_out6` / `local_out`). Decapsulated packets
   re-enter IPv4/IPv6 receive with a per-CPU security path, which the
-  inbound policy check reads. A forwarded IPv4 tunnel packet with DF
+  inbound policy check reads. A raw socket gets a packet, an ICMPv6 message
+  too, only if the inbound policy lets it in for that socket (`raw::lets_in4`,
+  `raw::lets_in6`; `raw_rcv`, `rawv6_rcv`): its own policy if it has one that
+  the packet matches, else the policies of the namespace. One that is not let in
+  counts as dropped by the socket. A default action of block (`setdefault`)
+  holds without any policy beside it. A forwarded IPv4 tunnel packet with DF
   that no longer fits gets ICMP fragmentation-needed.
 - **ESP-in-TCP** (`espintcp.rs`, `espintcp.c`, RFC 8229). A kernel-TCP
   connection becomes a stream of 2-byte-length-prefixed messages with
@@ -3307,7 +3801,7 @@ encapsulations).
   RX/TX packets and bytes are the interface's own
   (`iface::set_sw_netstats`). Neighbours resolve to the interface itself
   (`noarp_ha`). Deviations: the device is Ethernet-framed and reported
-  as `ARPHRD_ETHER` without `IFF_NOARP`, as a `wireguard` device is; no
+  as `ARPHRD_ETHER`, as a `wireguard` device is; no
   metadata dsts, so a collect-metadata interface receives but cannot
   transmit (Linux refuses a packet without `xfrm_md_info` the same way);
   no `IFLA_LINK_NETNSID`; no BPF kfuncs (`xfrm_interface_bpf.c`, needs
@@ -3465,6 +3959,19 @@ a packet writes nothing that CPUs share.
 goes by the datagram, not by the family of the socket. ICMP and raw sockets have `SO_RCVBUF`
 alone, as `ping_prot` and `raw_prot`.
 
+`udp_rx` is `udp_rcv` of IPv4 and what both families share of it. The checksum of a datagram of
+up to 76 bytes (`CHECKSUM_BREAK`) is looked at as it arrives. A longer one goes on with what is
+known of its checksum, `RxIpMeta::sum`: `UdpSum::Right`, or `UdpSum::Unknown` with the sum of
+its headers. The socket layer queues it so and charges it to `SO_RCVBUF`; `UdpSum::is_right`
+looks at the rest when a program reads it. Before that it is looked at for a tunnel, a socket of
+the kernel, a socket with a filter, and for a datagram whose port nobody has. A wrong one counts
+in `InCsumErrors` and `InErrors` of its family (`checksum_is_wrong`), one shorter than it says
+in `InErrors`. `udp_rx::mib_in` has the counters of UDP over IPv4 for each namespace:
+`InDatagrams` when a program reads or a tunnel takes one, `OutDatagrams`, `NoPorts`, and
+`IgnoredMulti` for one to many that nobody wants. The sender of a right datagram for this host
+alone, to a port that nobody has, is told with an ICMP Port Unreachable
+(`ip_unknown::unreachable`).
+
 A TCP connection (`tcp::mem`) holds pages for the storage of its two buffers. A
 send without memory queues what fits, and up to `tcp_wmem[0]` in any case; a
 writer that got nothing tries again after an ACK or at most 200 ms
@@ -3488,11 +3995,42 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 | --- | --- | --- |
 | IPv4 and IPv6 address, with its prefix route | yes | `ENOBUFS` |
 | IPv4 route, IPv6 route, rule | yes | `ENOBUFS`, `ENOMEM`, `ENOMEM` |
+| next hop object, with the members of a group | yes (Linux does not) | `ENOMEM` |
 | device made by a program, with its counters | yes | `ENOMEM` |
 | network namespace with its `lo` (`NETWORK_NAMESPACE_MEMORY`, by the caller of `create_network_namespace`) | yes | `ENOMEM` |
 | nftables table, chain, rule, set, element | yes | `ENOMEM` |
-| list of next hops of an IPv4 route (`fib_info`), neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
+| list of next hops of an IPv4 route (`fib_info`), neighbour, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
 | what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
+
+### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
+
+`net.ipv4.tcp_*` and `somaxconn`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `net.core` have a value for each network
+namespace (`struct netns_ipv4`, `struct netns_core`). A connection chooses the transmit
+queue of its device again after `txq_reselection_ms` (`TxBinding`), and what a socket
+holds that began with `bypass_prot_mem` counts for its memory cgroup alone (`SkMem`).
+`narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
+a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
+what a namespace changes holds for its connections at once, save what a connection
+takes when it begins (`tcp::tunables::init_sock`: the bounds of its timeout,
+reordering, buffers, congestion control). A new namespace has Linux's defaults
+(`tcp_sk_init`), but the buffer sizes and the congestion control of the initial one.
+`tcp_mem` and `tcp_max_orphans` are one for the machine
+(`narf_lib::sysctl::ipv4`). `tcp_fack`, `tcp_adv_win_scale` and `tcp_low_latency` are there and change
+nothing, as in Linux; `tcp_early_demux` is as well, since a segment's connection is
+looked up once either way. `tcp_ecn` is kept, and connections do without ECN.
+Of the other keys of `net.core` the network namespaces but the initial one have `rmem_max`,
+`wmem_max`, `rmem_default` and `wmem_default`, to read (0444), and none of those of Linux's
+`net_core_table`.
+
+`narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
+of the machine as `tcp_init` does. Linux's table of established connections has a
+bucket for each 128 KiB, rounded up to a power of two, from 512 to 524288;
+`tcp_max_syn_backlog` is a 128th of that and at least 128, `tcp_max_tw_buckets` and
+`tcp_max_orphans` are half of it. `tcp_rmem[2]` (at least 128 KiB, at most 32 MiB) and `tcp_wmem[2]` (64 KiB to
+4 MiB) are a 128th of the free memory. There is no such table here:
+`tcp_ehash_entries` and `tcp_child_ehash_entries` are the size that the limits of a
+namespace go by.
 
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
@@ -3545,10 +4083,27 @@ fills, so an interrupted producer cannot strand descriptors indefinitely.
 The legacy `connect_in` / `send` / `recv` / `shutdown` (`Result<_, ()>`)
 remain for in-kernel callers that do not report errors.
 
-Successful `recv` / `recv_errno` calls track the last raw receive window sent
-on the connection. Once application reads cumulatively reopen at least one
-peer MSS, the stack emits an immediate pure ACK/window update; a sender is not
-left waiting for its persist timer after userspace has drained a full buffer.
+`tcp::window::select` picks the window of every segment that is sent, as
+`tcp_select_window` does. It is the free part of the receive buffer, at most
+`TCP_WINDOW_CLAMP` and what the window scale can say, and grows by two segments, or
+twice the size of a large one, with each that arrives (`rcv_ssthresh`,
+`tcp_grow_window`), down to four segments while TCP is short of memory. Less than a
+segment, or than a sixteenth of the buffer, is offered as 0. What was offered is not
+taken back, by a smaller `SO_RCVBUF` neither, unless `net.ipv4.tcp_shrink_window` is 1
+and the window has a scale, or there was no memory for the segment that is answered:
+that ACK closes the window. `TCPFromZeroWindowAdv`, `TCPToZeroWindowAdv` and
+`TCPWantZeroWindowAdv` count these. A `recv` that lets the window become at least twice
+what is left of it sends an ACK at once (`__tcp_cleanup_rbuf`), so a sender is not left
+waiting for its persist timer after userspace has drained a full buffer.
+A SYN and a SYN-ACK offer the whole segments that the buffer has room for, up to 65535
+bytes (`tcp_select_initial_window`), segments without timestamps if the peer has these in
+its SYN, and the window scale is enough for the largest buffer that the connection may
+get, or for `TCP_WINDOW_CLAMP`, `RTAX_WINDOW` or a set `SO_RCVBUF` if that is less.
+`net.ipv4.tcp_workaround_signed_windows` bounds them,
+and every window without a scale, to 32767. A connection that has opened never offers more
+than its buffer less a segment and less the part that `net.ipv4.tcp_app_win` keeps for what
+the application has not read (`tcp_init_buffer_space`), until its buffer grows with the
+traffic.
 
 Timestamps (`tcp::tstamp`): the segment holding a request's key carries it
 on every transmission (`tcp_fragment_tstamp` / `tcp_gso_tstamp` keep it with
@@ -3566,11 +4121,17 @@ not-yet-sent bytes); listeners receive `EINVAL`. User-set `SO_SNDBUF` and
 the advertised-window share of the doubled Linux-visible value).
 
 `close_linger(id, true)` is `SO_LINGER { .l_onoff = 1, .l_linger = 0 }` and
-aborts an active connection with an RST. A regular close with unread received
-data also resets, rather than presenting a clean FIN. A regular close marks a
-FIN-WAIT connection orphaned; FIN-WAIT-2 then expires after `tcp_fin_timeout`
-(60 seconds). TIME-WAIT keeps only tuple/sequence/timestamp state plus unread
-receive bytes; it releases its send/retransmit and SACK storage.
+aborts an active connection with an RST (`TCPAbortOnData`). A regular close with
+unread received data also resets (`TCPAbortOnClose`), rather than presenting a clean
+FIN. A listener, or a connect that has not succeeded, is gone without a word. Otherwise
+the connection goes on by itself, and once its FIN is acknowledged it waits for the
+peer's (`tcp::fin_wait`): for `tcp_fin_timeout` (60 seconds), or what `TCP_LINGER2`
+says, and at least three and a half retransmission timeouts. Past a minute it waits for
+the first part of that with its socket's memory. A negative `TCP_LINGER2` resets it
+instead (`TCPAbortOnLinger`).
+Data that nobody will read is answered with a reset, and ends the connection
+(RFC 1122 §4.2.2.13, `TCPAbortOnData`): in FIN-WAIT-1 and FIN-WAIT-2 after a close or
+`shutdown(SHUT_RD)`, and past the peer's FIN in any state.
 
 The core functions remain non-blocking. The userspace socket layer implements
 blocking stream `send`/`write` and `MSG_WAITALL` as a re-executed wait loop:
@@ -3584,7 +4145,9 @@ flushes at a driver's RX-poll completion. Any TCP option layout is eligible
 when every segment carries the same option bytes; control, urgent,
 fragmented, out-of-order, or non-IP traffic bypasses GRO.
 
-TCP socket buffers start at 256 KiB and autotune as Linux does. Receive:
+TCP socket buffers start with `tcp_rmem[1]` and `tcp_wmem[1]` (`tcp_init_sock`), the
+send buffer has room for the first window at least once the connection is open
+(`tcp_init_buffer_space`), and both autotune as Linux does. Receive:
 `tcp_rcv_space_adjust`/`tcp_rcvbuf_grow` run on every read; once per receiver
 round trip (estimated by `tcp_rcv_rtt_measure_ts` and `tcp_rcv_rtt_measure`)
 a reader that consumed more than in the previous round has its window limit
@@ -3593,9 +4156,100 @@ raised to twice that amount plus slow-start headroom, up to half of
 `tcp_sndbuf_expand` raises a full send buffer to twice the congestion window,
 up to `net.ipv4.tcp_wmem[2]`, unless TCP is short of memory
 (`tcp_should_expand_sndbuf`). `SO_RCVBUF`/`SO_SNDBUF` lock the respective
-buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
+buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. Where the round
+trip is below `net.ipv4.tcp_rcvbuf_low_rtt` microseconds, 1000, it grows by less
+(`tcp_rcvbuf_grow`). A receive
 limit never shrinks, a send limit only for want of memory
 (`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
+`SO_RCVLOWAT` (`tcp::core::set_rcvlowat`) raises the receive limit to what the reader
+waits for, unless `SO_RCVBUF` set it (`tcp_set_rcvlowat`). `PollState::rcv_full` says
+that no more comes before something is read, which ends a wait for `SO_RCVLOWAT`
+(`tcp_epollin_ready`).
+
+#### IP headers of TCP segments (`tcp::ip_fields`)
+
+`IpFields` is what a socket says for the IP headers of its segments: `IP_TTL`,
+`IP_TOS`, `IP_MTU_DISCOVER`, and over IPv6 `IPV6_UNICAST_HOPS`, `IPV6_TCLASS` and
+the flow label of the address that it was connected to (`IPV6_FLOWINFO_SEND`).
+`ConnectOptions::ip` has it for the SYN, `tcp::core::set_ip_fields` for every
+segment after a `setsockopt`, and a child takes that of its listener, SYN-ACK
+included. An IPv4 connection of an AF_INET6 socket goes by the options of IPv4.
+IPv4 segments are numbered one after another from a random start (`inet_id`), one
+number for each segment that the device makes of a large one, and only
+`IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. The SYN-ACK of a
+listener has DF and no number.
+
+Each connection has a transmit hash, a random number (`net/src/tcp/txhash.rs`,
+`sk_txhash`). A SYN-ACK and its connection have the same one, a SYN cookie is its own,
+and TIME-WAIT keeps that of the connection. Over IPv6 a segment that names no flow label
+gets one of the hash if `IPV6_AUTOFLOWLABEL` or `net.ipv6.auto_flowlabels` wants it
+(`ipv6::flowlabel::make`), with the highest bit set under `net.ipv6.flowlabel_state_ranges`.
+With `net.ipv6.fib_multipath_hash_policy` 0 the hash also picks one of several equal
+routes (`Flow6::mp_hash`). A timeout that does not end the connection changes the hash
+and looks the route up again, unless `SO_TXREHASH` is 0; `tcpi_rehash` and
+`TcpTimeoutRehash` count that. A peer that sends old data again with another flow label
+has not got the ACKs, so they go another way too (`TcpDuplicateDataRehash`).
+The hash also picks the transmit queue of a connection among those that the device has for
+its priority (`xps::netdev_pick_tx`, `skb_tx_hash`), or among those that XPS names. The
+connection keeps the queue (`Tcb::tx_bind`, `sk_tx_queue_mapping`) until its hash is another
+one, or XPS may name another queue for this CPU, and nothing of it is in the device or
+unacknowledged (`tcp::core::may_change_queue`, `skb->ooo_okay`): so no segment overtakes one
+on another queue. After `net.core.txq_reselection_ms` it chooses again whatever is on its way. Answers without a socket go by the hash too. A driver without a
+transmit-queue contract chooses by addresses and ports.
+
+What no socket sends has DF, no number and the default TTL or hop limit: a reset
+that answers a segment, with the segment's type of service or traffic class; an ACK
+for a request in the SYN queue, with the same; and an ACK in TIME-WAIT, with that of
+the connection. The ECN bits are left out of all three (`tcp_v4_send_reset`,
+`tcp_v4_reqsk_send_ack`, `tcp_v4_timewait_ack`, `tcp_v6_send_response`).
+With `net.ipv4.tcp_reflect_tos`, which each network namespace has for itself
+(`ip_sysctl`), the SYN-ACK and the child have the type of service or traffic class
+of the SYN, and so has the socket that accept(2) makes. With
+`net.ipv4.tcp_fwmark_accept`, also one for each namespace, these have the mark of the
+SYN if the listener has none (`inet_request_mark`): `Arrived::mark`, which is what the
+netfilter hooks left of it, or for a connection within the host `SO_MARK` of the client.
+
+`handle_segment_from` and `handle_segment6_from` take with a segment how it arrived
+(`Arrived`: device, TTL or hop limit, type of service or traffic class, mark). A listener
+or connection with `IP_MINTTL` or `IPV6_MINHOPCOUNT` drops one with less and counts
+it as `TCPMinTTLDrop`, as well as an ICMP error: over IPv4 by the TTL that the quoted
+header has left, over IPv6 by the hop limit of the error. A request and TIME-WAIT ask
+for nothing. A connection within the host has no segments: there the TTL counts at
+the connect, which ends with `ETIMEDOUT`.
+
+An ICMP error about a segment that is on its way (`tcp::icmp_error::worth`) ends a
+handshake; that of a connection that a listener has not opened yet only if it is a hard
+one (`tcp_req_err`). An open connection goes on: with `IP_RECVERR`, over IPv6
+`IPV6_RECVERR`, its socket has the error as `sk_err` at once, else `SO_ERROR` and a
+timeout say it. TIME-WAIT hears of none.
+
+Where no socket says a TTL it is `net.ipv4.ip_default_ttl` (1 to 255), for every packet
+over IPv4 that a namespace sends: each has its own, a new one 64
+(`ip_sysctl::default_ttl`). `/proc/net/snmp` shows it as `DefaultTTL`.
+`net.ipv4.route.min_adv_mss` of the namespace is the least MSS that a connection offers over IPv4
+(`ip_pmtu::default_advmss`).
+
+#### Path MTUs of IPv4 (`ip_pmtu`)
+
+"Fragmentation needed" about a packet that a socket of the namespace sent sets the MTU
+of the way to its destination for `net.ipv4.route.mtu_expires` seconds
+(`ip_pmtu::update`, `__ip_rt_update_pmtu`), unless it is not less than before. Below
+`net.ipv4.route.min_pmtu` that value or the MTU so far is taken, whichever is less, and
+it is locked: it does not change until it expires, and `IP_PMTUDISC_WANT` sets no DF
+towards that destination. `net.ipv4.ip_no_pmtu_disc` says what the error is worth
+(`ip_pmtu::told`, `icmp_unreach`): with 0 its MTU, with 1 an MTU of 0, with 2 nothing,
+with 3 its MTU for TCP alone. The three files are per network namespace. The table has
+the bounds of the one of IPv6 (`ipv6::exception`).
+
+`ip_output::fragsize` goes by it for `IP_PMTUDISC_{DONT,WANT,DO}`, and by the device for
+the others; sockets with `IP_PMTUDISC_{INTERFACE,OMIT}` teach it nothing. A TCP connection
+takes the MTU of its device and of the way over either version of IP
+(`tcp::pmtu::mtu`, `tcp_sync_mss`): from the table when it begins and before it sends
+after the table changed (`ip_pmtu::generation`), and from an error about a segment on its
+way, after which it sends again what was longer (`tcp::pmtu::fragmentation_needed`,
+`tcp_v4_mtu_reduced`), but not with `IP_PMTUDISC_{DONT,INTERFACE,OMIT}`.
+`RTM_GETROUTE` shows such a destination as a cloned route with `RTAX_MTU`, `RTAX_LOCK`
+and the time that is left, in an answer and in a dump (`fib_dump_info_fnhe`).
 
 ### Transmit backpressure (`txq`)
 
@@ -3610,9 +4264,11 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
   the connection's bytes still in the device (`txq::TxAccount`, charged to
   each owned frame and returned when the frame is destroyed) may not exceed
   `txq::tsq_limit` — the larger of two segments and about 1 ms at the pacing
-  rate (`cwnd / srtt`, 200% in slow start, 120% after), capped by
-  `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most one segment is
-  outstanding.
+  rate, capped by `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most
+  one segment is outstanding.
+- A short write waits for the completion of what the connection has in the device,
+  and goes with the next ones (`tcp::rate::autocorks`, `net.ipv4.tcp_autocorking`,
+  counted as `TCPAutoCorking`).
 - The segment is marked sent and offered with `try_xmit`. `Err(Busy)` undoes
   the mark: `snd_nxt` and the send-buffer offset return to the segment's
   start, nothing enters the retransmit queue, no timer is armed and the
@@ -3666,7 +4322,7 @@ of the queue the driver picks for the flow) and sent owned
 memory sent lent), ARP requests and replies (`tcp_stack::arp_xmit`), ping
 requests and echo replies that leave whole to a resolved neighbour,
 IPv6 UDP datagrams and ICMPv6 messages that fit the MTU
-(`ipv6_stack`'s `xmit_ipv6`) and forwarded IPv4 packets that fit
+(`ipv6_stack`'s `xmit_ipv6_tstamped`) and forwarded IPv4 packets that fit
 (`ip_forward::send_ipv4`); anything else — fragments, frames waiting on a
 neighbour, ICMP errors — is built in memory.
 A zero-copy pool that runs dry is grown by `txq::TX_POOL_GROW_STEP` (8)
@@ -3675,8 +4331,9 @@ buffers from a `system_wq` work (`txq::tx_pool_grow`, counted in
 may register a pool that starts small.
 
 New TCP data is EDT-stamped from the connection's pacing rate
-(`txq::pacing_rate`, `tcp_update_pacing_rate`: 200% of cwnd/srtt in slow
-start, 120% after, capped by `SO_MAX_PACING_RATE` through
+(`tcp::rate::pacing_rate`, `tcp_update_pacing_rate`:
+`net.ipv4.tcp_pacing_ss_ratio` percent of cwnd/srtt in slow start, 200, and
+`tcp_pacing_ca_ratio` after, 120, capped by `SO_MAX_PACING_RATE` through
 `tcp::core::set_max_pacing_rate`) into `TxSkbInfo::edt_ns`
 (`txq::edt_stamp`, `tcp_wstamp_ns`). With the `fq` qdisc grafted
 (`net/src/fq.rs`, Linux `sch_fq.c`: per-flow DRR, `TC_PRIO_CONTROL`
@@ -3688,6 +4345,36 @@ bounding what pacing holds; other qdiscs ignore the stamp, as in Linux.
 rate from its bottleneck-bandwidth model instead of cwnd/srtt, so its
 EDT stamps are spaced by `pacing_gain * bw` on this qdisc; CUBIC
 remains the default and unimplemented names are refused.
+
+A device that cuts segments gets what the connection sends in about a millisecond,
+at least `net.ipv4.tcp_min_tso_segs` segments, and more on a short way: as much as it
+takes for a round trip below `2 ^ tcp_tso_rtt_log` microseconds, half of that for each
+time that again (`tcp::rate::piece`, `tcp_tso_autosize`). Data for which there is
+little room waits for the next ACK if that comes soon (`tcp::rate::waits_for_ack`,
+`tcp_tso_should_defer`, `tcp_tso_win_divisor`). The shortest round trip is that of the
+last `tcp_min_rtt_wlen` seconds, 300 (`RttEstimator::update_min`).
+
+`net.ipv4.tcp_mtu_probing` 1 looks for the largest segment that gets through once
+segments do not (`tcp::mtu_probe::black_hole`), 2 from the start: the connection sends
+segments of `tcp_base_mss`, tries one larger segment at a time until the bounds are
+`tcp_probe_threshold` bytes apart, and begins again after `tcp_probe_interval` seconds.
+The loss of such a segment is no congestion. TCPMTUPSuccess and TCPMTUPFail count them.
+No segment is smaller than `tcp_min_snd_mss`, whatever the peer asks for. A connection
+announces what its route takes (`tcp::dst::begin`): `RTAX_ADVMSS`, or the MTU of the way
+less the headers, 256 bytes at least and 1220 over IPv6 (`tcp_dst_advmss`). A socket or
+its listener with `TCP_MAXSEG` (88 to 32767, 0 for none) announces and sends no more than
+that (`tcp_mss_clamp`, `tcp_parse_options`). `TCP_MAXSEG` reads as the size of the
+connection's segments. Without a connection it reads as what was set, or else as the size
+that the last connection had (`tcp::dst::mss_cache`), or 536.
+A connection that is reset or given up leaves with its error and unread data what TCP_INFO
+tells of it (`tcp::traffic::info`), until its socket is closed.
+
+An ACK makes the congestion window larger only if the connection filled it, or half of
+it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With
+`net.ipv4.tcp_slow_start_after_idle`, which is on, a connection that sent nothing for
+longer than its timeout goes on with half of the window for each timeout, and one that
+does not fill its window for that time loses half of what it does not use; neither gets
+less than a new connection has. This does not hold for BBR.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3; the
@@ -3732,14 +4419,24 @@ watchdog stops with it. e1000, igb, ixgbe, r8169, forcedeth and igc use it.
 ### Network timers
 
 Every network timer is a timer-wheel `timer_list`: one per TCP connection
-(retransmit, delayed ACK, zero-window probe, keepalive, TIME-WAIT / orphan
-FIN-WAIT-2, transmit-wait probe, deferred accept — armed for the earliest
-deadline, holding a TCB reference while pending), one per IPv4 fragment
+(retransmit, delayed ACK, zero-window probe, keepalive, orphan FIN-WAIT-2
+past a minute, transmit-wait probe, deferred accept — armed for the earliest
+deadline, holding a TCB reference while pending), one per part of the table of
+connections in TIME-WAIT (`tcp::tw`, armed for the first that ends), one per IPv4
+fragment
 queue (`ip_expire`), one per resolving neighbour (`neigh_timer_handler`:
 retransmit every `RETRANS_TIME`, give up after the probe budget), and the
 neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
 table holds `gc_thresh1` entries, drop FAILED entries and unused ones past
 `GC_STALETIME`). No sleep pump scans connections, queues or neighbours.
+
+`SO_KEEPALIVE` (`tcp::keepalive`) is `tcp_keepalive_timer`: it runs from the
+moment a connection is open, or the option is set, in every state but
+SYN-SENT, for a child from before `accept`. The peer is quiet since its last
+data or acceptable ACK. With something unacknowledged or unsent there are no
+probes, and the timer starts over. `TCP_USER_TIMEOUT`, if set, decides in
+place of `TCP_KEEPCNT`, after one unanswered probe at least. Giving up sends
+a reset.
 
 ### TCP retransmission timeout (`tcp::retransmit`, `tcp::recovery`)
 
@@ -3755,8 +4452,17 @@ retransmission is as old as `tcp_retries2` (15) retransmissions would take
 starting from 200 ms, 924.6 s; an orphan gets `tcp_orphan_retries` (0 stands
 for 8, 102.2 s); `TCP_USER_TIMEOUT` replaces the time, and the timer is
 brought forward to it. After `tcp_retries1` (3) the route is looked up again
-and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
-up). An ACK that advances `SND.UNA` renews the budget. An active open gets
+and, with `tcp_mtu_probing`, the segment size lowered (`tcp::mtu_probe`). A connection keeps
+its way (device, next hop, metrics) until the routes change (`tcp::way`, `__sk_dst_check`):
+each namespace counts, for IPv4 and for IPv6, the changes of its routes and rules, of the state,
+the MTU and the hardware address of its devices, of its IPv4 addresses, and of what redirects
+say (`route::changes_in`, `ipv6::route::changes_in`; `rt_genid`, `fn_sernum`). The next segment
+after a change looks the way up again, and the segment size follows its MTU
+(`tcp_current_mss`). While there is no way, nothing is sent and each segment looks for one
+again; it counts in `OutNoRoutes`, and over IPv6 leaves the soft error `ENETUNREACH`
+(`__ip_queue_xmit`, `inet6_csk_xmit`). What an ICMP error said of the MTU of a way goes with
+the route to it (`ip_pmtu::forget`, `ipv6_stack::path_mtus_forget`; `rt6_flush_exceptions`) and
+follows the MTU of its device (`ip_pmtu::device_mtu_changed`, `fnhe_update_pmtu`). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
 that back off, and no more time than the latter take from the first SYN on; a
 SYN-ACK gets `tcp_synack_retries` (5). After the handshake `ssthresh` is not set
@@ -3833,8 +4539,25 @@ new data, and an ACK of data that was never resent ends the recovery. That,
 an echoed timestamp from before the retransmission, or a D-SACK for every
 retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
-Data that arrives again turns delayed ACKs off for up to 16 segments
-(`tcp_enter_quickack_mode`).
+What arrived is acknowledged as in Linux (`tcp::delack`). The ACK goes out at
+once for the first 16 segments of a connection and for as many after data that
+came again or past the window (`tcp_enter_quickack_mode`), for the first three
+segments past a gap, and for more than one full segment if the window can move on with it
+(`__tcp_ack_snd_check`). Else data of ours takes it along, or the read that
+makes room or empties the buffer sends it (`__tcp_cleanup_rbuf`), or a timer
+does after 40 ms at first and at most `TCP_DELACK_MAX`
+(`tcp_send_delayed_ack`, counted under `DelayedACKs`). A connection whose
+application answers what it reads is in ping-pong mode, after
+`net.ipv4.tcp_pingpong_thresh` answers in a row, and has no quick mode; the
+peer's FIN brings that too, so that ours takes its ACK along. `TCP_QUICKACK`
+reads and sets that mode. In FIN-WAIT a FIN is acknowledged at once.
+After those three, one ACK stands for up to `net.ipv4.tcp_comp_sack_nr`
+segments past the gap (`tcp::comp_sack`, counted under `TCPAckCompressed`). A
+high-resolution timer sends it after `tcp_comp_sack_rtt_percent` of the round trip (33) and at most
+`tcp_comp_sack_delay_ns`, give or take `tcp_comp_sack_slack_ns`; a segment of
+ours takes it along; and it goes out before a range that no ACK has named among
+the first two blocks would move further back. A peer without SACK gets an ACK
+for each segment.
 The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
 `tcp_dsack` is 0: what of a segment lies below `RCV.NXT` or is held out of order
 already, as far as that is one range (`tcp_dsack_extend`). It is the first SACK
@@ -3845,6 +4568,40 @@ ACK for data that fills a gap, or part of one, is not delayed.
 `tcp::mib` counts these events per network namespace under Linux's names;
 `/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF
 counts nothing.
+
+`tcp::snmp` counts for the `Tcp` line of `/proc/net/snmp`, in `Tunables::mib` of the
+connection's namespace (`narf_lib::sysctl::tcp_mib`), so that a segment takes no lock
+for it. `AttemptFails` has opens that a reset, an error or a timeout ended
+(`tcp_done`) and requests of a listener that a reset or a new SYN did
+(`tcp_check_req`), not those whose SYN-ACK nobody answered nor sockets closed
+before their SYN was answered. `EstabResets` has connections that left ESTABLISHED or
+CLOSE-WAIT for CLOSED (`tcp_set_state`). `InSegs` has every segment, bad ones too,
+`InErrs` those with a wrong checksum or data offset and a SYN in ESTABLISHED,
+`OutSegs` every segment but repeated data and SYNs, a frame that a device cuts as
+the segments it makes, and `RetransSegs` the repeated ones, among them SYN-ACKs, which
+are in both. `CurrEstab` is counted when it is read. What `tcp::tw` sends counts as the
+ACK or reset that it is (`tcp_v4_send_ack`).
+
+A connection between two sockets of the host counts the segments that it takes on `lo`
+(`tcp::within_host`), each as sent and as received: a SYN, a SYN-ACK and an ACK, or the
+reset that refuses it, and the SYNs that a listener without room drops; data in segments
+of the MSS that the MTU of `lo`, `TCP_MAXSEG` of both ends and half of the window
+(`tcp_bound_to_half_wnd`) leave; a FIN and its ACK where an end shuts down or closes. The
+first segments that a side gets are acknowledged at once (`tcp_in_quickack_mode`). After
+those, and at a side that answers, the ACK goes with its data, once the reader has taken
+all, or more than one segment, when half a window waits for it, or after 40 ms. The end of
+a write that fills no segment waits for the ACK of the one before (`tcp_nagle_check`), or up
+to 200 ms with TCP_CORK or MSG_MORE, and is one segment with what is written until then or
+the FIN; the reader has it at once. A reset, with `OutRsts` and `EstabResets`, is what a
+close with unread data, one with SO_LINGER and no time, one with a TCP_LINGER2 below 0
+before the other end's FIN, `connect(AF_UNSPEC)`, a listener that stops before it accepted,
+and data for a closed socket bring. One that TCP_DEFER_ACCEPT holds back counts in
+`PassiveOpens` once it is established, and a reset before that in `AttemptFails`. The
+probes of an idle connection
+with SO_KEEPALIVE, and of one whose reader leaves no room, are counted with their answers
+when it is used again, ends or the file is read. The connection holds its counters
+and its MSS, and looks at the MTU again only after some MTU has changed, so that data
+takes no lock for this.
 
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection
@@ -3891,7 +4648,7 @@ socket lock protects protocol state.
 | `connect`: no answer | `ETIMEDOUT` (or the soft ICMP error) | `tcp_write_err` |
 | RST in ESTABLISHED / FIN-WAIT / CLOSING / LAST-ACK | `ECONNRESET` | `tcp_reset` |
 | RST in CLOSE-WAIT | `EPIPE` | `tcp_reset` |
-| RST in TIME-WAIT | ends TIME-WAIT; no error (unread bytes, then `0`) | `tcp_timewait_state_process` (`tcp_rfc1337` = 0) |
+| RST in TIME-WAIT | ends TIME-WAIT unless `tcp_rfc1337` is set; no error (unread bytes, then `0`) | `tcp_timewait_state_process` |
 | retransmit or keepalive give-up | `sk_err_soft` if set, else `ETIMEDOUT` | `tcp_write_err` |
 | ICMP error once established | soft only: `SO_ERROR`, or the errno of a later timeout; never aborts | `tcp_v4_err` (RFC 1122 §4.2.3.9) |
 | ICMP FRAG_NEEDED / REDIRECT / SOURCE_QUENCH; quoted seq outside `[snd_una, snd_nxt]` | ignored | `tcp_v4_err` |
@@ -4212,9 +4969,16 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
 - Enslave (`bonding::enslave`; `IFLA_MASTER`; `+<slave>` in
   `bonding/slaves`): -EPERM for an up slave, the bond itself or a CAN
   device, -EBUSY for a device with another master, an `rx_handler` or a
-  macvlan on it,
-  -EOPNOTSUPP for another device that is not Ethernet, -EINVAL across
-  namespaces. The first slave gives the bond its address
+  macvlan on it, -EINVAL across namespaces. The slaves are all Ethernet
+  devices or all of the type `ARPHRD_NONE` (another type is -EOPNOTSUPP): the
+  first one gives the bond its type (`bond_take_type`: `NETDEV_PRE_TYPE_CHANGE`,
+  which macvlan, ipvlan and a bridge refuse, -EBUSY; then
+  `NETDEV_POST_TYPE_CHANGE`; the unicast and multicast addresses of the bond are
+  flushed between the two), one of the other type is -EINVAL, and so is the
+  type `ARPHRD_NONE` in 802.3ad mode. Devices of that type take no address:
+  active-backup sets `fail_over_mac` to `active` with the first one, the other
+  modes are -EOPNOTSUPP. When such a slave is unregistered as the last one, the
+  bond goes too. The first slave gives the bond its address
   (`NET_ADDR_STOLEN`) unless one was set. The slave gets the bond's MTU,
   address (by `fail_over_mac`), VLAN ids and receive mode, and is opened; a
   step that fails undoes the ones before it. A bond can be a slave of
@@ -4260,9 +5024,8 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   (`resend_igmp` times). The events of `rtnetlink_event`
   (`netlink_route::rtnetlink_event`) go out as `RTM_NEWLINK`, with
   `IFLA_EVENT` where they have a number, also for the VLAN devices on the
-  bond; `NETDEV_JOIN` and `NETDEV_RELEASE` do not. NARF's IPv4 stack sends
-  no IGMP reports, so nothing on the wire follows `NETDEV_RESEND_IGMP` and
-  `resend_igmp` has no other effect.
+  bond; `NETDEV_JOIN` and `NETDEV_RELEASE` do not. On `NETDEV_RESEND_IGMP`
+  the groups of the bond are reported again (`igmp`, `ipv6::mcast`).
 - After a failover the peers are told (`NETDEV_NOTIFY_PEERS`)
   `num_peer_notif` times, `peer_notif_delay` apart: a gratuitous ARP
   request per IPv4 address and an unsolicited neighbour advertisement per
@@ -4343,9 +5106,8 @@ link kind (`dummy::DUMMY_LINK_OPS`, default name `dummy%d`, driver info
 multicast/zero address is -EADDRNOTAVAIL, `eth_validate_addr`). There is
 no `IFLA_INFO_DATA` and no `changelink`. Transmit discards the frame and
 reports success, counted in the device statistics (`dummy_xmit`);
-nothing is ever received. `RTM_DELLINK` unregisters the device. Not yet:
-`IFF_NOARP` / clearing `IFF_MULTICAST` (no per-device flags word in the
-registry), `IFLA_CARRIER` changes (no `ndo_change_carrier` hook), and
+nothing is ever received. It has `IFF_NOARP` and no `IFF_MULTICAST`.
+`IFLA_CARRIER` sets the carrier. `RTM_DELLINK` unregisters the device. Not yet:
 the `numdummies` module parameter (remainder of #4078, with the
 veth/bridge/vxlan kinds).
 
@@ -4366,10 +5128,8 @@ of its own on another one, as `drivers/net/macvlan.c`
   `softnet::netif_rx` as `Entry::Handed`, which keeps the metadata, the tag and the
   packet type. Broadcasts, and frames for groups that more than `BC_CUTOFF` macvlan
   devices joined, wait for a work in a queue; one that finds it full counts in the
-  lower device's `rx_dropped`. LINUX-GAP: the lists of a device lack the groups that
-  its sockets joined (`STACK_REGISTERS_MC_GROUPS`), so it gets every IPv4 and IPv6
-  group, and the queue takes them when more than `BC_CUTOFF` devices run. The IP
-  stack drops what is for a group that it did not join.
+  lower device's `rx_dropped`. A device gets the groups on its lists alone, which are
+  those that it and its sockets joined.
 - A running device's address, groups, `IFF_PROMISC` and `IFF_ALLMULTI` are on the
   lower device, and leave it when the device stops. An address that the lower
   device or another running macvlan device has is `EADDRINUSE`, when it is set or
@@ -4394,7 +5154,7 @@ another one and is told apart by its IP addresses, as `drivers/net/ipvlan/`
 - An address that another ipvlan device of the lower device has is `EADDRINUSE`
   for `add_ipv4`, `set_primary_ipv4` and `add_ipv6`.
 - In `l2`, groups and broadcasts of both directions wait for a work in a queue of
-  1000 frames. In `l3` and `l3s` the device is `IFF_NOARP` (`ipvlan::is_noarp`),
+  1000 frames. In `l3` and `l3s` the device is `IFF_NOARP` once it is up (`iface::flags`),
   what it sends is routed by the rules and tables of the lower device's namespace,
   with that device as the output device, and passes LOCAL_OUT and POST_ROUTING
   there; a broadcast is dropped. In `l3s` what arrives passes PRE_ROUTING and
@@ -4413,10 +5173,17 @@ the call; one that arrives while that runs waits in the CPU's backlog (at most
 `NETDEV_MAX_BACKLOG` frames, then dropped and counted on the device) and is
 received after it, `dev_weight` = 64 per round, the rest by a task on that
 CPU. A round is not preempted. The kernel stack in use therefore does not
-grow with the number of devices or headers a frame goes through. Transmits
+grow with the number of devices or headers a frame goes through, nor with the
+depth of the caller: a round runs on the CPU's own stack for it
+(`memory::softirq_stack`, Linux `do_softirq_own_stack`). A frame that comes
+while a task has taken that stack for another CPU's backlog waits for a task.
+A caller that waits and polls the devices itself (`iface::drain_pump`) does it
+as such a round, on the same stack. So does an ESP packet that goes out over a
+TCP connection (`softnet::queue_esp_in_tcp`, Linux `xfrm_trans_queue_net`).
+Transmits
 that lead into another device's transmit nest at most 1 +
 `XMIT_RECURSION_LIMIT` (8) deep per task (`dev_xmit_recursion`); past that, or
-with less than 16 KiB of a task's stack left, the transmit fails and is
+with less than 16 KiB of the stack left, a task's or that one, the transmit fails and is
 counted as dropped.
 
 Bridge and VXLAN forwarding tables age: an address not seen for
@@ -4429,15 +5196,57 @@ most 2^20 addresses; further ones are flooded. A bridge keeps 4096 multicast
 groups (`BR_MULTICAST_DEFAULT_HASH_MAX`), whose memberships expire after
 260 s; one more group turns snooping off.
 
+A bridge with `IFLA_BR_MCAST_SNOOPING` (the default) overhears IGMP and Multicast
+Listener Discovery (`bridge::multicast`, `br_multicast_rcv`): reports of every version
+and leaves tell it which ports, and whether the bridge device itself, want a group, and
+queries, PIM hellos and router advertisements (RFC 4286) behind which ports a router is,
+for 255 s. While a querier of the family is there, and hosts have had the time to answer
+it, a frame for a group goes to those ports alone, and one for a group that nobody wants,
+or a report of version 1 or 2, to the routers alone; 224.0.0.0/24 and ff02::1 go
+everywhere, and so does every group without a querier. The answer to a query for a group
+is waited for twice its delay. A message that is not sound is dropped. Groups end with
+their port; those that an administrator added stay while it is only disabled.
+
+With `mcast_querier` the bridge asks itself, out of each port that is not blocked and for
+its own device, `mcast_startup_query_count` times at the start and then every
+`mcast_query_interval`, but not while another querier is there (the one with the lowest
+address counts). `mcast_igmp_version` 3 and `mcast_mld_version` 2 make sources count: each
+that a port wants of a group has an entry of its own, a frame goes to the ports that want
+its source, those behind a port are asked before a source or a group ends, and a port with
+`fast_leave` keeps which host wants what (`mcast_eht_hosts_limit`). The times, counts,
+`mcast_router` of the bridge and of a port, `mcast_hash_max`, `mcast_max_groups`,
+`mcast_to_unicast` and `mcast_stats_enabled` (`ip link xstats type bridge`) are in effect
+too. Timers are over within 64 ms after their time. `mcast_hash_max` is the limit of each
+bridge alone. The groups are charged by the page to the memory cgroup of who made the bridge,
+so `memory.max` is that of all that somebody makes; a group past it is refused (`ENOMEM`).
+
+`RTM_NEWMDB` and `RTM_DELMDB` (`netlink_route::mdb`, `br_mdb_add`, `br_mdb_del`, with
+`NLM_F_BULK` `br_mdb_del_bulk`) change groups with their source, filter mode, source list
+and protocol, `RTM_GETMDB` has one group or all of them with the time that is left and the
+ports with routers, in messages of about 8 KiB, and `RTNLGRP_MDB` hears of every change.
+`/sys/class/net/<bridge>/bridge/` has the files of `br_sysfs_br.c` that the bridge has a
+value for, and `/sys/class/net/<bridge>/brforward` its forwarding table as `struct
+__fdb_entry`, the addresses of the ports first (`bridge_sysfs_forward`). `group_addr` is where
+BPDUs go and come from: 01:80:c2:00:00:0X but for 1 to 3. With `no_linklocal_learn`, the first
+bit of `IFLA_BR_MULTI_BOOLOPT`, the senders of link-local frames are not learned. `gc_timer` is
+the time until the bridge looks for addresses that were not seen for its ageing time
+(`br_fdb_cleanup`, `bridge::gc_pass`): 100 ms after it is up, at once when that time is set,
+and then when the next address is due, 10 ms or more later.
+Listeners of `RTNLGRP_NEIGH` hear of an address that a bridge learns or somebody enters,
+that moves to another port or that leaves the table (`fdb_notify`), and the same of the
+addresses of a VXLAN device with the host that each is behind (`vxlan_fdb_notify`).
+LINUX-GAP: `mcast_vlan_snooping` cannot be turned on, as a port has one VLAN, and
+`vlan_protocol` and `vlan_stats_*` have no file.
+
 ### Bridge ports (`bridge::port`, Linux `br_setport`)
 
 `ip link set <port> type bridge_slave <options>` sets the options of a bridge
 port and link messages report all of them (`IFLA_INFO_SLAVE_DATA`,
 `br_port_fill_attrs`). In effect are the state, path cost, priority, `hairpin`,
-`guard`, `root_block`, `fast_leave` (a leave always ends a membership at once),
+`guard`, `root_block`, `fast_leave` (a leave ends the membership of the port at once),
 `learning`, `flood`, `mcast_flood`, `bcast_flood`, `isolated` and `fdb_flush`.
-The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`,
-`mcast_router`, group limits, ...) are -EOPNOTSUPP for another value than their
+`mcast_router`, `mcast_max_groups`, `mcast_eht_hosts_limit` and `mcast_to_unicast` too.
+The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`, ...) are -EOPNOTSUPP for another value than their
 default. Errnos are Linux's: -ERANGE for a cost outside 1..65535, a priority
 above 63 or a short attribute, -EINVAL for no state, -EBUSY for a state while
 STP runs, -ENETDOWN for one of a port that is down. Without `cost` a port's
@@ -4496,7 +5305,7 @@ its `IFLA_BRIDGE_MODE`, as no driver has one. So are changes of a port's VLANs,
 visible name;
 options NARF does not have get no file. A write needs CAP_NET_ADMIN, takes a
 number as `simple_strtoul` does (-EINVAL without a digit) and has the limits of
-the netlink option. The bridge's own directory `bridge/` is missing.
+the netlink option.
 
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 
@@ -4504,14 +5313,82 @@ the netlink option. The bridge's own directory `bridge/` is missing.
 the network namespace the tun file was opened in. A device of that namespace is
 attached to: -EBUSY with `IFF_TUN_EXCL`, -EINVAL for another kind or another
 `IFF_MULTI_QUEUE`, -EPERM when it was given to a user or group the caller is not
-(`tun_not_capable`; CAP_NET_ADMIN over the namespace passes, and a device given
-to nobody has no limit), -EBUSY when a single-queue device has its file, -E2BIG
+(`tun_permitted`; CAP_NET_ADMIN over the namespace passes, and a device given
+to nobody takes it), -EBUSY when a single-queue device has its file, -E2BIG
 past 256 files. Otherwise the device is created, which needs CAP_NET_ADMIN
-(-EPERM) and a name `dev_valid_name` takes (-EINVAL). `tun_detach(id)` ends an
-attachment: with the last one the queued packets go, and the device too unless
-`tun_set_persist` kept it; a kept device has no carrier until a file attaches
-again. The devices of a network namespace are deleted with it. `RTNLGRP_LINK`
+(-EPERM) and a name `dev_valid_name` takes (-EINVAL). The id is that of the
+attached file. `tun_detach(id)` ends an attachment: the packets queued for the
+file go, and with the last file the device unless `tun_set_persist` kept it; a
+kept device has no carrier until a file attaches again. Flags that mean nothing are
+ignored, `TUNSETIFINDEX` asks for the number of a new device, and only the first
+file of a device says how its packets are framed and whether it has a carrier. The
+devices of a network namespace are deleted with it. `RTNLGRP_LINK`
 gets an `RTM_NEWLINK` for a device created and an `RTM_DELLINK` for one removed.
+
+Each attached file is one queue. A frame goes to the queue that the program of
+`TUNSETSTEERINGEBPF` chooses, else to the file that wrote the flow's last packet
+in the last three seconds, else to one by the flow's hash; the last file takes
+over the queue of one that leaves. A queue's ring holds `tx_queue_len` packets,
+`TUN_READQ_SIZE` (500) for a new device; `tun_device_event` resizes the rings and
+keeps the oldest packets. A full ring drops the frame, unless the device has
+`IFF_BACKPRESSURE`: then it has a transmit-queue contract (`txq::TxBackpressure`),
+the ring that fills stops its queue, frames wait in the qdisc, and the queue goes
+on when half of the ring or all of it was read.
+
+`tun_net_xmit` runs the filters in this order: the addresses of `TUNSETTXFILTER`
+(eight compared, multicast ones past them by hash; taps only), the classic
+program of `TUNATTACHFILTER` (taps only; not for a file attached with
+`IFF_NOFILTER`, which is the bit of `IFF_NO_PI`), and the socket-filter program of
+`TUNSETFILTEREBPF`. A program answers how many bytes are kept, 0 to drop.
+`TUNGETFEATURES` lists the `TUNSETIFF` flags there are.
+
+With `IFF_VNET_HDR` a `struct virtio_net_hdr` (`vnet_hdr`) stands before each
+packet, in the `TUNSETVNETHDRSZ` bytes (10 or more; those past the known part are
+skipped in a write, `tun_write_layout`, and zero in a read) and the byte order of
+`TUNSETVNETLE` / `TUNSETVNETBE`. `TUNSETOFFLOAD` says what the readers do
+themselves (`TunOffloads::new`: a bit that is unknown or lacks the one it builds on
+is -EINVAL). It sets the device's `OffloadCapabilities`; a frame that still asks for
+more than the readers take is cut (`gso::segment`) or summed before it is queued.
+A reader of UDP tunnels has a header of 24 bytes with the places of the headers. A
+forwarded frame whose checksum was verified is `VIRTIO_NET_HDR_F_DATA_VALID`.
+A writer's header is held against the packet (`VnetHdr::offload`,
+`__virtio_net_hdr_to_skb` and `virtio_net_hdr_tnl_to_skb`): -EINVAL for a length,
+offset, kind or size that does not fit. What it leaves to be done is done before
+the stack has the packet, since no received frame here has work left: TCP and UDP
+segments, IP fragments of a UDP datagram, and both inside a UDP tunnel if the
+header has 24 bytes. LINUX-GAP: XDP therefore runs for each segment.
+
+What a file with `IFF_NAPI` writes goes through the backlog and software GRO, any
+other write straight to the stack. With `IFF_NAPI_FRAGS` too (a tap, and
+CAP_NET_ADMIN in the initial user namespace) each buffer of a `writev` past the
+first is a fragment of 1 to 4096 bytes, at most 17 of them. `tun_set_queue` takes a
+file's queue away and gives it one again; without one it reads nothing and keeps
+the device, and its writes are -EBUSY with `IFF_NAPI`. `IFF_NO_CARRIER` and
+`tun_set_carrier` set the carrier. A write to a device that is down is -EIO. The
+first packet of an empty ring wakes who waits for the file. A header that does not
+fit its packet counts in `rx_frame_errors`.
+
+What a file wrote and the stack is not done with counts against `TUNSETSNDBUF`
+(`WriteCharge`): a full buffer is -EAGAIN, a blocking writer waits, and `POLLOUT`
+takes half of it free. `TunCaller::fasync` is the list of who gets a signal for the
+file (`O_ASYNC`): it is told `POLL_IN` of each packet and `POLL_OUT` of room after
+somebody was told that there is none. A packet with a time stamp request is stamped once it is
+past the filters (`skb_tx_timestamp`).
+
+A tun device proper is `iface::DevType::POINT_TO_POINT` (`ARPHRD_NONE`, no
+address, no link header): packet sockets see its packets from the IP header on.
+`TUNSETLINK` changes the type while the device is down. `tun_dev` has the rest of
+what a device says of itself: `SIOCGIFHWADDR` / `SIOCSIFHWADDR`, the link kind
+`tun` (`IFLA_TUN_*`, deletable, -EOPNOTSUPP to make), the sysfs files `tun_flags`,
+`owner` and `group`, and `tun_ethtool_ops` (message level, channels, `rx-frames`,
+link settings). `iface::dev_change_carrier` (`IFLA_CARRIER`, and
+`iface::attrs::store` for the sysfs file `carrier` of a device that is up) reaches `ndo_change_carrier` of tun and dummy
+devices and is -EOPNOTSUPP for any other.
+
+A packet that software GRO merged is routed or bridged whole
+(`gso::Merged::tx`) and cut into the segments it was made of by the device it
+leaves by, or for it if that cannot (`ip_finish_output_gso`). Each segment has to
+fit the MTU.
 
 `iface::try_register*` refuse a `%d` template whose name would pass `IFNAMSIZ`
 with -ENFILE.
@@ -4526,7 +5403,8 @@ up), and carrier follows administrative state and bus-off
 (`can::report_state(uid, state)`, which also tells the sockets).
 Received frames enter via `can::deliver_rx(uid, frame)`. The sockets
 are those of the initial network namespace: one bound to a device
-that ends or leaves it gets `ENODEV` and is unbound. The socket
+that ends or leaves it gets `ENODEV` and is unbound, and one whose
+device is down at the bind or goes down gets `ENETDOWN`. The socket
 surface is the whole registered `PF_CAN` family (`can_create`
 errnos for the reserved TP16/TP20/MCNET numbers): `CAN_RAW`
 (bind by `sockaddr_can` ifindex, 0 = all devices; frame-sized
@@ -4539,8 +5417,24 @@ frames, classic and FD link layers, extended addressing,
 padding, broadcast modes, `SOL_CAN_ISOTP` options) and
 `CAN_J1939` (static and NAME-claimed addressing, bind/connect/
 filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
-options), all with Linux delivery semantics and one shared
-protocol timer (`can::tick`). A J1939 clear-to-send for packet 0, or for more
+options), all with Linux delivery semantics. BCM and J1939 share a
+protocol timer of 1 ms (`can::tick`); ISO-TP has a high-resolution one, armed for
+the first time that any of its sockets waits for. An ISO-TP message has at most 8300 bytes, the
+default `max_pdu_size`; an empty or a longer one is `EINVAL`, and an announced longer one is
+refused with an overflow flow-control frame. One frame of it is on its way at a
+time: the echo of a consecutive frame, which comes when the controller has taken
+it, sends the next one, after the pause of STmin and `frame_txtime` (50 us unless
+set) counted from there; the end of a block waits for the next flow control. A
+frame whose echo does not come within 2 s and a flow control that does not come
+within 1 s end the transfer with `ECOMM`, and an overflow status with `EMSGSIZE`.
+`CAN_ISOTP_WAIT_TX_DONE` makes the send wait for the end and return its error; a
+close waits for a message on its way until a signal comes. A J1939 message has at most
+7 * 0xffffff bytes (`EMSGSIZE`; a broadcast of more than 1785 `EDESTADDRREQ`). A
+receiver collects one in pages, and refuses one of more than 4 MiB less 320 bytes,
+which Linux has no buffer for, or for whose data there is no memory, with reason 2
+(`J1939_XTP_ABORT_RESOURCE`). A receive queue takes messages until it holds
+`SO_RCVBUF` bytes, so the last may go over. A
+J1939 clear-to-send for packet 0, or for more
 packets at once than the message has (255 of an extended one), cancels the
 transfer: the peer gets an abort with reason 5 (`J1939_XTP_ABORT_FAULT`) and
 the sender's socket `ENOTRECOVERABLE`. One on top of another that nothing was
@@ -4576,9 +5470,9 @@ own code with the driver's observable behaviour.
   `link_ops::ensure_builtin`): `ip link add <name> type wireguard` creates
   the device in the sender's namespace (`device::create(name, net_ns_id,
   mtu, ifindex)`), default MTU 1420, `MIN_MTU`..`MAX_MTU` (68..65475)
-  else -EINVAL; no `IFLA_INFO_DATA`. The device is Ethernet-framed in
-  NARF (the stack has no `ARPHRD_NONE` path), so `ip link` shows
-  `link/ether` with a random local address; `arp_cache::lookup` /
+  else -EINVAL; no `IFLA_INFO_DATA`. The device is of the type `ARPHRD_NONE`
+  (§ flags of a device) and Ethernet-framed in the stack, with a random local
+  address there that programs do not see; `arp_cache::lookup` /
   `ipv6::ndp::neigh_lookup_in` answer its neighbours at once
   (`device::noarp_ha`, Linux `IFF_NOARP`).
 - *Socket namespace* (`creating_net`): the namespace the device was
@@ -4883,6 +5777,12 @@ and judged all that TCP still holds.
 - A frame buffer is owned by exactly one holder at a time — either
   the driver domain (pre-RX / post-TX completion) or the consumer
   (post-RX / pre-TX submit).
+- What the stack keeps is shared memory, whichever domain called it. A
+  driver enters with its own rights, and the entry opens a
+  shared-allocation window until it returns (`src/crossing.rs`): queued
+  frames, neighbour entries, socket and registry state never belong to
+  the driver's domain. Registries of driver objects assert that the object
+  they are given is shared.
 - No L3+ parsing happens in the kernel. Packets are opaque bytes
   across the contract.
 - `IfaceRegistry` is read-mostly; updates (interface add/remove)
@@ -5240,11 +6140,11 @@ References (public-only, all IETF documents):
   limit 255; repeated sends do not flood duplicate solicitations while that
   resolution is pending. The complete UDP segment is retained on that
   neighbour's queue and emitted when the Neighbor Advertisement updates the
-  cache. The queues have the limits of the IPv4 ones
-  (`arp_cache::UNRES_QLEN_BYTES` per neighbour, oldest packet dropped first and
-  not reported to the sender; `arp_cache::GC_THRESH3` neighbours). TCP
+  cache. A queue holds `net.ipv6.neigh.<dev>.unres_qlen_bytes`, and the oldest packet
+  is dropped first and not reported to the sender; at most `gc_thresh3` neighbours of a
+  namespace have one, and a packet for one more is dropped. TCP
   segments and forwarded packets wait there too (`neigh_output6`). When the
-  third solicitation has gone unanswered for a second the packets are dropped
+  last solicitation has gone unanswered for `retrans_time_ms` the packets are dropped
   (`ndisc_error_report`): a UDP socket hears of an unreachable address
   (`EHOSTUNREACH`, a soft error), `connect(2)` fails with `EHOSTUNREACH`, the
   raw ICMPv6 sockets read a Destination Unreachable code 3 about an ICMPv6
@@ -5257,17 +6157,35 @@ References (public-only, all IETF documents):
   `icmpv6_err_convert`: queued for `MSG_ERRQUEUE` under `IPV6_RECVERR`, with
   what it quotes of the datagram's payload, else reported to a connected socket
   if the error is a hard one.
+- `icmp_err::install` takes the hooks for raw and ping sockets, one for each version of
+  IP. They get every ICMP and ICMPv6 error of the namespace that quotes eight bytes
+  behind the IP headers (`icmp_err::Quoted`, `icmp_socket_deliver`, `icmpv6_notify`), but
+  no "fragment reassembly time exceeded" and no unreachable code above 15 over IPv4.
+  `icmp_err::ErrorRx` is how the error arrived; the errors for UDP sockets have it too.
 - `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
-  namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
+  namespace and `set_net_ns(id, ns)` moves it; `deliver`, `on_rx` and `on_rx_on` take the
   namespace a message arrived in and deliver to that namespace's sockets
-  only (`raw_v6_match`).
+  only, by what `set_place` says that they are bound and connected to
+  (`raw_v6_match`). They see Echo Requests too, which the kernel answers with the
+  traffic class of the request.
+  Such a socket sees every ICMPv6 message for its host whose checksum is right,
+  those of neighbour discovery and those that the host does not take included
+  (`raw6_local_deliver`). `set_room` gives it the receive buffer of its socket: once that is
+  full, what comes is dropped and counted, as is a message with a wrong checksum
+  (`queued_and_drops`).
+- `ipv6::echo` gives Echo Replies to ping sockets (`ping_rcv`), and `Within` takes an
+  ICMPv6 message to an address of this host, or the copy of one to a group, through the
+  netfilter hooks to the raw and ping sockets, and answers an Echo Request.
+  `Within::packet` is that packet for the transmit timestamps of its sender. A message
+  that leaves has its `SO_TIMESTAMPING` request with it (`send_icmp6_headers_in`), also
+  while it waits for the neighbour, and the first of its fragments is stamped.
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
   otherwise), sends a message above the path MTU in fragments (with
   `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
   `EMSGSIZE`; `Icmp6TxOpts::device_mtu`: from `IPV6_PMTUDISC_PROBE` on the device's
-  MTU counts and not the path's),
+  MTU counts and not the path's, `frag_size`: `IPV6_MTU`),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one
@@ -5284,11 +6202,28 @@ References (public-only, all IETF documents):
   the §2.4(c) bound (1232 bytes) and applying the §2.4(e) suppression
   rules (no error for an ICMPv6 error, a Redirect, a multicast-destined
   packet except Packet Too Big / Parameter Problem code 2, or a
-  non-identifying source), then the §2.4(f) token bucket
-  (`ipv6_stack::icmp6_error_rate_limiter`, one bucket per node,
-  defaults B=10, N=10/s — the RFC's example defaults for a
-  small/mid-size device — configurable via `configure`, exhausted
-  bucket returns `Icmp6SendError::RateLimited`). RX answers Echo Requests
+  non-identifying source), then the §2.4(f) limits: that of the network
+  namespace, which ICMPv4 has with it (`icmp_limit`,
+  `net.ipv4.icmp_msgs_per_sec`, `icmp_msgs_burst`), and that of the
+  destination (`net.ipv6.icmp.ratelimit`); an error above either
+  returns `Icmp6SendError::RateLimited` and is counted
+  (`OutRateLimitGlobal` of `/proc/net/snmp`, `Icmp6OutRateLimitHost`).
+  ICMPv4 errors and echo replies have the same limits by
+  `net.ipv4.icmp_ratemask` and `icmp_ratelimit`, and with
+  `icmp_errors_extension_mask` an error names the device that the packet
+  came in on (RFC 5837). Extended echo requests (RFC 8335) of both families are
+  answered while `net.ipv4.icmp_echo_enable_probe` is on (`icmp_probe`), and
+  requests for the time by ICMPv4 as echo requests are (`icmp_reply`). Which of these a
+  network namespace answers, its own `icmp_echo_ignore_all` and
+  `icmp_echo_ignore_broadcasts` say; what else is sent to many hosts at once is
+  an error. Without `icmp_ignore_bogus_error_responses`, an error about a packet to all
+  hosts of a subnet is logged and reaches no socket. `icmp_mib` counts the messages of a
+  namespace, by their type too, for the lines `Icmp` and `IcmpMsg` of
+  `/proc/net/snmp`.
+  With `fwmark_reflect` of its family an error or echo reply is routed by the
+  mark that the hooks left the packet with, and so is a TCP segment that no connection
+  sends: a reset for a segment of none, and what answers for one that is over
+  (`Way::of_answer`). RX answers Echo Requests
   (RFC 4443 §2.2 source rules) and solicited NS→NA replies (RFC 4861
   §7.2.4, including the DAD-probe multicast reply) through the same
   surface; `ndp::on_ns` returns the reply body plus its IPv6
@@ -5310,22 +6245,148 @@ References (public-only, all IETF documents):
   enabled. Control records use Linux `put_cmsg` truncation: a record prefix is
   copied when its header fits, `msg_controllen` reports consumed bytes, and
   `MSG_CTRUNC` reports omitted data.
+- `ipv6::tx_headers::TxHeaders` is what a send adds to the IPv6 header: the flow
+  label and the extension headers (`struct ipv6_txoptions`), each whole.
+  `send_udp_tstamped` and `send_icmp6_headers_in` write them in the order of
+  RFC 8200 §4.1. Hop-by-hop options, the destination options for the nodes of a
+  routing header and that header are in every fragment, those for the destination
+  in the payload that is cut (`ipv6_push_nfrag_opts`, `ipv6_push_frag_opts`); all
+  count for the MTU. With a routing header the packet is routed to the node that it
+  names (`fl6_update_dst`), and the checksum is for the final destination.
+  Netfilter sees the packet with its headers, before it is cut.
+- `rx_headers::RxHeaders` is what a received packet has beside its addresses, traffic
+  class and hop limit: the flow label, the extension headers and the size of the longest
+  fragment. While the protocol handlers run for a packet, `rx_headers::current` gives
+  them (`RxHeadersScope`); UDP, raw and ping sockets keep them with a message, and
+  `recvmsg` shows them as `IPV6_FLOWINFO`, `IPV6_HOPOPTS`, `IPV6_DSTOPTS`, `IPV6_RTHDR`
+  and `IPV6_RECVFRAGSIZE`, or as the `IPV6_2292*` messages, to a socket that asked for
+  them (`ip6_datagram_recv_specific_ctl`). What stays within the host has those that its
+  sender gave.
+  Of an IPv4 packet it is the size of the longest fragment, which `IP_RECVFRAGSIZE`
+  shows (`ip_cmsg_recv_fragsize`).
+- A Fragment header may be behind hop-by-hop options, destination options and a routing
+  header. The whole packet has those of the first fragment (`ip6_frag_reasm`), and what
+  was cut may begin with destination options.
+- `ip_options::IpOptions` is `struct ip_options` for IPv4: `compile` checks what a
+  socket gave, and the frame builders of UDP, ping and raw sockets put it behind the
+  header with the address of this host, the time and the last destination in their
+  places (`ip_options_build`). With a source route `dst` is the first node.
 - Neighbour discovery is taken only with hop limit 255 and unfragmented
   (RFC 4861 §7.1, RFC 6980). A Neighbor Advertisement updates an entry of the
   neighbour table and creates none; it replaces a known address only with the
   Override flag (`__neigh_update`). An entry is created when a packet needs the
   neighbour, or by a Neighbor Solicitation for one of our addresses, a Router
   Advertisement or an accepted Redirect that carries the sender's or target's
-  link-layer address. A neighbour is asked three times, a second apart, and
-  is `NUD_FAILED` without an answer; an address not confirmed for 30 s (both times
-  are the device's, which an advertisement sets) is asked
-  for again five seconds after its next use. One work, due at the earliest of
+  link-layer address. How it goes on is what `net.ipv6.neigh.<dev>` of the device says
+  (`narf_lib::sysctl::neigh6`, `neigh_sysctl_template`), whose files start with those of
+  `neigh.default`, and of which an advertisement sets the times: programs are asked for a
+  neighbour `app_solicit` (0) times (RTM_GETNEIGH), then the link `mcast_solicit` (3)
+  times, `retrans_time_ms` (1000) apart, and it is `NUD_FAILED` without an answer; an
+  address not
+  confirmed for a random time between half and one and a half of
+  `base_reachable_time_ms` (30 s), drawn anew every five minutes, is asked for again
+  `delay_first_probe_time` (5 s) after its next use. One work, due at the earliest of
   their deadlines, asks again, gives up, ends address lifetimes and frees
-  incomplete reassemblies. The table holds at most
-  `ndp::GC_THRESH3` = 1024 neighbours machine-wide; at the limit the namespace
-  that holds the most loses the one of least use. With 128 or more, idle ones
-  that are no default router leave after 60 s, and failed ones at the next
-  collection.
+  incomplete reassemblies. A namespace has at most
+  `net.ipv6.neigh.default.gc_thresh3` (1024) neighbours beside those that somebody entered to
+  stay. At the limit, those go that failed or are stale for five seconds
+  (`neigh_forced_gc`), and if there is none, the new one is refused (`neigh_alloc`): the
+  packet for it is dropped, and `RTM_NEWNEIGH` gets `ENOBUFS`. At the end of its reachable
+  time a neighbour of either family is stale, or, if it was used in the last
+  `delay_first_probe_time`, asked after that time (`neigh_timer_handler`,
+  `arp_cache::timer_pass`, `ndp::timer_pass`): the same work sees to it. Whoever knows that
+  a neighbour is there says so (`arp_cache::confirm`, `ndp::neigh_confirm`, `neigh_confirm`):
+  a TCP connection with the segment after an ACK that made progress (`tcp::neigh`,
+  `sk_dst_confirm`), a program with `MSG_CONFIRM`, and over IPv6 a redirect of a router and a
+  Packet Too Big. Its reachable time then begins anew, and if it is to be asked soon, it is
+  reachable again instead. Each segment of a connection uses the neighbour, looking at the
+  table once in a jiffy at most, and goes to the address that it has now. Messages say how
+  often a neighbour was asked (NDA_PROBES), and since when it was not confirmed, used and
+  changed (NDA_CACHEINFO, `neigh_event::Usage`). Listeners to
+  `RTNLGRP_NEIGH` hear of each change of a state or an address that the kernel makes itself,
+  but not of a neighbour that begins to be asked for or is delayed, and of each neighbour that
+  it takes away (`netlink_route::neigh_event`, `__neigh_notify`). With `gc_thresh1` (128) or
+  more, idle ones that are no default router leave after `gc_stale_time` (60 s), and
+  failed ones at the next collection, which comes at once above `gc_thresh2` (512).
+- `arp_cache` keeps to `net.ipv4.neigh.*` (`narf_lib::sysctl::neigh4`) in the same way:
+  each network namespace has its `default` and `gc_*`, which start with those of the initial
+  one where `net.core.neigh_inherit_init_net` (1) says so and else with Linux's
+  (`neigh_table_register`), and each device its own values. Three requests go to the link
+  (`mcast_solicit`), `retrans_time_ms` apart; a known address is asked `ucast_solicit` times
+  and then the link `mcast_resolicit` times; `app_solicit` questions go to programs. Two
+  answers of different hosts within `locktime` (1 s) leave the first.
+- A route of the main table goes with the address that is its preferred source, once no
+  device of the namespace has that, and RTM_DELROUTE tells of it (`route::source_gone`,
+  `fib_sync_down_addr`).
+- `route::redirect`: a learned gateway lasts `net.ipv4.route.gc_timeout` (300 s) or until
+  `net.ipv4.route.flush` is written; this host sends `redirect_number` redirects to another
+  one, `redirect_load` apart and each time twice as far, and again after
+  `redirect_silence` (`narf_lib::sysctl::route4`, files of the initial namespace but for
+  `flush`, `min_pmtu`, `mtu_expires` and `min_adv_mss`). The sender of packets without a
+  route hears of that `error_burst / error_cost` times at once and then once for each
+  `error_cost` (`icmp_limit::may_hear_of_no_route`, `ip_error`). A redirect may be about a packet of a raw socket of any protocol.
+- `arp_pneigh` has the addresses that this host answers ARP requests for although they are
+  another host's (NTF_PROXY entries, of a device or of all): on a device that forwards, if
+  packets for the address leave by another one, with the delay of `proxy_arp`.
+- Every link message has the limits of the device (`netlink_route::link_limits`: MTU 68 to
+  65535, GSO, GRO and TSO, queues), its promiscuity and allmulti counts and how often its
+  carrier changed, up and down. With a driver that knows the permanent address
+  (`NicControl::permanent_mac`) it has IFLA_PERM_ADDRESS.
+- `netlink_route::neightbl` shows both tables (RTM_GETNEIGHTBL, `ip ntable`), with
+  `struct ndt_config` (a table is a list, so that what is said of a hash is 0) and
+  `struct ndt_stats`, and changes them (RTM_SETNEIGHTBL): the values of a device, or of
+  `default`, which the devices do not follow then. `/proc/net/stat/arp_cache` and
+  `ndisc_cache` show the same counts (`neightbl::proc_stat`).
+- `ipv6::pneigh` has the addresses that this host answers solicitations for although
+  they are another node's (NTF_PROXY entries of RTM_NEWNEIGH, of a device or of all):
+  where `net.ipv6.conf.{all,<dev>}.proxy_ndp` is on and the device forwards, at once for
+  a solicitation to this host, else after a random part of `proxy_delay`, with at most
+  `proxy_qlen` that wait. RTM_GETNEIGH with NTF_PROXY dumps them.
+- `ipv6::forward` is `ip6_forward`: it looks up the route of a packet that is for
+  another host, or that a source route sends on, asks the inbound policies of IPsec,
+  takes one hop, hands neighbour discovery for a proxied address to this host, tells the
+  sender of a better router on its link (Redirect, limited for each destination) and
+  what stops the packet, and shows it to the netfilter hooks and to IPsec.
+- `ipv6::exthdrs` follows the extension headers of a packet that comes in
+  (`ip6_protocol_deliver_rcu`): hop-by-hop options before anything else, destination
+  options, Fragment and routing headers, in any order, until a protocol that is no
+  header; one that nobody knows is answered with Parameter Problem code 1. Options that
+  are not known are skipped, dropped or answered as their number says, and
+  `net.ipv6.max_{hbh,dst}_opts_number`, `max_hbh_length` and `max_dst_opts_length` bound
+  them. A fragment that ends past the longest packet or not at a multiple of 8, a first
+  one that ends before the header of the protocol above, and one within a packet that was
+  put together of fragments are dropped, and their sender is told (code 0 or 3). A routing
+  header is followed for the types that the device is told to take, by
+  the smaller of `conf.all` and its own value, and none is type 0 (RFC 5095):
+  - type 2, unless `accept_source_route` is below 0, and the Home Address option, both
+    for mobile nodes that IPsec has a state for (`xfrm::mobility`, RFC 6275);
+  - type 3 where `rpl_seg_enabled` is on (`ipv6::rpl`, RFC 6554);
+  - type 4 where `seg6_enabled` is on (`ipv6::seg6`, RFC 8754). `seg6_require_hmac` 1
+    takes signed headers alone, 0 looks at a signature that is there, and -1 at none.
+    The generic netlink family `SEG6` sets and lists the keys of signatures.
+- `ipv6::ioam6` fills in the hop-by-hop option of in-situ telemetry (RFC 9197, RFC 9486)
+  of a packet that came in on a device with `ioam6_enabled`, if its IOAM namespace is
+  one that the generic netlink family `IOAM6` has added: `net.ipv6.ioam6_id` and the
+  `ioam6_id` of the devices, the time, the queue, the data of the namespace and its
+  schema. The group `ioam6_events` hears of each trace.
+- `ipv6::flowlabel::make` gives a packet without a flow label one of its flow, as
+  `net.ipv6.auto_flowlabels` and `IPV6_AUTOFLOWLABEL` say (`ip6_make_flowlabel`), but
+  none to neighbour discovery and to what a tunnel sends (a vxlan device may name one).
+  For a TCP segment
+  (`tcp::flow_label`) the transmit hash of its connection counts in place of the
+  addresses and ports. `net.ipv6.flowlabel_reflect` gives connections (1), resets (2)
+  and echo replies (4) that of the packet they answer. With `IPV6_FLOWINFO_SEND` a
+  socket names it in the address of a send or a connection (`fl6_sock_lookup`): one of its
+  own, or any (else EINVAL) while nobody in the namespace has one that is not for all.
+  `IPV6_FLOWLABEL_MGR` has a socket
+  hold labels alone or with a process, a user or all (`flowlabel::Held`), for as long as
+  it is open and for their linger time after that; `/proc/net/ip6_flowlabel` lists them.
+  A label may go with the extension headers that the control messages behind its request
+  give, but none for the destination alone: a send with the label has those, and of its own
+  only the ones for the destination (`Held::merge`, `fl6_merge_options`). Others may not use
+  such a label, nor any that they do not have while there is one.
+  Without CAP_NET_ADMIN over the host a socket holds 32, one that it has asked for twice
+  counting twice, and a network namespace gets no new one once it has 3072 (`ENOBUFS`).
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the
   current first hop of its destination, to another router on the link or to the
   destination itself, while the interface does not forward and
@@ -5338,7 +6399,7 @@ References (public-only, all IETF documents):
 - Routes from Router Advertisements stand beside configured ones; a
   configured route to the same prefix and interface replaces them until the
   next advertisement. An interface keeps `net.ipv6.conf.<dev>.max_addresses`
-  default routers and as many on-link prefixes (never less than
+  default routers, as many on-link prefixes and as many prefixes behind routers (never less than
   `route::MAX_LEARNED` = 16; 0 is no limit), each until its lifetime ends;
   lifetime 0 removes it, and so does a Neighbor Advertisement of the router
   without the Router flag (`route::clean_tohost_in`).
@@ -5347,14 +6408,34 @@ References (public-only, all IETF documents):
   first (`find_rr_leaf`); an expired route does not count. On a host, a route
   whose router did not answer three solicitations (`route::neighbours_failed`)
   is used only while no other route covers the destination, not even a less
-  specific one; the router is asked again at most once a minute
-  (`rt6_probe`).
+  specific one; the router is asked again at most every `router_probe_interval` seconds
+  (60, `rt6_probe`).
+- The prefixes of an advertisement are taken one after another (`ipv6::ra::take`): the
+  route, the address and its temporary ones, then RTM_NEWPREFIX, which is not sent where
+  the device could not have an address (not 64 bits, no identifier, `max_addresses`). An
+  advertisement that prolongs a preferred address lets its newest temporary address have
+  a successor again.
+- A namespace that becomes a router (`net.ipv6.conf.{all,<dev>}.forwarding`) forgets what
+  routers have advertised, their prefixes too, except for a device where `accept_ra` is 2
+  (`rt6_purge_dflt_routers`). `conf.all.force_forwarding` is for the devices that are
+  there, not for new ones, and ends with `conf.all.forwarding`; a netconf message about it
+  has the number of the device alone.
+- `net.ipv6.*`, `net.ipv6.route.*` and `net.ipv6.icmp.*` have a value for each network
+  namespace (`narf_lib::sysctl::ipv6_net`), which starts with Linux's. `ipv6::icmp_limit`
+  has `icmp.ratelimit` and `ratemask` for each destination beside the bucket of the node,
+  which is asked first and gives a token only for a message that its destination may have,
+  and the requests that `icmp.echo_ignore_*` leave unanswered. With
+  `icmp.errors_extension_mask` 1, `ipv6::icmp_ext` has Destination Unreachable and Time
+  Exceeded messages say which device the packet came in on (RFC 5837); `ipv6::dst_gc` goes by
+  `route.gc_*`.
 - The settings of a device are `narf_lib::sysctl::ipv6`'s (`Key`, with the
   numbers of DEVCONF_*), for `all`, `default` and each device of each network
   namespace; a write goes through `ipv6::conf::write`, which does what belongs to
   it. `disable_ipv6` takes the addresses and routes of the device away, which then
-  takes no IPv6 packet, sends none and refuses an address with EACCES (`lo` may have
-  one), and sets it up again. A device whose MTU is below 1280 has no IPv6. `forwarding` for all is
+  takes no IPv6 packet, sends none and refuses an address, and a route out of it, with
+  EACCES (`lo` too), and sets it up again. A device whose MTU is below 1280 has no IPv6: its addresses,
+  settings and counters go with their files, it is in no dump of links or settings of
+  AF_INET6, and it starts as a new one when the MTU is large enough. `forwarding` for all is
   written to every device, makes routers of them (the Router flag, the groups ff02::2,
   ff01::2 and ff05::2, no default route of others) and is told to
   `RTNLGRP_IPV6_NETCONF`; RTM_GETNETCONF answers for `all`, `default` or a device,
@@ -5369,7 +6450,17 @@ References (public-only, all IETF documents):
 - An advertisement (`ipv6::ra`) gives a device whose `accept_ra` is 2, or 1 while it
   is no router, what the `accept_ra_*` let it: a default route with
   `ra_defrtr_metric`, the hop limit, the MTU of IPv6, the times of neighbours, on-link
-  prefixes and addresses. RTNLGRP_IPV6_IFINFO, _PREFIX and _ROUTE tell of them.
+  prefixes and addresses. RTNLGRP_IPV6_IFINFO, _PREFIX and _ROUTE tell of them. One with an
+  option that does not end within it is dropped (`ndisc_parse_options`).
+- A Route Information option (RFC 4191 §2.3, `ipv6::ra::route_info`, `rt6_route_rcv`) makes
+  a route to its prefix through the router, with metric 1024 and its preference, changes
+  the preference and the end of one that is there, and with lifetime 0 ends it; without a
+  prefix it is a default route. `accept_ra_rtr_pref` must be on, the length of the prefix be
+  within `accept_ra_rt_info_min_plen` and `_max_plen` (0 at first: no such route), and
+  the lifetime be `accept_ra_min_lft` at least.
+- RTNLGRP_ND_USEROPT hears of the options that are for programs (RTM_NEWNDUSEROPT,
+  `netlink_route::nduseropt`): prefixes, name servers and search lists, 6CO, the captive
+  portal and PREF64, each as it was, with the device and the router.
 - SLAAC stops at `net.ipv6.conf.<dev>.max_addresses` addresses
   (16) and refreshes the lifetimes of those it has
   (RFC 4862 §5.5.3 e, `ra_honor_pio_life`). An address with
@@ -5392,9 +6483,22 @@ References (public-only, all IETF documents):
   `IFA_F_TENTATIVE | IFA_F_DADFAILED`. A configured address takes the lifetimes
   it is given, and its prefix gets an on-link route (metric 256 or
   IFA_RT_PRIORITY, `RTPROT_KERNEL`) that ends with the last address that needs
-  it (`check_cleanup_prefix_route`), and RTM_NEWROUTE and RTM_DELROUTE tell of it;
-  there is none with `IFA_F_NOPREFIXROUTE`, or beside a route that somebody else
-  installed for the prefix and interface.
+  it (`check_cleanup_prefix_route`), and RTM_NEWROUTE and RTM_DELROUTE tell of it, also
+  when a route ends (`fib6_age`);
+  there is none with `IFA_F_NOPREFIXROUTE`. It stands beside routes with another metric,
+  and a route that has no end gets none from an address that has one.
+- RTM_NEWADDR, RTM_DELADDR and RTM_GETADDR for AF_INET6 are `netlink_route::addr6`'s, with
+  the checks, texts and errnos of `inet6_rtm_newaddr`, `inet6_rtm_deladdr` and
+  `inet6_rtm_getaddr` in their order; RTM_GETADDR without NLM_F_DUMP asks for one address,
+  and for IPv6 only. Beside another IFA_LOCAL, IFA_ADDRESS is the peer of the address: a
+  route to it (/128) comes when the address is in use and goes with it, a change to
+  another peer or metric moves the routes (`inet6_addr_modify`), and messages have both.
+  A multicast address needs `IFA_F_MCAUTOJOIN`, with which the device is in the group
+  while it has the address. `ipv6::addrs` tells of every address from its own state:
+  tentative when it is new, when it comes into use, when it changes and when it goes,
+  before its routes.
+- `::1` of `lo` can be taken away, or changed, as any other address
+  (`ipv6::addrs::loopback`), and is there again when `lo` is set up; both are told of.
   There is no detection with `IFA_F_NODAD`, on a device without neighbours, or
   where `accept_dad` is below 1 for the device and for `all`; with 2 a duplicate of
   the link-local address of the MAC disables IPv6 on the device. The
@@ -5420,14 +6524,93 @@ References (public-only, all IETF documents):
   reaches every device (`addrconf_fixup_linkdown`).
 - `addrs::source_for(ns, dev, dst)` is `ipv6_dev_get_saddr`: of the addresses of all
   devices, or of `dev` alone for a neighbour or a group, the first by the rules of
-  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always). The labels are those of
-  the namespace's table (RTM_NEWADDRLABEL, `addrlabel_of`; 64 at most in one other than
-  the initial, then ENOBUFS), and `use_tempaddr` and `use_optimistic` those of the
-  device that has the address.
+  RFC 6724 §5 (`pick_source_in` looks at `dev` alone always), and `::1` where none
+  reaches as far as the destination. The labels are those of
+  the namespace's table, and `use_tempaddr` and `use_optimistic` those of the
+  device that has the address. The preferences of a socket
+  (`IPV6_ADDR_PREFERENCES`, RFC 5014) go into `addrs::source_preferring` and come
+  before `use_tempaddr`, in the choice at connect(2) and for each datagram, and in that of
+  a route whose addresses decide (`Flow6::prefs`).
+- The addresses of a namespace are kept, listed and compared in the order of
+  `ipv6_link_dev_addr`: by device, those with a larger scope first, and of one scope the
+  newest first.
+- The address labels of a namespace (`netlink_route::addrlabel`) are changed by
+  RTM_NEWADDRLABEL and RTM_DELADDRLABEL and shown by RTM_GETADDRLABEL, for one address
+  or in a dump in Linux's order. `ifal_index` names the one device whose addresses an
+  entry is for; it comes before that for every device with a prefix of the same length,
+  and stays when the device goes. Each entry is charged to the memory cgroup of whoever
+  adds it (ENOMEM); there is no other limit.
 - `ipv6::mib` counts the packets and messages of each device and namespace
-  (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, and `mib::render` is
-  `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>`. `ipv6::mcast::own_groups` is
-  what a device has joined by itself, for `/proc/net/igmp6`.
+  (`IPSTATS_MIB_*`, `ICMP6_MIB_*`, `UDP_MIB_*`) while it is registered, a datagram as
+  received when a program has read it, and `mib::render` is `/proc/net/snmp6` and
+  `/proc/net/dev_snmp6/<dev>`. Packets from this host to itself, which the socket layer
+  hands over without frames on `lo`, count as if they had been sent (`mib::within_host`):
+  they arrive on `lo`, and leave and are delivered at the device of the address. Of a
+  TCP connection these are its handshake and its data. A datagram without a route, or
+  that a device has no room for, is counted as that and not as sent. The messages that a destination has had enough of count
+  for the namespace alone. Link messages have the counters of the device in the order of
+  `IPSTATS_MIB_*` and `ICMP6_MIB_*`, and no statistics at all if IFLA_EXT_MASK has
+  `RTEXT_FILTER_SKIP_STATS`.
+- `ipv6::mcast` keeps the multicast groups of each device: those that it joins by
+  itself (all nodes, all routers while it forwards, the solicited-node group of each
+  address) and those of sockets, with the sources that all of them together want to
+  hear (INCLUDE or EXCLUDE, `ip6_mc_add_src`, `ip6_mc_del_src`). The hardware filter of
+  the device follows while it is up. The groups outlast its being down, and end with it
+  or with a MTU below 1280. An address with `IFA_F_MCAUTOJOIN` is a group that the
+  device is in as long as it has it (`mcast::add_address`); without that a group is no
+  address, EADDRNOTAVAIL. A packet for a group that the device is not in goes no
+  further, and one from a source that nobody in it wants counts as `Ip6InDiscards`.
+- Multicast Listener Discovery (RFC 2710, RFC 3810) tells the link of them: what is
+  joined, left or filtered in another way is reported as often as the robustness says,
+  at random times within `mldv{1,2}_unsolicited_report_interval`, and all of it with the
+  first link-local address in use, when the device is up or has carrier again, with each
+  address that is configured by hand and on `NETDEV_RESEND_IGMP`. Reports come from the
+  link-local address, or `::` without one, with a hop limit of 1 and the Router Alert
+  option, and are no longer than the MTU. ff02::1 and what is of the interface alone is
+  never reported. Queries count that a router on the link sent so; at most 32 wait for
+  each device, of which a pass looks at 8. The robustness and the intervals are those of
+  the querier, or `net.ipv6.mld_qrv` (2). After a query of version 1 the device speaks
+  that version until the router has been silent for long enough, unless
+  `force_mld_version` (that of `conf.all` first) says which one.
+- `ipv6::anycast` has the addresses that a device shares with other hosts: the one of
+  each of its subnets while it forwards (RFC 4291 §2.6.1, none for a prefix of 127
+  bits), and those that sockets ask for. Packets for them are taken, but the choice of a
+  source never falls on one: an echo is answered from another address of the host, or not
+  at all (`icmp.anycast_src_echo_reply`, `icmp.echo_ignore_anycast`), and no TCP connection
+  is made to one. No error goes to one unless `icmp.error_anycast_as_unicast` is set. A
+  solicitation that a group got is answered like one for a proxy neighbour, after up to
+  `proxy_delay` and without the Override flag (RFC 4861 §7.2.7); `proxy_qlen` answers wait
+  for each device.
+- RTM_GETMULTICAST and RTM_GETANYCAST dump both, and `RTNLGRP_IPV6_MCADDR` and
+  `RTNLGRP_IPV6_ACADDR` hear of each that comes or goes
+  (`netlink_route::addr_groups`).
+- `igmp` keeps the IPv4 groups of each device in the same way
+  (`ipv6::mcast::filter` for both): 224.0.0.1 while it is up, and those of sockets with
+  the sources that all of them together want to hear. A packet for a group that the
+  device is not in, or from a source that nobody in it wants, goes no further
+  (`ip_check_mc_rcu`); a message of IGMP itself is for all of the group. The groups
+  outlast the device's being down, and end with it or with a MTU below 68. An address
+  that comes over rtnetlink with `IFA_F_MCAUTOJOIN` is a group that the device joins
+  (`igmp::add_address`), and leaves with the address. An IPv4 address keeps the flags
+  that it is added with, but for those that only IPv6 has, and rtnetlink shows them.
+- The Internet Group Management Protocol (RFC 1112, RFC 2236, RFC 3376) tells the link
+  of them. In version 3 what is joined, left or filtered in another way is reported to
+  224.0.0.22 as often as the robustness says, at random times within
+  `igmpv3_unsolicited_report_interval`; in versions 1 and 2 a joined group is reported to
+  itself `net.ipv4.igmp_qrv` times, within `igmpv2_unsolicited_report_interval`, and in
+  version 2 the host that reported it last tells 224.0.0.2 of its end. Reports come from
+  the address of the device, or 0.0.0.0 without one, with a TTL of 1, TOS 0xc0, the
+  don't-fragment bit and the Router Alert option, and are no longer than the MTU.
+  224.0.0.1 is never reported, and nothing of 224.0.0.0/24 while
+  `net.ipv4.igmp_link_local_mcast_reports` is 0. At most 32 queries wait for each device,
+  of which a pass looks at 8, and a device keeps 1024 groups that it has left to tell
+  routers of. The robustness and the intervals are those of the querier, or `igmp_qrv`
+  (2). After a query of version 1 or 2 the device speaks that version until the router
+  has been silent for long enough, unless `force_igmp_version` (that of `conf.all`
+  first) says which one. While an old version is spoken, the report of another host
+  makes that of this one needless.
+- RTM_GETMULTICAST for AF_INET dumps the groups with their users, and
+  `RTNLGRP_IPV4_MCADDR` hears of each that comes or goes (`netlink_route::mcaddr4`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

@@ -89,7 +89,6 @@
 //!   derived from them.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
@@ -1139,17 +1138,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window, at least the binding's
     // 0x2000 bytes.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
     let provider = CprmanProvider::new(
         Mmio {
-            va: region.va() as usize,
+            va: region.virt as usize,
         },
         node.soc,
         osc_hz,
@@ -1164,7 +1158,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             None => String::from("unstated"),
         },
     );
-    narf_clk::register_provider(node.phandle, Arc::new(provider));
+    narf_clk::register_provider(node.phandle, narf_lib::sync::shared_arc(provider));
     *BOUND.lock() = Some(node);
     Ok(())
 }

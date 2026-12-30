@@ -768,8 +768,8 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     // exposed ... perf_event_bpf_event(prog, PERF_BPF_EVENT_PROG_LOAD, 0)".
     crate::perf_event::on_bpf_load(&prog);
 
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(ProgFile::new(prog));
+    let ops: TcbArc<dyn narf_filesystem::FileOps> =
+        narf_lib::tcb_arena::TcbArc::new(ProgFile::new(prog));
     let task = current_task_id();
     match fd::install(
         task,
@@ -1172,8 +1172,8 @@ pub(crate) fn install_map_fd(map: alloc::sync::Arc<BpfMap>, access: MapAccess) -
         MapAccess::ReadOnly => crate::fd::O_RDONLY,
         MapAccess::WriteOnly => crate::fd::O_WRONLY,
     };
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(MapFile::with_access(map, access));
+    let ops: TcbArc<dyn narf_filesystem::FileOps> =
+        narf_lib::tcb_arena::TcbArc::new(MapFile::with_access(map, access));
     match fd::install(
         current_task_id(),
         crate::fd::FdEntry {
@@ -1277,7 +1277,7 @@ struct OpenMap {
     access: MapAccess,
     /// [`MapFile::token`].
     token: u64,
-    _file: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    _file: TcbArc<dyn narf_filesystem::FileOps>,
 }
 
 /// `__bpf_map_get(fd)`: `-EBADF`, or `-EINVAL` for an fd that is not a map.
@@ -1294,7 +1294,7 @@ fn open_map_from_fd(fd: u32) -> Result<OpenMap, i64> {
         map: file.map(),
         access: file.access(),
         token: file.token(),
-        _file: alloc::sync::Arc::clone(&ops),
+        _file: narf_lib::tcb_arena::TcbArc::clone(&ops),
     })
 }
 
@@ -1389,7 +1389,7 @@ fn enable_stats(attr_uptr: u64, size: usize) -> i64 {
         Ok(f) => f,
         Err(narf_bpf::stats::StatsError::Busy) => return -EBUSY,
     };
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = alloc::sync::Arc::new(file);
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = narf_lib::tcb_arena::TcbArc::new(file);
     match fd::install(
         current_task_id(),
         crate::fd::FdEntry {
@@ -1414,7 +1414,7 @@ struct ElemArgs {
     map: alloc::sync::Arc<narf_bpf::map::BpfMap>,
     /// Which file of the map the command came through.
     token: u64,
-    _file: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    _file: TcbArc<dyn narf_filesystem::FileOps>,
     key: alloc::vec::Vec<u8>,
     value_uptr: u64,
     flags: u64,

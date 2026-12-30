@@ -20,6 +20,7 @@
 //!   the driver itself is a finding, and libFuzzer's `-timeout`
 //!   (set by the nightly workflow) is what reports it.
 
+use narf_lib::tcb_arena::TcbArc;
 pub mod host {
     use std::future::Future;
     use std::sync::Once;
@@ -190,7 +191,6 @@ pub mod host {
 }
 
 pub mod fswalk {
-    use std::sync::Arc;
 
     use narf_filesystem::{DirOps, FileOps, FileType};
 
@@ -211,12 +211,12 @@ pub mod fswalk {
     /// the invariant under fuzz is *never panic, never hang in the
     /// harness, never read out of bounds*, and a structured
     /// `FsError` is a perfectly good outcome for a corrupt image.
-    pub fn walk(root: Arc<dyn DirOps>) {
+    pub fn walk(root: TcbArc<dyn DirOps>) {
         let mut files = 0usize;
         walk_dir(&root, 0, &mut files);
     }
 
-    fn walk_dir(dir: &Arc<dyn DirOps>, depth: usize, files: &mut usize) {
+    fn walk_dir(dir: &TcbArc<dyn DirOps>, depth: usize, files: &mut usize) {
         if depth > MAX_DEPTH {
             return;
         }
@@ -251,7 +251,7 @@ pub mod fswalk {
         }
     }
 
-    fn read_file(file: &Arc<dyn FileOps>) {
+    fn read_file(file: &TcbArc<dyn FileOps>) {
         let size = file.stat().size;
         let head = (size.min(READ_WINDOW as u64)) as usize;
         if head > 0 {

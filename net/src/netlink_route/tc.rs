@@ -22,9 +22,9 @@
 
 use super::*;
 use crate::txq::{QdiscKind, QdiscStats, RootQdisc, TxBackpressure};
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 const TCA_STATS: u16 = 3;
 const TCA_XSTATS: u16 = 4;
@@ -405,7 +405,7 @@ fn fill_qdisc(
     frame_message(event, flags, seq, pid, &body)
 }
 
-fn queues(driver: &Arc<dyn TxBackpressure>) -> Vec<Arc<crate::txq::TxQueue>> {
+fn queues(driver: &TcbArc<dyn TxBackpressure>) -> Vec<TcbArc<crate::txq::TxQueue>> {
     (0..driver.tx_queue_count())
         .filter_map(|q| driver.tx_queue(q))
         .collect()
@@ -422,92 +422,22 @@ pub(super) fn dump_messages(
     pid: u32,
 ) -> Option<Vec<Vec<u8>>> {
     let dev = crate::iface::by_index_in(net_ns_id, ifindex)?;
-    let driver = dev.tx_backpressure()?.clone();
-    let txqs = queues(&driver);
-    let first = txqs.first()?;
-    let mut out = Vec::new();
-    match crate::txq::root_qdisc(&driver) {
-        RootQdisc::Mq { handle } => {
-            let mut sum = QdiscStats::default();
-            for q in &txqs {
-                if q.qdisc_kind() != QdiscKind::Noop {
-                    sum.add(&q.qdisc_stats());
-                }
-            }
-            out.push(fill_qdisc(
-                ifindex,
-                handle,
-                TC_H_ROOT,
-                1,
-                "mq",
-                None,
-                None,
-                &sum,
-                RTM_NEWQDISC,
-                NLM_F_MULTI,
-                seq,
-                pid,
-            ));
-            for (n, q) in txqs.iter().enumerate().rev() {
-                let kind = q.qdisc_kind();
-                // `tc_qdisc_dump_ignore`: `noop_qdisc` is TCQ_F_BUILTIN.
-                if kind == QdiscKind::Noop {
-                    continue;
-                }
-                out.push(fill_qdisc(
-                    ifindex,
-                    q.qdisc_handle(),
-                    tc_h_maj(handle) | (n as u32 + 1),
-                    1,
-                    kind.id(),
-                    qdisc_options(
-                        kind,
-                        q.qdisc_limit(),
-                        q.qdisc_fq_codel_params(),
-                        q.qdisc_fq_params(),
-                    )
-                    .as_deref(),
-                    fq_codel_xstats(q).or_else(|| fq_xstats(q)).as_deref(),
-                    &q.qdisc_stats(),
-                    RTM_NEWQDISC,
-                    NLM_F_MULTI,
-                    seq,
-                    pid,
-                ));
-            }
-        }
-        RootQdisc::Queues => {
-            // One qdisc grafted on every queue: `dev->qdisc` and each
-            // queue's `qdisc_sleeping` hold it.
-            let kind = first.qdisc_kind();
-            let mut sum = QdiscStats::default();
-            for q in &txqs {
-                sum.add(&q.qdisc_stats());
-            }
-            out.push(fill_qdisc(
-                ifindex,
-                first.qdisc_handle(),
-                TC_H_ROOT,
-                txqs.len() as u32 + 1,
-                kind.id(),
-                qdisc_options(
-                    kind,
-                    first.qdisc_limit(),
-                    first.qdisc_fq_codel_params(),
-                    first.qdisc_fq_params(),
-                )
-                .as_deref(),
-                fq_codel_xstats(first)
-                    .or_else(|| fq_xstats(first))
-                    .as_deref(),
-                &sum,
-                RTM_NEWQDISC,
-                NLM_F_MULTI,
-                seq,
-                pid,
-            ));
-        }
-    }
+    let reader = Sender {
+        seq,
+        portid: pid,
+        ..Sender::default()
+    };
+    let t = tree(&dev, reader)?;
+    let show = |node: &Node| {
+        let (stats, holders) = (t.stats(node), t.holders(node));
+        t.message(node, &stats, holders, RTM_NEWQDISC, NLM_F_MULTI)
+    };
+    let mut out = vec![show(&t.root_node()?)];
+    let classes = (0..t.txqs.len() as u16).rev();
+    let classes = classes.filter_map(|n| t.class_node(n));
+    // `tc_qdisc_dump_ignore`: `noop_qdisc` is TCQ_F_BUILTIN.
+    let classes = classes.filter(|class| class.kind != Some(QdiscKind::Noop));
+    out.extend(classes.map(|class| show(&class)));
     Some(out)
 }
 
@@ -578,12 +508,95 @@ impl Node {
 
 struct Tree {
     dev: crate::iface::NetIfaceSnapshot,
-    driver: Arc<dyn TxBackpressure>,
-    txqs: Vec<Arc<crate::txq::TxQueue>>,
+    driver: TcbArc<dyn TxBackpressure>,
+    txqs: Vec<TcbArc<crate::txq::TxQueue>>,
     root: RootQdisc,
+    /// Who changes it or asks for it, whom the messages about it name.
+    sender: Sender,
+}
+
+/// What the packets that wait add to `stats` is gone once the device is stopped for a
+/// new qdisc (`dev_deactivate`, `qdisc_reset`).
+fn emptied(stats: QdiscStats) -> QdiscStats {
+    QdiscStats {
+        qlen: 0,
+        backlog: 0,
+        ..stats
+    }
 }
 
 impl Tree {
+    /// The counters of `node`: `mq` has those of its children (`mq_dump`), and one qdisc
+    /// at the root serves all queues.
+    fn stats(&self, node: &Node) -> QdiscStats {
+        if let Slot::Class(n) = node.slot {
+            return self.txqs[usize::from(n)].qdisc_stats();
+        }
+        let mut sum = QdiscStats::default();
+        for q in &self.txqs {
+            if node.kind.is_some() || q.qdisc_kind() != QdiscKind::Noop {
+                sum.add(&q.qdisc_stats());
+            }
+        }
+        sum
+    }
+
+    /// `q->refcnt`: the device holds its root, and each queue the qdisc that it uses.
+    fn holders(&self, node: &Node) -> u32 {
+        match (node.slot, node.kind) {
+            (Slot::Root, Some(_)) => self.txqs.len() as u32 + 1,
+            _ => 1,
+        }
+    }
+
+    /// `tc_fill_qdisc` for `node`, whose queues have it already.
+    fn message(
+        &self,
+        node: &Node,
+        stats: &QdiscStats,
+        holders: u32,
+        event: u16,
+        flags: u16,
+    ) -> Vec<u8> {
+        let at = match node.slot {
+            Slot::Root => 0,
+            Slot::Class(n) => usize::from(n),
+        };
+        let own = node.kind.map(|kind| (kind, &self.txqs[at]));
+        let options = own.and_then(|(kind, q)| {
+            let (codel, pacing) = (q.qdisc_fq_codel_params(), q.qdisc_fq_params());
+            qdisc_options(kind, q.qdisc_limit(), codel, pacing)
+        });
+        let xstats = own.and_then(|(_, q)| fq_codel_xstats(q).or_else(|| fq_xstats(q)));
+        fill_qdisc(
+            self.dev.ifindex,
+            node.handle,
+            node.parent,
+            holders,
+            node.id(),
+            options.as_deref(),
+            xstats.as_deref(),
+            stats,
+            event,
+            flags,
+            self.sender.seq,
+            self.sender.portid,
+        )
+    }
+
+    /// `qdisc_notify` with `old` alone, which goes from `clid` and which `holders` still
+    /// have then: asked for before it goes. Nothing for `noop_qdisc`.
+    fn gone(&self, old: &Node, clid: u32, holders: u32) -> Vec<u8> {
+        if old.kind == Some(QdiscKind::Noop) {
+            return Vec::new();
+        }
+        let stats = emptied(self.stats(old));
+        let old = Node {
+            parent: clid,
+            ..*old
+        };
+        self.message(&old, &stats, holders, RTM_DELQDISC, 0)
+    }
     fn root_node(&self) -> Option<Node> {
         Some(match self.root {
             RootQdisc::Mq { handle } => Node {
@@ -641,7 +654,7 @@ impl Tree {
     }
 }
 
-fn tree(dev: &crate::iface::NetIfaceSnapshot) -> Option<Tree> {
+fn tree(dev: &crate::iface::NetIfaceSnapshot, sender: Sender) -> Option<Tree> {
     let driver = dev.tx_backpressure()?.clone();
     let txqs = queues(&driver);
     if txqs.is_empty() {
@@ -653,6 +666,7 @@ fn tree(dev: &crate::iface::NetIfaceSnapshot) -> Option<Tree> {
         driver,
         txqs,
         root,
+        sender,
     })
 }
 
@@ -674,7 +688,7 @@ pub(super) fn software_kind(kind: &[u8]) -> bool {
 /// Whether `handle` names a software qdisc of the device: a kind-less
 /// `RTM_DELQDISC` for it comes here.
 pub(super) fn owns(dev: &crate::iface::NetIfaceSnapshot, parent: u32, handle: u32) -> bool {
-    let Some(t) = tree(dev) else {
+    let Some(t) = tree(dev, Sender::default()) else {
         return false;
     };
     if parent == TC_H_ROOT {
@@ -704,7 +718,8 @@ fn graft_leaf(
     }
 }
 
-/// `qdisc_create` + `qdisc_graft` of `kind` at `clid`.
+/// `qdisc_create` + `qdisc_graft` of `kind` at `clid`. Returns the messages of
+/// `qdisc_notify`.
 fn create_and_graft(
     t: &Tree,
     p: Option<&Node>,
@@ -712,7 +727,7 @@ fn create_and_graft(
     handle: u32,
     kind: &[u8],
     options: Option<&[u8]>,
-) -> Result<(), i32> {
+) -> Result<Vec<u8>, i32> {
     let handle = if handle != 0 {
         handle
     } else {
@@ -778,6 +793,7 @@ fn create_and_graft(
             let Slot::Class(n) = node.slot else {
                 return Err(EINVAL);
             };
+            let mut told = t.gone(&node, clid, 1);
             graft_leaf(
                 &t.txqs[usize::from(n)],
                 &t.dev,
@@ -787,30 +803,58 @@ fn create_and_graft(
                 fq_params,
                 fq_pacing_params,
             );
-            Ok(())
+            let new = Node {
+                kind: Some(kind),
+                handle,
+                parent: clid,
+                ..node
+            };
+            told.extend(t.message(&new, &t.stats(&new), 1, RTM_NEWQDISC, NLM_F_REPLACE));
+            Ok(told)
         }
         (Some(_), None) => Err(EOPNOTSUPP),
         // The root: `dev_graft_qdisc` on every queue, or `mq`'s
         // `attach` of fresh default children.
         (None, None) => {
+            // The listeners are told while the queues have what they had
+            // (`mq_attach` comes behind `qdisc_notify`).
+            let old = t.root_node().ok_or(EOPNOTSUPP)?;
+            let mut told = t.gone(&old, clid, t.holders(&old));
+            let new = Node {
+                kind: None,
+                handle,
+                ..old
+            };
+            let stats = emptied(t.stats(&new));
+            told.extend(t.message(&new, &stats, 1, RTM_NEWQDISC, NLM_F_REPLACE));
             // `mq`'s children are the default qdisc
             // (`attach_default_qdiscs` under `mq_init_common`).
             for q in &t.txqs {
                 q.qdisc_graft_default_force(Some(&t.dev), t.dev.tx_queue_len);
             }
             crate::txq::set_root_qdisc(&t.driver, RootQdisc::Mq { handle });
-            Ok(())
+            Ok(told)
         }
         (None, Some(kind)) => {
             if multiqueue && kind != QdiscKind::Noqueue {
                 // One qdisc shared by every queue is not modelled.
                 return Err(EOPNOTSUPP);
             }
+            let old = t.root_node().ok_or(EOPNOTSUPP)?;
+            // The queues have let go of it when it is told of.
+            let mut told = t.gone(&old, clid, 1);
             for q in &t.txqs {
                 graft_leaf(q, &t.dev, kind, handle, limit, fq_params, fq_pacing_params);
             }
             crate::txq::set_root_qdisc(&t.driver, RootQdisc::Queues);
-            Ok(())
+            let new = Node {
+                kind: Some(kind),
+                handle,
+                ..old
+            };
+            let (stats, holders) = (t.stats(&new), t.holders(&new));
+            told.extend(t.message(&new, &stats, holders, RTM_NEWQDISC, NLM_F_REPLACE));
+            Ok(told)
         }
     }
 }
@@ -873,7 +917,9 @@ fn change(t: &Tree, q: &Node, options: Option<&[u8]>) -> Result<(), i32> {
 }
 
 /// `__tc_modify_qdisc` (`RTM_NEWQDISC`) and `__tc_get_qdisc` with
-/// `RTM_DELQDISC` on the device's software qdiscs.
+/// `RTM_DELQDISC` on the device's software qdiscs. Returns the messages for
+/// the listeners (`qdisc_notify`), one datagram: what went, and what came.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn modify(
     dev: &crate::iface::NetIfaceSnapshot,
     msg_type: u16,
@@ -882,8 +928,9 @@ pub(super) fn modify(
     clid: u32,
     kind: Option<&[u8]>,
     options: Option<&[u8]>,
-) -> Result<(), i32> {
-    let t = tree(dev).ok_or(EOPNOTSUPP)?;
+    sender: Sender,
+) -> Result<Vec<u8>, i32> {
+    let t = tree(dev, sender).ok_or(EOPNOTSUPP)?;
     let kind_differs = |q: &Node| kind.is_some_and(|k| k != q.id().as_bytes());
     if msg_type == RTM_DELQDISC {
         let (p, q) = if clid != 0 {
@@ -913,6 +960,8 @@ pub(super) fn modify(
             // "Cannot delete qdisc with handle of zero".
             return Err(ENOENT);
         }
+        // Nobody hears of the default ones that take its place (`dev_activate`).
+        let told = t.gone(&q, clid, 1);
         match (p, q.slot) {
             // `mq_graft` with no qdisc: the class gets `noop_qdisc`.
             (Some(_), Slot::Class(n)) => {
@@ -931,7 +980,7 @@ pub(super) fn modify(
                 crate::txq::set_root_qdisc(&t.driver, root);
             }
         }
-        return Ok(());
+        return Ok(told);
     }
 
     let create_or_replace = nl_flags & NLM_F_CREATE != 0 && nl_flags & NLM_F_REPLACE != 0;
@@ -992,7 +1041,7 @@ pub(super) fn modify(
                     return Err(ELOOP);
                 }
                 // Grafting the qdisc where it already is.
-                return Ok(());
+                return Ok(Vec::new());
             }
             let Some(c) = cur else {
                 return create_n_graft(&t, p.as_ref(), clid, handle, kind, options, nl_flags, true);
@@ -1044,7 +1093,10 @@ pub(super) fn modify(
     if kind_differs(&q) {
         return Err(EINVAL);
     }
-    change(&t, &q, options)
+    change(&t, &q, options)?;
+    let shown = Node { parent: clid, ..q };
+    let (stats, holders) = (t.stats(&q), t.holders(&q));
+    Ok(t.message(&shown, &stats, holders, RTM_NEWQDISC, 0))
 }
 
 /// `create_n_graft` (`NLM_F_CREATE` required unless `req_change` came
@@ -1059,7 +1111,7 @@ fn create_n_graft(
     options: Option<&[u8]>,
     nl_flags: u16,
     need_create: bool,
-) -> Result<(), i32> {
+) -> Result<Vec<u8>, i32> {
     if need_create && nl_flags & NLM_F_CREATE == 0 {
         // "Qdisc not found. To create specify NLM_F_CREATE flag".
         return Err(ENOENT);
@@ -1067,4 +1119,53 @@ fn create_n_graft(
     // `qdisc_lookup_ops(NULL)`: no kind, no ops.
     let kind = kind.ok_or(ENOENT)?;
     create_and_graft(t, p, clid, handle, kind, options)
+}
+
+/// The qdiscs at one of `places` of the device with the number `ifindex`, as a dump
+/// shows them, before and after a change of those that a device has in hardware.
+pub(super) fn shown_at(
+    net_ns_id: u64,
+    ifindex: u32,
+    places: [u32; 2],
+    sender: &Sender,
+) -> Vec<Vec<u8>> {
+    let (links, _) = enumerate_in(net_ns_id);
+    let Some(link) = links.iter().find(|link| link.ifindex == ifindex) else {
+        return Vec::new();
+    };
+    let mut shown = build_qdisc_messages(net_ns_id, link, sender.seq, sender.portid);
+    // `tcm_parent`.
+    let is_there = |m: &Vec<u8>| places.iter().any(|place| m[28..32] == place.to_ne_bytes());
+    shown.retain(is_there);
+    shown
+}
+
+/// `qdisc_notify` for such a change: what is not there any more, and the qdisc of the
+/// kind `new` that a request made or changed.
+pub(super) fn told_of(before: &[Vec<u8>], after: &[Vec<u8>], new: Option<&[u8]>) -> Vec<u8> {
+    fn kind_of(message: &[u8]) -> &[u8] {
+        let kind = find_attr(message, 20, TCA_KIND).unwrap_or(&[]);
+        kind.strip_suffix(&[0]).unwrap_or(kind)
+    }
+    let find = |list: &[Vec<u8>], kind: &[u8]| list.iter().position(|m| kind_of(m) == kind);
+    let mut told = Vec::new();
+    let mut tell = |message: &[u8], event: u16, flags: u16| {
+        let at = told.len();
+        told.extend_from_slice(message);
+        told[at + 4..at + 6].copy_from_slice(&event.to_ne_bytes());
+        told[at + 6..at + 8].copy_from_slice(&flags.to_ne_bytes());
+    };
+    for old in before {
+        if find(after, kind_of(old)).is_none() {
+            tell(old, RTM_DELQDISC, 0);
+        }
+    }
+    if let Some(kind) = new {
+        // One that was there before has changed (`qdisc_change`).
+        let flags = find(before, kind).map_or(NLM_F_REPLACE, |_| 0);
+        if let Some(at) = find(after, kind) {
+            tell(&after[at], RTM_NEWQDISC, flags);
+        }
+    }
+    told
 }

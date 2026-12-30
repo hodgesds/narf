@@ -28,6 +28,10 @@ use narf_bus::of_cpu;
 use narf_lib::cpumask::CpuMask;
 use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_arena::TcbVec;
+use super::{get_or_create_child, kobject_add_attr, Kobject};
+use alloc::{format, vec, vec::Vec};
+use narf_bus::of_cpu;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `SCHED_CAPACITY_SHIFT`.
 const SCHED_CAPACITY_SHIFT: u32 = 10;
@@ -88,7 +92,7 @@ fn normalize(raw: &[u64], reference: &[u32]) -> Vec<u64> {
 }
 
 /// Tell the scheduler the capacities (`update_topology_flags_workfn`).
-fn publish(capacities: &[u64]) {
+fn publish_capacities(capacities: &[u64]) {
     use narf_scheduler::cpu_capacity::{rebuild_sched_domains, set_cpu_capacity};
     for (cpu, &capacity) in (0u32..).zip(capacities) {
         set_cpu_capacity(cpu, capacity, SCHED_CAPACITY_SCALE);
@@ -112,7 +116,7 @@ pub(super) fn init_capacities(n: u32) {
         reference: reference.into(),
         waiting: (0..n as usize).collect(),
     });
-    publish(&capacities);
+    publish_capacities(&capacities);
 }
 
 /// The clocks of some CPUs run at so many kHz (the `of_clk_get` in
@@ -132,7 +136,7 @@ pub fn set_clock_rates(rates: &[(usize, u32)]) {
         }
         normalize(&topology.raw, &topology.reference)
     };
-    publish(&capacities);
+    publish_capacities(&capacities);
 }
 
 /// `init_cpu_capacity_callback`: `cpus` got a cpufreq policy whose highest
@@ -157,7 +161,22 @@ pub fn policy_created(cpus: &CpuMask, khz: u32) {
         *known = None;
         capacities
     };
-    publish(&capacities);
+    publish_capacities(&capacities);
+/// `cpu<N>/cpu_capacity` for every CPU.
+pub(super) fn populate(cpu_dir: &TcbArc<Kobject>, n: u32) {
+    let caps = capacities(
+        of_cpu::boot_blob(),
+        n,
+        &narf_arch::aarch64::cpu::mpidr_aff_of,
+    );
+    publish(cpu_dir, &caps);
+}
+
+fn publish(cpu_dir: &TcbArc<Kobject>, caps: &[u64]) {
+    for (cpu, &cap) in caps.iter().enumerate() {
+        let kobj = get_or_create_child(cpu_dir, &format!("cpu{cpu}"));
+        kobject_add_attr(&kobj, "cpu_capacity", move || format!("{cap}\n"));
+    }
 }
 
 fn cpu_map_blob(dmips: &[Option<u32>], cluster_of: &[u32]) -> Vec<u8> {

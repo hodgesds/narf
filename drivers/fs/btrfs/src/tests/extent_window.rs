@@ -5,6 +5,7 @@
 use super::*;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_block::BlockDeviceSync;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Count reads of the synthetic file's tree, excluding mount/checksum trees.
 struct WindowDevice {
@@ -75,7 +76,7 @@ fn smoke_btrfs_small_read_does_not_scan_file_extent_tail() -> TestResult {
     }
     runs.push((total, finish_node(build_internal(1, &pointers), LOGICAL)));
     let length = (LEAVES as u64 + 1) * SECTOR;
-    let dev = Arc::new(WindowDevice {
+    let dev = TcbArc::new(WindowDevice {
         image: SparseImageDevice {
             runs,
             total: total + length,
@@ -84,7 +85,7 @@ fn smoke_btrfs_small_read_does_not_scan_file_extent_tail() -> TestResult {
         tree_start: total,
         tree_reads: AtomicUsize::new(0),
     });
-    let block = narf_block::SyncBlock::new(dev.clone() as Arc<dyn BlockDeviceSync>);
+    let block = narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn BlockDeviceSync>);
     let vol = match poll_once(BtrfsVolume::mount(block, DomainId::DRIVER_0)) {
         Some(Ok(vol)) => vol,
         _ => return TestResult::Fail("read-window fixture mount failed"),

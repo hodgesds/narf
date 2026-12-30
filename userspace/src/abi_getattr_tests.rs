@@ -9,7 +9,6 @@
 use crate::abi_test_support::*;
 use crate::fd;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use narf_filesystem::{
     FileOps, FsError, FsFuture, NewTimes, Stat, StatSync, WallNs, STATX_ATIME, STATX_BASIC_STATS,
 };
@@ -86,7 +85,7 @@ fn with_served(
     allow_utime: u16,
     body: impl FnOnce(u64, &Served) -> Outcome,
 ) -> Outcome {
-    let file = Arc::new(Served {
+    let file = narf_lib::tcb_arena::TcbArc::new(Served {
         seen: IrqSafeSpinLock::new(Seen::default()),
         fails,
         allow_utime,

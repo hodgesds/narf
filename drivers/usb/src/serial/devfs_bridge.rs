@@ -45,6 +45,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1053,14 +1054,14 @@ impl FileOps for TtyUsbFile {
 
 // ── devfs lookup integration ──────────────────────────────────────────────
 
-/// Look up `"ttyUSB<N>"` → `Arc<dyn FileOps>`, or `None` if not found.
+/// Look up `"ttyUSB<N>"` → `TcbArc<dyn FileOps>`, or `None` if not found.
 ///
 /// Called from `DevDir::lookup` after the static name table misses.
-pub fn lookup_tty_usb(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_tty_usb(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let rest = name.strip_prefix("ttyUSB")?;
     let idx: usize = rest.parse().ok()?;
     let port = get_port(idx)?;
-    Some(Arc::new(TtyUsbFile::new(port)) as Arc<dyn FileOps>)
+    Some(TcbArc::new(TtyUsbFile::new(port)) as TcbArc<dyn FileOps>)
 }
 
 /// All registered ttyUSB nodes as `(name, FileType::Special)` pairs.
@@ -1261,6 +1262,7 @@ pub mod tests {
 
     impl IoctlContext for FakeUser {
         fn read(&self, address: u64, dest: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let start = address as usize;
             let end = start.checked_add(dest.len()).ok_or(FsError::BadAddress)?;
             let mem = self.mem.lock();
@@ -1271,6 +1273,7 @@ pub mod tests {
             Ok(())
         }
         fn write(&self, address: u64, src: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let start = address as usize;
             let end = start.checked_add(src.len()).ok_or(FsError::BadAddress)?;
             let mut mem = self.mem.lock();
@@ -1285,11 +1288,11 @@ pub mod tests {
         }
     }
 
-    fn ioctl(fd: &Arc<dyn FileOps>, cmd: u32, arg: u64, ctx: &FakeUser) -> Result<u64, FsError> {
+    fn ioctl(fd: &TcbArc<dyn FileOps>, cmd: u32, arg: u64, ctx: &FakeUser) -> Result<u64, FsError> {
         narf_scheduler::block_on(fd.ioctl_user(cmd, arg, ctx))
     }
 
-    fn open_ttyusb0() -> Option<Arc<dyn FileOps>> {
+    fn open_ttyusb0() -> Option<TcbArc<dyn FileOps>> {
         lookup_tty_usb("ttyUSB0")
     }
 

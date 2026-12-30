@@ -9,6 +9,7 @@
 
 use alloc::string::String;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::bpb::{Bpb, Fat32ExtBpb};
 use super::dir::calculate_checksum;
@@ -1413,7 +1414,7 @@ fn smoke_fat_bootlog_session_round_trip() -> TestResult {
     ) {
         return TestResult::Fail("a different token must not arm");
     }
-    let names = |root: &alloc::sync::Arc<dyn narf_filesystem::DirOps>| -> alloc::vec::Vec<String> {
+    let names = |root: &TcbArc<dyn narf_filesystem::DirOps>| -> alloc::vec::Vec<String> {
         poll_once(root.enumerate_async(0, 64))
             .and_then(Result::ok)
             .unwrap_or_default()
@@ -1665,7 +1666,7 @@ fn smoke_fat_mmap_identity_is_per_file() -> TestResult {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("second lookup failed"),
     };
-    if alloc::sync::Arc::ptr_eq(&first, &second) {
+    if TcbArc::ptr_eq(&first, &second) {
         return TestResult::Fail("expected two distinct opens of NARF.TXT");
     }
     if first.mmap_backing_identity() != second.mmap_backing_identity() {
@@ -2003,7 +2004,7 @@ const RACE_LBA_B: u64 = 62;
 /// snapshots) and the mounted volume.
 fn mount_deferred_volume() -> Option<(
     alloc::sync::Arc<DeferredDmaDevice>,
-    alloc::sync::Arc<super::volume::FatVolume<DeferredDmaDevice>>,
+    narf_lib::tcb_arena::TcbArc<super::volume::FatVolume<DeferredDmaDevice>>,
 )> {
     use narf_lib::id::DomainId;
 
@@ -2051,8 +2052,8 @@ kernel_test_in!(
 
 type DeferredFileFixture = (
     alloc::sync::Arc<DeferredDmaDevice>,
-    alloc::sync::Arc<super::volume::FatVolume<DeferredDmaDevice>>,
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    narf_lib::tcb_arena::TcbArc<super::volume::FatVolume<DeferredDmaDevice>>,
+    TcbArc<dyn narf_filesystem::FileOps>,
 );
 
 /// Mount the `build_fat12_image(128, b"narf\n")` fixture on a
@@ -2513,7 +2514,7 @@ kernel_test_in!("drivers/fs/fat", smoke_fat_single_partial_sector_write);
 /// does through `getdents64`. Returns the names unlinked; a FAT
 /// subdirectory's own `.` and `..` are passed over.
 fn fat_unlink_while_reading(
-    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
     batch: usize,
 ) -> Result<alloc::vec::Vec<alloc::string::String>, &'static str> {
     let mut pos = narf_filesystem::DIR_POS_FIRST;

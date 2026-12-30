@@ -21,13 +21,13 @@
 //! | Operation | Event |
 //! | --- | --- |
 //! | `munmap`, `MAP_FIXED` replacement, brk shrink (`punch_fixed*`), `unmap_region`, `unmap_huge_region` | `Unmap` |
-//! | `mremap` move / `MREMAP_DONTUNMAP`: the source range (`relocate_*`, `dontunmap_*`) | `Unmap` |
+//! | `mremap` move / `MREMAP_DONTUNMAP`: the source range (`relocate_*`, `dontunmap_*`, `alias_shared_*`) | `Unmap` |
 //! | OOM reaper (`reap_anonymous_owned`) | `Unmap` |
 //! | `unmap_mapping_range` truncate zap, `MADV_DONTNEED`, `MADV_GUARD_INSTALL` | `Clear` |
 //! | COW break (`cow_split_mode`, reached by write faults and pins) | `Clear` |
 //! | swap-out, `MADV_FREE` lazy discard | `Clear` |
 //! | `mprotect`/`change_perms_range` that removes READ or WRITE | `ProtectionVma` |
-//! | page migration that installs a new frame (`relocate_leaf`, huge migration, multi-owner `repoint_shared_page`) | `Migrate` |
+//! | page migration that installs a new frame (`relocate_leaf`, huge migration, `move_shared` for each who has the page) | `Migrate` |
 //! | process exit (`reclaim_unshared_on_exit`) and final `Drop` | `Release` |
 //!
 //! Operations that never change which frame a VA translates to do not fire:

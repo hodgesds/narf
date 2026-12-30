@@ -58,11 +58,12 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use async_trait::async_trait;
 use narf_ipc::{Consumer, Producer};
@@ -86,6 +87,7 @@ use super::mac_frame::{self as frame, freq_band, Band};
 use super::mac_peer::Width;
 use super::mac_reg::chan_flag;
 use super::runtime::{self, DpIrq, Port, RtIo, RtQmi, ScanLease, Shared};
+use narf_lib::tcb_arena::TcbWeak;
 
 /// Frames the TX pump takes off the stack's ring per runtime step
 /// (`NAPI_POLL_WEIGHT`).
@@ -111,7 +113,7 @@ type VirtualCreate<Io, Irq, Q> = fn(
     &str,
     u32,
     Option<[u8; 6]>,
-) -> Result<Arc<dyn WirelessNetIface>, WirelessError>;
+) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError>;
 type VirtualDelete<Io, Irq, Q> = fn(&Ath11kNetdev<Io, Irq, Q>) -> Result<(), WirelessError>;
 type VirtualFinishDelete<Io, Irq, Q> = fn(&Ath11kNetdev<Io, Irq, Q>);
 type VirtualRecover<Io, Irq, Q> = for<'a> fn(
@@ -622,8 +624,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         vdev_id: u32,
         iftype: u32,
         virtual_lifecycle: Option<VirtualLifecycle<Io, Irq, Q>>,
-    ) -> (Arc<Self>, Consumer<Frame, TX_RING_N>) {
-        let mut device = Arc::<Self>::new_uninit();
+    ) -> (TcbArc<Self>, Consumer<Frame, TX_RING_N>) {
+        let mut device = TcbArc::<Self>::new_uninit();
         let ((), tx) = Self::build_on_vdev_with_lifecycle(
             name,
             shared,
@@ -634,7 +636,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             iftype,
             virtual_lifecycle,
             |value| {
-                Arc::get_mut(&mut device).unwrap().write(value);
+                TcbArc::get_mut(&mut device).unwrap().write(value);
             },
         );
         // SAFETY: the unique allocation was fully written by the
@@ -943,9 +945,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
     /// the armed vifs; none is `Ok` with an empty list (nothing to arm:
     /// `__ieee80211_suspend` skips `drv_suspend` without an open interface).
     pub(super) async fn arm_wowlan_radio(
-        devices: &[Arc<Self>],
-    ) -> Result<Vec<Arc<Self>>, super::mac::MacError> {
-        let mut prepared: Vec<Arc<Self>> = Vec::new();
+        devices: &[TcbArc<Self>],
+    ) -> Result<Vec<TcbArc<Self>>, super::mac::MacError> {
+        let mut prepared: Vec<TcbArc<Self>> = Vec::new();
         for dev in devices {
             if dev.wowlan.lock().is_none() {
                 continue;
@@ -989,9 +991,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
     /// are skipped, which keeps the pairing correct even if userspace
     /// cleared SET_WOWLAN while the platform was asleep.
     pub(super) async fn wake_wowlan_radio(
-        devices: &[Arc<Self>],
+        devices: &[TcbArc<Self>],
     ) -> Result<(), super::mac::MacError> {
-        let mut armed: Vec<&Arc<Self>> = Vec::new();
+        let mut armed: Vec<&TcbArc<Self>> = Vec::new();
         for dev in devices {
             if dev.mac.lock().await.wow_armed() {
                 armed.push(dev);
@@ -1111,8 +1113,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
     /// Capture this actual receiver for ndo open/stop. The event observes
     /// the original registration; native device authority remains in the
     /// existing runtime operation that later services `request_admin`.
-    pub(crate) fn admin_target(self: &Arc<Self>) -> Arc<dyn narf_net::iface::OpenStopTarget> {
-        Arc::new(AdminTarget(Arc::downgrade(self)))
+    pub(crate) fn admin_target(self: &TcbArc<Self>) -> Arc<dyn narf_net::iface::OpenStopTarget> {
+        Arc::new(AdminTarget(TcbArc::downgrade(self)))
     }
 
     /// `IFF_UP` as requested.
@@ -1416,7 +1418,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
     /// The TX pump task: wait for the stack's TX ring, take what is
     /// queued (up to [`TX_PUMP_BATCH`]) and hand it to the TXQs in one
     /// runtime step, so a backlog drains VO → BK ([`super::txq`]).
-    pub async fn tx_pump(self: Arc<Self>, mut cons: Consumer<Frame, TX_RING_N>) {
+    pub async fn tx_pump(self: TcbArc<Self>, mut cons: Consumer<Frame, TX_RING_N>) {
         while let Ok(first) = cons.recv().await {
             if self.deleted.load(Ordering::Acquire) || self.delete_pending.load(Ordering::Acquire) {
                 return;
@@ -1499,7 +1501,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
 
     /// Close the AF_PACKET capture generation (`end_monitor_rx`).
     fn close_monitor(&self) {
-        if let Some(token) = self.monitor_token.lock().take() {
+        let token = self.monitor_token.lock().take();
+        if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
         }
     }
@@ -2236,7 +2239,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
 
     /// The runtime loop task (ends when a recovery failed: the device is
     /// gone).
-    pub async fn run(self: Arc<Self>) {
+    pub async fn run(self: TcbArc<Self>) {
         loop {
             self.service_once().await;
             if self.deleted.load(Ordering::Acquire) || self.shared.is_dead() {
@@ -2927,7 +2930,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         let lifecycle = self
             .virtual_lifecycle
             .as_ref()
@@ -4459,15 +4462,41 @@ impl narf_power::system_pm::AsyncSystemPm
     }
 }
 
+/// Arena-backed `AsyncSystemPm` handle for a PCI netdev: the registry
+/// payload is the wrapper; the device object itself stays driver-private.
+struct PciSystemPm(TcbArc<PciNetdev>);
+
+impl narf_power::system_pm::AsyncSystemPm for PciSystemPm {
+    // Trait methods on the device are called through the trait in scope below.
+    fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        {
+            self.0.prepare_suspend()
+        }
+    }
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        {
+            self.0.prepare_suspend_target(target)
+        }
+    }
+    fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        {
+            self.0.resume_from_suspend()
+        }
+    }
+}
+
 /// All PCI netdevs live under their one physical radio.  The stack's
 /// function-pointer hooks are context-dispatched, so an Ethernet frame can
 /// never fall through to a sibling virtual interface.
-static ACTIVE: IrqSafeSpinLock<Vec<Arc<PciNetdev>>> = IrqSafeSpinLock::new(Vec::new());
+static ACTIVE: IrqSafeSpinLock<TcbVec<TcbArc<PciNetdev>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Snapshot the still-live netdevs bound to one physical WCN6855.  The
 /// snapshot is deliberately taken before any awaits: drivers then serialize
 /// their own MAC operations without holding the global active-netdev lock.
-fn pci_radio_devices(radio_id: u64) -> Vec<Arc<PciNetdev>> {
+fn pci_radio_devices(radio_id: u64) -> Vec<TcbArc<PciNetdev>> {
     ACTIVE
         .lock()
         .iter()
@@ -4532,7 +4561,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> AhbDispatch for Ath11kNetdev<Io, Irq, Q> {
 /// shape (see `register_pci_netdev`), and the dispatch lookup below
 /// filters on the cookie, so a stale entry can only ever route to its
 /// own deleted device, which refuses transmits.
-static AHB_ACTIVE: IrqSafeSpinLock<Vec<Arc<dyn AhbDispatch>>> = IrqSafeSpinLock::new(Vec::new());
+static AHB_ACTIVE: IrqSafeSpinLock<Vec<TcbArc<dyn AhbDispatch>>> = IrqSafeSpinLock::new(Vec::new());
 
 fn ahb_send_context(cookie: u64, bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let dev = AHB_ACTIVE
@@ -4570,7 +4599,7 @@ fn pci_admin(name: &str, up: bool) {
     narf_net::iface::set_link_state(name, up);
 }
 
-struct AdminTarget<Io: RtIo, Irq: DpIrq, Q: RtQmi>(Weak<Ath11kNetdev<Io, Irq, Q>>);
+struct AdminTarget<Io: RtIo, Irq: DpIrq, Q: RtQmi>(TcbWeak<Ath11kNetdev<Io, Irq, Q>>);
 impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> core::fmt::Debug for AdminTarget<Io, Irq, Q> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AdminTarget").finish_non_exhaustive()
@@ -4594,7 +4623,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> narf_net::iface::OpenStopTarget for AdminTa
 /// on the shared device. Generic over the transport: the PCI and AHB
 /// netdevs are the same device shape with different `Io`/`Irq`/`Q` types,
 /// and the registry view does not touch the transport.
-struct Registered<Io: RtIo, Irq: DpIrq, Q: RtQmi>(Arc<Ath11kNetdev<Io, Irq, Q>>);
+struct Registered<Io: RtIo, Irq: DpIrq, Q: RtQmi>(TcbArc<Ath11kNetdev<Io, Irq, Q>>);
 
 impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Interface for Registered<Io, Irq, Q> {
     fn name(&self) -> &str {
@@ -4647,7 +4676,7 @@ fn pci_virtual_create(
     requested_name: &str,
     iftype: u32,
     requested_mac: Option<[u8; 6]>,
-) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
     if parent.shared.is_dead() {
         return Err(WirelessError::HardwareError);
     }
@@ -4676,7 +4705,7 @@ fn pci_virtual_publish(
     iftype: u32,
     requested_mac: Option<[u8; 6]>,
     vdev_id: u32,
-) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
     let lifecycle = parent
         .virtual_lifecycle
         .clone()
@@ -4721,7 +4750,7 @@ fn pci_virtual_publish(
         Some(lifecycle),
     );
     register_pci_netdev(child.clone(), tx_cons, false)?;
-    Ok(child as Arc<dyn WirelessNetIface>)
+    Ok(child as TcbArc<dyn WirelessNetIface>)
 }
 
 fn pci_virtual_delete(dev: &PciNetdev) -> Result<(), WirelessError> {
@@ -4780,7 +4809,7 @@ fn pci_radio_recover<'a>(
         // A WMI/CE reset is pdev-wide. Whichever vdev's task observed the
         // notice coordinates the physical root and every sibling MAC; a
         // child must never reconstruct only its own VIF over a new DP.
-        let devices: Vec<Arc<PciNetdev>> = ACTIVE
+        let devices: Vec<TcbArc<PciNetdev>> = ACTIVE
             .lock()
             .iter()
             .filter(|dev| {
@@ -4857,9 +4886,9 @@ struct Transport {
 /// drifting apart — the exact failure mode the AHB side just fixed.
 #[inline(never)]
 fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
-    dev: Arc<Ath11kNetdev<Io, Irq, Q>>,
+    dev: TcbArc<Ath11kNetdev<Io, Irq, Q>>,
     tx_cons: Consumer<Frame, TX_RING_N>,
-    system_pm: Option<Arc<dyn narf_power::system_pm::AsyncSystemPm>>,
+    system_pm: Option<TcbArc<dyn narf_power::system_pm::AsyncSystemPm>>,
     transport: Transport,
     requested: bool,
 ) -> Result<(), WirelessError> {
@@ -4872,6 +4901,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         narf_power::system_pm::register_async_system_pm(name, pm);
     }
     let (mac, cookie) = (dev.mac(), dev.dispatch_cookie());
+    let _setup = narf_net::iface::DriverSetup::begin();
     if requested {
         narf_net::iface::register_requested(name, mac, cookie, transport.send_context)
             .map_err(|_| WirelessError::Busy)?;
@@ -4943,14 +4973,15 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
 /// name is taken.
 #[inline(never)]
 fn register_pci_netdev(
-    dev: Arc<PciNetdev>,
+    dev: TcbArc<PciNetdev>,
     tx_cons: Consumer<Frame, TX_RING_N>,
     system_pm_owner: bool,
 ) -> Result<(), WirelessError> {
     let cookie = dev.dispatch_cookie();
     ACTIVE.lock().push(dev.clone());
     let system_pm = system_pm_owner.then(|| {
-        let pm: Arc<dyn narf_power::system_pm::AsyncSystemPm> = dev.clone();
+        let pm: TcbArc<dyn narf_power::system_pm::AsyncSystemPm> =
+            TcbArc::new(PciSystemPm(dev.clone()));
         pm
     });
     register_netdev(
@@ -4988,7 +5019,7 @@ fn register_pci_netdev(
 /// multi-vdev/multi-pdev work).
 pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     shared: Arc<Shared<Io, Irq, Q>>,
-    mac: RtMac<Io, Irq, Q>,
+    mac: alloc::boxed::Box<RtMac<Io, Irq, Q>>,
     mac_addr: [u8; 6],
     vdev_id: u32,
 ) -> &'static str {
@@ -4997,7 +5028,7 @@ pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     let (dev, tx_cons) = Ath11kNetdev::new_arc_on_vdev_with_lifecycle(
         name,
         shared,
-        mac,
+        *mac,
         mac_addr,
         netdev_sinks(),
         vdev_id,
@@ -5053,7 +5084,7 @@ pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
 /// lifecycle hooks while selecting vdevs one and two.
 pub fn register_pci(
     shared: Arc<Shared<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>>,
-    mac: RtMac<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>,
+    mac: alloc::boxed::Box<RtMac<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>>,
     mac_addr: [u8; 6],
     vdev_id: u32,
 ) -> &'static str {
@@ -5065,17 +5096,16 @@ pub fn register_pci(
         finish_delete: pci_finish_virtual_delete,
         recover: pci_radio_recover,
     };
-    let (dev, tx_cons) = Ath11kNetdev::new_on_vdev_with_lifecycle(
+    let (dev, tx_cons) = Ath11kNetdev::new_arc_on_vdev_with_lifecycle(
         name,
         shared,
-        mac,
+        *mac,
         mac_addr,
         netdev_sinks(),
         vdev_id,
         2,
         Some(lifecycle),
     );
-    let dev = Arc::new(dev);
     let _ = register_pci_netdev(dev.clone(), tx_cons, true);
     // Bring-up aid: `ath11k.scan=1` / `ath11k.ssid=…` (autoconnect.rs).
     match super::autoconnect::parse(narf_boot::cmdline()) {

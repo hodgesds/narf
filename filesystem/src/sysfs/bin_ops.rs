@@ -12,13 +12,16 @@
 //! three for one attribute of one kobject without changing the kobject
 //! layout every other projection shares.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, shared_arc, IrqSafeSpinLock};
 
 use super::Kobject;
+use crate::published::{self, Published};
 use crate::FsError;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Fallible bin read: bytes from `offset` into the buffer.
 pub type BinRead = Arc<dyn Fn(u64, &mut [u8]) -> Result<usize, FsError> + Send + Sync>;
@@ -58,23 +61,50 @@ impl core::fmt::Debug for BinOps {
     }
 }
 
-type Entry = (Weak<Kobject>, &'static str, BinOps);
+type Entry = (TcbWeak<Kobject>, &'static str, BinOps);
 
 static OPS: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Attach `ops` to attribute `name` of `kobj` (replacing earlier ones).
-pub fn set(kobj: &Arc<Kobject>, name: &'static str, ops: BinOps) {
-    let mut g = OPS.lock();
-    g.retain(|(k, n, _)| {
-        k.strong_count() > 0 && !(core::ptr::eq(k.as_ptr(), Arc::as_ptr(kobj)) && *n == name)
+/// They run in the protection domain that is current here, as the
+/// attribute's other callbacks do.
+pub fn set(kobj: &TcbArc<Kobject>, name: &'static str, ops: BinOps) {
+    let ops = BinOps {
+        read: ops
+            .read
+            .map(|read| published::read(move |at: u64, buf: &mut [u8]| read(at, buf))),
+        write: ops
+            .write
+            .map(|write| published::write(move |at: u64, data: &[u8]| write(at, data))),
+        mmap: ops.mmap.map(|mmap| {
+            let mmap = Published::new(mmap);
+            shared_arc(move || mmap.run(|mmap| mmap())) as BinMmapFn
+        }),
+    };
+    forget(|(k, n, _)| {
+        k.strong_count() == 0 || (core::ptr::eq(k.as_ptr(), TcbArc::as_ptr(kobj)) && *n == name)
     });
-    g.push((Arc::downgrade(kobj), name, ops));
+    lock_with_spare(|| OPS.lock(), 1).push((TcbArc::downgrade(kobj), name, ops));
+}
+
+/// Drop the entries that are `gone`, each with the lock released: what a
+/// callback captured is a driver's.
+fn forget(gone: impl Fn(&Entry) -> bool) {
+    loop {
+        let entry = {
+            let mut ops = OPS.lock();
+            let at = ops.iter().position(&gone);
+            at.map(|at| ops.swap_remove(at))
+        };
+        if entry.is_none() {
+            break;
+        }
+    }
 }
 
 /// Drop every attribute's operations on `kobj`.
 pub fn clear_all(kobj: &Kobject) {
-    OPS.lock()
-        .retain(|(k, _, _)| k.strong_count() > 0 && !core::ptr::eq(k.as_ptr(), kobj));
+    forget(|(k, _, _)| k.strong_count() == 0 || core::ptr::eq(k.as_ptr(), kobj));
 }
 
 fn find(kobj: &Kobject, name: &str) -> Option<BinOps> {
@@ -94,14 +124,23 @@ pub(crate) fn read(
 ) -> Option<Result<usize, FsError>> {
     let read = find(kobj, name)?.read?;
     let size = kobj.bin_attr_size(name).unwrap_or(0);
+    let mut n = buf.len();
     if size != 0 {
         if offset >= size {
             return Some(Ok(0));
         }
-        let n = buf.len().min((size - offset) as usize);
-        return Some(read(offset, &mut buf[..n]));
+        n = n.min((size - offset) as usize);
     }
-    Some(read(offset, buf))
+    Some(active(kobj, name, || read(offset, &mut buf[..n])))
+}
+
+/// Run a callback of the attribute; `-ENODEV` once that is removed.
+fn active<R>(
+    kobj: &Kobject,
+    name: &str,
+    call: impl FnOnce() -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    kobj.active(name, call).unwrap_or(Err(FsError::NoDevice))
 }
 
 /// `sysfs_kf_bin_write`, clamped to the attribute size like Linux:
@@ -124,7 +163,7 @@ pub(crate) fn write(
     if n == 0 {
         return Some(Ok(0));
     }
-    Some(write(offset, &buf[..n]))
+    Some(active(kobj, name, || write(offset, &buf[..n])))
 }
 
 /// `pci_mmap_fits`: a mapping of `len` bytes at byte offset `offset` must
@@ -149,7 +188,7 @@ pub(crate) fn validate_mmap(
     let Some(mmap) = ops.mmap else {
         return Some(Err(FsError::Unsupported));
     };
-    Some(mmap().and_then(|m| {
+    Some(active(kobj, name, || mmap()).and_then(|m| {
         if fits(&m, offset, len) {
             Ok(())
         } else {
@@ -167,7 +206,11 @@ pub(crate) fn mmap_backing(
     len: usize,
 ) -> Option<Result<crate::MmapBacking, FsError>> {
     let mmap = find(kobj, name)?.mmap?;
-    let m = match mmap() {
+    let m = match active(kobj, name, || {
+        // The removal waits for this, and then takes the mapping back.
+        kobj.mapped.store(true, Ordering::Release);
+        mmap()
+    }) {
         Ok(m) => m,
         Err(e) => return Some(Err(e)),
     };

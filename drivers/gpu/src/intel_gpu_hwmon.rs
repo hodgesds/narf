@@ -697,6 +697,9 @@ impl Monitor {
     }
 
     fn publish(self: &Arc<Self>, card: u32) {
+        // The shows read the monitor's samples: they run in the domain that
+        // adds them.
+        let _scope = crate::domain::enter();
         let class = class_register("hwmon");
         let existing = class.child_names();
         let index = (0u32..).find(|n| !existing.iter().any(|name| *name == format!("hwmon{n}")));

@@ -57,7 +57,8 @@ mod tests_retry;
 
 use core::cell::UnsafeCell;
 use core::future::Future;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -68,6 +69,7 @@ use narf_block::{
 };
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_interrupts::affinity::IrqAffinityDesc;
 use narf_interrupts::group_cpus::{
     irq_calc_affinity_vectors, irq_create_affinity_masks, IrqAffinity,
@@ -263,7 +265,9 @@ pub enum AdminOpcode {
     AsyncEventRequest = 0x0C,
 }
 
-fn nvme_admin_irq() {}
+fn nvme_admin_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    narf_interrupts::IrqStatus::Handled
+}
 
 /// Test hook: make the next [`Controller::bring_up`] fail its Identify
 /// Controller command after CC.EN=1, as a controller that rejects or never
@@ -443,6 +447,9 @@ impl Cqe {
     #[inline]
     fn sample(mut word: impl FnMut(usize) -> u64) -> Self {
         let hi = word(1);
+        // The result, and the data the command transferred, are read only
+        // after the phase tag (Linux `dma_rmb` in `nvme_poll_cq`).
+        dma_rmb();
         let lo = word(0);
         Self {
             cmd_specific: lo as u32,
@@ -1669,7 +1676,7 @@ impl Controller {
             }
             // Publish the list before the SQE + doorbell that let
             // the controller fetch it.
-            compiler_fence(Ordering::Release);
+            dma_wmb();
             let sqe = req::dsm_sqe(ns.nsid, page_dma, chunk.len());
             // The range-list page is persistent DMA memory that
             // outlives the command.
@@ -2109,7 +2116,13 @@ impl Controller {
                 if programmed {
                     self.irq_vector = Some(v);
                     self.admin_irq_vector = Some(v);
-                    narf_interrupts::install_handler(v, nvme_admin_irq);
+                    narf_interrupts::IrqAction {
+                        name: "nvme-admin",
+                        cookie: 0,
+                        handler: nvme_admin_irq,
+                        domain: narf_lib::id::DomainId::DRIVER_1,
+                    }
+                    .install(v);
                 } else {
                     // The admin queue has no vector: `admin_irq_vector`
                     // stays `None` (its commands are polled anyway, and the AER
@@ -3418,7 +3431,7 @@ impl Controller {
             core::ptr::write_bytes(page.cpu_mut_ptr::<u8>(), 0, 4096);
             core::ptr::copy_nonoverlapping(wire.as_ptr(), page.cpu_mut_ptr::<u8>(), wire.len());
         }
-        compiler_fence(Ordering::Release);
+        dma_wmb();
         let mut sqe = Sqe::zero();
         sqe.cdw0 = AdminOpcode::SetFeatures as u32;
         sqe.prp1 = page.dma_addr().raw();
@@ -4831,7 +4844,7 @@ fn admin_identify(
     // SAFETY: `page` is a live 4 KiB coherent buffer no command currently
     // targets (the previous Identify into it completed).
     unsafe { core::ptr::write_bytes(page.cpu_mut_ptr::<u8>(), 0, 4096) };
-    compiler_fence(Ordering::Release);
+    dma_wmb();
     let mut sqe = Sqe::zero();
     sqe.cdw0 = AdminOpcode::Identify as u32;
     sqe.nsid = nsid;
@@ -4843,7 +4856,7 @@ fn admin_identify(
 
 /// Copy the 4 KiB Identify result out of `page`.
 fn identify_page_bytes(page: &DmaBuffer) -> Vec<u8> {
-    compiler_fence(Ordering::Acquire);
+    dma_rmb();
     let mut raw = alloc::vec![0u8; 4096];
     // SAFETY: the controller finished writing `page` (its CQE was consumed);
     // `raw` is a fresh heap buffer that cannot overlap it.
@@ -5081,7 +5094,8 @@ fn map_nvme_err(e: NvmeError) -> BlockError {
 
 // ── PCI driver-match registration ─────────────────────────────────────
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// QEMU NVMe vendor / device IDs (Red Hat / NVMe controller).
 pub const QEMU_NVME_VENDOR: u16 = 0x1B36;
@@ -5282,8 +5296,8 @@ const _: () = {
 /// position (slots are only appended or replaced in place). Held only long
 /// enough to copy a `&'static` slot reference out — NEVER across a device
 /// round-trip. See [`InstalledController`].
-static CONTROLLERS: IrqSafeSpinLock<Vec<&'static InstalledController>> =
-    IrqSafeSpinLock::new(Vec::new());
+static CONTROLLERS: SharedRegistryLock<Vec<&'static InstalledController>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn controller_bdf(ctrl: &Controller) -> Option<narf_bus::PcieAddr> {
     match ctrl.device?.addr {
@@ -5407,6 +5421,12 @@ pub struct ControllerGuard {
     /// one that wanted this controller would spin on top of the holder's
     /// stack until `GATE_STALL_FAIL_MS` (`sleep_pumps::NestedBlock`).
     _nested: narf_scheduler::sleep_pumps::NestedBlock,
+    /// What a holder puts into the controller (its queues after a reset, its
+    /// namespaces after a rescan, the published I/O path) is used in every
+    /// protection domain that submits, so it is shared memory whichever
+    /// domain the holder is in: an `NVME_IOCTL_RESET` runs in the device
+    /// file's. A field, so that `Drop` below still publishes inside it.
+    _shared: SharedAllocScope,
 }
 
 impl ControllerGuard {
@@ -5415,6 +5435,7 @@ impl ControllerGuard {
         Self {
             slot,
             _nested: narf_scheduler::sleep_pumps::block_nested(),
+            _shared: SharedAllocScope::enter(),
         }
     }
 }
@@ -5793,6 +5814,8 @@ const NVME_SYNC_SCRATCH_BYTES: usize = 128 * 1024;
 /// the largest size, then to one page; transfers are then split to that size.
 /// The caller holds `slot`'s gate, which is what serialises the contents.
 fn slot_scratch(slot: &InstalledController) -> Option<&'static DmaBuffer> {
+    // The slot keeps it for every later caller.
+    let _shared = SharedAllocScope::enter();
     let mut g = slot.scratch.lock();
     if g.is_none() {
         *g = dma_alloc_coherent(&slot.dma, NVME_SYNC_SCRATCH_BYTES, DomainId::DRIVER_1)
@@ -5919,7 +5942,7 @@ fn sync_io(
                 }
                 // Publish the payload before the SQE + doorbell that lets
                 // the device DMA-read it.
-                compiler_fence(Ordering::Release);
+                dma_wmb();
             }
             ctrl.nvm_io_ns_at(
                 ns,
@@ -5934,7 +5957,7 @@ fn sync_io(
                 // The CQ poll inside `nvm_io_ns_at` is what makes the
                 // device's writes visible; fence so the compiler cannot
                 // hoist this bulk copy above it.
-                compiler_fence(Ordering::Acquire);
+                dma_rmb();
                 // SAFETY: as above, with `dst[at..at + bytes]` in bounds.
                 // Bulk copy rather than a per-byte volatile loop: the
                 // payload is coherent DMA memory, not MMIO.
@@ -6400,6 +6423,9 @@ fn register_queue_stats_proc() {
 /// each behind the registry's `narf.disks` guard), the bound-driver record,
 /// device PM, and the `/dev/nvme<C>` controller node.
 fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusDeviceCap, Write>) {
+    // A rescan ioctl registers from the device file's domain; the registries
+    // are read and called from all.
+    let _shared = SharedAllocScope::enter();
     let bus_path = match device.addr {
         narf_bus::BusAddr::Pcie(a) => ns::bdf_string(a),
         _ => alloc::string::String::new(),
@@ -6452,8 +6478,8 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
         }
     }
     let names = ns::register_namespaces(&ident, &namespaces, |nsid| {
-        alloc::sync::Arc::new(NvmeNamespaceBlock::new(instance, nsid))
-            as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
+        narf_lib::tcb_arena::TcbArc::new(NvmeNamespaceBlock::new(instance, nsid))
+            as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>
     });
     let ctrl_name = ns::controller_name(instance);
     // Record the bind in the framework's bound-driver inventory.
@@ -6470,7 +6496,7 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     // the callbacks receive none.
     narf_power::device_pm::register_device_pm_ops(
         &ctrl_name,
-        alloc::sync::Arc::new(NvmePm { instance, cap }),
+        narf_lib::tcb_arena::TcbArc::new(NvmePm { instance, cap }),
     );
     // `/dev/nvme<C>`: admin passthrough (smartctl / nvme-cli) for this
     // controller. devfs gates it on every one of its namespaces being
@@ -6483,13 +6509,13 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
         if let Some(name) = names.get(index) {
             narf_filesystem::devfs::register_nvme_namespace(
                 name,
-                alloc::sync::Arc::new(chardev::NvmeNsCharDev::new(instance, ns.nsid)),
+                TcbArc::new(chardev::NvmeNsCharDev::new(instance, ns.nsid)),
             );
         }
     }
     narf_filesystem::devfs::register_nvme_controller(
         instance,
-        alloc::sync::Arc::new(chardev::NvmeCharDev::new(instance)),
+        TcbArc::new(chardev::NvmeCharDev::new(instance)),
         names,
     );
 }
@@ -7570,7 +7596,7 @@ pub fn register_pci_driver() {
 
 /// Controllers [`reset_prepare`] stopped, which [`reset_done`] rebuilds
 /// (one already suspended by system PM stays to PM).
-static RESET_PREPARED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static RESET_PREPARED: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 
 /// `pci_error_handlers::reset_prepare` (Linux `nvme_reset_prepare` →
 /// `nvme_disable_prepare_reset(dev, false)` + `nvme_sync_queues`): stop

@@ -71,15 +71,16 @@
 //! | +0x34   | SACT  | SATA Active                     |
 //! | +0x38   | CI    | Command Issue                   |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use crate::req_gate::ReqGate;
 use crate::satl::{self, AtaEnd, AtaFailure, AtaPort, Taskfile};
 
 use narf_block::scsi_device::{ScsiData, ScsiInfo};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_io::{DmaBuffer, DmaDevice};
+use narf_scheduler::device_lock::{DeviceGate, DeviceGuard};
 
 pub use narf_drivers_storage_core::ata_id::*;
 
@@ -153,7 +154,7 @@ const SCRATCH_DATA_OFF: usize = 0x600;
 /// out-of-bounds write reachable from any ≥6-sector registry read.
 const SCRATCH_DATA_MAX: usize = 4096 - SCRATCH_DATA_OFF;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 pub const AHCI_VENDOR: u16 = 0x8086;
 /// QEMU q35 ICH9 AHCI.
@@ -443,9 +444,9 @@ pub struct Ahci {
     /// Serialises synchronous transfers (and this controller's
     /// scratch / transfer-buffer contents) across callers. Spun on
     /// WITHOUT masking interrupts — see
-    /// [`crate::req_gate::ReqGate`] for why this replaces holding
+    /// [`DeviceGate`] for why this replaces holding
     /// the controller lock across a 30-second-budget CI/D2H poll.
-    req_gate: AtomicBool,
+    req_gate: DeviceGate,
     /// This controller's persistent 4 KiB command scratch
     /// (cmd_list@0x000, fis_recv@0x400, cmd_tbl@0x500,
     /// data@0x600), allocated lazily by [`Self::scratch_phys`].
@@ -884,7 +885,7 @@ pub fn port_init_and_classify(
     port_clear_pending(regs, port_index);
 
     // ahci_start_fis_rx: CLB / FB (upper dwords only with S64A), then FRE.
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     if cap & CAP_S64A != 0 {
         regs.write32(off + 0x04, (clb >> 32) as u32);
         regs.write32(off + 0x0C, (fb >> 32) as u32);
@@ -1084,7 +1085,7 @@ impl Ahci {
             block_port: 0,
             capacity: 0,
             _init_dma: None,
-            req_gate: AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             scratch: IrqSafeSpinLock::new(None),
             xfer: IrqSafeSpinLock::new(None),
             disks: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
@@ -1163,7 +1164,7 @@ impl Ahci {
 
         if vector == 0 {
             // No IRQ wired — issue + sync-poll.
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             // SAFETY: identity-mapped MMIO.
             unsafe {
                 self.mmio.write32(off + PORT_CI, bit);
@@ -1183,7 +1184,7 @@ impl Ahci {
         // the caller enforces).
         let mut deadline = narf_time::Deadline::after_ms(5_000);
         let mut waiter = narf_interrupts::wait_for_irq_until(vector, deadline);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: identity-mapped MMIO.
         unsafe {
             self.mmio.write32(off + PORT_CI, bit);
@@ -1611,7 +1612,7 @@ pub unsafe fn identify_device_for(
     regs.write32(off + PORT_CMD, cmd | CMD_ST);
 
     // Issue command 0 by writing PORT_CI bit 0.
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     regs.write32(off + PORT_CI, 1);
 
     // Poll until CI bit clears. responsive_spin_until keeps cursor
@@ -1641,7 +1642,7 @@ pub unsafe fn identify_device_for(
     // Copy out the IDENTIFY DEVICE response. The CI-clear poll
     // above is what makes the device's writes visible; fence so
     // the bulk copy cannot be hoisted above it.
-    compiler_fence(Ordering::Acquire);
+    dma_rmb();
     let mut out = [0u8; 512];
     // SAFETY: `data_buf` is the base of the 512-byte DMA region the
     // HBA filled with the IDENTIFY response; `out` is a stack array
@@ -1761,7 +1762,7 @@ pub unsafe fn flush_cache_for(
     let cmd = regs.read32(off + PORT_CMD);
     regs.write32(off + PORT_CMD, cmd | CMD_ST);
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     regs.write32(off + PORT_CI, 1);
 
     // A flush drains the whole write cache; spinning media can
@@ -1939,7 +1940,7 @@ pub unsafe fn dsm_trim_for(
         let cmd = regs.read32(off + PORT_CMD);
         regs.write32(off + PORT_CMD, cmd | CMD_ST);
 
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         regs.write32(off + PORT_CI, 1);
 
         let mut errored = false;
@@ -2165,7 +2166,7 @@ pub unsafe fn ahci_write_lba_xfer(
         ahci.mmio.write32(off + PORT_CMD, cmd | CMD_ST);
     }
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: same.
     unsafe {
         ahci.mmio.write32(off + 0x38, 1);
@@ -2395,7 +2396,7 @@ pub unsafe fn ahci_read_lba_xfer(
         ahci.mmio.write32(off + PORT_CMD, cmd | CMD_ST);
     }
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: same.
     unsafe {
         ahci.mmio.write32(off + 0x38, 1);
@@ -2425,7 +2426,7 @@ pub unsafe fn ahci_read_lba_xfer(
 
     // The CI-clear poll above is what makes the device's writes
     // visible; fence so the bulk copy cannot be hoisted above it.
-    compiler_fence(Ordering::Acquire);
+    dma_rmb();
     // SAFETY: `data_buf` is the base of the DMA area the HBA filled
     // with the read payload (bytes ≤ stage.cap and
     // ≤ out.len(), both checked at entry); `out` is a kernel slice
@@ -2680,7 +2681,7 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     // The IRQ-signalled completion above is what makes the device's
     // writes visible; fence so the bulk copy cannot be hoisted above
     // it.
-    compiler_fence(Ordering::Acquire);
+    dma_rmb();
     // SAFETY: `data_buf` is the base of the DMA area the HBA filled
     // with the read payload (bytes ≤ stage.cap,
     // checked at entry); `out` is a kernel slice that cannot overlap
@@ -3178,7 +3179,7 @@ unsafe fn ahci_lba_ncq(
 
     // Set PORT_SACT bit `tag` BEFORE PORT_CI to mark this command
     // queued (NCQ requirement, AHCI 1.3.1 §5.3.13).
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     let bit = 1u32 << tag;
     // SAFETY: same.
     unsafe {
@@ -3212,7 +3213,7 @@ unsafe fn ahci_lba_ncq(
     // device's writes visible; fence so the bulk copy cannot be
     // hoisted above it.
     if !write {
-        compiler_fence(Ordering::Acquire);
+        dma_rmb();
         // SAFETY: `data_buf` is the base of the DMA area the HBA
         // filled for this read (bytes ≤ stage.cap and
         // ≤ out.len(), both checked at entry); `out` is a
@@ -3371,7 +3372,7 @@ pub unsafe fn pmp_read_gscr(ahci: &Ahci, port_idx: u8, reg: u8) -> Result<u32, A
         ahci.mmio.write32(off + PORT_CMD, cmd | CMD_ST);
     }
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: identity-mapped MMIO.
     unsafe {
         ahci.mmio.write32(off + 0x38, 1); // issue slot 0
@@ -3664,7 +3665,7 @@ pub unsafe fn atapi_send_cdb(
         ahci.mmio.write32(off + PORT_CMD, cmd | CMD_ST);
     }
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: identity-mapped MMIO.
     unsafe {
         ahci.mmio.write32(off + PORT_CI, 1);
@@ -4022,7 +4023,7 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
         self.check_live()?;
         // Interrupts stay enabled for the whole transfer: hold the
         // device's request gate, not an IRQ-masking lock. See
-        // `crate::req_gate::ReqGate`.
+        // `DeviceGate`.
         let _gate = self.ahci.port_gate(self.port);
         self.check_live()?;
         let stage = DmaStage {
@@ -4325,8 +4326,8 @@ impl Drop for Waiting<'_> {
 
 /// Let others run while waiting for what somebody else has.
 fn give_way() {
-    if !narf_scheduler::cooperative_yield() {
-        // As in `ReqGate::acquire`.
+    if !narf_scheduler::device_lock::give_way() {
+        // As in `DeviceLock::lock`.
         narf_lib::sync::service_masked_spin();
         for _ in 0..64 {
             core::hint::spin_loop();
@@ -4374,7 +4375,7 @@ impl AhciPort {
             if self.ahci.is_suspended() {
                 return Err(AtaFailure::Gone);
             }
-            if let Some(_gate) = ReqGate::try_acquire(&self.ahci.req_gate) {
+            if let Some(_gate) = self.ahci.req_gate.try_lock() {
                 if self.ahci.is_suspended() {
                     return Err(AtaFailure::Gone);
                 }
@@ -4393,7 +4394,7 @@ impl AhciPort {
             give_way();
         }
         loop {
-            if let Some(_gate) = ReqGate::try_acquire(&self.ahci.req_gate) {
+            if let Some(_gate) = self.ahci.req_gate.try_lock() {
                 self.ahci.look_at_guest(self.port);
                 let mut guest = guest.lock();
                 match core::mem::replace(&mut *guest, Guest::None) {
@@ -4465,10 +4466,10 @@ pub(crate) fn command_progress(regs: &impl AhciRegs, off: u64, old_error: bool) 
 impl Ahci {
     /// The request gate for a block request to `port`, once no command of
     /// someone else's is on it.
-    fn port_gate(&self, port: u8) -> ReqGate<'_> {
+    fn port_gate(&self, port: u8) -> DeviceGuard<'_, ()> {
         let mut waiting = None;
         loop {
-            let gate = ReqGate::acquire(&self.req_gate);
+            let gate = self.req_gate.lock();
             self.look_at_guest(port);
             if !self.has_guest(port) {
                 self.wake_port(port);
@@ -4483,9 +4484,9 @@ impl Ahci {
     /// The request gate once no port has a command on it. Those that have
     /// one at `patience` are given up. With a `patience` this is for suspend,
     /// where no other task may run.
-    fn quiet_gate(&self, patience: Option<narf_time::Deadline>) -> ReqGate<'_> {
+    fn quiet_gate(&self, patience: Option<narf_time::Deadline>) -> DeviceGuard<'_, ()> {
         loop {
-            let gate = ReqGate::acquire(&self.req_gate);
+            let gate = self.req_gate.lock();
             let give_up = patience.is_some_and(|p| p.expired());
             for port in 0..32 {
                 self.look_at_guest(port);
@@ -4519,7 +4520,7 @@ impl Ahci {
         if !self.has_guest(port) {
             return false;
         }
-        if let Some(_gate) = ReqGate::try_acquire(&self.req_gate) {
+        if let Some(_gate) = self.req_gate.try_lock() {
             self.look_at_guest(port);
         }
         self.has_guest(port)
@@ -4765,7 +4766,7 @@ impl Ahci {
         regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_FRE);
         regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_ST);
         let old_error = regs.read32(off + PORT_TFD) & 1 != 0;
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         regs.write32(off + PORT_CI, 1);
         let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
         Ok(Flight {
@@ -4799,7 +4800,7 @@ impl Ahci {
             old_error,
             ..
         } = flight;
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         // The last error may have come with the end.
         let (_, errors) = command_progress(&regs, off, old_error);
         let registers = regs.read32(off + PORT_TFD);
@@ -4918,8 +4919,7 @@ fn publish_atapi(ctrl: &'static Ahci, first_host_no: u32, first_print_id: u32) {
 /// AHCI function installs, not just the first). Held only long
 /// enough to read an installed device's address — NEVER across a
 /// device round-trip, which busy-polls CI-clear/D2H with a
-/// 30-second budget. See [`crate::req_gate`] for the livelock this
-/// prevents.
+/// 30-second budget. See [`narf_scheduler::device_lock`].
 ///
 /// Each controller is individually boxed: growing the `Vec` never
 /// moves an installed `Ahci`, and entries are never removed, so
@@ -4928,8 +4928,8 @@ fn publish_atapi(ctrl: &'static Ahci, first_host_no: u32, first_print_id: u32) {
 /// `vec_box` suggestion of `Vec<Ahci>` would reintroduce the
 /// move-on-grow hazard.)
 #[allow(clippy::vec_box)]
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<alloc::boxed::Box<Ahci>>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static CONTROLLERS: SharedRegistryLock<alloc::vec::Vec<alloc::boxed::Box<Ahci>>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// The first probed HBA, WITHOUT holding the registry lock for the
 /// caller's use of it.
@@ -5306,7 +5306,7 @@ fn ahci_resume_all() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
 
 fn ahci_resume_controller(ctrl: &Ahci) -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
-    let _gate = ReqGate::acquire(&ctrl.req_gate);
+    let _gate = ctrl.req_gate.lock();
     ctrl.asleep.store(0, Ordering::Relaxed);
     // Re-run the probe init sequence against the SAME mapped BAR
     // and the SAME init DMA areas (the mapping and the areas
@@ -5561,8 +5561,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 }),
             );
         }
-        let surface = alloc::sync::Arc::new(AhciBlockSync::new(ctrl, planned.port))
-            as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
+        let surface = narf_lib::tcb_arena::TcbArc::new(AhciBlockSync::new(ctrl, planned.port))
+            as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>;
         narf_block::register_block_device_with_identity(name, surface.clone(), planned.identity);
         let port = AhciPort::new(ctrl, planned.port);
         if let Some(id) = port.identify(satl::ATA_CMD_ID_ATA) {
@@ -5653,12 +5653,4 @@ pub fn with_controller<R>(f: impl FnOnce(&Ahci) -> R) -> Option<R> {
     let ahci = probed_ahci()?;
     let _gate = ahci.quiet_gate(None);
     Some(f(ahci))
-}
-
-#[allow(dead_code)]
-fn unused_silencer(mmio: &MmioRegion) {
-    // Force compiler to keep compiler_fence import alive in low-cfg
-    // builds.
-    let _ = mmio;
-    compiler_fence(Ordering::SeqCst);
 }

@@ -26,7 +26,6 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_uevent_attr, kobject_emit_uevent,
@@ -36,9 +35,10 @@ use narf_filesystem::uevent::UeventAction;
 
 use super::ClassDevice;
 use crate::fwnode::{relative_link, software_node_notify, software_node_notify_remove};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `/sys/class/typec_mux` (`class_register(&typec_mux_class)`).
-pub fn class_dir() -> Arc<Kobject> {
+pub fn class_dir() -> TcbArc<Kobject> {
     class_register("typec_mux")
 }
 
@@ -48,7 +48,7 @@ pub fn typec_mux_class_init() {
     let _ = class_dir();
 }
 
-fn virtual_container(class: &str) -> Arc<Kobject> {
+fn virtual_container(class: &str) -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let virt = get_or_create_child(&devices, "virtual");
     get_or_create_child(&virt, class)
@@ -61,7 +61,7 @@ pub fn uevent_body(devtype: &str) -> String {
 
 /// Create the device's node, link it into the class and announce it with
 /// `KOBJ_ADD`. Idempotent.
-pub(crate) fn publish(dev: &ClassDevice, parent: Option<&Arc<Kobject>>) {
+pub(crate) fn publish(dev: &ClassDevice, parent: Option<&TcbArc<Kobject>>) {
     if dev.kobj.lock().is_some() {
         return;
     }
@@ -102,7 +102,8 @@ pub(crate) fn unpublish(dev: &ClassDevice) {
         software_node_notify_remove(&node, fwnode);
     }
     class_register(dev.class_name()).remove_symlink(dev.name());
-    let container = match dev.parent.lock().take() {
+    let parent = dev.parent.lock().take();
+    let container = match parent {
         Some(parent) => parent
             .get_child(dev.class_name())
             .map(|c| (Some(parent), c)),

@@ -53,8 +53,10 @@
 //! carried to this qdisc yet, so `low_rate_threshold` does not yet
 //! catch a socket-paced flow that arrives without an EDT.
 
-use alloc::vec::Vec;
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use alloc::collections::BTreeSet;
+
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 /// `TC_PRIO_CONTROL` (`include/uapi/linux/pkt_sched.h`): the priority
 /// whose packets take fq's internal FIFO.
@@ -173,7 +175,7 @@ enum List {
 
 #[derive(Debug)]
 struct Flow<T> {
-    queue: TcbDeque<Queued<T>>,
+    queue: TcbQueue<Queued<T>>,
     credit: i32,
     list: List,
     /// `time_next_packet`: earliest departure the maxrate shaping
@@ -184,7 +186,7 @@ struct Flow<T> {
 impl<T> Default for Flow<T> {
     fn default() -> Self {
         Self {
-            queue: TcbDeque::new(),
+            queue: TcbQueue::new(),
             credit: 0,
             list: List::None,
             time_next_packet_ns: 0,
@@ -205,11 +207,11 @@ struct Current {
 pub struct FqQueue<T> {
     params: FqParams,
     flows: TcbVec<Flow<T>>,
-    new_flows: TcbDeque<usize>,
-    old_flows: TcbDeque<usize>,
+    new_flows: TcbQueue<usize>,
+    old_flows: TcbQueue<usize>,
     current: Option<Current>,
     /// `TC_PRIO_CONTROL` FIFO (`q->internal`).
-    internal: TcbDeque<Queued<T>>,
+    internal: TcbQueue<Queued<T>>,
     qlen: u32,
     backlog: u32,
     stats: FqStats,
@@ -232,10 +234,10 @@ impl<T> FqQueue<T> {
         Self {
             params,
             flows,
-            new_flows: TcbDeque::new(),
-            old_flows: TcbDeque::new(),
+            new_flows: TcbQueue::new(),
+            old_flows: TcbQueue::new(),
             current: None,
-            internal: TcbDeque::new(),
+            internal: TcbQueue::new(),
             qlen: 0,
             backlog: 0,
             stats: FqStats::default(),
@@ -376,7 +378,7 @@ impl<T> FqQueue<T> {
         // Flows skipped this call because their head is throttled;
         // each is looked at once, so a queue of only throttled flows
         // terminates with the earliest EDT.
-        let mut skipped: Vec<usize> = Vec::new();
+        let mut skipped = BTreeSet::new();
         let mut next_edt: Option<u64> = None;
         loop {
             let Some(cur) = self.pick_flow(&skipped) else {
@@ -400,7 +402,7 @@ impl<T> FqQueue<T> {
                     List::New => self.new_flows.push_back(cur.flow),
                     _ => self.old_flows.push_back(cur.flow),
                 }
-                skipped.push(cur.flow);
+                skipped.insert(cur.flow);
                 continue;
             }
             if flow.credit <= 0 {
@@ -414,7 +416,7 @@ impl<T> FqQueue<T> {
                 if skipped.contains(&cur.flow) {
                     break;
                 }
-                skipped.push(cur.flow);
+                skipped.insert(cur.flow);
                 continue;
             }
             let head = self.pop_head(cur.flow).expect("head checked");
@@ -504,8 +506,8 @@ impl<T> FqQueue<T> {
     }
 
     /// `qdisc_reset`: every queued packet, for the caller to drop.
-    pub fn take_all(&mut self) -> Vec<T> {
-        let mut out = Vec::with_capacity(self.qlen as usize);
+    pub fn take_all(&mut self) -> TcbChunks<T> {
+        let mut out = TcbChunks::new();
         while let Some(q) = self.internal.pop_front() {
             out.push(q.pkt);
         }
@@ -526,7 +528,7 @@ impl<T> FqQueue<T> {
     /// The flow to serve next, honouring new-flow priority and never
     /// re-picking a flow in `skipped` (throttled or spent this call)
     /// while another listed flow remains.
-    fn pick_flow(&mut self, skipped: &[usize]) -> Option<Current> {
+    fn pick_flow(&mut self, skipped: &BTreeSet<usize>) -> Option<Current> {
         if let Some(cur) = self.current {
             if skipped.contains(&cur.flow) {
                 self.current = None;
@@ -596,7 +598,7 @@ impl<T> FqQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
 
     fn params() -> FqParams {
         FqParams {
@@ -847,7 +849,7 @@ mod tests {
         let mut q = FqQueue::new(params());
         q.enqueue(1, 0, 60, 0, 0, "a").unwrap();
         q.enqueue(2, TC_PRIO_CONTROL, 60, 0, 0, "b").unwrap();
-        let mut all = q.take_all();
+        let mut all: Vec<_> = q.take_all().into_iter().collect();
         all.sort();
         assert_eq!(all, vec!["a", "b"]);
         assert_eq!(q.qlen(), 0);

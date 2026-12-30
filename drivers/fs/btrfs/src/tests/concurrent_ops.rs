@@ -14,8 +14,9 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Job = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Run each `(cpu, job)` on its CPU and wait for all of them.
@@ -37,12 +38,7 @@ fn run_parallel(jobs: Vec<(u32, Job)>) -> Result<(), &'static str> {
             cpu,
         );
     }
-    let mut spins = 0u64;
-    while done.load(Ordering::Acquire) < count && spins < 40_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
-    if done.load(Ordering::Acquire) < count {
+    if !wait_for(WAIT_LONG, || done.load(Ordering::Acquire) >= count) {
         return Err("the concurrent operations did not finish (deadlock?)");
     }
     if failed.load(Ordering::Acquire) != 0 {
@@ -51,7 +47,7 @@ fn run_parallel(jobs: Vec<(u32, Job)>) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn fresh() -> Result<(Arc<WritableSparseDevice>, Vol), &'static str> {
+fn fresh() -> Result<(TcbArc<WritableSparseDevice>, Vol), &'static str> {
     if narf_lib::smp::cpu_count() < 5 {
         return Err("skip");
     }
@@ -223,7 +219,7 @@ fn rename_across() -> Result<(), &'static str> {
             }
         }
     }
-    let mover = |from: Arc<dyn DirOps>, to: Arc<dyn DirOps>, tag: &'static str| -> Job {
+    let mover = |from: TcbArc<dyn DirOps>, to: TcbArc<dyn DirOps>, tag: &'static str| -> Job {
         Box::pin(async move {
             for _ in 0..ROUNDS {
                 for i in 0..FILES {
@@ -484,7 +480,7 @@ fn quota_two_handles() -> Result<(), &'static str> {
     ) {
         return Err("qgroup limit failed");
     }
-    let files: Vec<Arc<dyn FileOps>> = ["q1", "q2"]
+    let files: Vec<TcbArc<dyn FileOps>> = ["q1", "q2"]
         .iter()
         .map(|n| {
             poll_once(root.create(n))
@@ -555,7 +551,7 @@ fn rm_rf_beside_writers() -> Result<(), &'static str> {
     let tree = poll_once(root.mkdir("tree"))
         .and_then(|r| r.ok())
         .ok_or("mkdir failed")?;
-    let mut held: Vec<Arc<dyn FileOps>> = Vec::new();
+    let mut held: Vec<TcbArc<dyn FileOps>> = Vec::new();
     for d in 0..DIRS {
         let dir = poll_once(tree.mkdir(&format!("d{d}")))
             .and_then(|r| r.ok())
@@ -804,7 +800,7 @@ fn lookups_beside_evictions() -> Result<(), &'static str> {
             Ok(())
         })
     };
-    let looker = |dir: Arc<dyn DirOps>, stop: Arc<AtomicU32>| -> Job {
+    let looker = |dir: TcbArc<dyn DirOps>, stop: Arc<AtomicU32>| -> Job {
         Box::pin(async move {
             let mut rounds = 0u32;
             while stop.load(Ordering::Acquire) == 0 || rounds == 0 {
@@ -884,12 +880,7 @@ fn sync_lookup_parks() -> Result<(), &'static str> {
             CPU,
         );
     }
-    let mut spins = 0u64;
-    while !held.load(Ordering::Acquire) && spins < 4_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
-    if !held.load(Ordering::Acquire) {
+    if !wait_for(WAIT_SHORT, || held.load(Ordering::Acquire)) {
         return Err("the I/O lock holder never ran");
     }
     {
@@ -915,21 +906,12 @@ fn sync_lookup_parks() -> Result<(), &'static str> {
         );
     }
     // The pinned peer runs while the lookup waits for the lock.
-    let mut spins = 0u64;
-    while ticks.load(Ordering::Acquire) < 20 && spins < 20_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
-    let peer_ran = ticks.load(Ordering::Acquire) >= 20;
+    let peer_ran = wait_for(WAIT_LONG, || ticks.load(Ordering::Acquire) >= 20);
     if looked.load(Ordering::Acquire) != 0 {
         return Err("the lookup finished while the I/O lock was held");
     }
     release.store(true, Ordering::Release);
-    let mut spins = 0u64;
-    while looked.load(Ordering::Acquire) == 0 && spins < 20_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
+    let _ = wait_for(WAIT_LONG, || looked.load(Ordering::Acquire) != 0);
     if !peer_ran {
         return Err("a task pinned to the CPU never ran while a sync lookup waited there");
     }
@@ -983,12 +965,7 @@ fn handoff_wakes_parked_waiter() -> Result<(), &'static str> {
             );
         }
         // Wait until the waiter is queued (and parked).
-        let mut spins = 0u64;
-        while lock.held_state().waiters == 0 && spins < 4_000_000_000 {
-            core::hint::spin_loop();
-            spins += 1;
-        }
-        if lock.held_state().waiters == 0 {
+        if !wait_for(WAIT_SHORT, || lock.held_state().waiters != 0) {
             return Err("the waiter never queued");
         }
         // Release and take it straight back, ahead of the woken waiter.
@@ -997,28 +974,20 @@ fn handoff_wakes_parked_waiter() -> Result<(), &'static str> {
             Some(guard) => guard,
             // The waiter ran first and has it: no hand-off this round.
             None => {
-                let mut spins = 0u64;
-                while got.load(Ordering::Acquire) == 0 && spins < 4_000_000_000 {
-                    core::hint::spin_loop();
-                    spins += 1;
-                }
-                if got.load(Ordering::Acquire) == 0 {
+                if !wait_for(WAIT_SHORT, || got.load(Ordering::Acquire) != 0) {
                     return Err("a woken waiter never took a free lock");
                 }
                 continue;
             }
         };
         // Let the passed-over waiter re-queue at the front.
-        let mut spins = 0u64;
-        while lock.held_state().waiters == 0 && spins < 4_000_000_000 {
-            core::hint::spin_loop();
-            spins += 1;
-        }
+        let _ = wait_for(WAIT_SHORT, || lock.held_state().waiters != 0);
         drop(holder);
         // Granted: the waiter must run and claim it within 100 ms.
         let deadline =
             narf_time::now_cycles().saturating_add(narf_time::wall::ns_to_cycles(100_000_000));
         while got.load(Ordering::Acquire) == 0 && narf_time::now_cycles() < deadline {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
         if got.load(Ordering::Acquire) == 0 {
@@ -1035,6 +1004,7 @@ fn handoff_wakes_parked_waiter() -> Result<(), &'static str> {
         let deadline =
             narf_time::now_cycles().saturating_add(narf_time::wall::ns_to_cycles(100_000_000));
         while lock.held_state().locked && narf_time::now_cycles() < deadline {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
         if lock.held_state().locked {
@@ -1097,12 +1067,7 @@ fn anonymous_commit_waits_for_a_task_close() -> Result<(), &'static str> {
             1,
         );
     }
-    let mut spins = 0u64;
-    while !closed.load(Ordering::Acquire) && spins < 4_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
-    if !closed.load(Ordering::Acquire) {
+    if !wait_for(WAIT_SHORT, || closed.load(Ordering::Acquire)) {
         return Err("the closing task never ran");
     }
     let mut sync = vol.sync_to_disk();
@@ -1137,6 +1102,7 @@ fn anonymous_commit_waits_for_a_task_close() -> Result<(), &'static str> {
             );
             return Err("the commit never ran after the close was released");
         }
+        narf_lib::sync::service_masked_spin();
         if closer_done.load(Ordering::Acquire) {
             // The guard is gone; poll promptly to drive the commit's steps.
             core::hint::spin_loop();

@@ -418,7 +418,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// A metadata write into the running transaction: each filesystem block
     /// the range touches is read whole (the running copy first), patched and
     /// kept there. The device is untouched until the commit.
-    pub(crate) async fn journal_write(&self, byte_off: u64, src: &[u8]) -> Result<(), FsError> {
+    pub(crate) fn journal_write<'a>(
+        &'a self,
+        byte_off: u64,
+        src: &'a [u8],
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + 'a {
+        narf_memory::context::nofs(self.journal_write_in_scope(byte_off, src))
+    }
+
+    /// [`Self::journal_write`], with reclaim kept out of filesystems.
+    async fn journal_write_in_scope(&self, byte_off: u64, src: &[u8]) -> Result<(), FsError> {
         let Some(jbd) = self.jbd.as_ref() else {
             return Err(FsError::Io(narf_block::BlockError::IOError));
         };
@@ -682,7 +691,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// running transaction becomes the committing one and an empty one
     /// starts (`jbd2_journal_commit_transaction` up to `T_FLUSH`). Waits for
     /// a commit already writing. `None` when there is nothing to commit.
-    pub(crate) async fn journal_commit_begin(&self) -> Result<Option<CommitTicket<'_>>, FsError> {
+    pub(crate) fn journal_commit_begin(
+        &self,
+    ) -> impl core::future::Future<Output = Result<Option<CommitTicket<'_>>, FsError>> + '_ {
+        narf_memory::context::nofs(self.journal_commit_begin_in_scope())
+    }
+
+    /// [`Self::journal_commit_begin`], with reclaim kept out of filesystems.
+    async fn journal_commit_begin_in_scope(&self) -> Result<Option<CommitTicket<'_>>, FsError> {
         let Some(jbd) = self.jbd.as_ref() else {
             return Ok(None);
         };
@@ -777,7 +793,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// The rest of a commit: the committing transaction's log, commit
     /// block and checkpoint. Needs no `inode_update_lock`. On failure the
     /// journal is aborted and the volume goes read-only.
-    pub(crate) async fn journal_commit_finish(
+    pub(crate) fn journal_commit_finish<'a>(
+        &'a self,
+        ticket: CommitTicket<'a>,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + 'a {
+        narf_memory::context::nofs(self.journal_commit_finish_in_scope(ticket))
+    }
+
+    /// [`Self::journal_commit_finish`], with reclaim kept out of filesystems.
+    async fn journal_commit_finish_in_scope(
         &self,
         mut ticket: CommitTicket<'_>,
     ) -> Result<(), FsError> {
@@ -839,13 +863,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // committing copy, read below: the log and the checkpoint both
         // carry it.
         let _sb = jbd.sb_lock.lock().await;
-        let blocks: Vec<(u64, Arc<[u8]>)> = jbd
-            .blocks
-            .lock()
-            .committing
-            .iter()
-            .map(|(&b, d)| (b, d.clone()))
-            .collect();
+        let blocks: Vec<(u64, Arc<[u8]>)> = narf_lib::sync::snapshot_pre_reserved(
+            || jbd.blocks.lock(),
+            |held| held.committing.len(),
+            |held, blocks| blocks.extend(held.committing.iter().map(|(&b, d)| (b, d.clone()))),
+        );
         if journal.flushed {
             journal
                 .update_sb_log_tail(&mut io, tid, head)
@@ -910,7 +932,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// (`jbd2_trans_will_send_data_barrier` is false for it, so
     /// `needs_barrier`). Unlike `sync_metadata` this neither commits other
     /// files' work for nothing nor drains the orphan list.
-    pub(crate) async fn journal_complete(&self, tid: u32) -> Result<(), FsError> {
+    pub(crate) fn journal_complete(
+        &self,
+        tid: u32,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.journal_complete_in_scope(tid))
+    }
+
+    /// [`Self::journal_complete`], with reclaim kept out of filesystems.
+    async fn journal_complete_in_scope(&self, tid: u32) -> Result<(), FsError> {
         self.check_not_aborted()?;
         if self.is_read_only() {
             // Looked at again: an error stops the mount and then makes it
@@ -964,7 +994,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// `jbd2_journal_flush` at remount read-only and unmount: commit, then
     /// mark the log empty (`s_start = 0`).
-    pub(crate) async fn journal_flush(&self) -> Result<(), FsError> {
+    pub(crate) fn journal_flush(
+        &self,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.journal_flush_in_scope())
+    }
+
+    /// [`Self::journal_flush`], with reclaim kept out of filesystems.
+    async fn journal_flush_in_scope(&self) -> Result<(), FsError> {
         self.journal_commit().await?;
         let Some(jbd) = self.jbd.as_ref() else {
             return Ok(());

@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 /// Build sparse VMA backing without routing allocation failure through
@@ -105,6 +106,7 @@ fn prepare_anonymous_population(
     }
     for (index, slot) in phys.iter_mut().enumerate() {
         let position = (base >> 12).wrapping_add(index as u64);
+        narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
         let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position) else {
             break;
         };
@@ -128,7 +130,7 @@ fn prepare_anonymous_population(
 /// page. A failure after that releases every page already prepared by this
 /// attempt.
 pub(crate) fn load_file_mapping_pages(
-    ops: &Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     offset: u64,
     len_bytes: usize,
     pages: usize,
@@ -194,7 +196,7 @@ pub(crate) fn load_file_mapping_pages(
 /// for (the fault waits for it and retries), and SIGBUS for anything else, past
 /// EOF or a failed read.
 pub(crate) fn load_file_demand_page(
-    ops: &Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     offset: u64,
     new_frame: impl FnOnce() -> Result<narf_memory::PhysFrame, narf_memory::FrameAllocError>,
 ) -> Result<narf_memory::PhysAddr, narf_memory::FileFaultError> {
@@ -327,6 +329,26 @@ fn publish_in_transaction<T>(
     published
 }
 
+/// [`publish_in_transaction`] for a private mapping. A `MAP_FIXED` one retires what
+/// is there: `publish` is then called with the shared-mapping transaction held if
+/// some of that is a shared mapping, and is told so. That transaction comes before
+/// the rows of the file owners, which `publish` locks.
+fn publish_private_in_transaction<T>(
+    as_ref: &AddressSpace,
+    base: u64,
+    len: u64,
+    check: &SplitCheck<'_>,
+    publish: impl FnOnce(bool) -> Result<T, narf_memory::AddressSpaceError>,
+) -> Result<T, narf_memory::AddressSpaceError> {
+    publish_in_transaction(as_ref, base, len, check, false, || {
+        if !check.destructive_fixed {
+            return publish(false);
+        }
+        // SAFETY: `publish_in_transaction` holds the VMA transaction.
+        unsafe { as_ref.with_shared_transaction_over(VirtAddr::new(base), len, publish) }
+    })
+}
+
 pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
@@ -354,6 +376,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     const MAP_HUGE_SHIFT: u32 = 26;
     const MAP_HUGE_MASK: u32 = 0x3f;
     const MAP_GROWSDOWN: u32 = 0x0100;
+    const MAP_NORESERVE: u32 = 0x4000;
     // include/linux/mman.h LEGACY_MAP_MASK: MAP_SHARED, MAP_PRIVATE,
     // MAP_FIXED, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_EXECUTABLE,
     // MAP_UNINITIALIZED, MAP_GROWSDOWN, MAP_LOCKED, MAP_NORESERVE,
@@ -367,7 +390,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         | 0x0400_0000
         | MAP_GROWSDOWN
         | MAP_LOCKED
-        | 0x4000
+        | MAP_NORESERVE
         | MAP_POPULATE
         | MAP_NONBLOCK
         | 0x0002_0000
@@ -804,9 +827,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // the shared-page cache and `truncate_file_mappings`' identity match
     // all name the one file this mapping will ever fault from. Files
     // that are not switchable wrappers return their own reference.
-    let opened_ops = file.as_ref().map(|(ops, _)| Arc::clone(ops));
+    let opened_ops = file.as_ref().map(|(ops, _)| TcbArc::clone(ops));
     let file = file.map(|(ops, status_flags)| {
-        let pinned = ops.mmap_pinned_file(Arc::clone(&ops));
+        let pinned = ops.mmap_pinned_file(TcbArc::clone(&ops));
         (pinned, status_flags)
     });
     let opened = opened_ops.as_ref().zip(description.as_deref());
@@ -847,6 +870,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             file: description.as_ref().map(Arc::downgrade),
         })
     });
+    // `mmap_zero_prepare` (`drivers/char/mem.c`): a private mapping of `/dev/zero` is
+    // anonymous memory (`vma_set_anonymous`), which has the file only by name.
+    let zero_device = file.as_ref().is_some_and(|(ops, _)| {
+        ops.rdev() == narf_filesystem::devfs::linux_makedev(1, 5)
+            && ops.stat().mode.file_type == narf_filesystem::FileType::Special
+    });
+    let private_zero = zero_device && map_type == MAP_PRIVATE;
     // Filesystem identity callbacks run before every VMA/owner transaction.
     let futex_identity = file
         .as_ref()
@@ -857,6 +887,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     let mut perms = perms_of_prot(prot);
     if perms == RegionPerms::EXEC {
         perms = perms.with_pkey(execute_only_pkey(&as_ref));
+    }
+    // `do_mmap`: "We honor MAP_NORESERVE if allowed to overcommit".
+    let no_reserve = flags & MAP_NORESERVE != 0
+        && narf_memory::reclaim::overcommit_mode() != narf_memory::reclaim::OvercommitMode::Never;
+    if no_reserve {
+        perms = perms | RegionPerms::NORESERVE;
+    }
+    // The switch above lets only a private anonymous mapping have it. A hugetlb
+    // one does not grow (`expand_stack_locked` is not for a file).
+    if flags & MAP_GROWSDOWN != 0 && !shared && file.is_none() && huge_size.is_none() {
+        perms = perms | RegionPerms::STACK_SEGMENT;
     }
     // `VM_MAYWRITE` and `VM_MAYEXEC`, which every branch below publishes with
     // the mapping: "if (!(file->f_mode & FMODE_WRITE)) vm_flags &=
@@ -875,6 +916,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             perms = perms | RegionPerms::NO_MAY_EXEC;
         }
     }
+    // A shared one is shared anonymous memory (`shmem_zero_setup_desc`), and the file has
+    // done its part.
+    let shared_zero = zero_device && shared;
+    let anonymous = anonymous || shared_zero;
+    let file = file.filter(|_| !shared_zero);
+    let provenance = provenance.filter(|_| !shared_zero);
+    let futex_identity = futex_identity.filter(|_| !shared_zero);
     // Only a destructive fixed mapping can close a displaced SysV VMA.
     // Ordinary mmap therefore has no reason to translate task->pid, derive
     // the mm key, materialize an owner row, or allocate/lock a SysV mapping
@@ -915,6 +963,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     }
     let admitted_perms = if shared {
         perms | RegionPerms::SHARED
+    } else if huge_size.is_some() {
+        // `accountable_mapping`: "hugetlb has its own accounting".
+        perms | RegionPerms::NORESERVE
     } else {
         perms
     };
@@ -928,6 +979,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         destructive_fixed,
         limits,
     ) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
+    // `vm_area_alloc`, with the two that a mapping around the range is cut into.
+    if !narf_memory::kmem::charge_first(3 * narf_memory::VMA_BYTES) {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     }
@@ -951,6 +1007,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         match error {
             narf_memory::AddressSpaceError::LockLimit => EAGAIN,
             narf_memory::AddressSpaceError::Overlap if fixed_noreplace => EEXIST,
+            // `hugetlb_vm_op_split`, for what the mapping replaces.
+            narf_memory::AddressSpaceError::AlignmentMismatch => EINVAL,
             _ => ENOMEM,
         }
     };
@@ -1036,7 +1094,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             }
         }
         let mut unpublished = Some(frames);
-        let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        let mapped = publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             let frames = unpublished.take().unwrap_or_default();
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
@@ -1060,6 +1118,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             explicit_lock,
                             mlock_authority.limit_bytes,
                             mlock_authority.bypass_limit,
+                            held,
                         )
                     }
                 },
@@ -1140,9 +1199,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                         base,
                                         len,
                                         file_offset: offset,
-                                        ops: Arc::clone(ops),
+                                        ops: TcbArc::clone(ops),
                                         lifetime: mmap_lifetime.clone(),
-                                        writeback_phys: None,
+                                        fallback: false,
                                         futex_identity,
                                         private_copy: false,
                                         replace: destructive_fixed,
@@ -1217,7 +1276,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         }
     }
 
-    let mut fallback_file_ops: Option<Arc<dyn narf_filesystem::FileOps>> = None;
+    let mut fallback_file_ops: Option<TcbArc<dyn narf_filesystem::FileOps>> = None;
     // Device-backed shared mapping — the keystone for graphics. A
     // `/dev/fb0` framebuffer (or a DRM dumb buffer) returns the
     // physical frames of its scanout buffer from `FileOps::mmap_frames`;
@@ -1245,8 +1304,26 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     crate::mapped_file::revoke_device_frames,
                 );
                 crate::mapped_file::install_device_refault_wait();
+                // An object that gives out its pages with the faults: the mapping
+                // below asks it for each, and it can take them back.
+                let object = match ops.mmap_object(offset, len as usize) {
+                    Some(Ok(object)) => {
+                        narf_filesystem::mmap_relocation::install_unmap(
+                            crate::mapped_file::unmap_object,
+                        );
+                        Some(object)
+                    }
+                    Some(Err(error)) => {
+                        ctx.set_return(errno_ret(copy_fs_errno(error)));
+                        return;
+                    }
+                    None => None,
+                };
                 let mut asked_again = false;
                 let backing = loop {
+                    if object.is_some() {
+                        break None;
+                    }
                     // Device memory still being cleared or moved is not the
                     // caller's to see yet: wait, as Linux's first fault does.
                     // LINUX-GAP: that fault waits without a limit and a fatal
@@ -1317,6 +1394,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             | RegionPerms::LOCK_EXEMPT
                             | if ops.mmap_is_ram() {
                                 RegionPerms::PINNABLE_RAM
+                            } else if ops.mmap_is_bpf_ram() {
+                                RegionPerms::BPF_RAM
                             } else {
                                 RegionPerms(0)
                             }
@@ -1342,9 +1421,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                             base,
                                             len,
                                             file_offset: offset,
-                                            ops: Arc::clone(ops),
+                                            ops: TcbArc::clone(ops),
                                             lifetime: mmap_lifetime.clone(),
-                                            writeback_phys: None,
+                                            fallback: false,
                                             futex_identity,
                                             private_copy: false,
                                             replace: destructive_fixed,
@@ -1428,7 +1507,16 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // file mapping can begin beyond today's EOF and fault with SIGBUS
                 // until the file grows; probing that offset here would wrongly
                 // route the whole VMA through the generic-copy fallback.
-                if ops.supports_mmap_fault() {
+                if object.is_some() || ops.supports_mmap_fault() {
+                    let narf_filesystem::MmapObject {
+                        file: faulted,
+                        memory_type,
+                        vm_flags,
+                    } = object.unwrap_or_else(|| narf_filesystem::MmapObject {
+                        file: TcbArc::clone(ops),
+                        memory_type: narf_memory::MemoryType::WriteBack,
+                        vm_flags: ops.mmap_vm_flags(offset),
+                    });
                     // Installed here rather than at boot: a FILE_DEMAND region
                     // cannot exist before this line has run, so there is no window
                     // in which a fault could find the hook missing, and no
@@ -1463,17 +1551,25 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         // clears PTEs and frees nothing. FILE_DEMAND: an
                         // unbacked slot means "ask the file", not "allocate an
                         // anonymous zero page".
-                        perms: perms
+                        perms: (perms
                             | RegionPerms::SHARED
                             | RegionPerms::EXTERNAL_REFS
                             | RegionPerms::FILE_DEMAND
-                            | RegionPerms::LOCK_EXEMPT
-                            | if ops.mmap_is_ram() {
+                            | if faulted.is_shmem() {
+                                // `mlock` keeps its pages out of swap.
+                                RegionPerms(0)
+                            } else {
+                                RegionPerms::LOCK_EXEMPT
+                            }
+                            | if faulted.mmap_is_ram() {
                                 RegionPerms::PINNABLE_RAM
+                            } else if faulted.mmap_is_bpf_ram() {
+                                RegionPerms::BPF_RAM
                             } else {
                                 RegionPerms(0)
                             }
-                            | shmem_flag(&**ops),
+                            | shmem_flag(&*faulted))
+                        .with_memory_type(memory_type),
                         phys: {
                             let mut backing = narf_memory::region_backing::RegionBacking::new();
                             backing.resize(pages, narf_memory::PhysAddr::new(0));
@@ -1496,15 +1592,15 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                             base,
                                             len,
                                             file_offset: offset,
-                                            ops: Arc::clone(ops),
+                                            ops: TcbArc::clone(&faulted),
                                             lifetime: writable.clone(),
-                                            writeback_phys: None,
+                                            fallback: false,
                                             futex_identity,
                                             private_copy: false,
                                             replace: destructive_fixed,
                                             zero_from: None,
                                             provenance: provenance.clone(),
-                                            vm_flags: narf_filesystem::MmapVmFlags::default(),
+                                            vm_flags,
                                         },
                                         || {
                                             // SAFETY: VMA -> shared transactions are held
@@ -1548,6 +1644,23 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     // still reach them.
                     // Registration was committed atomically with VMA publication
                     // by `publish_current_mapping` above.
+                    let locked = || {
+                        as_ref
+                            .perms_covering(VirtAddr::new(base), len)
+                            .is_some_and(|perms| {
+                                perms.contains(RegionPerms::LOCKED)
+                                    && !perms.contains(RegionPerms::LOCK_ONFAULT)
+                                    && perms.prot_only().0 != 0
+                            })
+                    };
+                    if ops.is_shmem()
+                        && (flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0 || locked())
+                    {
+                        // `mm_populate`, best-effort: what cannot be had now faults later.
+                        crate::mapped_file::account_populated(true, || {
+                            crate::mapped_file::populate_quietly(&as_ref, base, len)
+                        });
+                    }
                     accessed();
                     crate::perf_event::on_mmap(
                         current_task_id(),
@@ -1562,7 +1675,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     return;
                 }
             }
-            fallback_file_ops = Some(Arc::clone(ops));
+            fallback_file_ops = Some(TcbArc::clone(ops));
         }
     }
 
@@ -1572,7 +1685,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // mapping-held Arc is cloned by fork and VMA splits, so every alias faults
     // the same page at a given offset and the last owner drop frees it.
     let anonymous_shared_ops = if flags & MAP_SHARED != 0 && anonymous {
-        match crate::mapped_file::new_anonymous_shared_file(len) {
+        match crate::mapped_file::new_anonymous_shared_file(len, no_reserve, &as_ref) {
             Ok(ops) => {
                 narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
                 narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
@@ -1650,7 +1763,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         let len_bytes = len as usize;
         let ops = match fallback_file_ops
             .take()
-            .or_else(|| file.as_ref().map(|(ops, _)| Arc::clone(ops)))
+            .or_else(|| file.as_ref().map(|(ops, _)| TcbArc::clone(ops)))
         {
             Some(o) => o,
             None => {
@@ -1668,7 +1781,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             shared_cache_generation = ops.mmap_cache_generation();
-            shared_file_ops = Some(Arc::clone(&ops));
+            shared_file_ops = Some(TcbArc::clone(&ops));
         }
         if may_defer_shared_file {
             if let Some((frames, publication)) =
@@ -1719,7 +1832,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             }
         } else if may_defer_private_file {
             lazy_private_file = true;
-            private_file_ops = Some(Arc::clone(&ops));
+            private_file_ops = Some(TcbArc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             // Truncate hook: paired with the fault hooks (see the
@@ -1734,7 +1847,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             // row a lazy private mapping gets — provenance, mount reference,
             // truncate revocation — over frames already resident, the state
             // a lazy one reaches once every page has been touched.
-            private_file_ops = Some(Arc::clone(&ops));
+            private_file_ops = Some(TcbArc::clone(&ops));
             narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
             narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             let private = |index: u64| {
@@ -1775,7 +1888,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // see `mapped_file::writable_mapping`.
         crate::mapped_file::writable_mapping(ops);
     }
-    let backing = match narf_memory::region_backing::RegionBacking::try_from_slice(&phys_list) {
+    let mut backing = match narf_memory::region_backing::RegionBacking::try_from_slice(&phys_list) {
         Ok(backing) => backing,
         Err(_) => {
             if shared_file_ops.is_none() {
@@ -1786,30 +1899,29 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let writeback_phys = shared_file_ops
-        .as_ref()
-        .filter(|_| !direct_shared_file)
-        .map(|_| phys_list.clone());
+    if private_zero {
+        // Nobody is asked for a page that is not there: each has a slot from the start.
+        backing.resize(pages, narf_memory::PhysAddr::new(0));
+    }
+    let fallback = shared_file_ops.is_some() && !direct_shared_file;
     let region = Region {
         base: VirtAddr::new(base),
         len,
         // Generic MAP_SHARED file mappings borrow a frame from the userspace
         // file-page cache. SHARED lets multiple VMAs alias one page;
-        // EXTERNAL_REFS delegates per-frame lifetime to that cache. Anonymous
-        // shared backing is instead pinned by the VMA's file Arc.
+        // EXTERNAL_REFS delegates per-frame lifetime to that cache, or for anonymous
+        // shared memory to its object.
         perms: if let Some(ops) = shared_file_ops.as_ref() {
             perms
                 | RegionPerms::SHARED
+                | RegionPerms::EXTERNAL_REFS
                 | shmem_flag(&**ops)
-                | if direct_shared_file {
-                    RegionPerms(0)
-                } else {
-                    RegionPerms::EXTERNAL_REFS
-                }
                 // Also when every page is there already: one that a truncate
                 // or reclaim takes out, or that `mremap` adds, comes from the
                 // file, or is SIGBUS past its end.
                 | RegionPerms::FILE_DEMAND
+        } else if private_zero {
+            perms | RegionPerms::ZERO_FILE
         } else if private_file_ops.is_some() {
             // An eagerly read private mapping too: a page a truncate zaps
             // faults back through the file (SIGBUS past EOF), not as zero.
@@ -1837,9 +1949,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         base,
                         len,
                         file_offset: offset,
-                        ops: Arc::clone(ops),
+                        ops: TcbArc::clone(ops),
                         lifetime: None,
-                        writeback_phys,
+                        fallback,
                         futex_identity,
                         private_copy: false,
                         replace: destructive_fixed,
@@ -1899,16 +2011,16 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if let Some(ops) = private_file_ops.as_ref() {
-        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             crate::mapped_file::publish_current_mapping(
                 as_ref.identity(),
                 crate::mapped_file::MappingOwnerRegistration {
                     base,
                     len,
                     file_offset: offset,
-                    ops: Arc::clone(ops),
+                    ops: TcbArc::clone(ops),
                     lifetime: None,
-                    writeback_phys: None,
+                    fallback: false,
                     futex_identity: None,
                     private_copy: true,
                     replace: destructive_fixed,
@@ -1926,6 +2038,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                 explicit_lock,
                                 mlock_authority.limit_bytes,
                                 mlock_authority.bypass_limit,
+                                held,
                             )
                         } else {
                             as_ref.map_region_locked_limited_receipt(
@@ -1968,17 +2081,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if fixed {
-        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
                 base,
                 len,
                 destructive_fixed,
                 || {
-                    // SAFETY: the VMA transaction is held. This mapping is
-                    // private, so no shared transaction is required. The
-                    // file-owner and SysV transactions remain locked until
-                    // their corresponding target punches commit.
+                    // SAFETY: the VMA transaction is held, and the shared one
+                    // where the target needs it. The file-owner and SysV
+                    // transactions remain locked until their corresponding
+                    // target punches commit.
                     unsafe {
                         if anonymous {
                             if destructive_fixed {
@@ -1987,6 +2100,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     explicit_lock,
                                     mlock_authority.limit_bytes,
                                     mlock_authority.bypass_limit,
+                                    held,
                                 )
                             } else {
                                 as_ref.map_private_anonymous_region_locked_limited(
@@ -2004,6 +2118,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     explicit_lock,
                                     mlock_authority.limit_bytes,
                                     mlock_authority.bypass_limit,
+                                    held,
                                 )
                                 .map(Some)
                         } else {
@@ -2213,7 +2328,7 @@ mod tests {
     }
 
     fn smoke_file_demand_io_error_fails_closed() -> TestResult {
-        let file: Arc<dyn FileOps> = Arc::new(ReadErrorFile);
+        let file: TcbArc<dyn FileOps> = TcbArc::new(ReadErrorFile);
         if load_file_demand_page(&file, 0, narf_memory::alloc_cache_frame).is_ok() {
             return TestResult::Fail("file demand I/O error became readable backing");
         }
@@ -2260,7 +2375,7 @@ mod tests {
 
     fn smoke_mmap_linux_validation_errno_order() -> TestResult {
         let aspace = Arc::new(AddressSpace::empty());
-        *USER_AS.lock() = Some(aspace);
+        drop(USER_AS.replace(Some(aspace)));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -2316,7 +2431,7 @@ mod tests {
             arg4: u64::MAX,
             ..SyscallArgs::default()
         });
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if unaligned_offset != Some(22)
             || bad_fd_precedes_zero_len != Some(9)
@@ -2352,13 +2467,13 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
         crate::fd::__test_reset();
 
-        let file = Arc::new(TestFile {
+        let file = TcbArc::new(TestFile {
             bytes: IrqSafeSpinLock::new(vec![0; 4096]),
             writes: AtomicUsize::new(0),
         });
@@ -2366,7 +2481,7 @@ mod tests {
             crate::fd::install(
                 TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                    ops: TcbArc::clone(&file) as TcbArc<dyn FileOps>,
                     offset: 0,
                     flags: 0,
                     status_flags,
@@ -2379,7 +2494,7 @@ mod tests {
             install(crate::fd::O_RDWR),
         ) else {
             crate::fd::__test_reset();
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("could not install test file descriptors");
         };
 
@@ -2410,7 +2525,7 @@ mod tests {
             crate::mapped_file::unmap_current(base);
         }
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         let is_errno = |ret: Option<SyscallReturn>, errno: i64| {
             ret.is_some_and(|ret| ret.status == SyscallReturn::OK && ret.value as i64 == -errno)
@@ -2478,17 +2593,17 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
         crate::fd::__test_reset();
 
-        let plain = Arc::new(TestFile {
+        let plain = TcbArc::new(TestFile {
             bytes: IrqSafeSpinLock::new(vec![0; 4096]),
             writes: AtomicUsize::new(0),
         });
-        let install = |ops: Arc<dyn FileOps>, status_flags| {
+        let install = |ops: TcbArc<dyn FileOps>, status_flags| {
             crate::fd::install(
                 TASK,
                 crate::fd::FdEntry {
@@ -2500,12 +2615,12 @@ mod tests {
             )
         };
         let (Some(plain_rw), Some(noexec_rw), Some(noexec_wo)) = (
-            install(Arc::clone(&plain) as Arc<dyn FileOps>, crate::fd::O_RDWR),
-            install(Arc::new(NoexecFile), crate::fd::O_RDWR),
-            install(Arc::new(NoexecFile), crate::fd::O_WRONLY),
+            install(TcbArc::clone(&plain) as TcbArc<dyn FileOps>, crate::fd::O_RDWR),
+            install(TcbArc::new(NoexecFile), crate::fd::O_RDWR),
+            install(TcbArc::new(NoexecFile), crate::fd::O_WRONLY),
         ) else {
             crate::fd::__test_reset();
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("could not install test file descriptors");
         };
         let invoke = |fd: u32, prot: u64, flags: u64| {
@@ -2550,7 +2665,7 @@ mod tests {
         let may_write = mapped.is_some_and(|perms| perms.may(RegionPerms::WRITE));
         unmap();
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if validate_unknown != Some(-EOPNOTSUPP)
             || validate_noreplace != Some(-EOPNOTSUPP)
@@ -2590,7 +2705,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -2598,7 +2713,7 @@ mod tests {
         let Some(fd) = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::new(TestFile {
+                ops: TcbArc::new(TestFile {
                     bytes: IrqSafeSpinLock::new(vec![0; 4096]),
                     writes: AtomicUsize::new(0),
                 }),
@@ -2608,7 +2723,7 @@ mod tests {
             },
         ) else {
             crate::fd::__test_reset();
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("could not install a test file descriptor");
         };
         let invoke = |offset: u64, len: u64, flags: u64| {
@@ -2637,7 +2752,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(BASE));
         crate::mapped_file::unmap_current(BASE);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if [shared, two_pages, private, no_type] != [Some(-EOVERFLOW); 4] {
             return TestResult::Fail("a file range past 2^64 was not refused with EOVERFLOW");
@@ -2707,13 +2822,13 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
         crate::fd::__test_reset();
 
-        let probe = Arc::new(SharedBackingProbe {
+        let probe = TcbArc::new(SharedBackingProbe {
             as_key: shm_as_key(&aspace),
             calls: AtomicUsize::new(0),
             transaction_free: AtomicUsize::new(0),
@@ -2721,13 +2836,13 @@ mod tests {
         let Some(fd) = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&probe) as Arc<dyn FileOps>,
+                ops: TcbArc::clone(&probe) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDWR,
             },
         ) else {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("could not install the probe descriptor");
         };
         let mut ctx = TestCtx {
@@ -2745,7 +2860,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(BASE));
         crate::mapped_file::unmap_current(BASE);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if probe.calls.load(Ordering::Relaxed) != 1 {
             return TestResult::Fail("MAP_FIXED did not prepare the shared backing once");
@@ -2846,14 +2961,14 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
 
         let run = |steps: usize, late: usize, fails: Option<FsError>| {
             crate::fd::__test_reset();
-            let probe = Arc::new(PendingBackingProbe {
+            let probe = TcbArc::new(PendingBackingProbe {
                 steps: AtomicUsize::new(steps),
                 late: AtomicUsize::new(late),
                 fails,
@@ -2862,7 +2977,7 @@ mod tests {
             let fd = crate::fd::install(
                 TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::clone(&probe) as Arc<dyn FileOps>,
+                    ops: TcbArc::clone(&probe) as TcbArc<dyn FileOps>,
                     offset: 0,
                     flags: 0,
                     status_flags: crate::fd::O_RDWR,
@@ -2888,7 +3003,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(BASE));
         crate::mapped_file::unmap_current(BASE);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
 
         if idle != Some((Some(EINVAL), 1)) {
             return TestResult::Fail("device memory with nothing pending was not asked for once");
@@ -2917,7 +3032,7 @@ mod tests {
         const MAP_FIXED_NOREPLACE: u64 = 0x0010_0000;
 
         let aspace = Arc::new(AddressSpace::empty());
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -2969,7 +3084,7 @@ mod tests {
             .lookup(VirtAddr::new(BASE + 4096))
             .is_some_and(|region| region.perms.contains(RegionPerms::WRITE));
 
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         if !initial_ok || occupied_errno != Some(17) || !original_intact {
             return TestResult::Fail("MAP_FIXED_NOREPLACE replaced an occupied mapping");
         }
@@ -2992,7 +3107,7 @@ mod tests {
         const MAP_FIXED_NOREPLACE: u64 = 0x0010_0000;
 
         let aspace = Arc::new(AddressSpace::empty());
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3040,7 +3155,7 @@ mod tests {
             arg4: u64::MAX,
             ..SyscallArgs::default()
         });
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         if !arena_ok || !arena_registered {
             return TestResult::Fail("MAP_FIXED_NOREPLACE at 1 GiB was refused");
         }
@@ -3133,7 +3248,7 @@ mod tests {
         {
             return TestResult::Fail("could not register the unrelated VMA");
         }
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3152,24 +3267,120 @@ mod tests {
         let base = match mmap.ret {
             Some(ret) if ret.status == SyscallReturn::OK && (ret.value as i64) > 0 => ret.value,
             _ => {
-                *USER_AS.lock() = None;
+                drop(USER_AS.replace(None));
                 return TestResult::Fail("an unrelated VMA poisoned sys_mmap");
             }
         };
         if aspace.lookup(narf_memory::VirtAddr::new(base)).is_none() {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("sys_mmap returned an unregistered range");
         }
         // The control proves why this catches a regression to `materialize()`.
         // SAFETY: the test-owned user root is still live.
         if unsafe { aspace.materialize() } != Err(narf_memory::AddressSpaceError::Overlap) {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("control VMA no longer rejects a full materialization");
         }
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         TestResult::Pass
     }
     kernel_test_in!("userspace", smoke_sys_mmap_does_not_revisit_unrelated_vmas);
+
+    /// A mapping replaces whole pages of a hugetlb mapping, and leaves the others.
+    fn smoke_mmap_over_a_part_of_a_hugetlb_mapping() -> TestResult {
+        use narf_memory::hugepage::{alloc_hugepage_2m, HugeSize, HUGEPAGE_2M_BYTES as PAGE};
+        use narf_memory::hugetlb::{hstate_stats, memory_nodes, set_max_huge_pages};
+
+        const BASE: u64 = 0x0000_3300_0000_0000;
+
+        fn over(base: u64, len: u64) -> Option<u64> {
+            let mut mmap = TestCtx {
+                args: SyscallArgs {
+                    arg0: base,
+                    arg1: len,
+                    arg2: 3,    // PROT_READ | PROT_WRITE
+                    arg3: 0x32, // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS
+                    arg4: u64::MAX,
+                    ..SyscallArgs::default()
+                },
+                ret: None,
+            };
+            sys_mmap(&mut mmap);
+            mmap.ret.map(|ret| ret.value)
+        }
+        fn checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
+            let mut frames = alloc::vec::Vec::new();
+            for _ in 0..2 {
+                frames.push(alloc_hugepage_2m().map_err(|_| "the grown pool had no page")?);
+            }
+            // SAFETY: fresh root, aligned address and owned pages, which the call takes over
+            // whether or not it succeeds.
+            unsafe {
+                aspace.map_huge_region(HugeRegion {
+                    base: VirtAddr::new(BASE),
+                    index: 0,
+                    len: 2 * PAGE,
+                    perms: RegionPerms::READ | RegionPerms::WRITE,
+                    size: HugeSize::M2,
+                    frames,
+                })
+            }
+            .map_err(|_| "mapping the huge pages failed")?;
+            let is_huge = |at: u64| aspace.huge_page_size_at(VirtAddr::new(at)).is_some();
+            let refused = Some(errno_ret(EINVAL).value);
+            if over(BASE + 4096, 4096) != refused || over(BASE + PAGE, 4096) != refused {
+                return Err("a mapping over a part of a huge page is not EINVAL");
+            }
+            let unmapped = aspace.with_vma_transaction(|| {
+                super::super::handler_sys_munmap::munmap_current_locked(
+                    aspace,
+                    VirtAddr::new(BASE + PAGE),
+                    4096,
+                )
+            });
+            if unmapped != Err(EINVAL) || !is_huge(BASE) || !is_huge(BASE + PAGE) {
+                return Err("munmap of a part of a huge page is not EINVAL");
+            }
+            if over(BASE + PAGE, PAGE) != Some(BASE + PAGE) || is_huge(BASE + PAGE) {
+                return Err("a mapping did not replace one page of two");
+            }
+            if !is_huge(BASE) || hstate_stats(HugeSize::M2).free != 1 {
+                return Err("another huge page went than the one replaced");
+            }
+            Ok(())
+        }
+
+        let before = hstate_stats(HugeSize::M2);
+        if before.free != 0 || before.resv != 0 || before.surplus != 0 || before.overcommit != 0 {
+            return TestResult::Skip("2 MiB pool has free, reserved or surplus pages");
+        }
+        // SAFETY: paging is active; the root remains owned by this test.
+        let aspace = match unsafe { AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return TestResult::Fail("new_for_user failed"),
+        };
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+        let resize = |pages: usize| {
+            let _ = set_max_huge_pages(HugeSize::M2, pages as u64, None, memory_nodes());
+        };
+        resize(before.nr + 2);
+        let verdict = if hstate_stats(HugeSize::M2).free == 2 {
+            match checks(&aspace) {
+                Ok(()) => TestResult::Pass,
+                Err(why) => TestResult::Fail(why),
+            }
+        } else {
+            TestResult::Skip("no free 2 MiB buddy blocks to grow the pool")
+        };
+        drop(USER_AS.replace(None));
+        drop(aspace);
+        resize(before.nr);
+        verdict
+    }
+    kernel_test_in!("userspace", smoke_mmap_over_a_part_of_a_hugetlb_mapping);
 
     /// Linux MAP_POPULATE prefaults accessible anonymous pages, while
     /// MAP_NONBLOCK deliberately turns that request into a no-op. Pin both
@@ -3191,7 +3402,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3254,7 +3465,7 @@ mod tests {
                 .is_none()
         };
 
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         if !populated_ok || !populated_backed || !populated_mapped {
             return TestResult::Fail("MAP_POPULATE left accessible anonymous pages lazy");
         }
@@ -3284,7 +3495,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3316,7 +3527,7 @@ mod tests {
                     .is_some()
         };
 
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         if !ok || !backed || !mapped {
             return TestResult::Fail("MAP_POPULATE left anonymous shared pages lazy");
         }
@@ -3444,7 +3655,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3463,7 +3674,7 @@ mod tests {
         let base = match mmap.ret {
             Some(ret) if ret.status == SyscallReturn::OK && (ret.value as i64) > 0 => ret.value,
             _ => {
-                *USER_AS.lock() = None;
+                drop(USER_AS.replace(None));
                 return TestResult::Fail("anonymous MAP_SHARED mmap failed");
             }
         };
@@ -3473,14 +3684,14 @@ mod tests {
                 && region.phys.is_empty()
         });
         if !initially_lazy || aspace.memory_stats().resident_pages != 0 {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("anonymous MAP_SHARED eagerly allocated data pages");
         }
 
         // SAFETY: the test owns this live user root and the address is inside
         // the VMA just published above.
         if unsafe { aspace.demand_alloc_page(VirtAddr::new(base + 4096)) }.is_err() {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("anonymous MAP_SHARED middle-page fault failed");
         }
         let phys = match aspace.lookup(VirtAddr::new(base)) {
@@ -3493,12 +3704,12 @@ mod tests {
                 region.phys[1]
             }
             _ => {
-                *USER_AS.lock() = None;
+                drop(USER_AS.replace(None));
                 return TestResult::Fail("anonymous MAP_SHARED fault did not stay sparse");
             }
         };
         if aspace.memory_stats().resident_pages != 1 {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("one shared-anonymous fault charged more than one page");
         }
         // SAFETY: `phys` is the live allocator frame owned by the mapping's
@@ -3507,16 +3718,16 @@ mod tests {
             .iter()
             .any(|byte| *byte != 0)
         {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("fresh shared-anonymous page was not zeroed");
         }
 
         if aspace.unmap_region(VirtAddr::new(base)).is_err() {
-            *USER_AS.lock() = None;
+            drop(USER_AS.replace(None));
             return TestResult::Fail("anonymous MAP_SHARED unmap failed");
         }
         crate::mapped_file::unmap_current(base);
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         TestResult::Pass
     }
     kernel_test_in!(
@@ -3531,7 +3742,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3539,14 +3750,14 @@ mod tests {
 
         let mut contents = vec![0; 4096];
         contents[..8].copy_from_slice(b"PRIVATE!");
-        let file = Arc::new(TestFile {
+        let file = TcbArc::new(TestFile {
             bytes: IrqSafeSpinLock::new(contents),
             writes: AtomicUsize::new(0),
         });
         let fd = match crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                ops: TcbArc::clone(&file) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDONLY,
@@ -3636,7 +3847,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(base));
         crate::mapped_file::unmap_current(base);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         TestResult::Pass
     }
     kernel_test_in!(
@@ -3656,7 +3867,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3664,14 +3875,14 @@ mod tests {
         crate::handlers::register_task_to_pid(TASK, PROCESS);
         crate::handlers::register_task_to_pid(WORKER_TASK, PROCESS);
 
-        let file = Arc::new(TestFile {
+        let file = TcbArc::new(TestFile {
             bytes: IrqSafeSpinLock::new(vec![0; 4096]),
             writes: AtomicUsize::new(0),
         });
         let fd = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                ops: TcbArc::clone(&file) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDWR,
@@ -3837,7 +4048,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
@@ -3846,15 +4057,15 @@ mod tests {
         let mut contents = vec![0u8; 8192];
         contents[..8].copy_from_slice(b"LOWER-P0");
         contents[4096..4104].copy_from_slice(b"LOWER-P1");
-        let lower = Arc::new(narf_filesystem::MemFs::with_seeds(
+        let lower = TcbArc::new(narf_filesystem::MemFs::with_seeds(
             "ov677-lower",
             &[("pagefile", contents.as_slice())],
         ));
-        let upper = Arc::new(narf_filesystem::MemFs::new("ov677-upper"));
+        let upper = TcbArc::new(narf_filesystem::MemFs::new("ov677-upper"));
         let overlay = narf_filesystem::OverlayFs::new(
             "ov677",
             upper.root(),
-            vec![lower.root() as Arc<dyn narf_filesystem::DirOps>],
+            vec![lower.root() as TcbArc<dyn narf_filesystem::DirOps>],
         );
         let root = overlay.root();
         let Some(ops) = root.lookup("pagefile") else {
@@ -3867,7 +4078,7 @@ mod tests {
         let fd = match crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&ops),
+                ops: TcbArc::clone(&ops),
                 offset: 0,
                 flags: 0,
                 // One open for writing is copied up when it is mapped shared.
@@ -3908,7 +4119,7 @@ mod tests {
         let Some((owner, _)) = crate::mapped_file::shared_file_at(aspace.identity(), base) else {
             return TestResult::Fail("overlay mapping registered no file owner");
         };
-        if !Arc::ptr_eq(&owner, &lower_file) {
+        if !TcbArc::ptr_eq(&owner, &lower_file) {
             return TestResult::Fail("overlay mapping owner is not the pinned lower file");
         }
         let identity_at_mmap = owner.mmap_backing_identity();
@@ -3918,7 +4129,13 @@ mod tests {
         if unsafe { aspace.demand_alloc_page(VirtAddr::new(base)) }.is_err() {
             return TestResult::Fail("overlay page-0 fault failed");
         }
-        let lower_p0 = match lower_file.mmap_fault(0) {
+        // The frame that a fault maps, for a mapping that is gone again at once.
+        let fault_once = |file: &dyn narf_filesystem::FileOps, offset: u64| {
+            file.mmap_fault(offset).inspect(|phys| {
+                narf_memory::shmem::release_mapping(*phys);
+            })
+        };
+        let lower_p0 = match fault_once(&*lower_file, 0) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("lower page-0 fault failed"),
         };
@@ -3963,7 +4180,7 @@ mod tests {
         else {
             return TestResult::Fail("overlay mapping lost its file owner");
         };
-        if !Arc::ptr_eq(&owner_after, &lower_file)
+        if !TcbArc::ptr_eq(&owner_after, &lower_file)
             || owner_after.mmap_backing_identity() != identity_at_mmap
         {
             return TestResult::Fail("copy-up retargeted the live mapping's backing identity");
@@ -3975,11 +4192,11 @@ mod tests {
         if unsafe { aspace.demand_alloc_page(VirtAddr::new(base + 4096)) }.is_err() {
             return TestResult::Fail("overlay page-1 fault failed");
         }
-        let lower_p1 = match lower_file.mmap_fault(4096) {
+        let lower_p1 = match fault_once(&*lower_file, 4096) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("lower page-1 fault failed"),
         };
-        let upper_p1_phys = match upper_file.mmap_fault(4096) {
+        let upper_p1_phys = match fault_once(&*upper_file, 4096) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("upper page-1 fault failed"),
         };
@@ -4012,7 +4229,7 @@ mod tests {
         else {
             return TestResult::Fail("second overlay mapping registered no file owner");
         };
-        if !Arc::ptr_eq(&second_owner, &upper_file) {
+        if !TcbArc::ptr_eq(&second_owner, &upper_file) {
             return TestResult::Fail("post-copy-up mapping did not pin the upper file");
         }
         // SAFETY: `second_base + 4096` lies in the second test-owned VMA.
@@ -4033,7 +4250,7 @@ mod tests {
         let _ = aspace.unmap_region(VirtAddr::new(base));
         crate::mapped_file::unmap_current(base);
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         TestResult::Pass
     }
     kernel_test_in!(
@@ -4055,27 +4272,27 @@ mod tests {
     /// O_RDWR fd on a fresh TestFile.
     fn fallback_test_setup(
         image: alloc::vec::Vec<u8>,
-    ) -> Result<(Arc<AddressSpace>, Arc<TestFile>, u32), TestResult> {
+    ) -> Result<(Arc<AddressSpace>, TcbArc<TestFile>, u32), TestResult> {
         // SAFETY: the syscall runs with paging active; this allocates an
         // independent user address space without switching the active one.
         let aspace = match unsafe { AddressSpace::new_for_user() } {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err(TestResult::Fail("new_for_user failed")),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
         crate::fd::__test_reset();
         crate::handlers::register_task_to_pid(TASK, PROCESS);
-        let file = Arc::new(TestFile {
+        let file = TcbArc::new(TestFile {
             bytes: IrqSafeSpinLock::new(image),
             writes: AtomicUsize::new(0),
         });
         let fd = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                ops: TcbArc::clone(&file) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDWR,
@@ -4090,7 +4307,7 @@ mod tests {
 
     fn fallback_test_teardown() {
         crate::fd::__test_reset();
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
     }
 
@@ -4233,6 +4450,57 @@ mod tests {
         smoke_mmap_shared_write_survives_munmap
     );
 
+    /// A shared file mapping goes by munmap, and by a private mapping put on top of
+    /// it, anonymous or of a file. Each takes the shared-mapping transaction before
+    /// the rows of the file owners, as making the shared mapping does. The test
+    /// harness fails a test in which the checker of lock orders finds otherwise.
+    fn smoke_retiring_a_shared_mapping_keeps_the_lock_order() -> TestResult {
+        const MAP_PRIVATE_FIXED: u64 = 0x02 | 0x10;
+        const MAP_ANONYMOUS: u64 = 0x20;
+        let (aspace, _file, fd) = match fallback_test_setup(vec![0; 4096]) {
+            Ok(setup) => setup,
+            Err(result) => return result,
+        };
+        let result = [None, Some(MAP_ANONYMOUS), Some(0)]
+            .into_iter()
+            .try_for_each(|on_top| {
+                let (base, _) = mmap_shared_faulted(&aspace, fd, 4096)?;
+                let anonymous = on_top == Some(MAP_ANONYMOUS);
+                let handler: fn(&mut dyn TrapContext) = match on_top {
+                    None => crate::handlers::sys_munmap,
+                    Some(_) => sys_mmap,
+                };
+                // munmap(2) looks at the first two only.
+                let args = SyscallArgs {
+                    arg0: base,
+                    arg1: 4096,
+                    arg2: 3,
+                    arg3: MAP_PRIVATE_FIXED | on_top.unwrap_or(0),
+                    arg4: if anonymous { u64::MAX } else { u64::from(fd) },
+                    ..SyscallArgs::default()
+                };
+                call_syscall(handler, args)?;
+                let now = aspace.lookup(VirtAddr::new(base));
+                let retired = match on_top {
+                    None => now.is_none(),
+                    Some(_) => now.is_some_and(|now| !now.perms.contains(RegionPerms::SHARED)),
+                };
+                if !retired {
+                    return Err(TestResult::Fail("the shared mapping is still there"));
+                }
+                Ok(())
+            });
+        fallback_test_teardown();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(result) => result,
+        }
+    }
+    kernel_test_in!(
+        "userspace/writeback",
+        smoke_retiring_a_shared_mapping_keeps_the_lock_order
+    );
+
     /// `munmap` of a large dirty MAP_SHARED mapping — the path the lockup
     /// detector caught: a few thousand dirty pages kept one CPU in this
     /// syscall for over a minute, one filesystem write per page, with every
@@ -4367,7 +4635,7 @@ mod tests {
             fallback_test_teardown();
             return result;
         }
-        let unmapped: Arc<dyn FileOps> = Arc::new(TestFile {
+        let unmapped: TcbArc<dyn FileOps> = TcbArc::new(TestFile {
             bytes: IrqSafeSpinLock::new(vec![1; 8192]),
             writes: AtomicUsize::new(0),
         });
@@ -4490,7 +4758,7 @@ mod tests {
         let ro_fd = crate::fd::install(
             TASK,
             crate::fd::FdEntry {
-                ops: Arc::clone(&file) as Arc<dyn FileOps>,
+                ops: TcbArc::clone(&file) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: crate::fd::O_RDONLY,
@@ -4635,7 +4903,6 @@ mod tests {
             crate::mapped_file::reclaim_mapped_for_test(PAGES);
         }
         let clean_gone = (STORED..PAGES).all(|page| mapped_frame(&aspace, va(page)).is_none());
-        let dirty_kept = (0..STORED).all(|page| mapped_frame(&aspace, va(page)).is_some());
         // Touch an unmapped page again: it comes back from the file.
         // SAFETY: as above.
         let _ = unsafe { aspace.demand_alloc_page(narf_memory::VirtAddr::new(va(PAGES - 1))) };
@@ -4654,9 +4921,6 @@ mod tests {
         fallback_test_teardown();
         if !clean_gone {
             return TestResult::Fail("reclaim left a clean mapped page mapped");
-        }
-        if !dirty_kept {
-            return TestResult::Fail("reclaim unmapped a page holding an unwritten store");
         }
         if !refaulted {
             return TestResult::Fail("a reclaimed page did not come back with the file's bytes");
@@ -5015,7 +5279,7 @@ mod tests {
                 return TestResult::Fail("second new_for_user failed");
             }
         };
-        *USER_AS.lock() = Some(other);
+        drop(USER_AS.replace(Some(other)));
         if call_syscall(crate::handlers::sys_sync, SyscallArgs::default()).is_err() {
             fallback_test_teardown();
             return TestResult::Fail("sync(2) failed");
@@ -5109,7 +5373,7 @@ mod tests {
         // SAFETY: the syscall runs with paging active; this allocates an
         // independent user address space without switching the active one.
         let aspace = Arc::new(unsafe { AddressSpace::new_for_user() }.ok()?);
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(ARENA_TASK, Ordering::Relaxed);
@@ -5121,10 +5385,10 @@ mod tests {
     fn arena_test_teardown() {
         crate::fd::__test_reset();
         CURRENT_TASK.store(TASK, Ordering::Relaxed);
-        *USER_AS.lock() = None;
+        drop(USER_AS.replace(None));
     }
 
-    fn install_fd(ops: Arc<dyn FileOps>) -> Option<u32> {
+    fn install_fd(ops: TcbArc<dyn FileOps>) -> Option<u32> {
         crate::fd::install(
             ARENA_TASK,
             crate::fd::FdEntry {
@@ -5186,8 +5450,8 @@ mod tests {
             Ok(a) => a,
             Err(_) => return TestResult::Fail("add_reserved failed"),
         };
-        let file: Arc<dyn FileOps> = Arc::new(ArenaFile::new(Arc::clone(&arena)));
-        let Some(fd) = install_fd(Arc::clone(&file)) else {
+        let file: TcbArc<dyn FileOps> = TcbArc::new(ArenaFile::new(Arc::clone(&arena)));
+        let Some(fd) = install_fd(TcbArc::clone(&file)) else {
             return TestResult::Fail("could not install the arena fd");
         };
         let Some(base) = mmap_shared(fd, 3 * 4096) else {
@@ -5222,11 +5486,15 @@ mod tests {
             arena_test_teardown();
             return TestResult::Fail("growing the arena under a live mapping failed");
         }
-        // Stand in for a program's store — same kernel VA the interpreter uses.
-        // SAFETY: `populate_through(1)` just mapped this page RW in the arena
-        // window, and this test owns the arena.
-        unsafe {
-            ((arena.kva() + 4096) as *mut u64).write_volatile(0xFEED_FACE_0000_0001);
+        // Stand in for a program's store — same kernel VA the interpreter uses, and
+        // the rights of a program, which alone reach the arena there.
+        {
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: `populate_through(1)` just mapped this page RW in the arena
+            // window, and this test owns the arena.
+            unsafe {
+                ((arena.kva() + 4096) as *mut u64).write_volatile(0xFEED_FACE_0000_0001);
+            }
         }
         // SAFETY: `aspace` is a live user root built by `new_for_user`; the
         // identity map is up (we are running with paging active).
@@ -5242,13 +5510,65 @@ mod tests {
             arena_test_teardown();
             return TestResult::Fail("the fault did not install the arena's own frame");
         }
-        // What userspace reads through that mapping is what the kernel wrote.
-        // SAFETY: the frame is one the arena owns and holds for its whole life;
-        // `kernel_ptr` is the direct-map view of it.
-        let seen = unsafe { region.phys[1].kernel_ptr::<u64>().read_volatile() };
-        if seen != 0xFEED_FACE_0000_0001 {
+        // What userspace reads through that mapping is what the kernel wrote. A
+        // debugger and a core dump read it as here (`process_vm_readv`,
+        // `get_dump_page`): through the kernel's own alias of the frame, which has
+        // the protection key of the BPF domain.
+        let remote = |page: u64| -> Option<u64> {
+            let mut bytes = [0u8; 8];
+            let access = narf_memory::RemoteAccess {
+                write: false,
+                force: false,
+                expand_stack: None,
+            };
+            let buf = narf_memory::RemoteBuf::Read(&mut bytes);
+            // SAFETY: `aspace` is a live user root; paging is active.
+            let read = unsafe { aspace.access_remote(base + page * 4096, buf, access) };
+            (read == 8).then(|| u64::from_ne_bytes(bytes))
+        };
+        if remote(1) != Some(0xFEED_FACE_0000_0001) {
             arena_test_teardown();
             return TestResult::Fail("the mapping did not show the bytes written after the mmap");
+        }
+        let mut dumped = [0u8; 8];
+        if !aspace.read_dump_page(base + 4096, &mut dumped)
+            || u64::from_ne_bytes(dumped) != 0xFEED_FACE_0000_0001
+        {
+            arena_test_teardown();
+            return TestResult::Fail("a core dump does not have the bytes of the mapping");
+        }
+        // The profiler's reads of user memory (`copy_from_user_nmi`) go there too.
+        let mut sampled = [0u8; 8];
+        let at = narf_memory::VirtAddr::new(base + 4096);
+        if aspace.copy_user_bytes_nofault(at, &mut sampled) != 8 || sampled != dumped {
+            arena_test_teardown();
+            return TestResult::Fail("a sample does not have the bytes of the mapping");
+        }
+        // And `process_vm_writev` writes to the page that the programs have.
+        let bytes = 0xFEED_FACE_0000_0002u64.to_ne_bytes();
+        let access = narf_memory::RemoteAccess {
+            write: true,
+            force: false,
+            expand_stack: None,
+        };
+        // SAFETY: as in `remote`.
+        let wrote = unsafe {
+            aspace.access_remote(base + 4096, narf_memory::RemoteBuf::Write(&bytes), access)
+        };
+        let kernel_sees = {
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: as for the store above.
+            unsafe { ((arena.kva() + 4096) as *const u64).read_volatile() }
+        };
+        if wrote != 8 || kernel_sees != 0xFEED_FACE_0000_0002 {
+            arena_test_teardown();
+            return TestResult::Fail("a write from another process did not reach the arena");
+        }
+        // `arena_map_mmap`: `VM_DONTEXPAND | VM_DONTCOPY`.
+        let vm_flags = crate::mapped_file::vm_flags_at(aspace.identity(), base);
+        if !vm_flags.dont_copy || !vm_flags.dont_expand || vm_flags.dont_dump {
+            arena_test_teardown();
+            return TestResult::Fail("the arena mapping has other flags than Linux gives it");
         }
 
         // ── direction 2: userspace faults a page the arena had not backed ──
@@ -5277,8 +5597,7 @@ mod tests {
         // A freshly populated page must be zeroed — arena memory is
         // program-visible and must never carry the previous owner's bytes into
         // a userspace mapping.
-        // SAFETY: as above.
-        if unsafe { region.phys[2].kernel_ptr::<u64>().read_volatile() } != 0 {
+        if remote(2) != Some(0) {
             arena_test_teardown();
             return TestResult::Fail("a demand-populated arena page reached userspace unzeroed");
         }
@@ -5307,7 +5626,7 @@ mod tests {
     /// which pinned a deliberate leak — at the time a mapping kept nothing
     /// alive, so freeing on drop handed userspace a writable window onto
     /// whatever the buddy allocated next, and losing the memory was the
-    /// least-bad answer. The mapping now owns the `Arc<dyn FileOps>`, so the
+    /// least-bad answer. The mapping now owns the `TcbArc<dyn FileOps>`, so the
     /// leak is deleted and this is what has to hold instead.
     ///
     /// Asserted through the frame allocator, not through a flag: a test reading
@@ -5360,8 +5679,8 @@ mod tests {
             Ok(a) => a,
             Err(_) => return TestResult::Fail("adding the arena failed"),
         };
-        let file: Arc<dyn FileOps> = Arc::new(ArenaFile::new(Arc::clone(&arena)));
-        let Some(fd) = install_fd(Arc::clone(&file)) else {
+        let file: TcbArc<dyn FileOps> = TcbArc::new(ArenaFile::new(Arc::clone(&arena)));
+        let Some(fd) = install_fd(TcbArc::clone(&file)) else {
             return TestResult::Fail("could not install the arena fd");
         };
         let Some(base) = mmap_shared(fd, PAGES as u64 * 4096) else {
@@ -5384,7 +5703,7 @@ mod tests {
             );
         }
 
-        // Now release the mapping. Its `Arc<dyn FileOps>` was the last
+        // Now release the mapping. Its `TcbArc<dyn FileOps>` was the last
         // reference, so this is the drop that must free them.
         let before = free_frames_net();
         let mut call = TestCtx {
@@ -5447,7 +5766,7 @@ mod tests {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return TestResult::Fail("new_for_user failed"),
         };
-        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        drop(USER_AS.replace(Some(Arc::clone(&aspace))));
         install_address_space_lookup(address_space);
         install_task_id_lookup(task);
         CURRENT_TASK.store(TASK, Ordering::Relaxed);

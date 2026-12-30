@@ -23,9 +23,10 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
@@ -35,13 +36,14 @@ pub mod locks;
 pub(crate) mod names;
 mod read_index;
 pub(crate) mod readahead;
+use narf_lib::tcb_arena::TcbArc;
 pub(crate) use read_index::ResolvedFd;
 use read_index::{ReadIndex, SharedTable};
 
 /// Per-task fd table entry.
 #[derive(Clone)]
 pub struct FdEntry {
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     /// Initial/debug mirror of the shared description position. Runtime users
     /// must call `FdTable::offset`; dup/fork aliases intentionally do not keep
     /// every slot mirror synchronized.
@@ -136,7 +138,7 @@ pub(crate) struct OpenFileDescription {
     /// callback, and to tell of the close of a pipe or a socket. Weak avoids a
     /// description -> file -> waker -> description cycle; the callback itself also
     /// retains only a Weak description.
-    fasync_ops: Weak<dyn FileOps>,
+    fasync_ops: TcbWeak<dyn FileOps>,
     /// What the file names — Linux `file::f_path`, kept as [`names`]
     /// describes. Set when the file is opened by path and read by everything
     /// that asks what a descriptor refers to: the `/proc/<pid>/fd` link, a
@@ -150,12 +152,12 @@ pub(crate) struct OpenFileDescription {
     /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
     /// program runs from: until the last use of the description is gone. Held for
     /// its drop, before the superblock, as it holds the inode.
-    _write_count: Option<Arc<WriteCount>>,
+    _write_count: Option<TcbArc<WriteCount>>,
     /// The active reference on the superblock of the mount the file was
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
     /// drops it last. Dropped with the description, after its `Drop` ran.
-    mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
+    mount: IrqSafeSpinLock<Option<TcbArc<narf_filesystem::SuperActive>>>,
     /// The rights among Landlock's `TRUNCATE` and `IOCTL_DEV` that the opener
     /// did not have (`landlock_file(file)->allowed_access`, inverted). Decided
     /// by the open and kept, whoever uses the file later.
@@ -173,6 +175,8 @@ pub(crate) struct OpenFileDescription {
     /// for a directory (overlayfs's merged listing). `getdents64` passes it
     /// to `DirOps::readdir_stream_async` under `position_lock`.
     pub(crate) dir_stream: narf_filesystem::DirStream,
+    /// `filp_cachep`: the memory cgroup of the task that opened the file.
+    _memory: narf_memory::KernelCharge,
 }
 
 impl core::fmt::Debug for OpenFileDescription {
@@ -229,12 +233,7 @@ fn next_fasync_waiter_id() -> u64 {
     (FASYNC_WAITER_SEQ.fetch_add(1, Ordering::Relaxed) & ((1u64 << 62) - 1)) | (1u64 << 62)
 }
 
-/// Whether a readiness waiter id is a SIGIO subscription's
-/// ([`next_fasync_waiter_id`]): a provider that keeps Linux's `fasync` list
-/// (`perf_fasync`) tells those from poll and epoll waiters by it.
-pub(crate) fn is_fasync_waiter_id(id: u64) -> bool {
-    id >> 62 == 1
-}
+pub(crate) use narf_filesystem::is_fasync_waiter_id;
 
 impl Drop for OpenFileDescription {
     /// `__fput`. `fcntl(2)`: an OFD lock "is released when the last file
@@ -253,7 +252,8 @@ impl Drop for OpenFileDescription {
                 let _ = ops.disarm_readiness(self.fasync_waiter_id);
             }
         }
-        if let Some(file) = *self.locked_file.lock() {
+        let file = *self.locked_file.lock();
+        if let Some(file) = file {
             locks::remove_description(file, self.lock_owner());
         }
         // `__fput` → `fsnotify_close`: IN_CLOSE_WRITE when the description
@@ -274,17 +274,21 @@ impl Drop for OpenFileDescription {
 
 pub(crate) type Description = Arc<OpenFileDescription>;
 
+/// What a memory cgroup is charged for an open file. A call that opens one has as much ready
+/// before it does anything ([`narf_memory::kmem::charge_first`]), and is `ENOMEM` without.
+pub(crate) const OPEN_FILE_BYTES: u64 = size_of::<OpenFileDescription>() as u64;
+
 /// An open file that no descriptor leads to: the one a program runs from
 /// (`mm->exe_file`), opened with `O_RDONLY`, or a place alone (`struct path`), with
 /// `O_PATH`. It has no name until it is bound to one. `run` is what
 /// [`deny_write_access`] said of it.
 pub(crate) fn open_without_descriptor(
-    ops: &Arc<dyn FileOps>,
-    run: Option<Arc<WriteCount>>,
+    ops: &TcbArc<dyn FileOps>,
+    run: Option<TcbArc<WriteCount>>,
     status_flags: u32,
 ) -> Description {
     let entry = FdEntry {
-        ops: Arc::clone(ops),
+        ops: TcbArc::clone(ops),
         offset: 0,
         flags: 0,
         status_flags,
@@ -297,37 +301,37 @@ pub(crate) fn open_without_descriptor(
 /// this returns is dropped.
 #[inline(never)]
 pub(crate) fn get_write_access(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     active: Option<&SuperActive>,
-) -> Result<Option<Arc<WriteCount>>, i64> {
+) -> Result<Option<TcbArc<WriteCount>>, i64> {
     let count = WriteCount::writer(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
-    Ok(count.map(Arc::new))
+    Ok(count.map(TcbArc::new))
 }
 
 /// `deny_write_access`, as [`get_write_access`] for a file that is to run:
 /// `ETXTBSY` while it is open for writing, as an active swap file is.
 #[inline(never)]
 pub(crate) fn deny_write_access(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     active: Option<&SuperActive>,
-) -> Result<Option<Arc<WriteCount>>, i64> {
+) -> Result<Option<TcbArc<WriteCount>>, i64> {
     crate::handlers::swapfile_check(&**ops)?;
     let count = WriteCount::runner(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
-    Ok(count.map(Arc::new))
+    Ok(count.map(TcbArc::new))
 }
 
 const APPEND_LOCK_SHARDS: usize = 64;
 static APPEND_LOCKS: [narf_lib::mutex::Mutex<()>; APPEND_LOCK_SHARDS] =
     [const { narf_lib::mutex::Mutex::new(()) }; APPEND_LOCK_SHARDS];
 
-fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
+fn append_lock_index(ops: &TcbArc<dyn FileOps>) -> usize {
     // Stable inode numbers also cover filesystems that return a fresh FileOps
     // wrapper per lookup. Synthetic zero-inode objects fall back to Arc
     // identity. Collisions only serialize unrelated appenders; they cannot
     // weaken atomicity, and the fixed table avoids an unbounded global map.
     let mut key = ops.ino() as usize;
     if key == 0 {
-        key = Arc::as_ptr(ops) as *const () as usize;
+        key = TcbArc::as_ptr(ops) as *const () as usize;
     }
     key ^= key >> 17;
     key ^= key >> 9;
@@ -368,7 +372,7 @@ fn file_caps_given(file: &dyn FileOps) -> Option<u64> {
 
 impl OpenFileDescription {
     /// What a lock on `ops`, the file that this description has open, is on.
-    pub(crate) fn lock_key(&self, ops: &Arc<dyn FileOps>) -> locks::FileKey {
+    pub(crate) fn lock_key(&self, ops: &TcbArc<dyn FileOps>) -> locks::FileKey {
         locks::FileKey::of(ops, self.mount_reference().as_ref())
     }
 
@@ -447,7 +451,7 @@ impl OpenFileDescription {
     /// Hold `active`, the superblock of the mount this file was opened
     /// through, for as long as the description lives. A file opened on one
     /// path has one mount; naming it again replaces the reference.
-    pub(crate) fn hold_mount(&self, active: Option<Arc<narf_filesystem::SuperActive>>) {
+    pub(crate) fn hold_mount(&self, active: Option<TcbArc<narf_filesystem::SuperActive>>) {
         let previous = core::mem::replace(&mut *self.mount.lock(), active);
         // Released outside the lock: it may be the superblock's last.
         drop(previous);
@@ -470,7 +474,7 @@ impl OpenFileDescription {
     /// Another reference on the superblock this description holds — what
     /// `path_get(&file->f_path)` takes for a cwd set by `fchdir`, a mapping
     /// (`vma->vm_file`) or an executable (`mm->exe_file`).
-    pub(crate) fn mount_reference(&self) -> Option<Arc<narf_filesystem::SuperActive>> {
+    pub(crate) fn mount_reference(&self) -> Option<TcbArc<narf_filesystem::SuperActive>> {
         self.mount.lock().clone()
     }
 
@@ -675,7 +679,7 @@ impl OpenFileDescription {
         }
     }
 
-    pub(crate) fn fasync_ops(&self) -> Option<Arc<dyn FileOps>> {
+    pub(crate) fn fasync_ops(&self) -> Option<TcbArc<dyn FileOps>> {
         self.fasync_ops.upgrade()
     }
 
@@ -776,6 +780,9 @@ pub struct FdTable {
     /// This table has taken a POSIX record lock, so a close has to look for
     /// locks to drop. Never cleared.
     record_locks: bool,
+    /// `files_struct` and `alloc_fdtable`: a memory cgroup is charged for a shared table
+    /// of the size [`Self::max_fds`], that of the task that made it as large.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// A file taken out of a descriptor table, with the reference on its open file
@@ -785,7 +792,7 @@ pub struct FdTable {
 #[allow(missing_debug_implementations)] // `FileOps` has none.
 pub struct ClosedFile {
     description: Option<Description>,
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     /// [`FdTable::owner_id`] of the table it was in.
     owner: u64,
     /// The table may hold POSIX record locks on the file.
@@ -825,7 +832,16 @@ impl FdTable {
             read_view: None,
             owner_id: 0,
             record_locks: false,
+            _memory: narf_memory::KernelCharge::NONE,
         }
+    }
+
+    /// Charge the memory cgroup of the task for the table as it is now, and give back what
+    /// was charged for it before.
+    fn charge_extent(&mut self) {
+        let slot = size_of::<Option<FdEntry>>() + size_of::<Option<Description>>();
+        let bytes = size_of::<SharedTable>() + self.max_fds * slot;
+        self._memory = narf_memory::KernelCharge::current_anyway(bytes as u64);
     }
 
     /// Who owns the POSIX record locks taken through this table. `taking` says
@@ -889,6 +905,9 @@ impl FdTable {
             .saturating_add(1)
             .next_power_of_two()
             .max(Self::INITIAL_MAX_FDS);
+        if self.owner_id != 0 {
+            self.charge_extent();
+        }
     }
 
     /// Current semantic fdtable extent used by Linux select(2) clamping.
@@ -1055,7 +1074,7 @@ impl FdTable {
         fd: u32,
         entry: FdEntry,
         landlock_denied: u32,
-        writer: Option<Arc<WriteCount>>,
+        writer: Option<TcbArc<WriteCount>>,
         unnotified: bool,
     ) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
@@ -1101,7 +1120,7 @@ impl FdTable {
     fn description_with(
         entry: &FdEntry,
         landlock_denied: u32,
-        write_count: Option<Arc<WriteCount>>,
+        write_count: Option<TcbArc<WriteCount>>,
     ) -> Description {
         Arc::new(OpenFileDescription {
             state: IrqSafeSpinLock::new(OpenFileState {
@@ -1123,7 +1142,7 @@ impl FdTable {
                 enabled: false,
             }),
             fasync_waiter_id: next_fasync_waiter_id(),
-            fasync_ops: Arc::downgrade(&entry.ops),
+            fasync_ops: TcbArc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             unnotified: AtomicBool::new(false),
             asked_about: AtomicBool::new(false),
@@ -1134,6 +1153,7 @@ impl FdTable {
             locked_file: IrqSafeSpinLock::new(None),
             _write_count: write_count,
             dir_stream: narf_filesystem::DirStream::new(),
+            _memory: narf_memory::KernelCharge::current_anyway(OPEN_FILE_BYTES),
         })
     }
 
@@ -1213,7 +1233,7 @@ impl FdTable {
     pub(crate) fn export_description(
         &self,
         fd: u32,
-    ) -> Option<(Arc<dyn FileOps>, Description, u32)> {
+    ) -> Option<(TcbArc<dyn FileOps>, Description, u32)> {
         let i = fd as usize;
         let entry = self.slots.get(i)?.as_ref()?;
         let description = self.descriptions.get(i)?.as_ref()?.clone();
@@ -1230,7 +1250,7 @@ impl FdTable {
     /// limit it set.
     pub(crate) fn open_transferred(
         &mut self,
-        ops: Arc<dyn FileOps>,
+        ops: TcbArc<dyn FileOps>,
         description: Option<Description>,
         status_flags: u32,
         flags: u32,
@@ -1268,7 +1288,7 @@ impl FdTable {
     pub(crate) fn open_transferred_at(
         &mut self,
         newfd: u32,
-        ops: Arc<dyn FileOps>,
+        ops: TcbArc<dyn FileOps>,
         description: Description,
         status_flags: u32,
         flags: u32,
@@ -1316,13 +1336,10 @@ impl FdTable {
     }
 
     /// Whether a descriptor in this table refers to `ops`.
-    pub(crate) fn contains_ops(
-        &self,
-        ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
-    ) -> bool {
+    pub(crate) fn contains_ops(&self, ops: &TcbArc<dyn narf_filesystem::FileOps>) -> bool {
         self.slots.iter().any(|slot| {
             slot.as_ref()
-                .map(|entry| alloc::sync::Arc::ptr_eq(&entry.ops, ops))
+                .map(|entry| narf_lib::tcb_arena::TcbArc::ptr_eq(&entry.ops, ops))
                 .unwrap_or(false)
         })
     }
@@ -1485,7 +1502,7 @@ type Tables = BTreeMap<u64, Arc<TableBinding>>;
 /// kernel console (stdin reads EOF until a real backing lands).
 fn fresh_table() -> FdTable {
     let mut t = FdTable::new();
-    let console: Arc<dyn FileOps> = Arc::new(ConsoleFile::new());
+    let console: TcbArc<dyn FileOps> = TcbArc::new(ConsoleFile::new());
     for fd in 0..3u32 {
         t.set(
             fd,
@@ -1618,6 +1635,22 @@ pub fn with_table_alloc<R>(task_id: u64, op: impl FnOnce(&mut FdTable) -> R) -> 
     })
 }
 
+/// `alloc_empty_file` for `count` files that a call is about to make, before it makes
+/// anything: whether the memory cgroup of the task has room for them, and `-ENOMEM` if not.
+/// Without a free descriptor this says yes, as [`install`] then has the errno for that,
+/// which goes first.
+#[must_use]
+pub(crate) fn room_to_open(task_id: u64, count: u64) -> bool {
+    narf_memory::kmem::charge_first(count * OPEN_FILE_BYTES) || !has_free_descriptor(task_id)
+}
+
+/// Have what `count` open files are charged for ready, before the lock of a table is taken.
+/// The files are there by now, so that they are charged past a limit if there is no room.
+/// Who can still fail asks [`room_to_open`] before.
+fn room_for_files(count: u64) {
+    let _ = narf_memory::kmem::charge_first(count * OPEN_FILE_BYTES);
+}
+
 /// Install `entry` in `task`'s table at the lowest free descriptor, honouring
 /// the task's RLIMIT_NOFILE.
 ///
@@ -1625,6 +1658,7 @@ pub fn with_table_alloc<R>(task_id: u64, op: impl FnOnce(&mut FdTable) -> R) -> 
 /// `get_unused_fd_flags` + `fd_install` in one step — so handlers do not each
 /// have to reach through [`with_table`] and flatten two layers of `Option`.
 pub fn install(task_id: u64, entry: FdEntry) -> Option<u32> {
+    room_for_files(1);
     with_table_alloc(task_id, |t| t.open(entry)).flatten()
 }
 
@@ -1639,7 +1673,7 @@ pub(crate) struct FdReservation {
     fd: u32,
     active: bool,
     landlock_denied: u32,
-    writer: Option<Arc<WriteCount>>,
+    writer: Option<TcbArc<WriteCount>>,
     unnotified: bool,
     kept: Option<Arc<KeptFile>>,
 }
@@ -1652,8 +1686,8 @@ impl FdReservation {
     /// for writing ([`get_write_access`]).
     pub(crate) fn get_write_access(
         &mut self,
-        ops: &Arc<dyn FileOps>,
-        active: Option<Arc<SuperActive>>,
+        ops: &TcbArc<dyn FileOps>,
+        active: Option<TcbArc<SuperActive>>,
     ) -> Result<(), i64> {
         self.writer = get_write_access(ops, active.as_deref())?;
         Ok(())
@@ -1749,6 +1783,7 @@ pub(crate) fn reserve_kept(task_id: u64) -> Option<(FdReservation, Arc<KeptFile>
 ///
 /// `None` is -EMFILE, with the table exactly as it was.
 pub fn install_pair(task_id: u64, first: FdEntry, second: FdEntry) -> Option<(u32, u32)> {
+    room_for_files(2);
     with_table_alloc(task_id, |t| {
         let a = t.open(first)?;
         match t.open(second) {
@@ -1771,6 +1806,7 @@ pub fn has_free_descriptor(task_id: u64) -> bool {
 /// As [`install`], but at the lowest free descriptor at or above `min`.
 /// Backs `fcntl(F_DUPFD)`-shaped allocation.
 pub fn install_at_least(task_id: u64, entry: FdEntry, min: u32) -> Option<u32> {
+    room_for_files(1);
     with_table_alloc(task_id, |t| t.open_at_least(entry, min)).flatten()
 }
 
@@ -1841,7 +1877,7 @@ pub fn open_fds(task_id: u64) -> Vec<u32> {
 /// instance owns its own foreground process group, so once `/dev/pts`
 /// lands a per-PTY TIOCSPGRP write only affects that one tty.
 ///
-/// The stdio fast-path (fd 0/1/2 sharing one `Arc<ConsoleFile>`) still
+/// The stdio fast-path (fd 0/1/2 sharing one `TcbArc<ConsoleFile>`) still
 /// shares fg_pgrp across the three slots — that matches POSIX: stdio
 /// inherits from the controlling tty, so tcsetpgrp on fd 0 is visible
 /// on fd 1/2 of the same shell.
@@ -2203,7 +2239,7 @@ impl FileOps for ConsoleFile {
     fn tty_write_lock(&self) -> Option<narf_filesystem::devfs_pty::PtyWriter<'_>> {
         console_port().write_lock()
     }
-    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+    fn tty_redirect(&self) -> Option<TcbArc<dyn FileOps>> {
         narf_filesystem::console_tty::redirect()
     }
     /// Job control: TOSTOP from the shared console termios.
@@ -2766,20 +2802,14 @@ fn release_closed(task: u64, file: ClosedFile) {
 ///
 /// A file still open in this task's table or any other task's (a fork or
 /// SCM_RIGHTS sharer) stays bound, and so does one that a kernel service keeps.
-fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
-    let Some(sock) = ops
-        .as_any()
-        .and_then(|ops| ops.downcast_ref::<crate::socket::SocketFile>())
-    else {
-        return;
-    };
+fn release_registration(task: u64, ops: &TcbArc<dyn FileOps>) {
     // Unnamed socketpair endpoints have no global registration, so they
     // avoid all alias scans. A duplicated listener remains bound when
     // either descriptor is closed; Arc strong counts also include epoll
     // and ancillary-data references and therefore cannot answer this.
-    if !sock.has_registration() {
+    let Some(sock) = registered(ops) else {
         return;
-    }
+    };
     let own = TABLES[table_shard(task)].tables.lock().get(&task).cloned();
     let has_duplicate = own.is_some_and(|binding| binding.table.lock().contains_ops(ops));
     // `contains_ops` only sees THIS process's descriptors. A fork gives
@@ -2791,9 +2821,33 @@ fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
     }
 }
 
+/// The socket behind `ops`, if it holds something globally.
+fn registered(ops: &TcbArc<dyn FileOps>) -> Option<&crate::socket::SocketFile> {
+    let sock = ops.as_any()?.downcast_ref::<crate::socket::SocketFile>()?;
+    sock.has_registration().then_some(sock)
+}
+
+/// [`release_registration`] for the files `left` in a table whose last reference was
+/// that of a lookup. A kernel task does it, as `fput` leaves a file to
+/// `delayed_fput` where it cannot be released at once: the end of a socket may send
+/// and receive, and end a network namespace, which is too much for the stack under a
+/// lookup.
+#[cold]
+#[inline(never)]
+fn release_later(task: u64, left: Vec<TcbArc<dyn FileOps>>) {
+    narf_scheduler::spawn_with_spec(
+        async move {
+            for ops in left {
+                release_registration(task, &ops);
+            }
+        },
+        narf_scheduler::TaskSpec::kernel_any(),
+    );
+}
+
 /// The last kernel service that kept the socket `ops` let go of it: do what the
 /// close of its last descriptor would have done, if that is past already.
-pub(crate) fn release_unopened(ops: &Arc<dyn FileOps>) {
+pub(crate) fn release_unopened(ops: &TcbArc<dyn FileOps>) {
     /// No task has this id, so every table is looked at.
     const NOBODY: u64 = u64::MAX;
     release_registration(NOBODY, ops);
@@ -2815,7 +2869,7 @@ pub(crate) fn release_unopened(ops: &Arc<dyn FileOps>) {
 /// descriptor that actually owns a registration — not on every close.
 pub fn ops_held_by_other_task(
     closing_task: u64,
-    ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
 ) -> bool {
     let own = TABLES[table_shard(closing_task)]
         .tables
@@ -2825,7 +2879,11 @@ pub fn ops_held_by_other_task(
     for shard in TABLES.iter() {
         // Clone the shard's table Arcs out from under its lock, so the
         // per-table locks below are never taken while a shard lock is held.
-        let tables: Vec<Arc<TableBinding>> = shard.tables.lock().values().cloned().collect();
+        let tables = narf_lib::sync::snapshot_pre_reserved(
+            || shard.tables.lock(),
+            |tables| tables.len(),
+            |tables, out: &mut Vec<Arc<TableBinding>>| out.extend(tables.values().cloned()),
+        );
         for table in tables {
             if let Some(own) = own.as_ref() {
                 if Arc::ptr_eq(&table.table, &own.table) {
@@ -2834,7 +2892,7 @@ pub fn ops_held_by_other_task(
             }
             let held = table.table.lock().slots.iter().any(|slot| {
                 slot.as_ref()
-                    .map(|entry| alloc::sync::Arc::ptr_eq(&entry.ops, ops))
+                    .map(|entry| narf_lib::tcb_arena::TcbArc::ptr_eq(&entry.ops, ops))
                     .unwrap_or(false)
             });
             if held {
@@ -2954,7 +3012,17 @@ fn unbind(task_id: u64) -> Option<Arc<TableBinding>> {
 pub fn __test_reset() {
     for shard in TABLES.iter() {
         let removed = core::mem::take(&mut *shard.tables.lock());
-        drop(removed);
+        for binding in removed.into_values() {
+            // The last use of a table releases what is in it, here and now.
+            let table = Arc::into_inner(binding).and_then(|own| Arc::into_inner(own.table));
+            let Some(mut table) = table else {
+                continue;
+            };
+            let task = table.cleanup_task();
+            for ops in table.take_left() {
+                release_registration(task, &ops);
+            }
+        }
     }
 }
 

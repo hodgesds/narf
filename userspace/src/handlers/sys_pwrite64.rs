@@ -37,6 +37,9 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
     }
     match write_at(task, &endpoint, ptr, requested, offset) {
         Ok(written) => ctx.set_return(SyscallReturn::ok(written as u64)),
+        Err(errno) if handler_sys_write::waits_for_room(&endpoint, errno) => {
+            handler_sys_write::wait_for_room(ctx, &endpoint);
+        }
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
 }

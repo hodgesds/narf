@@ -12,6 +12,7 @@
 //! HT/VHT IBSS stay unadvertised.
 use super::super::ibss_session::{cached_frame, Event, Session};
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::ibss::{self, Bss, Frame as IbssFrame, IbssParams};
 
 pub(super) const IFTYPE: u32 = ibss::IFTYPE_ADHOC;
@@ -332,7 +333,7 @@ impl Device {
         }
     }
 
-    fn start_ibss_control(self: &Arc<Self>, work: IbssWork) {
+    fn start_ibss_control(self: &TcbArc<Self>, work: IbssWork) {
         let Some(mut slot) = self.control.try_lock() else {
             return;
         };
@@ -397,7 +398,10 @@ impl Device {
     /// The pump's IBSS step: follow administrative DOWN/close/source loss,
     /// copy received DATA and management out of State, send probe
     /// responses and netdev frames, and publish after the guards drop.
-    pub(super) fn ibss_step(self: &Arc<Self>, mut cx: Option<&mut Context<'_>>) -> Vec<Delivery> {
+    pub(super) fn ibss_step(
+        self: &TcbArc<Self>,
+        mut cx: Option<&mut Context<'_>>,
+    ) -> Vec<Delivery> {
         let mut fallback = Context::from_waker(Waker::noop());
         if self
             .poll_control(cx.as_deref_mut().unwrap_or(&mut fallback))

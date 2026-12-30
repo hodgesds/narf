@@ -344,7 +344,8 @@ impl State {
 
 impl Drop for TaskNuma {
     fn drop(&mut self) {
-        if let Some(mut state) = self.state.lock().take() {
+        let state = self.state.lock().take();
+        if let Some(mut state) = state {
             state.leave_group();
         }
     }

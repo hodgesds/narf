@@ -33,8 +33,8 @@ pub struct NofaultReader<'a> {
     /// interrupts, and no lock may still be held then.
     huge: Option<IrqSafeSpinLockGuard<'a, alloc::vec::Vec<HugeRegion>>>,
     regions: IrqSafeSpinLockGuard<'a, RegionTable>,
-    /// The page last read and where the direct map has it.
-    page: Option<(u64, *const u8)>,
+    /// The page last read, where the direct map has it, and the protection of its region.
+    page: Option<(u64, *const u8, RegionPerms)>,
     /// The protection-key rights of the running thread, with keys enabled.
     #[cfg(target_arch = "x86_64")]
     pkru: Option<u32>,
@@ -89,28 +89,30 @@ impl<'a> NofaultReader<'a> {
                 break;
             };
             let page = at & !(PAGE - 1);
-            let source = match self.page {
-                Some((last, source)) if last == page => source,
+            let (source, perms) = match self.page {
+                Some((last, source, perms)) if last == page => (source, perms),
                 _ => {
-                    let Some(source) = self.resolve(page) else {
+                    let Some((source, perms)) = self.resolve(page) else {
                         break;
                     };
-                    self.page = Some((page, source));
-                    source
+                    self.page = Some((page, source, perms));
+                    (source, perms)
                 }
             };
             let in_page = (at - page) as usize;
             let amount = (PAGE as usize - in_page).min(dst.len() - copied);
-            // SAFETY: `source` is the direct-map address of a RAM frame that
-            // the locks held by `self` keep allocated, and the bytes lie in it.
-            // The program may write them meanwhile; they are only copied.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    source.add(in_page),
-                    dst[copied..].as_mut_ptr(),
-                    amount,
-                );
-            }
+            super::remote_access::with_alias_rights(perms, || {
+                // SAFETY: `source` is the direct-map address of a RAM frame that
+                // the locks held by `self` keep allocated, and the bytes lie in it.
+                // The program may write them meanwhile; they are only copied.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        source.add(in_page),
+                        dst[copied..].as_mut_ptr(),
+                        amount,
+                    );
+                }
+            });
             copied += amount;
         }
         copied
@@ -146,7 +148,7 @@ impl<'a> NofaultReader<'a> {
 
     /// Whether the kernel's own read of the user address would be allowed.
     fn admits(&self, perms: RegionPerms) -> bool {
-        if perms.contains(RegionPerms::STACK_GUARD) || super::remote_access::is_pfn_mapping(perms) {
+        if super::remote_access::is_pfn_mapping(perms) {
             return false;
         }
         // A present x86 page is readable whatever else it allows; a protection
@@ -165,13 +167,13 @@ impl<'a> NofaultReader<'a> {
         }
     }
 
-    /// Where the direct map has the user page at `page`.
-    fn resolve(&mut self, page: u64) -> Option<*const u8> {
+    /// Where the direct map has the user page at `page`, and the protection of its region.
+    fn resolve(&mut self, page: u64) -> Option<(*const u8, RegionPerms)> {
         let (phys, perms, _) = self.backing(page)?;
         if !self.admits(perms) {
             return None;
         }
-        direct(phys)
+        Some((direct(phys)?, perms))
     }
 
     /// The frame of the resident user page at `page`, its protection, and the

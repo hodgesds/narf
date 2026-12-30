@@ -15,8 +15,8 @@ struct Cpu {
     writes: AtomicUsize,
     fail_after: AtomicUsize,
     no_descriptor: AtomicBool,
-    exported: SharedRegistryLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
-    inputs: SharedRegistryLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+    exported: SharedRegistryLock<Vec<TcbArc<dyn narf_filesystem::DrmFence>>>,
+    inputs: SharedRegistryLock<Vec<TcbArc<dyn narf_filesystem::DrmFence>>>,
 }
 impl Cpu {
     fn new() -> Self {
@@ -33,6 +33,7 @@ impl Cpu {
 }
 impl IoctlContext for Cpu {
     fn read(&self, address: u64, dst: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let start = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = start
             .checked_add(dst.len())
@@ -42,6 +43,7 @@ impl IoctlContext for Cpu {
         Ok(())
     }
     fn write(&self, address: u64, src: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if self.bad_write.load(Ordering::Acquire)
             || self.writes.fetch_add(1, Ordering::AcqRel) >= self.fail_after.load(Ordering::Acquire)
         {
@@ -57,7 +59,7 @@ impl IoctlContext for Cpu {
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         if self.no_descriptor.load(Ordering::Acquire) {
@@ -67,7 +69,7 @@ impl IoctlContext for Cpu {
         self.exported.lock().extend(fences);
         Ok(41)
     }
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
         (fd == 9).then(|| self.inputs.lock().clone())
     }
     fn nonblocking(&self) -> bool {

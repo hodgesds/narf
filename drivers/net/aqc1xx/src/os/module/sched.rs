@@ -57,6 +57,41 @@ pub mod narf_scheduler {
         }
     }
 
+    /// `device_lock`: the lock for control paths that wait for the hardware.
+    pub mod device_lock {
+        use super::super::narf_time::Deadline;
+        use narf_module_rt::sync as rt;
+
+        /// [`SleepingLock`]'s guard.
+        pub type SleepingGuard<'a, T> = rt::SleepingGuard<'a, T>;
+
+        /// `SleepingLock`, with the deadline the module runtime has no clock
+        /// type for.
+        #[derive(Debug)]
+        pub struct SleepingLock<T>(rt::SleepingLock<T>);
+
+        impl<T> SleepingLock<T> {
+            pub const fn new(data: T) -> Self {
+                Self(rt::SleepingLock::new(data))
+            }
+
+            pub fn lock(&self) -> SleepingGuard<'_, T> {
+                self.0.lock()
+            }
+
+            pub fn lock_until(&self, deadline: Deadline) -> Option<SleepingGuard<'_, T>> {
+                loop {
+                    let late = deadline.expired();
+                    let guard = self.0.try_lock();
+                    if guard.is_some() || late {
+                        return guard;
+                    }
+                    rt::wait_for_holder();
+                }
+            }
+        }
+    }
+
     /// `sleep_pumps`: the kernel pumps its own sleep hooks inside every
     /// KABI wait (`narf_udelay`), and a module has no nested executor step
     /// to suppress, so both are no-ops here.
@@ -117,6 +152,14 @@ pub mod narf_time {
         }
     }
 
+    /// `schedule_hrtimeout_range`: completes once `deadline` has passed.
+    pub fn schedule_hrtimeout_range(
+        deadline: Deadline,
+        _delta_ns: u64,
+    ) -> narf_module_rt::time::SleepUntil {
+        narf_module_rt::time::sleep_until(deadline.0)
+    }
+
     /// `sleep_ms`: completes once `ms` have passed (re-polled by the
     /// executor's 1 ms heartbeat).
     pub fn sleep_ms(ms: u64) -> narf_module_rt::time::SleepUntil {
@@ -143,9 +186,10 @@ pub mod narf_lib {
     }
 
     /// `narf_lib::tcb_arena`: a module has no arena, and what it boxes stays
-    /// with its own domain, so this box is on the module's heap.
+    /// with its own domain, so this box and `TcbArc` are on the module's heap.
     pub mod tcb_arena {
         use alloc::boxed::Box;
+        pub use alloc::sync::{Arc as TcbArc, Weak as TcbWeak};
 
         #[derive(Debug)]
         pub struct TcbBox<T>(Box<T>);
@@ -186,6 +230,18 @@ pub mod narf_lib {
         pub use narf_module_rt::sync::{
             SpinLock as IrqSafeSpinLock, SpinLockGuard as IrqSafeSpinLockGuard,
         };
+
+        /// `shared_arc`: what a module gives the kernel goes through the C
+        /// KABI, whose side of it the kernel allocates, so its own `Arc` stays
+        /// its own memory.
+        pub fn shared_arc<T>(value: T) -> alloc::sync::Arc<T> {
+            alloc::sync::Arc::new(value)
+        }
+
+        /// `with_shared_alloc`, for the same reason: `f` as it is.
+        pub fn with_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
 
         const EMPTY: u8 = 0;
         const BUSY: u8 = 1;

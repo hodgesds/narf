@@ -37,6 +37,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
+
 /// What the userspace layer provides.
 #[derive(Debug)]
 pub struct SyncWaitHooks {
@@ -134,6 +136,18 @@ pub fn wait_sync<F: Future>(future: F) -> F::Output {
         return wait_in_task_poll(Pin::as_mut(&mut future), caller);
     }
     narf_scheduler::block_on_spin(Pin::as_mut(&mut future))
+}
+
+/// `mutex_lock`: take a lock that sleeps, from a synchronous path. The caller
+/// holds no spinlock, contended or not.
+#[track_caller]
+pub(crate) fn lock_sleeping<T: ?Sized>(lock: &SharedMutex<T>) -> SharedMutexGuard<'_, T> {
+    #[cfg(debug_assertions)]
+    narf_lib::context::might_sleep("a sleeping lock");
+    match lock.try_lock() {
+        Some(guard) => guard,
+        None => wait_sync(lock.lock()),
+    }
 }
 
 static WAITS_IN_TASK_POLL: AtomicU64 = AtomicU64::new(0);
@@ -241,11 +255,16 @@ fn wait_in_task_poll<F: Future>(
         if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
             break out;
         }
+        // Not this task's own work: it runs as the kernel's.
         if nest {
-            let _ = narf_lib::deferred_wake::drain_and_wake();
+            narf_scheduler::domain_scope::run_kernel_work(|| {
+                let _ = narf_lib::deferred_wake::drain_and_wake();
+            });
             let _ = narf_scheduler::poll_one_round_nested();
         } else {
-            let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            narf_scheduler::domain_scope::run_kernel_work(|| {
+                let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            });
         }
         if !flag.0.load(Ordering::Acquire) {
             narf_scheduler::sleep_pumps::run();

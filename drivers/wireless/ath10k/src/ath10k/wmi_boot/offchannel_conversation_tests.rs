@@ -15,6 +15,7 @@ use narf_capabilities::{Cap, Invoke, Write};
 use narf_net::netlink_generic::DeferredReplySink;
 #[path = "offchannel_receive_conversation_tests.rs"]
 mod receive;
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::{ap_control::RadioControlAuthority, MgmtTxRequest, WirelessNetIface};
 #[derive(Debug)]
 struct Source {
@@ -56,7 +57,7 @@ impl DeferredReplySink for Source {
         Ok(())
     }
 }
-struct Registered(Arc<ModelDevice>);
+struct Registered(TcbArc<ModelDevice>);
 #[async_trait::async_trait]
 impl WirelessNetIface for Registered {
     fn radio_control_generation(&self) -> Option<core::num::NonZeroU64> {
@@ -123,7 +124,7 @@ impl Interface for Registered {
     }
 }
 struct Bound {
-    iface: Arc<dyn WirelessNetIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
     daemon: Cap<narf_net::stack::StackDaemon, Invoke>,
     admin: narf_net::AdminHandle,
@@ -134,7 +135,7 @@ struct Bound {
 }
 impl Bound {
     fn new(h: &Harness) -> Result<Self, &'static str> {
-        let iface: Arc<dyn WirelessNetIface> = Arc::new(Registered(h.device.clone()));
+        let iface: TcbArc<dyn WirelessNetIface> = TcbArc::new(Registered(h.device.clone()));
         let cap = narf_net::registry()
             .register(
                 &narf_net::bootstrap_authority(),

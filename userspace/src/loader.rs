@@ -26,6 +26,7 @@
 //! deterministic sequence.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
 
@@ -300,11 +301,12 @@ pub unsafe fn load_elf_into_at(
 ///
 /// Returns the entry point. Demand-paged segments fault in on first touch
 /// after the new image starts; there is no eager page-in.
+#[inline(never)]
 pub(crate) unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
     vaddr_bias: u64,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     demand_writable_segments: bool,
     provenance: Option<&alloc::sync::Arc<crate::mapped_file::MappingProvenance>>,
 ) -> Result<u64, LoadBytesError> {
@@ -352,7 +354,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
     vaddr_bias: u64,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     demand_writable_segments: bool,
     provenance: Option<&alloc::sync::Arc<crate::mapped_file::MappingProvenance>>,
 ) -> Result<u64, LoadBytesError> {
@@ -522,7 +524,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     // of the image, so it takes the same publication pin as a file
     // mapping (`FileOps::mmap_pinned_file`): an overlay executable must
     // not switch layers under a running image.
-    let pinned_file = file.map(|ops| ops.mmap_pinned_file(alloc::sync::Arc::clone(ops)));
+    let pinned_file = file.map(|ops| ops.mmap_pinned_file(narf_lib::tcb_arena::TcbArc::clone(ops)));
 
     for (index, (seg, &(file_pages, memory_pages))) in
         image.segments.iter().zip(page_counts.iter()).enumerate()
@@ -557,9 +559,9 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 base: region_base,
                                 len,
                                 file_offset: seg.file_off & !0xFFF,
-                                ops: alloc::sync::Arc::clone(ops),
+                                ops: narf_lib::tcb_arena::TcbArc::clone(ops),
                                 lifetime: None,
-                                writeback_phys: None,
+                                fallback: false,
                                 futex_identity: None,
                                 private_copy: true,
                                 replace: false,
@@ -725,15 +727,25 @@ pub unsafe fn load_elf_bytes(
 ///
 /// # Safety
 /// Same contract as [`load_elf_bytes`].
+#[inline(never)]
 pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Result<LoadedElf, LoadBytesError> {
+    let (image, address_space) = prepare_elf(src)?;
+    // SAFETY: forwarding this function's contract.
+    unsafe { map_prepared_elf(image, address_space, src, file) }
+}
+
+/// The first half of [`load_elf_bytes_file`]: read the headers, and make an address
+/// space for the image, without a mapping. What fails here leaves an exec's caller as
+/// it was.
+#[inline(never)]
+pub(crate) fn prepare_elf<S: crate::elf::ExecBytes + ?Sized>(
+    src: &S,
+) -> Result<(ExecImage, Arc<AddressSpace>), LoadBytesError> {
     // Parse first: the image's class decides which address-space layout it
     // gets (`SET_PERSONALITY` runs before `setup_new_exec` lays the mm out).
-    // ET_EXEC names absolute load addresses in its PT_LOAD vaddrs (NARF's
-    // own statics link in PML4[1] — see `init.ld` / `hello_static_x86_64.S`;
-    // an i386 one at 0x08048000), so its bias is 0.
     let image = crate::elf::parse_from(src)?;
     // It fails for want of memory alone.
     // SAFETY: `new_for_user` contract — caller is in kernel mode
@@ -741,24 +753,41 @@ pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     // SAFETY: Valid memory or trusted environment
     let addr_space =
         unsafe { new_address_space_for(&image) }.map_err(|_| LoadBytesError::NoFrame)?;
+    let address_space = Arc::new(addr_space);
+    narf_memory::as_origin::note_arc(&address_space);
+    Ok((image, address_space))
+}
 
+/// The second half of [`load_elf_bytes_file`]: map the image that [`prepare_elf`] read
+/// from `src` into the address space it made.
+///
+/// # Safety
+/// Same contract as [`load_elf_bytes`].
+#[inline(never)]
+pub(crate) unsafe fn map_prepared_elf<S: crate::elf::ExecBytes + ?Sized>(
+    image: ExecImage,
+    address_space: Arc<AddressSpace>,
+    src: &S,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
+) -> Result<LoadedElf, LoadBytesError> {
+    let addr_space = &*address_space;
+    // ET_EXEC names absolute load addresses in its PT_LOAD vaddrs (NARF's
+    // own statics link in PML4[1] — see `init.ld` / `hello_static_x86_64.S`;
+    // an i386 one at 0x08048000), so its bias is 0.
     // An IA-32 image is placed in its 32-bit window rather than a PML4 slot.
     #[cfg(target_arch = "x86_64")]
     if image.is_compat32() {
-        let bias = compat32_program_load_bias(&image, &addr_space);
-        compat32_check_image_window(&image, &addr_space, bias)?;
+        let bias = compat32_program_load_bias(&image, addr_space);
+        compat32_check_image_window(&image, addr_space, bias)?;
         // SAFETY: forwarding the caller's identity-map + allocator contract;
         // the bias was chosen and checked against the compat window above.
         // The program image demand-pages writable segments too: nothing
         // writes its pages before first touch (see `load_elf_into_at_file`).
-        let entry =
-            unsafe { load_image_into_at(&image, src, &addr_space, bias, file, true, None) }?;
+        let entry = unsafe { load_image_into_at(&image, src, addr_space, bias, file, true, None) }?;
         // SAFETY: AS constructed by `new_for_user_compat32`; regions just
         // pushed by `load_image_into_at`.
         unsafe { addr_space.materialize() }
             .map_err(|e| LoadBytesError::Load(LoadError::AddressSpace(e)))?;
-        let address_space = Arc::new(addr_space);
-        narf_memory::as_origin::note_arc(&address_space);
         return Ok(LoadedElf {
             address_space,
             program_entry: EntryPoint(VirtAddr::new(entry)),
@@ -791,7 +820,7 @@ pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     // SAFETY: Valid memory or trusted environment
     // The program image demand-pages writable segments too: nothing
     // writes its pages before first touch (see `load_elf_into_at_file`).
-    let entry = unsafe { load_image_into_at(&image, src, &addr_space, bias, file, true, None) }?;
+    let entry = unsafe { load_image_into_at(&image, src, addr_space, bias, file, true, None) }?;
 
     // Install PTEs.
     // SAFETY: AS constructed by `new_for_user`; regions just pushed
@@ -800,8 +829,6 @@ pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     unsafe { addr_space.materialize() }
         .map_err(|e| LoadBytesError::Load(LoadError::AddressSpace(e)))?;
 
-    let address_space = Arc::new(addr_space);
-    narf_memory::as_origin::note_arc(&address_space);
     Ok(LoadedElf {
         address_space,
         program_entry: EntryPoint(VirtAddr::new(entry)),
@@ -1631,6 +1658,7 @@ pub unsafe fn apply_relocations<S: crate::elf::ExecBytes + ?Sized>(
                                 dst as *mut u64,
                                 cur.wrapping_add(vaddr_bias),
                             );
+                            narf_memory::icache::flush_written_user(addr_space.root, target_va, 8);
                         },
                         None => err = Err(LoadBytesError::RelocTargetUnmapped),
                     }
@@ -1820,6 +1848,8 @@ unsafe fn process_rela_array<S: crate::elf::ExecBytes + ?Sized>(
         // SAFETY: Valid memory or trusted environment
         unsafe {
             core::ptr::write_unaligned(dst as *mut u64, value);
+            // The slot can be in a segment that is run (`DT_TEXTREL`).
+            narf_memory::icache::flush_written_user(addr_space.root, target_va, 8);
         }
     }
 

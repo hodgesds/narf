@@ -17,6 +17,7 @@ use crate::{IoctlContext, Mode, Stat};
 use core::sync::atomic::AtomicBool;
 use narf_block::dm::{self, StatusType, TableBuilder};
 use narf_block::dm_crypt::errno;
+use narf_lib::tcb_arena::TcbArc;
 use zeroize::{Zeroize, Zeroizing};
 
 /// `sizeof(struct dm_ioctl)`: where the data area starts.
@@ -129,7 +130,7 @@ fn errno_error(errno: i32) -> FsError {
 }
 
 /// `find_device`: the mapping a request names. One selector only.
-fn find(b: &[u8]) -> Result<Arc<Mapping>, FsError> {
+fn find(b: &[u8]) -> Result<TcbArc<Mapping>, FsError> {
     let name = cstr(&b[NAME])?;
     let uuid = cstr(&b[UUID])?;
     let dev = u64_at(b, 40);
@@ -262,7 +263,7 @@ fn devices_below(map: &Mapping) -> Vec<&'static str> {
 
 /// Levels of mapped devices stacked on the device `name`.
 fn levels_above(name: &'static str) -> usize {
-    let maps = DEVICES.lock().clone();
+    let maps = super::mappings();
     let mut level = vec![name];
     for levels in 0..MAX_STACK {
         let above: Vec<_> = maps
@@ -304,7 +305,7 @@ fn maps_onto(name: &'static str, forbidden: &str, max: usize) -> bool {
 /// `dm_get_device`: the device `path` names, opened for `map`'s new table.
 /// The mapping's other table shares its handle, so a device counts one
 /// opener per mapping (`dm_get_table_device`).
-fn table_device(map: &Mapping, path: &str, read_only: bool) -> Result<Arc<TableDevice>, i32> {
+fn table_device(map: &Mapping, path: &str, read_only: bool) -> Result<TcbArc<TableDevice>, i32> {
     let (entry, devt) = backing(path).map_err(|_| errno::ENODEV)?;
     let levels = MAX_STACK - levels_above(map.registry_name);
     if maps_onto(entry.name, map.registry_name, levels) {
@@ -544,7 +545,7 @@ fn dev_remove(b: &mut [u8]) -> Result<(), FsError> {
 
 /// Announce the removal of `map` and tear it down. Returns whether a uevent
 /// went out.
-fn remove(map: &Arc<Mapping>, cookie: u32) -> bool {
+fn remove(map: &TcbArc<Mapping>, cookie: u32) -> bool {
     let announced = map.metadata.lock().announced
         && crate::sysfs::dm_uevent(
             map.registry_name,
@@ -561,7 +562,7 @@ fn remove(map: &Arc<Mapping>, cookie: u32) -> bool {
 /// with `only_deferred`, touch only those so flagged.
 fn remove_all(mark: bool, only_deferred: bool) {
     loop {
-        let maps = DEVICES.lock().clone();
+        let maps = super::mappings();
         let mut progress = false;
         for map in &maps {
             if only_deferred && !map.metadata.lock().deferred_remove {
@@ -634,20 +635,22 @@ fn dev_rename(b: &mut [u8], size: usize) -> Result<(), FsError> {
     }
     let map = find(b)?;
     let asked = field(&b[NAME]).to_vec();
-    let announced = {
+    let (announced, names) = {
         let mut md = map.metadata.lock();
-        if !uuid {
-            md.name = new;
+        let names = if !uuid {
+            let new_name = new.clone();
+            Some((core::mem::replace(&mut md.name, new), new_name))
         } else if md.uuid.is_empty() {
             md.uuid = new;
+            None
         } else {
             // "Unable to change uuid"
             return Err(FsError::InvalidData);
-        }
-        md.announced
+        };
+        (md.announced, names)
     };
-    if !uuid {
-        forget_mapper_links(map.registry_name);
+    if let Some((old, new)) = &names {
+        forget_mapper_links(map.registry_name, &[old, new]);
     }
     map.live.wake_table_event();
     crate::sysfs::refresh_block_devices();
@@ -680,7 +683,7 @@ const DOESNT_HAVE_UUID: u32 = 2;
 /// whose name and uuid start with those given.
 fn list_devices(b: &mut [u8], size: usize) {
     let uuids = u32_at(b, 28) & UUID_FLAG != 0;
-    let mut maps = DEVICES.lock().clone();
+    let mut maps = super::mappings();
     maps.retain(|m| {
         let md = m.metadata.lock();
         md.name.as_bytes().starts_with(field(&b[NAME]))
@@ -691,6 +694,8 @@ fn list_devices(b: &mut [u8], size: usize) {
     let mut last = None;
     for map in &maps {
         let event_nr = map.live.event_nr();
+        // As much as an entry can have, with the lock free.
+        body.reserve(align8(12 + NAME.len() + 1) + 8 + align8(8 + UUID.len() + 1));
         let md = map.metadata.lock();
         let start = body.len();
         let event_at = start + align8(12 + md.name.len() + 1);
@@ -1016,7 +1021,12 @@ async fn ctl_ioctl(
         return Err(FsError::InvalidData);
     }
     let size = if takes_no_data(cmd) { FIXED } else { size };
-    let mut b = Zeroizing::new(vec![0u8; size.max(HEADER)]);
+    // It may hold a volume key: in this domain's memory, where the rest of what
+    // a request makes is shared.
+    let mut b = {
+        let _own = narf_memory::OwnAllocScope::enter();
+        Zeroizing::new(vec![0u8; size.max(HEADER)])
+    };
     b[..FIXED].copy_from_slice(&header);
     let copied = if size > FIXED {
         ctx.read(arg + FIXED as u64, &mut b[FIXED..size])
@@ -1119,8 +1129,8 @@ impl FileOps for Control {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_1);
         crate::devfs::char_device_inode(self.rdev())
     }
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(ControlFile {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(ControlFile {
             seen: AtomicU32::new(live::GLOBAL_EVENT_NR.load(Ordering::Acquire)),
         }))
     }

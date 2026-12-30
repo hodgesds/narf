@@ -81,8 +81,8 @@
 //!
 //! Spec: `drivers/gpu/specification/intel_gpu.md` §13.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::pci::PciPowerState;
 use narf_lib::sync::SharedRegistryLock;
@@ -1144,6 +1144,9 @@ fn pm_to_device_error(e: PmError) -> DeviceSuspendError {
 pub struct IntelGpuPmOps;
 
 impl DevicePmOps for IntelGpuPmOps {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn suspend(&self) -> Result<(), DeviceSuspendError> {
         production_suspend().map_err(pm_to_device_error)
     }
@@ -1210,8 +1213,8 @@ pub fn register_pm(
 ) {
     *PCI_AUTHORITY.lock() = Some((device, cap));
     *ACTIVE_MODE.lock() = probe_mode;
-    narf_power::device_pm::register_device_pm_ops(PM_NAME, Arc::new(IntelGpuPmOps));
-    register_suspend_state_hook(Arc::new(IntelGpuSuspendHook));
+    narf_power::device_pm::register_device_pm_ops(PM_NAME, TcbArc::new(IntelGpuPmOps));
+    register_suspend_state_hook(TcbArc::new(IntelGpuSuspendHook));
     // Track the hardware's actual D-state from PMCSR, not an
     // assumption about how firmware left it.
     if let Ok(state) = BusPciPower.read() {
@@ -2122,7 +2125,7 @@ pub mod tests {
         let _pm_registry = narf_power::device_pm::__test_isolate_registry();
         __reset_pm_for_test();
         __seed_suspended_for_test(fixture_snapshot(7));
-        register_suspend_state_hook(Arc::new(IntelGpuSuspendHook));
+        register_suspend_state_hook(TcbArc::new(IntelGpuSuspendHook));
 
         let mut svc = SuspendService::new(FixtureEntropy(Cell::new(0x5EED)));
         let mut store = MemStore::new(1 << 20);

@@ -22,12 +22,13 @@
 
 use super::FileOps;
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::task::Waker;
 use narf_filesystem::{InodeKey, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_map::TcbChunks;
 
 /// `l_type` values from POSIX `struct flock`.
 pub const F_RDLCK: i16 = 0;
@@ -89,8 +90,8 @@ impl FileKey {
     /// LINUX-GAP: a file in the upper layer of an overlay is that layer's own, so
     /// on a filesystem with an `st_dev` (tmpfs) a lock through the overlay meets
     /// one in the layer.
-    pub fn of(ops: &Arc<dyn FileOps>, active: Option<&Arc<SuperActive>>) -> Self {
-        let object = Arc::as_ptr(ops) as *const () as usize;
+    pub fn of(ops: &TcbArc<dyn FileOps>, active: Option<&TcbArc<SuperActive>>) -> Self {
+        let object = TcbArc::as_ptr(ops) as *const () as usize;
         let (dev, ino) = (ops.inode_attrs().dev, ops.ino());
         let mut key = ops.inode_key();
         let mut inodes = active.map_or(0, |active| active.inode_identity());
@@ -698,7 +699,7 @@ fn remove(file: FileKey, owner: u64, kind: LockKind) {
 /// Drop every POSIX lock of a descriptor table that is gone.
 pub(crate) fn release_posix_owner(owner: u64) {
     let own = |held: &Held| held.lock.kind == LockKind::Posix && held.lock.owner == owner;
-    let files: Vec<FileKey> = (TABLE.lock().files.iter())
+    let files: TcbChunks<FileKey> = (TABLE.lock().files.iter())
         .filter(|(_, file)| file.records.iter().any(own))
         .map(|(file, _)| *file)
         .collect();

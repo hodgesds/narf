@@ -117,7 +117,7 @@ impl Resolution {
 
 #[derive(Debug, Default)]
 struct Asids {
-    vms: crate::tcb_map::TcbSortedMap<u32, narf_lib::tcb_arena::TcbWeak<Vm>>,
+    vms: narf_lib::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbWeak<Vm>>,
     /// `xe->usm.next_asid`.
     next: u32,
 }
@@ -129,11 +129,7 @@ impl Asids {
             return None;
         }
         let mut candidate = min;
-        for &taken in self
-            .vms
-            .range(&min, &max.saturating_add(1))
-            .map(|(id, _)| id)
-        {
+        for (&taken, _) in self.vms.range(min..=max) {
             if taken != candidate {
                 break;
             }

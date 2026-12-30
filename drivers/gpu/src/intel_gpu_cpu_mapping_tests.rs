@@ -15,14 +15,7 @@ fn create(gem: &GemState, pages: u64) -> (u32, narf_lib::tcb_arena::TcbArc<GemOb
 fn tracked(
     object: &narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> Option<narf_lib::tcb_arena::TcbArc<CpuBacking>> {
-    BACKINGS
-        .lock()
-        .iter()
-        .filter_map(narf_lib::tcb_arena::TcbWeak::upgrade)
-        .find(|b| {
-            narf_lib::tcb_arena::TcbArc::ptr_eq(&b.object, object)
-                && !b.retired.load(Ordering::Acquire)
-        })
+    live(object)
 }
 fn counts(object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Option<(usize, usize)> {
     tracked(object).map(|b| {
@@ -58,6 +51,40 @@ fn map(space: &AddressSpace, va: u64, frames: &[u64], memory_type: MemoryType) {
     // SAFETY: the fixture owns this live root and never activates it.
     unsafe { space.materialize_range(VirtAddr::new(va), frames.len() as u64 * PAGE) }.unwrap();
 }
+
+/// The registry's lists for 16 MiB are far longer than what a spinlock's
+/// holder may allocate for certain: every frame gets its row and gives it back.
+fn smoke_intel_cpu_mapping_of_many_frames() -> TestResult {
+    const PAGES: u64 = 4096;
+    let gem = GemState::new();
+    let (_, low) = create(&gem, 2);
+    let (_, object) = create(&gem, PAGES);
+    let beside = GemObject::backing(&low, 0, PAGE as usize).unwrap();
+    let map = GemObject::backing(&object, 0, (PAGES * PAGE) as usize).unwrap();
+    assert_eq!(map.frames.len(), PAGES as usize);
+    {
+        let rows = FRAMES.lock();
+        assert!(map.frames.iter().all(|phys| rows.contains_key(phys)));
+    }
+    let again = GemObject::backing(&object, 0, PAGE as usize).unwrap();
+    assert_eq!(counts(&object), Some((2, 2)));
+    let frames = map.frames.clone();
+    drop((map, again));
+    assert!(tracked(&object).is_none());
+    // The backing left the table when it retired, so that whoever looks through
+    // the table finds none whose last reference would go there.
+    let at = core::ptr::from_ref(&*object) as usize;
+    assert!(BACKINGS.lock().iter().all(|(owner, _)| *owner != at));
+    let rows = FRAMES.lock();
+    assert!(frames.iter().all(|phys| !rows.contains_key(phys)));
+    assert!(beside.frames.iter().all(|phys| rows.contains_key(phys)));
+    drop(rows);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_cpu_mapping",
+    smoke_intel_cpu_mapping_of_many_frames
+);
 
 fn smoke_intel_cpu_mapping_pending_publication_and_retired_generation() -> TestResult {
     let gem = GemState::new();
@@ -314,7 +341,7 @@ fn smoke_intel_dma_buf_kernel_mapping_writes_bar_and_system() -> TestResult {
         let prime = crate::drm_devfs_bridge::intel_dma_buf_file(u32::MAX, object.clone());
         let map = narf_scheduler::block_on_spin(prime.dma_buf_vmap().unwrap()).unwrap();
         drop(prime);
-        let reader = Arc::new(Told(AtomicBool::new(false)));
+        let reader = narf_lib::tcb_arena::TcbArc::new(Told(AtomicBool::new(false)));
         let resv = &object.dma_buf.resv;
         resv.add_fence(reader.clone(), DmaResvUsage::Read);
         assert_eq!(object.write(0, &[1]), Err(FsError::WouldBlock));

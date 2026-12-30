@@ -116,6 +116,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::alloc_lock::AllocLock;
 use crate::leaf_lock::LeafLock;
 
 use super::central;
@@ -384,7 +385,9 @@ fn release_slab_page(va: usize) {
         unsafe {
             crate::kasan::unpoison(phys.kernel_ptr::<u8>() as u64, PAGE_SIZE_USIZE);
         }
-        crate::frame::free_frame(PhysFrame::new(phys));
+        let frame = PhysFrame::new(phys);
+        super::count_pages(frame, -1);
+        crate::frame::free_frame(frame);
     });
 }
 
@@ -555,6 +558,12 @@ pub const fn has_own_slab(domain: DomainId) -> bool {
     domain.raw() != DomainId::FRAME.raw() && domain.raw() != DomainId::USERSPACE_K.raw()
 }
 
+/// Whether an allocation made here and now comes from slab pages of the current
+/// domain. In a window of shared allocation it does not.
+pub(crate) fn serves_caller() -> bool {
+    enabled() && has_own_slab(narf_lib::assert::current_domain())
+}
+
 /// Print what `domain`'s quota stands at, for the report of a failed
 /// allocation. Loads only, no lock. Out of line, because that report ends the
 /// kernel's deepest call path.
@@ -581,7 +590,7 @@ pub(crate) fn ever_used() -> bool {
 
 /// One `(domain, class)` central pool. No magazines (see module docs).
 struct DomainClass {
-    head: IrqSafeSpinLock<CentralList>,
+    head: AllocLock<CentralList>,
     grown: AtomicUsize,
     central_free: AtomicUsize,
 }
@@ -589,7 +598,7 @@ struct DomainClass {
 impl DomainClass {
     const fn new() -> Self {
         Self {
-            head: IrqSafeSpinLock::new(CentralList::new()),
+            head: AllocLock::new(CentralList::new()),
             grown: AtomicUsize::new(0),
             central_free: AtomicUsize::new(0),
         }
@@ -989,7 +998,7 @@ fn inline_reclaim_all_domains() -> usize {
         crate::reclaim::request_reclaim(current_cpu_node(), DOMAIN_INLINE_RECLAIM_PAGES);
         return 0;
     }
-    reclaim_all_domains(DOMAIN_INLINE_RECLAIM_PAGES)
+    reclaim_all_domains(None, DOMAIN_INLINE_RECLAIM_PAGES)
 }
 
 /// Reserve one slab page of footprint against the limit, reclaiming the
@@ -1225,8 +1234,9 @@ fn is_driver(domain: DomainId) -> bool {
 
 /// Pop one central block for `domain`/`c`. The caller has already
 /// charged usage for the block and uncharges on a miss. `gated`
-/// selects the atomic form: a contended class lock is a miss, never
-/// a spin against a holder this context interrupted. The list touch
+/// selects the atomic form: it waits for a class lock that another CPU
+/// holds, and one that this CPU has is a miss
+/// ([`AllocLock::lock_atomic`]). The list touch
 /// runs under owner rights — the free-list link and canary live in
 /// the owner's keyed/tagged page, which a foreign or neutral scope
 /// (the reserve prewarm, an explicit-domain allocation) may not
@@ -1237,7 +1247,7 @@ fn pop_central(domain: DomainId, c: usize, gated: bool) -> Option<NonNull<u8>> {
     let class = &DOMAIN_CLASSES[d][c];
     let popped = with_owner_rights(domain, || {
         let guard = if gated {
-            class.head.try_lock()
+            class.head.lock_atomic()
         } else {
             Some(class.head.lock())
         };
@@ -1322,6 +1332,7 @@ fn grow_class_page(domain: DomainId, c: usize) -> Result<(), SlabError> {
         unwind(domain);
         return Err(SlabError::NoMemory);
     };
+    super::count_pages(frame, 1);
     let base = crate::domain_heap::caller_ptr(va, protection);
     let n_blocks = PAGE_SIZE_USIZE / block;
     with_owner_rights(domain, || {
@@ -1458,8 +1469,8 @@ pub fn refill_atomic_reserve() {
 /// atomic allocation pops the block, so a parked reserve does not
 /// eat the domain's live-usage quota. 14 domains x 56 KiB worst case.
 const LARGE_RESERVE_ORDERS: usize = 3;
-static LARGE_RESERVE: [IrqSafeSpinLock<[usize; LARGE_RESERVE_ORDERS]>; N_DOMAINS] =
-    [const { IrqSafeSpinLock::new([0; LARGE_RESERVE_ORDERS]) }; N_DOMAINS];
+static LARGE_RESERVE: [AllocLock<[usize; LARGE_RESERVE_ORDERS]>; N_DOMAINS] =
+    [const { AllocLock::new([0; LARGE_RESERVE_ORDERS]) }; N_DOMAINS];
 
 fn refill_large_reserve(domain: DomainId) {
     let d = usize::from(domain.raw()) % N_DOMAINS;
@@ -1493,9 +1504,9 @@ fn refill_large_reserve(domain: DomainId) {
     }
 }
 
-/// Pop a pre-mapped large reserve block for `layout`. Try-lock only;
-/// `None` on an empty/contended slot or quota refusal (maintenance
-/// refill is armed either way).
+/// Pop a pre-mapped large reserve block for `layout`. `None` on an empty
+/// slot or quota refusal (maintenance refill is armed either way), and
+/// where [`AllocLock::lock_atomic`] cannot wait.
 fn try_alloc_large_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8>> {
     let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
     let order = pages_to_order(n_pages).ok()?;
@@ -1506,7 +1517,7 @@ fn try_alloc_large_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8
     let d = usize::from(domain.raw()) % N_DOMAINS;
     let bytes = (1usize << order) * PAGE_SIZE_USIZE;
     let ptr = {
-        let mut slots = LARGE_RESERVE[d].try_lock()?;
+        let mut slots = LARGE_RESERVE[d].lock_atomic()?;
         let slot = &mut slots[order as usize - 1];
         if *slot == 0 {
             state(domain).wants_reclaim.store(true, Ordering::Relaxed);
@@ -1530,10 +1541,11 @@ fn try_alloc_large_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8
 }
 
 /// GFP_ATOMIC domain allocation: pop the pre-grown reserve/central
-/// list (small) or the pre-mapped large reserve, under try-locks and
-/// owner rights. Never grows, maps, reclaims, or spins on a lock a
-/// holder this context interrupted may own. `None` is exhaustion /
-/// contention; the maintenance drain refills.
+/// list (small) or the pre-mapped large reserve, under
+/// [`AllocLock::lock_atomic`] and owner rights. Never grows, maps,
+/// reclaims, or spins on a lock a holder this context interrupted may
+/// own; a lock that another CPU holds it waits for. `None` is
+/// exhaustion; the maintenance drain refills.
 pub fn try_alloc_atomic(layout: Layout, domain: DomainId) -> Option<NonNull<u8>> {
     if phase() != BootstrapPhase::Ready || layout.align() > PAGE_SIZE_USIZE {
         return None;
@@ -1869,7 +1881,7 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
             }
         }
     }
-    super::note_large_alloc(order);
+    super::note_large_alloc(frame, order);
     st.large_live.fetch_add(1, Ordering::Relaxed);
     st.live_objects.fetch_add(1, Ordering::Relaxed);
     st.allocs.fetch_add(1, Ordering::Relaxed);
@@ -1904,8 +1916,9 @@ pub unsafe fn dealloc_large(ptr: NonNull<u8>, _layout: Layout) -> bool {
     // so it needs no owner rights from a foreign scope.
     let canon = crate::domain_heap::canonical(ptr.as_ptr() as u64);
     unmap_window_range(domain, canon, entry.pages);
-    free_pages(PhysFrame::new(crate::PhysAddr::new(entry.phys)), order);
-    super::note_large_free(order);
+    let frame = PhysFrame::new(crate::PhysAddr::new(entry.phys));
+    super::note_large_free(frame, order);
+    free_pages(frame, order);
     let st = state(domain);
     st.large_footprint_bytes.fetch_sub(bytes, Ordering::Relaxed);
     uncharge_global(bytes);
@@ -1927,6 +1940,11 @@ pub unsafe fn dealloc_large(ptr: NonNull<u8>, _layout: Layout) -> bool {
 /// on its class locks. Sleepable, lock-free context only — it calls the
 /// buddy.
 pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
+    reclaim_domain_on(None, domain, target_pages)
+}
+
+/// [`reclaim_domain`], with `node` only of the pages that lie there.
+fn reclaim_domain_on(node: Option<usize>, domain: DomainId, target_pages: usize) -> usize {
     // Queued cross-domain frees must land on the central lists
     // first, or their pages look non-empty and never reclaim.
     let _ = drain_deferred(domain);
@@ -1963,8 +1981,13 @@ pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
                 // SAFETY: class lock held; detached frames are consumed
                 // exactly once below, after unlocking.
                 let (n, _examined) = unsafe {
-                    g.frames
-                        .detach(d, c, &mut frames[..want], super::SLAB_RECLAIM_SCAN_BLOCKS)
+                    g.frames.detach(
+                        node,
+                        d,
+                        c,
+                        &mut frames[..want],
+                        super::SLAB_RECLAIM_SCAN_BLOCKS,
+                    )
                 };
                 if n > 0 {
                     class
@@ -2017,8 +2040,9 @@ pub fn reclaimable_pages() -> usize {
 }
 
 /// Reclaim up to `target_pages` empty domain pages, spreading across
-/// domains so one domain's hoard cannot starve the others' share.
-pub fn reclaim_all_domains(target_pages: usize) -> usize {
+/// domains so one domain's hoard cannot starve the others' share; with `node`, only
+/// pages that lie there.
+pub fn reclaim_all_domains(node: Option<usize>, target_pages: usize) -> usize {
     let mut freed = 0usize;
     while freed < target_pages {
         let pass_start = freed;
@@ -2026,7 +2050,7 @@ pub fn reclaim_all_domains(target_pages: usize) -> usize {
             if freed >= target_pages {
                 break;
             }
-            freed += reclaim_domain(DomainId::new(d as u8), target_pages - freed);
+            freed += reclaim_domain_on(node, DomainId::new(d as u8), target_pages - freed);
         }
         if freed == pass_start {
             break;
@@ -2892,6 +2916,41 @@ fn smoke_domain_atomic_reserve_serves_gated_alloc() -> TestResult {
 kernel_test_in!(
     "memory/slab/domain",
     smoke_domain_atomic_reserve_serves_gated_alloc
+);
+
+/// Regression: a domain's allocation under a lock looked at its class lock
+/// once, and failed when another CPU had it at that moment.
+fn smoke_domain_atomic_alloc_waits_for_a_class_held_elsewhere() -> TestResult {
+    use crate::alloc_lock::tests::{got_by_waiting, may_wait, ASK_AGAIN, REFUSED};
+    const DOMAIN: DomainId = DomainId::DRIVER_1;
+    const SIZE: usize = 32;
+    fn ask(_: u64) -> u64 {
+        if !may_wait() {
+            return ASK_AGAIN;
+        }
+        let layout = Layout::from_size_align(SIZE, 8).expect("layout");
+        try_alloc_atomic(layout, DOMAIN).map_or(REFUSED, |ptr| ptr.as_ptr() as u64)
+    }
+    mark_domains_ready();
+    let was_enabled = enabled();
+    set_enabled(true);
+    prewarm_atomic_reserve();
+    let class = &DOMAIN_CLASSES[usize::from(DOMAIN.raw())][class_for(SIZE).expect("class")];
+    let got = got_by_waiting(|| class.head.lock(), ask, 0);
+    set_enabled(was_enabled);
+    match got {
+        Ok(ptr) => {
+            let ptr = NonNull::new(ptr as *mut u8).expect("REFUSED is null");
+            // SAFETY: `ask` allocated it with this layout and gave it to us.
+            unsafe { super::dealloc(ptr, Layout::from_size_align(SIZE, 8).expect("layout")) };
+            TestResult::Pass
+        }
+        Err(result) => result,
+    }
+}
+kernel_test_in!(
+    "memory/slab/domain",
+    smoke_domain_atomic_alloc_waits_for_a_class_held_elsewhere
 );
 
 /// The word-wise VA claim scan agrees with a bit-by-bit first fit,

@@ -139,7 +139,10 @@ pub fn register() {
     // Linux `brcmf_pciedrvr_pm` suspend/resume: the D3_INFORM/D0_INFORM
     // mailbox exchange is interrupt/poll driven, so it runs in the async
     // phase before the interrupt-gated device fan-out.
-    narf_power::system_pm::register_async_system_pm("brcmfmac", alloc::sync::Arc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "brcmfmac",
+        narf_lib::tcb_arena::TcbArc::new(SystemPm),
+    );
 }
 
 #[cfg(feature = "builtin")]

@@ -17,6 +17,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -686,15 +687,18 @@ impl RegIo for A2Dev {
 
 /// An AQC113 `AqNic` over `dev` (no PCI function, no tasks, 64-slot
 /// rings), after `aq_nic_cfg_start` + `aq_nic_ndev_init`.
-fn a2_nic(dev: &Arc<A2Dev>) -> Arc<crate::nic::AqNic> {
+fn a2_nic(dev: &Arc<A2Dev>) -> narf_lib::tcb_arena::TcbArc<crate::nic::AqNic> {
     a2_nic_parts(dev, None)
 }
 
 /// [`a2_nic`] with a PCI function (`pdev`).
-fn a2_nic_parts(dev: &Arc<A2Dev>, pdev: Option<crate::pci::AqPciDev>) -> Arc<crate::nic::AqNic> {
+fn a2_nic_parts(
+    dev: &Arc<A2Dev>,
+    pdev: Option<crate::pci::AqPciDev>,
+) -> narf_lib::tcb_arena::TcbArc<crate::nic::AqNic> {
     let regs: Arc<dyn RegIo + Send + Sync> = dev.clone();
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0).expect("AQC113 board");
-    let nic = Arc::new(crate::nic::AqNic::new(
+    let nic = narf_lib::tcb_arena::TcbArc::new(crate::nic::AqNic::new(
         board,
         AqHw::new(regs, board.caps),
         pdev,
@@ -726,7 +730,10 @@ fn refuse_send(_: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
 /// Register a stand-in interface for `nic` (fixtures do not publish
 /// through `register_netdev`: no send cookie, no TX pump) and bind the
 /// admin target to it.
-fn bind_iface(nic: &Arc<crate::nic::AqNic>, template: &str) -> alloc::string::String {
+fn bind_iface(
+    nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+    template: &str,
+) -> alloc::string::String {
     let name = narf_net::iface::register(template, [0x02, 0, 0, 0, 0x1a, 0x01], refuse_send);
     nic.ndev.ifname.set(name.clone());
     crate::netdev::aq_ndev_install_admin_target(nic);
@@ -739,7 +746,11 @@ fn iff_up(name: &str) -> bool {
 
 // ── admin up / down ────────────────────────────────────────────────
 
-fn admin_up_down(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
+fn admin_up_down(
+    dev: &Arc<A2Dev>,
+    nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+    name: &str,
+) -> TestResult {
     use crate::netdev::aq_ndev_admin_work;
     use core::sync::atomic::Ordering;
     // register_netdevice: down, nothing opened.
@@ -878,11 +889,16 @@ fn mqprio(num_tc: u8, map: [u8; 8], flags: u32) -> narf_net::nic::Mqprio {
     m
 }
 
-fn tc_change(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
+fn tc_change(
+    dev: &Arc<A2Dev>,
+    nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+    name: &str,
+) -> TestResult {
     use crate::hw::NicError;
     use crate::netdev::aq_ndev_admin_work;
     // aq_ndo_setup_tc(TC_SETUP_QDISC_MQPRIO) (lane fw's ethtool.rs entry).
-    let aq_ndo_setup_tc = |nic: &Arc<crate::nic::AqNic>, m: &narf_net::nic::Mqprio| {
+    let aq_ndo_setup_tc = |nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+                           m: &narf_net::nic::Mqprio| {
         crate::ethtool::aq_ndo_setup_tc_mqprio(nic, &mut { *m })
     };
     // aq_validate_mqprio_opt: 3 TCs (not a power of two), 16 TCs (over
@@ -1109,7 +1125,10 @@ impl crate::hw::FwOps for RecFw {
 fn rec_nic(
     dev: &Arc<A2Dev>,
     template: &str,
-) -> Option<(Arc<crate::nic::AqNic>, alloc::string::String)> {
+) -> Option<(
+    narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+    alloc::string::String,
+)> {
     let nic = a2_nic(dev);
     nic.aq_nic_ndev_prepare().ok()?;
     nic.lock().hw.fw_ops = Some(&REC_FW);
@@ -1117,12 +1136,12 @@ fn rec_nic(
     Some((nic, name))
 }
 
-fn open(nic: &Arc<crate::nic::AqNic>, name: &str) -> bool {
+fn open(nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>, name: &str) -> bool {
     narf_net::iface::set_link_state(name, true);
     crate::netdev::aq_ndev_admin_work(nic).is_ok() && running(nic)
 }
 
-fn teardown(nic: &Arc<crate::nic::AqNic>, name: &str) {
+fn teardown(nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>, name: &str) {
     crate::netdev::netif_device_attach(nic);
     narf_net::iface::set_link_state(name, false);
     let _ = crate::netdev::aq_ndev_admin_work(nic);
@@ -1137,7 +1156,10 @@ const D3: u32 = 3;
 
 // ── suspend / resume (aq_pm_ops) ───────────────────────────────────
 
-fn pm_running_wol(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>) -> TestResult {
+fn pm_running_wol(
+    dev: &Arc<A2Dev>,
+    nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+) -> TestResult {
     use crate::pci::{aq_pm_resume_restore, aq_pm_suspend_poweroff};
     // AQ_CFG_WOL_MODES = WAKE_MAGIC: aq_nic_deinit(link_down = !wol)
     // leaves the firmware up; set_power(D3, dev_addr) arms WoL.
@@ -1175,7 +1197,10 @@ fn pm_running_wol(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>) -> TestResult 
     TestResult::Pass
 }
 
-fn pm_running_no_wol(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>) -> TestResult {
+fn pm_running_no_wol(
+    dev: &Arc<A2Dev>,
+    nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+) -> TestResult {
     // WoL off: deinit with the link down (firmware SHUTDOWN), then
     // set_power(D3).
     nic.lock().hw.cfg.wol = 0;
@@ -1193,7 +1218,11 @@ fn pm_running_no_wol(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>) -> TestResu
     TestResult::Pass
 }
 
-fn pm_down(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
+fn pm_down(
+    dev: &Arc<A2Dev>,
+    nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+    name: &str,
+) -> TestResult {
     // Admin down, WoL armed: no stop, no firmware deinit, set_power(D3);
     // resume only re-attaches (power_state stays D3 until the next
     // aq_nic_init, as in Linux).
@@ -1216,7 +1245,11 @@ fn pm_down(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestRe
     TestResult::Pass
 }
 
-fn pm_resume_failure(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
+fn pm_resume_failure(
+    dev: &Arc<A2Dev>,
+    nic: &narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+    name: &str,
+) -> TestResult {
     use core::sync::atomic::Ordering;
     // The firmware reboot fails on resume: -EIO, aq_nic_deinit(true)
     // (firmware deinit), the device stays detached.
@@ -1271,7 +1304,7 @@ fn smoke_aqc_life_pm_ops_adapter() -> TestResult {
     let Some((nic, name)) = rec_nic(&dev, "aqpmops%d") else {
         return TestResult::Fail("fixture NIC prepare failed");
     };
-    let ops = crate::pci::AqPmOps(Arc::downgrade(&nic));
+    let ops = crate::pci::AqPmOps(TcbArc::downgrade(&nic));
     let mut r = TestResult::Pass;
     if !open(&nic, &name) {
         r = TestResult::Fail("could not open");
@@ -1393,7 +1426,7 @@ kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_shutdown);
 /// A prepared, recording fixture NIC published through the real
 /// `register_netdev` (with a send cookie no controller owns) and its
 /// `aq_pm_ops`, as `aq_pci_probe` leaves it.
-fn registered_nic(dev: &Arc<A2Dev>) -> Option<Arc<crate::nic::AqNic>> {
+fn registered_nic(dev: &Arc<A2Dev>) -> Option<narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>> {
     let nic = a2_nic(dev);
     nic.aq_nic_ndev_prepare().ok()?;
     nic.lock().hw.fw_ops = Some(&REC_FW);
@@ -1403,7 +1436,7 @@ fn registered_nic(dev: &Arc<A2Dev>) -> Option<Arc<crate::nic::AqNic>> {
     crate::netdev::register_netdev(&nic).ok()?;
     narf_power::device_pm::register_device_pm_ops(
         nic.ifname(),
-        Arc::new(crate::pci::AqPmOps(Arc::downgrade(&nic))),
+        TcbArc::new(crate::pci::AqPmOps(TcbArc::downgrade(&nic))),
     );
     Some(nic)
 }

@@ -30,11 +30,11 @@ fn with_space(body: impl FnOnce(&Arc<AddressSpace>) -> Result<(), &'static str>)
         let space = unsafe { AddressSpace::new_for_user() }
             .map(Arc::new)
             .map_err(|_| "failed to create the test address space")?;
-        *SHARED_AS.lock() = Some(Arc::clone(&space));
+        drop(SHARED_AS.replace(Some(Arc::clone(&space))));
         crate::handlers::install_address_space_lookup(lookup_test_as);
         let result = body(&space);
         crate::handlers::restore_address_space_lookup(None);
-        *SHARED_AS.lock() = None;
+        drop(SHARED_AS.replace(None));
         result
     })
 }
@@ -138,7 +138,7 @@ fn smoke_abi_shared_object_device_page_without_memory_is_bus() -> TestResult {
         let fd = crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
-                ops: Arc::new(HalfDevice(phys)),
+                ops: narf_lib::tcb_arena::TcbArc::new(HalfDevice(phys)),
                 offset: 0,
                 flags: 0,
                 status_flags: 2,

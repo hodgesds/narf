@@ -12,10 +12,10 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{proc_attrs, slice_read, ProcFile};
 use crate::swapfile::{self, SwapRow};
@@ -61,8 +61,8 @@ impl ProcFile for SwapsNode {
     }
 
     /// `swaps_open`: each open file remembers the last change it was told of.
-    fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(SwapsFile {
+    fn open(&self, ino: u64, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(SwapsFile {
             ino,
             seen: AtomicU64::new(swapfile::changes()),
         })))

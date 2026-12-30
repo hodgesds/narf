@@ -57,6 +57,7 @@ pub(crate) mod tcb_map;
 pub mod topology;
 pub mod volume_key_slot;
 
+mod domain_tests;
 mod e2e_tests;
 mod knobs_tests;
 mod scsi_device_tests;
@@ -70,11 +71,12 @@ pub use topology::{is_valid_block_size, BlockTopology, MAX_BLOCK_SIZE};
 #[cfg(feature = "cgroup")]
 pub use cgroup::{install_cgroup_io_hook, IoCgroupHook, IoDir};
 pub use registry::{
-    block_device_count, block_devices, disk_of, find_block_device, find_block_device_indexed,
-    find_by_fs_uuid, find_by_partuuid, find_disk_by_bus_path, identity_of, is_disk_claimed,
-    read_bytes, register_block_device, register_block_device_with_identity,
-    register_partition_device, unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError,
-    DiskIdentity, Opener, RegisteredBlockDevice, SyncBlock,
+    block_device_count, block_devices, block_devices_in_pieces, disk_of, find_block_device,
+    find_block_device_indexed, find_by_fs_uuid, find_by_partuuid, find_disk_by_bus_path,
+    identity_of, is_disk_claimed, read_bytes, register_block_device,
+    register_block_device_with_identity, register_partition_device, unregister_block_device,
+    BlockCaps, BlockDeviceSync, BlockIoError, DiskIdentity, Opener, RegisteredBlockDevice,
+    SyncBlock,
 };
 
 use core::future::Future;
@@ -150,7 +152,7 @@ pub trait BlockDevice: Send + Sync {
     /// The registered device underneath, with the same block numbers, for a
     /// user that goes on without the filesystem (swap files). `None` (the
     /// default) for a device that is not backed by one.
-    fn sync_device(&self) -> Option<alloc::sync::Arc<dyn BlockDeviceSync>> {
+    fn sync_device(&self) -> Option<narf_lib::tcb_arena::TcbArc<dyn BlockDeviceSync>> {
         None
     }
 

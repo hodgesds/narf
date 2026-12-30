@@ -57,7 +57,9 @@ enum PageStep {
     BreakCow { prot_none: bool },
     /// The page is a file's, and its owner has to hear of the write first.
     NotifyWrite,
-    /// No VMA covers the page (or it is a stack guard): try `expand_stack`.
+    /// The page moves to another frame, and a write would miss it.
+    Moving,
+    /// No VMA covers the page: try `expand_stack`.
     ExpandStack,
 }
 
@@ -65,11 +67,12 @@ enum PageStep {
 /// `VM_PFNMAP`): its frames need not be allocator RAM, so nothing but the
 /// mapping itself says how they may be read. Every mapping of a device's or
 /// kernel object's own frames is made `SHARED | LOCK_EXEMPT`, and declares
-/// `PINNABLE_RAM` when they are ordinary RAM.
+/// `PINNABLE_RAM` or `BPF_RAM` when they are ordinary RAM.
 pub(super) fn is_pfn_mapping(perms: RegionPerms) -> bool {
     perms.contains(RegionPerms::SHARED)
         && perms.contains(RegionPerms::LOCK_EXEMPT)
         && !perms.contains(RegionPerms::PINNABLE_RAM)
+        && !perms.contains(RegionPerms::BPF_RAM)
 }
 
 /// `mm/gup.c::check_vma_flags` for a NARF region.
@@ -137,7 +140,33 @@ fn sync_icache_after_write(_perms: RegionPerms, _ptr: *mut u8, _len: usize) {
         // SAFETY: `ptr..ptr+len` lies in the kernel direct map of a frame the
         // caller still holds under the region lock.
         unsafe { narf_arch::aarch64::asm::sync_icache_aliases(_ptr as u64, _len as u64) };
+/// Run `f`, which goes through the kernel's own alias of a frame that a region with
+/// `perms` maps, with the right to do so. A page of [`RegionPerms::BPF_RAM`] has the
+/// protection key of the BPF domain there, and the rights of the kernel outside that
+/// domain do not include it. All other rights stay as they are, since the bytes go to or
+/// come from memory of the caller. The caller holds the lock of the regions, so that `f`
+/// stays on this CPU. For any context: it takes no lock.
+///
+/// On aarch64 there is nothing to open: the tags of the domain are checked only within it.
+pub(super) fn with_alias_rights<R>(perms: RegionPerms, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::pks;
+        if perms.contains(RegionPerms::BPF_RAM) && pks::is_active() {
+            let key = narf_lib::id::DomainId::BPF.raw();
+            // SAFETY: protection keys are on; `restore` below puts back what was there.
+            let saved = unsafe { pks::save() };
+            // SAFETY: as above, and the key of a domain is one of the 16.
+            unsafe { pks::set_rights(key, pks::DomainRights::ALLOW_ALL) };
+            let result = f();
+            // SAFETY: as above, on the same CPU.
+            unsafe { pks::restore(saved) };
+            return result;
+        }
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = perms;
+    f()
 }
 
 impl AddressSpace {
@@ -187,7 +216,11 @@ impl AddressSpace {
                     unsafe {
                         core::ptr::copy_nonoverlapping(src[done..done + chunk].as_ptr(), ptr, chunk)
                     };
-                    sync_icache_after_write(perms, ptr, chunk);
+                    // `copy_to_user_page`: a debugger or `process_vm_writev` may
+                    // have written instructions.
+                    let runs = perms.contains(RegionPerms::EXEC);
+                    // SAFETY: as above; `chunk` stays within the page.
+                    unsafe { crate::icache::flush_written(ptr, chunk, runs) };
                 }
             };
             // SAFETY: forwarded caller contract.
@@ -223,7 +256,7 @@ impl AddressSpace {
             return false;
         }
         let phys = region.backing_at(((page - region.base.as_u64()) >> 12) as usize);
-        if phys.raw() == 0 && regions.swap_pages.contains_key(&page) {
+        if phys.raw() == 0 && regions.in_swap(page) {
             drop(regions);
             let access = RemoteAccess {
                 write: false,
@@ -241,15 +274,17 @@ impl AddressSpace {
         if phys.raw() == 0 || !crate::frame::is_system_ram(phys) {
             return false;
         }
-        // SAFETY: the bytes lie within one RAM frame, which the region lock
-        // keeps, read through the direct map; `buf` is the caller's own.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            );
-        }
+        with_alias_rights(region.perms, || {
+            // SAFETY: the bytes lie within one RAM frame, which the region lock
+            // keeps, read through the direct map; `buf` is the caller's own.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                );
+            }
+        });
         true
     }
 
@@ -276,55 +311,50 @@ impl AddressSpace {
                 let mut regions = self.regions.lock();
                 if let Some(region) = regions.containing(page) {
                     let perms = region.perms;
-                    if perms.contains(RegionPerms::STACK_GUARD) {
-                        // Linux has no VMA here: the gap below a stack.
-                        PageStep::ExpandStack
+                    if !vma_admits(perms, access) {
+                        return false;
+                    }
+                    // MADV_GUARD_INSTALL marker: handle_pte_marker →
+                    // VM_FAULT_SIGSEGV, so GUP fails.
+                    if regions.guard_pages.contains(page) {
+                        return false;
+                    }
+                    let index = ((page - region.base.as_u64()) >> 12) as usize;
+                    let phys = region.backing_at(index);
+                    if phys.raw() == 0 {
+                        PageStep::FaultIn
+                    } else if access.write && regions.moving_at(page) {
+                        PageStep::Moving
+                    } else if access.write && write_needs_private_copy(perms, phys) {
+                        PageStep::BreakCow {
+                            prot_none: perms.prot_only().0 == 0,
+                        }
+                    } else if access.write && write_needs_notify(perms, phys) {
+                        PageStep::NotifyWrite
                     } else {
-                        if !vma_admits(perms, access) {
-                            return false;
-                        }
-                        // MADV_GUARD_INSTALL marker: handle_pte_marker →
-                        // VM_FAULT_SIGSEGV, so GUP fails.
-                        if regions.guard_pages.contains(page) {
-                            return false;
-                        }
-                        let index = ((page - region.base.as_u64()) >> 12) as usize;
-                        let phys = region.backing_at(index);
-                        if phys.raw() == 0 {
-                            PageStep::FaultIn
-                        } else if access.write && write_needs_private_copy(perms, phys) {
-                            PageStep::BreakCow {
-                                prot_none: perms.prot_only().0 == 0,
+                        // This store bypasses the owner's leaf. A swap-out
+                        // batch holding the page may already have taken
+                        // its backend snapshot, so make it keep the page
+                        // (Linux: GUP refaults the swap-cache folio and
+                        // reclaim keeps it). A read leaves it alone: the
+                        // frame stays allocated while this lock is held.
+                        if access.write {
+                            regions.refuse_swap_out(page);
+                            // As for a pin: the store ends an MADV_FREE mark.
+                            if self.root.raw() != 0
+                                && (!perms.contains(RegionPerms::SHARED)
+                                    || self.tracks_soft_dirty())
+                            {
+                                self.want_page(&regions, page);
                             }
-                        } else if access.write && write_needs_notify(perms, phys) {
-                            PageStep::NotifyWrite
-                        } else {
-                            // This store bypasses the owner's leaf. A swap-out
-                            // batch holding the page may already have taken
-                            // its backend snapshot, so make it keep the page
-                            // (Linux: GUP refaults the swap-cache folio and
-                            // reclaim keeps it). A read leaves it alone: the
-                            // frame stays allocated while this lock is held.
-                            if access.write {
-                                regions.refuse_swap_out(page);
-                                #[cfg(target_arch = "x86_64")]
-                                if self.tracks_soft_dirty() {
-                                    // SAFETY: the region lock keeps this live
-                                    // root's leaf tables in place.
-                                    unsafe {
-                                        crate::x86_64::paging::lazyfree_cancel_4kb(
-                                            self.root,
-                                            VirtAddr::new(page),
-                                        )
-                                    };
-                                }
-                            }
+                        }
+                        with_alias_rights(perms, || {
                             op(
                                 perms,
                                 PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
                             );
-                            PageStep::Done
-                        }
+                        });
+                        PageStep::Done
                     }
                 } else {
                     drop(regions);
@@ -360,6 +390,10 @@ impl AddressSpace {
             match step {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
+                    crate::reclaim::make_room_first(crate::reclaim::RoomFor::Page {
+                        space: self.identity(),
+                        va: page,
+                    });
                     let filled = crate::reclaim::retry_at_limit(|| {
                         // `get_vma_policy`: the mapping's, else the policy of
                         // the task that makes the access.
@@ -368,7 +402,9 @@ impl AddressSpace {
                             // path is the one a hardware fault on this page
                             // would take. A remote access is not a fault:
                             // fault_task 0, so the fill counts nothing.
-                            unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) }
+                            unsafe {
+                                self.demand_page_in(VirtAddr::new(page), access.force, false, 0)
+                            }
                         })
                     });
                     if filled.is_err() {
@@ -409,6 +445,11 @@ impl AddressSpace {
                         // in the one that the file has now.
                         Ok(()) | Err(AddressSpaceError::Unmapped) => {}
                         Err(_) => return false,
+                    }
+                }
+                PageStep::Moving => {
+                    if !self.wait_while_evicted(page) {
+                        return false;
                     }
                 }
                 PageStep::ExpandStack => {

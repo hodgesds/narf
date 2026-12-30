@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
+use crate::dispatch;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 #[cfg(target_arch = "x86_64")]
@@ -25,10 +26,14 @@ fn smoke_oneshot_intx_masks_on_delivery_and_unmasks_after_service() -> TestResul
         WAKES.fetch_add(1, Ordering::AcqRel);
     });
     // SAFETY: test owns the chosen unused GSI.
-    let line = match unsafe { Line::bind_exclusive(gsi, "oneshot-test", notify) } {
+    let line = match unsafe { Line::bind_exclusive(gsi, "oneshot-test", DomainId::HOST, notify) } {
         Ok(line) => line,
         Err(_) => return TestResult::Fail("free GSI did not bind"),
     };
+    // `notify` is the owner's memory, so the hard half runs in its domain.
+    if dispatch::installed_handler_domains(line.vector()) != [DomainId::HOST.raw()] {
+        return TestResult::Fail("the hard half lost its owner's domain");
+    }
     let level_low = POLARITY_LOW | TRIGGER_LEVEL;
     match route(gsi) {
         Some((vector, low))
@@ -42,7 +47,7 @@ fn smoke_oneshot_intx_masks_on_delivery_and_unmasks_after_service() -> TestResul
     // A second owner cannot take a live route.
     if !matches!(
         // SAFETY: as above; refused before any programming.
-        unsafe { Line::bind_exclusive(gsi, "oneshot-test-2", Arc::new(|| {})) },
+        unsafe { Line::bind_exclusive(gsi, "oneshot-test-2", DomainId::HOST, Arc::new(|| {})) },
         Err(Error::Shared)
     ) {
         return TestResult::Fail("live route was bound twice");
@@ -88,8 +93,10 @@ fn smoke_oneshot_spi_masks_on_delivery_and_unmasks_after_service() -> TestResult
         let notify: Notify = Arc::new(|| {
             WAKES.fetch_add(1, Ordering::AcqRel);
         });
-        // SAFETY: the GIC is initialised at boot; the test owns this SPI.
-        if let Ok(line) = unsafe { Line::bind_spi(intid, "oneshot-spi-test", notify) } {
+        if let Ok(line) =
+            // SAFETY: the GIC is initialised at boot; the test owns this SPI.
+            unsafe { Line::bind_spi(intid, "oneshot-spi-test", DomainId::HOST, notify) }
+        {
             bound = Some(line);
             break;
         }
@@ -98,9 +105,13 @@ fn smoke_oneshot_spi_masks_on_delivery_and_unmasks_after_service() -> TestResult
         return TestResult::Skip("no free SPI dispatch slot");
     };
     let intid = line.source();
+    // `notify` is the owner's memory, so the hard half runs in its domain.
+    if dispatch::installed_handler_domains(line.vector()) != [DomainId::HOST.raw()] {
+        return TestResult::Fail("the hard half lost its owner's domain");
+    }
     if !matches!(
         // SAFETY: as above; the slot is already reserved by `line`.
-        unsafe { Line::bind_spi(intid, "oneshot-spi-test-2", Arc::new(|| {})) },
+        unsafe { Line::bind_spi(intid, "oneshot-spi-test-2", DomainId::HOST, Arc::new(|| {})) },
         Err(Error::Shared)
     ) {
         return TestResult::Fail("reserved SPI slot was bound twice");
@@ -152,7 +163,7 @@ kernel_test_in!(
 #[cfg(target_arch = "aarch64")]
 fn smoke_oneshot_intx_gsi_unsupported_without_ioapic() -> TestResult {
     // SAFETY: refused before any controller access.
-    match unsafe { Line::bind_exclusive(16, "oneshot-test", Arc::new(|| {})) } {
+    match unsafe { Line::bind_exclusive(16, "oneshot-test", DomainId::HOST, Arc::new(|| {})) } {
         Err(Error::Unsupported) => TestResult::Pass,
         _ => TestResult::Fail("IOAPIC oneshot bound without an IOAPIC"),
     }

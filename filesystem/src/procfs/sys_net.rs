@@ -24,7 +24,7 @@
 //!
 //! | Key                            | Obeyed by                              |
 //! |--------------------------------|----------------------------------------|
-//! | `ip_forward`                   | `net::ip_forward::try_forward`         |
+//! | `ip_forward`                   | `net::ip_forward::try_forward`; it and `conf/*` have a value for each network namespace |
 //! | `conf/<dev>/forwarding`        | ditto, per ingress interface           |
 //! | `conf/<dev>/send_redirects`    | `net::ip_forward` redirect generation  |
 //! | `conf/{all,<dev>}/rp_filter`   | `net::tcp_stack` `reverse_path_ok`     |
@@ -34,38 +34,23 @@
 //! | `conf/{all,<dev>}/log_martians` | `net::ip_local::handle_martian`        |
 //! | `conf/<dev>/ignore_routes_with_linkdown` | `net::route` lookups         |
 //! | `ipv6/conf/{all,default,<dev>}/*` | `net::ipv6`, a value for each network namespace |
-//! | `net/core/devconf_inherit_init_net` | what `ipv6/conf` of a new namespace starts with |
+//! | `ipv6/mld_{max_msf,qrv}`       | `net::ipv6::mcast`, socket filters     |
+//! | `net/core/devconf_inherit_init_net` | what `ipv{4,6}/conf` of a new namespace starts with |
 //! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
+//! | `ipv6/*`, `ipv6/{route,icmp}/*` | `net::ipv6`, a value for each network namespace |
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
-//! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
-//! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
-//! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
-//! | `tcp_window_scaling`           | `net::tcp::options` (SYN + negotiate)  |
-//! | `tcp_timestamps`               | ditto                                  |
-//! | `tcp_sack`                     | ditto                                  |
+//! | `icmp_*`                       | `net::icmp_sock`, `net::icmp_reply`, `net::icmp_limit`, `net::icmp_probe`, `net::ip_forward`, a value for each network namespace |
 //! | `net/core/{r,w}mem_default`    | a new userspace socket that is not TCP |
 //! | `net/core/{r,w}mem_max`        | `SO_RCVBUF`, `SO_SNDBUF`               |
 //! | `tcp_mem`, `udp_mem`, `net/core/mem_pcpu_rsv` | `net::sk_mem`           |
-//! | `tcp_rmem[0]`, `tcp_wmem[0]`, `udp_rmem_min` | ditto                    |
-//! | `tcp_rmem[1]`, `tcp_wmem[1]`   | what a new TCP socket says is its `SO_RCVBUF`, `SO_SNDBUF` |
-//! | `net/unix/max_dgram_qlen`      | a new AF_UNIX datagram socket          |
-//! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
-//! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
-//! | `tcp_retries1`, `tcp_retries2` | `net::tcp::recovery` retransmit timer  |
-//! | `tcp_early_retrans`            | ditto, tail loss probes                |
-//! | `tcp_frto`                     | ditto, spurious timeouts               |
-//! | `tcp_recovery`, `tcp_reordering`, `tcp_max_reordering` | ditto, RACK    |
-//! | `tcp_dsack`                    | `net::tcp::core` D-SACKs sent          |
-//! | `tcp_orphan_retries`           | `net::tcp::recovery` retransmit timer  |
-//! | `tcp_syn_retries`, `tcp_synack_retries`, `tcp_syn_linear_timeouts` | ditto |
-//! | `tcp_thin_linear_timeouts`, `tcp_mtu_probing` | ditto                   |
-//! | `tcp_rto_min_us`, `tcp_rto_max_ms` | a new connection's RTO bounds      |
-//! | `tcp_syncookies`, `tcp_abort_on_overflow` | `net::tcp::core` passive open |
-//! | `tcp_invalid_ratelimit`        | `net::tcp::core` segment checks        |
-//! | `tcp_challenge_ack_limit`      | ditto                                  |
+//! | `udp_rmem_min`, `udp_wmem_min` | ditto                                  |
+//! | `tcp_max_orphans`              | `net::tcp::mem`                        |
+//! | `net/unix/max_dgram_qlen`      | a new AF_UNIX datagram socket, a value |
+//! |                                | for each network namespace             |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
-//! | `net/core/optmem_max`          | option memory of a userspace socket    |
+//! | `net/core/optmem_max`          | option memory of a userspace socket,   |
+//! |                                | a value for each network namespace     |
 //! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`, a value   |
 //! |                                | for each network namespace             |
 //!
@@ -73,15 +58,17 @@
 //! Named individually because each one previously carried, or still carries,
 //! an accessor that reads like a wiring claim:
 //!
-//! - `tcp_congestion_control` / `tcp_cong_alg_name()` — no caller outside
-//!   tests; the TCP stack does not select its algorithm from this.
 //! - `net/netfilter/nf_conntrack_buckets` — connection tracking has a tree
 //!   where Linux has a hash table.
 //! - everything else registered below.
 //!
 //! `net.ipv4.{ip_local_port_range, ip_local_reserved_ports,
-//! ip_unprivileged_port_start}` differ between network namespaces, which this
-//! crate cannot tell apart: `narf-userspace`'s `local_port_files` registers them.
+//! ip_unprivileged_port_start}`, `net.ipv4.{tcp_*, ip_default_ttl}`,
+//! `net.ipv6.bindv6only` and `net.core.{somaxconn, txrehash, txq_reselection_ms,
+//! tstamp_allow_data, bypass_prot_mem}` differ between network namespaces, which this
+//! crate cannot tell apart: `narf-userspace` registers them (`local_port_files`,
+//! `tcp_sysctl`, `ip_sysctl_files`). `tcp_mem` and `tcp_max_orphans` are one for the
+//! machine and are here.
 //!
 //! ## Write validation
 //!
@@ -99,33 +86,37 @@
 
 extern crate alloc;
 
+mod conf4;
 mod conf6;
+mod neigh;
+mod net4;
+mod net6;
+mod number;
+mod route4;
 
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use super::net::{callers_net_ns_id, resolve_namespace};
+use super::net_values::NetValue;
 use super::sys::{register_sysctl, SysctlEntry};
 use super::{register_proc, ProcFile};
 use crate::FsError;
 
 // ── net.core atomics ────────────────────────────────────────────────────
 
-// Consulted by `listen(2)` in `narf-net`; see the ICMP knobs below.
-pub use narf_lib::sysctl::ipv4::SOMAXCONN;
 static NETDEV_MAX_BACKLOG: AtomicU32 = AtomicU32::new(1000);
 /// `net.core.rmem_default` and `net.core.wmem_default` (`SK_RMEM_DEFAULT`,
 /// `SK_WMEM_DEFAULT`): `SO_RCVBUF` and `SO_SNDBUF` of a new socket, unless it
-/// is TCP ([`socket_buffer_defaults`]).
+/// is TCP.
 pub static RMEM_DEFAULT: AtomicU32 = AtomicU32::new(212_992);
 pub static WMEM_DEFAULT: AtomicU32 = AtomicU32::new(212_992);
 /// `net.core.rmem_max` and `net.core.wmem_max`: what an unprivileged
 /// `SO_RCVBUF` and `SO_SNDBUF` may ask for. 4 MiB, as Linux since 6.18.
-pub static RMEM_MAX: AtomicU32 = AtomicU32::new(4 << 20);
+pub use narf_lib::sysctl::core::RMEM_MAX;
 pub static WMEM_MAX: AtomicU32 = AtomicU32::new(4 << 20);
 /// `SOCK_MIN_RCVBUF` / `SOCK_MIN_SNDBUF` with the x86_64/arm64 skb size
 /// (`2048 + SKB_DATA_ALIGN(sizeof(struct sk_buff))`, and twice that): the
@@ -134,8 +125,9 @@ pub const SOCK_MIN_RCVBUF: u32 = 2304;
 pub const SOCK_MIN_SNDBUF: u32 = 4608;
 /// `net.core.optmem_max`: the per-socket budget for option and ancillary
 /// memory (`sock_kmalloc`), 128 KiB by default as in Linux
-/// (`net/core/net_namespace.c`). Read through [`optmem_max`].
-pub static OPTMEM_MAX: AtomicU32 = AtomicU32::new(128 * 1024);
+/// (`net/core/net_namespace.c`), in the initial network namespace. Read through
+/// [`optmem_max`].
+pub static OPTMEM_MAX: AtomicU32 = AtomicU32::new(NetValue::OptmemMax.at_first());
 static BPF_JIT_ENABLE: AtomicU32 = AtomicU32::new(0);
 static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 // `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
@@ -148,52 +140,13 @@ static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 
 // ── net.ipv4 atomics ────────────────────────────────────────────────────
 
+use narf_lib::sysctl::core::{MEM_PCPU_RSV, MEM_PCPU_RSV_MIN};
 /// Consulted by the IPv4 forwarding path in `narf-net`, so it lives in
 /// `narf_lib::sysctl` for the same reason the ICMP knobs below do.
 pub use narf_lib::sysctl::ipv4::IP_FORWARD;
-// Stamped on locally-originated packets by `narf-net`.
-pub use narf_lib::sysctl::ipv4::IP_DEFAULT_TTL;
-static TCP_KEEPALIVE_TIME: AtomicU32 = AtomicU32::new(7200);
-static TCP_KEEPALIVE_INTVL: AtomicU32 = AtomicU32::new(75);
-static TCP_KEEPALIVE_PROBES: AtomicU32 = AtomicU32::new(9);
-static TCP_FIN_TIMEOUT: AtomicU32 = AtomicU32::new(60);
-// Consulted by the passive open in `narf-net` (per-listener SYN-RECEIVED
-// bound), so it lives in `narf_lib::sysctl` like the knobs above.
-pub use narf_lib::sysctl::ipv4::TCP_ABORT_ON_OVERFLOW;
-pub use narf_lib::sysctl::ipv4::TCP_CHALLENGE_ACK_LIMIT;
-pub use narf_lib::sysctl::ipv4::TCP_INVALID_RATELIMIT;
-pub use narf_lib::sysctl::ipv4::TCP_MAX_SYN_BACKLOG;
-pub use narf_lib::sysctl::ipv4::TCP_SYNCOOKIES;
-// Consulted by the TCP timers in `narf-net` (`net::tcp::recovery`).
-pub use narf_lib::sysctl::ipv4::{
-    TCP_DSACK, TCP_EARLY_RETRANS, TCP_FRTO, TCP_MAX_REORDERING, TCP_MTU_PROBING,
-    TCP_ORPHAN_RETRIES, TCP_RECOVERY, TCP_REORDERING, TCP_RETRIES1, TCP_RETRIES2, TCP_RTO_MAX_MS,
-    TCP_RTO_MIN_US, TCP_SYNACK_RETRIES, TCP_SYN_LINEAR_TIMEOUTS, TCP_SYN_RETRIES,
-    TCP_THIN_LINEAR_TIMEOUTS,
-};
-// Consulted by the TCP option layer in `narf-net`, so these live in
-// `narf_lib::sysctl` for the same reason the ICMP and forwarding knobs do.
-pub use narf_lib::sysctl::ipv4::TCP_SACK;
-pub use narf_lib::sysctl::ipv4::TCP_TIMESTAMPS;
-pub use narf_lib::sysctl::ipv4::TCP_WINDOW_SCALING as TCP_WSCALE;
-static TCP_ECN: AtomicU32 = AtomicU32::new(2);
-static TCP_NO_METRICS_SAVE: AtomicU32 = AtomicU32::new(0);
-// tcp_rmem: min / default / max (bytes)
-static TCP_RMEM_DEFAULT: AtomicU32 = AtomicU32::new(131072);
-// The maxima bound the TCP stack's buffer autotuning, so they live where
-// `narf-net` can read them.
-pub use narf_lib::sysctl::ipv4::TCP_LIMIT_OUTPUT_BYTES;
-pub use narf_lib::sysctl::ipv4::TCP_MODERATE_RCVBUF;
-pub use narf_lib::sysctl::ipv4::TCP_RMEM_MAX;
-pub use narf_lib::sysctl::ipv4::TCP_WMEM_MAX;
-// tcp_wmem: min / default / max (bytes)
-static TCP_WMEM_DEFAULT: AtomicU32 = AtomicU32::new(16384);
-use narf_lib::sysctl::core::{MEM_PCPU_RSV, MEM_PCPU_RSV_MIN};
 // What all sockets of a protocol may hold, and what one may when they hold as
 // much: read by `narf-net` wherever a socket takes memory.
-use narf_lib::sysctl::ipv4::{
-    TCP_MAX_ORPHANS, TCP_MEM, TCP_RMEM_MIN, TCP_WMEM_MIN, UDP_MEM, UDP_RMEM_MIN, UDP_WMEM_MIN,
-};
+use narf_lib::sysctl::ipv4::{TCP_MAX_ORPHANS, TCP_MEM, UDP_MEM, UDP_RMEM_MIN, UDP_WMEM_MIN};
 // icmp
 //
 // These two live in `narf_lib::sysctl` rather than here: the ICMP datapath
@@ -201,65 +154,19 @@ use narf_lib::sysctl::ipv4::{
 // `narf-filesystem` cannot see each other. Keeping a copy here would mean a
 // write to `/proc/sys` reading back correctly while the datapath kept
 // answering from a second, untouched copy.
-use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
 use narf_lib::sysctl::multipath;
-static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
-/// with. systemd raises it to 512 before it opens any.
-pub static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(10);
-
-/// Active congestion-control algorithm name. Defaults to "cubic".
-/// Valid values: "cubic", "reno", "bbr" (subset of available).
-pub static TCP_CONG_ALG: IrqSafeSpinLock<[u8; 16]> =
-    IrqSafeSpinLock::new(*b"cubic\0\0\0\0\0\0\0\0\0\0\0");
-/// Allowed set for writes (validated at write time).
-const AVAILABLE_CONG: &[&str] = &["cubic", "reno", "bbr"];
-/// Allowed congestion algorithms (writable subset of available).
-static TCP_ALLOWED_CONG: IrqSafeSpinLock<[u8; 32]> =
-    IrqSafeSpinLock::new(*b"cubic reno bbr\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+/// with. systemd raises it to 512 before it opens any. This is that of the initial
+/// network namespace; read it through [`NetValue`].
+pub static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(NetValue::UnixMaxDgramQlen.at_first());
 
 // ── net.ipv6 atomics ────────────────────────────────────────────────────
 
-static IPV6_BINDV6ONLY: AtomicU32 = AtomicU32::new(0);
 // `conf.{all,default,<dev>}.*` live in `narf_lib::sysctl::ipv6`, where the IPv6
 // stack reads them; [`conf6`] has their files.
 
 // ── Helpers ──────────────────────────────────────────────────────────────
-
-fn read_cstring_16(slot: &IrqSafeSpinLock<[u8; 16]>) -> String {
-    let g = slot.lock();
-    let end = g.iter().position(|&b| b == 0).unwrap_or(16);
-    core::str::from_utf8(&g[..end]).unwrap_or("?").to_string()
-}
-
-fn read_cstring_32(slot: &IrqSafeSpinLock<[u8; 32]>) -> String {
-    let g = slot.lock();
-    let end = g.iter().position(|&b| b == 0).unwrap_or(32);
-    core::str::from_utf8(&g[..end]).unwrap_or("?").to_string()
-}
-
-fn write_cstring_16(slot: &IrqSafeSpinLock<[u8; 16]>, val: &str) -> Result<(), FsError> {
-    let bytes = val.as_bytes();
-    if bytes.len() >= 16 {
-        return Err(FsError::InvalidData);
-    }
-    let mut g = slot.lock();
-    *g = [0u8; 16];
-    g[..bytes.len()].copy_from_slice(bytes);
-    Ok(())
-}
-
-fn write_cstring_32(slot: &IrqSafeSpinLock<[u8; 32]>, val: &str) -> Result<(), FsError> {
-    let bytes = val.as_bytes();
-    if bytes.len() >= 32 {
-        return Err(FsError::InvalidData);
-    }
-    let mut g = slot.lock();
-    *g = [0u8; 32];
-    g[..bytes.len()].copy_from_slice(bytes);
-    Ok(())
-}
 
 fn parse_u32(s: &str) -> Result<u32, FsError> {
     s.parse::<u32>().map_err(|_| FsError::InvalidData)
@@ -276,20 +183,6 @@ fn read_atomic(a: &'static AtomicU32) -> String {
 fn write_atomic(a: &'static AtomicU32, s: &str) -> Result<(), FsError> {
     let v = parse_u32(s)?;
     a.store(v, Ordering::Relaxed);
-    Ok(())
-}
-
-/// Write `ip_forward` / `conf.all.forwarding`, which is not a plain store:
-/// Linux's `inet_forward_change` stamps `conf.default` and overwrites every
-/// interface's setting. See `narf_lib::sysctl::ipv4::set_all_forwarding`.
-fn write_all_forwarding(s: &str) -> Result<(), FsError> {
-    // `devinet_sysctl_forward` runs `proc_dointvec`: no 0/1 bound, any
-    // non-zero means on.
-    let v = parse_u32(s)?;
-    if v > i32::MAX as u32 {
-        return Err(FsError::InvalidData);
-    }
-    narf_lib::sysctl::ipv4::set_all_forwarding(v != 0);
     Ok(())
 }
 
@@ -418,6 +311,8 @@ enum HostKey {
     Pages(&'static [AtomicU64; 3]),
     /// A number from the given one up.
     AtLeast(&'static AtomicU32, u32),
+    /// The same for one that has a sign (`proc_dointvec`, `proc_dointvec_minmax`).
+    IntFrom(&'static AtomicI32, i32),
 }
 
 impl ProcFile for HostKey {
@@ -432,6 +327,7 @@ impl ProcFile for HostKey {
                 format!("{low}\t{pressure}\t{hard}\n").into_bytes()
             }
             Self::AtLeast(value, _) => read_atomic(value).into_bytes(),
+            Self::IntFrom(value, _) => format!("{}\n", value.load(Ordering::Relaxed)).into_bytes(),
         }
     }
 
@@ -454,6 +350,11 @@ impl ProcFile for HostKey {
                 }
             }
             Self::AtLeast(value, least) => write_at_least(value, text.trim(), least)?,
+            Self::IntFrom(value, least) => {
+                let v = text.trim().parse::<i32>().ok();
+                let v = v.filter(|v| *v >= least).ok_or(FsError::InvalidData)?;
+                value.store(v, Ordering::Relaxed);
+            }
         }
         Ok(buf.len())
     }
@@ -528,7 +429,8 @@ fn callers_net() -> u64 {
 fn has_devices(dir: &[&str]) -> bool {
     matches!(
         dir,
-        ["net", "bonding" | "vlan" | "dev_snmp6"] | ["sys", "net", "ipv4" | "ipv6", "conf"]
+        ["net", "bonding" | "vlan" | "dev_snmp6"]
+            | ["sys", "net", "ipv4" | "ipv6", "conf" | "neigh"]
     )
 }
 
@@ -557,8 +459,15 @@ pub(super) fn shown_in(dir: &[&str], name: alloc::string::String) -> alloc::stri
 
 /// Whether the caller's network namespace has what the registry has at `path`:
 /// of the directories `conf/<device>` those of its own devices, `all`, `default`
-/// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device).
+/// and `lo` (`__devinet_sysctl_register` in the `net->sysctls` of the device), and not all
+/// of `net.ipv6` ([`net6::is_here`], [`neigh::is_here`]).
 pub(super) fn is_here(path: &[&str]) -> bool {
+    match path {
+        ["sys", "net", "ipv4", "route", rest @ ..] => return route4::is_here(rest),
+        ["sys", "net", "ipv4" | "ipv6", "neigh", rest @ ..] => return neigh::is_here(rest),
+        ["sys", "net", "ipv6", rest @ ..] if !net6::is_here(rest) => return false,
+        _ => {}
+    }
     let ["sys", "net", "ipv4" | "ipv6", "conf", device, ..] = path else {
         return true;
     };
@@ -568,15 +477,13 @@ pub(super) fn is_here(path: &[&str]) -> bool {
     }
 }
 
-/// Linux has these settings once for each network namespace. Here all but the
-/// ones of a device (`conf/<device>/`) and those of [`conf6`] hold for the machine, and `lo`'s for that
-/// of every namespace: only the initial namespace changes those, and a device's
-/// are changed from the namespace that the device is in as well. `EPERM`
-/// otherwise, as `proc_sys_call_handler` says.
-pub(super) fn may_write(device: Option<&str>) -> Result<(), FsError> {
-    let net = callers_net();
-    let own = |name: &str| name != "lo" && device_net(name) == Some(net);
-    if net == 0 || device.is_some_and(own) {
+/// Linux has these settings once for each network namespace. Here all but those of
+/// [`conf4`], [`conf6`], [`neigh`], [`net4`] and [`net6`] hold for the machine: only the initial
+/// namespace changes them, by a file that a lookup from the network namespace `net_ns`
+/// found, whoever has it by now; `None` is the caller's. `EPERM` otherwise, as
+/// `proc_sys_call_handler` says.
+pub(super) fn may_write_shared(net_ns: Option<u64>) -> Result<(), FsError> {
+    if net_ns.unwrap_or_else(callers_net) == 0 {
         Ok(())
     } else {
         Err(FsError::OperationNotPermitted)
@@ -585,11 +492,12 @@ pub(super) fn may_write(device: Option<&str>) -> Result<(), FsError> {
 
 // ── Public accessors (consulted by net stack) ────────────────────────────
 
-/// `net.core.optmem_max` in bytes: what a socket's option memory
-/// (`sk_omem_alloc`) stays below, by `sock_kmalloc` and `sk_filter_charge`.
+/// `net.core.optmem_max` in bytes in network namespace `net_ns`: what the option memory
+/// of a socket there (`sk_omem_alloc`) stays below, by `sock_kmalloc` and
+/// `sk_filter_charge`.
 #[inline]
-pub fn optmem_max() -> usize {
-    OPTMEM_MAX.load(Ordering::Relaxed) as usize
+pub fn optmem_max(net_ns: u64) -> usize {
+    NetValue::OptmemMax.get(net_ns) as usize
 }
 
 /// `net.core.rmem_default` in bytes: the receive buffer a new socket
@@ -606,28 +514,19 @@ pub fn wmem_default() -> usize {
     WMEM_DEFAULT.load(Ordering::Relaxed) as usize
 }
 
-/// `sk_sndbuf` and `sk_rcvbuf` of a new socket: `net.ipv4.tcp_wmem[1]` and
-/// `tcp_rmem[1]` for a TCP one (`tcp_init_sock`), `net.core.wmem_default` and
-/// `rmem_default` for any other (`sock_init_data`).
-pub fn socket_buffer_defaults(tcp: bool) -> (u32, u32) {
-    let (wmem, rmem) = if tcp {
-        (&TCP_WMEM_DEFAULT, &TCP_RMEM_DEFAULT)
-    } else {
-        (&WMEM_DEFAULT, &RMEM_DEFAULT)
-    };
-    (wmem.load(Ordering::Relaxed), rmem.load(Ordering::Relaxed))
+/// `sk_sndbuf` and `sk_rcvbuf` of a new socket (`sock_init_data`):
+/// `net.core.wmem_default` and `rmem_default`.
+pub fn socket_buffer_defaults() -> (u32, u32) {
+    (
+        WMEM_DEFAULT.load(Ordering::Relaxed),
+        RMEM_DEFAULT.load(Ordering::Relaxed),
+    )
 }
 
 /// True iff IP forwarding is globally enabled.
 #[inline]
 pub fn ip_forward() -> bool {
     narf_lib::sysctl::ipv4::ip_forward()
-}
-
-/// `net.ipv6.bindv6only`: what IPV6_V6ONLY of a new IPv6 socket is.
-#[inline]
-pub fn ipv6_bindv6only() -> bool {
-    IPV6_BINDV6ONLY.load(Ordering::Relaxed) != 0
 }
 
 /// True iff IPv6 forwarding is globally enabled.
@@ -637,17 +536,6 @@ pub fn ipv6_forwarding() -> bool {
     all(0, Key::Forwarding) != 0
 }
 
-/// Current default congestion control algorithm name.
-pub fn tcp_cong_alg_name() -> String {
-    read_cstring_16(&TCP_CONG_ALG)
-}
-
-/// Default TCP options flags (window_scaling, timestamps, sack).
-#[inline]
-pub fn tcp_option_defaults() -> (bool, bool, bool) {
-    narf_lib::sysctl::ipv4::tcp_option_defaults()
-}
-
 // ── Registration ─────────────────────────────────────────────────────────
 
 /// Register all `/proc/sys/net/*` sysctl keys.
@@ -655,12 +543,6 @@ pub fn tcp_option_defaults() -> (bool, bool, bool) {
 pub fn register_all() {
     // ── net.core ─────────────────────────────────────────────────────────
 
-    register_sysctl(SysctlEntry {
-        path: "net/core/somaxconn",
-        read: || read_atomic(&SOMAXCONN),
-        write: Some(|s| write_uint_atomic(&SOMAXCONN, s)),
-        perms: 0o644,
-    });
     register_sysctl(SysctlEntry {
         path: "net/core/netdev_max_backlog",
         read: || read_atomic(&NETDEV_MAX_BACKLOG),
@@ -692,12 +574,6 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
-        path: "net/core/optmem_max",
-        read: || read_atomic(&OPTMEM_MAX),
-        write: Some(|s| write_uint_atomic(&OPTMEM_MAX, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
         path: "net/core/default_qdisc",
         read: || alloc::format!("{}\n", narf_lib::sysctl::core::default_qdisc_name()),
         write: Some(|s| {
@@ -724,425 +600,7 @@ pub fn register_all() {
 
     // ── net.ipv4 ─────────────────────────────────────────────────────────
 
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/ip_forward",
-        read: || read_atomic(&IP_FORWARD),
-        write: Some(write_all_forwarding),
-        perms: 0o644,
-    });
-    // Linux presents the same value under both names.
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/forwarding",
-        read: || read_atomic(&IP_FORWARD),
-        write: Some(write_all_forwarding),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/send_redirects",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/send_redirects",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SEND_REDIRECTS_DEFAULT, s)),
-        perms: 0o644,
-    });
-    // `devinet_conf_proc` is `proc_dointvec`: any int is stored, and every
-    // value but 0 and 1 filters loosely (`rpf == 1` is the strict test).
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/rp_filter",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/rp_filter",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::RP_FILTER_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/src_valid_mark",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/src_valid_mark",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::SRC_VALID_MARK_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/accept_local",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/accept_local",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ACCEPT_LOCAL_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/route_localnet",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/route_localnet",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::ROUTE_LOCALNET_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/log_martians",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/log_martians",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::LOG_MARTIANS_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/all/ignore_routes_with_linkdown",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/ignore_routes_with_linkdown",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IGNORE_LINKDOWN_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/conf/default/forwarding",
-        read: || read_atomic(&narf_lib::sysctl::ipv4::IP_FORWARD_DEFAULT),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv4::IP_FORWARD_DEFAULT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/ip_default_ttl",
-        read: || read_atomic(&IP_DEFAULT_TTL),
-        // `ip_ttl_min` = 1, `ip_ttl_max` = 255 in sysctl_net_ipv4.c: a TTL of
-        // 0 would put packets on the wire that die at the first hop, so Linux
-        // refuses it rather than accepting and clamping.
-        write: Some(|s| write_u8_minmax(&IP_DEFAULT_TTL, s, 1, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_congestion_control",
-        read: || {
-            let mut s = read_cstring_16(&TCP_CONG_ALG);
-            s.push('\n');
-            s
-        },
-        write: Some(|s| {
-            // Validate against available list.
-            if !AVAILABLE_CONG.contains(&s) {
-                return Err(FsError::InvalidData);
-            }
-            write_cstring_16(&TCP_CONG_ALG, s)
-        }),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_available_congestion_control",
-        read: || String::from("cubic reno bbr\n"),
-        write: None,
-        perms: 0o444,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_allowed_congestion_control",
-        read: || {
-            let mut s = read_cstring_32(&TCP_ALLOWED_CONG);
-            s.push('\n');
-            s
-        },
-        write: Some(|s| {
-            // Each space-separated token must be in available list.
-            for tok in s.split_whitespace() {
-                if !AVAILABLE_CONG.contains(&tok) {
-                    return Err(FsError::InvalidData);
-                }
-            }
-            write_cstring_32(&TCP_ALLOWED_CONG, s)
-        }),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_keepalive_time",
-        read: || read_atomic(&TCP_KEEPALIVE_TIME),
-        write: Some(|s| write_atomic(&TCP_KEEPALIVE_TIME, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_keepalive_intvl",
-        read: || read_atomic(&TCP_KEEPALIVE_INTVL),
-        write: Some(|s| write_atomic(&TCP_KEEPALIVE_INTVL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_keepalive_probes",
-        read: || read_atomic(&TCP_KEEPALIVE_PROBES),
-        write: Some(|s| write_atomic(&TCP_KEEPALIVE_PROBES, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_fin_timeout",
-        read: || read_atomic(&TCP_FIN_TIMEOUT),
-        write: Some(|s| write_atomic(&TCP_FIN_TIMEOUT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_max_syn_backlog",
-        read: || read_atomic(&TCP_MAX_SYN_BACKLOG),
-        write: Some(|s| write_atomic(&TCP_MAX_SYN_BACKLOG, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_synack_retries",
-        read: || read_atomic(&TCP_SYNACK_RETRIES),
-        // `proc_dou8vec_minmax` with no extras — the full u8 range.
-        write: Some(|s| write_u8_minmax(&TCP_SYNACK_RETRIES, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_retries1",
-        read: || read_atomic(&TCP_RETRIES1),
-        write: Some(|s| write_u8_minmax(&TCP_RETRIES1, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_retries2",
-        read: || read_atomic(&TCP_RETRIES2),
-        write: Some(|s| write_u8_minmax(&TCP_RETRIES2, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_orphan_retries",
-        read: || read_atomic(&TCP_ORPHAN_RETRIES),
-        write: Some(|s| write_u8_minmax(&TCP_ORPHAN_RETRIES, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_syn_linear_timeouts",
-        read: || read_atomic(&TCP_SYN_LINEAR_TIMEOUTS),
-        // `extra2 = &tcp_syn_linear_timeouts_max` (`MAX_TCP_SYNCNT`).
-        write: Some(|s| write_u8_minmax(&TCP_SYN_LINEAR_TIMEOUTS, s, 0, 127)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_early_retrans",
-        read: || read_atomic(&TCP_EARLY_RETRANS),
-        // `extra2 = SYSCTL_FOUR`.
-        write: Some(|s| write_u8_minmax(&TCP_EARLY_RETRANS, s, 0, 4)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_recovery",
-        read: || read_atomic(&TCP_RECOVERY),
-        write: Some(|s| write_u8_minmax(&TCP_RECOVERY, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_dsack",
-        read: || read_atomic(&TCP_DSACK),
-        write: Some(|s| write_u8_minmax(&TCP_DSACK, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_reordering",
-        read: || read_atomic(&TCP_REORDERING),
-        // `extra2 = &sysctl_tcp_max_reordering`.
-        write: Some(|s| {
-            let max = TCP_MAX_REORDERING.load(Ordering::Relaxed);
-            write_u8_minmax(&TCP_REORDERING, s, 1, max)
-        }),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_max_reordering",
-        read: || read_atomic(&TCP_MAX_REORDERING),
-        write: Some(|s| write_u8_minmax(&TCP_MAX_REORDERING, s, 1, i32::MAX as u32)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_frto",
-        read: || read_atomic(&TCP_FRTO),
-        write: Some(|s| write_u8_minmax(&TCP_FRTO, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_thin_linear_timeouts",
-        read: || read_atomic(&TCP_THIN_LINEAR_TIMEOUTS),
-        write: Some(|s| write_u8_minmax(&TCP_THIN_LINEAR_TIMEOUTS, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_rto_min_us",
-        read: || read_atomic(&TCP_RTO_MIN_US),
-        // `proc_dointvec_minmax` from 1.
-        write: Some(|s| write_u8_minmax(&TCP_RTO_MIN_US, s, 1, i32::MAX as u32)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_rto_max_ms",
-        read: || read_atomic(&TCP_RTO_MAX_MS),
-        // `proc_dointvec_minmax`, one second to `TCP_RTO_MAX_SEC`.
-        write: Some(|s| write_u8_minmax(&TCP_RTO_MAX_MS, s, 1_000, 120_000)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_syncookies",
-        read: || read_atomic(&TCP_SYNCOOKIES),
-        // `proc_dou8vec_minmax` with no extras.
-        write: Some(|s| write_u8_minmax(&TCP_SYNCOOKIES, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_syn_retries",
-        read: || read_atomic(&TCP_SYN_RETRIES),
-        // `extra1`/`extra2`: 1..=`MAX_TCP_SYNCNT`.
-        write: Some(|s| write_u8_minmax(&TCP_SYN_RETRIES, s, 1, 127)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_abort_on_overflow",
-        read: || read_atomic(&TCP_ABORT_ON_OVERFLOW),
-        // `proc_dou8vec_minmax` with no extras.
-        write: Some(|s| write_u8_minmax(&TCP_ABORT_ON_OVERFLOW, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_invalid_ratelimit",
-        read: || read_atomic(&TCP_INVALID_RATELIMIT),
-        // `proc_dointvec_ms_jiffies`: milliseconds, none of them negative.
-        write: Some(|s| write_uint_atomic(&TCP_INVALID_RATELIMIT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_challenge_ack_limit",
-        read: || read_atomic(&TCP_CHALLENGE_ACK_LIMIT),
-        write: Some(|s| write_uint_atomic(&TCP_CHALLENGE_ACK_LIMIT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_window_scaling",
-        read: || read_atomic(&TCP_WSCALE),
-        // `proc_dou8vec_minmax` with no extras — the full u8 range.
-        write: Some(|s| write_u8_minmax(&TCP_WSCALE, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_timestamps",
-        read: || read_atomic(&TCP_TIMESTAMPS),
-        // `proc_dou8vec_minmax` with no extras — the full u8 range.
-        write: Some(|s| write_u8_minmax(&TCP_TIMESTAMPS, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_sack",
-        read: || read_atomic(&TCP_SACK),
-        // `proc_dou8vec_minmax` with no extras — the full u8 range.
-        write: Some(|s| write_u8_minmax(&TCP_SACK, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_ecn",
-        read: || read_atomic(&TCP_ECN),
-        write: Some(|s| write_atomic(&TCP_ECN, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_no_metrics_save",
-        read: || read_atomic(&TCP_NO_METRICS_SAVE),
-        write: Some(|s| write_bool_atomic(&TCP_NO_METRICS_SAVE, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_mtu_probing",
-        read: || read_atomic(&TCP_MTU_PROBING),
-        // `proc_dou8vec_minmax` with no extras — the full u8 range.
-        write: Some(|s| write_u8_minmax(&TCP_MTU_PROBING, s, 0, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_limit_output_bytes",
-        read: || read_atomic(&TCP_LIMIT_OUTPUT_BYTES),
-        write: Some(|s| write_atomic(&TCP_LIMIT_OUTPUT_BYTES, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_moderate_rcvbuf",
-        read: || read_atomic(&TCP_MODERATE_RCVBUF),
-        write: Some(|s| write_atomic(&TCP_MODERATE_RCVBUF, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_rmem",
-        read: || {
-            format!(
-                "{}\t{}\t{}\n",
-                TCP_RMEM_MIN.load(Ordering::Relaxed),
-                TCP_RMEM_DEFAULT.load(Ordering::Relaxed),
-                TCP_RMEM_MAX.load(Ordering::Relaxed)
-            )
-        },
-        write: Some(|s| {
-            let parts: alloc::vec::Vec<&str> = s.split_whitespace().collect();
-            if parts.len() != 3 {
-                return Err(FsError::InvalidData);
-            }
-            let mn = parse_u32(parts[0])?;
-            let def = parse_u32(parts[1])?;
-            let mx = parse_u32(parts[2])?;
-            if mn > def || def > mx {
-                return Err(FsError::InvalidData);
-            }
-            TCP_RMEM_MIN.store(mn, Ordering::Relaxed);
-            TCP_RMEM_DEFAULT.store(def, Ordering::Relaxed);
-            TCP_RMEM_MAX.store(mx, Ordering::Relaxed);
-            Ok(())
-        }),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/tcp_wmem",
-        read: || {
-            format!(
-                "{}\t{}\t{}\n",
-                TCP_WMEM_MIN.load(Ordering::Relaxed),
-                TCP_WMEM_DEFAULT.load(Ordering::Relaxed),
-                TCP_WMEM_MAX.load(Ordering::Relaxed)
-            )
-        },
-        write: Some(|s| {
-            let parts: alloc::vec::Vec<&str> = s.split_whitespace().collect();
-            if parts.len() != 3 {
-                return Err(FsError::InvalidData);
-            }
-            let mn = parse_u32(parts[0])?;
-            let def = parse_u32(parts[1])?;
-            let mx = parse_u32(parts[2])?;
-            if mn > def || def > mx {
-                return Err(FsError::InvalidData);
-            }
-            TCP_WMEM_MIN.store(mn, Ordering::Relaxed);
-            TCP_WMEM_DEFAULT.store(def, Ordering::Relaxed);
-            TCP_WMEM_MAX.store(mx, Ordering::Relaxed);
-            Ok(())
-        }),
-        perms: 0o644,
-    });
+    conf4::register(None);
     register_sysctl(SysctlEntry {
         path: "net/ipv4/udp_rmem_min",
         read: || read_atomic(&UDP_RMEM_MIN),
@@ -1155,34 +613,20 @@ pub fn register_all() {
         write: Some(|s| write_at_least(&UDP_WMEM_MIN, s, 1)),
         perms: 0o644,
     });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/icmp_echo_ignore_all",
-        read: || read_atomic(&ICMP_ECHO_IGNORE_ALL),
-        write: Some(|s| write_bool_atomic(&ICMP_ECHO_IGNORE_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/icmp_echo_ignore_broadcasts",
-        read: || read_atomic(&ICMP_ECHO_IGNORE_BROADCASTS),
-        write: Some(|s| write_bool_atomic(&ICMP_ECHO_IGNORE_BROADCASTS, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/icmp_ratelimit",
-        read: || read_atomic(&ICMP_RATELIMIT),
-        write: Some(|s| write_atomic(&ICMP_RATELIMIT, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/unix/max_dgram_qlen",
-        read: || read_atomic(&UNIX_MAX_DGRAM_QLEN),
-        write: Some(|s| write_uint_atomic(&UNIX_MAX_DGRAM_QLEN, s)),
-        perms: 0o644,
-    });
+    net4::register();
+    route4::register();
 
     // ── net.ipv6 (conf/all/* + global) ──────────────────────────────────
 
     conf6::register(None);
+    neigh::register(false, None);
+    neigh::register(true, None);
+    register_sysctl(SysctlEntry {
+        path: "net/core/neigh_inherit_init_net",
+        read: || read_atomic(&narf_lib::sysctl::core::NEIGH_INHERIT_INIT_NET),
+        write: Some(|s| write_u8_minmax(&narf_lib::sysctl::core::NEIGH_INHERIT_INIT_NET, s, 0, 1)),
+        perms: 0o644,
+    });
     register_sysctl(SysctlEntry {
         path: "net/core/devconf_inherit_init_net",
         read: || read_atomic(&narf_lib::sysctl::core::DEVCONF_INHERIT_INIT_NET),
@@ -1191,24 +635,7 @@ pub fn register_all() {
         }),
         perms: 0o644,
     });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/idgen_retries",
-        read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_RETRIES),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_RETRIES, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/idgen_delay",
-        read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY),
-        write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/bindv6only",
-        read: || read_atomic(&IPV6_BINDV6ONLY),
-        write: Some(|s| write_bool_atomic(&IPV6_BINDV6ONLY, s)),
-        perms: 0o644,
-    });
+    net6::register();
 
     register_sysctl(SysctlEntry {
         path: "net/ipv4/fib_multipath_hash_policy",
@@ -1235,19 +662,6 @@ pub fn register_all() {
         write: Some(|s| write_atomic(&multipath::HASH_SEED, s)),
         perms: 0o644,
     });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/fib_multipath_hash_policy",
-        read: || read_atomic(&multipath::IPV6_HASH_POLICY),
-        write: Some(|s| write_u8_minmax(&multipath::IPV6_HASH_POLICY, s, 0, 3)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/fib_multipath_hash_fields",
-        read: || read_atomic(&multipath::IPV6_HASH_FIELDS),
-        // `proc_douintvec_minmax`.
-        write: Some(|s| write_u8_minmax(&multipath::IPV6_HASH_FIELDS, s, 1, multipath::ALL_FIELDS)),
-        perms: 0o644,
-    });
 
     // ── net.netfilter (`nf_ct_sysctl_table`) ─────────────────────────────
 
@@ -1255,6 +669,7 @@ pub fn register_all() {
     ConntrackSize::register("max", &ct::MAX, write_conntrack_max);
     ConntrackSize::register("buckets", &ct::BUCKETS, write_conntrack_buckets);
     register_proc("sys/net/nf_conntrack_max", Arc::new(HostConntrackMax));
+    use narf_lib::sysctl::mld;
     let host_keys = [
         (
             "core/mem_pcpu_rsv",
@@ -1266,6 +681,12 @@ pub fn register_all() {
             "ipv4/tcp_max_orphans",
             HostKey::AtLeast(&TCP_MAX_ORPHANS, 0),
         ),
+        // `ipv6_rotable`.
+        (
+            "ipv6/mld_max_msf",
+            HostKey::IntFrom(&mld::MAX_MSF, i32::MIN),
+        ),
+        ("ipv6/mld_qrv", HostKey::IntFrom(&mld::QRV, 1)),
     ];
     for (path, key) in host_keys {
         register_proc(&format!("sys/net/{path}"), Arc::new(key));
@@ -1276,56 +697,6 @@ pub fn register_all() {
 
 use super::{lookup_registry, ProcNodeSnapshot};
 use narf_kernel_test::{kernel_test_in, TestResult};
-
-fn smoke_core_somaxconn_default_4096() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "net", "core", "somaxconn"]);
-    match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            if s == "4096" {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("somaxconn default not 4096")
-            }
-        }
-        _ => TestResult::Fail("somaxconn not found in registry"),
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_core_somaxconn_default_4096
-);
-
-fn smoke_core_somaxconn_write_roundtrip() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "net", "core", "somaxconn"]);
-    let ok = match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            // Reset first.
-            SOMAXCONN.store(4096, Ordering::Relaxed);
-            let wr = f.write(b"256\n");
-            if wr.is_err() {
-                return TestResult::Fail("write returned error");
-            }
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            s == "256"
-        }
-        _ => return TestResult::Fail("somaxconn not found"),
-    };
-    SOMAXCONN.store(4096, Ordering::Relaxed);
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("somaxconn round-trip failed")
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_core_somaxconn_write_roundtrip
-);
 
 fn smoke_ipv4_ip_forward_0_1() -> TestResult {
     register_all();
@@ -1353,101 +724,6 @@ fn smoke_ipv4_ip_forward_0_1() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/sys_net", smoke_ipv4_ip_forward_0_1);
-
-fn smoke_ipv4_ip_default_ttl_write_32() -> TestResult {
-    register_all();
-    IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-    let snap = lookup_registry(&["sys", "net", "ipv4", "ip_default_ttl"]);
-    let ok = match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let _ = f.write(b"32\n");
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            s == "32"
-        }
-        _ => return TestResult::Fail("ip_default_ttl not found"),
-    };
-    IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("ip_default_ttl write failed")
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_ipv4_ip_default_ttl_write_32
-);
-
-fn smoke_tcp_available_congestion_control_has_cubic_reno() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "net", "ipv4", "tcp_available_congestion_control"]);
-    match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("");
-            if s.contains("cubic") && s.contains("reno") && s.contains("bbr") {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("available_congestion_control missing cubic, reno or bbr")
-            }
-        }
-        _ => TestResult::Fail("tcp_available_congestion_control not found"),
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_tcp_available_congestion_control_has_cubic_reno
-);
-
-fn smoke_tcp_congestion_control_write_reno() -> TestResult {
-    register_all();
-    // Reset to cubic.
-    write_cstring_16(&TCP_CONG_ALG, "cubic").ok();
-    let snap = lookup_registry(&["sys", "net", "ipv4", "tcp_congestion_control"]);
-    let ok = match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let wr = f.write(b"reno\n");
-            if wr.is_err() {
-                return TestResult::Fail("write reno returned error");
-            }
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            s == "reno"
-        }
-        _ => return TestResult::Fail("tcp_congestion_control not found"),
-    };
-    write_cstring_16(&TCP_CONG_ALG, "cubic").ok();
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("congestion control reno write failed")
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_tcp_congestion_control_write_reno
-);
-
-fn smoke_tcp_congestion_control_write_bogus_invalid_data() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "net", "ipv4", "tcp_congestion_control"]);
-    match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let result = f.write(b"bogus\n");
-            if matches!(result, Err(FsError::InvalidData)) {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("bogus cc did not return InvalidData")
-            }
-        }
-        _ => TestResult::Fail("tcp_congestion_control not found"),
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_tcp_congestion_control_write_bogus_invalid_data
-);
 
 fn smoke_default_qdisc_honours_fq_codel_and_rejects_unimplemented() -> TestResult {
     register_all();
@@ -1497,31 +773,10 @@ kernel_test_in!(
     smoke_default_qdisc_honours_fq_codel_and_rejects_unimplemented
 );
 
-fn smoke_tcp_rmem_returns_3_int_format() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "net", "ipv4", "tcp_rmem"]);
-    match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            let parts: alloc::vec::Vec<&str> = s.split_whitespace().collect();
-            if parts.len() == 3 && parts.iter().all(|p| p.parse::<u32>().is_ok()) {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("tcp_rmem did not return 3-int format")
-            }
-        }
-        _ => TestResult::Fail("tcp_rmem not found"),
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_tcp_rmem_returns_3_int_format
-);
-
 fn smoke_icmp_echo_ignore_all_0_1() -> TestResult {
+    use narf_lib::sysctl::ipv4_net::{set, NetKey};
     register_all();
-    ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
+    set(0, NetKey::IcmpEchoIgnoreAll, 0);
     let snap = lookup_registry(&["sys", "net", "ipv4", "icmp_echo_ignore_all"]);
     let ok = match snap {
         Some(ProcNodeSnapshot::File(f)) => {
@@ -1537,7 +792,7 @@ fn smoke_icmp_echo_ignore_all_0_1() -> TestResult {
         }
         _ => return TestResult::Fail("icmp_echo_ignore_all not found"),
     };
-    ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
+    set(0, NetKey::IcmpEchoIgnoreAll, 0);
     if ok {
         TestResult::Pass
     } else {
@@ -1576,87 +831,33 @@ kernel_test_in!(
     smoke_ipv6_conf_all_forwarding_0_1
 );
 
-fn smoke_tcp_syn_retries_default_6() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "net", "ipv4", "tcp_syn_retries"]);
-    match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            if s == "6" {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("tcp_syn_retries default not 6")
-            }
+/// `preinit_net_sysctl`, `unix_net_init`: each network namespace has a number of its own,
+/// which begins with Linux's and is gone with the namespace.
+fn smoke_net_values_of_each_namespace() -> TestResult {
+    const NET_NS: u64 = u64::MAX - 7;
+    for (value, at_first) in [
+        (NetValue::OptmemMax, 128 * 1024),
+        (NetValue::UnixMaxDgramQlen, 10),
+    ] {
+        let initial = value.get(0);
+        value.set(NET_NS, 1024);
+        value.set(NET_NS, 1025);
+        let changed = value.get(NET_NS);
+        let others = (value.get(0), value.get(NET_NS - 1));
+        super::net_values::forget(NET_NS);
+        if changed != 1025 {
+            return TestResult::Fail("a namespace does not take a number of its own");
         }
-        _ => TestResult::Fail("tcp_syn_retries not found"),
+        if others != (initial, at_first) || value.get(NET_NS) != at_first {
+            return TestResult::Fail("a number of one namespace is that of another one");
+        }
     }
-}
-kernel_test_in!("filesystem/procfs/sys_net", smoke_tcp_syn_retries_default_6);
-
-/// The limits on answers to unacceptable segments have Linux's defaults,
-/// take what Linux takes and reach the net stack.
-fn smoke_tcp_invalid_segment_limits() -> TestResult {
-    use narf_lib::sysctl::ipv4;
-    register_all();
-    ipv4::__reset_for_test();
-    let result = (|| -> Result<(), &'static str> {
-        for (name, default) in [
-            ("tcp_invalid_ratelimit", "500"),
-            ("tcp_challenge_ack_limit", "2147483647"),
-        ] {
-            let Some(ProcNodeSnapshot::File(f)) = lookup_registry(&["sys", "net", "ipv4", name])
-            else {
-                return Err("a limit on answers to segments has no sysctl");
-            };
-            let shows =
-                |want: &str| core::str::from_utf8(&f.read()).is_ok_and(|text| text.trim() == want);
-            if !shows(default) {
-                return Err("a limit on answers to segments has the wrong default");
-            }
-            if f.write(b"-1\n").is_ok() || f.write(b"2147483648\n").is_ok() || !shows(default) {
-                return Err("a limit outside an int was taken");
-            }
-            if f.write(b"0\n").is_err() || !shows("0") || f.write(b"20\n").is_err() {
-                return Err("a limit within an int was refused");
-            }
-        }
-        if ipv4::tcp_invalid_ratelimit_ns() != 20_000_000 {
-            return Err("tcp_invalid_ratelimit is not in milliseconds");
-        }
-        Ok(())
-    })();
-    ipv4::__reset_for_test();
-    match result {
-        Ok(()) => TestResult::Pass,
-        Err(why) => TestResult::Fail(why),
-    }
+    TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/procfs/sys_net",
-    smoke_tcp_invalid_segment_limits
+    smoke_net_values_of_each_namespace
 );
-
-fn smoke_unix_max_dgram_qlen_rw() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "net", "unix", "max_dgram_qlen"]);
-    match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let saved = UNIX_MAX_DGRAM_QLEN.load(Ordering::Relaxed);
-            let _ = f.write(b"1024\n");
-            let v = f.read();
-            UNIX_MAX_DGRAM_QLEN.store(saved, Ordering::Relaxed);
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            if s == "1024" {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("max_dgram_qlen readback mismatch")
-            }
-        }
-        _ => TestResult::Fail("max_dgram_qlen not found"),
-    }
-}
-kernel_test_in!("filesystem/procfs/sys_net", smoke_unix_max_dgram_qlen_rw);
 
 /// `net_core_table[]`: each socket buffer key takes what a socket may have at
 /// least, and no less.
@@ -1690,163 +891,83 @@ kernel_test_in!(
     smoke_core_socket_buffer_keys_have_a_minimum
 );
 
-// ── Per-interface net.ipv4.conf.<dev>.* ─────────────────────────────────
-//
-// These cannot be `SysctlEntry`s: that struct carries a `&'static str` path
-// and zero-argument read/write fns, so an entry has no way to know which
-// interface it belongs to. A `ProcFile` implementation can hold the name,
-// and `register_proc` takes a runtime path, so the per-device keys are
-// registered directly against the procfs registry instead.
+/// `ipv6_rotable`: `mld_max_msf` takes any number, `mld_qrv` (RFC 3810 §9.1) one from 1 up.
+fn smoke_mld_keys_rw() -> TestResult {
+    use narf_lib::sysctl::mld;
+    register_all();
+    for (name, value, usual, refused) in [
+        ("mld_max_msf", &mld::MAX_MSF, 64, "x\n"),
+        ("mld_qrv", &mld::QRV, 2, "0\n"),
+    ] {
+        let Some(ProcNodeSnapshot::File(f)) = lookup_registry(&["sys", "net", "ipv6", name]) else {
+            return TestResult::Fail("a key of Multicast Listener Discovery is missing");
+        };
+        let saved = value.load(Ordering::Relaxed);
+        let bad = f.write(refused.as_bytes());
+        let kept = value.load(Ordering::Relaxed) == saved;
+        let good = f.write(b"7\n");
+        let read = f.read();
+        value.store(saved, Ordering::Relaxed);
+        if saved != usual || bad.is_ok() || !kept || good.is_err() || read != b"7\n" {
+            return TestResult::Fail("a key does not take and show what it should");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/sys_net", smoke_mld_keys_rw);
+
+// ── Per-interface net.{ipv4,ipv6}.conf.<dev>.* ──────────────────────────
 //
 // Registration is driven from `narf-net`, which is where interfaces appear,
 // through a hook installed in `frame::cross_crate_init` — procfs cannot see
-// the net stack to enumerate them itself.
+// the net stack to enumerate them itself. The files are [`conf4`]'s and [`conf6`]'s.
 
-/// Which per-interface key a [`DevConfFile`] serves.
-#[derive(Copy, Clone, Debug)]
-enum DevKey {
-    Forwarding,
-    SendRedirects,
-    RpFilter,
-    AcceptLocal,
-    SrcValidMark,
-    RouteLocalnet,
-    LogMartians,
-    IgnoreLinkdown,
-}
-
-impl DevKey {
-    const ALL: [Self; 8] = [
-        DevKey::Forwarding,
-        DevKey::SendRedirects,
-        DevKey::RpFilter,
-        DevKey::AcceptLocal,
-        DevKey::SrcValidMark,
-        DevKey::RouteLocalnet,
-        DevKey::LogMartians,
-        DevKey::IgnoreLinkdown,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            DevKey::Forwarding => "forwarding",
-            DevKey::SendRedirects => "send_redirects",
-            DevKey::RpFilter => "rp_filter",
-            DevKey::AcceptLocal => "accept_local",
-            DevKey::SrcValidMark => "src_valid_mark",
-            DevKey::RouteLocalnet => "route_localnet",
-            DevKey::LogMartians => "log_martians",
-            DevKey::IgnoreLinkdown => "ignore_routes_with_linkdown",
+/// The interface `iface` has IPv4, or with `v6` IPv6, now (`present`), or no more:
+/// `devinet_sysctl_register`, or `addrconf_sysctl_register` and `snmp6_register_dev`, or
+/// their `unregister`.
+pub fn dev_conf_event(iface: &str, v6: bool, present: bool) {
+    match (v6, present) {
+        (false, true) => register_dev_conf4(iface),
+        (true, true) => register_dev_conf6(iface),
+        (false, false) => {
+            super::unregister_proc(&alloc::format!("sys/net/ipv4/conf/{iface}"));
+            super::unregister_proc(&neigh::dir(false, Some(iface)));
+            narf_lib::sysctl::ipv4::forget_device_conf(iface);
         }
-    }
-
-    fn get(self, iface: &str) -> u32 {
-        match self {
-            DevKey::Forwarding => narf_lib::sysctl::ipv4::device_forwarding_value(iface),
-            DevKey::SendRedirects => narf_lib::sysctl::ipv4::device_send_redirects_value(iface),
-            DevKey::RpFilter => narf_lib::sysctl::ipv4::device_rp_filter_value(iface),
-            DevKey::AcceptLocal => narf_lib::sysctl::ipv4::device_accept_local_value(iface),
-            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::device_src_valid_mark_value(iface),
-            DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::device_route_localnet_value(iface),
-            DevKey::LogMartians => narf_lib::sysctl::ipv4::device_log_martians_value(iface),
-            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::device_ignore_linkdown_value(iface),
-        }
-    }
-
-    fn set(self, iface: &str, v: u32) {
-        match self {
-            DevKey::Forwarding => narf_lib::sysctl::ipv4::set_device_forwarding(iface, v != 0),
-            DevKey::SendRedirects => {
-                narf_lib::sysctl::ipv4::set_device_send_redirects(iface, v != 0)
-            }
-            DevKey::RpFilter => narf_lib::sysctl::ipv4::set_device_rp_filter(iface, v),
-            DevKey::AcceptLocal => narf_lib::sysctl::ipv4::set_device_accept_local(iface, v),
-            DevKey::SrcValidMark => narf_lib::sysctl::ipv4::set_device_src_valid_mark(iface, v),
-            DevKey::RouteLocalnet => narf_lib::sysctl::ipv4::set_device_route_localnet(iface, v),
-            DevKey::LogMartians => narf_lib::sysctl::ipv4::set_device_log_martians(iface, v),
-            DevKey::IgnoreLinkdown => narf_lib::sysctl::ipv4::set_device_ignore_linkdown(iface, v),
+        (true, false) => {
+            super::net::dev_snmp6_event(iface, false);
+            super::unregister_proc(&alloc::format!("sys/net/ipv6/conf/{iface}"));
+            super::unregister_proc(&neigh::dir(true, Some(iface)));
+            narf_lib::sysctl::ipv6::forget_device_conf(iface);
         }
     }
 }
 
-/// `grab_header`: the device of an open file may be gone (-ENOENT).
-fn device_is_there(iface: &str) -> Result<(), FsError> {
-    if narf_lib::sysctl::ipv4::has_device_conf(iface) {
-        Ok(())
-    } else {
-        Err(FsError::NotFound)
-    }
+/// The interface `iface` is there with both.
+pub fn register_dev_conf(iface: &str) {
+    // The interface's driver may register from its own domain.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    register_dev_conf4(iface);
+    register_dev_conf6(iface);
 }
 
-#[derive(Debug)]
-struct DevConfFile {
-    iface: alloc::string::String,
-    key: DevKey,
-}
-
-impl super::ProcFile for DevConfFile {
-    fn read(&self) -> alloc::vec::Vec<u8> {
-        let v = self.key.get(&self.iface);
-        alloc::format!("{v}\n").into_bytes()
-    }
-
-    fn writable(&self) -> bool {
-        true
-    }
-
-    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
-        may_write(Some(&self.iface))?;
-        device_is_there(&self.iface)?;
-        let s = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-        let v = parse_u32(s.trim())?;
-        // `devinet_conf_proc` is `proc_dointvec`: no 0/1 bound here either.
-        if v > i32::MAX as u32 {
-            return Err(FsError::InvalidData);
-        }
-        self.key.set(&self.iface, v);
-        Ok(buf.len())
-    }
-}
-
-fn dev_conf_path(iface: &str, key: DevKey) -> alloc::string::String {
-    let k = key.name();
-    alloc::format!("sys/net/ipv4/conf/{iface}/{k}")
-}
-
-/// The interface `iface` came (`present`) or went: `devinet_sysctl_register`,
-/// `addrconf_sysctl_register` and `snmp6_register_dev`, or their `unregister`.
-pub fn dev_conf_event(iface: &str, present: bool) {
-    if present {
-        register_dev_conf(iface);
-        return;
-    }
-    super::net::dev_snmp6_event(iface, false);
-    for family in ["ipv4", "ipv6"] {
-        super::unregister_proc(&alloc::format!("sys/net/{family}/conf/{iface}"));
-    }
-    narf_lib::sysctl::ipv4::forget_device_conf(iface);
-    narf_lib::sysctl::ipv6::forget_device_conf(iface);
+/// `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default. Its `mtu` starts at
+/// the Ethernet default until the stack sets it.
+fn register_dev_conf6(iface: &str) {
+    let net_ns_id = device_net(iface).unwrap_or(0);
+    narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface, 1500);
+    conf6::register(Some(iface));
+    neigh::register(true, Some(iface));
+    super::net::dev_snmp6_event(iface, true);
 }
 
 /// Publish `/proc/sys/net/ipv4/conf/<iface>/*` and seed the interface's
 /// settings from the matching `conf.default` keys.
-pub fn register_dev_conf(iface: &str) {
-    narf_lib::sysctl::ipv4::init_device_conf(iface);
-    // `ipv6_add_dev`: the device's IPv6 conf, seeded from conf.default. Its `mtu`
-    // starts at the Ethernet default until the stack sets it.
+fn register_dev_conf4(iface: &str) {
     let net_ns_id = device_net(iface).unwrap_or(0);
-    narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface, 1500);
-    conf6::register(Some(iface));
-    super::net::dev_snmp6_event(iface, true);
-    for key in DevKey::ALL {
-        super::register_proc(
-            &dev_conf_path(iface, key),
-            alloc::sync::Arc::new(DevConfFile {
-                iface: alloc::string::String::from(iface),
-                key,
-            }),
-        );
-    }
+    narf_lib::sysctl::ipv4::init_device_conf(net_ns_id, iface);
+    conf4::register(Some(iface));
+    neigh::register(false, Some(iface));
 }
 
 // The per-device conf keys are not `SysctlEntry`s, so they bypass
@@ -1928,20 +1049,24 @@ kernel_test_in!(
 /// writes nothing, and the next device of the name starts at `conf.default`.
 fn smoke_conf_of_a_gone_device_is_not_written() -> TestResult {
     const DEV: &str = "smoke-gone0";
+    let forget = || {
+        dev_conf_event(DEV, false, false);
+        dev_conf_event(DEV, true, false);
+    };
     register_dev_conf(DEV);
     let open = |family| match lookup_registry(&["sys", "net", family, "conf", DEV, "forwarding"]) {
         Some(ProcNodeSnapshot::File(f)) => Some(f),
         _ => None,
     };
     let (Some(v4), Some(v6)) = (open("ipv4"), open("ipv6")) else {
-        dev_conf_event(DEV, false);
+        forget();
         return TestResult::Fail("conf/<dev>/forwarding not registered");
     };
-    dev_conf_event(DEV, false);
+    forget();
     let refused = [v4, v6].map(|f| matches!(f.write(b"1\n"), Err(FsError::NotFound)));
     let gone = open("ipv4").is_none() && open("ipv6").is_none();
-    let kept = narf_lib::sysctl::ipv4::has_device_conf(DEV);
-    dev_conf_event(DEV, false);
+    let kept = narf_lib::sysctl::ipv4_conf::has_device(0, DEV);
+    forget();
     if refused != [true, true] || kept {
         return TestResult::Fail("the conf of a device that is gone was written");
     }
@@ -1960,9 +1085,7 @@ kernel_test_in!(
 //
 // The bound is not 0..=1 just because a key reads like a boolean.
 // `proc_dou8vec_minmax` defaults to 0..=255 when the ctl_table carries no
-// extras, which is why `tcp_timestamps=2` -- "on, without the random
-// per-connection offset" -- is a setting real systems use. NARF used to
-// answer EINVAL for it.
+// extras.
 fn smoke_sysctl_write_ranges_match_linux() -> TestResult {
     register_all();
 
@@ -1973,19 +1096,6 @@ fn smoke_sysctl_write_ranges_match_linux() -> TestResult {
         }
     };
 
-    // ip_default_ttl: proc_dou8vec_minmax, ip_ttl_min=1, ip_ttl_max=255.
-    let ttl = ["sys", "net", "ipv4", "ip_default_ttl"];
-    let ttl_zero = write(&ttl, b"0\n");
-    let ttl_big = write(&ttl, b"256\n");
-    let ttl_ok = write(&ttl, b"255\n");
-    let _ = write(&ttl, b"64\n");
-
-    // tcp_timestamps: proc_dou8vec_minmax with no extras → 0..=255.
-    let ts = ["sys", "net", "ipv4", "tcp_timestamps"];
-    let ts_two = write(&ts, b"2\n");
-    let ts_big = write(&ts, b"256\n");
-    let _ = write(&ts, b"1\n");
-
     // icmp_echo_ignore_all: extras are SYSCTL_ZERO/SYSCTL_ONE → 0..=1.
     let ig = ["sys", "net", "ipv4", "icmp_echo_ignore_all"];
     let ig_two = write(&ig, b"2\n");
@@ -1993,23 +1103,8 @@ fn smoke_sysctl_write_ranges_match_linux() -> TestResult {
     let _ = write(&ig, b"0\n");
 
     // Malformed input is EINVAL everywhere.
-    let junk = write(&ttl, b"banana\n");
+    let junk = write(&ig, b"banana\n");
 
-    if ttl_zero != Some(false) {
-        return TestResult::Fail("ip_default_ttl accepted 0; Linux bounds it at 1");
-    }
-    if ttl_big != Some(false) {
-        return TestResult::Fail("ip_default_ttl accepted 256");
-    }
-    if ttl_ok != Some(true) {
-        return TestResult::Fail("ip_default_ttl rejected 255");
-    }
-    if ts_two != Some(true) {
-        return TestResult::Fail("tcp_timestamps rejected 2, which Linux accepts");
-    }
-    if ts_big != Some(false) {
-        return TestResult::Fail("tcp_timestamps accepted 256");
-    }
     if ig_two != Some(false) {
         return TestResult::Fail("icmp_echo_ignore_all accepted 2; Linux bounds it at 1");
     }

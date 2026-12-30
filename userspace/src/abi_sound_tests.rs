@@ -6,8 +6,8 @@
 //! /usr/src/linux/sound/core/{pcm_native,pcm_lib,control}.c; numeric values
 //! come from /usr/src/linux/include/uapi/asm-generic/{errno-base,errno}.h.
 use crate::abi_test_support::*;
-use alloc::sync::Arc;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
 const BAD: u64 = 0x0000_8000_0000_0000;
 
@@ -29,7 +29,7 @@ fn sound_endpoint_available(playback: bool) -> bool {
         })
 }
 
-fn install_sound(playback: bool) -> Result<(u32, Arc<dyn FileOps>), &'static str> {
+fn install_sound(playback: bool) -> Result<(u32, TcbArc<dyn FileOps>), &'static str> {
     let dir = narf_filesystem::devfs::DevFs::new()
         .root()
         .lookup_dir("snd")

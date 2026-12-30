@@ -5032,6 +5032,8 @@ pub struct PendingUserProcess {
     owner: alloc::sync::Arc<crate::task::Task>,
     spec: narf_scheduler::TaskSpec,
     addr_space: alloc::sync::Arc<narf_memory::AddressSpace>,
+    /// Its kernel stack, if that was made first.
+    stack: Option<narf_scheduler::stackful::UserStack>,
 }
 
 impl core::fmt::Debug for PendingUserProcess {
@@ -5049,6 +5051,11 @@ impl PendingUserProcess {
         self.id
     }
 
+    /// The kernel stack that the task is to run on.
+    pub(crate) fn set_kernel_stack(&mut self, stack: narf_scheduler::stackful::UserStack) {
+        self.stack = Some(stack);
+    }
+
     /// Arm the one-shot CLONE_CHILD_SETTID write before publishing this task.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn set_child_tid(&mut self, uaddr: u64) {
@@ -5061,7 +5068,8 @@ impl PendingUserProcess {
     /// Publish this fully initialized task to the scheduler.
     pub fn spawn(mut self) -> narf_scheduler::TaskId {
         let future = self.future.take().expect("pending future");
-        narf_scheduler::spawn_user(self.id, future, self.spec, self.addr_space.clone())
+        let (addr_space, stack) = (self.addr_space.clone(), self.stack.take());
+        narf_scheduler::spawn_user_on(self.id, future, self.spec, addr_space, stack)
     }
 }
 
@@ -5087,6 +5095,7 @@ fn prepare_user_process(
         owner: task,
         spec,
         addr_space,
+        stack: None,
     }
 }
 

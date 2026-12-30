@@ -5,6 +5,7 @@
 //! Exact registered AE cold/factory/calibration capsule and lifetime retention.
 use super::{cold_storage, factory};
 use crate::platform::bus::BusAddr;
+use crate::platform::lib::tcb_arena::TcbArc;
 use crate::platform::lib::{
     mutex::Mutex,
     sync::{IrqSafeSpinLock, OnceLock},
@@ -82,7 +83,7 @@ pub(in crate::rtlwifi) struct Retained<I: Backend = PciIo> {
     parking: AtomicU8,
     pub(super) effect_gate: IrqSafeSpinLock<()>,
     pub(super) station_live: Arc<AtomicBool>,
-    native: ManuallyDrop<OnceLock<Arc<crate::rtlwifi::interface::Native>>>,
+    native: ManuallyDrop<OnceLock<TcbArc<crate::rtlwifi::interface::Native>>>,
     claim_intent: AtomicBool,
     factory_intent: AtomicBool,
     pub(super) station_intent: AtomicBool,
@@ -331,7 +332,7 @@ impl<I: Backend> Retained<I> {
 impl Retained<PciIo> {
     pub(in crate::rtlwifi) fn attach_native(
         &self,
-        native: Arc<crate::rtlwifi::interface::Native>,
+        native: TcbArc<crate::rtlwifi::interface::Native>,
     ) -> Result<(), AccessError> {
         if self.registration.load(Ordering::Acquire) != ALLOCATED
             || !Arc::ptr_eq(&native.native_firmware(), &self.firmware)
@@ -346,16 +347,16 @@ impl Retained<PciIo> {
             .set(native)
             .map_err(|_| AccessError::AlreadyStarted)
     }
-    pub(super) fn native_owner(&self) -> Result<Arc<crate::rtlwifi::interface::Native>, Error> {
+    pub(super) fn native_owner(&self) -> Result<TcbArc<crate::rtlwifi::interface::Native>, Error> {
         self.native.get().cloned().ok_or(Error::State)
     }
     pub(in crate::rtlwifi) fn same_native(
         &self,
-        native: &Arc<crate::rtlwifi::interface::Native>,
+        native: &TcbArc<crate::rtlwifi::interface::Native>,
     ) -> bool {
         self.native
             .get()
-            .is_some_and(|held| Arc::ptr_eq(held, native))
+            .is_some_and(|held| TcbArc::ptr_eq(held, native))
     }
 
     pub(in crate::rtlwifi) fn attach_transport(

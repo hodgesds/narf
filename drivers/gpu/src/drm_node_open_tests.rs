@@ -7,6 +7,7 @@
 //! (`drivers/gpu/drm/drm_file.c`, `drm_auth.c`).
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -24,9 +25,11 @@ struct Caller {
 
 impl IoctlContext for Caller {
     fn read(&self, _address: u64, _destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn nonblocking(&self) -> bool {
@@ -42,7 +45,7 @@ const ADMIN: Caller = Caller { sys_admin: true };
 
 /// An ioctl on a file by a caller, the answer it gets and what it shows.
 type Step<'a> = (
-    &'a Arc<dyn FileOps>,
+    &'a TcbArc<dyn FileOps>,
     u32,
     &'a Caller,
     Result<u64, FsError>,
@@ -64,7 +67,7 @@ fn master(index: u32) -> Option<u64> {
     crate::drm_registry::mode_state(index).and_then(|state| state.lock().current_master())
 }
 
-fn call(file: &Arc<dyn FileOps>, cmd: u32, caller: &Caller) -> Result<u64, FsError> {
+fn call(file: &TcbArc<dyn FileOps>, cmd: u32, caller: &Caller) -> Result<u64, FsError> {
     narf_scheduler::block_on_spin(file.ioctl_user(cmd, 0, caller))
 }
 
@@ -208,3 +211,73 @@ fn drm_master_ioctls_check_the_caller() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/drm/node", drm_master_ioctls_check_the_caller);
+
+/// A buffer is made and mapped by the driver in the graphics domain. The
+/// process keeps the mapping, and ends it with the rights of a system call.
+fn drm_mapping_is_shared_memory() -> TestResult {
+    use crate::drm_uapi::{
+        DrmModeCreateDumbUapi, DrmModeMapDumbUapi, DRM_IOCTL_MODE_CREATE_DUMB,
+        DRM_IOCTL_MODE_MAP_DUMB,
+    };
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    let index = register_card();
+    let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let Some(file) = DriDir
+        .lookup(&alloc::format!("card{index}"))
+        .and_then(open_node)
+    else {
+        return TestResult::Fail("the test card did not open");
+    };
+    if !narf_memory::is_shared(&*file) {
+        return TestResult::Fail("an open DRM file is the driver's own memory");
+    }
+    let mut create = DrmModeCreateDumbUapi {
+        height: 32,
+        width: 64,
+        bpp: 32,
+        ..Default::default()
+    };
+    if file
+        .ioctl(
+            DRM_IOCTL_MODE_CREATE_DUMB,
+            core::ptr::from_mut(&mut create) as usize,
+        )
+        .is_err()
+    {
+        return TestResult::Fail("CREATE_DUMB");
+    }
+    let mut map = DrmModeMapDumbUapi {
+        handle: create.handle,
+        ..Default::default()
+    };
+    if file
+        .ioctl(
+            DRM_IOCTL_MODE_MAP_DUMB,
+            core::ptr::from_mut(&mut map) as usize,
+        )
+        .is_err()
+    {
+        return TestResult::Fail("MAP_DUMB");
+    }
+    let len = create.size as usize;
+    let Ok(backing) = file.mmap_backing(map.offset, len) else {
+        return TestResult::Fail("mmap");
+    };
+    let owner_shared = backing
+        .lifetime
+        .as_ref()
+        .is_some_and(|owner| narf_memory::is_shared(&**owner));
+    let list_shared = narf_memory::is_shared(backing.frames.as_slice());
+    let frames_shared = file
+        .mmap_frames(map.offset, len)
+        .is_ok_and(|frames| narf_memory::is_shared(frames.as_slice()));
+    drop(file);
+    drop(backing);
+    if !owner_shared || !list_shared || !frames_shared {
+        return TestResult::Fail("a DRM mapping holds the driver's own memory");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/drm/node", drm_mapping_is_shared_memory);

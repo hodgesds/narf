@@ -180,6 +180,11 @@ impl XdpFrameBuf {
         &self.frags
     }
 
+    /// What the frame keeps its memory alive with.
+    pub fn owner(&self) -> Option<&(dyn Send + 'static)> {
+        self.mem.as_deref()
+    }
+
     /// `xdp_frame_has_frags`.
     pub fn has_frags(&self) -> bool {
         !self.frags.is_empty()

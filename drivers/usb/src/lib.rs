@@ -7,6 +7,7 @@
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+#![feature(arbitrary_self_types)]
 
 extern crate alloc;
 
@@ -100,8 +101,13 @@ pub mod usbdev;
 mod usbdev_tests;
 pub mod usbfs;
 pub mod uvc;
+mod uvc_button;
 pub mod uvc_ctrl;
+mod uvc_names;
+mod uvc_params;
 mod uvc_probe;
+mod uvc_status;
+pub mod uvc_xu;
 pub mod wbdi;
 pub mod xhci;
 pub mod xpad;
@@ -110,6 +116,8 @@ pub mod xpad;
 mod e2e_tests;
 #[cfg(test)]
 mod host_test_shims;
+#[cfg(any(feature = "kernel-test", target_arch = "x86_64"))]
+mod ioctl_fixture;
 mod tests;
 
 /// Stage::Subsys initcalls for this driver crate.
@@ -211,6 +219,7 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "usb-uvc", || {
         uvc::register_initcalls();
+        uvc_params::register();
         InitResult::Ok
     });
     // UVC suspend/resume (#807): the class suspend hook for the
@@ -463,10 +472,13 @@ pub static SUPERVISOR_ATTACHING_PORT: core::sync::atomic::AtomicU8 =
 
 /// Nonblocking report pumps; callers resume suspended bound ports first.
 fn pump_bound_devices(controller: &xhci::Xhci) {
-    // Runtime phase: HID/serial/xpad pumps are DRIVER_3 family;
-    // they report by value into preallocated rings/queues.
+    // Runtime phase: HID/serial/xpad pumps are DRIVER_3 family. The
+    // bindings that they update were made, and will be taken apart, by the
+    // FRAME phase of the supervisor, so what they add to them is shared
+    // memory.
     let _scope =
         narf_scheduler::domain_scope::NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     hid::pump_all(controller);
     hid::mouse::pump_all(controller);
     hid::touchpad::pump_all(controller);
@@ -487,13 +499,21 @@ fn pump_bound_devices(controller: &xhci::Xhci) {
 }
 
 async fn resume_bound_ports(controller: &xhci::Xhci) {
-    // Runtime phase, as `pump_bound_devices`.
+    in_input_family(async {
+        usb_power::resume_forbidden(controller).await;
+        hid::resume_suspended_hub_ports(controller).await;
+        cdc_acm::resume_suspended_hub_ports(controller).await;
+        serial::port::resume_suspended_hub_ports(controller).await;
+    })
+    .await;
+}
+
+/// A waiting runtime phase of the supervisor, in the domain and with the
+/// allocations of [`pump_bound_devices`].
+pub(crate) async fn in_input_family<F: core::future::Future>(phase: F) -> F::Output {
     let _scope =
         narf_scheduler::domain_scope::StackfulNestedScope::enter(narf_lib::id::DomainId::DRIVER_3);
-    usb_power::resume_forbidden(controller).await;
-    hid::resume_suspended_hub_ports(controller).await;
-    cdc_acm::resume_suspended_hub_ports(controller).await;
-    serial::port::resume_suspended_hub_ports(controller).await;
+    narf_lib::shared_alloc::SharedAllocFuture::new(phase).await
 }
 
 /// One boxed supervisor future.
@@ -568,9 +588,15 @@ async fn wake_suspended_nic_ports(controller: &xhci::Xhci) {
     // nested in DRIVER_0 across their awaits.
     let _scope =
         narf_scheduler::domain_scope::StackfulNestedScope::enter(narf_lib::id::DomainId::DRIVER_0);
-    r8152::wake_suspended_ports(controller).await;
-    cdc_ncm::wake_suspended_ports(controller).await;
-    cdc_ecm::wake_suspended_ports(controller).await;
+    // What a resume rebuilds, a queue or a control buffer, belongs to an
+    // interface that syscalls and the receive tasks use: shared memory. The
+    // bindings are made and taken apart in FRAME.
+    narf_lib::shared_alloc::SharedAllocFuture::new(async {
+        r8152::wake_suspended_ports(controller).await;
+        cdc_ncm::wake_suspended_ports(controller).await;
+        cdc_ecm::wake_suspended_ports(controller).await;
+    })
+    .await;
 }
 
 /// Retry interval for a controller reset that could not run.
@@ -1148,21 +1174,11 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
             // the watches read port status only after a hub walk.
             if walked_any {
                 wake_suspended_nic_ports(c).await;
-                {
-                    // Bluetooth family wake, DRIVER_3.
-                    let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
-                        narf_lib::id::DomainId::DRIVER_3,
-                    );
-                    bluetooth_hooks::wake_watch(c).await;
-                }
+                // Bluetooth family wake, DRIVER_3.
+                in_input_family(bluetooth_hooks::wake_watch(c)).await;
             }
             pump_bound_devices(c);
-            {
-                let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
-                    narf_lib::id::DomainId::DRIVER_3,
-                );
-                hid::sync_leds(c).await;
-            }
+            in_input_family(hid::sync_leds(c)).await;
             SUPERVISOR_PHASE.store(8, core::sync::atomic::Ordering::Relaxed);
             // Power management: suspend any downstream port whose
             // last activity is older than IDLE_SUSPEND_NS. Pumps
@@ -1225,12 +1241,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                 let woke = supervisor_wait::park(c, seen_kicks, deadline).await;
                 seen_kicks = c.supervisor_kicks();
                 pump_bound_devices(c);
-                {
-                    let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
-                        narf_lib::id::DomainId::DRIVER_3,
-                    );
-                    hid::sync_leds(c).await;
-                }
+                in_input_family(hid::sync_leds(c)).await;
                 // A hub's status-change transfer completed: walk its
                 // ports now (Linux `hub_irq` → `kick_hub_wq`).
                 if attach::hub_status_changed(c).await {

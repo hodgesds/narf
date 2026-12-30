@@ -245,7 +245,7 @@ pub fn register(m: PciMatch) {
 /// Snapshot of currently-registered drivers. The bus crate clones
 /// out of the lock so callers can iterate without holding it.
 pub fn registered() -> Vec<PciMatch> {
-    REGISTRY.lock().iter().cloned().collect()
+    narf_lib::sync::tcb_vec_snapshot_pre_reserved(&REGISTRY)
 }
 
 /// Number of registered drivers — handy for tests + diagnostics.
@@ -416,7 +416,7 @@ pub fn bound_count() -> usize {
 /// `frame` does exactly that, because early sysfs population runs
 /// before `Stage::Device` probing binds anything).
 pub fn bound_devices() -> Vec<(BusDevice, &'static str)> {
-    BOUND.lock().iter().map(|b| (b.device, b.name)).collect()
+    narf_lib::sync::collect_pre_reserved(&BOUND, |bound| bound.as_slice(), |b| (b.device, b.name))
 }
 
 /// Detach the device at `addr`: drop its binding record and, when
@@ -517,8 +517,7 @@ pub fn shutdown_bound(
     state: SystemState,
 ) -> Result<usize, CapError> {
     authority.check_live()?;
-    let bound: Vec<(BusDevice, &'static str)> =
-        BOUND.lock().iter().map(|b| (b.device, b.name)).collect();
+    let bound = bound_devices();
     let hooks = SHUTDOWN_FNS.lock().clone();
     let mut ran = 0;
     for (device, name) in bound.into_iter().rev() {
@@ -803,6 +802,8 @@ pub fn probe_all(
             // Registrations the probe makes belong to `d`.
             let result = {
                 let _probe = crate::device_link::enter_probe(d.addr);
+                // A network device is told of when its driver has set it up.
+                let _setup = narf_net::iface::DriverSetup::begin();
                 (m.probe)(*d, cap)
             };
             if PROBE_LOG.load(core::sync::atomic::Ordering::Acquire) {
@@ -923,6 +924,28 @@ fn probe_refused(name: &str, device: &BusDevice) {
         "probe: {} [{:04x}:{:04x}] refused: armed before kexec, and not reset",
         name, device.id.vendor, device.id.device
     );
+    f(w.as_str());
+}
+
+/// Print that `name` did not get `window`, and who holds it
+/// (`__devm_ioremap_resource`'s "can't request region for resource").
+/// `window` is what `%pR` prints: `[mem 0x...-0x...]` or `[io 0x...-0x...]`.
+pub(crate) fn claim_refused(
+    name: &str,
+    window: core::fmt::Arguments<'_>,
+    holder: narf_memory::iomem::HolderName,
+) {
+    let h = PROBE_LOG_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if h == 0 {
+        return;
+    }
+    // SAFETY: `h` was stored as `ProbeLogHook as usize` via
+    // `set_probe_log_hook`.
+    let f: ProbeLogHook = unsafe { core::mem::transmute(h) };
+    let mut buf = [0u8; 256];
+    let mut w = TruncatingWriter::new(&mut buf);
+    use core::fmt::Write;
+    let _ = write!(&mut w, "{name}: can't claim {window}: held by {holder}");
     f(w.as_str());
 }
 
@@ -1101,6 +1124,7 @@ pub(crate) fn call_module_probe(
     // SAFETY: only `set_module_probe_call_gate` writes this atomic and it
     // stores exactly a `ModuleProbeCallGate` function address.
     let gate: ModuleProbeCallGate = unsafe { core::mem::transmute(gate) };
+    let _setup = narf_net::iface::DriverSetup::begin();
     gate(owner, thunk, dev_token, reserved)
 }
 
@@ -1354,6 +1378,8 @@ struct DeviceCtx {
     /// is pre-mapped as BAR handle 1, so every MMIO/DMA/netif/poller
     /// export works on a DT token exactly as on a PCI token.
     dt: Option<DtCtxInfo>,
+    /// The register window of `dt`, held until the context is torn down.
+    _window: Option<crate::bar::MmioClaim>,
 }
 
 /// What a module DT context remembers about its node: enough to answer
@@ -1396,7 +1422,7 @@ struct ModuleNetIface {
     /// The device may have another one since, after a move between namespaces.
     ifindex: u32,
     tx_callback: ModuleTxCallback,
-    tx_queue: Option<alloc::sync::Arc<module_tx::ModuleTxQueue>>,
+    tx_queue: Option<narf_lib::tcb_arena::TcbArc<module_tx::ModuleTxQueue>>,
     rx_drain: Option<ModuleCallbackFn>,
 }
 
@@ -1427,6 +1453,23 @@ fn module_irq_claim_stub(cookie: u64) -> narf_interrupts::IrqStatus {
         }
     }
     narf_interrupts::IrqStatus::Handled
+}
+
+/// The hard half of a module's interrupt on the device behind `token`.
+///
+/// Its domain is FRAME, not the module's: the module's own handler is not
+/// called from it, but later from the poller, which is a task inside the
+/// module's call gate. What the hard half reads (`DEVICE_CTXS`, the BARs and
+/// vectors of a context) is in TCB memory, which every handler scope reaches,
+/// and its one write goes to a device register. A module's domain would only
+/// add the module's memory to what an interrupt can touch.
+fn module_irq_action(token: u64) -> narf_interrupts::IrqAction {
+    narf_interrupts::IrqAction {
+        name: MODULE_IRQ_HANDLER_NAME,
+        cookie: token,
+        handler: module_irq_claim_stub,
+        domain: narf_lib::id::DomainId::FRAME,
+    }
 }
 
 struct DeviceOp<F>(F);
@@ -1497,6 +1540,7 @@ fn install_device_ctx(owner: u64, token: u64, device: BusDevice, cap: Cap<BusDev
         net_rx_frames: 0,
         enabled_bits: 0,
         dt: None,
+        _window: None,
     });
 }
 
@@ -1517,18 +1561,15 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
     if info.reg_len == 0 || info.reg_len > 16 * 1024 * 1024 {
         return None;
     }
+    let token = info.reg_phys;
+    // A reprobe replaces the old record, which still holds the window.
+    remove_device_ctx(token);
     // SAFETY: the DT node is this driver's exclusive claim (the bus
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window, translated by the caller.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            info.reg_phys,
-            info.reg_len,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .ok()?;
-    let token = info.reg_phys;
+    let window =
+        unsafe { crate::claim_mmio(info.reg_phys, info.reg_len, info.path.as_str()) }.ok()?;
+    let region = window.region();
     let device = BusDevice {
         addr: BusAddr::Mmio(narf_memory::PhysAddr::new(info.reg_phys)),
         id: crate::device::DeviceId {
@@ -1550,17 +1591,11 @@ pub fn install_dt_device_ctx(owner: u64, info: DtCtxInfo) -> Option<u64> {
     let ctx = g
         .iter_mut()
         .find(|c| c.owner == owner && c.token == token)?;
-    ctx.bars.push(crate::bar::MmioRegion {
-        phys: narf_memory::PhysAddr::new(info.reg_phys),
-        virt: region.va(),
-        len: info.reg_len,
-        kind: crate::bar::BarKind::Mmio64 {
-            prefetchable: false,
-        },
-    });
+    ctx.bars.push(region);
     let mut info = info;
-    info.reg_virt = region.va();
+    info.reg_virt = region.virt;
     ctx.dt = Some(info);
+    ctx._window = Some(window);
     Some(token)
 }
 
@@ -2318,6 +2353,9 @@ pub fn module_dma_write(owner: u64, token: u64, handle: u64, off: u64, src: &[u8
         if end > buffer.len() {
             return -22;
         }
+        // Each call is ordered after the ones before it, so a module that
+        // writes a payload and then its descriptor needs no barrier.
+        narf_arch::barrier::dma_wmb();
         // SAFETY: `[start, end)` was checked against the live buffer length;
         // `src` is a disjoint module slice for the duration of this call.
         unsafe {
@@ -2346,6 +2384,9 @@ pub fn module_dma_read(owner: u64, token: u64, handle: u64, off: u64, dst: &mut 
         unsafe {
             core::ptr::copy_nonoverlapping(buffer.as_ptr().add(start), dst.as_mut_ptr(), dst.len())
         };
+        // A module reads the status that completes a slot, then in a later
+        // call what came with it: keep the calls in that order.
+        narf_arch::barrier::dma_rmb();
         0
     })
     .unwrap_or(-22)
@@ -2378,6 +2419,7 @@ pub fn module_dma_wait8(
             narf_time::Deadline::after_ns(timeout_ns),
         );
         if ready {
+            narf_arch::barrier::dma_rmb();
             0
         } else {
             -110
@@ -2545,12 +2587,7 @@ pub fn module_msix_claim(owner: u64, token: u64) -> Result<u16, i32> {
         }
     }
 
-    narf_interrupts::install_handler_named(
-        vector,
-        MODULE_IRQ_HANDLER_NAME,
-        token,
-        module_irq_claim_stub,
-    );
+    module_irq_action(token).install(vector);
     let enabled = cap.invoke(DeviceOp(|| {
         // SAFETY: the table entry and hard handler are installed before
         // delivery is enabled, and this context owns device config space.
@@ -2727,7 +2764,7 @@ pub fn module_upcall_turn(owner: u64) -> Arc<Mutex<()>> {
     }
     // Forget the modules that have no such task any more.
     turns.retain(|(_, turn)| Arc::strong_count(turn) > 1);
-    let turn = Arc::new(Mutex::new(()));
+    let turn = narf_lib::sync::shared_arc(Mutex::new(()));
     turns.push((owner, turn.clone()));
     turn
 }
@@ -3026,12 +3063,7 @@ pub fn module_msi_enable(owner: u64, token: u64, want: u16) -> Result<ModuleMsiG
         }
     };
     for i in 0..n {
-        narf_interrupts::install_handler_named(
-            base + i,
-            MODULE_IRQ_HANDLER_NAME,
-            token,
-            module_irq_claim_stub,
-        );
+        module_irq_action(token).install(base + i);
     }
     let mut g = DEVICE_CTXS.lock();
     let Some(ctx) = g
@@ -3643,6 +3675,7 @@ fn module_netif_register_inner(
     } else {
         "eth%d"
     };
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = narf_net::iface::register_with_context(pattern, mac, token, module_net_tx_bridge);
     let bus_info = match device.addr {
         crate::BusAddr::Pcie(address) => alloc::format!("{address:?}"),
@@ -4569,9 +4602,6 @@ pub fn __install_module_netif_for_test(
     token: u64,
     mac: [u8; 6],
 ) -> Option<(alloc::string::String, u32)> {
-    extern "C" fn discard_tx(_token: u64, _frame: *const u8, _len: usize) -> i32 {
-        0
-    }
     let device = BusDevice {
         addr: crate::BusAddr::Mmio(narf_memory::PhysAddr::new(0)),
         kind: BusKind::VirtioMmio {
@@ -4587,6 +4617,46 @@ pub fn __install_module_netif_for_test(
             subsystem_id: 0,
         },
     };
+    install_netif_fixture(owner, token, mac, device)
+}
+
+#[doc(hidden)]
+/// Test-only: as [`__install_module_netif_for_test`], for a PCI function of
+/// segment 0. A Devicetree boot has DMA facts for PCI functions alone
+/// (`crate::dma::configure`), so a smoke whose netdev transmits owned frames
+/// needs this one. Nothing answers at the address: config reads are all-ones.
+pub fn __install_module_pci_netif_for_test(
+    owner: u64,
+    token: u64,
+    mac: [u8; 6],
+) -> Option<(alloc::string::String, u32)> {
+    let addr = crate::PcieAddr::new(0, 0xfe, 0x1f, 0);
+    let device = BusDevice {
+        addr: BusAddr::Pcie(addr),
+        kind: BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+        id: crate::DeviceId {
+            vendor: 0xffff,
+            device: 0xffff,
+            class: 0x020000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+    };
+    install_netif_fixture(owner, token, mac, device)
+}
+
+fn install_netif_fixture(
+    owner: u64,
+    token: u64,
+    mac: [u8; 6],
+    device: BusDevice,
+) -> Option<(alloc::string::String, u32)> {
+    extern "C" fn discard_tx(_token: u64, _frame: *const u8, _len: usize) -> i32 {
+        0
+    }
     install_device_ctx(
         owner,
         token,
@@ -4644,12 +4714,14 @@ fn smoke_module_dma_quarantine_survives_context_teardown() -> narf_kernel_test::
     use narf_memory::PhysAddr;
     let owner = 0x1_2250;
     let token = 0x1_2251;
+    // A PCI function that is not there, in the domain of the host bridge: that is
+    // where a function's DMA configuration comes from on aarch64.
+    let addr = crate::PcieAddr::new(0, 0x7d, 0, 0);
     let device = BusDevice {
-        addr: BusAddr::Mmio(PhysAddr::new(0)),
-        kind: BusKind::VirtioMmio {
-            base: PhysAddr::new(0),
-            len: 0x200,
-            device_id: 1,
+        addr: BusAddr::Pcie(addr),
+        kind: BusKind::Pcie {
+            addr,
+            cfg_phys: PhysAddr::new(0),
         },
         id: DeviceId {
             vendor: 0xffff,

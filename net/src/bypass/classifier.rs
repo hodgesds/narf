@@ -52,7 +52,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, CapType, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::umem::Umem;
 use super::xdp::{UmemSlot, XdpSocket};
@@ -149,7 +149,7 @@ pub fn reserve_native(
     queue: u32,
     socket: Arc<XdpSocket>,
 ) -> Result<(), ClassifyError> {
-    let mut native = NATIVE_QUEUES.lock();
+    let mut native = lock_with_spare(|| NATIVE_QUEUES.lock(), 1);
     if native.iter().any(|(n, q, _)| n == iface && *q == queue)
         || DAEMON_CLAIMS.lock().iter().any(|c| c.iface_name == iface)
         || CLAIMS
@@ -265,7 +265,7 @@ pub fn register_flow(key: FlowKey, socket: Arc<XdpSocket>) -> Result<u32, Classi
         return Err(ClassifyError::AlreadyAttached);
     }
     let seq = CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut g = CLAIMS.lock();
+    let mut g = lock_with_spare(|| CLAIMS.lock(), 1);
     if g.iter()
         .any(|c| c.key == key && Arc::ptr_eq(&c.socket, &socket))
     {
@@ -298,7 +298,7 @@ pub fn attach_daemon(iface_name: String, socket: Arc<XdpSocket>) -> Result<(), C
     if native.iter().any(|(n, _, _)| n == &iface_name) {
         return Err(ClassifyError::AlreadyAttached);
     }
-    let mut g = DAEMON_CLAIMS.lock();
+    let mut g = lock_with_spare(|| DAEMON_CLAIMS.lock(), 1);
     if g.iter().any(|c| c.iface_name == iface_name) {
         return Err(ClassifyError::AlreadyAttached);
     }
@@ -367,7 +367,7 @@ pub enum Verdict {
 /// own `rx_irq_enable`-style call; here we just track state so
 /// `is_poll_mode` is queryable and the tests pass.
 pub fn set_poll_mode(iface_name: &str, on: bool) {
-    let mut g = POLL_MODE.lock();
+    let mut g = lock_with_spare(|| POLL_MODE.lock(), 1);
     if let Some((_, b)) = g.iter().find(|(n, _)| n == iface_name) {
         b.store(on, Ordering::Release);
         return;
@@ -742,6 +742,10 @@ pub fn xdp_broadcasts() -> u64 {
 /// spend up to `DEFAULT_FUEL` interpreted instructions with IRQs off — a
 /// latency characteristic of attaching a program at all, recorded in
 /// `bpf/specification/spec.md` §8.
+///
+/// On a device without a link-layer header the program has the packet alone
+/// (`bpf_prog_run_generic_xdp`: `mac_len` is 0), and the length that this returns
+/// has the header that the stack put before it.
 pub fn run_xdp(iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
     // Fast path for the overwhelmingly common case: nothing attached. Without
     // this, every RX frame paid an IRQ-save, a `lock cmpxchg`, and a linear
@@ -753,11 +757,13 @@ pub fn run_xdp(iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
     // in `narf-bpf` rely on it) but with no classifier lock held: the slot
     // hands out an `Arc`, so a program reaching back into this module cannot
     // deadlock on it.
-    let (action, len) = narf_lib::sync::without_interrupts(|| prog.run(iface, frame));
+    let header = super::xdp_dev::own_header(iface, frame);
+    let packet = &mut frame[header..];
+    let (action, len) = narf_lib::sync::without_interrupts(|| prog.run(iface, packet));
     count_action(action);
     // A resizing program can only deliver up to the caller frame's length; the
     // run path already bounds the copy-back, so this is belt to that brace.
-    (action, len.min(frame.len()))
+    (action, header + len.min(packet.len()))
 }
 
 /// `bpf_prog_run_xdp(prog, xdp)` for a native driver's `xdp_buff`
@@ -868,7 +874,9 @@ pub fn classify_on(
         // skb is copied into the socket's UMEM; a refusal is a drop.
         (XdpAction::RedirectXsk { id }, len) => {
             let q = queue.map_or(0, u32::from);
-            return match super::xsk::xsk_generic_rcv(id, net_ns_id, iface_name, q, &frame[..len]) {
+            let header = super::xdp_dev::own_header(iface_name, &frame[..len]);
+            let data = &frame[header..len];
+            return match super::xsk::xsk_generic_rcv(id, net_ns_id, iface_name, q, data) {
                 Ok(()) => (Verdict::Consumed, len),
                 Err(_) => {
                     count_xdp_tx_drop();

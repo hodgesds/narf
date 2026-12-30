@@ -334,7 +334,7 @@ impl<I: Io> Engine<I> {
             }
         }
         // A fused OTG's witnesses are (0, 0): never read.
-        for (at, mask) in l.idle.into_iter().filter(|&(_, mask)| mask != 0) {
+        for (at, mask) in l.idle().into_iter().filter(|&(_, mask)| mask != 0) {
             let timing = l
                 .pool
                 .pipes()

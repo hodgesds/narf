@@ -14,6 +14,7 @@
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+#![feature(arbitrary_self_types)]
 
 extern crate alloc;
 
@@ -33,6 +34,7 @@ pub mod iommu_group_domain;
 #[doc(hidden)]
 pub mod iommu_model;
 mod iommu_perdomain_tests;
+mod iommu_unit_mappings_tests;
 pub mod iova;
 #[cfg(target_arch = "x86_64")]
 pub mod irq_remap;
@@ -46,6 +48,7 @@ pub mod smmuv3_event;
 mod tests;
 
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 pub use coherent_pool::{
@@ -53,6 +56,8 @@ pub use coherent_pool::{
     dma_alloc_coherent_unzeroed, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
+/// The barriers that order coherent memory against its device.
+pub use narf_arch::barrier;
 use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};
 use narf_lib::id::DomainId;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
@@ -396,7 +401,7 @@ pub struct DmaBuffer {
     cpu_base: Option<core::num::NonZeroUsize>,
     /// Reserved pool and first page this buffer occupies; released to the
     /// pool (never the buddy) on drop.
-    pool: Option<(Arc<CoherentPool>, usize)>,
+    pool: Option<(TcbArc<CoherentPool>, usize)>,
     /// Per-domain IOMMU mapping `(domain, iova)` when the buffer was
     /// allocated for a device in [`iommu::IommuMode::PerDomain`]
     /// (Linux `iommu_dma_alloc` → `__iommu_dma_map`). The device sees
@@ -674,6 +679,14 @@ impl DmaBuffer {
     #[inline]
     pub fn as_mut_ptr(&self) -> *mut u8 {
         self.cpu_mut_ptr::<u8>()
+    }
+
+    /// The buffer is one of a graphics driver whose buffers are files in tmpfs on
+    /// Linux: its pages count as shared memory (`NR_SHMEM`) until it goes.
+    pub fn count_as_shmem(&self) {
+        if self.pool.is_none() {
+            narf_memory::frame::count_as_shmem(PhysFrame::new(self.phys), self.order);
+        }
     }
 
     /// Whether this buffer came from a reserved coherent pool (mapped

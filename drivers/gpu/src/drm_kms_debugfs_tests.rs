@@ -14,9 +14,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_filesystem::FileOps;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The whole text of a debugfs file, read on until EOF.
-fn read_text(file: &Arc<dyn FileOps>) -> Result<String, narf_filesystem::FsError> {
+fn read_text(file: &TcbArc<dyn FileOps>) -> Result<String, narf_filesystem::FsError> {
     let mut text = alloc::vec::Vec::new();
     let mut buf = alloc::vec![0u8; 1024];
     loop {
@@ -243,9 +244,11 @@ fn smoke_drm_debugfs_framebuffer_text() -> TestResult {
          \t\t\tsize=8192\n\
          \t\t\timported=no\n"
     );
+    let card = narf_lib::sync::IrqSafeSpinLock::new(card);
     if framebuffer_text(&card) != want {
         return TestResult::Fail("framebuffer text");
     }
+    let mut card = card.lock();
     // A CRTC showing it holds a second reference.
     if let Some(crtc) = card.crtcs.first_mut() {
         crtc.primary_fb = Some(fb);

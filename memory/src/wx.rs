@@ -46,7 +46,7 @@ extern crate alloc as alloc_crate;
 
 use narf_capabilities::{CapError, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbMap;
 
 use crate::address_space::{AddressSpace, AddressSpaceError, RegionPerms};
 use crate::bpf_text::Jit;
@@ -143,22 +143,33 @@ pub fn classify_mprotect_range<I: Iterator<Item = RegionPerms>>(
     olds: I,
     new: RegionPerms,
 ) -> WxTransition {
-    let mut worst = WxTransition::Allow;
-    for old in olds {
-        let t = classify_mprotect(old.prot_only(), new);
-        // Strictness order: the two refusals outrank NeedsCapJit, which
-        // outranks Allow. `DenyXtoWX` is reported in preference to `DenyWX`
-        // because it names the more specific mistake.
-        worst = match (worst, t) {
-            (WxTransition::DenyXtoWX, _) | (_, WxTransition::DenyXtoWX) => WxTransition::DenyXtoWX,
-            (WxTransition::DenyWX, _) | (_, WxTransition::DenyWX) => WxTransition::DenyWX,
-            (WxTransition::NeedsCapJit, _) | (_, WxTransition::NeedsCapJit) => {
-                WxTransition::NeedsCapJit
-            }
-            (WxTransition::Allow, WxTransition::Allow) => WxTransition::Allow,
-        };
+    olds.map(|old| classify_mprotect(old.prot_only(), new))
+        .fold(WxTransition::Allow, strictest)
+}
+
+/// [`classify_mprotect_range`] for `protection`, by which mappings can get different
+/// access.
+#[must_use]
+pub fn classify_protection<I: Iterator<Item = RegionPerms>>(
+    olds: I,
+    protection: &crate::pkeys::Protection,
+) -> WxTransition {
+    olds.map(|old| classify_mprotect(old.prot_only(), protection.prot_for(old)))
+        .fold(WxTransition::Allow, strictest)
+}
+
+/// The stricter of two verdicts: the two refusals outrank `NeedsCapJit`, which outranks
+/// `Allow`. `DenyXtoWX` is reported in preference to `DenyWX` because it names the more
+/// specific mistake.
+fn strictest(one: WxTransition, other: WxTransition) -> WxTransition {
+    match (one, other) {
+        (WxTransition::DenyXtoWX, _) | (_, WxTransition::DenyXtoWX) => WxTransition::DenyXtoWX,
+        (WxTransition::DenyWX, _) | (_, WxTransition::DenyWX) => WxTransition::DenyWX,
+        (WxTransition::NeedsCapJit, _) | (_, WxTransition::NeedsCapJit) => {
+            WxTransition::NeedsCapJit
+        }
+        (WxTransition::Allow, WxTransition::Allow) => WxTransition::Allow,
     }
-    worst
 }
 
 /// `true` iff the permission set is RW (read + write, no exec) — the
@@ -205,20 +216,7 @@ enum JitState {
     Denied,
 }
 
-static JIT_GRANTS: IrqSafeSpinLock<Option<TcbVec<(u64, JitState)>>> = IrqSafeSpinLock::new(None);
-
-fn jit_get(map: &[(u64, JitState)], task: u64) -> Option<&JitState> {
-    map.iter().find(|(t, _)| *t == task).map(|(_, s)| s)
-}
-
-fn jit_insert(map: &mut TcbVec<(u64, JitState)>, task: u64, state: JitState) -> Option<JitState> {
-    if let Some(slot) = map.iter_mut().find(|(t, _)| *t == task) {
-        Some(core::mem::replace(&mut slot.1, state))
-    } else {
-        map.push((task, state));
-        None
-    }
-}
+static JIT_GRANTS: IrqSafeSpinLock<Option<TcbMap<u64, JitState>>> = IrqSafeSpinLock::new(None);
 
 /// Initialise the JIT grant registry. Boot calls this alongside the other
 /// per-task state tables.
@@ -230,7 +228,7 @@ fn jit_insert(map: &mut TcbVec<(u64, JitState)>, task: u64, state: JitState) -> 
 pub fn jit_grants_init() {
     let mut g = JIT_GRANTS.lock();
     if g.is_none() {
-        *g = Some(TcbVec::new());
+        *g = Some(TcbMap::new());
     }
 }
 
@@ -242,13 +240,13 @@ pub fn jit_grants_init() {
 /// prior [`deny_jit`].
 pub fn grant_jit(task: u64) -> JitCap {
     let mut g = JIT_GRANTS.lock();
-    let map = g.get_or_insert_with(TcbVec::new);
-    if let Some(JitState::Granted(c)) = jit_get(map, task) {
+    let map = g.get_or_insert_with(TcbMap::new);
+    if let Some(JitState::Granted(c)) = map.get(&task) {
         return *c;
     }
     let cap =
         JitCap::bootstrap_with(&crate::creator::creator()).expect("creator-gated mint (#1538)");
-    jit_insert(map, task, JitState::Granted(cap));
+    map.insert(task, JitState::Granted(cap));
     cap
 }
 
@@ -260,8 +258,8 @@ pub fn grant_jit(task: u64) -> JitCap {
 /// on a live task would last exactly until its next syscall.
 pub fn deny_jit(task: u64) {
     let mut g = JIT_GRANTS.lock();
-    let map = g.get_or_insert_with(TcbVec::new);
-    let prior = jit_insert(map, task, JitState::Denied);
+    let map = g.get_or_insert_with(TcbMap::new);
+    let prior = map.insert(task, JitState::Denied);
     drop(g);
     if let Some(JitState::Granted(cap)) = prior {
         cap.revoke();
@@ -274,7 +272,7 @@ pub fn deny_jit(task: u64) {
 /// [`jit_cap_default_policy`] on the `mprotect` path, or a task that was
 /// never explicitly granted can perform no RW→RX flip at all.
 pub fn jit_cap(task: u64) -> Option<JitCap> {
-    match JIT_GRANTS.lock().as_ref().and_then(|m| jit_get(m, task)) {
+    match JIT_GRANTS.lock().as_ref().and_then(|m| m.get(&task)) {
         Some(JitState::Granted(c)) => Some(*c),
         Some(JitState::Denied) | None => None,
     }
@@ -304,7 +302,7 @@ pub fn jit_cap(task: u64) -> Option<JitCap> {
 pub fn jit_cap_default_policy(task: u64) -> Option<JitCap> {
     {
         let g = JIT_GRANTS.lock();
-        match g.as_ref().and_then(|m| jit_get(m, task)) {
+        match g.as_ref().and_then(|m| m.get(&task)) {
             Some(JitState::Granted(c)) => return Some(*c),
             // A standing policy denial. Not re-granted.
             Some(JitState::Denied) => return None,
@@ -325,11 +323,7 @@ pub fn jit_cap_default_policy(task: u64) -> Option<JitCap> {
 /// because task ids are recycled: leaving a denial behind would make a *future*
 /// unrelated task inherit this one's revocation.
 pub fn revoke_jit(task: u64) {
-    let taken = JIT_GRANTS.lock().as_mut().and_then(|m| {
-        m.iter()
-            .position(|(t, _)| *t == task)
-            .map(|at| m.remove(at).1)
-    });
+    let taken = JIT_GRANTS.lock().as_mut().and_then(|m| m.remove(&task));
     if let Some(JitState::Granted(cap)) = taken {
         cap.revoke();
     }
@@ -341,8 +335,8 @@ pub fn jit_grant_count() -> usize {
         .lock()
         .as_ref()
         .map(|m| {
-            m.iter()
-                .filter(|(_, s)| matches!(s, JitState::Granted(_)))
+            m.values()
+                .filter(|s| matches!(s, JitState::Granted(_)))
                 .count()
         })
         .unwrap_or(0)
@@ -351,7 +345,7 @@ pub fn jit_grant_count() -> usize {
 /// Test-only reset.
 #[doc(hidden)]
 pub fn __reset_jit_grants_for_test() {
-    *JIT_GRANTS.lock() = Some(TcbVec::new());
+    *JIT_GRANTS.lock() = Some(TcbMap::new());
 }
 
 /// Why a capability-gated `mprotect` was refused.
@@ -418,7 +412,7 @@ pub fn jit_mprotect(
     if olds.is_empty() {
         return Err(WxError::Unmapped);
     }
-    match classify_mprotect_range(olds.into_iter(), new_perms.prot()) {
+    match classify_protection(olds.into_iter(), &new_perms) {
         WxTransition::DenyXtoWX => Err(WxError::DenyXtoWX),
         // No capability grants RWX.
         WxTransition::DenyWX => Err(WxError::DenyWX),
@@ -433,6 +427,22 @@ pub fn jit_mprotect(
 // ── In-kernel smokes ───────────────────────────────────────────────────
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+
+/// Every thread that makes memory executable has a row, however many there are.
+fn smoke_wx_jit_table_has_no_fixed_size() -> TestResult {
+    const FIRST: u64 = 1 << 60;
+    const TASKS: core::ops::Range<u64> = FIRST..FIRST + 5000;
+    TASKS.for_each(deny_jit);
+    let kept = TASKS.filter(|task| jit_cap_default_policy(*task).is_none());
+    let is_right = kept.count() == 5000;
+    TASKS.for_each(revoke_jit);
+    if is_right {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("a task lost its row")
+    }
+}
+kernel_test_in!("memory/wx", smoke_wx_jit_table_has_no_fixed_size);
 
 /// The grant table behaves like a capability table and not like a bit: a
 /// second grant reuses the object-table entry, and revocation invalidates
@@ -555,6 +565,59 @@ fn smoke_wx_jit_mprotect_rwx_needs_live_cap() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_wx_jit_mprotect_rwx_needs_live_cap);
+
+/// `READ_IMPLIES_EXEC`: one change of a range gives execution to each mapping that may
+/// have it and to no other, and not next to write access for one without a capability.
+fn smoke_wx_implied_exec_goes_by_the_mapping() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const BASE: u64 = 0x4000_0000;
+    let space = AddressSpace::empty();
+    let rw = RegionPerms::READ | RegionPerms::WRITE;
+    // One that may not be executed between two that may.
+    for (page, perms) in [
+        (0, RegionPerms::READ),
+        (1, RegionPerms::READ | RegionPerms::NO_MAY_EXEC),
+        (2, RegionPerms::READ),
+    ] {
+        let region = crate::address_space::Region {
+            base: VirtAddr::new(BASE + page * PAGE),
+            len: PAGE,
+            perms,
+            phys: alloc_crate::vec![crate::PhysAddr::new(0)].into(),
+        };
+        if space.map_region(region).is_err() {
+            return TestResult::Fail("map_region failed");
+        }
+    }
+    let base = VirtAddr::new(BASE);
+    let access = || {
+        [0, 1, 2].map(|page| {
+            space
+                .perms_covering(VirtAddr::new(BASE + page * PAGE), PAGE)
+                .map(|perms| perms.prot_only())
+        })
+    };
+    let implied =
+        |perms: RegionPerms| crate::pkeys::Protection::from(perms).with_implied_exec(true);
+    let (r, rx) = (RegionPerms::READ, RegionPerms::READ | RegionPerms::EXEC);
+    if space
+        .mprotect_range(base, 3 * PAGE, implied(RegionPerms::READ))
+        .is_err()
+        || access() != [Some(rx), Some(r), Some(rx)]
+    {
+        return TestResult::Fail("execution is not implied for just what may have it");
+    }
+    // The second gets what was asked for, the first and the third would be written and
+    // executed.
+    let second = VirtAddr::new(BASE + PAGE);
+    if space.mprotect_range(second, 2 * PAGE, implied(rw)) != Err(AddressSpaceError::AccessDenied)
+        || access() != [Some(rx), Some(rw), Some(rx)]
+    {
+        return TestResult::Fail("implied execution came with write access without a capability");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_wx_implied_exec_goes_by_the_mapping);
 
 #[cfg(test)]
 mod tests {

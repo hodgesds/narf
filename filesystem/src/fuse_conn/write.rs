@@ -10,8 +10,8 @@
 //! by a fill ticket of the page cache in place of a locked folio, and a wait for
 //! another writer ends with a fatal signal.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::mutex::MutexGuard;
 
@@ -105,7 +105,7 @@ impl FuseHandle {
 
     /// `fuse_file_write_iter`.
     pub(super) async fn write(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         offset: u64,
         buf: &[u8],
         sync_flags: u32,
@@ -227,7 +227,7 @@ impl FuseHandle {
                 let (start, part) = part_in(page, offset, data);
                 folio.write(start, part);
             } else if let Some(fill) = pages.start_fills(page, page + 1, 1) {
-                fills.push(fill);
+                fills.push(fill.for_write());
             } else {
                 match killable(pages.wait_fill(page)).await {
                     // Somebody read it meanwhile.
@@ -367,10 +367,6 @@ impl FuseHandle {
     /// `fuse_file_fallocate`.
     pub(super) async fn fallocate(&self, mode: u32, offset: u64, len: u64) -> Result<(), FsError> {
         const PUNCHES: u32 = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE;
-        // The others move what is behind the range.
-        if mode & !(FALLOC_FL_KEEP_SIZE | PUNCHES) != 0 {
-            return Err(FsError::Unsupported);
-        }
         let inode = &self.inode;
         let conn = &inode.conn;
         let _lock = inode.lock().await?;

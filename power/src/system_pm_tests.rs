@@ -6,10 +6,11 @@ use super::*;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 struct TargetDriver {
-    order: Arc<AtomicU64>,
-    target: Arc<AtomicU8>,
+    order: TcbArc<AtomicU64>,
+    target: TcbArc<AtomicU8>,
     id: u8,
     fail: bool,
 }
@@ -53,7 +54,7 @@ impl AsyncSystemPm for TargetDriver {
     }
 }
 
-struct LegacyDriver(Arc<AtomicU64>);
+struct LegacyDriver(TcbArc<AtomicU64>);
 
 impl AsyncSystemPm for LegacyDriver {
     fn prepare_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
@@ -85,12 +86,13 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
         SystemSleepState::S3,
         SystemSleepState::S4,
     ] {
-        let order = Arc::new(AtomicU64::new(0));
-        let observed = Arc::new(AtomicU8::new(0));
+        let order = TcbArc::new(AtomicU64::new(0));
+        let observed = TcbArc::new(AtomicU8::new(0));
         let entries = alloc::vec![
             Entry {
                 name: narf_lib::tcb_arena::TcbString::copy_from_str("parent"),
-                ops: Arc::new(TargetDriver {
+                domain: DomainId::FRAME,
+                ops: TcbArc::new(TargetDriver {
                     order: order.clone(),
                     target: observed.clone(),
                     id: 1,
@@ -99,11 +101,13 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
             },
             Entry {
                 name: narf_lib::tcb_arena::TcbString::copy_from_str("legacy"),
-                ops: Arc::new(LegacyDriver(order.clone()))
+                domain: DomainId::FRAME,
+                ops: TcbArc::new(LegacyDriver(order.clone()))
             },
             Entry {
                 name: narf_lib::tcb_arena::TcbString::copy_from_str("child"),
-                ops: Arc::new(TargetDriver {
+                domain: DomainId::FRAME,
+                ops: TcbArc::new(TargetDriver {
                     order: order.clone(),
                     target: observed.clone(),
                     id: 2,
@@ -128,12 +132,13 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
             return TestResult::Fail("target-aware prepare changed paired parent-to-child resume");
         }
     }
-    let order = Arc::new(AtomicU64::new(0));
-    let target = Arc::new(AtomicU8::new(0));
+    let order = TcbArc::new(AtomicU64::new(0));
+    let target = TcbArc::new(AtomicU8::new(0));
     let entries = alloc::vec![
         Entry {
             name: narf_lib::tcb_arena::TcbString::copy_from_str("failing-parent"),
-            ops: Arc::new(TargetDriver {
+            domain: DomainId::FRAME,
+            ops: TcbArc::new(TargetDriver {
                 order: order.clone(),
                 target: target.clone(),
                 id: 1,
@@ -142,7 +147,8 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
         },
         Entry {
             name: narf_lib::tcb_arena::TcbString::copy_from_str("prepared-child"),
-            ops: Arc::new(TargetDriver {
+            domain: DomainId::FRAME,
+            ops: TcbArc::new(TargetDriver {
                 order: order.clone(),
                 target,
                 id: 2,

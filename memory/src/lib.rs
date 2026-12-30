@@ -18,8 +18,10 @@
 
 extern crate alloc;
 
+pub mod active;
 pub mod addr;
 pub mod address_space;
+mod alloc_lock;
 pub mod asid_alloc;
 pub mod atomic_pool;
 mod creator;
@@ -38,11 +40,13 @@ pub mod bpf_text;
 pub mod buddy;
 #[cfg(feature = "cgroup")]
 pub mod cgroup_charge;
+pub mod commit;
 pub mod compress;
 pub mod compressed_ramdisk;
 pub mod context;
 pub mod deferred_free;
 pub mod diag;
+pub mod direct_reclaim;
 pub mod domain_heap;
 pub mod domain_state;
 pub mod edac;
@@ -52,34 +56,51 @@ pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
 pub mod hugetlb;
+pub mod icache;
+pub mod iomem;
+pub mod ioport;
 mod ioremap_cache;
 pub mod ioremap_cap;
 #[cfg(feature = "kasan")]
 pub mod kasan;
 pub mod kaslr;
+pub mod kmem;
 pub mod ksm;
+mod ksm_pages;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+mod leaf;
+#[cfg(target_arch = "aarch64")]
+mod leaf_aarch64_tests;
 mod leaf_lock;
+pub mod lru;
 pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;
 pub mod migrate;
 pub mod mmu_notifier;
 pub mod module_text;
+mod move_room;
 pub mod numa_tier;
 pub mod oom;
+pub mod page_blocks;
 pub mod pageattr;
 pub mod pager;
 pub mod panic_reserve;
 pub mod per_domain_root;
 pub mod pkeys;
 pub mod reclaim;
+mod reclaim_throttle;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
 pub mod sched_cache;
+mod sealed;
+pub mod shmem;
+pub mod shmem_object;
+#[cfg(feature = "kernel-test")]
+mod shmem_tests;
 pub mod stack_highwater;
 // The slab writes intrusive free-list links + per-block canaries INTO freed
 // blocks; under KASAN those blocks are poisoned, so the slab's own accesses
@@ -90,24 +111,37 @@ pub mod stack_highwater;
 // (its canary write into a poisoned block then self-reported at boot).
 #[cfg_attr(feature = "kasan", sanitize(address = "off"))]
 pub mod slab;
+pub mod slowpath;
 pub mod sock_memcg;
+pub mod softirq_stack;
 pub mod spd5;
 pub mod swap;
 pub mod swap_block;
+pub mod swap_cache;
 pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
+pub mod vmscan;
+pub mod vmstat;
+pub mod workingset;
 pub mod wx;
 pub mod zpool;
 pub mod zram;
+mod zspages;
 pub mod zswap;
 
+mod asid_tests;
+#[cfg(feature = "kernel-test")]
+mod commit_vma_tests;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
 mod hugetlb_tests;
+mod icache_tests;
 mod ksm_tests;
+mod leaf_owner_tests;
+mod madvise_tests;
 mod map_count_tests;
 mod may_prot_tests;
 mod memtype_tests;
@@ -127,13 +161,14 @@ pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_address_space_unused_hook, install_file_batch_fault_hook, install_file_fault_hook,
     install_shared_frame_hooks, install_shared_page_write_hooks, kernel_page_size,
-    kernel_phys_addr, max_map_count, pagemap, set_max_map_count,
+    kernel_phys_addr, max_map_count, pagemap, put_last_users, set_last_user_hook,
+    set_max_map_count, set_stack_guard_gap, stack_guard_gap,
     with_address_space_shared_mapping_transaction, with_shared_mapping_transaction, AddressSpace,
     AddressSpaceError, BrkUpdateResult, ClearRefs, Conform, FileFaultError, FixedRelocationError,
-    FutureLockPolicy, HugeRegion, MappingReceipt, MemSizeStats, MmUser, MmapPlacement, MoveShared,
-    MremapLimits, NofaultReader, NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata,
-    RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaAdvice,
-    ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
+    MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
+    PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
+    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -165,28 +200,10 @@ pub use domain_state::{restore_domain_state, save_domain_state, DomainSavedState
 pub use cgroup_charge::{
     __charge_pid_for_test, install_cgroup_charge_hook, install_cgroup_pid_provider,
     install_hugetlb_charge_hooks, install_page_charge_hooks, install_page_stat_hook,
-    memcg_oom_requests, KernelCharge, MemcgId, MemcgPageKind,
+    memcg_oom_requests, MemcgId, MemcgPageKind,
 };
+pub use kmem::KernelCharge;
 pub use sock_memcg::SockMemcg;
-
-/// Kernel memory charged to the memory cgroup of the task that had it
-/// allocated, see `cgroup_charge`. Nothing is charged without memory cgroups.
-#[cfg(not(feature = "cgroup"))]
-#[derive(Debug, Default)]
-pub struct KernelCharge(());
-
-#[cfg(not(feature = "cgroup"))]
-impl KernelCharge {
-    #[must_use]
-    pub fn current(_bytes: u64) -> Option<Self> {
-        Some(Self(()))
-    }
-
-    #[must_use]
-    pub fn current_anyway(_bytes: u64) -> Self {
-        Self(())
-    }
-}
 
 /// Per-arch offset that maps a physical RAM address to its
 /// **kernel** virtual address. The kernel uses this to access
@@ -284,18 +301,19 @@ pub use heap::BumpAllocator;
 pub use heap::{bootstrap_remaining, spill_stats as heap_spill_stats};
 pub use heap_backend::{
     alloc_shared, allocation_domain, current_heap_backend_name, dealloc_shared,
-    install_heap_backend, shared_vec, shared_vec_deque, BumpBackend, HeapAuthority, HeapBackend,
-    HeapError, SharedAlloc, SharedVec, SharedVecDeque, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
+    debug_assert_shared, install_heap_backend, is_shared, shared_vec, shared_vec_deque,
+    BumpBackend, HeapAuthority, HeapBackend, HeapError, OwnAllocScope, SharedAlloc, SharedVec,
+    SharedVecDeque, SlabBackend, BUMP_BACKEND, SLAB_BACKEND,
 };
 pub use mempolicy::{
     active as mempolicy_active, alloc_cache_frame, alloc_cache_pages, alloc_frame_policied,
     alloc_new_mapping_frame, alloc_private_file_frame, clear_active as mempolicy_clear,
     install_policy_hook, install_stack_growth_hook, interleave_auto, interleave_node_at,
-    interleave_weight, nearest_node, request_cache_room, set_active as mempolicy_set,
-    set_interleave_auto, set_interleave_bandwidth, set_interleave_weight, shared_policy_possible,
-    Mempolicy, PolicyOf, RangePolicy, SharedPolicy, SharedPolicyFull, MPOL_BIND, MPOL_DEFAULT,
-    MPOL_F_RELATIVE_NODES, MPOL_F_STATIC_NODES, MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_PREFERRED,
-    MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
+    interleave_weight, nearest_node, request_cache_room, request_device_room,
+    set_active as mempolicy_set, set_interleave_auto, set_interleave_bandwidth,
+    set_interleave_weight, shared_policy_possible, Mempolicy, PolicyOf, RangePolicy, SharedPolicy,
+    SharedPolicyFull, MPOL_BIND, MPOL_DEFAULT, MPOL_F_RELATIVE_NODES, MPOL_F_STATIC_NODES,
+    MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_PREFERRED, MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
 };
 pub use numa_tier::{demotion_target, node_tier, set_node_performance, tier_nodes};
 pub use pager::{
@@ -311,7 +329,6 @@ pub use swap::{
     RemoveSwapError, SwapAreaDesc, SwapAreaSpec, SwapBackend, SwapError, SwapPte, SwapStats,
     SwapTier, ZramBackend, MAX_SWAP_AREAS, SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
 };
-#[cfg(target_arch = "x86_64")]
 pub use swap::{
     move_swap_batch, move_swap_folio, swap_in_batch, swap_in_folio, swap_in_pte, swap_out_batch,
     swap_out_folio, swap_out_plan, SwapBatchReport, SwapFolio, SwapInRequest, SwapMoveRequest,
@@ -324,17 +341,19 @@ pub use zswap::{ZswapBackend, ZswapConfig, ZswapStats};
 /// counterpart is [`tcb_arena`]: cap-table slot buffers and
 /// registry storage carved from keyed arena chunks at runtime.
 #[cfg(target_arch = "x86_64")]
-pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 5] {
+pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 6] {
     let (a, b) = x86_64::mmu::early_page_tables_range();
     let (c, d) = frame::pt_registry_range();
     let (e, f) = pageattr::keyed_registry_range();
     let [(g, h), (i, j)] = narf_capabilities::object_table::tcb_pool_ranges();
+    let (k, l, _used) = narf_lib::tcb_arena::early_pool_range();
     [
         ("early page tables", a, b),
         ("PT registry", c, d),
         ("keyed-page registry", e, f),
         ("capability leaf pool", g, h),
         ("capability directory pool", i, j),
+        ("tcb early pool", k, l),
     ]
 }
 #[cfg(not(target_arch = "x86_64"))]

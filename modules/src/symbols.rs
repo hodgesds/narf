@@ -31,6 +31,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_capabilities::{CapKind, Grant, Invoke, Read, Rights, Write};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::callback_state::{self, Owner};
 
 use crate::manifest::Manifest;
 
@@ -62,7 +63,7 @@ pub fn alloc_module_id() -> ModuleId {
     ModuleId(MODULE_ID_ALLOC.fetch_add(1, Ordering::Relaxed))
 }
 
-// ── CURRENT_INIT_MODULE_ID ────────────────────────────────────────────
+// ── The module whose init runs ────────────────────────────────────────
 //
 // Set to the loading module's ID during `invoke_init` so that bare
 // `register_export` / `export` / `export_with_cap` calls from inside a
@@ -73,65 +74,57 @@ pub fn alloc_module_id() -> ModuleId {
 // nested init hands attribution back to its enclosing init.
 //
 // This is NARF's equivalent of Linux's use of `current->mm` /
-// `module->init_layout` to know which module is mid-init. It is
-// per-CPU, like the execution context below: the old single global
-// atomic meant two loads racing on different CPUs attributed each
-// other's exports to whichever init wrote last, and the first to
-// finish reset the context under the other. Loads are additionally
+// `module->init_layout` to know which module is mid-init. It is kept
+// with the stack that runs the init, like the execution context below
+// (`narf_scheduler::callback_state`): a global one meant two loads
+// racing on different CPUs attributed each other's exports to
+// whichever init wrote last, and one per CPU stayed behind when an
+// init that slept went on on another CPU. Loads are additionally
 // serialised by the lifecycle claim in `loader`, but attribution
 // must not depend on every caller remembering to claim — direct
 // `invoke_init` callers (tests, boot autoload) get correct
-// attribution from the per-CPU slot alone. Caveat, shared with the
-// execution context: an init that sleeps and resumes on another CPU
-// leaves its slot set on the first; the claim bounds that to one
-// init at a time, and the restore on return clears the slot of
-// whichever CPU it resumes on.
-
-static CURRENT_INIT_MODULE_ID: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicU64::new(KERNEL_MODULE_ID.0) }; narf_lib::percpu::MAX_CPUS];
-
-fn init_context_slot() -> &'static AtomicU64 {
-    &CURRENT_INIT_MODULE_ID[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
-}
+// attribution from this alone.
+//
+// Both contexts move with the task: an export that sleeps comes back on any
+// CPU, and meanwhile the first one runs code that is not this module's. An
+// interrupt starts with neither.
 
 /// Module whose non-lifecycle callback is executing through a kernel call
 /// gate. Datapath exports use this owner id to keep opaque device handles from
 /// becoming ambient authority shared by every loaded module.
-static CURRENT_EXECUTION_MODULE_ID: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicU64::new(KERNEL_MODULE_ID.0) }; narf_lib::percpu::MAX_CPUS];
+const EXECUTION: Owner = Owner::Callback;
 
-fn execution_context_slot() -> &'static AtomicU64 {
-    &CURRENT_EXECUTION_MODULE_ID
-        [narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
-}
+const _: () = assert!(KERNEL_MODULE_ID.0 == 0, "no module means the kernel");
 
-/// Set this CPU's module-init attribution context.
+/// Set the caller's module-init attribution context.
 pub fn set_init_context(id: ModuleId) {
-    init_context_slot().store(id.0, Ordering::Release);
+    let _ = callback_state::swap_owner(Owner::Init, id.0);
 }
 
-/// Replace this CPU's init attribution and return the previous
+/// Replace the caller's init attribution and return the previous
 /// value, so `loader::invoke_init` restores an enclosing init's
 /// context exactly instead of resetting to the kernel sentinel.
 pub fn swap_init_context(id: ModuleId) -> ModuleId {
-    ModuleId(init_context_slot().swap(id.0, Ordering::AcqRel))
+    ModuleId(callback_state::swap_owner(Owner::Init, id.0))
 }
 
-/// Retrieve the ID of the module whose init is running on this
-/// CPU, or `KERNEL_MODULE_ID` if no init is in progress here.
+/// Retrieve the ID of the module whose init the caller runs in, or
+/// `KERNEL_MODULE_ID` if it is in none.
 pub fn current_init_id() -> ModuleId {
-    ModuleId(init_context_slot().load(Ordering::Acquire))
+    ModuleId(callback_state::owner(Owner::Init))
 }
 
 /// Replace the current callback owner and return the previous value so nested
-/// kernel-to-module calls can restore it exactly.
+/// kernel-to-module calls can restore it exactly. Datapath exports use this
+/// owner id to keep opaque device handles from becoming ambient authority
+/// shared by every loaded module.
 pub fn swap_execution_context(id: ModuleId) -> ModuleId {
-    ModuleId(execution_context_slot().swap(id.0, Ordering::AcqRel))
+    ModuleId(callback_state::swap_owner(EXECUTION, id.0))
 }
 
 /// Owner of the module callback currently running through a call gate.
 pub fn current_execution_id() -> ModuleId {
-    ModuleId(execution_context_slot().load(Ordering::Acquire))
+    ModuleId(callback_state::owner(EXECUTION))
 }
 
 /// The module on whose behalf the current export call runs: the call-gate
@@ -409,12 +402,8 @@ pub fn __reset_for_test() {
     // The frame registers the stack-protector pair once, at boot, and only it
     // knows the addresses: keep them, `register_all` below cannot restore them.
     KSYMTAB.lock().retain(is_runtime_export);
-    for owner in &CURRENT_INIT_MODULE_ID {
-        owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
-    }
-    for owner in &CURRENT_EXECUTION_MODULE_ID {
-        owner.store(KERNEL_MODULE_ID.0, Ordering::Release);
-    }
+    set_init_context(KERNEL_MODULE_ID);
+    let _ = swap_execution_context(KERNEL_MODULE_ID);
     // Reset to the BOOT state, not to an empty table. Since `kabi` began
     // registering a real ABI surface at `Stage::Subsys`, clearing outright
     // would leave every subsequent module load in this boot unable to resolve

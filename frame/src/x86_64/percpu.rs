@@ -354,6 +354,24 @@ pub fn guard_irq_stack() {
     }
 }
 
+/// Give this CPU the stack that it receives frames on
+/// (`narf_memory::softirq_stack`), keyed like the interrupt stack: a driver's
+/// scope can be in force when a frame comes. Without one the frames stay on the
+/// stack of whoever hands them over. Call as [`guard_irq_stack`].
+pub fn install_softirq_stack() {
+    use narf_memory::softirq_stack::{install, SOFTIRQ_STACK_BYTES};
+    match super::tcb::alloc_trap_stack(SOFTIRQ_STACK_BYTES) {
+        Ok(stack) => install(stack),
+        Err(e) => {
+            use core::fmt::Write;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  kstack: no softirq stack for this CPU: {e:?}"
+            );
+        }
+    }
+}
+
 /// This CPU's current SYSCALL kernel-stack top (`gs:[8]`). Diagnostic / for
 /// restoring the per-CPU baseline on switch-out.
 #[inline]

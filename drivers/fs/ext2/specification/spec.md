@@ -480,6 +480,18 @@ A device without `BlockFeature::Discard` fails the ioctl with
     (`ext4_setent`), so the name exists throughout. The old name goes
     next, then the replaced inode's link, then a moved directory's `..`,
     written with the dx root's checksum when the directory is indexed.
+  - `RENAME_EXCHANGE` (`dir_exchange`, `ext4_cross_rename`) repoints both
+    dirents in place. The inode that has both names in between is counted
+    with both, and the first dirent goes back if the second cannot be
+    written. Then the `..` of each directory that has a new parent, and the
+    link of a directory that changed places with something else. Neither
+    name goes below itself (`InvalidPath`), and a directory whose `..` is
+    not its parent is `Corrupted` before anything changes. With a journal
+    all of it is in one transaction.
+  - A mount as `ext2` takes `RENAME_NOREPLACE` only, as `ext2_rename` does;
+    one as `ext3` or `ext4` takes `RENAME_EXCHANGE` and `RENAME_WHITEOUT`
+    too. A device mounted as `ext2` is `Busy` for the other types, and the
+    other way round, as it is between two filesystem drivers of Linux.
   - Link limits are Linux's. `link` of an inode at `EXT4_LINK_MAX` (65000)
     links is EMLINK. So is `mkdir`, or a rename moving a directory, into a
     directory at that limit, unless `dir_nlink` lets an indexed directory
@@ -533,6 +545,10 @@ A device without `BlockFeature::Discard` fails the ioctl with
 - **A failed write still persists a changed block map.** When the first
   page of a write fails after its block was allocated and mapped, the inode
   is written anyway, so `i_blocks` counts the block.
+- **What holds the allocator's or the journal's locks allocates in a `NO_FS` scope**
+  (as after `memalloc_nofs_save` in `start_this_handle`): allocating and
+  freeing blocks and inodes, the orphan list, writing the superblock, and the
+  journal's writes, commits and checkpoints. Reclaim may have to wait for a commit.
 
 ## 5. Architecture notes
 

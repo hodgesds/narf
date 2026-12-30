@@ -21,8 +21,6 @@
 //! fill/drain, `IC_STATUS` evolution, TX_ABRT raising, and a virtual
 //! target device on the other end of the bus.
 
-use narf_memory::PhysAddr;
-
 /// Register-level access to one DW I2C controller window.
 ///
 /// Implementors must tolerate the drivers' access pattern: bursts of
@@ -58,21 +56,11 @@ pub struct MmioDwRegs {
 }
 
 impl MmioDwRegs {
-    /// Legacy pre-mapped address constructor, also used by RAM fixtures.
-    /// Platform probes use `from_mapping` after mapping their physical CRS.
-    pub fn new(base: PhysAddr) -> Self {
-        Self { base: base.raw() }
-    }
-
-    /// Mapped BAR window constructor (PCI probe): `virt` is the
-    /// `MmioRegion::virt` `map_bar` returned for the function.
-    pub(crate) fn from_virt(virt: u64) -> Self {
-        Self { base: virt }
-    }
-
-    pub(crate) fn from_mapping(mapping: narf_memory::ioremap::IoMapping) -> Self {
-        // IoMapping is a persistent, cache-owned mapping, not a drop guard.
-        Self { base: mapping.va() }
+    /// Over a claimed window: `map_bar` for a PCI function, `claim_mmio`
+    /// for a `_CRS` range. The region's mapping is cache-owned and
+    /// persists, so keeping its address is enough.
+    pub fn new(regs: &narf_bus::MmioRegion) -> Self {
+        Self { base: regs.virt }
     }
 }
 

@@ -47,6 +47,7 @@ mod ipi_smp_tests;
 #[path = "its_tests.rs"]
 mod its_tests;
 mod lapic_oneshot_tests;
+mod routing_tests;
 mod spurious_tests;
 mod tests;
 mod timer_rate_tests;
@@ -58,8 +59,8 @@ pub use dispatch::{
     interrupted_user_state, is_masked, nmi_fire_count, nmi_spurious_count, on_irq,
     on_irq_with_context, on_irq_with_user_state, on_nmi, on_nmi_with_state, remove_handler,
     remove_nmi_handler, snapshot_counters, spurious_count, synchronize_irq, wakes_invoked,
-    with_interrupted_state, HandlerEntry, InterruptedUserState, IrqCounterSnapshot, IrqStatus,
-    NmiHandler, NmiHandlerId, SyncHandler, NUM_VECTORS, PERCPU_FIRES_MAX,
+    with_interrupted_state, HandlerEntry, InterruptedUserState, IrqAction, IrqCounterSnapshot,
+    IrqStatus, NmiHandler, NmiHandlerId, SyncHandler, NUM_VECTORS, PERCPU_FIRES_MAX,
 };
 pub use wait::{wait_for_irq, wait_for_irq_until, WaitForIrq};
 
@@ -170,13 +171,19 @@ pub fn install_membarrier_ipi() {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        aarch64::sgi::set_handler(
-            aarch64::sgi::SGI_MEMBARRIER,
-            narf_lib::smp::service_pending_barriers,
-        );
+        aarch64::sgi::set_handler(aarch64::sgi::SGI_MEMBARRIER, membarrier_sgi);
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     narf_lib::smp::set_barrier_poke(membarrier_poke);
+}
+
+/// What other CPUs ask this one for. The interrupt is still pending when a call that this
+/// CPU did not answer in time has been withdrawn. CnP is turned on with such a call, and
+/// this CPU makes up for it here.
+#[cfg(target_arch = "aarch64")]
+fn membarrier_sgi() {
+    narf_lib::smp::service_pending_barriers();
+    narf_memory::aarch64::cnp::catch_up();
 }
 
 /// Raise [`VECTOR_MEMBARRIER`] on every CPU in `targets`.

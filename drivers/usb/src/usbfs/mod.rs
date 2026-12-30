@@ -35,16 +35,23 @@ mod tests;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
+use narf_filesystem::ioctl_domain::{self, InstanceOwned};
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR,
     POLL_HUP, POLL_OUT,
 };
+use narf_lib::id::DomainId;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+#[cfg(feature = "kernel-test")]
+use narf_lib::sync::shared_arc;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_map::TcbChunks;
+use narf_scheduler::domain_scope::{finish_release, DomainTask};
 
 use crate::usbdev::{self, Owner, RootHub, UsbDev};
 use crate::xhci::PortSpeed;
@@ -381,7 +388,7 @@ type SharedMeta = Arc<IrqSafeSpinLock<Meta>>;
 /// `/dev/bus/usb/BBB/DDD` must outlive the lookup that served it. A new
 /// device in the same bus and device numbers starts over at devtmpfs's
 /// `0600 root:root`, as its node is created anew on Linux.
-static NODES: IrqSafeSpinLock<Vec<(NodeKey, SharedMeta)>> = IrqSafeSpinLock::new(Vec::new());
+static NODES: SharedRegistryLock<Vec<(NodeKey, SharedMeta)>> = SharedRegistryLock::new(Vec::new());
 
 fn meta_for(target: &Target) -> SharedMeta {
     let key = target.key();
@@ -433,23 +440,23 @@ fn bus_exists(busnum: u8) -> bool {
 }
 
 /// The node `/dev/bus/usb/<busnum>/<devnum>` names, if any.
-pub fn lookup_node(busnum: u8, devnum: u8) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_node(busnum: u8, devnum: u8) -> Option<TcbArc<dyn FileOps>> {
     let target = if devnum == 1 {
         Target::RootHub(*usbdev::root_hubs().iter().find(|h| h.busnum == busnum)?)
     } else {
         Target::Device(usbdev::find_by_number(busnum, devnum)?)
     };
     let meta = meta_for(&target);
-    Some(Arc::new(UsbfsNode { target, meta }))
+    Some(TcbArc::new(UsbfsNode { target, meta }))
 }
 
 macro_rules! sync_dir_async {
     () => {
-        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+        fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
         }
 
-        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+        fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
             Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
         }
 
@@ -475,12 +482,12 @@ impl DirOps for BusDir {
         INO_BUS
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        (name == "usb").then(|| Arc::new(UsbDir) as Arc<dyn DirOps>)
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
+        (name == "usb").then(|| TcbArc::new(UsbDir) as TcbArc<dyn DirOps>)
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
@@ -502,13 +509,13 @@ impl DirOps for UsbDir {
         INO_USB
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let busnum = three_digits(name)?;
-        bus_exists(busnum).then(|| Arc::new(BusNumDir(busnum)) as Arc<dyn DirOps>)
+        bus_exists(busnum).then(|| TcbArc::new(BusNumDir(busnum)) as TcbArc<dyn DirOps>)
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
@@ -533,7 +540,7 @@ impl DirOps for BusNumDir {
         INO_BUS_N | u64::from(self.0)
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         lookup_node(self.0, three_digits(name)?)
     }
 
@@ -557,12 +564,13 @@ impl DirOps for BusNumDir {
     sync_dir_async!();
 }
 
-fn provider_lookup(_name: &str) -> Option<Arc<dyn FileOps>> {
+fn provider_lookup(_name: &str) -> Option<TcbArc<dyn FileOps>> {
     None
 }
 
-fn provider_lookup_dir(name: &str) -> Option<Arc<dyn DirOps>> {
-    (name == "bus" && !usbdev::root_hubs().is_empty()).then(|| Arc::new(BusDir) as Arc<dyn DirOps>)
+fn provider_lookup_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
+    (name == "bus" && !usbdev::root_hubs().is_empty())
+        .then(|| TcbArc::new(BusDir) as TcbArc<dyn DirOps>)
 }
 
 fn provider_enumerate() -> Vec<(String, FileType)> {
@@ -665,7 +673,8 @@ macro_rules! node_metadata {
             _flags: u32,
         ) -> FsFuture<'a, ()> {
             let r = if name == ACL_XATTR {
-                self.meta().lock().access_acl = Some(value.to_vec());
+                let value = value.to_vec();
+                self.meta().lock().access_acl = Some(value);
                 Ok(())
             } else {
                 Err(FsError::Unsupported)
@@ -713,9 +722,9 @@ impl FileOps for UsbfsNode {
     }
 
     /// `usbdev_open`: `-ENODEV` once the device is gone.
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         UsbfsFile::open(self.target.clone(), self.meta.clone(), write, true)
-            .map(|f| Some(f as Arc<dyn FileOps>))
+            .map(|f| Some(f as TcbArc<dyn FileOps>))
     }
 
     node_metadata!();
@@ -758,13 +767,16 @@ impl core::fmt::Debug for Shared {
 pub struct Shared {
     target: Target,
     meta: SharedMeta,
-    pipe: Option<Arc<dyn Pipe>>,
+    pipe: Option<TcbArc<dyn Pipe>>,
     id: u64,
     writable: bool,
     /// Spawn a completion pump while URBs are in flight (off in smokes,
     /// which drive the engine from the ioctls themselves).
     autopump: bool,
-    state: IrqSafeSpinLock<FileState>,
+    /// The ioctls' memory: requests with the program's data. The last user of
+    /// the file may be the hub code that looks for the holder of an
+    /// interface.
+    state: InstanceOwned<IrqSafeSpinLock<FileState>>,
     readiness: Readiness,
     /// Orders [`Shared::refresh_readiness`] calls. Taken before `state`.
     refresh: IrqSafeSpinLock<()>,
@@ -772,18 +784,23 @@ pub struct Shared {
 
 /// The file description: dropping it is `usbdev_release`.
 #[derive(Debug)]
-pub struct UsbfsFile(Arc<Shared>);
+pub struct UsbfsFile(TcbArc<Shared>);
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
-static OPEN: IrqSafeSpinLock<Vec<Weak<Shared>>> = IrqSafeSpinLock::new(Vec::new());
+static OPEN: SharedRegistryLock<TcbChunks<TcbWeak<Shared>>> =
+    SharedRegistryLock::new(TcbChunks::new());
 
 /// Port claims (`hub->ports[i]->port_owner`): hub, port, owning file.
-static PORT_OWNERS: IrqSafeSpinLock<Vec<(NodeKey, u8, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static PORT_OWNERS: SharedRegistryLock<Vec<(NodeKey, u8, u64)>> =
+    SharedRegistryLock::new(Vec::new());
 
-fn open_files() -> Vec<Arc<Shared>> {
-    let mut open = OPEN.lock();
-    open.retain(|w| w.strong_count() > 0);
-    open.iter().filter_map(Weak::upgrade).collect()
+fn open_files() -> Vec<TcbArc<Shared>> {
+    OPEN.lock().retain(|w| w.strong_count() > 0);
+    narf_lib::sync::snapshot_pre_reserved(
+        || OPEN.lock(),
+        |open| open.len(),
+        |open, files| files.extend(open.iter().filter_map(TcbWeak::upgrade)),
+    )
 }
 
 /// `usbfs`'s `driver_disconnect` for an unbind the kernel forces (a
@@ -794,8 +811,15 @@ pub(crate) async fn disconnect_interface(dev: &UsbDev, ifnum: u8) {
         return;
     };
     if let Some(file) = open_files().into_iter().find(|f| f.id == id) {
-        file.state.lock().ifclaimed &= !(1u64 << ifnum);
-        file.destroy(|u| u.ifnum == Some(ifnum)).await;
+        // The hub code calls this; the file's requests are the instance's.
+        DomainTask::new(
+            async {
+                file.state.lock().ifclaimed &= !(1u64 << ifnum);
+                file.destroy(|u| u.ifnum == Some(ifnum)).await;
+            },
+            DomainId::DRIVER_3,
+        )
+        .await;
     }
     dev.release(ifnum, &Owner::File(id));
 }
@@ -813,11 +837,11 @@ impl UsbfsFile {
         meta: SharedMeta,
         write: bool,
         autopump: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         if !target.attached() {
             return Err(FsError::NoDevice);
         }
-        let pipe: Option<Arc<dyn Pipe>> = match &target {
+        let pipe: Option<TcbArc<dyn Pipe>> = match &target {
             Target::RootHub(_) => None,
             Target::Device(d) => {
                 let dev = crate::device::in_slot(d.controller, d.slot, d.root_port, d.speed)
@@ -825,7 +849,7 @@ impl UsbfsFile {
                 if dev.generation() != d.generation {
                     return Err(FsError::NoDevice);
                 }
-                Some(Arc::new(XhciPipe::new(dev)))
+                Some(TcbArc::new(XhciPipe::new(dev)))
             }
         };
         Ok(Self::with_pipe(target, meta, pipe, write, autopump))
@@ -834,41 +858,44 @@ impl UsbfsFile {
     fn with_pipe(
         target: Target,
         meta: SharedMeta,
-        pipe: Option<Arc<dyn Pipe>>,
+        pipe: Option<TcbArc<dyn Pipe>>,
         write: bool,
         autopump: bool,
-    ) -> Arc<Self> {
-        let shared = Arc::new(Shared {
+    ) -> TcbArc<Self> {
+        let shared = TcbArc::new(Shared {
             target,
             meta,
             pipe,
             id: NEXT_FILE.fetch_add(1, Ordering::Relaxed),
             writable: write,
             autopump,
-            state: IrqSafeSpinLock::new(FileState {
-                engine: Engine::default(),
-                ifclaimed: 0,
-                interface_allowed_mask: 0xffff_ffff,
-                privileges_dropped: false,
-                discsignr: 0,
-                disccontext: 0,
-                disc_pid: 0,
-                suspend_allowed: false,
-                not_yet_resumed: false,
-                removed: false,
-                pump_running: false,
-                recovering: Vec::new(),
-                next_sync: 1,
-            }),
+            state: InstanceOwned::new(
+                DomainId::DRIVER_3,
+                IrqSafeSpinLock::new(FileState {
+                    engine: Engine::default(),
+                    ifclaimed: 0,
+                    interface_allowed_mask: 0xffff_ffff,
+                    privileges_dropped: false,
+                    discsignr: 0,
+                    disccontext: 0,
+                    disc_pid: 0,
+                    suspend_allowed: false,
+                    not_yet_resumed: false,
+                    removed: false,
+                    pump_running: false,
+                    recovering: Vec::new(),
+                    next_sync: 1,
+                }),
+            ),
             readiness: Readiness::new(0),
             refresh: IrqSafeSpinLock::new(()),
         });
-        OPEN.lock().push(Arc::downgrade(&shared));
-        Arc::new(UsbfsFile(shared))
+        OPEN.lock().push(TcbArc::downgrade(&shared));
+        TcbArc::new(UsbfsFile(shared))
     }
 
     /// The per-open state (smokes inspect it).
-    pub fn shared(&self) -> &Arc<Shared> {
+    pub fn shared(&self) -> &TcbArc<Shared> {
         &self.0
     }
 
@@ -883,31 +910,29 @@ impl UsbfsFile {
 
 impl Drop for UsbfsFile {
     /// `usbdev_release`: release port claims and interfaces, kill every
-    /// pending URB and drop what was never reaped.
+    /// pending URB and drop what was never reaped. With requests on the
+    /// controller, a system call that closes the file returns when the last of
+    /// them is over ([`finish_release`]), as `usb_kill_urb` waits there.
     fn drop(&mut self) {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let sh = self.0.clone();
         PORT_OWNERS.lock().retain(|(_, _, f)| *f != sh.id);
-        let claimed = sh.state.lock().ifclaimed;
-        for ifnum in 0..64u8 {
-            if claimed & (1u64 << ifnum) != 0 {
-                sh.target.release(ifnum, &Owner::File(sh.id));
-            }
-        }
-        sh.state.lock().ifclaimed = 0;
         let stops = sh.kill_matching(|_| true);
-        if stops.is_empty() {
-            sh.free_all();
-        } else if let Some(pipe) = sh.pipe.clone() {
-            narf_scheduler::spawn(async move {
-                for stop in stops {
-                    let r = pipe.stop(stop.receipt).await;
-                    sh.state.lock().engine.end_kill(&*pipe, stop, r);
-                }
-                sh.free_all();
-            });
+        if stops.is_empty() && !sh.state.lock().engine.busy() {
+            sh.release_all();
+            return;
         }
+        finish_release(
+            async move {
+                sh.stop_all(stops).await;
+                sh.wait_for_other_stops().await;
+                // `releaseintf` ends an interface's requests before anybody
+                // else can claim it.
+                sh.release_all();
+            },
+            DomainId::DRIVER_3,
+        );
     }
 }
 
@@ -940,8 +965,15 @@ impl Shared {
         self.readiness.set(mask, !mask);
     }
 
-    /// Uncharge and drop everything the engine still holds.
-    fn free_all(&self) {
+    /// The end of the file, once it has no request on the controller: give the
+    /// interfaces back, and uncharge and drop everything the engine still holds.
+    fn release_all(&self) {
+        let claimed = core::mem::take(&mut self.state.lock().ifclaimed);
+        for ifnum in 0..64u8 {
+            if claimed & (1u64 << ifnum) != 0 {
+                self.target.release(ifnum, &Owner::File(self.id));
+            }
+        }
         let mut st = self.state.lock();
         uncharge(st.engine.charged());
         st.engine = Engine::default();
@@ -983,7 +1015,7 @@ impl Shared {
     }
 
     /// Keep a pump running while URBs are in flight.
-    fn ensure_pump(self: &Arc<Self>) {
+    fn ensure_pump(self: &TcbArc<Self>) {
         if !self.autopump || self.pipe.is_none() {
             return;
         }
@@ -994,25 +1026,29 @@ impl Shared {
             }
             st.pump_running = true;
         }
-        let weak = Arc::downgrade(self);
-        narf_scheduler::spawn(async move {
-            loop {
-                let Some(sh) = weak.upgrade() else {
-                    return;
-                };
-                sh.pump();
-                sh.recover_halted().await;
-                {
-                    let mut st = sh.state.lock();
-                    if !st.engine.busy() {
-                        st.pump_running = false;
+        let weak = TcbArc::downgrade(self);
+        // Completes the requests that the ioctls made, in their domain.
+        narf_scheduler::spawn_in_domain(
+            async move {
+                loop {
+                    let Some(sh) = weak.upgrade() else {
                         return;
+                    };
+                    sh.pump();
+                    sh.recover_halted().await;
+                    {
+                        let mut st = sh.state.lock();
+                        if !st.engine.busy() {
+                            st.pump_running = false;
+                            return;
+                        }
                     }
+                    drop(sh);
+                    narf_time::sleep_ms(1).await;
                 }
-                drop(sh);
-                narf_time::sleep_ms(1).await;
-            }
-        });
+            },
+            DomainId::DRIVER_3,
+        );
     }
 
     /// Mark matching pending URBs killed; the posted ones come back for
@@ -1031,17 +1067,35 @@ impl Shared {
     /// Kill matching URBs and wait for the stops (`destroy_async`).
     async fn destroy(&self, pred: impl Fn(&Urb) -> bool) {
         let stops = self.kill_matching(pred);
-        if let Some(pipe) = self.pipe.as_deref() {
-            for stop in stops {
-                let r = pipe.stop(stop.receipt).await;
-                self.state.lock().engine.end_kill(pipe, stop, r);
-            }
-        }
+        self.stop_all(stops).await;
         self.refresh_readiness();
+    }
+
+    /// Take the requests of `stops` off the controller.
+    async fn stop_all(&self, stops: Vec<Stop>) {
+        let Some(pipe) = self.pipe.as_deref() else {
+            return;
+        };
+        for stop in stops {
+            let r = pipe.stop(stop.receipt).await;
+            self.state.lock().engine.end_kill(pipe, stop, r);
+        }
+    }
+
+    /// Wait for requests that somebody else is taking off the controller, a
+    /// forced unbind for example. No stop lasts nearly as long as the limit.
+    async fn wait_for_other_stops(&self) {
+        const LIMIT_MS: u64 = 10_000;
+        let end = narf_time::Deadline::after_ms(LIMIT_MS);
+        while self.state.lock().engine.busy() && !end.expired() {
+            narf_time::sleep_ms(1).await;
+        }
     }
 
     /// The device went away (`usbdev_remove`).
     fn removed(&self) {
+        // The hub code calls this; the requests are the instance's.
+        let _instance_scope = ioctl_domain::enter_instance(DomainId::DRIVER_3);
         {
             let mut st = self.state.lock();
             if let Some(pipe) = self.pipe.as_deref() {
@@ -1234,7 +1288,11 @@ impl Shared {
     /// Submit a URB the caller waits for (CONTROL/BULK ioctls), then wait
     /// up to `timeout_ms` (0 = forever) as `usbfs_start_wait_urb`.
     /// Returns `(status, urb)`; a URB the deadline killed is `-ETIMEDOUT`.
-    async fn run_sync(self: &Arc<Self>, mut s: Submit, timeout_ms: u32) -> Result<(i32, Urb), i32> {
+    async fn run_sync(
+        self: &TcbArc<Self>,
+        mut s: Submit,
+        timeout_ms: u32,
+    ) -> Result<(i32, Urb), i32> {
         let sync = {
             let mut st = self.state.lock();
             let sync = st.next_sync;
@@ -1404,7 +1462,7 @@ fn driver_of(owner: &Owner) -> &'static str {
 
 impl Shared {
     async fn ioctl(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         cmd: u32,
         arg: u64,
         ctx: &dyn IoctlContext,
@@ -1490,7 +1548,11 @@ impl Shared {
         r
     }
 
-    async fn proc_control(self: &Arc<Self>, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
+    async fn proc_control(
+        self: &TcbArc<Self>,
+        arg: u64,
+        ctx: &dyn IoctlContext,
+    ) -> Result<u64, i32> {
         let mut b = [0u8; 24];
         get(ctx, arg, &mut b)?;
         let (rt, req, value, index, length) = (b[0], b[1], le16(&b, 2), le16(&b, 4), le16(&b, 6));
@@ -1537,7 +1599,7 @@ impl Shared {
         r
     }
 
-    async fn proc_bulk(self: &Arc<Self>, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
+    async fn proc_bulk(self: &TcbArc<Self>, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
         let mut b = [0u8; 24];
         get(ctx, arg, &mut b)?;
         let (ep, len, timeout, data) = (le32(&b, 0), le32(&b, 4), le32(&b, 8), le64(&b, 16));
@@ -1848,7 +1910,7 @@ impl Shared {
     }
 
     async fn proc_submiturb(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         arg: u64,
         ctx: &dyn IoctlContext,
     ) -> Result<u64, i32> {
@@ -2012,7 +2074,8 @@ impl Shared {
             sync: 0,
             out,
         };
-        if let Err(e) = self.state.lock().engine.submit(submit) {
+        let submitted = self.state.lock().engine.submit(submit);
+        if let Err(e) = submitted {
             uncharge(charge_bytes);
             return Err(e);
         }
@@ -2438,7 +2501,11 @@ pub fn __reset_for_test() {
 
 /// Open `target` over a model pipe, no pump task (smokes).
 #[doc(hidden)]
-pub fn __open_for_test(target: Target, pipe: Option<Arc<dyn Pipe>>, write: bool) -> Arc<UsbfsFile> {
+pub fn __open_for_test(
+    target: Target,
+    pipe: Option<TcbArc<dyn Pipe>>,
+    write: bool,
+) -> TcbArc<UsbfsFile> {
     let meta = meta_for(&target);
     UsbfsFile::with_pipe(target, meta, pipe, write, false)
 }

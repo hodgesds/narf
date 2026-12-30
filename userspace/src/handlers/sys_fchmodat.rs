@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 /// Legacy `fchmodat(dirfd, path, mode)` has no flags argument. Keeping this
@@ -146,7 +147,7 @@ fn fchmodat_common(ctx: &mut dyn TrapContext, flags: u64) {
 fn chmod_dir(
     ctx: &mut dyn TrapContext,
     path: &str,
-    dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
     mode: u16,
     task: u64,
 ) {

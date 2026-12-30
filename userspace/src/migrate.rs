@@ -8,8 +8,8 @@
 //! `memory` defines the migration seam but cannot enumerate address spaces. This
 //! resolves a page-table root by scanning resident tasks for the one whose
 //! address-space root matches, and installs it at boot. (A `root → AS` index is
-//! a follow-up; a linear scan is fine for the low frequency of migration, and it
-//! runs in kthread context so the `snapshot_identities` allocation is safe.)
+//! a follow-up; a linear scan is fine for the low frequency of migration. It allocates
+//! nothing, since a refused allocation moves pages too.)
 
 use alloc::sync::Arc;
 
@@ -26,18 +26,22 @@ static TASK_ADDRESS_SPACE_RESOLVER: TaskAddressSpaceResolver = TaskAddressSpaceR
 
 impl AddressSpaceResolver for TaskAddressSpaceResolver {
     fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
-        for (tid, pid) in crate::task::snapshot_identities() {
+        self.resolve_with_process(root).map(|(space, _)| space)
+    }
+
+    fn resolve_with_process(&self, root: PhysAddr) -> Option<(Arc<AddressSpace>, u64)> {
+        // Pages are moved for an allocation that was refused, so this makes none.
+        let mut found = None;
+        crate::task::for_each_identity(|tid, pid| {
             // Kernel identities (pid 0) have no user address space.
-            if pid == 0 {
-                continue;
+            if pid != 0 {
+                found = narf_scheduler::address_space_of_live(TaskId(tid))
+                    .filter(|aspace| aspace.root == root)
+                    .map(|aspace| (aspace, pid));
             }
-            if let Some(aspace) = narf_scheduler::address_space_of_live(TaskId(tid)) {
-                if aspace.root == root {
-                    return Some(aspace);
-                }
-            }
-        }
-        None
+            found.is_none()
+        });
+        found
     }
 }
 

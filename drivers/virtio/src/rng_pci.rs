@@ -10,8 +10,6 @@
 //! the queue with the buffer where the device should write entropy;
 //! device fills it + posts to the used ring.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
@@ -197,8 +195,7 @@ impl VirtioRngPci {
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let entropy = narf_io::dma_alloc_coherent(&dma, REQUEST_LEN, DomainId::DRIVER_4)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let layout = VirtqueueLayout::new(qsize, q_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout = VirtqueueLayout::new(qsize, &q_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // VIRTIO_MSI_NO_VECTOR until `enable_msix`; the queue is polled
         // when that fails.
         // SAFETY: caller-owned device; layout is coherent DMA.
@@ -251,7 +248,6 @@ impl VirtioRngPci {
     /// Tell the device of a request.
     fn kick(&self) {
         let off = (self.queue_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe { self.notify.write16(off, 0) };
     }
@@ -380,7 +376,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // pool, which seeds from them as the labelled HwRng class only
     // when no architectural source exists (issue #1074), and
     // /dev/hwrng serves them while this source is current.
-    let _ = narf_crypto::hwrng::register(HWRNG_NAME, 0, alloc::sync::Arc::new(VirtioHwRng));
+    let _ = narf_crypto::hwrng::register(HWRNG_NAME, 0, narf_lib::sync::shared_arc(VirtioHwRng));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vrng0"),
         kind: narf_drivers::BoundKind::Rng,

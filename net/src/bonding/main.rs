@@ -10,8 +10,8 @@
 //! `BondDev::state` only while it reads or writes it.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{ad, alb, arp, monitor, sysfs, xmit};
 use super::{
@@ -22,6 +22,9 @@ use super::{
     BOND_MODE_TLB, BOND_PRI_RESELECT_BETTER, BOND_PRI_RESELECT_FAILURE, EADDRNOTAVAIL, EBUSY,
     EINVAL, ENODEV, EOPNOTSUPP, EPERM, NET_ADDR_RANDOM, NET_ADDR_STOLEN, SLAVES,
 };
+use narf_lib::sync::lock_with_spare_in;
+use narf_lib::tcb_map::TcbChunks;
+
 use crate::iface::{self, DevUid, LinkDuplex, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops;
@@ -46,8 +49,9 @@ impl UpSet {
 
 /// The slaves whose device is up, looked up with no lock held.
 pub(super) fn slaves_up(bond: &BondDev) -> UpSet {
-    let mut up: Vec<DevUid> = bond.state.lock().slaves.iter().map(|s| s.uid).collect();
-    up.retain(|i| iface::lookup_uid(*i).is_some_and(|d| slave_dev_is_up(&d)));
+    let slaves: TcbChunks<DevUid> = bond.state.lock().slaves.iter().map(|s| s.uid).collect();
+    let is_up = |uid: &DevUid| iface::lookup_uid(*uid).is_some_and(|d| slave_dev_is_up(&d));
+    let mut up: Vec<DevUid> = slaves.into_iter().filter(is_up).collect();
     up.sort_unstable();
     UpSet(up)
 }
@@ -78,7 +82,7 @@ pub(super) fn set_slave_active_flags(slave: &mut Slave) {
 /// the roles and links that changed under the state lock
 /// (`BOND_SLAVE_NOTIFY_LATER`). rtnl held.
 pub(super) fn slave_state_notify(bond: &BondDev) {
-    let changed: Vec<String> = {
+    let changed: TcbChunks<String> = {
         let mut s = bond.state.lock();
         s.slaves
             .iter_mut()
@@ -96,7 +100,7 @@ pub(super) fn slave_state_notify(bond: &BondDev) {
 
 /// `bond_lower_state_changed`: `NETDEV_CHANGELOWERSTATE` for slaves whose
 /// link or role changed, which rtnetlink listeners see as `RTM_NEWLINK`.
-pub(super) fn lower_state_changed(names: &[String]) {
+pub(super) fn lower_state_changed(names: &TcbChunks<String>) {
     for name in names {
         netdev_event(name, nn::NETDEV_CHANGELOWERSTATE);
     }
@@ -254,13 +258,19 @@ pub(super) fn bond_slave_link_event(bond: &BondDev, uid: DevUid, event: u32) {
 /// `netdev_compute_master_upper_features`: an offload is the bond's while
 /// every slave has it.
 pub(super) fn bond_compute_features(bond: &BondDev) {
-    let slaves: Vec<DevUid> = bond.state.lock().slaves.iter().map(|s| s.uid).collect();
+    let slaves: TcbChunks<DevUid> = bond.state.lock().slaves.iter().map(|s| s.uid).collect();
     let mut offloads = crate::OffloadCapabilities::default();
     if !slaves.is_empty() {
         offloads = crate::OffloadCapabilities {
             tx_checksum: true,
+            tx_udp_checksum: true,
             rx_checksum: true,
             max_tso_bytes: u32::MAX,
+            max_tso6_bytes: u32::MAX,
+            tso6_apart: true,
+            max_uso_bytes: u32::MAX,
+            tunnel_gso: true,
+            tunnel_gso_csum: true,
             vlan_insert: true,
         };
         for uid in slaves {
@@ -268,12 +278,20 @@ pub(super) fn bond_compute_features(bond: &BondDev) {
                 .map(|d| d.offloads)
                 .unwrap_or_default();
             offloads.tx_checksum &= own.tx_checksum;
+            offloads.tx_udp_checksum &= own.tx_udp_checksum;
             offloads.rx_checksum &= own.rx_checksum;
             offloads.vlan_insert &= own.vlan_insert;
             offloads.max_tso_bytes = offloads.max_tso_bytes.min(own.max_tso_bytes);
+            offloads.max_tso6_bytes = offloads.max_tso6_bytes.min(own.max_tso6_bytes);
+            offloads.tso6_apart &= own.tso6_apart;
+            offloads.max_uso_bytes = offloads.max_uso_bytes.min(own.max_uso_bytes);
+            offloads.tunnel_gso &= own.tunnel_gso;
+            offloads.tunnel_gso_csum &= own.tunnel_gso_csum;
         }
         if !offloads.tx_checksum {
             offloads.max_tso_bytes = 0;
+            offloads.max_tso6_bytes = 0;
+            offloads.max_uso_bytes = 0;
         }
     }
     iface::set_offloads(&bond.name, offloads);
@@ -355,7 +373,7 @@ fn bond_try_sync_rx_mode(bond: &BondDev) -> Result<(), i32> {
 
 fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
     // `(slave, gets the bond's mode, held now, wanted)`.
-    let plan: Vec<(DevUid, bool, RxMode, RxMode)> = {
+    let plan: TcbChunks<(DevUid, bool, RxMode, RxMode)> = {
         let s = bond.state.lock();
         let mut want = s.rx_mode.clone();
         // `alb_info.primary_is_promisc`: the active slave, the only one that
@@ -366,10 +384,10 @@ fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
             want.addrs.clear();
         } else if s.params.mode == BOND_MODE_8023AD && !want.addrs.contains(&lacpdu) {
             // `dev_mc_add(slave->dev, lacpdu_mcast_addr)`.
-            want.addrs.push(lacpdu);
+            want.addrs.insert(lacpdu);
         }
         let backup = RxMode {
-            addrs: arp::ns_maddrs(&s.params).into(),
+            addrs: arp::ns_maddrs(&s.params).into_iter().collect(),
             ..RxMode::default()
         };
         s.slaves
@@ -398,6 +416,9 @@ fn bond_sync_rx_mode_once(bond: &BondDev) -> Result<(), i32> {
 /// `dev_set_mac_address` of a slave. One whose receive mode is being set just
 /// now is waited for: Linux takes the lock of its address lists.
 pub(super) fn set_dev_mac(name: &str, mac: [u8; 6]) -> Result<(), i32> {
+    if iface::flags::is_headerless(name) {
+        return Err(EOPNOTSUPP);
+    }
     retry_busy(|| iface::try_set_mac(name, mac))
 }
 
@@ -449,7 +470,7 @@ fn bond_do_fail_over_mac(bond: &BondDev, policy: u8, new_active: DevUid, old_act
             } else {
                 // `bond_get_old_active`: the slave that still carries the
                 // bond's address.
-                let others: Vec<DevUid> = {
+                let others: TcbChunks<DevUid> = {
                     let s = bond.state.lock();
                     s.slaves
                         .iter()
@@ -523,7 +544,7 @@ fn choose_primary_or_current(s: &mut BondState) -> Option<DevUid> {
 /// `bond_slave_netdev_event(NETDEV_CHANGENAME)`: the primary slave is the one
 /// with the name that was set, so a renamed slave stops or starts to be it.
 #[inline(never)]
-pub(super) fn bond_slave_renamed(bond: &Arc<BondDev>, dev: &NetIfaceSnapshot) {
+pub(super) fn bond_slave_renamed(bond: &TcbArc<BondDev>, dev: &NetIfaceSnapshot) {
     let primary = {
         let mut s = bond.state.lock();
         if !s.params.uses_primary() || s.params.primary.is_empty() {
@@ -607,7 +628,7 @@ pub(super) fn bond_peer_notify_may_events(bond: &BondDev, force: bool) {
 
 /// `bond_change_active_slave`: make `new_active` the active slave
 /// ([`DevUid::NONE`]: none).
-pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: DevUid) {
+pub(super) fn bond_change_active_slave(bond: &TcbArc<BondDev>, new_active: DevUid) {
     let up = slaves_up(bond);
     let mut actions = ad::Actions::default();
     let (old_active, mode, policy, primary_mode, came_up, changed) = {
@@ -617,7 +638,7 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: DevUid) 
         if old_active == new_active {
             return;
         }
-        let mut changed: Vec<String> = Vec::new();
+        let mut changed: TcbChunks<String> = TcbChunks::new();
         s.curr_active = new_active;
         let flags = s.params.is_lb() || s.params.mode == BOND_MODE_ACTIVEBACKUP;
         let mut came_up = None;
@@ -643,7 +664,8 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: DevUid) 
             }
         }
         if let (Some(at), BOND_MODE_8023AD) = (came_up, s.params.mode) {
-            ad::handle_link_changes(s, &[(at, true)], &up, &mut actions);
+            let change = [(at, true)].into_iter().collect();
+            ad::handle_link_changes(s, &change, &up, &mut actions);
         }
         if s.params.is_lb() && old_active != DevUid::NONE {
             s.alb.primary_is_promisc = false;
@@ -700,7 +722,7 @@ pub(super) fn bond_change_active_slave(bond: &Arc<BondDev>, new_active: DevUid) 
 /// `bond_select_active_slave`: called when the active slave was released or
 /// lost its link, the primary came back, or a slave came up while there was
 /// no active one.
-pub(super) fn bond_select_active_slave(bond: &Arc<BondDev>) {
+pub(super) fn bond_select_active_slave(bond: &TcbArc<BondDev>) {
     let up = slaves_up(bond);
     let (best, curr) = {
         let mut s = bond.state.lock();
@@ -726,9 +748,77 @@ pub fn enslave(bond_name: &str, slave_name: &str) -> Result<(), i32> {
     bond_enslave(&bond, slave_name)
 }
 
+/// The part of `bond_enslave` that gives a bond without slaves the type of its first
+/// one. All slaves of a bond are of one type.
+fn bond_take_type(
+    bond: &BondDev,
+    bond_dev: &NetIfaceSnapshot,
+    slave: &NetIfaceSnapshot,
+) -> Result<(), i32> {
+    let kind = |dev: &NetIfaceSnapshot| (dev.is_headerless(), dev.hatype());
+    if kind(bond_dev) == kind(slave) {
+        return Ok(());
+    }
+    let (empty, mode) = {
+        let s = bond.state.lock();
+        (s.slaves.is_empty(), s.params.mode)
+    };
+    if !empty {
+        link_ops::set_extack("Device type is different from other slaves");
+        return Err(EINVAL);
+    }
+    if slave.is_headerless() && mode == BOND_MODE_8023AD {
+        link_ops::set_extack("8023AD mode requires Ethernet devices");
+        return Err(EINVAL);
+    }
+    let answer = nn::call_netdevice_notifiers(nn::NETDEV_PRE_TYPE_CHANGE, bond_dev);
+    if nn::notifier_to_errno(answer) != 0 {
+        return Err(EBUSY);
+    }
+    // "Flush unicast and multicast addresses": they are of the old type.
+    iface::flush_hw_addrs(&bond.name);
+    if slave.is_headerless() {
+        // `bond_setup_by_slave`.
+        if bond_dev.link_up {
+            iface::set_link_state(&bond.name, false);
+        }
+        iface::flags::become_headerless(&bond.name, slave);
+        if bond_dev.link_up {
+            iface::set_link_state(&bond.name, true);
+        }
+    } else {
+        // `bond_ether_setup`.
+        iface::flags::become_ethernet(&bond.name);
+    }
+    netdev_event(&bond.name, nn::NETDEV_POST_TYPE_CHANGE);
+    Ok(())
+}
+
+/// The part of `bond_enslave` for a slave without `ndo_set_mac_address`: "Setting
+/// fail_over_mac to active for active-backup mode" with the first one.
+fn bond_slave_keeps_address(bond: &BondDev, slave: &NetIfaceSnapshot) -> Result<(), i32> {
+    let mut s = bond.state.lock();
+    if !slave.is_headerless()
+        || s.params.mode != BOND_MODE_ACTIVEBACKUP
+        || s.params.fail_over_mac == BOND_FOM_ACTIVE
+    {
+        return Ok(());
+    }
+    if s.slaves.is_empty() {
+        s.params.fail_over_mac = BOND_FOM_ACTIVE;
+        return Ok(());
+    }
+    drop(s);
+    link_ops::set_extack(NO_SET_MAC);
+    Err(EOPNOTSUPP)
+}
+
+const NO_SET_MAC: &str =
+    "Slave device does not support setting the MAC address, but fail_over_mac is not set to active";
+
 /// `bond_enslave`: the checks, in Linux's order, then the steps with their
 /// undoing.
-pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), i32> {
+pub(super) fn bond_enslave(bond: &TcbArc<BondDev>, slave_name: &str) -> Result<(), i32> {
     let bond_dev = bond.dev().ok_or(ENODEV)?;
     let slave = iface::lookup(slave_name).ok_or(ENODEV)?;
     if slave.hatype() == crate::raw_sock::ARPHRD_CAN {
@@ -751,22 +841,25 @@ pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), 
         link_ops::set_extack("Device can not be enslaved while up");
         return Err(EPERM);
     }
-    if slave.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    if slave.net_ns_id != bond_dev.net_ns_id {
+        return Err(EINVAL);
+    }
+    if slave.hatype() != crate::raw_sock::ARPHRD_ETHER && !slave.is_headerless() {
         if bond.state.lock().params.mode == BOND_MODE_8023AD {
             link_ops::set_extack("8023AD mode requires Ethernet devices");
             return Err(EINVAL);
         }
-        // A NARF bond stays an Ethernet device (`bond_setup_by_slave` would
-        // make it another kind).
-        link_ops::set_extack("Only Ethernet devices can be enslaved");
+        // A NARF bond has no other types.
+        link_ops::set_extack("Devices of this type cannot be enslaved");
         return Err(EOPNOTSUPP);
     }
-    if slave.net_ns_id != bond_dev.net_ns_id {
-        return Err(EINVAL);
-    }
-    netdev_event(slave_name, nn::NETDEV_JOIN);
+    bond_take_type(bond, &bond_dev, &slave)?;
+    let bond_dev = bond.dev().ok_or(ENODEV)?;
     let policy = bond.state.lock().params.fail_over_mac;
-    let result = bond_enslave_dev(bond, &slave, &bond_dev);
+    let result = bond_slave_keeps_address(bond, &slave).and_then(|()| {
+        netdev_event(slave_name, nn::NETDEV_JOIN);
+        bond_enslave_dev(bond, &slave, &bond_dev)
+    });
     if result.is_err() {
         // err_undo_flags:
         let empty = {
@@ -778,13 +871,19 @@ pub(super) fn bond_enslave(bond: &Arc<BondDev>, slave_name: &str) -> Result<(), 
         if empty && bond.dev().is_some_and(|d| d.mac == slave.mac) {
             bond_random_addr(bond);
         }
+        if let Some(dev) = bond.dev().filter(|d| empty && d.is_headerless()) {
+            if dev.link_up {
+                iface::set_link_state(&bond.name, false);
+            }
+            iface::flags::become_ethernet(&bond.name);
+        }
     }
     result
 }
 
 /// The part of `bond_enslave` that changes the slave.
 fn bond_enslave_dev(
-    bond: &Arc<BondDev>,
+    bond: &TcbArc<BondDev>,
     slave: &NetIfaceSnapshot,
     bond_dev: &NetIfaceSnapshot,
 ) -> Result<(), i32> {
@@ -829,9 +928,7 @@ fn bond_enslave_dev(
             }
             Err(e) => {
                 if e == EOPNOTSUPP && active_backup {
-                    link_ops::set_extack(
-                        "Slave device does not support setting the MAC address, but fail_over_mac is not set to active",
-                    );
+                    link_ops::set_extack(NO_SET_MAC);
                 }
                 restore_mtu();
                 return Err(e);
@@ -897,7 +994,7 @@ fn bond_enslave_dev(
     add_slave(bond, slave, vids);
     // From here on the slave is one like the others: a failure releases it.
     if let Err(e) = bond_try_sync_rx_mode(bond) {
-        let _ = bond_release_one(bond, slave.uid, None, None, false, false);
+        let _ = bond_release_one(bond, slave.uid, None, None, false);
         return Err(e);
     }
     bond_compute_features(bond);
@@ -923,7 +1020,7 @@ fn add_slave(bond: &BondDev, slave: &NetIfaceSnapshot, vids: Vec<(u16, u16)>) {
     let dev = iface::lookup_uid(slave.uid);
     let up = dev.as_ref().is_some_and(slave_dev_is_up);
     let bond_mac = bond.dev().map(|d| d.mac).unwrap_or_default();
-    let mut guard = bond.state.lock();
+    let mut guard = lock_with_spare_in(|| bond.state.lock(), |s| &mut s.slaves, 1);
     let s = &mut *guard;
     let mut new = Slave {
         uid: slave.uid,
@@ -1039,7 +1136,7 @@ fn bond_vlan_rx_add_vid(bond: &BondDev, proto: u16, vid: u16) -> Result<(), i32>
 /// `bond_vlan_rx_kill_vid`: the slaves that were given the id lose it.
 fn bond_vlan_rx_kill_vid(bond: &BondDev, proto: u16, vid: u16) {
     let _rtnl = rtnl_lock();
-    let names: Vec<String> = {
+    let names: TcbChunks<String> = {
         let mut s = bond.state.lock();
         let held = s.slaves.iter_mut().filter_map(|sl| {
             let at = sl.vids.iter().position(|have| *have == (proto, vid))?;
@@ -1059,22 +1156,20 @@ pub fn release_slave(bond_name: &str, slave_name: &str) -> Result<(), i32> {
     let _rtnl = rtnl_lock();
     let bond = bond_by_name(bond_name).ok_or(ENODEV)?;
     let uid = iface::uid_of(slave_name).ok_or(ENODEV)?;
-    bond_release_one(&bond, uid, None, None, false, false)
+    bond_release_one(&bond, uid, None, None, false)
 }
 
 /// `__bond_release_one`. `slave_gone` / `bond_gone` are the devices as they
 /// were when one of them already left the registry; `all` is set while the
-/// bond is destroyed (no new active slave is chosen), `unregister` while the
-/// slave is unregistered or moves to another namespace.
+/// bond is destroyed (no new active slave is chosen).
 pub(super) fn bond_release_one(
-    bond: &Arc<BondDev>,
+    bond: &TcbArc<BondDev>,
     uid: DevUid,
     slave_gone: Option<&NetIfaceSnapshot>,
     bond_gone: Option<&NetIfaceSnapshot>,
     all: bool,
-    unregister: bool,
 ) -> Result<(), i32> {
-    if bond_of_uid(uid).is_none_or(|b| !Arc::ptr_eq(&b, bond)) {
+    if bond_of_uid(uid).is_none_or(|b| !TcbArc::ptr_eq(&b, bond)) {
         return Err(EINVAL);
     }
     let slave_dev = iface::lookup_uid(uid).or_else(|| slave_gone.cloned());
@@ -1162,10 +1257,6 @@ pub(super) fn bond_release_one(
         let _ = set_dev_mac(&slave.name, slave.perm_hwaddr);
     }
     let _ = set_dev_mtu(&slave.name, slave.original_mtu);
-    if !unregister {
-        // `rtnetlink_event` of the NETDEV_CHANGEUPPER.
-        netdev_event(&slave.name, nn::NETDEV_CHANGELOWERSTATE);
-    }
     Ok(())
 }
 
@@ -1186,7 +1277,7 @@ pub(super) fn bond_open_stop(name: &str, up: bool) -> Result<(), i32> {
 }
 
 /// `bond_open`.
-fn bond_open(bond: &Arc<BondDev>) {
+fn bond_open(bond: &TcbArc<BondDev>) {
     let up = slaves_up(bond);
     let params = bond.state.lock().params.clone();
     // `bond_alb_initialize`, for a mode that has tables.
@@ -1235,7 +1326,7 @@ fn bond_open(bond: &Arc<BondDev>) {
 
 /// `bond_close`. Works that run already find the bond closed and end; this
 /// does not wait for them, because they may be waiting for this CPU.
-pub(super) fn bond_close(bond: &Arc<BondDev>) {
+pub(super) fn bond_close(bond: &TcbArc<BondDev>) {
     {
         let mut s = bond.state.lock();
         s.open = false;
@@ -1339,8 +1430,11 @@ fn keeps_own_mac(bond: &BondDev) -> bool {
 }
 
 fn slave_names(bond: &BondDev) -> Vec<String> {
-    let s = bond.state.lock();
-    s.slaves.iter().map(|sl| sl.name.clone()).collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || bond.state.lock(),
+        |s| s.slaves.len(),
+        |s, names| names.extend(s.slaves.iter().map(|sl| sl.name.clone())),
+    )
 }
 
 /// Apply `set` to each slave; on a failure put the ones already changed back

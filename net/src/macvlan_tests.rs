@@ -854,12 +854,21 @@ fn smoke_macvlan_broadcasts_wait_in_a_bounded_queue() -> TestResult {
         if dumped(B, macvlan::IFLA_MACVLAN_BC_CUTOFF) != Some((-1i32).to_ne_bytes().to_vec()) {
             return Err("the dump does not have the cutoff");
         }
-        // The lists of the devices do not say what their sockets joined.
+        if during(|| below.arrive(&frame(BROADCAST, OUTSIDE), &meta))? != (1, 1) {
+            return Err("a negative cutoff still queues");
+        }
+        // Only a device that is in a group gets its frames.
         let ip_group = [0x01, 0x00, 0x5e, 0, 0, 0xfb];
-        for group in [BROADCAST, ip_group] {
-            if during(|| below.arrive(&frame(group, OUTSIDE), &meta))? != (1, 1) {
-                return Err("a negative cutoff still queues");
-            }
+        let heard = || during(|| below.arrive(&frame(ip_group, OUTSIDE), &meta));
+        if heard()? != (0, 0) {
+            return Err("a group that nobody has joined is heard");
+        }
+        crate::igmp::join(0, A, &[224, 0, 0, 251], crate::igmp::Mode::Exclude)
+            .map_err(|_| "no group")?;
+        let heard = heard()?;
+        let _ = crate::igmp::leave(0, A, &[224, 0, 0, 251]);
+        if heard != (1, 0) {
+            return Err("not the device alone that has joined a group hears it");
         }
         Ok(())
     })())

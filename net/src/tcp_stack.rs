@@ -32,26 +32,30 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::sync::SharedRegistryLock;
 
 use crate::arp_cache;
+use crate::arp_rules;
 use crate::iface;
+use crate::ip_mib::{self, Ip};
+use crate::ip_srr::SourceRoute;
+use crate::nexthop::Gateway;
 use crate::pkt::{
     self, parse_arp, parse_ipv4, ARP_OP_REPLY, ARP_OP_REQUEST, ETHERTYPE_ARP, ETHERTYPE_IPV4,
     ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
 };
 
-pub use crate::tcp::core::fin_wait2_timeout_ns;
 pub use crate::tcp::core::{
     accept, at_urgent_mark, close, close_linger, close_linger_wait, connect, connect6_errno_in,
     connect6_errno_with_options_in, connect6_start_in, connect_errno_in, connect_in,
     connect_start_in, connect_status, connect_unheard_in, connect_wait, endpoints, endpoints6,
     getsockopt_cong, getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending,
-    listen_in, listen_on_in, lookup_tcb, loopback_handshake_passes, loopback_is_hooked,
-    poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno, recv_oob_errno,
-    recv_peek_errno, release, remove_tcb, send, send_errno, send_oob_errno, set_oobinline,
-    setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sigurg, take_sock_error,
-    tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION, TCP_CORK,
-    TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2,
-    TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_RTO_MAX_MS, TCP_RTO_MIN_US,
-    TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
+    listen_in, listen_on_in, lookup_tcb, loopback_answer_passes, loopback_handshake_passes,
+    loopback_is_hooked, poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno,
+    recv_oob_errno, recv_peek_errno, release, remove_tcb, send, send_errno, send_oob_errno,
+    set_oobinline, setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sigurg,
+    take_sock_error, tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION,
+    TCP_CORK, TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
+    TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_RTO_MAX_MS,
+    TCP_RTO_MIN_US, TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
+    TCP_WINDOW_CLAMP,
 };
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 pub use crate::tcp::core::{set_tls_tx, tls_sock_info, TlsSockInfo};
@@ -96,19 +100,24 @@ pub fn send_arp_request_on(net_ns_id: u64, iface_name: &str, target_ip: [u8; 4])
 }
 
 fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Result<(), ()> {
-    let src = crate::route::iface_src_for(&iface.name, crate::ipv4::Ipv4Addr(target_ip));
-    let src = if src == crate::ipv4::Ipv4Addr::UNSPECIFIED {
-        iface.ipv4
+    let asks = arp_cache::question(&iface.name, target_ip);
+    if asks == arp_cache::Question::Programs {
+        crate::netlink_route::ask_programs(iface.net_ns_id, &iface.name, &target_ip);
+        return Ok(());
+    }
+    let asked_for = arp_cache::get_entry(&iface.name, target_ip).map_or([0; 4], |e| e.asked_for);
+    let src = if arp_rules::announces(iface.net_ns_id, &iface.name, target_ip, asked_for) {
+        asked_for
     } else {
-        src.0
+        match crate::route::iface_src_for(&iface.name, target_ip.into()) {
+            crate::ipv4::Ipv4Addr::UNSPECIFIED => iface.ipv4,
+            src => src.0,
+        }
     };
     arp_xmit(iface, |frame| {
         let n = pkt::build_arp_request(frame, iface.mac, src, target_ip)?;
-        // Probe a known neighbour by unicast. Initial resolution uses broadcast.
-        if let Some(entry) = arp_cache::get_entry(&iface.name, target_ip) {
-            if entry.state == arp_cache::ArpState::Probe {
-                frame[..6].copy_from_slice(&entry.mac);
-            }
+        if let arp_cache::Question::Known(mac) = asks {
+            frame[..6].copy_from_slice(&mac);
         }
         Some(n)
     })
@@ -131,26 +140,83 @@ pub fn neigh_output_in(net_ns_id: u64, nexthop: [u8; 4], len: usize, cont: arp_c
 
 /// [`neigh_output_in`] for a next hop in `iface_name`'s neighbour table (a
 /// route with `flowi4_oif`): only that device's entry answers, and the
-/// request goes out that device.
+/// request goes out that device. A router with an IPv6 address is one of its IPv6
+/// neighbours (`ip_neigh_for_gw`).
+///
+/// Inlined, as [`neigh_output_for`] is.
+#[inline(always)]
 pub fn neigh_output_on(
     net_ns_id: u64,
     iface_name: &str,
-    nexthop: [u8; 4],
+    next_hop: impl Into<Gateway>,
     len: usize,
     cont: arp_cache::NeighCont,
 ) {
+    neigh_output_for(net_ns_id, iface_name, next_hop, [0; 4], (len, cont));
+}
+
+/// [`neigh_output_on`] for a packet whose source is `source`: a request for the next hop
+/// may have it (`arp_announce`). `packet` is its length and what sends it.
+///
+/// Inlined, as it only tells the two families apart: what a neighbour's answer sends is
+/// received below this on a loopback device, where every frame on the way counts.
+#[inline(always)]
+pub(crate) fn neigh_output_for(
+    net_ns_id: u64,
+    iface_name: &str,
+    next_hop: impl Into<Gateway>,
+    source: [u8; 4],
+    packet: (usize, arp_cache::NeighCont),
+) {
+    let (len, cont) = packet;
+    match next_hop.into() {
+        Gateway::V4(ip) => neigh_output4(net_ns_id, iface_name, ip.0, source, (len, cont)),
+        Gateway::V6(router) => match router6(net_ns_id, iface_name, &router) {
+            Router6::Known(mac) => cont(Some(mac)),
+            Router6::AskFrom(source) => {
+                crate::ipv6_stack::neigh_output6(net_ns_id, iface_name, source, router, len, cont);
+            }
+            Router6::OutOfReach => cont(None),
+        },
+    }
+}
+
+/// What is known of a router with an IPv6 address that an IPv4 packet goes to.
+enum Router6 {
+    /// Its link-layer address.
+    Known([u8; 6]),
+    /// The address of the link to ask for that from.
+    AskFrom([u8; 16]),
+    /// The link has no address to ask from.
+    OutOfReach,
+}
+
+/// `ip_neigh_gw6`, but for the question and the wait for its answer.
+#[inline(never)]
+fn router6(net_ns_id: u64, iface_name: &str, router: &[u8; 16]) -> Router6 {
+    if let Some(mac) = arp_cache::lookup(iface_name, Gateway::V6(*router)) {
+        return Router6::Known(mac);
+    }
+    crate::ipv6::addrs::pick_source_in(net_ns_id, iface_name, router)
+        .map_or(Router6::OutOfReach, Router6::AskFrom)
+}
+
+/// [`neigh_output_for`] for a next hop with an IPv4 address.
+fn neigh_output4(
+    net_ns_id: u64,
+    iface_name: &str,
+    nexthop: [u8; 4],
+    source: [u8; 4],
+    packet: (usize, arp_cache::NeighCont),
+) {
+    let (len, cont) = packet;
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         cont(Some(mac));
         return;
     }
     // Queue before asking so a reply cannot overtake this frame.
-    if let Some((ns, name, ip)) =
-        arp_cache::queue_pending(net_ns_id, iface_name, nexthop, len, cont)
-    {
-        arp_cache::forget_unresolved(ns, &name, ip);
-        neigh_del_timer(&name, ip);
-    }
-    if let Some(mac) = neigh_start_on(net_ns_id, iface_name, nexthop) {
+    arp_cache::queue_pending(net_ns_id, iface_name, nexthop, len, cont);
+    if let Some(mac) = neigh_start_for(net_ns_id, iface_name, nexthop, source) {
         neigh_resolved(net_ns_id, iface_name, nexthop, mac);
     }
 }
@@ -169,12 +235,32 @@ pub fn neigh_start_in(net_ns_id: u64, nexthop: [u8; 4]) -> Option<[u8; 6]> {
 /// answers and the request goes out that device. `None` once the request is
 /// out, the MAC if the device already knows it.
 pub fn neigh_start_on(net_ns_id: u64, iface_name: &str, nexthop: [u8; 4]) -> Option<[u8; 6]> {
+    neigh_start_for(net_ns_id, iface_name, nexthop, [0; 4])
+}
+
+fn neigh_start_for(
+    net_ns_id: u64,
+    iface_name: &str,
+    nexthop: [u8; 4],
+    source: [u8; 4],
+) -> Option<[u8; 6]> {
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         return Some(mac);
     }
-    if arp_cache::begin_resolution(iface_name, nexthop) {
-        neigh_add_timer(net_ns_id, iface_name, nexthop);
-        let _ = send_arp_request_on(net_ns_id, iface_name, nexthop);
+    let begun = arp_cache::begin_resolution(iface_name, nexthop);
+    if source != [0; 4] {
+        arp_cache::note_source(iface_name, nexthop, source);
+    }
+    match begun {
+        arp_cache::Resolution::Started => {
+            neigh_add_timer(net_ns_id, iface_name, nexthop);
+            let _ = send_arp_request_on(net_ns_id, iface_name, nexthop);
+        }
+        // What waits for it goes, and nobody is told.
+        arp_cache::Resolution::Refused => {
+            drop(arp_cache::take_pending(net_ns_id, iface_name, nexthop));
+        }
+        arp_cache::Resolution::UnderWay => {}
     }
     arp_cache::lookup(iface_name, nexthop)
 }
@@ -286,14 +372,21 @@ fn neigh_del_timer(name: &str, ip: [u8; 4]) {
 /// Out of line: `iface::unregister` is on a deep device teardown path.
 #[inline(never)]
 pub(crate) fn neigh_del_timers_on(name: &str) {
-    let gone: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = {
-        let mut m = NEIGH_TIMERS.lock();
-        let keys: alloc::vec::Vec<NeighKey> =
-            m.keys().filter(|(n, _)| n == name).cloned().collect();
-        keys.iter().filter_map(|k| m.remove(k)).collect()
-    };
-    for nt in gone {
-        neigh_timer_stop(nt);
+    /// So many are taken with the lock over the timers held.
+    const TAKEN: usize = 32;
+    loop {
+        let gone: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = {
+            let mut m = NEIGH_TIMERS.lock();
+            let on_it = m.keys().filter(|(n, _)| n == name).take(TAKEN);
+            let keys: alloc::vec::Vec<NeighKey> = on_it.cloned().collect();
+            keys.iter().filter_map(|k| m.remove(k)).collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for nt in gone {
+            neigh_timer_stop(nt);
+        }
     }
 }
 
@@ -363,8 +456,11 @@ fn neigh_timer_handler(nt: &alloc::sync::Arc<NeighTimer>) {
 /// Run every neighbour timer's handler now, whatever its deadline (tests
 /// that drive ARP time by hand; normal operation runs each from its timer).
 pub fn neigh_tick() {
-    let all: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> =
-        NEIGH_TIMERS.lock().values().cloned().collect();
+    let all: alloc::vec::Vec<alloc::sync::Arc<NeighTimer>> = narf_lib::sync::snapshot_pre_reserved(
+        || NEIGH_TIMERS.lock(),
+        |timers| timers.len(),
+        |timers, all| all.extend(timers.values().cloned()),
+    );
     for nt in all {
         neigh_timer_handler(&nt);
     }
@@ -451,6 +547,11 @@ fn rx_handler_inner(
     };
     rx_handler_with(ingress.as_ref(), iface_name, frame, native, meta, queue)
 }
+/// Where every driver's frame enters the stack. The driver may run in its own
+/// protection domain, but what the stack keeps of the frame (a new connection,
+/// a listener's accept queue, received data, a held GRO segment) is used by
+/// whichever task has the socket, so it is shared memory. The rights stay the
+/// driver's: the frame is in its buffer.
 fn rx_handler_with(
     ingress: Option<&iface::NetIfaceSnapshot>,
     iface_name: &str,
@@ -459,6 +560,7 @@ fn rx_handler_with(
     meta: &crate::RxMeta,
     queue: Option<u16>,
 ) {
+    let _stack = crate::crossing::into_stack();
     if frame.len() < ETH_HDR_LEN {
         return;
     }
@@ -533,7 +635,13 @@ fn rx_handler_with(
         // `xdp_ok_fwd_dev` (target down, past MTU + 18), then
         // `generic_xdp_tx` through the target's ordinary transmit.
         crate::bypass::classifier::Verdict::Redirect { ifindex } => {
-            if crate::bypass::classifier::xdp_do_generic_redirect(ifindex, &frame[..len]).is_err() {
+            if crate::bypass::classifier::xdp_do_generic_redirect(
+                ifindex,
+                bypass_iface,
+                &frame[..len],
+            )
+            .is_err()
+            {
                 crate::bypass::classifier::count_xdp_tx_drop();
             }
             return;
@@ -557,6 +665,7 @@ fn rx_handler_with(
             crate::bypass::classifier::xdp_do_generic_redirect_multi(
                 &ports[..n],
                 ingress,
+                bypass_iface,
                 &frame[..len],
             );
             return;
@@ -593,6 +702,8 @@ fn rx_handler_with(
 /// (`skb_complete_rx_timestamp`): it continues where
 /// `skb_defer_rx_timestamp` stopped it.
 pub(crate) fn phy_rx_reinject(name: &str, frame: &mut [u8], meta: &crate::RxMeta) {
+    // Shared, as in [`rx_handler_with`].
+    let _stack = crate::crossing::into_stack();
     let dev = iface::lookup(name);
     let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
     crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
@@ -659,6 +770,9 @@ struct RxCsum {
     /// (`skb_record_rx_queue`), which a forwarded packet's transmit queue
     /// follows (`skb_tx_hash`).
     rx_queue: Option<u16>,
+    /// What GRO made the packet of. If it is forwarded, it leaves as those
+    /// segments again (`ip_finish_output_gso`).
+    merged: Option<crate::gso::Merged>,
 }
 
 impl RxCsum {
@@ -668,6 +782,7 @@ impl RxCsum {
         Self {
             l4: meta.csum_unnecessary(),
             rx_queue: None,
+            merged: crate::gso::Merged::of(meta),
         }
     }
 }
@@ -699,6 +814,7 @@ fn dispatch_l3_proto(
         return;
     };
     eth.ethertype = protocol;
+    let _link = crate::reuseport::received::frame(&eth, iface_name);
     match protocol {
         ETHERTYPE_ARP => handle_arp_input(body, net_ns_id, iface_name, Some(eth.dst)),
         ETHERTYPE_IPV4 => {
@@ -716,11 +832,9 @@ fn dispatch_l3_proto(
             // (default off: silent drop, as a non-forwarding host).
             // Multicast (ff00::/8: NDP/RA/MLD) and loopback (::1)
             // always pass to local delivery, where `rx_frame` drops a
-            // `::1` that did not arrive on `lo`. NOTE: this calls
-            // `rx_frame`, not `rx_frame_l2` — the `L2Dst` threading
-            // lives on open draft #2038 and does not exist on main
-            // yet; switching the arm once #2038 lands is a one-line
-            // follow-up.
+            // `::1` that did not arrive on `lo`. That part is told what the
+            // frame was sent to (`skb->pkt_type`): a packet to many has no
+            // error for an answer (RFC 4443 §2.4(e.4)).
             let iface = iface_name.unwrap_or("");
             // `ip6_rcv_core`: a packet to one host in a frame to many is forged on
             // 802.11, where every station has the key of the group.
@@ -733,24 +847,48 @@ fn dispatch_l3_proto(
             // `l3mdev_ip6_rcv`, as in `handle_ipv4`.
             if let Some(l3s) = crate::ipvlan::l3_rcv(iface, ETHERTYPE_IPV6, body) {
                 let _ = crate::ipv6_stack::rx_l3s(net_ns_id, iface, &l3s, body, csum.l4);
-            } else if ipv6_deliver_locally(net_ns_id, body) {
-                let _ = crate::ipv6_stack::rx_frame_csum(net_ns_id, iface, body, csum.l4);
+            } else if ipv6_deliver_locally(net_ns_id, iface, body) {
+                let l2_dst = crate::ipv6_stack::L2Dst::from_mac(eth.dst);
+                let _ = crate::ipv6_stack::rx_frame_to(net_ns_id, iface, body, l2_dst, csum.l4);
             } else if eth.dst[0] & 1 == 0 {
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer
                 // multicast/broadcast.
-                let _ = crate::ip_forward::try_forward6_csum(net_ns_id, iface, body, csum.l4);
+                forward_merged(body, ETHERTYPE_IPV6, csum.merged, |packet, merged| {
+                    let rx = crate::ip_forward::Received {
+                        csum_valid: csum.l4,
+                        merged,
+                    };
+                    let _ = crate::ip_forward::try_forward6_from(net_ns_id, iface, packet, rx);
+                });
             }
         }
         _ => {}
     }
 }
 
+/// Hand the IP packet `packet` to `forward` with what GRO made it of. IPsec
+/// takes the segments one by one.
+fn forward_merged(
+    packet: &[u8],
+    protocol: u16,
+    merged: Option<crate::gso::Merged>,
+    mut forward: impl FnMut(&[u8], Option<crate::gso::Merged>),
+) {
+    let cut = merged
+        .filter(|_| crate::xfrm::active())
+        .and_then(|merged| merged.cut(packet, 0, protocol, &mut |segment| forward(&segment, None)));
+    if cut.is_none() {
+        forward(packet, merged);
+    }
+}
+
 /// True iff an IPv6 packet in `body` (frame after the Ethernet header) is
-/// addressed to this node: multicast, loopback, or an address in the
-/// interface address table for `net_ns_id`. Malformed headers return
+/// addressed to this node: multicast, loopback, an address in the
+/// interface address table for `net_ns_id`, or an anycast address that
+/// this node shares. Malformed headers return
 /// false (`rx_frame` would reject them too).
-fn ipv6_deliver_locally(net_ns_id: u64, body: &[u8]) -> bool {
+fn ipv6_deliver_locally(net_ns_id: u64, iface: &str, body: &[u8]) -> bool {
     if body.len() < crate::pkt_ipv6::IPV6_HDR_LEN || body[0] >> 4 != 6 {
         return false;
     }
@@ -759,12 +897,14 @@ fn ipv6_deliver_locally(net_ns_id: u64, body: &[u8]) -> bool {
     dst[0] == 0xff
         || dst == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
         || crate::ipv6::addrs::is_local_in(net_ns_id, &dst)
+        || crate::ipv6::anycast::is_for(net_ns_id, iface, &dst)
 }
 
 /// Flush this CPU's held GRO flows. Drivers call this at NAPI-complete / when
 /// the RX pump parks, so coalesced data is never stranded waiting for the next
 /// segment that may not arrive.
 pub fn gro_flush() {
+    let _stack = crate::crossing::into_stack();
     crate::gro::gro_flush();
 }
 
@@ -787,6 +927,17 @@ fn handle_arp_input(
     iface_name: Option<&str>,
     ethernet_dst: Option<[u8; 6]>,
 ) {
+    arp_process(body, net_ns_id, iface_name, ethernet_dst, false);
+}
+
+/// `arp_process`. `again` for a request that has waited (`LOCALLY_ENQUEUED`).
+fn arp_process(
+    body: &[u8],
+    net_ns_id: u64,
+    iface_name: Option<&str>,
+    ethernet_dst: Option<[u8; 6]>,
+    again: bool,
+) {
     let Some(arp) = parse_arp(body) else { return };
     if !matches!(arp.op, ARP_OP_REQUEST | ARP_OP_REPLY)
         || arp.tpa[0] & 0xf0 == 0xe0
@@ -801,7 +952,7 @@ fn handle_arp_input(
         }
     };
     let Some(dev) = dev else { return };
-    if crate::ipvlan::is_noarp(&dev.name) {
+    if iface::flags::is_noarp(&dev.name) {
         return; // `arp_rcv`: IFF_NOARP.
     }
     if ethernet_dst.is_some_and(|dst| dst[0] & 1 == 0 && dst != dev.mac) {
@@ -817,7 +968,23 @@ fn handle_arp_input(
     {
         return;
     }
-    let local_request = arp.op == ARP_OP_REQUEST && iface::is_local_addr_in(net_ns_id, arp.tpa);
+    if arp.spa == arp.tpa && arp_rules::drops_gratuitous(&dev.name) {
+        return;
+    }
+    let is_request = arp.op == ARP_OP_REQUEST;
+    // `ip_route_input_noref`: a request from where `rp_filter` lets nobody in is no request,
+    // but may still tell of a neighbour that is known.
+    let let_in = is_request && (arp.spa == [0; 4] || may_ask(net_ns_id, &dev.name, &arp));
+    let for_us = let_in && iface::is_local_addr_in(net_ns_id, arp.tpa);
+    // What is not answered teaches nothing either.
+    if for_us && !arp_rules::answers(net_ns_id, &dev.name, arp.spa, arp.tpa) {
+        return;
+    }
+    let by_proxy = !for_us
+        && let_in
+        && arp.spa != [0; 4]
+        && arp_rules::answers_for_another(net_ns_id, &dev.name, arp.spa, arp.tpa);
+    let answered = for_us || by_proxy;
     if arp.spa != [0; 4] {
         let confirmed = arp.op == ARP_OP_REPLY && ethernet_dst.unwrap_or(arp.tha) == dev.mac;
         let state = if confirmed {
@@ -825,13 +992,20 @@ fn handle_arp_input(
         } else {
             arp_cache::ArpState::Stale
         };
-        let mode = if local_request {
+        let of_a_host = || {
+            arp.spa[0] & 0xf0 != 0xe0
+                && !iface::is_local_addr_in(net_ns_id, arp.spa)
+                && !iface::is_broadcast_in(net_ns_id, arp.spa)
+        };
+        let announced = arp.spa == arp.tpa && (is_request || arp.tha == arp.sha) && of_a_host();
+        let new = || {
+            arp_rules::accepts_unasked(&dev.name, arp.spa)
+                && (announced || (!is_request && of_a_host()))
+                && arp_cache::entry_state(&dev.name, arp.spa).is_none()
+        };
+        let mode = if answered || new() {
             arp_cache::MappingUpdate::CreateOrReplace
-        } else if arp.spa == arp.tpa
-            && (arp.op == ARP_OP_REQUEST || arp.tha == arp.sha)
-            && !iface::is_local_addr_in(net_ns_id, arp.spa)
-            && !iface::is_broadcast_in(net_ns_id, arp.spa)
-        {
+        } else if announced {
             arp_cache::MappingUpdate::AnnounceExisting
         } else {
             arp_cache::MappingUpdate::RefreshExisting
@@ -843,12 +1017,34 @@ fn handle_arp_input(
     // RFC 2131 probes (sender 0.0.0.0) also reach this reply path, without
     // creating a neighbour. With arp_ignore=0 the receiving interface can
     // answer for any local address, using its own MAC.
-    if !local_request {
+    if !answered {
+        return;
+    }
+    // The node itself, or another that answers for it, comes first (`pneigh_enqueue`).
+    let to_all = ethernet_dst.is_none_or(|dst| dst != dev.mac);
+    if by_proxy && to_all && !again && crate::arp_proxy::waits(&dev) {
+        crate::arp_proxy::answer_later(&dev, &arp);
         return;
     }
     let _ = arp_xmit(&dev, |frame| {
         pkt::build_arp_reply(frame, dev.mac, arp.tpa, &arp)
     });
+}
+
+/// `parp_redo`: a request that `dev` answers for another has waited long enough.
+pub(crate) fn answer_now(net_ns_id: u64, dev: &str, body: &[u8]) {
+    arp_process(body, net_ns_id, Some(dev), None, true);
+}
+
+/// `fib_validate_source` for a request: `rp_filter` lets its sender in on `dev`, as if it
+/// had sent a packet to the address that it asks for.
+fn may_ask(net_ns_id: u64, dev: &str, arp: &pkt::ArpPacket) -> bool {
+    let mut header = [0u8; pkt::IPV4_HDR_LEN];
+    header[0] = 0x45;
+    header[12..16].copy_from_slice(&arp.spa);
+    header[16..20].copy_from_slice(&arp.tpa);
+    crate::ip_local::martian(net_ns_id, dev, arp.spa, arp.tpa, 0).is_none()
+        && reverse_path_ok(net_ns_id, dev, &header, 0)
 }
 
 /// True iff this is a UDP datagram to the DHCP client port.
@@ -879,8 +1075,8 @@ fn is_dhcp_client_datagram(body: &[u8]) -> bool {
     u16::from_be_bytes([body[ihl + 2], body[ihl + 3]]) == DHCP_CLIENT_PORT
 }
 
-/// Receive-side checksum failures, Linux's `Ip InHdrErrors`,
-/// `Tcp InCsumErrors` and `Udp InCsumErrors`.
+/// Receive-side checksum failures, Linux's `Ip InHdrErrors` and
+/// `Tcp InCsumErrors`. Those of UDP are in [`crate::udp_rx`].
 pub mod rx_csum {
     use core::sync::atomic::AtomicU64;
 
@@ -888,11 +1084,25 @@ pub mod rx_csum {
     pub static IP_HDR_ERRORS: AtomicU64 = AtomicU64::new(0);
     /// TCP segments dropped for a bad checksum.
     pub static TCP_CSUM_ERRORS: AtomicU64 = AtomicU64::new(0);
-    /// UDP datagrams dropped for a bad (nonzero) checksum.
-    pub static UDP_CSUM_ERRORS: AtomicU64 = AtomicU64::new(0);
 }
 
+/// `ip_rcv`: `body` came in on `iface_in`.
 fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader, csum: RxCsum) {
+    if ip_mib::received(net_ns_id, body) {
+        ip_rcv_finish(body, net_ns_id, iface_in, eth, csum);
+    } else if body.len() >= pkt::IPV4_HDR_LEN {
+        let ihl = usize::from(body[0] & 0x0f) * 4;
+        let is_wrong = body
+            .get(..ihl)
+            .is_none_or(|header| ihl < pkt::IPV4_HDR_LEN || pkt::ip_checksum(header) != 0);
+        if is_wrong {
+            rx_csum::IP_HDR_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// `ip_rcv` behind `ip_rcv_core`: `body` begins with a whole, right header.
+fn ip_rcv_finish(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader, csum: RxCsum) {
     // ── Netfilter PRE_ROUTING + LOCAL_IN dispatch ──
     //
     // The hooks only READ the packet (conntrack parses the tuple, filter
@@ -907,13 +1117,6 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     // Matches Linux's NF_HOOK call from `ip_rcv_core()` →
     // `ip_rcv_finish()` in `net/ipv4/ip_input.c`.
     if body.len() < crate::netfilter::IPV4_MIN_HDR_LEN {
-        return;
-    }
-    // `ip_rcv_core`: `if (unlikely(ip_fast_csum((u8 *)iph, iph->ihl)))
-    // goto csum_error;` — before any hook sees the packet.
-    let ihl = (body[0] & 0x0f) as usize * 4;
-    if ihl < pkt::IPV4_HDR_LEN || body.len() < ihl || pkt::ip_checksum(&body[..ihl]) != 0 {
-        rx_csum::IP_HDR_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
     }
     let mut ctx = crate::netfilter::PktCtx::new_ipv4_ref(
@@ -951,14 +1154,23 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     let (to_ns, to_dev) = l3s
         .as_ref()
         .map_or((net_ns_id, iface_in), |(ns, name)| (*ns, &**name));
+    let mut sent_to = None;
     {
         use crate::ip_local::{handle_martian, martian, Martian};
-        let decided = ctx.packet();
+        let mut decided = ctx.packet();
         if let Some((ip, _)) = parse_ipv4(decided) {
             // `ip_route_input_slow` → `martian_source` /
             // `martian_destination`, then `fib_validate_source`, for local
             // delivery and forwarding alike.
             let (src, dst) = (ip.src_ip, ip.dst_ip);
+            // `ip_route_input_rcu`: a packet for a group is for this host where the device is
+            // in it, and somebody there wants to hear its source.
+            let is_igmp = ip.protocol == crate::igmp::PROTOCOL;
+            if crate::ip_local::is_multicast(dst)
+                && crate::igmp::is_member(to_ns, to_dev, &dst, &src, is_igmp) == Some(false)
+            {
+                return;
+            }
             if let Some(why) = martian(to_ns, to_dev, src, dst, ip.protocol) {
                 handle_martian(why, iface_in, eth, src, dst);
                 return;
@@ -968,21 +1180,76 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                 handle_martian(Martian::Source, iface_in, eth, src, dst);
                 return;
             }
-            if !crate::ip_local::deliver_locally_in(to_ns, ip.dst_ip)
-                && !is_dhcp_client_datagram(decided)
-            {
-                crate::ip_forward::try_forward_from(
-                    to_ns,
-                    to_dev,
-                    decided,
-                    ctx.mark,
-                    csum.rx_queue,
-                    ctx.frag_max_size,
-                    ctx.ct.clone(),
-                );
+            let mut source_route = SourceRoute::Nothing;
+            let mut options = Default::default();
+            // `ip_rcv_options`.
+            if decided[0] & 0x0f > 5 {
+                let arrival = crate::ip_srr::Arrival {
+                    net_ns_id: to_ns,
+                    dev: to_dev,
+                    for_us: eth.dst[0] & 1 == 0,
+                    mark: ctx.mark,
+                    about: ctx.ct.as_ref(),
+                };
+                let Some(mut packet) = crate::packet_memory::copy_of(decided) else {
+                    ip_mib::count(to_ns, Ip::InDiscards);
+                    return;
+                };
+                let Some(received) = crate::ip_srr::receive(&arrival, &mut packet) else {
+                    return;
+                };
+                source_route = received.way;
+                options = received.options;
+                sent_to = Some(received.dst).filter(|now| *now != dst);
+                if options.changed {
+                    // The packet says that it was here.
+                    ctx.packet_mut().copy_from_slice(&packet);
+                    decided = ctx.packet();
+                }
+            }
+            ip_mib::has_a_way_in(to_ns, dst, usize::from(ip.total_len));
+            if !crate::ip_input_rules::takes(to_ns, to_dev, eth.dst, decided) {
+                return;
+            }
+            let to_all = crate::ip_input_rules::passes_on_to_all(to_ns, to_dev, dst);
+            let for_us =
+                crate::ip_local::deliver_locally_in(to_ns, dst) || is_dhcp_client_datagram(decided);
+            if to_all || !for_us || matches!(source_route, SourceRoute::Onward { .. }) {
+                // `ip_forward`: PACKET_HOST. Every router of the link has a frame for many.
+                if eth.dst[0] & 1 != 0 {
+                    if !to_all && !narf_lib::sysctl::ipv4::device_forwarding(to_dev) {
+                        ip_mib::count(to_ns, Ip::InAddrErrors);
+                    }
+                    return;
+                }
+                forward_merged(decided, ETHERTYPE_IPV4, csum.merged, |packet, merged| {
+                    let passing = crate::ip_forward::Passing {
+                        mark: ctx.mark,
+                        rx_queue: csum.rx_queue,
+                        frag_max_size: ctx.frag_max_size,
+                        rx: crate::ip_forward::Received {
+                            csum_valid: ctx.csum_unnecessary,
+                            merged,
+                        },
+                        ct: ctx.ct.clone(),
+                        source_route,
+                        options,
+                        to_all,
+                    };
+                    crate::ip_forward::try_forward_from(to_ns, to_dev, packet, passing);
+                });
                 return;
             }
         }
+    }
+    if let Some(dst) = sent_to {
+        // The packet has been at every address of its source route that is of this host.
+        let packet = ctx.packet_mut();
+        packet[16..20].copy_from_slice(&dst);
+        let header = usize::from(packet[0] & 0x0f) * 4;
+        packet[10..12].fill(0);
+        let sum = pkt::ip_checksum(&packet[..header]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
     }
 
     // ── ip_local_deliver: reassembly ──
@@ -996,11 +1263,13 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         let Some(crate::ip_fragment::Reassembled {
             packet: mut whole,
             csum_unnecessary,
+            frag_max_size,
             ..
         }) = crate::ip_fragment::ip_defrag_csum(net_ns_id, iface_in, ctx.packet(), csum.l4)
         else {
             return;
         };
+        let mark = ctx.mark;
         drop(ctx);
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::LocalIn,
@@ -1009,6 +1278,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             &mut whole,
         )
         .with_net_ns(net_ns_id);
+        ctx.mark = mark;
         if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
             return;
         }
@@ -1018,7 +1288,12 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
         if l3s.is_some() {
             crate::ipvlan::nf_input(to_dev, ctx.packet().len());
         }
-        local_deliver_finish(to_ns, to_dev, eth, ctx.packet(), csum_unnecessary);
+        let packet = Local {
+            mark: ctx.mark,
+            frag_max_size,
+            body: ctx.packet(),
+        };
+        local_deliver_finish(to_ns, to_dev, eth, packet, csum_unnecessary);
         return;
     }
 
@@ -1029,7 +1304,12 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     if l3s.is_some() {
         crate::ipvlan::nf_input(to_dev, ctx.packet().len());
     }
-    local_deliver_finish(to_ns, to_dev, eth, ctx.packet(), ctx.csum_unnecessary);
+    let packet = Local {
+        mark: ctx.mark,
+        frag_max_size: ctx.frag_max_size,
+        body: ctx.packet(),
+    };
+    local_deliver_finish(to_ns, to_dev, eth, packet, ctx.csum_unnecessary);
 }
 
 /// Packets dropped by reverse-path filtering (Linux `LINUX_MIB_IPRPFILTER`,
@@ -1043,7 +1323,7 @@ pub static RP_FILTER_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::
 /// back must exist. Loopback and the unspecified source (DHCP, which
 /// `ip_route_input_slow` sends to `brd_input` unvalidated) are not checked. The
 /// packet's `mark` counts where `src_valid_mark` says so (`IN_DEV_SRC_VMARK`).
-fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mark: u32) -> bool {
+pub(crate) fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mark: u32) -> bool {
     if iface_in.is_empty() || iface_in == "lo" || packet[12..16] == [0; 4] {
         return true;
     }
@@ -1076,7 +1356,8 @@ fn reverse_path_ok(net_ns_id: u64, iface_in: &str, packet: &[u8], mark: u32) -> 
 /// its transport protocol. `csum_verified` is the driver/GRO
 /// `CHECKSUM_UNNECESSARY` verdict; it never covers a reassembled datagram.
 /// Re-enter IPv4 receive with a packet IPsec decapsulated
-/// (`xfrm4_rcv_encap_finish`); `csum_unnecessary` as for a driver.
+/// (`xfrm4_rcv_encap_finish`); `csum_unnecessary` as for a driver. In transport mode it is the
+/// packet that came in, which has been counted.
 pub(crate) fn xfrm_rcv_ipv4(
     body: &[u8],
     net_ns_id: u64,
@@ -1087,25 +1368,72 @@ pub(crate) fn xfrm_rcv_ipv4(
     let csum = RxCsum {
         l4: csum_unnecessary,
         rx_queue: None,
+        merged: None,
     };
-    handle_ipv4(body, net_ns_id, iface_in, eth, csum);
+    let path = crate::xfrm::input::current();
+    let is_same = path
+        .entries()
+        .last()
+        .is_some_and(|last| last.mode == crate::xfrm::uapi::XFRM_MODE_TRANSPORT);
+    if is_same {
+        ip_rcv_finish(body, net_ns_id, iface_in, eth, csum);
+    } else {
+        handle_ipv4(body, net_ns_id, iface_in, eth, csum);
+    }
+}
+
+/// A whole packet for this host.
+struct Local<'a> {
+    body: &'a [u8],
+    /// `IPCB(skb)->frag_max_size`.
+    frag_max_size: usize,
+    /// `skb->mark`.
+    mark: u32,
+}
+
+/// `inet_protos[protocol]`: whether somebody but raw sockets takes packets of `protocol`.
+fn has_receiver(net_ns_id: u64, protocol: u8) -> bool {
+    use crate::xfrm::uapi::{IPPROTO_AH, IPPROTO_COMP, IPPROTO_ESP, IPPROTO_IPIP, IPPROTO_IPV6};
+    match protocol {
+        IP_PROTO_TCP | IP_PROTO_UDP | IP_PROTO_ICMP | crate::igmp::PROTOCOL => true,
+        IPPROTO_ESP | IPPROTO_AH | IPPROTO_COMP => {
+            crate::xfrm::active() && crate::xfrm::net_if_exists(net_ns_id).is_some()
+        }
+        IPPROTO_IPIP | IPPROTO_IPV6 => {
+            crate::xfrm::active()
+                && crate::xfrm::net_if_exists(net_ns_id).is_some_and(|n| n.has_tunnel(IPPROTO_IPIP))
+        }
+        _ => false,
+    }
 }
 
 fn local_deliver_finish(
     net_ns_id: u64,
     iface_in: &str,
     eth: &pkt::EthHeader,
-    body: &[u8],
+    packet: Local<'_>,
     csum_verified: bool,
 ) {
+    let Local {
+        body,
+        frag_max_size,
+        mark,
+    } = packet;
     let (ip, payload) = match parse_ipv4(body) {
         Some(t) => t,
         None => return,
     };
-    if let Some(protocol) = crate::icmp_sock::raw::Protocol::from_number(u32::from(ip.protocol)) {
-        // Linux raw_local_deliver runs before the transport validates its
-        // header. UDP datagram sockets still receive through handle_udp.
-        protocol.deliver_rx(net_ns_id, iface_in, eth, &body[..usize::from(ip.total_len)]);
+    let _headers = (ip.protocol != IP_PROTO_TCP)
+        .then(|| crate::rx_headers::RxHeadersScope::of_ipv4(frag_max_size as u32));
+    let ihl = usize::from(body[0] & 0xf) * 4;
+    let _received = crate::reuseport::received::packet(body, ihl, ip.protocol);
+    // Linux raw_local_deliver runs before the transport validates its
+    // header. UDP datagram sockets still receive through handle_udp.
+    let whole = &body[..usize::from(ip.total_len)];
+    let raw = crate::icmp_sock::raw::deliver_rx(net_ns_id, iface_in, eth, whole);
+    // `ip_protocol_deliver_rcu` counts it whatever its receiver does about it.
+    if raw || has_receiver(net_ns_id, ip.protocol) {
+        ip_mib::count(net_ns_id, Ip::InDelivers);
     }
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active()
@@ -1129,29 +1457,36 @@ fn local_deliver_finish(
                 && crate::pkt_tcp::ipv4_pseudo_checksum(ip.src_ip, ip.dst_ip, payload) != 0
             {
                 rx_csum::TCP_CSUM_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::tcp::snmp::received_corrupt(net_ns_id, payload);
                 return;
             }
             // The arrival device (`inet_iif`) for SO_BINDTODEVICE matching.
-            crate::tcp::core::handle_segment_on(
+            crate::tcp::core::handle_segment_from(
                 net_ns_id,
                 ip.src_ip,
                 ip.dst_ip,
                 payload,
-                iface::ifindex_of(iface_in).unwrap_or(0),
+                crate::tcp::ip_fields::Arrived {
+                    dif: iface::ifindex_of(iface_in).unwrap_or(0),
+                    ttl,
+                    tos,
+                    flow_label: 0,
+                    mark,
+                },
             )
         }
-        IP_PROTO_UDP => handle_udp(
-            net_ns_id,
-            ip.src_ip,
-            ip.dst_ip,
-            payload,
-            crate::udp_sock::RxIpMeta { ttl, tos },
-            // The arrival interface, Linux's `dif`. `handle_ipv4` has
-            // carried the NAME all along; only the index was missing, which
-            // is why SO_BINDTODEVICE could not be checked on receive.
-            iface::ifindex_of(iface_in).unwrap_or(0),
-            csum_verified,
-        ),
+        IP_PROTO_UDP => {
+            let packet = crate::udp_rx::Packet {
+                net_ns_id,
+                iface: iface_in,
+                ip: &ip,
+                whole,
+                mark,
+                for_us: eth.dst[0] & 1 == 0,
+                csum_unnecessary: csum_verified,
+            };
+            crate::udp_rx::receive(&packet, payload, (ttl, tos));
+        }
         // `icmp_rcv` → `skb_checksum_simple_validate`: skipped under
         // `CHECKSUM_UNNECESSARY`.
         IP_PROTO_ICMP => crate::icmp_sock::on_icmp_rx_csum(
@@ -1164,57 +1499,23 @@ fn local_deliver_finish(
                 tos,
                 ifindex: iface::ifindex_of(iface_in).unwrap_or(0),
                 dst: ip.dst_ip,
+                mark,
+                options: crate::ip_options::RxOptions::new(ip.src_ip, crate::ip_options::of(body)),
                 ..Default::default()
             },
             csum_verified,
         ),
+        crate::igmp::PROTOCOL => {
+            // PACKET_MULTICAST or PACKET_BROADCAST.
+            let for_many = eth.dst[0] & 1 != 0;
+            crate::igmp::receive(net_ns_id, iface_in, for_many, payload, csum_verified);
+        }
+        // `ip_protocol_deliver_rcu`: neither a protocol nor a raw socket wants it.
+        _ if !raw => {
+            let for_us = eth.dst[0] & 1 == 0;
+            crate::ip_unknown::tell_sender(net_ns_id, iface_in, (&ip, whole), mark, for_us);
+        }
         _ => {}
-    }
-}
-
-fn handle_udp(
-    net_ns_id: u64,
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    datagram: &[u8],
-    meta: crate::udp_sock::RxIpMeta,
-    in_ifindex: u32,
-    csum_unnecessary: bool,
-) {
-    if datagram.len() < 8 {
-        return;
-    }
-    let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
-    let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
-    let length = u16::from_be_bytes([datagram[4], datagram[5]]) as usize;
-    let end = length.min(datagram.len());
-    if end < 8 {
-        return;
-    }
-    let payload = &datagram[8..end];
-    // `udp4_csum_init`: a zero checksum means the sender computed none
-    // (RFC 768); any other value must verify over the whole datagram,
-    // unless the driver set `CHECKSUM_UNNECESSARY`
-    // (`__skb_checksum_validate_needed`).
-    if !csum_unnecessary
-        && datagram[6..8] != [0, 0]
-        && crate::pkt_tcp::ipv4_pseudo_checksum_proto(
-            src_ip,
-            dst_ip,
-            IP_PROTO_UDP,
-            &datagram[..end],
-        ) != 0
-    {
-        rx_csum::UDP_CSUM_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    // Deliver to registered UDP sockets (udp_sock layer).
-    // `in_ifindex` is Linux's `dif`: SO_BINDTODEVICE is enforced against
-    // the interface the datagram ARRIVED on.
-    crate::udp_sock::deliver_in(net_ns_id, src_ip, dst_ip, datagram, meta, in_ifindex);
-    // Legacy per-protocol consumers.
-    if dst_port == 68 {
-        crate::dhcp::on_udp_in_in(net_ns_id, src_ip, dst_ip, src_port, dst_port, payload);
     }
 }
 
@@ -1245,7 +1546,8 @@ pub fn signal_icmp_error(
     );
 }
 
-/// `dif` is the device the error arrived on, 0 if that is not known.
+/// `dif` is the device the error arrived on, 0 if that is not known. Returns whether there is
+/// such a connection.
 #[allow(clippy::too_many_arguments)]
 pub fn signal_icmp_error_in(
     net_ns_id: u64,
@@ -1257,7 +1559,7 @@ pub fn signal_icmp_error_in(
     icmp_type: u8,
     icmp_code: u8,
     seq: u32,
-) {
+) -> bool {
     crate::tcp::core::signal_icmp_error_in(
         net_ns_id,
         dif,
@@ -1268,7 +1570,7 @@ pub fn signal_icmp_error_in(
         icmp_type,
         icmp_code,
         seq,
-    );
+    )
 }
 
 // ── Timers ──────────────────────────────────────────────────────
@@ -1370,6 +1672,8 @@ pub(crate) fn nf_tx_filter_ct_in(
     csum_partial: bool,
     ct: Option<crate::netfilter::conntrack::CtRef>,
 ) -> crate::netfilter::Verdict {
+    // `__ip_local_out`.
+    ip_mib::count(net_ns_id, Ip::OutRequests);
     let ct = {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::LocalOut,
@@ -1400,11 +1704,15 @@ pub(crate) fn nf_tx_filter_ct_in(
     // IPsec output: a packet an outbound policy covers leaves transformed.
     if v == crate::netfilter::Verdict::Accept && crate::xfrm::active() {
         let mtu = iface::lookup_in(net_ns_id, iface_out).map_or(0, |d| d.mtu);
-        if crate::xfrm::output::local_out(net_ns_id, ipv4_packet, mtu)
+        if crate::xfrm::output::local_out4(net_ns_id, iface_out, ipv4_packet, mtu)
             == crate::xfrm::output::Out::Consumed
         {
             return crate::netfilter::Verdict::Stolen;
         }
+    }
+    if v == crate::netfilter::Verdict::Accept {
+        // Every caller goes on with `ip_finish_output`.
+        ip_mib::sent(net_ns_id, ipv4_packet);
     }
     v
 }

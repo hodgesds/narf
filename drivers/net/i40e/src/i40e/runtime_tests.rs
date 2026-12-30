@@ -353,7 +353,7 @@ impl Fixture {
         };
         *MODEL.lock() = &mut *firmware as *mut Firmware as usize;
         if !PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-            narf_scheduler::sleep_pumps::register_nested_only(pump);
+            narf_scheduler::sleep_pumps::register_device_model(pump);
         }
         Self {
             hardware: Some(hardware),
@@ -408,7 +408,7 @@ fn smoke_i40e_multiqueue_firmware_rebuild() -> TestResult {
     }
     let (rx_prod, rx_cons) = channel();
     let (tx_prod, tx_cons) = channel();
-    let device = Arc::new(I40eNic::new(
+    let device = TcbArc::new(I40eNic::new(
         fixture.hardware.take().unwrap(),
         rx_cons,
         tx_prod,
@@ -583,7 +583,7 @@ fn smoke_i40e_all_queues_deliver_and_rearm() -> TestResult {
         .unwrap();
     let (rx_prod, rx_cons) = channel();
     let (tx_prod, _tx_cons) = channel();
-    let device = Arc::new(I40eNic::new(
+    let device = TcbArc::new(I40eNic::new(
         fixture.hardware.take().unwrap(),
         rx_cons,
         tx_prod,
@@ -653,7 +653,7 @@ fn smoke_i40e_suspend_survives_magic_wake_rejection() -> TestResult {
     let csr = fixture.hardware.as_ref().unwrap().csr;
     let (rx_prod, rx_cons) = channel();
     let (tx_prod, _tx_cons) = channel();
-    let device = Arc::new(I40eNic::new(
+    let device = TcbArc::new(I40eNic::new(
         fixture.hardware.take().unwrap(),
         rx_cons,
         tx_prod,
@@ -863,7 +863,7 @@ fn smoke_i40e_rx_mode_reaches_firmware() -> TestResult {
     }
     let (_rx_prod, rx_cons) = channel();
     let (tx_prod, _tx_cons) = channel();
-    let device = Arc::new(I40eNic::new(
+    let device = TcbArc::new(I40eNic::new(
         fixture.hardware.take().unwrap(),
         rx_cons,
         tx_prod,
@@ -886,7 +886,7 @@ fn smoke_i40e_rx_mode_reaches_firmware() -> TestResult {
         };
         control.configure(&config).is_ok()
     };
-    let quiet = if ALWAYS_ALL_MULTICAST { MULTICAST } else { 0 };
+    let quiet = 0;
     let nine: Vec<[u8; 6]> = (1..=9).map(other).collect();
     for (promiscuous, all_multicast, addrs, want) in [
         (true, false, &nine[..1], UNICAST | MULTICAST),
@@ -974,7 +974,7 @@ fn smoke_i40e_failed_resume_recovers_unsuspended() -> TestResult {
     let csr = fixture.hardware.as_ref().unwrap().csr;
     let (rx_prod, rx_cons) = channel();
     let (tx_prod, _tx_cons) = channel();
-    let device = Arc::new(I40eNic::new(
+    let device = TcbArc::new(I40eNic::new(
         fixture.hardware.take().unwrap(),
         rx_cons,
         tx_prod,

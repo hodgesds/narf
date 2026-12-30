@@ -17,7 +17,7 @@ use super::{
     IchSmbusTransport, SbsBattery, SbsError, SbsSubsystem, SbsTransport, ADDR_BATTERY,
     CMD_MANUFACTURER_ACCESS, SUBSYSTEM,
 };
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
 
 /// Name of the `device_pm` registration.
@@ -83,7 +83,7 @@ impl DevicePmOps for SbsPm {
 /// Register the suspend handler. `init` calls this only when a published
 /// pack is a TI bq20z65/bq20z75, so other machines get no entry.
 pub(super) fn register() {
-    device_pm::register_device_pm_ops(PM_NAME, Arc::new(SbsPm));
+    device_pm::register_device_pm_ops(PM_NAME, TcbArc::new(SbsPm));
 }
 
 #[cfg(feature = "kernel-test")]
@@ -91,6 +91,7 @@ mod tests {
     use super::super::{discover, ADDR_MANAGER_OR_SELECTOR, CMD_BATTERY_MODE, CMD_DEVICE_NAME};
     use super::super::{CMD_SELECTOR_INFO, CMD_SELECTOR_STATE, CMD_SERIAL_NUMBER};
     use super::*;
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;

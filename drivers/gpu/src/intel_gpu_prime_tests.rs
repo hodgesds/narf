@@ -39,7 +39,7 @@ const EXPORTER_CARD: u32 = 7;
 /// Two-way coherent Xe2 PAT index (xe2_pat_table[2]).
 const PAT_2WAY: u16 = 2;
 
-fn exporter(backend: &Arc<EvictBackend>) -> Exporter {
+fn exporter(backend: &TcbArc<EvictBackend>) -> Exporter {
     Exporter {
         platform: GtPlatform::Battlemage,
         backend: backend.clone(),

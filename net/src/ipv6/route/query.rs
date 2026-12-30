@@ -11,7 +11,9 @@ use super::{
     RTPROT_KERNEL,
 };
 use crate::ipv6::addrs::{self, LOOPBACK};
-use crate::netlink_route::{RTN_LOCAL, RTN_MULTICAST};
+use crate::ipv6::anycast;
+use crate::netlink_route::{RTN_ANYCAST, RTN_LOCAL, RTN_MULTICAST};
+use crate::route::metrics::{count_for_packets, Metrics, PacketMetrics};
 use crate::route::{NoRoute, TABLE_LOCAL};
 
 /// The route that some packets take.
@@ -40,6 +42,10 @@ pub(crate) fn taken_in(
         let own = kernel_route(*dst, 128, String::from("lo"), 0);
         return Ok(Taken::alone(RTN_LOCAL, own));
     }
+    if anycast::is_held(net_ns_id, None, dst) {
+        let own = kernel_route(*dst, 128, String::from("lo"), 0);
+        return Ok(Taken::alone(RTN_ANYCAST, own));
+    }
     if dst[0] == 0xff {
         let NextHop::Direct(iface) = find_in(net_ns_id, dst, oif, flow)? else {
             return Err(None);
@@ -57,8 +63,11 @@ pub(crate) fn taken_in(
         match tables.lookup(net_ns_id, dst, Oif::first(oif), flow, &mut ask) {
             Some(Ok((id, node, at))) => {
                 let held = tables.table(id).map(|table| table.items(node));
-                held.map(|held| (Group::around(id, held, at), held[at].route.clone()))
-                    .ok_or(None)
+                held.and_then(|held| {
+                    let own = held[at].taken(dst, Oif::first(oif), flow)?;
+                    Some((Group::around(id, held, at), own))
+                })
+                .ok_or(None)
             }
             Some(Err(errno)) => Err(Some(errno)),
             None => Err(None),
@@ -87,6 +96,48 @@ pub(crate) fn taken_in(
         mtu: known.map(|(mtu, _)| mtu),
         cached,
     })
+}
+
+/// The metrics of the route of the packets of `flow` to `dst`, out of `oif` alone if
+/// that is given; none where there is no route.
+pub(crate) fn metrics_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: Option<&str>,
+    flow: &Flow6<'_>,
+) -> Metrics {
+    let tables = ROUTES.of(net_ns_id);
+    let mut tables = tables.lock();
+    let oif = oif.map_or(Oif::Any, Oif::Only);
+    match tables.lookup(net_ns_id, dst, oif, flow, &mut false) {
+        Some(Ok((id, node, at))) => tables
+            .table(id)
+            .map(|table| table.items(node)[at].metrics.get())
+            .unwrap_or_default(),
+        _ => Metrics::default(),
+    }
+}
+
+/// What the route of the packets of `flow` to `dst` out of `device` says of the MTU and
+/// the hop limit. Groups and link-local addresses have routes that no table here has.
+pub fn packet_metrics_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    device: &str,
+    flow: &Flow6<'_>,
+) -> PacketMetrics {
+    if !count_for_packets() || dst[0] == 0xff || addrs::scope_of(dst) == addrs::AddrScope::LinkLocal
+    {
+        return PacketMetrics::default();
+    }
+    // None of IPv6 goes by the gateway.
+    metrics_in(net_ns_id, dst, Some(device), flow).for_packets(false)
+}
+
+/// `ip6_dst_hoplimit`: the hop limit of the packets of `flow` to `dst` out of `device`,
+/// where their socket names none.
+pub fn hop_limit_in(net_ns_id: u64, dst: &[u8; 16], device: &str, flow: &Flow6<'_>) -> u8 {
+    packet_metrics_in(net_ns_id, dst, device, flow).hop_limit6(net_ns_id, device)
 }
 
 impl Taken {

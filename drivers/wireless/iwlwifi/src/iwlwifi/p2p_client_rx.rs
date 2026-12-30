@@ -7,6 +7,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::ap_control::{RadioEmissionAuthority, RadioEventAuthority, RadioReceiveFence};
 pub(super) struct Host {
     registrations: IrqSafeSpinLock<Vec<Arc<Registration>>>,
@@ -104,8 +105,8 @@ impl MvmPower {
 }
 #[derive(Clone)]
 pub(super) enum Receiver {
-    Mld(alloc::sync::Weak<super::device::Device>),
-    Mvm(alloc::sync::Weak<super::mvm_device::Device>),
+    Mld(narf_lib::tcb_arena::TcbWeak<super::device::Device>),
+    Mvm(narf_lib::tcb_arena::TcbWeak<super::mvm_device::Device>),
 }
 impl Receiver {
     fn epoch(&self) -> Option<u64> {
@@ -131,7 +132,7 @@ impl Observation {
     }
 }
 pub(super) struct CopyOwner {
-    pub native: Arc<super::p2p_client::Native>,
+    pub native: TcbArc<super::p2p_client::Native>,
     pub port: Observation,
     pub source: super::runtime::source::Fence,
     pub receive: super::runtime::rx_epoch::Publication,

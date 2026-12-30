@@ -13,13 +13,11 @@
 //! a random locally administered unicast address
 //! (`eth_hw_addr_random` in `dummy_setup`, `NET_ADDR_RANDOM`), and
 //! carrier is on from creation (nothing in `dummy_setup` turns it
-//! off; `dummy_change_carrier` exists for `IFLA_CARRIER`).
+//! off). `IFLA_CARRIER` and the sysfs file `carrier` set it
+//! (`dummy_change_carrier`). It has `IFF_NOARP` and no `IFF_MULTICAST`: a
+//! sink answers nobody.
 //!
-//! Not here: `IFF_NOARP` / clearing `IFF_MULTICAST` (the interface
-//! registry has no per-device flags word yet, so dumps still report
-//! broadcast/multicast and ARP is not suppressed), `IFLA_CARRIER`
-//! changes (no `ndo_change_carrier` hook in the registry), the
-//! `numdummies` module parameter (no dummy exists until userspace
+//! Not here: the `numdummies` module parameter (no dummy exists until userspace
 //! creates one), and ethtool beyond the registry's driver name.
 
 extern crate alloc;
@@ -29,10 +27,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
+use crate::netlink_route::{IFF_MULTICAST, IFF_NOARP};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -129,13 +128,15 @@ fn dummy_newlink(req: &LinkReq<'_>, _data: Option<&[u8]>) -> Result<String, i32>
     iface::set_driver_info(&name, "dummy", None, String::new());
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     {
-        let mut g = DUMMIES.lock();
+        let mut g = lock_with_spare(|| DUMMIES.lock(), 1);
         g.push(Dummy {
             id,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
         });
         NR_DUMMIES.store(g.len(), Ordering::Release);
     }
+    iface::flags::setup(&name, IFF_NOARP, IFF_MULTICAST);
+    iface::set_change_carrier(&name, id, dummy_change_carrier);
     // Carrier on from creation (`dummy_setup` never turns it off).
     iface::set_link_metadata(&name, true, None, None);
     Ok(name)
@@ -160,6 +161,19 @@ fn dummy_hard_start_xmit(
     } else {
         Err(())
     }
+}
+
+fn dummy_change_carrier(cookie: u64, carrier: bool) -> Result<(), i32> {
+    let name = {
+        let g = DUMMIES.lock();
+        g.iter()
+            .find(|d| d.id == cookie)
+            .ok_or(ENODEV)?
+            .name
+            .clone()
+    };
+    iface::set_link_metadata(&name, carrier, None, None);
+    Ok(())
 }
 
 /// `rtnl_delete_link` for a dummy: unregister the device.
@@ -202,40 +216,5 @@ pub fn __reset_for_test() {
         .collect();
     for name in names {
         let _ = dummy_dellink(&name);
-    }
-}
-
-/// `IFF_*` bits (include/uapi/linux/if.h) a dummy device carries.
-pub const IFF_BROADCAST: u32 = 0x2;
-pub const IFF_NOARP: u32 = 0x80;
-pub const IFF_MULTICAST: u32 = 0x1000;
-
-/// Flags `dummy_setup` leaves on the device: Ethernet defaults
-/// (broadcast + multicast) with `IFF_NOARP` set and
-/// `IFF_MULTICAST` cleared, so ARP is not run over a sink and
-/// multicast membership is not advertised. The interface
-/// registry has no per-device flags word yet (#4078 remainder);
-/// this is the decision that word will store, kept pure so the
-/// dump path and the ARP path agree when it lands.
-pub fn dummy_if_flags(ethernet_defaults: u32) -> u32 {
-    (ethernet_defaults | IFF_NOARP) & !IFF_MULTICAST
-}
-
-/// Whether ARP should run over a device with `flags`
-/// (`IFF_NOARP` suppresses it, Linux `arp.c`).
-pub fn arp_allowed(flags: u32) -> bool {
-    flags & IFF_NOARP == 0
-}
-
-#[cfg(test)]
-mod lanef_dummy_flags_tests {
-    use super::*;
-
-    #[test]
-    fn dummy_flags_noarp_no_multicast() {
-        let flags = dummy_if_flags(IFF_BROADCAST | IFF_MULTICAST);
-        assert_eq!(flags, IFF_BROADCAST | IFF_NOARP);
-        assert!(!arp_allowed(flags));
-        assert!(arp_allowed(IFF_BROADCAST | IFF_MULTICAST));
     }
 }

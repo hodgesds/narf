@@ -31,7 +31,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_console::klog;
 
@@ -41,6 +40,7 @@ use super::{
     param_set_ulong, Kobject,
 };
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The `core_param`s of `kernel/panic.c`, over the values the panic path reads,
 /// and `printk.console_no_auto_verbose`.
@@ -113,7 +113,7 @@ fn int_text(v: i32) -> String {
 }
 
 /// `kernel_attrs` apart from `fscaps`, added by `populate_kernel_dir`.
-pub(super) fn populate(kernel: &Arc<Kobject>) {
+pub(super) fn populate(kernel: &TcbArc<Kobject>) {
     use narf_rcu::gp_mode;
     // The `rcupdate.` parameters, before anything can read the knobs back.
     // Applied once per boot; a later sysfs write is never undone.

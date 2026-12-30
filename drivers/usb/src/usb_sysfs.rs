@@ -39,10 +39,11 @@ use narf_filesystem::sysfs::{
     kobject_emit_uevent, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::usbdev::{RootHub, UsbDev};
 use crate::xhci::PortSpeed;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `USB_DEVICE_MAJOR`: usbfs's character major.
 pub const USB_DEVICE_MAJOR: u32 = 189;
@@ -190,6 +191,13 @@ pub(crate) fn bus_addr_of(controller: u8) -> Option<narf_bus::BusAddr> {
         .or_else(|| crate::legacy::controller_by_id(controller).map(|c| c.bus_addr()))
 }
 
+/// `usb_bus::bus_name` of controller `controller`: what the device that it is
+/// is called.
+pub(crate) fn bus_name_of(controller: u8) -> Option<String> {
+    let path = controller_path(bus_addr_of(controller)?);
+    path.rsplit('/').next().map(String::from)
+}
+
 /// The PCI kobject path below `/sys` of the host controller at `addr`, as
 /// `filesystem::sysfs` names PCI functions.
 fn controller_path(addr: narf_bus::BusAddr) -> String {
@@ -205,10 +213,10 @@ fn controller_path(addr: narf_bus::BusAddr) -> String {
 /// `(controller, slot)` → the sysfs path its device kobject was
 /// published at, so removal does not depend on its hub still being
 /// registered.
-static PUBLISHED: IrqSafeSpinLock<Vec<(u8, u8, String)>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<(u8, u8, String)>> = SharedRegistryLock::new(Vec::new());
 
 /// The kobject at `path` below `/sys`, if it exists.
-pub(crate) fn kobj_lookup(path: &str) -> Option<Arc<Kobject>> {
+pub(crate) fn kobj_lookup(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = k.get_child(part)?;
@@ -217,7 +225,7 @@ pub(crate) fn kobj_lookup(path: &str) -> Option<Arc<Kobject>> {
 }
 
 /// The kobject at `path` below `/sys`, created as needed.
-pub(crate) fn kobj_at(path: &str) -> Arc<Kobject> {
+pub(crate) fn kobj_at(path: &str) -> TcbArc<Kobject> {
     let mut k = get_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = get_or_create_child(&k, part);

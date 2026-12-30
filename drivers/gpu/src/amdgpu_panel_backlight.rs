@@ -62,7 +62,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_drivers_backlight::{BacklightDevice, BacklightKind};
-use narf_lib::sync::SharedRegistryLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::amdgpu_backlight::{
     user_level_for_percent, EdpPanelHw, EdpPanelSequencer, EdpPanelState, EdpPowerSeq,
@@ -302,7 +302,9 @@ struct BlPmState {
     pm: BacklightPm,
 }
 
-static BL_PM_STATE: SharedRegistryLock<Option<BlPmState>> = SharedRegistryLock::new(None);
+/// Held while the panel is faded and its rails settle, a third of a second in
+/// all: so not a spin lock, which would keep interrupts off meanwhile.
+static BL_PM_STATE: DeviceLock<Option<BlPmState>> = DeviceLock::new(None);
 
 // ── Production `EdpPanelHw` ───────────────────────────────────────
 
@@ -490,7 +492,7 @@ pub fn fbdev_dpms(on: bool) {
 /// sequencer restarts from `Off` — the host has not sequenced the
 /// panel yet on a fresh probe.
 pub fn register_panel_owner() {
-    let dev = Arc::new(AmdgpuPanelBacklight::new());
+    let dev = narf_lib::sync::shared_arc(AmdgpuPanelBacklight::new());
     let ownership = narf_drivers_backlight::register_backlight(dev.clone());
     {
         let mut guard = BL_PM_STATE.lock();
@@ -500,7 +502,12 @@ pub fn register_panel_owner() {
             pm: BacklightPm::new(),
         });
     }
-    narf_power::device_pm::register_device_pm("amdgpu-bl", amdgpu_bl_suspend, amdgpu_bl_resume);
+    narf_power::device_pm::register_device_pm_in_domain(
+        "amdgpu-bl",
+        crate::domain::GRAPHICS,
+        amdgpu_bl_suspend,
+        amdgpu_bl_resume,
+    );
     let _ = writeln!(
         narf_console::Writer,
         "  amdgpu-backlight: {} registered ({:?})",

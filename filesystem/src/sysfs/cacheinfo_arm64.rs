@@ -24,6 +24,7 @@ use narf_bus::of_cpu::{self, PropIter};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// arm64 `MAX_CACHE_LEVEL`.
 const MAX_CACHE_LEVEL: u32 = 7;
@@ -415,7 +416,7 @@ fn snapshot() -> Vec<Option<Arc<CpuCache>>> {
 /// `cpu<N>/cache/index<M>/` from what `cpu` recorded; nothing before it has
 /// (Linux has no `cache/` for a CPU without leaves).
 pub(super) fn populate_cpu(
-    cpu_kobj: &Arc<Kobject>,
+    cpu_kobj: &TcbArc<Kobject>,
     cpu: u32,
     n: u32,
     online_mask: fn() -> CpuMask,
@@ -424,7 +425,7 @@ pub(super) fn populate_cpu(
 }
 
 fn populate_from(
-    cpu_kobj: &Arc<Kobject>,
+    cpu_kobj: &TcbArc<Kobject>,
     cpu: u32,
     n: u32,
     online_mask: fn() -> CpuMask,

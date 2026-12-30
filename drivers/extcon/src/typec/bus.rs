@@ -47,7 +47,8 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
 use narf_lib::errno::{ENODEV, EOPNOTSUPP, EPERM, EPROBE_DEFER};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::altmodes::{
     all_partner_modes, bus_dir, refresh_uevent, typec_altmode_update_active, AltmodeParent,
@@ -57,6 +58,7 @@ use crate::fwnode::relative_link;
 use crate::typec_mux::{TypecAltmodeRef, TypecMuxData, TypecMuxState, TYPEC_STATE_SAFE};
 use crate::usb_role::sysfs::store_error;
 use crate::usb_role::UsbRoleWork;
+use narf_lib::tcb_arena::TcbArc;
 
 /// An op in progress. Ops may sleep.
 pub type AltmodeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -207,7 +209,7 @@ pub fn typec_altmode_sysfs_notify(alt: &TypecAltmode, group: Option<&str>, attr:
 }
 
 /// `device_add_groups(dev, drv->dev_groups)`.
-fn add_groups(alt: &Arc<TypecAltmode>, node: &Arc<Kobject>, groups: &[AltmodeAttributeGroup]) {
+fn add_groups(alt: &Arc<TypecAltmode>, node: &TcbArc<Kobject>, groups: &[AltmodeAttributeGroup]) {
     for group in groups {
         node.remove_child(group.name);
         let dir = Kobject::new_child(node.clone(), group.name);
@@ -229,8 +231,8 @@ fn add_groups(alt: &Arc<TypecAltmode>, node: &Arc<Kobject>, groups: &[AltmodeAtt
     }
 }
 
-static DRIVERS: IrqSafeSpinLock<Vec<Arc<dyn TypecAltmodeDriver>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static DRIVERS: SharedRegistryLock<Vec<Arc<dyn TypecAltmodeDriver>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// `/sys/bus/typec`: created by the class init (`typec_init` registers the
 /// bus with the class).
@@ -245,7 +247,7 @@ pub fn typec_altmode_schedule_work(work: UsbRoleWork) {
     crate::usb_role::run_work(work);
 }
 
-fn driver_dir(name: &str) -> Arc<Kobject> {
+fn driver_dir(name: &str) -> TcbArc<Kobject> {
     get_or_create_child(&get_or_create_child(&bus_dir(), "drivers"), name)
 }
 
@@ -253,6 +255,8 @@ fn driver_dir(name: &str) -> Arc<Kobject> {
 /// same name) and bind it to the matching partner modes already
 /// registered (`driver_attach`).
 pub fn typec_altmode_register_driver(drv: Arc<dyn TypecAltmodeDriver>) {
+    let _shared = SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*drv);
     {
         let mut drivers = DRIVERS.lock();
         drivers.retain(|d| d.name() != drv.name());

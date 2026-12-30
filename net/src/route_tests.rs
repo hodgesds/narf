@@ -7,6 +7,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::ipv4::Ipv4Addr;
 use crate::prefix_trie::{Place, PrefixTrie, Walk};
@@ -159,6 +161,56 @@ fn prefix_trie_agrees_with_a_list() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/route", prefix_trie_agrees_with_a_list);
+
+/// Values that go leave the others in the trie, whichever of its nodes are free.
+fn prefix_trie_keeps_what_retain_leaves() -> TestResult {
+    let prefix = |n: u32| (u128::from(n) << 96, 32);
+    let mut trie: PrefixTrie<u32> = PrefixTrie::new();
+    for n in 1..=3 {
+        let (key, len) = prefix(n);
+        trie.insert(key, len, n, |held| held.len());
+    }
+    // The node of the first prefix is free now.
+    let (key, len) = prefix(1);
+    let Some(at) = trie.find(key, len) else {
+        return TestResult::Fail("a prefix that was added is not found");
+    };
+    trie.remove(at, 0);
+    trie.retain(|n| *n != 2);
+    let found = trie.longest(prefix(3).0).map(|at| trie.items(at)[0]);
+    if trie.len() != 1 || found != Some(3) || !trie.by_address().eq(&[3]) {
+        return TestResult::Fail("retain lost a value that it was to keep");
+    }
+    trie.insert(key, len, 1, |held| held.len());
+    if !trie.by_address().eq(&[1, 3]) {
+        return TestResult::Fail("a value that is added after retain is not listed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/route", prefix_trie_keeps_what_retain_leaves);
+
+/// More values on one prefix than one piece of contiguous memory holds, put in
+/// under a spinlock as RTM_NEWROUTE does it.
+fn prefix_trie_holds_many_values_of_one_prefix() -> TestResult {
+    const VALUES: u64 = 9_000;
+    type Value = [u64; 64];
+    let trie = IrqSafeSpinLock::new(PrefixTrie::<Value>::new());
+    for n in 0..VALUES {
+        let last = |held: &TcbChunks<Value>| held.partition_point(|value| value[0] < n);
+        trie.lock().insert(0, 0, [n; 64], last);
+    }
+    let mut trie = trie.lock();
+    if !trie.by_address().map(|value| value[63]).eq(0..VALUES) {
+        return TestResult::Fail("the values of a prefix are not in their order");
+    }
+    trie.retain(|value| value[0] % 3 == 0);
+    let left = trie.by_address().map(|value| value[0]);
+    if !left.eq((0..VALUES).step_by(3)) || trie.len() as u64 != VALUES.div_ceil(3) {
+        return TestResult::Fail("retain left other values of a prefix");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/route", prefix_trie_holds_many_values_of_one_prefix);
 
 fn route(net_ns_id: u64, addr: [u8; 4], prefix_len: u8, table: u32, metric: u32) -> Route {
     Route {
@@ -401,7 +453,7 @@ fn type_of_service_and_scope_choose_a_route() -> TestResult {
     };
     let run = || {
         let mut via = route(NS, [198, 51, 100, 0], 24, TABLE_MAIN, 1);
-        via.gateway = Some(Ipv4Addr([192, 0, 2, 1]));
+        via.gateway = Some(Ipv4Addr([192, 0, 2, 1]).into());
         via.scope = Scope::Universe;
         let dst = via.dst;
         route_add(via);
@@ -463,8 +515,7 @@ fn a_silent_gateway_gives_way_to_another_default() -> TestResult {
             input,
             ..Flow4::to(NS, Ipv4Addr([198, 51, 100, 9]))
         })
-        .and_then(|a| a.route.gateway)
-        .map(|gateway| gateway.0)
+        .and_then(|a| a.route.gateway?.v4())
     };
     // The gateways of three packets, one after the other.
     let taken = || [(); 3].map(|()| gateway_for(false));
@@ -481,7 +532,7 @@ fn a_silent_gateway_gives_way_to_another_default() -> TestResult {
         for gateway in gateways {
             let mut r = route(NS, [0; 4], 0, TABLE_MAIN, 7);
             r.iface = String::from(DEV);
-            r.gateway = Some(Ipv4Addr(gateway));
+            r.gateway = Some(gateway.into());
             r.scope = Scope::Universe;
             let flags = crate::netlink_route::NLM_F_CREATE | crate::netlink_route::NLM_F_APPEND;
             table_insert(r.into(), flags, true).map_err(|_| "default route")?;
@@ -586,7 +637,7 @@ fn the_routes_of_a_device_set_down_go() -> TestResult {
         }
         let mut through = route(0, net(3).addr.0, 24, TABLE_MAIN, 9);
         through.iface = String::from(DEV);
-        through.gateway = Some(Ipv4Addr([198, 18, 1, 9]));
+        through.gateway = Some(Ipv4Addr([198, 18, 1, 9]).into());
         route_add(through);
         if held() != [(net(1), 0, false), (net(3), 9, false)] {
             return Err("the device does not have its two routes");

@@ -8,7 +8,7 @@
 //! behave exactly as the SDM describes: `CPUID(7,0).ECX[31]` gates
 //! `CR4.PKS` (bit 24 — not `CR4.PKE`, bit 22, which is the user-mode
 //! PKU gate), `IA32_PKRS` (MSR `0x6E1`) carries two rights bits
-//! (WD, AD) for each of the 16 keys selected by PTE bits 59..=62,
+//! (AD, WD) for each of the 16 keys selected by PTE bits 59..=62,
 //! a denied supervisor access raises `#PF` with `PF_PK` (error-code
 //! bit 5) set on a present page, and the register is per-logical-
 //! processor, so every AP must mirror the BSP's enable before its
@@ -341,6 +341,65 @@ mod imp {
     // FRAME-closed trap delivery, through the gate.
     // -----------------------------------------------------------------
 
+    /// TCB arena chunk keying (#5565): a registry buffer
+    /// allocated now must sit on FRAME_TCB-keyed pages when
+    /// confinement reclaims key 15. WD-only for key 15 (the
+    /// frame-closed shape: trap tables readable, writes
+    /// refused) must let reads of the arena word succeed and
+    /// refuse its write with PF_PK — a FRAME-keyed or
+    /// caller-keyed chunk would accept the write. With
+    /// confinement off the arena is dedicated FRAME pages by
+    /// design; the step skips naming that state and the
+    /// early-pool census, never claiming keying.
+    fn step_tcb_arena(tally: &mut Tally, initial: pks::SavedPkrs) {
+        let stats = narf_memory::tcb_arena::stats();
+        let (fb_total, fb_live, fb_at_install) = narf_lib::tcb_arena::early_pool_stats();
+        if !stats.keying {
+            tally.skip(
+                "tcb-arena-keyed",
+                &format!(
+                    "detail=confinement-off-or-no-backend arena-dedicated-frame-pages \
+                     chunks={} keyed_chunks={} early_total={fb_total} \
+                     early_live={fb_live} early_at_install={fb_at_install}",
+                    stats.chunks, stats.keyed_chunks
+                ),
+            );
+            return;
+        }
+        let mut v: narf_lib::tcb_arena::TcbVec<u64> = narf_lib::tcb_arena::TcbVec::new();
+        v.push(0x5443_425F_4152_454E);
+        if !v.is_arena_backed() {
+            tally.step("tcb-arena-keyed", false, "detail=buffer-not-arena-backed");
+            return;
+        }
+        let word = v.as_ptr().cast_mut();
+        let wd_tcb = pks::pkrs_for_irq(OWNER.raw()) | (0b01u64 << (2 * pks::FRAME_TCB_KEY as u32));
+        // SAFETY: PKS active; key 15 stays readable so trap
+        // delivery through the TCB tables works during the
+        // deliberate write fault.
+        unsafe { pks::restore(pks::SavedPkrs(wd_tcb)) };
+        let read = probe_access(word, false);
+        let write = probe_access(word, true);
+        // SAFETY: restore the caller's rights.
+        unsafe { pks::restore(initial) };
+        let stats = narf_memory::tcb_arena::stats();
+        tally.step(
+            "tcb-arena-keyed",
+            read.vector.is_none() && is_pk_refusal(write, true) && stats.keyed_chunks > 0,
+            &format!(
+                "read_vector={:?} write_vector={:?} write_error_code={:#x} \
+                 chunks={} keyed_chunks={} live_bytes={} early_total={fb_total} \
+                 early_live={fb_live} early_at_install={fb_at_install}",
+                read.vector,
+                write.vector,
+                write.error_code,
+                stats.chunks,
+                stats.keyed_chunks,
+                stats.live_bytes
+            ),
+        );
+    }
+
     fn step_frame_closed(tally: &mut Tally, foreign_word: *mut u64) {
         // The honest prerequisite record today: nothing is claimed
         // met, so the gate refuses and the step skips with the
@@ -411,25 +470,33 @@ mod imp {
             };
             let mut live_pkrs = 0u64;
             if decision == FrameCloseDecision::Close {
-                // SAFETY: closed scope live; RDMSR IA32_PKRS and
-                // the foreign load are the whole window. The load
-                // must fault PF_PK, delivered through the
-                // read-only TCB tables onto the domain trap stack.
-                unsafe {
-                    core::arch::asm!(
-                        "mov ecx, 0x6e1",
-                        "rdmsr",
-                        "mov {pkrs:e}, eax",
-                        "mov {t}, qword ptr [{q}]",
-                        "98:",
-                        pkrs = out(reg) live_pkrs,
-                        q = in(reg) foreign_word,
-                        t = out(reg) _,
-                        out("ecx") _,
-                        out("edx") _,
-                        options(nostack),
-                    );
-                }
+                // Inlined, as `recovery` names the label in here.
+                live_pkrs = scope.run_closed(
+                    #[inline(always)]
+                    || {
+                        let pkrs: u64;
+                        // SAFETY: closed scope live; RDMSR IA32_PKRS and
+                        // the foreign load are the whole window. The load
+                        // must fault PF_PK, delivered through the
+                        // read-only TCB tables onto the domain trap stack.
+                        unsafe {
+                            core::arch::asm!(
+                                "mov ecx, 0x6e1",
+                                "rdmsr",
+                                "mov {pkrs:e}, eax",
+                                "mov {t}, qword ptr [{q}]",
+                                "98:",
+                                pkrs = out(reg) pkrs,
+                                q = in(reg) foreign_word,
+                                t = out(reg) _,
+                                out("ecx") _,
+                                out("edx") _,
+                                options(nostack),
+                            );
+                        }
+                        pkrs
+                    },
+                );
             }
             drop(scope);
             (decision, live_pkrs, probe::disarm())
@@ -997,7 +1064,7 @@ mod imp {
         // relies on for the TCB key (readable so the CPU can
         // deliver a trap, not writable). With only WD set for the
         // owner key, reads succeed and writes refuse with PF_PK.
-        let wd_only = pks::pkrs_for_irq(OWNER.raw()) | (0b01u64 << (2 * OWNER.raw() as u32));
+        let wd_only = pks::pkrs_for_irq(OWNER.raw()) | (0b10u64 << (2 * OWNER.raw() as u32));
         // SAFETY: PKS active; FRAME/TCB allowed by `pkrs_for_irq`.
         unsafe { pks::restore(pks::SavedPkrs(wd_only)) };
         let wd_read = probe_access(owner_word, false);
@@ -1031,6 +1098,7 @@ mod imp {
             ),
         );
 
+        step_tcb_arena(&mut tally, initial);
         step_frame_closed(&mut tally, foreign_word);
         step_smap(&mut tally, owner_word, foreign_word);
         step_cet(&mut tally, foreign_word);

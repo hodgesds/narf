@@ -552,12 +552,20 @@ fn smoke_abi_procfd_link_is_followed_to_the_open_file() -> TestResult {
             Syscall::Fchmodat.raw(),
             a2(AT_FDCWD, link.as_ptr() as u64, 0o600),
         );
-        // Nothing is stored under the name of the link instead.
-        let (name, value) = (c"security.k".as_ptr() as u64, c"v".as_ptr() as u64);
+        // The file behind the link gets the attribute, and not the one that has
+        // the name which the link reads.
+        let (name, value) = (c"user.k".as_ptr() as u64, c"v".as_ptr() as u64);
         let stored = call(
             Syscall::Setxattr.raw(),
             a4(link.as_ptr() as u64, name, value, 1, 0),
         );
+        let mut got = [0u8; 4];
+        let got = got.as_mut_ptr() as u64;
+        let decoy = c"/pf/f (deleted)".as_ptr() as u64;
+        let held = [
+            call(Syscall::Fgetxattr.raw(), a3(file, name, got, 4)),
+            call(Syscall::Getxattr.raw(), a3(decoy, name, got, 4)),
+        ];
         let names = below.map(|fd| fd.and_then(link_of));
         let reopened = gone.and_then(st_ino);
         let there_ino = there.and_then(st_ino);
@@ -591,8 +599,8 @@ fn smoke_abi_procfd_link_is_followed_to_the_open_file() -> TestResult {
         if changed != Some(0) {
             return Err("chmod did not reach an unlinked file through its link");
         }
-        if stored != Some(ENOENT) {
-            return Err("setxattr took the link of an unlinked file for a file");
+        if stored != Some(0) || held != [Some(1), Some(ENODATA)] {
+            return Err("setxattr did not reach an unlinked file through its link");
         }
         Ok(())
     })

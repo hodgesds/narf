@@ -8,6 +8,7 @@ use super::*;
 use crate::mt7921::firmware_transport::{
     boot_p2p::management_tx, tests::p2p_management_model::Observer,
 };
+use narf_lib::tcb_arena::TcbArc;
 #[path = "p2p_management_implicit_tests.rs"]
 mod implicit;
 
@@ -56,7 +57,7 @@ fn tx<'a>(
 ) -> Result<Operation<'a>, &'static str> {
     Ok(Box::pin(management_tx::run_session(
         session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         concrete.authority()?,
         0xabc1,
         request,
@@ -418,13 +419,29 @@ fn held() -> Result<(), &'static str> {
             4 => {} // A held real packet outlives the actual finite CNM interval.
             _ => observer.terminal.store(true, Ordering::Release), // TX_FREE/DMA alone, no TXS.
         }
+        if cause == 5 {
+            // mt76_tx_status_check: a status that does not come in time means that
+            // nobody acknowledged the frame. The device and its interface go on.
+            if run(operation) != Ok(false)
+                || !concrete.child.started_current()
+                || session
+                    .p2p_owner
+                    .as_ref()
+                    .is_none_or(|owner| owner.management.tx.is_some() || owner.pending.is_some())
+                || !matches!(session.state, State::RadioReady(_))
+                || session.backend.recovery_trace.len() != resets
+            {
+                return Err("status-less management packet returned ACK or reset the native owner");
+            }
+            continue;
+        }
         if run(operation).is_ok()
             || concrete.child.started_current()
             || session.p2p_owner.is_some()
             || !matches!(session.state, State::RadioReady(_))
             || session.backend.recovery_trace.len() <= resets
         {
-            return Err("cancelled/revoked/expired or status-less management packet returned ACK or escaped actual native retirement");
+            return Err("cancelled/revoked/expired management packet returned ACK or escaped actual native retirement");
         }
         if cause == 0 && concrete.authority().is_err() {
             return Err(

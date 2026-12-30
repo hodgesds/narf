@@ -43,11 +43,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_filesystem::sysfs::Kobject;
 use narf_lib::errno::{EEXIST, ENODEV, EOPNOTSUPP, EPROBE_DEFER};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::fwnode::{fwnode_connection_find_matches, fwnode_property_present, DevconMatch, Fwnode};
 use crate::typec::Orientation;
 use crate::usb_role::SysfsParent;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `TYPEC_MUX_MAX_DEVS`: switches (or muxes) one connector may drive.
 pub const TYPEC_MUX_MAX_DEVS: usize = 3;
@@ -283,8 +285,8 @@ pub struct ClassDevice {
     /// `typec_switch_dev_type.name` / `typec_mux_dev_type.name`.
     devtype: &'static str,
     registered: AtomicBool,
-    kobj: IrqSafeSpinLock<Option<Arc<Kobject>>>,
-    parent: IrqSafeSpinLock<Option<Arc<Kobject>>>,
+    kobj: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
+    parent: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
 }
 
 impl ClassDevice {
@@ -323,7 +325,7 @@ impl ClassDevice {
         self.registered.store(false, Ordering::Release);
     }
     /// The device's sysfs node, once published.
-    pub fn kobject(&self) -> Option<Arc<Kobject>> {
+    pub fn kobject(&self) -> Option<TcbArc<Kobject>> {
         self.kobj.lock().clone()
     }
 }
@@ -408,7 +410,7 @@ impl Member {
 
 /// The class's device list (`typec_mux_class`): switches and muxes share
 /// one namespace, as they share one class.
-static CLASS: IrqSafeSpinLock<Vec<Member>> = IrqSafeSpinLock::new(Vec::new());
+static CLASS: SharedRegistryLock<Vec<Member>> = SharedRegistryLock::new(Vec::new());
 
 fn class_add(member: Member) -> Result<(), i64> {
     let mut class = CLASS.lock();
@@ -434,6 +436,8 @@ pub(crate) fn publish(dev: &ClassDevice, parent: &SysfsParent) {
 /// deferred retry their last orientation, as class work started outside
 /// the caller ([`crate::typec::retry_deferred_typec_muxes`]).
 pub fn typec_switch_register(desc: TypecSwitchDesc) -> Result<Arc<TypecSwitchDev>, i64> {
+    let _shared = SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*desc.ops);
     let name = format!(
         "{}-switch",
         desc.name.as_deref().unwrap_or(desc.parent_name.as_str())
@@ -450,6 +454,8 @@ pub fn typec_switch_register(desc: TypecSwitchDesc) -> Result<Arc<TypecSwitchDev
 
 /// `typec_mux_register`: as [`typec_switch_register`], named `<name>-mux`.
 pub fn typec_mux_register(desc: TypecMuxDesc) -> Result<Arc<TypecMuxDev>, i64> {
+    let _shared = SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*desc.ops);
     let name = format!(
         "{}-mux",
         desc.name.as_deref().unwrap_or(desc.parent_name.as_str())
@@ -484,14 +490,14 @@ pub fn typec_mux_unregister(mux: &Arc<TypecMuxDev>) {
 }
 
 /// Publish a [`SysfsParent::Deferred`] switch under its parent node.
-pub fn typec_switch_publish_under(sw: &Arc<TypecSwitchDev>, parent: &Arc<Kobject>) {
+pub fn typec_switch_publish_under(sw: &Arc<TypecSwitchDev>, parent: &TcbArc<Kobject>) {
     if sw.dev.is_registered() {
         sysfs::publish(&sw.dev, Some(parent));
     }
 }
 
 /// Publish a [`SysfsParent::Deferred`] mux under its parent node.
-pub fn typec_mux_publish_under(mux: &Arc<TypecMuxDev>, parent: &Arc<Kobject>) {
+pub fn typec_mux_publish_under(mux: &Arc<TypecMuxDev>, parent: &TcbArc<Kobject>) {
     if mux.dev.is_registered() {
         sysfs::publish(&mux.dev, Some(parent));
     }

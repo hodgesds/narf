@@ -9,31 +9,33 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::{Deref, DerefMut};
+use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sysctl::ipv4::ignores_routes_with_linkdown;
 
-use super::{iface_src_for, key, FibAlias, Flow4, ROUTE_TABLE};
+use super::{iface_src_for, key, FibAlias, Flow4, Gateway, ROUTE_TABLE};
 use crate::arp_cache::{self, ArpState};
-use crate::ipv4::Ipv4Addr;
+use crate::ipv6::ndp::{self, NeighState};
 
 /// One of several next hops of a route (`struct fib_nh`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Hop {
     pub(crate) iface: String,
-    pub(crate) gateway: Option<Ipv4Addr>,
+    pub(crate) gateway: Option<Gateway>,
     /// `fib_nh_weight`: its share of the flows, 1 to 256.
     pub(crate) weight: u16,
     /// RTNH_F_ONLINK.
     pub(crate) onlink: bool,
     /// RTNH_F_LINKDOWN: the device has no carrier.
-    pub(crate) linkdown: bool,
+    pub(crate) linkdown: AtomicBool,
     /// RTNH_F_DEAD: the device is down.
-    pub(crate) dead: bool,
+    pub(crate) dead: AtomicBool,
 }
 
 /// The next hops of a route with several, and none for another route. The copy of a
-/// route that a lookup returns shares them.
+/// route that a lookup returns shares them, as in Linux those of a `fib_info`: what
+/// becomes of a device is noted in place.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Hops(Option<Arc<Vec<Hop>>>);
 
@@ -45,28 +47,32 @@ impl Deref for Hops {
     }
 }
 
-impl DerefMut for Hops {
-    /// A copy that somebody holds stays as it is.
-    fn deref_mut(&mut self) -> &mut [Hop] {
-        self.0
-            .as_mut()
-            .map_or(&mut [], |hops| Arc::make_mut(hops).as_mut_slice())
-    }
-}
-
 /// A next hop that an RTM_DELROUTE names: the device and the gateway, where
 /// `None` is any.
-pub type HopMatch = (Option<String>, Option<Ipv4Addr>);
+pub type HopMatch = (Option<String>, Option<Gateway>);
 
 impl Hop {
+    pub(crate) fn is_linkdown(&self) -> bool {
+        self.linkdown.load(Ordering::Relaxed)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Relaxed)
+    }
+
+    fn note(&self, dead: bool, linkdown: bool) {
+        self.dead.store(dead, Ordering::Relaxed);
+        self.linkdown.store(linkdown, Ordering::Relaxed);
+    }
+
     /// Whether no flow is given to it now.
     pub(crate) fn unusable(&self) -> bool {
-        self.dead || (self.linkdown && ignores_routes_with_linkdown(&self.iface))
+        self.is_dead() || (self.is_linkdown() && ignores_routes_with_linkdown(&self.iface))
     }
 
     /// `fib_lookup_good_nhc`.
     fn serves(&self, flow: &Flow4<'_>) -> bool {
-        !self.dead
+        !self.is_dead()
             && (flow.any_carrier || !self.unusable())
             && flow.oif.is_none_or(|name| self.iface == name)
     }
@@ -80,11 +86,18 @@ impl Hop {
     }
 
     /// `fib_good_nh`: the neighbour is not one that has no answer so far.
-    fn answers(&self) -> bool {
-        let state = self
-            .gateway
-            .and_then(|gateway| arp_cache::entry_state(&self.iface, gateway.0));
-        !matches!(state, Some(ArpState::Incomplete | ArpState::Failed))
+    fn answers(&self, net_ns_id: u64) -> bool {
+        match self.gateway {
+            Some(Gateway::V4(router)) => {
+                let state = arp_cache::entry_state(&self.iface, router.0);
+                !matches!(state, Some(ArpState::Incomplete | ArpState::Failed))
+            }
+            Some(Gateway::V6(router)) => {
+                let state = ndp::state_in(net_ns_id, &self.iface, &router);
+                !matches!(state, Some(NeighState::Incomplete | NeighState::Failed))
+            }
+            None => true,
+        }
     }
 }
 
@@ -97,18 +110,25 @@ impl FibAlias {
         self.route.iface = first.iface.clone();
         self.route.gateway = first.gateway;
         self.onlink = first.onlink;
-        self.linkdown = first.linkdown;
+        self.linkdown = first.is_linkdown();
         self.hops = Hops((hops.len() > 1).then(|| Arc::new(hops)));
         self
     }
 
     /// Whether some next hop is out of `iface` (`fib_info_nh_uses_dev`).
     pub(crate) fn leaves_by(&self, iface: &str) -> bool {
-        self.route.iface == iface || self.hops.iter().any(|hop| hop.iface == iface)
+        match &self.nh {
+            Some(nh) => nh.shape().leaves_by(iface),
+            None => self.route.iface == iface || self.hops.iter().any(|hop| hop.iface == iface),
+        }
     }
 
     pub(super) fn a_hop_serves(&self, flow: &Flow4<'_>) -> bool {
-        self.hops.iter().any(|hop| hop.serves(flow))
+        match &self.nh {
+            // `nexthop_get_nhc_lookup`: it goes with its device, so that is up.
+            Some(nh) => flow.oif.is_none_or(|name| nh.shape().leaves_by(name)),
+            None => self.hops.iter().any(|hop| hop.serves(flow)),
+        }
     }
 
     /// Whether both have the same next hops, where they have several.
@@ -120,36 +140,58 @@ impl FibAlias {
     /// `fib_nh_match` with RTA_MULTIPATH: whether the next hops are those of
     /// `asked`, in their order.
     pub(super) fn has_hops(&self, asked: &[HopMatch]) -> bool {
-        let named = |at: usize, iface: &str, gateway: Option<Ipv4Addr>| {
+        let named = |at: usize, iface: &str, gateway: Option<Gateway>| {
             asked.get(at).is_some_and(|(dev, gw)| {
                 dev.as_ref().is_none_or(|dev| dev == iface) && (gw.is_none() || *gw == gateway)
             })
         };
         if self.hops.is_empty() {
-            return named(0, &self.route.iface, self.route.gateway);
+            return self.nh.is_none() && named(0, &self.route.iface, self.route.gateway);
         }
         let mut hops = self.hops.iter().enumerate();
         hops.all(|(at, hop)| named(at, &hop.iface, hop.gateway))
     }
 
     /// `fib_select_multipath`: this route through the one next hop that `flow`
-    /// takes. One out of a device that the flow names goes first; else each has
+    /// takes. One out of a device that the flow names goes first, of several the one that
+    /// the hash falls to, if it does; else each has
     /// as many of the hashes as its weight says, but for one whose source
-    /// address the sender has already.
-    pub(super) fn for_flow(self, flow: &Flow4<'_>) -> Self {
+    /// address the sender has already. `None` where an object that it leads through
+    /// has changed since the route was found, and has no way for `flow` any more.
+    pub(super) fn for_flow(self, flow: &Flow4<'_>) -> Option<Self> {
+        self.through_hop(flow, true)
+    }
+
+    /// [`Self::for_flow`] for who asks about the way and sends no packet: a group does not
+    /// count one, and its bucket is as idle as before.
+    pub(super) fn shown_to(self, flow: &Flow4<'_>) -> Option<Self> {
+        self.through_hop(flow, false)
+    }
+
+    fn through_hop(self, flow: &Flow4<'_>, sends: bool) -> Option<Self> {
+        if self.nh.is_some() {
+            return self.through_object(flow, sends);
+        }
         if self.hops.is_empty() {
-            return self;
+            return Some(self);
         }
         let first = |name: Option<&str>| {
             let mut hops = self.hops.iter();
             hops.position(|hop| hop.serves(flow) && name.is_none_or(|name| hop.iface == name))
         };
-        let named = flow.oif.or(flow.preferred);
-        let at = named
-            .and_then(|name| first(Some(name)))
-            .or_else(|| self.by_hash(flow))
-            .or_else(|| first(None));
-        self.only(at.unwrap_or(0))
+        let at = match (flow.oif, flow.preferred) {
+            (Some(name), _) => first(Some(name)).or_else(|| self.by_hash(flow)),
+            (None, Some(name)) => {
+                let by_hash = self.by_hash(flow);
+                by_hash
+                    .filter(|at| self.hops[*at].iface == name)
+                    .or_else(|| first(Some(name)))
+                    .or(by_hash)
+            }
+            (None, None) => self.by_hash(flow),
+        };
+        let at = at.or_else(|| first(None));
+        Some(self.only(at.unwrap_or(0)))
     }
 
     fn by_hash(&self, flow: &Flow4<'_>) -> Option<usize> {
@@ -158,12 +200,14 @@ impl FibAlias {
         let ask = narf_lib::sysctl::multipath::ipv4_uses_neigh();
         let usable = || self.hops.iter().enumerate().filter(|(_, h)| !h.unusable());
         let total: u64 = usable().map(|(_, hop)| u64::from(hop.weight)).sum();
+        // One may come back between the two looks at them.
+        let total = total.max(1);
         let mut upto = 0;
         // The place and the score of the best so far.
         let mut best: Option<(usize, u8)> = None;
         for (at, hop) in usable() {
             upto += u64::from(hop.weight);
-            if ask && !hop.answers() {
+            if ask && !hop.answers(flow.net_ns_id) {
                 continue;
             }
             let mut score = 0;
@@ -172,7 +216,7 @@ impl FibAlias {
                 score += 1;
             }
             if own.is_some_and(|own| {
-                iface_src_for(&hop.iface, hop.gateway.unwrap_or(flow.dst)) == own
+                iface_src_for(&hop.iface, hop.gateway.unwrap_or(Gateway::V4(flow.dst))) == own
             }) {
                 score += 2;
             }
@@ -185,34 +229,34 @@ impl FibAlias {
 
     /// This route through its next hop at `at` alone.
     fn only(mut self, at: usize) -> Self {
-        let hop = core::mem::take(&mut self.hops)[at].clone();
-        self.route.iface = hop.iface;
+        let hops = core::mem::take(&mut self.hops);
+        let hop = &hops[at];
+        self.route.iface.clone_from(&hop.iface);
         self.route.gateway = hop.gateway;
         self.onlink = hop.onlink;
-        self.linkdown = hop.linkdown;
+        self.linkdown = hop.is_linkdown();
         self
     }
 
     /// `fib_sync_down_dev` for a route with several next hops: those out of
     /// `iface` are dead. Returns whether another one is left.
-    pub(super) fn device_gone(&mut self, iface: &str) -> bool {
-        for hop in self.hops.iter_mut().filter(|hop| hop.iface == iface) {
-            hop.dead = true;
-            hop.linkdown = true;
+    pub(super) fn device_gone(&self, iface: &str) -> bool {
+        for hop in self.hops.iter().filter(|hop| hop.iface == iface) {
+            hop.note(true, true);
         }
-        self.hops.iter().any(|hop| !hop.dead)
+        self.hops.iter().any(|hop| !hop.is_dead())
     }
 
-    pub(super) fn carrier_of(&mut self, iface: &str, carrier: bool) {
-        for hop in self.hops.iter_mut().filter(|hop| hop.iface == iface) {
-            hop.linkdown = hop.dead || !carrier;
+    pub(super) fn carrier_of(&self, iface: &str, carrier: bool) {
+        for hop in self.hops.iter().filter(|hop| hop.iface == iface) {
+            hop.note(hop.is_dead(), hop.is_dead() || !carrier);
         }
     }
 }
 
 impl Flow4<'_> {
     /// `fib_multipath_hash`.
-    fn multipath_hash(&self) -> u32 {
+    pub(super) fn multipath_hash(&self) -> u32 {
         let own = crate::multipath::Keys {
             v6: false,
             src: key(self.src),
@@ -222,16 +266,18 @@ impl Flow4<'_> {
             sport: self.sport,
             dport: self.dport,
         };
-        crate::multipath::hash(&own, self.packet)
+        crate::multipath::hash(self.net_ns_id, &own, self.packet)
     }
 }
 
 /// `fib_sync_up`: `iface` is up, so the next hops out of it are used again.
 pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
-    ROUTE_TABLE.of(net_ns_id).lock().retain(|alias| {
-        for hop in alias.hops.iter_mut().filter(|hop| hop.iface == iface) {
-            hop.dead = false;
-            hop.linkdown = false;
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let mut fib = fib.lock();
+    fib.changed();
+    fib.retain(|alias| {
+        for hop in alias.hops.iter().filter(|hop| hop.iface == iface) {
+            hop.note(false, false);
         }
         true
     });

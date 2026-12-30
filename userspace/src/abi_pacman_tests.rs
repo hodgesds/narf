@@ -20,13 +20,13 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::FsInstance;
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const O_RDONLY: u64 = 0;
 const O_WRONLY: u64 = 1;
@@ -254,7 +254,7 @@ fn with_btrfs_at(at: &str, body: impl FnOnce() -> Result<(), &'static str>) -> T
             .mount_arc(
                 &bootstrap_mount_authority(),
                 at,
-                Arc::clone(&volume) as Arc<dyn FsInstance>,
+                TcbArc::clone(&volume) as TcbArc<dyn FsInstance>,
             )
             .map_err(|_| "attaching the btrfs fixture failed")?;
         let outcome = body();
@@ -466,7 +466,7 @@ fn smoke_pacman_ldconfig_btrfs_subvolume_root() -> TestResult {
         flush_deactivations_for_test();
         narf_block::register_block_device(
             LAPTOP_DISK,
-            Arc::new(SparseDevice::from_sparse(LAPTOP_FIXTURE)),
+            narf_lib::tcb_arena::TcbArc::new(SparseDevice::from_sparse(LAPTOP_FIXTURE)),
         );
         let device = alloc::format!("/dev/{LAPTOP_DISK}");
         let outcome = (|| {
@@ -562,7 +562,7 @@ fn smoke_pacman_ldconfig_btrfs_mounted_at_root() -> TestResult {
         flush_deactivations_for_test();
         narf_block::register_block_device(
             LAPTOP_DISK,
-            Arc::new(SparseDevice::from_sparse(LAPTOP_FIXTURE)),
+            narf_lib::tcb_arena::TcbArc::new(SparseDevice::from_sparse(LAPTOP_FIXTURE)),
         );
         let device = alloc::format!("/dev/{LAPTOP_DISK}");
         let outcome = (|| {
@@ -1052,7 +1052,7 @@ fn smoke_pacman_mount_sources() -> TestResult {
         let image = crate::abi_fault_write_tests::btrfs_decode_sparse(DEFAULT_SUBVOL_FIXTURE);
         narf_block::register_block_device(
             MOUNT_DISK,
-            Arc::new(ImageDevice {
+            narf_lib::tcb_arena::TcbArc::new(ImageDevice {
                 data: narf_lib::sync::IrqSafeSpinLock::new(image),
             }),
         );
@@ -1139,7 +1139,7 @@ fn smoke_pacman_btrfs_ssd_follows_rotational() -> TestResult {
         let image = crate::abi_fault_write_tests::btrfs_decode_sparse(DEFAULT_SUBVOL_FIXTURE);
         narf_block::register_block_device(
             DISK,
-            Arc::new(ImageDevice {
+            narf_lib::tcb_arena::TcbArc::new(ImageDevice {
                 data: narf_lib::sync::IrqSafeSpinLock::new(image),
             }),
         );

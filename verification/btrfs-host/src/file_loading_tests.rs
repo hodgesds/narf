@@ -8,11 +8,12 @@
 use super::*;
 use crate::host::block_on;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
 // The harness models one boot's block registry and scheduler.
 static BOOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn fixture(name: &str) -> (PathBuf, Vec<Arc<dyn FsInstance>>) {
+fn fixture(name: &str) -> (PathBuf, Vec<TcbArc<dyn FsInstance>>) {
     host::init();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/btrfs-host-file-loading")
@@ -21,12 +22,12 @@ fn fixture(name: &str) -> (PathBuf, Vec<Arc<dyn FsInstance>>) {
     let image = dir.join("root.img");
     fixture::unsparse(&fixture::testdata().join("fixture-bgt.img.sparse"), &image);
     let (fsid, nodesize, _) = dev::image_identity(&image);
-    let dev = Arc::new(RecDev::open(&image, 512, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&image, 512, fsid, nodesize));
     narf::register_root(dev, &fsid).unwrap();
     (image, narf::mount_root_rw(&fsid, "@", &[]).unwrap())
 }
 
-async fn read_exact(file: &Arc<dyn FileOps>, expected: &[u8]) {
+async fn read_exact(file: &TcbArc<dyn FileOps>, expected: &[u8]) {
     let mut actual = vec![0; expected.len()];
     assert_eq!(file.read(0, &mut actual).await.unwrap(), actual.len());
     assert_eq!(actual, expected);
@@ -161,7 +162,7 @@ fn unlinked_inode_is_recovered_after_a_crash() {
     narf::reset();
     linux::check(&crash, true).unwrap();
     let (fsid, nodesize, _) = dev::image_identity(&crash);
-    let dev = Arc::new(RecDev::open(&crash, 512, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&crash, 512, fsid, nodesize));
     narf::register_root(dev, &fsid).unwrap();
     let views = narf::mount_root_rw(&fsid, "@", &[]).unwrap();
     let core = narf_drivers_fs_btrfs::registry::instance_for(&fsid).unwrap();

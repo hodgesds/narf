@@ -18,11 +18,13 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -79,6 +81,8 @@ fn pinned(cpu: usize) -> narf_scheduler::TaskSpec {
 fn wait_until(ns: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = narf_time::monotonic_ns().saturating_add(ns);
     loop {
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         if done() {
             return true;
         }
@@ -154,9 +158,9 @@ impl Disk {
 /// One mounted test filesystem: its writeback context, its page cache, its
 /// disk. Dropping it unmounts, and puts the dirty knobs back.
 struct Fixture {
-    bdi: Arc<BackingDevInfo>,
-    cache: Arc<PageCache>,
-    disk: Arc<Disk>,
+    bdi: TcbArc<BackingDevInfo>,
+    cache: TcbArc<PageCache>,
+    disk: TcbArc<Disk>,
     knobs: KnobSnapshot,
     /// Dirty and writeback pages in the system when the fixture was made:
     /// thresholds are set relative to it, so other filesystems' pages do
@@ -169,14 +173,14 @@ impl Fixture {
         let knobs = dirty_throttle::__knobs_for_test();
         dirty_throttle::__reset_current_task_throttle();
         let bdi = BackingDevInfo::register(name);
-        let cache = Arc::new(PageCache::with_capacity(4096));
+        let cache = TcbArc::new(PageCache::new());
         cache.attach_bdi(&bdi);
         let base = writeback::node_page_state_snapshot(NodeStat::FileDirty)
             + writeback::node_page_state_snapshot(NodeStat::Writeback);
         Self {
             bdi,
             cache,
-            disk: Arc::new(Disk {
+            disk: TcbArc::new(Disk {
                 pages: IrqSafeSpinLock::new(BTreeMap::new()),
                 writes: AtomicUsize::new(0),
                 inode_writes: AtomicUsize::new(0),
@@ -209,14 +213,14 @@ impl Drop for Fixture {
 struct Node {
     ino: u64,
     mapping: FileMapping,
-    wb: Arc<WbInode>,
-    disk: Arc<Disk>,
+    wb: TcbArc<WbInode>,
+    disk: TcbArc<Disk>,
 }
 
 impl Node {
-    fn new(fx: &Fixture, ino: u64) -> Arc<Self> {
-        Arc::new_cyclic(|weak: &Weak<Self>| {
-            let ops: Weak<dyn InodeWritebackOps> = weak.clone();
+    fn new(fx: &Fixture, ino: u64) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|weak: &TcbWeak<Self>| {
+            let ops: TcbWeak<dyn InodeWritebackOps> = weak.clone();
             let wb = WbInode::new(&fx.bdi, fx.cache.clone(), 0, ino, ops);
             Self {
                 ino,
@@ -295,8 +299,8 @@ impl InodeWritebackOps for Node {
 struct GatedNode {
     ino: u64,
     mapping: FileMapping,
-    wb: Arc<WbInode>,
-    disk: Arc<Disk>,
+    wb: TcbArc<WbInode>,
+    disk: TcbArc<Disk>,
     /// 0 stalls `writepages`, 1 returns without writing, 2 writes, 3
     /// stalls with a folio under writeback. Changed only by
     /// [`GatedNode::set_gate`], which wakes a stalled pass.
@@ -308,9 +312,9 @@ struct GatedNode {
 }
 
 impl GatedNode {
-    fn new(fx: &Fixture, ino: u64) -> Arc<Self> {
-        Arc::new_cyclic(|weak: &Weak<Self>| {
-            let ops: Weak<dyn InodeWritebackOps> = weak.clone();
+    fn new(fx: &Fixture, ino: u64) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|weak: &TcbWeak<Self>| {
+            let ops: TcbWeak<dyn InodeWritebackOps> = weak.clone();
             let wb = WbInode::new(&fx.bdi, fx.cache.clone(), 0, ino, ops);
             Self {
                 ino,
@@ -435,14 +439,14 @@ impl InodeWritebackOps for GatedNode {
 /// counts the calls, for the retry cap.
 struct OomNode {
     mapping: FileMapping,
-    wb: Arc<WbInode>,
+    wb: TcbArc<WbInode>,
     calls: AtomicU32,
 }
 
 impl OomNode {
-    fn new(fx: &Fixture, ino: u64) -> Arc<Self> {
-        Arc::new_cyclic(|weak: &Weak<Self>| {
-            let ops: Weak<dyn InodeWritebackOps> = weak.clone();
+    fn new(fx: &Fixture, ino: u64) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|weak: &TcbWeak<Self>| {
+            let ops: TcbWeak<dyn InodeWritebackOps> = weak.clone();
             let wb = WbInode::new(&fx.bdi, fx.cache.clone(), 0, ino, ops);
             Self {
                 mapping: FileMapping::with_host(wb.clone()),
@@ -564,7 +568,7 @@ fn smoke_writeback_periodic_pass_writes_expired_inodes() -> TestResult {
     if fx.bdi.stat_sum(WbStat::Reclaimable) != 0 || fx.bdi.stat_sum(WbStat::Writeback) != 0 {
         return TestResult::Fail("written pages are still accounted dirty");
     }
-    if Arc::strong_count(&node) != 1 {
+    if TcbArc::strong_count(&node) != 1 {
         return TestResult::Fail("a clean inode still holds its node");
     }
     TestResult::Pass
@@ -914,7 +918,7 @@ kernel_test_in!(
 /// themselves; `sync(2)`'s wake reaches the device's flusher first.
 fn smoke_writeback_sync_writes_every_inode() -> TestResult {
     let fx = Fixture::new("wb-test-sync");
-    let nodes: Vec<Arc<Node>> = (1..=3).map(|ino| Node::new(&fx, ino)).collect();
+    let nodes: Vec<TcbArc<Node>> = (1..=3).map(|ino| Node::new(&fx, ino)).collect();
     for (index, node) in nodes.iter().enumerate() {
         if !node.write_pages(0..5, 0xF0 + index as u8) {
             return TestResult::Fail("could not write to the page cache");
@@ -1152,46 +1156,52 @@ kernel_test_in!(
     smoke_writeback_mmap_store_survives_sync
 );
 
-/// Reclaim is offered a mapped page to unmap while it is clean, and not while it
-/// holds a store that is not written.
-fn smoke_writeback_mapped_page_is_offered_to_reclaim_when_clean() -> TestResult {
+/// Reclaim has a mapped page taken out of the mappings, by its file and its place there.
+/// One with a store that is not written stays in the cache until it is written.
+fn smoke_writeback_mapped_page_goes_once_written() -> TestResult {
+    const ANCHOR: usize = 0x5eed_0002;
+    static ASKED: IrqSafeSpinLock<Option<(usize, u64, u64)>> = IrqSafeSpinLock::new(None);
+    fn unmap(anchor: usize, pages: &[(u64, u64)]) {
+        for &(offset, phys) in pages {
+            // Others may be reclaimed meanwhile, and faulted in again.
+            if anchor == ANCHOR {
+                *ASKED.lock() = Some((anchor, offset, phys));
+                page_cache::release_mapped_folio(phys);
+            }
+        }
+    }
+
     let fx = Fixture::new("wb-test-mapped-reclaim");
+    page_cache::register_for_reclaim(&fx.cache);
     let node = Node::new(&fx, 1);
     let Some(folio) = node.folio(0) else {
         return TestResult::Fail("could not fill the page");
     };
-    let phys = node.mapping.mmap_frame(&folio, 0x5eed_0002);
-    // Other pages may be mapped too: go on from this one.
-    let offered = || {
-        let mut pages = [page_cache::MappedPage::default(); 1];
-        let (found, next) = page_cache::mapped_clean_pages(phys, &mut pages);
-        (found == 1 && pages[0].phys == phys && next == phys + 4096)
-            .then_some((pages[0].anchor, pages[0].offset))
-    };
-    let clean = offered();
+    let phys = node.mapping.mmap_frame(&folio, ANCHOR);
+    drop(folio);
+    let (first, last) = (page_cache::PageKey::FIRST, page_cache::PageKey::LAST);
+    let reclaim = || fx.cache.__reclaim_for_test(first, last);
+    let before = page_cache::__swap_unmap_hook(Some(unmap));
     let stored = page_cache::mapped_folio_write_fault(phys);
-    let dirty = offered();
+    let while_dirty = (reclaim(), fx.cache.len(), ASKED.lock().take());
     let synced = poll(writeback::sync_inodes_sb(&fx.bdi)).is_some();
-    let written = offered();
-    page_cache::release_mapped_folio(phys);
-    let unmapped = offered();
-    if clean != Some((0x5eed_0002, 0)) {
-        return TestResult::Fail("a clean mapped page is not offered to reclaim");
+    let once_written = (reclaim(), fx.cache.len(), ASKED.lock().take());
+    page_cache::__swap_unmap_hook(before);
+    if while_dirty.2 != Some((ANCHOR, 0, phys)) {
+        page_cache::release_mapped_folio(phys);
+        return TestResult::Fail("reclaim did not have the mapped page unmapped");
     }
-    if !stored || dirty.is_some() {
-        return TestResult::Fail("a page with an unwritten store is offered to reclaim");
+    if !stored || while_dirty.0 != 0 || while_dirty.1 != 1 {
+        return TestResult::Fail("reclaim took a page with an unwritten store");
     }
-    if !synced || written.is_none() {
-        return TestResult::Fail("a written page is not offered to reclaim");
-    }
-    if unmapped.is_some() {
-        return TestResult::Fail("a page that nobody maps is offered to be unmapped");
+    if !synced || once_written != (1, 0, None) {
+        return TestResult::Fail("reclaim left the page once it was written");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/writeback",
-    smoke_writeback_mapped_page_is_offered_to_reclaim_when_clean
+    smoke_writeback_mapped_page_goes_once_written
 );
 
 /// Truncate under writeback: the filesystem must not free or reuse the
@@ -1297,7 +1307,7 @@ fn smoke_writeback_unmount_persists_and_lets_go() -> TestResult {
         return TestResult::Fail("could not write to the page cache");
     }
     // The last close.
-    let weak = Arc::downgrade(&node);
+    let weak = TcbArc::downgrade(&node);
     drop(node);
     if weak.upgrade().is_none() {
         return TestResult::Fail("a dirty inode was evicted with its data unwritten");
@@ -1320,7 +1330,7 @@ fn smoke_writeback_unmount_persists_and_lets_go() -> TestResult {
     if fx.bdi.__listed_inodes() != 0
         || fx.bdi.has_dirty_io()
         || fx.bdi.flusher_pending()
-        || Arc::strong_count(&stuck) != 1
+        || TcbArc::strong_count(&stuck) != 1
     {
         return TestResult::Fail("an unregistered device still holds inodes");
     }
@@ -1742,16 +1752,16 @@ fn smoke_writeback_unlinked_inode_is_not_kept() -> TestResult {
     if !node.write_pages(0..4, 0x81) {
         return TestResult::Fail("could not write to the page cache");
     }
-    if Arc::strong_count(&node) != 2 {
+    if TcbArc::strong_count(&node) != 2 {
         return TestResult::Fail("a dirty inode is not held for writeback");
     }
     node.wb.clear_nlink();
-    if Arc::strong_count(&node) != 1 {
+    if TcbArc::strong_count(&node) != 1 {
         return TestResult::Fail("an unlinked inode is still held for writeback");
     }
     // A name for it (`linkat` of an `O_TMPFILE` file), and gone again.
     node.wb.restore_nlink();
-    if Arc::strong_count(&node) != 2 {
+    if TcbArc::strong_count(&node) != 2 {
         return TestResult::Fail("a dirty inode that got a link is not held for writeback");
     }
     node.wb.clear_nlink();

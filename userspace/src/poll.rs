@@ -23,8 +23,8 @@
 //! `sys_poll` is called from `handlers.rs`; `do_poll` is the shared
 //! body re-used by `sys_select` / `sys_pselect6`.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FileOps;
 
@@ -72,7 +72,7 @@ pub fn do_poll(task_id: u64, fds: &mut [PollFd], timeout_ms: i64) -> usize {
 fn do_poll_until(task_id: u64, fds: &mut [PollFd], deadline_ns: Option<u64>) -> usize {
     loop {
         // --- one pass: query every fd ---
-        // Snapshot each open fd's `Arc<dyn FileOps>` under the fd-table lock,
+        // Snapshot each open fd's `TcbArc<dyn FileOps>` under the fd-table lock,
         // then release the lock BEFORE calling `poll_readiness()`. A nested
         // epoll fd's `poll_readiness` re-enters `fd::with_table` to poll its
         // children; polling while still holding the (non-reentrant) lock
@@ -81,7 +81,7 @@ fn do_poll_until(task_id: u64, fds: &mut [PollFd], deadline_ns: Option<u64>) -> 
         // `poll_fd_readiness` / `EpollInstance::poll_readiness`.
         let mut n_ready = 0usize;
         for part in fds.chunks_mut(POLL_CHUNK) {
-            let files: Vec<Option<(Arc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
+            let files: Vec<Option<(TcbArc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
                 part.iter()
                     .map(|item| {
                         if item.fd < 0 {
@@ -394,7 +394,7 @@ pub(crate) fn poll_scan(task_id: u64, fds: &mut [PollFd]) -> usize {
 
 /// `do_pollfd` for each of `fds` that `files` has a slot for, `None` being a
 /// closed descriptor.
-fn scan_files(fds: &mut [PollFd], files: &[Option<(Arc<dyn FileOps>, u64)>]) -> usize {
+fn scan_files(fds: &mut [PollFd], files: &[Option<(TcbArc<dyn FileOps>, u64)>]) -> usize {
     let mut n_ready = 0usize;
     for (item, slot) in fds.iter_mut().zip(files) {
         if item.fd < 0 {
@@ -409,11 +409,12 @@ fn scan_files(fds: &mut [PollFd], files: &[Option<(Arc<dyn FileOps>, u64)>]) -> 
                 n_ready += 1;
             }
             Some((o, offset)) => {
-                let mask = o.poll_readiness_at(*offset);
                 // ERR/HUP/NVAL are always returned, even if the caller didn't
                 // ask for them (POSIX).
                 let always = (POLL_ERR | POLL_HUP | POLL_NVAL) as u16;
-                let ready = (mask as u16) & (item.events | always);
+                let interest = item.events | always;
+                let mask = o.poll_readiness_for(*offset, u32::from(interest));
+                let ready = (mask as u16) & interest;
                 item.revents = ready;
                 if ready != 0 {
                     // The scans are used only by paths that immediately
@@ -443,7 +444,7 @@ fn resolve_poll_files(
     task_id: u64,
     fds: &[PollFd],
     at: usize,
-) -> Vec<Option<(Arc<dyn FileOps>, u64)>> {
+) -> Vec<Option<(TcbArc<dyn FileOps>, u64)>> {
     let part = &fds[at..fds.len().min(at + POLL_CHUNK)];
     // Snapshot ops under the lock, poll OUTSIDE it — a nested epoll fd's
     // `poll_readiness` re-enters the fd-table lock (see `do_poll`).
@@ -459,7 +460,7 @@ fn resolve_poll_files(
         let held = t.poll_files.lock();
         (held.len() == fds.len()).then(|| held[at..at + part.len()].to_vec())
     });
-    let files: Vec<Option<(Arc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
+    let files: Vec<Option<(TcbArc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
         part.iter()
             .enumerate()
             .map(|(i, item)| {
@@ -502,7 +503,7 @@ fn poll_nearest_deadline(task_id: u64, fds: &[PollFd]) -> Option<u64> {
     // (same re-entrancy as `poll_readiness`; see `poll_scan`).
     let mut best: Option<u64> = None;
     for part in fds.chunks(POLL_CHUNK) {
-        let ops: Vec<Arc<dyn FileOps>> = fd::with_table(task_id, |t| {
+        let ops: Vec<TcbArc<dyn FileOps>> = fd::with_table(task_id, |t| {
             part.iter()
                 .filter(|item| item.fd >= 0)
                 .filter_map(|item| t.get(item.fd as u32).map(|e| e.ops.clone()))
@@ -707,8 +708,9 @@ pub(crate) fn installed_poll_files_ready(task_id: u64) -> bool {
         // `.flatten()` skips the `None` slots — an ignored negative-fd entry
         // (poll skips it), never ready.
         for (ops, offset, events) in files.iter().flatten() {
-            let mask = ops.poll_readiness_at(*offset) as u16;
-            if mask & ((*events as u16) | always) != 0 {
+            let interest = (*events as u16) | always;
+            let mask = ops.poll_readiness_for(*offset, u32::from(interest)) as u16;
+            if mask & interest != 0 {
                 return true;
             }
         }

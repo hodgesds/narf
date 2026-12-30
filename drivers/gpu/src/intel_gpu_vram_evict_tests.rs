@@ -33,7 +33,7 @@ fn poll_now<F: core::future::Future>(future: F) -> F::Output {
 
 pub(super) struct EvictBackend {
     platform: GtPlatform,
-    mailbox: Arc<Mailbox>,
+    mailbox: TcbArc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     pool: narf_lib::tcb_arena::TcbArc<Vram>,
     copies: core::sync::atomic::AtomicUsize,
@@ -143,7 +143,7 @@ pub(super) fn evict_fixture(
 ) -> (
     narf_memory::frame::PhysFrame,
     narf_lib::tcb_arena::TcbArc<Vram>,
-    Arc<EvictBackend>,
+    TcbArc<EvictBackend>,
     DeviceInfo,
 ) {
     let (w, _arena, mut gt) = hardware_model(platform, ack);
@@ -172,7 +172,7 @@ pub(super) fn evict_fixture(
     }
     .unwrap();
     vram_clear::fixture_seed(0, len, bar.virt);
-    let mailbox = Arc::new(Mailbox {
+    let mailbox = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
@@ -181,7 +181,7 @@ pub(super) fn evict_fixture(
         })),
         pending: IrqSafeSpinLock::new(Vec::new()),
     });
-    let backend = Arc::new(EvictBackend {
+    let backend = TcbArc::new(EvictBackend {
         platform,
         mailbox,
         facts: gt.device_facts().unwrap(),
@@ -278,6 +278,57 @@ fn smoke_dg2_vram_evict_saves_flat_ccs_and_migrates_back() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/intel_gpu_xe",
     smoke_dg2_vram_evict_saves_flat_ccs_and_migrates_back
+);
+
+/// xe_bo_move of a DONTNEED buffer out of VRAM: its contents are dropped, not
+/// copied, and it gets no memory again (xe_gpuvm_validate).
+fn smoke_vram_evict_purges_dontneed_without_a_copy() -> TestResult {
+    let (frame, pool, backend, info) = evict_fixture(GtPlatform::Battlemage, 0xdfc);
+    let file = RenderFile::new();
+    let user = Cpu::new();
+    let epoch = backend.status().unwrap().epoch;
+    let handle = create_vram_bo(&file, &info, &user, 65536, 2).unwrap();
+    let object = file.gem.object(handle).unwrap();
+    assert!(object.madvise_purgeable(true));
+    let evict = || {
+        poll_now(crate::intel_gpu_gem::GemObject::evict_to_system(
+            &object,
+            backend.as_ref(),
+            epoch,
+            false,
+        ))
+    };
+    assert_eq!(evict(), Ok(65536));
+    assert_eq!(pool.used(), 0);
+    assert_eq!(backend.copies.load(Ordering::Relaxed), 0);
+    assert!(object.is_purged() && !object.is_vram());
+    assert!(!object.madvise_purgeable(false));
+    assert_eq!(object.read(0, &mut [0; 4]), Err(FsError::BadAddress));
+    assert_eq!(evict(), Ok(0));
+    assert_eq!(
+        poll_now(crate::intel_gpu_gem::GemObject::migrate_to_vram(
+            &object,
+            backend.as_ref(),
+            &pool,
+            true,
+            epoch,
+        )),
+        Err(FsError::Unsupported)
+    );
+    assert_eq!(pool.used(), 0);
+
+    drop(object);
+    drop(file);
+    drop(info);
+    drop(backend);
+    drop(pool);
+    vram_clear::fixture_finish();
+    narf_memory::frame::free_pages(frame, 6);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_xe",
+    smoke_vram_evict_purges_dontneed_without_a_copy
 );
 
 fn smoke_bmg_vram_oom_eviction_exec_remigration_and_suspend_drain() -> TestResult {

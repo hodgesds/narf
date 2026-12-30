@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{BT_SECURITY_HIGH, BT_SECURITY_MEDIUM};
 
-use super::{with_core, PumpCore, STATUS_KEY_MISSING};
+use super::{with_core, OutboundKind, OutboundState, PumpCore, STATUS_KEY_MISSING};
 use crate::classic::{self, ClassicPhase};
 use crate::classic_security::{
     self as sec, ConfirmAnswer, IoCapAnswer, LinkKey, Pairing, UserWait,
@@ -50,9 +50,14 @@ pub(crate) const MAX_CLASSIC_PAIRINGS: usize = 16;
 /// ACL link type in a Connection Request (§7.7.4).
 const LINK_TYPE_ACL: u8 = 0x01;
 
+/// HCI error 0x1F, Unspecified Error.
+const ERR_UNSPECIFIED: u8 = 0x1F;
+
 /// Role byte for Accept_Connection_Request: stay peripheral (Linux
 /// answers 0x01 unless the host asked to be central).
 const ROLE_REMAIN_PERIPHERAL: u8 = 0x01;
+/// The other one: ask for a role switch.
+const ROLE_BECOME_CENTRAL: u8 = 0x00;
 
 /// Why [`classic_pair`] could not start a pairing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -155,7 +160,8 @@ impl PumpCore {
                 let bondable = crate::mgmt::bondable(index as u16);
                 let answer = sec::io_capability_answer(self.pairing_entry(&bd), bondable);
                 let cmd = match answer {
-                    IoCapAnswer::Reply { io_cap, oob, auth } => {
+                    IoCapAnswer::Reply { io_cap, auth } => {
+                        let oob = crate::mgmt::bredr_present(index as u16, &bd);
                         classic::build_io_capability_reply_raw(bd, io_cap, oob, auth)
                     }
                     IoCapAnswer::Reject => classic::build_io_capability_negative_reply(
@@ -188,7 +194,11 @@ impl PumpCore {
             // No OOB data is ever offered (IO Capability Reply sends
             // OOB 0), so a request for it is refused.
             if let Some(bd) = parse_bd_addr_event(event, EventCode::RemoteOobDataRequest) {
-                self.send_classic(&classic::build_remote_oob_data_negative_reply(bd));
+                let cmd = match crate::mgmt::bredr_answer(index as u16, &bd) {
+                    Some(values) => classic::build_remote_oob_data_reply(bd, &values),
+                    None => classic::build_remote_oob_data_negative_reply(bd),
+                };
+                self.send_classic(&cmd);
             }
         } else if code == EventCode::SimplePairingComplete as u8 {
             if let Some(c) = SimplePairingComplete::parse(event) {
@@ -207,20 +217,26 @@ impl PumpCore {
     }
 
     /// Connection Request (§7.7.4, Linux `hci_conn_request_evt`).
-    /// Blocked peers and a controller that is not connectable are
-    /// refused with Unacceptable BD_ADDR; so are synchronous links,
-    /// which no listener here accepts. A full link table refuses
-    /// with Limited Resources. Anything else is accepted, staying
-    /// peripheral.
+    /// A request under our own address, a blocked peer and one to a
+    /// controller that is not connectable are refused with
+    /// Unacceptable BD_ADDR; so are synchronous links, which no
+    /// listener here accepts. A full link table refuses
+    /// with Limited Resources. Anything else is accepted, in the role of
+    /// [`Self::role_for_incoming`].
     fn on_connection_request(&mut self, req: &ConnectionRequest) {
         let index = self.index as u16;
         let mut key = [0u8; 7];
         key[0] = crate::mgmt::ADDR_BREDR;
         key[1..7].copy_from_slice(&req.bd_addr);
         let page_scan = self.classic.scan_mode & 0x02 != 0;
-        let refuse = if req.link_type != LINK_TYPE_ACL
+        let role = self.role_for_incoming();
+        let refuse = if req.bd_addr == self.info.bd_addr
+            || role.is_none()
+            || req.link_type != LINK_TYPE_ACL
             || crate::mgmt::is_blocked(index, &key)
-            || !(crate::mgmt::connectable(index) || page_scan)
+            || !(crate::mgmt::connectable(index)
+                || page_scan
+                || crate::mgmt::accepts(index, &req.bd_addr))
         {
             Some(sec::ERR_REJ_BAD_ADDR)
         } else if self.connections.iter().filter(|c| !c.le).count() >= MAX_CLASSIC_PAIRINGS {
@@ -232,30 +248,15 @@ impl PumpCore {
             Some(reason) => classic::build_reject_connection(req.bd_addr, reason),
             None => {
                 self.called_by = (req.bd_addr, req.class_of_device);
-                classic::build_accept_connection(req.bd_addr, ROLE_REMAIN_PERIPHERAL)
+                let role = if role == Some(true) {
+                    ROLE_BECOME_CENTRAL
+                } else {
+                    ROLE_REMAIN_PERIPHERAL
+                };
+                classic::build_accept_connection(req.bd_addr, role)
             }
         };
         self.send_classic(&cmd);
-    }
-
-    /// The name and the class of a BR/EDR peer, as far as they are known, in
-    /// the records that Linux `mgmt_device_connected` makes of them.
-    pub(super) fn classic_eir(&self, bd: &[u8; 6]) -> Vec<u8> {
-        let found = self.classic.peer(bd);
-        let name = found.map(|p| p.name_bytes()).unwrap_or_default();
-        let class = if self.called_by.0 == *bd {
-            self.called_by.1
-        } else {
-            found.map(|p| p.class_of_device).unwrap_or_default()
-        };
-        let mut eir = Vec::with_capacity(name.len() + 7);
-        if !name.is_empty() {
-            gap::append_record(&mut eir, gap::AD_COMPLETE_LOCAL_NAME, name);
-        }
-        if class != [0; 3] {
-            gap::append_record(&mut eir, gap::AD_CLASS_OF_DEVICE, &class);
-        }
-        eir
     }
 
     /// Link Key Request (§7.7.23): answer from the store, unless the
@@ -268,6 +269,7 @@ impl PumpCore {
             Some(k) => {
                 if let Some(p) = self.pairing_mut(&bd) {
                     p.pin_len = k.pin_len;
+                    p.set_key(k.key_type);
                 }
                 classic::build_link_key_reply(bd, &k.value)
             }
@@ -276,12 +278,30 @@ impl PumpCore {
         self.send_classic(&cmd);
     }
 
-    /// Link Key Notification (§7.7.24): record the key, tell
-    /// userspace (NEW_LINK_KEY, with whether to keep it), and mark
-    /// keys that must not outlive the link. Debug keys are reported
-    /// but never kept.
+    /// Link Key Notification (§7.7.24, Linux `hci_link_key_notify_evt`):
+    /// record the key, tell userspace (NEW_LINK_KEY, with whether to keep
+    /// it), and mark keys that must not outlive the link. An all-zero key is
+    /// none, so the link ends and nothing is recorded. A debug key is
+    /// reported, and dropped at once unless userspace has debug keys kept.
     fn on_link_key_notification(&mut self, n: &LinkKeyNotification) {
         let index = self.index as u16;
+        // A pairing before the link is up has its record already.
+        let handle = self.bredr_handle_for(&n.bd_addr);
+        if handle.is_none() && self.pairing(&n.bd_addr).is_none() {
+            return;
+        }
+        if n.link_key == [0; 16] {
+            if let Some(handle) = handle {
+                // An error means that it is already on its way down.
+                let _ = self.hang_up(handle, gap::DISCONNECT_REASON_AUTH_FAILURE);
+            } else if let Some(p) = self.pairing_mut(&n.bd_addr) {
+                p.zero_key = true;
+            }
+            return;
+        }
+        if let Some(conn) = handle.and_then(|handle| self.connection_mut(handle)) {
+            conn.cross.new_link_key = true;
+        }
         let old = crate::mgmt::link_key(index, &n.bd_addr).map(|k| k.key_type);
         let (new, pin_len) = {
             let p = self.pairing(&n.bd_addr);
@@ -297,14 +317,22 @@ impl PumpCore {
             pin_len,
         };
         crate::mgmt::new_link_key(self.index, &key, new.persistent);
-        if n.key_type == sec::LK_DEBUG_COMBINATION {
+        let p = self.pairing_entry(&n.bd_addr);
+        p.set_key(new.stored_type);
+        if new.stored_type == sec::LK_DEBUG_COMBINATION && !crate::mgmt::keeps_debug_keys(index) {
             crate::mgmt::forget_link_key(index, &n.bd_addr);
             return;
         }
+        p.flush_key = !new.persistent;
         crate::mgmt::store_link_key(index, key);
-        if let Some(p) = self.pairing_mut(&n.bd_addr) {
-            p.flush_key = !new.persistent;
-        }
+    }
+
+    /// Whether the link key of `peer` goes with its link (Linux
+    /// `HCI_CONN_FLUSH_KEY`).
+    pub(super) fn link_key_is_temporary(&self, peer: &[u8; 7]) -> bool {
+        self.classic_pairings
+            .iter()
+            .any(|p| p.bd_addr == peer[1..] && p.flush_key)
     }
 
     /// PIN Code Request (§7.7.22, legacy pairing): refused when the
@@ -426,6 +454,7 @@ impl PumpCore {
         let p = self.pairing_entry(&bd);
         p.handle = Some(handle);
         p.initiator |= initiator;
+        p.level_asked = p.level_asked.max(level);
         let running = p.auth_pending || p.encrypt_pending;
         // What is under way becomes a pairing that is kept when a channel
         // asks for that meanwhile, but not the other way round.
@@ -545,6 +574,10 @@ impl PumpCore {
             return;
         }
         p.handle = Some(handle);
+        if p.zero_key {
+            let _ = self.hang_up(handle, gap::DISCONNECT_REASON_AUTH_FAILURE);
+            return;
+        }
         if p.mgmt_pair && p.paged_for_pair && !p.auth_pending {
             p.auth_pending = true;
             p.encrypt_pending = true;
@@ -644,6 +677,10 @@ impl PumpCore {
                 self.pending_page = Some(page);
                 self.classic.note_inquiry_stopping();
             }
+            // Its cancel is on the way.
+            ClassicPhase::InquiryStopping if self.pending_page.is_none() => {
+                self.pending_page = Some(page);
+            }
             _ => return Err(ClassicPairError::Busy),
         }
         if let Some(p) = self.pairing_mut(&bd) {
@@ -654,24 +691,65 @@ impl PumpCore {
 
     /// Cancel the PAIR_DEVICE pairing with `bd` (Linux
     /// `cancel_pair_device`): the pairing stops being owned by mgmt,
-    /// and a link that was paged only for it is taken down. False
-    /// when no PAIR_DEVICE pairing with `bd` was running.
+    /// and a link that was paged only for it is taken down, or its page
+    /// called off. False when no PAIR_DEVICE pairing with `bd` was running.
     pub fn classic_cancel_pair(&mut self, bd: [u8; 6]) -> bool {
-        let Some(p) = self.pairing_mut(&bd) else {
+        let Some(p) = self.pairing_mut(&bd).filter(|p| p.mgmt_pair) else {
             return false;
         };
-        if !p.mgmt_pair {
-            return false;
-        }
         p.mgmt_pair = false;
         p.encrypt_pending = false;
         p.waiting = None;
-        if p.paged_for_pair {
-            if let Some(handle) = p.handle {
+        let (paged, handle) = (p.paged_for_pair, p.handle);
+        match handle {
+            _ if !paged => {}
+            Some(handle) => {
                 let _ = self.disconnect(handle);
             }
+            None => self.stop_page(bd),
         }
         true
+    }
+
+    /// Call off the page of `bd`, unless a socket waits for the link too
+    /// (Linux `hci_connect_cancel_sync`). The controller then reports a
+    /// connection that failed.
+    fn stop_page(&mut self, bd: [u8; 6]) {
+        let wanted = self.outbound.iter().any(|o| {
+            o.peer[1..] == bd
+                && o.state == OutboundState::AclPending
+                && !matches!(o.kind, OutboundKind::LeCoc { .. })
+        });
+        if wanted {
+            return;
+        }
+        if self.pending_page.as_ref().is_some_and(|p| p.bd_addr == bd) {
+            self.pending_page = None;
+        } else if self.classic.phase == ClassicPhase::Paging {
+            let _ = self.send_command(op::HCI_CREATE_CONNECTION_CANCEL, &bd);
+        }
+    }
+
+    /// The inquiry has ended before its time, for a page that goes out now
+    /// unless `pages` is false. No Inquiry Complete follows a cancel
+    /// (§7.1.2), and the discovery that it was for is over (Linux
+    /// `hci_cc_inquiry_cancel`).
+    pub(super) fn inquiry_stopped(&mut self, pages: bool) {
+        self.classic.note_idle();
+        self.discovery_inquiry_lost();
+        let Some(page) = self.pending_page.take() else {
+            return;
+        };
+        let bd = page.bd_addr;
+        if !pages || self.issue_page(page).is_err() {
+            self.page_dropped(bd);
+        }
+    }
+
+    /// The page of `bd` does not go out: whoever waits for it is told.
+    pub(super) fn page_dropped(&mut self, bd: [u8; 6]) {
+        self.fail_outbound_acl_pending(false);
+        self.classic_pairing_connection_complete(ERR_UNSPECIFIED, 0, bd, LINK_TYPE_ACL);
     }
 
     /// Whether the PIN that `bd` waits for must have 16 digits, because

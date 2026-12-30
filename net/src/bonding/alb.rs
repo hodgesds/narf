@@ -18,9 +18,10 @@
 //! The tables live in [`Alb`], under `BondDev::state`; frames are collected
 //! there and sent once it is dropped.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 
 use super::main::{bond_sync_rx_mode, bond_update_slave_arr, set_dev_mac, slave_dev_is_up};
@@ -133,7 +134,7 @@ impl SlaveDevs {
 }
 
 fn slave_devs(bond: &BondDev) -> SlaveDevs {
-    let all: Vec<DevUid> = bond.state.lock().slaves.iter().map(|sl| sl.uid).collect();
+    let all: TcbChunks<DevUid> = bond.state.lock().slaves.iter().map(|sl| sl.uid).collect();
     let devs: Vec<SlaveDev> = all
         .into_iter()
         .filter_map(iface::lookup_uid)
@@ -394,7 +395,7 @@ pub(super) fn choose(
 
 /// The slaves [`next_rx_slave`] chooses from, those that can send, in the
 /// bond's order and with their speeds.
-fn rx_slaves(s: &BondState, devs: &SlaveDevs) -> Vec<(DevUid, u32)> {
+fn rx_slaves(s: &BondState, devs: &SlaveDevs) -> TcbChunks<(DevUid, u32)> {
     s.slaves
         .iter()
         .filter(|sl| can_tx(sl, devs))
@@ -404,7 +405,7 @@ fn rx_slaves(s: &BondState, devs: &SlaveDevs) -> Vec<(DevUid, u32)> {
 
 /// `rlb_next_rx_slave`: the next slave in turn behind `rx_slave`, a faster one
 /// first. [`DevUid::NONE`] for none.
-fn next_rx_slave(slaves: &[(DevUid, u32)], rx_slave: &mut DevUid) -> DevUid {
+fn next_rx_slave(slaves: &TcbChunks<(DevUid, u32)>, rx_slave: &mut DevUid) -> DevUid {
     let mut before: Option<(DevUid, u32)> = None;
     let mut next: Option<(DevUid, u32)> = None;
     let mut found = false;
@@ -878,7 +879,7 @@ fn addr_collision_on_attach(
     }
     let (perms, active) = {
         let s = bond.state.lock();
-        let perms: Vec<[u8; 6]> = s.slaves.iter().map(|sl| sl.perm_hwaddr).collect();
+        let perms: TcbChunks<[u8; 6]> = s.slaves.iter().map(|sl| sl.perm_hwaddr).collect();
         (perms, s.curr_active)
     };
     let free = perms.into_iter().find(|p| devs.with_mac(*p).is_none());
@@ -1080,9 +1081,9 @@ pub(super) fn no_tables() -> Tables {
 
 /// `bond_alb_monitor`: one tick. The next one is due after the returned
 /// jiffies; `None` when the bond is closed or balances nothing.
-pub(super) fn bond_alb_monitor(bond: &Arc<BondDev>) -> Option<u64> {
+pub(super) fn bond_alb_monitor(bond: &TcbArc<BondDev>) -> Option<u64> {
     let next = Some(msecs_to_jiffies(ALB_TICK_MS).max(1));
-    let mut learn: Vec<(DevUid, bool)> = Vec::new();
+    let mut learn: TcbChunks<(DevUid, bool)> = TcbChunks::new();
     let promisc_over = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;

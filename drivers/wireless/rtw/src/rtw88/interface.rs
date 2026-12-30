@@ -20,6 +20,7 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, v
 use core::sync::atomic::{
     AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -363,14 +364,16 @@ impl<I: Io + 'static> Device<I> {
     /// a previous monitor session can never publish after this.
     fn close_capture(&self) {
         #[cfg(feature = "builtin")]
-        if let Some(token) = self.monitor_token.lock().take() {
+        let token = self.monitor_token.lock().take();
+        #[cfg(feature = "builtin")]
+        if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
         }
     }
     pub(super) fn cancel_control(&self) {
         self.close();
     }
-    pub(super) fn withdraw_for_rebind(self: &Arc<Self>) -> Result<(), Error> {
+    pub(super) fn withdraw_for_rebind(self: &TcbArc<Self>) -> Result<(), Error> {
         if self.withdrawn() {
             return Err(Error::State);
         }
@@ -388,7 +391,7 @@ impl<I: Io + 'static> Device<I> {
     /// control and packet path, drop the link and withdraw the registered
     /// netdev, wireless and stack endpoints. The owner itself is torn down
     /// by `Lifecycle::remove`.
-    pub(super) fn withdraw(self: &Arc<Self>) {
+    pub(super) fn withdraw(self: &TcbArc<Self>) {
         if self.withdrawn.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1018,7 +1021,8 @@ impl<I: Io + 'static> Device<I> {
             }
         };
         // Owner/ring guards are gone before raw socket delivery.
-        if let Some(token) = *self.monitor_token.lock() {
+        let current_token = *self.monitor_token.lock();
+        if let Some(token) = current_token {
             if self.closed() || self.monitor_mode() != IFTYPE_MONITOR {
                 self.close_capture();
                 return;
@@ -1675,7 +1679,7 @@ impl<I: Io + 'static> Drop for Delivery<'_, I> {
 /// through the KABI (`iface_module`; there is no wiphy for a USB function's
 /// module) and the same asynchronous stack worker.
 #[cfg(feature = "module")]
-pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Error> {
+pub(super) fn publish<I: Io + 'static>(device: TcbArc<Device<I>>) -> Result<(), Error> {
     if device.withdrawn() || device.published.load(Ordering::Acquire) {
         return Err(Error::State);
     }
@@ -1694,7 +1698,7 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
     Ok(())
 }
 #[cfg(feature = "builtin")]
-pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Error> {
+pub(super) fn publish<I: Io + 'static>(device: TcbArc<Device<I>>) -> Result<(), Error> {
     if device.withdrawn() || device.published.load(Ordering::Acquire) {
         return Err(Error::State);
     }
@@ -1723,7 +1727,7 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
         .register(&authority, Registered(device.clone()))
         .is_err()
     {
-        super::endpoints::remove(Arc::as_ptr(&device) as *const ());
+        super::endpoints::remove(TcbArc::as_ptr(&device) as *const ());
         return Err(Error::Profile);
     }
     narf_net::iface::register_with_context(
@@ -1781,14 +1785,14 @@ impl<I: Io + 'static> crate::watchdog_work::Watchdog for Device<I> {
         self.withdrawn()
     }
     fn watchdog_step(
-        self: Arc<Self>,
+        self: TcbArc<Self>,
     ) -> core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = ()> + Send>> {
         alloc::boxed::Box::pin(async move {
             let _ = self.watchdog().await;
         })
     }
 }
-struct Registered<I: Io>(Arc<Device<I>>);
+struct Registered<I: Io>(TcbArc<Device<I>>);
 impl<I: Io + 'static> Interface for Registered<I> {
     fn name(&self) -> &str {
         self.0.name()

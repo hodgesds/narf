@@ -65,7 +65,7 @@
 //!   stays polled while the child line is masked.
 
 use narf_firmware_fdt as fdt;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use super::{
     publish_installed, DmaConstraint, IrqState, MmioTransport, Sdhci, SdhciTransport, CONTROLLER,
@@ -390,13 +390,13 @@ impl<T: SdhciTransport> SdhciTransport for Iproc32Transport<T> {
 }
 
 /// Bound DT interrupt line, kept for the kernel's lifetime.
-static IRQ_LINES: IrqSafeSpinLock<alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static IRQ_LINES: SharedRegistryLock<alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Bound ARMCTRL child line (legacy Arasan host, NO_AUTOEN).
-static LEGACY_IRQ_LINES: IrqSafeSpinLock<
+static LEGACY_IRQ_LINES: SharedRegistryLock<
     alloc::vec::Vec<narf_interrupts::bcm2835_intc::ChildLine>,
-> = IrqSafeSpinLock::new(alloc::vec::Vec::new());
+> = SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Handler context behind the IRQ cookie: the ioremapped
 /// register window plus the core's status latch. Boxed once at
@@ -532,22 +532,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the bus
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            host.reg,
-            host.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = narf_bus::MmioRegion {
-        phys: narf_memory::PhysAddr::new(host.reg),
-        virt: region.va(),
-        len: host.reg_size,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
+    let claim = unsafe { narf_bus::claim_mmio(host.reg, host.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let mmio = claim.region();
     let irq_va = mmio.virt;
     let io = alloc::sync::Arc::new(Iproc32Transport::new(MmioTransport { region: mmio }));
     // DMA admission: EMMC2 inside its parsed `dma-ranges`
@@ -586,6 +573,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    claim.keep();
     // Bind the DT interrupt masked (NO_AUTOEN; bring-up already
     // masked the signal enables and polled), then unmask for
     // IRQ-driven completion: signal enables first (stale status
@@ -603,15 +591,17 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         });
         &**ctx as *const IrqCtx as u64
     };
+    let action = narf_interrupts::IrqAction {
+        name: "sdhci-dt",
+        cookie,
+        handler: sdhci_irq,
+        domain: narf_lib::id::DomainId::HOST,
+    };
     // SAFETY: GIC init precedes Device-stage DT probes; cookie
     // is the boxed context above, live for the kernel's
     // lifetime, and NO_AUTOEN keeps the line masked until the
     // explicit enable below.
-    match unsafe {
-        narf_interrupts::of_irq::request_of_gic_spi(
-            blob, path, 0, "sdhci-dt", cookie, sdhci_irq, true,
-        )
-    } {
+    match unsafe { narf_interrupts::of_irq::request_of_gic_spi(blob, path, 0, action, true) } {
         Ok(line) => {
             dev.enable_irq_completion();
             line.enable();
@@ -629,9 +619,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             // keeps the child masked at the ARMCTRL bank register,
             // so the host stays polled.
             match unsafe {
-                narf_interrupts::bcm2835_intc::request_child(
-                    blob, path, 0, "sdhci-dt", cookie, sdhci_irq, true,
-                )
+                narf_interrupts::bcm2835_intc::request_child(blob, path, 0, action, true)
             } {
                 Ok(line) => LEGACY_IRQ_LINES.lock().push(line),
                 Err(e) => {

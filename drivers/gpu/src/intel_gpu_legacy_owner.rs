@@ -26,6 +26,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FsError, FsFuture};
 use narf_lib::mutex::Mutex;
@@ -1145,7 +1146,7 @@ impl Owner {
                 continue;
             }
             if !published {
-                let backend = Arc::new(Backend(this.clone()));
+                let backend = TcbArc::new(Backend(this.clone()));
                 if this.card.install_user_backend(backend).is_err() {
                     log(this.index, "render backend already installed");
                     return;
@@ -1430,11 +1431,11 @@ pub(crate) fn start_pending() {
         // System sleep (`narf.intel.execlists_suspend=1`, default off).
         if sleep_hooks {
             let name = alloc::format!("intel-execlists-card{}", owner.index);
-            let pm = Arc::new(SleepPm(owner.clone()));
+            let pm = TcbArc::new(SleepPm(owner.clone()));
             narf_power::system_pm::register_async_system_pm(&name, pm.clone());
             narf_power::device_pm::register_device_pm_ops(&name, pm);
         }
-        narf_scheduler::spawn(async move { Owner::run(owner).await });
+        crate::domain::spawn(async move { Owner::run(owner).await });
     }
 }
 
@@ -1579,11 +1580,11 @@ impl Owner {
         }
         loop {
             let idle = self.gt_idle().await;
-            match self
+            let step = self
                 .sleep
                 .lock()
-                .drain_step(idle, narf_time::monotonic_ns())
-            {
+                .drain_step(idle, narf_time::monotonic_ns());
+            match step {
                 DrainStep::Wait => {}
                 DrainStep::Idle => break,
                 DrainStep::Wedged => {
@@ -1609,6 +1610,9 @@ impl core::fmt::Debug for SleepPm {
 }
 
 impl narf_power::system_pm::AsyncSystemPm for SleepPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         alloc::boxed::Box::pin(async move {
             self.0.prepare_sleep().await;
@@ -1628,6 +1632,9 @@ impl narf_power::system_pm::AsyncSystemPm for SleepPm {
 }
 
 impl narf_power::device_pm::DevicePmOps for SleepPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// The late step, interrupts gated: refuses a GT the asynchronous
     /// preparation did not stop.
     fn suspend(&self) -> Result<(), narf_power::device_pm::DeviceSuspendError> {

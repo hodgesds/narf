@@ -6,7 +6,7 @@
 //! The admission lock spans the short module enqueue callback and host record
 //! publication, so a completion on another CPU cannot overtake its charge.
 use super::*;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 
 struct Pending {
@@ -23,7 +23,7 @@ pub(super) struct ModuleTxQueue {
     token: u64,
     cap: Cap<BusDeviceCap, Write>,
     capacity: usize,
-    queue: Arc<TxQueue>,
+    queue: TcbArc<TxQueue>,
     state: IrqSafeSpinLock<State>,
 }
 impl core::fmt::Debug for ModuleTxQueue {
@@ -149,7 +149,7 @@ impl TxBackpressure for ModuleTxQueue {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         (q == 0).then(|| self.queue.clone())
     }
     fn tx_select_queue(&self, _: &[u8]) -> u16 {
@@ -227,7 +227,7 @@ pub fn module_netif_enable_tx_queue(owner: u64, token: u64, ifindex: u32, ring_l
         }
         let capacity = ring_len as usize - 1;
         let pending = narf_lib::tcb_arena::TcbDeque::new();
-        let queue = Arc::new(ModuleTxQueue {
+        let queue = TcbArc::new(ModuleTxQueue {
             owner,
             token,
             cap: ctx.cap,
@@ -252,7 +252,7 @@ pub fn module_netif_enable_tx_queue(owner: u64, token: u64, ifindex: u32, ring_l
         -19
     }
 }
-fn lookup(owner: u64, token: u64, ifindex: u32) -> Result<Arc<ModuleTxQueue>, i32> {
+fn lookup(owner: u64, token: u64, ifindex: u32) -> Result<TcbArc<ModuleTxQueue>, i32> {
     let contexts = DEVICE_CTXS.lock();
     let ctx = contexts
         .iter()

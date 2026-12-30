@@ -26,10 +26,10 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -61,9 +61,9 @@ impl core::fmt::Debug for FakeBlockDevice {
 
 impl FakeBlockDevice {
     /// 4 MiB device (8192 × 512-byte sectors), zero-filled.
-    fn new_4mib() -> Arc<Self> {
+    fn new_4mib() -> TcbArc<Self> {
         const N: usize = 4 * 1024 * 1024;
-        Arc::new(Self {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; N]),
             lba_size: 512,
             read_count: AtomicU64::new(0),
@@ -72,9 +72,9 @@ impl FakeBlockDevice {
     }
 
     /// 4 MiB device with 4096-byte LBAs (1024 sectors).
-    fn new_4mib_4k() -> Arc<Self> {
+    fn new_4mib_4k() -> TcbArc<Self> {
         const N: usize = 4 * 1024 * 1024;
-        Arc::new(Self {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; N]),
             lba_size: 4096,
             read_count: AtomicU64::new(0),
@@ -756,7 +756,7 @@ fn smoke_nvme_register_block_device_inner() -> TestResult {
     let dev = FakeBlockDevice::new_4mib_4k();
     let capacity = dev.capacity(); // 1024 LBAs at 4096 bytes = 4 MiB
     let lba_size = dev.lba_size();
-    let dev_arc: Arc<dyn BlockDeviceSync> = dev;
+    let dev_arc: TcbArc<dyn BlockDeviceSync> = dev;
 
     register_block_device("nvme90n1", dev_arc);
 
@@ -1611,7 +1611,7 @@ fn smoke_ahci_register_block_device_inner() -> TestResult {
     let dev = FakeBlockDevice::new_4mib();
     let capacity = dev.capacity();
     let lba_size = dev.lba_size();
-    let dev_arc: Arc<dyn BlockDeviceSync> = dev;
+    let dev_arc: TcbArc<dyn BlockDeviceSync> = dev;
 
     register_block_device("sata0", dev_arc);
 
@@ -1735,7 +1735,7 @@ fn smoke_nvme_gpt_partition_resolves_inner() -> TestResult {
     const LABEL: &str = "TEST_NVME";
 
     // Build a 2 MiB fake disk with GPT.
-    let dev = Arc::new({
+    let dev = TcbArc::new({
         let n: usize = 2 * 1024 * 1024;
         FakeBlockDevice {
             data: narf_lib::sync::IrqSafeSpinLock::new({
@@ -1750,11 +1750,11 @@ fn smoke_nvme_gpt_partition_resolves_inner() -> TestResult {
     });
 
     // Register the whole disk.
-    let dev_arc: Arc<dyn BlockDeviceSync> = dev.clone();
+    let dev_arc: TcbArc<dyn BlockDeviceSync> = dev.clone();
     register_block_device("nvme90n1", dev_arc);
 
     // Register the partition slice as "nvme90n1p1" with metadata.
-    let part_dev: Arc<dyn BlockDeviceSync> = dev.clone();
+    let part_dev: TcbArc<dyn BlockDeviceSync> = dev.clone();
     let meta = PartitionMetadata {
         gpt_type_guid: String::new(),
         partlabel: String::from(LABEL),
@@ -1827,7 +1827,7 @@ fn smoke_ahci_gpt_partition_resolves_inner() -> TestResult {
 
     const LABEL: &str = "TEST_SATA";
 
-    let dev = Arc::new({
+    let dev = TcbArc::new({
         let n: usize = 2 * 1024 * 1024;
         FakeBlockDevice {
             data: narf_lib::sync::IrqSafeSpinLock::new({
@@ -1841,10 +1841,10 @@ fn smoke_ahci_gpt_partition_resolves_inner() -> TestResult {
         }
     });
 
-    let dev_arc: Arc<dyn BlockDeviceSync> = dev.clone();
+    let dev_arc: TcbArc<dyn BlockDeviceSync> = dev.clone();
     register_block_device("sata0", dev_arc);
 
-    let part_dev: Arc<dyn BlockDeviceSync> = dev.clone();
+    let part_dev: TcbArc<dyn BlockDeviceSync> = dev.clone();
     let meta = PartitionMetadata {
         gpt_type_guid: String::new(),
         partlabel: String::from(LABEL),

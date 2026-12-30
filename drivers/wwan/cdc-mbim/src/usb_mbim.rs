@@ -423,7 +423,7 @@ impl MbimTransport for UsbMbimTransport {
 }
 
 /// The bearer's TX sink over USB: bridges the sync netdev trampoline
-/// to the async bulk-OUT transfer with `block_on` — the same bridge
+/// to the async bulk-OUT transfer with `block_on_any` — the same bridge
 /// cdc_ncm's `send_frame` uses from its trampoline.
 struct UsbTxSink {
     device: Arc<USBDevice>,
@@ -434,7 +434,7 @@ impl BearerTxSink for UsbTxSink {
     fn send_ntb(&self, ntb: &[u8]) -> Result<(), WwanError> {
         let device = self.device.clone();
         let dci = self.bulk_out_dci;
-        narf_scheduler::block_on(async move { device.bulk_out(dci, ntb).await })
+        narf_scheduler::block_on_any(async move { device.bulk_out(dci, ntb).await })
             .map(|_| ())
             .map_err(|_| WwanError::Io)
     }
@@ -470,7 +470,7 @@ impl WwanPort for UsbMbimControlPort {
         }
         let device = self.device.clone();
         let iface = self.comm_iface;
-        narf_scheduler::block_on(async move {
+        narf_scheduler::block_on_any(async move {
             device
                 .control_out(
                     0x21,
@@ -488,7 +488,7 @@ impl WwanPort for UsbMbimControlPort {
     fn recv(&self, buf: &mut [u8]) -> Result<usize, WwanError> {
         let device = self.device.clone();
         let iface = self.comm_iface;
-        narf_scheduler::block_on(async move {
+        narf_scheduler::block_on_any(async move {
             device
                 .control_in(0xA1, REQ_GET_ENCAPSULATED_RESPONSE, 0, iface as u16, buf)
                 .await

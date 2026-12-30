@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::disk_policy::{DiskPolicy, __set_policy_for_test};
 use narf_block::partition::PartitionBlockDevice;
@@ -94,7 +95,7 @@ impl ScsiTransport for Unit {
 /// A registered unit, taken away at the end.
 struct Rig {
     unit: Arc<Unit>,
-    device: Arc<ScsiDevice>,
+    device: TcbArc<ScsiDevice>,
 }
 
 const SYSFS_PARENT: &str = "pcifffd:00/fffd:00:01.0/smoke-hba";
@@ -139,16 +140,16 @@ impl Rig {
         link.strip_prefix("scsi_generic/").map(String::from)
     }
 
-    fn sysfs(&self) -> Option<Arc<Kobject>> {
+    fn sysfs(&self) -> Option<TcbArc<Kobject>> {
         crate::sysfs::block_host::scsi_kobject(self.device.info())
     }
 
-    fn node(&self) -> Result<Arc<dyn FileOps>, &'static str> {
+    fn node(&self) -> Result<TcbArc<dyn FileOps>, &'static str> {
         let name = self.name().ok_or("no `generic` link in sysfs")?;
         lookup(&name).ok_or("no node in /dev")
     }
 
-    fn open(&self, flags: u32, user: &User) -> Result<Arc<dyn FileOps>, &'static str> {
+    fn open(&self, flags: u32, user: &User) -> Result<TcbArc<dyn FileOps>, &'static str> {
         match self.node()?.open_with(flags, user) {
             Ok(Some(file)) => Ok(file),
             _ => Err("open failed"),
@@ -163,7 +164,7 @@ impl Drop for Rig {
     }
 }
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     crate::devfs::DevFs::new().root().lookup(name)
 }
 
@@ -258,6 +259,7 @@ impl User {
 
 impl IoctlContext for User {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let bytes = self.bytes.lock();
         let from = bytes.get(at..).and_then(|b| b.get(..destination.len()));
@@ -266,6 +268,7 @@ impl IoctlContext for User {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let mut bytes = self.bytes.lock();
         let to = bytes.get_mut(at..).and_then(|b| b.get_mut(..source.len()));
@@ -287,7 +290,7 @@ impl IoctlContext for User {
 }
 
 /// An ioctl with its argument at `at`, and an errno told apart from a value.
-fn ioctl(file: &Arc<dyn FileOps>, cmd: u32, at: usize, user: &User) -> Result<u64, i64> {
+fn ioctl(file: &TcbArc<dyn FileOps>, cmd: u32, at: usize, user: &User) -> Result<u64, i64> {
     match now(file.ioctl_user(cmd, BASE + at as u64, user)) {
         Some(Ok(value)) if (value as i64) < 0 => Err(-(value as i64)),
         Some(Ok(value)) => Ok(value),
@@ -297,17 +300,17 @@ fn ioctl(file: &Arc<dyn FileOps>, cmd: u32, at: usize, user: &User) -> Result<u6
 }
 
 /// `SG_IO` with `hdr`.
-fn sg_io(file: &Arc<dyn FileOps>, hdr: SgIoHdr, user: &User) -> Result<SgIoHdr, i64> {
+fn sg_io(file: &TcbArc<dyn FileOps>, hdr: SgIoHdr, user: &User) -> Result<SgIoHdr, i64> {
     user.put(HDR, &hdr.to_bytes());
     ioctl(file, SG_IO, HDR, user).map(|_| user.header())
 }
 
-fn user_io(file: &Arc<dyn FileOps>) -> Result<&dyn UserIo, &'static str> {
+fn user_io(file: &TcbArc<dyn FileOps>) -> Result<&dyn UserIo, &'static str> {
     file.user_io().ok_or("an open /dev/sg* takes user memory")
 }
 
 /// Run what is queued until `file` has something to read.
-fn wait_readable(file: &Arc<dyn FileOps>) -> bool {
+fn wait_readable(file: &TcbArc<dyn FileOps>) -> bool {
     let end = narf_time::monotonic_ns() + 2_000_000_000;
     while narf_time::monotonic_ns() < end {
         if file.poll_readiness() & POLL_IN != 0 {
@@ -446,7 +449,7 @@ kernel_test_in!("filesystem/scsi_generic", smoke_sg_open_rules);
 
 fn sg_io_on_both() -> Outcome {
     let snapshot = registry::__snapshot_for_test();
-    registry::register_block_device("smoke-sgdisk", Arc::new(Disk));
+    registry::register_block_device("smoke-sgdisk", TcbArc::new(Disk));
     let result = (|| -> Outcome {
         let rig = Rig::new(Some("smoke-sgdisk"));
         let user = User::new(true, true);
@@ -832,21 +835,21 @@ kernel_test_in!("filesystem/scsi_generic", smoke_sg_other_ioctls);
 
 fn partitions_and_other_disks() -> Outcome {
     let snapshot = registry::__snapshot_for_test();
-    registry::register_block_device("smoke-sgdisk", Arc::new(Disk));
+    registry::register_block_device("smoke-sgdisk", TcbArc::new(Disk));
     registry::register_partition_device(
         "smoke-sgdisk1",
         "smoke-sgdisk",
-        Arc::new(PartitionBlockDevice::new(Arc::new(Disk), 8, 16)),
+        TcbArc::new(PartitionBlockDevice::new(TcbArc::new(Disk), 8, 16)),
         None,
     );
-    registry::register_block_device("smoke-other", Arc::new(Disk));
+    registry::register_block_device("smoke-other", TcbArc::new(Disk));
     let result = (|| -> Outcome {
         let _rig = Rig::new(Some("smoke-sgdisk"));
         let file =
             |name: &str| crate::devfs_block::lookup_block_file(name).ok_or("no block device");
         let (part, other) = (file("smoke-sgdisk1")?, file("smoke-other")?);
         let (root, user) = (User::new(true, true), User::new(false, true));
-        let read = |file: &Arc<dyn FileOps>, who: &User| {
+        let read = |file: &TcbArc<dyn FileOps>, who: &User| {
             sg_io(file, who.request(&READ, FROM_DEV, 512), who).map(|h| h.status)
         };
         check!(read(&part, &user) == Err(ENOTTY), "a partition, for users");

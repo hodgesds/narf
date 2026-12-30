@@ -14,9 +14,9 @@
 //! connect devices without a process that stays.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{wait_sync, FileOps, FsError};
 use narf_net::netlink_generic::{
@@ -146,7 +146,7 @@ impl<'a> Attributes<'a> {
     }
 
     /// The sockets of the caller that the request names.
-    fn sockets(&self) -> Result<Vec<Arc<dyn FileOps>>, i32> {
+    fn sockets(&self) -> Result<Vec<TcbArc<dyn FileOps>>, i32> {
         let mut found = Vec::new();
         for (kind, item) in attributes(self.get(ATTR_SOCKETS).unwrap_or(&[])) {
             if kind != SOCK_ITEM {

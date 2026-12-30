@@ -24,6 +24,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
@@ -93,11 +94,11 @@ impl FileOps for ProcMemNode {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         // `mem_open` → `__mem_open(inode, file, PTRACE_MODE_ATTACH)`:
         // `IS_ERR_OR_NULL(mm) ? (mm ? PTR_ERR(mm) : -ESRCH)`.
         let mm = hook_proc_mem_open(self.pid)?;
-        Ok(Some(Arc::new(ProcMemFile {
+        Ok(Some(TcbArc::new(ProcMemFile {
             pid: self.pid,
             ino: self.ino,
             mm,

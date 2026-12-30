@@ -27,7 +27,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Maximum number of sensor label strings per device kept in the
 /// compact registry snapshot. Full label lists are returned via
@@ -54,10 +54,11 @@ type Device = Arc<dyn crate::HwmonDevice + Send + Sync>;
 
 /// Snapshots, tagged with the device id when registered together with
 /// one ([`hwmon_device_register_with_info`]).
-static REGISTRY: IrqSafeSpinLock<Vec<(Option<HwmonId>, RegisteredSensor)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: SharedRegistryLock<Vec<(Option<HwmonId>, RegisteredSensor)>> =
+    SharedRegistryLock::new(Vec::new());
 
-static DEVICE_REGISTRY: IrqSafeSpinLock<Vec<(HwmonId, Device)>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICE_REGISTRY: SharedRegistryLock<Vec<(HwmonId, Device)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// The sysfs bridge has run: later registrations publish themselves.
 static BRIDGE_READY: AtomicBool = AtomicBool::new(false);
@@ -71,7 +72,11 @@ pub fn register(sensor: RegisteredSensor) {
 /// `hwmon_device_register_with_info`): it gets the lowest free id; once
 /// the sysfs bridge has run, its `/sys/class/hwmon/hwmon<id>` node is
 /// created here.
+///
+/// sysfs, the thermal governor and every other reader call through it, each in
+/// its own domain: `dev` is shared memory (`narf_lib::sync::shared_arc`).
 pub fn register_device(dev: Arc<dyn crate::HwmonDevice + Send + Sync>) -> HwmonId {
+    narf_memory::debug_assert_shared(&*dev);
     let id = {
         let mut g = DEVICE_REGISTRY.lock();
         let id = (0u32..)

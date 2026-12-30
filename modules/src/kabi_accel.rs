@@ -7,7 +7,6 @@
 //! Accelerator registrations backed by a module's owner-scoped PCI token.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_accel::{
@@ -19,6 +18,7 @@ use narf_accel::{
 use narf_bus::{pci, BusAddr, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::iommu::{self, Bdf, DmaBlock, IommuMode};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 const ENODEV: i32 = -19;
@@ -108,7 +108,7 @@ struct ModuleAccel {
     queue: Mutex<JobQueue>,
 }
 
-static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<ModuleAccel>>> =
+static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TcbArc<ModuleAccel>>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 impl ModuleAccel {
@@ -289,7 +289,7 @@ pub(crate) fn register(owner: u64, token: u64, units: u32, callback: usize) -> i
     // SAFETY: this is in the caller's live module image and it supplies the
     // documented function signature. The call gate pins the module for each upcall.
     let callback = unsafe { core::mem::transmute::<usize, JobCallback>(callback) };
-    let device = Arc::new(ModuleAccel {
+    let device = TcbArc::new(ModuleAccel {
         owner,
         token,
         compute_units: units,
@@ -331,7 +331,7 @@ pub(crate) fn retire_token(owner: u64, token: u64) {
     };
     if let Some(device) = device {
         device.retire();
-        let device: Arc<dyn AccelDeviceTrait> = device;
+        let device: TcbArc<dyn AccelDeviceTrait> = device;
         registry::unregister(&device);
     }
 }

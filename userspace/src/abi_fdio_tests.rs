@@ -4,6 +4,7 @@
 
 //! Linux syscall ABI conformance — fdio group.
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Local helpers ──────────────────────────────────────────────────
 //
@@ -51,7 +52,6 @@ fn make_pipe() -> Result<(u32, u32), &'static str> {
 /// frame is left for the way out, which runs it again or makes it -EINTR.
 fn smoke_abi_fdio_interrupted_call_is_restarted() -> TestResult {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 
     struct Interrupted;
@@ -84,7 +84,7 @@ fn smoke_abi_fdio_interrupted_call_is_restarted() -> TestResult {
             t.set(
                 file,
                 fd::FdEntry {
-                    ops: Arc::new(Interrupted),
+                    ops: TcbArc::new(Interrupted),
                     offset: 0,
                     flags: 0,
                     status_flags: fd::O_RDWR,
@@ -680,9 +680,9 @@ fn smoke_abi_fdio_console_vt_activate() -> TestResult {
         if active.as_mut().poll(&mut cx).is_ready() || switched.as_mut().poll(&mut cx).is_ready() {
             return Err("a wait for a switch on the console fd did not sleep");
         }
-        // Out-of-range targets are -EINVAL and leave the active VT alone.
-        if call(Syscall::Ioctl.raw(), a2(0, VT_ACTIVATE, 0)) != Some(EINVAL) {
-            return Err("VT_ACTIVATE(0) on the console fd was not -EINVAL");
+        // Out-of-range targets are -ENXIO and leave the active VT alone.
+        if call(Syscall::Ioctl.raw(), a2(0, VT_ACTIVATE, 0)) != Some(ENXIO) {
+            return Err("VT_ACTIVATE(0) on the console fd was not -ENXIO");
         }
         if narf_filesystem::vt::active_vt() != 2 {
             return Err("a rejected VT_ACTIVATE moved the active VT");
@@ -5482,12 +5482,11 @@ fn flock_op(fd: u64, op: u64) -> Option<i64> {
 }
 
 fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
     use narf_filesystem::{FileOps, FsFuture, InodeAttrs, Stat};
 
     struct CloseOnAttrs {
-        inner: Arc<dyn FileOps>,
+        inner: TcbArc<dyn FileOps>,
         fd: AtomicU32,
     }
     impl FileOps for CloseOnAttrs {
@@ -5520,7 +5519,7 @@ fn smoke_abi_fdio_flock_close_during_acquire_keeps_description() -> TestResult {
         let inner = fd::with_table(FAKE_TASK, |t| t.get(actor).map(|e| e.ops.clone()))
             .flatten()
             .ok_or("actor file missing")?;
-        let wrapper = Arc::new(CloseOnAttrs {
+        let wrapper = TcbArc::new(CloseOnAttrs {
             inner,
             fd: AtomicU32::new(u32::MAX),
         });

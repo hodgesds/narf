@@ -27,7 +27,7 @@ pub enum StatsError {
 /// The anonymous file returned by `BPF_ENABLE_STATS`.
 ///
 /// The global reference is acquired at construction and released only when
-/// the final `Arc<dyn FileOps>` for this file description dies. That makes
+/// the final `TcbArc<dyn FileOps>` for this file description dies. That makes
 /// ordinary fd duplication match Linux: dup shares one enable lease, whereas
 /// another `BPF_ENABLE_STATS` call creates a second one.
 #[derive(Debug)]

@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 pub(crate) fn sys_fsync(ctx: &mut dyn TrapContext) {
@@ -31,7 +32,7 @@ fn sync_fd(ctx: &mut dyn TrapContext, data_only: bool) {
 /// `vfs_fsync(file, datasync)`, for `fsync(2)`, `fdatasync(2)` and the
 /// `io_submit(2)` FSYNC and FDSYNC commands. The error is a positive errno.
 pub(super) fn sync_file(
-    ops: &Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     hold: crate::killable_wait::Hold,
     data_only: bool,
 ) -> Result<(), i64> {

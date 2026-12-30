@@ -23,12 +23,15 @@ use super::{
     SAMPLE_CPU_SLOTS,
 };
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+#[cfg(feature = "container")]
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::procfs::ProcVma;
 use narf_filesystem::FileOps;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_BUILD_ID,
     PERF_ATTR_FLAG_CONTEXT_SWITCH, PERF_ATTR_FLAG_KSYMBOL, PERF_ATTR_FLAG_MMAP,
@@ -298,13 +301,16 @@ fn side_band_events(
     task: u64,
     cpu: usize,
     wants: impl Fn(&PerfEventAttr) -> bool,
-) -> Vec<Arc<PerfEventFile>> {
-    PERF_EVENT_REGISTRY
-        .lock()
-        .visible_to(task, cpu)
-        .filter_map(Weak::upgrade)
-        .filter(|event| wants(&event.attr) && event.takes_sideband(task, cpu))
-        .collect()
+) -> Vec<TcbArc<PerfEventFile>> {
+    let mut events: Vec<TcbArc<PerfEventFile>> = narf_lib::sync::snapshot_pre_reserved(
+        || PERF_EVENT_REGISTRY.lock(),
+        |registry| registry.visible_to(task, cpu).count(),
+        |registry, events| {
+            events.extend(registry.visible_to(task, cpu).filter_map(TcbWeak::upgrade));
+        },
+    );
+    events.retain(|event| wants(&event.attr) && event.takes_sideband(task, cpu));
+    events
 }
 
 // ── mappings ─────────────────────────────────────────────────────
@@ -420,7 +426,7 @@ fn anonymous_name(label: &str) -> &str {
 /// `mmap`, after it is in place. `file` is what it mapped, and the open file of that.
 pub(crate) fn on_mmap(
     task: u64,
-    file: Option<(&Arc<dyn FileOps>, &crate::fd::OpenFileDescription)>,
+    file: Option<(&TcbArc<dyn FileOps>, &crate::fd::OpenFileDescription)>,
     addr: u64,
     len: u64,
     pgoff: u64,
@@ -596,7 +602,7 @@ fn report_vma(task: u64, pid: u32, tid: u32, vma: &ProcVma, perms: narf_memory::
 }
 
 /// The file at `path` as `task` sees it.
-pub(super) fn file_at(task: u64, path: &str) -> Option<Arc<dyn FileOps>> {
+pub(super) fn file_at(task: u64, path: &str) -> Option<TcbArc<dyn FileOps>> {
     let path = crate::handlers::resolve_from_pin(task, path);
     narf_filesystem::registry()
         .resolve_absolute(&path, |fs, rel| {
@@ -731,7 +737,7 @@ pub(super) fn output_bpf_notes() -> bool {
     for note in &notes {
         for event in registry
             .visible_to(note.task, cpu)
-            .filter_map(Weak::upgrade)
+            .filter_map(narf_lib::tcb_arena::TcbWeak::upgrade)
         {
             if event.attr.flags & WANTED != 0 && event.takes_sideband(note.task, cpu) {
                 event.bpf_records(note);

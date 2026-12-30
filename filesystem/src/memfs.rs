@@ -26,16 +26,21 @@
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-use crate::tcb_map::{ArenaString, TcbMap};
+use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
-use narf_lib::tcb_arena::{TcbBox, TcbVec};
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, OnceLock};
+use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbVec, TcbWeak};
+use narf_memory::address_space::UserPagePin;
+use narf_memory::kmem::{KernelCharge, KernelItem};
+use narf_memory::reclaim::PageWaits;
+use narf_memory::shmem::{self, Away, ShmemError, ShmemFile, ShmemInfo, ShmemPage};
+use narf_memory::PhysAddr;
 
 use crate::posix_acl::{
     AclType, PosixAcl, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
@@ -46,6 +51,8 @@ use crate::{
     IIF_FLAGS, IIF_IGRACE, QIF_ALL, QIF_BLIMITS, QIF_BTIME, QIF_ILIMITS, QIF_INODES, QIF_ITIME,
     QIF_SPACE,
 };
+
+mod lock_order_tests;
 
 const PAGE_SIZE: u64 = 4096;
 const SECTORS_PER_PAGE: u64 = PAGE_SIZE / 512;
@@ -109,9 +116,7 @@ impl TmpFsOptions {
             root_mode: 0o1777,
             root_uid: uid,
             root_gid: gid,
-            // NARF has no swap-backed shmem path. All tmpfs mounts therefore
-            // have Linux's noswap behavior even when the option is omitted.
-            noswap: true,
+            noswap: false,
             inode64: true,
             usrquota: false,
             grpquota: false,
@@ -253,7 +258,7 @@ fn memparse(value: &str) -> Result<(u64, &str), FsError> {
 
 /// `memparse` for an option that must consume its whole value — Linux's
 /// `size = memparse(...); if (*rest) goto bad_value;`.
-fn memparse_exact(value: &str) -> Result<u64, FsError> {
+pub(crate) fn memparse_exact(value: &str) -> Result<u64, FsError> {
     let (parsed, rest) = memparse(value)?;
     rest.is_empty()
         .then_some(parsed)
@@ -668,10 +673,13 @@ struct MemSuper {
     /// all on an allocation.
     quota_active: core::sync::atomic::AtomicBool,
     quotas: IrqSafeSpinLock<QuotaState>,
-    /// Held over a rename between two directories, from the look at how they
-    /// stand to each other to the move: Linux's `s_vfs_rename_mutex`. Nothing
-    /// else changes a [`MemDir::parent`].
+    /// Held over a rename or a link between two directories, from the look at
+    /// how they stand to each other to the move: Linux's `s_vfs_rename_mutex`.
+    /// Nothing else changes a [`MemDir::parent`] or takes two directories that
+    /// are not parent and child ([`MemDir::lock_rename`]).
     rename_lock: Mutex<()>,
+    /// `sbinfo->noswap`. Set before there is a file.
+    noswap: AtomicBool,
     /// `sbinfo->mpol`: the policy that a new regular file starts with.
     mpol: IrqSafeSpinLock<Option<narf_memory::RangePolicy>>,
     /// True for a superblock minted by [`new_anon_file`] — an inode that
@@ -692,7 +700,7 @@ struct MemSuper {
 }
 
 impl MemSuper {
-    fn new(kind: MemFsKind, max_blocks: Option<u64>, max_inodes: Option<u64>) -> Arc<Self> {
+    fn new(kind: MemFsKind, max_blocks: Option<u64>, max_inodes: Option<u64>) -> TcbArc<Self> {
         Self::with_quota(
             kind,
             max_blocks,
@@ -705,7 +713,7 @@ impl MemSuper {
 
     /// A superblock for a standalone inode that belongs to no mount.
     /// Set before the `Arc` is shared, and never cleared.
-    fn new_anonymous() -> Arc<Self> {
+    fn new_anonymous() -> TcbArc<Self> {
         let sb = Self::new(MemFsKind::Generic, None, None);
         sb.anonymous
             .store(true, core::sync::atomic::Ordering::Release);
@@ -724,7 +732,7 @@ impl MemSuper {
         usrquota: bool,
         grpquota: bool,
         limits: QuotaDefaults,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let mut usr = QuotaTable::new();
         usr.on = usrquota;
         usr.default_space_hard = limits.usrquota_bhardlimit;
@@ -733,7 +741,7 @@ impl MemSuper {
         grp.on = grpquota;
         grp.default_space_hard = limits.grpquota_bhardlimit;
         grp.default_inodes_hard = limits.grpquota_ihardlimit;
-        Arc::new(Self {
+        TcbArc::new(Self {
             anonymous: core::sync::atomic::AtomicBool::new(false),
             kind,
             dev: alloc_anon_dev(),
@@ -744,8 +752,15 @@ impl MemSuper {
             quota_active: core::sync::atomic::AtomicBool::new(usrquota || grpquota),
             quotas: IrqSafeSpinLock::new(QuotaState { usr, grp }),
             rename_lock: Mutex::new(()),
+            noswap: AtomicBool::new(false),
             mpol: IrqSafeSpinLock::new(None),
         })
+    }
+
+    /// Whether the pages of its files never go to swap: those of a ramfs, and of a tmpfs
+    /// with `noswap`.
+    fn keeps_pages(&self) -> bool {
+        self.kind != MemFsKind::Tmpfs || self.noswap.load(Ordering::Relaxed)
     }
 
     /// Inode-space budget in bytes; 0 when the mount is unlimited.
@@ -844,8 +859,13 @@ impl MemSuper {
     }
 
     /// `shmem_reserve_inode` then `dquot_alloc_inode`: ENOSPC when the
-    /// mount's inode space is exhausted, EDQUOT when the owner's is.
-    fn reserve_inode(self: &Arc<Self>, uid: u32, gid: u32) -> Result<InodeLease, FsError> {
+    /// mount's inode space is exhausted, EDQUOT when the owner's is. So is
+    /// ENOSPC without memory for the inode (`__shmem_get_inode`).
+    fn reserve_inode(self: &TcbArc<Self>, uid: u32, gid: u32) -> Result<InodeLease, FsError> {
+        // `shmem_alloc_inode`.
+        let bytes = core::mem::size_of::<MemFile>() as u64;
+        let memory =
+            KernelCharge::waiting(KernelItem::SlabUnreclaimable, bytes).ok_or(FsError::NoSpace)?;
         self.reserve_ispace(BOGO_INODE_SIZE)?;
         if self.quota_active.load(Ordering::Acquire) {
             let mut quotas = self.quotas.lock();
@@ -856,10 +876,11 @@ impl MemSuper {
             }
         }
         Ok(InodeLease {
-            superblock: Arc::clone(self),
+            superblock: TcbArc::clone(self),
             uid: AtomicU32::new(uid),
             gid: AtomicU32::new(gid),
             xattr_space: AtomicU64::new(0),
+            _memory: memory,
         })
     }
 
@@ -934,11 +955,14 @@ impl MemSuper {
                 "uid" | "gid" => {
                     let _ = value.parse::<u32>().map_err(|_| FsError::InvalidData)?;
                 }
-                // "noswap" doesn't use fsparam_flag_no: there is no `swap`
-                // spelling to turn it back off. NARF has no swap path at
-                // all, so every mount is already noswap and this can never
-                // be the "Cannot disable swap on remount" case.
-                "noswap" | "inode64" | "inode32" if value.is_empty() => {}
+                // "Cannot disable swap on remount". There is no `swap` to turn it
+                // back on either.
+                "noswap" if value.is_empty() => {
+                    if !self.noswap.load(Ordering::Relaxed) {
+                        return Err(FsError::InvalidData);
+                    }
+                }
+                "inode64" | "inode32" if value.is_empty() => {}
                 // `SHMEM_SEEN_QUOTA` on remount is only legal while quota is
                 // already loaded — "Cannot enable quota on remount". The
                 // request is then a no-op: `shmem_reconfigure` never applies
@@ -1064,7 +1088,7 @@ impl MemSuper {
         if !table.on {
             return Err(FsError::Unsupported);
         }
-        match table.ids.range_from(&id).first() {
+        match table.ids.range(id..).next() {
             Some((nid, dq)) => Ok((*nid, dq_to_fsdqblk(dq))),
             None => Err(FsError::NotFound),
         }
@@ -1181,7 +1205,7 @@ fn dq_to_fsdqblk(dq: &Dquot) -> FsDqBlk {
 
 #[derive(Debug)]
 struct InodeLease {
-    superblock: Arc<MemSuper>,
+    superblock: TcbArc<MemSuper>,
     /// Owner the inode is currently charged to for quota; updated by
     /// `set_owners` (chown transfers the inode + block charge to the new owner).
     uid: AtomicU32,
@@ -1192,6 +1216,8 @@ struct InodeLease {
     /// runs from `shmem_evict_inode` for files, directories, symlinks and
     /// special nodes alike.
     xattr_space: AtomicU64,
+    /// `shmem_inode_cachep`: the memory cgroup of the task that made the inode.
+    _memory: KernelCharge,
 }
 
 impl InodeLease {
@@ -1453,6 +1479,8 @@ impl Xattrs {
         // so a failed set leaves the budget exactly as it found it.
         let charge = simple_xattr_space(name, value.len());
         lease.charge_xattr(charge)?;
+        // Up to 64 KiB: copied before the lock is taken.
+        let stored = value.iter().copied().collect();
         let mut guard = self.entries.lock();
         let attrs = guard.get_or_insert_with(|| TcbBox::new(TcbMap::new()));
         let previous = attrs.get(name).map(|old| old.len());
@@ -1469,11 +1497,9 @@ impl Xattrs {
             lease.uncharge_xattr(charge);
             return Err(error);
         }
-        attrs.insert(
-            ArenaString::copy_from_str(name),
-            value.iter().copied().collect(),
-        );
+        let replaced = attrs.insert(ArenaString::copy_from_str(name), stored);
         drop(guard);
+        drop(replaced);
         if let Some(old_len) = previous {
             lease.uncharge_xattr(simple_xattr_space(name, old_len));
         }
@@ -1485,15 +1511,26 @@ impl Xattrs {
     }
 
     fn list(&self) -> Vec<u8> {
-        let guard = self.entries.lock();
+        // As long as a program makes it: listed into a buffer that was
+        // allocated with the lock free.
         let mut list = Vec::new();
-        if let Some(attrs) = guard.as_ref() {
+        loop {
+            let guard = self.entries.lock();
+            let Some(attrs) = guard.as_ref() else {
+                return list;
+            };
+            let length: usize = attrs.keys().map(|name| name.len() + 1).sum();
+            if length > list.capacity() {
+                drop(guard);
+                list.reserve(length);
+                continue;
+            }
             for name in attrs.keys() {
                 list.extend_from_slice(name.as_bytes());
                 list.push(0);
             }
+            return list;
         }
-        list
     }
 
     fn remove(&self, lease: &InodeLease, name: &str, allow_user: bool) -> Result<(), FsError> {
@@ -1518,27 +1555,34 @@ impl Xattrs {
     // match.
 
     fn raw_get(&self, name: &str) -> Option<Vec<u8>> {
-        self.entries
-            .lock()
-            .as_ref()
-            .and_then(|attrs| attrs.get(name).map(|v| v.as_slice().to_vec()))
+        let mut out = Vec::new();
+        loop {
+            let guard = self.entries.lock();
+            let value = guard.as_ref()?.get(name)?;
+            let length = value.len();
+            if length > out.capacity() {
+                drop(guard);
+                out.reserve(length);
+                continue;
+            }
+            out.extend_from_slice(value);
+            return Some(out);
+        }
     }
 
     fn raw_insert(&self, name: &str, value: Vec<u8>) {
-        self.entries
+        let value = value.into_iter().collect();
+        let replaced = self
+            .entries
             .lock()
             .get_or_insert_with(|| TcbBox::new(TcbMap::new()))
-            .insert(
-                ArenaString::copy_from_str(name),
-                value.into_iter().collect(),
-            );
+            .insert(ArenaString::copy_from_str(name), value);
+        drop(replaced);
     }
 
     fn raw_remove(&self, name: &str) -> Option<Vec<u8>> {
-        self.entries
-            .lock()
-            .as_mut()
-            .and_then(|attrs| attrs.remove(name).map(|v| v.as_slice().to_vec()))
+        let removed = self.entries.lock().as_mut()?.remove(name);
+        removed.map(|value| value.as_slice().to_vec())
     }
 }
 
@@ -1684,119 +1728,65 @@ fn alloc_ino() -> u64 {
     NEXT_INO.fetch_add(1, Ordering::Relaxed)
 }
 
-/// One 4-KiB page of a tmpfs file, owned as a physical frame.
+/// What a tmpfs file has at an index: a page, or the entry of the slot of swap that it went
+/// to.
 ///
-/// A frame rather than a heap allocation because that is what makes
+/// The page is a frame, not a heap allocation, because that is what makes
 /// `MAP_SHARED` coherent: `FileOps::mmap_fault` hands this exact frame to
 /// the address space, so the bytes a mapping stores ARE the file's bytes.
 /// On Linux the same object — the page-cache folio — is what `read`,
-/// `write` and the PTE all reach; a copy per mapping is what this replaces.
+/// `write` and the PTE all reach.
 ///
-/// Access goes through raw pointers rather than a `&[u8]`/`&mut [u8]`
+/// Access goes through raw pointers ([`copy_out`]) rather than a `&[u8]`/`&mut [u8]`
 /// slice on purpose. Once handed to `mmap_fault` the page can be written
 /// by userspace at any moment, which is precisely what `MAP_SHARED` means,
 /// so no Rust reference to it could honestly claim the aliasing guarantees
 /// a slice carries.
 struct FilePage {
-    frame: narf_memory::frame::PhysFrame,
-    /// Set once this page has been handed out by
-    /// [`FileOps::mmap_fault`](crate::FileOps::mmap_fault). From then on
-    /// the frame must not return to the buddy allocator while the inode
-    /// lives: a mapping may still hold a PTE for it, and freeing it would
-    /// leave userspace a writable window onto whatever is allocated next.
-    /// See `filesystem/specification/tmpfs-shared-mappings.md`.
-    mapped: bool,
+    page: ShmemPage,
     /// The `fallocate` call that made this page while nobody has stored to or
     /// mapped it since (Linux: the folio is not uptodate), otherwise 0. If that
     /// call fails it takes the page back.
     fallocated: u32,
+    /// It could not be read back from swap, and its block was given back
+    /// (`shmem_set_folio_swapin_error`).
+    uncharged: bool,
+    /// Its part of `vm_committed_as`.
+    _commit: narf_memory::commit::CommittedPage,
 }
 
-impl FilePage {
-    /// Allocate a zeroed page. It does not wait for memory: its callers hold
-    /// the file's lock.
-    ///
-    /// No frame is -ENOMEM (`shmem_get_folio_gfp`), not -ENOSPC: a fault
-    /// must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
-    /// would for a full mount. `policy` is the file's own for the page, and
-    /// `position` places it under an interleave policy: the inode number plus
-    /// its index (`shmem_get_pgoff_policy`).
-    fn new_zeroed(
-        policy: Option<narf_memory::RangePolicy>,
-        position: u64,
-    ) -> Result<Self, FsError> {
-        Self::alloc(policy, position).map_err(|_| FsError::OutOfMemory)
-    }
-
-    /// A tmpfs/shmem page is user memory, charged to the memory cgroup of
-    /// the task that creates it (Linux `shmem_alloc_and_add_folio`).
-    fn alloc(
-        policy: Option<narf_memory::RangePolicy>,
-        position: u64,
-    ) -> Result<Self, narf_memory::FrameAllocError> {
-        let page = Self {
-            frame: narf_memory::frame::alloc_shmem_frame(policy, position)?,
-            mapped: false,
-            fallocated: 0,
-        };
-        // SAFETY: the frame was just allocated and is owned exclusively by
-        // this `FilePage`; `kernel_ptr` is its direct-map address and the
-        // buddy allocator hands out whole 4-KiB frames.
-        unsafe {
-            core::ptr::write_bytes(page.ptr(), 0, PAGE_SIZE as usize);
-        }
-        Ok(page)
-    }
-
-    /// Direct-map pointer to the page's bytes.
-    fn ptr(&self) -> *mut u8 {
-        self.frame.start_address().kernel_mut_ptr::<u8>()
-    }
-
-    fn phys(&self) -> u64 {
-        self.frame.start_address().raw()
-    }
-
-    /// Copy `len` bytes out of the page at `within`.
-    fn copy_out(&self, within: usize, out: &mut [u8]) {
-        debug_assert!(within + out.len() <= PAGE_SIZE as usize);
-        // SAFETY: the range is inside the frame (asserted above), the
-        // source is live for this call, and `out` cannot alias it — it is a
-        // caller-owned buffer, never a mapping of this frame.
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.ptr().add(within), out.as_mut_ptr(), out.len());
-        }
-    }
-
-    /// Copy `src` into the page at `within`.
-    fn copy_in(&self, within: usize, src: &[u8]) {
-        debug_assert!(within + src.len() <= PAGE_SIZE as usize);
-        // SAFETY: as `copy_out`. `&self` rather than `&mut self` because a
-        // user mapping may be writing the same frame concurrently; the
-        // exclusivity a `&mut` implies would be a false claim.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr().add(within), src.len());
-        }
-    }
-
-    /// Zero `[within, within + len)` of the page.
-    fn zero_range(&self, within: usize, len: usize) {
-        debug_assert!(within + len <= PAGE_SIZE as usize);
-        // SAFETY: as `copy_out`.
-        unsafe {
-            core::ptr::write_bytes(self.ptr().add(within), 0, len);
-        }
+/// Copy `out.len()` bytes out of the page at `phys`, from `within` on.
+fn copy_out(phys: PhysAddr, within: usize, out: &mut [u8]) {
+    debug_assert!(within + out.len() <= PAGE_SIZE as usize);
+    // SAFETY: the range is inside the frame (asserted above), which the file has while
+    // its lock is held, as it is here, and `out` cannot alias it — it is a
+    // caller-owned buffer, never a mapping of this frame.
+    unsafe {
+        let from = phys.kernel_mut_ptr::<u8>().add(within);
+        core::ptr::copy_nonoverlapping(from, out.as_mut_ptr(), out.len());
     }
 }
 
-impl Drop for FilePage {
-    fn drop(&mut self) {
-        debug_assert!(
-            !self.mapped,
-            "a mapped tmpfs page reached Drop; it must be retired instead"
-        );
-        narf_memory::frame::free_frame(self.frame);
+/// Copy `src` into the page at `phys`.
+fn copy_in(phys: PhysAddr, within: usize, src: &[u8]) {
+    debug_assert!(within + src.len() <= PAGE_SIZE as usize);
+    // SAFETY: as `copy_out`. A user mapping may be writing the same frame concurrently.
+    unsafe {
+        let to = phys.kernel_mut_ptr::<u8>().add(within);
+        core::ptr::copy_nonoverlapping(src.as_ptr(), to, src.len());
     }
+    // `shmem_write_end`, `flush_dcache_folio`: the bytes may be instructions.
+    narf_memory::icache::flush_dcache_page(phys);
+}
+
+/// Zero `[within, within + len)` of the page at `phys`.
+fn zero_range(phys: PhysAddr, within: usize, len: usize) {
+    debug_assert!(within + len <= PAGE_SIZE as usize);
+    // SAFETY: as `copy_out`.
+    unsafe {
+        core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>().add(within), 0, len);
+    }
+    narf_memory::icache::flush_dcache_page(phys);
 }
 
 /// Pages that one hold of a file's data lock allocates or takes out: as many
@@ -1810,55 +1800,71 @@ const STEPS_PER_YIELD: usize = 32;
 struct FileData {
     len: u64,
     pages: TcbMap<u64, FilePage>,
-    /// Pages removed from the file's contents while a mapping could still
-    /// reach them, by file page and frame. They are no longer part of the
-    /// file — reads see a hole — but their frames stay owned until the inode
-    /// dies, and stay CHARGED against the mount and the owner's quota so
-    /// `mmap`-then-punch cannot become an unaccounted allocation. When the
-    /// file gets a page there again it is this one ([`FileData::revive`]), so
-    /// they do not add up either.
-    retired: TcbMap<(u64, u64), FilePage>,
     /// How many pages a truncate took out of the file and has not let go yet.
     /// They are charged until it has.
     leaving: u64,
+    /// How many of `pages` have no block any more ([`FilePage::uncharged`]).
+    lost: u64,
+    /// The `fallocate` calls that are under way, by their number.
+    calls: TcbMap<u32, Preallocation>,
+}
+
+/// `struct shmem_falloc`.
+#[derive(Copy, Clone, Debug, Default)]
+struct Preallocation {
+    /// `nr_falloced`: pages that it has made.
+    made: u64,
+    /// `nr_unswapped`: how often reclaim asked for one of them.
+    unswapped: u64,
 }
 
 impl FileData {
-    /// An empty file: no pages, no length, nothing retired.
+    /// An empty file: no pages, no length.
     fn empty() -> Self {
         Self {
             len: 0,
             pages: TcbMap::new(),
-            retired: TcbMap::new(),
             leaving: 0,
+            lost: 0,
+            calls: TcbMap::new(),
         }
     }
 
     /// How many blocks the file is charged for.
     fn charged(&self) -> u64 {
-        (self.pages.len() + self.retired.len()) as u64 + self.leaving
+        self.pages.len() as u64 - self.lost + self.leaving
     }
 
-    fn read(&self, offset: u64, buf: &mut [u8]) -> usize {
+    /// Read into `buf` up to the first page that is not in memory. How much was read, and
+    /// that page.
+    fn read(&self, offset: u64, buf: &mut [u8]) -> (usize, Option<(u64, Away)>) {
         if offset >= self.len {
-            return 0;
+            return (0, None);
         }
         let available = self.len - offset;
         let count = core::cmp::min(buf.len() as u64, available) as usize;
-        buf[..count].fill(0);
         let mut copied = 0;
         while copied < count {
             let absolute = offset + copied as u64;
             let index = absolute / PAGE_SIZE;
             let within = (absolute % PAGE_SIZE) as usize;
             let chunk = core::cmp::min(count - copied, PAGE_SIZE as usize - within);
-            // An absent page is a hole, already zeroed by the fill above.
-            if let Some(page) = self.pages.get(&index) {
-                page.copy_out(within, &mut buf[copied..copied + chunk]);
+            let out = &mut buf[copied..copied + chunk];
+            match self.pages.get(&index).map(|page| page.page.readable()) {
+                Some(Ok(phys)) => {
+                    if within == 0 {
+                        // `shmem_file_read_iter`.
+                        narf_memory::active::mark_accessed(phys, 1);
+                    }
+                    copy_out(phys, within, out);
+                }
+                Some(Err(away)) => return (copied, Some((index, away))),
+                // A hole.
+                None => out.fill(0),
             }
             copied += chunk;
         }
-        count
+        (count, None)
     }
 
     fn missing_pages(&self, offset: u64, len: usize) -> Result<Vec<u64>, FsError> {
@@ -1876,39 +1882,108 @@ impl FileData {
             .collect())
     }
 
-    /// Drop a page from the file's contents, returning whether its block
-    /// charge should be released.
-    ///
-    /// A page that has been handed to `mmap_fault` is RETIRED rather than
-    /// freed: a mapping may still hold a PTE for it. It keeps its charge,
-    /// so removing mapped pages can never be a way to hold frames the
-    /// mount's accounting does not see.
-    fn release_page(&mut self, index: u64, page: FilePage) -> bool {
-        if page.mapped {
-            self.retired.insert((index, page.phys()), page);
-            false
-        } else {
-            true
+    /// The first of the pages `[first, stop)` that the file has but that nobody can write to
+    /// now.
+    fn first_away(&mut self, first: u64, stop: u64) -> Option<(u64, Away)> {
+        let index = self
+            .pages
+            .range(first..stop)
+            .find(|(_, page)| page.page.is_away())
+            .map(|(index, _)| *index)?;
+        let away = self.pages.get_mut(&index)?.page.get().err()?;
+        Some((index, away))
+    }
+
+    fn call(&mut self, call: u32) -> Option<&mut Preallocation> {
+        self.calls.get_mut(&call)
+    }
+}
+
+/// The pages of a file, where reclaim finds them (`i_mapping`, `struct shmem_inode_info`).
+struct FilePages {
+    info: ShmemInfo,
+    data: IrqSafeSpinLock<FileData>,
+}
+
+impl FilePages {
+    /// An empty file. `stays`: its pages never go to swap.
+    fn new(stays: bool) -> TcbArc<Self> {
+        TcbArc::new(Self {
+            info: ShmemInfo::new(stays),
+            data: IrqSafeSpinLock::new(FileData::empty()),
+        })
+    }
+
+    fn lock(&self) -> IrqSafeSpinLockGuard<'_, FileData> {
+        self.data.lock()
+    }
+}
+
+impl ShmemFile for FilePages {
+    fn info(&self) -> &ShmemInfo {
+        &self.info
+    }
+
+    fn with_page(&self, index: u64, f: &mut dyn FnMut(&mut ShmemPage)) {
+        if let Some(page) = self.lock().pages.get_mut(&index) {
+            f(&mut page.page);
+            if page.page.swapped().is_some() {
+                // `shmem_writeout` makes it a page of zeros like any other.
+                page.fallocated = 0;
+            }
         }
     }
 
-    /// Put the retired pages of the holes among pages `[first, stop)` back into
-    /// the file, zeroed: a mapping left of one is of this file page. Their
-    /// charge was never released. A page that a pipe or a device holds keeps
-    /// what it had when it left the file, so it stays out.
-    fn revive(&mut self, first: u64, stop: u64) {
-        let mut from = (first, 0);
-        while let Some(&(key, ref page)) = self.retired.range(&from, &(stop, 0)).first() {
-            from = (key.0, key.1 + 1);
-            if self.pages.contains_key(&key.0) || narf_memory::frame::frame_is_held(page.frame) {
-                continue;
-            }
-            if let Some(page) = self.retired.remove(&key) {
-                page.zero_range(0, PAGE_SIZE as usize);
-                self.pages.insert(key.0, page);
+    fn walk(&self, from: u64, visit: &mut dyn FnMut(u64, &ShmemPage) -> bool) {
+        let data = self.lock();
+        for (index, page) in data.pages.range(from..) {
+            if !visit(*index, &page.page) {
+                return;
             }
         }
     }
+
+    /// What a `fallocate` has just made is not worth a slot, as that call may take it back.
+    /// If there is too little memory, it does so ([`MemFile::preallocate_all`]).
+    fn refuses(&self, index: u64) -> bool {
+        let mut data = self.lock();
+        let call = data.pages.get(&index).map_or(0, |page| page.fallocated);
+        match data.call(call) {
+            Some(running) => {
+                running.unswapped += 1;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A `fallocate` call under way, until this is dropped.
+struct RunningCall<'a> {
+    pages: &'a FilePages,
+    call: u32,
+}
+
+impl<'a> RunningCall<'a> {
+    fn begin(pages: &'a FilePages) -> Self {
+        static NEXT_CALL: AtomicU32 = AtomicU32::new(1);
+        let call = NEXT_CALL.fetch_add(1, Ordering::Relaxed).max(1);
+        pages.lock().calls.insert(call, Preallocation::default());
+        Self { pages, call }
+    }
+}
+
+impl Drop for RunningCall<'_> {
+    fn drop(&mut self) {
+        self.pages.lock().calls.remove(&self.call);
+    }
+}
+
+/// How long a call has waited for pages that are away.
+#[derive(Default)]
+struct Waited {
+    tries: u32,
+    waits: PageWaits,
 }
 
 /// `SHMEM_FL_USER_MODIFIABLE`: the flags that a tmpfs inode can have.
@@ -1943,7 +2018,7 @@ struct MemFile {
     /// construction — a plain `u64`, not an atomic, per the per-node
     /// heap-cost note on the metadata fields below.
     ino: u64,
-    data: IrqSafeSpinLock<FileData>,
+    data: TcbArc<FilePages>,
     _inode_lease: InodeLease,
     /// DAC metadata as lock-free atomics — kept deliberately small: a
     /// MemFs node is created for every file in the kernel-test suite, so
@@ -1990,16 +2065,16 @@ impl MemFile {
     /// Mint a `MemFile` with default perms (0o666) and owner (0, 0).
     /// The filesystem instance this inode belongs to — NARF's `inode->i_sb`.
     /// Compared by `Arc` identity, never dereferenced for the comparison.
-    fn superblock(&self) -> &Arc<MemSuper> {
+    fn superblock(&self) -> &TcbArc<MemSuper> {
         &self._inode_lease.superblock
     }
 
-    fn new(superblock: &Arc<MemSuper>, bytes: &[u8]) -> Result<Self, FsError> {
+    fn new(superblock: &TcbArc<MemSuper>, bytes: &[u8]) -> Result<Self, FsError> {
         Self::new_with_attrs(superblock, bytes, DEFAULT_PERMS, 0, 0)
     }
 
     fn new_with_attrs(
-        superblock: &Arc<MemSuper>,
+        superblock: &TcbArc<MemSuper>,
         bytes: &[u8],
         perms: u16,
         uid: u32,
@@ -2008,7 +2083,7 @@ impl MemFile {
         let inode_lease = superblock.reserve_inode(uid, gid)?;
         let file = MemFile {
             ino: alloc_ino(),
-            data: IrqSafeSpinLock::new(FileData::empty()),
+            data: FilePages::new(superblock.keeps_pages()),
             _inode_lease: inode_lease,
             perms: AtomicU32::new((perms & 0o7777) as u32),
             uid: AtomicU32::new(uid),
@@ -2031,7 +2106,7 @@ impl MemFile {
             // caller to hand a short count back to, so a partial fill would
             // silently create a truncated file. Dropping `file` here
             // releases both its inode and whatever blocks it did get.
-            if file.write_inner(0, bytes)? != bytes.len() {
+            if file.write_all(0, bytes)? != bytes.len() {
                 return Err(FsError::NoSpace);
             }
         }
@@ -2044,7 +2119,7 @@ impl MemFile {
         let superblock = MemSuper::new(MemFsKind::Generic, None, None);
         let file = MemFile {
             ino: alloc_ino(),
-            data: IrqSafeSpinLock::new(FileData::empty()),
+            data: FilePages::new(true),
             _inode_lease: superblock
                 .reserve_inode(uid, gid)
                 .expect("unlimited memfs inode reservation"),
@@ -2060,7 +2135,7 @@ impl MemFile {
             policy: narf_memory::SharedPolicy::new(),
         };
         let written = file
-            .write_inner(0, &bytes)
+            .write_all(0, &bytes)
             .expect("unlimited memfs seed write");
         assert_eq!(written, bytes.len(), "unlimited memfs seed write was short");
         file
@@ -2068,14 +2143,14 @@ impl MemFile {
 
     /// Mint a pathname-AF_UNIX-socket node (S_IFSOCK) with the given perms.
     fn new_socket(
-        superblock: &Arc<MemSuper>,
+        superblock: &TcbArc<MemSuper>,
         perms: u16,
         uid: u32,
         gid: u32,
     ) -> Result<Self, FsError> {
         Ok(MemFile {
             ino: alloc_ino(),
-            data: IrqSafeSpinLock::new(FileData::empty()),
+            data: FilePages::new(true),
             _inode_lease: superblock.reserve_inode(uid, gid)?,
             perms: AtomicU32::new((perms & 0o7777) as u32),
             uid: AtomicU32::new(uid),
@@ -2097,29 +2172,137 @@ impl MemFile {
         self.times.touch_mtime();
     }
 
+    /// A zeroed page for `index`. It does not wait for memory: its callers hold
+    /// the file's lock.
+    ///
+    /// No frame is -ENOMEM (`shmem_get_folio_gfp`), not -ENOSPC: a fault
+    /// must wait for reclaim (`VM_FAULT_OOM`), not die of SIGBUS as it
+    /// would for a full mount. A page that `vm.overcommit_memory`
+    /// does not allow is -ENOSPC (`shmem_inode_acct_blocks`).
     fn alloc_zero_page(&self, index: u64) -> Result<FilePage, FsError> {
-        FilePage::new_zeroed(self.policy.at(index), self.ino.wrapping_add(index))
+        let commit = narf_memory::commit::CommittedPage::new().map_err(|_| FsError::NoSpace)?;
+        let page = self.alloc_page(index).map_err(|_| FsError::OutOfMemory)?;
+        Ok(FilePage {
+            page,
+            fallocated: 0,
+            uncharged: false,
+            _commit: commit,
+        })
+    }
+
+    /// The memory of a page is charged to the memory cgroup of the task that
+    /// creates it (Linux `shmem_alloc_and_add_folio`). The file's policy for the
+    /// page places it, and under an interleave policy the inode number plus its
+    /// index (`shmem_get_pgoff_policy`).
+    fn alloc_page(&self, index: u64) -> Result<ShmemPage, narf_memory::FrameAllocError> {
+        ShmemPage::alloc(
+            self.policy.at(index),
+            self.ino.wrapping_add(index),
+            self.data.info.stays(),
+        )
+    }
+
+    /// Give the file `page` at `index`, where it has none.
+    fn add_page(&self, data: &mut FileData, index: u64, page: FilePage) {
+        self.data.info.list(|| {
+            let file: TcbWeak<dyn ShmemFile> = TcbArc::<FilePages>::downgrade(&self.data);
+            file
+        });
+        self.data.info.place(&page.page, index);
+        data.pages.insert(index, page);
+    }
+
+    /// Give the file a zeroed page at `index`, where it has none, with a block.
+    fn add_zero_page(&self, data: &mut FileData, index: u64) -> Result<(), FsError> {
+        let (uid, gid) = self.owners();
+        let superblock = &self._inode_lease.superblock;
+        superblock.reserve_blocks(uid, gid, 1)?;
+        match self.alloc_zero_page(index) {
+            Ok(page) => {
+                self.add_page(data, index, page);
+                Ok(())
+            }
+            Err(error) => {
+                superblock.release_blocks(uid, gid, 1);
+                Err(error)
+            }
+        }
+    }
+
+    /// Have the page at `index` in memory again, which was `away`, so that it is worth
+    /// trying once more. Call it without the file's lock.
+    fn bring_back(&self, index: u64, away: Away, waited: &mut Waited) -> Result<(), FsError> {
+        match shmem::bring_back(&*self.data, index, away, &mut waited.tries) {
+            Ok(_) => Ok(()),
+            Err(ShmemError::NoMemory(error)) if waited.waits.again(Err(error)) => Ok(()),
+            Err(ShmemError::Io) => {
+                self.uncharge_lost(index);
+                Err(FsError::Io(narf_block::BlockError::IOError))
+            }
+            Err(ShmemError::Busy) => Err(FsError::Busy),
+            Err(_) => Err(FsError::OutOfMemory),
+        }
+    }
+
+    /// "Don't treat swapin error folio as alloced" (`shmem_set_folio_swapin_error`).
+    fn uncharge_lost(&self, index: u64) {
+        let mut data = self.data.lock();
+        let lost = (data.pages.get_mut(&index))
+            .filter(|page| page.page.is_lost() && !page.uncharged)
+            .map(|page| page.uncharged = true)
+            .is_some();
+        if lost {
+            data.lost += 1;
+            self.release_blocks(&data, 1);
+        }
     }
 
     /// The first of pages `[first, stop)` that the file has not could not be
     /// had. Wait until there may be memory for it again where the memory policy
     /// puts it. Call it without the file's lock. `false`: give up with
     /// `OutOfMemory`.
-    fn wait_for_page(
-        &self,
-        first: u64,
-        stop: u64,
-        waits: &mut narf_memory::reclaim::PageWaits,
-    ) -> bool {
+    fn wait_for_page(&self, first: u64, stop: u64, waits: &mut PageWaits) -> bool {
         let mut index = first;
-        for (page, _) in self.data.lock().pages.range(&first, &stop) {
+        for (page, _) in self.data.lock().pages.range(first..stop) {
             if *page != index {
                 break;
             }
             index += 1;
         }
-        let page = FilePage::alloc(self.policy.at(index), self.ino.wrapping_add(index));
-        waits.again(page.map(drop))
+        waits.again(self.alloc_page(index).map(drop))
+    }
+
+    /// The whole of `write(2)`. What comes before a page that cannot be had is written.
+    fn write_all(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        let mut waited = Waited::default();
+        let mut written = 0;
+        let error = loop {
+            let at = offset.saturating_add(written as u64);
+            match self.write_inner(at, &buf[written..]) {
+                Ok((count, away)) => {
+                    written += count;
+                    let Some((index, away)) = away else {
+                        return Ok(written);
+                    };
+                    if let Err(error) = self.bring_back(index, away, &mut waited) {
+                        break error;
+                    }
+                }
+                // Nothing was written, so it is the first page.
+                Err(FsError::OutOfMemory)
+                    if self.wait_for_page(
+                        at / PAGE_SIZE,
+                        at / PAGE_SIZE + 1,
+                        &mut waited.waits,
+                    ) => {}
+                Err(error) => break error,
+            }
+        };
+        if written == 0 {
+            Err(error)
+        } else {
+            Ok(written)
+        }
     }
 
     /// Write `buf` at `offset`, returning how much of it landed.
@@ -2146,17 +2329,26 @@ impl MemFile {
     /// per-page walk is only the fallback once that bulk reservation has
     /// been refused, so a successful write takes the superblock counters
     /// exactly once regardless of size.
-    fn write_inner(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
+    ///
+    /// Nor does it go past a page that is in swap or on its way there. It says which that
+    /// is, unless there was no room for what comes before.
+    fn write_inner(
+        &self,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<(usize, Option<(u64, Away)>), FsError> {
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or(FsError::NoSpace)?;
         let mut data = self.data.lock();
         // With the data locked: `set_owners` moves what is charged by then.
         let (uid, gid) = self.owners();
-        data.revive(offset / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
+        let away = data.first_away(offset / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
+        let end = away.map_or(end, |(index, _)| offset.max(index * PAGE_SIZE));
+        let buf = &buf[..(end - offset) as usize];
+        if buf.is_empty() {
+            return Ok((0, away));
+        }
         let missing = data.missing_pages(offset, buf.len())?;
         let count = missing.len() as u64;
         let superblock = &self._inode_lease.superblock;
@@ -2180,7 +2372,7 @@ impl MemFile {
             match failure {
                 None => {
                     for (index, page) in allocated {
-                        data.pages.insert(index, page);
+                        self.add_page(&mut data, index, page);
                     }
                     let copied = Self::fill_pages(&mut data, offset, buf);
                     debug_assert_eq!(copied, buf.len());
@@ -2191,7 +2383,7 @@ impl MemFile {
                     // preceding generation.
                     drop(data);
                     self.touch_mtime_now();
-                    return Ok(buf.len());
+                    return Ok((buf.len(), away));
                 }
                 Some(error) => {
                     // The heap, not the mount, ran out. Hand the blocks back
@@ -2214,28 +2406,12 @@ impl MemFile {
             let within = (absolute % PAGE_SIZE) as usize;
             let chunk = core::cmp::min(buf.len() - written, PAGE_SIZE as usize - within);
             if !data.pages.contains_key(&index) {
-                if let Err(error) = superblock.reserve_blocks(uid, gid, 1) {
+                if let Err(error) = self.add_zero_page(&mut data, index) {
                     refusal = Some(error);
                     break;
                 }
-                match self.alloc_zero_page(index) {
-                    Ok(page) => {
-                        data.pages.insert(index, page);
-                    }
-                    Err(error) => {
-                        superblock.release_blocks(uid, gid, 1);
-                        refusal = Some(error);
-                        break;
-                    }
-                }
             }
-            let page = data
-                .pages
-                .get_mut(&index)
-                .expect("write materialised this page");
-            page.fallocated = 0;
-            page.copy_in(within, &buf[written..written + chunk]);
-            written += chunk;
+            written += Self::fill_pages(&mut data, absolute, &buf[written..written + chunk]);
         }
         if written == 0 {
             // `if (!written) return status;`
@@ -2244,11 +2420,11 @@ impl MemFile {
         data.len = core::cmp::max(data.len, offset + written as u64);
         drop(data);
         self.touch_mtime_now();
-        Ok(written)
+        Ok((written, away.filter(|_| written == buf.len())))
     }
 
     /// Copy `buf` into pages that are already materialised, returning the
-    /// byte count. The caller guarantees every page in range exists.
+    /// byte count. The caller guarantees every page in range exists and is in memory.
     fn fill_pages(data: &mut FileData, offset: u64, buf: &[u8]) -> usize {
         let mut copied = 0;
         while copied < buf.len() {
@@ -2261,7 +2437,8 @@ impl MemFile {
                 .get_mut(&index)
                 .expect("write reserved every missing page");
             page.fallocated = 0;
-            page.copy_in(within, &buf[copied..copied + chunk]);
+            let phys = page.page.get().expect("every page is in memory");
+            copy_in(phys, within, &buf[copied..copied + chunk]);
             copied += chunk;
         }
         copied
@@ -2269,42 +2446,84 @@ impl MemFile {
 
     fn punch_hole(&self, offset: u64, len: u64) -> Result<(), FsError> {
         let end = offset.checked_add(len).ok_or(FsError::InvalidData)?;
-        // Revoke installed PTEs from the punch's first page before its
-        // pages are retired, mirroring ext2's hole punch; a page left
-        // mapped would keep serving its retired frame instead of the hole.
-        crate::unmap_mapping_range(self, (offset / PAGE_SIZE) * PAGE_SIZE)?;
         // The pages wholly inside the hole go, the ends of the others are zeroed.
         let first = offset.div_ceil(PAGE_SIZE);
         let stop = (end / PAGE_SIZE).max(first);
-        {
-            let data = self.data.lock();
-            for index in [offset / PAGE_SIZE, end / PAGE_SIZE] {
-                let page_start = index * PAGE_SIZE;
-                let from = offset.saturating_sub(page_start).min(PAGE_SIZE);
-                let to = (end - page_start).min(PAGE_SIZE);
-                if from < to && to - from < PAGE_SIZE {
-                    if let Some(page) = data.pages.get(&index) {
-                        page.zero_range(from as usize, (to - from) as usize);
-                    }
-                }
+        for index in [offset / PAGE_SIZE, end / PAGE_SIZE] {
+            let page_start = index * PAGE_SIZE;
+            let from = offset.saturating_sub(page_start).min(PAGE_SIZE);
+            let to = (end - page_start).min(PAGE_SIZE);
+            if from < to && to - from < PAGE_SIZE {
+                self.zero_part(index, from as usize, (to - from) as usize)?;
             }
         }
+        // Revoke installed PTEs from the punch's first page before its
+        // pages leave the file, mirroring ext2's hole punch; a page left
+        // mapped would keep serving what is no longer the file's.
+        crate::unmap_mapping_range(self, (offset / PAGE_SIZE) * PAGE_SIZE)?;
         self.remove_pages(first, stop, |_| true);
         Ok(())
     }
 
+    /// Zero a part of the page at `index`, if there is one. If it is in swap, it comes back
+    /// for that (`shmem_get_partial_folio`). One that is lost stays as it is.
+    fn zero_part(&self, index: u64, within: usize, len: usize) -> Result<(), FsError> {
+        let mut waited = Waited::default();
+        loop {
+            let away = {
+                let mut data = self.data.lock();
+                match data.pages.get_mut(&index).map(|page| page.page.get()) {
+                    Some(Ok(phys)) => {
+                        zero_range(phys, within, len);
+                        return Ok(());
+                    }
+                    Some(Err(away)) => away,
+                    None => return Ok(()),
+                }
+            };
+            match self.bring_back(index, away, &mut waited) {
+                Err(FsError::Io(_)) => return Ok(()),
+                other => other?,
+            }
+        }
+    }
+
+    /// The page at `index`, which stays in memory until what this returns is dropped. `None`
+    /// if the file has none there, or lost it.
+    fn hold_page(&self, index: u64) -> Result<Option<UserPagePin>, FsError> {
+        let mut waited = Waited::default();
+        loop {
+            let away = {
+                let mut data = self.data.lock();
+                match data.pages.get_mut(&index).map(|page| page.page.get()) {
+                    Some(Ok(phys)) => {
+                        // SAFETY: the file has this allocator page, and its lock, which is
+                        // held here, keeps it from letting go of it.
+                        return Ok(Some(unsafe { UserPagePin::retain_ram(phys) }));
+                    }
+                    Some(Err(away)) => away,
+                    None => return Ok(None),
+                }
+            };
+            match self.bring_back(index, away, &mut waited) {
+                Err(FsError::Io(_)) => return Ok(None),
+                other => other?,
+            }
+        }
+    }
+
     /// Take the pages among `[first, stop)` that `which` names out of the file, a
-    /// step at a time, and release the block charge of those that no mapping can
-    /// reach (see [`FileData::release_page`]).
+    /// step at a time, and release their block charge.
     fn remove_pages(&self, first: u64, stop: u64, which: impl Fn(&FilePage) -> bool) {
         let mut next = first;
         while next < stop {
+            let from = next;
+            let mut gone: [Option<FilePage>; STEP_PAGES] = [const { None }; STEP_PAGES];
             let mut found = [0u64; STEP_PAGES];
             let mut count = 0;
             let mut seen = 0;
-            let mut released = 0;
             let mut data = self.data.lock();
-            for (index, page) in data.pages.range(&next, &stop).iter().take(STEP_PAGES) {
+            for (index, page) in data.pages.range(next..stop).take(STEP_PAGES) {
                 seen += 1;
                 next = *index + 1;
                 if which(page) {
@@ -2312,50 +2531,76 @@ impl MemFile {
                     count += 1;
                 }
             }
-            for &index in &found[..count] {
-                if let Some(page) = data.pages.remove(&index) {
-                    if data.release_page(index, page) {
+            let mut released = 0;
+            for (slot, index) in gone.iter_mut().zip(&found[..count]) {
+                *slot = data.pages.remove(index);
+                if let Some(page) = slot {
+                    self.data.info.page_leaves(&page.page);
+                    if page.uncharged {
+                        data.lost -= 1;
+                    } else {
                         released += 1;
                     }
                 }
             }
             self.release_blocks(&data, released);
             drop(data);
+            self.unmap_late(from * PAGE_SIZE, || gone.iter().flatten());
+            drop(gone);
             if seen < STEP_PAGES {
                 return;
             }
         }
     }
 
-    /// Take the pages past `len` out of the file. In one go, so that a write
-    /// which grows the file again keeps what it writes; [`Self::let_go`] frees
-    /// them one by one after the lock.
-    fn take_tail(&self, len: u64) -> TcbMap<u64, FilePage> {
-        let mut data = self.data.lock();
-        let removed = data.pages.split_off(&len.div_ceil(PAGE_SIZE));
-        data.leaving += removed.len() as u64;
-        if len % PAGE_SIZE != 0 {
-            if let Some(page) = data.pages.get(&(len / PAGE_SIZE)) {
-                let from = (len % PAGE_SIZE) as usize;
-                page.zero_range(from, PAGE_SIZE as usize - from);
+    /// The pages of `gone` are not in the file any more. A fault that had found one there
+    /// can have mapped it after the mappings were revoked, so revoke them again from `from`
+    /// on, until none is mapped.
+    fn unmap_late<'a, I: Iterator<Item = &'a FilePage>>(&self, from: u64, gone: impl Fn() -> I) {
+        const TRIES: u32 = 16;
+        for attempt in 0..TRIES {
+            if !gone().any(|page| page.page.is_mapped())
+                || crate::unmap_mapping_range(self, from).is_err()
+            {
+                return;
             }
+            shmem::pause(attempt);
         }
-        removed
     }
 
-    /// Free what [`Self::take_tail`] took, and then release its charge. A page
-    /// that a mapping can still reach stays charged
-    /// ([`FileData::release_page`]).
-    fn let_go(&self, removed: TcbMap<u64, FilePage>) {
-        let mut released = 0;
-        for (index, page) in removed {
-            if page.mapped {
-                let mut data = self.data.lock();
-                data.leaving -= 1;
-                data.release_page(index, page);
-            } else {
-                released += 1;
+    /// Take the pages past `len` out of the file. In one go, so that a write
+    /// which grows the file again keeps what it writes; [`Self::let_go`] frees
+    /// them one by one after the lock. The rest of the page that `len` lies in is zeroed.
+    /// If that page is not in memory, nothing changes, and this says so.
+    fn take_tail(&self, len: u64) -> Result<TcbMap<u64, FilePage>, (u64, Away)> {
+        let mut data = self.data.lock();
+        let (last, within) = (len / PAGE_SIZE, (len % PAGE_SIZE) as usize);
+        if within != 0 {
+            match data.pages.get_mut(&last).map(|page| page.page.get()) {
+                Some(Ok(phys)) => zero_range(phys, within, PAGE_SIZE as usize - within),
+                None | Some(Err(Away::Lost)) => {}
+                Some(Err(away)) => return Err((last, away)),
             }
+        }
+        let removed = data.pages.split_off(&len.div_ceil(PAGE_SIZE));
+        let lost = if data.lost == 0 {
+            0
+        } else {
+            removed.values().filter(|page| page.uncharged).count() as u64
+        };
+        data.lost -= lost;
+        data.leaving += removed.len() as u64 - lost;
+        Ok(removed)
+    }
+
+    /// Free the pages past `len` that [`Self::take_tail`] took, and then release their
+    /// charge.
+    fn let_go(&self, len: u64, removed: TcbMap<u64, FilePage>) {
+        self.unmap_late(len, || removed.values());
+        let mut released = 0;
+        for (_, page) in removed {
+            self.data.info.page_leaves(&page.page);
+            released += u64::from(!page.uncharged);
         }
         let mut data = self.data.lock();
         data.leaving -= released;
@@ -2375,28 +2620,85 @@ impl MemFile {
     }
 
     /// Give the holes among pages `[first, stop)`, a step at most, zeroed pages
-    /// for the `fallocate` call `call`. On failure those made so far stay for
+    /// for the `fallocate` call `call`, up to the first page that is not in memory. Where it
+    /// ended, and that page. On failure those made so far stay for
     /// the caller to take back.
-    fn preallocate(&self, first: u64, stop: u64, call: u32) -> Result<(), FsError> {
+    fn preallocate(
+        &self,
+        first: u64,
+        stop: u64,
+        call: u32,
+    ) -> Result<(u64, Option<Away>), FsError> {
         let superblock = &self._inode_lease.superblock;
         let mut data = self.data.lock();
         let (uid, gid) = self.owners();
-        data.revive(first, stop);
-        let mut missing = (stop - first) - data.pages.range(&first, &stop).len() as u64;
+        let away = data.first_away(first, stop);
+        let stop = away.map_or(stop, |(index, _)| index);
+        let mut missing = (stop - first) - data.pages.range(first..stop).count() as u64;
         superblock.reserve_blocks(uid, gid, missing)?;
         for index in first..stop {
             if !data.pages.contains_key(&index) {
                 match self.alloc_zero_page(index) {
                     Ok(mut page) => {
                         page.fallocated = call;
-                        data.pages.insert(index, page);
+                        self.add_page(&mut data, index, page);
                         missing -= 1;
+                        if let Some(running) = data.call(call) {
+                            running.made += 1;
+                        }
                     }
                     Err(error) => {
                         superblock.release_blocks(uid, gid, missing);
                         return Err(error);
                     }
                 }
+            }
+        }
+        Ok((stop, away.map(|(_, away)| away)))
+    }
+
+    /// Give every hole among pages `[first, stop)` a page, a step at a time, each
+    /// one data-lock transaction with one block reservation, and bring back what is in swap.
+    /// Between two steps the call waits for memory that reclaim can still
+    /// find, lets other tasks run, and ends if its task is killed.
+    ///
+    /// An error comes with how far the pages reach that are to be taken back.
+    async fn preallocate_all(
+        &self,
+        first: u64,
+        stop: u64,
+        call: u32,
+    ) -> Result<(), (u64, FsError)> {
+        let mut next = first;
+        let mut waited = Waited::default();
+        let mut steps = 0usize;
+        while next < stop {
+            let step = stop.min(next + STEP_PAGES as u64);
+            if crate::killable::current_killed() {
+                return Err((step, FsError::Interrupted));
+            }
+            let running = self.data.lock().call(call).copied();
+            if running.is_some_and(|running| running.unswapped > running.made) {
+                // Reclaim finds little else than what this call has made.
+                return Err((step, FsError::OutOfMemory));
+            }
+            match self.preallocate(next, step, call) {
+                Ok((end, None)) => {
+                    next = end;
+                    waited = Waited::default();
+                }
+                Ok((index, Some(away))) => {
+                    // Once is enough: under pressure it can go again.
+                    self.bring_back(index, away, &mut waited)
+                        .map_err(|error| (step, error))?;
+                    next = index + 1;
+                }
+                Err(FsError::OutOfMemory) if self.wait_for_page(next, step, &mut waited.waits) => {}
+                Err(error) => return Err((step, error)),
+            }
+            steps += 1;
+            if steps % STEPS_PER_YIELD == 0 {
+                narf_scheduler::yield_now().await;
             }
         }
         Ok(())
@@ -2411,25 +2713,16 @@ impl MemFile {
 
 impl Drop for MemFile {
     fn drop(&mut self) {
-        let (mut pages, mut retired) = {
+        let (pages, lost) = {
             let mut data = self.data.lock();
             (
                 core::mem::take(&mut data.pages),
-                core::mem::take(&mut data.retired),
+                core::mem::take(&mut data.lost),
             )
         };
-        // Retired pages kept their block charge "until the inode dies"
-        // (`release_page`) — this is that point, so they are returned with
-        // the live pages. Releasing only `pages` leaked one block of the
-        // mount's budget (and the owner's quota) per page truncated or
-        // punched while mapped, until in-range faults could no longer
-        // reserve one.
-        let blocks = (pages.len() + retired.len()) as u64;
-        // No mapping can still reach a page: every mapping owner holds an
-        // `Arc` to this file, so the inode only dies after the last one is
-        // gone. The frames are free to return to the allocator.
-        for page in pages.values_mut().chain(retired.values_mut()) {
-            page.mapped = false;
+        let blocks = pages.len() as u64 - lost;
+        for (_, page) in pages {
+            self.data.info.page_leaves(&page.page);
         }
         self._inode_lease.superblock.release_blocks(
             self.uid.load(Ordering::Relaxed),
@@ -2443,19 +2736,40 @@ impl Drop for MemFile {
 /// returned `FileOps` handle owns the storage; dropping the last
 /// reference frees the bytes. It has a mount of its own; for
 /// `memfd_create` see [`new_shmem_file`].
-pub fn new_anon_file() -> Arc<dyn FileOps> {
+pub fn new_anon_file() -> TcbArc<dyn FileOps> {
     let superblock = MemSuper::new_anonymous();
-    Arc::new(MemFile::new(&superblock, &[]).expect("unlimited anonymous memfile"))
+    TcbArc::new(MemFile::new(&superblock, &[]).expect("unlimited anonymous memfile"))
 }
 
 /// Mint a sparse file on the kernel's own tmpfs mount, `shm_mnt`, for
 /// `memfd_create` (`mm/shmem.c::shmem_file_setup`). That mount has no size
 /// limit: a page is charged to the memory cgroup of the task that first writes,
 /// maps or preallocates it, and a hole takes none.
-pub fn new_shmem_file() -> Arc<dyn FileOps> {
-    static SHM_MNT: OnceLock<Arc<MemSuper>> = OnceLock::new();
+pub fn new_shmem_file() -> TcbArc<dyn FileOps> {
+    TcbArc::new(shm_mnt_file())
+}
+
+/// The same for `memfd_secret`: its pages never go to swap (`mapping_set_unevictable` in
+/// `secretmem_file_create`).
+pub fn new_secret_file() -> TcbArc<dyn FileOps> {
+    let file = shm_mnt_file();
+    shmem::set_stays(&*file.data, true);
+    TcbArc::new(file)
+}
+
+/// Have up to `pages` pages of `file`, a file of a tmpfs or a memfd, written to swap now,
+/// whether they were used lately or not (`shmem_writeout`). Returns how many went. Those that
+/// somebody holds or has locked stay.
+pub fn write_out(file: &dyn FileOps, pages: usize) -> usize {
+    file.as_any()
+        .and_then(|file| file.downcast_ref::<MemFile>())
+        .map_or(0, |file| shmem::write_out(&*file.data, pages))
+}
+
+fn shm_mnt_file() -> MemFile {
+    static SHM_MNT: OnceLock<TcbArc<MemSuper>> = OnceLock::new();
     let superblock = SHM_MNT.get_or_init(|| MemSuper::new(MemFsKind::Tmpfs, None, None));
-    Arc::new(MemFile::new(superblock, &[]).expect("shm_mnt has no inode limit"))
+    MemFile::new(superblock, &[]).expect("shm_mnt has no inode limit")
 }
 
 /// Mint a standalone in-memory file with explicit DAC metadata (initial
@@ -2468,8 +2782,8 @@ pub fn new_file_with_perms_owner(
     perms: u16,
     uid: u32,
     gid: u32,
-) -> Arc<dyn FileOps> {
-    Arc::new(MemFile::with_perms_owner(bytes, perms, uid, gid))
+) -> TcbArc<dyn FileOps> {
+    TcbArc::new(MemFile::with_perms_owner(bytes, perms, uid, gid))
 }
 
 impl fmt::Debug for MemFile {
@@ -2481,41 +2795,44 @@ impl fmt::Debug for MemFile {
 }
 
 impl FileOps for MemFile {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn splice_read_page(
         &self,
         offset: u64,
         max: usize,
     ) -> Result<Option<crate::pipe_buffer::SplicePage>, FsError> {
-        let mut data = self.data.lock();
-        if offset >= data.len || max == 0 {
-            return Ok(None);
-        }
         let index = offset / PAGE_SIZE;
         let within = (offset % PAGE_SIZE) as usize;
-        let len = max
-            .min(PAGE_SIZE as usize - within)
-            .min((data.len - offset).min(PAGE_SIZE) as usize);
-        data.revive(index, index + 1);
-        if !data.pages.contains_key(&index) {
-            let uid = self.uid.load(Ordering::Relaxed);
-            let gid = self.gid.load(Ordering::Relaxed);
-            let superblock = &self._inode_lease.superblock;
-            superblock.reserve_blocks(uid, gid, 1)?;
-            let page = match self.alloc_zero_page(index) {
-                Ok(page) => page,
-                Err(error) => {
-                    superblock.release_blocks(uid, gid, 1);
-                    return Err(error);
+        let mut waited = Waited::default();
+        loop {
+            let away = {
+                let mut data = self.data.lock();
+                if offset >= data.len || max == 0 {
+                    return Ok(None);
+                }
+                let len = max
+                    .min(PAGE_SIZE as usize - within)
+                    .min((data.len - offset).min(PAGE_SIZE) as usize);
+                if !data.pages.contains_key(&index) {
+                    self.add_zero_page(&mut data, index)?;
+                }
+                match data.pages.get_mut(&index).map(|page| page.page.get()) {
+                    Some(Ok(phys)) => {
+                        // SAFETY: the data lock retains this allocator page through the
+                        // physical retain and excludes truncate, hole punch and replacement.
+                        let pin = unsafe { UserPagePin::retain_ram(phys) };
+                        drop(data);
+                        return Ok(Some(crate::pipe_buffer::SplicePage::new(pin, within, len)));
+                    }
+                    Some(Err(away)) => away,
+                    None => Away::Hole,
                 }
             };
-            data.pages.insert(index, page);
+            self.bring_back(index, away, &mut waited)?;
         }
-        let phys = narf_memory::PhysAddr::new(data.pages[&index].phys());
-        // SAFETY: the data lock retains this allocator page through the
-        // physical retain and excludes truncate, hole punch and replacement.
-        let pin = unsafe { narf_memory::address_space::UserPagePin::retain_ram(phys) };
-        drop(data);
-        Ok(Some(crate::pipe_buffer::SplicePage::new(pin, within, len)))
     }
 
     fn ino(&self) -> u64 {
@@ -2540,25 +2857,25 @@ impl FileOps for MemFile {
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Ok(self.data.lock().read(offset, buf)) })
-    }
-
-    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            let mut waits = narf_memory::reclaim::PageWaits::default();
+            let mut waited = Waited::default();
+            let mut done = 0;
             loop {
-                match self.write_inner(offset, buf) {
-                    // Nothing was written, so it is the first page.
-                    Err(FsError::OutOfMemory)
-                        if self.wait_for_page(
-                            offset / PAGE_SIZE,
-                            offset / PAGE_SIZE + 1,
-                            &mut waits,
-                        ) => {}
-                    done => return done,
+                let at = offset.saturating_add(done as u64);
+                let (count, away) = self.data.lock().read(at, &mut buf[done..]);
+                done += count;
+                let Some((index, away)) = away else {
+                    return Ok(done);
+                };
+                if let Err(error) = self.bring_back(index, away, &mut waited) {
+                    return if done == 0 { Err(error) } else { Ok(done) };
                 }
             }
         })
+    }
+
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { self.write_all(offset, buf) })
     }
 
     fn set_times(&self, atime_ns: Option<WallNs>, mtime_ns: Option<WallNs>) -> Result<(), FsError> {
@@ -2613,7 +2930,7 @@ impl FileOps for MemFile {
         let data = self.data.lock();
         Stat {
             size: data.len,
-            blocks: data.pages.len() as u64 * SECTORS_PER_PAGE,
+            blocks: (data.pages.len() as u64 - data.lost) * SECTORS_PER_PAGE,
             mode: Mode {
                 file_type: if self.sock {
                     FileType::Socket
@@ -2693,19 +3010,39 @@ impl FileOps for MemFile {
         Box::pin(async move {
             let old_len = self.data.lock().len;
             if len < old_len {
+                // The page that is cut comes back first and stays, so that nothing waits for
+                // it once the new end shows: what others write behind that is to stay.
+                let _cut = if len % PAGE_SIZE == 0 {
+                    None
+                } else {
+                    self.hold_page(len / PAGE_SIZE)?
+                };
                 // Publish the new EOF first, so a racing fault is refused by
                 // the EOF check in `mmap_fault`; then revoke every installed
-                // PTE past it before the pages are retired — the ordering
+                // PTE past it before the pages leave the file — the ordering
                 // ext2's truncate uses. Without the revoke, an
-                // already-mapped page keeps serving its retired frame
+                // already-mapped page keeps serving what it had
                 // instead of faulting SIGBUS.
                 self.data.lock().len = len;
                 if let Err(error) = crate::unmap_mapping_range(self, len) {
                     self.data.lock().len = old_len;
                     return Err(error);
                 }
-                let removed = self.take_tail(len);
-                self.let_go(removed);
+                let mut waited = Waited::default();
+                let removed = loop {
+                    match self.take_tail(len) {
+                        Ok(removed) => break removed,
+                        Err((index, away)) => match self.bring_back(index, away, &mut waited) {
+                            // It has nothing left that could be zeroed.
+                            Ok(()) | Err(FsError::Io(_)) => {}
+                            Err(error) => {
+                                self.data.lock().len = old_len;
+                                return Err(error);
+                            }
+                        },
+                    }
+                };
+                self.let_go(len, removed);
             } else {
                 // Extending a tmpfs file creates a hole. No page/block is
                 // charged until a write or fallocate materialises it.
@@ -2826,40 +3163,15 @@ impl FileOps for MemFile {
             if max_blocks != 0 && stop - first > max_blocks {
                 return Err(FsError::NoSpace);
             }
-            // Give every hole in [offset, end) a page, a step at a time, each
-            // one data-lock transaction with one block reservation. Between
-            // two steps the call waits for memory that reclaim can still
-            // find, lets other tasks run, and ends if its task is killed.
             // Preallocation is all-or-nothing (Linux undoes the folios it
             // added on failure too).
-            static NEXT_CALL: AtomicU32 = AtomicU32::new(1);
-            let call = NEXT_CALL.fetch_add(1, Ordering::Relaxed).max(1);
-            let mut next = first;
-            let mut waits = narf_memory::reclaim::PageWaits::default();
-            let mut steps = 0usize;
-            while next < stop {
-                let step = stop.min(next + STEP_PAGES as u64);
-                let done = if crate::killable::current_killed() {
-                    Err(FsError::Interrupted)
-                } else {
-                    self.preallocate(next, step, call)
-                };
-                match done {
-                    Ok(()) => {
-                        next = step;
-                        waits = narf_memory::reclaim::PageWaits::default();
-                    }
-                    Err(FsError::OutOfMemory) if self.wait_for_page(next, step, &mut waits) => {}
-                    Err(error) => {
-                        self.remove_pages(first, step, |page| page.fallocated == call);
-                        return Err(error);
-                    }
-                }
-                steps += 1;
-                if steps % STEPS_PER_YIELD == 0 {
-                    narf_scheduler::yield_now().await;
-                }
+            let running = RunningCall::begin(&self.data);
+            let call = running.call;
+            if let Err((reached, error)) = self.preallocate_all(first, stop, call).await {
+                self.remove_pages(first, reached, |page| page.fallocated == call);
+                return Err(error);
             }
+            drop(running);
             // Plain fallocate over already-backed bytes is a semantic no-op:
             // fresh pages read as zeros exactly like the holes they replace,
             // so no mmap-cache generation change is needed. Only the EOF
@@ -2872,56 +3184,54 @@ impl FileOps for MemFile {
         })
     }
 
-    /// `mmap(MAP_SHARED)` backing: the frame that holds the file's page at
-    /// `offset`, materialising it if this is a hole.
-    ///
-    /// Returning the file's OWN frame is what makes the mapping coherent.
-    /// On Linux a tmpfs page and its mapped page are one object — the
-    /// page-cache folio `shmem_get_folio` returns is the page
-    /// `filemap_map_pages` installs — so a store through the mapping is a
-    /// store to the file, and a `write(2)` lands in the page the mapping
-    /// already has. The generic fallback this replaces gave each mapping a
-    /// private copy, so neither could see the other.
-    ///
-    /// Materialising charges blocks and quota exactly as a write does: a
-    /// mapping must not be a way around `size=`. And the page is marked
-    /// mapped, which stops `truncate`/hole-punch from returning its frame
-    /// to the buddy allocator while a PTE may still point at it — see
-    /// `FilePage::mapped`.
-    ///
-    /// Idempotent per offset, as the contract requires: a second call for
-    /// the same page finds it present and returns the same frame.
     /// `cachestat(2)` for a tmpfs file.
     ///
     /// Exact rather than estimated: `FileData::pages` IS the page cache for
-    /// this inode, so a present key is a resident page and an absent one is
-    /// a hole. There is nothing to approximate.
+    /// this inode. A page in swap was evicted, and it was so lately if a little more memory
+    /// would have kept it.
     ///
-    /// `nr_dirty` equals `nr_cache` because a tmpfs page has nowhere to be
-    /// written back TO. Linux marks shmem folios dirty for that reason
-    /// (`shmem_write_end` -> `folio_mark_dirty`), and reporting 0 here would
-    /// tell a caller these pages could be dropped cheaply, which is the one
-    /// thing that is never true of them.
-    ///
-    /// `nr_writeback` is 0 — there is no writeback path to be in the middle
-    /// of. `nr_evicted`/`nr_recently_evicted` are 0 because nothing is ever
-    /// evicted: NARF has no reclaim and no swap, so a tmpfs page that was
-    /// written is still there. Both are honest zeroes, not unimplemented
-    /// ones.
+    /// None is dirty: `shmem_aops` has `noop_dirty_folio`, which leaves the tag that
+    /// `filemap_cachestat` counts alone.
     fn cachestat_range(&self, first: u64, last: u64) -> Option<CacheStat> {
-        let data = self.data.lock();
-        let nr_cache = data.pages.range_inclusive(&first, &last).len() as u64;
-        Some(CacheStat {
-            nr_cache,
-            nr_dirty: nr_cache,
+        let mut found = CacheStat {
+            nr_cache: 0,
+            nr_dirty: 0,
             nr_writeback: 0,
             nr_evicted: 0,
             nr_recently_evicted: 0,
+        };
+        shmem::look_through(
+            &*self.data,
+            first,
+            last.saturating_add(1),
+            &mut |_, page| {
+                if page.in_memory().is_some() {
+                    found.nr_cache += 1;
+                } else {
+                    found.nr_evicted += 1;
+                    found.nr_recently_evicted += u64::from(page.went_lately());
+                }
+            },
+        );
+        Some(found)
+    }
+
+    /// `shmem_swapin_range`, for `MADV_WILLNEED`.
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, _needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let end = offset.saturating_add(len).div_ceil(PAGE_SIZE);
+            shmem::read_ahead(&*self.data, offset / PAGE_SIZE, end);
+            Ok(())
         })
     }
 
     fn mmap_is_ram(&self) -> bool {
         true
+    }
+
+    /// `ramfs_mmu_get_unmapped_area`.
+    fn chooses_mmap_address(&self) -> bool {
+        self._inode_lease.superblock.kind == MemFsKind::Ramfs
     }
 
     fn is_shmem(&self) -> bool {
@@ -2937,37 +3247,57 @@ impl FileOps for MemFile {
         true
     }
 
+    /// `mmap(MAP_SHARED)` backing: the frame that holds the file's page at
+    /// `offset`, materialising it if this is a hole.
+    ///
+    /// Returning the file's OWN frame is what makes the mapping coherent.
+    /// On Linux a tmpfs page and its mapped page are one object — the
+    /// page-cache folio `shmem_get_folio` returns is the page
+    /// `filemap_map_pages` installs — so a store through the mapping is a
+    /// store to the file, and a `write(2)` lands in the page the mapping
+    /// already has. The generic fallback this replaces gave each mapping a
+    /// private copy, so neither could see the other.
+    ///
+    /// Materialising charges blocks and quota exactly as a write does: a
+    /// mapping must not be a way around `size=`.
+    ///
+    /// Idempotent per offset, as the contract requires: a second call for
+    /// the same page finds it present and returns the same frame. Each call takes a
+    /// reference to it, for the mapping that the frame goes into
+    /// (`EXTERNAL_REFS`, [`narf_memory::shmem::release_mapping`]).
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
         let index = offset / PAGE_SIZE;
-        let mut data = self.data.lock();
-        let (uid, gid) = self.owners();
-        // `shmem_get_folio_gfp(.., SGP_CACHE)`: a page at or past i_size is
-        // refused, and `vmf_error` turns that into VM_FAULT_SIGBUS. A fault
-        // never grows the file — only write/ftruncate/fallocate do.
-        if offset >= data.len {
-            return Err(FsError::BadAddress);
+        let mut waited = Waited::default();
+        loop {
+            let away = {
+                let mut data = self.data.lock();
+                // `shmem_get_folio_gfp(.., SGP_CACHE)`: a page at or past i_size is
+                // refused, and `vmf_error` turns that into VM_FAULT_SIGBUS. A fault
+                // never grows the file — only write/ftruncate/fallocate do.
+                if offset >= data.len {
+                    return Err(FsError::BadAddress);
+                }
+                let is_new = !data.pages.contains_key(&index);
+                if is_new {
+                    self.add_zero_page(&mut data, index)?;
+                }
+                match data.pages.get_mut(&index) {
+                    Some(page) => match page.page.map() {
+                        Ok(phys) => {
+                            page.fallocated = 0;
+                            drop(data);
+                            if is_new {
+                                self.touch_mtime_now();
+                            }
+                            return Ok(phys.raw());
+                        }
+                        Err(away) => away,
+                    },
+                    None => Away::Hole,
+                }
+            };
+            self.bring_back(index, away, &mut waited)?;
         }
-        data.revive(index, index + 1);
-        if let Some(page) = data.pages.get_mut(&index) {
-            page.mapped = true;
-            page.fallocated = 0;
-            return Ok(page.phys());
-        }
-        let superblock = &self._inode_lease.superblock;
-        superblock.reserve_blocks(uid, gid, 1)?;
-        let mut page = match self.alloc_zero_page(index) {
-            Ok(page) => page,
-            Err(error) => {
-                superblock.release_blocks(uid, gid, 1);
-                return Err(error);
-            }
-        };
-        page.mapped = true;
-        let phys = page.phys();
-        data.pages.insert(index, page);
-        drop(data);
-        self.touch_mtime_now();
-        Ok(phys)
     }
 
     fn seek<'a>(&'a self, offset: u64, whence: u32) -> FsFuture<'a, u64> {
@@ -2979,28 +3309,25 @@ impl FileOps for MemFile {
                 return Err(FsError::NoSpace);
             }
             let page_index = offset / PAGE_SIZE;
+            // `folio_seek_hole_data`: a page that `fallocate` made and nobody wrote to is a
+            // hole still. One in swap is data.
+            let mut data_pages = data
+                .pages
+                .range(page_index..)
+                .filter(|(_, page)| page.fallocated == 0)
+                .map(|(index, _)| *index);
             match whence {
-                SEEK_DATA => {
-                    if data.pages.contains_key(&page_index) {
-                        Ok(offset)
-                    } else {
-                        data.pages
-                            .range_from(&(page_index + 1))
-                            .first()
-                            .map(|(index, _)| *index * PAGE_SIZE)
-                            .filter(|&position| position < data.len)
-                            .ok_or(FsError::NoSpace)
-                    }
-                }
+                SEEK_DATA => data_pages
+                    .next()
+                    .map(|index| offset.max(index * PAGE_SIZE))
+                    .filter(|&position| position < data.len)
+                    .ok_or(FsError::NoSpace),
                 SEEK_HOLE => {
-                    if !data.pages.contains_key(&page_index) {
-                        return Ok(offset);
+                    let mut end = page_index;
+                    while data_pages.next() == Some(end) {
+                        end += 1;
                     }
-                    let mut index = page_index + 1;
-                    while data.pages.contains_key(&index) {
-                        index += 1;
-                    }
-                    Ok(core::cmp::min(index * PAGE_SIZE, data.len))
+                    Ok(offset.max(end * PAGE_SIZE).min(data.len))
                 }
                 _ => Err(FsError::Unsupported),
             }
@@ -3034,6 +3361,10 @@ impl fmt::Debug for MemSymlink {
 }
 
 impl FileOps for MemSymlink {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -3165,6 +3496,18 @@ impl fmt::Debug for MemSpecial {
 }
 
 impl FileOps for MemSpecial {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
+    /// `chrdev_open`: no driver has the number of a whiteout, 0/0.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        if self.rdev == 0 {
+            return Err(FsError::NoDeviceAddress);
+        }
+        Ok(None)
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -3302,6 +3645,10 @@ struct MemFifo {
 }
 
 impl FileOps for MemFifo {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -3428,26 +3775,26 @@ impl FileOps for MemFifo {
 /// all kinds drop their underlying storage when the last reference
 /// disappears.
 enum Entry {
-    File(Arc<MemFile>),
-    Dir(Arc<MemDir>),
-    Symlink(Arc<MemSymlink>),
-    Special(Arc<MemSpecial>),
+    File(TcbArc<MemFile>),
+    Dir(TcbArc<MemDir>),
+    Symlink(TcbArc<MemSymlink>),
+    Special(TcbArc<MemSpecial>),
     /// A file node minted outside this directory and later filed into it
     /// by `DirOps::link_node` — the materialisation target of an
     /// `O_TMPFILE` fd's `linkat(AT_EMPTY_PATH)`. Held as a trait object
     /// so the fd and the name alias the exact same inode (a write through
     /// either is visible via the other). Its file type comes from
     /// `stat()` rather than a discriminant.
-    Node(Arc<dyn FileOps>),
+    Node(TcbArc<dyn FileOps>),
     /// A named pipe. The `FifoNode` owns the shared pipe buffer; every
     /// `open()` of this entry resolves to the same node (and thus the same
     /// buffer), so all openers rendezvous — see `crate::fifo`.
-    Fifo(Arc<MemFifo>),
+    Fifo(TcbArc<MemFifo>),
 }
 
 impl fmt::Debug for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `Arc<dyn FileOps>` isn't `Debug`, so a derive can't cover the
+        // `TcbArc<dyn FileOps>` isn't `Debug`, so a derive can't cover the
         // `Node` arm; render each variant by name.
         match self {
             Entry::File(file) => f.debug_tuple("File").field(file).finish(),
@@ -3538,11 +3885,15 @@ impl DirMap {
         self.by_name.iter().map(|(name, slot)| (name, &slot.entry))
     }
 
+    /// Whether `more` new names can be linked.
+    fn has_free_offsets(&self, more: u64) -> bool {
+        self.by_offset.len() as u64 + more <= DIR_OFFSET_MAX - DIR_OFFSET_MIN + 1
+    }
+
     /// Whether `name` can be linked: it already is (and keeps its offset), or
     /// an offset is free for it. `simple_offset_add`'s `-ENOSPC` otherwise.
     fn has_room_for(&self, name: &str) -> bool {
-        self.by_name.contains_key(name)
-            || (self.by_offset.len() as u64) < DIR_OFFSET_MAX - DIR_OFFSET_MIN + 1
+        self.by_name.contains_key(name) || self.has_free_offsets(1)
     }
 
     /// `may_create`'s `IS_DEADDIR`, then [`Self::has_room_for`]: whether `name`
@@ -3636,22 +3987,16 @@ impl DirMap {
     /// `DIR_OFFSET_EOD`. New names take higher offsets, so a listing never
     /// meets an entry created after it started (until the offsets wrap).
     /// Each entry's `next` is the offset of the one after it, or `EOD`.
-    fn readdir(&self, pos: u64, max: usize) -> Vec<crate::ReaddirEntry> {
+    fn readdir(&self, pos: u64, max: usize, out: &mut Vec<crate::ReaddirEntry>) {
         if pos >= DIR_OFFSET_EOD {
-            return Vec::new();
+            return;
         }
         let start = if pos <= crate::DIR_POS_FIRST {
             DIR_OFFSET_MAX
         } else {
             pos
         };
-        let mut walk = self
-            .by_offset
-            .range_to_inclusive(&start)
-            .iter()
-            .rev()
-            .peekable();
-        let mut out = Vec::new();
+        let mut walk = self.by_offset.range(..=start).rev().peekable();
         while out.len() < max {
             let Some((_, name)) = walk.next() else {
                 break;
@@ -3659,14 +4004,13 @@ impl DirMap {
             let Some(slot) = self.by_name.get(name.as_str()) else {
                 continue;
             };
-            let next = walk.peek().map_or(DIR_OFFSET_EOD, |(offset, _)| *offset);
+            let next = walk.peek().map_or(DIR_OFFSET_EOD, |(offset, _)| **offset);
             out.push(crate::ReaddirEntry {
                 name: String::from(name.as_str()),
                 file_type: entry_file_type(&slot.entry),
                 next,
             });
         }
-        out
     }
 }
 
@@ -3678,15 +4022,15 @@ struct MemDir {
     /// directory from its parent so systemd's `rm_rf` root-guard doesn't
     /// mistake a `mkdir`-created temp dir for the filesystem root.
     ino: u64,
-    superblock: Arc<MemSuper>,
+    superblock: TcbArc<MemSuper>,
     _inode_lease: InodeLease,
     entries: IrqSafeSpinLock<DirMap>,
     /// This directory, for the [`Self::parent`] of its children.
-    this: Weak<MemDir>,
+    this: TcbWeak<MemDir>,
     /// The directory it was made in or moved to last (`d_parent`); none for
     /// the root. Changed under both parents' `entries` and
     /// [`MemSuper::rename_lock`].
-    parent: IrqSafeSpinLock<Weak<MemDir>>,
+    parent: IrqSafeSpinLock<TcbWeak<MemDir>>,
     /// Directory permission bits (low 12). Defaults to 0o777; `chmod(2)`
     /// on the directory updates it so `stat` reflects the real mode —
     /// dbus/systemd require `XDG_RUNTIME_DIR` to not be group/other-
@@ -3725,6 +4069,32 @@ struct MemDir {
     xattrs: Xattrs,
 }
 
+/// The `entries` of two directories, taken by [`MemDir::lock_rename`].
+struct LockedPair<'a> {
+    // Dropped in this order. Each guard puts the interrupt state back that it
+    // found, so the one taken last goes first; the other way around,
+    // interrupts are on while `second` is still held.
+    second: IrqSafeSpinLockGuard<'a, DirMap>,
+    first: IrqSafeSpinLockGuard<'a, DirMap>,
+    /// `first` is the source's.
+    source_first: bool,
+    /// The child of the source that is or is above the destination, if any.
+    above_destination: Option<*const MemDir>,
+    /// The child of the destination that is or is above the source, if any.
+    above_source: Option<*const MemDir>,
+}
+
+impl LockedPair<'_> {
+    /// The source's entries and the destination's.
+    fn entries(&mut self) -> (&mut DirMap, &mut DirMap) {
+        if self.source_first {
+            (&mut self.first, &mut self.second)
+        } else {
+            (&mut self.second, &mut self.first)
+        }
+    }
+}
+
 impl Drop for MemDir {
     /// `shrink_dcache_for_umount`: a directory goes with what is in it.
     #[inline(never)]
@@ -3754,7 +4124,7 @@ fn drop_names(mut names: TcbMap<ArenaString, DirSlot>) {
             continue;
         };
         // Whoever else has it open keeps it, and what is in it.
-        let Some(dir) = Arc::into_inner(dir) else {
+        let Some(mut dir) = TcbArc::into_inner(dir) else {
             continue;
         };
         let below = core::mem::replace(&mut names, dir.take_names());
@@ -3773,11 +4143,28 @@ impl fmt::Debug for MemDir {
 }
 
 impl MemDir {
-    /// Everything in the directory, for its drop. The offsets go once the lock,
-    /// which keeps interrupts off, is free: there are as many as names.
-    fn take_names(&self) -> TcbMap<ArenaString, DirSlot> {
-        let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
-        entries.by_name
+    /// Everything in the directory, for its drop. Nobody else has it any more, so
+    /// its lock stays free: a new directory that finds no room in its parent goes
+    /// with the parent's lock held.
+    fn take_names(&mut self) -> TcbMap<ArenaString, DirSlot> {
+        core::mem::replace(self.entries.get_mut(), DirMap::new()).by_name
+    }
+
+    /// Up to `max` names from the `cursor`-th on.
+    fn list(&self, cursor: usize, max: usize) -> Result<Vec<(String, FileType)>, FsError> {
+        list_locked(
+            &self.entries,
+            |entries| entries.len().saturating_sub(cursor).min(max),
+            |entries, out| {
+                out.extend(
+                    entries
+                        .iter()
+                        .skip(cursor)
+                        .take(max)
+                        .map(|(name, entry)| (String::from(name.as_str()), entry_file_type(entry))),
+                );
+            },
+        )
     }
 
     /// Re-read whether this directory now holds the ACL of kind `ty`, so
@@ -3867,42 +4254,120 @@ impl MemDir {
         loop {
             let up = at.parent.lock().upgrade()?;
             if core::ptr::eq(&*up, self) {
-                return Some(Arc::as_ptr(&at));
+                return Some(TcbArc::as_ptr(&at));
             }
             at = up;
         }
     }
 
     fn is_entry_of(entry: &Entry, dir: Option<*const MemDir>) -> bool {
-        matches!(entry, Entry::Dir(d) if dir == Some(Arc::as_ptr(d)))
+        matches!(entry, Entry::Dir(d) if dir == Some(TcbArc::as_ptr(d)))
     }
 
     /// `entry` now has its name in this directory.
     fn adopt(&self, entry: &Entry) {
         if let Entry::Dir(dir) = entry {
-            *dir.parent.lock() = Weak::clone(&self.this);
+            *dir.parent.lock() = TcbWeak::clone(&self.this);
+        }
+    }
+
+    /// Whether this directory's `entries` go before `other`'s when both are
+    /// taken: Linux `lock_two_directories`. See [`Self::lock_rename`].
+    fn locks_before(
+        &self,
+        other: &MemDir,
+        above_other: Option<*const MemDir>,
+        below_other: Option<*const MemDir>,
+    ) -> bool {
+        above_other.is_some()
+            || (below_other.is_none() && core::ptr::from_ref(self) < core::ptr::from_ref(other))
+    }
+
+    /// Take the `entries` of this directory and of `destination`, a different
+    /// one of the same filesystem: Linux `lock_rename`. The caller holds
+    /// [`MemSuper::rename_lock`], and drops what the pair returns before it.
+    ///
+    /// The order of every `entries` lock (`Documentation/filesystems/
+    /// directory-locking.rst`):
+    ///
+    /// 1. One directory: a create, an unlink, a link in it.
+    /// 2. A directory, then a child of it: `rmdir`, and a rename that
+    ///    replaces a directory. [`DirMap::kill`] is the only user.
+    /// 3. Two directories, here only and so only one pair at a time: the one
+    ///    above the other first, else by address; then, by rule 2, the
+    ///    directory that is replaced, which holds neither.
+    ///
+    /// So each waits only for a lock further down its branch, but for the one
+    /// holder of `rename_lock`, whose second directory is not above its first
+    /// one. By address alone, a rename out of a directory into its parent took
+    /// the two in the other order than an `rmdir` of that directory.
+    fn lock_rename<'a>(&'a self, destination: &'a MemDir) -> LockedPair<'a> {
+        let above_destination = self.child_towards(destination);
+        let above_source = destination.child_towards(self);
+        let source_first = self.locks_before(destination, above_destination, above_source);
+        let (first, second) = if source_first {
+            (self, destination)
+        } else {
+            (destination, self)
+        };
+        let first = first.entries.lock();
+        let second = second.entries.lock_nested(1);
+        LockedPair {
+            second,
+            first,
+            source_first,
+            above_destination,
+            above_source,
         }
     }
 
     /// Whether `source` may take the place of `destination`. An empty directory
     /// that gives up its place takes no more names, so this is the last look
-    /// before the move.
+    /// before the move. The caller holds the `entries` of `destination`'s
+    /// parent ([`Self::lock_rename`], rule 2).
     fn validate_replacement(source: &Entry, destination: &Entry) -> Result<(), FsError> {
         match (source, destination) {
-            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock().kill(),
+            // With the locks of both parents, which are above it.
+            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock_nested(2).kill(),
             (Entry::Dir(_), _) | (_, Entry::Dir(_)) => Err(FsError::InvalidPath),
             _ => Ok(()),
         }
     }
 
+    /// A new device node, not in any directory yet, with the `chattr` flags that
+    /// this directory hands down.
+    fn new_special(
+        &self,
+        file_type: FileType,
+        rdev: u64,
+        perms: u16,
+        (uid, gid): (u32, u32),
+    ) -> Result<TcbArc<MemSpecial>, FsError> {
+        Ok(TcbArc::new(MemSpecial {
+            ino: alloc_ino(),
+            file_type,
+            rdev,
+            _inode_lease: self.superblock.reserve_inode(uid, gid)?,
+            perms: AtomicU32::new(u32::from(perms & 0o7777)),
+            uid: AtomicU32::new(uid),
+            gid: AtomicU32::new(gid),
+            times: Times::now(),
+            iflags: self.inherited_flags(),
+            xattrs: Xattrs::new(),
+        }))
+    }
+
     /// `shmem_rename2`. Between two directories the caller holds
-    /// [`MemSuper::rename_lock`].
+    /// [`MemSuper::rename_lock`]. `whiteout` (`shmem_whiteout`) takes the old
+    /// name; it is made before any lock is taken, and goes unused if the
+    /// rename is refused.
     fn rename_entry(
         &self,
         old_name: &str,
         destination: &MemDir,
         new_name: &str,
         flags: u32,
+        whiteout: Option<Entry>,
     ) -> Result<(), FsError> {
         const RENAME_NOREPLACE: u32 = 1;
         const RENAME_EXCHANGE: u32 = 2;
@@ -3911,7 +4376,7 @@ impl MemDir {
         {
             return Err(FsError::Unsupported);
         }
-        if !Arc::ptr_eq(&self.superblock, &destination.superblock) {
+        if !TcbArc::ptr_eq(&self.superblock, &destination.superblock) {
             return Err(FsError::InvalidPath);
         }
         if core::ptr::eq(self, destination) && old_name == new_name {
@@ -3941,6 +4406,9 @@ impl MemDir {
             _destination_path_mutation = Some(crate::begin_path_mutation(destination, &[new_name]));
         }
 
+        // What the rename replaces goes once the locks, which keep interrupts
+        // off, are free: it can be the last of a large file.
+        let gone;
         // Every check runs before the maps change, so a refused rename
         // leaves each name at the readdir offset it held (`DirMap`).
         if core::ptr::eq(self, destination) {
@@ -3958,6 +4426,13 @@ impl MemDir {
                 return Err(FsError::Busy);
             }
             let source = entries.get(old_name).ok_or(FsError::NotFound)?;
+            // The whiteout has an offset of its own. Asked before the look at
+            // the target, which ends an empty directory.
+            let new_names =
+                u64::from(!entries.contains_key(new_name)) + u64::from(whiteout.is_some());
+            if !entries.has_free_offsets(new_names) {
+                return Err(FsError::NoSpace);
+            }
             if let Some(target) = entries.get(new_name) {
                 Self::validate_replacement(source, target)?;
             }
@@ -3971,13 +4446,18 @@ impl MemDir {
             // The moved inode's name changed but its data did not, so it
             // takes a ctime stamp and no link-count change.
             Self::adjust_entry_nlink(&source, 0);
-            if let Some(replaced) = entries.insert(new_name.to_string(), source)? {
-                Self::adjust_entry_nlink(&replaced, -1);
-                if Self::entry_is_dir(&replaced) {
+            gone = entries.insert(new_name.to_string(), source)?;
+            if let Some(replaced) = &gone {
+                Self::adjust_entry_nlink(replaced, -1);
+                if Self::entry_is_dir(replaced) {
                     self.adjust_subdirs(-1);
                 }
             }
+            if let Some(whiteout) = whiteout {
+                entries.insert(old_name.to_string(), whiteout)?;
+            }
             drop(entries);
+            drop(gone);
             // The backing map moved; move the cached dentry with it. A
             // cold name (nothing cached) returns None and the next lookup
             // publishes fresh under the new name.
@@ -3986,21 +4466,10 @@ impl MemDir {
             return Ok(());
         }
 
-        // `lock_rename`: which name on either side is a directory that holds
-        // the other side.
-        let above_destination = self.child_towards(destination);
-        let above_source = destination.child_towards(self);
-        let self_first = (self as *const Self as usize) < (destination as *const Self as usize);
-        let (mut first, mut second) = if self_first {
-            (self.entries.lock(), destination.entries.lock())
-        } else {
-            (destination.entries.lock(), self.entries.lock())
-        };
-        let (source_entries, destination_entries) = if self_first {
-            (&mut first, &mut second)
-        } else {
-            (&mut second, &mut first)
-        };
+        let mut locked = self.lock_rename(destination);
+        // Which name on either side is a directory that holds the other side.
+        let (above_destination, above_source) = (locked.above_destination, locked.above_source);
+        let (source_entries, destination_entries) = locked.entries();
         if flags == RENAME_EXCHANGE {
             // Each name keeps its offset; the entries trade places.
             let (Some(old), Some(new)) = (
@@ -4019,8 +4488,7 @@ impl MemDir {
             core::mem::swap(old, new);
             self.adopt(old);
             destination.adopt(new);
-            drop(first);
-            drop(second);
+            drop(locked);
             if old_is_dir {
                 self.adjust_subdirs(-1);
                 destination.adjust_subdirs(1);
@@ -4039,6 +4507,9 @@ impl MemDir {
         if Self::is_entry_of(source, above_destination) {
             return Err(FsError::InvalidPath);
         }
+        if whiteout.is_some() && !source_entries.has_free_offsets(1) {
+            return Err(FsError::NoSpace);
+        }
         if let Some(target) = destination_entries.get(new_name) {
             if Self::is_entry_of(target, above_source) {
                 return Err(FsError::Busy);
@@ -4050,14 +4521,18 @@ impl MemDir {
         let source_is_dir = Self::entry_is_dir(&source);
         Self::adjust_entry_nlink(&source, 0);
         destination.adopt(&source);
-        if let Some(replaced) = destination_entries.insert(new_name.to_string(), source)? {
-            Self::adjust_entry_nlink(&replaced, -1);
-            if Self::entry_is_dir(&replaced) {
+        gone = destination_entries.insert(new_name.to_string(), source)?;
+        if let Some(replaced) = &gone {
+            Self::adjust_entry_nlink(replaced, -1);
+            if Self::entry_is_dir(replaced) {
                 destination.adjust_subdirs(-1);
             }
         }
-        drop(first);
-        drop(second);
+        if let Some(whiteout) = whiteout {
+            source_entries.insert(old_name.to_string(), whiteout)?;
+        }
+        drop(locked);
+        drop(gone);
         if source_is_dir {
             self.adjust_subdirs(-1);
             destination.adjust_subdirs(1);
@@ -4066,26 +4541,52 @@ impl MemDir {
         Ok(())
     }
 
+    /// `shmem_link` for a name in another directory. The caller holds
+    /// [`MemSuper::rename_lock`].
+    fn link_entry(
+        &self,
+        old_name: &str,
+        destination: &MemDir,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        let mut locked = self.lock_rename(destination);
+        let (source, target) = locked.entries();
+        if target.contains_key(new_name) {
+            return Err(FsError::Busy);
+        }
+        let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
+        target.check_room(new_name)?;
+        Self::adjust_entry_nlink(&linked, 1);
+        target.insert(new_name.to_string(), linked)?;
+        drop(locked);
+        destination.touch_dir_mtime();
+        Ok(())
+    }
+
     fn clone_linkable(entry: &Entry) -> Result<Entry, FsError> {
         match entry {
             Entry::Dir(_) => Err(FsError::InvalidPath),
-            Entry::File(file) => Ok(Entry::File(Arc::clone(file))),
-            Entry::Symlink(link) => Ok(Entry::Symlink(Arc::clone(link))),
-            Entry::Special(node) => Ok(Entry::Special(Arc::clone(node))),
-            Entry::Node(node) => Ok(Entry::Node(Arc::clone(node))),
-            Entry::Fifo(node) => Ok(Entry::Fifo(Arc::clone(node))),
+            Entry::File(file) => Ok(Entry::File(TcbArc::clone(file))),
+            Entry::Symlink(link) => Ok(Entry::Symlink(TcbArc::clone(link))),
+            Entry::Special(node) => Ok(Entry::Special(TcbArc::clone(node))),
+            Entry::Node(node) => Ok(Entry::Node(TcbArc::clone(node))),
+            Entry::Fifo(node) => Ok(Entry::Fifo(TcbArc::clone(node))),
         }
     }
 }
 
 impl DirOps for MemDir {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.superblock) as *const () as usize,
+            TcbArc::as_ptr(&self.superblock) as *const () as usize,
             0,
             self.ino,
         )
@@ -4095,36 +4596,36 @@ impl DirOps for MemDir {
         true
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let g = self.entries.lock();
         match g.get(name)? {
-            Entry::File(f) => Some(Arc::clone(f) as Arc<dyn FileOps>),
-            Entry::Symlink(s) => Some(Arc::clone(s) as Arc<dyn FileOps>),
-            Entry::Special(node) => Some(Arc::clone(node) as Arc<dyn FileOps>),
-            Entry::Node(n) => Some(Arc::clone(n)),
-            Entry::Fifo(p) => Some(Arc::clone(p) as Arc<dyn FileOps>),
+            Entry::File(f) => Some(TcbArc::clone(f) as TcbArc<dyn FileOps>),
+            Entry::Symlink(s) => Some(TcbArc::clone(s) as TcbArc<dyn FileOps>),
+            Entry::Special(node) => Some(TcbArc::clone(node) as TcbArc<dyn FileOps>),
+            Entry::Node(n) => Some(TcbArc::clone(n)),
+            Entry::Fifo(p) => Some(TcbArc::clone(p) as TcbArc<dyn FileOps>),
             Entry::Dir(_) => None,
         }
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let g = self.entries.lock();
         let dir = match g.get(name)? {
-            Entry::Dir(d) => Arc::clone(d),
+            Entry::Dir(d) => TcbArc::clone(d),
             Entry::File(_) | Entry::Special(_) | Entry::Node(_) => return None,
             // Symlinks are never auto-traversed: `readlink`-style callers want
             // target bytes via `lookup`; the VFS resolver follows explicitly.
             Entry::Symlink(_) => return None,
             Entry::Fifo(_) => return None,
         };
-        Some(dir as Arc<dyn DirOps>)
+        Some(dir as TcbArc<dyn DirOps>)
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
     }
 
@@ -4137,12 +4638,7 @@ impl DirOps for MemDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        let g = self.entries.lock();
-        g.iter()
-            .skip(cursor)
-            .take(max)
-            .map(|(name, entry)| (String::from(name.as_str()), entry_file_type(entry)))
-            .collect()
+        self.list(cursor, max).unwrap_or_default()
     }
 
     fn enumerate_async<'a>(
@@ -4150,12 +4646,18 @@ impl DirOps for MemDir {
         cursor: usize,
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
-        Box::pin(async move { Ok(self.enumerate(cursor, max)) })
+        Box::pin(async move { self.list(cursor, max) })
     }
 
     /// `offset_readdir` over this directory's [`DirMap`] offsets.
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
-        Box::pin(async move { Ok(self.entries.lock().readdir(pos, max)) })
+        Box::pin(async move {
+            list_locked(
+                &self.entries,
+                |entries| entries.len().min(max),
+                |entries, out| entries.readdir(pos, max, out),
+            )
+        })
     }
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -4170,10 +4672,13 @@ impl DirOps for MemDir {
                 | Some(Entry::Special(_))
                 | Some(Entry::Node(_))
                 | Some(Entry::Fifo(_)) => {
-                    if let Some(entry) = g.remove(name) {
-                        Self::adjust_entry_nlink(&entry, -1);
+                    let gone = g.remove(name);
+                    if let Some(entry) = &gone {
+                        Self::adjust_entry_nlink(entry, -1);
                     }
                     drop(g);
+                    // Without the lock: it can be the last of a large file.
+                    drop(gone);
                     self.touch_dir_mtime();
                     Ok(())
                 }
@@ -4181,19 +4686,19 @@ impl DirOps for MemDir {
         })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let f = Arc::new(MemFile::new(&self.superblock, &[])?);
+            let f = TcbArc::new(MemFile::new(&self.superblock, &[])?);
             f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
+            g.insert(name.to_string(), Entry::File(TcbArc::clone(&f)))?;
             drop(g);
             self.touch_dir_mtime();
-            Ok(f as Arc<dyn FileOps>)
+            Ok(f as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4203,14 +4708,14 @@ impl DirOps for MemDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let f = Arc::new(MemFile::new_with_attrs(
+            let f = TcbArc::new(MemFile::new_with_attrs(
                 &self.superblock,
                 &[],
                 perms,
@@ -4218,10 +4723,10 @@ impl DirOps for MemDir {
                 gid,
             )?);
             f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
+            g.insert(name.to_string(), Entry::File(TcbArc::clone(&f)))?;
             drop(g);
             self.touch_dir_mtime();
-            Ok(f as Arc<dyn FileOps>)
+            Ok(f as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4231,7 +4736,7 @@ impl DirOps for MemDir {
     /// probe the socket path this way). Connection routing still goes
     /// through the socket layer's LISTENERS registry; this node is the
     /// filesystem-visible marker.
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_socket_with_attrs(name, perms, 0, 0)
     }
 
@@ -4241,19 +4746,19 @@ impl DirOps for MemDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let f = Arc::new(MemFile::new_socket(&self.superblock, perms, uid, gid)?);
+            let f = TcbArc::new(MemFile::new_socket(&self.superblock, perms, uid, gid)?);
             f.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            g.insert(name.to_string(), Entry::File(Arc::clone(&f)))?;
+            g.insert(name.to_string(), Entry::File(TcbArc::clone(&f)))?;
             drop(g);
             self.touch_dir_mtime();
-            Ok(f as Arc<dyn FileOps>)
+            Ok(f as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4266,7 +4771,7 @@ impl DirOps for MemDir {
         name: &'a str,
         file_type: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
     }
 
@@ -4278,7 +4783,7 @@ impl DirOps for MemDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             if !matches!(
                 file_type,
@@ -4292,7 +4797,7 @@ impl DirOps for MemDir {
                 return Err(FsError::Busy);
             }
             if file_type == FileType::Fifo {
-                let fifo = Arc::new(MemFifo {
+                let fifo = TcbArc::new(MemFifo {
                     node: Arc::new(crate::fifo::FifoNode::new_owned(
                         alloc_ino(),
                         perms,
@@ -4304,32 +4809,21 @@ impl DirOps for MemDir {
                     iflags: self.inherited_flags(),
                     xattrs: Xattrs::new(),
                 });
-                g.insert(name.to_string(), Entry::Fifo(Arc::clone(&fifo)))?;
+                g.insert(name.to_string(), Entry::Fifo(TcbArc::clone(&fifo)))?;
                 drop(g);
                 self.touch_dir_mtime();
-                Ok(fifo as Arc<dyn FileOps>)
+                Ok(fifo as TcbArc<dyn FileOps>)
             } else {
-                let node = Arc::new(MemSpecial {
-                    ino: alloc_ino(),
-                    file_type,
-                    rdev,
-                    _inode_lease: self.superblock.reserve_inode(uid, gid)?,
-                    perms: AtomicU32::new(u32::from(perms & 0o7777)),
-                    uid: AtomicU32::new(uid),
-                    gid: AtomicU32::new(gid),
-                    times: Times::now(),
-                    iflags: self.inherited_flags(),
-                    xattrs: Xattrs::new(),
-                });
-                g.insert(name.to_string(), Entry::Special(Arc::clone(&node)))?;
+                let node = self.new_special(file_type, rdev, perms, (uid, gid))?;
+                g.insert(name.to_string(), Entry::Special(TcbArc::clone(&node)))?;
                 drop(g);
                 self.touch_dir_mtime();
-                Ok(node as Arc<dyn FileOps>)
+                Ok(node as TcbArc<dyn FileOps>)
             }
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let attrs = NewDirAttrs {
             perms: 0o755,
             uid: self.uid.load(Ordering::Relaxed),
@@ -4342,7 +4836,7 @@ impl DirOps for MemDir {
         &'a self,
         name: &'a str,
         NewDirAttrs { perms, uid, gid }: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
@@ -4350,13 +4844,13 @@ impl DirOps for MemDir {
                 return Err(FsError::Busy);
             }
             let lease = self.superblock.reserve_inode(uid, gid)?;
-            let d = Arc::new_cyclic(|this| MemDir {
+            let d = TcbArc::new_cyclic(|this| MemDir {
                 ino: alloc_ino(),
-                superblock: Arc::clone(&self.superblock),
+                superblock: TcbArc::clone(&self.superblock),
                 _inode_lease: lease,
                 entries: IrqSafeSpinLock::new(DirMap::new()),
-                this: Weak::clone(this),
-                parent: IrqSafeSpinLock::new(Weak::clone(&self.this)),
+                this: TcbWeak::clone(this),
+                parent: IrqSafeSpinLock::new(TcbWeak::clone(&self.this)),
                 perms: AtomicU32::new(u32::from(perms & 0o7777)),
                 uid: AtomicU32::new(uid),
                 gid: AtomicU32::new(gid),
@@ -4367,13 +4861,13 @@ impl DirOps for MemDir {
                 subdirs: AtomicU32::new(0),
                 xattrs: Xattrs::new(),
             });
-            g.insert(name.to_string(), Entry::Dir(Arc::clone(&d)))?;
+            g.insert(name.to_string(), Entry::Dir(TcbArc::clone(&d)))?;
             // A new subdirectory's `..` is a link to this one, so the
             // parent's `st_nlink` goes up (`shmem_mkdir` -> `inc_nlink(dir)`).
             self.adjust_subdirs(1);
             drop(g);
             self.touch_dir_mtime();
-            Ok(d as Arc<dyn DirOps>)
+            Ok(d as TcbArc<dyn DirOps>)
         })
     }
 
@@ -4478,10 +4972,12 @@ impl DirOps for MemDir {
                 Some(Entry::Symlink(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Fifo(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Dir(d)) => {
-                    d.entries.lock().kill()?;
-                    g.remove(name);
+                    // The parent, then the child ([`MemDir::lock_rename`]).
+                    d.entries.lock_nested(1).kill()?;
+                    let gone = g.remove(name);
                     self.adjust_subdirs(-1);
                     drop(g);
+                    drop(gone);
                     self.touch_dir_mtime();
                     Ok(())
                 }
@@ -4489,7 +4985,7 @@ impl DirOps for MemDir {
         })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let (uid, gid) = self.dir_owners();
         self.symlink_with_owner(name, target, uid, gid)
     }
@@ -4501,14 +4997,14 @@ impl DirOps for MemDir {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             let mut g = self.entries.lock();
             if g.contains_key(name) {
                 return Err(FsError::Busy);
             }
-            let s = Arc::new(MemSymlink {
+            let s = TcbArc::new(MemSymlink {
                 ino: alloc_ino(),
                 target: ArenaString::copy_from_str(target),
                 _inode_lease: self.superblock.reserve_inode(uid, gid)?,
@@ -4518,15 +5014,15 @@ impl DirOps for MemDir {
                 iflags: self.inherited_flags(),
                 xattrs: Xattrs::new(),
             });
-            g.insert(name.to_string(), Entry::Symlink(Arc::clone(&s)))?;
+            g.insert(name.to_string(), Entry::Symlink(TcbArc::clone(&s)))?;
             drop(g);
             self.touch_dir_mtime();
-            Ok(s as Arc<dyn FileOps>)
+            Ok(s as TcbArc<dyn FileOps>)
         })
     }
 
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.rename_entry(old_name, self, new_name, 0) })
+        Box::pin(async move { self.rename_entry(old_name, self, new_name, 0, None) })
     }
 
     fn supports_exchange(&self) -> bool {
@@ -4546,10 +5042,33 @@ impl DirOps for MemDir {
                 .and_then(|value| value.downcast_ref::<MemDir>())
                 .ok_or(FsError::InvalidPath)?;
             if core::ptr::eq(self, destination) {
-                return self.rename_entry(old_name, self, new_name, flags);
+                return self.rename_entry(old_name, self, new_name, flags, None);
             }
             let _tree = self.superblock.rename_lock.lock().await;
-            self.rename_entry(old_name, destination, new_name, flags)
+            self.rename_entry(old_name, destination, new_name, flags, None)
+        })
+    }
+
+    fn rename_whiteout<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        noreplace: bool,
+        owner: (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let destination = new_dir
+                .as_any()
+                .and_then(|value| value.downcast_ref::<MemDir>())
+                .ok_or(FsError::InvalidPath)?;
+            let whiteout = Entry::Special(self.new_special(FileType::Special, 0, 0, owner)?);
+            let flags = u32::from(noreplace);
+            if core::ptr::eq(self, destination) {
+                return self.rename_entry(old_name, self, new_name, flags, Some(whiteout));
+            }
+            let _tree = self.superblock.rename_lock.lock().await;
+            self.rename_entry(old_name, destination, new_name, flags, Some(whiteout))
         })
     }
 
@@ -4590,50 +5109,15 @@ impl DirOps for MemDir {
                 .as_any()
                 .and_then(|value| value.downcast_ref::<MemDir>())
                 .ok_or(FsError::InvalidPath)?;
-            if !Arc::ptr_eq(&self.superblock, &destination.superblock) {
+            if !TcbArc::ptr_eq(&self.superblock, &destination.superblock) {
                 return Err(FsError::InvalidPath);
             }
-            let _path_mutation = crate::begin_path_mutation(destination, &[new_name]);
-            let self_first = core::ptr::eq(self, destination)
-                || (self as *const Self as usize) < (destination as *const Self as usize);
-            let mut first = if self_first {
-                self.entries.lock()
-            } else {
-                destination.entries.lock()
-            };
             if core::ptr::eq(self, destination) {
-                if first.contains_key(new_name) {
-                    return Err(FsError::Busy);
-                }
-                let linked = Self::clone_linkable(first.get(old_name).ok_or(FsError::NotFound)?)?;
-                first.check_room(new_name)?;
-                Self::adjust_entry_nlink(&linked, 1);
-                first.insert(new_name.to_string(), linked)?;
-                drop(first);
-                self.touch_dir_mtime();
-                return Ok(());
+                return self.link(old_name, new_name).await;
             }
-            let mut second = if self_first {
-                destination.entries.lock()
-            } else {
-                self.entries.lock()
-            };
-            let (source, target) = if self_first {
-                (&mut first, &mut second)
-            } else {
-                (&mut second, &mut first)
-            };
-            if target.contains_key(new_name) {
-                return Err(FsError::Busy);
-            }
-            let linked = Self::clone_linkable(source.get(old_name).ok_or(FsError::NotFound)?)?;
-            target.check_room(new_name)?;
-            Self::adjust_entry_nlink(&linked, 1);
-            target.insert(new_name.to_string(), linked)?;
-            drop(first);
-            drop(second);
-            destination.touch_dir_mtime();
-            Ok(())
+            let _tree = self.superblock.rename_lock.lock().await;
+            let _path_mutation = crate::begin_path_mutation(destination, &[new_name]);
+            self.link_entry(old_name, destination, new_name)
         })
     }
 
@@ -4641,7 +5125,7 @@ impl DirOps for MemDir {
         Some(self)
     }
 
-    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+    fn link_node<'a>(&'a self, name: &'a str, node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             // The inode itself, not a mount's view of its owners.
@@ -4649,7 +5133,7 @@ impl DirOps for MemDir {
             // `fs/namei.c::vfs_link`: `if (dir->i_sb != inode->i_sb) return
             // -EXDEV;`. A hard link cannot span filesystems, and this is the
             // only place that can tell — by the time the node arrives it is a
-            // bare `Arc<dyn FileOps>` with nothing on it naming an owner.
+            // bare `TcbArc<dyn FileOps>` with nothing on it naming an owner.
             //
             // Without this the node was stored verbatim, so `linkat` by fd
             // from another mount SUCCEEDED, leaving a name in this directory
@@ -4669,7 +5153,7 @@ impl DirOps for MemDir {
             // An anonymous inode belongs to no mount, so filing it here is an
             // adoption rather than a crossing — see `MemSuper::anonymous`.
             let source_sb = source.superblock();
-            if !source_sb.is_anonymous() && !Arc::ptr_eq(&self.superblock, source_sb) {
+            if !source_sb.is_anonymous() && !TcbArc::ptr_eq(&self.superblock, source_sb) {
                 return Err(FsError::CrossDevice);
             }
             let mut g = self.entries.lock();
@@ -4694,7 +5178,7 @@ impl DirOps for MemDir {
             // O_TMPFILE fd and this new name now alias the one inode, so
             // the bytes already written through the fd are visible under
             // the name the instant it appears.
-            let entry = Entry::Node(Arc::clone(&node));
+            let entry = Entry::Node(TcbArc::clone(&node));
             g.check_room(name)?;
             // `linkat(AT_EMPTY_PATH)` on an O_TMPFILE fd is what gives the
             // inode its first name: Linux's `shmem_tmpfile` leaves
@@ -4708,14 +5192,14 @@ impl DirOps for MemDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             // `shmem_tmpfile` -> `shmem_get_inode`: the owner's quota is charged
             // before there is an inode.
             let perms = (mode & 0o7777) as u16;
             let file = MemFile::new_with_attrs(&self.superblock, &[], perms, uid, gid)?;
             file.iflags.store(self.inherited_flags(), Ordering::Relaxed);
-            let file = Arc::new(file);
+            let file = TcbArc::new(file);
             // An O_TMPFILE inode has NO name: `shmem_tmpfile` reaches
             // `d_tmpfile`, which does `inode_dec_link_count(inode)` from 1
             // to 0. `fstat` on the fd reporting `st_nlink == 0` is how
@@ -4725,7 +5209,7 @@ impl DirOps for MemDir {
             // `vfs_tmpfile` sets I_LINKABLE unless the open said O_EXCL; the
             // syscall layer takes it back for one that did.
             file.linkable.store(true, Ordering::Relaxed);
-            Ok(file as Arc<dyn FileOps>)
+            Ok(file as TcbArc<dyn FileOps>)
         })
     }
 
@@ -4795,8 +5279,8 @@ impl DirOps for MemDir {
 /// `/tmp` already populated with a few files for unlink/read probes.
 pub struct MemFs {
     name: &'static str,
-    root: Arc<MemDir>,
-    superblock: Arc<MemSuper>,
+    root: TcbArc<MemDir>,
+    superblock: TcbArc<MemSuper>,
 }
 
 impl fmt::Debug for MemFs {
@@ -4855,13 +5339,13 @@ impl MemFs {
             quota_limits,
         );
         let lease = superblock.reserve_inode(0, 0)?;
-        let root = Arc::new_cyclic(|this| MemDir {
+        let root = TcbArc::new_cyclic(|this| MemDir {
             ino: alloc_ino(),
-            superblock: Arc::clone(&superblock),
+            superblock: TcbArc::clone(&superblock),
             _inode_lease: lease,
             entries: IrqSafeSpinLock::new(DirMap::new()),
-            this: Weak::clone(this),
-            parent: IrqSafeSpinLock::new(Weak::new()),
+            this: TcbWeak::clone(this),
+            parent: IrqSafeSpinLock::new(TcbWeak::new()),
             perms: AtomicU32::new(root_mode as u32),
             uid: AtomicU32::new(root_uid),
             gid: AtomicU32::new(root_gid),
@@ -4903,7 +5387,7 @@ impl MemFs {
         {
             let mut g = fs.root.entries.lock();
             for (n, c) in seeds {
-                let f = Arc::new(
+                let f = TcbArc::new(
                     MemFile::new_with_attrs(&fs.superblock, c, perms, 0, 0)
                         .expect("unlimited MemFs seed inode"),
                 );
@@ -4941,8 +5425,8 @@ impl MemFs {
 }
 
 impl FsInstance for MemFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::clone(&self.root) as Arc<dyn DirOps>
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::clone(&self.root) as TcbArc<dyn DirOps>
     }
     fn name(&self) -> &str {
         self.name
@@ -4957,6 +5441,15 @@ impl FsInstance for MemFs {
             "tmpfs"
         } else {
             self.name
+        }
+    }
+
+    /// `configfs_get_tree`, `fuse_ctl_get_tree`: one for the type.
+    fn superblock_identity(&self) -> (usize, u64) {
+        match self.name {
+            "configfs" => crate::single_superblock::CONFIGFS,
+            "fusectl" => crate::single_superblock::FUSECTL,
+            _ => (self.inode_identity(), 0),
         }
     }
 
@@ -5013,6 +5506,10 @@ impl TmpFs {
             parsed.quota_limits,
         )?;
         *inner.superblock.mpol.lock() = parsed.mpol;
+        inner
+            .superblock
+            .noswap
+            .store(parsed.noswap, Ordering::Relaxed);
         Ok(Self {
             inner,
             total_pages,
@@ -5118,7 +5615,7 @@ impl TmpFs {
 }
 
 impl FsInstance for TmpFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.inner.root()
     }
 
@@ -5197,7 +5694,7 @@ impl RamFs {
 }
 
 impl FsInstance for RamFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.inner.root()
     }
 

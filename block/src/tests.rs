@@ -14,6 +14,7 @@
 //! belongs in a `drivers/virtio/blk` test module rather than block/.
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 fn smoke_block_encrypted_round_trip() -> TestResult {
     use crate::encrypted::{DmCryptParams, EncryptedBlockDevice};
@@ -51,7 +52,7 @@ fn smoke_block_encrypted_round_trip() -> TestResult {
     }
 
     narf_scheduler::__reset_queues_for_test();
-    let inner = Arc::new(MemoryBlockDevice {
+    let inner = TcbArc::new(MemoryBlockDevice {
         data: IrqSafeSpinLock::new(alloc::vec![0u8; 1024 * 512]),
     });
 
@@ -96,18 +97,20 @@ fn smoke_block_encrypted_round_trip() -> TestResult {
         // #1005: slot-wrapped format/open round-trips through the
         // slot service; an unformatted device refuses to open.
         assert!(
-            EncryptedBlockDevice::open(inner.clone() as Arc<dyn BlockDeviceSync>, &slot).is_err(),
+            EncryptedBlockDevice::open(inner.clone() as TcbArc<dyn BlockDeviceSync>, &slot)
+                .is_err(),
             "unformatted slot open must refuse"
         );
-        EncryptedBlockDevice::format(inner.clone() as Arc<dyn BlockDeviceSync>, &slot)
+        EncryptedBlockDevice::format(inner.clone() as TcbArc<dyn BlockDeviceSync>, &slot)
             .expect("slot format");
-        let slot_enc = EncryptedBlockDevice::open(inner.clone() as Arc<dyn BlockDeviceSync>, &slot)
-            .expect("slot open");
+        let slot_enc =
+            EncryptedBlockDevice::open(inner.clone() as TcbArc<dyn BlockDeviceSync>, &slot)
+                .expect("slot open");
         assert_eq!(slot_enc.key_len(), 64);
         // The round trip itself uses an explicit test key through the
         // real raw-key constructor, same 8-LBA data offset as before.
         let enc = EncryptedBlockDevice::from_dm_crypt(
-            inner.clone() as Arc<dyn BlockDeviceSync>,
+            inner.clone() as TcbArc<dyn BlockDeviceSync>,
             &[0x42; 64],
             DmCryptParams {
                 data_offset_sectors: 8,
@@ -441,7 +444,6 @@ fn smoke_block_registry_uniform_read() -> TestResult {
         __reset_for_test, __restore_for_test, __snapshot_for_test, block_device_count,
         register_block_device, unregister_block_device, BlockDeviceSync, BlockIoError,
     };
-    use alloc::sync::Arc;
 
     struct Stub;
     impl BlockDeviceSync for Stub {
@@ -461,9 +463,9 @@ fn smoke_block_registry_uniform_read() -> TestResult {
 
     let saved = __snapshot_for_test();
     __reset_for_test();
-    register_block_device("nvme0", Arc::new(Stub));
-    register_block_device("vblk0", Arc::new(Stub));
-    register_block_device("sata0", Arc::new(Stub));
+    register_block_device("nvme0", TcbArc::new(Stub));
+    register_block_device("vblk0", TcbArc::new(Stub));
+    register_block_device("sata0", TcbArc::new(Stub));
     let _ = block_device_count();
 
     let regs = block_devices();
@@ -504,7 +506,6 @@ fn smoke_block_registry_register_find_round_trip() -> TestResult {
         find_block_device, find_block_device_indexed, register_block_device, BlockDeviceSync,
         BlockIoError,
     };
-    use alloc::sync::Arc;
 
     struct Stub;
     impl BlockDeviceSync for Stub {
@@ -531,8 +532,8 @@ fn smoke_block_registry_register_find_round_trip() -> TestResult {
         __restore_for_test(saved);
         return TestResult::Fail("registry not empty after reset");
     }
-    register_block_device("smoke-stub-a", Arc::new(Stub));
-    register_block_device("smoke-stub-b", Arc::new(Stub));
+    register_block_device("smoke-stub-a", TcbArc::new(Stub));
+    register_block_device("smoke-stub-b", TcbArc::new(Stub));
     if block_device_count() != 2 {
         __restore_for_test(saved);
         return TestResult::Fail("register didn't bump count to 2");
@@ -561,7 +562,7 @@ fn smoke_block_registry_register_find_round_trip() -> TestResult {
         return TestResult::Fail("indexed find returned Some for missing device");
     }
     // Re-register same name → replaces in place; count stays 2.
-    register_block_device("smoke-stub-a", Arc::new(Stub));
+    register_block_device("smoke-stub-a", TcbArc::new(Stub));
     if block_device_count() != 2 {
         __restore_for_test(saved);
         return TestResult::Fail("re-register inflated count past 2");
@@ -830,10 +831,10 @@ fn smoke_block_partition_block_device_translates_lba_and_bounds_checks() -> Test
     for (i, b) in bytes.iter_mut().enumerate() {
         *b = (i & 0xFF) as u8;
     }
-    let parent = Arc::new(VecBlock {
+    let parent = TcbArc::new(VecBlock {
         data: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(bytes)),
         lba_size: 512,
-    }) as Arc<dyn crate::BlockDeviceSync>;
+    }) as TcbArc<dyn crate::BlockDeviceSync>;
     // Sub-device starting at LBA 16, 64 LBAs long.
     let sub = PartitionBlockDevice::new(parent, 16, 64);
     if sub.capacity() != 64 {
@@ -903,10 +904,10 @@ fn smoke_block_partition_scan_registers_gpt_partitions() -> TestResult {
     bytes[fat + 67..fat + 71].copy_from_slice(&0x7fc5_5a22u32.to_le_bytes());
     bytes[fat + 82..fat + 90].copy_from_slice(b"FAT32   ");
 
-    let parent = Arc::new(VecBlock {
+    let parent = TcbArc::new(VecBlock {
         data: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(bytes)),
         lba_size: 512,
-    }) as Arc<dyn crate::BlockDeviceSync>;
+    }) as TcbArc<dyn crate::BlockDeviceSync>;
 
     use crate::registry::{
         __reset_for_test, __restore_for_test, __snapshot_for_test, block_devices, find_block_device,
@@ -958,7 +959,7 @@ kernel_test_in!(
 fn synthetic_block(
     payload: alloc::vec::Vec<u8>,
     lba_size: u32,
-) -> alloc::sync::Arc<dyn crate::BlockDeviceSync> {
+) -> narf_lib::tcb_arena::TcbArc<dyn crate::BlockDeviceSync> {
     use alloc::sync::Arc;
     // Pad to a multiple of lba_size.
     let mut padded = payload;
@@ -966,10 +967,10 @@ fn synthetic_block(
     if rem != 0 {
         padded.resize(padded.len() + (lba_size as usize - rem), 0);
     }
-    Arc::new(VecBlock {
+    TcbArc::new(VecBlock {
         data: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(padded)),
         lba_size,
-    }) as Arc<dyn crate::BlockDeviceSync>
+    }) as TcbArc<dyn crate::BlockDeviceSync>
 }
 
 fn smoke_block_fs_detect_ext_via_magic_at_byte_1080() -> TestResult {
@@ -1146,10 +1147,10 @@ fn smoke_sync_block_reports_geometry_from_inner() -> TestResult {
     use crate::SyncBlock;
     use alloc::sync::Arc;
     let payload = alloc::vec![0u8; 16 * 512];
-    let inner = Arc::new(VecBlock {
+    let inner = TcbArc::new(VecBlock {
         data: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(payload)),
         lba_size: 512,
-    }) as Arc<dyn crate::BlockDeviceSync>;
+    }) as TcbArc<dyn crate::BlockDeviceSync>;
     let bridge = SyncBlock::new(inner);
     if bridge.logical_block_size() != 512 {
         return TestResult::Fail("LBS not forwarded");
@@ -1231,10 +1232,10 @@ fn smoke_block_disk_policy_boot_only_enforced_at_registry() -> TestResult {
             fill;
             64 * 512
         ]));
-        let dev = Arc::new(VecBlock {
+        let dev = TcbArc::new(VecBlock {
             data: data.clone(),
             lba_size: 512,
-        }) as Arc<dyn crate::BlockDeviceSync>;
+        }) as TcbArc<dyn crate::BlockDeviceSync>;
         (data, dev)
     };
     let (stick_bytes, stick) = new_disk(0x11);
@@ -1243,7 +1244,7 @@ fn smoke_block_disk_policy_boot_only_enforced_at_registry() -> TestResult {
     register_partition_device(
         "dp-test-stick0p1",
         "dp-test-stick0",
-        Arc::new(PartitionBlockDevice::new(stick.clone(), 8, 32)),
+        TcbArc::new(PartitionBlockDevice::new(stick.clone(), 8, 32)),
         None,
     );
     crate::register_block_device("dp-test-internal0", internal);
@@ -1332,11 +1333,11 @@ fn smoke_block_disk_policy_sync_bridge_reports_read_only() -> TestResult {
     let data = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
         alloc::vec![0u8; 8 * 512],
     ));
-    let inner = Arc::new(VecBlock {
+    let inner = TcbArc::new(VecBlock {
         data,
         lba_size: 512,
-    }) as Arc<dyn crate::BlockDeviceSync>;
-    let guard = Arc::new(PolicyGuard::new("dp-bridge", u64::MAX - 0xd15c, inner));
+    }) as TcbArc<dyn crate::BlockDeviceSync>;
+    let guard = TcbArc::new(PolicyGuard::new("dp-bridge", u64::MAX - 0xd15c, inner));
     let bridge = crate::SyncBlock::new(guard);
     disk_policy::__set_policy_for_test(Some(DiskPolicy::BootOnly));
     let ro = bridge.is_read_only();
@@ -1366,7 +1367,7 @@ kernel_test_in!(
 /// with a small max transfer would) and records the largest read asked of
 /// it.
 struct CappedBlock {
-    inner: alloc::sync::Arc<dyn crate::BlockDeviceSync>,
+    inner: narf_lib::tcb_arena::TcbArc<dyn crate::BlockDeviceSync>,
     max_lbas: u16,
     largest: core::sync::atomic::AtomicU32,
 }
@@ -1458,16 +1459,16 @@ fn smoke_block_partition_scan_standard_128_entry_gpt() -> TestResult {
         // exceed one 4 KiB chunk.
         for cap in [u16::MAX, 8, 1] {
             __reset_for_test();
-            let base = Arc::new(VecBlock {
+            let base = TcbArc::new(VecBlock {
                 data: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(gpt128_disk(128, 128))),
                 lba_size: 512,
-            }) as Arc<dyn crate::BlockDeviceSync>;
-            let capped = Arc::new(CappedBlock {
+            }) as TcbArc<dyn crate::BlockDeviceSync>;
+            let capped = TcbArc::new(CappedBlock {
                 inner: base,
                 max_lbas: cap,
                 largest: AtomicU32::new(0),
             });
-            let parent = capped.clone() as Arc<dyn crate::BlockDeviceSync>;
+            let parent = capped.clone() as TcbArc<dyn crate::BlockDeviceSync>;
             let report = scan_and_register_partitions(parent, "gpt128")
                 .map_err(|_| "scan failed on a standard 128-entry GPT")?;
             if !report.is_gpt || report.registered != expected {
@@ -1503,10 +1504,10 @@ fn smoke_block_partition_scan_rejects_bad_entry_arrays() -> TestResult {
     use crate::registry::{__reset_for_test, __restore_for_test, __snapshot_for_test};
     use alloc::sync::Arc;
     let disk = |n: u32, size: u32| {
-        Arc::new(VecBlock {
+        TcbArc::new(VecBlock {
             data: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(gpt128_disk(n, size))),
             lba_size: 512,
-        }) as Arc<dyn crate::BlockDeviceSync>
+        }) as TcbArc<dyn crate::BlockDeviceSync>
     };
     let snap = __snapshot_for_test();
     __reset_for_test();
@@ -1551,10 +1552,10 @@ fn smoke_block_partition_scanned_gpt_partitions_are_read_only_under_boot_only() 
 
     let bytes = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(gpt128_disk(128, 128)));
     let pristine = bytes.lock().clone();
-    let parent = Arc::new(VecBlock {
+    let parent = TcbArc::new(VecBlock {
         data: bytes.clone(),
         lba_size: 512,
-    }) as Arc<dyn crate::BlockDeviceSync>;
+    }) as TcbArc<dyn crate::BlockDeviceSync>;
     let result = (|| {
         disk_policy::__set_policy_for_test(Some(DiskPolicy::BootOnly));
         crate::register_block_device("ro-gpt0", parent.clone());
@@ -1642,10 +1643,10 @@ fn rp_register_disk(
     rp_put_fat(&mut raw, RP_ESP.0);
     rp_put_btrfs(&mut raw, RP_ROOT.0, root_uuid);
     let bytes = Arc::new(narf_lib::sync::IrqSafeSpinLock::new(raw));
-    let whole = Arc::new(VecBlock {
+    let whole = TcbArc::new(VecBlock {
         data: bytes.clone(),
         lba_size: 512,
-    }) as Arc<dyn crate::BlockDeviceSync>;
+    }) as TcbArc<dyn crate::BlockDeviceSync>;
     crate::register_block_device(disk, whole.clone());
     let meta = |type_guid: &str, fs_uuid: &str| PartitionMetadata {
         gpt_type_guid: type_guid.into(),
@@ -1656,7 +1657,7 @@ fn rp_register_disk(
     register_partition_device(
         p1,
         disk,
-        Arc::new(PartitionBlockDevice::new(whole.clone(), RP_ESP.0, RP_ESP.1)),
+        TcbArc::new(PartitionBlockDevice::new(whole.clone(), RP_ESP.0, RP_ESP.1)),
         Some(meta(
             crate::registry::GPT_EFI_SYSTEM_PARTITION_TYPE_GUID,
             "6D89-28C5",
@@ -1665,7 +1666,7 @@ fn rp_register_disk(
     register_partition_device(
         p2,
         disk,
-        Arc::new(PartitionBlockDevice::new(whole, RP_ROOT.0, RP_ROOT.1)),
+        TcbArc::new(PartitionBlockDevice::new(whole, RP_ROOT.0, RP_ROOT.1)),
         Some(meta("0FC63DAF-8483-4772-8E79-3D69D8477DE4", root_uuid)),
     );
     bytes
@@ -1698,15 +1699,14 @@ fn rp_fat_partition(
     guid: &str,
     type_guid: &str,
 ) {
-    use alloc::sync::Arc;
-    let whole = Arc::new(VecBlock {
+    let whole = TcbArc::new(VecBlock {
         data: bytes,
         lba_size: 512,
     });
     crate::register_partition_device(
         name,
         disk,
-        Arc::new(crate::partition::PartitionBlockDevice::new(
+        TcbArc::new(crate::partition::PartitionBlockDevice::new(
             whole, RP_ESP.0, RP_ESP.1,
         )),
         Some(crate::registry::PartitionMetadata {
@@ -2309,7 +2309,7 @@ fn smoke_block_disk_policy_root_follows_identity_not_names() -> TestResult {
         crate::registry::register_partition_device(
             "rp-renamed7n1p2",
             "rp-renamed7n1",
-            Arc::new(VecBlock {
+            TcbArc::new(VecBlock {
                 data: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(alloc::vec![0u8; 4096])),
                 lba_size: 512,
             }),
@@ -2335,7 +2335,6 @@ fn smoke_block_disk_policy_root_refusals() -> TestResult {
     use crate::disk_policy::{self, DiskPolicy, PolicyError};
     use crate::partition::PartitionBlockDevice;
     use crate::registry::{register_partition_device, PartitionMetadata};
-    use alloc::sync::Arc;
     let names = ["rp-ref0p1", "rp-ref0p2", "rp-ref0p3", "rp-ref0"];
     let root_arg = alloc::format!("UUID={RP_ROOT_UUID}");
     let bytes = rp_register_disk("rp-ref0", "rp-ref0p1", "rp-ref0p2", RP_ROOT_UUID);
@@ -2390,7 +2389,7 @@ fn smoke_block_disk_policy_root_refusals() -> TestResult {
         register_partition_device(
             "rp-ref0p3",
             "rp-ref0",
-            Arc::new(PartitionBlockDevice::new(
+            TcbArc::new(PartitionBlockDevice::new(
                 whole.clone(),
                 RP_ROOT.0,
                 RP_ROOT.1,
@@ -2412,14 +2411,14 @@ fn smoke_block_disk_policy_root_refusals() -> TestResult {
         }
         // Over the raw disk, as `rp_register_disk` builds it: the registered
         // `whole` is the policy-gated view, which refuses its own writes.
-        let raw = Arc::new(VecBlock {
+        let raw = TcbArc::new(VecBlock {
             data: bytes.clone(),
             lba_size: 512,
-        }) as Arc<dyn crate::BlockDeviceSync>;
+        }) as TcbArc<dyn crate::BlockDeviceSync>;
         register_partition_device(
             "rp-ref0p2",
             "rp-ref0",
-            Arc::new(PartitionBlockDevice::new(raw, RP_ROOT.0, RP_ROOT.1)),
+            TcbArc::new(PartitionBlockDevice::new(raw, RP_ROOT.0, RP_ROOT.1)),
             Some(meta("0FC63DAF-8483-4772-8E79-3D69D8477DE4")),
         );
         drop(whole);
@@ -2450,9 +2449,9 @@ struct FlushProbe {
 }
 
 impl FlushProbe {
-    fn new(fail_flush: bool) -> alloc::sync::Arc<Self> {
+    fn new(fail_flush: bool) -> TcbArc<Self> {
         use core::sync::atomic::AtomicU64;
-        alloc::sync::Arc::new(Self {
+        TcbArc::new(Self {
             writes: AtomicU64::new(0),
             fua_lba: AtomicU64::new(u64::MAX),
             fua_writes: AtomicU64::new(0),
@@ -2514,14 +2513,13 @@ fn smoke_block_flush_and_fua_forwarding() -> TestResult {
     use crate::disk_policy::{self, DiskPolicy};
     use crate::partition::PartitionBlockDevice;
     use crate::{find_block_device, register_block_device, register_partition_device};
-    use alloc::sync::Arc;
     let probe = FlushProbe::new(false);
-    let raw: Arc<dyn crate::BlockDeviceSync> = probe.clone();
+    let raw: TcbArc<dyn crate::BlockDeviceSync> = probe.clone();
     register_block_device("flt-disk0", raw.clone());
     register_partition_device(
         "flt-disk0p1",
         "flt-disk0",
-        Arc::new(PartitionBlockDevice::new(raw, 10, 20)),
+        TcbArc::new(PartitionBlockDevice::new(raw, 10, 20)),
         None,
     );
     disk_policy::__set_policy_for_test(Some(DiskPolicy::BootOnly));
@@ -2575,7 +2573,7 @@ fn smoke_block_flush_and_fua_forwarding() -> TestResult {
         return TestResult::Fail(why);
     }
     // Default write_fua = write + flush; SyncBlock propagates flush errors.
-    struct Plain(Arc<FlushProbe>);
+    struct Plain(TcbArc<FlushProbe>);
     impl crate::BlockDeviceSync for Plain {
         fn lba_size(&self) -> u32 {
             512
@@ -2623,7 +2621,6 @@ kernel_test_in!("block/flush", smoke_block_flush_and_fua_forwarding);
 /// their parent.
 fn smoke_sync_block_flush_advertisement() -> TestResult {
     use crate::partition::PartitionBlockDevice;
-    use alloc::sync::Arc;
 
     /// Volatile cache, native FUA, default (no-op) flush: Fua is
     /// honest (the FUA write itself is durable), Flush is not.
@@ -2694,14 +2691,14 @@ fn smoke_sync_block_flush_advertisement() -> TestResult {
         }
     }
 
-    fn advertised(dev: &Arc<dyn crate::BlockDeviceSync>, f: crate::BlockFeature) -> bool {
+    fn advertised(dev: &TcbArc<dyn crate::BlockDeviceSync>, f: crate::BlockFeature) -> bool {
         let bridge = crate::SyncBlock::new(dev.clone());
         crate::BlockDevice::supports(&*bridge, f)
     }
 
     // A volatile-cache device with a real flush (FlushProbe)
     // advertises both.
-    let real: Arc<dyn crate::BlockDeviceSync> = FlushProbe::new(false);
+    let real: TcbArc<dyn crate::BlockDeviceSync> = FlushProbe::new(false);
     if !advertised(&real, crate::BlockFeature::Flush)
         || !advertised(&real, crate::BlockFeature::Fua)
     {
@@ -2710,7 +2707,7 @@ fn smoke_sync_block_flush_advertisement() -> TestResult {
         );
     }
     // The lie case advertises neither.
-    let lying: Arc<dyn crate::BlockDeviceSync> = Arc::new(VolatileNoFlush);
+    let lying: TcbArc<dyn crate::BlockDeviceSync> = TcbArc::new(VolatileNoFlush);
     if advertised(&lying, crate::BlockFeature::Flush)
         || advertised(&lying, crate::BlockFeature::Fua)
     {
@@ -2719,14 +2716,14 @@ fn smoke_sync_block_flush_advertisement() -> TestResult {
         );
     }
     // Native FUA without a real flush: Fua only.
-    let native_fua: Arc<dyn crate::BlockDeviceSync> = Arc::new(VolatileNativeFua);
+    let native_fua: TcbArc<dyn crate::BlockDeviceSync> = TcbArc::new(VolatileNativeFua);
     if advertised(&native_fua, crate::BlockFeature::Flush)
         || !advertised(&native_fua, crate::BlockFeature::Fua)
     {
         return TestResult::Fail("native-FUA device without a real flush must advertise Fua only");
     }
     // Write-through on the defaults: both, and WriteZeroes everywhere.
-    let wt: Arc<dyn crate::BlockDeviceSync> = Arc::new(WriteThrough);
+    let wt: TcbArc<dyn crate::BlockDeviceSync> = TcbArc::new(WriteThrough);
     if !advertised(&wt, crate::BlockFeature::Flush)
         || !advertised(&wt, crate::BlockFeature::Fua)
         || !advertised(&wt, crate::BlockFeature::WriteZeroes)
@@ -2735,13 +2732,13 @@ fn smoke_sync_block_flush_advertisement() -> TestResult {
         return TestResult::Fail("write-through device must advertise Flush + Fua + WriteZeroes");
     }
     // Partitions forward the advertisement of their parent, both ways.
-    let part_lying: Arc<dyn crate::BlockDeviceSync> =
-        Arc::new(PartitionBlockDevice::new(lying, 0, 64));
+    let part_lying: TcbArc<dyn crate::BlockDeviceSync> =
+        TcbArc::new(PartitionBlockDevice::new(lying, 0, 64));
     if advertised(&part_lying, crate::BlockFeature::Flush) {
         return TestResult::Fail("partition must not advertise Flush its parent cannot deliver");
     }
-    let part_real: Arc<dyn crate::BlockDeviceSync> =
-        Arc::new(PartitionBlockDevice::new(real, 0, 64));
+    let part_real: TcbArc<dyn crate::BlockDeviceSync> =
+        TcbArc::new(PartitionBlockDevice::new(real, 0, 64));
     if !advertised(&part_real, crate::BlockFeature::Flush)
         || !advertised(&part_real, crate::BlockFeature::Fua)
     {
@@ -2793,7 +2790,7 @@ fn smoke_sync_block_discard_forwarding() -> TestResult {
         trims: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new())),
     };
     let recorded = probe.trims.clone();
-    let bridge = crate::SyncBlock::new(Arc::new(probe));
+    let bridge = crate::SyncBlock::new(TcbArc::new(probe));
     if !crate::BlockDevice::supports(&*bridge, crate::BlockFeature::Discard) {
         return TestResult::Fail("trim-capable sync device must advertise Discard");
     }
@@ -2818,7 +2815,7 @@ fn smoke_sync_block_discard_forwarding() -> TestResult {
         trims: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new())),
     };
     let recorded = plain.trims.clone();
-    let bridge = crate::SyncBlock::new(Arc::new(plain));
+    let bridge = crate::SyncBlock::new(TcbArc::new(plain));
     if crate::BlockDevice::supports(&*bridge, crate::BlockFeature::Discard) {
         return TestResult::Fail("trim-less sync device must NOT advertise Discard");
     }
@@ -2930,8 +2927,8 @@ fn smoke_sync_block_trim_forwarding_through_wrappers() -> TestResult {
     let result = (|| {
         // Writable policy: Discard advertised, trim reaches the device.
         let (inner, recorded) = probe(true);
-        let inner = Arc::new(inner) as Arc<dyn crate::BlockDeviceSync>;
-        let guard = Arc::new(PolicyGuard::new("trim-guard", u64::MAX - 0x7d15, inner));
+        let inner = TcbArc::new(inner) as TcbArc<dyn crate::BlockDeviceSync>;
+        let guard = TcbArc::new(PolicyGuard::new("trim-guard", u64::MAX - 0x7d15, inner));
         let bridge = crate::SyncBlock::new(guard.clone());
         disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
         if !crate::BlockDevice::supports(&*bridge, crate::BlockFeature::Discard) {
@@ -2968,8 +2965,8 @@ fn smoke_sync_block_trim_forwarding_through_wrappers() -> TestResult {
 
         // Partition: trim is offset by the start LBA and range-checked.
         let (inner, recorded) = probe(true);
-        let inner = Arc::new(inner) as Arc<dyn crate::BlockDeviceSync>;
-        let part = Arc::new(PartitionBlockDevice::new(inner, 100, 64));
+        let inner = TcbArc::new(inner) as TcbArc<dyn crate::BlockDeviceSync>;
+        let part = TcbArc::new(PartitionBlockDevice::new(inner, 100, 64));
         let bridge = crate::SyncBlock::new(part.clone());
         if !crate::BlockDevice::supports(&*bridge, crate::BlockFeature::Discard) {
             return Err("partition must advertise Discard its parent supports");
@@ -3002,7 +2999,7 @@ fn smoke_sync_block_trim_forwarding_through_wrappers() -> TestResult {
             *enc_fail_w.lock() = Some(why);
         };
         let (inner, recorded) = probe(true);
-        let inner = Arc::new(inner) as Arc<dyn crate::BlockDeviceSync>;
+        let inner = TcbArc::new(inner) as TcbArc<dyn crate::BlockDeviceSync>;
         // Explicit test key via the real raw-key constructor; the
         // TPM placeholder open refuses since #944/#1005.
         let _ = &tpm;
@@ -3051,7 +3048,7 @@ fn smoke_sync_block_trim_forwarding_through_wrappers() -> TestResult {
         }
         // Trim-incapable inner: no advertisement.
         let (inner, _) = probe(false);
-        let inner = Arc::new(inner) as Arc<dyn crate::BlockDeviceSync>;
+        let inner = TcbArc::new(inner) as TcbArc<dyn crate::BlockDeviceSync>;
         // Explicit test key via the real raw-key constructor; the
         // TPM placeholder open refuses since #944/#1005.
         let _ = &tpm;
@@ -3087,6 +3084,69 @@ kernel_test_in!(
     "block/discard",
     smoke_sync_block_trim_forwarding_through_wrappers
 );
+
+/// What the layers below allocate for a request starts no I/O to be had, and the caller's
+/// own allocations are as before.
+fn smoke_sync_block_allocates_without_io() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_memory::context::alloc_flags;
+
+    /// Notes what the allocations in each of its calls may do.
+    struct Notes(AtomicU32);
+    impl Notes {
+        fn note(&self) {
+            if !alloc_flags().may_start_io() {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    impl crate::BlockDeviceSync for Notes {
+        fn lba_size(&self) -> u32 {
+            512
+        }
+        fn capacity(&self) -> u64 {
+            8
+        }
+        fn read(&self, _: u64, _: u16, _: &mut [u8]) -> Result<(), crate::BlockIoError> {
+            Ok(())
+        }
+        fn write(&self, _: u64, _: u16, _: &[u8]) -> Result<(), crate::BlockIoError> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), crate::BlockIoError> {
+            self.note();
+            Ok(())
+        }
+        fn supports_trim(&self) -> bool {
+            true
+        }
+        fn trim(&self, _: u64, _: u64) -> Result<(), crate::BlockIoError> {
+            self.note();
+            Ok(())
+        }
+    }
+
+    let before = alloc_flags();
+    let notes = TcbArc::new(Notes(AtomicU32::new(0)));
+    let device = crate::SyncBlock::new(notes.clone());
+    let flushed = poll_ready_block(crate::BlockDevice::flush_result(&*device));
+    let range = crate::LbaRange {
+        start: 0,
+        blocks: 1,
+    };
+    let trimmed = poll_ready_block(crate::BlockDevice::discard(&*device, range));
+    if flushed != Some(Ok(())) || trimmed.is_none() {
+        return TestResult::Fail("the calls did not come through");
+    }
+    if notes.0.load(Ordering::Relaxed) != 2 {
+        return TestResult::Fail("a request could start I/O to be allocated");
+    }
+    if alloc_flags() != before {
+        return TestResult::Fail("the scope of a request outlived it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/registry", smoke_sync_block_allocates_without_io);
 
 fn poll_ready_block<F: core::future::Future>(fut: F) -> Option<F::Output> {
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -3128,17 +3188,17 @@ fn smoke_block_disk_policy_root_policies_log_stick() -> TestResult {
                 crate::unregister_block_device(name);
             }
             rp_register_disk("rp-ls-nvme", "rp-ls-nvmep1", "rp-ls-nvmep2", RP_ROOT_UUID);
-            let stick = Arc::new(VecBlock {
+            let stick = TcbArc::new(VecBlock {
                 data: Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
                     alloc::vec![0u8; 128 * 512],
                 )),
                 lba_size: 512,
-            }) as Arc<dyn crate::BlockDeviceSync>;
+            }) as TcbArc<dyn crate::BlockDeviceSync>;
             crate::register_block_device("usb-msc-rptest0", stick.clone());
             register_partition_device(
                 "usb-msc-rptest0p1",
                 "usb-msc-rptest0",
-                Arc::new(PartitionBlockDevice::new(stick, 8, 64)),
+                TcbArc::new(PartitionBlockDevice::new(stick, 8, 64)),
                 None,
             );
             disk_policy::designate_root("rp-ls-nvmep2", rp_uuid(RP_ROOT_UUID))
@@ -3195,7 +3255,7 @@ fn sg_pages(
     let mut frames = alloc::vec::Vec::new();
     for _ in 0..n {
         let b = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
-        frames.push(narf_memory::PhysAddr::new(b.dma_addr().raw()));
+        frames.push(b.phys_addr());
         keep.push(b);
     }
     let list = narf_io::sg::PageList::new(frames, len, DomainId::DRIVER_0).ok()?;

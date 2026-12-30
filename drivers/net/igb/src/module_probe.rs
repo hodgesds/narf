@@ -34,7 +34,8 @@ use crate::platform::{
     self, alloc_dma, ffi, map_bar, network, scheduler, time::Deadline, BusDevice, DmaBuffer,
     MmioRegion,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc as TcbArc;
+use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 const VENDOR: u16 = 0x8086;
@@ -802,7 +803,7 @@ impl network::Nic for Igb {
 }
 
 /// Probed controllers, for the exit quiesce.
-static CONTROLLERS: platform::Lock<Vec<Arc<Igb>>> = platform::Lock::new(Vec::new());
+static CONTROLLERS: platform::Lock<Vec<TcbArc<Igb>>> = platform::Lock::new(Vec::new());
 
 fn alloc_pages(device: &BusDevice, count: usize) -> Result<Vec<DmaBuffer>, i32> {
     let mut pages = Vec::new();
@@ -856,7 +857,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
             None
         }
     };
-    let igb = Arc::new(Igb {
+    let igb = TcbArc::new(Igb {
         device,
         mmio,
         mac,
@@ -922,7 +923,8 @@ pub fn register() -> i32 {
 /// the DMA mappings only for a controller whose PCIe master drained and
 /// whose bus mastering is off; anything else stays quarantined.
 pub fn exit() {
-    for igb in CONTROLLERS.lock().drain(..) {
+    let controllers = core::mem::take(&mut *CONTROLLERS.lock());
+    for igb in controllers {
         igb.fail();
         if !quiesce(&igb.mmio) {
             continue;

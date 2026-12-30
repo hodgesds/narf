@@ -27,6 +27,7 @@
 //! the standard weakly-linked surface — narf-frame provides
 //! `#[no_mangle]` definitions calling into narf-acpi at boot.
 
+use core::alloc::Layout;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -35,7 +36,9 @@ use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::percpu::current_cpu;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::alloc_lock::{AllocGuard, AllocLock};
 use crate::buddy::{self, BuddyZone, MAX_ORDER};
+use crate::vmstat::{count_event, NodeItem, PageKind, VmEvent};
 use crate::PhysAddr;
 
 /// Page size in bytes. x86_64 / aarch64 both use 4 KiB as the base size.
@@ -86,13 +89,27 @@ impl AtomicNumaNodeStats {
     }
 }
 
-static NUMA_STATS: [AtomicNumaNodeStats; MAX_NUMA_NODES] =
-    [const { AtomicNumaNodeStats::new() }; MAX_NUMA_NODES];
+static NUMA_STATS: [[AtomicNumaNodeStats; buddy::NUM_ZONES]; MAX_NUMA_NODES] =
+    [const { [const { AtomicNumaNodeStats::new() }; buddy::NUM_ZONES] }; MAX_NUMA_NODES];
 
 /// Return a coherent-enough lock-free snapshot of one node's monotonic
 /// allocation counters. Individual fields may advance during the read.
 pub fn numa_node_stats(node: usize) -> NumaNodeStats {
-    let Some(s) = NUMA_STATS.get(node) else {
+    let [low, high] =
+        [buddy::Zone::Dma32, buddy::Zone::Normal].map(|zone| numa_zone_stats(node, zone));
+    NumaNodeStats {
+        numa_hit: low.numa_hit.wrapping_add(high.numa_hit),
+        numa_miss: low.numa_miss.wrapping_add(high.numa_miss),
+        numa_foreign: low.numa_foreign.wrapping_add(high.numa_foreign),
+        interleave_hit: low.interleave_hit.wrapping_add(high.interleave_hit),
+        local_node: low.local_node.wrapping_add(high.local_node),
+        other_node: low.other_node.wrapping_add(high.other_node),
+    }
+}
+
+/// [`numa_node_stats`] of one zone (`zone_numa_event_state`).
+pub fn numa_zone_stats(node: usize, zone: buddy::Zone) -> NumaNodeStats {
+    let Some(s) = NUMA_STATS.get(node).map(|zones| &zones[zone.index()]) else {
         return NumaNodeStats::default();
     };
     NumaNodeStats {
@@ -105,35 +122,51 @@ pub fn numa_node_stats(node: usize) -> NumaNodeStats {
     }
 }
 
+/// The allocator gives out the block of `1 << order` pages that begins with frame `first`
+/// of node `actual`, for a request that began at `preferred` (`PGALLOC` and
+/// `zone_statistics`, which counts a block once).
+fn account_allocation(preferred: usize, actual: usize, first: u64, order: u8) {
+    let zone = buddy::Zone::of_frame(first);
+    let event = match zone {
+        buddy::Zone::Dma32 => VmEvent::PgallocDma32,
+        buddy::Zone::Normal => VmEvent::PgallocNormal,
+    };
+    count_event(event, 1 << order);
+    zone_statistics(preferred, actual, zone, 1);
+}
+
+/// [`zone_statistics`] for huge pages, which the pools for them gave out.
 pub(crate) fn account_numa_allocation(preferred: usize, actual: usize, pages: u64) {
+    let actual = actual.min(MAX_NUMA_NODES - 1);
+    zone_statistics(preferred, actual, strict_zone(actual), pages);
+}
+
+/// `zone_statistics`: count `n` allocations from `zone` of node `actual` that began at node
+/// `preferred`.
+fn zone_statistics(preferred: usize, actual: usize, zone: buddy::Zone, n: u64) {
     let preferred = preferred.min(MAX_NUMA_NODES - 1);
     let actual = actual.min(MAX_NUMA_NODES - 1);
+    let stats = &NUMA_STATS[actual][zone.index()];
     if actual == preferred {
-        NUMA_STATS[actual]
-            .numa_hit
-            .fetch_add(pages, Ordering::Relaxed);
+        stats.numa_hit.fetch_add(n, Ordering::Relaxed);
     } else {
-        NUMA_STATS[actual]
-            .numa_miss
-            .fetch_add(pages, Ordering::Relaxed);
-        NUMA_STATS[preferred]
+        stats.numa_miss.fetch_add(n, Ordering::Relaxed);
+        NUMA_STATS[preferred][strict_zone(preferred).index()]
             .numa_foreign
-            .fetch_add(pages, Ordering::Relaxed);
+            .fetch_add(n, Ordering::Relaxed);
     }
     if actual == current_cpu_node().min(MAX_NUMA_NODES - 1) {
-        NUMA_STATS[actual]
-            .local_node
-            .fetch_add(pages, Ordering::Relaxed);
+        stats.local_node.fetch_add(n, Ordering::Relaxed);
     } else {
-        NUMA_STATS[actual]
-            .other_node
-            .fetch_add(pages, Ordering::Relaxed);
+        stats.other_node.fetch_add(n, Ordering::Relaxed);
     }
 }
 
-/// Record an interleave selection that was satisfied by its intended node.
+/// Record an interleave selection that was satisfied by its intended node, in the zone
+/// that a request for that node begins with.
 pub(crate) fn account_interleave_hit(node: usize, pages: u64) {
-    NUMA_STATS[node.min(MAX_NUMA_NODES - 1)]
+    let node = node.min(MAX_NUMA_NODES - 1);
+    NUMA_STATS[node][strict_zone(node).index()]
         .interleave_hit
         .fetch_add(pages, Ordering::Relaxed);
 }
@@ -256,6 +289,7 @@ fn account_allocated_frames(node: usize, pages: usize) {
 
 #[inline]
 fn account_freed_frames(node: usize, pages: usize) {
+    count_event(VmEvent::Pgfree, pages as u64);
     let previous = ALLOC.node_free_frames[node].fetch_add(pages, Ordering::Relaxed);
     // A free that lifts the node back to its high-watermark share
     // wakes allocation waiters parked for it (deferred; see
@@ -314,19 +348,20 @@ impl ZoneCounters {
 }
 
 /// One buddy zone behind its lock, with the lock-free counter copy readers
-/// use instead of the lock. The zone is reachable only through [`Self::lock`]
-/// / [`Self::try_lock`], whose guard republishes the counters on release, so
-/// no path can change a zone and leave the copy stale.
+/// use instead of the lock. The zone is reachable only through [`Self::lock`],
+/// [`Self::lock_nested`], [`Self::lock_atomic`] and [`Self::try_lock`], whose
+/// guard republishes the counters on release, so no path can change a zone and
+/// leave the copy stale.
 #[repr(C, align(64))]
 struct BuddyZoneLock {
-    zone: IrqSafeSpinLock<BuddyZone>,
+    zone: AllocLock<BuddyZone>,
     counters: ZoneCounters,
 }
 
 impl BuddyZoneLock {
     const fn new_in_zone(zone: buddy::Zone) -> Self {
         Self {
-            zone: IrqSafeSpinLock::new(BuddyZone::new_in_zone(zone)),
+            zone: AllocLock::new(BuddyZone::live_in_zone(zone)),
             counters: ZoneCounters {
                 free: AtomicUsize::new(0),
                 total: AtomicUsize::new(0),
@@ -335,9 +370,18 @@ impl BuddyZoneLock {
     }
 
     #[inline]
+    #[track_caller]
     fn lock(&self) -> ZoneLockGuard<'_> {
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] with another zone's lock held. See
+    /// [`AllocLock::lock_nested`].
+    #[inline]
+    #[track_caller]
+    fn lock_nested(&self, nest: u8) -> ZoneLockGuard<'_> {
         ZoneLockGuard {
-            zone: self.zone.lock(),
+            zone: self.zone.lock_nested(nest),
             counters: &self.counters,
         }
     }
@@ -345,6 +389,16 @@ impl BuddyZoneLock {
     #[inline]
     fn try_lock(&self) -> Option<ZoneLockGuard<'_>> {
         self.zone.try_lock().map(|zone| ZoneLockGuard {
+            zone,
+            counters: &self.counters,
+        })
+    }
+
+    /// See [`AllocLock::lock_atomic`].
+    #[inline]
+    #[track_caller]
+    fn lock_atomic(&self) -> Option<ZoneLockGuard<'_>> {
+        self.zone.lock_atomic().map(|zone| ZoneLockGuard {
             zone,
             counters: &self.counters,
         })
@@ -368,7 +422,7 @@ impl BuddyZoneLock {
 /// A held buddy-zone lock. Republishes the zone's counters into its
 /// [`ZoneCounters`] before the lock is released.
 struct ZoneLockGuard<'a> {
-    zone: narf_lib::sync::IrqSafeSpinLockGuard<'a, BuddyZone>,
+    zone: AllocGuard<'a, BuddyZone>,
     counters: &'a ZoneCounters,
 }
 
@@ -460,10 +514,12 @@ impl Drop for ZoneGuard {
     }
 }
 
-/// Try-lock form of [`lock_zone`]: `None` on contention, never spins.
+/// [`lock_zone`] for an allocation that may come from anywhere: `None` only on
+/// top of a holder on this CPU, or in a panic ([`AllocLock::lock_atomic`]).
 #[inline]
-fn try_lock_zone(node: usize, zone: buddy::Zone) -> Option<ZoneGuard> {
-    let zone = ZONES[node][zone.index()].try_lock()?;
+#[track_caller]
+fn lock_zone_atomic(node: usize, zone: buddy::Zone) -> Option<ZoneGuard> {
+    let zone = ZONES[node][zone.index()].lock_atomic()?;
     Some(ZoneGuard {
         #[cfg(feature = "kernel-test")]
         entry: zone.op_stats(),
@@ -637,6 +693,8 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
     if last != 0 {
         let reason = match last >> 8 {
             BLOCK_FAIL_CHARGE => "cgroup charge refused",
+            BLOCK_FAIL_RESERVE => "it would have taken the atomic reserve",
+            BLOCK_FAIL_BUSY => "a zone's lock was taken, in an NMI or a panic",
             _ => "no block in any zone",
         };
         write!(
@@ -694,10 +752,35 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
     Ok(())
 }
 
+/// The context of a failed allocation, as Linux `warn_alloc` prints the mode:
+/// what the caller may do decides which memory it is offered. `block` is what
+/// the heap answered: null, or a block that is not aligned as `layout` wants.
+#[cold]
+#[inline(never)]
+fn write_failure_context(out: &mut impl fmt::Write, layout: Layout, block: *mut u8) -> fmt::Result {
+    let flags = crate::context::alloc_flags();
+    writeln!(
+        out,
+        "frame: heap allocation of {} bytes (align {}) failed on CPU {}, mode {flags}, \
+         in IRQ {}, spinlocks held {}, domain {}",
+        layout.size(),
+        layout.align(),
+        narf_lib::percpu::current_cpu(),
+        narf_lib::context::in_irq(),
+        narf_lib::sync::plain_spinlocks_held().unwrap_or(0)
+            + narf_lib::sync::irq_safe_locks_held().unwrap_or(0),
+        narf_lib::assert::current_domain().raw(),
+    )?;
+    if !block.is_null() {
+        writeln!(out, "frame: the heap's block at {block:p} is misaligned")?;
+    }
+    Ok(())
+}
+
 /// Report a failed heap allocation on the console, once per `REPORT_LIMIT`
-/// failures since boot, with the allocator's free state, so the next
-/// "memory allocation failed" panic says where the memory was.
-pub(crate) fn report_allocation_failure(size: usize, align: usize) {
+/// failures since boot, with its context and the allocator's free state, so
+/// the next "memory allocation failed" panic says where the memory was.
+pub(crate) fn report_allocation_failure(layout: Layout, block: *mut u8) {
     const REPORT_LIMIT: u64 = 4;
     static REPORTS: AtomicU64 = AtomicU64::new(0);
     if REPORTS.fetch_add(1, Ordering::Relaxed) >= REPORT_LIMIT {
@@ -707,10 +790,7 @@ pub(crate) fn report_allocation_failure(size: usize, align: usize) {
         bytes: [0; REPORT_BYTES],
         len: 0,
     };
-    let _ = fmt::Write::write_fmt(
-        &mut buf,
-        format_args!("frame: heap allocation of {size} bytes (align {align}) failed\n"),
-    );
+    let _ = write_failure_context(&mut buf, layout, block);
     let domain = narf_lib::assert::current_domain();
     if crate::slab::domain::enabled() && crate::slab::domain::has_own_slab(domain) {
         let _ = crate::slab::domain::write_quota(&mut buf, domain);
@@ -865,6 +945,21 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
     console_write(&buf.bytes[..buf.len]);
 }
 
+/// Whether the instruction caches are known to hold what the frame at `phys`
+/// contains (`PG_dcache_clean`). See [`crate::icache`].
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn icache_synced(phys: PhysAddr) -> bool {
+    FRAME_INDEX.icache_synced(phys.raw() >> PAGE_SHIFT)
+}
+
+/// Say of the frame at `phys`, which the caller holds, what [`icache_synced`] tells.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn set_icache_synced(phys: PhysAddr, synced: bool) {
+    FRAME_INDEX.set_icache_synced(phys.raw() >> PAGE_SHIFT, synced);
+}
+
 /// Turn a live order-`order` block into `2^order` order-0 frames that may be
 /// freed one at a time (Linux `split_page`). `false`, changing nothing, when
 /// `frame` does not head a live block of that order.
@@ -1014,17 +1109,27 @@ static FRAME_CACHE_TUNING: [NodeCacheTuning; MAX_NUMA_NODES] =
 /// when the node has none of its own (Linux `zone_highsize`'s
 /// `nr_split_cpus`).
 fn node_cache_cpus(node: usize, cpus: usize) -> usize {
-    let local = (0..cpus as u32)
-        .filter(|&cpu| {
-            // SAFETY: narf-frame provides the `#[no_mangle]` definition.
-            unsafe { narf_cpu_to_node(cpu) as usize == node }
-        })
-        .count();
+    let local = cpus_of_node(node, cpus);
     if local == 0 {
         cpus.max(1)
     } else {
         local
     }
+}
+
+/// How many of the first `cpus` CPUs are on `node`.
+fn cpus_of_node(node: usize, cpus: usize) -> usize {
+    (0..cpus as u32)
+        .filter(|&cpu| {
+            // SAFETY: narf-frame provides the `#[no_mangle]` definition.
+            unsafe { narf_cpu_to_node(cpu) as usize == node }
+        })
+        .count()
+}
+
+/// Whether a CPU is on `node` (`node_state(node, N_CPU)`).
+pub(crate) fn node_has_cpus(node: usize) -> bool {
+    cpus_of_node(node, narf_lib::smp::cpu_id_bound()) != 0
 }
 
 /// Pure sizing: the tuning for a node of `managed` frames whose share of the
@@ -1072,6 +1177,35 @@ fn cache_tuning(node: usize) -> CacheTuning {
         batch,
         high_min,
         high_max: published.high_max.load(Ordering::Relaxed).max(high_min),
+    }
+}
+
+/// What `/proc/zoneinfo` shows of a CPU's cache of free frames of one zone, in pages.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageSet {
+    /// Pages in the cache (`pcp->count`).
+    pub count: usize,
+    /// With how many it gives pages back (`pcp->high`), and the bounds of that.
+    pub high: usize,
+    pub high_min: usize,
+    pub high_max: usize,
+    /// Pages that go in or out together (`pcp->batch`).
+    pub batch: usize,
+}
+
+/// The cache that `cpu` has of free frames of `zone` on `node`. Takes that cache's lock.
+pub fn page_set(cpu: usize, node: usize, zone: buddy::Zone) -> PageSet {
+    let Some(cache) = FRAME_CACHES.get(cpu).filter(|_| node < MAX_NUMA_NODES) else {
+        return PageSet::default();
+    };
+    let tuning = cache_tuning(node);
+    let local = cache.0.lock().nodes[node][zone.index()];
+    PageSet {
+        count: local.count,
+        high: local.high.clamp(tuning.high_min, tuning.high_max),
+        high_min: tuning.high_min,
+        high_max: tuning.high_max,
+        batch: tuning.batch,
     }
 }
 
@@ -1639,7 +1773,7 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
     // later carve-out: every donated range is split at the 4 GiB
     // boundary and each half goes to its own zone.
     let mut zone0_dma = ZONES[0][buddy::Zone::Dma32.index()].lock();
-    let mut zone0_normal = ZONES[0][buddy::Zone::Normal.index()].lock();
+    let mut zone0_normal = ZONES[0][buddy::Zone::Normal.index()].lock_nested(1);
     // First pass: count total + reserved frames for stats.
     for r in usable {
         let start = r.start.raw();
@@ -1843,6 +1977,8 @@ fn cover_frames_with_state(first_frame: u64, count: u64, node: Option<usize>) ->
         // leaves nothing that can reach its memory.
         if FRAME_INDEX.install_section(section, words) {
             installed = true;
+            // Whoever names the node has plugged the memory in.
+            STATE_SECTIONS[usize::from(node.is_some())].fetch_add(1, Ordering::Relaxed);
         } else {
             // Out of table memory, or a racing caller installed the section
             // first (`has_section` tells which). The frames go back.
@@ -1851,6 +1987,18 @@ fn cover_frames_with_state(first_frame: u64, count: u64, node: Option<usize>) ->
         }
     }
     (covered, installed)
+}
+
+/// Sections of state words: those that boot made, and those for memory that was plugged
+/// in later.
+static STATE_SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `nr_memmap_pages` and `nr_memmap_boot_pages`: pages that hold what the kernel knows of
+/// each frame, for memory that was plugged in and for that of boot.
+pub fn memmap_pages() -> (u64, u64) {
+    let [boot, plugged] = [0, 1].map(|i| STATE_SECTIONS[i].load(Ordering::Relaxed));
+    let pages = |sections: u64| sections << STATE_SECTION_ORDER;
+    (pages(plugged), pages(boot) + cow::table_pages())
 }
 
 /// Bytes of state words in one index section, and the buddy order that
@@ -2049,7 +2197,7 @@ pub fn rebalance_to_topology() {
     for z in 0..buddy::NUM_ZONES {
         for (target, target_zones) in ZONES.iter().enumerate().skip(1) {
             let mut src = ZONES[0][z].lock();
-            let mut dst = target_zones[z].lock();
+            let mut dst = target_zones[z].lock_nested(1);
             src.drain_into(&mut dst, |frame_no| {
                 let phys = frame_no << PAGE_SHIFT;
                 phys_to_node(phys) == target
@@ -2150,6 +2298,10 @@ pub unsafe fn online_memory_range(
             return Err(MemoryHotplugError::MetadataCapacity);
         }
         new_sections = installed;
+        // The lists that its pages will be on, and their links.
+        if !cow::cover_with_links(first_frame, frame_count) || !crate::lru::node_added(node) {
+            return Err(MemoryHotplugError::MetadataCapacity);
+        }
     }
     // Claim the range as pending, then release the registry: preparing
     // the buddy capacity below allocates, and an allocation (or the free
@@ -2225,7 +2377,7 @@ pub unsafe fn online_memory_range(
     loop {
         let (dma_deficits, normal_deficits) = {
             let zone_dma = ZONES[node][buddy::Zone::Dma32.index()].lock();
-            let zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock();
+            let zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock_nested(1);
             let deficits = |zone: &buddy::BuddyZone, frames: u64| {
                 if frames == 0 {
                     [[0usize; buddy::NUM_ORDERS]; buddy::NUM_MIGRATE_TYPES]
@@ -2258,7 +2410,7 @@ pub unsafe fn online_memory_range(
 
         let mut ranges = HOTPLUG_RANGES.lock();
         let mut zone_dma = ZONES[node][buddy::Zone::Dma32.index()].lock();
-        let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock();
+        let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock_nested(1);
         let retired_dma = zone_dma.install_growth_capacity(prepared_dma);
         let retired_normal = zone_normal.install_growth_capacity(prepared_normal);
         let capacity_ready = (dma_frames == 0
@@ -2344,6 +2496,9 @@ pub unsafe fn online_memory_range(
         drop(retired_dma);
         drop(retired_normal);
         crate::reclaim::recompute_watermarks_after_hotplug();
+        crate::commit::memory_changed(true);
+        crate::move_room::node_added();
+        crate::reclaim::run_kswapd(node);
         notify_memory_hotplug();
         return Ok(());
     }
@@ -2383,8 +2538,12 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
         removed_dma = true;
     }
     if normal_start < end_frame {
-        let mut zone = ZONES[range.node][buddy::Zone::Normal.index()].lock();
-        if !zone.remove_free_range(normal_start, end_frame - normal_start) {
+        // Let go before the lower zone's is taken again: `online_memory_range`
+        // takes that one first and this one with it.
+        let removed_normal = ZONES[range.node][buddy::Zone::Normal.index()]
+            .lock()
+            .remove_free_range(normal_start, end_frame - normal_start);
+        if !removed_normal {
             if removed_dma {
                 let mut zone = ZONES[range.node][buddy::Zone::Dma32.index()].lock();
                 zone.donate(first_frame, dma_end - first_frame);
@@ -2416,6 +2575,7 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
     }
     drop(ranges);
     crate::reclaim::recompute_watermarks_after_hotplug();
+    crate::commit::memory_changed(false);
     notify_memory_hotplug();
     Ok(range.node)
 }
@@ -2483,8 +2643,12 @@ pub fn alloc_frame() -> Result<PhysFrame, FrameAllocError> {
 /// starve the kernel. This is NARF's analogue of Linux's `ALLOC_WMARK_MIN`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum AllocContext {
-    /// Kernel/atomic allocation — may consume the `min` reserve.
+    /// Kernel/atomic allocation — may consume the `min` reserve. A task that may wait
+    /// for memory does so before ([`crate::slowpath`]).
     Kernel,
+    /// The same while its caller waits: it leaves the `min` reserve intact, as plain
+    /// `GFP_KERNEL` of Linux does.
+    KernelWaits,
     /// Memory of the kernel whose amount a program decides, and which the kernel
     /// can do without: page cache, the buffers of a pipe or a device. It leaves
     /// the `min` reserve intact, as an allocation of Linux with plain
@@ -2511,7 +2675,9 @@ impl AllocContext {
     #[inline]
     pub fn migrate_type(self) -> buddy::MigrateType {
         match self {
-            AllocContext::Kernel | AllocContext::KernelAboveMin => buddy::MigrateType::Unmovable,
+            AllocContext::Kernel | AllocContext::KernelWaits | AllocContext::KernelAboveMin => {
+                buddy::MigrateType::Unmovable
+            }
             AllocContext::User | AllocContext::UserReserve | AllocContext::UserUncharged => {
                 buddy::MigrateType::Movable
             }
@@ -2652,7 +2818,21 @@ fn reserve_permits(
     node: usize,
     pages: usize,
 ) -> Result<ReserveClaim, FrameAllocError> {
-    reserve_permits_zoned(ctx, node, default_zone(), pages)
+    reserve_permits_zoned(ctx, node, default_zone(), pages, true)
+}
+
+/// `claim` for a caller that leaves the reserve below `min` alone. A task with a real-time
+/// or a deadline policy may have half of that (`ALLOC_MIN_RESERVE` in
+/// `alloc_flags_slowpath`).
+#[inline]
+fn claim_above_min(min: u64, claim: impl Fn(u64) -> Option<ReserveClaim>) -> Option<ReserveClaim> {
+    claim(min).or_else(|| {
+        if crate::slowpath::is_realtime() {
+            claim(min - min / 2)
+        } else {
+            None
+        }
+    })
 }
 
 /// Zone-aware central reserve gate. The watermarks consulted are the
@@ -2660,11 +2840,18 @@ fn reserve_permits(
 /// maps it to: while the ceiling is in force a Normal request is served
 /// from Dma32, the only mapped RAM, so the Dma32 watermarks are the ones
 /// that apply.
+///
+/// `any_zone` is for a caller that then takes the pages from whichever zone is
+/// above its mark ([`alloc_order0_by_zone`]). One that takes them from `zone`
+/// alone passes `false`: what Dma32 has to spare says nothing about `zone`
+/// (Linux `get_page_from_freelist` asks for each zone's own mark). It is
+/// refused with `Exhausted` and may ask for another zone.
 fn reserve_permits_zoned(
     ctx: AllocContext,
     node: usize,
     zone: buddy::Zone,
     pages: usize,
+    any_zone: bool,
 ) -> Result<ReserveClaim, FrameAllocError> {
     let node = node.min(MAX_NUMA_NODES - 1);
     let zone = effective_zone(zone);
@@ -2678,17 +2865,29 @@ fn reserve_permits_zoned(
     // bit when a lock may be held, so this is safe under allocator locks.
     let low = crate::reclaim::under_low_watermark_node_zone(node, zone);
     if low {
-        crate::reclaim::wake_kswapd(node);
+        crate::reclaim::wake_kswapd_at_low_mark(node, zone);
     }
     if flags.contains(crate::context::AllocFlags::ATOMIC) {
         return Ok(ReserveClaim::INERT);
     }
-    let floor = if ctx.may_use_reserve() {
-        atomic_reserve_floor(zone)
-    } else {
-        crate::reclaim::watermark_min_zone(zone)
+    let claim = |floor| {
+        if any_zone {
+            claim_zone_headroom(zone, pages, floor)
+        } else {
+            try_reserve_claim_on(
+                &RESERVE_CLAIMS[zone.index()],
+                || zone_free(zone) as u64,
+                pages,
+                floor,
+            )
+        }
     };
-    if let Some(claim) = claim_zone_headroom(zone, pages, floor) {
+    let claim = if ctx.may_use_reserve() {
+        claim(atomic_reserve_floor(zone))
+    } else {
+        claim_above_min(crate::reclaim::watermark_min_zone(zone), claim)
+    };
+    if let Some(claim) = claim {
         return Ok(claim);
     }
     // The claim failed: this allocation would breach its floor. Ask for
@@ -2697,14 +2896,40 @@ fn reserve_permits_zoned(
     // this mark; it looks again before it kills), a waiter ticket for a
     // user allocation, a plain request otherwise.
     if ctx.may_use_reserve() {
+        note_block_failure(pages.trailing_zeros() as u8, BLOCK_FAIL_RESERVE);
         if flags.may_reclaim() && crate::reclaim::zone_is_short(zone) {
-            crate::reclaim::request_reclaim_with_oom(reclaim_node(node), pages);
+            crate::reclaim::request_reclaim_with_oom_in(reclaim_node(node), zone, pages);
         } else {
-            crate::reclaim::request_reclaim(reclaim_node(node), pages);
+            crate::reclaim::request_reclaim_in(reclaim_node(node), zone, pages);
         }
         return Err(FrameAllocError::Exhausted);
     }
-    Err(pressure_ticket(node))
+    if !any_zone {
+        crate::reclaim::request_reclaim_in(reclaim_node(node), zone, pages);
+        return Err(FrameAllocError::Exhausted);
+    }
+    Err(pressure_ticket(node, ctx))
+}
+
+/// [`reserve_permits_zoned`]. Memory of the kernel that it refuses, whose user can do
+/// without, has its caller take clean cache back in place first, if that may.
+fn reserve_or_reclaim(
+    ctx: AllocContext,
+    node: usize,
+    zone: buddy::Zone,
+    pages: usize,
+    any_zone: bool,
+) -> Result<ReserveClaim, FrameAllocError> {
+    use crate::direct_reclaim::InPlaceFor;
+
+    let claim = reserve_permits_zoned(ctx, node, zone, pages, any_zone);
+    if claim.is_err()
+        && ctx == AllocContext::KernelAboveMin
+        && crate::direct_reclaim::reclaim_in_place(node, InPlaceFor::Pages) != 0
+    {
+        return reserve_permits_zoned(ctx, node, zone, pages, any_zone);
+    }
+    claim
 }
 
 /// Strict-node variant of the gate: the claim is against the node's own
@@ -2720,20 +2945,23 @@ fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim
         return Ok(ReserveClaim::INERT);
     }
     if crate::reclaim::under_low_watermark_node(node) {
-        crate::reclaim::wake_kswapd(node);
+        crate::reclaim::wake_kswapd_at_low_mark(node, zone);
     }
-    let floor = if ctx.may_use_reserve() {
-        atomic_reserve_floor(zone).min(crate::reclaim::watermark_min_node_zone(node, zone) / 4)
-    } else {
-        crate::reclaim::watermark_min_node_zone(node, zone)
+    let min = crate::reclaim::watermark_min_node_zone(node, zone);
+    let claim = |floor| {
+        try_reserve_claim_on(
+            &RESERVE_CLAIMS_NODE[node][zone.index()],
+            || node_zone_free(node, zone) as u64,
+            1,
+            floor,
+        )
     };
-    try_reserve_claim_on(
-        &RESERVE_CLAIMS_NODE[node][zone.index()],
-        || node_zone_free(node, zone) as u64,
-        1,
-        floor,
-    )
-    .ok_or_else(|| {
+    let claim = if ctx.may_use_reserve() {
+        claim(atomic_reserve_floor(zone).min(min / 4))
+    } else {
+        claim_above_min(min, claim)
+    };
+    claim.ok_or_else(|| {
         crate::reclaim::request_reclaim(node, 1);
         FrameAllocError::Exhausted
     })
@@ -2741,10 +2969,21 @@ fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim
 
 /// The error of an allocation for a program that found no memory. The ticket in
 /// it is for a cycle of reclaim, which ends in the OOM killer if it frees
-/// nothing and the caller waits for it.
+/// nothing and the caller waits for it. Not so for a task that waits in a scope of a
+/// filesystem or of I/O, for which nobody is killed (`__GFP_FS` in `out_of_memory`). A
+/// [`AllocContext::KernelAboveMin`] page is refused there, and waited for outside.
 #[cold]
-fn pressure_ticket(node: usize) -> FrameAllocError {
-    crate::reclaim::request_reclaim_ticket(reclaim_node(node), 1, true)
+fn pressure_ticket(node: usize, ctx: AllocContext) -> FrameAllocError {
+    let may_kill = ctx != AllocContext::KernelWaits || crate::context::alloc_flags().may_enter_fs();
+    let node = reclaim_node(node);
+    // A page of any node will do, and the kswapd of a node reclaims there alone
+    // (Linux `wake_all_kswapds`, and `shrink_zones` along the zonelist).
+    let mut others = online_node_mask() & !(1 << node);
+    while others != 0 {
+        crate::reclaim::request_reclaim(others.trailing_zeros() as usize, 1);
+        others &= others - 1;
+    }
+    crate::reclaim::request_reclaim_ticket(node, 1, may_kill)
         .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
 }
 
@@ -2775,6 +3014,7 @@ pub fn alloc_frame_on_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, F
 /// Reserve-respecting variant of [`alloc_frame_anywhere`].
 pub fn alloc_frame_anywhere_ctx(ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
     let node = current_cpu_node();
+    make_room_first(node, default_zone(), 1, ctx);
     let _claim = reserve_permits(ctx, node, 1)?;
     let charge = charge_user_alloc(ctx, node, PAGE_SIZE)?;
     let r = with_installed(|a| a.alloc_frame_anywhere());
@@ -2806,38 +3046,53 @@ pub fn user_charged_bytes() -> u64 {
     }
 }
 
-/// Move the memory-cgroup charge of a migrating page from `old` to `new`.
-/// Call once the destination exists; the old frame's final free then
-/// uncharges nothing, and the new frame's uncharges the original cgroup.
-/// No-op without the `cgroup` feature.
+/// Move what is known of a migrating page from `old` to `new`: what it holds, and
+/// the memory cgroup it is charged to. Call once the destination exists; the old
+/// frame's final free then uncharges nothing, and the new frame's uncharges the
+/// original cgroup.
 pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
+    count_event(VmEvent::PgmigrateSuccess, 1);
+    let word = if crate::ksm::is_merged(old) {
+        crate::ksm_pages::migrate(old, new)
+    } else {
+        cow::transfer_frame_memcg(old, new)
+    };
+    let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
+        return;
+    };
+    count_staying(old, word, -1);
+    count_staying(new, word, 1);
+    // Migration moves one base page, and its counts with it.
+    let (from, to) = (phys_to_node(old.raw()), phys_to_node(new.raw()));
+    crate::vmstat::count_kind(from, old, kind, -1);
+    crate::vmstat::count_kind(to, new, kind, 1);
     #[cfg(feature = "cgroup")]
-    {
-        // Migration moves one base page; a move across nodes moves its count
-        // in `memory.numa_stat` with it.
-        let (id, kind) =
-            crate::cgroup_charge::decode_frame_memcg(cow::transfer_frame_memcg(old, new));
-        let (from, to) = (phys_to_node(old.raw()), phys_to_node(new.raw()));
-        if id != 0 && from != to {
-            crate::cgroup_charge::page_stat(id, from, kind, -(PAGE_SIZE as i64));
-            crate::cgroup_charge::page_stat(id, to, kind, PAGE_SIZE as i64);
-        }
+    if from != to {
+        crate::cgroup_charge::page_stat(id, from, kind, -(PAGE_SIZE as i64));
+        crate::cgroup_charge::page_stat(id, to, kind, PAGE_SIZE as i64);
     }
     #[cfg(not(feature = "cgroup"))]
-    let _ = (old, new);
+    let _ = id;
+    crate::rmap::count_mapped(new);
 }
 
-/// A memory-cgroup charge taken for an allocation that has not happened yet;
-/// the charged cgroup, 0 for nothing charged.
+/// A memory-cgroup charge taken for an allocation that has not happened yet: the
+/// charged cgroup, 0 for none, or `None` when the memory is not a program's.
 #[derive(Copy, Clone)]
-#[cfg_attr(not(feature = "cgroup"), allow(dead_code))]
-struct UserCharge(u32);
+struct UserCharge(Option<u32>);
+
+impl UserCharge {
+    /// Whether an allocation for `ctx` is memory of a program.
+    fn is_for(ctx: AllocContext) -> bool {
+        matches!(ctx, AllocContext::User | AllocContext::UserReserve)
+    }
+}
 
 /// Charge a user allocation of `bytes` to the current task's memory cgroup
 /// before it is made (Linux charges at fault time, `mem_cgroup_charge`).
-/// Kernel allocations are never charged — Linux charges kernel memory only
-/// for `__GFP_ACCOUNT` allocations, and nothing here asks for that — so no
-/// kernel allocation, the heap's included, can be refused by a cgroup.
+/// A kernel allocation charges nothing here, as one without `__GFP_ACCOUNT` on
+/// Linux: no cgroup can refuse one, the heap's included. Who asks for a stack
+/// or a page table of a task has it charged afterwards ([`crate::kmem`]).
 ///
 /// A refused user charge asks kswapd to reclaim from the cgroup that hit its
 /// `memory.max` ([`crate::memcg`]), which ends in an OOM kill inside that
@@ -2851,12 +3106,12 @@ fn charge_user_alloc(
     node: usize,
     bytes: u64,
 ) -> Result<UserCharge, FrameAllocError> {
-    if !matches!(ctx, AllocContext::User | AllocContext::UserReserve) {
-        return Ok(UserCharge(0));
+    if !UserCharge::is_for(ctx) {
+        return Ok(UserCharge(None));
     }
     let force = ctx == AllocContext::UserReserve;
     match crate::cgroup_charge::charge_current(bytes, force) {
-        Ok((id, _)) => Ok(UserCharge(id)),
+        Ok((id, _)) => Ok(UserCharge(Some(id))),
         Err((id, pid)) => Err(memcg_limit_hit(node, id, pid, bytes)),
     }
 }
@@ -2877,7 +3132,6 @@ fn memcg_limit_hit(node: usize, id: u32, pid: u64, bytes: u64) -> FrameAllocErro
 /// `ahead` is the page's distance from the one that is needed. A page that is
 /// only read ahead does not have its cgroup reclaimed when that is at its
 /// `memory.max`.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, FrameAllocError> {
     let needed = ahead == 0;
     let node = current_cpu_node();
@@ -2890,7 +3144,7 @@ pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, Frame
             Err(id) => Err((id, pid)),
         };
         match charged {
-            Ok((id, _)) => UserCharge(id),
+            Ok((id, _)) => UserCharge(Some(id)),
             Err((id, pid)) if needed => return Err(memcg_limit_hit(node, id, pid, PAGE_SIZE)),
             Err(_) => return Err(FrameAllocError::Exhausted),
         }
@@ -2898,7 +3152,7 @@ pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, Frame
     #[cfg(not(feature = "cgroup"))]
     let charge = {
         let _ = (id, needed);
-        UserCharge(0)
+        UserCharge(Some(0))
     };
     let frame = crate::mempolicy::alloc_frame_policied_uncharged(node, ahead as u64);
     commit_user_charge(charge, &frame, PAGE_SIZE);
@@ -2908,29 +3162,27 @@ pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, Frame
 #[cfg(not(feature = "cgroup"))]
 #[inline]
 fn charge_user_alloc(
-    _ctx: AllocContext,
+    ctx: AllocContext,
     _node: usize,
     _bytes: u64,
 ) -> Result<UserCharge, FrameAllocError> {
-    Ok(UserCharge(0))
+    Ok(UserCharge(UserCharge::is_for(ctx).then_some(0)))
 }
 
 /// Finish a charge taken by [`charge_user_alloc`]: record it on the block's
 /// head frame when the allocation succeeded, refund it when it failed.
 #[inline]
 fn commit_user_charge(charge: UserCharge, result: &Result<PhysFrame, FrameAllocError>, bytes: u64) {
-    #[cfg(feature = "cgroup")]
+    let Some(id) = charge.0 else {
+        return;
+    };
     match result {
-        Ok(frame) => record_frame_charge(
-            frame.start_address(),
-            charge.0,
-            crate::cgroup_charge::MemcgPageKind::Anon,
-            bytes,
-        ),
-        Err(_) => crate::cgroup_charge::uncharge_memcg(charge.0, bytes),
+        Ok(frame) => record_user_block(frame.start_address(), id, PageKind::Anon, bytes),
+        #[cfg(feature = "cgroup")]
+        Err(_) => crate::cgroup_charge::uncharge_memcg(id, bytes),
+        #[cfg(not(feature = "cgroup"))]
+        Err(_) => {}
     }
-    #[cfg(not(feature = "cgroup"))]
-    let _ = (charge, result, bytes);
 }
 
 /// Charge a `1 << order` block the caller has just allocated with kernel
@@ -2940,8 +3192,7 @@ fn commit_user_charge(charge: UserCharge, result: &Result<PhysFrame, FrameAllocE
 /// the caller must free the block and fail its operation (ENOMEM); a refusal
 /// also queues an OOM kill inside the cgroup at its limit. The block's final
 /// free (`free_frame` / `free_pages`) uncharges the same cgroup. A task with
-/// no memory cgroup, and kernel threads, charge nothing. No-op without the
-/// `cgroup` feature.
+/// no memory cgroup, and kernel threads, charge nothing.
 ///
 /// A cgroup at its limit first gives up clean page cache of its own, if it has
 /// any; that needs no waiting.
@@ -2955,13 +3206,37 @@ pub fn charge_shmem_frame_to_current(frame: PhysFrame, order: u8) -> Result<(), 
     charge_frame_to_current_as(frame, order, true)
 }
 
+/// [`charge_shmem_frame_to_current`] for a graphics buffer; see [`count_as_shmem`].
+pub fn charge_graphics_frame_to_current(
+    frame: PhysFrame,
+    order: u8,
+) -> Result<(), FrameAllocError> {
+    charge_shmem_frame_to_current(frame, order)?;
+    mark_graphics(frame.start_address());
+    count_event(VmEvent::UnevictablePgculled, 1 << order);
+    Ok(())
+}
+
 /// Allocate the page of a tmpfs file or a memfd. It is user memory: it leaves
 /// the kernel the `min` reserve, and the current task's memory cgroup is charged
 /// for it, as shmem. The caller zeroes it. A refusal has asked for reclaim, which
 /// [`crate::reclaim::wait_to_retry`] waits for. `position` is the page's place
 /// in an interleave cycle, the inode number plus the page index, and `file`
 /// the policy the file has for it (Linux `shmem_get_pgoff_policy`).
+///
+/// The page never goes to swap (`mapping_set_unevictable`). [`crate::shmem`] makes those
+/// that do.
 pub fn alloc_shmem_frame(
+    file: Option<crate::RangePolicy>,
+    position: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    let frame = alloc_charged_shmem_frame(file, position)?;
+    count_event(VmEvent::UnevictablePgculled, 1);
+    Ok(frame)
+}
+
+/// The part of [`alloc_shmem_frame`] before anything is said of swap.
+pub(crate) fn alloc_charged_shmem_frame(
     file: Option<crate::RangePolicy>,
     position: u64,
 ) -> Result<PhysFrame, FrameAllocError> {
@@ -2974,12 +3249,30 @@ pub fn alloc_shmem_frame(
 }
 
 /// [`alloc_frame`] for memory whose amount a program decides; see
-/// [`AllocContext::KernelAboveMin`].
+/// [`AllocContext::KernelAboveMin`]. A task that may sleep waits for it like for any page
+/// of the kernel, unless it is in a scope of a filesystem or of I/O: nobody waits for
+/// memory that can be refused.
 #[cfg_attr(feature = "frame-alloc-audit", track_caller)]
 pub fn alloc_frame_above_min() -> Result<PhysFrame, FrameAllocError> {
     #[cfg(feature = "frame-alloc-audit")]
     crate::buddy::audit_note_alloc_caller(core::panic::Location::caller());
-    alloc_frame_on_inner_ctx(current_cpu_node(), AllocContext::KernelAboveMin)
+    crate::slowpath::might_reclaim();
+    let node = current_cpu_node();
+    let first = alloc_frame_on_inner_ctx(node, AllocContext::KernelAboveMin);
+    if first.is_ok() || !crate::context::alloc_flags().may_enter_fs() {
+        return first;
+    }
+    let Some(waiter) = crate::slowpath::waiter() else {
+        return first;
+    };
+    let wanted = crate::slowpath::Wanted {
+        node: reclaim_node(node),
+        order: 0,
+        low: false,
+    };
+    crate::slowpath::alloc(waiter, wanted, &mut |_| {
+        alloc_frame_on_inner_ctx(node, AllocContext::KernelAboveMin)
+    })
 }
 
 /// `1 << order` contiguous pages like [`alloc_frame_above_min`]. A refused block
@@ -2991,75 +3284,175 @@ pub fn alloc_pages_above_min(order: u8) -> Result<PhysFrame, FrameAllocError> {
     alloc_pages_on_ctx(current_cpu_node(), order, AllocContext::KernelAboveMin)
 }
 
-/// Whether a device or a pipe holds `frame` beside the mappings of it, with a
-/// [`crate::address_space::UserPagePin`]. What the holder sees must not change
-/// under it when the page leaves its file.
-pub fn frame_is_held(frame: PhysFrame) -> bool {
-    cow::is_pinned(frame.start_address())
-}
-
 fn charge_frame_to_current_as(
     frame: PhysFrame,
     order: u8,
     shmem: bool,
 ) -> Result<(), FrameAllocError> {
+    let bytes = PAGE_SIZE << order;
+    let kind = if shmem {
+        PageKind::Shmem
+    } else {
+        PageKind::File
+    };
     #[cfg(feature = "cgroup")]
-    {
-        use crate::cgroup_charge::MemcgPageKind;
-        let bytes = PAGE_SIZE << order;
-        let kind = if shmem {
-            MemcgPageKind::Shmem
-        } else {
-            MemcgPageKind::File
-        };
+    let id = {
         let mut charged = crate::cgroup_charge::charge_current(bytes, false);
         // Not for tmpfs, whose callers hold the file's lock: a fault there waits
         // for reclaim instead.
-        if let (Err((id, _)), MemcgPageKind::File) = (charged, kind) {
+        if let (Err((id, _)), PageKind::File) = (charged, kind) {
             if crate::memcg::reclaim_file_at_limit(id, 1 << order) != 0 {
                 charged = crate::cgroup_charge::charge_current(bytes, false);
             }
         }
         match charged {
-            Ok((id, _)) => record_frame_charge(frame.start_address(), id, kind, bytes),
+            Ok((id, _)) => id,
             Err((id, pid)) => return Err(memcg_limit_hit(current_cpu_node(), id, pid, bytes)),
         }
-    }
+    };
     #[cfg(not(feature = "cgroup"))]
-    let _ = (frame, order, shmem);
+    let id = 0;
+    record_user_block(frame.start_address(), id, kind, bytes);
     Ok(())
 }
 
-/// Record on `head` that its `bytes` block is charged to memory cgroup `id`
-/// as a page of `kind`, and count it on the block's node.
-#[cfg(feature = "cgroup")]
-fn record_frame_charge(
-    head: PhysAddr,
-    id: u32,
-    kind: crate::cgroup_charge::MemcgPageKind,
-    bytes: u64,
-) {
-    if id == 0 {
-        return;
-    }
-    cow::set_frame_memcg(head, crate::cgroup_charge::encode_frame_memcg(id, kind));
-    crate::cgroup_charge::page_stat(id, phys_to_node(head.raw()), kind, bytes as i64);
+/// The `1 << order` block at `frame` holds `kind` until it is freed, and no memory
+/// cgroup is charged for it.
+pub(crate) fn count_uncharged(frame: PhysFrame, order: u8, kind: PageKind) {
+    record_user_block(frame.start_address(), 0, kind, PAGE_SIZE << order);
 }
 
-/// Return the memory-cgroup charge recorded on `head` for a `bytes` block
-/// that is being freed. Allocation-free.
-#[inline]
-fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
-    #[cfg(feature = "cgroup")]
-    {
-        let (id, kind) = crate::cgroup_charge::decode_frame_memcg(cow::take_frame_memcg(head));
-        if id != 0 {
-            crate::cgroup_charge::page_stat(id, phys_to_node(head.raw()), kind, -(bytes as i64));
-            crate::cgroup_charge::uncharge_memcg(id, bytes);
+/// [`count_uncharged`] for a graphics buffer, whose pages are those of a file in
+/// tmpfs on Linux (`drm_gem_get_pages`).
+pub fn count_as_shmem(frame: PhysFrame, order: u8) {
+    count_uncharged(frame, order, PageKind::Shmem);
+    mark_graphics(frame.start_address());
+    count_event(VmEvent::UnevictablePgculled, 1 << order);
+}
+
+/// The page of shared memory at `head` is one of a graphics buffer. It never went to swap
+/// ([`crate::vmstat::SHMEM_STAYS`]), so it stays on its list.
+fn mark_graphics(head: PhysAddr) {
+    cow::change_frame_word(head, |word| {
+        (word != 0).then_some(crate::vmstat::of_graphics(word))
+    });
+}
+
+/// `pages` pages at `phys` with the word `word` begin or cease to be there. Counts them if
+/// they are of shared memory that stays out of swap.
+fn count_staying(phys: PhysAddr, word: u32, pages: i64) {
+    use crate::vmstat::{split_frame_word, NodeItem, SHMEM_STAYS};
+    let Some((id, PageKind::Shmem)) = split_frame_word(word) else {
+        return;
+    };
+    if word & SHMEM_STAYS != 0 {
+        let node = phys_to_node(phys.raw());
+        crate::vmstat::mod_node_of(phys, NodeItem::ShmemStays, pages);
+        crate::memcg::count_file_use_of(id, node, crate::memcg::FileUse::ShmemStays, pages);
+    }
+}
+
+/// Whether the page of shared memory at `phys` stays out of swap, from now on. One that
+/// does is not active either. A page that no file has keeps what it was.
+pub(crate) fn set_shmem_stays(phys: PhysAddr, stays: bool) {
+    use crate::vmstat::{ACTIVE, SHMEM_STAYS};
+    fn stay(word: u32) -> Option<u32> {
+        (word & SHMEM_STAYS == 0).then_some((word | SHMEM_STAYS) & !ACTIVE)
+    }
+    fn go(word: u32) -> Option<u32> {
+        (word & SHMEM_STAYS != 0).then_some(word & !SHMEM_STAYS)
+    }
+    if kind_is_shmem(phys) {
+        if let Some((before, after)) = crate::lru::change_word(phys, if stays { stay } else { go })
+        {
+            count_staying(phys, before, -1);
+            count_staying(phys, after, 1);
+        }
+    }
+}
+
+fn kind_is_shmem(phys: PhysAddr) -> bool {
+    crate::vmstat::kind_of(phys) == Some(PageKind::Shmem)
+}
+
+/// The page at `phys`, which was read back from swap, is one of shared memory from now on,
+/// and may go to swap again (`shmem_update_stats`). Nobody else has it.
+pub(crate) fn turn_into_shmem(phys: PhysAddr) {
+    use crate::vmstat::{frame_word, split_frame_word};
+    fn turn(word: u32) -> Option<u32> {
+        let (_, kind) = split_frame_word(word)?;
+        let to = frame_word(0, PageKind::Shmem);
+        let kept = !(frame_word(0, PageKind::Anon) | crate::vmstat::LAZYFREE);
+        (kind == PageKind::Anon).then_some((word & kept) | to)
+    }
+    let Some((before, _)) = crate::lru::change_word(phys, turn) else {
+        return;
+    };
+    let node = phys_to_node(phys.raw());
+    for (kind, pages) in [(PageKind::Anon, -1), (PageKind::Shmem, 1)] {
+        crate::vmstat::count_kind(node, phys, kind, pages);
+        #[cfg(feature = "cgroup")]
+        if let Some((id, _)) = split_frame_word(before) {
+            crate::cgroup_charge::page_stat(id, node, kind, pages * PAGE_SIZE as i64);
         }
     }
     #[cfg(not(feature = "cgroup"))]
-    let _ = (head, bytes);
+    let _ = before;
+}
+
+/// The folio of `pages` pages at `head` is new and gets `word`. It is on its way to the list
+/// that this names from then on ([`crate::lru`]).
+#[inline]
+fn set_new_word(head: PhysAddr, word: u32, pages: u64, key: crate::lru::FileKey) {
+    crate::lru::prepare(head, pages, key);
+    cow::set_frame_memcg(head, (word & !crate::vmstat::LRU) | crate::vmstat::PENDING);
+    crate::lru::add(head, pages);
+}
+
+/// Record on `head` that its `bytes` block holds `kind` and is charged to memory
+/// cgroup `id` (0 for none), and count it on the block's node.
+fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
+    let mut word = crate::vmstat::frame_word(id, kind);
+    if kind == PageKind::Shmem {
+        // Until its file says otherwise.
+        word |= crate::vmstat::SHMEM_STAYS;
+        count_staying(head, word, (bytes / PAGE_SIZE) as i64);
+    }
+    set_new_word(head, word, bytes / PAGE_SIZE, [0; 3]);
+    let node = phys_to_node(head.raw());
+    crate::vmstat::count_kind(node, head, kind, (bytes / PAGE_SIZE) as i64);
+    #[cfg(feature = "cgroup")]
+    crate::cgroup_charge::page_stat(id, node, kind, bytes as i64);
+}
+
+/// The `bytes` block at `head` is being freed: take it off its list, count it no more, and
+/// return the memory-cgroup charge recorded on it. Allocation-free.
+#[inline]
+fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
+    let word = cow::take_frame_memcg(head);
+    crate::lru::remove_all([(head, word)]);
+    uncharge_freed_word(head, word, bytes);
+}
+
+/// The part of [`uncharge_freed_block`] once the block is on no list. `word` was its word.
+#[inline]
+fn uncharge_freed_word(head: PhysAddr, word: u32, bytes: u64) {
+    let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
+        if word != 0 {
+            crate::kmem::uncharge_frame(head, word, bytes / PAGE_SIZE);
+        }
+        return;
+    };
+    count_staying(head, word, -((bytes / PAGE_SIZE) as i64));
+    let node = phys_to_node(head.raw());
+    crate::vmstat::count_kind(node, head, kind, -((bytes / PAGE_SIZE) as i64));
+    #[cfg(feature = "cgroup")]
+    if id != 0 {
+        crate::cgroup_charge::page_stat(id, node, kind, -(bytes as i64));
+        crate::cgroup_charge::uncharge_memcg(id, bytes);
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = id;
 }
 
 /// Phys-address ceiling for early boot. While set, alloc_frame*
@@ -3997,6 +4390,13 @@ fn node_dma32_can_stand_in(node: usize, first: buddy::Zone) -> bool {
         && node_has_room(node, buddy::Zone::Dma32)
 }
 
+/// Whether Dma32 of `node` may serve a request for `node`, and stays above its low mark
+/// then: the zone that comes after the node's own Normal in a zonelist.
+pub(crate) fn dma32_is_above_low(node: usize) -> bool {
+    node_dma32_can_stand_in(node, strict_zone(node))
+        && crate::reclaim::is_above_low(node, buddy::Zone::Dma32, 1)
+}
+
 /// Whether none of `nodes` has a page for user memory that must lie on them
 /// ([`alloc_frame_on_strict_for_ctx`]).
 pub(crate) fn nodes_are_short(nodes: u64) -> bool {
@@ -4039,7 +4439,7 @@ fn buddy_alloc_frame_on_strict(
         frame = alloc_order0_on(node, first);
     }
     let frame = frame.ok_or(FrameAllocError::Exhausted)?;
-    account_numa_allocation(preferred, node, 1);
+    account_allocation(preferred, node, buddy::frame_no(frame), 0);
     Ok(frame)
 }
 
@@ -4068,16 +4468,19 @@ fn alloc_order0_by_zone(
 }
 
 /// A page of `zone` from `preferred`, or else from the other nodes, nearest first
-/// by NUMA distance (Linux's local-then-nearest policy). A node that is down to its
-/// share of `min` comes last, or nothing would be left there for those who may use
-/// no other (`get_page_from_freelist` goes on to the next node at that mark).
+/// by NUMA distance (Linux's local-then-nearest policy). First comes one above its share
+/// of the `low` mark, then one above that of `min` (`get_page_from_freelist` goes
+/// through the nodes once for each). A node that is down to `min` comes last, or nothing
+/// would be left there for those who may use no other.
 fn alloc_order0_near(preferred: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     let take = |node: usize| {
         let frame = alloc_order0_on(node, zone)?;
-        account_numa_allocation(preferred, node, 1);
+        account_allocation(preferred, node, buddy::frame_no(frame), 0);
         Some(frame)
     };
-    if node_has_room(preferred, zone) {
+    let above_low = |node: usize| crate::reclaim::is_above_low(node, zone, 1);
+    let alone = || online_node_mask() & !(1 << preferred) == 0;
+    if above_low(preferred) || (node_has_room(preferred, zone) && alone()) {
         if let Some(frame) = take(preferred) {
             return Some(frame);
         }
@@ -4085,12 +4488,11 @@ fn alloc_order0_near(preferred: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     let mut order = [0usize; MAX_NUMA_NODES];
     let count = fallback_order(preferred, &mut order);
     let others = &order[..count];
-    others
-        .iter()
-        .copied()
-        .filter(|&node| node_has_room(node, zone))
-        .chain(core::iter::once(preferred))
-        .chain(others.iter().copied())
+    let nodes = || core::iter::once(preferred).chain(others.iter().copied());
+    nodes()
+        .filter(|&node| above_low(node))
+        .chain(nodes().filter(|&node| node_has_room(node, zone)))
+        .chain(nodes())
         .find_map(take)
 }
 
@@ -4100,7 +4502,54 @@ fn alloc_order0_near(preferred: usize, zone: buddy::Zone) -> Option<PhysFrame> {
 /// for the `frame-alloc-audit` alloc-site map, instead of one shadowing
 /// the other.
 fn alloc_frame_on_inner(node: usize) -> Result<PhysFrame, FrameAllocError> {
-    alloc_frame_on_inner_ctx(node, AllocContext::Kernel)
+    alloc_or_wait(node, default_zone(), 0, |ctx| {
+        alloc_frame_on_inner_ctx(node, ctx)
+    })
+}
+
+/// An allocation of the kernel from `zone`, which `attempt` makes for a context. If it
+/// would go below the `min` mark, or there is no such block, a task that may sleep makes
+/// room and waits first ([`crate::slowpath`]). The others have the reserve at once.
+#[inline]
+fn alloc_or_wait(
+    node: usize,
+    zone: buddy::Zone,
+    order: u8,
+    mut attempt: impl FnMut(AllocContext) -> Result<PhysFrame, FrameAllocError>,
+) -> Result<PhysFrame, FrameAllocError> {
+    crate::slowpath::might_reclaim();
+    let refused = if crate::reclaim::zone_alloc_breaches_min(zone, order) {
+        None
+    } else {
+        match attempt(AllocContext::Kernel) {
+            Err(FrameAllocError::Exhausted) => Some(FrameAllocError::Exhausted),
+            answer => return answer,
+        }
+    };
+    let Some(waiter) = crate::slowpath::waiter() else {
+        return match refused {
+            Some(error) => Err(error),
+            None => attempt(AllocContext::Kernel),
+        };
+    };
+    let wanted = crate::slowpath::Wanted {
+        node: reclaim_node(node),
+        order,
+        low: zone == buddy::Zone::Dma32 && default_zone() == buddy::Zone::Normal,
+    };
+    crate::slowpath::alloc(waiter, wanted, &mut attempt)
+}
+
+/// A block for which scattered pages will do as well: whoever could wait for one gets it
+/// only if it is there, above the `min` mark (`kmalloc_gfp_adjust`).
+pub(crate) fn alloc_pages_if_there(node: usize, order: u8) -> Result<PhysFrame, FrameAllocError> {
+    if crate::reclaim::zone_alloc_breaches_min(default_zone(), order)
+        && crate::slowpath::waiter().is_some()
+    {
+        crate::reclaim::request_reclaim(reclaim_node(node), 1 << order);
+        return Err(FrameAllocError::Exhausted);
+    }
+    alloc_pages_on_ctx(node, order, AllocContext::Kernel)
 }
 
 /// How many empty slab frames to reclaim back to the buddy when a frame
@@ -4110,13 +4559,33 @@ fn alloc_frame_on_inner(node: usize) -> Result<PhysFrame, FrameAllocError> {
 /// coalesce for higher-order retries.
 const SLAB_DIRECT_RECLAIM_PAGES: usize = 512;
 
+/// With `vm.zone_reclaim_mode` set, have the task make room near `node` for `pages` pages
+/// of `zone` that it allocates for `ctx`. What may use the reserve does so later: the heap
+/// grows with its own locks held ([`crate::reclaim::make_room_for_heap`]).
+#[inline]
+fn make_room_first(node: usize, zone: buddy::Zone, pages: usize, ctx: AllocContext) {
+    use crate::reclaim::{heap_grows, make_room_near, node_reclaim_enabled, Reach};
+    if !node_reclaim_enabled() {
+        return;
+    }
+    if ctx.may_use_reserve() {
+        heap_grows(node, zone, pages);
+    } else {
+        make_room_near(node, u64::MAX, Some(zone), pages, Reach::Inside);
+    }
+}
+
 /// Reserve-aware core of `alloc_frame` / `alloc_frame_on`. `User` allocations
 /// are refused (and the reclaimer woken) once they would breach the `min`
 /// watermark reserve; `Kernel` allocations may consume it.
-fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+pub(crate) fn alloc_frame_on_inner_ctx(
+    node: usize,
+    ctx: AllocContext,
+) -> Result<PhysFrame, FrameAllocError> {
     crate::leaf_lock::assert_none_held("frame allocation");
-    let _claim = reserve_permits(ctx, node, 1)?;
     let flags = crate::context::alloc_flags();
+    make_room_first(node, default_zone(), 1, ctx);
+    let _claim = reserve_or_reclaim(ctx, node, default_zone(), 1, true)?;
     // Memory-cgroup accounting: a user page is charged to the current task's
     // cgroup before the allocation commits, and the charge is recorded on
     // the frame so its final free uncharges the same cgroup. Kernel
@@ -4137,9 +4606,8 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
         // reclaim there deadlocks against the holder), so this retry simply
         // does not happen and the failure surfaces. Linux does the
         // analogous direct reclaim of slab caches before failing an allocation.
-        // Skipped under NoFs/NoIo/Atomic/memalloc flags: reclaim entry there
-        // deadlocks against the caller's filesystem/writeback locks, or is
-        // reclaim recursing into itself.
+        // Skipped under Atomic/memalloc flags: the caller holds a lock that keeps the
+        // CPU, or is reclaim itself.
         if flags.may_reclaim()
             && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
         {
@@ -4154,13 +4622,14 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
     commit_user_charge(charge, &r, PAGE_SIZE);
     if r.is_err() && !flags.contains(crate::context::AllocFlags::MEMALLOC) {
         if ctx.may_use_reserve() {
+            note_block_failure(0, BLOCK_FAIL_BUDDY);
             // What a kernel allocation wants beyond the reserve has been asked
             // for in `reserve_permits`.
             crate::reclaim::request_reclaim(reclaim_node(node), 1);
         } else if matches!(r, Err(FrameAllocError::Exhausted)) {
             // The reserve check passed, but other CPUs took the pages since. A
             // fault waits for reclaim and tries again.
-            r = Err(pressure_ticket(node));
+            r = Err(pressure_ticket(node, ctx));
         }
     }
     r
@@ -4190,7 +4659,7 @@ fn buddy_alloc_frame_on(node: usize) -> Result<PhysFrame, FrameAllocError> {
         // Pre-rebalance: everything's in zones[0].
         let frame = alloc_order0_by_zone(|zone| alloc_order0_on(0, zone))
             .ok_or(FrameAllocError::Exhausted)?;
-        account_numa_allocation(node, 0, 1);
+        account_allocation(node, 0, buddy::frame_no(frame), 0);
         return Ok(frame);
     }
 
@@ -4208,7 +4677,7 @@ fn buddy_alloc_frame_anywhere() -> Result<PhysFrame, FrameAllocError> {
     alloc_order0_by_zone(|zone| {
         (0..MAX_NUMA_NODES).find_map(|node| {
             let frame = alloc_order0_on(node, zone)?;
-            account_numa_allocation(preferred, node, 1);
+            account_allocation(preferred, node, buddy::frame_no(frame), 0);
             Some(frame)
         })
     })
@@ -4220,13 +4689,18 @@ fn buddy_alloc_frame_anywhere() -> Result<PhysFrame, FrameAllocError> {
 /// Phase-1 buddy allocator entry point.
 pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocError> {
     // Default higher-order allocations to the kernel/UNMOVABLE class.
-    alloc_pages_on_ctx(node, order, AllocContext::Kernel)
+    alloc_or_wait(node, default_zone(), order, |ctx| {
+        alloc_pages_on_ctx(node, order, ctx)
+    })
 }
 
-/// GFP_ATOMIC page allocation: try-lock the preferred node's zone
-/// (then fallback nodes) for a moment, draw the atomic reserve
-/// headroom, never reclaim/compact/drain or wait without a bound.
-/// `None` on lasting contention or exhaustion.
+/// GFP_ATOMIC page allocation: ask the preferred node's zone and then the
+/// other nodes', nearest first, draw the atomic reserve headroom, and never
+/// sleep, reclaim, compact or drain. It waits for a zone's lock that another
+/// CPU holds, as Linux `rmqueue_buddy` does, since a zone that was passed over
+/// for being busy may be the one with memory. `None` when no zone has a block,
+/// and on top of a holder of a zone's lock on this CPU (an NMI) or in a panic
+/// when that lock is taken.
 /// This is the DMA-reachable atomic building block; coherent-pool
 /// refills that must not block should preallocate in sleepable
 /// context and draw this only as a bounded fallback.
@@ -4247,14 +4721,11 @@ pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<Phys
     let ceil = buddy::early_ceiling_frame();
     let mt = buddy::MigrateType::Unmovable;
     let mut nodes = [0usize; MAX_NUMA_NODES];
-    let n = if numa_aware {
-        fallback_order(preferred, &mut nodes)
-    } else {
-        nodes[0] = 0;
-        1
-    };
+    let n = atomic_nodes(preferred, numa_aware, &mut nodes);
+    let mut reason = BLOCK_FAIL_BUDDY;
     for &node in &nodes[..n] {
-        let Some(mut buddy_zone) = crate::context::try_briefly(|| try_lock_zone(node, zone)) else {
+        let Some(mut buddy_zone) = lock_zone_atomic(node, zone) else {
+            reason = BLOCK_FAIL_BUSY;
             continue;
         };
         let hit = if ceil == u64::MAX {
@@ -4265,12 +4736,26 @@ pub fn try_alloc_pages_atomic_zoned(zone: buddy::Zone, order: u8) -> Option<Phys
         if let Some(no) = hit {
             drop(buddy_zone);
             account_allocated_frames(node, 1usize << order);
-            account_numa_allocation(preferred, node, 1u64 << order);
+            account_allocation(preferred, node, no, order);
             return Some(buddy::frame_from_no(no));
         }
     }
+    note_block_failure(order, reason);
     crate::reclaim::request_reclaim(preferred, 1usize << order);
     None
+}
+
+/// The nodes that [`try_alloc_pages_atomic_zoned`] asks, in order: `preferred`
+/// first and then the others, nearest first (Linux's zonelist begins with the
+/// node's own zones, for `GFP_ATOMIC` too). Before the topology is known node 0
+/// holds everything. Returns how many it wrote.
+fn atomic_nodes(preferred: usize, numa_aware: bool, nodes: &mut [usize; MAX_NUMA_NODES]) -> usize {
+    if !numa_aware {
+        nodes[0] = 0;
+        return 1;
+    }
+    nodes[0] = preferred;
+    1 + fallback_order(preferred, &mut nodes[1..])
 }
 
 /// GFP-flag page allocation: atomic flags (or an atomic context)
@@ -4293,7 +4778,7 @@ pub fn alloc_pages_gfp(
 /// fallback. (`heap-migration.md` §3.4: `alloc_pages` defaults to the
 /// default zone, not to `Normal` unconditionally.)
 pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
-    alloc_pages_on_ctx(current_cpu_node(), order, AllocContext::Kernel)
+    alloc_pages_on(current_cpu_node(), order)
 }
 
 /// Allocate a contiguous `1 << order` block from `zone`, on the current
@@ -4303,7 +4788,7 @@ pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
 /// machines with RAM above 4 GiB, `Dma32` otherwise) and never take
 /// frames from a zone they did not ask for. Free with [`free_pages`].
 pub fn alloc_pages_zoned(zone: buddy::Zone, order: u8) -> Result<PhysFrame, FrameAllocError> {
-    alloc_pages_on_ctx_zoned(current_cpu_node(), zone, order, AllocContext::Kernel)
+    alloc_pages_on_zoned(current_cpu_node(), zone, order)
 }
 
 /// [`alloc_pages_on`] from `zone` instead of the default zone.
@@ -4312,7 +4797,9 @@ pub fn alloc_pages_on_zoned(
     zone: buddy::Zone,
     order: u8,
 ) -> Result<PhysFrame, FrameAllocError> {
-    alloc_pages_on_ctx_zoned(node, zone, order, AllocContext::Kernel)
+    alloc_or_wait(node, zone, order, |ctx| {
+        alloc_pages_on_ctx_zoned(node, zone, order, ctx)
+    })
 }
 
 /// Allocate a contiguous `1 << order` block, classified for
@@ -4327,10 +4814,13 @@ pub fn alloc_pages_on_ctx(
     order: u8,
     ctx: AllocContext,
 ) -> Result<PhysFrame, FrameAllocError> {
-    let block = alloc_pages_on_ctx_zoned(node, default_zone(), order, ctx);
+    // Memory that is free in Dma32 comes before reclaim: `__alloc_pages_slowpath` begins
+    // once no zone of the list has any.
+    let last = !crate::reclaim::dma32_can_stand_in(order);
+    let block = alloc_block_from(node, default_zone(), order, ctx, last);
     if matches!(block, Err(FrameAllocError::Exhausted)) && crate::reclaim::dma32_can_stand_in(order)
     {
-        return alloc_pages_on_ctx_zoned(node, buddy::Zone::Dma32, order, ctx);
+        return alloc_block_from(node, buddy::Zone::Dma32, order, ctx, true);
     }
     block
 }
@@ -4345,23 +4835,42 @@ pub fn alloc_pages_on_ctx_zoned(
     order: u8,
     ctx: AllocContext,
 ) -> Result<PhysFrame, FrameAllocError> {
+    alloc_block_from(node, zone, order, ctx, true)
+}
+
+/// [`alloc_pages_on_ctx_zoned`]. `last`: the caller has no other zone to ask, so that
+/// memory which can be refused is reclaimed for in place ([`reserve_or_reclaim`]).
+fn alloc_block_from(
+    node: usize,
+    zone: buddy::Zone,
+    order: u8,
+    ctx: AllocContext,
+    last: bool,
+) -> Result<PhysFrame, FrameAllocError> {
     crate::leaf_lock::assert_none_held("frame allocation");
     if order > MAX_ORDER {
         return Err(FrameAllocError::Exhausted);
     }
     let flags = crate::context::alloc_flags();
-    // One atomic claim for the whole block against the caller's floor. A
+    make_room_first(node, zone, 1 << order, ctx);
+    // One atomic claim for the whole block against the caller's floor in
+    // `zone`, which is where the block comes from. A
     // non-kernel block that only fails the claim because slab frames are
     // parked gets the slab-reclaim retry `block_leaves_min` used to give
     // the plain check, then claims again.
-    let _claim = match reserve_permits_zoned(ctx, node, zone, 1usize << order) {
+    let claim = if last {
+        reserve_or_reclaim(ctx, node, zone, 1usize << order, false)
+    } else {
+        reserve_permits_zoned(ctx, node, zone, 1usize << order, false)
+    };
+    let _claim = match claim {
         Ok(claim) => claim,
         Err(error) => {
             if !ctx.may_use_reserve()
                 && flags.may_reclaim()
                 && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
             {
-                reserve_permits_zoned(ctx, node, zone, 1usize << order)?
+                reserve_permits_zoned(ctx, node, zone, 1usize << order, false)?
             } else {
                 return Err(error);
             }
@@ -4428,10 +4937,15 @@ pub fn alloc_pages_on_ctx_zoned(
     r
 }
 
-/// Why the most recent `alloc_pages_on_ctx` failed: the cgroup charge was
-/// refused, or no zone had a block after drain, slab reclaim and compaction.
+/// Why the most recent page allocation of the kernel failed, or one of
+/// `alloc_pages_on_ctx`: the cgroup charge was refused, no zone had a block
+/// after all that the caller may do for one, the block would have come out of
+/// the reserve for atomic callers, or a zone's lock was taken where an atomic
+/// caller cannot wait for it.
 const BLOCK_FAIL_CHARGE: u64 = 1;
 const BLOCK_FAIL_BUDDY: u64 = 2;
+const BLOCK_FAIL_RESERVE: u64 = 3;
+const BLOCK_FAIL_BUSY: u64 = 4;
 /// `reason << 8 | order` of the last failed block allocation; 0 = none yet.
 static LAST_BLOCK_FAILURE: AtomicU64 = AtomicU64::new(0);
 
@@ -4499,10 +5013,7 @@ pub fn drain_compaction_gated() -> u64 {
 }
 
 /// If a higher-order allocation failed, run synchronous direct compaction on
-/// `node` and retry the allocation once. x86_64 only — migration needs the rmap
-/// and accessed-bit machinery that aarch64 lacks; other arches pass the result
-/// through unchanged.
-#[cfg(target_arch = "x86_64")]
+/// `node` and retry the allocation once.
 fn retry_after_direct_compaction(
     r: Result<PhysFrame, FrameAllocError>,
     node: usize,
@@ -4510,24 +5021,25 @@ fn retry_after_direct_compaction(
     order: u8,
     mt: buddy::MigrateType,
 ) -> Result<PhysFrame, FrameAllocError> {
-    if r.is_err()
-        && order > 0
-        && drain_compaction_gate_open()
-        && crate::migrate::direct_compact(node.min(MAX_NUMA_NODES - 1), order as usize) > 0
-    {
-        return alloc_pages_on_inner_zoned(node, zone, order, mt);
+    if r.is_ok() || order == 0 || !drain_compaction_gate_open() {
+        return r;
     }
-    r
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn retry_after_direct_compaction(
-    r: Result<PhysFrame, FrameAllocError>,
-    _node: usize,
-    _zone: buddy::Zone,
-    _order: u8,
-    _mt: buddy::MigrateType,
-) -> Result<PhysFrame, FrameAllocError> {
+    let node = node.min(MAX_NUMA_NODES - 1);
+    let Some(moved) = crate::migrate::try_direct_compact(node, order as usize) else {
+        return r;
+    };
+    count_event(VmEvent::Compactstall, 1);
+    let r = if moved > 0 {
+        alloc_pages_on_inner_zoned(node, zone, order, mt)
+    } else {
+        r
+    };
+    let end = if r.is_ok() {
+        VmEvent::Compactsuccess
+    } else {
+        VmEvent::Compactfail
+    };
+    count_event(end, 1);
     r
 }
 
@@ -4593,8 +5105,8 @@ fn alloc_pages_on_inner_zoned(
             alloc_order0_near(preferred, zone)
         } else {
             let frame = alloc_order0_on(0, zone);
-            if frame.is_some() {
-                account_numa_allocation(preferred, 0, 1);
+            if let Some(frame) = frame {
+                account_allocation(preferred, 0, buddy::frame_no(frame), 0);
             }
             frame
         };
@@ -4610,7 +5122,7 @@ fn alloc_pages_on_inner_zoned(
     };
     if order == 1 && mt == buddy::MigrateType::Unmovable {
         if let Some(frame) = alloc_cached_pair(zone_idx, zone) {
-            account_numa_allocation(preferred, zone_idx, 2);
+            account_allocation(preferred, zone_idx, buddy::frame_no(frame), 1);
             return Ok(frame);
         }
     }
@@ -4624,7 +5136,7 @@ fn alloc_pages_on_inner_zoned(
             .flatten()
     }) {
         account_allocated_frames(zone_idx, 1usize << order);
-        account_numa_allocation(preferred, zone_idx, 1u64 << order);
+        account_allocation(preferred, zone_idx, no, order);
         return Ok(buddy::frame_from_no(no));
     }
     if !numa_aware {
@@ -4636,7 +5148,7 @@ fn alloc_pages_on_inner_zoned(
     for &i in &fallback_nodes[..n] {
         if order == 1 && mt == buddy::MigrateType::Unmovable {
             if let Some(frame) = alloc_cached_pair(i, zone) {
-                account_numa_allocation(preferred, i, 2);
+                account_allocation(preferred, i, buddy::frame_no(frame), 1);
                 return Ok(frame);
             }
         }
@@ -4655,7 +5167,7 @@ fn alloc_pages_on_inner_zoned(
                 .flatten()
         }) {
             account_allocated_frames(i, 1usize << order);
-            account_numa_allocation(preferred, i, 1u64 << order);
+            account_allocation(preferred, i, no, order);
             return Ok(buddy::frame_from_no(no));
         }
     }
@@ -4689,7 +5201,34 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
 /// NUMA-distance order, instead of ascending node id — a masked
 /// coherent allocation for a device on node 1 no longer lands on
 /// node 0 merely because it sorts first.
+///
+/// A task that may sleep reclaims and waits a number of times before it is refused, but
+/// has no process killed for memory that has to lie below a limit.
 pub fn alloc_pages_below_on(
+    preferred: usize,
+    order: u8,
+    limit_phys: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    crate::slowpath::might_reclaim();
+    let first = alloc_pages_below_once(preferred, order, limit_phys);
+    if order > MAX_ORDER || !matches!(first, Err(FrameAllocError::Exhausted)) {
+        return first;
+    }
+    let Some(waiter) = crate::slowpath::waiter() else {
+        return first;
+    };
+    let wanted = crate::slowpath::Wanted {
+        node: reclaim_node(preferred),
+        order,
+        low: limit_phys < managed_phys_end(),
+    };
+    crate::slowpath::alloc(waiter, wanted, &mut |_| {
+        alloc_pages_below_once(preferred, order, limit_phys)
+    })
+}
+
+/// One attempt of [`alloc_pages_below_on`].
+fn alloc_pages_below_once(
     preferred: usize,
     order: u8,
     limit_phys: u64,
@@ -4829,7 +5368,7 @@ pub fn alloc_pages_below_on(
             }
             if let Some(no) = try_node(node, false).or_else(|| try_node(node, true)) {
                 account_allocated_frames(node, 1usize << order);
-                account_numa_allocation(preferred, node, 1u64 << order);
+                account_allocation(preferred, node, no, order);
                 return Ok(buddy::frame_from_no(no));
             }
             // The slab hoards emptied frames per size class instead of freeing
@@ -4847,7 +5386,7 @@ pub fn alloc_pages_below_on(
                 reclaimed = true;
                 if let Some(no) = try_node(node, true) {
                     account_allocated_frames(node, 1usize << order);
-                    account_numa_allocation(preferred, node, 1u64 << order);
+                    account_allocation(preferred, node, no, order);
                     return Ok(buddy::frame_from_no(no));
                 }
             }
@@ -4896,7 +5435,7 @@ pub fn free_pages_ctx(frame: PhysFrame, order: u8, ctx: AllocContext) {
 /// Return a `1 << order` block to its node: the body of [`free_pages_ctx`],
 /// and the release for blocks taken with `alloc_pages_on_inner` and so never
 /// charged to a memory cgroup (their record is empty, so nothing is
-/// uncharged).
+/// uncharged) unless [`crate::kmem`] did it.
 fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
     crate::leaf_lock::assert_none_held("frame free");
     let phys = frame.start_address().raw();
@@ -5263,8 +5802,12 @@ fn buddy_free_frame(f: PhysFrame) {
     if f.start_address().raw() < LOW_RESERVED_BYTES {
         return;
     }
-    if cow::dec_ref(f.start_address()) > 0 {
+    let left = cow::dec_ref(f.start_address());
+    if left > 0 {
         // Other ASes still reference this frame; don't return it.
+        if left == 1 {
+            crate::swap_cache::reference_dropped(f.start_address());
+        }
         return;
     }
     buddy_return_unreferenced_frame(f);
@@ -5296,6 +5839,45 @@ fn buddy_return_unreferenced_frame(f: PhysFrame) {
 
 /// Complete work that must precede publication of a final-owner frame.
 fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
+    assert_unmapped(phys);
+    // Memory-cgroup uncharge: only here, where the frame is genuinely
+    // returned to the buddy — i.e. the COW refcount has reached 0 — does
+    // it balance the single charge taken when the page was allocated. The
+    // intermediate `dec_ref > 0` frees above (fork-shared pages) take no
+    // uncharge, matching the fact that `clone_for_fork` `inc_ref`s
+    // rather than re-allocating (no second charge was ever taken). The
+    // charge goes back to the cgroup recorded on the frame, whichever task
+    // is running now; a kernel frame has one only from `kmem`.
+    uncharge_freed_block(phys, PAGE_SIZE);
+    // Optional scrub of the frame's contents on its way back to the
+    // buddy. The frame's COW refcount just hit 0 and it is NOT yet on
+    // any free list, so we hold exclusive access — no lock needed and
+    // no allocator can hand it out mid-scrub.
+    scrub_freed_frame(phys);
+}
+
+/// [`buddy_prepare_unreferenced_frame`] for many. As in `folios_put_refs`, up to
+/// [`crate::lru::BATCH`] of them leave the lists of reclaim under one hold of the lock, if
+/// they are on those of one cgroup and node.
+#[inline(never)]
+fn buddy_prepare_unreferenced_frames(released: &[PhysAddr]) {
+    for part in released.chunks(crate::lru::BATCH) {
+        let mut words = [0u32; crate::lru::BATCH];
+        for (word, &phys) in words.iter_mut().zip(part) {
+            assert_unmapped(phys);
+            *word = cow::take_frame_memcg(phys);
+        }
+        crate::lru::remove_all(part.iter().copied().zip(words));
+        for (&phys, word) in part.iter().zip(words) {
+            uncharge_freed_word(phys, word, PAGE_SIZE);
+            scrub_freed_frame(phys);
+        }
+    }
+}
+
+/// A frame that nobody has any more is mapped nowhere.
+#[inline]
+fn assert_unmapped(phys: PhysAddr) {
     // DEBUG_VM analogue of Linux `free_pages_prepare`'s "nonzero mapcount"
     // `bad_page` check (mm/page_alloc.c): a frame genuinely returning to the
     // buddy (COW refcount just reached 0) must have no reverse-map owners. A
@@ -5360,20 +5942,8 @@ fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
             );
         }
     }
-    // Memory-cgroup uncharge: only here, where the frame is genuinely
-    // returned to the buddy — i.e. the COW refcount has reached 0 — does
-    // it balance the single charge taken when the page was allocated. The
-    // intermediate `dec_ref > 0` frees above (fork-shared pages) take no
-    // uncharge, matching the fact that `clone_for_fork` `inc_ref`s
-    // rather than re-allocating (no second charge was ever taken). The
-    // charge goes back to the cgroup recorded on the frame, whichever task
-    // is running now; a kernel frame recorded none.
-    uncharge_freed_block(phys, PAGE_SIZE);
-    // Optional scrub of the frame's contents on its way back to the
-    // buddy. The frame's COW refcount just hit 0 and it is NOT yet on
-    // any free list, so we hold exclusive access — no lock needed and
-    // no allocator can hand it out mid-scrub.
-    scrub_freed_frame(phys);
+    #[cfg(not(any(debug_assertions, feature = "rmap-free-audit")))]
+    let _ = phys;
 }
 
 /// Resolve the allocator destination after final-owner accounting/scrub:
@@ -5400,7 +5970,7 @@ fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, buddy::Zone, u64)> {
 /// touched shard per window) and publishes through `FRAME_RETURN_CHUNK` spills.
 /// Two such windows are on the deepest call path of the kernel, which
 /// `build/frame-worst-path.txt` bounds.
-const FREE_BATCH_WINDOW: usize = 248;
+const FREE_BATCH_WINDOW: usize = 64;
 
 /// Return one window (`<= FREE_BATCH_WINDOW`) of already-filtered final-owner
 /// candidates. No heap allocation occurs: released frames are collected into a
@@ -5416,6 +5986,17 @@ fn free_final_owner_window(valid: &[PhysAddr]) -> usize {
     free_released_window(&released[..released_len])
 }
 
+/// The frames of a window each lost a reference. Those of the swap cache may be of no use
+/// to anybody now. This is apart from the window so that it adds nothing to the deepest
+/// path of the stack.
+fn references_dropped(frames: &[PhysAddr]) {
+    if crate::swap_cache::has_pages() {
+        for &phys in frames {
+            crate::swap_cache::reference_dropped(phys);
+        }
+    }
+}
+
 /// Prepare and publish one bounded window whose unique ownership is already
 /// established. No COW registry lookup or allocation occurs here. Returns
 /// how many of the window's frames reached a cache or a zone (a frame the
@@ -5425,9 +6006,7 @@ fn free_released_window(released: &[PhysAddr]) -> usize {
     // From here no allocation is permitted: every entry has already lost its
     // final owner. Complete scalar-equivalent accounting/scrub with the COW
     // shard locks dropped, then publish through fixed-size stack chunks.
-    for &phys in released {
-        buddy_prepare_unreferenced_frame(phys);
-    }
+    buddy_prepare_unreferenced_frames(released);
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return 0;
     }
@@ -5491,11 +6070,13 @@ fn buddy_free_frame_batch(frames: &[PhysFrame]) -> usize {
         valid_len += 1;
         if valid_len == FREE_BATCH_WINDOW {
             freed += free_final_owner_window(&valid[..valid_len]);
+            references_dropped(&valid[..valid_len]);
             valid_len = 0;
         }
     }
     if valid_len != 0 {
         freed += free_final_owner_window(&valid[..valid_len]);
+        references_dropped(&valid[..valid_len]);
     }
     freed
 }
@@ -5518,11 +6099,13 @@ pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) -> usize {
         valid_len += 1;
         if valid_len == FREE_BATCH_WINDOW {
             freed += free_final_owner_window(&valid[..valid_len]);
+            references_dropped(&valid[..valid_len]);
             valid_len = 0;
         }
     }
     if valid_len != 0 {
         freed += free_final_owner_window(&valid[..valid_len]);
+        references_dropped(&valid[..valid_len]);
     }
     freed
 }
@@ -5684,6 +6267,7 @@ pub fn __pagetable_register(phys: u64) {
                 .compare_exchange(expected, phys, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                count_registered_table(phys, 1);
                 return;
             }
             continue 'retry;
@@ -5698,6 +6282,7 @@ pub fn __pagetable_register(phys: u64) {
                 )
                 .is_ok()
             {
+                count_registered_table(phys, 1);
                 return;
             }
             continue;
@@ -5723,6 +6308,7 @@ fn move_pagetable_registry_into_marks() {
             slot.store(PT_REGISTRY_TOMBSTONE, Ordering::Release);
         } else {
             remaining += 1;
+            count_page_table(value, 1);
         }
     }
     if remaining == 0 {
@@ -5733,15 +6319,23 @@ fn move_pagetable_registry_into_marks() {
     }
 }
 
-/// Frames carrying the page-table mark (Linux `NR_PAGETABLE`), counted on
-/// each mark transition. Hot-plugged frames tracked in the hash registry are
-/// not included.
-pub(crate) static PAGE_TABLE_FRAMES: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+/// `phys` is a page table now (1), or is one no more (-1): `NR_PAGETABLE` of its node.
+fn count_page_table(phys: u64, tables: i64) {
+    crate::vmstat::mod_node(phys_to_node(phys), NodeItem::PageTables, tables);
+}
 
-/// Page-table frames currently marked, for `/proc/meminfo`'s `PageTables`.
+/// [`count_page_table`] for a frame in the hash registry. While the flat table is not
+/// there, the node of a frame may not be known yet: the tables of the boot are counted
+/// as they move out of the registry.
+fn count_registered_table(phys: u64, tables: i64) {
+    if cow::flat_table_is_live() {
+        count_page_table(phys, tables);
+    }
+}
+
+/// Page-table frames there are, for `/proc/meminfo`'s `PageTables`.
 pub fn page_table_frames() -> usize {
-    PAGE_TABLE_FRAMES.load(Ordering::Relaxed)
+    crate::vmstat::node_pages(None, NodeItem::PageTables) as usize
 }
 
 /// Count of `__pagetable_register` calls that found no free slot. Stays
@@ -5765,12 +6359,15 @@ pub fn __pagetable_unregister(phys: u64) {
             return;
         }
         if value == phys {
-            let _ = slot.compare_exchange(
+            let taken = slot.compare_exchange(
                 phys,
                 PT_REGISTRY_TOMBSTONE,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
+            if taken.is_ok() {
+                count_registered_table(phys, -1);
+            }
             return;
         }
     }
@@ -6291,7 +6888,9 @@ pub mod cow {
         // between count the holds without a pin (`GET_MASK`, `FOLL_GET`).
         node_plus_one: AtomicU32,
         // Independent slab bookkeeping. Zeroed before publication, protected
-        // exclusively by the owning slab size-class lock, never by COW locks.
+        // exclusively by the owning slab size-class lock, never by COW locks. While the
+        // frame holds a page of a program or of a file it is the links of its list
+        // (`page_links`).
         slab: core::cell::UnsafeCell<crate::slab::FrameState>,
     }
     // SAFETY: ownership/pins/provenance use their original atomics. Only slab
@@ -6305,27 +6904,28 @@ pub mod cow {
     static FLAT_FRAMES: AtomicUsize = AtomicUsize::new(0);
     static FLAT_EPOCH: AtomicU32 = AtomicU32::new(0);
 
-    // ── Charged memory cgroup per frame (Linux `folio->memcg_data`) ────────
+    // ── What a user frame holds, and its memory cgroup (Linux `folio->memcg_data`) ──
     //
-    // One `MemcgId` word per boot-managed frame, beside the flat COW table and
-    // published with it: the memory cgroup a user page was charged to, so its
-    // final free uncharges that cgroup rather than whoever is running then.
-    // 0 = not charged (kernel memory, or no memory cgroup). Frames outside
-    // the flat range (hot-plugged RAM) use the sharded `SPILL_MEMCG` maps.
+    // One word per boot-managed frame, beside the flat COW table and published with
+    // it: what the page holds and the memory cgroup it was charged to
+    // (`vmstat::frame_word`), so its final free uncharges that cgroup rather than
+    // whoever is running then. 0 is kernel memory. Frames outside the flat range
+    // (hot-plugged RAM) use the sharded `SPILL_MEMCG` maps.
     // A word is written when its frame is charged, right after allocation and
     // before the frame is published to anyone else, and cleared by the single
     // final free; both are plain atomic swaps.
-    #[cfg(feature = "cgroup")]
     static MEMCG_WORDS: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
-    #[cfg(feature = "cgroup")]
     static MEMCG_FRAMES: AtomicUsize = AtomicUsize::new(0);
-    #[cfg(feature = "cgroup")]
+    /// In the order of the frames.
     type MemcgMap = narf_lib::tcb_arena::TcbVec<(u64, u32)>;
-    #[cfg(feature = "cgroup")]
     static SPILL_MEMCG: [IrqSafeSpinLock<Option<MemcgMap>>; REFCOUNT_SHARDS] =
         [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
 
-    #[cfg(feature = "cgroup")]
+    /// Where the word of `phys` is in `map`, or where it would come.
+    fn spill_place(map: &MemcgMap, phys: PhysAddr) -> Result<usize, usize> {
+        map.binary_search_by_key(&phys.raw(), |&(frame, _)| frame)
+    }
+
     fn memcg_word(key: u64) -> Option<&'static AtomicU32> {
         let ptr = MEMCG_WORDS.load(Ordering::Acquire);
         let index = (key >> super::PAGE_SHIFT) as usize;
@@ -6337,10 +6937,20 @@ pub mod cow {
         Some(unsafe { &*ptr.add(index) })
     }
 
-    /// Record that `phys` (the head of a charged block) was charged to memory
-    /// cgroup `id`. The frame must be freshly allocated and not yet visible to
-    /// any other owner.
-    #[cfg(feature = "cgroup")]
+    /// Pages of the tables with an entry for each frame of boot.
+    pub(super) fn table_pages() -> u64 {
+        let table = |frames: &AtomicUsize, entry: usize| {
+            (frames.load(Ordering::Relaxed) * entry).div_ceil(super::PAGE_SIZE as usize) as u64
+        };
+        let block = LATER_FRAMES * core::mem::size_of::<crate::lru::PageLinks>();
+        table(&FLAT_FRAMES, core::mem::size_of::<FlatCowSlot>())
+            + table(&MEMCG_FRAMES, core::mem::size_of::<AtomicU32>())
+            + table(&LATER_BLOCKS, block)
+    }
+
+    /// Record `id`, a `vmstat::frame_word`, for `phys`, the head of a block of a
+    /// program. The frame must be freshly allocated and not yet visible to any other
+    /// owner.
     pub(crate) fn set_frame_memcg(phys: PhysAddr, id: u32) {
         if id == 0 {
             return;
@@ -6351,16 +6961,14 @@ pub mod cow {
         }
         let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
         let map = guard.get_or_insert_with(MemcgMap::new);
-        if let Some(slot) = map.iter_mut().find(|(p, _)| *p == phys.raw()) {
-            slot.1 = id;
-        } else {
-            map.push((phys.raw(), id));
+        match spill_place(map, phys) {
+            Ok(at) => map[at].1 = id,
+            Err(at) => map.insert(at, (phys.raw(), id)),
         }
     }
 
-    /// Take (and clear) the memory cgroup `phys` was charged to; 0 if none.
+    /// Take (and clear) the word of `phys`; 0 if it has none.
     /// Allocation-free.
-    #[cfg(feature = "cgroup")]
     pub(crate) fn take_frame_memcg(phys: PhysAddr) -> u32 {
         if let Some(word) = memcg_word(phys.raw()) {
             return word.swap(0, Ordering::AcqRel);
@@ -6368,49 +6976,89 @@ pub mod cow {
         SPILL_MEMCG[ref_shard(phys.raw())]
             .lock()
             .as_mut()
-            .and_then(|map| {
-                map.iter()
-                    .position(|(p, _)| *p == phys.raw())
-                    .map(|at| map.remove(at).1)
-            })
+            .and_then(|map| spill_place(map, phys).ok().map(|at| map.remove(at).1))
             .unwrap_or(0)
     }
 
     /// The memory cgroup `phys` is charged to, without changing it; 0 if none.
     #[cfg(feature = "cgroup")]
     pub fn frame_memcg(phys: PhysAddr) -> u32 {
-        crate::cgroup_charge::decode_frame_memcg(frame_memcg_word(phys)).0
+        crate::vmstat::split_frame_word(frame_memcg_word(phys)).map_or(0, |(id, _)| id)
     }
 
-    #[cfg(feature = "cgroup")]
-    fn frame_memcg_word(phys: PhysAddr) -> u32 {
+    /// The word of `phys`, without changing it; 0 if it has none.
+    pub(crate) fn frame_memcg_word(phys: PhysAddr) -> u32 {
         if let Some(word) = memcg_word(phys.raw()) {
             return word.load(Ordering::Acquire);
         }
         SPILL_MEMCG[ref_shard(phys.raw())]
             .lock()
             .as_ref()
-            .and_then(|map| {
-                map.iter()
-                    .find(|(p, _)| *p == phys.raw())
-                    .map(|&(_, id)| id)
-            })
+            .and_then(|map| spill_place(map, phys).ok().map(|at| map[at].1))
             .unwrap_or(0)
     }
 
-    /// Move a charge from `old` to `new` (page migration: Linux
+    /// Set flags in the word of `phys` as `change` says, or leave it if that gives `None`.
+    /// Returns the word before and after.
+    pub(crate) fn change_frame_word(
+        phys: PhysAddr,
+        change: fn(u32) -> Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let before = if let Some(word) = memcg_word(phys.raw()) {
+            word.fetch_update(Ordering::AcqRel, Ordering::Acquire, change)
+                .ok()?
+        } else {
+            let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
+            let map = guard.as_mut()?;
+            let at = spill_place(map, phys).ok()?;
+            let slot = &mut map[at];
+            let before = slot.1;
+            slot.1 = change(before)?;
+            before
+        };
+        change(before).map(|after| (before, after))
+    }
+
+    /// Move the word of `old` to `new` (page migration: Linux
     /// `mem_cgroup_migrate`). The new frame inherits the old one's cgroup and
-    /// the old frame's final free then uncharges nothing.
-    #[cfg(feature = "cgroup")]
+    /// the old frame's final free then uncharges nothing. The page leaves its list, and
+    /// comes on it anew in the new frame (`folio_migrate_flags`, `folio_add_lru`). Returns
+    /// the word.
     pub(crate) fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) -> u32 {
         let word = take_frame_memcg(old);
-        set_frame_memcg(new, word);
+        if word & crate::vmstat::KIND_BITS == 0 {
+            set_frame_memcg(new, word);
+        } else {
+            let key = crate::lru::remove(old, word);
+            super::set_new_word(new, word, 1, key);
+        }
         word
+    }
+
+    /// Give `phys` the word `after`, if it has `before` now.
+    pub(crate) fn replace_frame_word(phys: PhysAddr, before: u32, after: u32) -> bool {
+        if let Some(word) = memcg_word(phys.raw()) {
+            return word
+                .compare_exchange(before, after, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        }
+        let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
+        let slot = (guard.as_mut())
+            .and_then(|map| {
+                let at = spill_place(map, phys).ok()?;
+                map.get_mut(at)
+            })
+            .filter(|(_, word)| *word == before);
+        if let Some((_, word)) = slot {
+            *word = after;
+            true
+        } else {
+            false
+        }
     }
 
     /// Allocate the per-frame memcg words for `frames` boot frames. Same
     /// timing contract as [`init_flat_table`]: before any user page exists.
-    #[cfg(feature = "cgroup")]
     fn init_memcg_words(frames: usize) {
         if !MEMCG_WORDS.load(Ordering::Acquire).is_null() {
             return;
@@ -6487,6 +7135,108 @@ pub mod cow {
         flat_entry(phys.raw()).map(|slot| &slot.slab)
     }
 
+    // The lists of pages keep their links in the part of the descriptor that a frame of the
+    // heap has for its bookkeeping: a frame is one or the other, and each leaves zeroes
+    // behind (Linux has both in one union of `struct page`).
+    const _: () = assert!(
+        core::mem::size_of::<crate::lru::PageLinks>()
+            <= core::mem::size_of::<crate::slab::FrameState>()
+    );
+    const _: () = assert!(
+        core::mem::align_of::<crate::lru::PageLinks>()
+            <= core::mem::align_of::<crate::slab::FrameState>()
+    );
+
+    /// The links of the page in the frame at `phys`. Only for a frame that holds a page of
+    /// a program or of a file, as its word says. `None` for a frame without a descriptor.
+    #[inline]
+    pub(crate) fn page_links(phys: PhysAddr) -> Option<&'static crate::lru::PageLinks> {
+        match flat_entry(phys.raw()) {
+            // SAFETY: the table is permanent, the part is large enough for the links and
+            // aligned for them, and any bytes are valid ones, which are all atomics. The
+            // heap has no frame that holds such a page.
+            Some(slot) => Some(unsafe { &*slot.slab.get().cast::<crate::lru::PageLinks>() }),
+            None => later_links(phys),
+        }
+    }
+
+    /// Frames that share a block of [`LATER_LINKS`]: 128 MiB of them.
+    const LATER_SHIFT: u32 = 15;
+    const LATER_FRAMES: usize = 1 << LATER_SHIFT;
+    const LATER_ROW: usize = 512;
+    type LaterRow = [AtomicPtr<crate::lru::PageLinks>; LATER_ROW];
+    /// The links of frames that came after the table (hot-plugged RAM), by block. Made
+    /// before a page of the block is given out, and kept.
+    static LATER_LINKS: [AtomicPtr<LaterRow>; LATER_ROW] =
+        [const { AtomicPtr::new(core::ptr::null_mut()) }; LATER_ROW];
+    static LATER_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+    fn later_links(phys: PhysAddr) -> Option<&'static crate::lru::PageLinks> {
+        let frame = (phys.raw() >> super::PAGE_SHIFT) as usize;
+        let block = frame >> LATER_SHIFT;
+        let row = LATER_LINKS.get(block / LATER_ROW)?.load(Ordering::Acquire);
+        // SAFETY: only `cover_with_links` stores there, a row that is kept for good.
+        let links = unsafe { row.as_ref() }?[block % LATER_ROW].load(Ordering::Acquire);
+        if links.is_null() {
+            return None;
+        }
+        // SAFETY: the same for a block, which has the links of `LATER_FRAMES` frames.
+        Some(unsafe { &*links.add(frame % LATER_FRAMES) })
+    }
+
+    /// `bytes` bytes of zeroes in `slot`, unless it has something already. `false` without
+    /// memory for them.
+    fn zeroes_in<T>(slot: &AtomicPtr<T>, bytes: usize) -> bool {
+        if !slot.load(Ordering::Acquire).is_null() {
+            return true;
+        }
+        let Some(made) = crate::vmalloc::valloc(bytes) else {
+            return false;
+        };
+        // SAFETY: `valloc` gave so many bytes that nobody else has.
+        unsafe { core::ptr::write_bytes(made.as_ptr(), 0, bytes) };
+        let null = core::ptr::null_mut();
+        let new = made.as_ptr().cast();
+        if (slot.compare_exchange(null, new, Ordering::AcqRel, Ordering::Acquire)).is_err() {
+            // SAFETY: from `valloc` above with this size, and never published.
+            unsafe { crate::vmalloc::vfree(made, bytes) };
+        }
+        true
+    }
+
+    /// Make links for the `count` frames from `first` on, as far as they have none. `false`
+    /// if there is no memory for them. Allocates: no lock may be held.
+    pub(super) fn cover_with_links(first: u64, count: u64) -> bool {
+        // Without the table nothing has links yet, and all of boot memory gets them there.
+        let known = FLAT_FRAMES.load(Ordering::Acquire) as u64;
+        let (first, end) = (first.max(known), first + count);
+        if known == 0 || first >= end {
+            return true;
+        }
+        for block in (first as usize >> LATER_SHIFT)..=((end - 1) as usize >> LATER_SHIFT) {
+            let Some(row) = LATER_LINKS.get(block / LATER_ROW) else {
+                return false;
+            };
+            if !zeroes_in(row, core::mem::size_of::<LaterRow>()) {
+                return false;
+            }
+            // SAFETY: as in `later_links`; null pointers are zeroes.
+            let Some(row) = (unsafe { row.load(Ordering::Acquire).as_ref() }) else {
+                return false;
+            };
+            let slot = &row[block % LATER_ROW];
+            let there = !slot.load(Ordering::Acquire).is_null();
+            let bytes = LATER_FRAMES * core::mem::size_of::<crate::lru::PageLinks>();
+            if !zeroes_in(slot, bytes) {
+                return false;
+            }
+            if !there {
+                LATER_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
     /// Constant-time lookup for registered boot RAM. No ownership counter changes,
     /// topology locks, or heap allocation occur on this path.
     #[inline]
@@ -6520,14 +7270,14 @@ pub mod cow {
                 .node_plus_one
                 .fetch_or(PAGE_TABLE_BIT, Ordering::AcqRel);
             if prev & PAGE_TABLE_BIT == 0 {
-                super::PAGE_TABLE_FRAMES.fetch_add(1, Ordering::Relaxed);
+                super::count_page_table(key, 1);
             }
         } else {
             let prev = slot
                 .node_plus_one
                 .fetch_and(!PAGE_TABLE_BIT, Ordering::AcqRel);
             if prev & PAGE_TABLE_BIT != 0 {
-                super::PAGE_TABLE_FRAMES.fetch_sub(1, Ordering::Relaxed);
+                super::count_page_table(key, -1);
             }
         }
         true
@@ -6538,11 +7288,17 @@ pub mod cow {
         flat_entry(key).map(|slot| slot.node_plus_one.load(Ordering::Acquire) & PAGE_TABLE_BIT != 0)
     }
 
+    /// `node_stat_mod_folio` of `NR_FOLL_PIN_ACQUIRED` or `NR_FOLL_PIN_RELEASED`.
+    pub(crate) fn count_pin(phys: PhysAddr, event: crate::vmstat::VmEvent) {
+        crate::vmstat::count_node_event(super::phys_to_node(phys.raw()), event, 1);
+    }
+
     /// Retain RAM independently of its mappings (`FOLL_PIN`). The caller holds
     /// the mapping lock so fork cannot observe the count increment before pin
     /// publication.
     pub(crate) fn pin_ref(phys: PhysAddr) {
         inc_ref(phys);
+        count_pin(phys, crate::vmstat::VmEvent::FollPinAcquired);
         if let Some(pins) = flat_pins(phys.raw()) {
             // Saturate, never wrap to "unpinned" under a live pin.
             let _ = pins.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -6564,6 +7320,7 @@ pub mod cow {
     /// exclusive page. A fork that comes in between sees the hold, which has
     /// it write-protect the page as a plain owner count might not.
     pub(crate) fn unpin_ref(phys: PhysAddr) {
+        count_pin(phys, crate::vmstat::VmEvent::FollPinReleased);
         if let Some(slot) = flat_entry(phys.raw()) {
             slot.node_plus_one.fetch_add(GET_UNIT, Ordering::AcqRel);
             let previous = slot.pins.fetch_sub(1, Ordering::AcqRel);
@@ -6613,6 +7370,25 @@ pub mod cow {
         } else {
             spill_update(phys.raw(), |holds| one_less(&mut holds.gets));
         }
+    }
+
+    /// How many hold the frame beside its mappings, with [`pin_ref`] or [`get_ref`]:
+    /// [`count`] has them too.
+    pub(crate) fn holds(phys: PhysAddr) -> u32 {
+        let (pins, gets) = match flat_entry(phys.raw()) {
+            Some(slot) => {
+                let word = slot.node_plus_one.load(Ordering::Acquire);
+                (
+                    slot.pins.load(Ordering::Acquire),
+                    (word & GET_MASK) / GET_UNIT,
+                )
+            }
+            None => {
+                let holds = spill_holds(phys.raw());
+                (holds.pins, holds.gets)
+            }
+        };
+        pins.saturating_add(gets)
     }
 
     /// Whether anyone holds the frame beside its mappings, with [`pin_ref`] or
@@ -6708,6 +7484,11 @@ pub mod cow {
         }
     }
 
+    /// Whether [`init_flat_table`] has published the table.
+    pub(super) fn flat_table_is_live() -> bool {
+        !FLAT.load(Ordering::Acquire).is_null()
+    }
+
     /// One-time boot initialisation of the flat PFN-indexed table.
     ///
     /// Must run after the slab heap and `init_from_map` are live and
@@ -6781,7 +7562,6 @@ pub mod cow {
                 }
             }
         }
-        #[cfg(feature = "cgroup")]
         init_memcg_words(frames);
         FLAT_FRAMES.store(frames, Ordering::Relaxed);
         FLAT.store(base, Ordering::Release);
@@ -6807,6 +7587,31 @@ pub mod cow {
         // owner from `1` (representing the original sole owner) to
         // `2` (original + new sharer).
         map.increment(key).wrapping_add(1)
+    }
+
+    /// [`inc_ref`] for a caller that has no reference and does not know whether anybody
+    /// has: `false` if the frame has no count, as one that is free (`folio_try_get`). It
+    /// may be somebody else's by then, so the caller looks what it is after this.
+    pub(crate) fn inc_ref_if_counted(phys: PhysAddr) -> bool {
+        let key = phys.raw();
+        if let Some(slot) = flat_slot(key) {
+            let more = |state: u64| {
+                let count = state as u32;
+                (count != 0)
+                    .then(|| (state & !FLAT_COUNT_MASK) | u64::from(count.saturating_add(1)))
+            };
+            return slot
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, more)
+                .is_ok();
+        }
+        let mut guard = REFCOUNTS[ref_shard(key)].map.lock();
+        match guard.as_mut() {
+            Some(map) if map.count(key) != 0 => {
+                map.increment(key);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Increment the COW reference for every non-zero frame in `frames`.
@@ -6951,6 +7756,8 @@ pub mod cow {
         pub(crate) fn retain(&mut self, phys: PhysAddr) -> bool {
             let key = phys.raw();
             debug_assert_ne!(key, 0, "COW retain requires a resident frame");
+            // First, so that the page counts as newly shared.
+            crate::swap_cache::before_sharing(phys);
             if let Some(slot) = flat_slot(key) {
                 if self.flat_epoch == 0 {
                     self.flat_epoch = flat_next_epoch();
@@ -6976,7 +7783,8 @@ pub mod cow {
     /// Fork uses this only for private frames whose child VMAs
     /// were never published.  The original owner is therefore still live: a
     /// count that falls from two to one is removed from the table, restoring
-    /// the implicit sole-owner representation, and no frame is released.
+    /// the implicit sole-owner representation, and no frame is released. A page that KSM
+    /// merged keeps its count of one, by which ksmd knows that it is there.
     /// Duplicate inputs remain distinct retains and are rolled back in full.
     /// This path allocates nothing and takes each touched shard at most once.
     pub(crate) fn rollback_inc_ref_batch(frames: &[PhysAddr]) {
@@ -6987,8 +7795,9 @@ pub mod cow {
                 if key == 0 || ref_shard(key) != shard {
                     continue;
                 }
+                let implicit = !crate::ksm::is_merged(phys);
                 if let Some(slot) = flat_slot(key) {
-                    let (previous, _) = flat_decrement(slot, true)
+                    let (previous, _) = flat_decrement(slot, implicit)
                         .expect("speculative COW retain must remain registered");
                     assert!(previous > 1, "cannot roll back the original COW owner");
                     continue;
@@ -6998,7 +7807,7 @@ pub mod cow {
                     .as_mut()
                     .expect("speculative COW retain must have a refcount table");
                 let (previous, _) = map
-                    .decrement(key, true)
+                    .decrement(key, implicit)
                     .expect("speculative COW retain must remain registered");
                 assert!(previous > 1, "cannot roll back the original COW owner");
             }
@@ -7198,6 +8007,17 @@ pub mod cow {
             .map_or(0, |map| map.count(key))
     }
 
+    /// [`count`] without the reference of the swap cache: how many mappings, and whoever
+    /// else holds the page, there are.
+    pub(crate) fn count_beside_cache(phys: PhysAddr) -> u32 {
+        let count = count(phys);
+        if count > 1 && crate::swap_cache::is_cached(phys) {
+            count - 1
+        } else {
+            count
+        }
+    }
+
     /// Snapshot COW counts in the same order as `frames`.
     ///
     /// Each touched shard is locked once, so page-table construction can
@@ -7261,15 +8081,18 @@ pub mod cow {
     ///
     /// The caller holds the region lock of the mapping, which excludes a new
     /// pin of its page. A pin that ends meanwhile may cost a needless copy.
+    ///
+    /// A page that KSM merged always has more than one, also when a single mapping is
+    /// left: it stays as it is until it is freed (`folio_test_ksm` there).
     pub(crate) fn sharers(phys: PhysAddr) -> u32 {
-        exclusive_if_pinned(phys, count(phys))
+        sharers_of(phys, count(phys))
     }
 
     /// [`sharers`] for every frame of `frames`, in the same order.
     pub(crate) fn sharers_batch(frames: &[PhysAddr]) -> Vec<u32> {
         let mut counts = count_batch(frames);
         for (count, phys) in counts.iter_mut().zip(frames) {
-            *count = exclusive_if_pinned(*phys, *count);
+            *count = sharers_of(*phys, *count);
         }
         counts
     }
@@ -7277,8 +8100,10 @@ pub mod cow {
     /// Looks for a pin only at more than one owner: a page that is not shared
     /// needs no second look, nor the lock of a hot-plugged frame's marker.
     #[inline]
-    fn exclusive_if_pinned(phys: PhysAddr, count: u32) -> u32 {
-        if count > 1 && is_dma_pinned(phys) {
+    fn sharers_of(phys: PhysAddr, count: u32) -> u32 {
+        if crate::ksm::is_merged(phys) {
+            count.max(2)
+        } else if count > 1 && is_dma_pinned(phys) {
             1
         } else {
             count
@@ -7499,6 +8324,12 @@ pub fn stats() -> FrameStats {
         free: 0,
         reserved: 0,
     })
+}
+
+/// `totalram_pages`: the pages the allocator manages.
+#[inline]
+pub(crate) fn managed_pages() -> u64 {
+    ALLOC.total_frames.load(Ordering::Relaxed) as u64
 }
 
 /// One-past-the-end of the highest boot-donated RAM byte, or 0 before
@@ -7892,12 +8723,18 @@ fn smoke_reserve_claim_headroom_is_atomic() -> narf_kernel_test::TestResult {
     if try_reserve_claim_on(&COUNTER, || 110, 4, 100).is_some() {
         return TestResult::Fail("claims overshot the floor together");
     }
-    if try_reserve_claim_on(&COUNTER, || 110, 2, 100).is_none() {
+    // Held to the end: a claim that is not kept is given back at once.
+    let last = try_reserve_claim_on(&COUNTER, || 110, 2, 100);
+    if last.is_none() {
         return TestResult::Fail("claim exactly to the floor refused");
     }
     drop(first);
     if COUNTER.load(Ordering::Acquire) != 2 {
         return TestResult::Fail("dropping a claim did not return its headroom");
+    }
+    drop(last);
+    if COUNTER.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("the last claim left headroom behind");
     }
     TestResult::Pass
 }
@@ -7927,8 +8764,8 @@ fn smoke_cache_bypass_nests_without_drain_lock() -> narf_kernel_test::TestResult
 }
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_cache_bypass_nests_without_drain_lock);
 
-/// Memalloc scope flags nest and restore; NoFs and the reclaim scope both
-/// forbid reclaim entry.
+/// Memalloc scope flags nest and restore. NoFs and NoIo say what reclaim may not do,
+/// and the reclaim scope forbids it.
 fn smoke_memalloc_scope_flags_nest() -> narf_kernel_test::TestResult {
     use crate::context::{alloc_flags, in_memalloc_scope, AllocFlags, MemallocScope};
     use narf_kernel_test::TestResult;
@@ -7938,8 +8775,27 @@ fn smoke_memalloc_scope_flags_nest() -> narf_kernel_test::TestResult {
     {
         let _nofs = MemallocScope::nofs();
         let flags = alloc_flags();
-        if !flags.contains(AllocFlags::NO_FS) || flags.may_reclaim() {
-            return TestResult::Fail("NoFs scope did not forbid reclaim entry");
+        if !flags.contains(AllocFlags::NO_FS) || flags.may_enter_fs() {
+            return TestResult::Fail("NoFs scope did not keep reclaim out of a filesystem");
+        }
+        if !flags.may_reclaim() || !flags.may_start_io() {
+            return TestResult::Fail("NoFs scope forbids reclaim that enters no filesystem");
+        }
+        {
+            let _noio = MemallocScope::noio();
+            let flags = alloc_flags();
+            if !flags.may_reclaim() || flags.may_start_io() || flags.may_enter_fs() {
+                return TestResult::Fail("NoIo scope allows I/O, or forbids all reclaim");
+            }
+        }
+        if !alloc_flags().may_wait() {
+            return TestResult::Fail("NoFs scope forbids to wait");
+        }
+        {
+            let _on_top = MemallocScope::no_wait();
+            if alloc_flags().may_wait() || !alloc_flags().may_reclaim() {
+                return TestResult::Fail("work on top of a waiting task may wait");
+            }
         }
         {
             let _reclaim = MemallocScope::reclaim();
@@ -8344,7 +9200,10 @@ fn smoke_dma32_helps_out_above_its_reserve() -> narf_kernel_test::TestResult {
     let saved = crate::reclaim::__test_swap_watermark_min(buddy::Zone::Normal, high);
     let short = crate::reclaim::user_alloc_would_breach_reserve();
     let page = alloc_frame_on_ctx(current_cpu_node(), AllocContext::UserUncharged);
+    let stalls = || crate::vmstat::events(VmEvent::AllocstallNormal);
+    let stalls_before = stalls();
     let block = alloc_pages_above_min(2);
+    let stalled = stalls() != stalls_before;
     // Once Dma32 has only its reserve left, the request is refused.
     let saved_reserve = crate::reclaim::lowmem_reserve_pages();
     crate::reclaim::__set_lowmem_reserve_pages_for_test(1 << 40);
@@ -8375,6 +9234,9 @@ fn smoke_dma32_helps_out_above_its_reserve() -> narf_kernel_test::TestResult {
     if !block.is_ok_and(is_low) {
         return TestResult::Fail("a block was not taken from below 4 GiB");
     }
+    if stalled {
+        return TestResult::Fail("a task reclaimed for a block that Dma32 has");
+    }
     if refused.is_ok() {
         return TestResult::Fail("the reserve for 32-bit devices was used up");
     }
@@ -8386,8 +9248,8 @@ fn smoke_dma32_helps_out_above_its_reserve() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_dma32_helps_out_above_its_reserve);
 
-/// A page that may come from any node is not taken from one that is down to its
-/// share of `min` while another has more.
+/// A page that may come from any node is not taken from one that is below its share of
+/// `low`, or down to that of `min`, while another has more.
 #[cfg(feature = "kernel-test")]
 fn smoke_node_at_its_min_is_passed_over() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
@@ -8417,13 +9279,17 @@ fn smoke_node_at_its_min_is_passed_over() -> narf_kernel_test::TestResult {
     // nothing to spare, or it would serve the request.
     let saved_reserve = crate::reclaim::lowmem_reserve_pages();
     crate::reclaim::__set_lowmem_reserve_pages_for_test(1 << 40);
-    let saved = crate::reclaim::__test_swap_watermark_min(zone, low + (high - low) / 2);
+    let middle = low + (high - low) / 2;
+    let saved_low = crate::reclaim::__test_swap_watermark_low(zone, middle);
+    let between = alloc_frame_on(full);
+    let saved = crate::reclaim::__test_swap_watermark_min(zone, middle);
     let page = alloc_frame_on(full);
     let block = alloc_pages_on(full, 0);
     crate::reclaim::__test_swap_watermark_min(zone, saved);
+    crate::reclaim::__test_swap_watermark_low(zone, saved_low);
     crate::reclaim::__set_lowmem_reserve_pages_for_test(saved_reserve);
     let mut passed_over = true;
-    for frame in [page, block] {
+    for frame in [between, page, block] {
         let Ok(frame) = frame else {
             passed_over = false;
             continue;
@@ -8438,7 +9304,7 @@ fn smoke_node_at_its_min_is_passed_over() -> narf_kernel_test::TestResult {
     if passed_over {
         TestResult::Pass
     } else {
-        TestResult::Fail("a node at its min served a request that another could serve")
+        TestResult::Fail("a node that is low served a request that another could serve")
     }
 }
 #[cfg(feature = "kernel-test")]
@@ -10199,7 +11065,7 @@ pub(crate) fn node_distance(from: usize, to: usize) -> u32 {
 /// *other* node, sorted nearest-first by NUMA distance, ties broken by
 /// ascending node index for determinism. Returns the count written into
 /// `out` (always `MAX_NUMA_NODES - 1`).
-fn fallback_order(preferred: usize, out: &mut [usize]) -> usize {
+pub(crate) fn fallback_order(preferred: usize, out: &mut [usize]) -> usize {
     let mut n = 0;
     for i in 0..MAX_NUMA_NODES {
         if i != preferred {
@@ -10232,9 +11098,11 @@ fn phys_to_node(addr: u64) -> usize {
     if let Some(node) = cow::cached_node_for_phys(addr) {
         return node;
     }
-    if let Some(node) = hotplug_node_for_phys(addr) {
-        return node;
-    }
+    hotplug_node_for_phys(addr).unwrap_or_else(|| firmware_node(addr))
+}
+
+/// The node that the firmware's tables have for `addr`.
+fn firmware_node(addr: u64) -> usize {
     // SAFETY: narf-frame provides the `#[no_mangle]` definition.
     let n = unsafe { narf_phys_to_node(addr) } as usize;
     if n < MAX_NUMA_NODES {
@@ -10246,6 +11114,134 @@ fn phys_to_node(addr: u64) -> usize {
 
 pub fn node_for_phys(addr: u64) -> usize {
     phys_to_node(addr)
+}
+
+/// [`node_for_phys`] for a holder of an [`AllocLock`], which waits for no other lock.
+/// `None` for memory that the boot did not know, if the list of what was plugged in is in
+/// use, or if that does not have it either and there is more than one node: the tables of
+/// the firmware are behind a lock too.
+pub(crate) fn try_node_for_phys(addr: u64) -> Option<usize> {
+    if let Some(node) = cow::cached_node_for_phys(addr) {
+        return Some(node);
+    }
+    let plugged = plugged_node_in(&HOTPLUG_RANGES.try_lock()?, addr);
+    let online = online_node_mask();
+    plugged.or_else(|| {
+        online
+            .is_power_of_two()
+            .then(|| online.trailing_zeros() as usize)
+    })
+}
+
+/// The memory that lies on `node`, as `(start, end)` in ascending order, for a walk
+/// over its frames. Nodes change at blocks of memory, so a frame next to such a
+/// border has to be asked with [`node_for_phys`].
+pub fn node_ranges(node: usize) -> Vec<(u64, u64)> {
+    let mut known = managed_ram_ranges();
+    known.sort_unstable();
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (start, len) in known {
+        let end = start.saturating_add(len) & !(PAGE_SIZE - 1);
+        let mut at = start.next_multiple_of(PAGE_SIZE);
+        while at < end {
+            let next = next_memory_block(at).min(end);
+            if phys_to_node(at) == node || phys_to_node(next - 1) == node {
+                match ranges.last_mut() {
+                    Some(last) if last.1 >= at => last.1 = last.1.max(next),
+                    _ => ranges.push((at, next)),
+                }
+            }
+            at = next;
+        }
+    }
+    ranges
+}
+
+/// Where a zone of a node lies, in pages.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZoneSpan {
+    /// The number of its first page (`zone_start_pfn`); 0 for a zone without memory.
+    pub start: u64,
+    /// From there to its last page (`spanned_pages`).
+    pub spanned: u64,
+    /// Without the holes in between (`present_pages`): what the allocator manages, and
+    /// what the kernel and the firmware took before.
+    pub present: u64,
+}
+
+/// Call `run` with the first page and the end of each piece of memory that `node` has in
+/// `zone`, in order.
+fn each_present_run(node: usize, zone: buddy::Zone, mut run: impl FnMut(u64, u64)) {
+    let mut known = managed_ram_ranges();
+    known.extend(BOOT_KNOWN_RAM.lock().iter().copied());
+    known.sort_unstable();
+    let (low, high) = match zone {
+        buddy::Zone::Dma32 => (0, buddy::Zone::DMA32_LIMIT_BYTES),
+        buddy::Zone::Normal => (buddy::Zone::DMA32_LIMIT_BYTES, u64::MAX),
+    };
+    // The ranges overlap: what the allocator has is known RAM too. Page 0 never counts
+    // (`trim_bios_range`).
+    let mut seen = 1;
+    for (start, len) in known {
+        let end = start.saturating_add(len).min(high) >> PAGE_SHIFT;
+        let mut at = start.max(low).div_ceil(PAGE_SIZE).max(seen);
+        while at < end {
+            let next = (next_memory_block(at << PAGE_SHIFT) >> PAGE_SHIFT).min(end);
+            if phys_to_node(at << PAGE_SHIFT) == node {
+                run(at, next);
+            }
+            at = next;
+        }
+        seen = seen.max(end);
+    }
+}
+
+/// How many page blocks of `zone` on `node` there are of each type, by
+/// [`buddy::MigrateType::index`] (`pagetypeinfo_showblockcount_print`).
+pub fn page_block_counts(node: usize, zone: buddy::Zone) -> [u64; buddy::NUM_MIGRATE_TYPES] {
+    use crate::page_blocks::{type_of, PAGE_BLOCK_ORDER};
+
+    let mut counts = [0; buddy::NUM_MIGRATE_TYPES];
+    // Two pieces of memory may be in one block.
+    let mut next = 0;
+    each_present_run(node, zone, |start, end| {
+        let first = (start >> PAGE_BLOCK_ORDER).max(next);
+        next = end.div_ceil(1 << PAGE_BLOCK_ORDER);
+        for block in first..next {
+            counts[type_of(block << PAGE_BLOCK_ORDER).index()] += 1;
+        }
+    });
+    counts
+}
+
+/// Where the memory of `zone` lies that `node` has.
+pub fn zone_span(node: usize, zone: buddy::Zone) -> ZoneSpan {
+    let managed = node_zone_total(node, zone) as u64;
+    if managed == 0 {
+        return ZoneSpan::default();
+    }
+    let mut span: Option<(u64, u64)> = None;
+    let mut present = 0;
+    each_present_run(node, zone, |start, end| {
+        present += end - start;
+        span = Some((span.map_or(start, |(first, _)| first), end));
+    });
+    let (first, end) = span.unwrap_or_default();
+    let present = present.max(managed);
+    ZoneSpan {
+        start: first,
+        spanned: (end - first).max(present),
+        present,
+    }
+}
+
+/// Where the block of memory after the one of `addr` begins. Nodes change at such
+/// blocks, so a walk for the pages of one node goes on there after a page of
+/// another.
+pub const fn next_memory_block(addr: u64) -> u64 {
+    (addr / MEMORY_BLOCK_SIZE)
+        .saturating_add(1)
+        .saturating_mul(MEMORY_BLOCK_SIZE)
 }
 
 /// Register boot-identified RAM independently of allocator donation.
@@ -10326,9 +11322,39 @@ pub(crate) fn system_ram_intersects(start: u64, len: u64) -> bool {
         .any(|r| overlaps(r.start, r.len))
 }
 
-pub fn hotplug_node_for_phys(addr: u64) -> Option<usize> {
+/// Whether `[start, start + len)` touches RAM the kernel uses: its image,
+/// a range donated to the allocator, or hotplugged memory. Unlike
+/// [`system_ram_intersects`], ACPI RAM the firmware kept does not count.
+pub(crate) fn kernel_ram_intersects(start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return true;
+    };
+    let (image_start, image_end) = crate::kaslr::image_phys_bounds();
+    if image_start < end && start < image_end {
+        return true;
+    }
+    let overlaps = |range_start: u64, range_len: u64| {
+        range_start < end && start < range_start.saturating_add(range_len)
+    };
+    if BOOT_MEMORY_RANGES
+        .lock()
+        .iter()
+        .any(|&(s, n)| overlaps(s, n))
+    {
+        return true;
+    }
     HOTPLUG_RANGES
         .lock()
+        .iter()
+        .any(|r| overlaps(r.start, r.len))
+}
+
+pub fn hotplug_node_for_phys(addr: u64) -> Option<usize> {
+    plugged_node_in(&HOTPLUG_RANGES.lock(), addr)
+}
+
+fn plugged_node_in(ranges: &[HotplugRange], addr: u64) -> Option<usize> {
+    ranges
         .iter()
         .find(|range| addr >= range.start && addr < range.start + range.len)
         .map(|range| range.node)
@@ -10343,10 +11369,14 @@ pub fn hotplug_node_for_phys(addr: u64) -> Option<usize> {
 /// Callers step frame-by-frame and re-check [`node_for_phys`] (and free /
 /// movable state), so an over-approximate span only costs a few skipped frames.
 pub fn node_frame_bounds(node: usize) -> Option<(u64, u64)> {
-    // Snapshot the range registries first: `phys_to_node` locks `HOTPLUG_RANGES`,
-    // so we must not hold it (or `BOOT_MEMORY_RANGES`) across the sample.
-    let boot = BOOT_MEMORY_RANGES.lock().clone();
-    let hotplug = HOTPLUG_RANGES.lock().clone();
+    // One range at a time: `phys_to_node` locks `HOTPLUG_RANGES`, so we must not hold it (or
+    // `BOOT_MEMORY_RANGES`) across the sample, and compaction, which asks, must not allocate.
+    let boot = |index: usize| BOOT_MEMORY_RANGES.lock().get(index).copied();
+    let hotplug = |index: usize| {
+        let ranges = HOTPLUG_RANGES.lock();
+        let range = ranges.get(index)?;
+        Some((range.start, if range.online { range.len } else { 0 }))
+    };
 
     let mut lo = u64::MAX;
     let mut hi = 0u64;
@@ -10371,13 +11401,8 @@ pub fn node_frame_bounds(node: usize) -> Option<(u64, u64)> {
         seen = true;
     };
 
-    for (start, len) in &boot {
-        consider(*start, *len);
-    }
-    for range in &hotplug {
-        if range.online {
-            consider(range.start, range.len);
-        }
+    for (start, len) in (0..).map_while(boot).chain((0..).map_while(hotplug)) {
+        consider(start, len);
     }
     seen.then_some((lo, hi))
 }
@@ -10548,6 +11573,11 @@ pub trait FrameAlloc: Send + Sync {
     }
     /// Snapshot of allocator usage.
     fn stats(&self) -> FrameStats;
+    /// Whether this is the shipped buddy, which needs no pointer load.
+    #[doc(hidden)]
+    fn is_shipped_buddy(&self, _: crate::sealed::Seal) -> bool {
+        false
+    }
 }
 
 /// Cap-marker for `install_frame_alloc`. The runtime kind variant
@@ -10587,6 +11617,9 @@ impl FrameAlloc for BuddyFrameAlloc {
     }
     fn stats(&self) -> FrameStats {
         buddy_stats()
+    }
+    fn is_shipped_buddy(&self, _: crate::sealed::Seal) -> bool {
+        true
     }
 }
 
@@ -10685,9 +11718,11 @@ const FRAME_ALLOC_BUDDY: u8 = 1;
 const FRAME_ALLOC_CUSTOM: u8 = 2;
 static FRAME_ALLOC_KIND: AtomicU8 = AtomicU8::new(FRAME_ALLOC_NONE);
 
+/// By its type: neither the address of an allocator without fields nor that of
+/// its vtable, of which there can be several, says which one it is.
 #[inline]
 fn is_default_buddy(alloc: &'static dyn FrameAlloc) -> bool {
-    core::ptr::eq(alloc, &BUDDY_FRAME_ALLOC as &dyn FrameAlloc)
+    alloc.is_shipped_buddy(crate::sealed::Seal)
 }
 
 /// Install a `FrameAlloc` impl. Cap-gated on `Cap<MemAlloc, Grant>`.
@@ -10758,6 +11793,56 @@ where
     }
 }
 
+/// Regression: the caller's own node was left out, so on a machine with one
+/// node and an SRAT an allocation under a lock found no page at all.
+fn smoke_atomic_pages_come_from_the_own_node_first() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    for preferred in 0..MAX_NUMA_NODES {
+        let mut nodes = [0usize; MAX_NUMA_NODES];
+        let n = atomic_nodes(preferred, true, &mut nodes);
+        let seen = nodes[..n].iter().fold(0u64, |mask, &node| mask | 1 << node);
+        if nodes[0] != preferred {
+            return TestResult::Fail("an atomic allocation does not ask its own node first");
+        }
+        if n != MAX_NUMA_NODES || seen.count_ones() as usize != n {
+            return TestResult::Fail("an atomic allocation does not ask every node once");
+        }
+    }
+    let mut nodes = [0usize; MAX_NUMA_NODES];
+    if atomic_nodes(MAX_NUMA_NODES - 1, false, &mut nodes) != 1 || nodes[0] != 0 {
+        return TestResult::Fail("before the topology is known, node 0 has the memory");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/frame",
+    smoke_atomic_pages_come_from_the_own_node_first
+);
+
+/// Regression: an allocation under a lock passed a zone over when its lock was
+/// taken for longer than 4096 looks, and failed with that zone's memory free.
+fn smoke_atomic_page_waits_for_a_zone_held_elsewhere() -> narf_kernel_test::TestResult {
+    use crate::alloc_lock::tests::{got_by_waiting, may_wait, ASK_AGAIN, REFUSED};
+    fn ask(node: u64) -> u64 {
+        if !may_wait() {
+            return ASK_AGAIN;
+        }
+        match lock_zone_atomic(node as usize, default_zone()) {
+            Some(_zone) => 1,
+            None => REFUSED,
+        }
+    }
+    let node = current_cpu_node().min(MAX_NUMA_NODES - 1);
+    match got_by_waiting(|| lock_zone(node, default_zone()), ask, node as u64) {
+        Ok(_) => narf_kernel_test::TestResult::Pass,
+        Err(result) => result,
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/frame",
+    smoke_atomic_page_waits_for_a_zone_held_elsewhere
+);
+
 fn smoke_hotplug_ranges_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
     crate::tcb_arena::grows_under(|| HOTPLUG_RANGES.lock())
 }
@@ -10765,6 +11850,40 @@ narf_kernel_test::kernel_test_in!(
     "memory/tcb_arena",
     smoke_hotplug_ranges_can_grow_under_their_lock
 );
+
+/// Whoever holds a lock of the allocator is told the node of a frame at once, or that it
+/// cannot be told now. It does not wait for the list of the memory that was plugged in.
+fn smoke_node_of_a_frame_without_a_wait() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    // No memory is there, so the boot does not know it.
+    const NOWHERE: u64 = 1 << 51;
+    let Ok(frame) = alloc_frame() else {
+        return TestResult::Skip("no memory");
+    };
+    let phys = frame.start_address().raw();
+    let by_boot = cow::cached_node_for_phys(phys).is_some();
+    let ranges = HOTPLUG_RANGES.lock();
+    let (nowhere, here) = (try_node_for_phys(NOWHERE), try_node_for_phys(phys));
+    let plugged = plugged_node_in(&ranges, phys).is_some();
+    drop(ranges);
+    let (node, later) = (phys_to_node(phys), try_node_for_phys(phys));
+    free_frame(frame);
+    let online = online_node_mask();
+    let known = if by_boot || plugged {
+        Some(node)
+    } else {
+        (online.count_ones() == 1).then(|| online.trailing_zeros() as usize)
+    };
+    if nowhere.is_some() || (by_boot && here != Some(node)) {
+        return TestResult::Fail("the node of a frame is not told as it is while the list is used");
+    }
+    if later != known {
+        return TestResult::Fail("the node of a frame is another one without a wait");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_node_of_a_frame_without_a_wait);
 
 fn smoke_boot_ranges_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
     crate::tcb_arena::grows_under(|| (BOOT_MEMORY_RANGES.lock(), BOOT_KNOWN_RAM.lock()))

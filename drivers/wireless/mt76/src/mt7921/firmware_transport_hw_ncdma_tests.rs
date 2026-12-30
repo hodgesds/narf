@@ -10,11 +10,11 @@
 //! pool, and that a non-coherent device without one is refused. It does not
 //! prove non-cacheable behaviour on hardware.
 use super::super::*;
-use alloc::sync::Arc;
 use narf_io::{CoherentPool, DmaCoherence, DmaDevice};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
-fn model_pool(order: u8) -> Option<(Arc<CoherentPool>, narf_memory::PhysFrame)> {
+fn model_pool(order: u8) -> Option<(TcbArc<CoherentPool>, narf_memory::PhysFrame)> {
     let frame = narf_memory::alloc_pages_on(0, order).ok()?;
     let phys = frame.start_address();
     let bytes = (narf_memory::PAGE_SIZE as usize) << order;

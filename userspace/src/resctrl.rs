@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_arch::x86_64::rdt::L3Allocation;
 use narf_filesystem::{FsError, FsInstance, MountRequest};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_scheduler::cache_allocation as cache;
 
 type Masks = BTreeMap<u32, u32>;
@@ -65,7 +66,7 @@ struct Policy {
     root_before: Masks,
 }
 
-pub(crate) fn mount(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+pub(crate) fn mount(request: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     admin()?;
     if !request.options.is_empty() {
         return Err(FsError::InvalidData);
@@ -85,7 +86,7 @@ pub(crate) fn mount(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, F
     });
     *CURRENT.lock() = Arc::downgrade(&policy);
     core::mem::forget(reservation); // Policy::drop releases the machine's lease.
-    Ok(Arc::new(nodes::Mount(policy)))
+    Ok(TcbArc::new(nodes::Mount(policy)))
 }
 
 /// `proc_resctrl_show`. NARF's groups are control groups; it has no monitoring

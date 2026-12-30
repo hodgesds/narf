@@ -11,8 +11,9 @@
 //! acknowledgement timestamps (`tcp_ack_tstamp`), `ptp_classify_raw` and the
 //! PHY timestamping hooks. Expected values are Linux 7.4's.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -35,9 +36,9 @@ impl Queue {
     }
 }
 
-fn sock(tcp: bool) -> (Arc<Queue>, Arc<SockTstamp>) {
-    let q = Arc::new(Queue(IrqSafeSpinLock::new(Vec::new())));
-    let sink: Weak<dyn ErrQueue> = Arc::downgrade(&q) as Weak<dyn ErrQueue>;
+fn sock(tcp: bool) -> (TcbArc<Queue>, Arc<SockTstamp>) {
+    let q = TcbArc::new(Queue(IrqSafeSpinLock::new(Vec::new())));
+    let sink: TcbWeak<dyn ErrQueue> = TcbArc::downgrade(&q) as TcbWeak<dyn ErrQueue>;
     (q, Arc::new(SockTstamp::new(tcp, false, sink)))
 }
 
@@ -366,7 +367,8 @@ fn tstamp_allow_data() -> TestResult {
     sk.store_tsflags(SOF_TIMESTAMPING_TX_SOFTWARE);
     let c = Sockcm::init(&sk);
     let f = frame();
-    set_tstamp_allow_data(false);
+    let allow_data = &narf_lib::sysctl::tcp::INITIAL.tstamp_allow_data;
+    allow_data.set(0);
     let req = TxReq::ip_append(&sk, &c).unwrap();
     req.frame_tstamp_on(&f, dev(), 0x0800, Some(14), false)
         .0
@@ -377,7 +379,7 @@ fn tstamp_allow_data() -> TestResult {
         .0
         .skb_tx_timestamp();
     let tsonly = q.take().len();
-    set_tstamp_allow_data(true);
+    allow_data.set(1);
     kt_assert_eq!((looped, tsonly), (0, 1));
     TestResult::Pass
 }
@@ -582,7 +584,7 @@ fn tstamp_tcp_marks_and_receive() -> TestResult {
     sk.store_tsflags(
         SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_TX_ACK | SOF_TIMESTAMPING_OPT_ID,
     );
-    let arc = Arc::new(IrqSafeSpinLock::new(Tcb::new_active(
+    let arc = TcbArc::new(IrqSafeSpinLock::new(Tcb::new_active(
         0,
         [10, 0, 0, 1],
         4000,
@@ -597,10 +599,10 @@ fn tstamp_tcp_marks_and_receive() -> TestResult {
     t::tcp_tx_timestamp(&arc, &mut tcb, &sk, &c, 109);
     t::tcp_tx_timestamp(&arc, &mut tcb, &sk, &c, 114);
     t::tcp_tx_timestamp(&arc, &mut tcb, &sk, &c, 129);
-    let first = t::segment_tstamp(&mut tcb, 100, &[1u8; 10]).map(|r| r.tskey());
-    let merged = t::segment_tstamp(&mut tcb, 110, &[2u8; 20]).map(|r| r.tskey());
-    let resent = t::segment_tstamp(&mut tcb, 100, &[1u8; 10]).map(|r| r.tskey());
-    let none = t::segment_tstamp(&mut tcb, 200, &[3u8; 10]).map(|r| r.tskey());
+    let first = t::segment_tstamp(&mut tcb, 100, &[1u8; 10], 0).map(|r| r.tskey());
+    let merged = t::segment_tstamp(&mut tcb, 110, &[2u8; 20], 0).map(|r| r.tskey());
+    let resent = t::segment_tstamp(&mut tcb, 100, &[1u8; 10], 0).map(|r| r.tskey());
+    let none = t::segment_tstamp(&mut tcb, 200, &[3u8; 10], 0).map(|r| r.tskey());
     let acked_first = t::ack_tstamps(&mut tcb, 100, 110);
     let acked_rest = t::ack_tstamps(&mut tcb, 110, 130);
     t::note_rx(&mut tcb, 4000, 100);
@@ -616,9 +618,9 @@ fn tstamp_tcp_marks_and_receive() -> TestResult {
         (first, merged, resent, none),
         (Some(109), Some(129), Some(109), None)
     );
-    kt_assert_eq!(acked_first.len(), 1);
-    kt_assert_eq!(acked_rest.len(), 1);
-    kt_assert!(acked_rest[0].payload == [2u8; 20], "ACK report bytes");
+    kt_assert_eq!(acked_first.marks.len(), 1);
+    kt_assert_eq!(acked_rest.marks.len(), 1);
+    kt_assert!(acked_rest.marks[0].payload == [2u8; 20], "ACK report bytes");
     t::report_acked(acked_rest);
     let r = q.take();
     kt_assert_eq!(r.len(), 1);
@@ -635,6 +637,57 @@ fn tstamp_tcp_marks_and_receive() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tstamp", tstamp_tcp_marks_and_receive);
+
+/// `tcp_get_timestamping_opt_stats(sk, orig_skb, ack_skb)`: the statistics tell when the
+/// segment was to leave when it was sent last, and the report about the ACK the TTL of that.
+fn tstamp_tcp_stats_tell_of_the_packets() -> TestResult {
+    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut, lookup_tcb, remove_tcb};
+    use crate::tcp::tstamp as t;
+    let (q, sk) = sock(true);
+    sk.store_tsflags(
+        SOF_TIMESTAMPING_TX_ACK
+            | SOF_TIMESTAMPING_OPT_ID
+            | SOF_TIMESTAMPING_OPT_TSONLY
+            | SOF_TIMESTAMPING_OPT_STATS,
+    );
+    let state = crate::tcp::state_machine::TcpState::Established;
+    let id = __install_test_tcb([10, 0, 138, 1], 40_441, [10, 0, 138, 2], 80, state);
+    let Some(arc) = lookup_tcb(id) else {
+        return TestResult::Fail("setup: no connection");
+    };
+    let acked = __with_tcb_mut(id, |tcb| {
+        t::tcp_tx_timestamp(&arc, tcb, &sk, &Sockcm::init(&sk), 109);
+        // Sent twice.
+        for edt in [1_000, 7_777] {
+            let _ = t::segment_tstamp(tcb, 100, &[1; 10], edt);
+        }
+        t::arrived(tcb, 57);
+        t::ack_tstamps(tcb, 100, 110)
+    });
+    if let Some(acked) = acked {
+        t::report_acked(acked);
+    }
+    remove_tcb(id);
+    let reports = q.take();
+    kt_assert_eq!(reports.len(), 1);
+    kt_assert!(reports[0].opt_stats, "the report has no statistics");
+    // The value of the attribute `kind`: 25 is TCP_NLA_EDT, 26 TCP_NLA_TTL.
+    let value = |kind: u16| {
+        let mut rest = &reports[0].data[..];
+        while let [a, b, c, d, ..] = *rest {
+            let len = usize::from(u16::from_ne_bytes([a, b]));
+            if u16::from_ne_bytes([c, d]) == kind {
+                return rest.get(4..len).map(<[u8]>::to_vec);
+            }
+            rest = rest.get(len.next_multiple_of(4)..)?;
+        }
+        None
+    };
+    kt_assert_eq!(value(25), Some(7_777u64.to_ne_bytes().to_vec()));
+    kt_assert_eq!(value(26), Some(Vec::from([57])));
+    TestResult::Pass
+}
+kernel_test_in!("net/tstamp", tstamp_tcp_stats_tell_of_the_packets);
 
 /// A fake PHY timestamper: it keeps every clone and every deferred frame.
 struct FakePhy {

@@ -108,6 +108,9 @@ use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 /// CUBIC math operates in bytes and rescales naturally.
 pub const DEFAULT_MSS: u32 = 1460;
 
+/// `TCP_MAX_SND_CWND`: the largest congestion window, in segments.
+pub const MAX_SND_CWND: u32 = 1 << 20;
+
 // ── Cap marker ──────────────────────────────────────────────────────
 
 /// Authority to install a per-socket congestion-control algorithm.
@@ -145,6 +148,8 @@ impl From<CapError> for CcError {
 pub struct CcState {
     /// Sender-side congestion window in bytes.
     pub cwnd: u32,
+    /// `snd_cwnd_clamp`: the most that it may be, in segments.
+    pub cwnd_clamp: u32,
     /// Slow-start threshold in bytes.
     pub ssthresh: u32,
     /// Accumulated bytes ack'd since the last cwnd bump (for the
@@ -260,9 +265,10 @@ impl CcState {
     /// Initial state: cwnd = 10*MSS (RFC 6928 IW10), ssthresh
     /// unbounded, no recovery.
     pub fn new(mss: u32) -> Self {
-        let mss = mss.max(536); // RFC 9293 §3.7.1 floor
+        let mss = mss.max(1);
         Self {
             cwnd: mss.saturating_mul(10),
+            cwnd_clamp: MAX_SND_CWND,
             ssthresh: u32::MAX,
             bytes_acked_in_window: 0,
             mss,
@@ -277,6 +283,11 @@ impl CcState {
         }
     }
 
+    /// Keep the window at `snd_cwnd_clamp` at most.
+    pub fn clamp(&mut self) {
+        self.cwnd = self.cwnd.min(self.cwnd_clamp.saturating_mul(self.mss));
+    }
+
     /// Fresh BBR model, on (re)selecting BBR mid-connection: Linux
     /// runs `bbr_init` on `tcp_set_congestion_control`, so stale
     /// estimates from an earlier BBR stint must not leak back in.
@@ -287,14 +298,14 @@ impl CcState {
     /// Update MSS — called when the SYN handshake settles on the
     /// negotiated value. Doesn't disturb cwnd/ssthresh.
     pub fn set_mss(&mut self, mss: u32) {
-        self.mss = mss.max(536);
+        self.mss = mss.max(1);
     }
 
-    /// The path takes segments of `mss` bytes only. Linux counts the windows
+    /// The path takes segments of `mss` bytes. Linux counts the windows
     /// in segments and leaves them alone: "we do not increase amount of _data_
     /// in network, but units changed and effective cwnd/ssthresh really reduced
     /// now" (`tcp_simple_retransmit`). In bytes that is the same share of each.
-    pub fn shrink_mss(&mut self, mss: u32) {
+    pub fn scale_mss(&mut self, mss: u32) {
         let old = self.mss;
         self.set_mss(mss);
         let new = self.mss;
@@ -460,9 +471,16 @@ pub trait CongestionControl: Send + Sync + 'static {
 
     /// The policy's own pacing rate in bytes/s (`sk_pacing_rate`),
     /// when it has one: BBR's `pacing_gain * bottleneck_bw`. `None`
-    /// keeps the generic `tcp_update_pacing_rate` (200%/120% of
+    /// keeps the generic `tcp_update_pacing_rate` (a percentage of
     /// cwnd/srtt). The caller still caps by `SO_MAX_PACING_RATE`.
     fn pacing_rate(&self, _state: &CcState) -> Option<u64> {
+        None
+    }
+
+    /// `get_info`: `struct tcp_bbr_info` of BBR for `INET_DIAG_BBRINFO`, the bandwidth in
+    /// bytes a second (its low half first), the shortest round trip in microseconds, and
+    /// the gains for pacing and for the window.
+    fn info(&self, _state: &CcState) -> Option<[u32; 5]> {
         None
     }
 
@@ -924,6 +942,22 @@ impl CongestionControl for Bbr {
         true
     }
 
+    fn info(&self, state: &CcState) -> Option<[u32; 5]> {
+        let bandwidth = state.bbr.bw_bps;
+        // `tcp_min_rtt` before the first sample is all ones.
+        let min_rtt_us = match state.bbr.min_rtt_ns {
+            0 => u64::from(u32::MAX),
+            ns => (ns / 1000).min(u64::from(u32::MAX)),
+        };
+        Some([
+            bandwidth as u32,
+            (bandwidth >> 32) as u32,
+            min_rtt_us as u32,
+            Self::pacing_gain(state) as u32,
+            Self::cwnd_gain(state) as u32,
+        ])
+    }
+
     fn pacing_rate(&self, state: &CcState) -> Option<u64> {
         if state.bbr.bw_bps == 0 {
             return None;
@@ -1318,6 +1352,21 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/congestion", bbr_loss_does_not_cut_cwnd);
+
+    /// `bbr_get_info`: what INET_DIAG_BBRINFO holds; the other algorithms have none.
+    fn bbr_tells_its_estimates() -> narf_kernel_test::TestResult {
+        let mut s = CcState::new(1460);
+        s.bbr.mode = bbr_mode::STARTUP;
+        s.bbr.bw_bps = (3 << 32) | 7;
+        narf_kernel_test::kt_assert_eq!(Bbr.info(&s), Some([7, 3, u32::MAX, 739, 739]));
+        s.bbr.mode = bbr_mode::PROBE_BW;
+        s.bbr.cycle_idx = 1;
+        s.bbr.min_rtt_ns = 20_000_000;
+        narf_kernel_test::kt_assert_eq!(Bbr.info(&s), Some([7, 3, 20_000, 192, 512]));
+        narf_kernel_test::kt_assert_eq!(Reno.info(&s), None);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/congestion", bbr_tells_its_estimates);
 
     fn install_requires_live_cap() -> narf_kernel_test::TestResult {
         let cap = Cap::<Cc, Grant>::bootstrap_with(&crate::creator::creator())

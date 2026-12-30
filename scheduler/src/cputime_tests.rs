@@ -48,12 +48,25 @@ fn dispatched(task: &TaskCputime, softirq: bool, body: impl FnOnce()) {
     cputime::dispatch_exit(dispatcher);
 }
 
+/// The result of `check`, which measures time. The host may stop this virtual CPU at any
+/// point for longer than the slack, and that time is in the column of the moment. So a
+/// failed `check` runs again, a few times: time that is charged wrongly is so each time.
+fn undisturbed(check: fn() -> TestResult) -> TestResult {
+    const TRIES: usize = 5;
+    for _ in 1..TRIES {
+        if let TestResult::Pass = check() {
+            return TestResult::Pass;
+        }
+    }
+    check()
+}
+
 /// `value` is `expected` within `slack_ns` either way.
 fn near(value: u64, expected: u64, slack_ns: u64) -> bool {
     value + slack_ns >= expected && value <= expected + slack_ns
 }
 
-fn smoke_cputime_kernel_work_is_system_time() -> TestResult {
+fn kernel_work_is_system_time() -> TestResult {
     let task = TaskCputime::new();
     let (before, after, wall) = on_this_cpu(|| dispatched(&task, false, || spin_ns(5 * MS)));
     let t = task.sample();
@@ -71,12 +84,15 @@ fn smoke_cputime_kernel_work_is_system_time() -> TestResult {
     }
     TestResult::Pass
 }
+fn smoke_cputime_kernel_work_is_system_time() -> TestResult {
+    undisturbed(kernel_work_is_system_time)
+}
 kernel_test_in!(
     "scheduler/cputime",
     smoke_cputime_kernel_work_is_system_time
 );
 
-fn smoke_cputime_user_spans_and_nice() -> TestResult {
+fn user_spans_and_nice() -> TestResult {
     let task = TaskCputime::new();
     let user_span = |task: &TaskCputime| {
         dispatched(task, false, || {
@@ -112,9 +128,12 @@ fn smoke_cputime_user_spans_and_nice() -> TestResult {
     }
     TestResult::Pass
 }
+fn smoke_cputime_user_spans_and_nice() -> TestResult {
+    undisturbed(user_spans_and_nice)
+}
 kernel_test_in!("scheduler/cputime", smoke_cputime_user_spans_and_nice);
 
-fn smoke_cputime_idle_charges_no_task() -> TestResult {
+fn idle_charges_no_task() -> TestResult {
     let task = TaskCputime::new();
     let idle_span = || {
         dispatched(&task, false, || {
@@ -144,9 +163,12 @@ fn smoke_cputime_idle_charges_no_task() -> TestResult {
     }
     TestResult::Pass
 }
+fn smoke_cputime_idle_charges_no_task() -> TestResult {
+    undisturbed(idle_charges_no_task)
+}
 kernel_test_in!("scheduler/cputime", smoke_cputime_idle_charges_no_task);
 
-fn smoke_cputime_hard_irq_time_is_irq_not_task() -> TestResult {
+fn hard_irq_time_is_irq_not_task() -> TestResult {
     let task = TaskCputime::new();
     let mut during = (0u64, 0u64);
     let (before, after, wall) = on_this_cpu(|| {
@@ -175,12 +197,15 @@ fn smoke_cputime_hard_irq_time_is_irq_not_task() -> TestResult {
     }
     TestResult::Pass
 }
+fn smoke_cputime_hard_irq_time_is_irq_not_task() -> TestResult {
+    undisturbed(hard_irq_time_is_irq_not_task)
+}
 kernel_test_in!(
     "scheduler/cputime",
     smoke_cputime_hard_irq_time_is_irq_not_task
 );
 
-fn smoke_cputime_softirq_scope_and_softirq_tasks() -> TestResult {
+fn softirq_scope_and_softirq_tasks() -> TestResult {
     use narf_lib::kstat::{softirq_count, softirq_enter, vector};
     let cpu = narf_lib::percpu::current_cpu();
     let task = TaskCputime::new();
@@ -216,6 +241,9 @@ fn smoke_cputime_softirq_scope_and_softirq_tasks() -> TestResult {
     }
     TestResult::Pass
 }
+fn smoke_cputime_softirq_scope_and_softirq_tasks() -> TestResult {
+    undisturbed(softirq_scope_and_softirq_tasks)
+}
 kernel_test_in!(
     "scheduler/cputime",
     smoke_cputime_softirq_scope_and_softirq_tasks
@@ -223,7 +251,7 @@ kernel_test_in!(
 
 /// A stackful continuation preempted inside an idle bracket takes the idle
 /// context with it: the executor that runs meanwhile is system time.
-fn smoke_cputime_switched_out_continuation_keeps_its_context() -> TestResult {
+fn switched_out_continuation_keeps_its_context() -> TestResult {
     let task = TaskCputime::new();
     let mut idle_left = 0u64;
     let mut system_left = 0u64;
@@ -255,6 +283,9 @@ fn smoke_cputime_switched_out_continuation_keeps_its_context() -> TestResult {
     }
     TestResult::Pass
 }
+fn smoke_cputime_switched_out_continuation_keeps_its_context() -> TestResult {
+    undisturbed(switched_out_continuation_keeps_its_context)
+}
 kernel_test_in!(
     "scheduler/cputime",
     smoke_cputime_switched_out_continuation_keeps_its_context
@@ -262,7 +293,7 @@ kernel_test_in!(
 
 /// Every span lands in exactly one column, so a CPU's total tracks wall
 /// time across a mix of contexts.
-fn smoke_cputime_columns_track_elapsed() -> TestResult {
+fn columns_track_elapsed() -> TestResult {
     let task = TaskCputime::new();
     let (before, after, wall) = on_this_cpu(|| {
         dispatched(&task, false, || {
@@ -285,6 +316,9 @@ fn smoke_cputime_columns_track_elapsed() -> TestResult {
         return TestResult::Fail("a CPU's columns do not sum to the elapsed time");
     }
     TestResult::Pass
+}
+fn smoke_cputime_columns_track_elapsed() -> TestResult {
+    undisturbed(columns_track_elapsed)
 }
 kernel_test_in!("scheduler/cputime", smoke_cputime_columns_track_elapsed);
 

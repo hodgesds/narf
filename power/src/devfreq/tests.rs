@@ -17,12 +17,13 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::{pin, Pin};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::opp::OppTable;
 use narf_filesystem::sysfs::{get_or_create_child, get_root, Kobject};
@@ -48,7 +49,7 @@ struct Fake {
     /// `target` sleeps once before it programs the frequency.
     sleepy: AtomicBool,
     /// The registered device, to check its state lock from `target`.
-    df: IrqSafeSpinLock<Weak<Devfreq>>,
+    df: IrqSafeSpinLock<TcbWeak<Devfreq>>,
     /// `target` once found the device's state spinlock taken.
     locked_in_target: AtomicBool,
 }
@@ -129,8 +130,8 @@ impl Fake {
 
 /// A registered fake device, removed on drop.
 struct Dev {
-    df: Arc<Devfreq>,
-    fake: Arc<Fake>,
+    df: TcbArc<Devfreq>,
+    fake: TcbArc<Fake>,
 }
 
 impl Drop for Dev {
@@ -138,7 +139,7 @@ impl Drop for Dev {
         let _ = run(devfreq_remove_device(&self.df));
         // The device keeps the fake: let go of the fake's back reference,
         // so the device's `this` is its one weak reference again.
-        *self.fake.df.lock() = Weak::new();
+        *self.fake.df.lock() = TcbWeak::new();
     }
 }
 
@@ -159,13 +160,13 @@ impl Dev {
             .unwrap_or(Err(FsError::ReadOnly))
     }
 
-    fn sub(&self, dir: &str) -> Option<Arc<Kobject>> {
+    fn sub(&self, dir: &str) -> Option<TcbArc<Kobject>> {
         self.df.kobject()?.get_child(dir)
     }
 }
 
-fn fake(table: &Arc<OppTable>, initial: u64) -> Arc<Fake> {
-    Arc::new(Fake {
+fn fake(table: &Arc<OppTable>, initial: u64) -> TcbArc<Fake> {
+    TcbArc::new(Fake {
         table: table.clone(),
         freq: AtomicU64::new(initial),
         targets: AtomicU32::new(0),
@@ -174,7 +175,7 @@ fn fake(table: &Arc<OppTable>, initial: u64) -> Arc<Fake> {
         fail: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         sleepy: AtomicBool::new(false),
-        df: IrqSafeSpinLock::new(Weak::new()),
+        df: IrqSafeSpinLock::new(TcbWeak::new()),
         locked_in_target: AtomicBool::new(false),
     })
 }
@@ -193,7 +194,7 @@ fn add_with(
     governor: &str,
     profile: DevfreqProfile,
     data: GovernorData,
-    parent: Option<Arc<Kobject>>,
+    parent: Option<TcbArc<Kobject>>,
 ) -> Result<Dev, FsError> {
     let f = fake(t, profile.initial_freq);
     let df = run(devfreq_add_device(
@@ -207,7 +208,7 @@ fn add_with(
             data,
         },
     ))?;
-    *f.df.lock() = Arc::downgrade(&df);
+    *f.df.lock() = TcbArc::downgrade(&df);
     Ok(Dev { df, fake: f })
 }
 
@@ -441,7 +442,11 @@ fn smoke_devfreq_governor_switching() -> TestResult {
         ) -> DevfreqFuture<'a, u64> {
             Box::pin(async { Ok(200 * MHZ) })
         }
-        fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, e: GovEvent) -> DevfreqFuture<'a, ()> {
+        fn event_handler<'a>(
+            &'a self,
+            df: &'a TcbArc<Devfreq>,
+            e: GovEvent,
+        ) -> DevfreqFuture<'a, ()> {
             Box::pin(async move {
                 match e {
                     GovEvent::Start => df.update_devfreq().await,
@@ -450,8 +455,8 @@ fn smoke_devfreq_governor_switching() -> TestResult {
             })
         }
     }
-    if run(devfreq_add_governor(Arc::new(TestGov))).is_err()
-        || run(devfreq_add_governor(Arc::new(TestGov))) != Err(FsError::InvalidData)
+    if run(devfreq_add_governor(TcbArc::new(TestGov))).is_err()
+        || run(devfreq_add_governor(TcbArc::new(TestGov))) != Err(FsError::InvalidData)
     {
         return TestResult::Fail("devfreq_add_governor");
     }
@@ -739,7 +744,7 @@ fn smoke_devfreq_passive_follows_parent() -> TestResult {
     let Ok(p) = add("devfreq-t-parent", &[100, 200, 300, 400], "userspace", 100) else {
         return TestResult::Fail("the parent did not register");
     };
-    let pdata = |parent: &Arc<Devfreq>| {
+    let pdata = |parent: &TcbArc<Devfreq>| {
         GovernorData::Passive(PassiveData {
             parent: PassiveParent::Devfreq(parent.clone()),
             get_target_freq: None,
@@ -836,7 +841,7 @@ fn smoke_devfreq_passive_follows_parent() -> TestResult {
     {
         return TestResult::Fail("a CPU follower without cpufreq must be -EPROBE_DEFER");
     }
-    set_cpufreq_source(Some(Arc::new(OneCpu(table(&[500, 1000, 2000])))));
+    set_cpufreq_source(Some(TcbArc::new(OneCpu(table(&[500, 1000, 2000])))));
     let added = add_with("devfreq-t-cpu", &ct, "passive", profile(10), cpu(), None);
     let Ok(cf) = added else {
         set_cpufreq_source(None);
@@ -1109,7 +1114,7 @@ fn smoke_devfreq_monitor_polls_and_suspends() -> TestResult {
         return TestResult::Fail("removal must stop the monitor");
     }
     // `this` is the one weak reference left once a stale run freed itself.
-    if !wait(|| Arc::weak_count(&df) == 1 && Arc::weak_count(&edf) == 1) {
+    if !wait(|| TcbArc::weak_count(&df) == 1 && TcbArc::weak_count(&edf) == 1) {
         return TestResult::Fail("a cancelled devfreq work must free itself");
     }
     TestResult::Pass

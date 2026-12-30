@@ -30,6 +30,7 @@ use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, MmapLifetime, Mode,
     PrivatePfnMap, ReadOptions, Stat, POLL_ERR, POLL_HUP, POLL_IN,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, readiness::Readiness, sync::IrqSafeSpinLock};
 
 /// DEFAULT_POLL_FREQUENCY_HZ 200.
@@ -877,9 +878,11 @@ pub(crate) fn query_config_ids(card: u32) -> Vec<u64> {
         return Vec::new();
     };
     let registry = reg.lock();
-    let mut ids: Vec<u64> = registry.configs.keys().map(|&k| u64::from(k)).collect();
-    ids.sort_unstable();
-    ids
+    // In order, as they are in the tree.
+    let ids = registry.configs.keys().map(|&k| u64::from(k));
+    let ids: narf_lib::tcb_map::TcbChunks<u64> = ids.collect();
+    drop(registry);
+    ids.into_iter().collect()
 }
 
 pub(crate) fn query_config_by_id(card: u32, id: u64) -> Option<Arc<Config>> {
@@ -1151,12 +1154,12 @@ pub(crate) struct PinnedContext {
 
 /// DRM_XE_OBSERVATION with observation_type OA.
 pub(crate) async fn observation(
-    backend: Option<Arc<dyn UserBackend>>,
+    backend: Option<TcbArc<dyn UserBackend>>,
     op: u64,
     param: u64,
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
 ) -> Result<u64, FsError> {
     errno(match op {
         0 => open(backend, param, user, queues, Gate::PHYSICAL, syncobjs).await,
@@ -1177,12 +1180,12 @@ fn device_of(backend: Option<&dyn UserBackend>) -> Result<Device, Error> {
 /// xe_oa_stream_open_ioctl, xe_oa_stream_open_ioctl_locked and the
 /// host-only part of xe_oa_stream_init, in source order.
 pub(crate) async fn open(
-    backend: Option<Arc<dyn UserBackend>>,
+    backend: Option<TcbArc<dyn UserBackend>>,
     param: u64,
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
     gate: Gate,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
 ) -> Result<u64, Error> {
     let device = device_of(backend.as_deref())?;
     let backend = backend.ok_or(FsError::NoDevice)?;
@@ -1347,10 +1350,10 @@ pub(crate) async fn open(
     }
     // Shared header: installed into the caller's fd table.
     let file = narf_filesystem::ioctl_domain::shared_file(File {
-        session,
-        backend,
+        session: crate::domain::owned(session),
+        backend: crate::domain::owned(backend),
         gate,
-        syncobjs,
+        syncobjs: crate::domain::owned(syncobjs),
     });
     let fd = user.install_file(file, false)?;
     pending.committed = true;
@@ -1390,7 +1393,7 @@ pub(crate) fn map_i915_format(format_id: u64) -> Option<Format> {
 
 /// DRM_IOCTL_I915_PERF_OPEN: 16 bytes struct drm_i915_perf_open_param.
 pub(crate) async fn i915_open(
-    backend: Option<Arc<dyn UserBackend>>,
+    backend: Option<TcbArc<dyn UserBackend>>,
     param: u64,
     user: &dyn IoctlContext,
     pin: ContextPin<'_>,
@@ -1575,10 +1578,10 @@ pub(crate) async fn i915_open(
 
     // Shared header: installed into the caller's fd table.
     let file = narf_filesystem::ioctl_domain::shared_file(File {
-        session,
-        backend,
+        session: crate::domain::owned(session),
+        backend: crate::domain::owned(backend),
         gate,
-        syncobjs: None,
+        syncobjs: crate::domain::owned(None),
     });
     let cloexec = (flags & I915_PERF_FLAG_FD_CLOEXEC) != 0;
     let fd = user.install_file(file, cloexec)?;
@@ -1648,12 +1651,12 @@ pub(crate) fn add_config(
 
 /// xe_oa_register: `metrics` and `oa` telemetry under the card's primary-minor node.
 /// NARF publishes them only with the OA opt-in, when the unit can exist.
-static METRICS: [IrqSafeSpinLock<Option<Arc<narf_filesystem::sysfs::Kobject>>>; 64] =
+static METRICS: [IrqSafeSpinLock<Option<TcbArc<narf_filesystem::sysfs::Kobject>>>; 64] =
     [const { IrqSafeSpinLock::new(None) }; 64];
-static OA_NODES: [IrqSafeSpinLock<Option<Arc<narf_filesystem::sysfs::Kobject>>>; 64] =
+static OA_NODES: [IrqSafeSpinLock<Option<TcbArc<narf_filesystem::sysfs::Kobject>>>; 64] =
     [const { IrqSafeSpinLock::new(None) }; 64];
 
-pub(crate) fn populate_card(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+pub(crate) fn populate_card(card: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     if enabled() {
         install_metrics(card, node);
         install_oa(card, node);
@@ -1686,7 +1689,7 @@ pub(crate) fn oa_status_string(card: u32) -> alloc::string::String {
     )
 }
 
-fn install_oa(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+fn install_oa(card: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     let Some(slot) = OA_NODES.get(card as usize) else {
         return;
     };
@@ -1717,7 +1720,7 @@ fn install_oa(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
         *slot = Some(oa_kobj);
     }
 }
-fn install_metrics(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+fn install_metrics(card: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     let Some(slot) = METRICS.get(card as usize) else {
         return;
     };
@@ -1754,7 +1757,7 @@ fn metrics_remove(card: u32, uuid: &[u8; 36]) {
     }
 }
 #[cfg(feature = "kernel-test")]
-pub(crate) fn install_metrics_for_test(card: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+pub(crate) fn install_metrics_for_test(card: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     install_metrics(card, node);
     install_oa(card, node);
 }
@@ -2405,14 +2408,16 @@ impl Drop for PageMapping {
 }
 
 pub(crate) struct File {
-    session: Arc<Session>,
-    backend: Arc<dyn UserBackend>,
+    session: crate::domain::Owned<Arc<Session>>,
+    backend: crate::domain::Owned<TcbArc<dyn UserBackend>>,
     gate: Gate,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<IrqSafeSpinLock<SyncObjTable>>>,
+    syncobjs: crate::domain::Owned<
+        Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
+    >,
 }
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("OaFile").field(&self.session).finish()
+        f.debug_tuple("OaFile").field(&*self.session).finish()
     }
 }
 impl Drop for File {
@@ -2440,7 +2445,7 @@ impl File {
     }
     async fn ioctl(&self, cmd: u32, arg: u64, user: &dyn IoctlContext) -> Result<u64, Error> {
         let _stream_lock = self.session.lock.lock().await;
-        let session = &self.session;
+        let session: &Arc<Session> = &self.session;
         if let Some(error) = session.stream.lock().terminal {
             return Err(error.into());
         }
@@ -2632,7 +2637,8 @@ impl FileOps for File {
             return Err(FsError::InvalidData);
         }
         let pages = self.session.pages.lock().clone();
-        pages.ok_or(FsError::NoDevice)?.map(len / 4096)
+        let backing = pages.ok_or(FsError::NoDevice)?.map(len / 4096)?;
+        narf_filesystem::ioctl_domain::shared_mmap_backing(crate::domain::GRAPHICS, backing)
     }
     /// vm_flags_mod(.., VM_MAYWRITE | VM_MAYEXEC): read is the ceiling.
     fn mmap_max_prot(&self, _offset: u64) -> u32 {
@@ -3207,9 +3213,8 @@ impl<A: BootAllocator> Unit<A> {
         io.write(self.regs.tail, gtt & PTR_MASK)?;
         self.tail = 0;
         let backing = self.backing.as_ref().ok_or(FsError::NoDevice)?;
-        for at in (0..u64::from(session.buffer)).step_by(4) {
-            backing.write32(at, 0);
-        }
+        // `memset(stream->oa_buffer.vaddr, 0, ...)`.
+        backing.zero_range(0, u64::from(session.buffer));
         fence(Ordering::Release);
         let mut control = session.format.control(self.regs.counter_sel_mask) | COUNTER_ENABLE;
         if session.hwe.is_compute() {

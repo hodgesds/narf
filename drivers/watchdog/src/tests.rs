@@ -624,7 +624,7 @@ mod smokes {
         let fake = Arc::new(FakeTco::new(0x0400));
         let port = FakePort(fake.clone());
         let Some(itco) =
-            ItcoWatchdog::probe_from_info(wddt(0x0400, 0, 0), port, NoReboot::Gcs(region))
+            ItcoWatchdog::probe_from_info(wddt(0x0400, 0, 0), port, NoReboot::Gcs(region, None))
         else {
             return TestResult::Fail("probe with a valid base");
         };

@@ -179,7 +179,7 @@
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::hid_sensor::{self, HidSensorKind, HidSensorProfile, SensorEvent};
 
@@ -1687,7 +1687,10 @@ impl<B: IshBus> IshHub<B> {
 // ── Production glue ──────────────────────────────────────────────
 
 /// The bound hub (one ISH function per machine).
-static HUB: IrqSafeSpinLock<Option<IshHub<MmioBus>>> = IrqSafeSpinLock::new(None);
+///
+/// A pass talks to the firmware and waits for its answers (a session rebuild
+/// takes seconds), so interrupts stay on while one has it.
+static HUB: DeviceLock<Option<IshHub<MmioBus>>> = DeviceLock::new(None);
 
 /// Whether an ISH hub was probed and brought up.
 pub fn is_probed() -> bool {
@@ -1702,7 +1705,8 @@ pub fn is_probed() -> bool {
 /// from actual state, and its only failure mode is having
 /// nothing to notify.)
 fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    if let Some(hub) = HUB.lock().as_mut() {
+    let mut hub = HUB.lock();
+    if let Some(hub) = hub.as_mut() {
         if hub.is_up() {
             if let Err(e) = hub.suspend() {
                 let _ = writeln!(
@@ -1718,7 +1722,8 @@ fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
 /// device_pm resume hook: notify the firmware, or rebuild the
 /// session if the hub reset while the system slept.
 fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    if let Some(hub) = HUB.lock().as_mut() {
+    let mut hub = HUB.lock();
+    if let Some(hub) = hub.as_mut() {
         if let Err(e) = hub.resume() {
             let _ = writeln!(narf_console::Writer, "  intel-ish: resume failed: {e:?}");
         }
@@ -1735,22 +1740,26 @@ const PUMP_INTERVAL_MS: u64 = 5;
 /// reset underneath us.
 async fn pump_task() {
     loop {
-        let now = narf_time::monotonic_ns();
-        if let Some(hub) = HUB.lock().as_mut() {
-            if hub.session_dead() {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  intel-ish: firmware reset detected; rebuilding session"
-                );
-                if let Err(e) = hub.bring_up() {
+        {
+            let mut hub = HUB.lock_async().await;
+            // Read with the hub in hand: the wait for it may have been long.
+            let now = narf_time::monotonic_ns();
+            if let Some(hub) = hub.as_mut() {
+                if hub.session_dead() {
                     let _ = writeln!(
                         narf_console::Writer,
-                        "  intel-ish: session rebuild failed: {e:?}"
+                        "  intel-ish: firmware reset detected; rebuilding session"
                     );
+                    if let Err(e) = hub.bring_up() {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  intel-ish: session rebuild failed: {e:?}"
+                        );
+                    }
+                } else {
+                    hub.service(now);
+                    hub.apply_pending_intervals();
                 }
-            } else {
-                hub.service(now);
-                hub.apply_pending_intervals();
             }
         }
         // Sleep between passes: a pump that only yields keeps its CPU busy.
@@ -1818,7 +1827,12 @@ pub fn probe(
         pci_did: Some(device.id.device),
         domain: bound_domain,
     });
-    narf_power::device_pm::register_device_pm("intel-ish", pm_suspend, pm_resume);
+    narf_power::device_pm::register_device_pm_in_domain(
+        "intel-ish",
+        narf_lib::id::DomainId::DRIVER_3,
+        pm_suspend,
+        pm_resume,
+    );
     // Built-in domain scoping (#4011 S4): input pump tasks declare
     // DRIVER_3, the census domain for audio/input. Audit: the pump
     // services its own sensor hub over MMIO/DMA and delivers reports

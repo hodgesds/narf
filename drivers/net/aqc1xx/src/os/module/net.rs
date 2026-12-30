@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
-
 //! `narf_net`, `narf_ipc` and `narf_drivers_net_core` for the module build:
 //! the netdev as a module-owned Ethernet interface
 //! (`narf_netif_register_with_context`).
@@ -27,6 +26,8 @@
 //! the `HwNic` view and ethtool (`NicControl`).
 
 #![allow(clippy::result_unit_err)]
+
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 pub mod narf_net {
     use alloc::vec::Vec;
@@ -120,13 +121,25 @@ pub mod narf_net {
         v
     }
 
-    /// `OffloadCapabilities`.
+    /// `OffloadCapabilities`, with the fields that say something of this device.
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub struct OffloadCapabilities {
         pub tx_checksum: bool,
+        pub tx_udp_checksum: bool,
         pub rx_checksum: bool,
         pub max_tso_bytes: u32,
         pub vlan_insert: bool,
+    }
+
+    impl OffloadCapabilities {
+        /// A device that does nothing itself.
+        pub const NONE: Self = Self {
+            tx_checksum: false,
+            tx_udp_checksum: false,
+            rx_checksum: false,
+            max_tso_bytes: 0,
+            vlan_insert: false,
+        };
     }
 
     /// `Frame`, `raw_sock` and `txq`: the transmit datapath over the module
@@ -340,6 +353,26 @@ pub mod narf_net {
             None
         }
 
+        /// What `napi_complete_done` made of a poll, as far as the driver goes by it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Completion {
+            pub timeout_ns: u64,
+        }
+
+        /// `CompletionDeferral`: the instances of a module are not registered with the
+        /// kernel's netdev family, so none has settings.
+        #[derive(Debug, Default)]
+        pub struct CompletionDeferral;
+
+        impl CompletionDeferral {
+            pub const fn new() -> Self {
+                Self
+            }
+            pub fn complete(&self, _napi_id: u32, _worked: bool) -> Completion {
+                Completion { timeout_ns: 0 }
+            }
+        }
+
         /// How a softirq pass ended.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum SoftirqEnd {
@@ -424,7 +457,19 @@ pub mod narf_net {
         use narf_module_rt::sync::SpinLock;
 
         use super::super::super::ffi;
+        use super::super::TcbArc;
         use super::{OffloadCapabilities, RxMeta, TxMeta};
+
+        /// `narf_net::iface::DriverSetup`: the kernel tells of a module's device itself, when
+        /// the module's probe is over.
+        #[derive(Debug)]
+        pub struct DriverSetup;
+
+        impl DriverSetup {
+            pub fn begin() -> Self {
+                Self
+            }
+        }
 
         /// `SendCtxFn` / `SendFrameCtxFn`.
         pub type SendCtxFn = fn(u64, &[u8], TxMeta) -> Result<(), ()>;
@@ -524,7 +569,7 @@ pub mod narf_net {
             target: Option<Arc<dyn OpenStopTarget>>,
             /// The driver's `ndo_set_mac_address` / `ndo_change_mtu` /
             /// `ndo_set_rx_mode`.
-            control: Option<Arc<dyn DeviceControl>>,
+            control: Option<TcbArc<dyn DeviceControl>>,
         }
 
         static NETIFS: SpinLock<Vec<Netif>> = SpinLock::new(Vec::new());
@@ -858,7 +903,7 @@ pub mod narf_net {
         /// The driver's device control, reached by the stack through
         /// `narf_netif_set_config_callback` and, for its ethtool ops
         /// (`nic()`), `narf_netif_set_ethtool_callback`.
-        pub fn set_device_control(name: &str, ops: Arc<dyn DeviceControl>) -> bool {
+        pub fn set_device_control(name: &str, ops: TcbArc<dyn DeviceControl>) -> bool {
             let ethtool = ops.clone();
             let Some((dev, ifindex)) = with_netif(name, |n| {
                 n.control = Some(ops);
@@ -887,7 +932,7 @@ pub mod narf_net {
         /// (`narf_netif_set_tx_backpressure`).
         pub fn set_tx_backpressure(
             name: &str,
-            driver: Arc<dyn super::txq::TxBackpressure>,
+            driver: TcbArc<dyn super::txq::TxBackpressure>,
         ) -> bool {
             super::super::super::data::set_tx_backpressure(name, driver)
         }
@@ -897,7 +942,7 @@ pub mod narf_net {
             name: &str,
             cookie: u64,
             send: SendFrameCtxFn,
-            pools: Vec<Arc<super::super::super::bus::narf_io::pool::DmaPool>>,
+            pools: Vec<TcbArc<super::super::super::bus::narf_io::pool::DmaPool>>,
             headroom: usize,
             flow_affine: bool,
         ) {

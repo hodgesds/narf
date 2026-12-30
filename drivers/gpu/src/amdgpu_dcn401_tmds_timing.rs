@@ -32,7 +32,7 @@ impl<I: Io> Engine<I> {
     pub(super) fn tmds_timing_links(&mut self) -> Result<Links, Error> {
         let l = self.layout;
         // A fused OTG's witnesses are (0, 0): never read.
-        for (at, mask) in l.idle.into_iter().filter(|&(_, mask)| mask != 0) {
+        for (at, mask) in l.idle().into_iter().filter(|&(_, mask)| mask != 0) {
             let timing = l
                 .pool
                 .pipes()

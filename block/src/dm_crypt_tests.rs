@@ -6,10 +6,10 @@
 
 use super::{DmCryptError, DmCryptParams, EncryptedBlockDevice};
 use crate::{BlockDeviceSync, BlockIoError};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{assert::current_domain, id::DomainId};
 
 struct MemoryDisk {
@@ -117,7 +117,7 @@ fn smoke_dm_crypt_openssl_vectors() -> TestResult {
             "30564c6b3d4107eb474290bba163c6bb200f837ca8ab969869c86df22cef0fb1",
         ),
     ] {
-        let raw = Arc::new(MemoryDisk::new(backing_lba));
+        let raw = TcbArc::new(MemoryDisk::new(backing_lba));
         let key: Vec<u8> = (0..key_len).collect();
         let geometry = DmCryptParams {
             sector_size,
@@ -170,7 +170,7 @@ fn smoke_dm_crypt_openssl_vectors() -> TestResult {
 kernel_test_in!("block/dmcrypt", smoke_dm_crypt_openssl_vectors);
 
 fn smoke_dm_crypt_rejects_invalid_geometry() -> TestResult {
-    let disk: Arc<dyn BlockDeviceSync> = Arc::new(MemoryDisk::new(512));
+    let disk: TcbArc<dyn BlockDeviceSync> = TcbArc::new(MemoryDisk::new(512));
     let base = params();
     for (key_len, input, expected) in [
         (31, base, DmCryptError::InvalidKeyLength),
@@ -249,7 +249,7 @@ fn smoke_dm_crypt_rejects_invalid_geometry() -> TestResult {
     }
     for (lba, offset) in [(513, 16), (0x2_0000, 16), (8192, 8), (4096, 1)] {
         if EncryptedBlockDevice::from_dm_crypt(
-            Arc::new(MemoryDisk::new(lba)),
+            TcbArc::new(MemoryDisk::new(lba)),
             &[0x35; 64],
             DmCryptParams {
                 data_offset_sectors: offset,
@@ -280,7 +280,7 @@ fn smoke_dm_crypt_on_large_blocks() -> TestResult {
         };
         let mut reference: Option<alloc::vec::Vec<u8>> = None;
         for lba in [512, 8192, 16384] {
-            let disk = Arc::new(MemoryDisk::new(lba));
+            let disk = TcbArc::new(MemoryDisk::new(lba));
             let Ok(device) =
                 EncryptedBlockDevice::from_dm_crypt(disk.clone(), &[0x35; 64], geometry)
             else {
@@ -306,7 +306,7 @@ fn smoke_dm_crypt_on_large_blocks() -> TestResult {
             }
         }
     }
-    let disk = Arc::new(MemoryDisk::new(8192));
+    let disk = TcbArc::new(MemoryDisk::new(8192));
     let large = DmCryptParams {
         sector_size: 8192,
         ..params()
@@ -322,8 +322,8 @@ kernel_test_in!("block/dmcrypt", smoke_dm_crypt_on_large_blocks);
 
 fn smoke_dm_crypt_preserves_backing_guard() -> TestResult {
     use crate::disk_policy::{self, DiskPolicy, PolicyGuard};
-    let disk = Arc::new(MemoryDisk::new(512));
-    let guard: Arc<dyn BlockDeviceSync> = Arc::new(PolicyGuard::new(
+    let disk = TcbArc::new(MemoryDisk::new(512));
+    let guard: TcbArc<dyn BlockDeviceSync> = TcbArc::new(PolicyGuard::new(
         "dm-guard-test",
         disk_policy::new_disk_id(),
         disk.clone(),
@@ -354,7 +354,7 @@ kernel_test_in!("block/dmcrypt", smoke_dm_crypt_preserves_backing_guard);
 
 fn smoke_dm_crypt_userspace_key_domain() -> TestResult {
     use narf_arch::DomainPrimitive;
-    struct Restore(u8);
+    struct Restore(narf_arch::AllocRouting);
     impl Drop for Restore {
         fn drop(&mut self) {
             narf_scheduler::exit_domain_scope(self.0);
@@ -372,7 +372,7 @@ fn smoke_dm_crypt_userspace_key_domain() -> TestResult {
     let before = active.then(|| unsafe { narf_arch::Domain::save() });
     let mut disk = MemoryDisk::new(512);
     disk.expected_domain = Some(DomainId::USERSPACE_K);
-    let disk = Arc::new(disk);
+    let disk = TcbArc::new(disk);
     let Ok(device) =
         EncryptedBlockDevice::from_dm_crypt_hex(disk.clone(), &"35".repeat(64), params())
     else {

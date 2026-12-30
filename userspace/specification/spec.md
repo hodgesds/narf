@@ -132,7 +132,8 @@ implemented native controls and both compact and verbose feature bitsets.
 Existing network namespace checks and `CAP_NET_ADMIN` policy precede mutations.
 `SIOCSHWTSTAMP`/`SIOCGHWTSTAMP` report the effective ALL/NONE RX and ON/OFF TX
 configuration. `SO_TIMESTAMPING` (`_OLD`/`_NEW`, `struct so_timestamping`)
-works on AF_PACKET, UDP, ping and TCP sockets (`sock_set_timestamping`); a
+works on AF_PACKET, UDP, TCP, raw and ping sockets of both families
+(`sock_set_timestamping`); a
 send's `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` control messages apply to it
 (`__sock_cmsg_send`). TX reports (`SCHED`, `SND` software and hardware, TCP
 `ACK`; `OPT_ID`, `OPT_TSONLY`, `OPT_STATS`, `OPT_TX_SWHW`) share the error
@@ -140,7 +141,8 @@ queue with ICMP errors and are read with `MSG_ERRQUEUE`: `SCM_TIMESTAMPING{,_NEW
 (+ `SCM_TIMESTAMPING_OPT_STATS`) then `PACKET_TX_TIMESTAMP`, `IP_RECVERR`
 (with `ip_cmsg_recv` under `OPT_CMSG`) or `IPV6_RECVERR`, raising POLLERR.
 Datagrams the socket layer loops back in-process are stamped as `lo` stamps
-them (`SCHED`, `SND`; TCP's `ACK` at once). Receives report
+them (`SCHED`, `SND`; TCP's `ACK` at once), with the statistics of the connection
+within the host (`End::opt_stats`). Receives report
 `SCM_TIMESTAMPING` (software and driver hardware stamps,
 `SCM_TIMESTAMPING_PKTINFO`) per `__sock_recv_timestamp` / `tcp_recv_timestamp`.
 
@@ -197,6 +199,10 @@ sockets. Of two concurrent calls on one operation socket the second sleeps
 until the first is done (`lock_sock`). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
+`net.core.optmem_max` and `net.unix.max_dgram_qlen` are of the network namespace: a
+socket goes by that of its own, a new namespace begins with 131072 and 10 whatever the
+others have (`preinit_net_sysctl`, `unix_net_init`), and the root of the user namespace
+that owns it sets them (`procfs::net_values::NetValue`).
 
 `AF_KEY` (15, `SOCK_RAW`, protocol `PF_KEY_V2` = 2) is PF_KEY v2
 (`socket/pfkey.rs` over `narf_net::key`). `pfkey_create`'s order holds:
@@ -239,11 +245,18 @@ included; a program with a larger template gets the block of one without
 
 The pages of copied segments, the stack and the TLS block are user memory
 (memory §3 `alloc_user_frame_waiting`). `NewFrames` owns them until the region
-does, so a load that fails at any point gives all of them back, and the caller of
-`execve` runs on as it was. The errno is `ENOMEM` when memory was short
-(`ProcessLoadError::is_out_of_memory`), `EPERM` below `mmap_min_addr`, that of
-the interpreter's lookup, and otherwise `ENOEXEC`. A usermode helper (`umh`) that
-fails to load gives `ENOMEM` for the same errors.
+does, so a load that fails at any point gives all of them back. `execve` has the
+point of no return of Linux (`begin_new_exec`): the argument strings are asked
+about, and the headers of the image and of its interpreter are read, before
+anything is mapped. An error up to there is the call's, and its caller runs on as
+it was: `ENOMEM` when memory was short (`ProcessLoadError::is_out_of_memory`),
+`E2BIG` for strings that `vm.overcommit_memory` refuses, that of the interpreter's
+lookup, `ELIBBAD` for an interpreter that is no program of the same kind, and
+otherwise `ENOEXEC`. After it the process dies of SIGSEGV instead
+(`bprm_execve`): a segment that cannot be mapped, or a program past `RLIMIT_AS`,
+`RLIMIT_DATA` or `vm.overcommit_memory`. That is asked about as if the old program
+was gone (`exec_old`), unless a vfork parent or another process runs in its memory.
+A usermode helper (`umh`) that fails to load gives `ENOMEM` for these errors.
 
 Blocking poll/ppoll and select/pselect distinguish providers with a durable
 readiness arm or broadcast notification from silent legacy providers (such
@@ -662,6 +675,21 @@ over the owner that the type names (`FileSystemType::owner`, `mount_capable`):
 a type that is not made for user namespaces is EPERM for anyone but the host's
 administrator, before its constructor runs. A context that `fsconfig` refuses
 this way stays as it was.
+A context has the user, network, PID, IPC and cgroup namespace of its maker
+(`alloc_fs_context`, `proc_init_fs_context`, `mqueue_init_fs_context`,
+`cgroup_init_fs_context`; `ContextNamespaces`), whatever `setns(2)` or `unshare(2)`
+follows, and keeps them until it is closed. An mqueue filesystem shows that IPC
+namespace, and a cgroup filesystem begins at the root of that cgroup namespace. `fsopen` and `fspick` of a sysfs are EPERM without
+CAP_SYS_ADMIN over the caller's network namespace. Every mount of sysfs for one network
+namespace has the same superblock; a new one leaves its flags alone, and
+`FSCONFIG_CMD_CREATE_EXCL` is EBUSY while it is mounted.
+`mount(2)` of a filesystem is EBUSY where the same superblock is the topmost mount at the
+same place (`do_add_mount`): sysfs, devtmpfs, cgroup2, debugfs, tracefs, securityfs,
+configfs, fusectl, pstore, efivarfs or the mqueue of one IPC namespace over itself
+(`FsInstance::superblock_identity`).
+proc has a superblock for each mount. The mounts that the kernel makes before init (/proc,
+/sys, /dev, /sys/fs/cgroup) do not count, so an init that mounts them itself succeeds once,
+as on Linux, where nothing is there yet.
 Bind, move, remount and propagation operate on existing mount objects.
 Filesystem-context and detached-mount state lives until the final shared
 file reference closes, including dup/fork aliases and process exit. Final
@@ -872,7 +900,8 @@ mount root; descriptor queries use the retained open-description identity.
 These are the modern systemd API-filesystem mount probes.
 
 Linux `munmap(addr, len)` rejects an unaligned address or zero length and
-rounds a non-page-multiple length upward. It removes only the overlapping
+rounds a non-page-multiple length upward. An end inside a huge page of a hugetlb
+mapping is `EINVAL` (`hugetlb_vm_op_split`), for `MAP_FIXED` as well. It removes only the overlapping
 range, splitting VMAs as needed so a surviving prefix or suffix retains its
 backing, permissions, and file-mapping lifetime reference. This does not alter
 the v1 native `OpCode::Munmap` contract: that base-only ring operation still
@@ -951,8 +980,10 @@ file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
 cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
 `noexec` mount. It also clears the mapping's `VM_MAYEXEC`
 (`RegionPerms::NO_MAY_EXEC`): `mprotect` refuses `PROT_EXEC` on it with
-`EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
-such a mapping.
+`EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to such a mapping.
+`mprotect` gives it to the others of its range in the one change that it makes
+of the address space (`Protection::with_implied_exec`), and to none that would
+be written and executed without a JIT capability (`EACCES`).
 
 A memfd is a tmpfs file (`memfs::new_shmem_file`) with a seal word in front of
 it. `ftruncate` and `mmap` take no memory; reads of a hole are zero; a fault
@@ -984,8 +1015,34 @@ mutation, and a driver commit error is returned unchanged. External shared-frame
 retain/release consult the device alias registry first. Userspace does not
 depend on the GPU crate.
 
+A `MAP_SHARED` mapping of a file whose `FileOps::mmap_object` answers is a
+`FILE_DEMAND` mapping of that object: `mmap` asks for no page, the first access
+does (`mapped_file::demand_frame`), and `fault_around` then asks for the rest of
+the window that `mmap_fault_policy` names. `mapped_file::unmap_object`, which
+`sys_mmap` installs as the `mmap_relocation::unmap` hook before it publishes the
+mapping, finds the address spaces that map the object in the reverse map, and
+zaps at most 16 resident pages (`AddressSpace::next_resident`) per hold of each
+one's VMA transaction. The owner rows stay, so the next access asks the object
+again; its refusal is SIGBUS.
+
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
-`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Private
+`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Pages that KSM
+merged are copied before private memory moves (`prep_move_vma`), with the locks let go
+of; without memory for that it is `ENOMEM`. With
+`MREMAP_FIXED` and one length for both it moves every mapping of the range
+(`remap_move`) and keeps the gaps between them; the range may not begin with
+one. All move under one hold of the locks, up to 64; a range of more lets go of
+them after each 64, since they keep interrupts out. The first error, `EPERM` for
+a sealed page among them, ends it with the mappings before it moved. A mapping of a
+file that chooses its own addresses (`FileOps::chooses_mmap_address`,
+`vma_multi_allowed`: BPF maps, ramfs, DRM devices with `DRM_GEM_FOPS`) moves alone, and
+is `EFAULT` in a range with others. What is sealed at the destination is not replaced
+(`EPERM`).
+A hugetlb mapping moves with `MREMAP_FIXED` and shrinks, in place or as it moves, by whole
+huge pages: lengths are rounded up to them, an address inside one is `EINVAL`, the new
+address also where nothing moves, and so are growing and `MREMAP_DONTUNMAP`
+(`align_hugetlb`, `VM_DONTEXPAND`). Its pages go along, those it gives up go back to the pool.
+Private
 relocation may select an interval contained in one VMA, preserves unselected
 head/tail fragments with their exact backing offsets, and transfers selected
 resident backing without copying it; DONTUNMAP retains its exact-private-VMA
@@ -1000,7 +1057,9 @@ relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP
 and legacy duplication instead
 keep the backing owned by both VMAs; resident leaves move for DONTUNMAP and
-clone for duplication. File-demand slices and SysV attachment/nattch state are
+clone for duplication. Pages of shared memory (tmpfs, memfd, SysV, shared
+anonymous) go to the destination of a DONTUNMAP, and the source gets them from
+the file again. File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
 Huge, swapped, and cross-Region shared moves still fail explicitly.
@@ -1011,7 +1070,8 @@ Growth checks locked bytes first (`EAGAIN`), then page-rounded `RLIMIT_AS` and
 private-writable non-stack `RLIMIT_DATA` (`ENOMEM`), including Linux's
 soft-DATA-zero/hard-limit compatibility rule. Fixed replacement conditionally
 takes the address space's shared-backing shard only when the target overlaps
-borrowed backing; file/SysV owner rows are retired on success and on typed
+borrowed backing, and `munmap` and private `MAP_FIXED` mappings do the same. The
+shard always comes before the file owners' rows; file/SysV owner rows are retired on success and on typed
 post-punch failure, and eager locked-tail population runs after all IRQ-safe
 transactions are released. Cross-address-space MOVE_ALL migration exclusively
 acquires every shard in ascending order.
@@ -1027,7 +1087,7 @@ Requests below the arena base, a metadata-allocation or overlap failure, and a
 failed tail teardown return the previous break as required by the Linux syscall
 ABI. `RLIMIT_DATA` includes the main executable's file-backed data span and is
 checked against the byte-precise request before page alignment; `RLIMIT_AS`
-charges page-rounded VMA growth but not NARF's synthetic stack-guard entry.
+charges page-rounded VMA growth.
 A shrink unmaps the tail as Linux's `do_vmi_align_munmap` does: a mapping
 that refuses splits (a perf ring) and that the tail cuts fails the call with
 the break unchanged, checked under `mapped_file::with_unsplittable_lock`
@@ -1061,8 +1121,8 @@ therefore clears an older future policy, FUTURE-only leaves current VMA lock
 bits unchanged, and `munlockall` clears both in one address-space transaction.
 Fork children start with neither current nor future memory locks. Eager
 population performed for CURRENT or inherited FUTURE locking is best-effort
-after the lock flags are published, matching Linux; stack guards and hardware
-huge mappings are lock-exempt.
+after the lock flags are published, matching Linux; hardware huge mappings are
+lock-exempt.
 
 The family enforces the caller's process-shared `RLIMIT_MEMLOCK` against
 virtual locked bytes, including lazy ONFAULT pages. Invalid flags precede the
@@ -1103,9 +1163,13 @@ atomically snapshots the old value with any successful update. Raising a hard
 limit, by `setrlimit` or `prlimit64`, takes `CAP_SYS_RESOURCE` in the initial
 user namespace (`capable`) and is `EPERM` without. Automatic
 stack expansion uses the faulting task's process-shared `RLIMIT_STACK`,
-`RLIMIT_AS`, and `RLIMIT_MEMLOCK`; limit failure leaves its guard and PTEs
+`RLIMIT_AS`, and `RLIMIT_MEMLOCK`; limit failure leaves the stack and PTEs
 unchanged and reaches userspace through the Linux stack-fault `ENOMEM`/SIGSEGV
-path.
+path. The stack of a new program is that of `setup_arg_pages`: it ends up to 16 GiB
+(x86_64) or 1 GiB (aarch64) below `DEFAULT_USER_STACK_TOP`, holds the arguments and
+128 KiB more, or up to `RLIMIT_STACK`, and has pages only where the loader wrote. It
+counts in `vm_committed_as` with the size it has. A private anonymous mapping with
+`MAP_GROWSDOWN` is a stack, too. `mremap` treats one as other anonymous memory.
 
 Linux job-control state is process-shared. `setsid(2)` rejects an existing
 process-group leader with `EPERM` without mutation; otherwise SID, PGID, and
@@ -1161,11 +1225,31 @@ signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
-before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
-same length rounding and full-coverage rule to base-page mappings before
-discarding resident private backing. Both treat a page-aligned zero-length
-request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. `mprotect` is `EACCES`, and changes nothing, for a range with
+before changing any permission. `madvise` rounds the length in the same way, and
+a page-aligned zero-length request is a successful no-op. `MADV_DONTNEED`,
+`MADV_DONTNEED_LOCKED` and `MADV_FREE` go through the mappings of the range in
+order (`madvise_walk_vmas`) and end with an error at the first one that the advice
+is not for, those before it done: `EINVAL` for a locked one
+(`MADV_DONTNEED_LOCKED` takes it too), a `VM_PFNMAP` one, for `MADV_FREE` one that
+is not anonymous memory, and for a range that begins inside a huge page; `EPERM`
+for a sealed anonymous one that the thread may not write to, by its protection or
+its protection key, which holds for `MADV_GUARD_INSTALL`, `MADV_DONTFORK` and
+`MADV_WIPEONFORK` as well. A mapping of `/dev/zero` is anonymous memory, or shared
+anonymous memory, in every respect (`mmap_zero_prepare`), but a private one has a
+file for `MADV_WIPEONFORK` and `/proc/<pid>/maps`. A hole is passed over, and
+`ENOMEM` once the rest is done. A shared mapping of a file lets go
+of its pages like a private one, and the next access finds them in the file with
+all that was stored; what was stored there is written back whether or not the page is
+mapped. The huge pages of a private `MAP_HUGETLB` mapping that lie in the range as a
+whole read as zero afterwards. One that a device has pinned keeps its contents there,
+and the mapping gets another, or keeps it too, with `ENOMEM`, if the pool has none.
+`MADV_COLD` and `MADV_PAGEOUT` go through the mappings in the same way, with `EINVAL` for
+a locked, a `VM_PFNMAP` and a hugetlb one (`can_madv_lru_vma`). `process_madvise(2)`
+is the same call for each of its ranges (`do_madvise`), whatever the advice: it
+returns the bytes of the ranges before the first one that fails, or its error if that
+is the first (`vector_madvise`). A private mapping that is locked and
+becomes writable gets pages of its own at once (`mprotect_fixup`), not with
+`MLOCK_ONFAULT`. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
 `VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, a SysV
 segment attached with `SHM_RDONLY` cannot be made writable, and `mmap` gives a
@@ -1176,7 +1260,9 @@ no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
 its splits, moves and fork copies, and are asked under the locks the change is
 published under. `mincore(2)` samples
 the complete range under one coherent
-address-space metadata snapshot, reports lazy pages as nonresident and
+address-space metadata snapshot, reports lazy pages as nonresident, private ones that a
+child has from a fork and has not touched as resident, swapped-out
+ones as resident if the swap cache has them, and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
 per queried page.
@@ -1212,6 +1298,10 @@ file's EOF, a guard page) `EFAULT`; a killed task leaves with `EINTR`. A page in
 swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
+`MADV_COLD` makes the pages of the range inactive that no other mapping has, and
+`MADV_PAGEOUT` has them go to swap or back to their file at once, the pages of a file
+only if the caller owns it or could open it for writing (`can_do_file_pageout`,
+`AddressSpace::madvise_cold`).
 `madvise(2)` accepts unimplemented performance-only hints
 as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 `MADV_WIPEONFORK` and `MADV_DONTDUMP` (and `MADV_DOFORK`, `MADV_KEEPONFORK`,
@@ -1220,8 +1310,10 @@ as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 they go with a mapping through `mprotect`, `mremap` and `fork` and end with it.
 `EINVAL` is for a mapping that cannot have the advice (`MADV_WIPEONFORK` on a
 shared or file mapping, `MADV_DOFORK` on a device's, `MADV_DODUMP` on a special
-one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole. A
-fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
+one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole.
+`MADV_SEQUENTIAL`, `MADV_RANDOM` and `MADV_NORMAL` set or clear `SEQ_READ` and
+`RAND_READ` in the same way; what a program uses through such a mapping does not stay
+in memory for that. A fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
 or memory policy, and has a `WIPE_ON_FORK` one empty. A driver's own
 `VM_DONTCOPY` and `VM_DONTDUMP` stay in the mapping's owner row.
 
@@ -1313,7 +1405,8 @@ membership/options/statistics and `PACKET_AUXDATA` follow Linux
 `recvmsg` control output. `PACKET_RX_RING`/`PACKET_TX_RING`, fanout and
 non-zero virtio-net headers fail explicitly because packet mmap/GSO is not
 implemented. Interface promiscuity/all-multicast memberships are
-reference-counted and visible through both `SIOCGIFFLAGS` and net sysfs.
+reference-counted and visible through net sysfs; `SIOCGIFFLAGS` and rtnetlink
+report `IFF_PROMISC` and `IFF_ALLMULTI` as programs set them on the device.
 Pathname AF_UNIX `bind` uses the bytes up to the first NUL within the supplied
 `sun_path` for both inode creation and endpoint lookup. It creates its
 socket marker with the caller's filesystem
@@ -1350,7 +1443,14 @@ listener wakes waiters already armed on it with that terminal level. A Unix
 listener instead stays listening across `shutdown()`: a receive shutdown
 polls `EPOLLIN|EPOLLRDNORM|EPOLLRDHUP` (plus `EPOLLHUP` once both directions
 shut), refuses new connects, and keeps queued connections acceptable. A peer's `SHUT_RD` leaves a read-only watcher quiet
-until input, receive shutdown, or a pending error arrives. NARF also wakes
+until input, receive shutdown, or a pending error arrives. The FIN of the
+other end of a TCP connection, by `shutdown` or `close`, shuts down one way of
+the end that gets it, within the host as from elsewhere, so that this end polls
+`EPOLLHUP` only once it has sent its own FIN or its connection was reset
+(`RingBuf::shutdown_tcp`). On TCP within the
+host a peer's `SHUT_RD` is not told at all: its reader gets what is queued and
+then the end of the stream, the sender goes on, and only when that peer has sent
+its FIN too does data for it bring a reset. NARF also wakes
 a writer on a full, closed send ring with `POLLOUT` so it can observe
 `EPIPE`. Final close with unread data preserves the one-shot reset.
 
@@ -1487,7 +1587,13 @@ answer is only a hint that saves the scan. A waiter that goes on to sleep
 publishes itself and then rechecks listing, fallback registrations and nested
 deadlines in one acquisition of the ready-list lock, which is what orders it
 against a provider callback; an instance watched by another epoll keeps the
-locked scan. A provider callback reaches its instance through a back-pointer
+locked scan. Such an instance publishes whether it is readable in its own cell
+with the ready-list lock released, as Linux calls `ep_poll_safewake` after it
+unlocks `ep->lock`: an event holds that cell while it takes the ready-list locks
+of the epolls above. Each level carries the number of the ready-list sample it
+comes from, and the cell keeps the latest. An epoll is readable while a file on its
+ready list has an event that the registration asks for (Linux
+`__ep_eventpoll_poll`); one whose event is gone leaves the list when it is asked. A provider callback reaches its instance through a back-pointer
 in the registration (Linux `epitem::ep`) and takes no reference on the epoll
 file. The pointer is read and cleared under a per-registration lock;
 `EPOLL_CTL_DEL`, reaping a dead interest and destruction of the instance clear
@@ -1869,7 +1975,8 @@ has no option memory left, returns `ENOBUFS`. The option memory of a socket
 (`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
 messages and `AF_ALG` keys of the calls being served; all of it stays below
 `net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
-`ENOBUFS`, an IPv6 group `ENOMEM`. `sendmmsg` resolves its
+`ENOBUFS`, an IPv6 group or anycast address `ENOMEM`, and the list of sources of an
+IPv6 group `ENOBUFS`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
@@ -2123,20 +2230,34 @@ so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 `MREMAP_FIXED` destination replacement update `shm_nattch`; a
 later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
 logical attachment. Fork duplicates each inherited attachment and its count,
-whereas `CLONE_VM` processes share one mm-level attachment; exec and final
+in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
+the child finds the segment's pages through its attachments; `shmat` prepares the
+attachment before the mapping and publishes both in one such transaction.
+`CLONE_VM` processes share one mm-level attachment; exec and final
 process exit close the old address space's attachments. Segment backing belongs
-to the IPC object rather than its creator process. `IPC_RMID` removes the public id and key immediately but
+to the IPC object rather than its creator process. A segment has a
+creator until that task exits (`shm_creator`): writing 1 to
+`shm_rmid_forced` destroys the unattached ones whose creator is gone
+(`shm_destroy_orphaned`), and while it is set a task's exit destroys those of
+its own that nobody has attached (`exit_shm`). `IPC_RMID` removes the public id and key immediately but
 defers backing destruction until the final attachment closes. Native
 `shmctl(2)` imports the complete `shmid64_ds` before an `IPC_SET` lookup,
 resolves and permission-checks `IPC_STAT` before copyout, and reports owner,
 mode, size, creator/last-operation pids, attach count, and timestamps at their
-architecture ABI offsets. `IPC_INFO` reports the configured eager-backing
-SHMMAX/SHMMNI/SHMALL limits; `SHM_INFO` aggregates namespace-local live ids and
-resident pages; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
+architecture ABI offsets. `IPC_INFO` reports the configured
+SHMMAX/SHMMNI/SHMALL limits, by default Linux's. A segment can be as long as `shmmax` and
+`MAX_LFS_FILESIZE` allow, and takes memory for the pages that were touched; with
+`SHM_NORESERVE` only these count in `vm_committed_as`. `SHM_INFO` aggregates namespace-local live ids and
+the pages that are in memory and in swap, which `/proc/sysvipc/shm` shows for each segment; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
 alone bypasses the read-mode check. `SHM_LOCK` and `SHM_UNLOCK` enforce Linux's
 owner/creator rule and `RLIMIT_MEMLOCK` error classes, retain per-user charges
-until delayed backing destruction, expose `SHM_LOCKED`, and make registry
-frames ineligible for explicit NUMA migration. `ShmemSyscallVtable` exposes
+until delayed backing destruction, expose `SHM_LOCKED`, keep the pages of the segment out of
+swap in between, and make registry
+frames ineligible for explicit NUMA migration. A segment is a
+`narf_memory::shmem_object::ShmemObject`: `shmat` maps it without a page, and a fault gets
+each (`shm_fault`, `ShmemSyscallVtable::fault`) with a reference for the mapping. A page that
+is to move to another node is given to nobody new from `begin_move` on until
+`replace_frame` or `end_move`. `ShmemSyscallVtable` exposes
 the backing limit, per-frame lock query, and whole-handle charged lock/unlock
 operations needed to keep those semantics coupled to backing lifetime.
 `frame_refs` reports the mapping references that the registry holds for a frame,
@@ -2527,7 +2648,10 @@ the filesystem, which decides under its own lock. An `O_CREAT` open without
 `renameat2(RENAME_NOREPLACE)` hands the flag to the filesystem's `rename_to`,
 whose refusal (`AlreadyExists`, or `Busy` from memfs, overlayfs and FUSE) is
 `EEXIST`; a filesystem without flags keeps the walk's check and a plain
-rename. `newfstatat(2)`
+rename. `RENAME_WHITEOUT` goes to `rename_whiteout`, with the owner that a file
+made in the old directory has, and is `EINVAL` where the filesystem has none.
+Making a whiteout, by a rename or by `mknod(2)` of the character device 0/0,
+takes no CAP_MKNOD, and in a Landlock domain `LANDLOCK_ACCESS_FS_MAKE_REG`. `newfstatat(2)`
 distinguishes `EFAULT`, `ENOENT`, `EBADF`,
 `ENOTDIR`, and invalid flag `EINVAL`.
 `execve(2)`/`execveat(2)` reject directory images (including the installed-root
@@ -2587,7 +2711,7 @@ NARF implements the bounded diagnostic itself, without copying Linux code.
 Every new inode, symlinks included, belongs to the creator as Linux's
 `inode_init_owner` assigns it: the filesystem UID, and the filesystem GID or
 the parent directory's group when that directory is setgid. A filesystem that
-keeps no per-inode owners (devtmpfs links, sysfs) leaves its own. A symlink has
+keeps no per-inode owners (devtmpfs links) leaves its own. A symlink has
 its owner from the moment it has a name (`DirOps::symlink_with_owner`); if it
 cannot have it there is no link, and the error is reported.
 Legacy `fchmodat` always uses zero flags; `fchmodat2` supports
@@ -3016,12 +3140,20 @@ their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
 the syscall after migration. `move_pages(2)` walks the caller's page tables,
 reports physical placement, and can replace resident private backing on
 another node. What is wrong with one page is its status (`-EFAULT` without a
-mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
+mapping and for the zero page of KSM, `-ENOENT` without a page, `-EACCES` when others map it too and
 `MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
 failure of the call. A node without memory ends it with `ENODEV`, one outside
 `cpuset.mems` with `EACCES`, and a page that found no memory there with the
-number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
-between node masks. `set_mempolicy(2)` and `mbind(2)` placement
+number of pages left (`do_pages_move`). A private page that several mappings have after a
+fork, or because KSM merged it, counts as mapped by others, also while they have not
+touched it, and `MPOL_MF_MOVE_ALL` moves it for all of them. A query without nodes finds
+such a page too (`do_pages_stat_array`). `migrate_pages(2)` moves
+the caller's resident private pages between node masks. There, and in `mbind(2)`, such a
+page stays without `MPOL_MF_MOVE_ALL`, which is no failure
+(`migrate_folio_add`); `migrate_pages(2)` has that with `CAP_SYS_NICE`. The kernel's own
+page of the vDSO stays too, and is `-EBUSY` for `move_pages(2)`. A page that others have too
+since NUMA balancing sampled it moves for all of them at the fault (`do_numa_page`).
+`set_mempolicy(2)` and `mbind(2)` placement
 is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
 covers private anonymous pages, pages read back from swap, copy-on-write
 copies, the pages a private mapping of a file keeps, pages that `mlock` fills,
@@ -3039,14 +3171,14 @@ policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
 file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
 a file with 65536 ranges of different policies, the mappings before it bound.
-A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
-System V segment are made in `shmget`, by the creator's policy and cpuset, where
-Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+A file of a tmpfs mounted with `mpol=` starts with that policy. Each page of a
+System V segment is made at its first touch, by the policy that an `mbind` in any process
+gave the segment there (`shm_set_policy`), else by that of the task which touches it.
 An interleaved segment starts its cycle at its own number, as tmpfs files do.
-`shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
+A private or cached file mapping read at `mmap`, `mlock`, `mlockall`
 and the pages that `MCL_FUTURE` locks wait for a full node as a fault does.
-Below the limit of a memory cgroup they give up after 16 waits: `shmget` and
-`mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
+Below the limit of a memory cgroup they give up after 16 waits:
+`mmap` is `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
@@ -3144,8 +3276,8 @@ before it changed; the check and the change run under the VMA transaction.
 every live address-space alias on every CPU, copying the page and rebinding
 the aliases under one transaction, and committing the shared-object backing
 last. It moves nothing and reports `-EBUSY` when the registry counts a mapping
-that no live address space holds, such as that of a fork's child without a
-task yet. Device/DMA shared mappings remain
+that no live address space holds, such as that of a fault which is about to map
+the page. Device/DMA shared mappings remain
 non-migratable without an owner-specific quiesce protocol.
 Removing a shared-memory handle rejects new attachments immediately but keeps
 each already-mapped backing page registered and movable until its final
@@ -3319,21 +3451,42 @@ The handle of a file on cgroupfs is its 64-bit id with the type `FILEID_KERNFS`
 and nothing else, however large the buffer is (`kernfs_encode_fh`); a buffer
 under 8 bytes is `EOVERFLOW` with the size and the mount id written, and one over
 `MAX_HANDLE_SZ` is `EINVAL`. `open_by_handle_at` on a directory of a cgroupfs
-mount opens the cgroup with that id, `ESTALE` once it is removed. LINUX-GAP: not
-the files in it.
+mount opens the cgroup or the file in one with that id, `ESTALE` once it is removed.
 Any other handle (`file_handle::FileHandle`) is the inode number and what tells the
 inode from others with that number, as `FILEID_INO64_GEN` or, where that has no room
 for it, a type of NARF's own. It names the inode whatever path it was made by, and is
 what fanotify and `fdinfo` report. A filesystem whose files Linux cannot find by a
-handle (`file_handle::can_decode`) has one with `AT_HANDLE_FID` alone (`EOPNOTSUPP`
-otherwise). `open_by_handle_at` finds the inode on the mount of `mount_fd` and is
-`ESTALE` if it is not there. LINUX-GAP: a filesystem cannot be asked for an inode by
-number, so the last 1024 places of inodes with a handle, the open files, and then all
-of the mount are looked through. A file without a name is found while it is open on that
-mount, and is opened again as one that a `/proc/<pid>/fd` link leads to.
+handle (`file_handle::exports`) has one with `AT_HANDLE_FID` alone (`EOPNOTSUPP`
+otherwise), and so do pipes, sockets and anonymous inodes. The mount id is the one in
+`mountinfo`, with `AT_HANDLE_MNT_ID_UNIQUE` the 64-bit one that `statmount(2)` takes.
+A pidfd, a namespace and a memfd are on a mount that only the kernel has
+(`PseudoFs::mount_id`), which `statx(2)` and `fdinfo` tell too.
+With `AT_HANDLE_CONNECTABLE` the type of the handle has `FILEID_IS_CONNECTABLE`, and
+`FILEID_IS_DIR` for a directory (`EOPNOTSUPP` on tmpfs, nsfs and pidfs, which have no
+`fh_to_parent`).
+
+`open_by_handle_at` checks the header of the handle (`EFAULT`, `EINVAL`, also for an
+unknown flag in its type), then `mount_fd` (`EBADF`, also for an `O_PATH` file), then
+the caller. It finds the inode on the mount of `mount_fd` and is `ESTALE` if it is not
+there, if it is no directory where the handle has `FILEID_IS_DIR`, or if it is not at
+or below `mount_fd` where the handle has `FILEID_IS_CONNECTABLE`. A filesystem cannot
+be asked for an inode by number, so the last 1024 places of inodes with a handle, the
+open files, and then all of the mount are looked through, but not a FUSE mount whose
+server does not offer that (`FUSE_EXPORT_SUPPORT`). A file without a name is
+found while it is open on that mount, and is opened again as one that a
+`/proc/<pid>/fd` link leads to.
 `open_by_handle_at(2)` needs `CAP_DAC_READ_SEARCH` in the initial user
-namespace, except for a namespace handle, which has nsfs's own rule. Linux's
-relaxation for a caller privileged over the mount is not offered.
+namespace. Without it, a caller with that capability in its own user namespace opens
+directories with `O_DIRECTORY` if it is privileged over the filesystem, or over the
+mount namespace that `mount_fd` is of with nothing locked in place there; in the
+second case only directories below `mount_fd`. Its user namespace has to map the
+owners of the directory and of those above it (`may_decode_fh`,
+`vfs_dentry_acceptable`).
+A handle of a namespace or a process is looked up from nsfs or pidfs, by
+`FD_NSFS_ROOT`, `FD_PIDFS_ROOT` or a descriptor of such a file, with their own rule:
+a namespace that the caller is in, or any for who sees all of them, and a process that
+the caller's PID namespace has and that is not reaped. A pidfd takes `O_NONBLOCK`,
+`PIDFD_THREAD` and `O_CLOEXEC`, `EINVAL` for another flag.
 Following `/proc/<pid>/ns/<type>` takes ptrace access to the process
 (`proc_ns_get_link`, `EACCES`), in `open`, the `stat` family and `access`. So do
 the `PIDFD_GET_*_NAMESPACE` ioctls of a pidfd, after `ESRCH` for a process that
@@ -4187,7 +4340,7 @@ identities. Request-only controls such as `MAP_FIXED` are not leaked as VMA
 flags. The ELF loader retains the exact committed PT_LOAD address, rounded
 length, file offset, protection, and PIE/interpreter bias until the shared
 exec commit emits initial program and interpreter records. The committed
-main-stack VMA is emitted as `[stack]`; guard and kernel-private TLS mappings
+main-stack VMA is emitted as `[stack]`; kernel-private TLS mappings
 are not exposed.
 Unsupported sample layouts and platforms without a routed PMU overflow IRQ
 fail explicitly.
@@ -4522,16 +4675,14 @@ meanwhile, since the resolution may sleep and end on another CPU
 and its sample has both.
 `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
-`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter; both open and stay 0. On
-aarch64 a major fault on a swapped page has no counting site
-yet (swap-in batching lives only in the x86_64 demand path).
+`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter; both open and stay 0.
 Hardware events require a real programmable PMU. Task-scoped events follow
 scheduler execution across CPUs; per-CPU events count on their named CPU.
 
 ### 3.2 Shared file-mapping lifetime
 
 A successful file/device-backed `MAP_SHARED` mapping retains an
-`Arc<dyn FileOps>` independently of the descriptor table. Closing the fd does
+`TcbArc<dyn FileOps>` independently of the descriptor table. Closing the fd does
 not invalidate mapped frames. The owner reference is keyed by a stable
 address-space incarnation rather than PID: a real fork copies the bucket,
 `CLONE_VM` processes share it without duplication, and task migration is
@@ -4541,7 +4692,10 @@ after leaf invalidation. An operation only puts the owner rows it takes off
 aside while it holds its locks, and lets go of them (`remove_vma`: the file, a
 driver's buffer, a perf ring) after it released them and before it returns
 (`mapped_file::release_retired`). `munmap` and `mremap` make the room for them
-before they change memory (`ENOMEM`). An `exec` leaves the unmapping of the old
+before they change memory (`ENOMEM`). The rows of a bucket are in the order of
+their addresses and in blocks, since `vm.max_map_count` mappings may be files,
+and what looks at many of them takes the lock for one at a time or copies them
+into room made before (lib spec §3.1). An `exec` leaves the unmapping of the old
 image to a worker, unless it maps something that a driver takes back. This
 registry lives in userspace compatibility code so address-space regions do not
 gain a filesystem dependency.
@@ -4598,8 +4752,8 @@ Remote access stops at their first page: ptrace's PEEK/POKE and
 LOCK_EXEMPT` region whose frames are not RAM, which these are); `vmsplice`
 cannot pin their pages (`EFAULT`); a shared futex is `EFAULT` while a private
 one needs no page; `MADV_POPULATE_READ`/`WRITE` is `EINVAL` there. A
-`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` and
-`MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
+`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED`, `MADV_FREE`,
+`MADV_COLD` and `MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
 `can_madv_lru_vma`) after the VMAs before it were acted on. `mlock` succeeds
 and leaves them unlocked and uncharged (`VM_SPECIAL`: `LOCK_EXEMPT`).
 `move_pages` reports `-ENOENT` for their pages and refuses to move them with
@@ -4715,7 +4869,7 @@ whoever's job that is.
   the descriptor's device), an unmount and the forced power-off's emergency sync write every
   file's, including files nothing has open any more. The flusher is an
   ordinary task that may run on any CPU; it exists from the first writable
-  shared file mapping, or from the first time reclaim wants mapped pages back,
+  shared file mapping, or from the first time reclaim meets dirty pages,
   until no user task is left and nothing unmapped is
   waiting for writeback, and teardown restarts it when pages were left.
   Oldest unwritten store with no sync: an unmapped page is written by the
@@ -4723,10 +4877,9 @@ whoever's job that is.
   has been seen dirty for 30 s (about 40 s from the store, Linux about 35 s,
   because the clock starts when a pass first sees the page, not at the
   store), longer when more writable mapped pages exist than one pass's
-  16,384-page sweep covers. When memory is short, on one node too, and there are
-  not enough clean pages, a mapped page does not wait for its 30 s. Clean mapped pages are
-  unmapped for reclaim, here and in a filesystem's own cache, except those of a
-  locked mapping.
+  16,384-page sweep covers. When reclaim meets dirty pages alone, a mapped page does
+  not wait for its 30 s. Reclaim unmaps the oldest pages itself, here and in a
+  filesystem's own cache, except those of a locked mapping, and frees the clean ones.
 - *One batch.* Every writer runs the same engine. Per batch it takes the
   file's writeback lock; pins up to 256 pages (1 MiB) under the cache lock
   without comparing or copying anything; with the cache lock released
@@ -4931,6 +5084,16 @@ netfilter hooks let the handshake through as it would pass `lo`
 (`loopback_handshake_passes`). Otherwise the socket is connecting, as if nobody
 answered: `EINPROGRESS` where it does not block, and `ETIMEDOUT` in the end.
 
+`SO_ORIGINAL_DST` (80) of `SOL_IP` says where the first segment of a connection went,
+as connection tracking has it, whatever its destination became
+(`socket/original_dst.rs`, `getorigdst`), and of `SOL_IPV6` for an IPv6 connection
+(`ipv6_getorigdst`). An AF_INET6 socket with an IPv4 connection asks `SOL_IP` and gets
+a `sockaddr_in`. Neither UDP nor any other protocol but TCP and SCTP has the option
+(`ENOPROTOOPT`); `EINVAL` when `optlen` does not hold the whole address, which is left
+as it was; `ENOENT` when the connection is not tracked. Both ends of a connection
+within the host have the address of the end that accepted, while its namespace tracks
+connections of that family.
+
 AF_INET and AF_NETLINK sockets retain the creator's network-namespace object,
 not only its numeric id. Accepted sockets inherit that same object.
 Task exit removes the task-table reference, while namespace fds and sockets
@@ -4982,6 +5145,21 @@ and the reserved ports govern every port the kernel picks for a TCP, UDP, SCTP,
 DCCP or MPTCP socket of either family (`narf_net::local_ports`), and
 `IP_LOCAL_PORT_RANGE` narrows it for one socket.
 
+`/proc/sys/net/ipv4/tcp_*` and `somaxconn`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `/proc/sys/net/core` (`tcp_sysctl.rs`) are
+such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
+which the machine has once. Each takes what Linux's `proc_handler` for it takes, by
+`proc_get_long`; anything else is `EINVAL`. `tcp_congestion_control` is `ENOENT` for
+an algorithm that there is not. `tcp_available_congestion_control`,
+`tcp_ehash_entries` and, outside the initial namespace,
+`tcp_allowed_congestion_control` are 0444, for root too
+(`net_sysctl::Writers`, `EACCES`). An algorithm that the latter does not name takes
+`CAP_NET_ADMIN` over the socket's network namespace (`TCP_CONGESTION`, `EPERM`). A
+TCP socket starts with the buffers, the congestion control and the `SO_TXREHASH`
+(also for -1) of its namespace, and
+`TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_SYNCNT`, `TCP_LINGER2`,
+`TCP_RTO_MAX_MS` and `TCP_RTO_MIN_US` read as its sysctls until they are set.
+
 A followed pathname permission probe of `/proc/<pid>/ns/<flavour>` resolves
 the retained nsfs object, rather than treating its rendered
 `<flavour>:[inode]` text as an ordinary symlink target. `AT_SYMLINK_NOFOLLOW`
@@ -5027,7 +5205,8 @@ AF_INET one takes an IPv4 connection before an AF_INET6 one, and one on the
 address before one on any (`compute_score`). The accepted socket has the family
 of its listener, whatever that of the connecting one; `accept`, `getsockname`,
 `getpeername`, `/proc/net/tcp6` and `sock_diag` give the addresses of an AF_INET6
-socket v4-mapped.
+socket v4-mapped. Both list the ends of a connection within the host as those of
+any other, in the state that `TCP_INFO` gives (`socket/tcp_diag.rs`).
 
 Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
 bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
@@ -5036,12 +5215,57 @@ bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
 at the time of the test, for both sockets. A port that the kernel picks is shared
 with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
 when another socket began to listen on the port since the bind
-(`inet_csk_listen_start`); the socket stays bound. The listeners of an
-`SO_REUSEPORT` group share the connections that arrive over loopback. A listener
-holds one of those more than its backlog (`sk_acceptq_is_full`). A blocking
-`connect` then waits for room as long as Linux would send the SYN again
-(`TCP_SYNCNT`), or for `SO_SNDTIMEO`; after that, and at once for a non-blocking
-socket, it is `ETIMEDOUT`.
+(`inet_csk_listen_start`); the socket stays bound. A connect within the host takes
+its port first and then looks for its listener as a SYN of another host does
+(`narf_net::reuseport`). `socket/reuseport.rs` keeps the `SO_REUSEPORT` group of a
+TCP or UDP socket and its place in the chain. `SO_ATTACH_REUSEPORT_CBPF` and
+`SO_ATTACH_REUSEPORT_EBPF` (a `BPF_PROG_TYPE_SOCKET_FILTER`) give the group a
+program and `SO_DETACH_REUSEPORT_BPF` takes it away, with the errnos of
+`reuseport_attach_prog` and `reuseport_detach_prog`. A listener
+holds one connection more than its backlog (`sk_acceptq_is_full`), those of other
+hosts and those of this one together (`narf_net::tcp::backlog`). The SYN of a further
+connect within the host is dropped, and the socket is in `SYN_SENT` with a TCB of the
+stack whose timer sends the SYN again (`socket/syn_wait.rs`, `ConnectOptions::on_syn`): a
+blocking `connect` waits, a non-blocking one is `EINPROGRESS`, `TCP_SYNCNT` ends both with
+`ETIMEDOUT`. Each SYN looks for a listener anew. One that finds none is refused, one that
+finds a full queue counts as `ListenOverflows` and `ListenDrops`, and for one that finds
+room the socket gets the two rings of a connection within the host in place of its TCB,
+with the epoll registrations that this had (`Readiness::move_persistent`).
+The window of an end begins as what its receive buffer gives, 64 KiB by default, and grows up
+to half of `tcp_rmem[2]` while its reader takes more in each round trip, unless `SO_RCVBUF`
+was set or `tcp_moderate_rcvbuf` is 0 (`socket/tcp_window.rs`, `tcp_rcv_space_adjust`).
+`TCP_WINDOW_CLAMP` lowers it. The ring takes as much, and never less than 64 KiB: past a
+smaller window that is what waits in the send buffer of the other end. The segments that are
+counted hold half of the largest window at most.
+The first send to an end that has closed the connection succeeds and brings a reset,
+which is `EPIPE` (`socket/loopback_end.rs`). Once both ends have sent a FIN, or one a
+reset, `getpeername` is `ENOTCONN`. The end that sent the first FIN is in TIME-WAIT then, or
+in FIN-WAIT-2 while its socket is closed and the other end is open: the listings have it
+without a socket, and it holds its port as one with another host does
+(`SocketFile::left_within_host`, `narf_net::tcp::tw`). A socket that lets go of its connection with
+connect(2) to AF_UNSPEC has an `ECONNRESET` itself (`tcp_disconnect`), until a call takes
+it or the next connect.
+With `TCP_DEFER_ACCEPT` the listener's end of such a connection is half-open at
+first (`socket/accept_queue.rs`), as with one from elsewhere (`narf_net::tcp::defer`):
+the client is connected, and `accept` returns the connection when data or a FIN has
+come, in that order, or when the timeouts that the option stands for are over. Until
+then it counts against the SYN queue, with the half-open ones of other hosts. An
+overflow drops the SYN of any connection within the host or, with SYN cookies, has
+it accepted at once. Data does not establish a connection while the accept queue is
+full: `accept` does when it has made room, or with `net.ipv4.tcp_abort_on_overflow` the
+connection is reset. Each time that there is none counts as `ListenOverflows` and
+`ListenDrops`, and after as many timeouts as a SYN-ACK is sent again (`TCP_SYNCNT`,
+`tcp_synack_retries`, `SynAckTimer`) the listener forgets the connection: a client whose
+data nobody took is reset then, another one when it sends some. One that waits counts as young until its first timeout, and
+`/proc/net/tcp` shows it as `SYN_RECV`. If the listener closes first, the client learns
+of that when it sends. One that its client resets is gone, and `accept` does not return
+it.
+An end of a connection within the host that closes with unread data or an `SO_LINGER`
+of 0 seconds, or disconnects (`connect` to AF_UNSPEC), resets it, and so does a listener
+that stops, for the connections it has not accepted. The other end then has the error of
+`tcp_reset` (`RingBuf::reset_peer`): `ECONNRESET`, or `EPIPE` after a FIN. The first call
+that comes upon it returns it, once: a receive after the data that came before the reset,
+a send or `SO_ERROR` at once. Until then `poll` has `POLLERR`.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
@@ -5050,15 +5274,38 @@ The TCP socket-option compatibility surface validates and round-trips Linux
 zero for `TCP_IS_MPTCP`. Unknown protocol options return `ENOPROTOOPT` and are
 never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
-honors short-buffer truncation, and fills transport metrics from the live TCB;
-untracked statistics are zero.
+honors short-buffer truncation, and fills transport metrics from the live TCB,
+with the segments and bytes that it sent and received, and its losses and timeouts
+(`narf_net::tcp::traffic`). The time since data was sent or came in last counts from
+when the connection opened if there was none, and without a connection from the start of
+the clock (`tcp_jiffies32` less 0).
+`narf_net::tcp::delivery` has the delivery rate, by a mark on each segment that is sent
+(`tcp_rate_gen`), and the times for which the connection was busy, or limited by the
+peer's window or by the send buffer (`tcp_chrono_start`). A socket without a connection
+shows what one begins with (`tcp_init_sock`). A listener has the number of
+connections that wait for `accept` in `tcpi_unacked` and its backlog, as `listen` limited
+it, in `tcpi_sacked`. The ends of a connection within the host have what they counted
+(`narf_net::tcp::within_host::End::info`): the segments and bytes sent and received, the
+times since the last ones, what is not acknowledged or not sent yet, the windows and the
+round trip of the handshake. No segment is lost and few are on the way, so that the
+congestion window stays what it is at first. `tcpi_snd_mss`, which is what `TCP_MAXSEG`
+reads there too, is the least of the MTU of `lo` and the `TCP_MAXSEG` of both sockets, at
+most half of the window. The delivery rate is that of what was acknowledged, for which an ACK
+is taken to need the round trip of the handshake (`tcp_rate_gen`). The end was busy while
+something waited to be sent or acknowledged, and limited by the window while the other one
+had no room (`tcp_chrono_start`). There is no send buffer, and so no time for which one was
+full. An end whose socket has chosen BBR runs its model for `INET_DIAG_BBRINFO`
+(`End::set_congestion_control`).
 TCP options configured before a wired `connect` or `listen` are applied when
 the TCB is created. Accepted sockets inherit the listener's option state and
 apply the transport-effective values to the accepted child TCB.
 The pre-connect `TCP_SYNCNT` value is passed into active-open TCB creation.
-`TCP_NOTSENT_LOWAT`, `TCP_DEFER_ACCEPT`, and `TCP_THIN_LINEAR_TIMEOUTS` are
-forwarded to live TCBs and control write backpressure, accept readiness, and
-RTO backoff respectively. `TCP_THIN_DUPACK` matches current Linux as an
+`TCP_NOTSENT_LOWAT`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`, and
+`TCP_THIN_LINEAR_TIMEOUTS` are forwarded to live TCBs and control write
+backpressure, accept readiness, the largest window offered, and RTO backoff
+respectively. A connection reads its own `TCP_WINDOW_CLAMP`, which is at most its
+receive buffer; one that is opened later starts with it and with `SO_RCVBUF`, so
+that its SYN offers no more. `TCP_THIN_DUPACK` matches current Linux as an
 accepted no-op that reads back zero.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
@@ -5078,6 +5325,16 @@ one it was made from, which can be set once (`EBUSY`), and to "global" from a
 "global" one only (`EPERM`); it is written in the namespace itself, a `net.*`
 sysctl like `ip_local_port_range`. AF_VSOCK ports below 1024 need
 CAP_NET_BIND_SERVICE (`EACCES`).
+
+An AF_INET6 one of SCTP, DCCP or MPTCP on `::` takes connections over IPv4 too
+unless `IPV6_V6ONLY` is set, opens them to v4-mapped addresses, and has v4-mapped
+names for them (`socket/alt_addr.rs`, `alt_proto::place`). Who shares a port is as for
+TCP (`inet_rcv_saddr_equal`); for SCTP 0.0.0.0 is any address to an AF_INET6 socket
+(`sctp_inet6_cmp_addr`). DCCP and MPTCP take and refuse addresses as TCP does, and
+have the address of the connection as their own afterwards. SCTP keeps the one it was
+bound to, takes a `sockaddr_in` on an AF_INET6 socket that is not IPv6-only, and
+says `EINVAL` of every sockaddr that it cannot use (`sctp_sockaddr_af`,
+`sctp_verify_addr`). The name of a peer stays when the peer closes.
 
 What waits at a receiver is limited. An MPTCP stream holds half of the
 receiver's `SO_RCVBUF` and the sender's `SO_SNDBUF`; an AF_VSOCK stream the
@@ -5099,9 +5356,9 @@ A listener holds one connection more than its backlog. The next one is
 MPTCP. A socket that does not ask for a port gets one that nobody has.
 
 AF_INET `SOCK_DGRAM` with `IPPROTO_ICMP` is a distinct unprivileged echo
-endpoint rather than a UDP or raw-ICMP alias. Socket creation assigns a
-namespace-scoped echo identifier, returned in the `sin_port` field of local
-addresses. `sendto` accepts Echo Request datagrams, derives the wire
+endpoint rather than a UDP or raw-ICMP alias (`socket/ping.rs`). bind(2) names its
+echo identifier as the port, or its first connect or send gives it one
+(`ping_get_port`); it is the `sin_port` of the local address. `sendto` accepts Echo Request datagrams, derives the wire
 identifier and checksum from that socket, and routes through the ICMP echo
 path; Echo Replies that carry the identifier are returned as datagrams with
 their peer address, and dropped while the unread ones fill `SO_RCVBUF`. When
@@ -5109,6 +5366,17 @@ no identifier is free, bind(2) is `EADDRINUSE` and connect(2) and the send
 calls are `EAGAIN`. `MSG_PEEK`, readiness (`POLLIN` once a reply is queued and `POLLOUT`
 while live), `FIONREAD`, connect/disconnect, and shutdown use the same durable
 per-socket state. Other ICMP types and `listen`/`accept` are unsupported.
+A disconnect gives back an address and an identifier that bind(2) did not name.
+
+AF_INET6 `SOCK_DGRAM` with `IPPROTO_ICMPV6` is the same over IPv6
+(`net/ipv6/ping.c`), and shares its identifiers with AF_INET. It is an IPv6-only
+socket. bind(2) takes `::` and addresses of this host, a link-local one with its
+scope; a group or a v4-mapped address is `EINVAL`. A send takes an Echo Request or
+Extended Echo Request of code 0 to an IPv6 address, else `EINVAL`. The messages of
+`ip6_datagram_send_ctl` count, but for a source and extension headers. A request to an
+address of this host is answered before the send returns. `/proc/net/icmp` and
+`/proc/net/icmp6` list the sockets with an identifier. `SO_REUSEADDR` is on at first
+for ping and raw sockets (`INET_PROTOSW_REUSE`).
 
 AF_INET `SOCK_DGRAM` (UDP) follows Linux `net/ipv4/{af_inet,udp,
 datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
@@ -5116,7 +5384,8 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   `AF_UNSPEC`+`INADDR_ANY` (`EAFNOSUPPORT`), and a local, broadcast,
   multicast or wildcard address (`EADDRNOTAVAIL`); a second bind is `EINVAL`.
   Port 0 allocates a port of `ip_local_port_range`, searched from a random one
-  (`udp_lib_get_port`), that conflicts with no binding of either family.
+  (`udp_lib_get_port`), that no socket has whose address and device overlap,
+  whatever options would let two share a port that both name.
   Bindings conflict (`EADDRINUSE`) when
   their addresses overlap (`INADDR_ANY` overlaps everything) and their
   devices are compatible, unless both set `SO_REUSEADDR`, or both set
@@ -5138,6 +5407,19 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   (broadcast without `SO_BROADCAST`), `EMSGSIZE` (payload > 65507), a pending
   socket error, `EPIPE` after `SHUT_WR` (no `SIGPIPE`). A broadcast is also
   delivered to every matching local listener.
+- The checksum of a datagram of more than 76 bytes from another host is looked at when it is
+  read (`socket/udp_rcv.rs`); until then it waits and is charged as any other. `recvmsg`, with
+  `MSG_PEEK` too, drops wrong ones and gives the next that is right (`udp_recvmsg`,
+  `udpv6_recvmsg`). So do `SIOCINQ` and, for a socket without `O_NONBLOCK`, `poll`
+  (`first_packet_length`), which count them for UDP of IPv4. For a socket with a filter it is
+  looked at on arrival. One without a checksum over IPv6 is for a socket with
+  `UDP_NO_CHECK6_RX` (`UdpSum::Missing`).
+- A UDP socket counts the datagrams that it drops: for a full `SO_RCVBUF`, its filter or a
+  wrong checksum (`udp_drops_inc`). A raw one counts those for a full `SO_RCVBUF` and over
+  IPv6 for a wrong checksum (`sk_drops_inc`), a raw ICMPv6 one in
+  `narf_net::ipv6::icmp6_sock` (`SocketFile::all_drops`). `/proc/net/udp`, `udp6`, `raw` and
+  `raw6`, `SO_MEMINFO` and, for UDP, sock_diag show how many, and with `SO_RXQ_OVFL` a datagram has a control message with the number of
+  those dropped before it, if there were any.
 - Receive-side socket selection is `__udp4_lib_lookup`: exact-address sockets
   before wildcard ones, connected sockets only for their peer and outranking
   unconnected ones, device-bound sockets only for their device, ties to the
@@ -5153,6 +5435,33 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   reaches only a socket with `IP_RECVERR` / `IPV6_RECVERR`
   (`__udp4_lib_err`, `__udp6_lib_err`), and reading an error from the error
   queue makes the next one there the pending one (`sock_dequeue_err_skb`).
+  With an ICMP error come the control messages that the socket asked for, about the
+  packet of the error (`SocketFile::recv_error_cmsgs`): timestamps, `IPV6_PKTINFO`,
+  `IPV6_HOPLIMIT`, `IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, or over IPv4 `IP_PKTINFO`,
+  `IP_TTL`, `IP_TOS` and `IP_ORIGDSTADDR`, and `IP_RECVERR` or `IPV6_RECVERR` last.
+  `IP_RECVERR_RFC4884` puts where the extensions of the error begin into `ee_data`. A
+  local error has none of them.
+- An IPv6 message that is too long for one packet leaves a local error with the length
+  that would do (`SocketFile::ip6_too_long`, `ipv6_local_error`), and with
+  `IPV6_DONTFRAG` and `IPV6_RECVPATHMTU` the next receive returns 0 and an
+  `IPV6_PATHMTU` message (`ipv6_recv_rxpmtu`).
+- Raw and ping sockets hear of ICMP errors about what they sent (`socket/raw_err.rs`:
+  `raw_err`, `ping_err`, `rawv6_err`): each with `IP_RECVERR` / `IPV6_RECVERR`, a
+  connected one without of the hard ones. The entry holds the ICMP message, for
+  `IP_HDRINCL` the whole packet; a ping socket is told of a source quench and a redirect
+  as `EREMOTEIO`. A pending error is reported by the next send or receive and by
+  `POLLERR`.
+- An ICMP error that ends the handshake of a TCP socket is in its error queue too,
+  whatever `IP_RECVERR` says, with the segment from its TCP header on (`opening4`,
+  `opening6`; `tcp_v4_err`, `tcp_v6_err`), and so is that nobody answers for the next
+  hop. To read it there takes it out of `SO_ERROR`.
+- `IP_PKTOPTIONS` and `IPV6_2292PKTOPTIONS` of a stream socket are control messages in
+  the buffer of `getsockopt` for what it asked to receive (`socket/pkt_options.rs`):
+  with IPv4 how the segment arrived that opened an accepted connection, with IPv6 also
+  what the last segment in order had, and its whole packet if that had extension headers
+  or a flow label that the socket asked for (`narf_net::tcp::pkt_options`,
+  `tcp_v6_do_rcv`), first the SYN. A connection that the socket opened begins with no
+  device and a TTL of 1. Other sockets have `ENOPROTOOPT`.
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned
@@ -5173,7 +5482,8 @@ reported on received datagrams, and used as the outbound interface selector.
 `IPV6_V6ONLY` requires a full integer option and may be changed only before
 the socket owns a local port, matching `do_ipv6_setsockopt`'s `inet_num`
 guard; connected stream sockets and raw sockets have one too. A new AF_INET6
-socket has the value of `/proc/sys/net/ipv6/bindv6only` (`inet6_create`), and a
+socket has the value of `/proc/sys/net/ipv6/bindv6only` in its network namespace
+(`inet6_create`), which starts with 0, and a
 `bind` to an address that is neither `::` nor v4-mapped sets the option
 (`__inet6_bind`). A datagram bind
 reads the option, and looks whether the socket is bound, with
@@ -5183,6 +5493,13 @@ middle of the other. A connect autobinds first, and then checks the option
 against a mapped peer. V6ONLY rejects a mapped bind with `EINVAL`, mapped
 connect/send with `ENETUNREACH`, and a connect to an AF_INET address with
 `EAFNOSUPPORT`.
+
+`IP_MTU`, `IPV6_MTU` and `IPV6_PATHMTU` show the MTU of the route from a connected
+socket to its peer (`SocketFile::dst_mtu`): of `lo` for an address of this host, for a
+v4-mapped peer that of IPv4, for a TCP connection the one its segments go by. A socket
+without a peer has none (`ENOTCONN`). An ICMP error about the size of a datagram changes it
+(`narf_net::ip_pmtu`); `IP_PMTUDISC_DONT` is not told of the error. A new socket has
+`IP_PMTUDISC_DONT` where `net.ipv4.ip_no_pmtu_disc` is not 0, else `IP_PMTUDISC_WANT`.
 
 Without V6ONLY an AF_INET6 datagram socket carries IPv4 as an AF_INET one does.
 It receives IPv4 datagrams, from this host and from others, on `::` and on a
@@ -5195,13 +5512,17 @@ source then only as a v4-mapped address (`EINVAL`, `ip_cmsg_send`). What a
 socket sends over IPv4 is from an address of this host, whether the socket is
 bound to it or `IP_PKTINFO` names it (`ENETUNREACH`,
 `ip_route_output_key_hash_rcu`), unless it has `IP_TRANSPARENT`; over IPv6
-`IPV6_PKTINFO` names one of this host's (`EINVAL`, `ip6_datagram_send_ctl`),
-unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
+`IPV6_PKTINFO` names one of this host's, an anycast address too (`EINVAL`,
+`ip6_datagram_send_ctl`), unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
 host, 127.0.0.1 for a socket bound to a v4-mapped address, which reaches no IPv6
 one (`EAFNOSUPPORT`). `socket/udp_demux.rs` decides for both families who gets a
 datagram: the socket on its address before one on any, and of those a connected
-one, one bound to the interface and then an AF_INET one first (`compute_score`);
-a `SO_REUSEPORT` group, the sockets of one uid, shares the flows. A datagram to
+one, one bound to the interface, an AF_INET one and one with `SO_INCOMING_CPU` for
+this CPU first (`compute_score`), and the newest of equal ones. A packet for a socket
+with a peer, UDP or TCP, sets that option to its CPU. A `SO_REUSEPORT`
+group, the sockets of one uid, shares the flows, or goes by its program. A
+connect that gives a socket its address takes it out of its group
+(`udp_lib_rehash`). A datagram to
 an IPv4 group or broadcast address goes to every matching socket of both
 families (`__udp4_lib_mcast_deliver`), and an ICMP error to the one that would
 get the answer.
@@ -5209,21 +5530,71 @@ get the answer.
 With an IPv4 datagram `recvmsg` on an AF_INET6 socket gives `IPV6_PKTINFO` with
 the v4-mapped destination, if asked for, and then the IPv4 control messages that
 the socket asked for with its `IPPROTO_IP` options, but not `IPV6_HOPLIMIT`,
-`IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
-(`udpv6_recvmsg`). An error about an IPv4 datagram, which the socket asks for
+`IPV6_TCLASS`, `IPV6_FLOWINFO` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
+(`udpv6_recvmsg`). `IPV6_FLOWINFO` has the traffic class and the flow label as they are in
+the header, for a packet that has one of them. A raw IPv6 socket of IPPROTO_RAW with
+`IPV6_ROUTER_ALERT` gets, whole, each packet that a router is to pass on and whose Router
+Alert option has that value (`ip6_call_ra_chain`), of its device if it is bound to one and
+of its own namespace if it has `IPV6_ROUTER_ALERT_ISOLATE`; the packet is not passed on.
+A raw IPv4 socket with `IP_ROUTER_ALERT` gets those of its own protocol so
+(`ip_call_ra_chain`). For a packet with options, `recvmsg` gives them as `IP_RECVOPTS`, and as
+`IP_RETOPTS` those to set for an answer; if there can be none, it sets `MSG_CTRUNC`
+(`ip_cmsg_recv_retopts`). An error about an IPv4 datagram, which the socket asks for
 with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
-(`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
-`bind`).
+(`ipv6_recv_error`). A raw IPv6 socket gets what is behind all headers of the packets of
+its protocol (`raw6_local_deliver`). It carries no IPv4 (`EADDRNOTAVAIL` from `bind`).
 
-`IPV6_ADDRFORM` with AF_INET makes a TCP or UDP socket that is connected to a
-v4-mapped address an AF_INET one for good (`socket/addrform.rs`).
-`SocketFile::family` is the family that a socket has now, `domain` the one it was
-made with. The socket keeps its connection, port, options and the IPv4 datagrams
-that wait, leaves its IPv6 groups, and has AF_INET addresses, options and
-`SO_DOMAIN`. It is `ENOTCONN` for a socket without a peer, `EADDRNOTAVAIL` for one
-with an IPv6 peer, `EBUSY` with a `TCP_ULP` or in a sockmap, and `ENOPROTOOPT` for
-a raw socket. It alone locks both tables of bound UDP sockets at once, the IPv6
-one first.
+The `SOL_IP` and `SOL_IPV6` control messages of `sendmsg` count for the one
+message of a datagram, raw or ping socket (`socket/send_ctl.rs`). They are read
+once it is known where the message goes, those of the other version not at all.
+Over IPv4 (`ip_cmsg_send`): `IP_TTL`, `IP_TOS`, which is its priority too,
+`IP_PKTINFO`, `IP_RETOPTS` and `IP_PROTOCOL`. Over IPv6
+(`ip6_datagram_send_ctl`): `IPV6_HOPLIMIT`, `IPV6_TCLASS`, `IPV6_DONTFRAG`,
+`IPV6_FLOWINFO`, `IPV6_PKTINFO`, and the extension headers `IPV6_HOPOPTS`,
+`IPV6_DSTOPTS`, `IPV6_RTHDRDSTOPTS` and `IPV6_RTHDR` of type 2, which need
+CAP_NET_RAW (`EPERM`) but for the last; the RFC 2292 names do as well. Another
+length, a value out of range, hop-by-hop options twice or an unknown message is
+`EINVAL`. `SO_MARK` as a message is the mark of the send and needs CAP_NET_RAW or
+CAP_NET_ADMIN.
+
+With `MSG_CONFIRM` such a socket says that the other end has answered
+(`dst_confirm_neigh`, `socket/confirm.rs`): the neighbour on the way there is known to be
+there, as if it had said so itself, once the message is sent. `MSG_PROBE` looks up the way
+and gives its error, but sends nothing and returns the length; with `MSG_CONFIRM` it
+confirms the neighbour. Of a datagram that is put together with `MSG_MORE` or `UDP_CORK`
+the flags of the first part count.
+
+`IP_OPTIONS` gives every packet of such a socket options (`narf_net::ip_options`:
+checked, `EINVAL`, and compiled as `ip_options_compile`), and the options with the
+names of the extension headers give it those (`ipv6_set_opt_hdr`), unless a message
+of the send has its own. A stream socket checks `IP_OPTIONS` and reads them back,
+its segments have none, and it has no such extension headers. With
+`IPV6_FLOWINFO_SEND` the flow label is that of the `sockaddr` of the send or of the
+connect, for TCP too. A packet that is not bound to a device leaves by that of
+`IPV6_PKTINFO`, then by `IPV6_MULTICAST_IF` or `IPV6_UNICAST_IF`.
+
+An AF_INET6 socket stays one for good: `IPV6_ADDRFORM` is `ENOPROTOOPT`, to set and
+to get, as in Linux 7.4 (`do_ipv6_setsockopt`).
+
+An AF_INET6 socket that is no TCP socket joins multicast groups of a device
+(`IPV6_ADD_MEMBERSHIP`, `MCAST_JOIN_GROUP`) and may name the sources that it
+excludes there (`MCAST_BLOCK_SOURCE`) or those alone that it wants
+(`MCAST_JOIN_SOURCE_GROUP`), or set and read all at once (`MCAST_MSFILTER`, a
+`struct group_filter`): at most `net.ipv6.mld_max_msf`, and as many as its option
+memory has room for. The last wanted source that goes, or a filter that wants
+nobody, leaves the group. A datagram reaches the socket only from a source that it
+hears (`inet6_mc_check`), and the device only one that some socket there hears.
+`IPV6_JOIN_ANYCAST`, of a TCP socket too, shares an address of a subnet of the
+host, or any on a router, and needs CAP_NET_ADMIN over the network namespace.
+All of it ends with the socket, and an accepted connection has none of what its
+listener joined (`socket/sockopt/mcast6.rs`).
+
+The IPv4 groups of a socket are kept the same way, at most
+`net.ipv4.igmp_max_memberships` with `igmp_max_msf` sources each, by the options
+that name a device by its address (`IP_ADD_MEMBERSHIP`, `IP_BLOCK_SOURCE`,
+`IP_ADD_SOURCE_MEMBERSHIP`, `IP_MSFILTER`) and by the `MCAST_*` options of level
+IP. A datagram or raw socket hears a group that it has not joined on the device
+while `IP_MULTICAST_ALL` is set (`ip_mc_sf_allow`, `socket/sockopt/mcast4.rs`).
 
 IPv4 and IPv6 UDP bindings share one atomic port reservation space
 (`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and
@@ -5253,11 +5624,12 @@ the copy of the options until the TCB is in it, so an option set meanwhile is in
 that copy or finds the TCB. A listener's TCB gets its options the same way. A
 kTLS context's transmit side is taken before its receive side.
 
-`AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
-caller’s transport header and payload on the selected IPv4 route. A raw UDP
+`AF_INET/SOCK_RAW` transmits what the caller gives as the payload of an IPv4 packet of the
+socket's protocol, whatever that is, on the selected IPv4 route. A raw UDP
 probe supplies its own ports, length and checksum and can select its hop
 limit with `IP_TTL`. With `IP_HDRINCL`
-the caller supplies the IPv4 header and its options. Each matching raw socket
+the caller supplies the IPv4 header, its protocol and its options, as always with
+`IPPROTO_RAW`. Each matching raw socket
 in the receiving network namespace obtains the complete IPv4 datagram with
 the IPv4 header, filtered by protocol, bound address, connected peer and
 bound device. A matching UDP datagram socket also receives the payload
@@ -5270,6 +5642,23 @@ requires `CAP_NET_RAW` in the network namespace's owning user namespace.
 
 AF_INET6 registers `SOCK_RAW` with `IPPROTO_ICMPV6` (58) and other raw protocols;
 opening one requires `CAP_NET_RAW` authority and must not return `EAFNOSUPPORT`.
+The port in the local name of a raw socket is its protocol (`inet_create`).
+The port of a destination is the protocol of the message, 0 for that of the socket. Only an
+`IPPROTO_RAW` socket may name another one, else it is `EINVAL` (`rawv6_sendmsg`).
+`IPV6_CHECKSUM` (`socket/raw6_options.rs`, `do_rawv6_setsockopt`) names the place of a checksum
+over the message and the pseudo-header: the kernel puts it into what the socket sends, and
+drops a packet for it whose checksum is wrong. It is on at 4 for mobility headers, and at 2
+for ICMPv6, where only the level `IPPROTO_RAW` moves it or, with -1, takes it away
+(`icmp6_sock::set_checks`). With `IPV6_HDRINCL`, which `IPPROTO_RAW` sockets have
+from the start, a message begins with its own IPv6 header and is sent as it is to the address
+of the send, up to the MTU of the device (`rawv6_send_hdrinc`,
+`narf_net::ipv6::raw::send_whole`).
+Those of other protocols than ICMPv6 send their payload in an IPv6 packet of the protocol,
+without a checksum of the kernel's, and get what comes in for it from other hosts
+(`narf_net::ipv6::raw`) and from this one, each matching socket its copy
+(`inet6_raw::deliver`). A socket filter of a raw socket sees each packet, ICMPv6 too,
+from its transport header on before it is queued, and says how much of it is kept
+(`Icmp6Rx::kept_by`).
 Native IPv6 raw sockets retain 128-bit local and peer addresses, link-local /
 scope-id routing, and Linux RFC 3542 input filtering via `setsockopt`/`getsockopt`
 with `IPPROTO_ICMPV6` level and `ICMP6_FILTER` (256-bit type mask where bit 0
@@ -5292,6 +5681,13 @@ netfilter and user messages are covered, and the kernel's uevents: one about som
 no network namespace comes once for each namespace that the initial user namespace
 owns.
 
+A message to the kernel on a NETLINK_KOBJECT_UEVENT socket is a uevent for the group-1
+members of its network namespace (`uevent_net_rcv`). The sender needs CAP_SYS_ADMIN
+over that namespace, and so does the socket's opener unless the message has an address
+(`EPERM`); one that is too long is `EINVAL`. It comes from port id 0 with the ids of
+its sender. A uevent of the kernel about a device of a namespace has the ids of root in
+the user namespace that the namespace belongs to, and any other those of the host's.
+
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
 `SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
@@ -5310,7 +5706,8 @@ require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
-return `EINVAL`.
+return `EINVAL`. `SIOCSIFFLAGS` sets all the flags of `iface::flags` to those of
+`ifr_flags`, and the listeners of `RTNLGRP_LINK` hear of those that changed.
 
 The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
 netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
@@ -5408,7 +5805,9 @@ Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
 keeps `p_memsz` with `p_filesz = 0`. The headers come from a snapshot of the
 mappings, the contents from a look at each page when its turn comes
-(`AddressSpace::read_dump_page`), which reads a swapped-out page back: a page
+(`AddressSpace::read_dump_page`), which reads a swapped-out page back. A private mapping
+is written up to its last page in memory or in swap. Shared memory
+gives every page that it has, mapped here or not, as reclaim unmaps them: a page
 that a task sharing the address space has unmapped since, that swap could not
 give back, or whose frame is not System RAM, is written as zeros.
 LINUX-GAP: the dump does not wait for those tasks to stop first
@@ -5510,7 +5909,8 @@ open to any user, but without `CAP_NET_RAW` the socket sends only the commands
 and receives only the events of Linux's `hci_sec_filter`; a raw socket that set
 no `HCI_FILTER` receives nothing. `HCI_CHANNEL_CONTROL` is open too: a socket
 bound without `CAP_NET_ADMIN` stays untrusted and gets the read-only mgmt
-commands and the adapter events. Every raw and user socket has its own queue of
+commands and the adapter events. A mgmt socket gets no event for what it has
+changed itself, and the late end of a command goes to its own socket alone. Every raw and user socket has its own queue of
 at most 256 unread packets.
 
 AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
@@ -5553,7 +5953,17 @@ last or what the link got since, and the link's key length. Asking it for
 more with `BT_SECURITY` has the link secured again, and what the socket sends
 waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
 `L2CAP_LM` only sets the level. While the socket is connecting `BT_SECURITY`
-is EINVAL, though the level is kept.
+is EINVAL, though the level is kept. A listener with `L2CAP_LM_MASTER` or
+`RFCOMM_LM_MASTER` has this side ask to be the central of the BR/EDR links that
+come in, as `HCISETLINKMODE` (CAP_NET_ADMIN) does for a controller whatever
+listens; HCIGETDEVINFO shows that mode. While a socket has the controller for
+itself with `HCI_CHANNEL_USER`, `HCISETLINKMODE` and `HCIDEVDOWN` are EBUSY and
+`HCIDEVUP` is EALREADY. A bind to that channel takes the controller
+(`hci_sock_bind`): ENODEV without one, EBUSY while it is on or another socket
+has it, EUSERS while another one is just taking it, ERFKILL while it is blocked.
+The socket gets every packet of it and the native stack none, and it is off and
+there for the others again when the socket is closed. A bound HCI socket is not
+bound again (EALREADY) unless its controller has gone.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time
@@ -5658,6 +6068,28 @@ snapshot. Counters saturate at `u64::MAX`. Failed and zero-byte calls still coun
 as attempts; a parked call reissued by the kernel adds only transferred bytes.
 Exec retains the task's counters, and the last task reference releases them.
 
+### 3.6.1 Memory that a task has the kernel make
+
+What Linux allocates with `SLAB_ACCOUNT` or `GFP_KERNEL_ACCOUNT` is charged here to
+the memory cgroup of the task that has it made (`narf_memory::KernelCharge`), until
+the last user is gone: tasks, credentials, mappings, open files and descriptor
+tables, namespaces, contexts of `fsopen`, pipes and their buffer arrays, queued
+signals, POSIX timers, semaphore sets and undo lists, message queues and messages,
+shared memory segments, and the marks of inotify and fanotify. An event that waits
+in a group of inotify or fanotify is charged to the cgroup of the group. When it
+has no room the queue overflows, except with `FAN_UNLIMITED_QUEUE`, whose events
+are charged past the limit.
+
+Room is made before a lock is taken: `kmem::charge_first` keeps it ready on the
+CPU, and the object is charged as it is made. Without room the call is `ENOMEM`,
+before anything has changed, or has the errno that Linux has there: `ENFILE` for a
+pipe, `EAGAIN` for a POSIX timer, `ENOSPC` for a memfd. The common calls that make
+a file ask with `fd::room_to_open`; without a free descriptor they are `EMFILE`
+first. A task that changes its CPU in between is charged past the limit instead, and
+so are the files of other calls, credentials, undo lists, and mappings that a call
+cuts in two. Keys, eventfd, timerfd, signalfd and epoll instances are
+charged to nobody by Linux; an epoll watch is charged.
+
 ### 3.7 IA-32 compat ABI (x86_64)
 
 NARF runs i386 Linux programs the way Linux does with `CONFIG_IA32_EMULATION`
@@ -5695,9 +6127,8 @@ an address space of its own class (`load_elf_into_at_file` answers
 - The interpreter must be ELF32 and takes the next span of the mmap cursor
   (`load_elf_interp` through `get_unmapped_area`). The kernel applies no
   relocation to an ELF32 interpreter (`Elf32_Rel` addends are in place).
-- The stack is the 8 MiB reservation ending at `COMPAT32_USER_STACK_TOP` =
-  `TASK_SIZE_32` (`COMPAT32_USER_STACK_BASE` below it), jittered like the
-  64-bit one. The startup block is `create_elf_tables` with `Elf32_Addr`
+- The stack ends at `COMPAT32_USER_STACK_TOP` = `TASK_SIZE_32`, or up to 8 MiB
+  below it, and is as large as the 64-bit one of the same program. The startup block is `create_elf_tables` with `Elf32_Addr`
   words: 4-byte argc/argv/envp, 8-byte `Elf32_auxv_t`, AT_PHENT 32, AT_PLATFORM
   "i686", AT_EXECFN, `esp` 16-byte aligned. No vDSO is mapped and neither
   AT_SYSINFO nor AT_SYSINFO_EHDR is emitted (Linux with `vdso32=0`); no TLS is
@@ -5879,7 +6310,9 @@ compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
   MSG_CTRUNC, and the fds that did not fit are closed again.
 
 setsockopt (366) and getsockopt (365) move the old SO_RCVTIMEO/SO_SNDTIMEO
-as an `old_timeval32`. `socketcall` (102) reads its 32-bit argument words
+as an `old_timeval32`, and the group options from `MCAST_JOIN_GROUP` to
+`MCAST_MSFILTER` with the first address right behind the interface
+(`struct compat_group_req` and its like). `socketcall` (102) reads its 32-bit argument words
 (`nas[]`) and serves each call as its direct entry.
 
 The native handlers read and write a `struct msghdr` through user pointers.
@@ -6033,6 +6466,8 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
   `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
   no-pad, max payload) for TLS sockets.
+  A request with the bit of `INET_DIAG_VEGASINFO` gets `INET_DIAG_BBRINFO` for
+  a connection with another host that uses BBR (`bbr_get_info`).
 - TLS and sockmap are mutually exclusive (Linux v7.3). On a socket some
   sockmap holds (`ktls_psock_attached()`, §3.10) `TLS_TX` / `TLS_RX` and
   TLS `recvmsg` are `EINVAL`, like Linux's psock checks in
@@ -6111,8 +6546,7 @@ LINUX-GAP: UDP / AF_UNIX / vsock sockets cannot be added.
 
 ### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
 
-x86_64 only (167, 168; ia32 87, 115). aarch64 page tables have no swap entries
-yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
+Numbers 167 and 168 on x86_64 (ia32 87 and 115), 224 and 225 on aarch64.
 
 `swapon(path, flags)` checks in Linux's order: unknown flags (`EINVAL`),
 `CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),
@@ -6121,11 +6555,14 @@ for every area, as in current Linux (older releases count down from -2), and
 areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
 once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
-`swapoff(path)` stops new pages, then reads every page back into the address
-spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
-(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
-Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
-dropped with it.
+`swapoff(path)` stops new pages, then reads every page back, those of shared memory into
+their files first (`shmem_unuse`), where one that cannot be read is lost, and the others
+into the address
+spaces that own it, and takes those that have a slot only for the swap cache out of
+that. A signal that would be acted on (`EINTR`) or a lack of memory (`ENOMEM`) puts
+the area back into use. A page that the device cannot read does not: whoever has it gets
+`SIGBUS` for it from then on. The pages of a process that exits meanwhile are
+dropped with it. There can be 31 areas at a time.
 
 ### 3.12 Keys and keyrings (`add_key`, `request_key`, `keyctl`)
 
@@ -6524,9 +6961,17 @@ that its threads share, and a fork copies it:
 
 `oom_score` is the number by which the OOM killer picks (`oom::oom_badness`):
 resident, swapped and page-table pages, plus `oom_score_adj` thousandths of all
-memory, shown in Linux's range of 0 to 2000. `vm.panic_on_oom` asks for a panic
+memory, shown in Linux's range of 0 to 2000. With `vm.oom_kill_allocating_task` it
+takes the process that asked for the memory instead, if that may be killed. `vm.panic_on_oom` asks for a panic
 instead: with 1 when the machine is out of memory, with 2 at a memory cgroup's
-limit too, and when only the nodes of a policy or a cpuset are full.
+limit too, and when only the nodes of a policy or a cpuset are full. With nobody left
+to kill, for a task that waits for memory of the machine, the kernel panics whatever it
+says (`out_of_memory`), but not while a process that was killed still has memory.
+Before each of these, and with up to ten kills in five seconds, the log has who asked
+for what, the stack and the state of memory (`dump_header`), in the lines of Linux
+(`alloc_report`), and with `vm.oom_dump_tasks`, on at first, a table of the processes that
+can be chosen (`dump_tasks`). It has all but that table of an allocation of the kernel
+that fails or takes long.
 
 A login (`loginuid`, `sessionid`) belongs to the task and is inherited. The
 first write is free, and to change it needs `CAP_AUDIT_CONTROL`; each login gets

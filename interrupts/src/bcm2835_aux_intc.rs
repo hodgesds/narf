@@ -230,6 +230,15 @@ pub fn handle_pending() -> crate::dispatch::IrqStatus {
     }
 }
 
+/// Demultiplexing touches only this module's state; each child's handler
+/// runs in its own declared domain.
+const CHAINED_ACTION: crate::dispatch::IrqAction = crate::dispatch::IrqAction {
+    name: "bcm2835-aux-intc",
+    cookie: 0,
+    handler: chained_irq,
+    domain: narf_lib::id::DomainId::FRAME,
+};
+
 fn chained_irq(_cookie: u64) -> crate::dispatch::IrqStatus {
     handle_pending()
 }
@@ -283,7 +292,8 @@ fn probe_dt(blob: &'static [u8]) -> bool {
     // is once-only under STATE) and `reg` is its
     // register window. The aux clock node maps the
     // same window for `AUX_ENABLES`; this mapping only
-    // reads `AUX_IRQ`, so the overlap is read-only.
+    // reads `AUX_IRQ`, so the overlap is read-only and
+    // the window is left for the clock driver to claim.
     let Ok(mapping) = (unsafe {
         narf_memory::ioremap::ioremap(reg, size, narf_memory::ioremap::MmioAttrs::Device)
     }) else {
@@ -304,45 +314,34 @@ fn probe_dt(blob: &'static [u8]) -> bool {
     // delivery demuxes through live state. GIC first
     // (BCM2711), then ARMCTRL (BCM283x); a tree
     // describing neither leaves the parent unbound.
-    let parent =
-        if let Some((intid, level)) = crate::of_irq::resolve_gic_spi_by_path(blob, &path, 0) {
-            // SAFETY: GIC init precedes device probes; the
-            // chained handler demuxes through STATE,
-            // installed above before the line can unmask.
-            let line = unsafe {
-                crate::shared_intx::SharedLine::get_spi(
-                    intid,
-                    crate::shared_intx::Trigger {
-                        level,
-                        active_low: false,
-                    },
-                )
-            };
-            match line {
-                Ok(line) if line.request_irq("bcm2835-aux-intc", 0, chained_irq).is_ok() => {
-                    Some(Parent::Gic(line))
-                }
-                _ => None,
-            }
-        } else {
-            // SAFETY: same cascade contract as the GIC arm;
-            // the ARMCTRL child unmasks into the chained
-            // handler only after STATE is live.
-            match unsafe {
-                crate::bcm2835_intc::request_child(
-                    blob,
-                    &path,
-                    0,
-                    "bcm2835-aux-intc",
-                    0,
-                    chained_irq,
-                    false,
-                )
-            } {
-                Ok(line) => Some(Parent::Armctrl(line)),
-                Err(_) => None,
-            }
+    let parent = if let Some((intid, level)) =
+        crate::of_irq::resolve_gic_spi_by_path(blob, &path, 0)
+    {
+        // SAFETY: GIC init precedes device probes; the
+        // chained handler demuxes through STATE,
+        // installed above before the line can unmask.
+        let line = unsafe {
+            crate::shared_intx::SharedLine::get_spi(
+                intid,
+                crate::shared_intx::Trigger {
+                    level,
+                    active_low: false,
+                },
+            )
         };
+        match line {
+            Ok(line) if line.request_irq(CHAINED_ACTION).is_ok() => Some(Parent::Gic(line)),
+            _ => None,
+        }
+    } else {
+        // SAFETY: same cascade contract as the GIC arm;
+        // the ARMCTRL child unmasks into the chained
+        // handler only after STATE is live.
+        match unsafe { crate::bcm2835_intc::request_child(blob, &path, 0, CHAINED_ACTION, false) } {
+            Ok(line) => Some(Parent::Armctrl(line)),
+            Err(_) => None,
+        }
+    };
     if let Some(state) = STATE.lock().as_mut() {
         if state.parent.is_none() {
             state.parent = parent;
@@ -354,23 +353,21 @@ fn probe_dt(blob: &'static [u8]) -> bool {
 /// Request interrupt `index` of the DT node at `path`
 /// through the AUX cascade: resolve its one-cell
 /// specifier, probe the controller, reserve a dispatch
-/// vector and install `handler`; enable the child
+/// vector and install `action`; enable the child
 /// unless `no_autoen` (Linux `IRQF_NO_AUTOEN`). One
 /// handler per hwirq (the Linux chip is not shared);
 /// a second request refuses.
 ///
 /// # Safety
-/// The parent controller is initialized and
-/// `handler`/`cookie` stay valid while the returned
+/// The parent controller is initialized;
+/// the action's cookie stays valid while the returned
 /// line lives; with `no_autoen == false` the handler
 /// quiesces its device before returning `Handled`.
 pub unsafe fn request_child(
     blob: &'static [u8],
     path: &str,
     index: usize,
-    name: &'static str,
-    cookie: u64,
-    handler: crate::dispatch::SyncHandler,
+    action: crate::dispatch::IrqAction,
     no_autoen: bool,
 ) -> Result<ChildLine, crate::of_irq::RequestError> {
     use crate::of_irq::RequestError;
@@ -396,7 +393,7 @@ pub unsafe fn request_child(
             enabled: false,
         });
     }
-    crate::dispatch::install_handler_named(vector, name, cookie, handler);
+    action.install(vector);
     let line = ChildLine { hwirq, vector };
     if !no_autoen {
         line.enable();

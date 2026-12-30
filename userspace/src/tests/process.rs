@@ -29,7 +29,7 @@ fn smoke_userspace_clone_shares_address_space() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("AddressSpace::new_for_user"),
     };
-    *PARENT_AS.lock() = Some(parent_as.clone());
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as.clone()));
     install_address_space_lookup(lookup_parent_as);
 
     let mut t = SyscallTable::new();
@@ -79,7 +79,7 @@ fn smoke_userspace_clone_shares_address_space() -> TestResult {
         return TestResult::Fail("child AS is not the parent AS");
     }
 
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::syscall::__test_clear_global();
     TestResult::Pass
 }
@@ -113,7 +113,7 @@ fn smoke_userspace_clone_newns_snapshots_mount_namespace() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("AddressSpace::new_for_user"),
     };
-    *PARENT_AS.lock() = Some(parent_as);
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as));
     install_address_space_lookup(lookup_parent_as);
 
     let mut table = SyscallTable::new();
@@ -133,7 +133,7 @@ fn smoke_userspace_clone_newns_snapshots_mount_namespace() -> TestResult {
     let parent_ns = crate::handlers::current_mount_namespace();
     if !matches!(unshare.ret, Some(r) if r.status == SyscallReturn::OK) || parent_ns.is_none() {
         crate::handlers::clear_current_mount_namespace_for_test();
-        *PARENT_AS.lock() = None;
+        crate::tests::set_parent_as(&PARENT_AS, None);
         crate::handlers::__test_reset_task_id_lookup();
         crate::syscall::__test_clear_global();
         return TestResult::Fail("parent CLONE_NEWNS setup failed");
@@ -152,7 +152,7 @@ fn smoke_userspace_clone_newns_snapshots_mount_namespace() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
             crate::handlers::clear_current_mount_namespace_for_test();
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             crate::handlers::__test_reset_task_id_lookup();
             crate::syscall::__test_clear_global();
             return TestResult::Fail("clone(CLONE_NEWNS) failed");
@@ -169,7 +169,7 @@ fn smoke_userspace_clone_newns_snapshots_mount_namespace() -> TestResult {
     crate::handlers::clear_current_mount_namespace_for_test();
     let _ = crate::task::release_task(child_task);
     narf_scheduler::__reset_queues_for_test();
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::handlers::__test_reset_task_id_lookup();
     crate::syscall::__test_clear_global();
 
@@ -395,7 +395,7 @@ fn smoke_userspace_spawn_dispatcher_for_helper() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    *USER_AS_SDF.lock() = Some(addr_space);
+    drop(USER_AS_SDF.replace(Some(addr_space)));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -471,7 +471,7 @@ fn smoke_userspace_spawn_dispatcher_for_helper() -> TestResult {
 
     narf_scheduler::run_until_empty();
 
-    *USER_AS_SDF.lock() = None;
+    drop(USER_AS_SDF.replace(None));
     crate::fd::__test_reset();
     crate::handlers::__test_bootstrap_reset();
     __test_clear_global();
@@ -544,7 +544,7 @@ fn smoke_userspace_dup_clones_fd() -> TestResult {
     let original = fd::install(
         task,
         FdEntry {
-            ops: Arc::new(StubFile),
+            ops: narf_lib::tcb_arena::TcbArc::new(StubFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -697,7 +697,7 @@ fn smoke_userspace_fcntl_dupfd_cloexec() -> TestResult {
     let src = fd::install(
         task,
         FdEntry {
-            ops: Arc::new(S),
+            ops: narf_lib::tcb_arena::TcbArc::new(S),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -806,7 +806,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    *USER_AS_BRK.lock() = Some(addr_space.clone());
+    drop(USER_AS_BRK.replace(Some(addr_space.clone())));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -848,13 +848,13 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     let initial = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
-            *USER_AS_BRK.lock() = None;
+            drop(USER_AS_BRK.replace(None));
             __test_clear_global();
             return TestResult::Fail("Brk(0) did not return Ok");
         }
     };
     if initial == 0 {
-        *USER_AS_BRK.lock() = None;
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(0) returned zero base");
     }
@@ -873,13 +873,13 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     let grown = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
-            *USER_AS_BRK.lock() = None;
+            drop(USER_AS_BRK.replace(None));
             __test_clear_global();
             return TestResult::Fail("Brk(grow) did not return Ok");
         }
     };
     if grown != target {
-        *USER_AS_BRK.lock() = None;
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(grow) returned wrong value");
     }
@@ -903,7 +903,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     let region = match addr_space.lookup(VirtAddr::new(initial)) {
         Some(region) => region,
         None => {
-            *USER_AS_BRK.lock() = None;
+            drop(USER_AS_BRK.replace(None));
             __test_clear_global();
             return TestResult::Fail("Brk(grow) did not reserve a heap region");
         }
@@ -912,7 +912,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
         || region.len != 0x1000
         || region.phys.iter().any(|slot| *slot != PhysAddr::new(0))
     {
-        *USER_AS_BRK.lock() = None;
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(grow) did not reserve exactly one unbacked page");
     }
@@ -920,7 +920,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     if after_stats.resident_pages != before_stats.resident_pages
         || after_stats.mapped_bytes != before_stats.mapped_bytes + 0x1000
     {
-        *USER_AS_BRK.lock() = None;
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(grow) allocated or misaccounted heap residency");
     }
@@ -932,7 +932,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     // `translate` only walks it for the page-aligned heap address.
     // SAFETY: Valid memory or trusted environment
     if unsafe { paging::translate(addr_space.root, VirtAddr::new(initial)) }.is_some() {
-        *USER_AS_BRK.lock() = None;
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(grow) eagerly installed a page-table leaf");
     }
@@ -946,18 +946,18 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     let after = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
-            *USER_AS_BRK.lock() = None;
+            drop(USER_AS_BRK.replace(None));
             __test_clear_global();
             return TestResult::Fail("Brk(0) post-grow not Ok");
         }
     };
     if after != target {
-        *USER_AS_BRK.lock() = None;
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk did not persist new break");
     }
 
-    *USER_AS_BRK.lock() = None;
+    drop(USER_AS_BRK.replace(None));
     __test_clear_global();
     TestResult::Pass
 }
@@ -1022,7 +1022,7 @@ fn smoke_userspace_fork_distinct_address_space() -> TestResult {
     }
 
     let parent_as = Arc::new(parent_as_inner);
-    *PARENT_AS.lock() = Some(parent_as.clone());
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as.clone()));
     install_address_space_lookup(lookup_parent_as);
 
     let mut t = SyscallTable::new();
@@ -1150,7 +1150,7 @@ fn smoke_userspace_fork_distinct_address_space() -> TestResult {
         return TestResult::Fail("mutating child's split frame leaked into parent");
     }
 
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::syscall::__test_clear_global();
     // Live parent/child mappings still own COW references. Their normal
     // teardown must release them; resetting the global table here lets a
@@ -1180,7 +1180,7 @@ fn smoke_userspace_fork_inherits_fd_table() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("AddressSpace::new_for_user"),
     };
-    *PARENT_AS.lock() = Some(parent_as.clone());
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as.clone()));
     install_address_space_lookup(lookup_parent_as);
 
     let parent_tid = 0xA11CEu64;
@@ -1219,7 +1219,7 @@ fn smoke_userspace_fork_inherits_fd_table() -> TestResult {
 
     fd::detach(parent_tid);
     fd::detach(child_tid);
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::syscall::__test_clear_global();
     TestResult::Pass
 }
@@ -1301,7 +1301,7 @@ fn smoke_userspace_fork_rejects_without_address_space() -> TestResult {
     // return -ENOMEM rather than panic / spawn a bogus task.
     crate::syscall::__test_clear_global();
     narf_scheduler::__reset_queues_for_test();
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     install_address_space_lookup(lookup_parent_as); // returns None
 
     let mut t = SyscallTable::new();
@@ -1363,7 +1363,7 @@ fn smoke_userspace_fork_resumes_child_with_rax_zero() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("AddressSpace::new_for_user"),
     };
-    *PARENT_AS.lock() = Some(parent_as.clone());
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as.clone()));
     install_address_space_lookup(lookup_parent_as);
 
     let mut t = SyscallTable::new();
@@ -1483,7 +1483,7 @@ fn smoke_userspace_fork_resumes_child_with_rax_zero() -> TestResult {
     if ctx.snapshot.rax != 57 {
         return TestResult::Fail("handler mutated parent's snapshot rax");
     }
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::syscall::__test_clear_global();
     TestResult::Pass
 }
@@ -1591,7 +1591,7 @@ fn smoke_userspace_clone_distinct_tids_same_as() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("AddressSpace::new_for_user"),
     };
-    *PARENT_AS.lock() = Some(parent_as.clone());
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as.clone()));
     install_address_space_lookup(lookup_parent_as);
 
     let mut t = SyscallTable::new();
@@ -1624,19 +1624,19 @@ fn smoke_userspace_clone_distinct_tids_same_as() -> TestResult {
     let t1 = match dispatch() {
         Some(v) => v,
         None => {
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             return TestResult::Fail("first clone failed");
         }
     };
     let t2 = match dispatch() {
         Some(v) => v,
         None => {
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             return TestResult::Fail("second clone failed");
         }
     };
     if t1 == t2 {
-        *PARENT_AS.lock() = None;
+        crate::tests::set_parent_as(&PARENT_AS, None);
         return TestResult::Fail("two clones returned the same tid");
     }
     let a1 = crate::handlers::linux_tid_to_task_raw(t1)
@@ -1647,7 +1647,7 @@ fn smoke_userspace_clone_distinct_tids_same_as() -> TestResult {
         (Some(a), Some(b)) => Arc::ptr_eq(&a, &parent_as) && Arc::ptr_eq(&b, &parent_as),
         _ => false,
     };
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::syscall::__test_clear_global();
     if pass {
         TestResult::Pass
@@ -1667,7 +1667,7 @@ fn smoke_userspace_clone_returns_enomem_without_address_space() -> TestResult {
     // response; userspace observes the signed value in the return register.
     crate::syscall::__test_clear_global();
     narf_scheduler::__reset_queues_for_test();
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     install_address_space_lookup(lookup_parent_as); // returns None
 
     let mut t = SyscallTable::new();
@@ -1736,7 +1736,7 @@ fn smoke_userspace_fork_inherits_cwd() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("AddressSpace::new_for_user"),
     };
-    *PARENT_AS.lock() = Some(parent_as.clone());
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as.clone()));
     install_address_space_lookup(lookup_parent_as);
 
     // Record a non-default cwd against the parent tid. We don't go
@@ -1780,7 +1780,7 @@ fn smoke_userspace_fork_inherits_cwd() -> TestResult {
     let parent_tid = FAKE_TID.load(Ordering::Relaxed);
     let parent_cwd = crate::handlers::cwd_of(parent_tid);
     if parent_cwd != "/usr/local/tests" {
-        *PARENT_AS.lock() = None;
+        crate::tests::set_parent_as(&PARENT_AS, None);
         unmount_ulc();
         return TestResult::Fail("parent's Chdir didn't take");
     }
@@ -1795,7 +1795,7 @@ fn smoke_userspace_fork_inherits_cwd() -> TestResult {
     let child_pid = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK && r.value != 0 => r.value,
         _ => {
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             unmount_ulc();
             return TestResult::Fail("fork failed");
         }
@@ -1804,13 +1804,13 @@ fn smoke_userspace_fork_inherits_cwd() -> TestResult {
     let child_task_raw = match crate::handlers::pid_to_task_raw(child_pid) {
         Some(t) => t,
         None => {
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             unmount_ulc();
             return TestResult::Fail("no PID→TaskId mapping after fork");
         }
     };
     let child_cwd = crate::handlers::cwd_of(child_task_raw);
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::handlers::__test_cwd_reset();
     crate::syscall::__test_clear_global();
     unmount_ulc();
@@ -1840,7 +1840,7 @@ fn smoke_userspace_fork_multiple_distinct_address_spaces() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("AddressSpace::new_for_user"),
     };
-    *PARENT_AS.lock() = Some(parent_as.clone());
+    crate::tests::set_parent_as(&PARENT_AS, Some(parent_as.clone()));
     install_address_space_lookup(lookup_parent_as);
 
     let mut t = SyscallTable::new();
@@ -1862,14 +1862,14 @@ fn smoke_userspace_fork_multiple_distinct_address_spaces() -> TestResult {
     let c1 = match do_fork() {
         Some(v) => v,
         None => {
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             return TestResult::Fail("first fork failed");
         }
     };
     let c2 = match do_fork() {
         Some(v) => v,
         None => {
-            *PARENT_AS.lock() = None;
+            crate::tests::set_parent_as(&PARENT_AS, None);
             return TestResult::Fail("second fork failed");
         }
     };
@@ -1884,7 +1884,7 @@ fn smoke_userspace_fork_multiple_distinct_address_spaces() -> TestResult {
         }
         _ => false,
     };
-    *PARENT_AS.lock() = None;
+    crate::tests::set_parent_as(&PARENT_AS, None);
     crate::syscall::__test_clear_global();
     // Child futures still retain their address spaces in the scheduler.
     // Preserve the real refcounts until those futures are dropped.

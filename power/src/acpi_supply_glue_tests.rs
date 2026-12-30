@@ -19,6 +19,7 @@ use narf_filesystem::sysfs::{get_or_create_child, get_root};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn check(ok: bool, what: &'static str) -> Result<(), &'static str> {
     ok.then_some(()).ok_or(what)
@@ -44,7 +45,7 @@ fn free_acpi_device() -> Option<(String, String)> {
 }
 
 /// The directory at sysfs path `path` (`/sys/...`).
-fn dir_at(path: &str) -> Option<Arc<Kobject>> {
+fn dir_at(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for c in path
         .trim_start_matches("/sys")
@@ -57,7 +58,7 @@ fn dir_at(path: &str) -> Option<Arc<Kobject>> {
 }
 
 /// Undo `acpi_platform_device` for `pdev`, named `name`.
-fn remove_platform_device(pdev: &Arc<Kobject>, name: &str) {
+fn remove_platform_device(pdev: &TcbArc<Kobject>, name: &str) {
     acpi_unbind_one(pdev);
     let bus = get_or_create_child(&get_or_create_child(&get_root(), "bus"), "platform");
     get_or_create_child(&bus, "devices").remove_symlink(name);

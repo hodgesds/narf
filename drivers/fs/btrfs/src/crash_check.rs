@@ -18,7 +18,6 @@
 //! Test scaffolding that writes to a disk. It runs only when the command line
 //! asks for it, and cargo narf passes that flag only with its own disposable image.
 
-use alloc::sync::Arc;
 use core::fmt::Write as _;
 
 use narf_block::fs_detect::{detect_filesystem, FsType};
@@ -98,8 +97,9 @@ pub fn register() {
             }
             "verify" => {
                 let verdict = narf_scheduler::block_on(async {
-                    let vol: Arc<crate::volume::BtrfsVolume<narf_block::SyncBlock>> =
-                        crate::registry::mount(&dev, members, subvol.clone(), false).await?;
+                    let vol: narf_lib::tcb_arena::TcbArc<
+                        crate::volume::BtrfsVolume<narf_block::SyncBlock>,
+                    > = crate::registry::mount(&dev, members, subvol.clone(), false).await?;
                     let file = vol.root().lookup_async(FILE).await?;
                     let mut buf = alloc::vec![0u8; LEN + 16];
                     let n = file.read(0, &mut buf).await?;

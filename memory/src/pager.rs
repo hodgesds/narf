@@ -9,8 +9,7 @@
 //! the token for a fresh frame carrying the same bytes and
 //! `discard` drops the stash. Installation is gated on
 //! `Cap<PagerAuthority, Grant>` and dispatch goes through
-//! [`page_out_via_installed`] / [`page_in_via_installed`] /
-//! [`discard_via_installed`].
+//! [`page_in_via_installed`] / [`discard_via_installed`].
 //!
 //! Two implementations ship:
 //!
@@ -30,15 +29,10 @@
 //! The live, batched swap path is `crate::swap` plus
 //! `AddressSpace::swap_out_reclaim_plan`: it owns PTE/Region
 //! ownership transfer, so it can actually free the evicted frame.
-//! The per-phys `ReclaimOutcome::DeferToPager` seam in
-//! `crate::reclaim` has no reverse mapping, so it cannot free the
-//! frame or tell the owner where the bytes went; reclaim therefore
-//! discards any slot this pager mints for it rather than leaking
-//! the compressed copy (see the `DeferToPager` handling in
-//! `reclaim.rs`). Owners that hold their own slot tokens — the
-//! contract this trait was designed for — get the full
-//! page-out / page-in / discard round-trip through the installed
-//! dispatch functions or a directly held pager instance.
+//! Reclaim does not come here. Owners that hold their own slot tokens,
+//! for which this trait was designed, page out through a pager
+//! instance that they hold, and page in and discard through that or
+//! through the installed one.
 //!
 //! # Slot type
 //!
@@ -64,7 +58,6 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::frame::{alloc_frame_anywhere, free_frame, PhysFrame};
-use crate::reclaim::PageFlags;
 use crate::zpool::{Zpool, ZpoolHandle, ZPAGE_SIZE};
 use crate::PhysAddr;
 
@@ -80,6 +73,28 @@ use crate::PhysAddr;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct SwapSlot(pub u64);
+
+/// What the caller of [`Pager::page_out`] says about the page.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct PageFlags(u8);
+
+impl PageFlags {
+    /// The page is pinned: it can not go.
+    pub const LOCKED: PageFlags = PageFlags(1 << 0);
+
+    /// Nothing to say.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Are all of `other`'s bits set in `self`?
+    #[inline]
+    pub const fn contains(self, other: PageFlags) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
 
 /// Reasons `Pager` operations can fail.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -490,21 +505,6 @@ fn installed() -> Option<Arc<dyn Pager>> {
 /// boot this is always non-`None`.
 pub fn current_pager_name() -> Option<&'static str> {
     installed().map(|pager| pager.name())
-}
-
-/// Page `phys` out through the installed pager. Crate-internal
-/// hook called by the reclaim loop when an owner's `ReclaimFn`
-/// returns `ReclaimOutcome::DeferToPager`; see the module docs for
-/// why reclaim discards the minted slot instead of freeing the
-/// frame. Ensures the default `NoopPager` is installed if no pager
-/// has been set yet, so the reclaim loop never has to special-case
-/// a missing pager.
-pub(crate) fn page_out_via_installed(
-    phys: PhysAddr,
-    flags: PageFlags,
-) -> Result<SwapSlot, PagerError> {
-    let pager = installed().ok_or(PagerError::NotInstalled)?;
-    pager.page_out(phys, flags)
 }
 
 /// Page `slot` back in through the installed pager. The returned

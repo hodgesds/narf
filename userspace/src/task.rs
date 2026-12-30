@@ -34,6 +34,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -228,6 +229,9 @@ pub struct Task {
     /// in-flight wait by mutating those user buffers while this task sleeps.
     pub(crate) select_park:
         narf_lib::sync::IrqSafeSpinLock<Option<crate::select::SelectParkSnapshot>>,
+    /// `task_struct` and `signal_struct`: the memory cgroup of the task that made it. The
+    /// call that did had room made ([`narf_scheduler::stackful::UserStack::new`]).
+    _memory: narf_memory::KernelCharge,
 }
 
 #[cfg(feature = "native-ring")]
@@ -261,7 +265,7 @@ pub(crate) fn abort_prepared_registration(owner: &Arc<Task>) {
 /// no open file. The events mask lets the park's authoritative re-check
 /// (`poll::installed_poll_files_ready`) query each fd's readiness for THIS
 /// poll's interest without the caller's userspace `pollfd` array.
-pub type PollFileSlot = Option<(Arc<dyn narf_filesystem::FileOps>, u64, u32)>;
+pub type PollFileSlot = Option<(TcbArc<dyn narf_filesystem::FileOps>, u64, u32)>;
 
 impl Task {
     /// Create and register a task under `tid`. The caller must have
@@ -349,6 +353,7 @@ impl Task {
             uctx: UserTaskCtx::new(),
             poll_files: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             select_park: narf_lib::sync::IrqSafeSpinLock::new(None),
+            _memory: narf_memory::KernelCharge::current_anyway(size_of::<Task>() as u64),
         });
         // The kernel is the creator of a helper, and not the task that caused it.
         let creator = Some(crate::handlers::current_task_id())
@@ -493,7 +498,10 @@ fn task_registry_shard(tid: u64) -> &'static TaskShard {
 fn task_registry_snapshot() -> Vec<Arc<Task>> {
     let mut tasks = Vec::new();
     for shard in &TASKS {
-        tasks.extend(shard.tasks.lock().values().cloned());
+        // Room is made with the shard's lock free: a program makes as many
+        // tasks as `pid_max` lets it.
+        let held = narf_lib::sync::lock_with_room(|| shard.tasks.lock(), &mut tasks, |t| t.len());
+        tasks.extend(held.values().cloned());
     }
     tasks
 }
@@ -514,7 +522,8 @@ fn task_registry_snapshot() -> Vec<Arc<Task>> {
 pub fn task_ids() -> alloc::vec::Vec<u64> {
     let mut ids = Vec::new();
     for shard in &TASKS {
-        ids.extend(shard.tasks.lock().keys().copied());
+        let held = narf_lib::sync::lock_with_room(|| shard.tasks.lock(), &mut ids, |t| t.len());
+        ids.extend(held.keys().copied());
     }
     ids.sort_unstable();
     ids
@@ -609,6 +618,7 @@ pub(crate) fn count_current_faults(major: bool, count: u64) {
     with_task_local(crate::handlers::current_task_id(), |task| {
         task.cputime.count_faults(major, count);
     });
+    narf_memory::memcg::count_faults(major, count);
 }
 
 /// Read the current stackful task's process-group cache without cloning its
@@ -846,7 +856,7 @@ pub(crate) fn set_process_group_id(leader: u64, pgid: u64) {
     // Process-group membership changes are rare; lock every shard in one
     // global order here to preserve the old all-tasks update boundary while
     // allowing ordinary lookup/clone/reap to touch only one shard.
-    let tasks: [_; TASK_SHARD_COUNT] = core::array::from_fn(|i| TASKS[i].tasks.lock());
+    let tasks = narf_lib::sync::lock_all(TASKS.each_ref().map(|shard| &shard.tasks));
     let Some(process_pid) = tasks[(leader as usize) & (TASK_SHARD_COUNT - 1)]
         .get(&leader)
         .map(|task| task.pid.load(Ordering::Acquire))
@@ -1024,14 +1034,13 @@ pub fn thread_group_tids(pid: u64) -> alloc::vec::Vec<u64> {
         // during this atomic pid read; copying every Task Arc first made
         // every per-process thread walk retain and drop the whole registry.
         // No per-task work or nested lock runs while the shard is held.
-        tids.extend(
-            shard
-                .tasks
-                .lock()
-                .values()
-                .filter(|task| task.pid.load(Ordering::Relaxed) == pid)
-                .map(|task| task.tid),
+        let is_of = |task: &&Arc<Task>| task.pid.load(Ordering::Relaxed) == pid;
+        let held = narf_lib::sync::lock_with_room(
+            || shard.tasks.lock(),
+            &mut tids,
+            |tasks| tasks.values().filter(is_of).count(),
         );
+        tids.extend(held.values().filter(is_of).map(|task| task.tid));
     }
     tids.sort_unstable();
     tids

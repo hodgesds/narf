@@ -5765,6 +5765,61 @@ fn smoke_aarch_cache_caps() -> TestResult {
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("arch/cache", smoke_aarch_cache_caps);
 
+/// Cache maintenance does what the least capable CPU needs.
+#[cfg(target_arch = "aarch64")]
+fn smoke_aarch_common_ctr() -> TestResult {
+    use crate::aarch64::cache::{
+        common_ctr, effective_ctr, record_current_cpu, SystemCtr, CTR_DIC, CTR_IDC,
+    };
+    const RES1: u64 = 1 << 31;
+    const VIPT: u64 = 0b10 << 14;
+    const PIPT: u64 = 0b11 << 14;
+    // 64-byte lines and coherent caches, and 32-byte lines and neither.
+    let big = RES1 | CTR_IDC | CTR_DIC | (4 << 16) | PIPT | 4;
+    let little = RES1 | (3 << 16) | VIPT | 3;
+    if common_ctr(big, big) != big || common_ctr(little, little) != little {
+        return TestResult::Fail("CPUs of one kind do not keep their CTR_EL0");
+    }
+    if common_ctr(big, little) != little || common_ctr(little, big) != little {
+        return TestResult::Fail("not the smaller lines, the weaker kind and both flags");
+    }
+    let one_flag = big & !CTR_DIC;
+    if common_ctr(big, one_flag) != one_flag {
+        return TestResult::Fail("DIC holds only if every CPU has it");
+    }
+    // CLIDR_EL1: LoUIS, LoC and LoUU of a CPU with something to clean, and of two without.
+    let (levels, to_poc_only) = ((1 << 21) | (2 << 24) | (1 << 27), 2 << 24);
+    if effective_ctr(little, levels) != little
+        || effective_ctr(little, to_poc_only) != little | CTR_IDC
+        || effective_ctr(little, 0) != little | CTR_IDC
+    {
+        return TestResult::Fail("IDC does not follow the levels of the caches");
+    }
+    // Before the CPUs are settled any may come, and later none that needs more, whether it
+    // is the first of its kind or the second.
+    let system = SystemCtr::new();
+    if system.record(big).is_err() || system.record(one_flag).is_err() {
+        return TestResult::Fail("a CPU that is started at boot was refused");
+    }
+    system.settle();
+    if system.record(one_flag).is_err() || system.record(big).is_err() {
+        return TestResult::Fail("a late CPU that needs no more was refused");
+    }
+    if system.record(little).is_ok() || system.record(little).is_ok() {
+        return TestResult::Fail("a late CPU that needs more was not refused");
+    }
+    if system.record(one_flag).is_err() {
+        return TestResult::Fail("a refused CPU changed what the others go by");
+    }
+    // This CPU is one of those that the system goes by.
+    if record_current_cpu().is_err() {
+        return TestResult::Fail("a CPU that is online needs more than the others");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/cache", smoke_aarch_common_ctr);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_rdt_caps() -> TestResult {
     use crate::x86_64::rdt;

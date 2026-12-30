@@ -3107,7 +3107,7 @@ fn smoke_power_state_freeze_end_to_end_body() -> TestResult {
     let resumed = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
     narf_power::system_pm::register_async_system_pm(
         "platform-composition-test",
-        alloc::sync::Arc::new(CompositionAsyncPm {
+        narf_lib::tcb_arena::TcbArc::new(CompositionAsyncPm {
             entered: entered.clone(),
             resumed: resumed.clone(),
             allow: alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(true)),
@@ -3218,7 +3218,7 @@ fn smoke_spawned_sleep_rechecks_captured_invoke_after_pending_prepare() -> TestR
     let allow = alloc::sync::Arc::new(AtomicBool::new(false));
     narf_power::system_pm::register_async_system_pm(
         "held-composition-test",
-        alloc::sync::Arc::new(CompositionAsyncPm {
+        narf_lib::tcb_arena::TcbArc::new(CompositionAsyncPm {
             entered: entered.clone(),
             resumed: resumed.clone(),
             allow: allow.clone(),
@@ -4183,9 +4183,13 @@ fn smoke_hp_wmi_method_conversations() -> TestResult {
     // (3) rfkill2 refresh: request is READ/WIRELESS2 with
     // datasize 1; all three devices land in the rfkill core with
     // the right Linux state values (1 unblocked, 0 soft, 2 hard).
-    match crate::hp_wmi::refresh_rfkill2() {
-        Ok(3) => {}
-        _ => return TestResult::Fail("refresh_rfkill2 should publish 3 devices"),
+    // The first refresh registers them, which writes each state back
+    // (`rfkill_register` of a persistent switch).
+    for _ in 0..2 {
+        match crate::hp_wmi::refresh_rfkill2() {
+            Ok(3) => {}
+            _ => return TestResult::Fail("refresh_rfkill2 should publish 3 devices"),
+        }
     }
     let want_rfkill2: [u8; 20] = [
         0x53, 0x45, 0x43, 0x55, 0x01, 0x00, 0x00, 0x00, 0x1B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
@@ -4209,6 +4213,9 @@ fn smoke_hp_wmi_method_conversations() -> TestResult {
             Some((_, got)) if *got == want => {}
             _ => return TestResult::Fail("rfkill core state wrong after rfkill2 refresh"),
         }
+    }
+    if seen.iter().any(|(n, _)| n.as_str() == "hp-gps") {
+        return TestResult::Fail("a radio that the firmware does not report was registered");
     }
 
     crate::wmi_vendors::__test_reset();
@@ -4818,6 +4825,15 @@ fn smoke_rfkill_sysfs_surface() -> TestResult {
         Some(s) if s.state_value() == 1 => {}
         _ => return TestResult::Fail("radio state should be unblocked after toggle"),
     }
+    // `state` takes the state itself, 0 or 1.
+    if !matches!(kobj.attr_store("state", b"0\n"), Some(Ok(())))
+        || show("soft") != "1\n"
+        || !matches!(kobj.attr_store("state", b"1\n"), Some(Ok(())))
+        || show("soft") != "0\n"
+        || !matches!(kobj.attr_store("state", b"2\n"), Some(Err(_)))
+    {
+        return TestResult::Fail("rfkill state store");
+    }
     // Malformed store is refused.
     match kobj.attr_store("soft", b"bogus") {
         Some(Err(_)) => {}
@@ -4829,6 +4845,138 @@ fn smoke_rfkill_sysfs_surface() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/wmi1086", smoke_rfkill_sysfs_surface);
+
+/// `rfkill_dev_attrs` and `rfkill_dev_uevent`: the reasons of a hard block, a
+/// radio whose firmware keeps the soft block, and a uevent with the radio's
+/// variables when it comes, changes and goes.
+fn smoke_rfkill_persistent_reasons_and_uevents() -> TestResult {
+    use crate::rfkill::{self, RadioState, RadioType};
+    use narf_filesystem::uevent::{UeventAction, UeventReader};
+
+    rfkill::__test_reset();
+    narf_filesystem::sysfs::__reset_for_test();
+    FX_RFKILL_BLOCKED.store(false, core::sync::atomic::Ordering::Release);
+    rfkill::publish_sysfs();
+    let result = (|| {
+        let class = narf_filesystem::sysfs::class_register("rfkill");
+        let show = |radio: &str, attr: &str| {
+            let dir = class.get_child(radio)?;
+            dir.attr_show(attr)
+        };
+        let mut reader = UeventReader::new();
+        // What the events of one radio since the last look say of it.
+        let mut events = |radio: &str| {
+            let path = alloc::format!("/class/rfkill/{radio}");
+            reader
+                .drain(64)
+                .into_iter()
+                .filter(|e| e.devpath.as_str() == path && e.subsystem.as_str() == "rfkill")
+                .map(|e| {
+                    let vars: Vec<_> = e
+                        .extras
+                        .iter()
+                        .filter(|(k, _)| k.as_str().starts_with("RFKILL_"))
+                        .map(|(k, v)| alloc::format!("{}={}", k.as_str(), v.as_str()))
+                        .collect();
+                    (e.action, vars.join(" "))
+                })
+                .collect::<Vec<_>>()
+        };
+        let vars = |name: &str, kind: &str, state: u32, reasons: &str| {
+            alloc::format!(
+                "RFKILL_NAME={name} RFKILL_TYPE={kind} RFKILL_STATE={state} \
+                 RFKILL_HW_BLOCK_REASON={reasons}"
+            )
+        };
+
+        let plain = rfkill::register_radio("fx-wlan", RadioType::Wlan, Some(fx_rfkill_set_block));
+        if (plain, show("rfkill0", "index").as_deref()) != (0, Some("0\n"))
+            || show("rfkill0", "persistent").as_deref() != Some("0\n")
+            || show("rfkill0", "hard_block_reasons").as_deref() != Some("0x0\n")
+        {
+            return Err("the attributes of a new radio");
+        }
+        if events("rfkill0") != [(UeventAction::Add, vars("fx-wlan", "wlan", 1, "0x0"))] {
+            return Err("no add event with the radio's variables");
+        }
+
+        // A soft block is reported before the switch returns.
+        let _ = rfkill::set_soft_block(plain, true);
+        let _ = rfkill::set_soft_block(plain, true);
+        if events("rfkill0") != [(UeventAction::Change, vars("fx-wlan", "wlan", 0, "0x0"))] {
+            return Err("a soft block, and not its repetition, is one change event");
+        }
+        let _ = rfkill::set_soft_block(plain, false);
+        let _ = events("rfkill0");
+
+        // Two reasons for a hard block. A driver reports them from anywhere,
+        // so a task sends the event.
+        rfkill::set_hard_block(plain, true);
+        rfkill::set_hard_block_reason(plain, true, rfkill::HARD_BLOCK_NOT_OWNER);
+        if show("rfkill0", "hard_block_reasons").as_deref() != Some("0x3\n") {
+            return Err("the reasons of a hard block");
+        }
+        rfkill::set_hard_block(plain, false);
+        if show("rfkill0", "hard_block_reasons").as_deref() != Some("0x2\n")
+            || show("rfkill0", "hard").as_deref() != Some("1\n")
+        {
+            return Err("a hard block ended with a reason left");
+        }
+        let want = (UeventAction::Change, vars("fx-wlan", "wlan", 2, "0x2"));
+        let end = narf_time::Deadline::after_ms(2_000);
+        let mut seen = Vec::new();
+        while !seen.contains(&want) && !end.expired() {
+            let _ = narf_scheduler::poll_one_round();
+            seen.extend(events("rfkill0"));
+        }
+        if seen.last() != Some(&want) {
+            return Err("a hard block, or its reasons, did not reach the change event");
+        }
+        rfkill::set_hard_block_reason(plain, false, rfkill::HARD_BLOCK_NOT_OWNER);
+        if show("rfkill0", "hard").as_deref() != Some("0\n") {
+            return Err("a hard block outlived its last reason");
+        }
+
+        // The type follows a radio whose block the firmware kept.
+        let kept = rfkill::register_persistent_radio(
+            "fx-kept",
+            RadioType::Wlan,
+            None,
+            RadioState {
+                soft_blocked: true,
+                hard_blocked: true,
+            },
+        );
+        if kept != 1
+            || show("rfkill1", "persistent").as_deref() != Some("1\n")
+            || show("rfkill1", "state").as_deref() != Some("2\n")
+            || show("rfkill1", "hard_block_reasons").as_deref() != Some("0x1\n")
+            || show("rfkill0", "soft").as_deref() != Some("1\n")
+            || !FX_RFKILL_BLOCKED.load(core::sync::atomic::Ordering::Acquire)
+        {
+            return Err("a radio that is persistent");
+        }
+
+        let _ = events("rfkill1");
+        rfkill::unregister_radio(kept);
+        if class.get_child("rfkill1").is_some()
+            || events("rfkill1") != [(UeventAction::Remove, vars("fx-kept", "wlan", 2, "0x1"))]
+        {
+            return Err("a radio that went stayed in sysfs, or went without an event");
+        }
+        Ok(())
+    })();
+    rfkill::__test_reset();
+    narf_filesystem::sysfs::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/platform/rfkill",
+    smoke_rfkill_persistent_reasons_and_uevents
+);
 
 static FX_INDEXED_SWITCH: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(usize, bool)>> =
     narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
@@ -4853,7 +5001,7 @@ fn smoke_dev_rfkill_events_and_control() -> TestResult {
     use crate::rfkill::{self, RadioType};
     use crate::rfkill_dev::{encode, OP_ADD, OP_CHANGE, OP_CHANGE_ALL, OP_DEL, TYPE_ALL};
     use core::task::Poll;
-    use narf_filesystem::{FileOps, FsError, POLL_IN};
+    use narf_filesystem::{FileOps, FsError, POLL_IN, POLL_OUT};
 
     rfkill::__test_reset();
     FX_INDEXED_SWITCH.lock().clear();
@@ -4873,10 +5021,24 @@ fn smoke_dev_rfkill_events_and_control() -> TestResult {
         Poll::Ready(result) => result,
         Poll::Pending => Err(FsError::Busy),
     };
-    if next(&reader) != Some(encode(wlan as u32, 1, OP_ADD, false, false).to_vec())
-        || next(&reader) != Some(encode(bt as u32, 2, OP_ADD, false, false).to_vec())
+    // Readable, and not writable meanwhile (`rfkill_fop_poll`).
+    if reader.poll_readiness() != POLL_IN {
+        return TestResult::Fail("poll with an event waiting");
+    }
+    // Until a program sets RFKILL_IOCTL_MAX_SIZE it gets the first version
+    // of the event, 8 bytes, whatever it asks for.
+    if next(&reader) != Some(encode(wlan as u32, 1, OP_ADD, false, false)[..8].to_vec()) {
+        return TestResult::Fail("the first read, or its size");
+    }
+    if reader.set_max_size(7).is_ok()
+        || reader.set_max_size(256).is_ok()
+        || reader.set_max_size(9).is_err()
+    {
+        return TestResult::Fail("RFKILL_IOCTL_MAX_SIZE limits");
+    }
+    if next(&reader) != Some(encode(bt as u32, 2, OP_ADD, false, false).to_vec())
         || next(&reader).is_some()
-        || reader.poll_readiness() & POLL_IN != 0
+        || reader.poll_readiness() != POLL_OUT
     {
         return TestResult::Fail("open did not queue exactly one ADD per radio");
     }
@@ -4926,6 +5088,7 @@ fn smoke_dev_rfkill_events_and_control() -> TestResult {
     }
     // A later open sees only the live radio; the index is not reused.
     let late = rfkill::open_reader();
+    let _ = late.set_max_size(9);
     let again = rfkill::register_radio_indexed("fx-phy1", RadioType::Wlan, fx_indexed_switch);
     if next(&late) != Some(encode(bt as u32, 2, OP_ADD, false, true).to_vec())
         || again == wlan
@@ -4933,12 +5096,85 @@ fn smoke_dev_rfkill_events_and_control() -> TestResult {
     {
         return TestResult::Fail("reader opened after DEL, or index reuse");
     }
+    // A radio that comes while its type is blocked as a whole is blocked
+    // before a reader that opens now is told of it; another type is not.
+    let _ = write(&late, &encode(0, 1, OP_CHANGE_ALL, true, false));
+    let blocked = rfkill::register_radio("fx-phy2", RadioType::Wlan, None);
+    let gps = rfkill::register_radio("fx-gps", RadioType::Gps, None);
+    drop(rfkill::open_reader());
+    if !rfkill::radio_state(blocked).is_some_and(|s| s.soft_blocked)
+        || rfkill::radio_state(gps).is_some_and(|s| s.soft_blocked)
+    {
+        return TestResult::Fail("a new radio does not follow the state of its type");
+    }
+    // A reader that does not read keeps the oldest events: beyond
+    // MAX_RFKILL_EVENT the new ones are dropped.
+    let slow = rfkill::open_reader();
+    let _ = slow.set_max_size(9);
+    let listed = 4;
+    for round in 0..1100u32 {
+        rfkill::set_hard_block(gps, round % 2 == 0);
+    }
+    let mut events = Vec::new();
+    while let Some(event) = next(&slow) {
+        events.push(event);
+    }
+    if events.len() != 1001
+        || events[listed - 1] != encode(gps as u32, 6, OP_ADD, false, false)
+        || events[listed] != encode(gps as u32, 6, OP_CHANGE, false, true)
+    {
+        return TestResult::Fail("a full event queue");
+    }
     rfkill::__test_reset();
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/platform/rfkill",
     smoke_dev_rfkill_events_and_control
+);
+
+/// Radios come from drivers of several domains, and a write to
+/// `/dev/rfkill` runs in a domain of its own. The registry, a reader and
+/// its queue have to be shared memory whoever made or grew them.
+fn smoke_rfkill_memory_is_shared_across_domains() -> TestResult {
+    use crate::rfkill::{self, RadioType};
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::NestedDomainScope;
+
+    rfkill::__test_reset();
+    let (reader, radios) = {
+        let _scope = NestedDomainScope::enter(DomainId::DRIVER_0);
+        let first = rfkill::register_radio("fx-domain-0", RadioType::Wlan, None);
+        let reader = rfkill::open_reader();
+        // Grow the queue far past what the open made room for.
+        for round in 0..64 {
+            rfkill::set_hard_block(first, round % 2 == 0);
+        }
+        (reader, first)
+    };
+    {
+        let _scope = NestedDomainScope::enter(DomainId::DRIVER_3);
+        for _ in 0..8 {
+            let idx = rfkill::register_radio("fx-domain-3", RadioType::Bluetooth, None);
+            let _ = rfkill::set_soft_block(idx, true);
+            rfkill::unregister_radio(idx);
+        }
+    }
+    let shared = reader.__is_shared() && rfkill::__is_shared();
+    let named = rfkill::radio_name(radios);
+    drop(reader);
+    rfkill::__test_reset();
+    if !shared {
+        return TestResult::Fail("a radio or a reader's queue belongs to one domain");
+    }
+    if named.as_deref() != Some("fx-domain-0") {
+        return TestResult::Fail("the radio's name");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/rfkill",
+    smoke_rfkill_memory_is_shared_across_domains
 );
 
 static FX_PROFILE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);

@@ -14,6 +14,7 @@ use super::super::{
     monitor_wire,
 };
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::monitor::Channel;
 
 impl Device {
@@ -196,7 +197,7 @@ impl Device {
 
     /// `iwl_mld_update_mu_groups` / `iwl_mvm_update_mu_groups` on the
     /// ordered control slot.
-    fn send_mu_groups(self: &Arc<Self>) {
+    fn send_mu_groups(self: &TcbArc<Self>) {
         let Some(mut slot) = self.control.try_lock() else {
             return;
         };
@@ -216,7 +217,7 @@ impl Device {
         }));
     }
 
-    fn start_monitor_control(self: &Arc<Self>, start: bool) {
+    fn start_monitor_control(self: &TcbArc<Self>, start: bool) {
         let Some(mut slot) = self.control.try_lock() else {
             return;
         };
@@ -238,7 +239,7 @@ impl Device {
     /// The pump's monitor step: follow administrative UP/DOWN, then copy
     /// REPLY_RX_MPDU_CMD captures out of State and publish them after
     /// every native guard is released.
-    pub(super) fn monitor_step(self: &Arc<Self>, cx: Option<&mut Context<'_>>) {
+    pub(super) fn monitor_step(self: &TcbArc<Self>, cx: Option<&mut Context<'_>>) {
         let mut fallback = Context::from_waker(Waker::noop());
         if self.poll_control(cx.unwrap_or(&mut fallback)).is_pending() {
             return;

@@ -9,7 +9,7 @@
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_interrupts::dispatch::{self, SyncHandler};
+use narf_interrupts::dispatch::{self, IrqAction};
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
 
 /// A handler on a function's INTx line; dropping it is `free_irq`.
@@ -24,7 +24,7 @@ pub struct Intx {
 }
 
 impl Intx {
-    /// Route `device`'s interrupt pin and install `handler` on it, then let
+    /// Route `device`'s interrupt pin and install `action` on it, then let
     /// the function drive the pin. The handler runs with `cookie` on every
     /// interrupt of the line, whichever sharer raised it, so it must return
     /// `IrqStatus::None` when its device is quiet. `None` when the function
@@ -32,17 +32,16 @@ impl Intx {
     pub fn request(
         cap: &Cap<BusDeviceCap, Write>,
         device: &BusDevice,
-        name: &'static str,
-        cookie: u64,
-        handler: SyncHandler,
+        action: IrqAction,
     ) -> Option<Self> {
+        let IrqAction { name, cookie, .. } = action;
         let pin = narf_bus::pci::read_intx_pin(cap, device).ok()?;
         if !(1..=4).contains(&pin) {
             return None;
         }
         let intx = match line(cap, device, pin)? {
             Ok(line) => {
-                line.request_irq(name, cookie, handler).ok()?;
+                line.request_irq(action).ok()?;
                 Self {
                     name,
                     cookie,
@@ -51,7 +50,7 @@ impl Intx {
                 }
             }
             Err(vector) => {
-                dispatch::install_handler_named(vector, name, cookie, handler);
+                action.install(vector);
                 Self {
                     name,
                     cookie,

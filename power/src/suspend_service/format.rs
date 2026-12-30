@@ -37,9 +37,9 @@
 //! chunk tags (leaf = `SHA256(tag)`, pair = `SHA256(l ‖ r)`, odd leaf
 //! duplicated), binding the whole tag set into the sealed header.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, BlockIoError};
 use narf_crypto::sha256::Sha256;
@@ -287,7 +287,7 @@ pub trait ImageStore {
 /// registration), so offsets map directly onto its LBAs.
 #[derive(Clone)]
 pub struct BlockStore {
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
 }
 
 impl fmt::Debug for BlockStore {
@@ -304,7 +304,7 @@ fn store_err(_: BlockIoError) -> ServiceError {
 }
 
 impl BlockStore {
-    pub fn new(dev: Arc<dyn BlockDeviceSync>) -> Self {
+    pub fn new(dev: TcbArc<dyn BlockDeviceSync>) -> Self {
         Self { dev }
     }
 

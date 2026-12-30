@@ -290,6 +290,8 @@ pub mod system76_acpi;
 mod mei_hdcp_tests;
 #[cfg(target_arch = "x86_64")]
 mod mei_tests;
+#[cfg(feature = "kernel-test")]
+mod shared_registry_tests;
 mod tests;
 mod tpm_fixture;
 

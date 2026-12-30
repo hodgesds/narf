@@ -741,7 +741,7 @@ impl SocketFile {
     }
 
     /// Everything `dispatch_op` routes for an `AF_ALG` socket.
-    pub(super) fn dispatch_alg(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_alg(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
             SocketOp::Bind { addr } => self.alg_bind(&addr),
             SocketOp::Accept => self.alg_accept(),
@@ -933,7 +933,7 @@ impl SocketFile {
 
     /// `af_alg_accept` on a bound socket, `hash_accept` on a hash
     /// operation socket.
-    fn alg_accept(self: &Arc<Self>) -> SocketOpResult {
+    fn alg_accept(self: &TcbArc<Self>) -> SocketOpResult {
         let op = match self.alg_snapshot() {
             Snapshot::Unbound => return err(EINVAL),
             Snapshot::Bound(binding) => {

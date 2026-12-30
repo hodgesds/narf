@@ -26,12 +26,12 @@
 //! Afterwards each directory lists every name once (`debugfs ls -p`;
 //! e2fsck finds a duplicate only within one block) and e2fsck is clean.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use narf_block::BlockDeviceSync;
 use narf_filesystem::{DirOps, FsError, FsInstance};
 
 use crate::dir_race::leaves;
@@ -64,7 +64,7 @@ fn linear_name(i: usize) -> String {
 
 /// One attempt to make `name` in `dir` with operation `op` (an index of
 /// [`OPS`]); `link` adds a name for `link_src`.
-fn make(dir: &Arc<dyn DirOps>, name: &str, op: usize, link_src: &str) -> Result<(), FsError> {
+fn make(dir: &TcbArc<dyn DirOps>, name: &str, op: usize, link_src: &str) -> Result<(), FsError> {
     host::block_on(async {
         match op {
             0 => dir.mkdir(name).await.map(drop),
@@ -76,7 +76,7 @@ fn make(dir: &Arc<dyn DirOps>, name: &str, op: usize, link_src: &str) -> Result<
 }
 
 /// Every operation on the existing `name` is EEXIST.
-fn taken(dir: &Arc<dyn DirOps>, name: &str, link_src: &str) -> Result<(), String> {
+fn taken(dir: &TcbArc<dyn DirOps>, name: &str, link_src: &str) -> Result<(), String> {
     for (op, what) in OPS.iter().enumerate() {
         match make(dir, name, op, link_src) {
             Err(FsError::Busy) => {}
@@ -93,7 +93,7 @@ fn taken(dir: &Arc<dyn DirOps>, name: &str, link_src: &str) -> Result<(), String
 /// `THREADS` threads make each of `names` at once, thread `t` with
 /// operation `(t + i) % 4` on name `i`. Exactly one attempt per name
 /// succeeds; the others are EEXIST.
-fn racing(dir: &Arc<dyn DirOps>, names: &[String], link_src: &str) -> Result<(), String> {
+fn racing(dir: &TcbArc<dyn DirOps>, names: &[String], link_src: &str) -> Result<(), String> {
     let barrier = Arc::new(Barrier::new(THREADS));
     let results: Vec<Vec<Result<(), FsError>>> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..THREADS)
@@ -137,7 +137,7 @@ fn racing(dir: &Arc<dyn DirOps>, names: &[String], link_src: &str) -> Result<(),
 /// (`CREATE_STAGGER`), so the rounds sweep it from before the rename to
 /// after it, through the stretch where the rename has looked and not yet
 /// locked. How many times the rename won.
-fn noreplace(dir: &Arc<dyn DirOps>) -> Result<usize, String> {
+fn noreplace(dir: &TcbArc<dyn DirOps>) -> Result<usize, String> {
     let mut renamed = 0;
     for r in 0..RENAME_ROUNDS {
         let (src, dst) = (format!("src-{r}"), format!("dst-{r}"));
@@ -217,8 +217,9 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
         .map(|n| n.3.clone())
         .ok_or("an empty leaf")?;
 
-    let dev = Arc::new(ImageDev::open(&fx.image, 512));
-    let fs: Arc<dyn FsInstance> = crate::narf::mount(dev as Arc<dyn BlockDeviceSync>)?;
+    let dev = TcbArc::new(ImageDev::open(&fx.image, 512));
+    let fs: TcbArc<dyn FsInstance> =
+        crate::narf::mount(dev as TcbArc<dyn narf_block::BlockDeviceSync>)?;
     // Each phase reports on its own, so one failing does not hide another.
     let mut passed = Vec::new();
     let mut failed = Vec::new();

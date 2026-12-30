@@ -1974,7 +1974,10 @@ pub fn vrr_status_string() -> alloc::string::String {
 }
 
 /// Populate sysfs nodes for Intel VRR & CMRR under `/sys/class/drm/card<N>/vrr/`.
-pub fn populate_card(_index: u32, node: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
+pub fn populate_card(
+    _index: u32,
+    node: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+) {
     use alloc::format;
     use narf_filesystem::sysfs::{
         get_or_create_child, kobject_add_attr, kobject_add_writable_attr,

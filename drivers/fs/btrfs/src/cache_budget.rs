@@ -78,3 +78,52 @@ pub(crate) fn total_ram_bytes() -> Option<u64> {
 
 /// Base page size the reclaim shrinkers count in.
 pub(crate) const PAGE: usize = narf_memory::frame::PAGE_SIZE as usize;
+
+/// Entries of other nodes that a shrinker passes over under one hold of a cache's
+/// lock, which keeps interrupts off.
+pub(crate) const LOOK: usize = 1024;
+
+/// Bytes that a cache charges, by the node they lie on (Linux `list_lru`), so that
+/// reclaim on one node takes what lies there.
+#[derive(Clone, Debug)]
+pub(crate) struct NodeBytes {
+    total: usize,
+    on: [usize; narf_memory::FRAME_MAX_NUMA_NODES],
+}
+
+impl NodeBytes {
+    pub(crate) const fn new() -> Self {
+        Self {
+            total: 0,
+            on: [0; narf_memory::FRAME_MAX_NUMA_NODES],
+        }
+    }
+
+    /// `charge` bytes more for `block`.
+    pub(crate) fn add(&mut self, block: &[u8], charge: usize) {
+        self.total += charge;
+        self.on[narf_memory::slab::node_of(block.as_ptr())] += charge;
+    }
+
+    /// Undo [`Self::add`]. A block stays where it is, so the node is the same.
+    pub(crate) fn sub(&mut self, block: &[u8], charge: usize) {
+        self.total -= charge;
+        self.on[narf_memory::slab::node_of(block.as_ptr())] -= charge;
+    }
+
+    /// All of them.
+    pub(crate) const fn total(&self) -> usize {
+        self.total
+    }
+
+    /// Those a shrinker may have that is run for `ctx`.
+    pub(crate) fn of(&self, ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+        ctx.node
+            .map_or(self.total, |node| self.on.get(node).copied().unwrap_or(0))
+    }
+}
+
+/// Whether a shrinker that is run for `ctx` may take `block`.
+pub(crate) fn is_on_node(ctx: &narf_memory::reclaim::ReclaimCtx, block: &[u8]) -> bool {
+    narf_memory::slab::is_on_node(ctx, block.as_ptr())
+}

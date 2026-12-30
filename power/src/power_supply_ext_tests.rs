@@ -106,13 +106,13 @@ fn smoke_power_supply_ext_register_on_battery() -> TestResult {
         if kobj.get_child("extensions").is_none() {
             return TestResult::Fail("no extensions group");
         }
-        if register_extension(NAME, Arc::new(FakeExt)).is_err() {
+        if register_extension(NAME, TcbArc::new(FakeExt)).is_err() {
             return TestResult::Fail("register_extension");
         }
-        if register_extension(NAME, Arc::new(FakeExt)) != Err(FsError::AlreadyExists) {
+        if register_extension(NAME, TcbArc::new(FakeExt)) != Err(FsError::AlreadyExists) {
             return TestResult::Fail("duplicate extension not EEXIST");
         }
-        if register_extension("BAT-nonexistent", Arc::new(FakeExt)) != Err(FsError::NoDevice) {
+        if register_extension("BAT-nonexistent", TcbArc::new(FakeExt)) != Err(FsError::NoDevice) {
             return TestResult::Fail("unknown supply not ENODEV");
         }
         if kobj

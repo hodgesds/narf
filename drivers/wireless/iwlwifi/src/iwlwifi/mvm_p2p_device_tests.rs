@@ -6,6 +6,7 @@
 //! controls and posted TFH/RFH bytes. The inert peer grants no host state.
 use super::*;
 use narf_capabilities::Invoke;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredReplySink;
 use narf_wireless::ap_control::RadioControlAuthority;
 pub(super) const NODE: [u8; 6] = [2, 0x77, 9, 8, 7, 6];
@@ -427,7 +428,7 @@ impl DeferredReplySink for Source {
 }
 struct Fixture {
     h: Harness,
-    child: Option<Arc<dyn WirelessNetIface>>,
+    child: Option<TcbArc<dyn WirelessNetIface>>,
     source: Arc<Source>,
     admin: narf_net::AdminHandle,
     _daemon: Cap<narf_net::StackDaemon, Invoke>,
@@ -465,7 +466,7 @@ impl Fixture {
         })
     }
     fn create(&mut self) -> Result<(), &'static str> {
-        let iface: Arc<dyn WirelessNetIface> = self.h.device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.h.device.clone();
         let link = narf_net::iface::lookup(iface.name()).ok_or("P2P Gen2 parent netdev absent")?;
         let authority = RadioControlAuthority::bind(
             self.admin.clone(),
@@ -491,7 +492,7 @@ impl Fixture {
         self.child = Some(child);
         Ok(())
     }
-    fn child(&self) -> &Arc<dyn WirelessNetIface> {
+    fn child(&self) -> &TcbArc<dyn WirelessNetIface> {
         self.child.as_ref().unwrap()
     }
     fn authority(&self) -> Result<RadioControlAuthority, &'static str> {

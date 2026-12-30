@@ -44,6 +44,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDevice;
 use narf_filesystem::fscrypt::ioctl::{self as fsioctl, FscryptInode};
@@ -232,7 +233,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// directory in between. Linux's `ext4_lookup` holds the directory's
     /// `i_rwsem` from finding the name to `iget`; without that, an unlink
     /// in between leaves the number free, or naming another file.
-    pub(crate) async fn find_child(&self, name: &str) -> Result<(Arc<Ext2Node<B>>, u8), FsError> {
+    pub(crate) async fn find_child(
+        &self,
+        name: &str,
+    ) -> Result<(TcbArc<Ext2Node<B>>, u8), FsError> {
         let (ino, ftype, child) = self
             .volume
             .dir_read(self.inode_no, || async {
@@ -455,6 +459,27 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let (old_disk, ino, _) = self.find_entry(old_name).await?;
         let (new_disk, _) = new_dir.new_entry(new_name, false).await?;
         if new_dir.inode_no != self.inode_no && !new_dir.permits_child(ino).await? {
+            return Err(FsError::CrossDevice);
+        }
+        Ok((old_disk, new_disk))
+    }
+
+    /// [`Self::prepare_rename`] for `RENAME_EXCHANGE`: the on-disk names of two
+    /// entries that are there. Each inode goes to the other directory, so each
+    /// must carry the policy of the one it goes to.
+    pub(crate) async fn prepare_exchange(
+        &self,
+        old_name: &str,
+        new_dir: &Ext2Node<B>,
+        new_name: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), FsError> {
+        self.require_key().await?;
+        new_dir.require_key().await?;
+        let (old_disk, old_ino, _) = self.find_entry(old_name).await?;
+        let (new_disk, new_ino, _) = new_dir.find_entry(new_name).await?;
+        if new_dir.inode_no != self.inode_no
+            && !(new_dir.permits_child(old_ino).await? && self.permits_child(new_ino).await?)
+        {
             return Err(FsError::CrossDevice);
         }
         Ok((old_disk, new_disk))

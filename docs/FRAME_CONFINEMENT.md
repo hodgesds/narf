@@ -101,7 +101,10 @@ domain for the export and re-narrowing on return. That is not
 the gate-page construction below — the module calls the export
 directly, so it does not stop a module jumping into frame code
 it can already reach; it only makes the rights correct if
-closure ever turns on. Callback returns and workqueue dispatch
+closure ever turns on. The guard also opens a shared-allocation
+window on every backend: what an export makes is the kernel's,
+and `narf_kmalloc` and the DMA exports name the caller's domain
+themselves. Callback returns and workqueue dispatch
 are not enumerated crossings yet. Every remaining crossing
 needs one of:
 

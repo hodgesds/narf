@@ -104,7 +104,11 @@ fn admission(
 ) -> Result<queue::Submitted, queue::SubmitError> {
     run(admit(q, open, cmd, 64, cpu, Some(events), geometry(), 1))
 }
-fn submit(q: &queue::Queue, cpu: &Cpu, events: &Events) -> Arc<queue::Completion> {
+fn submit(
+    q: &queue::Queue,
+    cpu: &Cpu,
+    events: &Events,
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     let mut future = Box::pin(admit(
         q,
         7,

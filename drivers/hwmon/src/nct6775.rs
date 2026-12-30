@@ -74,6 +74,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use crate::isa::{IndexData, Pair, SuperIo};
 #[cfg(target_arch = "x86_64")]
 use crate::registry;
 
@@ -98,14 +99,7 @@ pub const NCT6798D_ID: u16 = 0xD42B;
 // The HWM logical device (LDN 0x0B) exposes a 2-byte ADDR/DATA window.
 // Linux reads the LDN base from SIO offset 0x60/0x61, masks it with
 // `IOREGION_ALIGNMENT` (~7), then accesses the EC window at
-// `base + IOREGION_OFFSET`.  Within that window the ADDR port is at
-// +ADDR_REG_OFFSET and the DATA port at +DATA_REG_OFFSET.
-//
-//   nct6775-platform.c L57-61:
-//     #define IOREGION_ALIGNMENT  (~7)
-//     #define IOREGION_OFFSET     5
-//     #define ADDR_REG_OFFSET     0
-//     #define DATA_REG_OFFSET     1
+// `base + IOREGION_OFFSET`, the ADDR port first and the DATA port after it.
 
 /// Mask applied to the raw HWM base address (nct6775-platform.c
 /// `IOREGION_ALIGNMENT`). The low 3 bits are not part of the address.
@@ -113,10 +107,6 @@ pub const IOREGION_ALIGNMENT: u16 = !7u16;
 /// Offset from the LDN base to the start of the EC ADDR/DATA window
 /// (nct6775-platform.c `IOREGION_OFFSET`).
 pub const IOREGION_OFFSET: u16 = 5;
-/// ADDR register offset within the EC window (nct6775-platform.c).
-pub const ADDR_REG_OFFSET: u16 = 0;
-/// DATA register offset within the EC window (nct6775-platform.c).
-pub const DATA_REG_OFFSET: u16 = 1;
 
 /// Bank-select pseudo-register written to the ADDR port to switch the
 /// active 256-byte register bank (nct6775.h `NCT6775_REG_BANK` = 0x4E).
@@ -150,19 +140,15 @@ pub const NCT6775_REG_PWM: [u16; 5] = [0x109, 0x209, 0x309, 0x809, 0x909];
 
 // ── SIO access ports ──────────────────────────────────────────────────
 
-/// Standard Super-I/O index/data port pair.
+/// Index port of the standard Super-I/O pair; the data port is the next.
 pub const SIO_INDEX_STD: u16 = 0x2E;
-pub const SIO_DATA_STD: u16 = 0x2F;
-/// Alternate Super-I/O index/data port pair.
+/// Index port of the alternate Super-I/O pair.
 pub const SIO_INDEX_ALT: u16 = 0x4E;
-pub const SIO_DATA_ALT: u16 = 0x4F;
 
 // ── SIO register offsets ──────────────────────────────────────────────
 
-/// SIO chip ID high byte register.
+/// SIO chip ID high byte register; the low byte is the next.
 pub const SIO_CHIP_ID_HIGH: u8 = 0x20;
-/// SIO chip ID low byte register.
-pub const SIO_CHIP_ID_LOW: u8 = 0x21;
 /// SIO logical device number select.
 pub const SIO_LDN_SELECT: u8 = 0x07;
 /// Hardware monitor logical device number.
@@ -335,73 +321,45 @@ pub fn reg_is_word_sized(reg: u16) -> bool {
         || (reg & 0xfff0) == 0x630
 }
 
-// ── SIO access primitives ─────────────────────────────────────────────
+// ── Super I/O configuration ───────────────────────────────────────────
 
-/// Enter Extended Function Mode.
-/// Write the unlock sequence 0x87, 0x87 to the index port.
-/// Linux nct6775_core.c `superio_enter`.
-///
-/// # Safety
-///
-/// The caller must ensure we are in kernel context (CPL-0) and that
-/// `index_port` is a valid Super-I/O port (0x2E or 0x4E).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub unsafe fn sio_enter(index_port: u16) {
-    // SAFETY: caller ensures we are in kernel context (CPL-0) and that
-    // index_port is 0x2E or 0x4E — standard Super-I/O ports.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    unsafe {
-        narf_arch::x86_64::io_port::outb(index_port, 0x87);
-        narf_arch::x86_64::io_port::outb(index_port, 0x87);
+/// `DRVNAME`.
+const NAME: &str = "nct6775";
+
+/// A chip in extended function mode. It leaves the mode, and the ports go to
+/// the next driver, when this drops (`superio_enter`, `superio_exit`).
+#[derive(Debug)]
+struct Configuration(SuperIo);
+
+impl Configuration {
+    fn enter(index_port: u16) -> Option<Self> {
+        let ports = SuperIo::claim(index_port, NAME)?;
+        ports.index(0x87);
+        ports.index(0x87);
+        Some(Self(ports))
     }
 }
 
-/// Exit Extended Function Mode.
-/// Write the lock sequence 0xAA to the index port.
-/// Linux nct6775_core.c `superio_exit`.
-///
-/// # Safety
-///
-/// Same requirements as `sio_enter`.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub unsafe fn sio_exit(index_port: u16) {
-    // SAFETY: same as `sio_enter`.
-    unsafe {
-        narf_arch::x86_64::io_port::outb(index_port, 0xAA);
+impl Drop for Configuration {
+    fn drop(&mut self) {
+        self.0.index(0xAA);
+        self.0.write(0x02, 0x02);
     }
 }
 
-/// Read a byte from a Super-I/O register. Must be called with the
-/// device in EFM (after `sio_enter`).
-///
-/// # Safety
-///
-/// Must be called with CPL-0 privileges and within an EFM block (after `sio_enter` and before `sio_exit`).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub unsafe fn sio_read(index_port: u16, data_port: u16, reg: u8) -> u8 {
-    // SAFETY: CPL-0 I/O, called within sio_enter / sio_exit block.
-    unsafe {
-        narf_arch::x86_64::io_port::outb(index_port, reg);
-        narf_arch::x86_64::io_port::inb(data_port)
+/// The chip at `index_port`, and the base of its hardware monitor
+/// (`nct6775_find`), which is `None` when firmware gave it no address.
+pub fn find(index_port: u16) -> Option<(NctChip, u16, Option<u16>)> {
+    let chip = Configuration::enter(index_port)?;
+    let ports = &chip.0;
+    let id = ports.read16(SIO_CHIP_ID_HIGH);
+    let kind = NctChip::from_id(id);
+    if matches!(kind, NctChip::Unknown(_)) {
+        return None;
     }
-}
-
-/// Write a byte to a Super-I/O register.
-///
-/// # Safety
-///
-/// Same requirements as `sio_read`.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub unsafe fn sio_write(index_port: u16, data_port: u16, reg: u8, val: u8) {
-    // SAFETY: CPL-0 I/O, called within sio_enter / sio_exit block.
-    unsafe {
-        narf_arch::x86_64::io_port::outb(index_port, reg);
-        narf_arch::x86_64::io_port::outb(data_port, val);
-    }
+    ports.write(SIO_LDN_SELECT, LDN_HWM);
+    let base = ports.read16(SIO_REG_ADDR) & IOREGION_ALIGNMENT;
+    Some((kind, id, (base != 0).then_some(base)))
 }
 
 // ── HWM EC register access ────────────────────────────────────────────
@@ -409,162 +367,46 @@ pub unsafe fn sio_write(index_port: u16, data_port: u16, reg: u8, val: u8) {
 // Linux ref: nct6775-platform.c `nct6775_set_bank` (L316),
 // `nct6775_reg_read` (L327), `nct6775_reg_write` (L343).
 //
-// Access uses a two-register ADDR/DATA window at `ec = hwm_base +
-// IOREGION_OFFSET`. To read a 16-bit banked register `reg`:
-//   1. Select the bank `reg >> 8`: write NCT6775_REG_BANK (0x4E) to
-//      ADDR, then the bank byte to DATA.
-//   2. Write the low byte `reg & 0xff` to ADDR, read DATA (high/first
-//      byte). For word-sized regs, write `(reg & 0xff) + 1` to ADDR and
-//      read DATA again; the 16-bit value is `(first << 8) | second`.
+// To reach a 16-bit banked register `reg` through the index and data port:
+//   1. Select the bank `reg >> 8`: write it to register
+//      NCT6775_REG_BANK (0x4E).
+//   2. Access the register `reg & 0xff`, which has the high or only byte.
+//      Of a word-sized register the low byte is in the next one.
 //
 // Unlike Linux we do not cache the active bank (no persistent device
 // state in the read path), so every access re-selects the bank. This is
 // always correct, just slightly more port traffic.
 
-/// Compute the EC ADDR port for a HWM base.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn ec_addr_port(hwm_base: u16) -> u16 {
-    hwm_base + IOREGION_OFFSET + ADDR_REG_OFFSET
+/// `nct6775_set_bank`.
+fn set_bank(pair: &Pair, reg: u16) {
+    pair.write(NCT6775_REG_BANK, (reg >> 8) as u8);
 }
 
-/// Compute the EC DATA port for a HWM base.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn ec_data_port(hwm_base: u16) -> u16 {
-    hwm_base + IOREGION_OFFSET + DATA_REG_OFFSET
-}
-
-/// Select the register bank `reg >> 8` on the EC window.
-/// Linux nct6775-platform.c `nct6775_set_bank` L316.
-///
-/// # Safety
-///
-/// `hwm_base` must be a validated, nonzero HWM I/O base and we must be
-/// at CPL-0. Caller must serialise EC access (no concurrent bank state).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn ec_set_bank(hwm_base: u16, reg: u16) {
-    let addr = ec_addr_port(hwm_base);
-    let data = ec_data_port(hwm_base);
-    // SAFETY: CPL-0 port I/O to the driver-owned EC window; ports are
-    // derived from a validated nonzero base.
-    unsafe {
-        narf_arch::x86_64::io_port::outb(addr, NCT6775_REG_BANK);
-        narf_arch::x86_64::io_port::outb(data, (reg >> 8) as u8);
-    }
-}
-
-/// Read a (possibly word-sized) HWM register.
-/// Linux nct6775-platform.c `nct6775_reg_read` L327.
-///
-/// Returns the raw register value: 8 bits for byte-sized registers,
-/// 16 bits (big-endian: first byte is the high byte) for word-sized.
-///
-/// # Safety
-///
-/// Same requirements as [`ec_set_bank`].
-#[cfg(target_arch = "x86_64")]
-unsafe fn ec_read16(hwm_base: u16, reg: u16) -> u16 {
-    let addr = ec_addr_port(hwm_base);
-    let data = ec_data_port(hwm_base);
-    // SAFETY: CPL-0 port I/O to the driver-owned EC window.
-    unsafe {
-        ec_set_bank(hwm_base, reg);
-        narf_arch::x86_64::io_port::outb(addr, (reg & 0xff) as u8);
-        let mut val = narf_arch::x86_64::io_port::inb(data) as u16;
+/// `nct6775_reg_read`: 8 bits, or 16 for a word-sized register.
+fn ec_read16(ec: &IndexData, reg: u16) -> u16 {
+    let low = (reg & 0xff) as u8;
+    ec.locked(|pair| {
+        set_bank(pair, reg);
+        let first = pair.read(low);
         if reg_is_word_sized(reg) {
-            narf_arch::x86_64::io_port::outb(addr, ((reg & 0xff) + 1) as u8);
-            val = (val << 8) | narf_arch::x86_64::io_port::inb(data) as u16;
+            u16::from_be_bytes([first, pair.read(low + 1)])
+        } else {
+            u16::from(first)
         }
-        val
-    }
+    })
 }
 
-/// Read a single byte-sized HWM register.
-/// Linux nct6775-platform.c `nct6775_reg_read` L327 (byte path).
-///
-/// # Safety
-///
-/// Same requirements as [`ec_set_bank`]. `reg` must be a byte-sized
-/// register (see [`reg_is_word_sized`]).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn ec_read(hwm_base: u16, reg: u16) -> u8 {
-    // SAFETY: delegated to ec_read16; byte-sized reg yields low 8 bits.
-    unsafe { ec_read16(hwm_base, reg) as u8 }
+/// `nct6775_reg_read` of a byte-sized register.
+fn ec_read(ec: &IndexData, reg: u16) -> u8 {
+    ec_read16(ec, reg) as u8
 }
 
-/// Write a byte-sized HWM register.
-/// Linux nct6775-platform.c `nct6775_reg_write` L343 (byte path).
-///
-/// # Safety
-///
-/// Same requirements as [`ec_set_bank`]. Only byte-sized registers are
-/// written here (PWM duty).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn ec_write(hwm_base: u16, reg: u16, val: u8) {
-    let addr = ec_addr_port(hwm_base);
-    let data = ec_data_port(hwm_base);
-    // SAFETY: CPL-0 port I/O to the driver-owned EC window.
-    unsafe {
-        ec_set_bank(hwm_base, reg);
-        narf_arch::x86_64::io_port::outb(addr, (reg & 0xff) as u8);
-        narf_arch::x86_64::io_port::outb(data, val);
-    }
-}
-
-/// Read the HWM logical-device I/O base address from the SIO config
-/// space. Returns `None` if the base is zero (disabled / invalid).
-/// Linux nct6775-platform.c `nct6775_find` L1051-1060.
-///
-/// Selects LDN 0x0B, reads SIO 0x60 (high) / 0x61 (low), masks with
-/// `IOREGION_ALIGNMENT`. Must be called inside an EFM block.
-///
-/// # Safety
-///
-/// CPL-0, called within `sio_enter`/`sio_exit`.
-#[cfg(target_arch = "x86_64")]
-unsafe fn read_hwm_base(index_port: u16, data_port: u16) -> Option<u16> {
-    // SAFETY: CPL-0 SIO access within an EFM block.
-    let base = unsafe {
-        // Select the Hardware Monitor logical device.
-        sio_write(index_port, data_port, SIO_LDN_SELECT, LDN_HWM);
-        let hi = sio_read(index_port, data_port, SIO_REG_ADDR) as u16;
-        let lo = sio_read(index_port, data_port, SIO_REG_ADDR + 1) as u16;
-        (hi << 8) | lo
-    };
-    let base = base & IOREGION_ALIGNMENT;
-    if base == 0 {
-        None
-    } else {
-        Some(base)
-    }
-}
-
-/// Read the chip ID from the Super-I/O at `index_port`.
-/// Returns `None` if the chip ID is not a known NCT value.
-///
-/// Must NOT be called from a hot path — the SIO is port-mapped I/O
-/// and the lock-open/lock sequence is required.
-#[cfg(target_arch = "x86_64")]
-pub fn detect_chip(index_port: u16, data_port: u16) -> Option<(NctChip, u16)> {
-    // SAFETY: EFM entry/exit are paired; the SIO is read-only here
-    // (chip detect only — we do not write any configuration).
-    // SAFETY: Valid MMIO bounds or trusted driver environment
-    let chip_id = unsafe {
-        sio_enter(index_port);
-        let hi = sio_read(index_port, data_port, SIO_CHIP_ID_HIGH);
-        let lo = sio_read(index_port, data_port, SIO_CHIP_ID_LOW);
-        sio_exit(index_port);
-        (hi as u16) << 8 | lo as u16
-    };
-    let chip = NctChip::from_id(chip_id);
-    match chip {
-        NctChip::Unknown(_) => None,
-        _ => Some((chip, chip_id)),
-    }
+/// `nct6775_reg_write` of a byte-sized register.
+fn ec_write(ec: &IndexData, reg: u16, val: u8) {
+    ec.locked(|pair| {
+        set_bank(pair, reg);
+        pair.write((reg & 0xff) as u8, val);
+    });
 }
 
 // ── nct6775 device ────────────────────────────────────────────────────
@@ -598,30 +440,29 @@ pub struct Nct6775 {
     pub chip: NctChip,
     pub chip_id: u16,
     pub index_port: u16,
-    pub data_port: u16,
-    /// HWM LDN base I/O address (read from SIO LDN 0x0B offset 0x60/0x61).
-    pub hwm_base: u16,
+    /// The registers of the hardware monitor. `None` when it has no address,
+    /// and every reading is missing then.
+    ec: Option<IndexData>,
 }
 
 impl Nct6775 {
-    /// Construct a device with the HWM I/O base unset (`hwm_base = 0`).
-    /// Use [`Nct6775::with_hwm_base`] to attach a discovered base; until
-    /// then all HWM register reads return `None`.
-    pub fn new(chip: NctChip, chip_id: u16, index_port: u16, data_port: u16) -> Self {
+    pub fn new(chip: NctChip, chip_id: u16, index_port: u16, ec: Option<IndexData>) -> Self {
         Self {
             chip,
             chip_id,
             index_port,
-            data_port,
-            hwm_base: 0,
+            ec,
         }
     }
 
-    /// Builder: attach the (already masked, nonzero) HWM logical-device
-    /// I/O base read from SIO 0x60/0x61. See `read_hwm_base`.
-    pub fn with_hwm_base(mut self, hwm_base: u16) -> Self {
-        self.hwm_base = hwm_base;
-        self
+    /// The duty register of the channel that `label` names, if the chip has
+    /// it.
+    fn pwm_register(&self, label: &str) -> Option<u16> {
+        let idx = pwm_channel(label)?;
+        if idx >= usize::from(self.chip.num_fans()) {
+            return None;
+        }
+        NCT6775_REG_PWM.get(idx).copied()
     }
 }
 
@@ -635,31 +476,17 @@ impl crate::HwmonDevice for Nct6775 {
         if idx >= self.chip.num_temps() as usize || idx >= NCT6775_REG_TEMP.len() {
             return None;
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.hwm_base == 0 {
-                return None;
-            }
-            let reg = NCT6775_REG_TEMP[idx];
-            // SAFETY: hwm_base is a validated nonzero HWM I/O base; EC
-            // access is a sequence of CPL-0 port I/Os on the driver's
-            // own window. nct6775-platform.c nct6775_reg_read.
-            let word = unsafe {
-                if reg_is_word_sized(reg) {
-                    // Word-sized temp reg: hi:integer °C, lo:fraction.
-                    ec_read16(self.hwm_base, reg)
-                } else {
-                    // Byte-sized: shift integer °C into the high byte,
-                    // matching nct6775_read_temp (`*val <<= 8`).
-                    (ec_read(self.hwm_base, reg) as u16) << 8
-                }
-            };
-            Some(temp_from_reg_word(word))
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            None
-        }
+        let ec = self.ec.as_ref()?;
+        let reg = NCT6775_REG_TEMP[idx];
+        let word = if reg_is_word_sized(reg) {
+            // Word-sized temp reg: hi:integer °C, lo:fraction.
+            ec_read16(ec, reg)
+        } else {
+            // Byte-sized: shift integer °C into the high byte, matching
+            // nct6775_read_temp (`*val <<= 8`).
+            u16::from(ec_read(ec, reg)) << 8
+        };
+        Some(temp_from_reg_word(word))
     }
 
     fn read_fan(&self, label: &str) -> Option<u32> {
@@ -667,22 +494,10 @@ impl crate::HwmonDevice for Nct6775 {
         if idx >= self.chip.num_fans() as usize || idx >= NCT6775_REG_FAN.len() {
             return None;
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.hwm_base == 0 {
-                return None;
-            }
-            // Fan tach regs are word-sized; one read yields the 16-bit
-            // count (nct6775-core.c NCT6775_REG_FAN, word-sized per
-            // nct6775_reg_is_word_sized `(reg & 0xfff0) == 0x630`).
-            // SAFETY: validated nonzero hwm_base; CPL-0 EC window I/O.
-            let count = unsafe { ec_read16(self.hwm_base, NCT6775_REG_FAN[idx]) };
-            fan_count_to_rpm(count)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            None
-        }
+        // Fan tach regs are word-sized; one read yields the 16-bit
+        // count (nct6775-core.c NCT6775_REG_FAN, word-sized per
+        // nct6775_reg_is_word_sized `(reg & 0xfff0) == 0x630`).
+        fan_count_to_rpm(ec_read16(self.ec.as_ref()?, NCT6775_REG_FAN[idx]))
     }
 
     fn read_voltage(&self, label: &str) -> Option<i32> {
@@ -690,86 +505,30 @@ impl crate::HwmonDevice for Nct6775 {
         if idx >= NCT6775_REG_IN.len() {
             return None;
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.hwm_base == 0 {
-                return None;
-            }
-            // 8-bit ADC reading; 8 mV/LSB for the undivided inputs.
-            // nct6775-core.c in_from_reg / scale_in.
-            // SAFETY: validated nonzero hwm_base; CPL-0 EC window I/O.
-            let raw = unsafe { ec_read(self.hwm_base, NCT6775_REG_IN[idx]) };
-            Some(in_from_reg(raw))
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            None
-        }
+        // 8-bit ADC reading; 8 mV/LSB for the undivided inputs.
+        // nct6775-core.c in_from_reg / scale_in.
+        Some(in_from_reg(ec_read(self.ec.as_ref()?, NCT6775_REG_IN[idx])))
     }
 
     fn set_fan(&self, label: &str, level: u8) -> bool {
-        let idx = match pwm_channel(label) {
-            Some(i) => i,
-            None => return false,
-        };
-        if idx >= self.chip.num_fans() as usize || idx >= NCT6775_REG_PWM.len() {
+        let (Some(register), Some(ec)) = (self.pwm_register(label), self.ec.as_ref()) else {
             return false;
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.hwm_base == 0 {
-                return false;
-            }
-            // Write the raw PWM duty (0..255) to the fan's PWM register.
-            // nct6775-core.c NCT6775_REG_PWM.
-            // SAFETY: validated nonzero hwm_base; CPL-0 EC window I/O.
-            unsafe { ec_write(self.hwm_base, NCT6775_REG_PWM[idx], level) };
-            true
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = level;
-            false
-        }
+        };
+        // Write the raw PWM duty (0..255) to the fan's PWM register.
+        // nct6775-core.c NCT6775_REG_PWM.
+        ec_write(ec, register, level);
+        true
     }
 
     fn read_pwm(&self, label: &str) -> Option<u8> {
-        let idx = pwm_channel(label)?;
-        if idx >= self.chip.num_fans() as usize || idx >= NCT6775_REG_PWM.len() {
-            return None;
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.hwm_base == 0 {
-                return None;
-            }
-            // Read the live duty back out of the fan's PWM register.
-            // nct6775-core.c NCT6775_REG_PWM.
-            // SAFETY: validated nonzero hwm_base; CPL-0 EC window I/O.
-            Some(unsafe { ec_read(self.hwm_base, NCT6775_REG_PWM[idx]) })
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            None
-        }
+        // Read the live duty back out of the fan's PWM register.
+        // nct6775-core.c NCT6775_REG_PWM.
+        let register = self.pwm_register(label)?;
+        Some(ec_read(self.ec.as_ref()?, register))
     }
 
     fn supports_fan_control(&self, label: &str) -> bool {
-        let idx = match pwm_channel(label) {
-            Some(i) => i,
-            None => return false,
-        };
-        if idx >= self.chip.num_fans() as usize || idx >= NCT6775_REG_PWM.len() {
-            return false;
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.hwm_base != 0
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
+        self.ec.is_some() && self.pwm_register(label).is_some()
     }
 
     fn list_labels(&self) -> Vec<&str> {
@@ -796,39 +555,37 @@ pub fn register_isa_driver() {
     use core::fmt::Write as _;
     #[cfg(target_arch = "x86_64")]
     {
-        let candidates = [(SIO_INDEX_STD, SIO_DATA_STD), (SIO_INDEX_ALT, SIO_DATA_ALT)];
-        for (idx, dat) in candidates {
-            if let Some((chip, chip_id)) = detect_chip(idx, dat) {
-                // Re-enter EFM to read the HWM logical-device I/O base
-                // (SIO 0x60/0x61 after selecting LDN 0x0B). See
-                // nct6775-platform.c nct6775_find L1051.
-                // SAFETY: EFM enter/exit are paired; read_hwm_base only
-                // selects the HWM LDN and reads its base registers.
-                let hwm_base = unsafe {
-                    sio_enter(idx);
-                    let b = read_hwm_base(idx, dat);
-                    sio_exit(idx);
-                    b
-                };
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  nct6775: {} (id=0x{:04X}) at 0x{:02X}, hwm_base=0x{:04X}",
-                    chip.name(),
-                    chip_id,
-                    idx,
-                    hwm_base.unwrap_or(0)
-                );
-                registry::register(registry::RegisteredSensor {
-                    name: "nct6775",
-                    description: chip.name(),
-                    bus_loc: "isa",
-                });
-                use alloc::sync::Arc;
-                registry::register_device(Arc::new(
-                    Nct6775::new(chip, chip_id, idx, dat).with_hwm_base(hwm_base.unwrap_or(0)),
-                ));
-                return;
-            }
+        for index_port in [SIO_INDEX_STD, SIO_INDEX_ALT] {
+            let Some((chip, chip_id, base)) = find(index_port) else {
+                continue;
+            };
+            let _ = writeln!(
+                narf_console::Writer,
+                "  nct6775: {} (id=0x{:04X}) at 0x{:02X}, hwm_base=0x{:04X}",
+                chip.name(),
+                chip_id,
+                index_port,
+                base.unwrap_or(0)
+            );
+            let ec = match base {
+                Some(base) => {
+                    // The bus prints who has the ports.
+                    let Some(ec) = IndexData::claim(base + IOREGION_OFFSET, NAME) else {
+                        return;
+                    };
+                    Some(ec)
+                }
+                None => None,
+            };
+            registry::register(registry::RegisteredSensor {
+                name: NAME,
+                description: chip.name(),
+                bus_loc: "isa",
+            });
+            registry::register_device(narf_lib::sync::shared_arc(Nct6775::new(
+                chip, chip_id, index_port, ec,
+            )));
+            return;
         }
         let _ = writeln!(narf_console::Writer, "  nct6775: no chip found");
     }

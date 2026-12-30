@@ -16,6 +16,7 @@
 //! [`sched::TaskCounts`].
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_linux_perf_uapi::PERF_RECORD_READ;
 
 const CLONE_THREAD: u64 = 0x0001_0000;
@@ -227,7 +228,7 @@ impl PerfEventFile {
         payload: &mut Vec<u8>,
         task: Option<u64>,
         leader: &PerfEventFile,
-        members: &[Arc<dyn FileOps>],
+        members: &[TcbArc<dyn FileOps>],
     ) {
         let _ = self.put_read_group(
             members.len(),

@@ -56,6 +56,7 @@
 //!    Boot HID path.
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -815,7 +816,10 @@ impl narf_power::system_pm::AsyncSystemPm for TouchpadSystemPm {
 /// Register the touchpads' system-PM hook. Called once from the USB crate's
 /// Stage::Subsys initcalls; registration is idempotent on the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("usb-hid-touchpad", Arc::new(TouchpadSystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "usb-hid-touchpad",
+        TcbArc::new(TouchpadSystemPm),
+    );
 }
 
 /// Hub contexts of all live touchpad bindings (root-attached

@@ -105,7 +105,7 @@ fn dcn401_blank_requires_positive_stopped_fetchers_on_every_pipe() -> TestResult
             assert_eq!(e.status.state, State::BlankPrepared);
         }
     }
-    for (at, mask) in engine().layout.idle {
+    for (at, mask) in engine().layout.idle() {
         let mut e = staged(0, Signal::HpoDisplayPort);
         e.io.regs.insert(at, mask);
         assert_eq!(start(&mut e, 0), Err(Error::Busy));

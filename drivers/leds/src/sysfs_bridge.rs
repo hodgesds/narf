@@ -59,6 +59,7 @@ use narf_filesystem::FsError;
 
 use crate::class::{led_devices, LedDevice};
 use crate::triggers::Trigger;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Trigger ↔ name conversion ─────────────────────────────────────────
 //
@@ -147,10 +148,9 @@ pub fn sync_publication() {
 
 /// Remove `name`'s sysfs directory if it is published.
 ///
-/// Used when a same-name registration replaces the device object:
-/// the published attribute closures capture the superseded `Arc`,
-/// so the directory is dropped and the following
-/// [`sync_publication`] rebuilds it against the replacement.
+/// Used when an LED goes: the published attribute closures capture
+/// its `Arc`, so if another one has taken the name since, the
+/// following [`sync_publication`] builds the directory for that one.
 pub fn unpublish(name: &str) {
     let class = class_register("leds");
     class.remove_child(name);
@@ -167,7 +167,7 @@ pub fn populate_leds_class() {
     sync_publication();
 }
 
-fn register_one(class: Arc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDevice>) {
+fn register_one(class: TcbArc<narf_filesystem::sysfs::Kobject>, dev: Arc<dyn LedDevice>) {
     let name = dev.name();
     let kobj = class_device_register(class, name);
 
@@ -662,57 +662,57 @@ pub mod tests {
     }
     kernel_test_in!("drivers/leds", smoke_led_dynamic_publication_on_register);
 
-    // ── smoke 10: same-name replacement rebuilds the directory ─────
+    // ── smoke 10: a second LED of a name gets its own directory ────
     //
-    // #956: the published attribute closures capture the device
-    // `Arc`, so a replacement must rebuild the directory rather
-    // than leave sysfs driving the superseded device object.
+    // `led_classdev_next_name`: the first LED keeps the name and its
+    // directory, each later one gets the next free suffix, and a name
+    // is free again once its LED is gone.
 
-    fn smoke_led_dynamic_publication_on_replace() -> TestResult {
+    fn smoke_led_name_collision_renames() -> TestResult {
         reset();
-        let old = Arc::new(SimpleLed::brightness_led("test::swap"));
-        register_led(old.clone() as Arc<dyn LedDevice>);
+        let fail = |msg| {
+            reset();
+            TestResult::Fail(msg)
+        };
+        let [first, second, third] =
+            [(); 3].map(|()| Arc::new(SimpleLed::brightness_led("test::twin")));
+        let names = [&first, &second, &third]
+            .map(|led| alloc::string::String::from(register_led(led.clone()).name()));
+        if names != ["test::twin", "test::twin_1", "test::twin_2"] {
+            return fail("LEDs of one name were not given the next free names");
+        }
         let class = narf_filesystem::sysfs::class_register("leds");
-        let kobj = match class.get_child("test::swap") {
-            Some(k) => k,
-            None => {
-                reset();
-                return TestResult::Fail("kobj missing after first register");
+        for (name, level) in names.iter().zip([b"11", b"22", b"33"]) {
+            let stored = class
+                .get_child(name)
+                .and_then(|kobj| kobj.attr_store("brightness", level));
+            if !matches!(stored, Some(Ok(()))) {
+                return fail("an LED of a taken name has no directory of its own");
             }
-        };
-        if !matches!(kobj.attr_store("brightness", b"77"), Some(Ok(()))) {
-            reset();
-            return TestResult::Fail("brightness store(77) on first device failed");
         }
-        if old.brightness() != 77 {
-            reset();
-            return TestResult::Fail("first device did not receive store(77)");
+        if [&first, &second, &third].map(|led| led.brightness()) != [11, 22, 33] {
+            return fail("a store reached another LED than its directory's");
         }
-        // Replace with a fresh device of the same name.
-        let new = Arc::new(SimpleLed::brightness_led("test::swap"));
-        register_led(new.clone() as Arc<dyn LedDevice>);
-        let kobj2 = match class.get_child("test::swap") {
-            Some(k) => k,
-            None => {
-                reset();
-                return TestResult::Fail("kobj missing after replacement");
-            }
-        };
-        if !matches!(kobj2.attr_store("brightness", b"42"), Some(Ok(()))) {
-            reset();
-            return TestResult::Fail("brightness store(42) on replacement failed");
+        // The trigger engine and the default triggers go by the same name.
+        crate::set_led_default_trigger(&names[1], "default-on");
+        crate::triggers::tick();
+        if [&first, &second, &third].map(|led| led.brightness()) != [11, 255, 33] {
+            return fail("a default trigger did not find the LED under its new name");
         }
-        let (old_lvl, new_lvl) = (old.brightness(), new.brightness());
+        // One leaves, and the others keep their names and directories.
+        unregister_led(&names[0]);
+        let left = [0, 1, 2].map(|i: usize| class.get_child(&names[i]).is_some());
+        if left != [false, true, true] {
+            return fail("unregistering one LED of a name touched another");
+        }
+        if register_led(first.clone()).name() != names[0] {
+            return fail("a name was not free again after its LED had gone");
+        }
+        crate::triggers::__reset_for_test();
         reset();
-        if new_lvl != 42 {
-            return TestResult::Fail("store did not reach the replacement device");
-        }
-        if old_lvl != 77 {
-            return TestResult::Fail("store reached the superseded device");
-        }
         TestResult::Pass
     }
-    kernel_test_in!("drivers/leds", smoke_led_dynamic_publication_on_replace);
+    kernel_test_in!("drivers/leds", smoke_led_name_collision_renames);
 
     // ── smoke 11: publication follows unregistration ─────────
     //
@@ -942,9 +942,9 @@ pub mod tests {
     }
     kernel_test_in!("drivers/leds", smoke_led_multicolor_trigger_keeps_color);
 
-    // ── smoke 15: replacement and removal drop multicolor state ─────
+    // ── smoke 15: names and removal of multicolor LEDs ──────────────
 
-    fn smoke_led_multicolor_replace_and_remove() -> TestResult {
+    fn smoke_led_multicolor_names_and_remove() -> TestResult {
         use crate::multicolor::{
             lookup_multicolor_led, multicolor_led_count, register_multicolor_led, LedColor,
             SimpleMulticolorLed,
@@ -969,17 +969,26 @@ pub mod tests {
         if register_multicolor_led(bad).is_ok() || register_multicolor_led(zero).is_ok() {
             return fail("an invalid multicolor LED was accepted");
         }
-        let _ = register_multicolor_led(mk("test::swap-mc"));
-        // A single-color LED of the same name replaces it fully.
-        register_led(Arc::new(SimpleLed::onoff("test::swap-mc")) as Arc<dyn LedDevice>);
+        // A single-color LED and a multicolor one after it, of one name: each
+        // has its own directory, and only the second has the colors.
+        register_led(Arc::new(SimpleLed::onoff("test::twin-mc")) as Arc<dyn LedDevice>);
+        let renamed = register_multicolor_led(mk("test::twin-mc"))
+            .is_ok_and(|led| led.name() == "test::twin-mc_1");
         let class = narf_filesystem::sysfs::class_register("leds");
-        if lookup_multicolor_led("test::swap-mc").is_some()
-            || class
-                .get_child("test::swap-mc")
-                .is_none_or(|k| k.has_attr("multi_intensity"))
+        let colors = |name| {
+            class
+                .get_child(name)
+                .map(|kobj| kobj.has_attr("multi_intensity"))
+        };
+        if !renamed
+            || lookup_multicolor_led("test::twin-mc").is_some()
+            || lookup_multicolor_led("test::twin-mc_1").is_none()
+            || colors("test::twin-mc") != Some(false)
+            || colors("test::twin-mc_1") != Some(true)
         {
-            return fail("a single-color replacement kept multicolor attributes");
+            return fail("a multicolor LED of a taken name was not given its own");
         }
+        unregister_led("test::twin-mc_1");
         let _ = register_multicolor_led(mk("test::gone"));
         unregister_led("test::gone");
         if multicolor_led_count() != 0 || class.get_child("test::gone").is_some() {
@@ -989,7 +998,7 @@ pub mod tests {
         sysfs_reset();
         TestResult::Pass
     }
-    kernel_test_in!("drivers/leds", smoke_led_multicolor_replace_and_remove);
+    kernel_test_in!("drivers/leds", smoke_led_multicolor_names_and_remove);
 
     // ── smoke 16: RGB LEDs are published as multicolor LEDs ─────────
 

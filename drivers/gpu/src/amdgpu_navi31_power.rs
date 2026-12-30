@@ -99,7 +99,7 @@ pub fn thermal_alert(limit: u16) {
     let Some(lease) = ALERTS.claim(generation) else {
         return;
     };
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         let _lease = alert_delay(
             lease,
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(SWCTF_DELAY_MS).as_instant()),
@@ -139,7 +139,7 @@ pub fn hw_ctf_alert() {
     if HW_CTF_NOTIFIED.swap(true, Ordering::AcqRel) {
         return;
     }
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         if GENERATION.load(Ordering::Acquire) != generation {
             return;
         }
@@ -769,10 +769,15 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
 /// attributes as the class node, once both exist: the Stage::Late DRM
 /// projection usually populates the directory before the platform
 /// starts ([`crate::amdgpu_hwmon::DeviceNode`]).
-pub fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
+pub fn publish_device_hwmon(
+    dev_kobj: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+) {
     DEVICE_NODE.device_dir(dev_kobj, publish_device);
 }
-fn publish_device(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, index: u32) {
+fn publish_device(
+    dev_kobj: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+    index: u32,
+) {
     let limits = snapshot().and_then(|s| s.limits);
     crate::amdgpu_hwmon::publish_under_device(
         dev_kobj,

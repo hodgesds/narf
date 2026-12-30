@@ -45,11 +45,12 @@ use narf_filesystem::sysfs::{
     get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Kobject,
 };
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::runtime_pm::RpmStatus;
 use narf_power::runtime_pm_sysfs::{self, RpmSysfsState, RuntimePmSysfs};
 
 use crate::usbdev::UsbDev;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `usbcore.autosuspend`: the idle delay, in seconds, a newly attached
 /// device starts with (`usb_autosuspend_delay`). NARF's default is its
@@ -120,7 +121,7 @@ impl Entry {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 fn key_of(dev: &UsbDev) -> (u8, u8, u64) {
     (dev.controller, dev.slot, dev.generation)
@@ -186,6 +187,21 @@ pub(crate) fn track(dev: &UsbDev) {
 pub(crate) fn forget(dev: &UsbDev) {
     let key = key_of(dev);
     DEVICES.lock().retain(|e| e.key != key);
+}
+
+/// What the driver of the device in slot `slot` knows of it: that it may only sleep
+/// when it is told to by hand (Linux's driver leaves out `usb_enable_autosuspend`),
+/// or that it needs no reset when it wakes, whatever its other ids say.
+pub(crate) fn note_driver_knows(controller: u8, slot: u8, stays_on: bool, no_reset: bool) {
+    let mut devices = DEVICES.lock();
+    let mut own = devices.iter_mut();
+    let Some(entry) = own.find(|e| (e.key.0, e.key.1) == (controller, slot)) else {
+        return;
+    };
+    if stays_on {
+        entry.runtime_auto = entry.runtime_auto.or(Some(false));
+    }
+    entry.reset_resume &= !no_reset;
 }
 
 /// The idle pass suspended (`true`) or resumed (`false`) port `port` of
@@ -395,7 +411,7 @@ fn sscanf_int(buf: &[u8]) -> Option<i64> {
 }
 
 /// Populate `power/` under device `dev`'s kobject `k`.
-pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
+pub(crate) fn publish_device(k: &TcbArc<Kobject>, dev: &Arc<UsbDev>) {
     track(dev);
     let power = get_or_create_child(k, "power");
     {
@@ -487,4 +503,63 @@ pub fn __note_port_suspend_for_test(controller: u8, hub_slot: u8, port: u8, susp
 #[doc(hidden)]
 pub fn __reset_for_test() {
     DEVICES.lock().clear();
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// A device whose driver knows that it does not wake well stays on until it is
+    /// told otherwise, and one that wakes without a reset may sleep.
+    fn smoke_usb_power_drivers_know_their_devices() -> TestResult {
+        let key = (0xee, 0x77, 1);
+        let new = |reset_resume: bool| Entry {
+            key,
+            hub_port: Some((0x76, 1)),
+            root_port: 1,
+            slot: key.1,
+            remote_wakeup: false,
+            runtime_auto: None,
+            delay_ms: 2000,
+            persist: true,
+            reset_resume,
+            connect_ns: 0,
+            suspended: false,
+            since_ns: 0,
+            active_ns: 0,
+            suspended_ns: 0,
+        };
+        let after = |entry: Entry, stays_on: bool, no_reset: bool| {
+            DEVICES.lock().push(entry);
+            note_driver_knows(key.0, key.1, stays_on, no_reset);
+            let after = super::entry(key).map(|e| (e.allows_suspend(&[]), e.runtime_auto));
+            DEVICES.lock().retain(|e| e.key != key);
+            after
+        };
+        if after(new(false), false, false) != Some((true, None))
+            || after(new(false), true, false) != Some((false, Some(false)))
+        {
+            return TestResult::Fail("only a device that does not wake stays on");
+        }
+        let chosen = Entry {
+            runtime_auto: Some(true),
+            ..new(false)
+        };
+        if after(chosen, true, false) != Some((true, Some(true))) {
+            return TestResult::Fail("what was chosen by hand should stay");
+        }
+        if after(new(true), false, false) != Some((false, None))
+            || after(new(true), false, true) != Some((true, None))
+        {
+            return TestResult::Fail("a device that needs no reset may sleep");
+        }
+        // Nothing happens to one that is not there.
+        note_driver_knows(key.0, key.1, true, true);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/power",
+        smoke_usb_power_drivers_know_their_devices
+    );
 }

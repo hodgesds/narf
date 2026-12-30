@@ -10,6 +10,7 @@ use narf_wireless::SchedScanRequest;
 
 use super::super::native_band::Channel;
 use super::super::scheduled_wire as wire;
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) struct Owner {
     event: RadioEventAuthority,
@@ -163,9 +164,12 @@ impl Device {
                 // native owner must still resolve its UID and transport.
                 device.retire_scheduled(&mut state).await.map_err(|_| 5)
             };
-            let mut reply = completion.lock();
-            reply.result = Some(result);
-            if let Some(waker) = reply.waker.take() {
+            let waker = {
+                let mut reply = completion.lock();
+                reply.result = Some(result);
+                reply.waker.take()
+            };
+            if let Some(waker) = waker {
                 waker.wake();
             }
         }));
@@ -396,11 +400,11 @@ impl Device {
     }
 
     #[cfg(any(test, feature = "kernel-test"))]
-    pub(super) fn scheduled_step(self: &Arc<Self>, state: &mut State) -> Vec<Publication> {
+    pub(super) fn scheduled_step(self: &TcbArc<Self>, state: &mut State) -> Vec<Publication> {
         self.scheduled_step_with_budget(state).0
     }
     pub(super) fn scheduled_step_with_budget(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         state: &mut State,
     ) -> (Vec<Publication>, usize) {
         let mut publications = Vec::new();
@@ -505,7 +509,7 @@ impl Device {
             super::super::mld_policy::Authority::Station(home)
         }
     }
-    pub(super) fn start_scheduled_retirement(self: &Arc<Self>) {
+    pub(super) fn start_scheduled_retirement(self: &TcbArc<Self>) {
         let Some(mut control) = self.control.try_lock() else {
             return;
         };

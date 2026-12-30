@@ -112,6 +112,7 @@ use crate::class_registry::{
 };
 use crate::device::USBDevice;
 use crate::xhci::{EndpointConfig, EndpointKind};
+use narf_lib::tcb_arena::TcbArc;
 
 // Wire constants/types/codec shared with r8152.ko
 // (`narf-drivers-usb-r8152`); see that crate's codec. The
@@ -6381,6 +6382,7 @@ pub fn r8152_offloads() -> narf_net::OffloadCapabilities {
         rx_checksum: true,
         max_tso_bytes: TX_LEN_MASK,
         vlan_insert: true,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
@@ -6848,11 +6850,10 @@ pub fn tx_target(idx: usize) -> Option<(u8, u8)> {
 
 /// Ship one built TX segment on the device's bulk-OUT endpoint.
 /// The net stack's send hook is sync; bridge to the async
-/// bulk_out via block_on (called from TX paths that are not
-/// inside an executor poll — same contract as CDC-NCM's send).
+/// bulk_out from whatever context the caller is in.
 fn rtl_send_segment(controller: u8, slot_id: u8, bulk_out_dci: u8, seg: &[u8]) -> Result<(), ()> {
     let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-    narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
+    narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
         .map_err(|_| ())?;
     Ok(())
 }
@@ -6890,7 +6891,7 @@ fn rtl_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Result<()
         let Some(c) = crate::xhci::controller_by_id(controller) else {
             return Err(());
         };
-        let resumed = narf_scheduler::block_on(resume_r8152_port(&c, hub_slot, port));
+        let resumed = narf_scheduler::block_on_any(resume_r8152_port(&c, hub_slot, port));
         if !resumed {
             return Err(());
         }
@@ -7143,6 +7144,7 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
         let g = RTL_DEVICES.lock();
         g[idx].iface_name.clone()
     };
+    let setup = narf_net::iface::DriverSetup::begin();
     let assigned =
         narf_net::iface::register_with_context(&requested, mac, idx as u64, rtl_send_ctx);
     // Advertise the TX offloads the send path honours, so the
@@ -7165,7 +7167,8 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
                 .unwrap_or(1500);
         }
     }
-    narf_net::iface::set_device_control(&assigned, Arc::new(RtlControl { idx }));
+    narf_net::iface::set_device_control(&assigned, TcbArc::new(RtlControl { idx }));
+    drop(setup);
     let _ = writeln!(
         narf_console::Writer,
         "  net: r8152 bound slot {} as {} (gen {:?}, tcr1 version {:#06x} {:?}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",

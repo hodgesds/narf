@@ -19,6 +19,7 @@ use crate::journal::{
     block_type, feature, tag_flag, IoFuture, Journal, JournalError, JournalIo, JBD2_MAGIC_NUMBER,
 };
 use crate::metadata_csum::crc32c;
+use narf_lib::tcb_arena::TcbArc;
 
 fn run<F: core::future::Future>(fut: F) -> F::Output {
     let mut fut = core::pin::pin!(fut);
@@ -1223,7 +1224,7 @@ pub(crate) fn empty_log(img: &mut [u8]) {
 }
 
 fn names(
-    volume: &Arc<Ext2Volume<impl BlockDevice + 'static>>,
+    volume: &TcbArc<Ext2Volume<impl BlockDevice + 'static>>,
 ) -> Option<Vec<alloc::string::String>> {
     let entries = run(volume.root().enumerate_async(0, 16)).ok()?;
     Some(entries.into_iter().map(|(n, _)| n).collect())
@@ -2512,7 +2513,7 @@ kernel_test_in!(
 
 /// A journaled read-write mount of the ext3 fixture with room to
 /// allocate (the bitmap/free-count setup the orphan tests use).
-fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, TcbArc<Ext2Volume<RamBlockDevice>>)> {
     journaled_volume(0)
 }
 
@@ -2520,7 +2521,7 @@ fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlock
 /// `incompat` features on top of the fixture's.
 fn journaled_volume(
     incompat: u32,
-) -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+) -> Option<(Arc<RamBlockDevice>, TcbArc<Ext2Volume<RamBlockDevice>>)> {
     journaled_volume_with(incompat, 100)
 }
 
@@ -2528,7 +2529,7 @@ fn journaled_volume(
 fn journaled_volume_with(
     incompat: u32,
     free: u16,
-) -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+) -> Option<(Arc<RamBlockDevice>, TcbArc<Ext2Volume<RamBlockDevice>>)> {
     let mut image = ext3_image(false, 1, 0x8000 | 0o600);
     empty_log(&mut image);
     for bit in (0..28).chain(28 + usize::from(free)..2048) {
@@ -2553,7 +2554,7 @@ fn le32_at(img: &[u8], at: usize) -> u32 {
 }
 
 /// Write one block at a time to a new file until the volume is full.
-fn fill_volume(volume: &Arc<Ext2Volume<RamBlockDevice>>) -> Option<()> {
+fn fill_volume(volume: &TcbArc<Ext2Volume<RamBlockDevice>>) -> Option<()> {
     let filler = run(volume.root().create("filler")).ok()?;
     let block = [0xEE; FS_BS];
     for i in 0..1000u64 {
@@ -2766,7 +2767,7 @@ fn smoke_ext4_freed_space_is_usable_at_once() -> TestResult {
     use narf_filesystem::page_cache;
     const BIG: usize = 60 * FS_BS;
     // Each on a full volume from which "big" was just deleted.
-    type Op = fn(&Arc<Ext2Volume<RamBlockDevice>>, &Arc<dyn FileOps>) -> bool;
+    type Op = fn(&TcbArc<Ext2Volume<RamBlockDevice>>, &TcbArc<dyn FileOps>) -> bool;
     let cases: [(&str, Op); 6] = [
         ("one large write", |_, file| {
             run(file.write(0, &[7; BIG])) == Ok(BIG)
@@ -3052,7 +3053,8 @@ kernel_test_in!(
 /// A full volume with file "f" on it: its four extents fill the root, and
 /// the last maps blocks 8..48. A transaction takes one chunk of a block.
 #[allow(clippy::type_complexity)]
-fn full_volume_with_full_root() -> Option<(Arc<Ext2Volume<RamBlockDevice>>, Arc<dyn FileOps>)> {
+fn full_volume_with_full_root() -> Option<(TcbArc<Ext2Volume<RamBlockDevice>>, TcbArc<dyn FileOps>)>
+{
     const BS: u64 = FS_BS as u64;
     let (_, volume) = journaled_volume(crate::superblock::incompat::EXTENTS)?;
     let file = run(volume.root().create("f")).ok()?;
@@ -3140,9 +3142,9 @@ fn chattr(file: &dyn narf_filesystem::FileOps, flags: u32) -> Result<(), FsError
 /// A file with a block map, on a volume where files have extents, and a block
 /// of data at every second place up to `blocks`.
 fn block_mapped_file(
-    volume: &Arc<Ext2Volume<RamBlockDevice>>,
+    volume: &TcbArc<Ext2Volume<RamBlockDevice>>,
     blocks: u64,
-) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
     let file = run(volume.root().create("mapped")).ok()?;
     chattr(&*file, 0).ok()?;
     for at in (0..blocks).step_by(2) {
@@ -3275,7 +3277,7 @@ fn smoke_ext4_chattr_keeps_a_block_from_a_commit() -> TestResult {
         return TestResult::Fail("chattr +e did not count the new blocks");
     }
     let ino = file.ino() as u32;
-    let mapped = |volume: &Arc<Ext2Volume<RamBlockDevice>>| {
+    let mapped = |volume: &TcbArc<Ext2Volume<RamBlockDevice>>| {
         run(volume.read_inode(ino)).is_ok_and(|inode| {
             inode.flags & I_FLAGS_EXTENTS != 0
                 && (8..12).all(|at| run(volume.map_block(&inode, at)).is_ok_and(|to| to != 0))
@@ -3365,12 +3367,12 @@ kernel_test_in!(
 // ── `O_TMPFILE` (`ext4_tmpfile`) ────────────────────────────────────
 
 /// The links `file` has.
-fn links(file: &Arc<dyn FileOps>) -> u32 {
+fn links(file: &TcbArc<dyn FileOps>) -> u32 {
     file.inode_attrs().nlink
 }
 
 fn free_inodes<B: narf_block::BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
 ) -> Result<u64, &'static str> {
     run(volume.statfs())
         .map(|stat| stat.files_free)
@@ -3379,9 +3381,9 @@ fn free_inodes<B: narf_block::BlockDevice + 'static>(
 
 /// A file of `O_TMPFILE` in the root directory that holds `body`.
 fn unnamed_file<B: narf_block::BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     body: &[u8],
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     let file = run(volume.root().tmpfile(0o640, 7, 8)).map_err(|_| "O_TMPFILE failed")?;
     if run(file.write(0, body)) != Ok(body.len()) {
         return Err("write failed");
@@ -3390,7 +3392,7 @@ fn unnamed_file<B: narf_block::BlockDevice + 'static>(
 }
 
 fn file_holds<B: narf_block::BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     name: &str,
     body: &[u8],
 ) -> Result<(), &'static str> {
@@ -3517,3 +3519,147 @@ fn smoke_ext2_tmpfile_names() -> TestResult {
     }
 }
 kernel_test_in!("drivers/fs/ext2/journal", smoke_ext2_tmpfile_names);
+
+type TestVolume = TcbArc<Ext2Volume<RamBlockDevice>>;
+
+fn inode_in(volume: &TestVolume, dir: u32, name: &[u8]) -> Result<u32, &'static str> {
+    let inode = run(volume.read_inode(dir)).map_err(|_| "a directory did not read")?;
+    run(volume.dir_lookup(dir, &inode, name))
+        .map(|(ino, _)| ino)
+        .map_err(|_| "a name is missing")
+}
+
+/// Whether `a` has the directory `sub` and `b` the file `file`, or, with
+/// `swapped`, each what the other had: with a `..` that names the parent, and
+/// the link of the directory at the parent that has it.
+fn exchange_tree_is(volume: &TestVolume, swapped: bool) -> Result<(), &'static str> {
+    let a = inode_in(volume, crate::EXT2_ROOT_INO, b"a")?;
+    let b = inode_in(volume, crate::EXT2_ROOT_INO, b"b")?;
+    let (sub, file) = (inode_in(volume, a, b"sub")?, inode_in(volume, b, b"file")?);
+    let (dir, home, other, file) = if swapped {
+        (file, b, a, sub)
+    } else {
+        (sub, a, b, file)
+    };
+    let read = |ino| run(volume.read_inode(ino)).map_err(|_| "an inode did not read");
+    if !read(dir)?.is_dir() || !read(file)?.is_regular() {
+        return Err("the names lead to the wrong inodes");
+    }
+    if inode_in(volume, dir, b"..")? != home || inode_in(volume, dir, b"inner").is_err() {
+        return Err("the directory has the wrong parent, or lost what is in it");
+    }
+    let links = |ino| read(ino).map(|inode| inode.links_count);
+    if (links(home)?, links(other)?, links(dir)?, links(file)?) != (3, 2, 3, 1) {
+        return Err("a link count is wrong");
+    }
+    Ok(())
+}
+
+/// `ext4_cross_rename`: a directory and a file of two directories change
+/// places, all of it in one transaction, so that a crash leaves the names as
+/// they were or as they are after the exchange.
+fn rename_exchange() -> Result<(), &'static str> {
+    const RENAME_EXCHANGE: u32 = 2;
+    let (device, volume) = journaled_rw_volume().ok_or("mount failed")?;
+    let root = volume.root();
+    let a = run(root.mkdir("a")).map_err(|_| "mkdir failed")?;
+    let b = run(root.mkdir("b")).map_err(|_| "mkdir failed")?;
+    let sub = run(a.mkdir("sub")).map_err(|_| "mkdir failed")?;
+    run(sub.mkdir("inner")).map_err(|_| "mkdir failed")?;
+    let file = run(b.create("file")).map_err(|_| "create failed")?;
+    if run(file.write(0, b"exchanged")) != Ok(9) {
+        return Err("write failed");
+    }
+    run(root.syncfs()).map_err(|_| "sync failed")?;
+    exchange_tree_is(&volume, false)?;
+
+    if !a.supports_exchange() || run(a.rename_to("sub", &*b, "file", RENAME_EXCHANGE)) != Ok(()) {
+        return Err("the exchange failed");
+    }
+    exchange_tree_is(&volume, true)?;
+    let crash = || {
+        let crashed = RamBlockDevice::from_image(512, device.snapshot());
+        run(Ext2Volume::mount(crashed, DomainId::DRIVER_0)).map_err(|_| "remount failed")
+    };
+    exchange_tree_is(&crash()?, false)?;
+    run(root.syncfs()).map_err(|_| "sync failed")?;
+    exchange_tree_is(&crash()?, true)?;
+
+    // Neither goes below itself, whichever name comes first.
+    if run(root.rename_to("b", &*sub, "inner", RENAME_EXCHANGE)) != Err(FsError::InvalidPath)
+        || run(sub.rename_to("inner", &*root, "b", RENAME_EXCHANGE)) != Err(FsError::InvalidPath)
+        || run(a.rename_to("sub", &*b, "absent", RENAME_EXCHANGE)) != Err(FsError::NotFound)
+        || run(a.rename_to("absent", &*b, "file", RENAME_EXCHANGE)) != Err(FsError::NotFound)
+    {
+        return Err("an exchange that cannot be was not refused");
+    }
+    exchange_tree_is(&volume, true)?;
+    // Two names of one inode stay as they are.
+    run(a.link("sub", "again")).map_err(|_| "link failed")?;
+    if run(a.rename_to("sub", &*a, "again", RENAME_EXCHANGE)) != Ok(()) || links(&file) != 2 {
+        return Err("an exchange of two names of a file changed it");
+    }
+    run(a.unlink("again")).map_err(|_| "unlink failed")?;
+    // Back, with the names the other way round, and then in one directory.
+    if run(b.rename_to("file", &*a, "sub", RENAME_EXCHANGE)) != Ok(()) {
+        return Err("the exchange back failed");
+    }
+    exchange_tree_is(&volume, false)?;
+    let ino = |name| inode_in(&volume, crate::EXT2_ROOT_INO, name);
+    let before = (ino(b"a")?, ino(b"b")?);
+    if run(root.rename_to("a", &*root, "b", RENAME_EXCHANGE)) != Ok(())
+        || (ino(b"b")?, ino(b"a")?) != before
+        || inode_in(&volume, before.0, b"..")? != crate::EXT2_ROOT_INO
+    {
+        return Err("an exchange within a directory failed");
+    }
+    Ok(())
+}
+
+fn smoke_ext4_rename_exchange() -> TestResult {
+    match rename_exchange() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/fs/ext2/journal", smoke_ext4_rename_exchange);
+
+/// `ext2_rename` takes `RENAME_NOREPLACE` alone, so a mount as `ext2` does.
+fn ext2_rename_flags() -> Result<(), &'static str> {
+    let policy = crate::mount_opts::PolicyOptions {
+        ext2_type: true,
+        ..Default::default()
+    };
+    let image = crate::testing::hard_link_image(b"data");
+    let volume = run(Ext2Volume::mount_with_options(
+        RamBlockDevice::from_image(512, image),
+        DomainId::DRIVER_0,
+        false,
+        false,
+        policy,
+    ))
+    .map_err(|_| "mount failed")?;
+    let root = volume.root();
+    run(root.create("other")).map_err(|_| "create failed")?;
+    if root.supports_exchange()
+        || run(root.rename_to("data", &*root, "other", 2)) != Err(FsError::Unsupported)
+        || run(root.rename_whiteout("data", &*root, "new", true, (0, 0)))
+            != Err(FsError::Unsupported)
+    {
+        return Err("a mount as ext2 took a flag of ext4");
+    }
+    if run(root.rename_to("data", &*root, "other", 1)) != Err(FsError::AlreadyExists)
+        || run(root.rename_to("data", &*root, "new", 1)) != Ok(())
+    {
+        return Err("RENAME_NOREPLACE does not work on ext2");
+    }
+    file_holds(&volume, "new", b"data")
+}
+
+fn smoke_ext2_rename_flags() -> TestResult {
+    match ext2_rename_flags() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/fs/ext2/journal", smoke_ext2_rename_flags);

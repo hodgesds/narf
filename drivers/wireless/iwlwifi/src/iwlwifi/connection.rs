@@ -131,7 +131,7 @@ pub struct Connection {
     /// the dialog token, the response timeout and the AP MLD's MLD
     /// Capabilities and Operations.
     neg_ttlm: super::sc_ttlm_neg::NegotiatedTtlm,
-    client: Option<alloc::sync::Arc<super::p2p_client::Native>>,
+    client: Option<narf_lib::tcb_arena::TcbArc<super::p2p_client::Native>>,
     mld_eapol: VecDeque<(u64, [u8; 32])>,
     tx_amsdu: super::sc_tx_amsdu::Limits,
     amsdu_memory: Option<super::Gen2SharedMemory>,
@@ -4161,7 +4161,7 @@ impl Connection {
         if !self.authorized
             || !hw
                 .p2p_client_native()
-                .is_some_and(|current| alloc::sync::Arc::ptr_eq(&current, client))
+                .is_some_and(|current| narf_lib::tcb_arena::TcbArc::ptr_eq(&current, client))
         {
             return Err("P2P client management lacks its exact current native port");
         }

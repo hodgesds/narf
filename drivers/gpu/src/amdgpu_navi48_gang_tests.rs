@@ -6,6 +6,7 @@ use super::*;
 use alloc::{boxed::Box, vec};
 use core::{future::Future, pin::Pin};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 struct Routes;
 impl Engine for Routes {
     fn ring_for(&self, ip: u32, instance: u32, ring: u32) -> Option<u32> {
@@ -26,7 +27,7 @@ impl Engine for Routes {
         _: &'a crate::amdgpu_vm::VmState,
         _: &'a Submission,
         _: &'a narf_lib::tcb_arena::TcbArc<Health>,
-        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
@@ -280,7 +281,7 @@ fn navi4_gang_unrelated_relocation_does_not_retire_error_signals() -> TestResult
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a Submission,
             _: &'a narf_lib::tcb_arena::TcbArc<Health>,
-            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+            _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Unsupported) })
         }

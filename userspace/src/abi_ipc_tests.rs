@@ -89,11 +89,11 @@ fn with_ipc_shm_as(
         Ok(as_ref) => Arc::new(as_ref),
         Err(_) => return Err("failed to create shared-memory test address space"),
     };
-    *IPC_SHM_AS.lock() = Some(Arc::clone(&as_ref));
+    drop(IPC_SHM_AS.replace(Some(Arc::clone(&as_ref))));
     crate::handlers::install_address_space_lookup(lookup_ipc_shm_as);
     let result = body(&as_ref);
     crate::handlers::restore_address_space_lookup(None);
-    *IPC_SHM_AS.lock() = None;
+    drop(IPC_SHM_AS.replace(None));
     result
 }
 
@@ -2286,47 +2286,60 @@ kernel_test_in!("syscall_abi", smoke_abi_ipc_sysctl_limits_are_enforced);
 /// (`proc_ipc_dointvec_minmax_orphans`), and while it is set `shm_close`
 /// destroys a segment whose last attachment goes away even though nothing
 /// called IPC_RMID — which is the point, since a crashed process cannot then
-/// leak a segment that outlives every user of it.
+/// leak a segment that outlives every user of it. One that nobody has
+/// attached yet stays for as long as the task that made it lives
+/// (`shm_try_destroy_orphaned`), and goes with it (`exit_shm`).
 fn smoke_abi_ipc_shm_rmid_forced_destroys_orphans() -> TestResult {
     with_setup(|| {
         crate::sysvipc::__test_reset_limits();
-        let stat_size = 112;
-        let mut stat = alloc::vec![0u8; stat_size];
-        let seg = match call(Syscall::Shmget.raw(), a3(0, 4096, IPC_CREAT | 0o600, 0)) {
-            Some(id) if id >= 0 => id as u64,
-            // A build with no shmem backing answers ENOSYS; nothing to test.
-            _ => {
-                crate::sysvipc::__test_reset_limits();
-                return Ok(());
-            }
-        };
-        let stat_cmd = |id: u64, stat: &mut [u8]| {
+        let mut stat = alloc::vec![0u8; 112];
+        let mut there = |id: u64| {
             call(
                 Syscall::Shmctl.raw(),
                 a3(id, IPC_STAT, stat.as_mut_ptr() as u64, 0),
-            )
+            ) == Some(0)
         };
-        if stat_cmd(seg, &mut stat) != Some(0) {
+        let make = || match call(Syscall::Shmget.raw(), a3(0, 4096, IPC_CREAT | 0o600, 0)) {
+            Some(id) if id >= 0 => Some(id as u64),
+            _ => None,
+        };
+        let creator_exits = || {
+            let task = crate::handlers::current_task_id();
+            crate::handlers::exit_shm(task, task);
+        };
+        // A build with no shmem backing answers ENOSYS; nothing to test.
+        let Some(orphan) = make() else {
             crate::sysvipc::__test_reset_limits();
-            let _ = call(Syscall::Shmctl.raw(), a3(seg, IPC_RMID, 0, 0));
-            return Err("setup: shmctl IPC_STAT on a fresh segment failed");
+            return Ok(());
+        };
+        creator_exits();
+        let kept_without_the_limit = there(orphan);
+        let fresh = make();
+        let forced = ipc_sysctl_write(b"/proc/sys/kernel/shm_rmid_forced\0", b"1\n") > 0;
+        let orphan_after = there(orphan);
+        let fresh_after = fresh.is_some_and(&mut there);
+        creator_exits();
+        let fresh_at_exit = fresh.is_some_and(&mut there);
+        crate::sysvipc::__test_reset_limits();
+        for id in fresh.into_iter().chain([orphan]) {
+            let _ = call(Syscall::Shmctl.raw(), a3(id, IPC_RMID, 0, 0));
         }
-        // The segment has no attachments, so the write sweeps it.
-        if ipc_sysctl_write(b"/proc/sys/kernel/shm_rmid_forced\0", b"1\n") <= 0 {
-            crate::sysvipc::__test_reset_limits();
-            let _ = call(Syscall::Shmctl.raw(), a3(seg, IPC_RMID, 0, 0));
+        if !kept_without_the_limit || fresh.is_none() {
+            return Err("a segment must outlive its creator while shm_rmid_forced is 0");
+        }
+        if !forced {
             return Err("writing shm_rmid_forced failed");
         }
-        let after = stat_cmd(seg, &mut stat);
-        crate::sysvipc::__test_reset_limits();
-        match after {
-            Some(v) if v == EINVAL => Ok(()),
-            Some(0) => {
-                let _ = call(Syscall::Shmctl.raw(), a3(seg, IPC_RMID, 0, 0));
-                Err("shm_rmid_forced did not destroy an already-orphaned segment")
-            }
-            _ => Err("shmctl IPC_STAT after the sweep returned an unexpected status"),
+        if orphan_after {
+            return Err("shm_rmid_forced did not destroy an already-orphaned segment");
         }
+        if !fresh_after {
+            return Err("shm_rmid_forced destroyed a segment whose creator lives");
+        }
+        if fresh_at_exit {
+            return Err("a segment that nobody attached outlived its creator");
+        }
+        Ok(())
     })
 }
 kernel_test_in!(
@@ -4674,6 +4687,57 @@ kernel_test_in!(
     smoke_abi_sysvipc_namespace_share_and_isolation
 );
 
+/// A namespace ends, and the semaphores and queues in it, when its last task unshares,
+/// joins another one or exits. The tables of these objects are locked then, and a task's
+/// namespace is looked up with them locked: the lock checker of the kernel tests fails this
+/// one if a namespace ends with the lock of that lookup held.
+#[cfg(feature = "container")]
+fn smoke_abi_sysvipc_objects_end_with_their_namespace() -> TestResult {
+    with_setup(|| {
+        use crate::namespaces::{
+            current_ipc_ns, release_task, setns_ipc, unshare_ipc, IpcNamespace,
+        };
+        /// How a task leaves its namespace, where it may go to another one.
+        type Leave = fn(u64, &Arc<IpcNamespace>);
+        let other = IpcNamespace::new();
+        let ways: [(Leave, &'static str); 3] = [
+            (
+                |task, _| unshare_ipc(task),
+                "a namespace outlasts the unshare of its only task",
+            ),
+            (
+                |task, other| setns_ipc(task, other.clone()),
+                "a namespace outlasts the setns of its only task",
+            ),
+            (
+                |task, _| release_task(task),
+                "a namespace outlasts the exit of its only task",
+            ),
+        ];
+        for (leave, outlasts) in ways {
+            unshare_ipc(FAKE_TASK);
+            let namespace = current_ipc_ns(FAKE_TASK)
+                .map(|ns| Arc::downgrade(&ns))
+                .ok_or("no private namespace")?;
+            let set = call(Syscall::Semget.raw(), a2(0, 1, IPC_CREAT | 0o600));
+            let queue = call(Syscall::Msgget.raw(), a1(0, IPC_CREAT | 0o600));
+            if !matches!((set, queue), (Some(0..), Some(0..))) {
+                return Err("no semaphores or no queue in a new namespace");
+            }
+            leave(FAKE_TASK, &other);
+            if namespace.upgrade().is_some() {
+                return Err(outlasts);
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "syscall_abi/sysvipc_namespace",
+    smoke_abi_sysvipc_objects_end_with_their_namespace
+);
+
 // ── Shmat ───────────────────────────────────────────────────────────
 //
 // shmat(shmid, shmaddr, shmflg). Entry validation precedes object lookup and
@@ -4904,6 +4968,12 @@ kernel_test_in!(
     smoke_abi_ipc_shmat_rdonly_stays_read_only
 );
 
+/// Fault in the page of `space` at `va`.
+fn touch(space: &AddressSpace, va: u64) -> Result<(), &'static str> {
+    // SAFETY: the fixture's live address space.
+    unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.map_err(|_| "the fault failed")
+}
+
 /// `migrate_folio_add`: `mbind(MPOL_MF_MOVE)` takes the page of a segment that
 /// has one mapping, and only `MPOL_MF_MOVE_ALL` one with more. The local policy
 /// has no nodes, so that each page counts as misplaced, and the target is the
@@ -4914,14 +4984,16 @@ fn smoke_abi_ipc_mbind_moves_segment_pages() -> TestResult {
     const MPOL_MF_MOVE: u64 = 2;
     const MPOL_MF_MOVE_ALL: u64 = 4;
     with_setup(|| {
-        with_ipc_shm_as(|_| {
+        with_ipc_shm_as(|space| {
             let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
                 .filter(|id| *id > 0)
                 .ok_or("setup: shmget failed")? as u64;
+            // Attached, and the page touched.
             let attach = || {
-                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
                     .filter(|base| *base > 0)
-                    .ok_or("setup: shmat failed")
+                    .ok_or("setup: shmat failed")?;
+                touch(space, base as u64).map(|()| base)
             };
             let first = attach()? as u64;
             let local = |flags| {
@@ -4956,10 +5028,76 @@ fn smoke_abi_ipc_mbind_moves_segment_pages() -> TestResult {
 }
 kernel_test_in!("syscall_abi/shmat", smoke_abi_ipc_mbind_moves_segment_pages);
 
+/// `shm_set_policy`: a segment keeps the policy that `mbind` gives a part of it, for all who
+/// have it attached, and for that part alone.
+fn smoke_abi_ipc_segment_keeps_its_policy() -> TestResult {
+    const MPOL_DEFAULT: i32 = 0;
+    const MPOL_LOCAL: i32 = 4;
+    const MPOL_F_ADDR: u64 = 2;
+    with_setup(|| {
+        with_ipc_shm_as(|_| {
+            let id = call(Syscall::Shmget.raw(), a2(0, 8192, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+                    .ok_or("setup: shmat failed")
+            };
+            let (first, second) = (attach()?, attach()?);
+            let bind = |mode: i32| {
+                call(
+                    Syscall::Mbind.raw(),
+                    SyscallArgs {
+                        arg0: first + 4096,
+                        arg1: 4096,
+                        arg2: mode as u64,
+                        ..SyscallArgs::default()
+                    },
+                )
+            };
+            let told = |va: u64| {
+                let mut mode = -1i32;
+                let done = call(
+                    Syscall::GetMempolicy.raw(),
+                    SyscallArgs {
+                        arg0: &mut mode as *mut i32 as u64,
+                        arg3: va,
+                        arg4: MPOL_F_ADDR,
+                        ..SyscallArgs::default()
+                    },
+                );
+                (done, mode)
+            };
+            let bound = bind(MPOL_LOCAL);
+            let of_two = [told(second), told(second + 4096)];
+            let unbound = bind(MPOL_DEFAULT);
+            let after = told(second + 4096);
+            for base in [first, second] {
+                let _ = call(Syscall::Shmdt.raw(), a0(base));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            if bound != Some(0) || unbound != Some(0) {
+                return Err("mbind of a segment failed");
+            }
+            if of_two != [(Some(0), MPOL_DEFAULT), (Some(0), MPOL_LOCAL)] {
+                return Err("another attachment does not have the segment's policy");
+            }
+            if after != (Some(0), MPOL_DEFAULT) {
+                return Err("the segment kept a policy that was taken back");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!("syscall_abi/shmat", smoke_abi_ipc_segment_keeps_its_policy);
+
 /// `folio_migrate_mapping` refuses a page with more references than the
 /// mappings it is about to move: `move_pages` leaves a segment's page alone
-/// while a fork's child that has no task yet maps it. With every mapping at
-/// hand the page moves, for all of them, with its contents and its references.
+/// while a mapping that it does not know has it. With every mapping at hand the
+/// page moves, for all of them, with its contents and its references. A fork's
+/// child that has not touched the page is not among them.
 fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
     use narf_memory::AddressSpaceError;
 
@@ -4979,6 +5117,7 @@ fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
                     .and_then(|region| region.phys.first().map(|phys| phys.raw()))
             };
             let verdict = (|| -> Result<(), &'static str> {
+                touch(parent, base)?;
                 let old = backing(parent).ok_or("the attachment has no page")?;
                 // SAFETY: the segment's own page, which nothing else uses.
                 unsafe {
@@ -4999,8 +5138,12 @@ fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
                 // SAFETY: the parent has a live root; the test owns the child.
                 let child = unsafe { parent.clone_for_fork() }.map_err(|_| "fork failed")?;
                 let child = Arc::new(child);
+                if (vtable.frame_refs)(old) != 1 || backing(&child) != Some(0) {
+                    return Err("a fork gave the child a page that it did not touch");
+                }
+                touch(&child, base)?;
                 if (vtable.frame_refs)(old) != 2 {
-                    return Err("a fork did not take a reference to the segment's page");
+                    return Err("the child's fault did not take a reference to the page");
                 }
                 if move_page(&[Arc::clone(parent)]) != Err(AddressSpaceError::Pinned) {
                     return Err("a page moved away from under a mapping");
@@ -5042,6 +5185,148 @@ kernel_test_in!(
     smoke_abi_ipc_shm_page_moves_only_with_every_mapping
 );
 
+/// `dup_mmap` -> `shm_open`: a fork's child has the attachments of its parent from when it has
+/// the mappings. So the segment stays for it, contents and all, when a thread of the parent
+/// detaches and removes it before the child has touched a page, and goes with the child.
+fn smoke_abi_ipc_shm_child_keeps_a_detached_segment() -> TestResult {
+    const STAMP: u8 = 0x6B;
+    with_setup(|| {
+        with_ipc_shm_as(|parent| {
+            let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+            let id = call(Syscall::Shmget.raw(), a2(0, 2 * 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .map(|base| base as u64);
+            let backing = |space: &AddressSpace| {
+                let base = base.map(VirtAddr::new)?;
+                let (_, phys) = space.page_backing(base)?;
+                (phys.raw() != 0).then_some(phys)
+            };
+            let forked = (|| {
+                touch(parent, base.ok_or("setup: shmat failed")?)?;
+                let phys = backing(parent).ok_or("the attachment has no page")?;
+                // SAFETY: the segment's own page, which nothing else uses.
+                unsafe { phys.kernel_mut_ptr::<u8>().write_volatile(STAMP) };
+                // SAFETY: the parent has a live root; the test owns the child.
+                let child = unsafe { parent.clone_for_fork() }.map_err(|_| "fork failed")?;
+                Ok::<_, &'static str>((child, phys))
+            })();
+            let detached = call(Syscall::Shmdt.raw(), a0(base.unwrap_or(0)));
+            let removed = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            let (child, phys) = forked?;
+            if detached != Some(0) || removed != Some(0) {
+                return Err("the parent could not let go of the segment");
+            }
+            touch(&child, base.unwrap_or(0))?;
+            // SAFETY: the child's mapping has the page.
+            let seen = unsafe { phys.kernel_ptr::<u8>().read_volatile() };
+            if backing(&child) != Some(phys) || seen != STAMP {
+                return Err("the child has another page than the parent had");
+            }
+            drop(child);
+            if (vtable.owns_frame)(phys.raw()) {
+                return Err("the segment outlived its last attachment");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_child_keeps_a_detached_segment
+);
+
+/// A segment has no page until one is touched (`shm_fault`). Then every attachment gets that
+/// one, and `mincore` tells of it before it does.
+fn smoke_abi_ipc_shm_pages_come_at_first_touch() -> TestResult {
+    with_setup(|| {
+        with_ipc_shm_as(|space| {
+            let id = call(Syscall::Shmget.raw(), a2(0, 2 * 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+                    .ok_or("setup: shmat failed")
+            };
+            let backing = |base: u64| {
+                let region = space.lookup(VirtAddr::new(base))?;
+                let phys = region.phys.first().map(|phys| phys.raw())?;
+                (phys != 0).then_some(phys)
+            };
+            let resident = |base: u64| {
+                let mut pages = [0xFFu8; 2];
+                let asked = call(
+                    Syscall::Mincore.raw(),
+                    a2(base, 2 * 4096, pages.as_mut_ptr() as u64),
+                );
+                (asked == Some(0)).then_some(pages)
+            };
+            let (first, second) = (attach()?, attach()?);
+            let verdict = (|| -> Result<(), &'static str> {
+                if backing(first).is_some() || resident(first) != Some([0, 0]) {
+                    return Err("a segment has pages that nobody has touched");
+                }
+                touch(space, first)?;
+                if backing(second).is_some() || resident(second) != Some([1, 0]) {
+                    return Err("mincore does not tell of the segment's page");
+                }
+                touch(space, second)?;
+                if backing(first).is_none() || backing(first) != backing(second) {
+                    return Err("two attachments have different pages");
+                }
+                Ok(())
+            })();
+            for base in [first, second] {
+                let _ = call(Syscall::Shmdt.raw(), a0(base));
+            }
+            let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            verdict
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_pages_come_at_first_touch
+);
+
+/// `newseg`: nothing but `kernel.shmmax` bounds a segment. A page past the first gigabyte is
+/// one page, for who maps that part, and with `SHM_NORESERVE` the size of the segment counts
+/// nowhere before that.
+fn smoke_abi_ipc_long_segment_takes_what_is_touched() -> TestResult {
+    const LEN: u64 = 1 << 40;
+    with_setup(|| {
+        let flags = IPC_CREAT | SHM_NORESERVE | 0o600;
+        let id = call(Syscall::Shmget.raw(), a2(0, LEN, flags))
+            .filter(|id| *id > 0)
+            .ok_or("a segment of a terabyte was refused")? as u64;
+        let verdict = (|| -> Result<(), &'static str> {
+            let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+            let handle = crate::handlers::__test_shm_handle(id).ok_or("setup: no segment")?;
+            let usage = || (vtable.usage)(handle, 0, u64::MAX);
+            if (vtable.len_of)(handle) != LEN || usage() != (0, 0) {
+                return Err("the segment is not as long as asked, or has pages");
+            }
+            let phys = (vtable.fault)(handle, LEN - 4096).map_err(|_| "no last page")?;
+            let known = (vtable.owns_frame)(phys) && usage() == (1, 0);
+            narf_memory::shmem::release_mapping(phys);
+            if !known || (vtable.fault)(handle, LEN).is_ok() {
+                return Err("the last page is not the only one");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_long_segment_takes_what_is_touched
+);
+
 /// `get_futex_key` of a word in a segment: the segment and the offset in it. It is
 /// one futex through every attachment, and it stays the same one when the page
 /// moves.
@@ -5067,6 +5352,7 @@ fn smoke_abi_ipc_shm_futex_goes_by_segment_and_offset() -> TestResult {
                 if key(first + 8)? == word || key(first + 0x100c)? == word {
                     return Err("two words of a segment are one futex");
                 }
+                touch(space, first + 4096)?;
                 let old = space
                     .lookup(VirtAddr::new(first))
                     .and_then(|region| region.phys.get(1).map(|phys| phys.raw()))
@@ -5540,8 +5826,11 @@ kernel_test_in!(
 
 fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
     with_setup(|| {
-        if call(Syscall::Shmget.raw(), a2(0, 1024 * 1024 + 1, IPC_CREAT)) != Some(EINVAL) {
-            return Err("shmget above configured SHMMAX must return EINVAL");
+        // Above `SHMMAX`, and longer than a file can be.
+        for size in [u64::MAX, 1 << 63] {
+            if call(Syscall::Shmget.raw(), a2(0, size, IPC_CREAT)) != Some(EINVAL) {
+                return Err("shmget above configured SHMMAX must return EINVAL");
+            }
         }
         let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
             .filter(|id| *id > 0)
@@ -5556,11 +5845,11 @@ fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
             u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap())
         };
         if ipc_info.value < id
-            || read_u64(&limits, 0) != 1024 * 1024
+            || read_u64(&limits, 0) != crate::sysvipc::SHMMAX
             || read_u64(&limits, 8) != 1
             || read_u64(&limits, 16) != 4096
             || read_u64(&limits, 24) != 4096
-            || read_u64(&limits, 32) != 4096 * 256
+            || read_u64(&limits, 32) != crate::sysvipc::SHMALL
         {
             return Err("shmctl IPC_INFO did not expose configured shared-memory limits");
         }
@@ -5572,10 +5861,10 @@ fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
         if shm_info.value < id
             || u32::from_ne_bytes(usage[..4].try_into().unwrap()) < 1
             || read_u64(&usage, 8) < 1
-            || read_u64(&usage, 16) < 1
-            || read_u64(&usage, 24) != 0
+            || read_u64(&usage, 16) + read_u64(&usage, 24) >= read_u64(&usage, 8)
         {
-            return Err("shmctl SHM_INFO did not report resident namespace usage");
+            // Nobody has touched the page of the segment.
+            return Err("shmctl SHM_INFO did not report namespace usage");
         }
 
         let mut stat = [0u8; 112];
@@ -5596,6 +5885,11 @@ fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
             return Err("extended shmctl lookup/copyout errno ordering diverged from Linux");
         }
 
+        // One page in memory, which SHM_UNLOCK is to look at.
+        let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+        let handle = crate::handlers::__test_shm_handle(id).ok_or("setup: no segment")?;
+        let phys = (vtable.fault)(handle, 0).map_err(|_| "setup: no page")?;
+        narf_memory::shmem::release_mapping(phys);
         if call(Syscall::Shmctl.raw(), a2(id, SHM_LOCK, 0)) != Some(0) {
             return Err("owner shmctl SHM_LOCK failed");
         }
@@ -5608,8 +5902,14 @@ fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
         {
             return Err("SHM_LOCK did not publish Linux's SHM_LOCKED mode bit");
         }
+        let looked_at =
+            || narf_memory::vmstat::events(narf_memory::vmstat::VmEvent::UnevictablePgscanned);
+        let before = looked_at();
         if call(Syscall::Shmctl.raw(), a2(id, SHM_UNLOCK, 0)) != Some(0) {
             return Err("owner shmctl SHM_UNLOCK failed");
+        }
+        if looked_at() == before {
+            return Err("SHM_UNLOCK does not count the pages in unevictable_pgs_scanned");
         }
 
         if call(

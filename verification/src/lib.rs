@@ -160,6 +160,8 @@ static __FORCE_LINK_LEDS_GPIO: fn() -> usize = narf_drivers_leds_gpio::smoke_anc
 static __FORCE_LINK_LEDS_PWM: fn() -> usize = narf_drivers_leds_pwm::smoke_anchor;
 
 use core::fmt::Write;
+#[cfg(target_arch = "x86_64")]
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_console::Writer;
 
@@ -346,9 +348,37 @@ pub fn run_subsystem(wanted: &str) -> Summary {
 /// a fixed-id lookup left behind is every later test's identity — and the
 /// identity a real user task's syscalls resolve through, on any CPU.
 fn run_test(run: fn() -> TestResult) -> TestResult {
+    // What the kernel did before belongs to no test, but is as wrong.
+    let before = lock_reports("before this test");
     let result = run();
     narf_userspace::handlers::__test_reset_task_id_lookup();
+    free_deferred_memory();
+    if lock_reports("in this test") || before {
+        if let TestResult::Fail(why) = result {
+            let _ = writeln!(Writer, "  (and it failed: {why})");
+        }
+        return TestResult::Fail("locks were taken in an order that can deadlock (printed above)");
+    }
     result
+}
+
+/// Free what the test freed under a spinlock. Such a block waits in a queue of
+/// its CPU, which the executor empties between two tasks, and the runner is no
+/// task of an executor: here the memory would be gone until the end of the boot.
+fn free_deferred_memory() {
+    while narf_memory::heap::drain_deferred_irq_frees() != 0 {}
+    narf_memory::deferred_free::drain();
+    narf_memory::slab::drain_over_watermark();
+}
+
+/// Print what the checker of lock orders found. Whether it found anything.
+fn lock_reports(when: &str) -> bool {
+    let mut any = false;
+    while let Some(report) = narf_lib::lockdep::take_report() {
+        let _ = writeln!(Writer, "  [LOCKDEP {when}] {report}");
+        any = true;
+    }
+    any
 }
 
 /// Distinct subsystem names in registration order. Useful to
@@ -836,19 +866,27 @@ fn smoke_x86_64_shoot_range_one_ipi() -> TestResult {
     if !apic::x2apic_active() {
         return TestResult::Skip("shootdown IPI requires x2APIC; xAPIC fallback active");
     }
-    let before = ipi::ack_count(1);
-    // SAFETY: x2APIC online; IPI handler installed at boot.
-    unsafe {
-        ipi::shoot_range(0xFFFF_FFFF_8000_0000, 8, 0);
+    //
+    // The counter is of all requests, and other CPUs flush too. One
+    // that comes in between is no page of this range, which would cost
+    // 8 every time. A hypervisor that has stopped CPU 1 flushes for
+    // it, with no IPI at all.
+    const TRIES: usize = 16;
+    let mut least = u64::MAX;
+    for _ in 0..TRIES {
+        let before = ipi::ack_count(1);
+        // SAFETY: x2APIC online; IPI handler installed at boot.
+        unsafe {
+            ipi::shoot_range(0xFFFF_FFFF_8000_0000, 8, 0);
+        }
+        match ipi::ack_count(1).wrapping_sub(before) {
+            1 => return TestResult::Pass,
+            acks => least = least.min(acks),
+        }
     }
-    let after = ipi::ack_count(1);
-    let diff = after.wrapping_sub(before);
-    if diff != 1 {
-        return TestResult::Fail(
-            alloc::format!("8-page range cost more than 1 IPI: diff={}", diff).leak(),
-        );
-    }
-    TestResult::Pass
+    TestResult::Fail(
+        alloc::format!("an 8-page range never cost 1 IPI, but {least} at least").leak(),
+    )
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test!(smoke_x86_64_shoot_range_one_ipi);
@@ -6052,7 +6090,6 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
     // a real VFS path from CPL=3.
     {
         use alloc::boxed::Box;
-        use alloc::sync::Arc;
         use narf_capabilities::{Cap, Grant};
         use narf_filesystem::{
             bootstrap_mount_authority, registry, DirEntry, DirOps, FileOps, FsFuture, FsInstance,
@@ -6087,9 +6124,9 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
         }
         struct StubDir;
         impl DirOps for StubDir {
-            fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+            fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
                 if name == "f" {
-                    Some(Arc::new(StubFile))
+                    Some(TcbArc::new(StubFile))
                 } else {
                     None
                 }
@@ -6100,8 +6137,8 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
         }
         struct StubFs;
         impl FsInstance for StubFs {
-            fn root(&self) -> Arc<dyn DirOps> {
-                Arc::new(StubDir)
+            fn root(&self) -> TcbArc<dyn DirOps> {
+                TcbArc::new(StubDir)
             }
             fn name(&self) -> &str {
                 "testbin_stub"
@@ -6199,7 +6236,7 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
 
     // Stash the user AS so Mmap/Munmap handlers can find it via
     // the installed lookup.
-    *USER_AS.lock() = Some(proc.address_space.clone());
+    drop(USER_AS.replace(Some(proc.address_space.clone())));
 
     if proc.address_space.activate().is_err() {
         return TestResult::Fail("activate failed");
@@ -6457,7 +6494,7 @@ fn smoke_frame_x86_64_run_narf_libc_validate() -> TestResult {
         Err(_) => return TestResult::Fail("load_user_process_with failed on narf-libc-validate"),
     };
 
-    *USER_AS.lock() = Some(proc.address_space.clone());
+    drop(USER_AS.replace(Some(proc.address_space.clone())));
 
     if proc.address_space.activate().is_err() {
         return TestResult::Fail("activate failed");
@@ -6887,7 +6924,6 @@ kernel_test!(smoke_firmware_install_syscall_round_trip);
 /// owning task is preempted mid-operation.
 #[cfg(target_arch = "x86_64")]
 fn smoke_fdtable_concurrent_open_close_per_task() -> TestResult {
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::pin::Pin;
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -6944,7 +6980,7 @@ fn smoke_fdtable_concurrent_open_close_per_task() -> TestResult {
                 return Poll::Ready(());
             }
             let entry = FdEntry {
-                ops: Arc::new(NoopOps) as Arc<dyn FileOps>,
+                ops: TcbArc::new(NoopOps) as TcbArc<dyn FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: 0,
@@ -7006,6 +7042,18 @@ fn smoke_fdtable_concurrent_open_close_per_task() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test!(smoke_fdtable_concurrent_open_close_per_task);
 
+/// Poll rounds until `done`, or give up after 5 billion cycles, which is a second
+/// or more. A number of rounds is no limit for a task that another CPU may run:
+/// rounds with nothing to do here are over before that CPU has started.
+#[cfg(target_arch = "x86_64")]
+fn poll_until_or_5g_cycles(done: impl Fn() -> bool) {
+    let start = narf_time::Instant::now();
+    while !done() && narf_time::Instant::now().cycles_since(start) < 5_000_000_000 {
+        narf_scheduler::poll_one_round();
+        core::hint::spin_loop();
+    }
+}
+
 /// Multiple tasks waiting on DIFFERENT IRQ vectors. Each
 /// vector has a single waker slot (per the contract), so each
 /// task gets its own vector. After firing each vector's IRQ,
@@ -7023,13 +7071,14 @@ fn smoke_irq_per_vector_independent_waiters() -> TestResult {
     static COMPLETED: AtomicU32 = AtomicU32::new(0);
     COMPLETED.store(0, Ordering::Release);
 
-    async fn waiter(v: u8) {
-        let _ = narf_interrupts::wait::wait_for_irq(v).await;
+    async fn waiter(wait: narf_interrupts::wait::WaitForIrq) {
+        let _ = wait.await;
         COMPLETED.fetch_add(1, Ordering::AcqRel);
     }
 
+    // The waits count from here, whenever the tasks run first.
     for v in VECTORS.iter().copied() {
-        narf_scheduler::spawn_stackful(waiter(v));
+        narf_scheduler::spawn_stackful(waiter(narf_interrupts::wait::wait_for_irq(v)));
     }
     // Let waiters poll once to register their wakers.
     for _ in 0..4 {
@@ -7040,12 +7089,7 @@ fn smoke_irq_per_vector_independent_waiters() -> TestResult {
     for v in VECTORS.iter().copied() {
         narf_interrupts::dispatch::on_irq(v);
     }
-    for _ in 0..16 {
-        narf_scheduler::poll_one_round();
-        if (COMPLETED.load(Ordering::Acquire) as usize) >= VECTORS.len() {
-            break;
-        }
-    }
+    poll_until_or_5g_cycles(|| COMPLETED.load(Ordering::Acquire) as usize >= VECTORS.len());
     if (COMPLETED.load(Ordering::Acquire) as usize) != VECTORS.len() {
         return TestResult::Fail("a per-vector waiter didn't resolve after its IRQ fired");
     }
@@ -7054,11 +7098,8 @@ fn smoke_irq_per_vector_independent_waiters() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test!(smoke_irq_per_vector_independent_waiters);
 
-/// A pre-armed IRQ (fire_count already advanced) resolves a
-/// freshly-constructed WaitForIrq immediately on first poll if
-/// the baseline check sees the count past the snapshot. Covers
-/// the "IRQ fired between wait construction and first poll"
-/// path.
+/// Interrupts that came before a `WaitForIrq` was made do not resolve it, and one
+/// that comes after does, also when the task that waits has not run yet.
 #[cfg(target_arch = "x86_64")]
 fn smoke_irq_wait_resolves_when_already_fired() -> TestResult {
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -7067,7 +7108,7 @@ fn smoke_irq_wait_resolves_when_already_fired() -> TestResult {
     static DONE: AtomicBool = AtomicBool::new(false);
     DONE.store(false, Ordering::Release);
 
-    // Bump the fire_count BEFORE the waiter is constructed.
+    // Bump the fire_count BEFORE the wait is constructed.
     let pre_baseline = narf_interrupts::dispatch::fire_count(VECTOR);
     narf_interrupts::dispatch::on_irq(VECTOR);
     narf_interrupts::dispatch::on_irq(VECTOR);
@@ -7076,28 +7117,22 @@ fn smoke_irq_wait_resolves_when_already_fired() -> TestResult {
         return TestResult::Fail("on_irq didn't advance fire_count");
     }
 
-    async fn waiter() {
-        // The WaitForIrq snapshots fire_count at construction;
-        // first poll's second baseline-read sees the increment
-        // we made AFTER construction is impossible here, but
-        // since wait_for_irq() snapshots inside the function
-        // body BEFORE the first poll, an already-pre-armed
-        // count means we wait for the NEXT increment.
-        let _ = narf_interrupts::wait::wait_for_irq(VECTOR).await;
+    async fn waiter(wait: narf_interrupts::wait::WaitForIrq) {
+        let _ = wait.await;
         DONE.store(true, Ordering::Release);
     }
 
-    narf_scheduler::spawn_stackful(waiter());
-    // Poll once to register the waker.
+    // The wait counts from here, not from the task's first poll, which may come
+    // before the next interrupt or after it.
+    let wait = narf_interrupts::wait::wait_for_irq(VECTOR);
+    narf_scheduler::spawn_stackful(waiter(wait));
     narf_scheduler::poll_one_round();
+    if DONE.load(Ordering::Acquire) {
+        return TestResult::Fail("an IRQ from before the wait resolved it");
+    }
     // Now fire one more IRQ — waiter must resolve.
     narf_interrupts::dispatch::on_irq(VECTOR);
-    for _ in 0..16 {
-        narf_scheduler::poll_one_round();
-        if DONE.load(Ordering::Acquire) {
-            break;
-        }
-    }
+    poll_until_or_5g_cycles(|| DONE.load(Ordering::Acquire));
     if !DONE.load(Ordering::Acquire) {
         return TestResult::Fail("waiter didn't resolve after subsequent IRQ fire");
     }

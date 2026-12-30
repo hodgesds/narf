@@ -5,9 +5,9 @@
 //! DOS partition tables with logical partitions, and changes to the
 //! partitions of a registered disk.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -37,12 +37,12 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(blocks: usize, block_size: u32) -> Arc<Self> {
+    fn new(blocks: usize, block_size: u32) -> TcbArc<Self> {
         let mut bytes = alloc::vec![0u8; blocks * block_size as usize];
         for (i, block) in bytes.chunks_mut(block_size as usize).enumerate() {
             block.fill(i as u8);
         }
-        Arc::new(Self {
+        TcbArc::new(Self {
             bytes: IrqSafeSpinLock::new(bytes),
             block_size,
             failing: AtomicBool::new(false),
@@ -340,7 +340,7 @@ kernel_test_in!("block/partition", smoke_partition_tables_in_large_blocks);
 /// A disk whose block size no disk has is not registered.
 fn odd_block_sizes() -> Result<(), &'static str> {
     for block_size in [0, 3, 256, 520, 0x2_0000, 0x10_0000] {
-        let disk = Arc::new(Disk {
+        let disk = TcbArc::new(Disk {
             bytes: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
             block_size,
             failing: AtomicBool::new(false),
@@ -584,7 +584,7 @@ kernel_test_in!("block/partition", smoke_partition_protected_growth);
 /// and makes no buffer for any other.
 fn smoke_block_partition_scan_checks_block_size() -> TestResult {
     let scan = |block_size: u32| {
-        let disk = Arc::new(Disk {
+        let disk = TcbArc::new(Disk {
             bytes: IrqSafeSpinLock::new(alloc::vec![0u8; 65536]),
             block_size,
             failing: AtomicBool::new(false),

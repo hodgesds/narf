@@ -57,6 +57,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::tcb::ArenaMap;
 use core::fmt::Write as _;
@@ -435,8 +436,8 @@ fn update_averages(avgs: &mut Averages, now: u64) {
 // ── Groups ──────────────────────────────────────────────────────────
 
 /// Every group, for the periodic averaging.
-static GROUPS: SharedRegistryLock<TcbVec<TcbWeak<PsiGroup>>> =
-    SharedRegistryLock::new(TcbVec::new());
+static GROUPS: SharedRegistryLock<TcbChunks<TcbWeak<PsiGroup>>> =
+    SharedRegistryLock::new(TcbChunks::new());
 
 static SYSTEM: OnceLock<TcbArc<PsiGroup>> = OnceLock::new();
 
@@ -512,7 +513,7 @@ fn queue_avg_work() {
 
 /// `psi_avgs_work`: bring every group's averages up to date and re-queue.
 fn avg_work_fn(_: crate::workqueue::WorkRef) {
-    let live: TcbVec<TcbArc<PsiGroup>> = {
+    let live: TcbChunks<TcbArc<PsiGroup>> = {
         let mut groups = GROUPS.lock();
         groups.retain(|g| g.strong_count() != 0);
         groups.iter().filter_map(TcbWeak::upgrade).collect()

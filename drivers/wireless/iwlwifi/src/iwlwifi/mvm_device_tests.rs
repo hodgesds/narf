@@ -8,6 +8,7 @@ use super::super::{firmware_parser_tests, runtime::model, rx_rfh::CompletionForm
 use super::*;
 use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::{udp_ipv4, DhcpServer, FakeAp, NetworkPlan};
 use narf_wireless::reg::{db::Database, RegFlags, RegRule};
 #[path = "mvm_active_scan_tests.rs"]
@@ -1164,7 +1165,7 @@ impl Actor {
     }
 }
 struct Harness {
-    device: Arc<Device>,
+    device: TcbArc<Device>,
     actor: Arc<IrqSafeSpinLock<Actor>>,
     db: Arc<Database>,
     firmware: Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>,
@@ -1175,7 +1176,7 @@ struct Harness {
     ap_power:
         Arc<IrqSafeSpinLock<Option<Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>>>>,
 }
-type Endpoint = (Arc<Device>, Arc<IrqSafeSpinLock<Actor>>);
+type Endpoint = (TcbArc<Device>, Arc<IrqSafeSpinLock<Actor>>);
 static CURRENT: IrqSafeSpinLock<Option<Endpoint>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = CURRENT.lock().as_ref().map(|p| p.0.clone()).ok_or(())?;
@@ -1205,7 +1206,8 @@ fn run<T>(future: impl Future<Output = T>) -> Result<T, &'static str> {
     let mut future = Box::pin(future);
     for _ in 0..1024 {
         let result = once(future.as_mut());
-        if let Some((_, actor)) = CURRENT.lock().clone() {
+        let current = CURRENT.lock().clone();
+        if let Some((_, actor)) = current {
             actor.lock().serve()?;
         }
         if let Poll::Ready(value) = result {
@@ -1760,7 +1762,7 @@ impl Drop for Harness {
                 let mut active = ACTIVE.lock();
                 if active
                     .as_ref()
-                    .is_some_and(|device| Arc::ptr_eq(device, &self.device))
+                    .is_some_and(|device| TcbArc::ptr_eq(device, &self.device))
                 {
                     active.take()
                 } else {
@@ -1775,7 +1777,8 @@ impl Drop for Harness {
         let mut actor = self.actor.lock();
         actor.stopped = true;
         self.device.control.try_lock().unwrap().take();
-        if let Some(owner) = self.device.state.try_lock().unwrap().owner.take() {
+        let owner = self.device.state.try_lock().unwrap().owner.take();
+        if let Some(owner) = owner {
             // SAFETY: private RAM device only; CURRENT is removed and Actor's
             // lock is held with stopped=true, so no producer can touch DMA.
             // The retained Work was dropped before destroying its owner.

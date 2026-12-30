@@ -26,14 +26,15 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_aml::Value;
 use narf_filesystem::sysfs::firmware_attributes::{self as class, eio};
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use zeroize::Zeroizing;
 
 use super::{
@@ -145,7 +146,7 @@ pub struct DellSysman {
     gate: OpGate,
     state: IrqSafeSpinLock<State>,
     attrs: Vec<(Kind, AttrData)>,
-    device: IrqSafeSpinLock<Weak<Kobject>>,
+    device: IrqSafeSpinLock<TcbWeak<Kobject>>,
 }
 
 impl core::fmt::Debug for DellSysman {
@@ -156,7 +157,7 @@ impl core::fmt::Debug for DellSysman {
     }
 }
 
-static BOUND: IrqSafeSpinLock<Option<Arc<DellSysman>>> = IrqSafeSpinLock::new(None);
+static BOUND: SharedRegistryLock<Option<Arc<DellSysman>>> = SharedRegistryLock::new(None);
 
 // ── Wire format ───────────────────────────────────────────────────────
 
@@ -591,7 +592,7 @@ fn kobject_name(name: &str) -> String {
 
 fn publish(drv: &Arc<DellSysman>) -> Result<(), FsError> {
     let dev = class::device_create(DEVICE_NAME)?;
-    *drv.device.lock() = Arc::downgrade(&dev.device);
+    *drv.device.lock() = TcbArc::downgrade(&dev.device);
 
     // create_attributes_level_sysfs_files
     let (d, s) = (drv.clone(), drv.clone());
@@ -723,7 +724,7 @@ pub fn probe(bus: Arc<dyn WmiBus>) -> Result<Arc<DellSysman>, FsError> {
     )?;
     let drv = Arc::new(DellSysman {
         bus,
-        gate: OpGate::new(),
+        gate: OpGate::new(()),
         state: IrqSafeSpinLock::new(State {
             current_admin_password: Secret::new(String::new()),
             current_system_password: Secret::new(String::new()),
@@ -731,7 +732,7 @@ pub fn probe(bus: Arc<dyn WmiBus>) -> Result<Arc<DellSysman>, FsError> {
             reset_option: None,
         }),
         attrs,
-        device: IrqSafeSpinLock::new(Weak::new()),
+        device: IrqSafeSpinLock::new(TcbWeak::new()),
     });
     publish(&drv)?;
     *BOUND.lock() = Some(drv.clone());

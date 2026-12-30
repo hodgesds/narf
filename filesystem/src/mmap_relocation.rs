@@ -111,6 +111,38 @@ pub fn relocate(
     hook(old, new, aliases, commit)
 }
 
+static UNMAP: IrqSafeSpinLock<Option<fn(usize)>> = IrqSafeSpinLock::new(None);
+
+/// The VM owner installs this before it makes a mapping of a
+/// [`crate::MmapObject`].
+pub fn install_unmap(hook: fn(usize)) {
+    *UNMAP.lock() = Some(hook);
+}
+
+/// Swap the hook of [`unmap`], returning the previous one, for tests that
+/// substitute a VM owner.
+pub fn replace_unmap(hook: Option<fn(usize)>) -> Option<fn(usize)> {
+    core::mem::replace(&mut *UNMAP.lock(), hook)
+}
+
+/// Linux `unmap_mapping_range` over the whole [`crate::MmapObject`] whose
+/// [`crate::FileOps::mmap_backing_identity`] is `identity`: every process loses the
+/// pages and keeps the mapping, and the next access faults. The provider refuses
+/// that fault, or has it wait, before it calls this.
+///
+/// Every page is given back with [`release_alias`] once no CPU translates it. One
+/// that a fault has in hand, or that a fork copies just now, can be mapped after
+/// this has passed, and one can stay when there is no memory to work with. So the
+/// provider looks at its count of the aliases, and asks again while some are left.
+///
+/// Call it with no spinlock held. Reclaim may.
+pub fn unmap(identity: usize) {
+    let hook = *UNMAP.lock();
+    if let Some(hook) = hook {
+        hook(identity);
+    }
+}
+
 /// `(start, len, census, refault)`: see [`revoke`].
 pub type RevocationHook = fn(
     u64,
@@ -151,6 +183,8 @@ pub fn revoke(
     census: DeviceAliasCensus,
     refault: Arc<dyn DeviceFrameRefault>,
 ) -> Result<DeviceFrameRevocation, FsError> {
+    // The fault path of every address space keeps it.
+    narf_memory::debug_assert_shared(&*refault);
     let hook = *REVOCATION.lock();
     if let Some(hook) = hook {
         return hook(start, len, census, refault);

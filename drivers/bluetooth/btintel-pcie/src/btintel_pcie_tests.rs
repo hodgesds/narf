@@ -371,6 +371,7 @@ fn btintel_pcie_pm_reset() {
 #[cfg(target_arch = "x86_64")]
 fn smoke_btintel_pcie_pm_suspend_resume() -> TestResult {
     use crate::btintel_pcie as bt;
+    use narf_lib::tcb_arena::TcbArc;
     use narf_power::device_pm;
 
     btintel_pcie_pm_reset();
@@ -393,7 +394,7 @@ fn smoke_btintel_pcie_pm_suspend_resume() -> TestResult {
     let regs = Arc::new(FakePcieRegs::new(FakePcieMode::Retained));
     device_pm::register_device_pm_ops(
         "btintel-pcie",
-        Arc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
+        TcbArc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
     );
 
     // Suspend: the fan-out must park the pump and park the
@@ -446,6 +447,7 @@ kernel_test_in!(
 #[cfg(target_arch = "x86_64")]
 fn smoke_btintel_pcie_pm_d3_timeout_aborts_and_unparks() -> TestResult {
     use crate::btintel_pcie as bt;
+    use narf_lib::tcb_arena::TcbArc;
     use narf_power::device_pm;
 
     btintel_pcie_pm_reset();
@@ -461,7 +463,7 @@ fn smoke_btintel_pcie_pm_d3_timeout_aborts_and_unparks() -> TestResult {
     let regs = Arc::new(FakePcieRegs::new(FakePcieMode::NeverReady));
     device_pm::register_device_pm_ops(
         "btintel-pcie",
-        Arc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
+        TcbArc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
     );
 
     // The firmware never acks D3: the suspend fan-out reports the
@@ -498,6 +500,7 @@ kernel_test_in!(
 #[cfg(target_arch = "x86_64")]
 fn smoke_btintel_pcie_pm_resume_detects_firmware_loss() -> TestResult {
     use crate::btintel_pcie as bt;
+    use narf_lib::tcb_arena::TcbArc;
     use narf_power::device_pm;
 
     btintel_pcie_pm_reset();
@@ -513,7 +516,7 @@ fn smoke_btintel_pcie_pm_resume_detects_firmware_loss() -> TestResult {
     let regs = Arc::new(FakePcieRegs::new(FakePcieMode::PowerCut));
     device_pm::register_device_pm_ops(
         "btintel-pcie",
-        Arc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
+        TcbArc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
     );
 
     if !device_pm::suspend_all_devices().ok() {
@@ -712,6 +715,7 @@ struct PowerCutFixture {
 #[cfg(target_arch = "x86_64")]
 fn drive_power_cut(register_controller: bool) -> Result<PowerCutFixture, &'static str> {
     use crate::btintel_pcie as bt;
+    use narf_lib::tcb_arena::TcbArc;
     use narf_power::device_pm;
 
     btintel_pcie_pm_reset();
@@ -731,7 +735,7 @@ fn drive_power_cut(register_controller: bool) -> Result<PowerCutFixture, &'stati
     let regs = Arc::new(FakePcieRegs::new(FakePcieMode::PowerCut));
     device_pm::register_device_pm_ops(
         "btintel-pcie",
-        Arc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
+        TcbArc::new(bt::BtIntelPciePm::new(regs.clone(), transport.clone())),
     );
 
     if !device_pm::suspend_all_devices().ok() {

@@ -267,6 +267,20 @@ pub fn build_user_passkey_negative_reply(bd_addr: [u8; 6]) -> Command {
     Command::with_params(op::HCI_USER_PASSKEY_REQUEST_NEGATIVE_REPLY, &bd_addr)
 }
 
+/// `HCI_Remote_OOB_Data_Request_Reply` (§7.1.34) with hash and randomizer for
+/// P-192 in `values`, or `HCI_Remote_OOB_Extended_Data_Request_Reply`
+/// (§7.1.53) with those for P-256 after them.
+pub fn build_remote_oob_data_reply(bd_addr: [u8; 6], values: &[u8]) -> Command {
+    let opcode = if values.len() > 32 {
+        op::HCI_REMOTE_OOB_EXTENDED_DATA_REQUEST_REPLY
+    } else {
+        op::HCI_REMOTE_OOB_DATA_REQUEST_REPLY
+    };
+    let mut params = bd_addr.to_vec();
+    params.extend_from_slice(values);
+    Command::with_params(opcode, &params)
+}
+
 /// `HCI_Remote_OOB_Data_Request_Negative_Reply` (§7.1.35).
 pub fn build_remote_oob_data_negative_reply(bd_addr: [u8; 6]) -> Command {
     Command::with_params(op::HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY, &bd_addr)
@@ -399,7 +413,7 @@ pub enum ClassicPhase {
     Idle,
     /// HCI_Inquiry issued, awaiting Inquiry Complete (§7.7.1).
     Inquiring,
-    /// HCI_Inquiry_Cancel issued, awaiting Inquiry Complete.
+    /// HCI_Inquiry_Cancel issued, awaiting its Command Complete.
     InquiryStopping,
     /// HCI_Create_Connection issued, awaiting Connection Complete (§7.7.3).
     Paging,
@@ -611,7 +625,10 @@ impl ClassicCentral {
     /// Apply a Disconnection Complete event — clears connection state.
     pub fn note_disconnected(&mut self) {
         self.connected_handle = None;
-        self.phase = ClassicPhase::Idle;
+        // An inquiry or a page goes on.
+        if self.phase == ClassicPhase::Connected {
+            self.phase = ClassicPhase::Idle;
+        }
     }
 
     /// Record a Write_Scan_Enable mode the controller accepted.

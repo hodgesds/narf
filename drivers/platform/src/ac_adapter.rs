@@ -15,7 +15,7 @@
 //! `is_charging()` query so the answer reflects the live state
 //! when the user yanks the cable.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_power::ac::{self, AcAdapter as FirmwareAdapter};
 use narf_power::{register_source, PowerSource, PowerSourceType};
@@ -77,7 +77,7 @@ pub fn init() {
     for (i, dev) in ac::adapters().into_iter().enumerate() {
         let name: &'static str = NAMES.get(i).copied().unwrap_or("ACX");
         if let Ok(ac) = AcAdapter::probe(dev, name) {
-            register_source(Arc::new(ac));
+            register_source(TcbArc::new(ac));
         }
     }
 }

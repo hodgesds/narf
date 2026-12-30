@@ -2466,6 +2466,7 @@ mod tests {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         let fb = card.addfb2(64, 40, AR24, 256, handle).unwrap();
         let wide = card.addfb2(65, 8, AR24, 512, handle).unwrap();
@@ -3401,6 +3402,7 @@ mod tests {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         let mut cmd = FbCmd {
             width: 640,

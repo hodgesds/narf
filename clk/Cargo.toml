@@ -13,8 +13,10 @@ path = "src/lib.rs"
 
 [dependencies]
 narf-lib          = { path = "../lib" }
+narf-memory       = { path = "../memory" }
 narf-capabilities = { path = "../capabilities" }
 narf-firmware-fdt = { path = "../firmware/fdt" }
+narf-scheduler    = { path = "../scheduler" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 
 [features]

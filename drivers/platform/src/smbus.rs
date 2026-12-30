@@ -85,9 +85,9 @@
 
 extern crate alloc;
 
-use narf_bus::{BusDevice, BusDeviceCap};
+use narf_bus::{BusDevice, BusDeviceCap, PortRegion};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 // ── PCI device ids we recognise ─────────────────────────────────────
 
@@ -128,6 +128,9 @@ const SMB_NTFY_DADD: u16 = 0x14;
 /// Host Notify data low byte (i801 `SMBNTFDDAT`, offset 22, a
 /// word register; the high byte is the next offset).
 const SMB_NTFY_DDAT: u16 = 0x16;
+/// Ports that every host has, the auxiliary registers included. ICH3 and
+/// later have 32.
+const SMB_PORTS: u32 = 0x10;
 
 // SLV_STS / SLV_CMD bits (i801 `SMBSLVSTS_HST_NTFY_STS`,
 // `SMBSLVCMD_HST_NTFY_INTREN`, `SMBSLVCMD_SMBALERT_DISABLE`).
@@ -245,8 +248,8 @@ pub fn slvcmd_enable_value(original: u8) -> u8 {
 
 #[derive(Debug)]
 pub struct Smbus {
-    /// IO-space base address (BAR4).
-    io_base: u16,
+    /// BAR4, which is in I/O space.
+    ports: PortRegion,
     /// The host appends and checks PEC in hardware
     /// ([`host_has_pec`]).
     pec_capable: bool,
@@ -269,19 +272,18 @@ impl Smbus {
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Self, SmbusError> {
-        // SMBus uses IO-space BARs (PIO on x86_64). The
-        // `narf-bus::map_bar` path expects MMIO — for SMBus we
-        // dig into device.bars directly.
-        let io_base = io_bar4(device).ok_or(SmbusError::BarMissing)?;
-        let host_notify_capable = host_has_host_notify(device.id.vendor, device.id.device);
+        // SAFETY: the caller owns the function.
+        let ports = unsafe { register_ports(device) }.ok_or(SmbusError::BarMissing)?;
+        let host_notify_capable = host_has_host_notify(device.id.vendor, device.id.device)
+            && ports.contains(SMB_NTFY_DDAT, 2);
         let original_slvcmd = if host_notify_capable {
             // SAFETY: x86_64 PIO; SMBus IO window owned by us.
-            unsafe { pio_in8(io_base + SMB_SLV_CMD) }
+            unsafe { ports.read8(SMB_SLV_CMD) }
         } else {
             0
         };
         let host = Self {
-            io_base,
+            ports,
             pec_capable: host_has_pec(device.id.vendor, device.id.device),
             host_notify_capable,
             original_slvcmd,
@@ -292,8 +294,8 @@ impl Smbus {
             // only a caller that asks for PEC gets it.
             // SAFETY: x86_64 PIO; SMBus IO window owned by us.
             unsafe {
-                let ctl = pio_in8(io_base + SMB_AUX_CTL);
-                pio_out8(io_base + SMB_AUX_CTL, ctl & !AUX_CTL_CRC);
+                let ctl = ports.read8(SMB_AUX_CTL);
+                ports.write8(SMB_AUX_CTL, ctl & !AUX_CTL_CRC);
             }
         }
         Ok(host)
@@ -320,11 +322,9 @@ impl Smbus {
         }
         // SAFETY: x86_64 PIO; SMBus IO window owned by us.
         unsafe {
-            pio_out8(
-                self.io_base + SMB_SLV_CMD,
-                slvcmd_enable_value(self.original_slvcmd),
-            );
-            pio_out8(self.io_base + SMB_SLV_STS, SLV_STS_HST_NTFY);
+            self.ports
+                .write8(SMB_SLV_CMD, slvcmd_enable_value(self.original_slvcmd));
+            self.ports.write8(SMB_SLV_STS, SLV_STS_HST_NTFY);
         }
     }
 
@@ -341,21 +341,21 @@ impl Smbus {
             return None;
         }
         // SAFETY: x86_64 PIO; SMBus IO window owned by us.
-        let sts = unsafe { pio_in8(self.io_base + SMB_SLV_STS) };
+        let sts = unsafe { self.ports.read8(SMB_SLV_STS) };
         if sts & SLV_STS_HST_NTFY == 0 {
             return None;
         }
         // SAFETY: same.
         let notify = unsafe {
             decode_host_notify(
-                pio_in8(self.io_base + SMB_NTFY_DADD),
-                pio_in8(self.io_base + SMB_NTFY_DDAT),
-                pio_in8(self.io_base + SMB_NTFY_DDAT + 1),
+                self.ports.read8(SMB_NTFY_DADD),
+                self.ports.read8(SMB_NTFY_DDAT),
+                self.ports.read8(SMB_NTFY_DDAT + 1),
             )
         };
         // SAFETY: same; write-1-to-clear.
         unsafe {
-            pio_out8(self.io_base + SMB_SLV_STS, SLV_STS_HST_NTFY);
+            self.ports.write8(SMB_SLV_STS, SLV_STS_HST_NTFY);
         }
         Some(notify)
     }
@@ -367,7 +367,7 @@ impl Smbus {
     /// status clear drops the latch before each transaction.
     pub fn smbalert_asserted(&self) -> bool {
         // SAFETY: x86_64 PIO; SMBus IO window owned by us.
-        (unsafe { pio_in8(self.io_base + SMB_HST_STS) } & STS_SMBALERT) != 0
+        (unsafe { self.ports.read8(SMB_HST_STS) } & STS_SMBALERT) != 0
     }
 
     /// Wait for the host to go idle, then program AUX_CTL.AAC for
@@ -382,17 +382,17 @@ impl Smbus {
         }
         // SAFETY: x86_64 PIO; SMBus IO window owned by us, host idle.
         unsafe {
-            let crce = pio_in8(self.io_base + SMB_AUX_STS) & AUX_STS_CRCE;
+            let crce = self.ports.read8(SMB_AUX_STS) & AUX_STS_CRCE;
             if crce != 0 {
-                pio_out8(self.io_base + SMB_AUX_STS, crce);
+                self.ports.write8(SMB_AUX_STS, crce);
             }
-            let ctl = pio_in8(self.io_base + SMB_AUX_CTL);
+            let ctl = self.ports.read8(SMB_AUX_CTL);
             let ctl = if pec {
                 ctl | AUX_CTL_CRC
             } else {
                 ctl & !AUX_CTL_CRC
             };
-            pio_out8(self.io_base + SMB_AUX_CTL, ctl);
+            self.ports.write8(SMB_AUX_CTL, ctl);
         }
         Ok(pec)
     }
@@ -409,10 +409,10 @@ impl Smbus {
         let result = match result {
             Err(SmbusError::DeviceError) => {
                 // SAFETY: x86_64 PIO; SMBus IO window owned by us.
-                let crce = unsafe { pio_in8(self.io_base + SMB_AUX_STS) } & AUX_STS_CRCE;
+                let crce = unsafe { self.ports.read8(SMB_AUX_STS) } & AUX_STS_CRCE;
                 if crce != 0 {
                     // SAFETY: same.
-                    unsafe { pio_out8(self.io_base + SMB_AUX_STS, crce) };
+                    unsafe { self.ports.write8(SMB_AUX_STS, crce) };
                     Err(SmbusError::PecError)
                 } else {
                     Err(SmbusError::DeviceError)
@@ -423,8 +423,8 @@ impl Smbus {
         if hwpec {
             // SAFETY: x86_64 PIO; SMBus IO window owned by us.
             unsafe {
-                let ctl = pio_in8(self.io_base + SMB_AUX_CTL);
-                pio_out8(self.io_base + SMB_AUX_CTL, ctl & !AUX_CTL_CRC);
+                let ctl = self.ports.read8(SMB_AUX_CTL);
+                self.ports.write8(SMB_AUX_CTL, ctl & !AUX_CTL_CRC);
             }
         }
         result
@@ -437,7 +437,7 @@ impl Smbus {
         // (T_TIMEOUT); 100 ms is the wedge threshold.
         let done = narf_scheduler::responsive_spin_until(
             // SAFETY: x86_64 PIO; SMBus IO window owned by us.
-            || unsafe { pio_in8(self.io_base + SMB_HST_STS) } & STS_HOST_BUSY == 0,
+            || unsafe { self.ports.read8(SMB_HST_STS) } & STS_HOST_BUSY == 0,
             narf_time::Deadline::after_ms(100),
         );
         if !done {
@@ -446,7 +446,7 @@ impl Smbus {
         // Clear any pending status (write-1-clear).
         // SAFETY: x86_64 PIO; SMBus IO window owned by us.
         unsafe {
-            pio_out8(self.io_base + SMB_HST_STS, 0xFF);
+            self.ports.write8(SMB_HST_STS, 0xFF);
         }
         Ok(())
     }
@@ -458,7 +458,7 @@ impl Smbus {
         // wedge threshold.
         let done = narf_scheduler::responsive_spin_until(
             // SAFETY: x86_64 PIO.
-            || unsafe { pio_in8(self.io_base + SMB_HST_STS) }
+            || unsafe { self.ports.read8(SMB_HST_STS) }
                 & (STS_BUS_ERR | STS_DEV_ERR | STS_FAILED | STS_INTR)
                 != 0,
             narf_time::Deadline::after_ms(250),
@@ -467,7 +467,7 @@ impl Smbus {
             return Err(SmbusError::Timeout);
         }
         // SAFETY: x86_64 PIO.
-        let s = unsafe { pio_in8(self.io_base + SMB_HST_STS) };
+        let s = unsafe { self.ports.read8(SMB_HST_STS) };
         if s & STS_BUS_ERR != 0 {
             return Err(SmbusError::BusError);
         }
@@ -480,7 +480,7 @@ impl Smbus {
         // INTR set — clear status.
         // SAFETY: x86_64 PIO.
         unsafe {
-            pio_out8(self.io_base + SMB_HST_STS, STS_INTR | STS_ALL_ERRS);
+            self.ports.write8(SMB_HST_STS, STS_INTR | STS_ALL_ERRS);
         }
         Ok(())
     }
@@ -492,7 +492,7 @@ impl Smbus {
     fn wait_byte_done(&self) -> Result<(), SmbusError> {
         let done = narf_scheduler::responsive_spin_until(
             // SAFETY: x86_64 PIO.
-            || unsafe { pio_in8(self.io_base + SMB_HST_STS) }
+            || unsafe { self.ports.read8(SMB_HST_STS) }
                 & (STS_BYTE_DONE | STS_BUS_ERR | STS_DEV_ERR | STS_FAILED)
                 != 0,
             narf_time::Deadline::after_ms(100),
@@ -501,7 +501,7 @@ impl Smbus {
             return Err(SmbusError::Timeout);
         }
         // SAFETY: x86_64 PIO.
-        let s = unsafe { pio_in8(self.io_base + SMB_HST_STS) };
+        let s = unsafe { self.ports.read8(SMB_HST_STS) };
         if s & STS_BUS_ERR != 0 {
             return Err(SmbusError::BusError);
         }
@@ -523,13 +523,14 @@ impl Smbus {
         // SAFETY: x86_64 PIO.
         unsafe {
             // bit 0 = read direction.
-            pio_out8(self.io_base + SMB_XMIT_SLVA, (addr << 1) | 1);
-            pio_out8(self.io_base + SMB_HST_CMD, cmd);
-            pio_out8(self.io_base + SMB_HST_CNT, CNT_START | CNT_PROTO_BYTE_DATA);
+            self.ports.write8(SMB_XMIT_SLVA, (addr << 1) | 1);
+            self.ports.write8(SMB_HST_CMD, cmd);
+            self.ports
+                .write8(SMB_HST_CNT, CNT_START | CNT_PROTO_BYTE_DATA);
         }
         self.wait_complete()?;
         // SAFETY: same.
-        let v = unsafe { pio_in8(self.io_base + SMB_HST_D0) };
+        let v = unsafe { self.ports.read8(SMB_HST_D0) };
         Ok(v)
     }
 
@@ -538,10 +539,11 @@ impl Smbus {
         self.begin(false)?;
         // SAFETY: x86_64 PIO.
         unsafe {
-            pio_out8(self.io_base + SMB_XMIT_SLVA, addr << 1);
-            pio_out8(self.io_base + SMB_HST_CMD, cmd);
-            pio_out8(self.io_base + SMB_HST_D0, value);
-            pio_out8(self.io_base + SMB_HST_CNT, CNT_START | CNT_PROTO_BYTE_DATA);
+            self.ports.write8(SMB_XMIT_SLVA, addr << 1);
+            self.ports.write8(SMB_HST_CMD, cmd);
+            self.ports.write8(SMB_HST_D0, value);
+            self.ports
+                .write8(SMB_HST_CNT, CNT_START | CNT_PROTO_BYTE_DATA);
         }
         self.wait_complete()?;
         Ok(())
@@ -564,15 +566,16 @@ impl Smbus {
     fn read_word_xfer(&self, addr: u8, cmd: u8) -> Result<u16, SmbusError> {
         // SAFETY: x86_64 PIO.
         unsafe {
-            pio_out8(self.io_base + SMB_XMIT_SLVA, (addr << 1) | 1);
-            pio_out8(self.io_base + SMB_HST_CMD, cmd);
-            pio_out8(self.io_base + SMB_HST_CNT, CNT_START | CNT_PROTO_WORD_DATA);
+            self.ports.write8(SMB_XMIT_SLVA, (addr << 1) | 1);
+            self.ports.write8(SMB_HST_CMD, cmd);
+            self.ports
+                .write8(SMB_HST_CNT, CNT_START | CNT_PROTO_WORD_DATA);
         }
         self.wait_complete()?;
         // SAFETY: same.
-        let lo = unsafe { pio_in8(self.io_base + SMB_HST_D0) };
+        let lo = unsafe { self.ports.read8(SMB_HST_D0) };
         // SAFETY: same.
-        let hi = unsafe { pio_in8(self.io_base + SMB_HST_D1) };
+        let hi = unsafe { self.ports.read8(SMB_HST_D1) };
         Ok(u16::from_le_bytes([lo, hi]))
     }
 
@@ -602,11 +605,12 @@ impl Smbus {
         let [lo, hi] = value.to_le_bytes();
         // SAFETY: x86_64 PIO.
         unsafe {
-            pio_out8(self.io_base + SMB_XMIT_SLVA, addr << 1);
-            pio_out8(self.io_base + SMB_HST_CMD, cmd);
-            pio_out8(self.io_base + SMB_HST_D0, lo);
-            pio_out8(self.io_base + SMB_HST_D1, hi);
-            pio_out8(self.io_base + SMB_HST_CNT, CNT_START | CNT_PROTO_WORD_DATA);
+            self.ports.write8(SMB_XMIT_SLVA, addr << 1);
+            self.ports.write8(SMB_HST_CMD, cmd);
+            self.ports.write8(SMB_HST_D0, lo);
+            self.ports.write8(SMB_HST_D1, hi);
+            self.ports
+                .write8(SMB_HST_CNT, CNT_START | CNT_PROTO_WORD_DATA);
         }
         self.wait_complete()?;
         Ok(())
@@ -644,19 +648,19 @@ impl Smbus {
     fn read_block_xfer(&self, addr: u8, cmd: u8, buf: &mut [u8]) -> Result<usize, SmbusError> {
         // SAFETY: x86_64 PIO.
         unsafe {
-            pio_out8(self.io_base + SMB_XMIT_SLVA, (addr << 1) | 1);
-            pio_out8(self.io_base + SMB_HST_CMD, cmd);
-            pio_out8(self.io_base + SMB_HST_CNT, CNT_START | CNT_PROTO_BLOCK);
+            self.ports.write8(SMB_XMIT_SLVA, (addr << 1) | 1);
+            self.ports.write8(SMB_HST_CMD, cmd);
+            self.ports.write8(SMB_HST_CNT, CNT_START | CNT_PROTO_BLOCK);
         }
         self.wait_complete()?;
         // SAFETY: same.
-        let count = unsafe { pio_in8(self.io_base + SMB_HST_D0) } as usize;
+        let count = unsafe { self.ports.read8(SMB_HST_D0) } as usize;
         if count == 0 || count > 32 || count > buf.len() {
             return Err(SmbusError::Failed);
         }
         for slot in buf.iter_mut().take(count) {
             // SAFETY: same.
-            *slot = unsafe { pio_in8(self.io_base + SMB_HOST_BLOCK_DB) };
+            *slot = unsafe { self.ports.read8(SMB_HOST_BLOCK_DB) };
         }
         Ok(count)
     }
@@ -703,10 +707,10 @@ impl Smbus {
         // SAFETY: x86_64 PIO.
         unsafe {
             // R/#W clear even when reading; command in DAT1.
-            pio_out8(self.io_base + SMB_XMIT_SLVA, addr << 1);
-            pio_out8(self.io_base + SMB_HST_D1, cmd);
+            self.ports.write8(SMB_XMIT_SLVA, addr << 1);
+            self.ports.write8(SMB_HST_D1, cmd);
             // Host-counted length.
-            pio_out8(self.io_base + SMB_HST_D0, buf.len() as u8);
+            self.ports.write8(SMB_HST_D0, buf.len() as u8);
         }
         let last = buf.len() - 1;
         for (i, slot) in buf.iter_mut().enumerate() {
@@ -717,19 +721,17 @@ impl Smbus {
             };
             // SAFETY: x86_64 PIO.
             unsafe {
-                pio_out8(
-                    self.io_base + SMB_HST_CNT,
-                    proto | if i == 0 { CNT_START } else { 0 },
-                );
+                self.ports
+                    .write8(SMB_HST_CNT, proto | if i == 0 { CNT_START } else { 0 });
             }
             self.wait_byte_done()?;
             // SAFETY: same.
-            *slot = unsafe { pio_in8(self.io_base + SMB_HOST_BLOCK_DB) };
+            *slot = unsafe { self.ports.read8(SMB_HOST_BLOCK_DB) };
             // Signal SMBBLKDAT ready (write-1-to-clear), as
             // i801 does after every byte.
             // SAFETY: same.
             unsafe {
-                pio_out8(self.io_base + SMB_HST_STS, STS_BYTE_DONE | STS_INTR);
+                self.ports.write8(SMB_HST_STS, STS_BYTE_DONE | STS_INTR);
             }
         }
         Ok(buf.len())
@@ -758,13 +760,13 @@ impl Smbus {
         self.begin(false)?;
         // SAFETY: x86_64 PIO.
         unsafe {
-            pio_out8(self.io_base + SMB_XMIT_SLVA, addr << 1);
-            pio_out8(self.io_base + SMB_HST_CMD, cmd);
-            pio_out8(self.io_base + SMB_HST_D0, data.len() as u8);
+            self.ports.write8(SMB_XMIT_SLVA, addr << 1);
+            self.ports.write8(SMB_HST_CMD, cmd);
+            self.ports.write8(SMB_HST_D0, data.len() as u8);
             for b in data {
-                pio_out8(self.io_base + SMB_HOST_BLOCK_DB, *b);
+                self.ports.write8(SMB_HOST_BLOCK_DB, *b);
             }
-            pio_out8(self.io_base + SMB_HST_CNT, CNT_START | CNT_PROTO_BLOCK);
+            self.ports.write8(SMB_HST_CNT, CNT_START | CNT_PROTO_BLOCK);
         }
         self.wait_complete()?;
         Ok(())
@@ -773,7 +775,9 @@ impl Smbus {
 
 // ── Driver-match registration ────────────────────────────────────────
 
-static CONTROLLER: IrqSafeSpinLock<Option<Smbus>> = IrqSafeSpinLock::new(None);
+/// Held across a transaction, some milliseconds: so not a spin lock, which would
+/// keep interrupts off for the length of it.
+static CONTROLLER: DeviceLock<Option<Smbus>> = DeviceLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     // Class match catches all class-0x0C devices; verify subclass
@@ -842,53 +846,16 @@ pub fn take_host_notify() -> Option<HostNotify> {
 
 // ── helpers ─────────────────────────────────────────────────────────
 
-/// Extract the IO base address from BAR4. SMBus uses IO-space BARs;
-/// the low bit of the BAR cfg-space dword is 1 (IO), bits[15:2] are
-/// the address.
-fn io_bar4(device: &BusDevice) -> Option<u16> {
-    use narf_bus::BusKind;
-    // Read BAR4 from the PCI cfg-space window.
-    let cfg = match device.kind {
-        BusKind::Pcie { cfg_phys, .. } => cfg_phys,
-        _ => return None,
-    };
-    // BAR4 lives at 0x10 + 4*4 = 0x20, reached through the segment's mapped
-    // ECAM window rather than the raw physical config address.
-    let raw = match narf_bus::ecam::ptr_for(cfg, 0x20) {
-        // SAFETY: a mapped ECAM window for this device's config space.
-        Some(p) => unsafe { core::ptr::read_volatile(p as *const u32) },
-        None => return None,
-    };
-    if raw & 1 == 0 {
-        return None;
-    }
-    Some((raw & 0xFFFC) as u16)
+/// The registers behind BAR4, which has to be a port range.
+///
+/// # Safety
+/// As [`narf_bus::map_io_bar`].
+unsafe fn register_ports(device: &BusDevice) -> Option<PortRegion> {
+    // SAFETY: forwarded.
+    unsafe { narf_bus::map_io_bar(device, 4) }
+        .ok()
+        .filter(|ports| ports.len() >= SMB_PORTS)
 }
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn pio_in8(port: u16) -> u8 {
-    let v: u8;
-    // SAFETY: caller owns the IO window.
-    unsafe {
-        core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack));
-    }
-    v
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn pio_out8(port: u16, v: u8) {
-    // SAFETY: caller owns the IO window.
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack));
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn pio_in8(_port: u16) -> u8 {
-    0
-}
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn pio_out8(_port: u16, _v: u8) {}
 
 // ── Fixtures ────────────────────────────────────────────────────
 

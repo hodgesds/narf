@@ -90,13 +90,14 @@ use core::pin::Pin;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_filesystem::dma_buf::{DmaResvFence, DmaResvSnapshot, DmaResvUsage};
-use narf_filesystem::killable::{interruptible, killable};
+use narf_filesystem::killable::killable;
 use narf_filesystem::FsError;
 
 use crate::amdgpu_uapi as uapi;
 use crate::amdgpu_vm::{self, VmState};
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
 use crate::drm_uapi;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// `AMDGPU_GFX_SDMA_IB_PACKET_SIZE_MAX_DW`.
 const IB_PACKET_SIZE_MAX_DW: u64 = 0xF_FFFF;
@@ -555,7 +556,7 @@ pub trait Submitter: Send + Sync {
         vm: &'a VmState,
         submission: &'a Submission,
         health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>>;
     /// Refuse unsupported entity combinations before dependency waits or BO
     /// placement changes; actual submission rechecks its live admission.
@@ -637,7 +638,7 @@ impl<T: Submitter> Submitter for ArenaSubmitter<T> {
         vm: &'a VmState,
         submission: &'a Submission,
         health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         self.0.submit(vm, submission, health, deps)
     }
@@ -757,14 +758,16 @@ pub(crate) async fn lock_serving(card: u32) -> Result<crate::amdgpu_gem::Placeme
 
 /// One job waiting for its ring: the validated submission, the address
 /// space it runs in (retained so the space cannot die under a queued job),
-/// its context's health, its scheduler-side dependencies, and the ticket
-/// `AMDGPU_CS` already handed back for it.
+/// its context's health, its scheduler-side dependencies, the last edit of the
+/// address space when it was queued, and the ticket `AMDGPU_CS` already handed
+/// back for it.
 pub(crate) struct QueuedJob {
     pub order: Option<LaneOrder>,
     pub vm: VmState,
     pub submission: Submission,
     pub health: narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-    pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    pub deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
+    pub update: Option<TcbArc<crate::amdgpu_vm::Update>>,
     pub ticket: u64,
 }
 impl core::fmt::Debug for QueuedJob {
@@ -786,18 +789,22 @@ impl SchedJob for QueuedJob {
     fn health(&self) -> &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health> {
         &self.health
     }
-    fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
+    fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>] {
         &self.deps
+    }
+    fn update(&self) -> Option<&crate::amdgpu_vm::Update> {
+        self.update.as_deref()
     }
     fn order(&self) -> Option<&LaneOrder> {
         self.order.as_ref()
     }
 }
 
-/// Bound on waiting for a queued job's scheduler-side dependencies before
-/// failing it with `TimedOut`. The ioctl's other waits cap at 5 s, and an
-/// unbounded head would stall its context; Linux's scheduler job timeout
-/// bounds the same wait.
+/// Bound on waiting for the fences of others that a queued job depends on
+/// before failing it with `TimedOut`. The ioctl's other waits cap at 5 s, and
+/// an unbounded head would stall its context. A fence of this driver has no
+/// such bound, as in Linux: its job ends or its hang is found, and it may
+/// itself wait for long work.
 const DEP_WAIT_NS: u64 = 5_000_000_000;
 
 /// The deadline a ring's drainer waits for one queued job's dependencies.
@@ -810,8 +817,8 @@ pub(crate) fn dep_deadline() -> u64 {
 pub(crate) fn elide_ordered_deps(
     context: u64,
     ticket: u64,
-    deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
-) -> Vec<Arc<dyn narf_filesystem::DrmFence>> {
+    deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
+) -> Vec<TcbArc<dyn narf_filesystem::DrmFence>> {
     deps.into_iter()
         .filter(|f| {
             !(f.context() == Some(context)
@@ -906,7 +913,7 @@ fn resolve_job(
     ip: (u32, u32, u32),
     handle: u64,
     owner: u64,
-) -> Result<Option<Arc<JobFence>>, FsError> {
+) -> Result<Option<TcbArc<JobFence>>, FsError> {
     if ctx.get(ctx_id).is_none() {
         return Err(FsError::InvalidData);
     }
@@ -928,6 +935,7 @@ pub struct JobFence {
     /// fence owner (`amdgpu_sync_get_owner`).
     owner: u64,
     timeline: Option<u64>,
+    self_weak: TcbWeak<Self>,
 }
 impl core::fmt::Debug for JobFence {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -939,12 +947,13 @@ impl core::fmt::Debug for JobFence {
 }
 impl crate::drm::syncobj::DmaFence for JobFence {
     fn completion_hint(
-        self: Arc<Self>,
+        &self,
+        _this: &TcbArc<dyn crate::drm::syncobj::DmaFence>,
         deadline_ns: u64,
     ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
-        Some(Box::pin(async move {
-            self.engine.wait(self.seq, deadline_ns).await
-        }))
+        let engine = self.engine.clone();
+        let seq = self.seq;
+        Some(Box::pin(async move { engine.wait(seq, deadline_ns).await }))
     }
 
     fn is_signalled(&self) -> bool {
@@ -977,12 +986,17 @@ impl crate::drm::syncobj::DmaFence for JobFence {
         "amdgpu"
     }
     /// A sync_file of a job holds the job itself.
-    fn drm_leaves(self: Arc<Self>) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
-        Some(alloc::vec![self as Arc<dyn narf_filesystem::DrmFence>])
+    fn drm_leaves(
+        &self,
+        _this: &TcbArc<dyn crate::drm::syncobj::DmaFence>,
+    ) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
+        Some(alloc::vec![
+            self.self_weak.upgrade()? as TcbArc<dyn narf_filesystem::DrmFence>
+        ])
     }
 }
 impl JobFence {
-    fn new(engine: &Arc<dyn Submitter>, card: u32, seq: u64, owner: u64) -> Arc<Self> {
+    fn new(engine: &Arc<dyn Submitter>, card: u32, seq: u64, owner: u64) -> TcbArc<Self> {
         Self::on_timeline(engine, card, seq, owner, None)
     }
     pub(crate) fn on_timeline(
@@ -991,25 +1005,28 @@ impl JobFence {
         seq: u64,
         owner: u64,
         timeline: Option<u64>,
-    ) -> Arc<Self> {
-        Arc::new(JobFence {
+    ) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|self_weak| JobFence {
             timeline,
             engine: engine.clone(),
             card,
             seq,
             owner,
+            self_weak: self_weak.clone(),
         })
     }
 }
 /// A job as a reservation fence (implicit sync on shared buffers).
 impl narf_filesystem::DrmFence for JobFence {
     fn completion_hint(
-        self: Arc<Self>,
+        &self,
+        _this: &TcbArc<dyn narf_filesystem::DrmFence>,
         deadline_ns: u64,
     ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let __inner = { crate::drm::syncobj::DmaFence::completion_hint(self, deadline_ns) };
+        let this: TcbArc<dyn crate::drm::syncobj::DmaFence> = self.self_weak.upgrade()?;
+        let __inner = { crate::drm::syncobj::DmaFence::completion_hint(self, &this, deadline_ns) };
         __inner.map(|__fut| {
             narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
         })
@@ -1055,12 +1072,15 @@ impl narf_filesystem::DrmFence for JobFence {
 }
 
 /// Linux scheduled dependencies observe dispatch before the completion fence.
-struct Scheduled(Arc<JobFence>);
+struct Scheduled(TcbArc<JobFence>);
 impl narf_filesystem::DrmFence for Scheduled {
     fn is_signalled(&self) -> bool {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.0.engine.scheduled(self.0.seq)
+    }
+    fn driver_name(&self) -> &str {
+        "amdgpu"
     }
     fn wait(&self, timeout_ms: u64) -> bool {
         if self.is_signalled() {
@@ -1106,8 +1126,9 @@ pub(crate) fn deferred_registrations() -> u64 {
 
 /// Keep `held` until DRM card `card`'s engine completes all of `tickets`.
 pub fn defer_until(card: u32, tickets: Vec<u64>, held: Held) {
-    let mut deferred = DEFERRED.lock();
-    deferred.push((card, tickets.into_iter().collect(), held));
+    let tickets = tickets.into_iter().collect();
+    let mut deferred = crate::tcb_map::lock_with_room(&DEFERRED, 1).expect("deferred frees");
+    deferred.push((card, tickets, held));
     DEFERRED_REGISTRATIONS.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
@@ -1136,10 +1157,15 @@ pub(crate) fn hold_for_jobs(card: u32, mut jobs: Vec<u64>, held: Held) {
     }
 }
 
-/// Wait until `jobs` are gone from card `card`'s hardware, until monotonic
-/// `deadline_ns`, and free what was held for them. One that is still there
-/// then keeps its holds.
-pub(crate) async fn settle_jobs(card: u32, jobs: Vec<u64>, deadline_ns: u64) {
+/// Wait until `jobs` are gone from the hardware of `gate`'s card, until
+/// monotonic `deadline_ns`, and free what was held for them. One that is still
+/// there then keeps its holds. A job can be behind an edit that needs the gate.
+pub(crate) async fn settle_jobs(
+    gate: &crate::amdgpu_gem::PlacementGuard,
+    jobs: Vec<u64>,
+    deadline_ns: u64,
+) {
+    let card = gate.card();
     let Some(engine) = submitter(card) else {
         return;
     };
@@ -1147,7 +1173,11 @@ pub(crate) async fn settle_jobs(card: u32, jobs: Vec<u64>, deadline_ns: u64) {
         while !engine.gone(ticket) {
             // How the wait ended does not decide: a failed job can report its
             // error before its ring has stopped.
-            let _ = engine.wait(ticket, deadline_ns).await;
+            if crate::amdgpu_vm::make_edits(gate) {
+                nap().await;
+            } else {
+                let _ = engine.wait(ticket, deadline_ns).await;
+            }
             if engine.gone(ticket) {
                 break;
             }
@@ -1174,18 +1204,8 @@ const RESET_START_MS: u64 = 10_000;
 /// reset that ends a hung job may need.
 ///
 /// `NoDevice` once the card is lost, or its engine is and no reset brings a
-/// new one; `Restart` if the calling task has a signal to take or must freeze.
+/// new one; `Restart` if the calling task is killed.
 pub(crate) async fn wait_gone(card: u32, jobs: &[u64]) -> Result<(), FsError> {
-    wait_gone_or(card, jobs, true).await
-}
-
-/// [`wait_gone`] for what has to be finished: only a kill ends it early, with
-/// `Restart`.
-pub(crate) async fn wait_gone_unless_killed(card: u32, jobs: &[u64]) -> Result<(), FsError> {
-    wait_gone_or(card, jobs, false).await
-}
-
-async fn wait_gone_or(card: u32, jobs: &[u64], signals: bool) -> Result<(), FsError> {
     let mut lost = None;
     loop {
         crate::amdgpu_gem::ensure_placement_live(card)?;
@@ -1216,12 +1236,7 @@ async fn wait_gone_or(card: u32, jobs: &[u64], signals: bool) -> Result<(), FsEr
             if error.is_none() {
                 let deadline = narf_time::monotonic_ns().saturating_add(100_000_000);
                 let wait = engine.wait(ticket, deadline);
-                let ended = if signals {
-                    interruptible(wait).await
-                } else {
-                    killable(wait).await
-                };
-                let _ = ended.ok_or(FsError::Restart)?;
+                let _ = killable(wait).await.ok_or(FsError::Restart)?;
                 if engine.gone(ticket) {
                     continue;
                 }
@@ -1229,12 +1244,7 @@ async fn wait_gone_or(card: u32, jobs: &[u64], signals: bool) -> Result<(), FsEr
         } else if !reset {
             return Err(FsError::NoDevice);
         }
-        if signals {
-            interruptible(nap()).await
-        } else {
-            killable(nap()).await
-        }
-        .ok_or(FsError::Restart)?;
+        killable(nap()).await.ok_or(FsError::Restart)?;
     }
 }
 
@@ -1244,18 +1254,28 @@ pub fn retire(card: u32, done: &dyn Fn(u64) -> bool) {
     // A completion query may itself reap a native ring and re-enter retire.
     // Sample it outside DEFERRED, then revalidate the immutable tickets under
     // the lock. Newly queued holds are released only for sampled completions.
-    let mut tickets: Vec<u64> = DEFERRED
-        .lock()
-        .iter()
-        .filter(|entry| entry.0 == card)
-        .flat_map(|entry| entry.1.iter().copied())
-        .collect();
+    let of_card = |entry: &&(u32, narf_lib::tcb_arena::TcbVec<u64>, Held)| entry.0 == card;
+    let mut tickets = narf_lib::sync::snapshot_pre_reserved(
+        || DEFERRED.lock(),
+        |all| all.iter().filter(of_card).map(|entry| entry.1.len()).sum(),
+        |all, tickets: &mut Vec<u64>| {
+            tickets.extend(
+                all.iter()
+                    .filter(of_card)
+                    .flat_map(|entry| entry.1.iter().copied()),
+            );
+        },
+    );
     tickets.sort_unstable();
     tickets.dedup();
     let completed: Vec<_> = tickets.into_iter().filter(|&ticket| done(ticket)).collect();
-    let freed: Vec<Held> = {
+    // Room for all that wait now. One registered later whose jobs were done
+    // when sampled may find none left: it takes another round.
+    let mut again = true;
+    while again {
+        let mut freed: Vec<Held> = Vec::with_capacity(self::deferred(card).max(1));
         let mut deferred = DEFERRED.lock();
-        let mut freed = Vec::new();
+        again = false;
         let mut i = 0;
         while i < deferred.len() {
             if deferred[i].0 == card
@@ -1264,15 +1284,19 @@ pub fn retire(card: u32, done: &dyn Fn(u64) -> bool) {
                     .iter()
                     .all(|t| completed.binary_search(t).is_ok())
             {
+                if freed.len() == freed.capacity() {
+                    again = true;
+                    break;
+                }
                 freed.push(deferred.swap_remove(i).2);
             } else {
                 i += 1;
             }
         }
-        freed
-    };
-    // Dropped outside the lock: freeing memory can be slow.
-    drop(freed);
+        // Dropped outside the lock: freeing memory can be slow.
+        drop(deferred);
+        drop(freed);
+    }
 }
 
 /// How many deferred frees card `card` has outstanding.
@@ -1302,7 +1326,7 @@ pub struct CsOpen<'a> {
     pub vm: &'a VmState,
     pub gem: &'a crate::amdgpu_gem::GemState,
     pub ctx: &'a crate::amdgpu_ctx::CtxState,
-    pub syncobjs: &'a IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    pub syncobjs: &'a narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     pub bo_lists: &'a crate::amdgpu_bo_list::BoListTable,
     /// The caller's descriptor table (FENCE_TO_HANDLE's fd forms); `None`
     /// for a kernel caller.
@@ -1337,7 +1361,7 @@ async fn nap() {
 /// (placement) stops with `Canceled` once a reset waits for it.
 pub(crate) async fn wait_kernel(
     card: u32,
-    fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
     started: u64,
     holds_gate: bool,
 ) -> Result<(), FsError> {
@@ -1363,7 +1387,7 @@ struct SubmissionAdmission<'a> {
     // Drop the guard before the sampled foreign fence references.
     guard: crate::amdgpu_gem::PlacementGuard,
     snapshots: Vec<DmaResvSnapshot<'a>>,
-    implicit: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    implicit: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
 }
 
 /// `amdgpu_sync_test_fence`: whether a job of the space `own` waits for a fence
@@ -1558,21 +1582,17 @@ async fn dispatch_on(
         narf_lib::tcb_arena::TcbArc<crate::drm::syncobj::SyncObjCore>,
         u64,
     )> = {
+        let mut out = Vec::with_capacity(submission.out_syncobjs.len());
         let table = open.syncobjs.lock();
-        submission
-            .out_syncobjs
-            .iter()
-            .map(|p| {
-                table
-                    .get(p.handle)
-                    .map(|o| (o.core().clone(), p.point))
-                    .map_err(|_| FsError::InvalidData)
-            })
-            .collect::<Result<_, _>>()?
+        for p in &submission.out_syncobjs {
+            let core = table.get(p.handle).map_err(|_| FsError::InvalidData)?;
+            out.push((core.core().clone(), p.point));
+        }
+        out
     };
     // amdgpu_cs_p2_syncobj_in / _timeline_wait: drm_syncobj_find_fence,
     // waiting up to 5 s for an unsubmitted point under WAIT_FOR_SUBMIT.
-    let mut waits: Vec<Arc<dyn crate::drm::syncobj::DmaFence>> = Vec::new();
+    let mut waits: Vec<TcbArc<dyn crate::drm::syncobj::DmaFence>> = Vec::new();
     for p in &submission.in_syncobjs {
         let core = open
             .syncobjs
@@ -1614,8 +1634,8 @@ async fn dispatch_on(
             vm.owner(),
         )?;
         if let Some(job) = job {
-            let dep: Arc<dyn narf_filesystem::DrmFence> = if d.scheduled {
-                Arc::new(Scheduled(job))
+            let dep: TcbArc<dyn narf_filesystem::DrmFence> = if d.scheduled {
+                TcbArc::new(Scheduled(job))
             } else {
                 job
             };
@@ -1671,18 +1691,11 @@ async fn dispatch_on(
     retired
         .try_reserve_exact(locked.len())
         .map_err(|_| FsError::OutOfMemory)?;
-    // An edit of this address space that waits for its jobs keeps new ones
-    // out, as the reservation of the VM's root does in Linux.
-    let mut started = started;
-    let mut admission = loop {
-        if vm.edits_done().await? {
-            started = narf_time::monotonic_ns();
-        }
-        let admission = admit_submission(card, vm, &locked, started).await?;
-        if !vm.editing() {
-            break admission;
-        }
-    };
+    let mut admission = admit_submission(card, vm, &locked, started).await?;
+    // An edit of this address space that is still queued then goes before the
+    // job, which waits for it in its ring's queue.
+    vm.make_edits();
+    vm.serve_edits();
     deps.append(&mut admission.implicit);
     // One time for all buffers: the card's other clients wait for this gate.
     let moves_until = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
@@ -1762,7 +1775,7 @@ async fn dispatch_on(
     // amdgpu_cs_post_dependencies: a timeline point for a non-zero point,
     // the payload otherwise.
     for (core, point) in out {
-        let fence = job.clone() as Arc<dyn crate::drm::syncobj::DmaFence>;
+        let fence = job.clone() as TcbArc<dyn crate::drm::syncobj::DmaFence>;
         if point != 0 {
             core.add_point(fence, point);
         } else {
@@ -1910,7 +1923,7 @@ fn fence_to_handle(
     let b = unsafe { copy_in(arg, 32)? };
     let (ctx_id, ip, seq) = fence_entry(&b[0..FENCE_SIZE]);
     let what = u32::from_le_bytes(b[24..28].try_into().unwrap());
-    let fence: Arc<dyn crate::drm::syncobj::DmaFence> =
+    let fence: TcbArc<dyn crate::drm::syncobj::DmaFence> =
         match resolve_job(card, engine, open.ctx, ctx_id, ip, seq, open.vm.owner())? {
             Some(job) => job,
             None => crate::drm::syncobj::stub(),
@@ -1923,9 +1936,7 @@ fn fence_to_handle(
     const EOPNOTSUPP: i64 = 95;
     match what {
         uapi::AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ => {
-            let handle = open
-                .syncobjs
-                .lock()
+            let handle = crate::drm::syncobj_ioctl::lock_with_room(open.syncobjs)?
                 .create_with_fence(fence)
                 .map_err(|_| FsError::OutOfMemory)?;
             report(handle)?;

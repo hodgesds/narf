@@ -9,10 +9,11 @@
 //! `SADB_X_NAT_T_NEW_MAPPING` from the xfrm core, dumps under flow
 //! control, and `IP_IPSEC_POLICY` socket policies applied to traffic.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use super::algs::{self, AALGS, EALGS};
 use super::uapi::*;
@@ -1841,14 +1842,14 @@ fn smoke_pfkey_ip_ipsec_policy() -> TestResult {
         let km = sock(ns);
         send(&km, &pfmsg(SADB_REGISTER, SADB_SATYPE_ESP, 1, &[])).map_err(|_| "REGISTER")?;
         drain(&km);
-        let s: Arc<dyn XfrmSock> = Arc::new(TestSock(SockBinding {
+        let s: TcbArc<dyn XfrmSock> = TcbArc::new(TestSock(SockBinding {
             net_ns_id: ns,
             family: AF_INET,
             proto: IPPROTO_UDP,
             addr: xaddr(&A),
             port: 1000,
         }));
-        let w: Weak<dyn XfrmSock> = Arc::downgrade(&s);
+        let w: TcbWeak<dyn XfrmSock> = TcbArc::downgrade(&s);
         let set =
             |name: i32, v: &[u8]| crate::xfrm::sock::user_policy(&w, ns, AF_INET, name, Some(v));
         let esp = ipsecreq(
@@ -2062,14 +2063,14 @@ fn smoke_pfkey_ip_ipsec_policy() -> TestResult {
         );
         check!(crate::xfrm::sock::socket_policies(ns).is_empty(), "cleared");
         // IPv6 sockets take IPV6_IPSEC_POLICY.
-        let s6: Arc<dyn XfrmSock> = Arc::new(TestSock(SockBinding {
+        let s6: TcbArc<dyn XfrmSock> = TcbArc::new(TestSock(SockBinding {
             net_ns_id: ns,
             family: AF_INET6,
             proto: IPPROTO_UDP,
             addr: A6,
             port: 1000,
         }));
-        let w6: Weak<dyn XfrmSock> = Arc::downgrade(&s6);
+        let w6: TcbWeak<dyn XfrmSock> = TcbArc::downgrade(&s6);
         let out6 = policy_ext(
             IPSEC_POLICY_IPSEC,
             IPSEC_DIR_OUTBOUND,

@@ -8,6 +8,7 @@ use super::*;
 use crate::amdgpu_cs::{Ib, Submission, Submitter as Engine};
 use crate::{amdgpu_ctx::Health, amdgpu_gfx12_queue as queues, amdgpu_vmid};
 use narf_filesystem::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) struct Pair {
     pub ibs: [Vec<Ib>; 2],
@@ -65,7 +66,8 @@ pub(super) struct QueuedGang {
     pub vm: crate::amdgpu_vm::VmState,
     pub submission: Submission,
     pub health: narf_lib::tcb_arena::TcbArc<Health>,
-    pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    pub deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
+    pub update: Option<TcbArc<crate::amdgpu_vm::Update>>,
     pub pair: Pair,
     pub tickets: [u64; 2],
 }
@@ -73,8 +75,11 @@ impl crate::amdgpu_cs::SchedJob for QueuedGang {
     fn health(&self) -> &narf_lib::tcb_arena::TcbArc<Health> {
         &self.health
     }
-    fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
+    fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>] {
         &self.deps
+    }
+    fn update(&self) -> Option<&crate::amdgpu_vm::Update> {
+        self.update.as_deref()
     }
     fn order(&self) -> Option<&crate::amdgpu_cs::LaneOrder> {
         Some(&self.order)

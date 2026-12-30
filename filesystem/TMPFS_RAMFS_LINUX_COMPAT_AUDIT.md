@@ -102,8 +102,8 @@ not making.
 Ramfs deliberately ignores unknown mount parameters, following
 `ramfs_parse_param`, and has no `show_options` (its `super_operations`
 leaves the slot empty), so it contributes no options to `/proc/mounts`.
-Tmpfs rejects options whose behavior NARF cannot honestly provide. NARF has
-no swap-backed shmem implementation, so every tmpfs behaves as `noswap`.
+Tmpfs rejects options whose behavior NARF cannot honestly provide. Its pages go to
+swap unless the mount has `noswap`.
 `huge=never` describes current behavior; other THP policies are rejected
 instead of silently lying. `mpol=` takes every NUMA policy that Linux does.
 
@@ -150,16 +150,7 @@ These are explicit implementation gaps, not claimed compatibility:
    shmem mount are absent. tmpfs pages are now physical frames and a
    `MAP_SHARED` mapping aliases the file's own page
    (`filesystem/specification/tmpfs-shared-mappings.md`), so shared file
-   mappings are coherent; what remains is the reclaim/swap half, which
-   needs a VM design rather than another `MemFs` patch.
-
-   The one divergence that came with it: a page truncated away while
-   mapped is RETIRED rather than freed — its frame is kept, and kept
-   charged, until the inode dies — where Linux calls
-   `unmap_mapping_range` and lets later accesses take SIGBUS. NARF has no
-   reverse map from a file range to its mappings and no
-   cross-address-space PTE invalidation, and freeing the frame would hand
-   the buddy allocator a page userspace can still write.
+   mappings are coherent, and its pages go to swap (`memory/src/shmem.rs`).
 2. Transparent huge pages, nontrivial NUMA policies, casefolding
    (`CONFIG_UNICODE`), and fscrypt are not implemented.
    Unsupported mount policies are rejected rather than accepted as no-ops.
@@ -167,9 +158,7 @@ These are explicit implementation gaps, not claimed compatibility:
    recurse over. (The atime flags are applied to each read, see
    `filesystem/src/atime.rs`, and `MS_NOSUID` is enforced: `bprm_fill_uid`
    consults `mnt_may_suid` before granting a set-user-ID transition.)
-4. `noswap` cannot be relaxed because no swap path exists. Remount
-   validates accepted policy spellings but does not add a behavior NARF
-   lacks.
+4. `noswap` can be given at the mount and repeated, not added, on a remount, as in Linux.
 5. `memparse`'s shift overflow is rejected with EINVAL rather than wrapping
    as C does, so `size=16E` fails instead of silently meaning "unlimited".
    This is a deliberate divergence: the wrap turns an over-large size into

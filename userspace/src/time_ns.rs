@@ -86,6 +86,7 @@ mod imp {
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, InodeAttrs, Mode, Stat};
     use narf_lib::errno::{EINVAL, ENOMEM};
     use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+    use narf_lib::tcb_arena::TcbArc;
     use narf_memory::frame::PhysFrame;
     use narf_memory::{alloc_frame, free_frame, AddressSpace, PhysAddr};
     use narf_scheduler::narf_time::hrtimer::{clock_now, ClockId};
@@ -151,6 +152,8 @@ mod imp {
         page: Option<PhysAddr>,
         /// Whose count of time namespaces it is in.
         charged_to: Option<u32>,
+        /// `clone_time_ns` allocates it with GFP_KERNEL_ACCOUNT.
+        _memory: narf_memory::KernelCharge,
     }
 
     impl TimeNamespace {
@@ -170,6 +173,7 @@ mod imp {
                 boottime_ns: AtomicI64::new(0),
                 page,
                 charged_to,
+                _memory: narf_memory::KernelCharge::current_anyway(size_of::<Self>() as u64),
             });
             register_ns(&ns, ns_type::TIME, owner_id);
             ns
@@ -547,8 +551,8 @@ mod imp {
 
     /// Open `/proc/<pid>/timens_offsets`, with the inode number and the owners
     /// the path has.
-    pub fn proc_offsets_open(pid: u64, ino: u64, owners: (u32, u32)) -> Arc<dyn FileOps> {
-        Arc::new(TimensOffsets {
+    pub fn proc_offsets_open(pid: u64, ino: u64, owners: (u32, u32)) -> TcbArc<dyn FileOps> {
+        TcbArc::new(TimensOffsets {
             pid,
             ino,
             owners,

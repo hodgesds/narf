@@ -40,10 +40,12 @@
 //! TCP socket sends never keep another socket.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_map::TcbChunks;
 
 use super::policy::{validate_tmpls, verify_policy_info, XfrmPolicy};
 use super::selector::{addr_any, addr_equal, selector_match, Flow};
@@ -82,7 +84,7 @@ pub trait XfrmSock: Send + Sync {
 }
 
 struct Entry {
-    sock: Weak<dyn XfrmSock>,
+    sock: TcbWeak<dyn XfrmSock>,
     net_ns_id: u64,
     /// [`XfrmSock::xfrm_proto`].
     proto: Option<u8>,
@@ -133,7 +135,7 @@ impl Socks {
 
     fn entry(
         &mut self,
-        sock: &Weak<dyn XfrmSock>,
+        sock: &TcbWeak<dyn XfrmSock>,
         net_ns_id: u64,
         proto: Option<u8>,
     ) -> &mut Entry {
@@ -152,7 +154,7 @@ impl Socks {
     }
 
     /// The entry of `sock` has `port` now.
-    fn set_port(&mut self, sock: &Weak<dyn XfrmSock>, port: u16) {
+    fn set_port(&mut self, sock: &TcbWeak<dyn XfrmSock>, port: u16) {
         let id = id(sock);
         let Some(e) = self.entries.get_mut(&id) else {
             return;
@@ -219,19 +221,19 @@ static SOCKS: IrqSafeSpinLock<Socks> = IrqSafeSpinLock::new(Socks::new());
 
 /// The key of a socket's entry: its address, which no other socket gets while
 /// the entry has a reference to it, if only a weak one.
-fn id(sock: &Weak<dyn XfrmSock>) -> usize {
+fn id(sock: &TcbWeak<dyn XfrmSock>) -> usize {
     sock.as_ptr().cast::<()>() as usize
 }
 
 /// The protocol for [`Socks::entry`], asked for before the table is locked.
-fn proto_of(sock: &Weak<dyn XfrmSock>) -> Option<u8> {
+fn proto_of(sock: &TcbWeak<dyn XfrmSock>) -> Option<u8> {
     sock.upgrade()?.xfrm_proto()
 }
 
 /// The entry of `sock` is new, maybe: note the port that the socket has. It may
 /// get another one at the same time, so ask again until both agree. One that
 /// never has a port is not asked.
-fn note_port(sock: &Weak<dyn XfrmSock>) {
+fn note_port(sock: &TcbWeak<dyn XfrmSock>) {
     let port = || {
         let sock = sock.upgrade()?;
         sock.xfrm_proto()?;
@@ -247,14 +249,14 @@ fn note_port(sock: &Weak<dyn XfrmSock>) {
 /// `sock` is bound to `port` now, or with 0 to none any more (`udp_lib_get_port`,
 /// `udp_lib_unhash`). The caller may hold the lock of what it tells as its
 /// binding.
-pub fn port_changed(sock: &Weak<dyn XfrmSock>, port: u16) {
+pub fn port_changed(sock: &TcbWeak<dyn XfrmSock>, port: u16) {
     if super::active() {
         SOCKS.lock().set_port(sock, port);
     }
 }
 
 /// `sock` closes (`xfrm_sk_free_policy`).
-pub fn forget(sock: &Weak<dyn XfrmSock>) {
+pub fn forget(sock: &TcbWeak<dyn XfrmSock>) {
     if super::active() {
         let gone = SOCKS.lock().remove(id(sock));
         drop(gone);
@@ -262,7 +264,7 @@ pub fn forget(sock: &Weak<dyn XfrmSock>) {
 }
 
 /// `xfrm_sk_policy_insert`: set (or clear) one direction.
-fn insert(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, dir: u8, pol: Option<Arc<XfrmPolicy>>) {
+fn insert(sock: &TcbWeak<dyn XfrmSock>, net_ns_id: u64, dir: u8, pol: Option<Arc<XfrmPolicy>>) {
     if let Some(p) = &pol {
         let idx = super::net(net_ns_id)
             .spd
@@ -310,7 +312,7 @@ fn insert(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, dir: u8, pol: Option<Arc<Xf
 /// compile the value wins, else the last one's error stands, as on a
 /// Linux with both built in.
 pub fn user_policy(
-    sock: &Weak<dyn XfrmSock>,
+    sock: &TcbWeak<dyn XfrmSock>,
     net_ns_id: u64,
     sk_family: u16,
     optname: i32,
@@ -358,7 +360,7 @@ fn compile_policy(sk_family: u16, optname: i32, data: &[u8]) -> Result<(u8, Arc<
 
 /// `setsockopt(UDP_ENCAP)`: 0 and `UDP_ENCAP_ESPINUDP` install the ESP
 /// decapsulation hook, `UDP_ENCAP_L2TPINUDP` only records the type.
-pub fn set_udp_encap(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, val: i32) -> Result<(), i32> {
+pub fn set_udp_encap(sock: &TcbWeak<dyn XfrmSock>, net_ns_id: u64, val: i32) -> Result<(), i32> {
     let ty = match val {
         0 => 0,
         v if v == i32::from(UDP_ENCAP_ESPINUDP) => UDP_ENCAP_ESPINUDP,
@@ -379,7 +381,7 @@ pub fn set_udp_encap(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, val: i32) -> Res
 }
 
 /// `getsockopt(UDP_ENCAP)`.
-pub fn udp_encap(sock: &Weak<dyn XfrmSock>) -> u16 {
+pub fn udp_encap(sock: &TcbWeak<dyn XfrmSock>) -> u16 {
     let socks = SOCKS.lock();
     socks
         .entries
@@ -414,14 +416,17 @@ const V4MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 /// The encapsulation type of the UDP socket a datagram to
 /// `daddr:dport` reaches, if it set `UDP_ENCAP` to an ESP type.
 pub fn encap_for(net_ns_id: u64, family: u16, daddr: &XAddr, dport: u16) -> Option<u16> {
-    let socks: Vec<(Arc<dyn XfrmSock>, u16)> = SOCKS
-        .lock()
-        .with_port(net_ns_id, IPPROTO_UDP, dport)
-        .filter_map(|e| {
-            let ty = e.encap.filter(|&ty| ty != UDP_ENCAP_L2TPINUDP)?;
-            Some((e.sock.upgrade()?, ty))
-        })
-        .collect();
+    let socks: Vec<(TcbArc<dyn XfrmSock>, u16)> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.with_port(net_ns_id, IPPROTO_UDP, dport).count(),
+        |socks, held| {
+            let on_port = socks.with_port(net_ns_id, IPPROTO_UDP, dport);
+            held.extend(on_port.filter_map(|e| {
+                let ty = e.encap.filter(|&ty| ty != UDP_ENCAP_L2TPINUDP)?;
+                Some((e.sock.upgrade()?, ty))
+            }));
+        },
+    );
     socks.iter().find_map(|(s, ty)| {
         let b = s.xfrm_binding()?;
         bound_to(&b, net_ns_id, family, IPPROTO_UDP, daddr, dport).then_some(*ty)
@@ -439,14 +444,17 @@ pub fn sock_policy(net_ns_id: u64, dir: u8, fl: &Flow, if_id: u32) -> Option<Arc
     } else {
         (fl.saddr, fl.sport)
     };
-    let socks: Vec<(Arc<dyn XfrmSock>, Arc<XfrmPolicy>)> = SOCKS
-        .lock()
-        .with_port(net_ns_id, fl.proto, port)
-        .filter_map(|e| {
-            let pol = e.pols[usize::from(dir)].as_ref()?;
-            Some((e.sock.upgrade()?, pol.clone()))
-        })
-        .collect();
+    let socks: Vec<(TcbArc<dyn XfrmSock>, Arc<XfrmPolicy>)> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.with_port(net_ns_id, fl.proto, port).count(),
+        |socks, held| {
+            let on_port = socks.with_port(net_ns_id, fl.proto, port);
+            held.extend(on_port.filter_map(|e| {
+                let pol = e.pols[usize::from(dir)].as_ref()?;
+                Some((e.sock.upgrade()?, pol.clone()))
+            }));
+        },
+    );
     for (s, pol) in &socks {
         let Some(b) = s.xfrm_binding() else {
             continue;
@@ -460,6 +468,13 @@ pub fn sock_policy(net_ns_id: u64, dir: u8, fl: &Flow, if_id: u32) -> Option<Arc
         return selector_match(&pol.sel, fl, fl.family).then(|| pol.clone());
     }
     None
+}
+
+/// `sk->sk_policy[dir]` of `sock`.
+pub(super) fn policy_of(sock: &TcbWeak<dyn XfrmSock>, dir: u8) -> Option<Arc<XfrmPolicy>> {
+    let socks = SOCKS.lock();
+    let policies = &socks.entries.get(&id(sock))?.pols;
+    policies.get(usize::from(dir))?.clone()
 }
 
 /// Whether a socket policy holds `index`.
@@ -482,7 +497,8 @@ pub(crate) fn policy_counts(net_ns_id: u64) -> [u32; 3] {
 /// The namespace's live socket policies with their direction.
 pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
     let socks = SOCKS.lock();
-    let mut out = Vec::new();
+    // In pieces, as there are as many as programs make.
+    let mut out = TcbChunks::new();
     for e in socks.entries.values().filter(|e| e.net_ns_id == net_ns_id) {
         for (d, p) in e.pols.iter().enumerate() {
             if let Some(p) = p {
@@ -490,7 +506,8 @@ pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
             }
         }
     }
-    out
+    drop(socks);
+    out.into_iter().collect()
 }
 
 /// A place among the socket policies: the key of a socket and the number of its
@@ -518,9 +535,13 @@ pub(crate) fn socket_policies_behind(
 
 /// Forget the namespace's sockets.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    let mut socks = SOCKS.lock();
     let of_ns = |(id, e): (&usize, &Entry)| (e.net_ns_id == net_ns_id).then_some(*id);
-    let gone: Vec<usize> = socks.entries.iter().filter_map(of_ns).collect();
+    let gone: Vec<usize> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.entries.len(),
+        |socks, gone| gone.extend(socks.entries.iter().filter_map(of_ns)),
+    );
+    let mut socks = SOCKS.lock();
     for id in gone {
         let _ = socks.remove(id);
     }
@@ -567,14 +588,14 @@ mod tests {
     struct Probe {
         seen: Arc<Seen>,
         /// The descriptor: gone once the socket was asked with `close` set.
-        open: IrqSafeSpinLock<Option<Arc<Probe>>>,
+        open: IrqSafeSpinLock<Option<TcbArc<Probe>>>,
         close: AtomicBool,
         proto: Option<u8>,
     }
 
     impl Probe {
-        fn new(seen: &Arc<Seen>, proto: Option<u8>) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(seen: &Arc<Seen>, proto: Option<u8>) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 seen: seen.clone(),
                 open: IrqSafeSpinLock::new(None),
                 close: AtomicBool::new(false),
@@ -645,8 +666,8 @@ mod tests {
         super::super::remove_namespace(NS);
         let seen = Arc::new(Seen::default());
         let probe = Probe::new(&seen, Some(IPPROTO_UDP));
-        let whole: Weak<Probe> = Arc::downgrade(&probe);
-        let sock: Weak<dyn XfrmSock> = whole.clone();
+        let whole: TcbWeak<Probe> = TcbArc::downgrade(&probe);
+        let sock: TcbWeak<dyn XfrmSock> = whole.clone();
         insert(&sock, NS, XFRM_POLICY_OUT, Some(allow()));
         let encapsulates = set_udp_encap(&sock, NS, i32::from(UDP_ENCAP_ESPINUDP)).is_ok();
         *probe.open.lock() = Some(probe.clone());
@@ -699,8 +720,8 @@ mod tests {
         forget();
         let mut encapsulates = true;
         for (ns, probe) in &probes {
-            let sock: Arc<dyn XfrmSock> = probe.clone();
-            let sock = Arc::downgrade(&sock);
+            let sock: TcbArc<dyn XfrmSock> = probe.clone();
+            let sock = TcbArc::downgrade(&sock);
             insert(&sock, *ns, XFRM_POLICY_OUT, Some(allow()));
             encapsulates &= set_udp_encap(&sock, *ns, i32::from(UDP_ENCAP_ESPINUDP)).is_ok();
         }
@@ -752,12 +773,12 @@ mod tests {
         }
         const FIRST: u16 = 20_000;
         super::super::remove_namespace(NS);
-        let socks: Vec<Arc<Bound>> = (0..200)
-            .map(|i| Arc::new(Bound(AtomicU16::new(FIRST + i))))
+        let socks: Vec<TcbArc<Bound>> = (0..200)
+            .map(|i| TcbArc::new(Bound(AtomicU16::new(FIRST + i))))
             .collect();
-        let weak = |at: usize| -> Weak<dyn XfrmSock> {
-            let sock: Arc<dyn XfrmSock> = socks[at].clone();
-            Arc::downgrade(&sock)
+        let weak = |at: usize| -> TcbWeak<dyn XfrmSock> {
+            let sock: TcbArc<dyn XfrmSock> = socks[at].clone();
+            TcbArc::downgrade(&sock)
         };
         let set_port = |at: usize, port: u16| {
             socks[at].0.store(port, Ordering::Release);

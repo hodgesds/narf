@@ -135,7 +135,7 @@ pub mod harness {                                               // test-workload
     pub fn is_harness_fsid(fsid: &str) -> bool;
     pub fn check_disposable(fsid: &str, root_uuid: Option<&str>, on_root: bool)
         -> Result<(), &'static str>;
-    pub fn device_is_disposable(dev: &Arc<dyn BlockDeviceSync>, what: &str, on_root: bool) -> bool;
+    pub fn device_is_disposable(dev: &TcbArc<dyn BlockDeviceSync>, what: &str, on_root: bool) -> bool;
 }
 BtrfsVolume::sync_fs(&self) -> Result<(), FsError>  // syncfs: commit + superblock + flush
 ```
@@ -320,7 +320,8 @@ host harness). An 8,192-entry ceiling also bounds the least-recently-used
 eviction scan. The cache registers the `btrfs-extent-data` shrinker
 (`narf_memory::reclaim::register_shrinker`) on its first fill; under memory
 pressure kswapd's `try_to_free` evicts least recently used entries up to its
-page share, as Linux page reclaim drops clean page-cache folios
+page share, those that lie on the node it works for, as Linux page reclaim drops
+clean page-cache folios
 (`smoke_btrfs_extent_data_cache_bytes_and_shrink`,
 `smoke_btrfs_cache_budgets_follow_ram`).
 
@@ -359,6 +360,25 @@ a name gets another the same way. A file opened with `O_EXCL`
 (`FileOps::forbid_first_link`) and one whose names are all gone are `ENOENT`, a
 file of another subvolume or filesystem `EXDEV`, a 65536th link `EMLINK`. An
 `fsync` of a file without a name writes nothing: no crash would bring it back.
+
+`RENAME_EXCHANGE` (`write::exchange`, Linux `btrfs_rename_exchange`) swaps two
+names of one subvolume, or two subvolumes that are in different ones; anything
+else between two subvolumes is `EXDEV`. Two inodes swap as one operation of the
+running transaction, and an `fsync` of either commits, as after any other rename.
+With a subvolume the swap is a transaction of its own, which moves the
+`ROOT_REF` and `ROOT_BACKREF` as well. Nothing goes into itself (`EINVAL`), also
+no subvolume into one that it has below it.
+
+A plain rename moves a subvolume too (`exchange::rename_subvol`, Linux
+`btrfs_rename`), within its subvolume or to another one, with `RENAME_NOREPLACE`
+and with `RENAME_WHITEOUT`, where the whiteout is an inode of the subvolume that
+had the name. It is a transaction of its own as well. An inode between two
+subvolumes is `EXDEV`. The new name may be an empty directory's, but never a
+subvolume's (`ENOTEMPTY`), not even for a rename of an ordinary directory. One
+that is marked read-only keeps its parent directory (`EROFS`,
+`btrfs_permission`), in an exchange too. The name of a subvolume in a snapshot of
+its parent has no `ROOT_REF`: it cannot be renamed (`ENOTEMPTY`), and a directory
+that is renamed to it takes its place.
 
 Deleting a subvolume (`write::destroy_subvolume`, Linux
 `btrfs_delete_subvolume`) is one transaction that does not look at its tree:
@@ -670,8 +690,9 @@ whatever the machine. It is kept in two generations: fills and hits go to
 the young one, and when the young one would outgrow half the budget the old
 one is dropped and the young one takes its place. Every filesystem's node cache is registered
 with one `btrfs-nodes` shrinker at mount; under pressure it drops the old
-generation first and then young nodes, up to its page share, as Linux page
-reclaim releases the btree inode's extent buffers (`btree_release_folio`;
+generation first and then young nodes, up to its page share and of the NUMA node
+that is reclaimed for, as Linux page reclaim releases the btree inode's extent
+buffers (`btree_release_folio`;
 `smoke_btrfs_node_cache_bytes_and_shrink`, `smoke_btrfs_node_cache_reclaimable`). A node in
 use survives any number of other fills
 (`smoke_btrfs_node_cache_keeps_what_is_used`). It used to be emptied
@@ -1279,6 +1300,11 @@ write-out dropped half-way stays queued and is finished by whoever next
 needs it (§8). A multi-step operation (truncate's tail zeroing then its size
 change) dropped between steps commits the steps it staged; that is not yet
 rolled back (§8 says why the hand-over does not change it).
+
+A commit, a write to the log tree, whoever has the volume to itself (`exclusive`) and the
+write-out of a commit allocate in a `NO_FS` scope: reclaim may have to wait for a commit.
+Linux passes `GFP_NOFS` there, or has a scope as well (`btrfs_iget_logging`,
+`create_pending_snapshot`).
 
 ## 5. Architecture notes
 

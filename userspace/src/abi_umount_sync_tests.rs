@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::{DirEntry, DirOps, FileOps, FsFuture, FsInstance};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const O_DIRECTORY: u64 = 0o200_000;
@@ -35,7 +36,7 @@ struct CountDir {
 }
 
 impl DirOps for CountDir {
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -49,11 +50,11 @@ impl DirOps for CountDir {
 
 #[derive(Debug, Default)]
 struct CountFs {
-    root: Arc<CountDir>,
+    root: TcbArc<CountDir>,
 }
 
 impl FsInstance for CountFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {
@@ -75,7 +76,7 @@ fn with_count_fs(
 ) -> TestResult {
     with_setup(|| {
         let at = path.to_str().map_err(|_| "fixture path is not UTF-8")?;
-        let fs = Arc::new(CountFs::default());
+        let fs = TcbArc::new(CountFs::default());
         let handle = registry()
             .mount_arc(&bootstrap_mount_authority(), at, fs.clone())
             .map_err(|_| "mounting the counting filesystem failed")?;
@@ -198,7 +199,7 @@ kernel_test_in!(
 /// A filesystem that counts its `syncfs` calls and serves the names of a
 /// tmpfs directory, for files a test maps or runs.
 struct CountFilesDir {
-    files: Arc<dyn DirOps>,
+    files: TcbArc<dyn DirOps>,
     syncs: AtomicUsize,
 }
 
@@ -209,7 +210,7 @@ impl core::fmt::Debug for CountFilesDir {
 }
 
 impl DirOps for CountFilesDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.files.lookup(name)
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -222,7 +223,7 @@ impl DirOps for CountFilesDir {
 }
 
 struct CountFilesFs {
-    root: Arc<CountFilesDir>,
+    root: TcbArc<CountFilesDir>,
 }
 
 impl core::fmt::Debug for CountFilesFs {
@@ -232,7 +233,7 @@ impl core::fmt::Debug for CountFilesFs {
 }
 
 impl FsInstance for CountFilesFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {
@@ -256,8 +257,8 @@ fn with_count_files_fs(
     with_setup(|| {
         let at = path.to_str().map_err(|_| "fixture path is not UTF-8")?;
         let files = MemFs::with_seeds("umount-sync-files", &[("f", &ONE_PAGE[..])]);
-        let fs = Arc::new(CountFilesFs {
-            root: Arc::new(CountFilesDir {
+        let fs = TcbArc::new(CountFilesFs {
+            root: TcbArc::new(CountFilesDir {
                 files: FsInstance::root(&files),
                 syncs: AtomicUsize::new(0),
             }),
@@ -325,7 +326,7 @@ fn smoke_abi_lazy_umount_waits_for_a_mapping() -> TestResult {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *MAP_AS.lock() = Some(aspace);
+        drop(MAP_AS.replace(Some(aspace)));
         crate::handlers::install_address_space_lookup(lookup_map_as);
         let result = (|| {
             let fd = match call(
@@ -371,7 +372,7 @@ fn smoke_abi_lazy_umount_waits_for_a_mapping() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *MAP_AS.lock() = None;
+        drop(MAP_AS.replace(None));
         result
     })
 }
@@ -393,7 +394,7 @@ fn smoke_abi_lazy_umount_waits_for_a_populated_mapping() -> TestResult {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *MAP_AS.lock() = Some(aspace);
+        drop(MAP_AS.replace(Some(aspace)));
         crate::handlers::install_address_space_lookup(lookup_map_as);
         let result = (|| {
             let fd = match call(
@@ -439,7 +440,7 @@ fn smoke_abi_lazy_umount_waits_for_a_populated_mapping() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *MAP_AS.lock() = None;
+        drop(MAP_AS.replace(None));
         result
     })
 }

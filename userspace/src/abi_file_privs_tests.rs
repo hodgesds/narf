@@ -8,7 +8,6 @@
 //! and immutable flags keep as it is (`IS_APPEND`, `IS_IMMUTABLE`).
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -302,7 +301,7 @@ fn smoke_abi_file_privs_every_step_drops_file_caps() -> TestResult {
             (Syscall::Pwritev, [iov, 1, 0]),
         ];
         for (syscall, [from, count, pos]) in writes {
-            let file = Arc::new(GivenCaps::default());
+            let file = narf_lib::tcb_arena::TcbArc::new(GivenCaps::default());
             let entry = crate::fd::FdEntry {
                 ops: file.clone(),
                 offset: 0,

@@ -33,7 +33,11 @@ infrastructure (Phase B).
 
 ## 2. Assumptions
 
-- `memory/` has a dedicated domain for the GPU driver.
+- `memory/` has a dedicated domain for the GPU driver, `DomainId::DRIVER_2`.
+  Files, service tasks and power callbacks run in it (`domain.rs`: `spawn`,
+  `spawn_stackful`, `enter`, `Owned`). What the rest of the kernel keeps, such
+  as a mapping's owner, a connector, an I2C bus or a hwmon device, is shared
+  memory, and a call through it enters the domain.
 - **P2P DMA is an *optional* optimisation, not a requirement.** When
   `io::p2p_available(src, dst)` returns false (typical in QEMU and
   on consumer-class boards without ACS support across the relevant
@@ -312,6 +316,13 @@ fixed-mode KMS card when no native display driver registered one.
   - A console adopted onto another scanout (an AMD external DP stream)
     no longer matches the boot framebuffer, so the card's copies are
     dropped.
+- Framebuffers, blobs, GEM handles and syncobjs lie in an
+  `objects::ObjectTable`, which has the role of Linux's `idr`: found by number
+  in logarithmic time, with no fixed limit. One that there is no memory for is
+  ENOMEM. A close removes what it leaves behind in steps, with the card free
+  between them.
+- GETRESOURCES lists the framebuffers of the open that asks
+  (`file_priv->fbs`), and the card's CRTCs, encoders and connectors.
 - A dumb buffer exported through PRIME re-imports on the same present card
   through either primary-node open. This resolves the live buffer of the
   card's dumb table and its exact retained backing before attempting a
@@ -1879,8 +1890,12 @@ prepares a replacement mapping set without mutating the published VM, waits for
 its prior GPU users and then commits under an async VM mutex. Cancelled waits,
 bad vectors and failed user-fence copyout preserve the prior mapping set and
 do not publish output syncobjs. Zero-bind barriers support syncobj ordering.
-Limits are 4096 operations/mappings and 512 MiB of materialized VA per VM;
-scratch NULL intervals do not allocate one table per virtual page.
+How much a VM maps is limited by its address space and by memory. A sparse (NULL)
+range takes one page-table entry for each aligned 2 MiB or 1 GiB
+(`xe_pt_hugepte_possible`), and none in a VM with scratch pages. A job's tables are
+built in steps between which others get the CPU, and one that finds no memory for
+them waits for reclaim as a buffer does. Until the job's fence is on its buffers a
+placement pin keeps their pages where the tables say.
 
 SCRATCH_PAGE uses a private root and three shared NULL scratch levels; mapping
 a real page copies only its path. Missing VA reads zero and discards writes.
@@ -2150,8 +2165,23 @@ i915_gem_mmap_offset_ioctl, never checks pad or offset and walks its extensions
 against an empty table before the flags (EFAULT, else EINVAL). Handles are local
 to an open. Each object owns zeroed scattered frames; a mapping atomically
 acquires frames and an Arc retaining their owner. Close removes only the handle.
-Limits are 4096 handles / 256 MiB per open and at most min(512 MiB, half RAM)
-of live objects globally, including retained objects after handle close.
+Neither an open nor all of them together have a limit but memory, as in Linux
+v7.4. An i915 object gets its pages with the first use: an EXECBUFFER2, PREAD,
+PWRITE or SET_DOMAIN (EFAULT for a purged one), a framebuffer that is shown, a
+dma-buf attachment or the first access through a mapping (`vm_fault_cpu`), not the
+`mmap`. Up to there its size does not matter, and a DONTNEED purges it at once.
+Objects of up to 1 TiB have mmap offsets, which are free again when the object
+goes; a larger one is ENOSPC there. The pages are taken and cleared with no
+lock held, 16 MiB at a time. Where there are none, DONTNEED objects of any open
+that no job uses are purged, of write-back or write-combining pages, also those that
+a VM or a process maps or a dma-buf file holds (`i915_gem_shrink`,
+`xe_bo_shrink`), then the call waits for reclaim, 16 times in a row without
+progress at most, and is ENOMEM after that; no process is killed for it. The
+kernel's reclaim purges such objects as well (shrinker `intel-gem`). i915's pages
+are charged to the memory cgroup of the caller that uses the object first, as
+shmem; Xe's, which come from TTM in Linux, are not. A LINUX-GAP: idle objects that
+are still needed are not unbound and swapped out, so reclaim does what Linux does
+without swap.
 Creation-copy failure publishes no handle and releases its pages/accounting.
 GEM_CREATE_EXT follows i915_gem_create_ext_ioctl: flags other than
 NEEDS_CPU_ACCESS are EINVAL before the chain; NEEDS_CPU_ACCESS is EINVAL after
@@ -4239,12 +4269,11 @@ channel across the entire ABI array. Native13/legacy gamma use source policy.
 Unqualified joint primary/color changes fail during admission, including
 TEST_ONLY. A new Generation variant cannot inherit this pipeline implicitly.
 
-Native12 CREATEPROPBLOB accepts at most 2,097,160 bytes on a qualified Card;
-other ioctl copies keep the 1 MiB cap. Intel display Cards cap all stored blob
-payloads, including destroyed retained references, at 16 MiB and concurrent
-input/output copy staging at a separate 16 MiB. Reservations precede allocation,
-release on faults/errors, and no Card spinlock spans the user copy. The real
-32-commit FIFO retains blob identity and compact canonical images through
+CREATEPROPBLOB takes a blob of any length up to `INT_MAX` with the header on
+every Card, charged to the caller's memory cgroup, and is ENOMEM where there is
+no memory (`drm_property_create_blob`); other ioctl copies keep the 1 MiB cap.
+The charge and the allocation precede the copy, and no Card spinlock spans a
+copy in either direction. The real 32-commit FIFO retains blob identity and compact canonical images through
 final completion. Success, events and Card state follow final hardware proof.
 
 Display12 PAL_PREC_DATA fine/coarse readout is explicitly unreliable in the
@@ -4651,10 +4680,33 @@ registers its whole CPU-frame set and retains the same BO/reservation. Local
 rows use CPU BAR addresses independently of GPU local addresses; WB/WC policy
 is unchanged. Primary/render/PRIME `mmap_published` clears the pending token
 only after leaves and owner exist; forwarding is idempotent and failed maps
-drop pending tokens. Physical-row aliases retain backing through unpublished
+drop pending tokens. The table of backings names an object by its address and
+holds no reference, and a retired backing leaves it while whoever retired it
+holds the backing, so nothing is freed with that lock held. Physical-row aliases retain backing through unpublished
 fork metadata, including lazy/PROT_NONE metadata after all tokens/handles/PRIME
 fds close. Retirement requires no token or metadata alias, and retired backing
 cannot be reused. Permanent filesystem provider dispatch preserves AMD aliases.
+
+The `mmap` of a process takes no token and no frame. `FileOps::mmap_object` of the
+primary, render and dma-buf files returns the BO as a file of its own
+(`intel_gpu_gem_mapping.rs`), and the demand paging asks that for each page
+(`vm_fault_cpu`, `vm_fault_gtt`, `xe_bo_cpu_fault`), 512 around each access. A fault
+populates the BO, and counts one alias of the CPU frame. It is SIGBUS for a purged
+BO, and for a DONTNEED one of Xe. It waits while the BO moves. The mapping is
+`VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`, and write-combining if the BO is
+in local memory, may move there or has write-combining pages; system pages keep their
+own type in it. A BO that a process maps moves only to local memory that the CPU
+reaches. Tokens are the kernel's: `dma_buf_vmap` and `mmap_backing`.
+A purge marks the BO first and then has `mmap_relocation::unmap` take its pages from
+every process; a fault checks the mark and counts its alias under the same `FRAMES`
+lock, so one of the two sees the other. Pages are freed only when no alias is
+left. Otherwise the BO stays purged, and the next pass of reclaim or the next
+eviction tries again. Reclaim marks under the lock of a handle table and unmaps with
+no driver lock held. A move of a BO that is needed still refuses while a process has
+pages of it.
+A BO is purged only while all references to it are handles, dma-buf files, CPU
+mappings (`HeldRef`) and published VM mappings. That is checked under the lock of its
+backing, under which everyone else looks up its pages.
 The registry is also the census of `revoke_window` (runtime suspend): from
 inside the VM transaction it reports every frame of the BAR window with a
 nonzero alias count, taking only `FRAMES` and allocating nothing.
@@ -5144,7 +5196,7 @@ not a job listed the buffer. The guard is held until the copy is done, where
 Linux queues the copy and the page-table update behind it. A strict VRAM allocation waits for those jobs, up
 to five seconds under the card's gate, before it takes the range of a buffer
 it evicted; after that it evicts only buffers no job can reach. When no engine
-takes a move after all, the CPU copy is refused while such a job is left.
+takes a move after all, the CPU copy waits until no such job is left.
 A move into VRAM without room for the buffer is refused (NoSpace) before it waits
 for anything, and all moves of one submission, or of one reclaim, share the five
 seconds (`relocate_until`).
@@ -13901,23 +13953,31 @@ CPU-updated tables (`AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED`). Every table of
 a space on such a card is a 64-bit-stored VRAM page plus a system-RAM copy
 the CPU reads (`describe_va`, unmaps) and restores from; a new table is
 committed before its PDE is written, every map/unmap/relocation rewrite
-commits once. Before UNMAP, CLEAR or REPLACE changes any mapping or PTE,
-the VA ioctl waits for all previously submitted jobs in that VM to retire,
-following `amdgpu_vm_clear_freed`'s same-VM dependencies and
-`amdgpu_vm_cpu_prepare`'s CPU update wait. Card placement admission covers
-sampling those jobs through the edit, excluding new submission publication.
-The wait has no deadline, and how the jobs end does not matter, as in
-`amdgpu_sync_wait`: a job that failed is waited for until its hardware has
-stopped, by itself or through a reset (`amdgpu_cs::wait_gone`). The edit does
-not hold the card's admission while it waits. It keeps new submissions of its
-own address space out (`VmInner::hold_submissions`, Linux's reservation of the
-VM root); those of other spaces go on. A request that is refused for its
-address, flags, handle or range is refused before the wait.
-While a reset runs, the wait outlasts an engine that is gone or lost. It ends
-with `NoDevice` once the card is lost, without an engine and a reset, or after
-ten seconds of an engine that reports its device lost and gets no reset. A signal or the freezer ends the wait, and that of
-a submission kept out, with `Restart`: the ioctl runs again or is `EINTR`.
-Neither, nor cancellation, changes the mappings or PTEs.
+commits once.
+
+UNMAP, CLEAR and REPLACE do not wait for the jobs of the address space, as
+`amdgpu_gem_va_ioctl` does not. The mapping records change at once. If a job
+that was submitted before is still on the hardware, the PTEs do not: the edit
+goes to the space's queue (`amdgpu_vm_update`), and a task of the space makes
+it when those jobs are gone (`Submitter::gone`), which for a job that failed is
+once its hardware has stopped. The buffers it unmaps are released then. This is
+what `amdgpu_vm_clear_freed`'s same-VM dependencies do in Linux. The queue is in
+order: MAP behind a queued edit is queued too, with its page tables made and
+charged by the ioctl, so nothing can fail later. MAP alone waits for no job.
+`VmInner::last_update` is Linux's `vm->last_update`: the fence (`Update`) of the
+last queued edit. `vm_timeline_syncobj_out` gets it, or a signalled fence if none
+is queued, and each job submitted afterwards waits for it in its ring's queue
+(`SchedJob::update`, `amdgpu_cs_vm_handling`), however long the earlier jobs run.
+Edits are queued and made under the card's placement admission. Whoever waits
+for jobs with the admission in hand (a move, an eviction, suspend) makes the
+edits meanwhile (`amdgpu_vm::make_edits`), since those jobs may be behind one.
+A reset ends the jobs, and the edits are made with the next engine. If the card
+is lost, without an engine and a reset, or after ten seconds of an engine that
+reports its device lost and gets no reset, the PTEs stay and `Update` ends with
+`NoDevice`, which fails the jobs behind it. A new edit is `NoDevice` then while
+jobs are left. A signal or the freezer ends only the ioctl's waits for its input
+fences and for the admission. A request that is refused for its address, flags,
+handle or range changes nothing.
 The synchronous entry returns `Busy` for pending work, including input
 syncobj fences. Input-fence waits occur before card placement admission,
 matching `amdgpu_gem_add_input_fence` before Linux's buffer reservations;
@@ -13926,9 +13986,7 @@ signals the fence. The wait retains the original fence references and
 aborts on terminal card loss. A zero input handle or a syncobj without a
 submitted payload is `InvalidData`; an unknown handle is `NotFound`, and a
 nonempty array at a null pointer is `BadAddress`, before any VA mutation.
-Admission is acquired afterwards, then the
-VM's prior jobs are sampled anew and must be gone (`Submitter::gone`) before
-a destructive edit. The ioctl snapshots
+Admission is acquired afterwards. The ioctl snapshots
 its request before parking and executes that same snapshot; disjoint MAP
 does not drain older jobs. Holding backing references alone is insufficient:
 running shaders must retain their translations too.
@@ -15363,9 +15421,9 @@ paths; only the tables differ.
   still point at. A user's GEM_CLOSE or DESTROY_DUMB of the last handle that an
   open has for a buffer, an imported one's too, ends the buffer's mappings in
   that open's address space (`amdgpu_vm::close_handle`,
-  `amdgpu_gem_object_close`). It waits for the space's jobs like an UNMAP, but
-  only a kill ends the wait early, and the call never fails for it: what is
-  left then goes with the address space. The kernel's own synchronous
+  `amdgpu_gem_object_close`), as an UNMAP does: the entries go once the space's
+  jobs are gone, and the call does not wait for that. If the card is lost or the
+  task killed first, the mappings go with the address space. The kernel's own synchronous
   `amdgpu_gem::dispatch` drops the handle alone. A CPU mapping holds it too (`GemState::mapping_object`,
   the card and render nodes' `mmap_lifetime`), as a VMA holds its object. CLEAR and REPLACE split partly covered mappings
   (`amdgpu_vm_bo_clear_mappings`): the remainders keep their records,
@@ -15391,8 +15449,8 @@ paths; only the tables differ.
   `vm_timeline_syncobj_out` at `vm_timeline_point` once mapping operations complete.
   As amdgpu_gem_va_ioctl, it checks the address, the flags and the operation
   (EINVAL) and the buffer's handle (ENOENT) before it waits for an input fence,
-  and the output syncobj (ENOENT) before it changes the space; with
-  `AMDGPU_VM_DELAY_UPDATE` the syncobj gets no fence. UNMAP names a mapping by
+  and the output syncobj (ENOENT) before it changes the space. An output syncobj
+  with `AMDGPU_VM_DELAY_UPDATE` is EINVAL. UNMAP names a mapping by
   its buffer (a PRT range with `AMDGPU_VM_PAGE_PRT`) and its first page, not by
   its size (`amdgpu_vm_bo_unmap`, ENOENT).
   Once a job ran in an address space (`VmState::note_job`), what it drops —
@@ -15468,8 +15526,8 @@ paths; only the tables differ.
   `amdgpu_vm::relocate`) ends with `Canceled` once a reset needs the gate.
 - `amdgpu_bo_list`: `dispatch(cmd, arg, &BoListTable, &GemState)` is
   `DRM_IOCTL_AMDGPU_BO_LIST` (CREATE / UPDATE / DESTROY, entries read as
-  `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki EINVAL, unknown
-  BO ENOENT, UPDATE of an unknown list ENOENT, DESTROY of one succeeds);
+  `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki or not of 8 bytes
+  EINVAL, unknown BO ENOENT, the lowest free handle from 1, UPDATE of an unknown list ENOENT, DESTROY of one succeeds);
   `read_entries` is shared with the BO_HANDLES chunk.
 - DRM syncobjs (`drm::syncobj`, `drm::syncobj_ioctl`): a handle names a
   shared `SyncObjCore` whose payload is a fence or a `FenceChain`
@@ -15754,7 +15812,7 @@ pub fn displays_changed(lit: u8, connected: bool) -> DisplayDelta;
 pub fn apply_display_refs(delta: DisplayDelta);
 pub async fn system_prepare(); pub fn system_complete();
 pub async fn access() -> Result<Option<RpmActiveRef>, boot::Error>;
-pub fn device() -> Option<Arc<RuntimePmDevice>>; pub fn mode() -> Option<Mode>;
+pub fn device() -> Option<TcbArc<RuntimePmDevice>>; pub fn mode() -> Option<Mode>;
 
 // amdgpu_navi48_platform
 pub struct Baco { pub bamaco: bool, pub armd3: bool }

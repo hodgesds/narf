@@ -47,12 +47,14 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::hugepage::{HugeSize, HUGEPAGE_1G_BYTES, HUGEPAGE_2M_BYTES};
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 /// Files when only the 2 MiB hstate exists.
@@ -87,13 +89,19 @@ const FILES_ALL: &[&str] = &[
 /// Number of hstates NARF can have (`HugeSize::M2`, `HugeSize::G1`).
 const HSTATES: usize = 2;
 
+/// `events_file` and `events_local_file` of each hstate.
+const EVENT_FILES: [[&str; 2]; HSTATES] = [
+    ["hugetlb.2MB.events", "hugetlb.2MB.events.local"],
+    ["hugetlb.1GB.events", "hugetlb.1GB.events.local"],
+];
+
 /// Installs the `narf-memory` charge hooks once, from the first `new_state`.
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// One charged huge page: the chain it was charged to (leaf first), its
 /// hstate and its node. Shared by every page of one charge.
 struct PageCharge {
-    chain: Arc<[Arc<dyn ControllerState>]>,
+    chain: Arc<[TcbArc<dyn ControllerState>]>,
     idx: usize,
     node: usize,
 }
@@ -140,11 +148,15 @@ impl Controller for HugetlbController {
         "hugetlb"
     }
 
-    fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
+    fn new_state(
+        &self,
+        _parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
         if !HOOKS_INSTALLED.swap(true, Ordering::AcqRel) {
             narf_memory::install_hugetlb_charge_hooks(charge_hook, uncharge_hook);
         }
-        Arc::new(HugetlbState {
+        TcbArc::new(HugetlbState {
+            css: CssRef::new(),
             hs: [const { Hstate::new() }; HSTATES],
         })
     }
@@ -193,6 +205,7 @@ impl Hstate {
 
 #[derive(Debug)]
 pub struct HugetlbState {
+    css: CssRef,
     hs: [Hstate; HSTATES],
 }
 
@@ -299,12 +312,16 @@ impl ControllerState for HugetlbState {
         matches!(split_file(file), Some((_, "max" | "rsvd.max")))
     }
 
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
-fn hstate_of(state: &Arc<dyn ControllerState>, idx: usize) -> Option<&Hstate> {
+fn hstate_of(state: &TcbArc<dyn ControllerState>, idx: usize) -> Option<&Hstate> {
     state
         .as_any()
         .downcast_ref::<HugetlbState>()
@@ -317,12 +334,12 @@ fn charge_hook(pid: u64, page_bytes: u64, pages: &[(u64, usize)]) -> bool {
     let Some(idx) = idx_of_bytes(page_bytes) else {
         return true;
     };
-    let mut chain: Vec<Arc<dyn ControllerState>> = Vec::new();
+    let mut chain: Vec<TcbArc<dyn ControllerState>> = Vec::new();
     super::with_chain_states(pid, "hugetlb", |s| chain.push(s.clone()));
     if chain.is_empty() {
         return true;
     }
-    let chain: Arc<[Arc<dyn ControllerState>]> = chain.into();
+    let chain: Arc<[TcbArc<dyn ControllerState>]> = chain.into();
     let n = pages.len() as u64;
 
     let mut charges = CHARGES.lock();
@@ -339,6 +356,14 @@ fn charge_hook(pid: u64, page_bytes: u64, pages: &[(u64, usize)]) -> bool {
             if let Some(hs) = hstate_of(s, idx) {
                 hs.events.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        drop(charges);
+        let [file, local_file] = EVENT_FILES[idx];
+        if let Some(css) = chain[0].css() {
+            css.notify(local_file);
+        }
+        for css in chain.iter().filter_map(|state| state.css()) {
+            css.notify(file);
         }
         return false;
     }

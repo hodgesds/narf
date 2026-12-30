@@ -91,6 +91,14 @@ pub trait SwapBlockIo: Send + Sync + 'static {
     /// Default: unsupported, silently kept — Linux treats swap
     /// discard the same way when the device refuses it.
     fn discard_sectors(&self, _lba: u64, _sectors: u64) {}
+    /// [`SwapBackend::synchronous`] (`BLK_FEAT_SYNCHRONOUS`).
+    fn synchronous(&self) -> bool {
+        false
+    }
+    /// [`SwapBackend::rotational`] (`bdev_rot`).
+    fn rotational(&self) -> bool {
+        false
+    }
     /// Swap no longer needs the page at sector `lba`. Must not sleep,
     /// allocate or start I/O; for a device that keeps the page in RAM.
     fn page_freed(&self, _lba: u64) {}
@@ -332,6 +340,14 @@ impl<D: SwapBlockIo> BlockSwapBackend<D> {
 impl<D: SwapBlockIo> SwapBackend for BlockSwapBackend<D> {
     fn name(&self) -> &'static str {
         "block"
+    }
+
+    fn synchronous(&self) -> bool {
+        self.dev.synchronous()
+    }
+
+    fn rotational(&self) -> bool {
+        self.dev.rotational()
     }
 
     fn write_batch(&self, slots: &[SwapSlot], pages: &[PhysAddr]) -> Result<(), SwapError> {

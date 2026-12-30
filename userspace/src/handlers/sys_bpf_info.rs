@@ -49,6 +49,7 @@
 //! fabricated value, which is the point.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 use crate::perf_event::bpf_link::{self, PerfEventLink, PerfEventLinkFile};
@@ -869,7 +870,7 @@ pub(crate) fn bpf_btf_get_next_id(attr_uptr: u64, size: usize) -> i64 {
 /// the registry — that is what makes an fd obtained by id independent of the fd
 /// that created the object. Closing the original leaves this one working, which
 /// is the entire reason `GET_FD_BY_ID` exists.
-fn install_fd(ops: alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> i64 {
+fn install_fd(ops: TcbArc<dyn narf_filesystem::FileOps>) -> i64 {
     let task = current_task_id();
     match fd::install(
         task,
@@ -922,7 +923,7 @@ pub(crate) fn bpf_prog_get_fd_by_id(attr_uptr: u64, size: usize) -> i64 {
     let Some(prog) = narf_bpf::idreg::progs().get(id) else {
         return -ENOENT;
     };
-    install_fd(alloc::sync::Arc::new(ProgFile::new(prog)))
+    install_fd(narf_lib::tcb_arena::TcbArc::new(ProgFile::new(prog)))
 }
 
 pub(crate) fn bpf_map_get_fd_by_id(attr_uptr: u64, size: usize) -> i64 {
@@ -965,7 +966,7 @@ pub(crate) fn bpf_link_get_fd_by_id(attr_uptr: u64, size: usize) -> i64 {
     // entry would hold the *attach* open for the rest of the boot, since
     // `BpfLink::drop` is the only thing that undoes one.
     if let Some(link) = bpf_link::links().get(id) {
-        return install_fd(alloc::sync::Arc::new(PerfEventLinkFile::new(link)));
+        return install_fd(narf_lib::tcb_arena::TcbArc::new(PerfEventLinkFile::new(link)));
     }
     let Some(link) = narf_bpf::idreg::links().get(id) else {
         return -ENOENT;
@@ -974,7 +975,7 @@ pub(crate) fn bpf_link_get_fd_by_id(attr_uptr: u64, size: usize) -> i64 {
     // this fd is an owner in its own right: closing the fd the link was created
     // through leaves the attach in place, and closing *this* one — when it is
     // the last — detaches.
-    install_fd(alloc::sync::Arc::new(LinkFile::new(link)))
+    install_fd(narf_lib::tcb_arena::TcbArc::new(LinkFile::new(link)))
 }
 
 pub(crate) fn bpf_btf_get_fd_by_id(attr_uptr: u64, size: usize) -> i64 {
@@ -985,5 +986,5 @@ pub(crate) fn bpf_btf_get_fd_by_id(attr_uptr: u64, size: usize) -> i64 {
     let Some(blob) = super::btf_ids().get(id) else {
         return -ENOENT;
     };
-    install_fd(alloc::sync::Arc::new(super::BtfFile::from_blob(blob)))
+    install_fd(narf_lib::tcb_arena::TcbArc::new(super::BtfFile::from_blob(blob)))
 }

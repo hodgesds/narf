@@ -16,7 +16,7 @@
 //!
 //! The regulator provider surface is synchronous and the I2C
 //! surface is async, so each register access bridges with
-//! `block_on` — never under an `IrqSafeSpinLock` (the
+//! `block_on_any` — never under an `IrqSafeSpinLock` (the
 //! framework runs provider transitions outside its state
 //! lock for exactly this bridge; see the sync-wrapper rules
 //! in the repo `AGENTS.md`). A PMIC driver constructs
@@ -53,14 +53,14 @@ impl RegBus for I2cRegBus {
     fn read_reg(&self, reg: u8) -> Result<u8, RegulatorError> {
         let mut value = [0u8; 1];
         let mut ops = [I2cOp::Write(&[reg]), I2cOp::Read(&mut value)];
-        narf_scheduler::block_on(self.bus.transfer(self.addr, &mut ops))
+        narf_scheduler::block_on_any(self.bus.transfer(self.addr, &mut ops))
             .map_err(|_| RegulatorError::Provider)?;
         Ok(value[0])
     }
 
     fn write_reg(&self, reg: u8, value: u8) -> Result<(), RegulatorError> {
         let mut ops = [I2cOp::Write(&[reg, value])];
-        narf_scheduler::block_on(self.bus.transfer(self.addr, &mut ops))
+        narf_scheduler::block_on_any(self.bus.transfer(self.addr, &mut ops))
             .map_err(|_| RegulatorError::Provider)
     }
 }

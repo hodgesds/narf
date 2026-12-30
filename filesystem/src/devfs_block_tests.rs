@@ -9,9 +9,9 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -38,16 +38,16 @@ impl core::fmt::Debug for FakeBlockDevice {
 
 impl FakeBlockDevice {
     /// Create a `n_blocks`-block device with `lba_size`-byte sectors.
-    fn new(n_blocks: usize, lba_size: u32) -> Arc<Self> {
-        Arc::new(FakeBlockDevice {
+    fn new(n_blocks: usize, lba_size: u32) -> TcbArc<Self> {
+        TcbArc::new(FakeBlockDevice {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; n_blocks * lba_size as usize]),
             lba_size,
         })
     }
 
     /// Pre-fill with `fill_byte`.
-    fn filled(n_blocks: usize, lba_size: u32, fill_byte: u8) -> Arc<Self> {
-        Arc::new(FakeBlockDevice {
+    fn filled(n_blocks: usize, lba_size: u32, fill_byte: u8) -> TcbArc<Self> {
+        TcbArc::new(FakeBlockDevice {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![
                 fill_byte;
                 n_blocks * lba_size as usize
@@ -410,7 +410,7 @@ fn smoke_devfs_block_disk_by_label_lookup() -> TestResult {
 
     // Walk manually: DevDir → "disk" → "by-label" → "NARF_ROOT_TEST".
     use crate::FsInstance;
-    let root: Arc<dyn crate::DirOps> = crate::DevFs::new().root();
+    let root: TcbArc<dyn crate::DirOps> = crate::DevFs::new().root();
 
     let disk_dir = root.lookup_dir("disk");
     __restore_for_test(snap);
@@ -683,24 +683,32 @@ kernel_test_in!(
 // ── Test 12: symlinkat under /dev/disk/by-uuid ────────────────────────
 //
 // Regression for the CachyOS boot: udev computes each filesystem's UUID and
-// creates `/dev/disk/by-uuid/<uuid> -> ../../<dev>`, but `DevDiskByUuid` had
+// creates `/dev/disk/by-uuid/<uuid> -> ../../<dev>`, but the directory had
 // no `symlink` op so the `symlinkat` failed and `udevadm settle` never
-// completed. The directory now carries a writable overlay: the alias is
+// completed. Now the alias is
 // created, resolves on lookup, `readlink`s to its target, appears in readdir,
 // and can be unlinked.
 
-fn smoke_devfs_disk_by_uuid_symlink_roundtrip() -> TestResult {
-    use crate::devfs_block::DevDiskByUuid;
-    use crate::{DirOps, FileType, FsError};
+/// `/dev/disk/<name>` as programs see it.
+fn dev_disk_dir(name: &str) -> Option<narf_lib::tcb_arena::TcbArc<dyn crate::DirOps>> {
+    use crate::FsInstance;
+    let root = crate::devfs::DevFs::new().root();
+    root.lookup_dir("disk")?.lookup_dir(name)
+}
 
-    crate::devfs_block::__reset_disk_links_for_test();
-    let dir = DevDiskByUuid;
+fn smoke_devfs_disk_by_uuid_symlink_roundtrip() -> TestResult {
+    use crate::{FileType, FsError};
+
+    crate::devfs::__reset_mknod_for_test();
+    let Some(dir) = dev_disk_dir("by-uuid") else {
+        return TestResult::Fail("/dev/disk/by-uuid is missing");
+    };
 
     let uuid = "066fb7bb-1111-2222-3333-444455556666";
     let target = "../../vblk0p2";
 
     let finish = |verdict: TestResult| {
-        crate::devfs_block::__reset_disk_links_for_test();
+        crate::devfs::__reset_mknod_for_test();
         verdict
     };
 
@@ -768,7 +776,7 @@ kernel_test_in!(
 /// udev publishes every alias with symlink(temp) + rename(temp, canonical),
 /// even when a partition-derived alias already exists at the destination.
 fn smoke_disk_alias_atomic_udev_publication() -> TestResult {
-    use crate::{DirOps, FileType};
+    use crate::FileType;
     use narf_block::registry::{
         __restore_for_test, __snapshot_for_test, register_block_device_with_meta, PartitionMetadata,
     };
@@ -785,10 +793,10 @@ fn smoke_disk_alias_atomic_udev_publication() -> TestResult {
             fs_uuid: canonical.into(),
         }),
     );
-    crate::devfs_block::__reset_disk_links_for_test();
+    crate::devfs::__reset_mknod_for_test();
     let result = (|| {
         for kind in ["by-label", "by-uuid", "by-partuuid", "by-id", "by-path"] {
-            let Some(dir) = crate::devfs_block::DevDiskDir.lookup_dir(kind) else {
+            let Some(dir) = dev_disk_dir(kind) else {
                 return TestResult::Fail("disk alias directory missing");
             };
             // For the identity views this creates an existing overlay;
@@ -805,7 +813,7 @@ fn smoke_disk_alias_atomic_udev_publication() -> TestResult {
             {
                 return TestResult::Fail("disk alias staged rename failed");
             }
-            let Some(fresh) = crate::devfs_block::DevDiskDir.lookup_dir(kind) else {
+            let Some(fresh) = dev_disk_dir(kind) else {
                 return TestResult::Fail("disk alias directory disappeared");
             };
             let Some(alias) = fresh.lookup(canonical) else {
@@ -827,7 +835,7 @@ fn smoke_disk_alias_atomic_udev_publication() -> TestResult {
         }
         TestResult::Pass
     })();
-    crate::devfs_block::__reset_disk_links_for_test();
+    crate::devfs::__reset_mknod_for_test();
     __restore_for_test(snapshot);
     result
 }
@@ -868,7 +876,7 @@ kernel_test_in!(
 /// Wraps a [`FakeBlockDevice`] and records every call's block count, so a
 /// test can see how a large request was split.
 struct CountingDev {
-    inner: Arc<FakeBlockDevice>,
+    inner: TcbArc<FakeBlockDevice>,
     calls: narf_lib::sync::IrqSafeSpinLock<Vec<u16>>,
 }
 
@@ -907,7 +915,7 @@ fn smoke_devfs_block_large_request_is_chunked() -> TestResult {
     const LBAS: usize = 70_000;
     const BS: u32 = 8;
     let fake = FakeBlockDevice::filled(LBAS + 2, BS, 0x5A);
-    let dev = Arc::new(CountingDev {
+    let dev = TcbArc::new(CountingDev {
         inner: fake.clone(),
         calls: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
     });
@@ -1013,7 +1021,7 @@ kernel_test_in!(
 
 /// A fake disk whose primary btrfs superblock (64 KiB) carries `fsid` and
 /// `num_devices`.
-fn fake_btrfs_member(fsid: [u8; 16], num_devices: u64) -> Arc<FakeBlockDevice> {
+fn fake_btrfs_member(fsid: [u8; 16], num_devices: u64) -> TcbArc<FakeBlockDevice> {
     let dev = FakeBlockDevice::new(256, 512); // 128 KiB
     let mut sb = vec![0u8; 4096];
     sb[0x20..0x30].copy_from_slice(&fsid);

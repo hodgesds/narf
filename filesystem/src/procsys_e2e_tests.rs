@@ -39,6 +39,7 @@ extern crate alloc;
 
 use alloc::string::{String, ToString};
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -155,180 +156,6 @@ fn e2e_net_ip_forward_propagates_to_accessor() -> TestResult {
     }
 }
 kernel_test_in!("procsys_e2e/net", e2e_net_ip_forward_propagates_to_accessor);
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Smoke 3 — net.ipv4.tcp_congestion_control "reno"
-//
-// Write "reno" → tcp_cong_alg_name() returns "reno". Restore "cubic".
-//
-// Procfs half only, and that is all there is: `tcp_cong_alg_name()` has no
-// caller outside these tests, so the TCP stack does not select its
-// congestion control from this key.
-// Linux ref: net/ipv4/tcp_cong.c tcp_set_default_congestion_control()
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn e2e_tcp_congestion_control_reno_propagates() -> TestResult {
-    sys_net::register_all();
-
-    let path = &["sys", "net", "ipv4", "tcp_congestion_control"];
-    match sysctl_write(path, b"reno\n") {
-        Some(Ok(_)) => {}
-        _ => return TestResult::Fail("tcp_congestion_control write 'reno' failed"),
-    }
-
-    let name = sys_net::tcp_cong_alg_name();
-    let read_back = sysctl_read(path);
-
-    // Restore.
-    let _ = sysctl_write(path, b"cubic\n");
-
-    if name != "reno" {
-        return TestResult::Fail(
-            "tcp_congestion_control write 'reno' did not propagate: accessor still returns non-reno",
-        );
-    }
-    match read_back.as_deref() {
-        Some("reno") => TestResult::Pass,
-        _ => TestResult::Fail("tcp_congestion_control read-back after 'reno' write mismatch"),
-    }
-}
-kernel_test_in!(
-    "procsys_e2e/net",
-    e2e_tcp_congestion_control_reno_propagates
-);
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Smoke 4 — net.ipv4.tcp_timestamps 0
-//
-// Procfs half only — this reads back the same atomic it wrote, which is true
-// of any key, enforced or not. The datapath half lives in
-// `net/src/e2e_tests.rs`
-// (`smoke_tcp_option_sysctls_suppress_syn_options` and friends), which assert
-// on the options a real SYN carries.
-//
-// Write "0" → tcp_option_defaults().1 (timestamps) is false.
-// Restore "1".
-// Linux ref: net/ipv4/sysctl_net_ipv4.c tcp_timestamps
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn e2e_tcp_timestamps_0_propagates_to_option_defaults() -> TestResult {
-    sys_net::register_all();
-    sys_net::TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
-
-    let path = &["sys", "net", "ipv4", "tcp_timestamps"];
-    match sysctl_write(path, b"0\n") {
-        Some(Ok(_)) => {}
-        _ => return TestResult::Fail("tcp_timestamps write '0' failed"),
-    }
-
-    let (_ws, ts, _sack) = sys_net::tcp_option_defaults();
-    let raw = sys_net::TCP_TIMESTAMPS.load(Ordering::Relaxed);
-
-    // Restore.
-    sys_net::TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
-
-    if ts {
-        return TestResult::Fail(
-            "tcp_timestamps write '0' did not propagate: tcp_option_defaults() still true",
-        );
-    }
-    if raw != 0 {
-        return TestResult::Fail("TCP_TIMESTAMPS atomic not 0 after write");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "procsys_e2e/net",
-    e2e_tcp_timestamps_0_propagates_to_option_defaults
-);
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Smoke 5 — net.ipv4.tcp_sack 0
-//
-// Procfs half only — this reads back the same atomic it wrote, which is true
-// of any key, enforced or not. The datapath half lives in
-// `net/src/e2e_tests.rs`
-// (`smoke_tcp_option_sysctls_suppress_syn_options` and friends), which assert
-// on the options a real SYN carries.
-//
-// Write "0" → tcp_option_defaults().2 (sack) is false.
-// Linux ref: net/ipv4/sysctl_net_ipv4.c tcp_sack
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn e2e_tcp_sack_0_propagates_to_option_defaults() -> TestResult {
-    sys_net::register_all();
-    sys_net::TCP_SACK.store(1, Ordering::Relaxed);
-
-    let path = &["sys", "net", "ipv4", "tcp_sack"];
-    match sysctl_write(path, b"0\n") {
-        Some(Ok(_)) => {}
-        _ => return TestResult::Fail("tcp_sack write '0' failed"),
-    }
-
-    let (_ws, _ts, sack) = sys_net::tcp_option_defaults();
-    let raw = sys_net::TCP_SACK.load(Ordering::Relaxed);
-
-    // Restore.
-    sys_net::TCP_SACK.store(1, Ordering::Relaxed);
-
-    if sack {
-        return TestResult::Fail(
-            "tcp_sack write '0' did not propagate: tcp_option_defaults() sack still true",
-        );
-    }
-    if raw != 0 {
-        return TestResult::Fail("TCP_SACK atomic not 0 after write");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "procsys_e2e/net",
-    e2e_tcp_sack_0_propagates_to_option_defaults
-);
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Smoke 6 — net.ipv4.tcp_window_scaling 0
-//
-// Procfs half only — this reads back the same atomic it wrote, which is true
-// of any key, enforced or not. The datapath half lives in
-// `net/src/e2e_tests.rs`
-// (`smoke_tcp_option_sysctls_suppress_syn_options` and friends), which assert
-// on the options a real SYN carries.
-//
-// Write "0" → tcp_option_defaults().0 (wscale) is false.
-// Linux ref: net/ipv4/sysctl_net_ipv4.c tcp_window_scaling
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn e2e_tcp_window_scaling_0_propagates_to_option_defaults() -> TestResult {
-    sys_net::register_all();
-    sys_net::TCP_WSCALE.store(1, Ordering::Relaxed);
-
-    let path = &["sys", "net", "ipv4", "tcp_window_scaling"];
-    match sysctl_write(path, b"0\n") {
-        Some(Ok(_)) => {}
-        _ => return TestResult::Fail("tcp_window_scaling write '0' failed"),
-    }
-
-    let (ws, _ts, _sack) = sys_net::tcp_option_defaults();
-    let raw = sys_net::TCP_WSCALE.load(Ordering::Relaxed);
-
-    // Restore.
-    sys_net::TCP_WSCALE.store(1, Ordering::Relaxed);
-
-    if ws {
-        return TestResult::Fail(
-            "tcp_window_scaling write '0' did not propagate: option_defaults() ws still true",
-        );
-    }
-    if raw != 0 {
-        return TestResult::Fail("TCP_WSCALE atomic not 0 after write");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "procsys_e2e/net",
-    e2e_tcp_window_scaling_0_propagates_to_option_defaults
-);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Smoke 8 — net.ipv6.conf.all.forwarding 1
@@ -503,34 +330,6 @@ kernel_test_in!(
 );
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Smoke 14 — net.ipv4.tcp_congestion_control "bogus": write → InvalidData
-//
-// Only "cubic" and "reno" are in AVAILABLE_CONG. "bogus" must fail.
-// Linux ref: net/ipv4/tcp_cong.c tcp_set_congestion_control() -ENOENT
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn e2e_tcp_congestion_control_bogus_returns_invalid_data() -> TestResult {
-    sys_net::register_all();
-
-    let path = &["sys", "net", "ipv4", "tcp_congestion_control"];
-    match sysctl_write(path, b"bogus\n") {
-        Some(Err(FsError::InvalidData)) => TestResult::Pass,
-        Some(Ok(_)) => {
-            TestResult::Fail("tcp_congestion_control write 'bogus' should return InvalidData")
-        }
-        Some(Err(e)) => {
-            let _ = e;
-            TestResult::Fail("tcp_congestion_control write 'bogus' returned unexpected error")
-        }
-        None => TestResult::Fail("tcp_congestion_control not found in registry"),
-    }
-}
-kernel_test_in!(
-    "procsys_e2e/net",
-    e2e_tcp_congestion_control_bogus_returns_invalid_data
-);
-
-// ═══════════════════════════════════════════════════════════════════════════
 // Smoke 15 — vm.swappiness 201: write → InvalidData
 //
 // Valid range is [0, 200]. Writing 201 must reject.
@@ -634,8 +433,7 @@ use alloc::vec::Vec;
 /// does not resolve, read errors, a poll goes pending, or the bytes are
 /// not valid UTF-8.
 fn read_root_file(name: &str) -> Option<String> {
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let f = root.lookup(name)?;
     let mut out: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
@@ -949,8 +747,7 @@ kernel_test_in!("procsys_e2e/global", e2e_global_cmdline_single_line);
 /// back to pid 0, so the target must be the decimal string of `current_pid`.
 fn e2e_global_self_is_symlink_to_pid() -> TestResult {
     use alloc::string::ToString;
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let f = match root.lookup("self") {
         Some(f) => f,
         None => return TestResult::Fail("/proc/self did not resolve"),
@@ -980,8 +777,7 @@ kernel_test_in!("procsys_e2e/global", e2e_global_self_is_symlink_to_pid);
 /// `some avg10=... avg60=... avg300=... total=...` shape, a `some` and a
 /// `full` line each, with the system's cpu `full` line zeroed as in Linux.
 fn e2e_global_pressure_psi_shape() -> TestResult {
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let dir = match root.lookup_dir("pressure") {
         Some(d) => d,
         None => return TestResult::Fail("/proc/pressure did not resolve as a directory"),
@@ -1127,8 +923,7 @@ kernel_test_in!(
 /// symlink, and `pressure` as a directory — the node-type distinctions
 /// `resolve_async` and readdir rely on.
 fn e2e_global_node_types_file_symlink_dir() -> TestResult {
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
 
     let meminfo = match root.lookup("meminfo") {
         Some(f) => f,
@@ -1168,8 +963,7 @@ kernel_test_in!("procsys_e2e/global", e2e_global_node_types_file_symlink_dir);
 /// while direct-path reads worked. The async snapshot must agree with
 /// the sync one, entry for entry.
 fn e2e_global_root_enumerate_async_matches_sync() -> TestResult {
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let sync_entries = root.enumerate(0, 64);
     let async_entries = match poll_once(root.enumerate_async(0, 64)) {
         Some(Ok(entries)) => entries,

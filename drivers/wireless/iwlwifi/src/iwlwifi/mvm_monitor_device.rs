@@ -15,11 +15,12 @@ use super::super::{
     monitor_wire,
 };
 use super::*;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_wireless::monitor::Channel;
 
 /// Gen2 netdevs whose listener bound the `narf_net` injection hook, by the
 /// hook cookie (`Host::open_injection` cookies are unique across hosts).
-static INJECTING: IrqSafeSpinLock<Vec<(u64, Weak<Device>)>> = IrqSafeSpinLock::new(Vec::new());
+static INJECTING: IrqSafeSpinLock<Vec<(u64, TcbWeak<Device>)>> = IrqSafeSpinLock::new(Vec::new());
 
 /// The `narf_net` radiotap injection hook (`ieee80211_monitor_start_xmit`).
 fn monitor_inject(cookie: u64, frame: &[u8]) -> Result<(), ()> {
@@ -167,7 +168,7 @@ impl Device {
         self.monitor.close_injection();
         INJECTING
             .lock()
-            .retain(|(_, device)| !Weak::ptr_eq(device, &self.me));
+            .retain(|(_, device)| !TcbWeak::ptr_eq(device, &self.me));
         let token = self.monitor.token.lock().take();
         if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);

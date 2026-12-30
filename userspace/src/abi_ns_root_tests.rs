@@ -541,7 +541,7 @@ fn smoke_abi_ns_root_setns_by_pidfd() -> TestResult {
 
             let state = crate::pidfd::mint_for(OTHER, OTHER, true);
             let entry = crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state)),
+                ops: narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(state)),
                 offset: 0,
                 flags: 0,
                 status_flags: 0,

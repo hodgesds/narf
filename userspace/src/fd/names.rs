@@ -45,25 +45,27 @@ use narf_filesystem::{
     DirOps, FileOps, FileType, FsInstance, HeldInode, InodeHold, InodeKey, MountView, SuperActive,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use super::OpenFileDescription;
 use crate::fsnotify::mark;
 use crate::fsnotify::object::{self, Inode, Object};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The directory that a file without a name is, or was, in (`d_parent`).
 #[derive(Clone, Debug)]
 pub(crate) struct Parent {
     pub(crate) key: InodeKey,
     /// Keeps the directory, or another one could get its key.
-    _hold: Option<Arc<InodeHold>>,
+    _hold: Option<TcbArc<InodeHold>>,
 }
 
 impl Parent {
     /// `dir`, which `file` is on the same superblock as.
-    fn of(dir: &Arc<dyn DirOps>, file: &OpenFileDescription) -> Self {
+    fn of(dir: &TcbArc<dyn DirOps>, file: &OpenFileDescription) -> Self {
         let hold = file
             .mount_reference()
-            .map(|active| Arc::new(active.hold_inode(HeldInode::Dir(Arc::clone(dir)))));
+            .map(|active| TcbArc::new(active.hold_inode(HeldInode::Dir(TcbArc::clone(dir)))));
         Self {
             key: dir.inode_key(),
             _hold: hold,
@@ -149,7 +151,7 @@ impl FileName {
     }
 
     /// The superblock that the file is on (`f_path.mnt->mnt_sb`).
-    pub(crate) fn superblock(&self) -> Option<Arc<SuperActive>> {
+    pub(crate) fn superblock(&self) -> Option<TcbArc<SuperActive>> {
         self.view.as_ref()?.superblock()
     }
 
@@ -198,14 +200,7 @@ pub(crate) fn learn_parents() {
         return;
     }
     for shard in INDEX.iter() {
-        // Dropped outside the shard lock: see `any_on_mounts`.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let files = shard.files();
         for file in files {
             learn_parent(&file);
         }
@@ -259,14 +254,7 @@ pub(crate) fn open_file_of(
     is_it: impl Fn(&FileName) -> bool,
 ) -> Option<(Arc<OpenFileDescription>, FileName)> {
     INDEX.iter().find_map(|shard| {
-        // Dropped outside the shard lock: see `any_on_mounts`.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let files = shard.files();
         files.into_iter().find_map(|file| {
             let name = file.name()?;
             (name.object == *inode && is_it(&name)).then_some((file, name))
@@ -277,14 +265,7 @@ pub(crate) fn open_file_of(
 /// Whether some open file, or a program that runs, is of `inode`.
 pub(crate) fn is_open(inode: &Inode) -> bool {
     INDEX.iter().any(|shard| {
-        // Dropped outside the shard lock: see `any_on_mounts`.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let files = shard.files();
         files
             .iter()
             .any(|file| (file.name.lock().as_ref()).is_some_and(|name| name.object == *inode))
@@ -297,7 +278,7 @@ fn deleted_key(path: &str) -> Arc<str> {
     Arc::from(alloc::format!("\0{path}"))
 }
 
-type Files = Vec<Weak<OpenFileDescription>>;
+type Files = TcbChunks<Weak<OpenFileDescription>>;
 type Names = BTreeMap<Arc<str>, Files>;
 
 const SHARDS: usize = 64;
@@ -315,6 +296,29 @@ impl Shard {
         Self {
             names: IrqSafeSpinLock::new(BTreeMap::new()),
         }
+    }
+
+    /// The open files here whose name `is_it` says yes to. One may be closed by
+    /// the time it is looked at, and the reference its last: its drop takes the
+    /// shard's lock, so they are dropped with the lock free.
+    fn files_named(&self, is_it: impl Fn(&str) -> bool) -> Vec<Arc<OpenFileDescription>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.names.lock(),
+            |names| {
+                let named = names.iter().filter(|(name, _)| is_it(name));
+                named.map(|(_, files)| files.len()).sum()
+            },
+            |names, open| {
+                for (_, files) in names.iter().filter(|(name, _)| is_it(name)) {
+                    open.extend(files.iter().filter_map(Weak::upgrade));
+                }
+            },
+        )
+    }
+
+    /// [`Self::files_named`] anything.
+    fn files(&self) -> Vec<Arc<OpenFileDescription>> {
+        self.files_named(|_| true)
     }
 }
 
@@ -368,7 +372,7 @@ impl FileName {
     /// The name of `file`, an open of `ops`, at `path`.
     fn new(
         file: &OpenFileDescription,
-        ops: &Arc<dyn FileOps>,
+        ops: &TcbArc<dyn FileOps>,
         path: Arc<str>,
         on: OpenedOn,
     ) -> Self {
@@ -388,7 +392,7 @@ impl FileName {
             parent: None,
             object: Inode::of_kind(&**ops, kind, file.mount_reference().as_deref()),
             held: matches!(kind, FileType::File | FileType::Dir)
-                .then(|| HeldInode::of_file(Arc::clone(ops))),
+                .then(|| HeldInode::of_file(TcbArc::clone(ops))),
             special: !matches!(kind, FileType::File | FileType::Dir | FileType::Symlink),
             directory: None,
             bound_name: None,
@@ -436,7 +440,7 @@ impl OpenFileDescription {
 /// replaces the name.
 pub(crate) fn bind(
     file: &Arc<OpenFileDescription>,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: String,
     on: OpenedOn,
     mount_root: bool,
@@ -468,10 +472,10 @@ pub(crate) fn set_object(file: &OpenFileDescription, object: Inode) {
 /// hashes it, so the link reads `<dir>/#<ino> (deleted)`.
 pub(crate) fn bind_unlinked(
     file: &Arc<OpenFileDescription>,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: String,
     on: OpenedOn,
-    parent: &Arc<dyn DirOps>,
+    parent: &TcbArc<dyn DirOps>,
 ) {
     let key = deleted_key(&path);
     let mut name = FileName::new(file, ops, Arc::from(path), on);
@@ -501,7 +505,7 @@ pub(crate) fn bind_again(file: &Arc<OpenFileDescription>, source: &OpenFileDescr
 pub(crate) fn bind_name(
     file: &Arc<OpenFileDescription>,
     name: FileName,
-    active: Option<Arc<SuperActive>>,
+    active: Option<TcbArc<SuperActive>>,
 ) {
     file.hold_mount(active);
     let key = if name.orphan {
@@ -545,26 +549,26 @@ struct CallerView {
     /// The mount that covers the directory, and the mounts below the tree.
     mounts: Vec<MountView>,
     /// The directory itself, once it is needed.
-    dir: OnceCell<Option<Arc<dyn DirOps>>>,
+    dir: OnceCell<Option<TcbArc<dyn DirOps>>>,
     /// It is the initial namespace, where the files that were opened on no
     /// mount are named.
     initial: bool,
 }
 
 /// The directory `dir` on the mount `view`.
-pub(crate) fn directory_on(view: &MountView, dir: &str) -> Option<Arc<dyn DirOps>> {
+pub(crate) fn directory_on(view: &MountView, dir: &str) -> Option<TcbArc<dyn DirOps>> {
     let (root, way) = view.way_to(dir)?;
     let found = narf_filesystem::resolve_directory_dentry_async(root, way);
     crate::handlers::poll_blocking(found)?.ok()?.directory()
 }
 
 /// Whether `one` and `two`, of one superblock, are one directory.
-fn is_same_directory(one: &Arc<dyn DirOps>, two: &Arc<dyn DirOps>) -> bool {
+fn is_same_directory(one: &TcbArc<dyn DirOps>, two: &TcbArc<dyn DirOps>) -> bool {
     let (key, other) = (one.inode_key(), two.inode_key());
     if key.ino != 0 && other.ino != 0 {
         return key == other;
     }
-    HeldInode::Dir(Arc::clone(one)).is(&HeldInode::Dir(Arc::clone(two)))
+    HeldInode::Dir(TcbArc::clone(one)).is(&HeldInode::Dir(TcbArc::clone(two)))
 }
 
 impl CallerView {
@@ -650,13 +654,15 @@ impl<'a> Place<'a> {
 
     /// Unlist and return the live open files named exactly `path`.
     fn take_exact(&self, path: &str, out: &mut Taken) {
-        let mut listed = Vec::new();
-        {
-            let names = shard_of(path).names.lock();
-            if let Some((key, files)) = names.get_key_value(path) {
-                listed.extend(files.iter().map(|file| (Arc::clone(key), file.clone())));
-            }
-        }
+        let listed = narf_lib::sync::snapshot_pre_reserved(
+            || shard_of(path).names.lock(),
+            |names| names.get(path).map_or(0, |files| files.len()),
+            |names, listed| {
+                if let Some((key, files)) = names.get_key_value(path) {
+                    listed.extend(files.iter().map(|file| (Arc::clone(key), file.clone())));
+                }
+            },
+        );
         self.take(listed, out);
     }
 
@@ -673,17 +679,24 @@ impl<'a> Place<'a> {
     fn take_below(&self, path: &str, out: &mut Taken) {
         let below = alloc::format!("{}/", path.trim_end_matches('/'));
         for shard in INDEX.iter() {
-            let listed: Listed = shard
-                .names
-                .lock()
-                .range::<str, _>((Bound::Included(below.as_str()), Bound::Unbounded))
-                .take_while(|(key, _)| key.starts_with(below.as_str()))
-                .flat_map(|(key, files)| {
-                    files
-                        .iter()
-                        .map(move |file| (Arc::clone(key), file.clone()))
-                })
-                .collect();
+            let start = (Bound::Included(below.as_str()), Bound::Unbounded);
+            let under = |key: &str| key.starts_with(below.as_str());
+            let listed: Listed = narf_lib::sync::snapshot_pre_reserved(
+                || shard.names.lock(),
+                |names| {
+                    let names = names.range::<str, _>(start);
+                    names
+                        .take_while(|(key, _)| under(key))
+                        .map(|(_, files)| files.len())
+                        .sum()
+                },
+                |names, listed| {
+                    let names = names.range::<str, _>(start);
+                    for (key, files) in names.take_while(|(key, _)| under(key)) {
+                        listed.extend(files.iter().map(|file| (Arc::clone(key), file.clone())));
+                    }
+                },
+            );
             self.take(listed, out);
         }
     }
@@ -703,7 +716,7 @@ fn move_tree(
     files: &[(Arc<str>, Arc<OpenFileDescription>)],
     from: &str,
     to: &str,
-    parent: &Arc<dyn DirOps>,
+    parent: &TcbArc<dyn DirOps>,
 ) {
     let parent = object::directory_key(&**parent);
     for (path, file) in files {
@@ -743,7 +756,10 @@ fn move_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], from: &str, to: 
     }
 }
 
-fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&Arc<dyn DirOps>>) {
+fn mark_deleted(
+    files: &[(Arc<str>, Arc<OpenFileDescription>)],
+    parent: Option<&TcbArc<dyn DirOps>>,
+) {
     let directory = parent.map(|dir| object::directory_key(&**dir));
     for (_, file) in files {
         let parent = parent.map(|dir| Parent::of(dir, file));
@@ -768,7 +784,7 @@ fn mark_deleted(files: &[(Arc<str>, Arc<OpenFileDescription>)], parent: Option<&
 /// `tree` says `old` may be a directory; a plain file has nothing below it
 /// and skips the subtree scan.
 /// `new_parent` is the directory that `new` is in.
-pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &Arc<dyn DirOps>) {
+pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &TcbArc<dyn DirOps>) {
     if old == new {
         return;
     }
@@ -792,8 +808,8 @@ pub(crate) fn renamed(old: &str, new: &str, tree: bool, new_parent: &Arc<dyn Dir
 /// `d_exchange` after `renameat2(RENAME_EXCHANGE)`: the two names swap,
 /// along with everything open below either. Each comes with its directory.
 pub(crate) fn exchanged(
-    (a, a_parent): (&str, &Arc<dyn DirOps>),
-    (b, b_parent): (&str, &Arc<dyn DirOps>),
+    (a, a_parent): (&str, &TcbArc<dyn DirOps>),
+    (b, b_parent): (&str, &TcbArc<dyn DirOps>),
 ) {
     if a == b {
         return;
@@ -812,7 +828,7 @@ pub(crate) fn exchanged(
 /// `d_delete` after a successful `unlink` or `rmdir` of `path`: the files
 /// open there stay open and read `<path> (deleted)`. `parent` is the directory
 /// it was in.
-pub(crate) fn unlinked(path: &str, parent: Option<&Arc<dyn DirOps>>) {
+pub(crate) fn unlinked(path: &str, parent: Option<&TcbArc<dyn DirOps>>) {
     let mut gone = Vec::new();
     Place::at(path, false).take_exact(path, &mut gone);
     mark_deleted(&gone, parent);
@@ -841,14 +857,7 @@ fn orphan(files: &[(Arc<str>, Arc<OpenFileDescription>)]) {
 pub(crate) fn any_unpinned_under(prefix: &str) -> bool {
     let below = alloc::format!("{}/", prefix.trim_end_matches('/'));
     INDEX.iter().any(|shard| {
-        // Dropped outside the shard lock: see `any_on_mounts`.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .iter()
-            .filter(|(name, _)| ***name == *prefix || name.starts_with(below.as_str()))
-            .flat_map(|(_, files)| files.iter().filter_map(Weak::upgrade))
-            .collect();
+        let files = shard.files_named(|name| *name == *prefix || name.starts_with(below.as_str()));
         files
             .iter()
             .any(|file| file.name().is_some_and(|name| name.mount_id.is_none()))
@@ -862,16 +871,7 @@ pub(crate) fn any_on_mounts(ids: &BTreeSet<u64>) -> bool {
         return true;
     }
     INDEX.iter().any(|shard| {
-        // A description may be closed by the time it is looked at, and this
-        // reference its last; its drop takes the shard lock.
-        let files: Vec<Arc<OpenFileDescription>> = shard
-            .names
-            .lock()
-            .values()
-            .flatten()
-            .filter_map(Weak::upgrade)
-            .collect();
-        files.iter().any(|file| {
+        shard.files().iter().any(|file| {
             file.name()
                 .and_then(|name| name.mount_id)
                 .is_some_and(|id| ids.contains(&id))

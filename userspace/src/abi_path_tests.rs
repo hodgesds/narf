@@ -342,7 +342,7 @@ fn smoke_abi_path_fstatfs_uses_private_mount_namespace() -> TestResult {
             .mount_arc(
                 &auth,
                 "/abi-statfs-ns",
-                alloc::sync::Arc::new(narf_filesystem::SysFs::new()),
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::SysFs::new()),
             )
             .map_err(|_| "global sysfs mount setup failed")?;
 
@@ -355,7 +355,7 @@ fn smoke_abi_path_fstatfs_uses_private_mount_namespace() -> TestResult {
             ns.mount_arc(
                 &auth,
                 "/abi-statfs-ns",
-                alloc::sync::Arc::new(MemFs::with_seeds("statfs-private", &[])),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("statfs-private", &[])),
             )
             .map_err(|_| "private tmpfs mount setup failed")?;
 
@@ -398,7 +398,7 @@ fn smoke_abi_path_fstatfs_reroots_chrooted_fd_path() -> TestResult {
             .mount_arc(
                 &auth,
                 "/abi-statfs-visible",
-                alloc::sync::Arc::new(narf_filesystem::SysFs::new()),
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::SysFs::new()),
             )
             .map_err(|_| "visible sysfs mount setup failed")?;
         // The new root is a directory, as `chroot` asks for.

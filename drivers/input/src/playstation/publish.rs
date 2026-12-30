@@ -29,6 +29,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::report::Battery;
 use super::{Fault, Pad};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── LEDs ──────────────────────────────────────────────────────────────
 
@@ -176,22 +177,24 @@ impl MulticolorLed for Lightbar {
     }
 }
 
-/// The LEDs a controller has in `/sys/class/leds`.
+/// The LEDs a controller has in `/sys/class/leds`, by the names the class has.
 pub(super) struct Lights(Vec<String>);
 
 impl Lights {
     /// `ps_led_register` and `ps_lightbar_register`, for the LEDs of a pad
     /// whose input device is `input`.
     pub(super) fn new(pad: &Pad, input: &str) -> Self {
+        // The class devices and their names are read in every domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let mut names = Vec::new();
         let mut add = |name: String, role| {
-            names.push(name.clone());
-            register_led(Arc::new(Led {
+            let led = register_led(narf_lib::sync::shared_arc(Led {
                 pad: pad.this.clone(),
                 name,
                 role,
                 trigger: IrqSafeSpinLock::new(Trigger::None),
             }));
+            names.push(String::from(led.name()));
         };
         if !pad.model.is_dualsense() {
             // "Ideally would have been "<device_name>:<color>:indicator", but
@@ -208,10 +211,10 @@ impl Lights {
         let name = format!("{input}:rgb:indicator");
         let lightbar = Lightbar {
             pad: pad.this.clone(),
-            name: name.clone(),
+            name,
         };
-        if let Ok(class) = register_multicolor_led(Arc::new(lightbar)) {
-            names.push(name);
+        if let Ok(class) = register_multicolor_led(narf_lib::sync::shared_arc(lightbar)) {
+            names.push(String::from(class.name()));
             // As Linux has it from the start, whatever the colour then is:
             // no intensities, at full brightness.
             let _ = class.set_intensity(&[0; 3]);
@@ -235,8 +238,8 @@ const SUPPLIES: &str = "power_supply";
 
 /// `/sys/class/power_supply/ps-controller-battery-<address>`.
 pub(super) struct Supply {
-    node: Arc<Kobject>,
-    parent: Option<Arc<Kobject>>,
+    node: TcbArc<Kobject>,
+    parent: Option<TcbArc<Kobject>>,
 }
 
 impl Supply {

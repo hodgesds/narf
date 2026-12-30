@@ -98,6 +98,8 @@ pub mod cache_allocation;
 pub mod cache_aware;
 #[cfg(feature = "kernel-test")]
 mod cache_tests;
+pub mod callback_gate;
+pub mod callback_state;
 #[cfg(feature = "cgroup")]
 pub mod cgroup;
 mod core_sched;
@@ -109,6 +111,7 @@ pub mod cputime;
 #[cfg(feature = "kernel-test")]
 mod cputime_tests;
 pub mod deadline;
+pub mod device_lock;
 pub mod domain_scope;
 pub mod donation;
 pub mod eevdf;
@@ -117,6 +120,8 @@ mod fork_balance;
 pub mod frame_close;
 pub mod isolation;
 pub mod loadavg;
+pub mod lock_order;
+pub mod notifier;
 pub mod numa;
 pub mod pelt;
 pub mod policy;
@@ -274,7 +279,7 @@ use narf_capabilities::{Cap, CapKind, CapType, Spend};
 #[cfg(feature = "native-ring")]
 use narf_capabilities::{CapError, CapSlot, Rights};
 use narf_lib::id::DomainId;
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, SharedRegistryLock};
 use narf_lib::tracepoint::{self, Tp};
 use narf_memory::AddressSpace;
 use narf_time::Instant;
@@ -802,15 +807,16 @@ impl Drop for NprocGuard {
 /// necessarily transient on SMP: a slot can be moving between queues or be
 /// locally owned by an executor. This registry is installed at user-task
 /// spawn, updated by exec, and removed only with the final slot drop.
-type LiveUserAddressSpaces = TcbVec<(TaskId, Arc<AddressSpace>)>;
+type LiveUserAddressSpaces = tcb::ArenaMap<TaskId, Arc<AddressSpace>>;
 static LIVE_USER_ADDRESS_SPACES: SharedRegistryLock<LiveUserAddressSpaces> =
-    SharedRegistryLock::new(TcbVec::new());
+    SharedRegistryLock::new(LiveUserAddressSpaces::new());
 
 fn register_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
-    let mut live = LIVE_USER_ADDRESS_SPACES.lock();
-    debug_assert!(live.iter().all(|(existing, _)| *existing != id));
-    live.push((id, address_space.clone()));
+    let before = LIVE_USER_ADDRESS_SPACES
+        .lock()
+        .insert(id, address_space.clone());
+    debug_assert!(before.is_none());
 }
 
 /// Test-only: the synthetic user task `id` runs in `space`, until [`exit_mm`].
@@ -822,21 +828,16 @@ pub fn __test_register_user_address_space(id: TaskId, space: &Arc<AddressSpace>)
 
 fn replace_live_user_address_space(id: TaskId, address_space: &Arc<AddressSpace>) {
     narf_memory::as_origin::note_owner(address_space, id.raw());
-    if let Some((_, existing)) = LIVE_USER_ADDRESS_SPACES
+    let before = LIVE_USER_ADDRESS_SPACES
         .lock()
-        .iter_mut()
-        .find(|(existing, _)| *existing == id)
-    {
-        *existing = address_space.clone();
-    }
+        .get_mut(&id)
+        .map(|existing| core::mem::replace(existing, address_space.clone()));
+    // Dropped without the lock.
+    drop(before);
 }
 
 fn live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
-    LIVE_USER_ADDRESS_SPACES
-        .lock()
-        .iter()
-        .find(|(existing, _)| *existing == id)
-        .map(|(_, address_space)| address_space.clone())
+    LIVE_USER_ADDRESS_SPACES.lock().get(&id).cloned()
 }
 
 /// Remove `id`'s registry entry, returning the address space it named. The
@@ -844,9 +845,7 @@ fn live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
 /// moved by exec in step with `scheduler_attach_user_task`, so whoever takes
 /// it out owns the matching detach.
 fn take_live_user_address_space(id: TaskId) -> Option<Arc<AddressSpace>> {
-    let mut live = LIVE_USER_ADDRESS_SPACES.lock();
-    let at = live.iter().position(|(existing, _)| *existing == id)?;
-    Some(live.swap_remove(at).1)
+    LIVE_USER_ADDRESS_SPACES.lock().remove(&id)
 }
 
 /// Linux `mmput`: drop one user of `space`; the last one tears it down.
@@ -3607,6 +3606,17 @@ pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
     .unwrap_or(CurrentPriority::Unknown)
 }
 
+/// Whether the task that runs on this CPU has a real-time or a deadline policy, or for now
+/// the priority of one (Linux `rt_or_dl_task(current)`). Takes no lock.
+pub fn current_is_realtime() -> bool {
+    let current =
+        narf_lib::sync::without_interrupts(|| current_priority(narf_lib::percpu::current_cpu()));
+    matches!(
+        current,
+        CurrentPriority::Known(SchedClass::Realtime | SchedClass::Deadline, _)
+    )
+}
+
 /// The reading side of the [`CurrentSched`] seqlock: `read` of `cpu`'s
 /// snapshot, from any CPU, if it is one whole snapshot and names `running`,
 /// the task that `CURRENT_TASK` says runs there.
@@ -3984,10 +3994,7 @@ fn active_balance_from_tick(cpu: usize) {
         let Some(entries) = TASK_AFFINITY[task_affinity_shard(id)].try_lock() else {
             return;
         };
-        entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.affinity.allowed.mask())
+        entries.get(&id).map(|entry| entry.affinity.allowed.mask())
     };
     let online = narf_lib::smp::online_bitmap();
     let span_ms = ((topology.balance_span(cpu) & online).count() as u64).max(1);
@@ -5710,7 +5717,7 @@ pub(crate) struct TaskSlot {
     /// the donor (cap revoked). `None` outside an active donation.
     donation: Option<DonationClaim>,
     /// Architecture-neutral PKRS / PCID / MTE-TCF task state. `None` before
-    /// first dispatch means the task inherits the executor's neutral state;
+    /// first dispatch: the task starts with the kernel's neutral rights;
     /// every later dispatch restores the captured value before polling.
     domain_saved: Option<narf_memory::DomainSavedState>,
     /// Shared-allocation window depth this task suspended with
@@ -5942,23 +5949,28 @@ fn poll_with_domain(slot: &mut TaskSlot, ctx: &mut Context<'_>) -> Poll<()> {
         tracepoint::softirq_entry(NET_RX);
     }
     let executor_domain = narf_memory::save_domain_state();
-    let task_domain = slot.domain_saved.unwrap_or(executor_domain);
+    // A task that never ran starts with the kernel's own rights. Those of the
+    // caller are something else in a nested round: a waiter's scope, which the
+    // task would keep for good.
+    let own_domain = slot
+        .domain_saved
+        .unwrap_or_else(narf_memory::DomainSavedState::neutral);
+    let task_domain = own_domain.on_this_stack();
     // Avoid an identity restore.  On the stackful user path the outer
     // scheduler has already activated this task's address space, so the
     // initial task state normally equals the live executor state.  A PCID
     // restore is a serialising MOV CR3 even with NOFLUSH and was paid twice
     // per futex handoff for no state change.
-    if task_domain != executor_domain {
+    if !task_domain.same_rights(&executor_domain) {
         narf_memory::restore_domain_state(&task_domain);
     }
 
-    let incoming_reported = narf_arch::current_domain_byte();
-    let incoming_depth = narf_arch::shared_alloc_depth();
-    narf_arch::set_shared_alloc_depth(slot.shared_depth);
     #[cfg(feature = "native-ring")]
-    narf_arch::set_current_domain_byte(slot.authority.domain.load(Ordering::Acquire));
+    let reported = slot.authority.domain.load(Ordering::Acquire);
     #[cfg(not(feature = "native-ring"))]
-    narf_arch::set_current_domain_byte(slot.domain.raw());
+    let reported = slot.domain.raw();
+    let executor_routing =
+        narf_arch::replace_routing(narf_arch::AllocRouting::new(reported, slot.shared_depth));
     let result = slot.task.poll(ctx);
     #[cfg(not(feature = "native-ring"))]
     {
@@ -5970,13 +5982,16 @@ fn poll_with_domain(slot: &mut TaskSlot, ctx: &mut Context<'_>) -> Poll<()> {
     // before poll returns.  Preserve the generic future case (which may have
     // changed domains during poll), but do not serialise the CPU when the
     // exact saved state is already live.
-    if returned_task_domain != executor_domain {
+    if !returned_task_domain.same_rights(&executor_domain) {
         narf_memory::restore_domain_state(&executor_domain);
     }
-    slot.shared_depth = narf_arch::shared_alloc_depth();
-    narf_arch::set_shared_alloc_depth(incoming_depth);
-    narf_arch::set_current_domain_byte(incoming_reported);
-    slot.domain_saved = Some(returned_task_domain);
+    slot.shared_depth = narf_arch::replace_routing(executor_routing).windows();
+    // Rights that the poll left as they were stay without this stack's key.
+    slot.domain_saved = Some(if returned_task_domain.same_rights(&task_domain) {
+        own_domain
+    } else {
+        returned_task_domain
+    });
     if softirq {
         tracepoint::softirq_exit(NET_RX);
     }
@@ -6498,6 +6513,8 @@ pub fn __wait_off_this_cpu_for_test(
             let _ = poll_one_round();
             let _ = narf_time::hrtimer::hrtimer_run_softirq();
         }
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     };
     KTHREADS_ON_BOOT_CPU.store(on_boot_cpu, Ordering::Release);
@@ -6621,9 +6638,10 @@ fn effective_affinity(
     }
 }
 
-const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<TcbVec<TaskAffinityEntry>> =
-    IrqSafeSpinLock::new(TcbVec::new());
-static TASK_AFFINITY: [IrqSafeSpinLock<TcbVec<TaskAffinityEntry>>; narf_lib::percpu::MAX_CPUS] =
+type TaskAffinities = tcb::ArenaMap<TaskId, TaskAffinityEntry>;
+const NEW_TASK_AFFINITY_SHARD: IrqSafeSpinLock<TaskAffinities> =
+    IrqSafeSpinLock::new(TaskAffinities::new());
+static TASK_AFFINITY: [IrqSafeSpinLock<TaskAffinities>; narf_lib::percpu::MAX_CPUS] =
     [NEW_TASK_AFFINITY_SHARD; narf_lib::percpu::MAX_CPUS];
 static TASK_AFFINITY_GENERATION: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicU64::new(1) }; narf_lib::percpu::MAX_CPUS];
@@ -6681,8 +6699,7 @@ fn register_placed_task(
     // that landed before spawn publication) carries state newer than
     // the spawn spec: keep its cpuset mask, and keep its user mask
     // when it came from an explicit request rather than the spec.
-    let pending = entries.iter().find(|entry| entry.id == id).copied();
-    entries.retain(|entry| entry.id != id);
+    let pending = entries.get(&id).copied();
     let (user_mask, cpuset_mask, inherit_request) = match pending {
         Some(pending) if !pending.registered => (
             if pending.inherit_request {
@@ -6696,7 +6713,7 @@ fn register_placed_task(
         _ => (affinity.allowed, CpuSet::ALL, inherit_request),
     };
     let affinity = effective_affinity(user_mask, cpuset_mask, affinity.preferred);
-    entries.push(TaskAffinityEntry {
+    let entry = TaskAffinityEntry {
         id,
         placement,
         user_mask,
@@ -6706,7 +6723,8 @@ fn register_placed_task(
         inherit_request,
         registered: true,
         displaced: false,
-    });
+    };
+    entries.insert(id, entry);
     let generation = TASK_AFFINITY_GENERATION[shard]
         .fetch_add(1, Ordering::Release)
         .wrapping_add(1);
@@ -6715,7 +6733,7 @@ fn register_placed_task(
 
 fn unregister_task_affinity(id: TaskId) {
     let shard = task_affinity_shard(id);
-    TASK_AFFINITY[shard].lock().retain(|entry| entry.id != id);
+    TASK_AFFINITY[shard].lock().remove(&id);
     TASK_AFFINITY_GENERATION[shard].fetch_add(1, Ordering::Release);
 }
 
@@ -7038,8 +7056,7 @@ fn note_idle_state(cpu: usize, plan: Option<&narf_power_core::executor::IdlePlan
 pub fn task_affinity(id: TaskId) -> Option<CpuSet> {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
-        .iter()
-        .find(|entry| entry.id == id)
+        .get(&id)
         .map(|entry| entry.affinity.allowed)
 }
 
@@ -7053,8 +7070,8 @@ pub fn task_affinity(id: TaskId) -> Option<CpuSet> {
 pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet> {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
-        .iter()
-        .find(|entry| entry.id == id && entry.inherit_request)
+        .get(&id)
+        .filter(|entry| entry.inherit_request)
         .map(|entry| entry.user_mask)
 }
 
@@ -7066,8 +7083,8 @@ pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet> {
 pub fn task_affinity_is_bound(id: TaskId) -> bool {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
-        .iter()
-        .any(|entry| entry.id == id && entry.placement.fixed)
+        .get(&id)
+        .is_some_and(|entry| entry.placement.fixed)
 }
 
 /// Move the kernel tasks that may run anywhere to the housekeeping CPUs after
@@ -7092,7 +7109,7 @@ fn move_to_housekeeping(spread: bool, due: impl Fn(&TaskAffinityEntry, CpuSet) -
                 let mut entries = tasks.lock();
                 let allowed = isolation::housekeeping_cpus();
                 entries
-                    .iter_mut()
+                    .values_mut()
                     .find(|entry| due(entry, allowed))
                     .map(|entry| {
                         // Nobody asked for the CPU of a held task.
@@ -7156,9 +7173,7 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
     let (affinity, affinity_generation) = {
         let shard = task_affinity_shard(id);
         let mut entries = TASK_AFFINITY[shard].lock();
-        let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
-            return Err(SetAffinityError::TaskNotFound);
-        };
+        let entry = entries.get_mut(&id).ok_or(SetAffinityError::TaskNotFound)?;
         if entry.realtime_pinned && entry.user_mask != user_mask {
             return Err(SetAffinityError::RealtimePinned);
         }
@@ -7202,23 +7217,17 @@ pub fn set_task_cpuset_mask(id: TaskId, mask: CpuSet) -> bool {
     let (affinity, affinity_generation) = {
         let shard = task_affinity_shard(id);
         let mut entries = TASK_AFFINITY[shard].lock();
-        if !entries.iter().any(|entry| entry.id == id) {
-            entries.push(TaskAffinityEntry {
-                id,
-                placement: Placement::USER,
-                user_mask: CpuSet::ALL,
-                cpuset_mask: CpuSet::ALL,
-                affinity: Affinity::any(),
-                realtime_pinned: false,
-                inherit_request: false,
-                registered: false,
-                displaced: false,
-            });
-        }
-        let entry = entries
-            .iter_mut()
-            .find(|entry| entry.id == id)
-            .expect("cpuset entry just ensured");
+        let entry = entries.get_or_insert_with(id, || TaskAffinityEntry {
+            id,
+            placement: Placement::USER,
+            user_mask: CpuSet::ALL,
+            cpuset_mask: CpuSet::ALL,
+            affinity: Affinity::any(),
+            realtime_pinned: false,
+            inherit_request: false,
+            registered: false,
+            displaced: false,
+        });
         if entry.cpuset_mask == mask {
             return true;
         }
@@ -7251,18 +7260,17 @@ pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
     let (affinity, affinity_generation) = {
         let shard = task_affinity_shard(id);
         let mut entries = TASK_AFFINITY[shard].lock();
-        let Some(pos) = entries.iter().position(|entry| entry.id == id) else {
+        let Some(entry) = entries.get_mut(&id) else {
             return false;
         };
-        if !entries[pos].registered && !entries[pos].inherit_request {
+        if !entry.registered && !entry.inherit_request {
             // A pending entry that only ever carried the cpuset mask:
             // nothing to restore, drop it so it cannot leak into a
             // later registration under a recycled id.
-            entries.remove(pos);
+            entries.remove(&id);
             TASK_AFFINITY_GENERATION[shard].fetch_add(1, Ordering::Release);
             return true;
         }
-        let entry = &mut entries[pos];
         let affinity = effective_affinity(entry.user_mask, CpuSet::ALL, entry.affinity.preferred);
         if entry.realtime_pinned && entry.affinity != affinity {
             return false;
@@ -7371,8 +7379,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
 fn registered_affinity(id: TaskId) -> Option<Affinity> {
     TASK_AFFINITY[task_affinity_shard(id)]
         .lock()
-        .iter()
-        .find(|entry| entry.id == id)
+        .get(&id)
         .map(|entry| entry.affinity)
 }
 
@@ -9377,6 +9384,7 @@ pub fn spawn_stackful_with_spec<F>(f: F, spec: TaskSpec, opts: StackfulOptions) 
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let f = domain_scope::DropInDomain::new(f, opts.declared_domain.unwrap_or(DomainId::FRAME));
     let mut adapter = stackful::StackfulAdapter::with_options(f, opts);
     adapter.apply_options();
     spawn_with_spec_reported_domain(adapter, spec, opts.declared_domain.unwrap_or(opts.domain))
@@ -9392,7 +9400,9 @@ pub fn try_spawn_stackful_with_spec<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let adapter = stackful::StackfulAdapter::try_with_options(f, opts)?;
+    let f = domain_scope::DropInDomain::new(f, opts.declared_domain.unwrap_or(DomainId::FRAME));
+    let adapter = stackful::StackfulAdapter::try_with_options(f, opts)
+        .map_err(domain_scope::DropInDomain::into_inner)?;
     Ok(spawn_with_spec_reported_domain(
         adapter,
         spec,
@@ -9492,6 +9502,21 @@ pub fn spawn_user<F>(id: TaskId, f: F, spec: TaskSpec, addr_space: Arc<AddressSp
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    spawn_user_on(id, f, spec, addr_space, None)
+}
+
+/// [`spawn_user`] on a kernel stack that is there already, as `fork` makes it before
+/// anything else.
+pub fn spawn_user_on<F>(
+    id: TaskId,
+    f: F,
+    spec: TaskSpec,
+    addr_space: Arc<AddressSpace>,
+    stack: Option<stackful::UserStack>,
+) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let mut spec = spec;
     assert!(
         spec.budget.is_valid(),
@@ -9526,20 +9551,14 @@ where
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let task: BoxedTask = ArenaFuture::new(stackful::StackfulAdapter::with_user_scheduling(
         f,
-        crate::StackfulOptions {
-            no_preempt: true,
-            user_preempt: true,
-            // The task's kernel-side work (syscall traps, ABI ring
-            // dispatch) runs in USERSPACE_K — the same value the
-            // authority is initialized with below, so
-            // `current_domain()` and dispatch agree.
-            domain: DomainId::USERSPACE_K,
-            ..Default::default()
-        },
+        stack,
         user_scheduling.control.clone(),
     ));
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let task: BoxedTask = ArenaFuture::new(f);
+    let task: BoxedTask = {
+        drop(stack);
+        ArenaFuture::new(f)
+    };
     // Registration merges any pending cpuset mask (fork inheritance
     // attaches before publication); the slot carries the effective
     // affinity so its first dispatch is already inside the cpuset.
@@ -9712,15 +9731,13 @@ pub fn address_space_of_live(id: TaskId) -> Option<Arc<AddressSpace>> {
 pub fn all_task_ids() -> alloc::vec::Vec<TaskId> {
     let mut out = alloc::vec::Vec::new();
     for q in READY.iter() {
-        let g = q.lock();
+        let g = lock_ready_with_room(q, &mut out);
         if let Some(ref dq) = *g {
-            for slot in dq.iter() {
-                out.push(slot.id);
-            }
+            out.extend(dq.iter().map(|slot| slot.id));
         }
     }
     for q in PARKED.iter() {
-        let g = q.lock();
+        let g = lock_parked_with_room(q, &mut out);
         if let Some(ref parked) = *g {
             out.extend(parked.keys().copied());
         }
@@ -9734,6 +9751,25 @@ pub fn all_task_ids() -> alloc::vec::Vec<TaskId> {
     out
 }
 
+/// The lock over the ready queue `q`, once `out` has room for one row for each
+/// of its tasks. There are as many as programs make.
+fn lock_ready_with_room<'a, T>(
+    q: &'a ReadyQueueCell,
+    out: &mut alloc::vec::Vec<T>,
+) -> IrqSafeSpinLockGuard<'a, Option<ArenaDeque<TaskSlot>>> {
+    let most = |ready: &Option<ArenaDeque<TaskSlot>>| ready.as_ref().map_or(0, |q| q.len());
+    narf_lib::sync::lock_with_room(|| q.lock(), out, most)
+}
+
+/// [`lock_ready_with_room`] of the parked tasks `q`.
+fn lock_parked_with_room<'a, T>(
+    q: &'a ParkedQueueCell,
+    out: &mut alloc::vec::Vec<T>,
+) -> IrqSafeSpinLockGuard<'a, Option<ParkedTasks>> {
+    let most = |parked: &Option<ParkedTasks>| parked.as_ref().map_or(0, ParkedTasks::len);
+    narf_lib::sync::lock_with_room(|| q.lock(), out, most)
+}
+
 /// Every queued or parked task with the type name of the future it runs,
 /// for diagnostics (`/proc/narf/tasks`). Same snapshot semantics as
 /// [`all_task_ids`].
@@ -9744,7 +9780,7 @@ pub fn task_origins() -> alloc::vec::Vec<(
 )> {
     let mut out = alloc::vec::Vec::new();
     for q in READY.iter() {
-        let g = q.lock();
+        let g = lock_ready_with_room(q, &mut out);
         if let Some(ref dq) = *g {
             for slot in dq.iter() {
                 out.push((slot.id, slot.origin, slot.site));
@@ -9752,7 +9788,7 @@ pub fn task_origins() -> alloc::vec::Vec<(
         }
     }
     for q in PARKED.iter() {
-        let g = q.lock();
+        let g = lock_parked_with_room(q, &mut out);
         if let Some(ref parked) = *g {
             for (id, entry) in parked.iter() {
                 out.push((*id, entry.slot.origin, entry.slot.site));
@@ -9788,8 +9824,8 @@ pub struct TaskDiagnostic {
 /// only after every queue lock has been dropped.
 pub fn task_diagnostics() -> alloc::vec::Vec<TaskDiagnostic> {
     let mut pending = alloc::vec::Vec::new();
-    let mut capture = |slot: &TaskSlot| {
-        pending.push((
+    let capture = |slot: &TaskSlot| {
+        (
             TaskDiagnostic {
                 id: slot.id,
                 origin: slot.origin,
@@ -9801,21 +9837,21 @@ pub fn task_diagnostics() -> alloc::vec::Vec<TaskDiagnostic> {
                 dispatches: 0,
             },
             slot.awake.cputime.clone(),
-        ));
+        )
     };
     for q in READY.iter() {
-        let g = q.lock();
+        let g = lock_ready_with_room(q, &mut pending);
         if let Some(ref slots) = *g {
             for slot in slots {
-                capture(slot);
+                pending.push(capture(slot));
             }
         }
     }
     for q in PARKED.iter() {
-        let g = q.lock();
+        let g = lock_parked_with_room(q, &mut pending);
         if let Some(ref slots) = *g {
             for entry in slots.values() {
-                capture(&entry.slot);
+                pending.push(capture(&entry.slot));
             }
         }
     }
@@ -9837,40 +9873,31 @@ pub fn task_diagnostics() -> alloc::vec::Vec<TaskDiagnostic> {
 /// being polled or staged for a remote CPU and therefore temporarily absent
 /// from the runnable queues and parked maps.
 pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
-    let mut out: alloc::vec::Vec<Arc<AddressSpace>> = alloc::vec::Vec::new();
-    let mut push_unique = |candidate: Arc<AddressSpace>| {
-        if !out.iter().any(|existing| Arc::ptr_eq(existing, &candidate)) {
-            out.push(candidate);
-        }
-    };
-    for (_, address_space) in LIVE_USER_ADDRESS_SPACES.lock().iter() {
-        push_unique(address_space.clone());
-    }
+    let mut out: alloc::vec::Vec<Arc<AddressSpace>> = narf_lib::sync::snapshot_pre_reserved(
+        || LIVE_USER_ADDRESS_SPACES.lock(),
+        |live| live.len(),
+        |live, out| out.extend(live.values().cloned()),
+    );
     for q in READY.iter() {
-        let g = q.lock();
+        let g = lock_ready_with_room(q, &mut out);
         if let Some(ref dq) = *g {
-            for slot in dq.iter() {
-                if let Some(addr_space) = queued_address_space(slot) {
-                    push_unique(addr_space);
-                }
-            }
+            out.extend(dq.iter().filter_map(queued_address_space));
         }
     }
     for q in PARKED.iter() {
-        let g = q.lock();
+        let g = lock_parked_with_room(q, &mut out);
         if let Some(ref parked) = *g {
-            for entry in parked.values() {
-                if let Some(addr_space) = queued_address_space(&entry.slot) {
-                    push_unique(addr_space);
-                }
-            }
+            let slots = parked.values().map(|entry| &entry.slot);
+            out.extend(slots.filter_map(queued_address_space));
         }
     }
     for slot in ACTIVE_USER_AS.iter() {
-        if let Some(addr_space) = slot.lock().clone() {
-            push_unique(addr_space);
-        }
+        let active = slot.lock().clone();
+        out.extend(active);
     }
+    // Each once, where it was first. What goes is let go of with no lock held.
+    let mut seen = alloc::collections::BTreeSet::new();
+    out.retain(|address_space| seen.insert(Arc::as_ptr(address_space)));
     out
 }
 
@@ -11583,14 +11610,30 @@ static NESTED_ROUND_DEPTH: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
 /// runs RCU callbacks from softirq or the rcuo kthreads, never inline in a
 /// caller holding driver locks. The top-level executor round reports (and
 /// drains) as before.
+///
+/// The round runs with the kernel's rights and allocations, whatever scope the
+/// caller waits in. A caller that holds a spin lock or serves an interrupt gets
+/// no round (0): a task polled here could want that lock.
 pub fn poll_one_round_nested() -> usize {
-    let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
-    // Executor context (no current task): this frame cannot migrate, so the
-    // decrement lands on the same CPU's counter.
-    NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
-    let polled = poll_one_round();
-    NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+    let mut polled = 0;
+    domain_scope::run_kernel_work(|| {
+        // Executor context (no current task): this frame cannot migrate.
+        polled = nested_round(poll_one_round);
+    });
     polled
+}
+
+/// Run `round` on top of the caller, a frame that stays on its CPU. The tasks that it
+/// polls have memalloc scopes of their own, so those of the caller are off the CPU
+/// meanwhile.
+fn nested_round<R>(round: impl FnOnce() -> R) -> R {
+    let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
+    let scopes = narf_memory::context::leave_scopes();
+    NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
+    let result = round();
+    NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+    narf_memory::context::return_to_scopes(scopes);
+    result
 }
 
 #[inline]
@@ -11619,7 +11662,50 @@ pub fn rcu_user_tick() {
     }
 }
 
+/// Which tasks an executor round inside another kernel frame polls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Round {
+    /// Kernel tasks. The frame may be a system call's.
+    KernelTasks,
+    /// Tasks that were switched out with a lock held, those of user programs
+    /// among them. The frame is a plain kernel task's, on the executor's stack.
+    LockHolders,
+}
+
+/// One step of a plain kernel task's wait for a lock whose holder may be a task
+/// of this CPU that was switched out: poll such holders. False if there was
+/// none, or the caller may not run others.
+///
+/// A plain task is polled on the executor's stack. It cannot be switched out,
+/// so as long as it waits this CPU runs nothing else, and the holder least of
+/// all. A holder with a stack of its own can run on top of the wait, whatever
+/// the waiter holds: if it wants that, it gives way and comes back here. In
+/// Linux the waiter is a thread, and `mutex_lock` switches to the holder.
+///
+/// The holder is polled like any other task. If it is a user program's it may
+/// go on to user mode once it has let the lock go, until its slice ends.
+pub(crate) fn poll_lock_holders() -> bool {
+    if !device_lock::may_run_others()
+        // A task that sleeps in an exception is masked, and may only be resumed
+        // by an executor that is not.
+        || !narf_arch::interrupts_enabled()
+        || !in_poll()
+        || narf_lib::sync::without_interrupts(|| stackful::current_nested_blocks().is_some())
+    {
+        return false;
+    }
+    // Due wakes first: the holder may sleep.
+    let _ = narf_lib::deferred_wake::drain_and_wake();
+    // A plain task stays on its CPU during its own poll.
+    nested_round(|| poll_round(Round::LockHolders).1) != 0
+}
+
 pub fn poll_one_round() -> usize {
+    poll_round(Round::KernelTasks).0
+}
+
+/// The round. How many tasks of it completed, and how many were polled.
+fn poll_round(round: Round) -> (usize, usize) {
     let cpu = narf_lib::percpu::current_cpu();
     let cpu = if cpu < narf_lib::percpu::MAX_CPUS {
         cpu
@@ -11627,6 +11713,7 @@ pub fn poll_one_round() -> usize {
         0
     };
     let _executor = ExecutorScope::enter(cpu);
+    let _kernel = callback_state::KernelMeanwhile::new();
 
     // An executor round is this CPU's softirq context: expire its due
     // hrtimers (soft ones, and hard ones whose interrupt has not been taken —
@@ -11639,10 +11726,11 @@ pub fn poll_one_round() -> usize {
         let q = READY[cpu].lock();
         match q.as_ref() {
             Some(d) => d.len(),
-            None => return 0,
+            None => return (0, 0),
         }
     };
     let mut ready_this_round = 0usize;
+    let mut polled_this_round = 0usize;
     // Whether a task of this round took the CPU's seat in its core.
     let mut seated = false;
 
@@ -11671,7 +11759,12 @@ pub fn poll_one_round() -> usize {
         }
         // Skip user-mode tasks — see fn-level comment. Re-push so
         // the outer run loop still sees them when this returns.
-        if slot.awake.mm.is_user() {
+        let user = slot.awake.mm.is_user();
+        let skip = match round {
+            Round::KernelTasks => user,
+            Round::LockHolders => !stackful::off_cpu_lock_holder(&slot.awake),
+        };
+        if skip {
             enqueue_after_poll(cpu, slot);
             continue;
         }
@@ -11747,20 +11840,35 @@ pub fn poll_one_round() -> usize {
         if let Some(slice) = &quota_slice {
             publish_user_rt_window(cpu, start.as_cycles(), slice.view());
         }
+        #[cfg(feature = "cgroup")]
+        if user && quota_slice.as_ref().is_some_and(|slice| slice.is_empty()) {
+            stackful::stop_at_user(&slot.awake);
+        }
         // Save + restore identity around the inner poll. We're
         // running INSIDE another task's poll (the user-mode
-        // syscall handler that called sleep_pumps); a blunt
+        // syscall handler that called sleep_pumps, or a plain
+        // task that waits for a lock); a blunt
         // clear on exit would strip the outer task's
         // CURRENT_TASK + ACTIVE_USER_AS publication and break
-        // its next syscall lookup. Pumps only ever poll
-        // kernel-only tasks (the user-task skip above), so the
-        // ACTIVE_USER_AS clear is unconditional — kernel tasks
-        // don't carry their own AS publication.
+        // its next syscall lookup. A kernel task has no address
+        // space to publish, and leaves the outer one's in place. A
+        // user task gets its own for the poll, as in
+        // `run_until_empty`, and the root that was loaded before is
+        // loaded again when `handoff` goes.
         let outer_task = current_task_slot().load(Ordering::Acquire);
         let outer_as = active_user_as_slot().lock().clone();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut handoff = AddressSpaceHandoff::default();
+        if user {
+            let mm = slot.awake.mm.take();
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            handoff.prepare(mm.as_ref(), cpu);
+            let previous = core::mem::replace(&mut *active_user_as_slot().lock(), mm);
+            // `outer_as` is another reference to it.
+            drop(previous);
+        }
         current_task_slot().store(slot.id.raw(), Ordering::Release);
-        // No `*active_user_as_slot().lock() = ...` here because kernel
-        // tasks have `addr_space.is_none()` (we filtered above).
+        polled_this_round += 1;
         let poll_result = poll_with_domain(&mut slot, &mut ctx);
         let borrowed = budget_dispatch.is_some_and(|view| {
             clear_budget_window(cpu) || view.eligibility == BudgetEligibility::Borrowable
@@ -11769,6 +11877,15 @@ pub fn poll_one_round() -> usize {
             clear_budget_window(cpu);
         }
         current_task_slot().store(outer_task, Ordering::Release);
+        if user {
+            // An `execve` may have changed the task's address space.
+            let observed = active_user_as_slot().lock().take();
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            let observed = handoff.finish_poll(observed, cpu);
+            slot.awake.mm.put(observed);
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        drop(handoff);
         *active_user_as_slot().lock() = outer_as;
         let interrupt_elapsed = accounting::interrupt_cycles(cpu).saturating_sub(interrupt_start);
         let end = Instant::now();
@@ -11855,7 +11972,7 @@ pub fn poll_one_round() -> usize {
     if seated {
         core_sched::release(cpu);
     }
-    ready_this_round
+    (ready_this_round, polled_this_round)
 }
 
 /// Accumulated idle ns for `cpu` since boot, iowait included and hard-IRQ
@@ -15125,7 +15242,8 @@ pub fn yield_now() -> YieldNow {
 /// - Driver sync spin loops (NVMe, AHCI, NIC TX poll) — added so
 ///   a stuck device doesn't freeze the cursor / FB / serial
 pub mod sleep_pumps {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     const MAX_PUMPS: usize = 32;
     pub type Pump = fn();
@@ -15143,6 +15261,8 @@ pub mod sleep_pumps {
     /// into the wake→dispatch hop (the redis PING p99 tail). Excluded from
     /// `run_io`, included in `run`.
     static NESTED_SLOTS: [AtomicUsize; MAX_PUMPS] = [Z; MAX_PUMPS];
+    /// The device models of kernel tests ([`register_device_model`]).
+    static MODEL_SLOTS: [AtomicUsize; MAX_PUMPS] = [Z; MAX_PUMPS];
 
     fn register_in(slots: &[AtomicUsize], p: Pump) {
         let p_addr = p as usize;
@@ -15169,6 +15289,24 @@ pub mod sleep_pumps {
         register_in(&NESTED_SLOTS, p);
     }
 
+    /// Register a kernel test's model of a device: what the hardware does by
+    /// itself while a driver waits for it. It runs in every nested wait, also
+    /// where the other pumps do not because the waiter holds a spin lock, as a
+    /// driver may that waits for a register. So it takes no lock of a driver.
+    #[doc(hidden)]
+    pub fn register_device_model(p: Pump) {
+        register_in(&MODEL_SLOTS, p);
+    }
+
+    /// Let the device models go on, with the kernel's rights. Only a kernel test
+    /// has any.
+    pub(crate) fn step_device_models() {
+        if MODEL_SLOTS[0].load(Ordering::Acquire) != 0 {
+            let _scope = crate::domain_scope::KernelWorkScope::enter();
+            run_slots(&MODEL_SLOTS);
+        }
+    }
+
     fn run_slots(slots: &[AtomicUsize]) {
         for slot in slots.iter() {
             let p = slot.load(Ordering::Acquire);
@@ -15184,11 +15322,26 @@ pub mod sleep_pumps {
 
     /// Full run: IO/timer pumps + nested-only pumps. Called from nested
     /// sync-waits (boot-init, blocking syscalls) where the executor loop is
-    /// blocked and cannot advance peers itself. While a [`NestedBlock`] is
-    /// live on this CPU, only the IO/timer pumps run. The wait may be for
+    /// blocked and cannot advance peers itself. While the caller has a
+    /// [`NestedBlock`], only the IO/timer pumps run. The wait may be for
     /// another CPU, so its flush and barrier requests are answered first.
+    ///
+    /// The pumps belong to other drivers: they run with the kernel's rights and
+    /// allocations, not the caller's, and not at all while the caller holds a
+    /// spin lock or serves an interrupt
+    /// ([`run_kernel_work`](crate::domain_scope::run_kernel_work)).
     pub fn run() {
         narf_lib::sync::service_masked_spin();
+        step_device_models();
+        crate::domain_scope::run_kernel_work(|| {
+            // As in `bridge_pump`.
+            let _scope = narf_memory::context::MemallocScope::no_wait();
+            run_here();
+        });
+    }
+
+    /// [`run`] for a caller that is in a kernel-work scope already.
+    pub(crate) fn run_here() {
         run_slots(&SLOTS);
         if !nested_blocked() {
             run_slots(&NESTED_SLOTS);
@@ -15196,9 +15349,11 @@ pub mod sleep_pumps {
     }
 
     #[allow(clippy::declare_interior_mutable_const)]
-    const ZERO_BLOCKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    /// Live [`NestedBlock`]s, per CPU.
-    static NESTED_BLOCKS: [core::sync::atomic::AtomicU32; narf_lib::percpu::MAX_CPUS] =
+    const ZERO_BLOCKS: AtomicU32 = AtomicU32::new(0);
+    /// Live [`NestedBlock`]s that were taken on the executor's own stack, per
+    /// CPU. That stack never leaves its CPU. A task with a stack of its own has
+    /// its count with it (`KernelTask::nested_blocks`).
+    static NESTED_BLOCKS: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
         [ZERO_BLOCKS; narf_lib::percpu::MAX_CPUS];
 
     fn this_cpu() -> usize {
@@ -15207,7 +15362,7 @@ pub mod sleep_pumps {
 
     /// Held by a caller that owns a lock another task may want, for as long
     /// as it owns it: a driver's request gate held across a polled command
-    /// wait. Until it drops, a sync wait on this CPU runs the IO/timer pumps
+    /// wait. Until it drops, a sync wait of the holder runs the IO/timer pumps
     /// only, never the nested-only ones, so no task is polled on top of the
     /// holder's stack.
     ///
@@ -15217,31 +15372,65 @@ pub mod sleep_pumps {
     /// of the same controller failed with `GateTimeout`). Linux never
     /// schedules while a spinlock is held.
     ///
-    /// Blocks nest. Each is released on the CPU that took it, wherever it is
-    /// dropped.
+    /// Blocks nest. A block is its task's: a holder that sleeps and goes on on
+    /// another CPU is as protected there, and the tasks that run where it was
+    /// are not held up by it. Not `Send`, since it is counted for the stack it
+    /// was taken on.
     #[must_use = "dropping the block immediately lets nested waits poll tasks again"]
     #[derive(Debug)]
     pub struct NestedBlock {
-        cpu: usize,
+        /// `KernelTask::nested_blocks` of the task that took it, or its CPU's
+        /// entry of [`NESTED_BLOCKS`].
+        count: NonNull<AtomicU32>,
+    }
+
+    impl NestedBlock {
+        /// A block of the caller's stack that was forgotten, to end it now.
+        ///
+        /// # Safety
+        /// One block that the caller's stack took was forgotten, and is not
+        /// ended in any other way.
+        pub(crate) unsafe fn taken_here() -> Self {
+            narf_lib::sync::without_interrupts(|| Self {
+                count: crate::stackful::current_nested_blocks()
+                    .unwrap_or_else(|| NonNull::from(&NESTED_BLOCKS[this_cpu()])),
+            })
+        }
     }
 
     impl Drop for NestedBlock {
         fn drop(&mut self) {
-            let previous = NESTED_BLOCKS[self.cpu].fetch_sub(1, Ordering::AcqRel);
+            // SAFETY: the entries of `NESTED_BLOCKS` are never freed. A task's
+            // count is freed with its task, and the block, which is not `Send`,
+            // is dropped by that task.
+            let previous = unsafe { self.count.as_ref() }.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(previous != 0, "sleep_pumps: NestedBlock underflow");
         }
     }
 
-    /// Start a [`NestedBlock`] on this CPU.
+    /// Start a [`NestedBlock`] for the caller.
     pub fn block_nested() -> NestedBlock {
-        let cpu = this_cpu();
-        NESTED_BLOCKS[cpu].fetch_add(1, Ordering::AcqRel);
-        NestedBlock { cpu }
+        // Masked, so that the caller is still on the CPU whose current task it
+        // looks up when it counts itself.
+        narf_lib::sync::without_interrupts(|| {
+            let count = crate::stackful::current_nested_blocks()
+                .unwrap_or_else(|| NonNull::from(&NESTED_BLOCKS[this_cpu()]));
+            // SAFETY: a static, or the count of the task that runs here.
+            unsafe { count.as_ref() }.fetch_add(1, Ordering::AcqRel);
+            NestedBlock { count }
+        })
     }
 
-    /// Whether a [`NestedBlock`] is live on this CPU.
+    /// Whether the caller has a live [`NestedBlock`], or the executor below it
+    /// does.
     pub fn nested_blocked() -> bool {
-        NESTED_BLOCKS[this_cpu()].load(Ordering::Acquire) != 0
+        narf_lib::sync::without_interrupts(|| {
+            NESTED_BLOCKS[this_cpu()].load(Ordering::Acquire) != 0
+                || crate::stackful::current_nested_blocks().is_some_and(|count| {
+                    // SAFETY: the count of the task that runs here.
+                    unsafe { count.as_ref() }.load(Ordering::Acquire) != 0
+                })
+        })
     }
 
     /// IO/timer pumps ONLY — excludes nested-only pumps. Called from
@@ -15326,14 +15515,30 @@ pub fn cooperative_yield() -> bool {
 /// still sees timer-wheel timers — request timeouts — expire. Never
 /// inlined: `responsive_spin_until` is inlined into hundreds of driver
 /// waits, and this body must not land in each of their frames.
+///
+/// None of it is the waiter's work: see [`domain_scope::run_kernel_work`] for
+/// what it runs with, and for the waiters that must not run it.
 #[inline(never)]
 fn bridge_pump() {
     if narf_lib::panic_cpu::on_this_cpu() {
         // The pumps and timers may want what a stopped CPU holds.
         return;
     }
-    sleep_pumps::run();
-    let _ = narf_time::hrtimer::hrtimer_run_softirq();
+    sleep_pumps::step_device_models();
+    domain_scope::run_kernel_work(|| {
+        // On the stack of whoever waits, which must not go to sleep in their middle.
+        let _scope = narf_memory::context::MemallocScope::no_wait();
+        sleep_pumps::run_here();
+        let _ = narf_time::hrtimer::hrtimer_run_softirq();
+    });
+}
+
+/// [`bridge_pump`], and when it is due again: a timer is served within a tick even where
+/// `done` or a turn of the loop is slow, as in an emulated machine.
+#[inline(never)]
+fn bridge_pump_for_a_tick() -> narf_time::Deadline {
+    bridge_pump();
+    narf_time::Deadline::after_ms(1)
 }
 
 #[inline]
@@ -15342,6 +15547,7 @@ pub fn responsive_spin_until<F: FnMut() -> bool>(
     deadline: narf_time::Deadline,
 ) -> bool {
     let mut i: u32 = 0;
+    let mut next_pump = deadline;
     loop {
         if done() {
             note_forward_progress();
@@ -15354,10 +15560,11 @@ pub fn responsive_spin_until<F: FnMut() -> bool>(
             }
             return done;
         }
-        if i & 0xFFF == 0 {
-            bridge_pump();
+        let pump = i & 0xFFF == 0 || next_pump.expired();
+        if pump {
+            next_pump = bridge_pump_for_a_tick();
         }
-        if i & 0xFF == 0 {
+        if pump || i & 0xFF == 0 {
             narf_lib::sync::service_masked_spin();
         }
         core::hint::spin_loop();
@@ -15493,6 +15700,49 @@ fn sleeping_wait_exit(unmasked: bool) {
 /// runs the pumps, timers or another task.
 pub fn block_on_spin<F: Future>(fut: F) -> F::Output {
     block_on_inner(fut, /* allow_halt = */ false)
+}
+
+/// Drive a future to completion from synchronous code that may run anywhere: a
+/// system call, a poll of some task, the holder of a
+/// [`DeviceLock`](device_lock::DeviceLock) or of a spin lock.
+///
+/// A driver's synchronous callback (a transmit hook, a register accessor, a
+/// block read) does not choose who calls it. [`block_on`] panics inside a poll,
+/// since the executor cannot go on until it returns. This is [`block_on`] where
+/// that is allowed. Everywhere else it polls the future again and again, and in
+/// between gives way to the other tasks of the CPU
+/// ([`give_way`](device_lock::give_way)), or, where the caller keeps the CPU or
+/// has no stack to leave, runs the sleep pumps and timers as
+/// [`block_on_spin`] does.
+///
+/// The future must not depend on another task of this CPU, since there may be
+/// none that can run: it polls its device, or is completed by an interrupt or
+/// a timer, and it should give up by itself after a time.
+pub fn block_on_any<F: Future>(fut: F) -> F::Output {
+    if !in_poll() && narf_lib::context::may_sleep() {
+        return block_on(fut);
+    }
+    let mut fut = core::pin::pin!(fut);
+    // Polled again after each step, so nothing has to wake it.
+    let mut ctx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = fut.as_mut().poll(&mut ctx) {
+            return value;
+        }
+        if !device_lock::give_way() {
+            bridge_pump();
+            narf_lib::sync::service_masked_spin();
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Whether the caller is inside a task's poll.
+fn in_poll() -> bool {
+    // A task that the timer moves during the lookup could find the CPU it left
+    // without a task, and take itself for none.
+    let _stay = preempt_disable();
+    current_task_slot().load(Ordering::Acquire) != TaskId::NONE.raw()
 }
 
 /// Whether a bridge may halt for an interrupt: not in a panic, which keeps

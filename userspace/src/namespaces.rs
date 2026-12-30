@@ -37,6 +37,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::KernelCharge;
 
 use crate::time_ns::{TimeNamespace, CLONE_NEWTIME};
@@ -758,6 +759,28 @@ pub const CLONE_NEWPID: u64 = 0x2000_0000;
 /// `CLONE_NEWNET` (Linux) — fresh network namespace.
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
 
+/// Whether the memory cgroup of the current task has room for the namespaces that a clone(2)
+/// or unshare(2) with `flags` makes: -ENOMEM if not. They are charged as they are made, with
+/// locks held. The one of the network has a charge of its own ([`NetNamespace::memory`]).
+pub fn room_for(flags: u64) -> bool {
+    const OTHERS: u64 = CLONE_NEWCGROUP
+        | CLONE_NEWUTS
+        | CLONE_NEWIPC
+        | CLONE_NEWUSER
+        | CLONE_NEWPID
+        | crate::time_ns::CLONE_NEWTIME;
+    let mut size = 0;
+    if flags & OTHERS != 0 {
+        size += narf_memory::PAGE_SIZE;
+    }
+    if flags & CLONE_NEWNS != 0 {
+        let from = crate::handlers::current_mount_namespace()
+            .unwrap_or_else(narf_filesystem::initial_mount_ns);
+        size += narf_memory::PAGE_SIZE + from.copy_bytes();
+    }
+    size == 0 || narf_memory::kmem::charge_first(size)
+}
+
 // ── UTS namespace ────────────────────────────────────────────────
 
 /// Bound matches Linux's `__NEW_UTS_LEN = 64`. NARF's POSIX
@@ -784,6 +807,8 @@ pub struct UtsNamespace {
     /// any `unshare(CLONE_NEWUSER)`. Keeping it an Option lets the boot-time
     /// constructors run before the initial user namespace is materialised.
     owner: Option<Arc<UserNamespace>>,
+    /// `uts_ns_cache` is SLAB_ACCOUNT.
+    _memory: KernelCharge,
     inner: IrqSafeSpinLock<UtsInner>,
 }
 
@@ -807,6 +832,7 @@ impl UtsNamespace {
         let ns = Arc::new(Self {
             id,
             owner: None,
+            _memory: KernelCharge::NONE,
             inner: IrqSafeSpinLock::new(UtsInner {
                 hostname: String::from(DEFAULT_HOSTNAME),
                 domainname: String::from("(none)"),
@@ -841,6 +867,7 @@ impl UtsNamespace {
         let ns = Arc::new(Self {
             id: alloc_ns_id(),
             owner,
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
             inner: IrqSafeSpinLock::new(UtsInner {
                 hostname: g.hostname.clone(),
                 domainname: g.domainname.clone(),
@@ -947,19 +974,20 @@ impl NetNamespace {
             prefix_len: 8,
         };
         let owner_id = owner.as_ref().map_or(0, |u| u.id());
-        let root = owner.as_ref().and_then(|u| {
-            let uid = u.translate_uid_range_to_host(0, 1)?;
-            Some((uid, u.translate_gid_range_to_host(0, 1)?))
-        });
+        let owns = owner
+            .clone()
+            .map(|owner| owner as Arc<dyn narf_filesystem::NsOwner>);
+        let root = owns.as_ref().map_or((0, 0), |owner| owner.root_ids());
         let ns = Arc::new(Self {
             id: alloc_ns_id(),
             owner,
-            root: root.unwrap_or((0, 0)),
+            root,
             _memory: memory,
             inner: IrqSafeSpinLock::new(NetInner {
                 ifaces: alloc::vec![lo],
             }),
         });
+        narf_filesystem::net_owner::register(ns.id, owns);
         // `copy_net_ns` → `setup_net`: the pernet inits, `loopback_net_init`
         // among them, run before the namespace is published. `Drop` runs
         // the matching `release_network_namespace`.
@@ -1005,6 +1033,7 @@ impl Drop for NetNamespace {
         // reached through.
         ns_tree_remove(self.id);
         narf_net::release_network_namespace(self.id);
+        narf_filesystem::net_owner::unregister(self.id);
     }
 }
 
@@ -1026,6 +1055,8 @@ pub struct IpcNamespace {
     next_shm_id: AtomicU32,
     next_sem_id: AtomicU32,
     next_msg_id: AtomicU32,
+    /// `create_ipc_ns` allocates it with GFP_KERNEL_ACCOUNT.
+    _memory: KernelCharge,
     inner: IrqSafeSpinLock<IpcInner>,
 }
 
@@ -1067,6 +1098,7 @@ impl IpcNamespace {
             next_shm_id: AtomicU32::new(1),
             next_sem_id: AtomicU32::new(1),
             next_msg_id: AtomicU32::new(1),
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
             inner: IrqSafeSpinLock::new(IpcInner::default()),
         });
         register_ns(&ns, ns_type::IPC, owner_id);
@@ -1193,13 +1225,6 @@ fn global_ipc() -> Arc<IpcNamespace> {
     g.as_ref().expect("just inserted").clone()
 }
 
-fn ensure_uts_table() {
-    let mut g = UTS_BY_TASK.lock();
-    if g.is_none() {
-        *g = Some(BTreeMap::new());
-    }
-}
-
 fn ensure_net_table() {
     let mut g = NET_BY_TASK.lock();
     if g.is_none() {
@@ -1213,11 +1238,15 @@ fn ipc_task_shard(task: u64) -> &'static IpcTaskShard {
 }
 
 fn install_ipc_ns(task: u64, ns: Arc<IpcNamespace>) {
-    let mut g = ipc_task_shard(task).namespaces.lock();
-    if g.is_none() {
-        *g = Some(BTreeMap::new());
-    }
-    g.as_mut().expect("just inserted").insert(task, ns);
+    // Dropped after the table's lock is released: with its last reference a namespace takes
+    // the tables of semaphores and message queues, and with these locked a task's namespace
+    // is looked up here.
+    let old = ipc_task_shard(task)
+        .namespaces
+        .lock()
+        .get_or_insert_with(BTreeMap::new)
+        .insert(task, ns);
+    drop(old);
 }
 
 /// Look up the calling task's UTS namespace. Returns the global
@@ -1291,11 +1320,7 @@ pub fn unshare_uts(task: u64) {
     // `copy_utsname` stamps the creating task's user namespace onto the new
     // one; that is what the later CAP_SYS_ADMIN check is measured against.
     let fresh = UtsNamespace::clone_from_in(&cur, user_ns_of(task));
-    ensure_uts_table();
-    let mut g = UTS_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, fresh);
-    }
+    setns_uts(task, fresh);
 }
 
 /// Install a fresh per-task net namespace (just `lo`), with the memory that
@@ -1324,11 +1349,12 @@ pub fn unshare_ipc(task: u64) {
 // `Arc` through these shared install routines.
 
 pub fn setns_uts(task: u64, ns: Arc<UtsNamespace>) {
-    ensure_uts_table();
-    let mut g = UTS_BY_TASK.lock();
-    if let Some(map) = g.as_mut() {
-        map.insert(task, ns);
-    }
+    // Dropped after the table's lock is released, as in `setns_net`.
+    let old = UTS_BY_TASK
+        .lock()
+        .get_or_insert_with(BTreeMap::new)
+        .insert(task, ns);
+    drop(old);
 }
 
 pub fn setns_net(task: u64, ns: Arc<NetNamespace>) {
@@ -1356,21 +1382,30 @@ fn setns_initial_net(task: u64) {
 }
 
 fn setns_initial_ipc(task: u64) {
-    if let Some(map) = ipc_task_shard(task).namespaces.lock().as_mut() {
-        map.remove(&task);
-    }
+    // Dropped after the table's lock is released, as in `install_ipc_ns`.
+    let old = ipc_task_shard(task)
+        .namespaces
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(&task));
+    drop(old);
+}
+
+fn setns_initial_uts(task: u64) {
+    // Dropped after the table's lock is released, as in `setns_net`.
+    let old = UTS_BY_TASK
+        .lock()
+        .as_mut()
+        .and_then(|map| map.remove(&task));
+    drop(old);
 }
 
 /// Drop the task-owned references to namespaces. Namespace fds and sockets
 /// retain their own `Arc`, so final teardown occurs only after those close.
 pub fn release_task(task: u64) {
-    if let Some(map) = UTS_BY_TASK.lock().as_mut() {
-        map.remove(&task);
-    }
+    setns_initial_uts(task);
     setns_initial_net(task);
-    if let Some(map) = ipc_task_shard(task).namespaces.lock().as_mut() {
-        map.remove(&task);
-    }
+    setns_initial_ipc(task);
     crate::time_ns::release_task(task);
 }
 
@@ -1478,6 +1513,8 @@ pub struct UserNamespace {
     _held: Option<crate::ucounts::Holding>,
     /// The keyrings that it keeps for its users.
     keyrings: crate::keyring::NsKeyrings,
+    /// `user_ns_cachep` is SLAB_ACCOUNT.
+    _memory: KernelCharge,
     inner: IrqSafeSpinLock<UserInner>,
 }
 
@@ -1496,6 +1533,12 @@ impl narf_filesystem::NsOwner for UserNamespace {
     }
     fn ns_id(&self) -> u64 {
         self.id
+    }
+    fn root_ids(&self) -> (u32, u32) {
+        (
+            self.translate_uid_range_to_host(0, 1).unwrap_or(0),
+            self.translate_gid_range_to_host(0, 1).unwrap_or(0),
+        )
     }
 }
 
@@ -1524,6 +1567,7 @@ impl UserNamespace {
             above: None,
             _held: None,
             keyrings: crate::keyring::NsKeyrings::new(),
+            _memory: KernelCharge::NONE,
             inner: IrqSafeSpinLock::new(UserInner {
                 uid_map: alloc::vec![IdMapEntry {
                     inner_start: 0,
@@ -1590,6 +1634,7 @@ impl UserNamespace {
             above: Some(Arc::new(above)),
             _held: held,
             keyrings: crate::keyring::NsKeyrings::new(),
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
             inner: IrqSafeSpinLock::new(UserInner {
                 setgroups_allowed,
                 ..UserInner::default()
@@ -2186,7 +2231,7 @@ impl Drop for UserNamespace {
     }
 }
 
-/// A namespace file descriptor. `Arc<NsFd>` is installed in the fd
+/// A namespace file descriptor. `TcbArc<NsFd>` is installed in the fd
 /// table; `setns` recovers it through `FileOps::as_any`.
 #[derive(Debug)]
 pub struct NsFd {
@@ -2194,8 +2239,8 @@ pub struct NsFd {
 }
 
 impl NsFd {
-    pub fn new(held: HeldNs) -> Arc<Self> {
-        Arc::new(Self { held })
+    pub fn new(held: HeldNs) -> TcbArc<Self> {
+        TcbArc::new(Self { held })
     }
     pub fn held(&self) -> &HeldNs {
         &self.held
@@ -2279,6 +2324,20 @@ pub fn user_ns_by_id(id: NsId) -> Option<Arc<UserNamespace>> {
         return None;
     }
     live.object.into_any_arc().downcast::<UserNamespace>().ok()
+}
+
+/// The user namespace that the network namespace `net_ns_id` belongs to; `None`
+/// for one that ended.
+pub(crate) fn net_ns_owner(net_ns_id: NsId) -> Option<Arc<UserNamespace>> {
+    // Not the namespace itself: its end is not for one who asks here.
+    let owner = match net_ns_id {
+        0 => 0,
+        _ => ns_tree_lookup(net_ns_id)?.owner_user_ns,
+    };
+    match owner {
+        0 => Some(initial_net_ns().owner_user_ns()),
+        owner => user_ns_by_id(owner),
+    }
 }
 
 /// `ns->ops->owner(ns)` — the user namespace a namespace belongs to.
@@ -2372,7 +2431,7 @@ pub fn task_is_in_namespace(task: u64, held: &HeldNs) -> bool {
 /// `None` for flavours NARF doesn't track per-task yet for `task`
 /// (e.g. a mount-ns the task hasn't unshared). Used by the
 /// `/proc/<pid>/ns/<flavour>` open path.
-pub fn ns_fd_for(task: u64, flavour: NsFlavour) -> Option<Arc<NsFd>> {
+pub fn ns_fd_for(task: u64, flavour: NsFlavour) -> Option<TcbArc<NsFd>> {
     let held = match flavour {
         NsFlavour::Uts => HeldNs::Uts(current_uts_ns(task)),
         // A task that has not unshared IS in the initial namespace, so the
@@ -2459,17 +2518,21 @@ pub fn install_held_ns(caller: u64, outer_pid: u64, held: &HeldNs, nstype: u64) 
 
 #[doc(hidden)]
 pub fn __test_reset_all() {
-    *UTS_BY_TASK.lock() = None;
-    let nets = NET_BY_TASK.lock().take();
-    drop(nets);
+    // What a namespace takes with it goes with no lock of these tables held.
+    fn clear<T>(slot: &IrqSafeSpinLock<Option<T>>) {
+        let old = slot.lock().take();
+        drop(old);
+    }
+    clear(&UTS_BY_TASK);
+    clear(&NET_BY_TASK);
     for shard in &IPC_BY_TASK {
-        *shard.namespaces.lock() = None;
+        clear(&shard.namespaces);
     }
     crate::time_ns::__test_reset();
     crate::cred::update_all(|cred| cred.user_ns = None);
-    *GLOBAL_UTS.lock() = None;
-    *GLOBAL_IPC.lock() = None;
-    *GLOBAL_USER.lock() = None;
+    clear(&GLOBAL_UTS);
+    clear(&GLOBAL_IPC);
+    clear(&GLOBAL_USER);
 }
 
 /// Namespace ucount limit domains (#4120; Linux kernel/ucount.c +

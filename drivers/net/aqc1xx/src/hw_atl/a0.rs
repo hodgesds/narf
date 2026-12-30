@@ -15,6 +15,7 @@
 
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::{narf_scheduler, narf_time};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 
 use crate::hw::{read_reg, write_reg};
 use crate::hw::{
@@ -139,6 +140,15 @@ pub struct HwAtlA0;
 
 /// `hw_atl_ops_a0`.
 pub static HW_ATL_OPS_A0: HwAtlA0 = HwAtlA0;
+
+impl dyn HwOps {
+    /// Whether this is `hw_atl_ops_a0`. Asked of the type: the tables have no
+    /// size, so two of them may lie at one address.
+    pub fn is_a0(&self) -> bool {
+        let ops: &dyn core::any::Any = self;
+        ops.is::<HwAtlA0>()
+    }
+}
 
 impl HwOps for HwAtlA0 {
     fn name(&self) -> &'static str {
@@ -291,6 +301,7 @@ impl HwOps for HwAtlA0 {
                     if ring.read_desc_dword(1, 2) as u16 & RXD_WB_DD == 0 {
                         break;
                     }
+                    dma_rmb();
                     let status_len = (1514u32 << 16) | 3;
                     ring.write_desc_dword(head, 2, status_len);
                     RxdWb {
@@ -554,7 +565,7 @@ pub fn hw_atl_a0_hw_ring_tx_xmit(hw: &mut AqHw, ring: &mut AqRing, frags: u32) -
         ring.write_desc(ring.sw_tail, txd.words());
         ring.sw_tail = ring.next_dx(ring.sw_tail);
     }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    dma_wmb();
     b0ring::tx_ring_tail_update(hw, ring);
     hw.err_from_flags()
 }

@@ -25,8 +25,8 @@ mod rng;
 mod stall;
 mod workload;
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use crate::dev::ImageDev;
 use crate::model::Model;
@@ -123,7 +123,7 @@ fn verdict(image: &Path, expected: &Model, scratch: &Path) -> Result<(), String>
             d.join("\n  ")
         ));
     }
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(image, 512));
     let fs = narf::mount(dev).map_err(|e| format!("remount: {e}"))?;
     let narf = narf::walk(&fs.root())?;
     drop(fs);
@@ -149,7 +149,7 @@ fn baseline(o: &Opts, seed: u64) -> Result<String, String> {
         seed,
     );
     let model = Model::load_host(&fx.tree);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
     check_statfs(&fx.image, &fs).map_err(|e| format!("at mount: {e}"))?;
     let mut w = Workload::new(seed, model, &fs);
@@ -194,7 +194,7 @@ fn sb_field(image: &Path, name: &str) -> String {
 /// recorded overhead (which Linux recomputes to the same value), the
 /// superblock's free counts, and `f_bavail` less the root reserve and
 /// `ext4_calculate_resv_clusters`' min(2%, 4096) blocks.
-fn check_statfs(image: &Path, fs: &Arc<dyn narf_filesystem::FsInstance>) -> Result<(), String> {
+fn check_statfs(image: &Path, fs: &TcbArc<dyn narf_filesystem::FsInstance>) -> Result<(), String> {
     let st = host::block_on(fs.statfs()).map_err(|e| format!("statfs: {e:?}"))?;
     let field = |name: &str| -> Result<u64, String> {
         sb_field(image, name)
@@ -224,7 +224,7 @@ fn check_statfs(image: &Path, fs: &Arc<dyn narf_filesystem::FsInstance>) -> Resu
 /// against the on-disk `i_links_count` (`ext4_iget` → `set_nlink`).
 fn check_links(
     image: &Path,
-    root: &Arc<dyn narf_filesystem::DirOps>,
+    root: &TcbArc<dyn narf_filesystem::DirOps>,
     model: &Model,
 ) -> Result<(), String> {
     let mut dirs = vec!["/".to_string()];
@@ -316,7 +316,8 @@ fn lifecycle(o: &Opts, seed: u64) -> Result<String, String> {
         let mounts_before: u32 = sb_field(&fx.image, "Mount count").parse().unwrap_or(0);
         let seq_before = sb_field(&fx.image, "Journal sequence");
         let uuid = narf::image_uuid(&fx.image);
-        let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+        let dev: TcbArc<dyn narf_block::BlockDeviceSync> =
+            TcbArc::new(ImageDev::open(&fx.image, 512));
         let fs = narf::mount_root_rw(dev, &uuid).map_err(|e| format!("root-rw mount: {e:?}"))?;
         let state = sb_field(&fx.image, "Filesystem state");
         let features = sb_field(&fx.image, "Filesystem features");
@@ -411,7 +412,7 @@ fn gate(o: &Opts, seed: u64) -> Result<String, String> {
         std::fs::copy(&fx.image, &image).unwrap();
         debugfs_w(&image, cmd);
         let before = std::fs::read(&image).unwrap();
-        let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&image, 512));
+        let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&image, 512));
         match narf::mount_root_rw(dev, &uuid) {
             Err(narf_filesystem::FsError::ReadOnly) => {}
             other => {
@@ -437,7 +438,7 @@ fn gate(o: &Opts, seed: u64) -> Result<String, String> {
     debugfs_w(&image, "unlink /orphan");
     debugfs_w(&image, &format!("sif <{ino}> links_count 0"));
     debugfs_w(&image, &format!("ssv last_orphan {ino}"));
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&image, 512));
     let fs = narf::mount_root_rw(dev, &uuid)
         .map_err(|e| format!("root-rw must mount a filesystem with an orphan list: {e:?}"))?;
     drop(fs);
@@ -476,7 +477,7 @@ fn uninit(o: &Opts, seed: u64) -> Result<String, String> {
         ));
     }
     let mut model = Model::load_host(&fx.tree);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
     let root = fs.root();
     let mut rng = rng::Rng::new(seed);
@@ -551,7 +552,7 @@ fn htree(o: &Opts, seed: u64) -> Result<String, String> {
     };
     let fx = fixture::build(&o.workdir, &name, &spec, seed);
     let model = Model::load_host(&fx.tree);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
     check_statfs(&fx.image, &fs).map_err(|e| format!("1 KiB blocks at mount: {e}"))?;
     let mut w = Workload::new(seed, model, &fs);
@@ -626,7 +627,8 @@ fn extents(o: &Opts, seed: u64) -> Result<String, String> {
         };
         let fx = fixture::build(&o.workdir, &name, &spec, seed);
         let mut model = Model::load_host(&fx.tree);
-        let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+        let dev: TcbArc<dyn narf_block::BlockDeviceSync> =
+            TcbArc::new(ImageDev::open(&fx.image, 512));
         let fs = narf::mount(dev)?;
         let root = fs.root();
         let bs = u64::from(block_size);
@@ -793,7 +795,7 @@ fn replay(o: &Opts, seed: u64) -> Result<String, String> {
     for read_only in [false, true] {
         let image = dir.join(format!("narf-{read_only}.img"));
         std::fs::copy(&dirty, &image).unwrap();
-        let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&image, 512));
+        let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&image, 512));
         let fs = narf::mount_with(dev, "", read_only)?;
         drop(fs);
         narf_block::registry::__reset_for_test();
@@ -978,9 +980,9 @@ fn crash_one(
     let base = dir.join("base.img");
     std::fs::copy(&fx.image, &base).unwrap();
     let model = Model::load_host(&fx.tree);
-    let dev = Arc::new(ImageDev::open(&fx.image, 512));
+    let dev = TcbArc::new(ImageDev::open(&fx.image, 512));
     dev.set_recording(true);
-    let fs = narf::mount(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>)?;
+    let fs = narf::mount(dev.clone())?;
     // The smallest journal gets enough operations to go round its 1024
     // blocks several times.
     let scale = if label == "1k-small-journal" { 4 } else { 1 };
@@ -1128,8 +1130,8 @@ fn crash_one(
             }
             if after_commit && matches!(model, CutModel::Prefix) {
                 // NARF recovers its own log, to the tree e2fsck reached.
-                let ro = Arc::new(ImageDev::open(&narf_image, 512));
-                let fs = narf::mount_with(ro as Arc<dyn narf_block::BlockDeviceSync>, "", true)
+                let ro = TcbArc::new(ImageDev::open(&narf_image, 512));
+                let fs = narf::mount_with(ro as TcbArc<dyn narf_block::BlockDeviceSync>, "", true)
                     .map_err(|e| format!("cut {cut}: NARF recovery mount: {e}"))?;
                 drop(fs);
                 narf_block::registry::__reset_for_test();
@@ -1189,10 +1191,10 @@ fn debugfs_cat(image: &Path, path: &str) -> Option<Vec<u8>> {
 
 /// Write `data` to a new file `name` under `root`.
 async fn create_with(
-    root: &Arc<dyn narf_filesystem::DirOps>,
+    root: &TcbArc<dyn narf_filesystem::DirOps>,
     name: &str,
     data: &[u8],
-) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+) -> Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
     let f = root.create(name).await?;
     let mut off = 0usize;
     while off < data.len() {
@@ -1219,7 +1221,7 @@ fn reuse(o: &Opts, seed: u64) -> Result<String, String> {
         ..fixture::Spec::root()
     };
     let fx = fixture::build(&o.workdir, &name, &spec, seed);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
     let root = fs.root();
     let mut rng = rng::Rng::new(seed);
@@ -1285,8 +1287,8 @@ fn abort(o: &Opts, seed: u64) -> Result<String, String> {
         ..fixture::Spec::root()
     };
     let fx = fixture::build(&o.workdir, &name, &spec, seed);
-    let dev = Arc::new(ImageDev::open(&fx.image, 512));
-    let fs = narf::mount(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>)?;
+    let dev = TcbArc::new(ImageDev::open(&fx.image, 512));
+    let fs = narf::mount(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>)?;
     let root = fs.root();
     let mut rng = rng::Rng::new(seed);
     let kept: Vec<u8> = (0..64 * 1024).map(|_| rng.next() as u8).collect();
@@ -1412,7 +1414,7 @@ fn copy_image(dir: &Path, from: &Path, name: &str) -> PathBuf {
 
 /// Mount `image` with NARF (`read_only`, mount `options`) and unmount it.
 fn mount_cycle(image: &Path, options: &str, read_only: bool) -> Result<(), String> {
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(image, 512));
     let fs = narf::mount_with(dev, options, read_only)?;
     drop(fs);
     narf_block::registry::__reset_for_test();
@@ -1505,7 +1507,8 @@ fn orphan(o: &Opts, seed: u64) -> Result<String, String> {
         };
         let fx = fixture::build(&o.workdir, &name, &spec, seed);
         let dir = o.workdir.join(&name);
-        let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+        let dev: TcbArc<dyn narf_block::BlockDeviceSync> =
+            TcbArc::new(ImageDev::open(&fx.image, 512));
         let fs = narf::mount(dev)?;
         let root = fs.root();
         let mut rng = rng::Rng::new(seed);
@@ -1630,7 +1633,8 @@ fn orphan_rmdir(o: &Opts, seed: u64) -> Result<(), String> {
         };
         let fx = fixture::build(&o.workdir, &name, &spec, seed);
         let dir = o.workdir.join(&name);
-        let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+        let dev: TcbArc<dyn narf_block::BlockDeviceSync> =
+            TcbArc::new(ImageDev::open(&fx.image, 512));
         let fs = narf::mount(dev)?;
         let root = fs.root();
         let gone = host::block_on(async {
@@ -1705,7 +1709,7 @@ fn orphan_list_rules(dir: &Path, crashed: &Path, ino: u32) -> Result<(), String>
     {
         let dev = ImageDev::open(&image, 512);
         dev.set_read_only(true);
-        let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(dev);
+        let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(dev);
         let fs = narf::mount_with(dev, "noload", true)?;
         drop(fs);
         narf_block::registry::__reset_for_test();
@@ -1725,7 +1729,7 @@ fn orphan_list_rules(dir: &Path, crashed: &Path, ino: u32) -> Result<(), String>
     // `ERROR_FS`, read-only: the list stays; recovery still completes.
     let image = copy_image(dir, crashed, "errors-ro");
     debugfs_w(&image, "ssv state 3");
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&image, 512));
     let fs = narf::mount_with(dev, "", true)?;
     if orphan_record(&image).1 != ino {
         return Err("with errors a read-only mount must keep the list".into());
@@ -1801,7 +1805,7 @@ fn orphan_truncate(o: &Opts, seed: u64) -> Result<(), String> {
         ..fixture::Spec::root()
     };
     let fx = fixture::build(&o.workdir, &name, &spec, seed);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(ImageDev::open(&fx.image, 512));
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(ImageDev::open(&fx.image, 512));
     let fs = narf::mount(dev)?;
     let mut rng = rng::Rng::new(seed ^ 7);
     let data: Vec<u8> = (0..64 * 1024).map(|_| rng.next() as u8).collect();

@@ -33,9 +33,10 @@
 //! ports disabled; Linux uses the MMIO window at `FCH_PM_BASE`
 //! (`0xFED80300`) there, and the index pair below that revision. The
 //! base discovery itself changed at revision `0x49` (DecodeEn at PM
-//! `0x00` instead of `SmBus0En` at `0x2c`). This driver is the only
-//! code that touches either window; the module-private host lock
-//! serialises every access.
+//! `0x00` instead of `SmBus0En` at `0x2c`). The module-private host lock
+//! serialises every access of this driver. The index pair, and the mailbox
+//! ports of the microcontroller, are the chipset's and not this driver's, so
+//! they are claimed for each access (`request_muxed_region`).
 //!
 //! The driver is SMBus-only: [`I2cBus::transfer`] (raw I2C) is
 //! unsupported, as Linux's piix4 has no `master_xfer`.
@@ -48,7 +49,7 @@ use alloc::vec::Vec;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_bus::{BusDevice, BusDeviceCap, MatchKind, PciMatch};
+use narf_bus::{BusDevice, BusDeviceCap, MatchKind, PciMatch, PortClaim};
 use narf_capabilities::{Cap, Write};
 use narf_lib::mutex::Mutex as AsyncMutex;
 
@@ -91,7 +92,14 @@ const SMBSLVCNT_RELEASE: u8 = 0x20;
 /// IMC attempts.
 const MAX_TIMEOUT: u32 = 500;
 
+/// Ports of a host (`SMBIOSIZE`), and the name they are held under.
+const SMBIOSIZE: u32 = 9;
+const DRIVER_NAME: &str = "piix4_smbus";
+
 const SB800_PIIX4_SMB_IDX: u16 = 0xcd6;
+const SB800_PIIX4_SMB_MAP_SIZE: u32 = 2;
+/// The holder of the power management registers during an access.
+const PM_HOLDER: &str = "sb800_piix4_smb";
 /// `FCH_PM_BASE`: MMIO view of PMx00..PMx07.
 const FCH_PM_BASE: u64 = 0xFED8_0300;
 const SB800_PIIX4_FCH_PM_SIZE: u64 = 8;
@@ -124,21 +132,40 @@ fn log(args: core::fmt::Arguments<'_>) {
 /// Port I/O the SMBus hosts, the PM index pair and the IMC mailbox are
 /// reached through. A seam so tests can drive the driver against a
 /// register model.
+#[async_trait]
 pub trait PortIo: Send + Sync + core::fmt::Debug {
     fn inb(&self, port: u16) -> u8;
     fn outb(&self, port: u16, value: u8);
+
+    /// Claim ports for this driver alone (`request_region`). A model has no
+    /// other driver to keep out, and `None`.
+    fn claim(&self, _base: u16, _len: u32, _holder: &str) -> Result<Option<PortClaim>, I2cError> {
+        Ok(None)
+    }
+
+    /// Claim ports that other drivers use too, for one access
+    /// (`request_muxed_region`).
+    async fn claim_muxed(
+        &self,
+        _base: u16,
+        _len: u32,
+        _holder: &str,
+    ) -> Result<Option<PortClaim>, I2cError> {
+        Ok(None)
+    }
 }
 
 /// Real x86 port I/O.
 #[derive(Debug)]
 pub struct HwPortIo;
 
+#[async_trait]
 impl PortIo for HwPortIo {
     #[cfg(target_arch = "x86_64")]
     fn inb(&self, port: u16) -> u8 {
         // SAFETY: every port this driver touches — its SMBus host
         // windows, the PM index pair and the IMC mailbox — belongs to
-        // the FCH it was probed on.
+        // the FCH it was probed on, and is claimed through this seam.
         unsafe { narf_arch::x86_64::io_port::inb(port) }
     }
 
@@ -155,6 +182,24 @@ impl PortIo for HwPortIo {
 
     #[cfg(not(target_arch = "x86_64"))]
     fn outb(&self, _port: u16, _value: u8) {}
+
+    fn claim(&self, base: u16, len: u32, holder: &str) -> Result<Option<PortClaim>, I2cError> {
+        narf_bus::claim_ports(base, len, holder)
+            .map(Some)
+            .map_err(|_| I2cError::Busy)
+    }
+
+    async fn claim_muxed(
+        &self,
+        base: u16,
+        len: u32,
+        holder: &str,
+    ) -> Result<Option<PortClaim>, I2cError> {
+        narf_bus::claim_ports_muxed(base, len, holder)
+            .await
+            .map(Some)
+            .map_err(|_| I2cError::Busy)
+    }
 }
 
 /// FCH power-management registers PMx00.. (DecodeEn, SMBus0 port
@@ -162,12 +207,19 @@ impl PortIo for HwPortIo {
 pub trait FchPm: Send + Sync + core::fmt::Debug {
     fn read8(&self, reg: u8) -> u8;
     fn write8(&self, reg: u8, value: u8);
+
+    /// The ports to claim around an access, if it goes through ports.
+    fn ports(&self) -> Option<(u16, u32)> {
+        None
+    }
 }
 
 /// PM registers through the `FCH_PM_BASE` MMIO window.
 #[derive(Debug)]
 struct PmMmio {
     va: u64,
+    /// Given back with the driver's state.
+    _claim: narf_bus::MmioClaim,
 }
 
 impl FchPm for PmMmio {
@@ -201,6 +253,10 @@ impl FchPm for PmIndexed {
         self.io.outb(SB800_PIIX4_SMB_IDX, reg);
         self.io.outb(SB800_PIIX4_SMB_IDX + 1, value);
     }
+
+    fn ports(&self) -> Option<(u16, u32)> {
+        Some((SB800_PIIX4_SMB_IDX, SB800_PIIX4_SMB_MAP_SIZE))
+    }
 }
 
 // ── Host transactions ────────────────────────────────────────────────
@@ -210,9 +266,25 @@ impl FchPm for PmIndexed {
 struct Host {
     io: Arc<dyn PortIo>,
     smba: u16,
+    /// Given back with the driver's state. `None` for a model.
+    _ports: Option<PortClaim>,
 }
 
 impl Host {
+    /// Claim the ports of the host at `smba`. `None` when another driver has
+    /// one of them.
+    fn claim(io: &Arc<dyn PortIo>, smba: u16) -> Option<Self> {
+        let Ok(ports) = io.claim(smba, SMBIOSIZE, DRIVER_NAME) else {
+            log(format_args!("SMBus region {smba:#x} already in use!"));
+            return None;
+        };
+        Some(Self {
+            io: io.clone(),
+            smba,
+            _ports: ports,
+        })
+    }
+
     fn inb(&self, off: u16) -> u8 {
         self.io.inb(self.smba + off)
     }
@@ -424,6 +496,10 @@ impl Sb800Mux {
     /// `piix4_imc_sleep` / `piix4_imc_wakeup`: IMC mailbox command 0x96
     /// with the ownership request (`0xB4`) or release (`0xB5`).
     async fn imc_handshake(&self, flag: u8) -> Result<(), I2cError> {
+        let _ports = self
+            .io
+            .claim_muxed(KERNCZ_IMC_IDX, 2, "smbus_kerncz_imc")
+            .await?;
         self.imc_write(0x82, 0x00); // clear response register
         self.imc_write(0x83, flag);
         self.imc_write(0x80, 0x96);
@@ -444,6 +520,12 @@ impl Sb800Mux {
         addr: u8,
         op: SmbusOp<'_>,
     ) -> Result<(), I2cError> {
+        // `piix4_sb800_region_request`: the port selection stays ours until
+        // it is put back.
+        let _pm = match self.pm.ports() {
+            Some((base, len)) => self.io.claim_muxed(base, len, PM_HOLDER).await?,
+            None => None,
+        };
         // Request the SMBus semaphore, avoiding conflicts with the IMC.
         let mut smbslvcnt = host.inb(SMBSLVCNT);
         let mut retries = MAX_TIMEOUT;
@@ -599,7 +681,12 @@ pub fn setup_kerncz(
     asf: bool,
 ) -> Option<Vec<SetupAdapter>> {
     let smba = sb800_smba(pm.as_ref(), revision, false)?;
-    let i2ccfg = io.inb(smba + SMB_I2CCFG);
+    let host = Host::claim(&io, smba)?;
+    // For this one read (`i2ccfg`).
+    let i2ccfg = {
+        let _port = io.claim(smba + SMB_I2CCFG, 1, "i2ccfg").ok()?;
+        io.inb(smba + SMB_I2CCFG)
+    };
     log(format_args!(
         "SMBus Host Controller at {:#x}, revision {}",
         smba,
@@ -609,21 +696,18 @@ pub fn setup_kerncz(
         "Using register {:#04x} for SMBus port selection",
         SB800_PIIX4_PORT_IDX_KERNCZ
     ));
-    let aux_smba = if asf {
+    let aux_host = if asf {
         None
     } else {
-        sb800_smba(pm.as_ref(), revision, true)
+        sb800_smba(pm.as_ref(), revision, true).and_then(|smba| Host::claim(&io, smba))
     };
 
     let mux = Arc::new(Sb800Mux {
-        io: io.clone(),
+        io,
         pm,
         notify_imc: AtomicBool::new(notify_imc),
     });
-    let main = Arc::new(Host {
-        io: io.clone(),
-        smba,
-    });
+    let main = Arc::new(host);
     let main_lock = Arc::new(AsyncMutex::new(()));
     let mut out = Vec::new();
     for (port, port_name) in MAIN_PORT_NAMES.iter().enumerate() {
@@ -643,12 +727,13 @@ pub fn setup_kerncz(
             hw_port_nr: if port == 0 { 0 } else { port as u8 + 1 },
         });
     }
-    if let Some(aux) = aux_smba {
+    if let Some(host) = aux_host {
+        let aux = host.smba;
         log(format_args!("Auxiliary SMBus Host Controller at {aux:#x}"));
         out.push(SetupAdapter {
             adapter: Arc::new(Piix4Adapter {
                 name: format!("SMBus PIIX4 adapter{AUX_PORT_NAME} at {aux:04x}"),
-                host: Arc::new(Host { io, smba: aux }),
+                host: Arc::new(host),
                 lock: Arc::new(AsyncMutex::new(())),
                 mux: None,
                 parent: None,
@@ -689,15 +774,12 @@ fn pm_window(revision: u8, io: &Arc<dyn PortIo>) -> Option<Box<dyn FchPm>> {
     }
     // SAFETY: FCH_PM_BASE is the FCH's PM register window (fixed by the
     // platform); only PMx00..PMx02 are addressed through the mapping.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(
-            FCH_PM_BASE,
-            SB800_PIIX4_FCH_PM_SIZE,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    };
-    match mapping {
-        Ok(m) => Some(Box::new(PmMmio { va: m.va() })),
+    let claim = unsafe { narf_bus::claim_mmio(FCH_PM_BASE, SB800_PIIX4_FCH_PM_SIZE, PM_HOLDER) };
+    match claim {
+        Ok(claim) => Some(Box::new(PmMmio {
+            va: claim.region().virt,
+            _claim: claim,
+        })),
         Err(_) => {
             log(format_args!("SMBus base address mapping failed."));
             None
@@ -711,8 +793,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let io: Arc<dyn PortIo> = Arc::new(HwPortIo);
     let pm = pm_window(revision, &io).ok_or(narf_bus::ProbeError::BadDevice)?;
     let asf = narf_aml::find_node(SB800_ASF_ACPI_PATH).is_some();
-    let adapters =
-        setup_kerncz(io, pm, revision, imc_active(), asf).ok_or(narf_bus::ProbeError::BadDevice)?;
+    let adapters = {
+        let _pm = match pm.ports() {
+            Some((base, len)) => narf_scheduler::block_on(io.claim_muxed(base, len, PM_HOLDER))
+                .map_err(|_| narf_bus::ProbeError::BadDevice)?,
+            None => None,
+        };
+        setup_kerncz(io, pm, revision, imc_active(), asf).ok_or(narf_bus::ProbeError::BadDevice)?
+    };
     let parent = match device.kind {
         narf_bus::BusKind::Pcie { addr, .. } => Some(crate::i801::pci_names(addr).1),
         _ => None,
@@ -741,7 +829,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 
 pub fn register_pci_driver() {
     narf_bus::register_pci_driver(PciMatch {
-        name: "piix4_smbus",
+        name: DRIVER_NAME,
         kind: MatchKind::VendorDevice {
             vendor: AMD_VENDOR_ID,
             device: AMD_KERNCZ_SMBUS,

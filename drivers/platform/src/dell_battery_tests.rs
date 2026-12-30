@@ -18,6 +18,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::*;
 use crate::dell_laptop::DellSmbiosCmd;
 use crate::dell_smbios::{SmbiosBackend, Token, TokenTable, CLASS_TOKEN_WRITE};
+use narf_lib::tcb_arena::TcbArc;
 
 const LOC_STANDARD: u16 = 0x0346;
 const LOC_ADAPTIVE: u16 = 0x0342;
@@ -274,7 +275,7 @@ kernel_test_in!(
 /// A battery published for the hook smoke, removed again on drop.
 struct TestBattery {
     name: &'static str,
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
 }
 
 impl TestBattery {

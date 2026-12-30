@@ -22,6 +22,8 @@
 //!     as fixture-verified pure functions ([`ste_words_s1`],
 //!     [`cd_words`]) for the nested/SVA consumer, not yet an attach
 //!     path. No PRI/ATS; event queue drained by `smmuv3_event`.
+//!   * An attached stream reaches the page of the interrupt doorbell and the
+//!     memory that the IORT reserves for it, 1:1 ([`direct_mappings_of`]).
 //!   * CMDQ invalidation with `CMD_SYNC` completion polling, the
 //!     [`IommuHw::flush_iotlb`] contract.
 
@@ -32,7 +34,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
-use crate::iommu::{Bdf, IommuHw, PageTableFormat};
+use crate::iommu::{Bdf, DirectMapping, IommuHw, IommuPerms, PageTableFormat};
 use crate::IoError;
 
 // Register offsets (Linux arm-smmu-v3.h).
@@ -133,6 +135,7 @@ impl MmioRegs {
             narf_memory::ioremap::ioremap(phys, 0x1_0000, narf_memory::ioremap::MmioAttrs::Device)
         }
         .ok()?;
+        narf_memory::iomem::note_fixed(phys, m.len, "arm-smmu-v3");
         Some(Self { va: m.va() })
     }
 }
@@ -173,6 +176,12 @@ static DT_UNIT: IrqSafeSpinLock<Option<DtUnit>> = IrqSafeSpinLock::new(None);
 static ALL_UNITS: IrqSafeSpinLock<Vec<DtUnit>> = IrqSafeSpinLock::new(Vec::new());
 /// PCI `iommu-map` ranges: `(rid_base, sid_base, length, rid_mask)`.
 static SID_RANGES: IrqSafeSpinLock<TcbVec<(u32, u32, u32, u32)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
+
+/// Memory that firmware keeps the streams `[first, first + count)` of the unit
+/// using, as `(first, count, mapping)`.
+type StreamMapping = (u32, u32, DirectMapping);
+static RESERVED_MEMORY: IrqSafeSpinLock<TcbVec<StreamMapping>> =
     IrqSafeSpinLock::new(TcbVec::new());
 
 /// Register the DT-discovered unit (first one wins; multi-unit is a
@@ -286,29 +295,78 @@ pub fn register_iort_unit(base: u64, mappings: &[(u32, u32, u32)]) {
     }
 }
 
-/// IORT ID mappings that target the SMMU node `identifier`, as
+/// IORT ID mappings that target the SMMU node at offset `node`, as
 /// `(input_base, id_count, output_base)` triples for
 /// [`register_iort_unit`]. The single-mapping flag (ACPI IORT
 /// §2.1.5) means `input_base` alone maps to `output_base`, whatever
 /// `id_count` says. Mappings to other nodes (an ITS group, another
 /// SMMU) are not this unit's streams and are dropped.
-fn iort_mappings_for(
-    identifier: u32,
-    mappings: &[narf_acpi::IortIdMapping],
-) -> Vec<(u32, u32, u32)> {
+///
+/// Some firmware gives the number of IDs where the table wants one less, so a
+/// range that ends where another begins is one shorter (Linux `iort_id_map`).
+fn iort_mappings_for(node: u32, mappings: &[narf_acpi::IortIdMapping]) -> Vec<(u32, u32, u32)> {
     const IORT_SINGLE_MAPPING: u32 = 1;
     mappings
         .iter()
-        .filter(|m| m.output_ref == identifier && m.id_count != 0)
+        .filter(|m| m.output_ref == node && m.id_count != 0)
         .map(|m| {
+            let last = m.input_base.saturating_add(m.id_count - 1);
+            let runs_over = m.id_count > 1
+                && mappings
+                    .iter()
+                    .any(|next| next.output_ref == node && next.input_base == last);
             let count = if m.flags & IORT_SINGLE_MAPPING != 0 {
                 1
             } else {
-                m.id_count
+                m.id_count - u32::from(runs_over)
             };
             (m.input_base, count, m.output_base)
         })
         .collect()
+}
+
+/// The reserved memory ranges of the SMMU node at offset `node`
+/// (`iort_get_rmrs`), in whole pages.
+fn iort_reserved_for(node: u32, ranges: &[narf_acpi::IortRmr]) -> Vec<StreamMapping> {
+    /// `ACPI_IORT_RMR_ATTR_DEVICE_GRE`, the last of the device types.
+    const LAST_DEVICE_TYPE: u32 = 3;
+    ranges
+        .iter()
+        .filter(|range| range.smmu == node)
+        .filter_map(|range| {
+            let end = range.base.checked_add(range.len)?;
+            let registers = (range.flags >> 2) & 0xFF <= LAST_DEVICE_TYPE;
+            let mapping = DirectMapping {
+                start: range.base & !0xFFF,
+                end: end.checked_next_multiple_of(0x1000)?,
+                perms: if registers {
+                    IommuPerms::READ_WRITE | IommuPerms::MMIO
+                } else {
+                    IommuPerms::READ_WRITE
+                },
+            };
+            Some((range.sid_base, range.sid_count, mapping))
+        })
+        .collect()
+}
+
+/// What a requester with the stream `sid` has to reach at its physical address
+/// (Linux `arm_smmu_get_resv_regions`): `msi`, the page of the interrupt
+/// doorbell, because the SMMU translates interrupt messages like any other
+/// write, and the memory that firmware reserved for the stream.
+fn direct_mappings_of(
+    sid: u32,
+    msi: Option<DirectMapping>,
+    reserved: &[StreamMapping],
+) -> Vec<DirectMapping> {
+    let mut mappings: Vec<DirectMapping> = msi.into_iter().collect();
+    mappings.extend(
+        reserved
+            .iter()
+            .filter(|(first, count, _)| sid.checked_sub(*first).is_some_and(|at| at < *count))
+            .map(|(_, _, mapping)| *mapping),
+    );
+    mappings
 }
 
 /// Register the ACPI IORT SMMUv3 unit `narf_acpi` parsed at boot
@@ -350,7 +408,11 @@ pub fn register_iort_from_acpi() -> bool {
     };
     let mut mappings = [narf_acpi::IortIdMapping::default(); narf_acpi::MAX_IORT_ID_MAPPINGS];
     let n_mappings = narf_acpi::copy_iort_id_mappings(&mut mappings);
-    let ranges = iort_mappings_for(unit.identifier, &mappings[..n_mappings]);
+    let ranges = iort_mappings_for(unit.node, &mappings[..n_mappings]);
+    let mut rmrs = [narf_acpi::IortRmr::default(); narf_acpi::MAX_IORT_RMRS];
+    let n_rmrs = narf_acpi::copy_iort_rmrs(&mut rmrs);
+    let reserved = iort_reserved_for(unit.node, &rmrs[..n_rmrs]);
+    RESERVED_MEMORY.lock().extend(reserved);
     register_iort_unit(unit.base, &ranges);
     dt_unit().is_some()
 }
@@ -416,6 +478,7 @@ pub fn active() -> Option<&'static Smmuv3> {
 
 fn alloc_zeroed(order: u8) -> Result<u64, EnableError> {
     let frame = narf_memory::alloc_pages_on(0, order).map_err(|_| EnableError::NoMemory)?;
+    narf_memory::vmstat::count_secondary_tables(frame.start_address(), 1 << order, true);
     let phys = frame.start_address().raw();
     let ptr = narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>();
     // SAFETY: freshly allocated, exclusively owned frames.
@@ -774,6 +837,16 @@ impl IommuHw for Smmuv3 {
     fn iova_bits(&self) -> u8 {
         crate::iommu::PT_IOVA_BITS.min(self.oas_bits)
     }
+    fn direct_mappings(&self, bdf: Bdf) -> Vec<DirectMapping> {
+        let Some(sid) = sid_for(bdf) else {
+            return Vec::new();
+        };
+        // The answer is allocated with the lock released.
+        let count = RESERVED_MEMORY.lock().len();
+        let mut reserved = Vec::with_capacity(count);
+        reserved.extend(RESERVED_MEMORY.lock().iter().take(count).copied());
+        direct_mappings_of(sid, crate::iommu::msi_page(), &reserved)
+    }
 
     fn attach(&self, bdf: Bdf, domain_id: u16, root: u64, levels: u8) -> Result<(), IoError> {
         if levels != crate::iommu::PT_LEVELS {
@@ -896,6 +969,9 @@ pub fn cd_words(asid: u16, ttb0: u64, mair: u64) -> [u64; 8] {
     words
 }
 
+#[path = "smmuv3_tests.rs"]
+mod model_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,8 +1037,13 @@ mod tests {
             output_ref,
             flags,
         };
+        assert_eq!(
+            iort_mappings_for(5, &[m(0, 0x101, 0, 5, 0), m(0x100, 0x100, 0x800, 5, 0)]),
+            // The first range has one ID too many, and the second one wins.
+            alloc::vec![(0, 0x100, 0), (0x100, 0x100, 0x800)]
+        );
         let mappings = [
-            // Root complex RIDs -> this SMMU (identifier 5).
+            // Root complex RIDs -> this SMMU (the node at offset 5).
             m(0, 0x10000, 0x1000, 5, 0),
             // SMMU -> ITS group: not a stream of this unit.
             m(0x1000, 0x10000, 0, 2, 0),
@@ -975,6 +1056,52 @@ mod tests {
             iort_mappings_for(5, &mappings),
             alloc::vec![(0, 0x10000, 0x1000), (0x42, 1, 0x77)]
         );
+    }
+
+    /// `arm_smmu_get_resv_regions`: the doorbell for every stream, and a
+    /// reserved range for its own streams alone.
+    #[test]
+    fn a_stream_reaches_the_doorbell_and_its_reserved_memory() {
+        let rmr = |base, len, flags, sid_base, smmu| narf_acpi::IortRmr {
+            base,
+            len,
+            flags,
+            sid_base,
+            sid_count: 2,
+            smmu,
+        };
+        let reserved = iort_reserved_for(
+            5,
+            &[
+                // Write-back memory, not in whole pages.
+                rmr(0x8000_0800, 0x1000, 5 << 2, 0x100, 5),
+                // Registers.
+                rmr(0x900_0000, 0x1000, 0, 0x101, 5),
+                // Another SMMU's.
+                rmr(0xA000_0000, 0x1000, 5 << 2, 0x100, 9),
+                rmr(u64::MAX, 2, 5 << 2, 0x100, 5),
+            ],
+        );
+        let framebuffer = DirectMapping {
+            start: 0x8000_0000,
+            end: 0x8000_2000,
+            perms: IommuPerms::READ_WRITE,
+        };
+        let registers = DirectMapping {
+            start: 0x900_0000,
+            end: 0x900_1000,
+            perms: IommuPerms::READ_WRITE | IommuPerms::MMIO,
+        };
+        // GITS_TRANSLATER of QEMU's virt machine.
+        let doorbell = crate::iommu::msi_page_at(0x0809_0040);
+        assert_eq!((doorbell.start, doorbell.end), (0x0809_0000, 0x0809_1000));
+        let of = |sid| direct_mappings_of(sid, Some(doorbell), &reserved);
+        assert_eq!(of(0x0FF), [doorbell]);
+        assert_eq!(of(0x100), [doorbell, framebuffer]);
+        assert_eq!(of(0x101), [doorbell, framebuffer, registers]);
+        assert_eq!(of(0x102), [doorbell, registers]);
+        // Without an ITS nothing takes messages there.
+        assert!(direct_mappings_of(0x0FF, None, &reserved).is_empty());
     }
 
     #[test]

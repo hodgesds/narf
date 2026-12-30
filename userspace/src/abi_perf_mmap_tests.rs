@@ -24,6 +24,7 @@
 //! (`VM_DONTEXPAND`).
 
 use super::*;
+use crate::mapped_file::UnsplittableLockProbe;
 use narf_filesystem::procfs::sys_kernel::{
     perf_event_mlock_kb, perf_event_paranoid, set_perf_event_mlock_kb, set_perf_event_paranoid,
 };
@@ -740,24 +741,25 @@ impl narf_filesystem::FileOps for Racer {
         &self,
         _lifetime: Option<&alloc::sync::Arc<dyn narf_filesystem::MmapLifetime>>,
     ) {
-        if crate::mapped_file::unsplittable_lock_held_for_test(racer_space()) {
+        if UnsplittableLockProbe::new(racer_space()).is_some_and(|lock| lock.held()) {
             LOCK_SEEN.fetch_or(1, core::sync::atomic::Ordering::AcqRel);
         }
     }
 }
 
 /// Called from inside an `mprotect` that removes access, as the change is
-/// made.
-struct InvalidationWatch;
+/// made. The locks of the address space are held then, so what it looks at was
+/// found before.
+struct InvalidationWatch(UnsplittableLockProbe);
 
 impl narf_memory::mmu_notifier::MmuIntervalNotifierOps for InvalidationWatch {
     fn invalidate(
         &self,
         _interval: &narf_memory::mmu_notifier::MmuInterval,
-        range: &narf_memory::mmu_notifier::MmuNotifierRange,
+        _range: &narf_memory::mmu_notifier::MmuNotifierRange,
         _cur_seq: u64,
     ) {
-        if crate::mapped_file::unsplittable_lock_held_for_test(range.address_space_id) {
+        if self.0.held() {
             LOCK_SEEN.fetch_or(2, core::sync::atomic::Ordering::AcqRel);
         }
     }
@@ -788,7 +790,7 @@ fn with_racer(body: impl FnOnce(u64) -> Result<(), &'static str>) -> TestResult 
         let racer = crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(Racer),
+                ops: narf_lib::tcb_arena::TcbArc::new(Racer),
                 offset: 0,
                 flags: 0,
                 status_flags: 2, // O_RDWR
@@ -897,11 +899,12 @@ fn smoke_abi_perf_mmap_unsplittable_lock() -> TestResult {
             return Err("a mapping that refuses splits was published without the lock");
         }
         let space = crate::handlers::current_address_space().ok_or("no address space")?;
+        let lock = UnsplittableLockProbe::new(space.identity()).ok_or("no mapping has an owner")?;
         let watch = narf_memory::mmu_notifier::MmuIntervalNotifier::insert(
             &space,
             plain as u64,
             PAGE,
-            alloc::sync::Arc::new(InvalidationWatch),
+            alloc::sync::Arc::new(InvalidationWatch(lock)),
         )
         .map_err(|_| "could not watch the device page")?;
         let protected = call(Syscall::MProtect.raw(), a2(plain as u64, PAGE, PROT_READ));

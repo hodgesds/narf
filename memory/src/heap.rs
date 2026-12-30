@@ -60,8 +60,8 @@ use crate::heap_backend::{
 /// already 50+ MiB.
 pub const BOOTSTRAP_CAPACITY: usize = 12 << 20;
 
-/// Byte storage for the bootstrap bump arena. Lives in `.bss`,
-/// 16-byte aligned for any alignment ≤ 16 to be trivially satisfiable.
+/// Byte storage for the bootstrap bump arena. Lives in `.bss`, wherever the
+/// linker puts it: `bump_alloc` aligns addresses, not offsets into it.
 #[repr(C, align(16))]
 struct HeapBacking(UnsafeCell<[u8; BOOTSTRAP_CAPACITY]>);
 // SAFETY: the cell is only ever reached through the `OFFSET` CAS
@@ -321,11 +321,18 @@ fn spill_alloc(layout: Layout) -> *mut u8 {
 pub(crate) fn bump_alloc(layout: Layout) -> *mut u8 {
     let align = layout.align().max(1);
     let size = layout.size();
+    let base = HEAP.0.get() as *mut u8;
     loop {
         let cur = OFFSET.load(Ordering::Relaxed);
+        // The address is what has to be aligned. The arena itself is aligned
+        // to 16 bytes only, so an aligned offset is not enough.
         // Checked: a huge alignment must not wrap the aligned
         // offset back into the arena and return a misaligned block.
-        let Some(aligned) = cur.checked_add(align - 1).map(|a| a & !(align - 1)) else {
+        let Some(aligned) = (base as usize)
+            .checked_add(cur)
+            .and_then(|at| at.checked_next_multiple_of(align))
+            .map(|at| at - base as usize)
+        else {
             return spill_alloc(layout);
         };
         let end = match aligned.checked_add(size) {
@@ -338,7 +345,6 @@ pub(crate) fn bump_alloc(layout: Layout) -> *mut u8 {
             .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            let base = HEAP.0.get() as *mut u8;
             // SAFETY: the CAS above succeeded, so `aligned..end` is now
             // exclusively reserved for this caller, and `end <=
             // BOOTSTRAP_CAPACITY` was checked, so `aligned <= end <=
@@ -387,33 +393,67 @@ pub(crate) fn ptr_aligned(ptr: *mut u8, layout: Layout) -> bool {
     ptr as usize & (layout.align() - 1) == 0
 }
 
-/// Attempt one backend allocation, publishing background reclaim on failure.
+/// How often one allocation takes clean pages of files back in place before it fails.
+const IN_PLACE_ROUNDS: usize = 4;
+
+/// The kernel's part of the heap refused an allocation near `node`: take clean pages of
+/// files back in place, and return whether to try again.
 ///
-/// This helper deliberately neither retries nor invokes a shrinker: a global
-/// allocation may occur while its caller holds any kernel lock, including a
-/// lock that a shrinker needs. Returning null preserves `GlobalAlloc`'s failure
-/// contract and lets an allocation-aware outer path decide whether it can park
-/// and retry safely.
-unsafe fn alloc_once_or_request(
+/// Only where the caller may sleep, holds no spinlock and has stack enough left, and a
+/// bounded number of times, which `rounds` counts from 0
+/// ([`crate::direct_reclaim::reclaim_in_place`]). No other cache is asked, and nothing is
+/// waited for: the caller may hold any lock that sleeps.
+#[cold]
+#[inline(never)]
+pub(crate) fn made_room_in_place(node: usize, rounds: &mut usize) -> bool {
+    use crate::direct_reclaim::{reclaim_in_place, InPlaceFor};
+
+    *rounds += 1;
+    *rounds <= IN_PLACE_ROUNDS && reclaim_in_place(node, InPlaceFor::Heap) != 0
+}
+
+/// Allocate from the backend, publishing background reclaim on failure.
+///
+/// A task that may sleep has waited for the pages of the heap by then
+/// ([`crate::slowpath`]). Whoever cannot makes room before it fails, and tries again
+/// ([`made_room_in_place`]), but not for
+/// memory of a driver's own: that part of the heap ends at a limit of the domain, which
+/// more free pages do not move. What a driver allocates as shared memory is the kernel's.
+///
+/// Returning null preserves `GlobalAlloc`'s failure contract and lets an
+/// allocation-aware outer path decide whether it can park and retry safely.
+unsafe fn alloc_or_request(
     backend: &'static dyn HeapBackend,
     layout: Layout,
     node: usize,
 ) -> *mut u8 {
-    // SAFETY: the caller forwards the `GlobalAlloc::alloc` layout contract.
-    let ptr = unsafe { backend.alloc(layout) };
+    let mut rounds = 0;
+    let ptr = loop {
+        // SAFETY: the caller forwards the `GlobalAlloc::alloc` layout contract.
+        let ptr = unsafe { backend.alloc(layout) };
+        if !ptr.is_null()
+            || crate::slab::domain::serves_caller()
+            || !made_room_in_place(node, &mut rounds)
+        {
+            break ptr;
+        }
+    };
+    if crate::reclaim::node_reclaim_enabled() {
+        crate::reclaim::make_room_for_heap();
+    }
     if !ptr.is_null() && !ptr_aligned(ptr, layout) {
         // A backend returning a misaligned block is corrupt;
         // handing it out is UB for the caller and freeing it is
         // UB for the backend, so leak it and report failure.
         crate::reclaim::request_reclaim(node, background_reclaim_target(layout.size()));
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
         return core::ptr::null_mut();
     }
     if ptr.is_null() {
         crate::reclaim::request_reclaim(node, background_reclaim_target(layout.size()));
         // Most callers turn this null into a "memory allocation failed"
         // panic with nothing else on the console; say where memory was.
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
     }
     ptr
 }
@@ -836,9 +876,9 @@ fn complete_deferred(entries: &[DeferredFree]) -> usize {
 
 // SAFETY: the backend dispatched to (`current_backend`) upholds the
 // `GlobalAlloc` contract; alloc/dealloc forward the caller's layout
-// unchanged. Failure only publishes an allocation-free background-reclaim
-// request and returns null; it never sleeps, runs callbacks, or retries while
-// the caller may hold arbitrary locks.
+// unchanged. Failure publishes an allocation-free background-reclaim request
+// and returns null; it never sleeps, and it runs callbacks and retries only
+// while the caller holds no spinlock ([`alloc_or_request`]).
 unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         crate::leaf_lock::assert_none_held("heap allocation");
@@ -878,9 +918,10 @@ unsafe impl GlobalAlloc for BumpAllocator {
             // reclaim — each can spin on a lock the interrupted
             // context holds (the `pt_lock` -> alloc -> reclaim ->
             // domain-unmap cycle is the concrete instance). A
-            // atomic miss returns null and publishes background
-            // reclaim; it never retries, grows, blocks on a lock, or
-            // reports through the console from atomic context. This
+            // atomic miss returns null, publishes background reclaim
+            // and is reported, which never waits for the console
+            // (Linux `warn_alloc` reports `GFP_ATOMIC` too); it never
+            // retries or blocks on a lock. This
             // is the backstop for every Box/Vec allocated under a
             // spinlock anywhere in the tree: no caller sweep can be
             // complete enough to replace it.
@@ -888,18 +929,21 @@ unsafe impl GlobalAlloc for BumpAllocator {
                 // A misaligned magazine block leaks and reads as a
                 // miss, exactly as on the sleepable path.
                 Some(p) if ptr_aligned(p.as_ptr(), layout) => p.as_ptr(),
-                _ => {
+                miss => {
                     crate::reclaim::request_reclaim(
                         crate::frame::current_cpu_node(),
                         background_reclaim_target(layout.size()),
                     );
+                    let block = miss.map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr);
+                    crate::frame::report_allocation_failure(layout, block);
                     core::ptr::null_mut()
                 }
             };
         }
+        crate::slowpath::might_reclaim();
         // SAFETY: caller upholds `GlobalAlloc::alloc`'s layout contract, which
         // is the same contract `HeapBackend::alloc` forwards.
-        unsafe { alloc_once_or_request(backend, layout, crate::frame::current_cpu_node()) }
+        unsafe { alloc_or_request(backend, layout, crate::frame::current_cpu_node()) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -978,6 +1022,30 @@ pub fn spill_stats() -> (usize, usize) {
 /// Backwards-compat alias. The constant is now BOOTSTRAP_CAPACITY,
 /// but external diagnostics may still reference HEAP_CAPACITY.
 pub const HEAP_CAPACITY: usize = BOOTSTRAP_CAPACITY;
+
+/// The bootstrap arena lies where the linker puts it, and a block of it is
+/// aligned all the same.
+fn smoke_bootstrap_blocks_are_aligned() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // What is taken here stays taken, so take little.
+    for align in [1usize, 16, 32, 64, 256, 4096] {
+        let Ok(layout) = Layout::from_size_align(24, align) else {
+            return TestResult::Fail("layout");
+        };
+        let block = bump_alloc(layout);
+        if block.is_null() {
+            return TestResult::Skip("the bootstrap arena is used up");
+        }
+        if !in_bootstrap(block) {
+            return TestResult::Fail("a bootstrap block lies outside the arena");
+        }
+        if !ptr_aligned(block, layout) {
+            return TestResult::Fail("a bootstrap block is not aligned");
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/heap", smoke_bootstrap_blocks_are_aligned);
 
 #[cfg(test)]
 mod tests {
@@ -1123,109 +1191,221 @@ mod tests {
     }
 }
 
-/// In-kernel regression coverage for the global-allocation failure path. The
-/// test backend always fails; the scoped shrinker proves failure publishes work
-/// without invoking reclaim inline, and the call count proves there is no
-/// hidden backend retry.
+/// In-kernel regression coverage for the global-allocation failure path, with
+/// backends that fail and a cache of files that gives what it is asked for.
 mod allocation_failure_tests {
     use core::alloc::Layout;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    use super::alloc_once_or_request;
+    use super::{alloc_or_request, IN_PLACE_ROUNDS};
+    use crate::context::MemallocScope;
+    use crate::direct_reclaim::{__set_in_place_pass_for_test, set_in_place_hook, InPlaceFor};
     use crate::heap_backend::HeapBackend;
     use crate::reclaim::{
         __register_shrinker_first_for_test, __unregister_shrinker_for_test, take_reclaim_request,
-        Shrinker,
+        Holds, ReclaimCtx, ReclaimFlags, Shrinker,
     };
 
     const NODE: usize = crate::frame::MAX_NUMA_NODES - 1;
-    const SHRINKER_NAME: &str = "heap-no-inline-reclaim-test";
     static BACKEND_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static SHRINKER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// Passes over the cache of files and over another one.
+    static FILE_PASSES: AtomicUsize = AtomicUsize::new(0);
+    static OTHER_PASSES: AtomicUsize = AtomicUsize::new(0);
 
-    struct FailingBackend;
+    /// Serves nothing before the call of this number; 0 is never.
+    struct TestBackend(usize);
 
-    impl HeapBackend for FailingBackend {
+    /// What the backend serves. Nobody writes there.
+    static BLOCK: u64 = 0;
+
+    impl HeapBackend for TestBackend {
         fn name(&self) -> &'static str {
             "failing-test"
         }
 
         unsafe fn alloc(&self, _layout: Layout) -> *mut u8 {
-            BACKEND_CALLS.fetch_add(1, Ordering::Relaxed);
-            core::ptr::null_mut()
+            let call = BACKEND_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.0 != 0 && call >= self.0 {
+                core::ptr::from_ref(&BLOCK).cast_mut().cast()
+            } else {
+                core::ptr::null_mut()
+            }
         }
 
         unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
     }
 
-    static FAILING_BACKEND: FailingBackend = FailingBackend;
+    static NEVER: TestBackend = TestBackend(0);
+    static SECOND: TestBackend = TestBackend(2);
 
-    fn shrinker_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
-        1
+    fn count(_ctx: &ReclaimCtx) -> usize {
+        1 << 16
     }
 
-    fn shrinker_scan(_ctx: &crate::reclaim::ReclaimCtx, _pages: usize) -> usize {
-        SHRINKER_CALLS.fetch_add(1, Ordering::Relaxed);
-        0
+    /// kswapd, which a failure wakes, is not meant.
+    fn in_place(ctx: &ReclaimCtx) -> bool {
+        ctx.flags
+            .contains(ReclaimFlags::DIRECT.union(ReclaimFlags::NO_UNMAP))
     }
 
-    fn smoke_global_alloc_failure_has_no_inline_reclaim_or_retry() -> TestResult {
-        let _ = take_reclaim_request(NODE);
+    fn take_files(ctx: &ReclaimCtx) -> usize {
+        FILE_PASSES.fetch_add(usize::from(in_place(ctx)), Ordering::Relaxed);
+        ctx.target_pages
+    }
+
+    fn scan_other(ctx: &ReclaimCtx, pages: usize) -> usize {
+        OTHER_PASSES.fetch_add(usize::from(in_place(ctx)), Ordering::Relaxed);
+        pages
+    }
+
+    /// The tests do not run in a task with a stack of its own.
+    fn heap_may(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
+        if what == InPlaceFor::Heap {
+            let _kernel = narf_arch::NeutralRouting::enter();
+            reclaim();
+        }
+    }
+
+    /// Whether `backend` served an allocation of two pages, how often it was asked, and
+    /// how many passes over the cache of files that took.
+    fn allocate(backend: &'static TestBackend) -> (bool, usize, usize) {
         BACKEND_CALLS.store(0, Ordering::Relaxed);
-        SHRINKER_CALLS.store(0, Ordering::Relaxed);
-        if !__register_shrinker_first_for_test(Shrinker {
-            name: SHRINKER_NAME,
-            count: shrinker_count,
-            scan: shrinker_scan,
-        }) {
-            return TestResult::Fail("test shrinker registry was full");
-        }
-
+        FILE_PASSES.store(0, Ordering::Relaxed);
         let layout = Layout::from_size_align(4097, 8).expect("valid test layout");
-        // SAFETY: `layout` is valid and the mock backend always returns null.
-        let ptr = unsafe { alloc_once_or_request(&FAILING_BACKEND, layout, NODE) };
-        let backend_calls = BACKEND_CALLS.load(Ordering::Relaxed);
-        let shrinker_calls = SHRINKER_CALLS.load(Ordering::Relaxed);
-        let request = take_reclaim_request(NODE);
-        let _ = __unregister_shrinker_for_test(SHRINKER_NAME);
-
-        if !ptr.is_null() {
-            return TestResult::Fail("failing backend unexpectedly allocated");
-        }
-        if backend_calls != 1 {
-            return TestResult::Fail("global allocator retried its backend");
-        }
-        // `reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS` is the advertised form of
-        // this behaviour that other crates (the page cache) build on; the
-        // advertisement and the behaviour must agree.
-        if (shrinker_calls != 0) != crate::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS {
-            return TestResult::Fail(
-                "GLOBAL_ALLOC_RUNS_SHRINKERS disagrees with whether the allocator ran a shrinker",
-            );
-        }
-        if shrinker_calls != 0 {
-            return TestResult::Fail("global allocator invoked a shrinker inline");
-        }
-        if request.target_pages != 2 || request.oom_authorized {
-            return TestResult::Fail("global allocator published the wrong reclaim target");
-        }
-        TestResult::Pass
+        // SAFETY: `layout` is valid; the backend returns null, or a block that is not used.
+        let ptr = unsafe { alloc_or_request(backend, layout, NODE) };
+        (
+            !ptr.is_null(),
+            BACKEND_CALLS.load(Ordering::Relaxed),
+            FILE_PASSES.load(Ordering::Relaxed),
+        )
     }
 
+    /// Run `test` with both caches, for a caller that may sleep and has stack enough.
+    fn with_caches(test: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
+        const OTHER: &str = "heap-other-test";
+        OTHER_PASSES.store(0, Ordering::Relaxed);
+        let registered = __register_shrinker_first_for_test(Shrinker {
+            name: OTHER,
+            holds: Holds::Heap,
+            count,
+            scan: scan_other,
+        });
+        __set_in_place_pass_for_test(Some(take_files));
+        let before = set_in_place_hook(heap_may);
+        let result = if registered {
+            test()
+        } else {
+            Err("test shrinker registry was full")
+        };
+        if let Some(before) = before {
+            set_in_place_hook(before);
+        }
+        __set_in_place_pass_for_test(None);
+        __unregister_shrinker_for_test(OTHER);
+        result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    }
+
+    /// An allocation of the heap takes clean pages of files back itself before it fails,
+    /// a bounded number of times, and from no other cache. When it fails it leaves a
+    /// request for kswapd.
+    fn smoke_heap_reclaims_files_in_place_before_it_fails() -> TestResult {
+        with_caches(|| {
+            if allocate(&SECOND) != (true, 2, 1) {
+                return Err("the heap did not try again once pages were free");
+            }
+            let _ = take_reclaim_request(NODE);
+            if allocate(&NEVER) != (false, IN_PLACE_ROUNDS + 1, IN_PLACE_ROUNDS) {
+                return Err("the heap did not give up after a few rounds");
+            }
+            let request = take_reclaim_request(NODE);
+            if request.target_pages != 2 || request.oom_authorized {
+                return Err("the heap published the wrong reclaim target");
+            }
+            if OTHER_PASSES.load(Ordering::Relaxed) != 0 {
+                return Err("the heap asked a cache that does not hold files");
+            }
+            Ok(())
+        })
+    }
     kernel_test_in!(
         "memory/heap",
-        smoke_global_alloc_failure_has_no_inline_reclaim_or_retry
+        smoke_heap_reclaims_files_in_place_before_it_fails
     );
 
-    /// IRQ-context `GlobalAlloc` is magazine-only with deferred free:
-    /// a large allocation (buddy path) must fail null in IRQ context
-    /// rather than grow/reclaim, a warm-magazine small allocation
-    /// must succeed, and freeing a large block in IRQ context must
-    /// queue on the deferred ring — completed by the drain, not
-    /// inline under locks the interrupted context may hold.
-    fn smoke_global_alloc_in_irq_is_magazine_only_with_deferred_free() -> TestResult {
+    /// No shrinker runs for an allocation of the heap whose caller holds a spinlock, or
+    /// that reclaim itself makes: the shrinker may need what they hold.
+    fn smoke_heap_reclaims_nothing_under_a_spinlock() -> TestResult {
+        static LOCK: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
+        with_caches(|| {
+            let held = LOCK.lock();
+            let under_lock = allocate(&SECOND);
+            drop(held);
+            // `reclaim::GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK` is the advertised form of this
+            // behaviour that other crates (the page cache) build on.
+            if (under_lock.2 != 0) != crate::reclaim::GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK {
+                return Err("GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK is not what the heap does");
+            }
+            let scope = MemallocScope::reclaim();
+            let in_reclaim = allocate(&SECOND);
+            drop(scope);
+            let _ = take_reclaim_request(NODE);
+            if under_lock != (false, 1, 0) || in_reclaim != (false, 1, 0) {
+                return Err("the heap reclaimed where its caller must not");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("memory/heap", smoke_heap_reclaims_nothing_under_a_spinlock);
+
+    /// Shared memory is the kernel's, also what a driver allocates from its own domain,
+    /// by either way: files give up clean pages for it before it fails. They do not for
+    /// memory of the driver's own.
+    fn smoke_heap_reclaims_for_shared_memory_of_a_driver() -> TestResult {
+        use narf_lib::id::DomainId;
+
+        if !crate::slab::domain::enabled() || !crate::heap_backend::is_slab_backend() {
+            return TestResult::Skip("a driver has no part of the heap of its own");
+        }
+        // Refused for its size, before a page is taken.
+        let too_large = Layout::from_size_align(1 << 40, 8).expect("valid test layout");
+        with_caches(|| {
+            let before = narf_arch::enter_domain_scope(DomainId::DRIVER_1.raw());
+            let own = allocate(&SECOND);
+            let shared = narf_lib::sync::with_shared_alloc(|| allocate(&SECOND));
+            FILE_PASSES.store(0, Ordering::Relaxed);
+            let refused = crate::heap_backend::alloc_shared(too_large).is_null();
+            let passes = FILE_PASSES.load(Ordering::Relaxed);
+            narf_arch::exit_domain_scope(before);
+            for node in [NODE, crate::frame::current_cpu_node()] {
+                let _ = take_reclaim_request(node);
+            }
+            if own != (false, 1, 0) {
+                return Err("files gave up pages for a driver's own memory");
+            }
+            if shared != (true, 2, 1) {
+                return Err("shared memory of a driver failed without reclaim");
+            }
+            if !refused || passes != IN_PLACE_ROUNDS {
+                return Err("alloc_shared failed without reclaim");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/heap",
+        smoke_heap_reclaims_for_shared_memory_of_a_driver
+    );
+
+    /// `GlobalAlloc` in IRQ context: a small block comes from the warm
+    /// magazine, a large one from the atomic reserve or the frame allocator's
+    /// (Linux `___kmalloc_large_node`, which hands `GFP_ATOMIC` to the page
+    /// allocator), and neither reclaims. The free of a large block for which
+    /// the reserve has no place waits on the deferred ring for the drain; it
+    /// is not completed inline, under locks the interrupted context may hold.
+    fn smoke_global_alloc_in_irq_takes_the_reserve_and_defers_the_free() -> TestResult {
         use core::alloc::GlobalAlloc;
 
         use super::{deferred_irq_free_stats, drain_deferred_irq_frees, BumpAllocator};
@@ -1235,9 +1415,11 @@ mod allocation_failure_tests {
         }
         let small = Layout::from_size_align(64, 16).expect("layout");
         let large = Layout::from_size_align(8192, 16).expect("layout");
+        // 128 KiB: larger than any block that the atomic reserve keeps.
+        let unparked = Layout::from_size_align(128 * 1024, 16).expect("layout");
 
-        // Warm this CPU's 64-byte magazine, and take a large block to
-        // free from IRQ context, all in sleepable context first.
+        // Warm this CPU's 64-byte magazine, fill the reserve, and take a
+        // block to free from IRQ context, all in sleepable context first.
         // SAFETY: valid layouts; each pointer freed exactly once below.
         let warm = unsafe { BumpAllocator.alloc(small) };
         if warm.is_null() {
@@ -1245,8 +1427,9 @@ mod allocation_failure_tests {
         }
         // SAFETY: matching layout, freed once.
         unsafe { BumpAllocator.dealloc(warm, small) };
+        crate::slab::refill_atomic_reserve();
         // SAFETY: valid layout; freed once via the deferred ring below.
-        let big = unsafe { BumpAllocator.alloc(large) };
+        let big = unsafe { BumpAllocator.alloc(unparked) };
         if big.is_null() {
             return TestResult::Fail("large alloc failed outside IRQ context");
         }
@@ -1257,12 +1440,12 @@ mod allocation_failure_tests {
             deferred_irq_free_stats();
         if pending_before != 0 {
             // SAFETY: matching layout, freed once.
-            unsafe { BumpAllocator.dealloc(big, large) };
+            unsafe { BumpAllocator.dealloc(big, unparked) };
             return TestResult::Skip("deferred ring not empty at smoke entry");
         }
 
         narf_lib::context::enter_irq();
-        // SAFETY: valid layout; magazine-only path, null on miss.
+        // SAFETY: valid layout; freed below, outside IRQ context.
         let irq_large = unsafe { BumpAllocator.alloc(large) };
         // SAFETY: valid layout; freed in IRQ context below if served.
         let irq_small = unsafe { BumpAllocator.alloc(small) };
@@ -1272,29 +1455,31 @@ mod allocation_failure_tests {
         }
         // SAFETY: matching layout, freed once — must defer, not unmap
         // or return frames inline from IRQ context.
-        unsafe { BumpAllocator.dealloc(big, large) };
+        unsafe { BumpAllocator.dealloc(big, unparked) };
         narf_lib::context::exit_irq();
 
+        // Read before the free of `irq_large`, which is not deferred.
+        let (queued, drained, overflow, pending) = deferred_irq_free_stats();
         if !irq_large.is_null() {
             // SAFETY: matching layout, freed once.
             unsafe { BumpAllocator.dealloc(irq_large, large) };
-            return TestResult::Fail("large GlobalAlloc served from IRQ context");
+        }
+        let completed = drain_deferred_irq_frees();
+        if irq_large.is_null() {
+            return TestResult::Fail(
+                "large GlobalAlloc not served from the reserve in IRQ context",
+            );
         }
         if irq_small.is_null() {
-            // The deferred large free is still queued; complete it so
-            // the ring is left clean, then report the magazine miss.
-            let _ = drain_deferred_irq_frees();
             return TestResult::Fail("warm-magazine GlobalAlloc missed in IRQ context");
         }
-        let (queued, drained, overflow, pending) = deferred_irq_free_stats();
         if queued != queued_before + 1 || pending != 1 || overflow != overflow_before {
-            let _ = drain_deferred_irq_frees();
             return TestResult::Fail("IRQ large free was not deferred exactly once");
         }
         if drained != drained_before {
             return TestResult::Fail("deferred free completed before the drain");
         }
-        if drain_deferred_irq_frees() != 1 {
+        if completed != 1 {
             return TestResult::Fail("maintenance drain did not complete the deferred free");
         }
         let (_, drained, _, pending) = deferred_irq_free_stats();
@@ -1306,7 +1491,7 @@ mod allocation_failure_tests {
 
     kernel_test_in!(
         "memory/heap",
-        smoke_global_alloc_in_irq_is_magazine_only_with_deferred_free
+        smoke_global_alloc_in_irq_takes_the_reserve_and_defers_the_free
     );
 
     /// More frees under a spinlock than the ring and one page hold: none is

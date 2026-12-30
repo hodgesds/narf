@@ -19,8 +19,8 @@
 //! by CPU, and the last unmap of a ring under `event->mmap_mutex`.
 
 use super::*;
-use alloc::sync::Arc;
 use narf_filesystem::{FileOps, MmapBacking, POLL_HUP, POLL_IN, POLL_RDNORM};
+use narf_lib::tcb_arena::TcbArc;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_DISABLED,
     PERF_ATTR_FLAG_ENABLE_ON_EXEC, PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_INHERIT_STAT,
@@ -76,7 +76,7 @@ fn open_fd(attr: &PerfEventAttr, cpu: i32, group_fd: i32, flags: u64) -> Result<
     }
 }
 
-fn ops_of(fd: u32) -> Result<Arc<dyn FileOps>, &'static str> {
+fn ops_of(fd: u32) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::fd::with_table(FAKE_TASK, |t| t.get(fd).map(|entry| entry.ops.clone()))
         .flatten()
         .ok_or("perf fd was absent from the fd table")

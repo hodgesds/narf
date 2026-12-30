@@ -31,6 +31,8 @@ const PAGE: u64 = 4096;
 static DEVICE_AS: IrqSafeSpinLock<Option<Arc<AddressSpace>>> = IrqSafeSpinLock::new(None);
 static FRAMES: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
+/// Publications that were handed the token of `mmap_backing`.
+static PUBLISHED_WITH_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// Publications that observed every frame already reverse-mapped.
 static PUBLISHED_AFTER_LEAVES: AtomicUsize = AtomicUsize::new(0);
 static TOKENS_DROPPED: AtomicUsize = AtomicUsize::new(0);
@@ -86,7 +88,10 @@ impl FileOps for Device {
             .lock()
             .iter()
             .all(|&frame| narf_memory::rmap::owner_count(PhysAddr::new(frame)) == 1);
-        if any.is_some_and(|token| token.is::<Token>()) && leaves {
+        if any.is_some_and(|token| token.is::<Token>()) {
+            PUBLISHED_WITH_TOKEN.fetch_add(1, Ordering::AcqRel);
+        }
+        if leaves {
             PUBLISHED_AFTER_LEAVES.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -130,21 +135,37 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
     let new: Vec<u64> = owned[2..].iter().map(|p| p.raw()).collect();
     *FRAMES.lock() = old.clone();
     PUBLISHED.store(0, Ordering::Release);
+    PUBLISHED_WITH_TOKEN.store(0, Ordering::Release);
     PUBLISHED_AFTER_LEAVES.store(0, Ordering::Release);
     TOKENS_DROPPED.store(0, Ordering::Release);
     CENSUS_EXTRA.store(0, Ordering::Release);
     let result = with_setup(|| {
+        // `free_pages_prepare`: a page is not free while it is mapped. The
+        // address says which mapping kept its owner.
+        let mut mapped_at = None;
+        for &phys in &owned {
+            narf_memory::rmap::for_each_owner(phys, |owner| mapped_at = Some((phys, owner)));
+        }
+        if let Some((phys, owner)) = mapped_at {
+            let message = alloc::format!(
+                "the allocator gave out frame {:#x} that root {:#x} still maps at {:#x}",
+                phys.raw(),
+                owner.root.raw(),
+                owner.va.as_u64()
+            );
+            return Err(alloc::boxed::Box::leak(message.into_boxed_str()));
+        }
         // SAFETY: paging is enabled; the root is owned by this test.
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
         );
-        *DEVICE_AS.lock() = Some(space.clone());
+        drop(DEVICE_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(lookup_device_as);
         let outcome = (|| -> Result<(), &'static str> {
             let fd = crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::new(Device),
+                    ops: narf_lib::tcb_arena::TcbArc::new(Device),
                     offset: 0,
                     flags: 0,
                     status_flags: O_RDWR,
@@ -165,10 +186,14 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
                 Some(addr) if addr > 0 => addr as u64,
                 _ => return Err("MAP_SHARED device mmap failed"),
             };
-            if PUBLISHED.load(Ordering::Acquire) != 1
-                || PUBLISHED_AFTER_LEAVES.load(Ordering::Acquire) != 1
-            {
-                return Err("mmap_published was not called once, after the leaves");
+            if PUBLISHED.load(Ordering::Acquire) != 1 {
+                return Err("mmap_published was not called once");
+            }
+            if PUBLISHED_WITH_TOKEN.load(Ordering::Acquire) != 1 {
+                return Err("mmap_published did not get the mapping's lifetime token");
+            }
+            if PUBLISHED_AFTER_LEAVES.load(Ordering::Acquire) != 1 {
+                return Err("mmap_published was called before the leaves were there");
             }
             if call(Syscall::MProtect.raw(), a2(base + PAGE, PAGE, PROT_NONE)) != Some(0)
                 || translated(&space, base + PAGE).is_some()
@@ -223,7 +248,7 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *DEVICE_AS.lock() = None;
+        drop(DEVICE_AS.replace(None));
         outcome
     });
     FRAMES.lock().clear();
@@ -351,13 +376,13 @@ fn smoke_abi_device_mmap_write_combining() -> TestResult {
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
         );
-        *DEVICE_AS.lock() = Some(space.clone());
+        drop(DEVICE_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(lookup_device_as);
         let outcome = (|| -> Result<(), &'static str> {
             let fd = crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::new(WcDevice),
+                    ops: narf_lib::tcb_arena::TcbArc::new(WcDevice),
                     offset: 0,
                     flags: 0,
                     status_flags: O_RDWR,
@@ -413,7 +438,7 @@ fn smoke_abi_device_mmap_write_combining() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *DEVICE_AS.lock() = None;
+        drop(DEVICE_AS.replace(None));
         outcome
     });
     WC_FRAMES.lock().clear();
@@ -546,10 +571,10 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
         );
-        *DEVICE_AS.lock() = Some(space.clone());
+        drop(DEVICE_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(lookup_device_as);
-        let device = Arc::new(PfnDevice);
-        let install = |device: &Arc<PfnDevice>| {
+        let device = narf_lib::tcb_arena::TcbArc::new(PfnDevice);
+        let install = |device: &narf_lib::tcb_arena::TcbArc<PfnDevice>| {
             crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {
@@ -664,7 +689,7 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
             }
             // close(fd) while mapped: the VMA keeps the file and the pages.
             if call(Syscall::Close.raw(), a0(fd)) != Some(0)
-                || Arc::strong_count(&device) != 2
+                || narf_lib::tcb_arena::TcbArc::strong_count(&device) != 2
                 || translated(&space, base) != Some(frames[0])
             {
                 return Err("close dropped the mapped file");
@@ -678,7 +703,7 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
             }
             if call(Syscall::Munmap.raw(), a1(base, PAGE)) != Some(0)
                 || PFN_TOKENS_DROPPED.load(Ordering::Acquire) != 1
-                || Arc::strong_count(&device) != 1
+                || narf_lib::tcb_arena::TcbArc::strong_count(&device) != 1
             {
                 return Err("munmap did not release the file and page hold");
             }
@@ -698,10 +723,11 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *DEVICE_AS.lock() = None;
+        drop(DEVICE_AS.replace(None));
         drop(space);
         if outcome.is_ok()
-            && (PFN_TOKENS_DROPPED.load(Ordering::Acquire) != 2 || Arc::strong_count(&device) != 1)
+            && (PFN_TOKENS_DROPPED.load(Ordering::Acquire) != 2
+                || narf_lib::tcb_arena::TcbArc::strong_count(&device) != 1)
         {
             return Err("address-space teardown kept the page hold");
         }
@@ -716,4 +742,247 @@ fn smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_private_pfn_mmap_readonly_dontcopy_dontexpand
+);
+
+// ── An object that gives out its pages with the faults (`vm_ops->fault`) ─
+
+static OBJECT_FRAMES: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
+/// The aliases that mappings hold of the frames, all together.
+static OBJECT_ALIASES: AtomicUsize = AtomicUsize::new(0);
+static OBJECT_FAULTS: AtomicUsize = AtomicUsize::new(0);
+static OBJECT_PURGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn retain_object_frame(phys: u64) -> bool {
+    let ours = OBJECT_FRAMES.lock().contains(&phys);
+    if ours {
+        OBJECT_ALIASES.fetch_add(1, Ordering::AcqRel);
+    }
+    ours
+}
+
+fn release_object_frame(phys: u64) -> bool {
+    let ours = OBJECT_FRAMES.lock().contains(&phys);
+    if ours {
+        OBJECT_ALIASES.fetch_sub(1, Ordering::AcqRel);
+    }
+    ours
+}
+
+/// The object, as the file that serves its faults.
+struct Object;
+impl FileOps for Object {
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async { Err(FsError::InvalidData) })
+    }
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async { Err(FsError::InvalidData) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: OBJECT_FRAMES.lock().len() as u64 * PAGE,
+            blocks: 0,
+            mode: Mode::FILE_RW,
+            mtime_cycles: 0,
+        }
+    }
+    fn mmap_backing_identity(&self) -> usize {
+        core::ptr::addr_of!(OBJECT_FRAMES) as usize
+    }
+    fn supports_mmap_fault(&self) -> bool {
+        true
+    }
+    fn mmap_fault_policy(&self) -> narf_filesystem::MmapFaultPolicy {
+        narf_filesystem::MmapFaultPolicy {
+            around: 512,
+            kill: false,
+        }
+    }
+    fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
+        alloc::boxed::Box::pin(async move {
+            OBJECT_FAULTS.fetch_add(1, Ordering::AcqRel);
+            if OBJECT_PURGED.load(Ordering::Acquire) {
+                return Err(FsError::BadAddress);
+            }
+            let frame = OBJECT_FRAMES
+                .lock()
+                .get((offset / PAGE) as usize)
+                .copied()
+                .ok_or(FsError::BadAddress)?;
+            retain_object_frame(frame);
+            Ok(frame)
+        })
+    }
+}
+
+/// The device: it shows its [`Object`], and refuses a mapping past its end.
+struct ObjectDevice;
+impl FileOps for ObjectDevice {
+    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async { Ok(0) })
+    }
+    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async move { Ok(buf.len()) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: 0,
+            blocks: 0,
+            mode: Mode::FILE_RW,
+            mtime_cycles: 0,
+        }
+    }
+    fn mmap_object(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> Option<Result<narf_filesystem::MmapObject, FsError>> {
+        if offset + len as u64 > Object.stat().size {
+            return Some(Err(FsError::InvalidData));
+        }
+        Some(Ok(narf_filesystem::MmapObject {
+            file: narf_lib::tcb_arena::TcbArc::new(Object),
+            memory_type: narf_memory::MemoryType::WriteBack,
+            vm_flags: narf_filesystem::MmapVmFlags {
+                dont_dump: true,
+                dont_expand: true,
+                io: true,
+                pfn_map: true,
+                ..narf_filesystem::MmapVmFlags::default()
+            },
+        }))
+    }
+}
+
+/// A mapping of such an object has no page until the first access, takes the pages
+/// around that one too, and loses them all when the device takes them back. The
+/// next access asks the device again, and gets its refusal.
+fn smoke_abi_device_mmap_object_faults_and_unmaps() -> TestResult {
+    let mut owned = Vec::new();
+    for _ in 0..3 {
+        match narf_memory::alloc_frame() {
+            Ok(frame) => owned.push(frame.start_address()),
+            Err(_) => {
+                for &phys in &owned {
+                    narf_memory::free_frame(narf_memory::PhysFrame::new(phys));
+                }
+                return TestResult::Skip("device frame allocation failed");
+            }
+        }
+    }
+    let frames: Vec<u64> = owned.iter().map(|p| p.raw()).collect();
+    *OBJECT_FRAMES.lock() = frames.clone();
+    OBJECT_ALIASES.store(0, Ordering::Release);
+    OBJECT_FAULTS.store(0, Ordering::Release);
+    OBJECT_PURGED.store(false, Ordering::Release);
+    let result = with_setup(|| {
+        narf_filesystem::mmap_relocation::register_alias_hooks(
+            retain_object_frame,
+            release_object_frame,
+        )
+        .map_err(|_| "no room for the device's alias hooks")?;
+        // SAFETY: paging is enabled; the root is owned by this test.
+        let space = Arc::new(
+            unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
+        );
+        drop(DEVICE_AS.replace(Some(space.clone())));
+        crate::handlers::install_address_space_lookup(lookup_device_as);
+        let outcome = object_mapping(&space, &frames);
+        crate::handlers::restore_address_space_lookup(None);
+        drop(DEVICE_AS.replace(None));
+        outcome
+    });
+    OBJECT_FRAMES.lock().clear();
+    for &phys in &owned {
+        narf_memory::free_frame(narf_memory::PhysFrame::new(phys));
+    }
+    result
+}
+
+fn object_mapping(space: &AddressSpace, frames: &[u64]) -> Result<(), &'static str> {
+    let fd = crate::fd::install(
+        FAKE_TASK,
+        crate::fd::FdEntry {
+            ops: narf_lib::tcb_arena::TcbArc::new(ObjectDevice),
+            offset: 0,
+            flags: 0,
+            status_flags: O_RDWR,
+        },
+    )
+    .ok_or("fd install failed")? as u64;
+    let map = |offset: u64, len: u64| {
+        call(
+            Syscall::Mmap.raw(),
+            SyscallArgs {
+                arg0: 0,
+                arg1: len,
+                arg2: PROT_READ | PROT_WRITE,
+                arg3: MAP_SHARED,
+                arg4: fd,
+                arg5: offset,
+            },
+        )
+    };
+    if map(0, 4 * PAGE).is_some_and(|addr| addr > 0) {
+        return Err("a mapping past the object's end was accepted");
+    }
+    let base = match map(0, 3 * PAGE) {
+        Some(addr) if addr > 0 => addr as u64,
+        _ => return Err("mmap of a device object failed"),
+    };
+    let second = match map(PAGE, PAGE) {
+        Some(addr) if addr > 0 => addr as u64,
+        _ => return Err("mmap of a part of a device object failed"),
+    };
+    let resident = || {
+        [base, base + PAGE, base + 2 * PAGE, second]
+            .iter()
+            .filter(|&&va| translated(space, va).is_some())
+            .count()
+    };
+    if resident() != 0 || OBJECT_FAULTS.load(Ordering::Acquire) != 0 {
+        return Err("mmap asked the object for pages");
+    }
+    let touch = |va: u64| {
+        // SAFETY: the test-owned root is live and no CPU runs in it.
+        unsafe { space.demand_alloc_page(VirtAddr::new(va)) }
+    };
+    touch(base + PAGE).map_err(|_| "the first access got no page")?;
+    if translated(space, base + PAGE) != Some(frames[1])
+        || translated(space, base) != Some(frames[0])
+        || translated(space, base + 2 * PAGE) != Some(frames[2])
+        || translated(space, second).is_some()
+    {
+        return Err("the first access did not bring in the pages around it");
+    }
+    touch(second).map_err(|_| "the second mapping got no page")?;
+    if translated(space, second) != Some(frames[1]) || OBJECT_ALIASES.load(Ordering::Acquire) != 4 {
+        return Err("the second mapping does not show the object's page");
+    }
+    // Taken back while both mappings stay: a later access asks again.
+    let identity = Object.mmap_backing_identity();
+    crate::mapped_file::unmap_object_in(space, identity);
+    if resident() != 0 || OBJECT_ALIASES.load(Ordering::Acquire) != 0 {
+        return Err("unmap left a page of the object in a mapping");
+    }
+    touch(base).map_err(|_| "a page taken back did not come again")?;
+    OBJECT_PURGED.store(true, Ordering::Release);
+    narf_filesystem::mmap_relocation::unmap(identity);
+    if resident() != 0 || OBJECT_ALIASES.load(Ordering::Acquire) != 0 {
+        return Err("the installed hook left a page of the object in a mapping");
+    }
+    if touch(base).is_ok() || touch(second).is_ok() || resident() != 0 {
+        return Err("an access to a purged object did not fail");
+    }
+    // The mappings are still there, and go with munmap.
+    if call(Syscall::Munmap.raw(), a1(base, 3 * PAGE)) != Some(0)
+        || call(Syscall::Munmap.raw(), a1(second, PAGE)) != Some(0)
+    {
+        return Err("munmap of a device object failed");
+    }
+    let _ = call(Syscall::Close.raw(), a0(fd));
+    Ok(())
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_device_mmap_object_faults_and_unmaps
 );

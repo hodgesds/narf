@@ -13,14 +13,15 @@ use narf_drivers_sdio::{
     card::tests::Model,
     card::{Card, Config},
 };
+use narf_lib::tcb_arena::TcbArc;
 type SdioRuntime = Runtime<SdioTransport<Card<Model>>>;
 type SdioDevice = Device<SdioRuntime>;
-static ACTIVE_SDIO: IrqSafeSpinLock<Option<Arc<SdioDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_SDIO: IrqSafeSpinLock<Option<TcbArc<SdioDevice>>> = IrqSafeSpinLock::new(None);
 fn sdio_send(bytes: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_SDIO.lock().clone().ok_or(())?;
     device.enqueue(bytes)
 }
-fn sdio_shell(name: String, station: Station<SdioRuntime>) -> Arc<SdioDevice> {
+fn sdio_shell(name: String, station: Station<SdioRuntime>) -> TcbArc<SdioDevice> {
     let channels = station
         .channels
         .iter()
@@ -34,7 +35,7 @@ fn sdio_shell(name: String, station: Station<SdioRuntime>) -> Arc<SdioDevice> {
     let vht_capabilities = station.vht_capabilities();
     let (rx, consumer) = narf_ipc::channel();
     let (producer, tx) = narf_ipc::channel();
-    let device = Arc::new(Device {
+    let device = TcbArc::new(Device {
         state: Mutex::new(State {
             station,
             rx,
@@ -80,8 +81,8 @@ fn sdio_shell(name: String, station: Station<SdioRuntime>) -> Arc<SdioDevice> {
     device
 }
 struct SdioBound {
-    device: Arc<SdioDevice>,
-    iface: Arc<dyn WirelessNetIface>,
+    device: TcbArc<SdioDevice>,
+    iface: TcbArc<dyn WirelessNetIface>,
     bus: sdio_ap_model::Handle,
     host: Option<Model>,
     proof: Arc<crate::brcmfmac::provision::Proof>,
@@ -255,7 +256,7 @@ impl SdioBound {
         })
         .map_err(|_| "SDIO AP original admin")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = device.clone();
         narf_wireless::registry::register(iface.clone());
         // Production attachment binds this exact receiver's ndo open/stop
         // target before administrative UP. Exercise the same AP DOWN
@@ -1198,7 +1199,7 @@ fn secondary_ap(joined: bool) -> Result<(), &'static str> {
         })
         .map_err(|_| "SDIO secondary admin authority")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = vap.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = vap.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             admin,
@@ -1529,7 +1530,7 @@ fn p2p_go() -> Result<(), &'static str> {
         })
         .map_err(|_| "SDIO GO admin authority")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = go.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = go.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             admin,
@@ -1703,7 +1704,7 @@ fn sdio_reset_rejoin() -> Result<(), &'static str> {
     if !opcodes[enumerated..].contains(&53) {
         return Err("reset did not download the firmware again");
     }
-    if Arc::ptr_eq(&device, &b.device)
+    if TcbArc::ptr_eq(&device, &b.device)
         || !b.device.withdrawn()
         || device.withdrawn()
         || device.interface_name() != b.name

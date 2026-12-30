@@ -24,7 +24,8 @@ impl alloc::task::Wake for WakeOwner {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        if let Some(signal) = self.signal.lock().clone() {
+        let signal = self.signal.lock().clone();
+        if let Some(signal) = signal {
             signal.raise();
         }
     }
@@ -73,7 +74,9 @@ impl Host {
     }
     pub(super) fn policy(&self) -> Result<Policy, Error> {
         #[cfg(any(test, feature = "kernel-test"))]
-        if let Some(database) = self.database.lock().clone() {
+        let database = self.database.lock().clone();
+        #[cfg(any(test, feature = "kernel-test"))]
+        if let Some(database) = database {
             return Policy::scoped(database).map_err(|_| Error::Authority);
         }
         Policy::installed().map_err(|_| Error::Authority)
@@ -389,6 +392,11 @@ impl Host {
 impl<R: Fullmac + 'static> Device<R> {
     pub(super) fn ap_carrier(&self, up: bool) {
         let _publication = self.publication.lock();
+        self.ap_carrier_published(up);
+    }
+
+    /// [`Self::ap_carrier`] for a caller that has the publication lock.
+    fn ap_carrier_published(&self, up: bool) {
         self.bssid.store(0, Ordering::Release);
         let previous = self.up.swap(up, Ordering::AcqRel);
         if previous != up && !self.advance_epoch() {
@@ -638,13 +646,16 @@ impl<R: Fullmac + 'static> Device<R> {
             if !self.ap_final(&original) {
                 return Err(WirelessError::Denied);
             }
+            // Before the locks of the bus source that `publish` takes, as in
+            // `ap_drain`.
+            let _publication = self.publication.lock();
             original
                 .publish(|| {
                     if starting {
                         self.lifecycle.worked.store(true, Ordering::Release);
                         *self.lifecycle.ap.events.lock() = event;
                         self.closing.store(false, Ordering::Release);
-                        self.ap_carrier(true);
+                        self.ap_carrier_published(true);
                     }
                 })
                 .map_err(|_| WirelessError::Denied)?;

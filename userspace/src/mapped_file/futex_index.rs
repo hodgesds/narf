@@ -13,6 +13,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 use narf_filesystem::FileOps;
+use narf_lib::tcb_map::TcbChunks;
 
 const COLD: u8 = 0;
 const LIVE: u8 = 1;
@@ -56,7 +57,7 @@ struct Row {
 struct Rows(Vec<Row>);
 
 impl Rows {
-    fn snapshot(owners: &[MappingOwner]) -> Option<Self> {
+    fn snapshot(owners: &TcbChunks<MappingOwner>) -> Option<Self> {
         let mut rows = Vec::new();
         rows.try_reserve_exact(owners.iter().filter(|m| m.futex_identity.is_some()).count())
             .ok()?;
@@ -107,7 +108,7 @@ impl View {
     }
 
     /// Caller holds the owner table. All allocation precedes the RCU pin.
-    pub(super) fn prepare(&self, owners: &[MappingOwner]) {
+    pub(super) fn prepare(&self, owners: &TcbChunks<MappingOwner>) {
         if self.state.load(Ordering::Acquire) != COLD {
             return;
         }

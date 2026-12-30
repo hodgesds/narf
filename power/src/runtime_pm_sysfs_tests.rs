@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 use alloc::string::ToString;
 use core::future::Future;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::runtime_pm::{ManualEnv, RpmFuture, RuntimePmOps};
 
@@ -43,8 +44,13 @@ fn is_eio(r: Result<String, FsError>) -> bool {
 
 /// A device as `pci_pm_init` + probe leave it: active, enabled, runtime PM
 /// forbidden and the probe's usage reference held.
-fn probed(env: &Arc<ManualEnv>) -> Arc<RuntimePmDevice> {
-    let dev = RuntimePmDevice::new("rpm-sysfs", Some(Arc::new(Ops)), None, env.clone());
+fn probed(env: &TcbArc<ManualEnv>) -> TcbArc<RuntimePmDevice> {
+    let dev = RuntimePmDevice::new(
+        "rpm-sysfs",
+        Some(narf_lib::tcb_arena::TcbArc::new(Ops)),
+        None,
+        env.clone(),
+    );
     let _ = dev.set_active();
     dev.enable();
     dev.get_noresume();
@@ -52,7 +58,7 @@ fn probed(env: &Arc<ManualEnv>) -> Arc<RuntimePmDevice> {
     dev
 }
 
-fn group_over(dev: &Arc<RuntimePmDevice>) -> Arc<Kobject> {
+fn group_over(dev: &TcbArc<RuntimePmDevice>) -> TcbArc<Kobject> {
     let power = Kobject::new_root("power");
     let dev = dev.clone();
     populate_group(

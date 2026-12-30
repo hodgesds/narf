@@ -11,9 +11,8 @@
 
 #![allow(dead_code)]
 
-use alloc::sync::Arc;
-
 use crate::nic::AqNic;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use crate::pci::AqFamily;
 
 pub use crate::hw::NicError;
@@ -117,7 +116,7 @@ pub fn instance_count() -> usize {
 }
 
 /// The live `index`-th family controller (probe order).
-pub(crate) fn controller(index: usize) -> Option<Arc<AqNic>> {
+pub(crate) fn controller(index: usize) -> Option<TcbArc<AqNic>> {
     crate::pci::family_controller(AqFamily::Atl2, index)
 }
 

@@ -150,7 +150,7 @@ pub(crate) fn object_pages(
 ) -> Result<Vec<u64>, narf_filesystem::FsError> {
     use narf_filesystem::FsError;
     if object.is_vram() {
-        return Ok(object.pages().collect());
+        return object.page_list();
     }
     if retained.is_none() {
         if let Some(dma) = bar.and_then(for_bar) {
@@ -165,7 +165,7 @@ pub(crate) fn object_pages(
         Some(mapping) => (0..mapping.page_count())
             .map(|index| mapping.dma_addr(index).ok_or(FsError::NoDevice))
             .collect(),
-        None => Ok(object.pages().collect()),
+        None => object.page_list(),
     }
 }
 

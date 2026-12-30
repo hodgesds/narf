@@ -7,8 +7,8 @@
 //! `sysfs.c` attributes, each errno in Linux's order.
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -79,8 +79,8 @@ impl RtcHardware for FakeRtc {
 
 /// Swaps the fake in and restores the real RTC (and clock) on drop.
 struct Fixture {
-    fake: Arc<FakeRtc>,
-    old: Option<Arc<dyn RtcHardware>>,
+    fake: TcbArc<FakeRtc>,
+    old: Option<TcbArc<dyn RtcHardware>>,
 }
 
 impl Fixture {
@@ -91,13 +91,13 @@ impl Fixture {
     fn with(max_ahead: Option<i64>) -> Self {
         NOW.store(T0, Ordering::Release);
         __set_clock_for_test(Some(fake_now));
-        let fake = Arc::new(FakeRtc {
+        let fake = TcbArc::new(FakeRtc {
             max_ahead: max_ahead.unwrap_or(0),
             programmed: IrqSafeSpinLock::new(Vec::new()),
             irq: AtomicBool::new(false),
             clock: AtomicI64::new(T0),
         });
-        let hw: Option<Arc<dyn RtcHardware>> = match max_ahead {
+        let hw: Option<TcbArc<dyn RtcHardware>> = match max_ahead {
             Some(_) => Some(fake.clone()),
             None => None,
         };
@@ -126,6 +126,7 @@ struct Mem {
 
 impl IoctlContext for Mem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 0 {
             return Err(FsError::BadAddress);
         }
@@ -142,6 +143,7 @@ impl IoctlContext for Mem {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 0 {
             return Err(FsError::BadAddress);
         }
@@ -618,8 +620,8 @@ fn smoke_rtc_set_time_round_trip() -> TestResult {
 kernel_test_in!("filesystem/rtc_class", smoke_rtc_set_time_round_trip);
 
 fn smoke_rtc_secondary_registry() -> TestResult {
-    let mk = |clock: i64| -> Arc<dyn RtcHardware> {
-        Arc::new(FakeRtc {
+    let mk = |clock: i64| -> TcbArc<dyn RtcHardware> {
+        TcbArc::new(FakeRtc {
             max_ahead: 86_399,
             programmed: IrqSafeSpinLock::new(Vec::new()),
             irq: AtomicBool::new(false),

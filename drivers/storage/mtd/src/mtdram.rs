@@ -107,7 +107,7 @@ pub fn new_device(name: &str, size: u64, erasesize: u32) -> Result<Arc<MtdInfo>,
     MtdInfo::new_master(
         name,
         geometry,
-        Arc::new(RamOps::new(size as usize, erasesize)),
+        narf_lib::sync::with_shared_alloc(|| Arc::new(RamOps::new(size as usize, erasesize))),
     )
 }
 

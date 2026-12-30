@@ -35,6 +35,7 @@ type ReceiveHook = Arc<dyn Fn(ReceivePoint) + Send + Sync>;
 #[path = "interface_monitor.rs"]
 pub(super) mod monitor;
 use monitor::MonitorState;
+use narf_lib::tcb_arena::TcbArc;
 struct State {
     rx: narf_ipc::Producer<Frame, RX_RING_N>,
     tx: narf_ipc::Consumer<Frame, TX_RING_N>,
@@ -1321,7 +1322,7 @@ pub(super) struct Netdev<P: Port, E: Environment, K: Engine = Packet<P>> {
     own: [u8; 6],
     rings: Arc<Rings>,
     seat: Arc<Seat>,
-    current: IrqSafeSpinLock<Option<Arc<Device<P, E, K>>>>,
+    current: IrqSafeSpinLock<Option<TcbArc<Device<P, E, K>>>>,
     /// The last attached generation's band/HT facts, served while detached.
     info: IrqSafeSpinLock<Option<narf_wireless::WirelessIfaceInfo>>,
     /// Scan IEs gathered by the generation(s) a scan ran on.
@@ -1359,8 +1360,12 @@ fn copy_info(info: &narf_wireless::WirelessIfaceInfo) -> narf_wireless::Wireless
 impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'static>
     Netdev<P, E, K>
 {
-    pub(super) fn new(name: &'static str, own: [u8; 6], activity: Option<Activity>) -> Arc<Self> {
-        Arc::new(Self {
+    pub(super) fn new(
+        name: &'static str,
+        own: [u8; 6],
+        activity: Option<Activity>,
+    ) -> TcbArc<Self> {
+        TcbArc::new(Self {
             name,
             own,
             rings: Rings::new(),
@@ -1388,7 +1393,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     /// hook (holding its use for the request), then the current generation.
     async fn control(
         &self,
-    ) -> Result<(Arc<Device<P, E, K>>, Busy<'_>, Option<Box<dyn Send>>), WirelessError> {
+    ) -> Result<(TcbArc<Device<P, E, K>>, Busy<'_>, Option<Box<dyn Send>>), WirelessError> {
         self.busy.fetch_add(1, Ordering::AcqRel);
         let busy = Busy {
             busy: &self.busy,
@@ -1402,7 +1407,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
         Ok((device, busy, wake))
     }
     /// The attached generation, if any.
-    pub(super) fn generation(&self) -> Option<Arc<Device<P, E, K>>> {
+    pub(super) fn generation(&self) -> Option<TcbArc<Device<P, E, K>>> {
         self.current.lock().clone()
     }
     /// Bind the next generation (same MAC) to this netdev. Refused while a
@@ -1410,14 +1415,14 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     pub(super) fn attach(
         &self,
         radio: Arc<Mutex<Radio<P, E, K>>>,
-    ) -> Result<Arc<Device<P, E, K>>, Error> {
+    ) -> Result<TcbArc<Device<P, E, K>>, Error> {
         let device = {
             let mut current = self.current.lock();
             if current.is_some() || self.removed.load(Ordering::Acquire) {
                 return Err(Error::State);
             }
             let token = self.seat.advance();
-            let device = Arc::new(Device::with(
+            let device = TcbArc::new(Device::with(
                 self.name,
                 radio,
                 self.rings.clone(),
@@ -1442,7 +1447,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     pub(super) fn detach(
         &self,
         radio: &Arc<Mutex<Radio<P, E, K>>>,
-    ) -> Option<Arc<Device<P, E, K>>> {
+    ) -> Option<TcbArc<Device<P, E, K>>> {
         let device = {
             let mut current = self.current.lock();
             match current.as_ref() {
@@ -1473,7 +1478,7 @@ impl<P: Port + Send + 'static, E: Environment + 'static, K: Engine + Send + 'sta
     }
     /// The current generation, waiting for a reset/wake/resume in flight to
     /// attach the next one.
-    async fn wait_generation(&self) -> Result<Arc<Device<P, E, K>>, WirelessError> {
+    async fn wait_generation(&self) -> Result<TcbArc<Device<P, E, K>>, WirelessError> {
         let deadline = narf_time::monotonic_ns().saturating_add(ATTACH_WAIT_NS);
         loop {
             if let Some(device) = self.generation() {
@@ -1667,7 +1672,7 @@ type NativeNetdev = Netdev<
     station::Dispatch<super::packet_native::Native>,
 >;
 /// The single published ath9k netdev (one bound function at a time).
-static NETDEV: IrqSafeSpinLock<Option<Arc<NativeNetdev>>> = IrqSafeSpinLock::new(None);
+static NETDEV: IrqSafeSpinLock<Option<TcbArc<NativeNetdev>>> = IrqSafeSpinLock::new(None);
 /// The stack's TX entry (built in: `narf_net::iface::register`; in the
 /// module: the netif bridge's TX callback).
 pub(super) fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
@@ -1676,7 +1681,7 @@ pub(super) fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
 }
 /// The published netdev (what nl80211 drives built in, and the `WIFI` host
 /// events drive in the module).
-pub(super) fn netdev() -> Option<Arc<NativeNetdev>> {
+pub(super) fn netdev() -> Option<TcbArc<NativeNetdev>> {
     NETDEV.lock().clone()
 }
 fn drain() -> bool {
@@ -1685,7 +1690,7 @@ fn drain() -> bool {
 /// Caller has retained this exact Radio Arc in Ath9k before any packet start.
 /// The first generation creates and registers the netdev (`wlan%d`); every
 /// later generation of the same MAC attaches to it under the same name.
-pub(super) fn publish(radio: super::RetainedRadio) -> Result<Arc<Native>, Error> {
+pub(super) fn publish(radio: super::RetainedRadio) -> Result<TcbArc<Native>, Error> {
     #[cfg(feature = "builtin")]
     let authority = narf_net::trusted_net_authority()
         .and_then(|cap| cap.derive().ok())
@@ -1823,7 +1828,7 @@ pub(super) fn quiet_for(ns: u64) -> bool {
         .is_some_and(|netdev| netdev.quiet_for(ns))
 }
 /// The generation currently attached to the published netdev.
-pub(super) fn current() -> Option<Arc<Native>> {
+pub(super) fn current() -> Option<TcbArc<Native>> {
     let netdev = NETDEV.lock().clone()?;
     netdev.generation()
 }
@@ -1845,7 +1850,7 @@ pub(super) fn unpublish() {
         netdev.unregister();
     }
 }
-struct Registered(Arc<NativeNetdev>);
+struct Registered(TcbArc<NativeNetdev>);
 impl Interface for Registered {
     fn name(&self) -> &str {
         self.0.name()

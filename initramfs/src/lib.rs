@@ -27,6 +27,7 @@
 extern crate alloc;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use zeroize::Zeroizing;
 
 mod credentials;
@@ -196,7 +197,7 @@ struct MountProxy {
 }
 
 impl narf_filesystem::FsInstance for MountProxy {
-    fn root(&self) -> alloc::sync::Arc<dyn narf_filesystem::DirOps> {
+    fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
         self.fs.root()
     }
     fn name(&self) -> &str {
@@ -207,6 +208,9 @@ impl narf_filesystem::FsInstance for MountProxy {
     }
     fn inode_identity(&self) -> usize {
         self.fs.inode_identity()
+    }
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.fs.superblock_identity()
     }
 }
 

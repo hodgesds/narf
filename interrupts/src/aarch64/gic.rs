@@ -297,6 +297,8 @@ fn install(d: &GicDescription) {
 // ── Mapping ────────────────────────────────────────────────────────
 
 fn ioremap_device(pa: usize, len: usize) -> Option<usize> {
+    // No driver gets these registers, whatever a description names.
+    narf_memory::iomem::note_fixed(pa as u64, len as u64, "GIC");
     // SAFETY: a firmware-described (or QEMU-architectural) GIC register
     // window, owned by this module.
     unsafe {

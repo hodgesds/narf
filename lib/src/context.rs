@@ -98,7 +98,13 @@ pub fn exit_irq() {
 /// (enter_irq was called more times than exit_irq).
 #[inline]
 pub fn in_irq() -> bool {
-    cpu_counter().load(Ordering::Acquire) > 0
+    in_irq_on(crate::percpu::current_cpu())
+}
+
+/// [`in_irq`] for a caller that knows its CPU and stays on it.
+#[inline]
+pub(crate) fn in_irq_on(cpu: usize) -> bool {
+    COUNTERS[cpu].load(Ordering::Acquire) > 0
 }
 
 /// Per-CPU "we're inside the trap dispatcher" flag. Set by the
@@ -211,6 +217,41 @@ pub fn might_sleep(what: &'static str) {
     if let Some(reason) = atomic_reason() {
         panic!(
             "might_sleep: {what} may sleep in atomic context ({reason:?}) at {}",
+            core::panic::Location::caller()
+        );
+    }
+}
+
+/// Linux `might_fault`: the caller is about to touch user memory, which can
+/// fault, and the fault can wait for a page to be read or for memory to be
+/// freed. With a spinlock held it waits for good when whoever it waits for
+/// wants the lock, and with a lock that masks interrupts it takes the CPU
+/// along. Copy what the lock guards, let it go, and then copy to or from the
+/// caller.
+///
+/// Every copy to and from user memory asks this. Only a build with debug
+/// assertions answers, with a panic that names the copy: a release build
+/// goes on, as most pages are there. Interrupt context is not refused here;
+/// `nofault_reader` is what may read user memory there.
+#[inline]
+#[track_caller]
+pub fn might_fault() {
+    #[cfg(debug_assertions)]
+    {
+        let count = || {
+            crate::sync::plain_spinlocks_held().unwrap_or(0)
+                + crate::sync::irq_safe_locks_held().unwrap_or(0)
+        };
+        // Without a lock the task can move to another CPU while it asks, and
+        // see a lock there. Whoever holds one stays, so only that is asked
+        // again, with interrupts off.
+        let held = match count() {
+            0 => 0,
+            _ => crate::sync::without_interrupts(count),
+        };
+        assert!(
+            held == 0,
+            "might_fault: user memory copied with {held} spinlock(s) held at {}",
             core::panic::Location::caller()
         );
     }

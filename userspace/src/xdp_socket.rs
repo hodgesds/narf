@@ -27,6 +27,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -208,7 +209,7 @@ pub fn handle_umem_reg(state: &XdpSocketState, reg: &XdpUmemReg) -> Result<(), X
 pub fn handle_umem_reg_with_owner(
     state: &XdpSocketState,
     reg: &XdpUmemReg,
-    owner: Option<Arc<dyn narf_filesystem::FileOps>>,
+    owner: Option<TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Result<(), XdpOpError> {
     if state.umem.lock().is_some() {
         return Err(XdpOpError::AlreadyRegistered);
@@ -283,7 +284,7 @@ fn try_remap_user_umem(
     addr: u64,
     size: u32,
     umem: &Arc<Umem>,
-    owner: Option<Arc<dyn narf_filesystem::FileOps>>,
+    owner: Option<TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> bool {
     let map_len = (u64::from(size) + 4095) & !4095;
     let pages = (map_len >> 12) as usize;
@@ -328,7 +329,7 @@ fn try_remap_user_umem(
                             file_offset: 0,
                             ops,
                             lifetime,
-                            writeback_phys: None,
+                            fallback: false,
                             futex_identity,
                             private_copy: false,
                             replace: true,
@@ -607,7 +608,7 @@ pub fn try_completion(state: &XdpSocketState) -> Result<Option<UmemSlot>, XdpOpE
 /// Kick TX processing on `send` / `sendto` / `sendmsg` / `poll` (`xsk_sendmsg`).
 /// For native zero-copy queues (`XDP_ZEROCOPY`), triggers the NIC's `kick_xsk`
 /// hook; for software-bound queues, drains queued TX descriptors through
-/// `narf_net::iface::send_on_in` and publishes completion descriptors.
+/// `xsk_generic_xmit` and publishes completion descriptors.
 pub fn kick_tx(state: &XdpSocketState) -> Result<(), XdpOpError> {
     if !state.bound.load(Ordering::Acquire) {
         return Err(XdpOpError::BindFailed);
@@ -631,7 +632,8 @@ pub fn kick_tx(state: &XdpSocketState) -> Result<(), XdpOpError> {
             let len = (slot.len as usize).min(bytes.len());
             let payload = bytes[..len].to_vec();
             drop(bytes);
-            if narf_net::iface::send_on_in(socket.net_ns_id(), &iface, &payload).is_ok() {
+            let net_ns_id = socket.net_ns_id();
+            if narf_net::bypass::xdp_dev::xsk_generic_xmit(net_ns_id, &iface, &payload).is_ok() {
                 let _ = socket.push_completion(slot);
             }
         }
@@ -743,7 +745,8 @@ pub fn close(state: &XdpSocketState) {
             }
         }
     }
-    if let Some(seq) = state.claim_seq.lock().take() {
+    let seq = state.claim_seq.lock().take();
+    if let Some(seq) = seq {
         narf_net::bypass::unregister_flow(seq);
     }
 }
@@ -869,7 +872,10 @@ mod tests {
             [2, 1, 2, 3, 4, 6],
             send,
         ));
-        narf_net::iface::set_device_control(&iface.0, Arc::new(FailedRestart));
+        narf_net::iface::set_device_control(
+            &iface.0,
+            narf_lib::tcb_arena::TcbArc::new(FailedRestart),
+        );
         let state = XdpSocketState::new();
         if handle_umem_reg(
             &state,

@@ -131,8 +131,6 @@ fn reset_domain_state() {
 
 fn reset_all_state() {
     reset_domain_state();
-    #[cfg(target_arch = "aarch64")]
-    crate::aarch64::context::init();
     #[cfg(target_arch = "x86_64")]
     {
         // Reset in place: assigning a fresh ProcessContextState

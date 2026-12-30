@@ -7,6 +7,8 @@
 //! sched_main.c). Hardware emission and recovery stay with the backend.
 use super::*;
 use core::task::Waker;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_map::{TcbMap, TcbQueue};
 
 /// A Navi48 gang shares hardware lanes with two single-ring workers. Keep a
 /// dispatch milestone on each affected lane of this context. Dropping the job
@@ -58,7 +60,11 @@ impl LaneTails {
 
 pub(crate) trait SchedJob {
     fn health(&self) -> &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>;
-    fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>];
+    fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>];
+    /// The edit of the job's address space that goes before it, as Linux has
+    /// each job wait for `vm->last_update`. It takes as long as the jobs that
+    /// the edit waits for.
+    fn update(&self) -> Option<&crate::amdgpu_vm::Update>;
     fn order(&self) -> Option<&LaneOrder>;
 }
 
@@ -68,9 +74,9 @@ struct Entry<T> {
 }
 
 struct State<T> {
-    entities: crate::tcb_map::TcbMap<usize, narf_lib::tcb_arena::TcbDeque<Entry<T>>>,
-    heads: narf_lib::tcb_arena::TcbDeque<usize>,
-    spare: narf_lib::tcb_arena::TcbDeque<Entry<T>>,
+    entities: TcbMap<usize, TcbQueue<Entry<T>>>,
+    heads: TcbQueue<usize>,
+    spare: TcbQueue<Entry<T>>,
     version: u64,
     worker_started: bool,
     closed: Option<FsError>,
@@ -89,9 +95,9 @@ impl<T> core::fmt::Debug for SubmitQueue<T> {
 impl<T: SchedJob> SubmitQueue<T> {
     pub const fn new() -> Self {
         Self(IrqSafeSpinLock::new(State {
-            entities: crate::tcb_map::TcbMap::new(),
-            heads: narf_lib::tcb_arena::TcbDeque::new(),
-            spare: narf_lib::tcb_arena::TcbDeque::new(),
+            entities: TcbMap::new(),
+            heads: TcbQueue::new(),
+            spare: TcbQueue::new(),
             version: 0,
             worker_started: false,
             closed: None,
@@ -148,6 +154,11 @@ impl<T: SchedJob> SubmitQueue<T> {
             waker.wake();
         }
         Ok(if spawn { owner } else { None })
+    }
+
+    /// Whether no job is queued, or taken out and not yet emitted.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().entities.is_empty()
     }
 
     pub fn close(&self, error: FsError) {
@@ -212,11 +223,26 @@ impl<T: SchedJob> SubmitQueue<T> {
                 {
                     continue;
                 }
-                if job.deps().iter().all(|f| f.is_signalled()) {
+                let made = match job.update().map(|update| update.made()) {
+                    Some(Some(Err(e))) => return Some((head, Err(e))),
+                    Some(None) => false,
+                    None | Some(Some(Ok(()))) => true,
+                };
+                let mut waits = !made;
+                let mut foreign = false;
+                for fence in job.deps().iter().filter(|f| !f.is_signalled()) {
+                    waits = true;
+                    foreign |= fence.driver_name() != "amdgpu";
+                }
+                if !waits {
                     return Some((head, Ok(())));
                 }
                 if let Err(e) = crate::amdgpu_gem::ensure_placement_live(card) {
                     return Some((head, Err(e)));
+                }
+                if !foreign {
+                    entry.deadline = None;
+                    continue;
                 }
                 if narf_time::monotonic_ns()
                     >= *entry.deadline.get_or_insert_with(super::dep_deadline)
@@ -347,28 +373,37 @@ mod tests {
     struct Job {
         seq: usize,
         health: narf_lib::tcb_arena::TcbArc<Health>,
-        deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
+        update: Option<TcbArc<crate::amdgpu_vm::Update>>,
         order: Option<LaneOrder>,
     }
     impl SchedJob for Job {
         fn health(&self) -> &narf_lib::tcb_arena::TcbArc<Health> {
             &self.health
         }
-        fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
+        fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>] {
             &self.deps
+        }
+        fn update(&self) -> Option<&crate::amdgpu_vm::Update> {
+            self.update.as_deref()
         }
         fn order(&self) -> Option<&LaneOrder> {
             self.order.as_ref()
         }
     }
-    fn job(seq: usize, ctx: &narf_lib::tcb_arena::TcbArc<Health>, gate: Option<&Arc<Gate>>) -> Job {
+    fn job(
+        seq: usize,
+        ctx: &narf_lib::tcb_arena::TcbArc<Health>,
+        gate: Option<&TcbArc<Gate>>,
+    ) -> Job {
         Job {
             seq,
             health: ctx.clone(),
             deps: gate
                 .into_iter()
-                .map(|g| g.clone() as Arc<dyn narf_filesystem::DrmFence>)
+                .map(|g| g.clone() as TcbArc<dyn narf_filesystem::DrmFence>)
                 .collect(),
+            update: None,
             order: None,
         }
     }
@@ -397,7 +432,7 @@ mod tests {
         let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let c = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         assert!(q.try_push(job(1, &a, Some(&gate))).unwrap());
         assert!(!q.try_push(job(2, &a, None)).unwrap());
         assert!(poll(&q).is_pending());
@@ -417,6 +452,55 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu_cs",
         amd_ready_entity_passes_blocked_head_and_preserves_fifo
+    );
+
+    /// `amdgpu_cs_vm_handling`: a job waits for the edit of its address space that
+    /// goes before it, for as long as that takes, and fails if the edit's card is
+    /// lost. The jobs of others pass it. The fence of another driver has a time
+    /// limit.
+    fn amd_job_waits_for_the_edit_before_it() -> TestResult {
+        use crate::amdgpu_vm::Update;
+        let q = SubmitQueue::new();
+        let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
+        let limited = |ctx: &narf_lib::tcb_arena::TcbArc<Health>| {
+            let state = q.0.lock();
+            let jobs = state.entities.get(&(&**ctx as *const _ as usize));
+            jobs.and_then(|jobs| jobs.front())
+                .is_some_and(|entry| entry.deadline.is_some())
+        };
+        let (made, lost) = (Update::new(), Update::new());
+        for (seq, update) in [(1, &made), (2, &lost)] {
+            q.try_push(Job {
+                update: Some(update.clone()),
+                ..job(seq, &a, None)
+            })
+            .unwrap();
+        }
+        q.try_push(job(3, &b, None)).unwrap();
+        assert_eq!(emit(&q), 3);
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
+        q.try_push(job(4, &b, Some(&gate))).unwrap();
+        assert!(poll(&q).is_pending());
+        assert!(!limited(&a) && limited(&b));
+        gate.0.store(true, Ordering::Release);
+        made.end_for_test(false);
+        let sequence = [emit(&q), emit(&q)];
+        assert!(sequence == [1, 4] || sequence == [4, 1]);
+        assert!(poll(&q).is_pending());
+        lost.end_for_test(true);
+        let mut next = core::pin::pin!(q.next(0xfeed_a411));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some((head, Err(FsError::NoDevice)))) = next.as_mut().poll(&mut cx) else {
+            return TestResult::Fail("a job behind an edit that failed ran");
+        };
+        assert_eq!(head.job().seq, 2);
+        head.disarm();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_cs",
+        amd_job_waits_for_the_edit_before_it
     );
 
     struct TestEngine {
@@ -487,7 +571,7 @@ mod tests {
     fn amd_closed_queue_wakes_blocked_job_and_rejects_new_reservations() -> TestResult {
         let q = SubmitQueue::new();
         let ctx = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         q.try_push(job(1, &ctx, Some(&gate))).unwrap();
         let wakes = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
         let waker = Waker::from(wakes.clone());
@@ -549,7 +633,7 @@ mod tests {
         let gangs = SubmitQueue::new();
         let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         let push = |q: &SubmitQueue<Job>, mask, gang, mut j: Job| {
             let health = j.health.clone();
             health

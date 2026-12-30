@@ -4,7 +4,7 @@
 
 //! Retained source and actual administrative/interface owner for autonomous
 //! AP emission. This object contains no installed peer/key authority.
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_wireless::ap_control::{ApEmissionAuthority, ApEventAuthority, ApInterfaceIdentity};
 
@@ -72,7 +72,7 @@ impl Request {
 }
 
 pub(super) struct Owner {
-    device: Weak<dyn narf_wireless::WirelessNetIface>,
+    device: narf_lib::tcb_arena::TcbWeak<dyn narf_wireless::WirelessNetIface>,
     identity: ApInterfaceIdentity,
     event: ApEventAuthority,
     emission: ApEmissionAuthority,
@@ -82,7 +82,7 @@ pub(super) struct Owner {
 }
 impl Owner {
     pub fn new(
-        device: Weak<dyn narf_wireless::WirelessNetIface>,
+        device: narf_lib::tcb_arena::TcbWeak<dyn narf_wireless::WirelessNetIface>,
         identity: ApInterfaceIdentity,
         event: ApEventAuthority,
         emission: ApEmissionAuthority,

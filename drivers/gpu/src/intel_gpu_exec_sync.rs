@@ -9,9 +9,9 @@ use crate::{
     intel_gpu_fence::CompletionFence,
     intel_gpu_uapi::{self as abi, u32_at, u64_at},
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use narf_filesystem::{DrmFence, FsError, IoctlContext};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// I915_EXEC_FENCE_WAIT / I915_EXEC_FENCE_SIGNAL; every other bit is
 /// __I915_EXEC_FENCE_UNKNOWN_FLAGS.
@@ -42,7 +42,7 @@ const USER_PTR_MAX: u64 = (1 << 47) - 4096;
 const USER_PTR_MAX: u64 = 1 << 48;
 
 struct Dependency {
-    fence: Arc<dyn DrmFence>,
+    fence: TcbArc<dyn DrmFence>,
     submit: bool,
 }
 /// The parsed request: like Linux's eb->fences, every syncobj and payload
@@ -94,7 +94,7 @@ fn access_ok(address: u64, size: u64) -> bool {
 
 /// drm_syncobj_find: the object behind `handle`, referenced; -ENOENT.
 fn find(
-    table: &IrqSafeSpinLock<SyncObjTable>,
+    table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
     handle: u32,
 ) -> Result<narf_lib::tcb_arena::TcbArc<SyncObjCore>, FsError> {
     let core = table.lock().get(handle).map(|object| object.core().clone());
@@ -110,7 +110,7 @@ impl SyncRequest {
     pub fn read(
         user: &dyn IoctlContext,
         wire: &[u8; 64],
-        table: &IrqSafeSpinLock<SyncObjTable>,
+        table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
     ) -> Result<Self, FsError> {
         let flags = u64_at(wire, 40);
         let array = flags & abi::EXEC_FENCE_ARRAY != 0;
@@ -183,7 +183,7 @@ impl SyncRequest {
     }
 
     /// Retain `fences` as dependencies; allocation failure is -ENOMEM.
-    fn depend(&mut self, fences: Vec<Arc<dyn DrmFence>>, submit: bool) -> Result<(), FsError> {
+    fn depend(&mut self, fences: Vec<TcbArc<dyn DrmFence>>, submit: bool) -> Result<(), FsError> {
         self.dependencies
             .try_reserve(fences.len())
             .map_err(|_| FsError::OutOfMemory)?;
@@ -198,7 +198,7 @@ impl SyncRequest {
         &mut self,
         core: narf_lib::tcb_arena::TcbArc<SyncObjCore>,
         flags: u32,
-        fence: Option<Arc<dyn so::DmaFence>>,
+        fence: Option<TcbArc<dyn so::DmaFence>>,
         point: u64,
     ) -> Result<(), FsError> {
         if let Some(fence) = fence {
@@ -218,7 +218,7 @@ impl SyncRequest {
     fn timeline(
         &mut self,
         user: &dyn IoctlContext,
-        table: &IrqSafeSpinLock<SyncObjTable>,
+        table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
         ext: &[u8],
     ) -> Result<(), FsError> {
         let entries = u64_at(ext, 32);
@@ -274,7 +274,7 @@ impl SyncRequest {
     fn binary(
         &mut self,
         user: &dyn IoctlContext,
-        table: &IrqSafeSpinLock<SyncObjTable>,
+        table: &narf_lib::sync::SharedRegistryLock<SyncObjTable>,
         array: u64,
         count: u32,
     ) -> Result<(), FsError> {

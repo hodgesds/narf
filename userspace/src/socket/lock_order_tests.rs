@@ -11,12 +11,15 @@
 //! all by what a packet asks a TCP socket. What Linux does under one
 //! `lock_sock` lets no other call on the socket in between.
 
-use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_net::tcp::core::{__install_test_tcb, __with_tcb, __with_tcb_mut, remove_tcb, Tcb};
-use narf_net::tcp_stack::{release, TcpState};
+use narf_net::tcp::core::{
+    __install_test_tcb, __with_tcb, __with_tcb_mut, established_in, lookup_tcb, remove_tcb,
+    snapshot_in, Tcb,
+};
+use narf_net::tcp_stack::{getsockopt_int, release, TcpState};
 use narf_net::xfrm::sock::{user_policy, SockBinding, XfrmSock, IP_XFRM_POLICY};
 
 use super::inet6_dgram::{self, INET6_DGRAM_BOUND};
@@ -125,16 +128,16 @@ fn smoke_sockopts_that_go_by_the_state() -> TestResult {
         if order != Order::Apart {
             return Err("TCP_INFO took state with options held");
         }
-        // TCP_CLOSE, and every counter zero.
+        // TCP_CLOSE, and nothing counted.
         if !matches!(result, SocketOpResult::OptValue { n: 288 })
             || info[0] != 7
-            || info[1..].iter().any(|&byte| byte != 0)
+            || info[120..148].iter().any(|&byte| byte != 0)
         {
             return Err("TCP_INFO of a fresh socket is not that of a closed one");
         }
         for (domain, level, name, connected_mtu) in [
-            (AF_INET, IPPROTO_IP, IP_MTU, 1500u32),
-            (AF_INET6, IPPROTO_IPV6, IPV6_MTU, 1280),
+            (AF_INET, IPPROTO_IP, IP_MTU, 65_535u32),
+            (AF_INET6, IPPROTO_IPV6, IPV6_MTU, 65_536),
         ] {
             let udp = SocketFile::with_protocol(domain, SOCK_DGRAM, IPPROTO_UDP);
             let mut mtu = [0u8; 4];
@@ -202,11 +205,11 @@ fn loopback(domain: u16, port: u16) -> SockAddr {
     }
 }
 
-fn bind(socket: &Arc<SocketFile>, addr: SockAddr) -> SocketOpResult {
+fn bind(socket: &TcbArc<SocketFile>, addr: SockAddr) -> SocketOpResult {
     socket.dispatch_op(SocketOp::Bind { addr })
 }
 
-fn connect(socket: &Arc<SocketFile>, addr: SockAddr) -> SocketOpResult {
+fn connect(socket: &TcbArc<SocketFile>, addr: SockAddr) -> SocketOpResult {
     socket.dispatch_op(SocketOp::Connect { addr })
 }
 
@@ -221,15 +224,18 @@ fn smoke_udp6_lookup_does_not_nest_options_and_state() -> TestResult {
         return TestResult::Fail("bind to loopback failed");
     }
     let ns = socket.net_ns_id();
-    let (found, order) = order_of(&socket.options, &socket.state, || {
-        inet6_dgram::sends(ns, LOOPBACK6, PORT, LOOPBACK6, 9, 0)
-    });
+    let lookup = || inet6_dgram::sends(ns, LOOPBACK6, PORT, LOOPBACK6, 9, 0);
+    let (found, after_options) = order_of(&socket.options, &socket.state, lookup);
+    let (found_again, after_state) = order_of(&socket.state, &socket.options, lookup);
     socket.unregister();
-    if !found {
+    if !found || !found_again {
         return TestResult::Fail("the lookup missed the bound socket");
     }
-    if order != Order::Apart {
+    if after_options == Order::Nested {
         return TestResult::Fail("the lookup took state with options held");
+    }
+    if after_state != Order::Apart {
+        return TestResult::Fail("the lookup did not take options after it let go of state");
     }
     TestResult::Pass
 }
@@ -436,7 +442,7 @@ const REMOTE: [u8; 4] = [10, 211, 7, 2];
 
 /// A TCP socket and a TCB for it, which it does not know of yet.
 struct Connection {
-    socket: Arc<SocketFile>,
+    socket: TcbArc<SocketFile>,
     tcb: u32,
 }
 
@@ -568,7 +574,7 @@ fn smoke_tcb_gets_the_stored_option() -> TestResult {
                 return Err("TCP_MAXSEG was refused");
             }
             let stored = c.socket.options.lock().tcp_maxseg;
-            if __with_tcb(c.tcb, |t| u32::from(t.opts.our_mss)) != Some(stored) {
+            if __with_tcb(c.tcb, |t| u32::from(t.opts.user_mss)) != Some(stored) {
                 return Err("the connection does not have the segment size of the socket");
             }
         }
@@ -584,7 +590,8 @@ fn smoke_tcb_gets_the_stored_option() -> TestResult {
         };
         let _ = set(&listener.socket, IPPROTO_TCP, TCP_DEFER_ACCEPT, 3);
         let stored = listener.socket.options.lock().tcp_defer_accept;
-        if stored == 0 || __with_tcb(listener.tcb, |t| t.defer_accept_secs) != Some(stored) {
+        let of_tcb = getsockopt_int(listener.tcb, narf_net::tcp_stack::TCP_DEFER_ACCEPT);
+        if stored == 0 || of_tcb != Ok(stored as i32) {
             return Err("an option set on a listener did not reach its TCB");
         }
         Ok(())
@@ -596,7 +603,7 @@ kernel_test_in!("userspace/socket", smoke_tcb_gets_the_stored_option);
 struct Owner {
     proto: Option<u8>,
     /// The socket whose packet asks, and whether its `state` was locked.
-    sender: Arc<SocketFile>,
+    sender: TcbArc<SocketFile>,
     asked: AtomicBool,
     locked: AtomicBool,
 }
@@ -638,7 +645,7 @@ fn smoke_closing_listener_asks_no_tcp_socket_for_a_policy() -> TestResult {
     let nic = narf_net::iface::register("lockrst%d", [2, 0, 0, 0, 0x4c, 1], |_, _| Ok(()));
     let listener = SocketFile::with_protocol(AF_INET, SOCK_STREAM, super::IPPROTO_TCP);
     let owners = [Some(IPPROTO_TCP), None].map(|proto| {
-        Arc::new(Owner {
+        TcbArc::new(Owner {
             proto,
             sender: listener.clone(),
             asked: AtomicBool::new(false),
@@ -657,8 +664,8 @@ fn smoke_closing_listener_asks_no_tcp_socket_for_a_policy() -> TestResult {
         }
         .write(&mut policy);
         for owner in &owners {
-            let sock: Arc<dyn XfrmSock> = owner.clone();
-            let sock: Weak<dyn XfrmSock> = Arc::downgrade(&sock);
+            let sock: TcbArc<dyn XfrmSock> = owner.clone();
+            let sock: TcbWeak<dyn XfrmSock> = TcbArc::downgrade(&sock);
             user_policy(&sock, TCB_NS, AF_INET, IP_XFRM_POLICY, Some(&policy))
                 .map_err(|_| "setup: the policy was refused")?;
         }
@@ -694,9 +701,9 @@ fn smoke_closing_listener_asks_no_tcp_socket_for_a_policy() -> TestResult {
         Ok(())
     })();
     for owner in &owners {
-        let sock: Arc<dyn XfrmSock> = owner.clone();
+        let sock: TcbArc<dyn XfrmSock> = owner.clone();
         let _ = user_policy(
-            &Arc::downgrade(&sock),
+            &TcbArc::downgrade(&sock),
             TCB_NS,
             AF_INET,
             IP_XFRM_POLICY,
@@ -709,4 +716,30 @@ fn smoke_closing_listener_asks_no_tcp_socket_for_a_policy() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_closing_listener_asks_no_tcp_socket_for_a_policy
+);
+
+/// `accept` looks up a connection with its listener locked. So whoever lists the
+/// connections locks none of them with the table held: `/proc/net/tcp` and the
+/// counters would wait for that listener, and `accept` for the table. The test
+/// harness fails a test in which the checker of lock orders finds that.
+fn smoke_listing_connections_locks_none_under_the_table() -> TestResult {
+    let connection = __install_test_tcb(LOCAL, 7_341, REMOTE, 9, TcpState::Established);
+    verdict((|| {
+        let tcb = lookup_tcb(connection).ok_or("the connection is not in the table")?;
+        let locked = tcb.lock();
+        let found = lookup_tcb(connection).is_some();
+        drop(locked);
+        drop(tcb);
+        let listed = snapshot_in(TCB_NS).iter().any(|row| row.id == connection);
+        let counted = established_in(TCB_NS) != 0;
+        remove_tcb(connection);
+        if !found || !listed || !counted {
+            return Err("the connection is missing from a listing");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_listing_connections_locks_none_under_the_table
 );

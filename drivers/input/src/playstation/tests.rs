@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use narf_drivers_leds::class::lookup_led_by_name;
 use narf_drivers_leds::multicolor::lookup_multicolor_led;
 use narf_filesystem::sysfs::{class_register, Kobject};
+use narf_filesystem::FsError;
 use narf_hid::quirks;
 use narf_input::evdev::{bus, prop, DeviceId, EvdevEvent, EventType, InputId, Reader, ROUTER};
 use narf_input::ff::FfEffect;
@@ -31,6 +32,7 @@ use super::report::{
     SensorClock, FEATURE_SEED, INPUT_SEED, OUTPUT_SEED,
 };
 use super::Model;
+use narf_lib::tcb_arena::TcbArc;
 
 type Record = (u16, u16, i32);
 
@@ -283,7 +285,7 @@ fn read(client: &Reader) -> Vec<Record> {
         .collect()
 }
 
-fn supply(last: u8) -> Option<Arc<Kobject>> {
+fn supply(last: u8) -> Option<TcbArc<Kobject>> {
     let name = format!("ps-controller-battery-{}", address(last));
     let class = class_register("power_supply");
     let link = class.get_symlink(&name)?;
@@ -952,9 +954,10 @@ fn smoke_playstation_sysfs() -> TestResult {
         kt_assert_eq!(show("hardware_version"), "0x00000616\n");
         kt_assert_eq!(show("firmware_version"), "0x0110002a\n");
     }
-    // A file that is still open outlives the controller.
+    // A file that is still open outlives the controller, but has nothing to
+    // read any more (`kernfs_get_active`).
     drop(rig);
-    kt_assert_eq!(show("status"), "Unknown\n");
+    kt_assert_eq!(battery.attr_show_result("status"), Err(FsError::NoDevice));
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/playstation", smoke_playstation_sysfs);

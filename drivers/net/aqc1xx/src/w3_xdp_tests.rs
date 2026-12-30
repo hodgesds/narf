@@ -509,10 +509,15 @@ kernel_test_in!(
 
 // ── the ring keeps its program ──────────────────────────────────────
 
-pub(crate) fn published_nic(template: &str) -> (Arc<crate::nic::AqNic>, alloc::string::String) {
+pub(crate) fn published_nic(
+    template: &str,
+) -> (
+    narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+    alloc::string::String,
+) {
     let regs: Arc<dyn RegIo + Send + Sync> = Arc::new(NullRegs);
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0).expect("AQC113 board");
-    let nic = Arc::new(crate::nic::AqNic::new(
+    let nic = narf_lib::tcb_arena::TcbArc::new(crate::nic::AqNic::new(
         board,
         AqHw::new(regs, board.caps),
         None,
@@ -708,6 +713,45 @@ fn smoke_aqc_w3_xdp_xmit_sg() -> TestResult {
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_w3_xdp_xmit_sg);
 
 // ── NAPI ────────────────────────────────────────────────────────────
+
+/// `napi_watchdog`: the timer that a completion set schedules the instance, without an
+/// interrupt and without `NAPI_STATE_MISSED`. Without a timer the pump waits.
+fn smoke_aqc_napi_timer_schedules_the_instance() -> TestResult {
+    use core::sync::atomic::Ordering;
+    use core::task::{Context, Poll, Waker};
+    let n = crate::vec::AqNapi::new();
+    let gen = n.napi_enable();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut wait_for = |polls: u32| {
+        let mut wait = core::pin::pin!(n.scheduled(gen));
+        for _ in 0..polls {
+            let scheduled = core::future::Future::poll(wait.as_mut(), &mut cx);
+            if scheduled.is_ready() {
+                return scheduled;
+            }
+            core::hint::spin_loop();
+        }
+        Poll::Pending
+    };
+    if wait_for(1).is_ready() || n.is_scheduled() {
+        return TestResult::Fail("an instance was scheduled without a timer");
+    }
+    n.timer_ns.store(1, Ordering::Release);
+    if wait_for(1_000_000) != Poll::Ready(true) || !n.is_scheduled() {
+        return TestResult::Fail("the timer did not schedule the instance");
+    }
+    if !n.napi_complete_done() {
+        return TestResult::Fail("the timer counted as a missed interrupt");
+    }
+    if wait_for(1).is_ready() {
+        return TestResult::Fail("a timer that fired was still there");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_napi_timer_schedules_the_instance
+);
 
 /// `napi_schedule_prep` / `napi_complete_done`: disabled until
 /// `napi_enable`; a schedule while scheduled records `NAPI_STATE_MISSED`,

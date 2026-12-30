@@ -8,16 +8,16 @@
 //! answer in time (`fs/fuse/dev.c`, `fs/fuse/dev_uring.c`'s callers aside).
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, snapshot_pre_reserved, IrqSafeSpinLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::{
@@ -34,7 +34,7 @@ pub(super) type BackgroundEnd = Box<dyn FnOnce(Result<Vec<u8>, i32>) + Send>;
 
 /// Answer slots of the parallel requests in flight, in request order: `None`
 /// until that request's answer (or error) has come in.
-type ReplySlots = Arc<IrqSafeSpinLock<Vec<Option<Result<Vec<u8>, FsError>>>>>;
+type ReplySlots = TcbArc<IrqSafeSpinLock<Vec<Option<Result<Vec<u8>, FsError>>>>>;
 
 /// A request that nobody waits for in a [`super::ReplyFuture`].
 pub(super) struct Background {
@@ -176,7 +176,7 @@ impl FuseConnection {
 
     /// [`Self::exchange`] with extensions behind the body (`args->is_ext`).
     pub(super) async fn exchange_extended(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         body: &[u8],
@@ -197,7 +197,7 @@ impl FuseConnection {
     /// `-ENOSYS` is EOPNOTSUPP for this and all later ones (`fc->no_fallocate`,
     /// `fc->no_setxattr` and so on).
     pub(super) async fn request_if_there(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         body: Vec<u8>,
@@ -212,6 +212,30 @@ impl FuseConnection {
             self.missing.fetch_or(this, Ordering::Relaxed);
         }
         reply.into_result()
+    }
+
+    /// [`Self::request`] for or with the attributes of `nodeid`. None of its errors
+    /// becomes `Unsupported`, which would say that the filesystem has no such
+    /// attributes; one that has no `FsError` is `EIO`.
+    pub(super) async fn request_attributes(
+        self: &TcbArc<Self>,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: &[u8],
+    ) -> Result<Vec<u8>, FsError> {
+        let reply = self.exchange(opcode, nodeid, body).await?;
+        match reply.error {
+            0 => Ok(reply.body),
+            -38 => Err(FsError::NotImplemented),
+            -95 => Err(FsError::OperationNotSupported),
+            -11 => Err(FsError::TryAgain),
+            -17 => Err(FsError::AlreadyExists),
+            -24 => Err(FsError::TooManyOpenFiles),
+            error => Err(match errno_to_fs_error(error) {
+                FsError::Unsupported => FsError::Io(narf_block::BlockError::IOError),
+                error => error,
+            }),
+        }
     }
 
     /// The FUSE_INIT is on its way: from here on requests wait for its end.
@@ -254,6 +278,7 @@ impl FuseConnection {
         end: Option<BackgroundEnd>,
     ) {
         let unique = wire_unique(&message);
+        let message = TcbVec::from(message);
         let background = Background {
             sizes,
             end,
@@ -271,7 +296,7 @@ impl FuseConnection {
                 } else {
                     self.background_deferred
                         .lock()
-                        .push_back((message.into_iter().collect(), background));
+                        .push_back((message, background));
                 }
                 None
             }
@@ -285,20 +310,21 @@ impl FuseConnection {
     /// (`fuse_async_req_send` for FUSE_ASYNC_DIO), bounded by the
     /// background queue. Answers in request order.
     pub(super) async fn parallel_requests(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         opcode: FuseOpcode,
         nodeid: u64,
         bodies: Vec<Vec<u8>>,
     ) -> Vec<Result<Vec<u8>, FsError>> {
         self.admit().await.ok();
-        let slots: ReplySlots = Arc::new(IrqSafeSpinLock::new(
+        let mut answers = Vec::with_capacity(bodies.len());
+        let slots: ReplySlots = TcbArc::new(IrqSafeSpinLock::new(
             core::iter::repeat_with(|| None)
                 .take(bodies.len())
                 .collect(),
         ));
         for (index, body) in bodies.into_iter().enumerate() {
-            let slots = Arc::clone(&slots);
-            let conn = Arc::clone(self);
+            let slots = TcbArc::clone(&slots);
+            let conn = TcbArc::clone(self);
             let end: BackgroundEnd = Box::new(move |answer| {
                 slots.lock()[index] = Some(answer.map_err(errno_to_fs_error));
                 conn.request_wait.wake(POLL_IN);
@@ -307,11 +333,10 @@ impl FuseConnection {
         }
         let done = || slots.lock().iter().all(Option::is_some);
         let _ = self.wait_until(&self.request_wait, &done).await;
-        let mut slots = slots.lock();
-        slots
-            .iter_mut()
-            .map(|slot| slot.take().unwrap_or(Err(FsError::Interrupted)))
-            .collect()
+        for slot in slots.lock().iter_mut() {
+            answers.push(slot.take().unwrap_or(Err(FsError::Interrupted)));
+        }
+        answers
     }
 
     /// End the background requests of a connection that is gone.
@@ -346,18 +371,14 @@ impl FuseConnection {
         }
         // The daemon is told of a signal after it has read the request again.
         (self.interrupts.lock()).retain(|&unique| !again.contains_key(&request_of(unique)));
+        let again = Vec::from_iter(again.into_values());
         {
             let mut pending = self.pending.lock();
             // `disconnect` clears the queue, and has ended the callers.
             if !self.is_connected() {
                 return;
             }
-            for message in again
-                .into_values()
-                .collect::<alloc::vec::Vec<_>>()
-                .into_iter()
-                .rev()
-            {
+            for message in again.into_iter().rev() {
                 pending.push_front(message);
             }
         }
@@ -377,8 +398,8 @@ impl FuseConnection {
     }
 
     /// `set_request_timeout`: from here on `conn` is looked at regularly.
-    pub(super) fn watch_background(self: &Arc<Self>) {
-        TIMED.lock().push(Arc::downgrade(self));
+    pub(super) fn watch_background(self: &TcbArc<Self>) {
+        lock_with_spare(|| TIMED.lock(), 1).push(TcbArc::downgrade(self));
         queue_timeout_check();
     }
 
@@ -390,7 +411,8 @@ impl FuseConnection {
 }
 
 /// The connections whose server set a timeout.
-static TIMED: IrqSafeSpinLock<TcbVec<Weak<FuseConnection>>> = IrqSafeSpinLock::new(TcbVec::new());
+static TIMED: IrqSafeSpinLock<TcbVec<TcbWeak<FuseConnection>>> =
+    IrqSafeSpinLock::new(TcbVec::new());
 static TIMEOUT_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(check_timeouts), false);
 
 /// `FUSE_TIMEOUT_TIMER_FREQ`.
@@ -410,16 +432,19 @@ fn queue_timeout_check() {
 /// `fuse_check_timeout`: a server that holds a request for longer than it said
 /// it would loses its connection.
 fn check_timeouts(_: WorkRef) {
-    let conns: Vec<Arc<FuseConnection>> = {
-        let mut timed = TIMED.lock();
-        let conns: Vec<_> = timed
+    let (conns, gone): (Vec<TcbArc<FuseConnection>>, Vec<_>) = snapshot_pre_reserved(
+        || TIMED.lock(),
+        |timed| timed.len(),
+        |timed, conns| conns.extend(timed.iter().filter_map(TcbWeak::upgrade)),
+    )
+    .into_iter()
+    .partition(|conn| conn.is_connected());
+    TIMED.lock().retain(|held| {
+        let is_gone = gone
             .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|conn| conn.is_connected())
-            .collect();
-        *timed = conns.iter().map(Arc::downgrade).collect();
-        conns
-    };
+            .any(|conn| held.as_ptr() == TcbArc::as_ptr(conn));
+        held.strong_count() != 0 && !is_gone
+    });
     let now = narf_time::monotonic_ns();
     for conn in &conns {
         conn.abort_expired(now);

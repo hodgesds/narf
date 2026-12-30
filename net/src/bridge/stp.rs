@@ -46,7 +46,7 @@ const PATH_COSTS: core::ops::RangeInclusive<u32> = 1..=65535;
 /// `BR_MAX_PORT_PRIORITY`.
 const MAX_PORT_PRIORITY: u32 = 0xffff >> super::port::BR_PORT_BITS;
 
-/// `br->group_addr`: where BPDUs go.
+/// `br->group_addr` of a new bridge: where BPDUs go.
 pub(super) const GROUP_ADDR: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
 /// `LLC_SAP_BSPAN` twice, and an unnumbered information frame.
 const LLC: [u8; 3] = [0x42, 0x42, 0x03];
@@ -140,24 +140,31 @@ impl ConfigBpdu {
 /// What the state machine leaves to be done without the lock.
 #[derive(Debug, Default)]
 pub(super) struct Actions {
-    /// BPDUs, each with the port it leaves through.
+    /// BPDUs, each with the port it leaves through, and the address they go to.
     bpdus: Vec<(DevUid, Vec<u8>)>,
+    group: [u8; 6],
     /// `br_ifinfo_notify(RTM_NEWLINK, NULL, p)`: ports whose state changed.
     notify: Vec<DevUid>,
     /// `br_fdb_cleanup_by_dst` and `br_multicast_disable_port`: ports that
     /// were disabled.
     flush: Vec<DevUid>,
+    /// `br_port_state_selection` was run, which ends with
+    /// `br_multicast_enable_port` for each port that is not blocked.
+    selected: bool,
+    /// `mod_delayed_work` of `br->gc_work`: it is due then.
+    gc_due: Option<u64>,
 }
 
 impl Actions {
     fn run(self, bridge: &str, fdb: &Fdb<DevUid>, mdb: &Mdb) {
         for port in self.flush {
-            fdb.retain(|e| e.is_static || e.dst != port);
-            mdb.leave_all(port);
+            let gone = super::gone_from(bridge);
+            fdb.retain(|e| e.is_static || e.dst != port, gone);
         }
+        mdb.settle();
         sync_carrier(bridge);
         for (port, bpdu) in self.bpdus {
-            send_bpdu(port, &bpdu);
+            send_bpdu(port, &self.group, &bpdu);
         }
         for port in self.notify {
             crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, port);
@@ -166,13 +173,13 @@ impl Actions {
 }
 
 /// `br_send_bpdu`.
-fn send_bpdu(port: DevUid, bpdu: &[u8]) {
+fn send_bpdu(port: DevUid, group: &[u8; 6], bpdu: &[u8]) {
     let Some(dev) = iface::lookup_uid(port) else {
         return;
     };
     let len = LLC.len() + bpdu.len();
     let mut frame = Vec::with_capacity(crate::pkt::ETH_HDR_LEN + len);
-    frame.extend_from_slice(&GROUP_ADDR);
+    frame.extend_from_slice(group);
     frame.extend_from_slice(&dev.mac);
     frame.extend_from_slice(&(len as u16).to_be_bytes());
     frame.extend_from_slice(&LLC);
@@ -218,6 +225,9 @@ pub(super) fn with<R>(
             now: now_ms(),
             out: &mut out,
         });
+        out.group = br.group_addr;
+        br.mdb
+            .sync(br.up, br.ports.iter(), &out.flush, out.selected);
         let next = br.next_deadline();
         (
             result,
@@ -229,6 +239,9 @@ pub(super) fn with<R>(
     };
     if let Some(deadline) = next {
         arm(deadline);
+    }
+    if let Some(due) = out.gc_due {
+        crate::ipv6::timer::arm_at(due.saturating_mul(1_000_000));
     }
     out.run(&name, &fdb, &mdb);
     Some(result)
@@ -261,6 +274,11 @@ static TIMER: TimerList = TimerList::new(timer_fn, 0);
 static WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(work_fn));
 
 fn timer_fn(_: TimerRef) {
+    kick();
+}
+
+/// Have [`expire`] run soon, where nothing is locked.
+pub(super) fn kick() {
     // SAFETY: the work is a static.
     unsafe { workqueue::queue_work(workqueue::system_highpri_wq(), &WORK) };
 }
@@ -270,17 +288,30 @@ fn work_fn(_: WorkRef) {
 }
 
 /// Let the timer expire at `deadline`, if it does not before.
-fn arm(deadline: u64) {
+pub(super) fn arm(deadline: u64) {
     let delay = timer::msecs_to_jiffies(deadline.saturating_sub(now_ms()));
     // SAFETY: the timer is a static.
     unsafe { timer::timer_reduce(&TIMER, timer::jiffies() + delay) };
 }
 
-/// Run the timers of every bridge that are due.
+/// Run the timers of every bridge that are due, and send the queries for
+/// members that wait.
 pub(super) fn expire() {
-    let ids: Vec<u64> = BRIDGES.lock().iter().map(|b| b.id).collect();
+    let ids: Vec<u64> = narf_lib::sync::snapshot_pre_reserved(
+        || BRIDGES.lock(),
+        |bridges| bridges.len(),
+        |bridges, ids| ids.extend(bridges.iter().map(|b| b.id)),
+    );
     for id in ids {
         with(|b| b.id == id, |stp| stp.run_timers());
+    }
+    let groups: Vec<_> = BRIDGES
+        .lock()
+        .iter()
+        .map(|b| (b.name.clone(), b.mdb.clone()))
+        .collect();
+    for (name, mdb) in groups {
+        mdb.work(&name);
     }
 }
 
@@ -293,7 +324,8 @@ pub(super) fn __run_for_test(ms: u64) {
         let next = BRIDGES
             .lock()
             .iter()
-            .filter_map(Bridge::next_deadline)
+            .flat_map(|b| [b.next_deadline(), b.mdb.next()])
+            .flatten()
             .min();
         let now = now_ms();
         let to = next.unwrap_or(end).min(end).max(now);
@@ -628,6 +660,7 @@ impl Stp<'_> {
 
     /// `br_port_state_selection`.
     fn port_state_selection(&mut self) {
+        self.out.selected = true;
         for at in 0..self.br.ports.len() {
             let p = &self.br.ports[at];
             if p.state == BR_STATE_DISABLED {
@@ -725,6 +758,14 @@ impl Stp<'_> {
         let time = u64::from(val) * 10;
         self.br.own_ageing_time = time;
         self.br.ageing_time = time;
+        self.gc_after(0);
+    }
+
+    /// The bridge looks for old addresses in `ms` milliseconds (`br->gc_work`).
+    fn gc_after(&mut self, ms: u64) {
+        let due = l2_fdb::now_ms() + ms;
+        self.br.gc_due = Some(due);
+        self.out.gc_due = Some(due);
     }
 
     /// `br_set_forward_delay`, in USER_HZ: any value without STP.
@@ -770,6 +811,8 @@ impl Stp<'_> {
         if self.br.stp {
             self.br.hello_timer = self.after(self.br.times.hello_time);
         }
+        // HZ / 10.
+        self.gc_after(100);
         self.config_bpdu_generation();
         for at in 0..self.br.ports.len() {
             if usable(self.br.ports[at].uid) {
@@ -792,6 +835,7 @@ impl Stp<'_> {
         br.hello_timer = None;
         br.topology_change_timer = None;
         br.tcn_timer = None;
+        br.gc_due = None;
         br.up = false;
     }
 

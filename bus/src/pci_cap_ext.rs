@@ -23,13 +23,12 @@
 //! | 0x0010 | SR-IOV                     |
 //! | 0x001D | Downstream Port Containment|
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use narf_capabilities::{Cap, CapError, Read};
 use narf_memory::PhysAddr;
 
 use crate::device::{BusDevice, BusKind};
 use crate::registry::BusDeviceCap;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Extended cap IDs.
 pub mod id {
@@ -282,7 +281,6 @@ pub fn read_aer(
 // so a global panic-on-fatal handler doesn't have to filter every
 // hot-add event.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::addr::BusAddr;
@@ -322,14 +320,14 @@ pub trait AerListener: Send + Sync {
 }
 
 static AER_LISTENERS: narf_lib::sync::IrqSafeSpinLock<
-    narf_lib::tcb_arena::TcbVec<Arc<dyn AerListener>>,
+    narf_lib::tcb_arena::TcbVec<TcbArc<dyn AerListener>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register an AER listener. Not cap-gated today — error
 /// observation is considered system-wide telemetry rather than
 /// a privileged operation; if that policy changes, the gate
 /// becomes a `Cap<BusRegistryCap, Grant>` like hot-plug.
-pub fn register_aer_listener(listener: Arc<dyn AerListener>) {
+pub fn register_aer_listener(listener: TcbArc<dyn AerListener>) {
     AER_LISTENERS.lock().push(listener);
 }
 
@@ -337,7 +335,7 @@ pub fn register_aer_listener(listener: Arc<dyn AerListener>) {
 /// the bus driver after it has decoded the status word + cleared
 /// the RW1C bits in the device's AER capability.
 pub fn dispatch_aer(ev: AerEvent) {
-    let list: Vec<Arc<dyn AerListener>> = {
+    let list: Vec<TcbArc<dyn AerListener>> = {
         let g = AER_LISTENERS.lock();
         g.clone().into()
     };
@@ -497,30 +495,25 @@ pub fn set_aer_severity(
 
 #[inline]
 unsafe fn cfg_write32(cfg: PhysAddr, off: u64, value: u32) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is writable + 4-byte aligned.
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p as *mut u32, value);
+            narf_arch::mmio::write32(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 // ── helpers ─────────────────────────────────────────────────────────
 
 #[inline]
 unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is readable + 4-byte aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u32),
+            Some(p) => narf_arch::mmio::read32(p as u64),
             None => u32::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 // ── DPC (Downstream Port Containment) — PCIe Base §7.9.14 ──────────

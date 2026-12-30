@@ -20,7 +20,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_io::pool::DmaPool;
@@ -31,6 +30,7 @@ use crate::iface;
 use crate::rss::RssConfig;
 use crate::tcp::core::{self, Tcb};
 use crate::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
+use narf_lib::tcb_arena::TcbArc;
 
 const QUEUES: usize = 4;
 /// igc's indirection table length (`RssConfig::standard(count, 128)`).
@@ -42,12 +42,12 @@ const RSS_TABLE: usize = 128;
 #[derive(Debug)]
 struct RssNic {
     rss: RssConfig,
-    queues: Vec<Arc<TxQueue>>,
+    queues: Vec<TcbArc<TxQueue>>,
 }
 
 impl RssNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             rss: RssConfig::standard(QUEUES, RSS_TABLE),
             queues: (0..QUEUES)
                 .map(|_| {
@@ -65,7 +65,7 @@ impl TxBackpressure for RssNic {
     fn tx_queue_count(&self) -> u16 {
         QUEUES as u16
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         self.queues.get(usize::from(q)).cloned()
     }
     fn tx_select_queue(&self, frame: &[u8]) -> u16 {
@@ -103,11 +103,11 @@ fn owned_send(_frame: crate::Frame, _meta: crate::TxMeta) -> Result<(), ()> {
 
 /// A registered interface with one prefilled pool per queue, flow-affine as
 /// igc publishes it, and `nic` as its transmit-queue contract.
-fn pooled_iface(name: &str, nic: &Arc<RssNic>) -> Result<iface::NetIfaceSnapshot, &'static str> {
+fn pooled_iface(name: &str, nic: &TcbArc<RssNic>) -> Result<iface::NetIfaceSnapshot, &'static str> {
     let name = iface::register(name, [2, 0, 0, 0, 0x7a, 0x11], plain_send);
     let mut pools = Vec::new();
     for _ in 0..QUEUES {
-        let pool = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 8));
+        let pool = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 8));
         if pool.prefill(8) != 8 {
             return Err("could not prefill a queue's TX pool");
         }
@@ -120,21 +120,17 @@ fn pooled_iface(name: &str, nic: &Arc<RssNic>) -> Result<iface::NetIfaceSnapshot
     iface::lookup(&name).ok_or("pooled interface lookup failed")
 }
 
-/// Build one unbound segment of `t` and check its pool is the queue the
-/// driver posts it on (`tx_select_queue` of the frame as built). Returns the
+/// Build one unbound segment of `t` and check its pool is the queue that it
+/// is posted on: that of its transmit hash (`skb_tx_hash`). Returns the
 /// queue, so a caller can check the flows covered every queue.
-fn check_unbound(
-    dev: &iface::NetIfaceSnapshot,
-    nic: &RssNic,
-    t: &Tcb,
-) -> Result<u16, &'static str> {
+fn check_unbound(dev: &iface::NetIfaceSnapshot, t: &Tcb) -> Result<u16, &'static str> {
     if t.tx_bind.is_some() {
         return Err("fixture TCB is already bound to a queue");
     }
-    let Some((pool_queue, bytes)) = core::__tcb_frame_pool_queue_for_test(dev, t) else {
+    let Some((pool_queue, _)) = core::__tcb_frame_pool_queue_for_test(dev, t) else {
         return Err("a prefilled pool gave no buffer");
     };
-    let posted = nic.tx_select_queue(&bytes);
+    let posted = ((u64::from(t.txhash.hash) * QUEUES as u64) >> 32) as u16;
     if pool_queue != posted {
         return Err("unbound segment built in a pool not of its posting queue");
     }
@@ -164,7 +160,7 @@ fn smoke_txpool_unbound_tcp_builds_in_posting_queue_pool() -> TestResult {
     let mut result = Ok(());
     for port in 40_000u16..40_064 {
         let t = Tcb::new_active(0, local, port, remote, 80, [0x52, 0x54, 0, 0, 0, 1], 1);
-        match check_unbound(&dev, &nic, &t) {
+        match check_unbound(&dev, &t) {
             Ok(q) => seen4[usize::from(q)] = true,
             Err(e) => {
                 result = Err(e);
@@ -175,7 +171,7 @@ fn smoke_txpool_unbound_tcp_builds_in_posting_queue_pool() -> TestResult {
         t6.is_ipv6 = true;
         t6.local_addr6 = local6;
         t6.remote_addr6 = remote6;
-        match check_unbound(&dev, &nic, &t6) {
+        match check_unbound(&dev, &t6) {
             Ok(q) => seen6[usize::from(q)] = true,
             Err(e) => {
                 result = Err(e);

@@ -7,7 +7,7 @@
 //! EMLINK and ENAMETOOLONG, never the mapper's fallback.
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::errno::{EBADMSG, EEXIST, EMFILE, EMLINK, ENAMETOOLONG, EUCLEAN};
+use narf_lib::errno::{EBADMSG, EEXIST, EMFILE, EMLINK, EMSGSIZE, ENAMETOOLONG, EUCLEAN};
 
 fn smoke_fs_integrity_errnos_reach_userspace() -> TestResult {
     let general = [
@@ -18,6 +18,8 @@ fn smoke_fs_integrity_errnos_reach_userspace() -> TestResult {
         // A full fd table on an fd-creating ioctl is EMFILE, not the
         // ENOMEM `install_file` used to collapse it into.
         (FsError::TooManyOpenFiles, EMFILE),
+        // A frame that no packet can be, not the EFBIG of a file.
+        (FsError::MessageTooLong, EMSGSIZE),
     ];
     for (error, errno) in general {
         if super::copy_fs_errno(error) != errno {

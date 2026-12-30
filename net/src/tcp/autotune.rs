@@ -27,12 +27,10 @@
 //! charges payload bytes only, so Linux's per-segment truesize (`per_mss`)
 //! is the MSS itself.
 
-use core::sync::atomic::Ordering;
+use narf_lib::sysctl::tcp::Tunables;
 
 /// `TCP_INIT_CWND`.
 const TCP_INIT_CWND: u32 = 10;
-/// `net.ipv4.tcp_rcvbuf_low_rtt` default (`USEC_PER_MSEC`).
-const RCVBUF_LOW_RTT_US: u32 = 1000;
 
 fn seq_before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
@@ -137,6 +135,7 @@ impl RcvSpace {
         ooo_span: u32,
         advmss: u32,
         limit: u32,
+        ctl: &Tunables,
     ) -> Option<u32> {
         if self.rtt_us8 == 0 {
             return None;
@@ -158,14 +157,13 @@ impl RcvSpace {
             let newval = copied.min(i64::from(u32::MAX)) as u32;
             let oldval = self.space;
             self.space = newval;
-            if !self.locked
-                && narf_lib::sysctl::ipv4::TCP_MODERATE_RCVBUF.load(Ordering::Relaxed) != 0
-            {
+            if !self.locked && ctl.moderate_rcvbuf.is_on() {
                 // DRS is always one RTT late.
                 let rcvwin = u64::from(newval) << 1;
-                let grow = if rtt_us < RCVBUF_LOW_RTT_US {
+                let low_rtt_us = ctl.rcvbuf_low_rtt.unsigned();
+                let grow = if rtt_us < low_rtt_us {
                     // Small RTT: grow gently, avoiding buffer inflation.
-                    rcvwin * u64::from(rtt_us) / u64::from(RCVBUF_LOW_RTT_US)
+                    rcvwin * u64::from(rtt_us) / u64::from(low_rtt_us)
                 } else {
                     // Slow start: allow the sender to double its rate.
                     (rcvwin << 1) * u64::from(newval - oldval) / u64::from(oldval)
@@ -173,8 +171,7 @@ impl RcvSpace {
                 let rcvwin = rcvwin
                     .saturating_add(grow)
                     .saturating_add(u64::from(ooo_span));
-                let cap =
-                    u64::from(narf_lib::sysctl::ipv4::TCP_RMEM_MAX.load(Ordering::Relaxed)) / 2;
+                let cap = u64::from(ctl.rmem[2].unsigned()) / 2;
                 let window = rcvwin.min(cap) as u32;
                 if window > limit {
                     grown = Some(window);
@@ -191,9 +188,9 @@ impl RcvSpace {
 /// bytes calls for, if larger than `limit`. Twice the window (CUBIC needs
 /// 1.7 for fast recovery, rounded up for a writer slow to react to
 /// `EPOLLOUT`), never less than the initial window, at most `tcp_wmem[2]`.
-pub fn sndbuf_for(cwnd: u32, mss: u32, limit: usize) -> Option<usize> {
+pub fn sndbuf_for(cwnd: u32, mss: u32, limit: usize, ctl: &Tunables) -> Option<usize> {
     let window = cwnd.max(TCP_INIT_CWND.saturating_mul(mss));
-    let cap = narf_lib::sysctl::ipv4::TCP_WMEM_MAX.load(Ordering::Relaxed) as usize;
+    let cap = ctl.wmem[2].unsigned() as usize;
     let sndmem = (window as usize).saturating_mul(2).min(cap);
     (sndmem > limit).then_some(sndmem)
 }
@@ -202,15 +199,21 @@ pub fn sndbuf_for(cwnd: u32, mss: u32, limit: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+    use narf_lib::sysctl::tcp::INITIAL;
 
     const MSS: u32 = 1448;
     const LIMIT: u32 = 256 * 1024;
+
+    /// The window that `tcp_rmem[2]` allows.
+    fn cap() -> u32 {
+        INITIAL.rmem[2].unsigned() / 2
+    }
 
     /// One 10 ms round in which the application read `bytes`.
     fn round(s: &mut RcvSpace, now_us: &mut u64, bytes: u32, limit: u32) -> Option<u32> {
         s.copied = s.copied.wrapping_add(bytes);
         *now_us += 10_000;
-        s.adjust(*now_us, 0, 0, MSS, limit)
+        s.adjust(*now_us, 0, 0, MSS, limit, &INITIAL)
     }
 
     fn rcv_space_does_nothing_without_an_rtt_sample() -> TestResult {
@@ -242,7 +245,7 @@ mod tests {
         let expect = (120_000u64 + 240_000 * (60_000 - old) / old) as u32;
         kt_assert_eq!(grown, Some(expect));
         kt_assert!(
-            expect > LIMIT && expect < 6_291_456 / 2,
+            expect > LIMIT && expect < cap(),
             "window did not grow past the old fixed limit"
         );
         limit = expect;
@@ -256,7 +259,7 @@ mod tests {
                 limit = next;
             }
         }
-        kt_assert_eq!(limit, 6_291_456 / 2);
+        kt_assert_eq!(limit, cap());
         TestResult::Pass
     }
     kernel_test_in!(
@@ -271,10 +274,13 @@ mod tests {
         let _ = round(&mut s, &mut now, 10 * MSS, LIMIT);
         // Less than one RTT since the round began: no decision yet.
         s.copied = s.copied.wrapping_add(500_000);
-        kt_assert_eq!(s.adjust(now + 9_999, 0, 0, MSS, LIMIT), None);
+        kt_assert_eq!(s.adjust(now + 9_999, 0, 0, MSS, LIMIT, &INITIAL), None);
         kt_assert_eq!(s.space, 10 * MSS);
         // Bytes still queued were not consumed: 500000 - 490000 <= space.
-        kt_assert_eq!(s.adjust(now + 10_000, 490_000, 0, MSS, LIMIT), None);
+        kt_assert_eq!(
+            s.adjust(now + 10_000, 490_000, 0, MSS, LIMIT, &INITIAL),
+            None
+        );
         kt_assert_eq!(s.space, 10 * MSS);
         // SO_RCVBUF pins the buffer, but the measurement still advances.
         s.locked = true;
@@ -283,22 +289,42 @@ mod tests {
         kt_assert_eq!(s.space, 500_000);
         // tcp_moderate_rcvbuf=0 does the same for every socket.
         s.locked = false;
-        narf_lib::sysctl::ipv4::TCP_MODERATE_RCVBUF.store(0, Ordering::Relaxed);
+        INITIAL.moderate_rcvbuf.set(0);
         let off = round(&mut s, &mut now, 1_500_000, LIMIT);
-        narf_lib::sysctl::ipv4::TCP_MODERATE_RCVBUF.store(1, Ordering::Relaxed);
+        INITIAL.moderate_rcvbuf.set(1);
         kt_assert_eq!(off, None);
         // A hole in the sequence space widens the window by its span.
         s.copied = s.copied.wrapping_add(2_000_000);
         now += 10_000;
-        let with_hole = s.adjust(now, 0, 30_000, MSS, LIMIT);
+        let with_hole = s.adjust(now, 0, 30_000, MSS, LIMIT, &INITIAL);
         let expect = 4_000_000u64 + 8_000_000 * 500_000 / 1_500_000 + 30_000;
-        kt_assert_eq!(with_hole, Some(expect.min(6_291_456 / 2) as u32));
+        kt_assert_eq!(with_hole, Some(expect.min(u64::from(cap())) as u32));
         TestResult::Pass
     }
     kernel_test_in!(
         "net/tcp/autotune",
         rcv_space_respects_round_boundary_backlog_and_lock
     );
+
+    /// `net.ipv4.tcp_rcvbuf_low_rtt`: with a round trip of 500 microseconds the window gets
+    /// half of twice what was read on top, and with a lower bound what slow start needs.
+    fn rcv_space_grows_gently_on_a_short_way() -> TestResult {
+        let grown = |low_rtt_us: i64| {
+            let mut s = RcvSpace::default();
+            s.rtt_update(500, false, true);
+            let mut now = 1_000_000u64;
+            let _ = round(&mut s, &mut now, 10 * MSS, LIMIT);
+            INITIAL.rcvbuf_low_rtt.set(low_rtt_us);
+            let grown = round(&mut s, &mut now, 20 * MSS, 1);
+            INITIAL.rcvbuf_low_rtt.set(1000);
+            grown
+        };
+        kt_assert_eq!(grown(1000), Some(60 * MSS));
+        kt_assert_eq!(grown(500), Some(120 * MSS));
+        kt_assert_eq!(grown(0), Some(120 * MSS));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/autotune", rcv_space_grows_gently_on_a_short_way);
 
     fn rcv_rtt_samples_follow_linux_rules() -> TestResult {
         let mut s = RcvSpace::default();
@@ -331,15 +357,24 @@ mod tests {
 
     fn sndbuf_tracks_twice_the_congestion_window() -> TestResult {
         // Below the default limit nothing changes.
-        kt_assert_eq!(sndbuf_for(10 * MSS, MSS, 256 * 1024), None);
-        kt_assert_eq!(sndbuf_for(128 * 1024, MSS, 256 * 1024), None);
+        kt_assert_eq!(sndbuf_for(10 * MSS, MSS, 256 * 1024, &INITIAL), None);
+        kt_assert_eq!(sndbuf_for(128 * 1024, MSS, 256 * 1024, &INITIAL), None);
         // A window the fixed 256 KiB buffer could not fill.
-        kt_assert_eq!(sndbuf_for(1 << 20, MSS, 256 * 1024), Some(2 << 20));
+        kt_assert_eq!(
+            sndbuf_for(1 << 20, MSS, 256 * 1024, &INITIAL),
+            Some(2 << 20)
+        );
         // Capped at tcp_wmem[2]; never shrinks.
-        kt_assert_eq!(sndbuf_for(8 << 20, MSS, 256 * 1024), Some(4_194_304));
-        kt_assert_eq!(sndbuf_for(1 << 20, MSS, 4_194_304), None);
+        kt_assert_eq!(
+            sndbuf_for(8 << 20, MSS, 256 * 1024, &INITIAL),
+            Some(4_194_304)
+        );
+        kt_assert_eq!(sndbuf_for(1 << 20, MSS, 4_194_304, &INITIAL), None);
         // Initial-window floor on a tiny user-unlocked buffer.
-        kt_assert_eq!(sndbuf_for(MSS, MSS, 4096), Some(20 * MSS as usize));
+        kt_assert_eq!(
+            sndbuf_for(MSS, MSS, 4096, &INITIAL),
+            Some(20 * MSS as usize)
+        );
         TestResult::Pass
     }
     kernel_test_in!(

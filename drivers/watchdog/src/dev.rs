@@ -21,6 +21,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::devfs::{char_device_inode, linux_makedev, register_provider, DeviceProvider};
 use narf_filesystem::sysfs::class_glue::class_device_virtual;
@@ -30,7 +31,8 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_scheduler::{Priority, SchedClass, TaskSpec};
 
 use crate::class::{WatchdogDevice, WatchdogInfo};
@@ -97,7 +99,7 @@ pub(crate) struct Node {
     state: IrqSafeSpinLock<State>,
 }
 
-static NODES: IrqSafeSpinLock<Vec<Arc<Node>>> = IrqSafeSpinLock::new(Vec::new());
+static NODES: SharedRegistryLock<Vec<Arc<Node>>> = SharedRegistryLock::new(Vec::new());
 
 /// Every registered device, by id.
 pub(crate) fn nodes() -> Vec<Arc<Node>> {
@@ -470,15 +472,15 @@ impl FileOps for WatchdogInode {
     fn write<'a>(&'a self, _: u64, _: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Err(FsError::InvalidData) })
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(WatchdogFile {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(WatchdogFile {
             open: self.node.open()?,
             rdev: self.rdev,
         })))
     }
 }
 
-pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let (id, (major, minor)) = match name.strip_prefix("watchdog")? {
         "" => (0, MISC),
         n => {
@@ -489,7 +491,7 @@ pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
             (id, (MAJOR, id))
         }
     };
-    Some(Arc::new(WatchdogInode {
+    Some(TcbArc::new(WatchdogInode {
         node: node(id)?,
         rdev: linux_makedev(major, minor),
     }))
@@ -586,6 +588,10 @@ async fn keep_until_opened(n: Arc<Node>) {
 
 /// `watchdog_register_device`.
 pub(crate) fn register(dev: Arc<dyn WatchdogDevice>) {
+    // Opened by any program, pinged by `watchdogd` and halted by the power
+    // code: all of what follows is shared.
+    narf_memory::debug_assert_shared(&*dev);
+    let _shared = SharedAllocScope::enter();
     let n = {
         let mut g = NODES.lock();
         if let Some(i) = g.iter().position(|n| n.dev.name() == dev.name()) {

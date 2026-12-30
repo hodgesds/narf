@@ -3000,7 +3000,7 @@ kernel_test_in!(
 /// `fs/namei.c::vfs_link` opens with `if (dir->i_sb != inode->i_sb) return
 /// -EXDEV;`. NARF's `linkat`-by-fd forms — `AT_EMPTY_PATH` on an O_TMPFILE
 /// fd, and `/proc/self/fd/N` — hand the destination directory a bare
-/// `Arc<dyn FileOps>`, and MemFs stored it verbatim. So the link SUCCEEDED,
+/// `TcbArc<dyn FileOps>`, and MemFs stored it verbatim. So the link SUCCEEDED,
 /// leaving a name in one filesystem backed by an inode another one owns:
 /// its quota, its link count and its lifetime all accounted somewhere else.
 /// The errno was the smaller half of that bug.
@@ -3561,8 +3561,8 @@ fn smoke_abi_ioerrno_link_stays_in_the_mount_namespace() -> TestResult {
             let ns = crate::handlers::current_mount_namespace()
                 .ok_or("unshare did not install a mount namespace")?;
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(MemFs::with_seeds("lns-private", &[]));
+            let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(MemFs::with_seeds("lns-private", &[]));
             if ns.mount_arc(&auth, "/abi-lns/d", fs).is_err() {
                 return Err("the private mount failed");
             }
@@ -3618,10 +3618,14 @@ fn smoke_abi_ioerrno_open_by_handle_at_needs_dac_read_search() -> TestResult {
             0,
             "name_to_handle_at setup failed",
         )?;
+        // The handle is looked up on the mount of this.
+        let mount = call_open(c"/abi-fhcap".as_ptr() as u64, 0)
+            .filter(|fd| *fd >= 0)
+            .ok_or("opening the mount failed")? as u64;
         let open = |handle: &[u8]| {
             call(
                 Syscall::OpenByHandleAt.raw(),
-                a2(AT_FDCWD, handle.as_ptr() as u64, 0),
+                a2(mount, handle.as_ptr() as u64, 0),
             )
         };
         let task = crate::handlers::current_task_id();

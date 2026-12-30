@@ -12,10 +12,11 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use narf_filesystem::{FileOps, FsFuture, POLL_ERR, POLL_IN, POLL_NVAL, POLL_OUT};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Memory {
     bytes: IrqSafeSpinLock<Vec<u8>>,
-    files: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
+    files: IrqSafeSpinLock<Vec<TcbArc<dyn FileOps>>>,
     read_only: AtomicU64,
     /// The file was opened without O_NONBLOCK.
     blocking: AtomicBool,
@@ -37,7 +38,7 @@ impl Memory {
     }
 }
 impl IoctlContext for Memory {
-    fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.files
             .lock()
             .get(fd as usize)
@@ -48,6 +49,7 @@ impl IoctlContext for Memory {
         42
     }
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let data = self.bytes.lock();
         let a = usize::try_from(a).map_err(|_| FsError::BadAddress)?;
         if a == 0 {
@@ -58,6 +60,7 @@ impl IoctlContext for Memory {
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if self.read_only.load(Ordering::Acquire) == a {
             return Err(FsError::BadAddress);
         }
@@ -278,15 +281,15 @@ impl Fixture {
         );
         Self { card, backend }
     }
-    fn pcm(&self, capture: bool) -> Arc<dyn FileOps> {
-        let node: Arc<dyn FileOps> = if capture {
-            Arc::new(crate::devfs_bridge::SoundPcmCaptureFile::new(self.card, 0))
+    fn pcm(&self, capture: bool) -> TcbArc<dyn FileOps> {
+        let node: TcbArc<dyn FileOps> = if capture {
+            TcbArc::new(crate::devfs_bridge::SoundPcmCaptureFile::new(self.card, 0))
         } else {
-            Arc::new(crate::devfs_bridge::SoundPcmPlaybackFile::new(self.card, 0))
+            TcbArc::new(crate::devfs_bridge::SoundPcmPlaybackFile::new(self.card, 0))
         };
         node.open_instance_checked(!capture).unwrap().unwrap()
     }
-    fn control(&self) -> Arc<dyn FileOps> {
+    fn control(&self) -> TcbArc<dyn FileOps> {
         crate::devfs_bridge::SoundControlFile::new(self.card)
             .open_instance_checked(true)
             .unwrap()
@@ -2016,4 +2019,31 @@ test!(alsa_ctl_hwdep_rawmidi_info_enxio_not_enotty, {
         run(c.ioctl_user(command(b'U', 0x21, 2, 220), 0, &m)),
         Err(FsError::BadAddress)
     );
+});
+
+// `/dev/snd` runs in the audio domain, and the process keeps the mapping: it
+// ends in `munmap` or at exit, with the rights of a system call.
+test!(alsa_pcm_mapping_is_shared_memory, {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    let fixture = Fixture::new();
+    let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let f = fixture.pcm(false);
+    let m = Memory::new();
+    {
+        // As the syscall layer calls a file of that domain.
+        let _instance = BuiltinDomainScope::enter(f.ioctl_domain());
+        configure(f.as_ref(), &m, 0).unwrap();
+    }
+    let backing = f.mmap_backing(0, 4096).unwrap();
+    assert!(narf_memory::is_shared(backing.frames.as_slice()));
+    assert!(narf_memory::is_shared(
+        &**backing.lifetime.as_ref().unwrap()
+    ));
+    let frames = f.mmap_frames(0, 4096).unwrap();
+    assert!(narf_memory::is_shared(frames.as_slice()));
+    assert_eq!(frames, backing.frames);
+    drop(f);
+    drop(backing);
 });

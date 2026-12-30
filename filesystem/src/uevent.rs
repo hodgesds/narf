@@ -33,9 +33,10 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbVec};
+use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 // ── Poller wake hook ──────────────────────────────────────────────────
 //
@@ -85,9 +86,9 @@ pub enum UeventAction {
     Unbind,
     /// The device got another name. Linux: `KOBJ_MOVE`.
     Move,
-    /// A CPU, say, can be used again. Linux: `KOBJ_ONLINE`.
+    /// Linux: `KOBJ_ONLINE`.
     Online,
-    /// And cannot any more.        Linux: `KOBJ_OFFLINE`.
+    /// Linux: `KOBJ_OFFLINE`.
     Offline,
 }
 
@@ -105,6 +106,65 @@ impl UeventAction {
             UeventAction::Offline => "offline",
         }
     }
+
+    /// The action of that name (`kobject_action_type`).
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        const ALL: [UeventAction; 8] = [
+            UeventAction::Add,
+            UeventAction::Remove,
+            UeventAction::Change,
+            UeventAction::Move,
+            UeventAction::Online,
+            UeventAction::Offline,
+            UeventAction::Bind,
+            UeventAction::Unbind,
+        ];
+        ALL.into_iter().find(|action| action.as_str() == name)
+    }
+}
+
+/// `UEVENT_BUFFER_SIZE`: the most bytes that the variables of an event take.
+const UEVENT_BUFFER_SIZE: usize = 2048;
+
+/// What `kobject_synth_uevent` makes of the bytes that a program writes to a
+/// `uevent` file: the action, and the variables that the event gets.
+///
+/// The bytes are an action, and after it a UUID, and after that variables
+/// `KEY=value` of letters and digits, one space before each. The UUID is 0 if they
+/// have none. `None` for anything else.
+pub(crate) fn parse_synth(data: &[u8]) -> Option<(UeventAction, Vec<(String, String)>)> {
+    /// `UEVENT_NUM_ENVP`.
+    const MOST: usize = 64;
+    let text = match data {
+        [text @ .., b'\n' | b'\0'] => text,
+        _ => data,
+    };
+    let mut words = core::str::from_utf8(text).ok()?.split(' ');
+    let action = UeventAction::from_name(words.next()?)?;
+    let var = |key: &str, value: &str| (String::from(key), String::from(value));
+    let Some(uuid) = words.next() else {
+        return Some((action, alloc::vec![var("SYNTH_UUID", "0")]));
+    };
+    // `uuid_is_valid`.
+    let digit = |(at, byte): (usize, u8)| match at {
+        8 | 13 | 18 | 23 => byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    };
+    if uuid.len() != 36 || !uuid.bytes().enumerate().all(digit) {
+        return None;
+    }
+    let mut vars = alloc::vec![var("SYNTH_UUID", uuid)];
+    // `action_arg_word_end`.
+    let alnum = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric());
+    for word in words {
+        let (key, value) = word.split_once('=')?;
+        if !alnum(key) || !alnum(value) || vars.len() == MOST {
+            return None;
+        }
+        vars.push(var(&alloc::format!("SYNTH_ARG_{key}"), value));
+    }
+    let size: usize = vars.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    (size <= UEVENT_BUFFER_SIZE).then_some((action, vars))
 }
 
 // ── UeventEnv ────────────────────────────────────────────────────────
@@ -127,6 +187,17 @@ pub struct UeventEnv {
     /// The network namespace whose event this is, `None` for one of all
     /// (`kobj_ns_ops`).
     pub net_ns: Option<u64>,
+    /// The message of a program instead of the above ([`send`]).
+    pub sent: Option<SentUevent>,
+}
+
+/// A uevent that a program made.
+#[derive(Clone, Debug)]
+pub struct SentUevent {
+    /// All of the event but its number.
+    message: TcbVec<u8>,
+    /// The process, user and group id that it was sent with, as the host has them.
+    pub creds: (u32, u32, u32),
 }
 
 /// A string that a device, its firmware or user space supplied, as the value of
@@ -162,7 +233,15 @@ impl UeventEnv {
     /// a `"<action>@<devpath>\0"` header line, then NUL-separated
     /// `KEY=value\0` records. Linux ref: `kobject_uevent_env`
     /// (lib/kobject_uevent.c) building `env->buf`.
+    ///
+    /// The event of a program is what that sent, and the number of the event
+    /// after it (`uevent_net_broadcast`).
     pub fn to_netlink_bytes(&self) -> Vec<u8> {
+        if let Some(sent) = &self.sent {
+            let mut message = sent.message.to_vec();
+            message.extend_from_slice(&seqnum_var(self.seqnum));
+            return message;
+        }
         let action = self.action.as_str();
         let mut buf: Vec<u8> = Vec::new();
         // Header: "action@devpath\0"
@@ -184,13 +263,17 @@ impl UeventEnv {
         kv("ACTION", action, &mut buf);
         kv("DEVPATH", &self.devpath, &mut buf);
         kv("SUBSYSTEM", &self.subsystem, &mut buf);
-        let seq = alloc::format!("{}", self.seqnum);
-        kv("SEQNUM", &seq, &mut buf);
         for (k, v) in &self.extras {
             kv(k, v, &mut buf);
         }
+        buf.extend_from_slice(&seqnum_var(self.seqnum));
         buf
     }
+}
+
+/// The last variable of an event.
+fn seqnum_var(seqnum: u64) -> Vec<u8> {
+    alloc::format!("SEQNUM={seqnum}\0").into_bytes()
 }
 
 // ── Global ring ───────────────────────────────────────────────────────
@@ -201,22 +284,24 @@ impl UeventEnv {
 struct Lane {
     /// Whether a reader listens: each one holds this.
     listener: Weak<()>,
-    entries: TcbDeque<UeventEnv>,
+    entries: TcbDeque<TcbArc<UeventEnv>>,
     /// As [`Ring::floor`].
     floor: u64,
 }
 
 struct Ring {
-    entries: TcbDeque<UeventEnv>,
+    entries: TcbDeque<TcbArc<UeventEnv>>,
     lanes: TcbMap<u64, Lane>,
     /// The readers that hear more than one namespace.
-    hearers: TcbVec<Weak<Hearing>>,
+    hearers: TcbChunks<Weak<Hearing>>,
     next_seqnum: u64,
     /// Lowest seqnum still deliverable: one past the newest event the ring
     /// has ever evicted. A reader whose cursor sits below this missed
     /// exactly `floor - cursor` events, which is what lets the netlink
     /// socket raise ENOBUFS instead of resuming at the tail in silence.
     floor: u64,
+    /// Whether there has been a reader since boot.
+    read: bool,
 }
 
 impl Ring {
@@ -224,19 +309,33 @@ impl Ring {
         Self {
             entries: TcbDeque::new(),
             lanes: TcbMap::new(),
-            hearers: TcbVec::new(),
+            hearers: TcbChunks::new(),
             next_seqnum: 1,
             floor: 1,
+            read: false,
         }
     }
 
-    /// Number the event `env` and keep it for the readers that come for it. The
-    /// others are returned with it: they get it once the ring's lock is dropped.
-    fn push(&mut self, mut env: UeventEnv) -> Option<(Arc<UeventEnv>, Vec<Arc<Hearing>>)> {
-        env.seqnum = self.next_seqnum;
+    /// The next number, for a reader that begins there.
+    fn begin_read(&mut self) -> u64 {
+        self.read = true;
+        self.next_seqnum
+    }
+
+    /// Number the event `env`, which nobody else has yet, and keep it for the
+    /// readers that come for it. The others are returned with it: they get it once
+    /// the ring's lock is dropped.
+    fn push(
+        &mut self,
+        mut env: TcbArc<UeventEnv>,
+    ) -> Option<(TcbArc<UeventEnv>, TcbChunks<Arc<Hearing>>)> {
+        if let Some(env) = TcbArc::get_mut(&mut env) {
+            env.seqnum = self.next_seqnum;
+        }
         self.next_seqnum += 1;
-        let hearers: Vec<Arc<Hearing>> = self.hearers.iter().filter_map(Weak::upgrade).collect();
-        let heard = (!hearers.is_empty()).then(|| (Arc::new(env.clone()), hearers));
+        let hearers: TcbChunks<Arc<Hearing>> =
+            self.hearers.iter().filter_map(Weak::upgrade).collect();
+        let heard = (!hearers.is_empty()).then(|| (env.clone(), hearers));
         let (entries, floor) = match env.net_ns.filter(|of| *of != 0) {
             None => (&mut self.entries, &mut self.floor),
             Some(net_ns) => match self.lanes.get_mut(&net_ns) {
@@ -282,12 +381,17 @@ impl Ring {
 
     /// Read up to `max` entries whose seqnum >= `from_seqnum` and that `scope`
     /// has. Returns them as a Vec and the next seqnum to read from.
-    fn read_from(&self, from_seqnum: u64, max: usize, scope: UeventScope) -> (Vec<UeventEnv>, u64) {
-        let wanted = |ev: &&UeventEnv| ev.seqnum >= from_seqnum && scope.has(ev);
+    fn read_from(
+        &self,
+        from_seqnum: u64,
+        max: usize,
+        scope: UeventScope,
+    ) -> (Vec<TcbArc<UeventEnv>>, u64) {
+        let wanted = |ev: &&TcbArc<UeventEnv>| ev.seqnum >= from_seqnum && scope.has(ev);
         let mut common = self.entries.iter().filter(wanted).peekable();
         let own = self.lane(scope).into_iter().flat_map(|lane| &lane.entries);
         let mut own = own.filter(wanted).peekable();
-        let mut out: Vec<UeventEnv> = Vec::new();
+        let mut out: Vec<TcbArc<UeventEnv>> = Vec::new();
         while out.len() < max {
             let own_first = match (common.peek(), own.peek()) {
                 (Some(common), Some(own)) => own.seqnum < common.seqnum,
@@ -326,7 +430,7 @@ pub trait UeventEar: core::fmt::Debug + Send + Sync {
 }
 
 /// An event, and the id of the namespace that it was heard from.
-type Heard = (Arc<UeventEnv>, Option<i32>);
+type Heard = (TcbArc<UeventEnv>, Option<i32>);
 
 /// The receive queue of such a socket.
 #[derive(Debug, Default)]
@@ -353,7 +457,7 @@ struct Hearing {
 
 impl Hearing {
     /// `netlink_broadcast_deliver`.
-    fn deliver(&self, event: &Arc<UeventEnv>) {
+    fn deliver(&self, event: &TcbArc<UeventEnv>) {
         for nsid in self.ear.heard_from(event.net_ns) {
             let mut queue = self.queue.lock();
             if queue.congested || queue.entries.len() >= UEVENT_RING_N {
@@ -362,20 +466,10 @@ impl Hearing {
                 continue;
             }
             // Two events may come here in another order than they were numbered.
-            // TcbDeque has no indexed insert; heard events are nearly
-            // ordered, so rebuild only when this one is out of order.
-            if queue
-                .entries
-                .back()
-                .is_none_or(|(held, _)| held.seqnum <= event.seqnum)
-            {
-                queue.entries.push_back((event.clone(), nsid));
-            } else {
-                let mut all: Vec<Heard> = core::mem::take(&mut queue.entries).into_iter().collect();
-                let at = all.partition_point(|(held, _)| held.seqnum <= event.seqnum);
-                all.insert(at, (event.clone(), nsid));
-                queue.entries = all.into_iter().collect();
-            }
+            let later = queue.entries.iter().rev();
+            let later = later.take_while(|(held, _)| held.seqnum > event.seqnum);
+            let at = queue.entries.len() - later.count();
+            queue.entries.insert(at, (event.clone(), nsid));
         }
     }
 
@@ -440,8 +534,64 @@ pub(crate) fn emit_in(
                 )
             })
             .collect(),
+        sent: None,
     };
+    let env = TcbArc::new(env);
     let heard = UEVENT_RING.lock().push(env);
+    deliver(heard);
+}
+
+/// [`emit_in`] for the event of a queue of a network device, of which there can be
+/// many. Before the first reader, and that is before init, it has a number and nobody
+/// gets it: the events that wait for udevd have the ring to themselves.
+pub(crate) fn emit_if_read(net_ns: u64, action: UeventAction, devpath: String, subsystem: String) {
+    {
+        let mut ring = UEVENT_RING.lock();
+        if !ring.read {
+            ring.next_seqnum += 1;
+            return;
+        }
+    }
+    emit_in(Some(net_ns), action, devpath, subsystem, Vec::new());
+}
+
+/// `uevent_net_broadcast`: the listeners of network namespace `net_ns` get the
+/// `message` of a program, with the next number, from a sender with `creds`
+/// ([`SentUevent::creds`]). `false` if it is too long: `others` is the length of
+/// what else is in the buffer that it came in, which counts as well.
+pub fn send(net_ns: u64, message: &[u8], others: usize, creds: (u32, u32, u32)) -> bool {
+    let len = others + message.len();
+    // Nothing is copied of what cannot fit whatever its number is.
+    let env = (len < UEVENT_BUFFER_SIZE).then(|| {
+        TcbArc::new(UeventEnv {
+            action: UeventAction::Change,
+            devpath: ArenaString::copy_from_str(""),
+            subsystem: ArenaString::copy_from_str(""),
+            seqnum: 0,
+            extras: TcbVec::new(),
+            net_ns: Some(net_ns),
+            sent: Some(SentUevent {
+                message: TcbVec::from(message),
+                creds,
+            }),
+        })
+    });
+    let mut ring = UEVENT_RING.lock();
+    let fits = len + seqnum_var(ring.next_seqnum).len() <= UEVENT_BUFFER_SIZE;
+    let Some(env) = env.filter(|_| fits) else {
+        // The number is used up all the same.
+        ring.next_seqnum += 1;
+        return false;
+    };
+    let heard = ring.push(env);
+    drop(ring);
+    deliver(heard);
+    true
+}
+
+/// Give those that listen to several namespaces an event ([`Ring::push`]), and
+/// wake whoever waits for one.
+fn deliver(heard: Option<(TcbArc<UeventEnv>, TcbChunks<Arc<Hearing>>)>) {
     if let Some((event, hearers)) = heard {
         for hearing in hearers {
             hearing.deliver(&event);
@@ -535,6 +685,7 @@ pub fn boot_udevd_replay_reader() -> UeventReader {
     if start == 0 {
         UeventReader::new()
     } else {
+        UEVENT_RING.lock().begin_read();
         // No overrun flag set here even though `start` may already be below
         // the ring's floor — that is the whole failure this fixes, and the
         // first `drain` detects it against the live floor rather than a
@@ -614,7 +765,7 @@ impl UeventReader {
     /// Position the reader at the *current* tail — future events only.
     pub fn new() -> Self {
         Self {
-            next_seqnum: next_seqnum(),
+            next_seqnum: UEVENT_RING.lock().begin_read(),
             scope: UeventScope::Initial,
             _listens: None,
             hearing: None,
@@ -625,12 +776,9 @@ impl UeventReader {
 
     /// Position the reader at the oldest event still in the ring.
     pub fn from_start() -> Self {
-        let ring = UEVENT_RING.lock();
-        let oldest = ring
-            .entries
-            .front()
-            .map(|e| e.seqnum)
-            .unwrap_or(ring.next_seqnum);
+        let mut ring = UEVENT_RING.lock();
+        let next = ring.begin_read();
+        let oldest = ring.entries.front().map_or(next, |e| e.seqnum);
         Self {
             next_seqnum: oldest,
             scope: UeventScope::Initial,
@@ -650,7 +798,7 @@ impl UeventReader {
             UeventScope::Initial => None,
             UeventScope::Namespace(net_ns) | UeventScope::OwnDevices(net_ns) => {
                 let lane = ring.lanes.get_or_insert_default(net_ns);
-                let listens = lane.listener.upgrade().unwrap_or_else(|| Arc::new(()));
+                let listens = lane.listener.upgrade().unwrap_or_else(|| shared_arc(()));
                 lane.listener = Arc::downgrade(&listens);
                 Some(listens)
             }
@@ -673,7 +821,7 @@ impl UeventReader {
                 queue.entries = core::mem::take(&mut before.queue.lock().entries);
             }
             let (own, _) = ring.read_from(self.next_seqnum, usize::MAX, self.scope);
-            let own = own.into_iter().map(|event| (Arc::new(event), None));
+            let own = own.into_iter().map(|event| (event, None));
             for item in own {
                 queue.entries.push_back(item);
             }
@@ -686,7 +834,9 @@ impl UeventReader {
                 queue.overrun = true;
             }
             let queue = IrqSafeSpinLock::new(queue);
-            let hearing = Arc::new(Hearing { ear, queue });
+            // Every emitter, in whatever domain, calls it.
+            narf_memory::debug_assert_shared(&*ear);
+            let hearing = shared_arc(Hearing { ear, queue });
             ring.hearers.push(Arc::downgrade(&hearing));
             self.hearing = Some(hearing);
             self.hears = true;
@@ -713,7 +863,7 @@ impl UeventReader {
         let mut events = Vec::new();
         if let Some(hearing) = &self.hearing {
             let taken = hearing.take(max).into_iter();
-            events.extend(taken.map(|(event, nsid)| (Arc::unwrap_or_clone(event), nsid)));
+            events.extend(taken.map(|(event, nsid)| (UeventEnv::clone(&event), nsid)));
         }
         if !self.hears && events.len() < max {
             let left = max - events.len();
@@ -721,7 +871,7 @@ impl UeventReader {
                 .lock()
                 .read_from(self.next_seqnum, left, self.scope);
             self.next_seqnum = next;
-            events.extend(own.into_iter().map(|event| (event, None)));
+            events.extend(own.iter().map(|event| (UeventEnv::clone(event), None)));
         }
         events
     }
@@ -776,19 +926,22 @@ impl UeventReader {
     /// [`Self::peek`], with the id of the namespace that each event was heard
     /// from.
     pub fn peek_heard(&self, max: usize) -> Vec<(UeventEnv, Option<i32>)> {
-        let mut events = Vec::new();
+        let mut events: Vec<Heard> = Vec::new();
         if let Some(hearing) = &self.hearing {
             let queue = hearing.queue.lock();
-            let held = queue.entries.iter().take(max);
-            events.extend(held.map(|(event, nsid)| (UeventEnv::clone(event), *nsid)));
+            events.extend(queue.entries.iter().take(max).cloned());
         }
         if !self.hears && events.len() < max {
             let ring = UEVENT_RING.lock();
             let from = self.next_seqnum.max(ring.floor_of(self.scope));
             let (own, _) = ring.read_from(from, max - events.len(), self.scope);
+            drop(ring);
             events.extend(own.into_iter().map(|event| (event, None)));
         }
+        let events = events.iter();
         events
+            .map(|(event, nsid)| (UeventEnv::clone(event), *nsid))
+            .collect()
     }
 
     /// True if there are events waiting, or an overrun is waiting to be
@@ -855,4 +1008,50 @@ pub fn __reset_for_test() {
     // events that are really there — the whole suite drains nothing.
     ring.floor = 1;
     BOOT_UDEVD_REPLAY_START.store(0, Ordering::Release);
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::id::DomainId;
+
+    /// A driver emits the event and another domain's socket frees it, so the
+    /// event is nobody's own memory.
+    fn smoke_uevent_of_a_driver_is_shared() -> TestResult {
+        #[derive(Debug)]
+        struct Ear;
+        impl UeventEar for Ear {
+            fn heard_from(&self, net_ns: Option<u64>) -> Vec<Option<i32>> {
+                net_ns.is_none().then_some(None).into_iter().collect()
+            }
+        }
+        let mut reader = UeventReader::new();
+        reader.listen_all(Some(shared_arc(Ear)));
+        {
+            let _driver =
+                narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::DRIVER_2);
+            emit(
+                UeventAction::Change,
+                String::from("/devices/virtual/shared-smoke"),
+                String::from("shared-smoke"),
+            );
+        }
+        let Some(hearing) = &reader.hearing else {
+            return TestResult::Fail("the reader hears nothing");
+        };
+        let queue = hearing.queue.lock();
+        let heard = |event: &UeventEnv| event.subsystem.as_str() == "shared-smoke";
+        let shared = queue
+            .entries
+            .iter()
+            .find(|(event, _)| heard(event))
+            .map(|(event, _)| narf_memory::is_shared(&**event));
+        match shared {
+            Some(true) => TestResult::Pass,
+            Some(false) => TestResult::Fail("an event is its emitter's own memory"),
+            None => TestResult::Fail("the event was not heard"),
+        }
+    }
+    kernel_test_in!("filesystem/uevent", smoke_uevent_of_a_driver_is_shared);
 }

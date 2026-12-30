@@ -299,6 +299,14 @@ is a distinct state and permits queued transfers while DMA is stopped.
 - Direction, format and state errors are checked before hardware access.
 - Stream teardown must not free memory reachable by a running engine.
 - No registry/file IRQ-safe guard spans an await.
+- A card's driver runs in `domain::SOUND` (`DomainId::DRIVER_3`), whoever calls
+  it. `register_hardware_card*` keeps the backend, which must be shared memory,
+  behind a wrapper that enters the domain for every call of the card and of its
+  streams and for their drop. The text and lists that a call returns are shared.
+  A driver's own entry from another domain (power, a codec event of a display
+  driver) goes through `domain::call`.
+- ALSA streams, links, control clients, locks and user elements are shared
+  memory, and so are the frame list and the owner of a mapped PCM buffer.
 
 ## 5. Architecture notes
 

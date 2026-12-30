@@ -20,11 +20,12 @@ use crate::usb_sysfs::{self, publish_device_at, publish_interfaces, publish_root
 use crate::usbdev::{self, Owner, RootHub, UsbDev, UsbDevSpec};
 use crate::xhci::{PortSpeed, Topology};
 use crate::{usb_power, usb_sysfs_ext};
+use narf_lib::tcb_arena::TcbArc;
 
 const PCI: &str = "devices/pci0000:c6/0000:c6:00.4";
 const CONTROLLER: u8 = 6;
 
-fn lookup(path: &str) -> Option<Arc<Kobject>> {
+fn lookup(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = narf_filesystem::sysfs::sysfs_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = k.get_child(part)?;

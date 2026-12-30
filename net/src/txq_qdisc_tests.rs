@@ -9,7 +9,6 @@
 //! (`__dev_xmit_skb`, `__dev_direct_xmit`, `__netif_schedule`,
 //! `net_tx_action`).
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -18,6 +17,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{QdiscKind, TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 use crate::iface::{self, TxSkbInfo};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Frames the interface's ordinary copy hook was handed.
 static HOOKED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
@@ -25,7 +25,7 @@ static HOOKED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 static HOOK_REFUSES: AtomicBool = AtomicBool::new(false);
 /// The queue a refusing hook stops first (`netif_tx_stop_queue` before
 /// `NETDEV_TX_BUSY`).
-static STOP_ON_REFUSE: IrqSafeSpinLock<Option<Arc<TxQueue>>> = IrqSafeSpinLock::new(None);
+static STOP_ON_REFUSE: IrqSafeSpinLock<Option<TcbArc<TxQueue>>> = IrqSafeSpinLock::new(None);
 
 fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
     if HOOK_REFUSES.load(Ordering::SeqCst) {
@@ -43,7 +43,7 @@ fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
 /// answers busy (`NETDEV_TX_BUSY` after `netif_tx_stop_queue`).
 #[derive(Debug)]
 struct QdiscNic {
-    queue: IrqSafeSpinLock<Arc<TxQueue>>,
+    queue: IrqSafeSpinLock<TcbArc<TxQueue>>,
     posted: IrqSafeSpinLock<Vec<Vec<u8>>>,
     room: AtomicU32,
     hand_back: AtomicBool,
@@ -63,8 +63,8 @@ struct QdiscNic {
 }
 
 impl QdiscNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             queue: IrqSafeSpinLock::new(TxQueue::new(TxQueueGeometry {
                 ring_len: 64,
                 max_frame_descs: 2,
@@ -80,7 +80,7 @@ impl QdiscNic {
             bql: AtomicBool::new(false),
         })
     }
-    fn q(&self) -> Arc<TxQueue> {
+    fn q(&self) -> TcbArc<TxQueue> {
         self.queue.lock().clone()
     }
     fn take(&self, bytes: &[u8]) -> Result<(), TxRefusal> {
@@ -106,7 +106,7 @@ impl TxBackpressure for QdiscNic {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         (q == 0).then(|| self.q())
     }
     fn tx_select_queue(&self, _frame: &[u8]) -> u16 {
@@ -189,7 +189,7 @@ impl Drop for InlineTxAction {
 fn setup(
     name: &str,
 ) -> (
-    Arc<QdiscNic>,
+    TcbArc<QdiscNic>,
     iface::NetIfaceSnapshot,
     alloc::string::String,
 ) {
@@ -211,6 +211,7 @@ fn send(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32) -> Result<(), ()>
             priority,
             rx_queue: None,
             edt_ns: 0,
+            ..Default::default()
         },
     )
 }
@@ -786,13 +787,13 @@ kernel_test_in!(
 /// picks (`frame[14] % 4`).
 #[derive(Debug)]
 struct MqNic {
-    queues: Vec<Arc<TxQueue>>,
+    queues: Vec<TcbArc<TxQueue>>,
     posted: IrqSafeSpinLock<Vec<(u16, u8)>>,
 }
 
 impl MqNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             queues: (0..4)
                 .map(|_| {
                     TxQueue::new(TxQueueGeometry {
@@ -810,7 +811,7 @@ impl TxBackpressure for MqNic {
     fn tx_queue_count(&self) -> u16 {
         4
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         self.queues.get(usize::from(q)).cloned()
     }
     fn tx_select_queue(&self, frame: &[u8]) -> u16 {
@@ -952,7 +953,7 @@ fn qdiscs(ifindex: u32) -> Vec<(alloc::string::String, u32, u32, u32)> {
         .collect()
 }
 
-fn mq_device() -> (Arc<MqNic>, alloc::string::String, u32) {
+fn mq_device() -> (TcbArc<MqNic>, alloc::string::String, u32) {
     let name = iface::register("tcmq%d", [2, 0, 0, 0, 0, 7], hook);
     let nic = MqNic::new();
     let _ = iface::set_tx_backpressure(&name, nic.clone());
@@ -1002,6 +1003,49 @@ fn tc_dump_shows_the_default_tree() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/txq/tc", tc_dump_shows_the_default_tree);
+
+/// `tc_dump_tclass` is of the device `tcm_ifindex` and, with a `tcm_parent`, of the
+/// qdisc with that major number; `tc_dump_qdisc` is of the qdisc `tcm_handle` when
+/// there is one.
+fn tc_dump_is_of_what_was_asked_for() -> TestResult {
+    const RTM_GETTCLASS: u16 = 42;
+    const MQ: u32 = 0x1_0000;
+    let (_nic, name, ifindex) = mq_device();
+    let made = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        MQ,
+        ROOT,
+        "mq",
+        None,
+    );
+    // The handles of the messages before NLMSG_DONE.
+    let handles = |ty: u16, ifindex: u32, handle: u32, parent: u32| -> Vec<u32> {
+        let request = nl_msg(ty, F_REQUEST | F_DUMP, &tcmsg(ifindex, handle, parent));
+        crate::netlink_route::build_dump(&request)
+            .iter()
+            .filter(|m| m.len() >= 36)
+            .map(|m| u32::from_ne_bytes([m[24], m[25], m[26], m[27]]))
+            .collect()
+    };
+    let classes = [
+        handles(RTM_GETTCLASS, ifindex, 0, 0),
+        handles(RTM_GETTCLASS, ifindex, 0, MQ),
+        handles(RTM_GETTCLASS, ifindex, 0, 0x2_0000),
+        handles(RTM_GETTCLASS, 0, 0, 0),
+    ];
+    let of_mq = handles(RTM_GETQDISC, ifindex, MQ, 0);
+    let of_none = handles(RTM_GETQDISC, ifindex, 0x2_0000, 0);
+    iface::unregister(&name);
+    kt_assert_eq!(made, 0);
+    let all: Vec<u32> = (1..=4).map(|n| MQ | n).collect();
+    kt_assert_eq!(classes, [all.clone(), all, Vec::new(), Vec::new()]);
+    kt_assert_eq!(of_mq, alloc::vec![MQ]);
+    kt_assert!(of_none.is_empty());
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_dump_is_of_what_was_asked_for);
 
 /// `tc qdisc replace dev X parent :1 pfifo limit 2`: an auto handle
 /// (`qdisc_alloc_handle`), the queue's frames in one FIFO of two (requeued
@@ -1251,6 +1295,7 @@ fn txq_qdisc_counts_tso_segments() -> TestResult {
         priority: 0,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     let bypass = dev.xmit_meta_info(&big, tso, info);
     let after_bypass = q.qdisc_stats();
@@ -1407,6 +1452,7 @@ fn send_edt(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32, edt_ns: u64) 
             priority,
             rx_queue: None,
             edt_ns,
+            ..Default::default()
         },
     )
 }
@@ -1677,6 +1723,113 @@ fn tc_root_mq_and_errors() -> TestResult {
 }
 kernel_test_in!("net/txq/tc", tc_root_mq_and_errors);
 
+/// `qdisc_notify`: RTNLGRP_TC hears in one datagram of the qdisc that went and of the one
+/// that came, with NLM_F_REPLACE, or of the one that changed; a sender with NLM_F_ECHO
+/// gets it as an answer. `noop_qdisc` is told of to nobody, and neither is a request
+/// that fails.
+fn tc_changes_are_told() -> TestResult {
+    const F_ECHO: u16 = 0x8;
+    const PORT: u32 = 91;
+    const MQ: u32 = 0x1_0000;
+    const LEAF: u32 = 0x2_0000;
+    let (_nic, name, ifindex) = mq_device();
+    // The type, the flags, the kind, the handle, the parent and the limit of each message.
+    type Told = (u16, u16, alloc::string::String, u32, u32, Option<u32>);
+    let read = |datagram: &[u8]| -> Vec<Told> {
+        let mut told = Vec::new();
+        let mut rest = datagram;
+        while rest.len() >= 36 {
+            let word = |at: usize| {
+                u32::from_ne_bytes([rest[at], rest[at + 1], rest[at + 2], rest[at + 3]])
+            };
+            let half = |at: usize| u16::from_ne_bytes([rest[at], rest[at + 1]]);
+            let len = word(0) as usize;
+            if len < 36 || len > rest.len() || word(8) != 7 || word(12) != PORT {
+                break;
+            }
+            let (message, more) = rest.split_at(len);
+            let kind = attr(message, 1).unwrap_or_default();
+            let kind = alloc::string::String::from_utf8_lossy(&kind);
+            let kind = kind.trim_end_matches('\0').into();
+            let limit = attr(message, 2).and_then(|raw| <[u8; 4]>::try_from(raw).ok());
+            let limit = limit.map(u32::from_ne_bytes);
+            told.push((half(4), half(6), kind, word(24), word(28), limit));
+            rest = more;
+        }
+        told
+    };
+    // What the listeners of RTNLGRP_TC are told, and whether the sender is told the same.
+    let ask = |ty: u16, flags: u16, handle: u32, parent: u32, kind: &str, limit: Option<u32>| {
+        let mut p = tcmsg(ifindex, handle, parent);
+        if !kind.is_empty() {
+            let mut k = Vec::from(kind.as_bytes());
+            k.push(0);
+            p.extend(nla(1, &k));
+        }
+        if let Some(limit) = limit {
+            p.extend(nla(2, &limit.to_ne_bytes()));
+        }
+        let options = crate::netlink_route::ReplyOptions {
+            net_admin: true,
+            portid: PORT,
+            ..Default::default()
+        };
+        let request = nl_msg(ty, F_REQUEST | F_ACK | F_ECHO | flags, &p);
+        let answer =
+            crate::netlink_route::build_replies_and_notifications_in(0, &request, None, options);
+        let (replies, events) = answer.unwrap_or_default();
+        // The ACK, or the error, is the last one.
+        let answers = &replies[..replies.len().saturating_sub(1)];
+        let heard: Vec<Vec<u8>> = events.iter().map(|(_, m)| m.clone()).collect();
+        let same = answers == heard && events.iter().all(|(group, _)| *group == 8);
+        (
+            events.iter().flat_map(|(_, m)| read(m)).collect::<Vec<_>>(),
+            same,
+        )
+    };
+    let make = F_CREATE | F_REPLACE;
+    let asked = [
+        ask(RTM_NEWQDISC, make, MQ, ROOT, "mq", None),
+        ask(RTM_NEWQDISC, make, LEAF, MQ | 1, "pfifo", Some(5)),
+        ask(RTM_NEWQDISC, 0, LEAF, MQ | 1, "pfifo", Some(7)),
+        ask(RTM_DELQDISC, 0, LEAF, MQ | 1, "", None),
+        ask(RTM_NEWQDISC, make, LEAF, MQ | 1, "pfifo", Some(9)),
+        ask(RTM_NEWQDISC, make, LEAF, MQ | 9, "pfifo", Some(9)),
+        ask(RTM_DELQDISC, 0, MQ, ROOT, "", None),
+    ];
+    iface::unregister(&name);
+    let old = |kind: &str, handle: u32, parent: u32, limit: Option<u32>| -> Told {
+        (RTM_DELQDISC, 0, s(kind), handle, parent, limit)
+    };
+    let new = |flags: u16, kind: &str, handle: u32, parent: u32, limit: Option<u32>| -> Told {
+        (RTM_NEWQDISC, flags, s(kind), handle, parent, limit)
+    };
+    let want = [
+        alloc::vec![
+            old("mq", 0, ROOT, None),
+            new(F_REPLACE, "mq", MQ, ROOT, None),
+        ],
+        alloc::vec![
+            old("pfifo_fast", 0, MQ | 1, None),
+            new(F_REPLACE, "pfifo", LEAF, MQ | 1, Some(5)),
+        ],
+        alloc::vec![new(0, "pfifo", LEAF, MQ | 1, Some(7))],
+        alloc::vec![old("pfifo", LEAF, MQ | 1, Some(7))],
+        alloc::vec![new(F_REPLACE, "pfifo", LEAF, MQ | 1, Some(9))],
+        Vec::new(),
+        alloc::vec![old("mq", MQ, ROOT, None)],
+    ];
+    for ((told, same), want) in asked.iter().zip(&want) {
+        kt_assert_eq!(told, want);
+        kt_assert!(
+            *same,
+            "the sender is told something else than the listeners"
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_changes_are_told);
+
 /// A `noqueue` queue never queues (`__dev_queue_xmit` without
 /// `q->enqueue`): an up device's running queue sends at once, a stopped one
 /// drops ("Virtual device asks to queue packet!", `tx_dropped`), as does a
@@ -1772,7 +1925,7 @@ kernel_test_in!("net/txq/tc", tc_txqueuelen_resizes_pfifo_fast);
 fn txq_pool_grows_when_it_runs_dry() -> TestResult {
     let _inline = InlineTxAction::new();
     let name = iface::register("txpool%d", [2, 0, 0, 0, 0, 9], hook);
-    let pool = Arc::new(narf_io::pool::DmaPool::new(
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(
         2048,
         narf_lib::id::DomainId::DRIVER_0,
         12,
@@ -1835,7 +1988,7 @@ const SKB_SRC: [u8; 4] = [10, 78, 0, 99];
 
 /// A clean stack with one transmit-queue device on 10.78.0.0/24 whose
 /// gateway, peer and a transit sender are resolved.
-fn skb_router() -> (Arc<QdiscNic>, alloc::string::String) {
+fn skb_router() -> (TcbArc<QdiscNic>, alloc::string::String) {
     crate::tcp::core::__reset_for_test();
     crate::route::__reset_for_test();
     crate::arp_cache::__reset_for_test();
@@ -1882,6 +2035,7 @@ fn tx_skb_udp_carries_so_priority() -> TestResult {
                     priority: 5,
                     rx_queue: None,
                     edt_ns: 0,
+                    ..Default::default()
                 }),
         "the datagram's skb->priority did not reach netdev_core_pick_tx"
     );
@@ -1969,6 +2123,7 @@ fn tx_skb_forward_keeps_rx_queue_and_tos_priority() -> TestResult {
                     priority: 6,
                     rx_queue: Some(3),
                     edt_ns: 0,
+                    ..Default::default()
                 }),
         "the forwarded frame lost its RX queue or TOS priority"
     );
@@ -1986,7 +2141,7 @@ fn no_owned(_: crate::Frame, _: crate::TxMeta) -> Result<(), ()> {
 fn tx_skb_udp_datagram_built_in_the_pool() -> TestResult {
     let (nic, name) = skb_router();
     nic.picked.store(true, Ordering::SeqCst);
-    let pool = Arc::new(narf_io::pool::DmaPool::new(
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(
         4096,
         narf_lib::id::DomainId::DRIVER_0,
         4,
@@ -2045,6 +2200,7 @@ fn tx_skb_info_reaches_the_send_hook() -> TestResult {
         priority: 5,
         rx_queue: Some(2),
         edt_ns: 0,
+        ..Default::default()
     };
     let r = [
         dev.xmit_meta_info(&frame(1), crate::TxMeta::plain(), info),
@@ -2100,7 +2256,7 @@ fn tx_skb_arp_and_forward_built_in_the_pool() -> TestResult {
     let (nic, name) = skb_router();
     nic.picked.store(true, Ordering::SeqCst);
     narf_lib::sysctl::ipv4::set_device_forwarding(&name, true);
-    let pool = Arc::new(narf_io::pool::DmaPool::new(
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(
         4096,
         narf_lib::id::DomainId::DRIVER_0,
         4,

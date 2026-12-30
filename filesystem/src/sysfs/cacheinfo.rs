@@ -7,9 +7,10 @@
 //! Per-CPU cache geometry and the online logical CPUs sharing each cache.
 
 use super::{cpu_list, cpumask_pb, get_or_create_child, kobject_add_attr, sysfs_cpu_node, Kobject};
-use alloc::{format, sync::Arc};
+use alloc::format;
 use narf_arch::x86_64::cache_topology::{cpu_caches, cpu_cluster_id, CacheKind, CacheLevel};
 use narf_lib::cpumask::CpuMask;
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) fn cluster(topo: &Kobject, cpu: u32, n: u32, smt: &CpuMask) -> CpuMask {
     let id = cpu_cluster_id(cpu as usize);
@@ -46,7 +47,7 @@ fn shared_mask(cpu: u32, online: CpuMask, is_peer: impl Fn(usize) -> bool) -> Cp
     online.iter().filter(|&peer| is_peer(peer)).collect()
 }
 
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, cpu: u32, n: u32, online_mask: fn() -> CpuMask) {
+pub(super) fn populate(cpu_dir: &TcbArc<Kobject>, cpu: u32, n: u32, online_mask: fn() -> CpuMask) {
     let leaves = cpu_caches(cpu as usize);
     if leaves.is_empty() {
         return;

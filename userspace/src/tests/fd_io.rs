@@ -6,6 +6,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn smoke_userspace_open_routes_through_vfs() -> TestResult {
     // Kernel-test fixture: this smoke calls the syscall entry point directly and
@@ -20,7 +21,6 @@ fn smoke_userspace_open_routes_through_vfs() -> TestResult {
         TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -58,9 +58,9 @@ fn smoke_userspace_open_routes_through_vfs() -> TestResult {
     }
     struct StubDir;
     impl DirOps for StubDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "hello" {
-                Some(Arc::new(StubFile))
+                Some(TcbArc::new(StubFile))
             } else {
                 None
             }
@@ -71,8 +71,8 @@ fn smoke_userspace_open_routes_through_vfs() -> TestResult {
     }
     struct StubFs;
     impl FsInstance for StubFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(StubDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(StubDir)
         }
         fn name(&self) -> &str {
             "stub"
@@ -437,7 +437,6 @@ fn smoke_userspace_read_write_routes_through_fd_table() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
@@ -485,7 +484,7 @@ fn smoke_userspace_read_write_routes_through_fd_table() -> TestResult {
     let fd_n = fd::install(
         7,
         FdEntry {
-            ops: Arc::new(CountingFile),
+            ops: TcbArc::new(CountingFile),
             offset: 0,
             flags: 0,
             // The smoke exercises both read(2) and write(2) through one open
@@ -625,7 +624,6 @@ fn smoke_userspace_fcntl_flags_round_trip() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext, FD_CLOEXEC,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
@@ -659,7 +657,7 @@ fn smoke_userspace_fcntl_flags_round_trip() -> TestResult {
     let target = fd::install(
         task,
         FdEntry {
-            ops: Arc::new(Sink),
+            ops: TcbArc::new(Sink),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -760,7 +758,6 @@ fn smoke_userspace_fcntl_status_flags() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
@@ -793,7 +790,7 @@ fn smoke_userspace_fcntl_status_flags() -> TestResult {
     let fd_n = fd::install(
         task,
         FdEntry {
-            ops: Arc::new(S),
+            ops: TcbArc::new(S),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -1175,7 +1172,6 @@ kernel_test_in!("userspace", smoke_userspace_pipe_round_trip);
 
 fn smoke_userspace_fd_table_roundtrip() -> TestResult {
     use crate::{fd, FdEntry};
-    use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
     // Tiny FileOps stub that returns a fixed buffer slice.
@@ -1207,7 +1203,7 @@ fn smoke_userspace_fd_table_roundtrip() -> TestResult {
     let fd_a = fd::install(
         task_a,
         FdEntry {
-            ops: Arc::new(FixedFile),
+            ops: TcbArc::new(FixedFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -1221,7 +1217,7 @@ fn smoke_userspace_fd_table_roundtrip() -> TestResult {
     let fd_b = fd::install(
         task_b,
         FdEntry {
-            ops: Arc::new(FixedFile),
+            ops: TcbArc::new(FixedFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -1269,7 +1265,7 @@ fn smoke_userspace_fd_table_roundtrip() -> TestResult {
     let reused = fd::install(
         task_a,
         FdEntry {
-            ops: Arc::new(FixedFile),
+            ops: TcbArc::new(FixedFile),
             offset: 0,
             flags: 0,
             status_flags: 0,
@@ -2464,7 +2460,7 @@ fn smoke_userspace_pipe_empty_read_is_would_block_until_writer_closes() -> TestR
     // pipe read end whose buffer is empty but whose writer is still open
     // must report `WouldBlock` (so sys_read parks and waits for data) — and
     // must return EOF once the last writer drops. The
-    // writer drops here via the `Arc<PipeWrite>` going out of scope,
+    // writer drops here via the `TcbArc<PipeWrite>` going out of scope,
     // mirroring what `fd::detach` does when a writer task exits.
     use narf_filesystem::FileOps;
     let (r, w) = crate::pipe::pipe_pair();
@@ -2902,7 +2898,6 @@ fn smoke_userspace_statx_known_file_reports_mode_size() -> TestResult {
         Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -2930,9 +2925,9 @@ fn smoke_userspace_statx_known_file_reports_mode_size() -> TestResult {
     }
     struct StatxKnownDir;
     impl DirOps for StatxKnownDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "probe" {
-                Some(Arc::new(StatxKnownFile))
+                Some(TcbArc::new(StatxKnownFile))
             } else {
                 None
             }
@@ -2943,8 +2938,8 @@ fn smoke_userspace_statx_known_file_reports_mode_size() -> TestResult {
     }
     struct StatxKnownFs;
     impl FsInstance for StatxKnownFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(StatxKnownDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(StatxKnownDir)
         }
         fn name(&self) -> &str {
             "statx-known"
@@ -3039,7 +3034,6 @@ fn smoke_userspace_statx_mask_zero_still_fills_basic_fields() -> TestResult {
         Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -3072,9 +3066,9 @@ fn smoke_userspace_statx_mask_zero_still_fills_basic_fields() -> TestResult {
     }
     struct StatxM0Dir;
     impl DirOps for StatxM0Dir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "m0" {
-                Some(Arc::new(StatxM0File))
+                Some(TcbArc::new(StatxM0File))
             } else {
                 None
             }
@@ -3085,8 +3079,8 @@ fn smoke_userspace_statx_mask_zero_still_fills_basic_fields() -> TestResult {
     }
     struct StatxM0Fs;
     impl FsInstance for StatxM0Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(StatxM0Dir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(StatxM0Dir)
         }
         fn name(&self) -> &str {
             "statx-m0"
@@ -3184,7 +3178,6 @@ fn smoke_userspace_statx_at_empty_path_uses_dirfd() -> TestResult {
         Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -3212,9 +3205,9 @@ fn smoke_userspace_statx_at_empty_path_uses_dirfd() -> TestResult {
     }
     struct StatxEpDir;
     impl DirOps for StatxEpDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "ep" {
-                Some(Arc::new(StatxEpFile))
+                Some(TcbArc::new(StatxEpFile))
             } else {
                 None
             }
@@ -3225,8 +3218,8 @@ fn smoke_userspace_statx_at_empty_path_uses_dirfd() -> TestResult {
     }
     struct StatxEpFs;
     impl FsInstance for StatxEpFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(StatxEpDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(StatxEpDir)
         }
         fn name(&self) -> &str {
             "statx-ep"
@@ -3350,7 +3343,6 @@ fn smoke_userspace_statx_device_node_reports_rdev() -> TestResult {
         Syscall, SyscallArgs, SyscallReturn, SyscallTable, TrapContext,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_capabilities::{Cap, Grant};
     use narf_filesystem::{
@@ -3386,9 +3378,9 @@ fn smoke_userspace_statx_device_node_reports_rdev() -> TestResult {
     }
     struct RdevDir;
     impl DirOps for RdevDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "evdev" {
-                Some(Arc::new(RdevFile))
+                Some(TcbArc::new(RdevFile))
             } else {
                 None
             }
@@ -3399,8 +3391,8 @@ fn smoke_userspace_statx_device_node_reports_rdev() -> TestResult {
     }
     struct RdevFs;
     impl FsInstance for RdevFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(RdevDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(RdevDir)
         }
         fn name(&self) -> &str {
             "statx-rdev"
@@ -3582,7 +3574,6 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
 
     struct StubIoCtx {
         args: SyscallArgs,
@@ -3630,7 +3621,7 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
         __test_clear_global();
         return TestResult::Fail("TIOCSPTLCK(0) (unlockpt) failed on a fresh master");
     }
-    let master: Arc<dyn narf_filesystem::FileOps> = Arc::new(master_obj);
+    let master: TcbArc<dyn narf_filesystem::FileOps> = TcbArc::new(master_obj);
     let slave = match narf_filesystem::devfs_pty::pts_open_peer(idx) {
         Some(Ok(s)) => s,
         _ => {
@@ -3639,7 +3630,7 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
         }
     };
 
-    let install = |ops: Arc<dyn narf_filesystem::FileOps>, status_flags| {
+    let install = |ops: TcbArc<dyn narf_filesystem::FileOps>, status_flags| {
         fd::install(
             task,
             FdEntry {
@@ -3650,7 +3641,7 @@ fn smoke_userspace_pty_slave_as_stdout_reaches_master() -> TestResult {
             },
         )
     };
-    let slave: Arc<dyn narf_filesystem::FileOps> = slave;
+    let slave: TcbArc<dyn narf_filesystem::FileOps> = slave;
     // posix_openpt/open(/dev/pts/N) are O_RDWR in the terminal-emulator path;
     // the integration smoke exercises both directions and must not construct
     // read-only descriptions then expect slave writes to succeed.
@@ -3748,7 +3739,6 @@ kernel_test_in!(
 /// but wrong pgrp hangs bash exactly as hard as a zero one.
 fn smoke_userspace_pty_tiocsctty_installs_foreground_pgrp() -> TestResult {
     let _kbuf = crate::handlers::kernel_buffers_guard();
-    use alloc::sync::Arc;
     use narf_filesystem::devfs_pty::{TIOCGPGRP, TIOCGSID, TIOCSCTTY, TIOCSPTLCK};
     use narf_filesystem::FileOps;
 
@@ -3848,7 +3838,6 @@ kernel_test_in!(
 fn smoke_userspace_pty_job_control_ioctl_errno_matrix() -> TestResult {
     let _kbuf = crate::handlers::kernel_buffers_guard();
     use crate::{fd, syscall::__test_clear_global, FdEntry};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::devfs_pty::{TIOCGPGRP, TIOCGSID, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK};
     use narf_filesystem::FileOps;
@@ -3920,10 +3909,10 @@ fn smoke_userspace_pty_job_control_ioctl_errno_matrix() -> TestResult {
     let Some(Ok(slave_obj)) = narf_filesystem::devfs_pty::pts_open_peer(idx) else {
         return TestResult::Fail("could not open PTY slave fixture");
     };
-    let master: Arc<dyn FileOps> = Arc::new(master_obj);
-    let slave: Arc<dyn FileOps> = slave_obj;
+    let master: TcbArc<dyn FileOps> = TcbArc::new(master_obj);
+    let slave: TcbArc<dyn FileOps> = slave_obj;
 
-    let install = |task, ops: Arc<dyn FileOps>, status_flags| {
+    let install = |task, ops: TcbArc<dyn FileOps>, status_flags| {
         fd::install(
             task,
             FdEntry {
@@ -4058,7 +4047,6 @@ fn smoke_userspace_eventfd_nonblock_read_is_eagain_not_eof() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
 
     struct Ctx {
         args: SyscallArgs,
@@ -4090,7 +4078,7 @@ fn smoke_userspace_eventfd_nonblock_read_is_eagain_not_eof() -> TestResult {
 
     let task = crate::handlers::current_task_id();
     let efd = crate::io_mux::EventFd::new(0, 0);
-    let ops: Arc<dyn narf_filesystem::FileOps> = efd.clone();
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = efd.clone();
     let Some(fd_n) = fd::install(
         task,
         FdEntry {

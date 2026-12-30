@@ -43,7 +43,8 @@ fn policy() -> ht::tests::Policy {
     saved
 }
 type TestDevice = Device<Arc<Model>, Arc<Env>>;
-static ACTIVE: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<TestDevice>>> =
+    IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -66,7 +67,7 @@ fn verdict(case: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     }
 }
 struct Generation {
-    device: Arc<TestDevice>,
+    device: narf_lib::tcb_arena::TcbArc<TestDevice>,
     model: Arc<Model>,
     peer: Arc<IrqSafeSpinLock<Peer>>,
     image: [u8; EEPROM_4K_BYTES],
@@ -250,7 +251,7 @@ impl Generation {
             .map_err(|_| "idle actual initial beacon DMA")?;
         radio.poll().map_err(|_| "idle actual initial RX poll")?;
         let name = narf_net::iface::reserve_name("ar9-idle%d");
-        let device = Arc::new(
+        let device = narf_lib::tcb_arena::TcbArc::new(
             Device::new(name, Arc::new(Mutex::new(radio))).map_err(|_| "idle native Device")?,
         );
         device.admit_for_test();
@@ -317,7 +318,7 @@ impl Drop for Generation {
         let mut active = ACTIVE.lock();
         if active
             .as_ref()
-            .is_some_and(|device| Arc::ptr_eq(device, &self.device))
+            .is_some_and(|device| narf_lib::tcb_arena::TcbArc::ptr_eq(device, &self.device))
         {
             *active = None;
         }

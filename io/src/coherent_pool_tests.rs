@@ -12,7 +12,7 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
@@ -27,7 +27,7 @@ const PAGE: usize = PAGE_SIZE as usize;
 /// An 8-page pool over freshly allocated buddy frames, pre-filled with a
 /// non-zero pattern so zero-fill is observable. Returns the frame order to
 /// free after every pool reference is gone.
-fn model_pool(order: u8) -> Option<(Arc<CoherentPool>, narf_memory::PhysFrame)> {
+fn model_pool(order: u8) -> Option<(TcbArc<CoherentPool>, narf_memory::PhysFrame)> {
     let frame = alloc_pages_on(0, order).ok()?;
     let phys = frame.start_address();
     let bytes = PAGE << order;
@@ -118,7 +118,7 @@ fn smoke_io_coherent_pool_alignment_exhaustion_reuse() -> TestResult {
         Ok(())
     })();
     drop(dev);
-    let only = Arc::strong_count(&pool) == 1;
+    let only = TcbArc::strong_count(&pool) == 1;
     drop(pool);
     free_pages(frame, 3);
     match result {
@@ -140,7 +140,7 @@ fn smoke_io_dma_device_pool_selection() -> TestResult {
     else {
         return TestResult::Skip("frame allocator unavailable");
     };
-    let in_pool = |b: &DmaBuffer, p: &Arc<CoherentPool>| {
+    let in_pool = |b: &DmaBuffer, p: &TcbArc<CoherentPool>| {
         b.is_pool_backed() && b.dma_addr().raw() >= p.phys().raw()
     };
     let result = (|| {
@@ -294,7 +294,8 @@ fn smoke_io_reserved_pool_maps_normal_nc() -> TestResult {
             CoherentPool::reserved(BASE + PAGE_SIZE, SIZE),
         )
     };
-    if !again.is_ok_and(|p| Arc::ptr_eq(&p, &pool)) || overlap.unwrap_err() != IoError::PoolRejected
+    if !again.is_ok_and(|p| TcbArc::ptr_eq(&p, &pool))
+        || overlap.unwrap_err() != IoError::PoolRejected
     {
         return TestResult::Fail("pool not shared or overlap accepted");
     }

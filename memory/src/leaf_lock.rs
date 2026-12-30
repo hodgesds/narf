@@ -92,6 +92,7 @@ pub(crate) fn assert_none_held(what: &str) {
 pub(crate) struct LeafLock<T>(IrqSafeSpinLock<T>);
 
 impl<T> LeafLock<T> {
+    #[track_caller]
     pub(crate) const fn new(data: T) -> Self {
         Self(IrqSafeSpinLock::new(data))
     }
@@ -142,16 +143,17 @@ mod tests {
         assert_none_held("test");
     }
 
-    /// The shape that hung: the guard in a `match` head lives through the
-    /// arms, and an arm takes the lock again.
+    /// What hung: the guard of a `match` head lives through the arms, and an
+    /// arm took the lock again. Written out here as two guards, because a test
+    /// refuses the shape itself anywhere in the tree (`dev/lock_heads.rs`).
     #[test]
     #[should_panic(expected = "leaf lock taken with an allocator's leaf lock held")]
     fn a_leaf_lock_taken_again_is_refused() {
         let lock = LeafLock::new(0u32);
-        match lock.lock().checked_sub(1) {
-            Some(_) => {}
-            None => *lock.lock() = 1,
-        };
+        let head = lock.lock();
+        if head.checked_sub(1).is_none() {
+            *lock.lock() = 1;
+        }
     }
 
     #[test]

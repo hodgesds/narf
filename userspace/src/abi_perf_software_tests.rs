@@ -111,16 +111,17 @@ impl TestIrq {
     }
 
     fn fire(&self, fd: u32, user: bool) {
-        self.fire_state(
-            fd,
-            narf_interrupts::InterruptedUserState {
-                user,
-                abi: 1,
-                ip: 0x1234_5678,
-                sp: 0,
-                regs: [0; 34],
-            },
-        );
+        self.fire_state(fd, Self::state(user));
+    }
+
+    fn state(user: bool) -> narf_interrupts::InterruptedUserState {
+        narf_interrupts::InterruptedUserState {
+            user,
+            abi: 1,
+            ip: 0x1234_5678,
+            sp: 0,
+            regs: [0; 34],
+        }
     }
 
     /// [`Self::fire`] on an idle CPU: no task is current when the timer
@@ -139,6 +140,19 @@ impl TestIrq {
     fn fire_state(&self, fd: u32, state: narf_interrupts::InterruptedUserState) {
         narf_lib::sync::without_interrupts(|| {
             assert!(crate::perf_event::expire_software_clock_for_test(fd));
+            narf_interrupts::on_irq_with_user_state(self.0, state.ip, Some(&state));
+        });
+    }
+
+    /// [`Self::fire`] from a waker, where no descriptor table may be locked.
+    fn fire_file(
+        &self,
+        file: &narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
+        user: bool,
+    ) {
+        let state = Self::state(user);
+        narf_lib::sync::without_interrupts(|| {
+            assert!(crate::perf_event::expire_clock_of_for_test(file));
             narf_interrupts::on_irq_with_user_state(self.0, state.ip, Some(&state));
         });
     }
@@ -525,10 +539,13 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
     use alloc::sync::Arc;
     use alloc::task::Wake;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use narf_filesystem::FileOps;
+    use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
     struct WakeProbe {
         irq: Arc<TestIrq>,
-        fd: u32,
+        // The event's readiness cell keeps the waker.
+        file: TcbWeak<dyn FileOps>,
         calls: AtomicUsize,
         registry_free: AtomicBool,
     }
@@ -541,7 +558,9 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
                 self.registry_free.store(false, Ordering::Relaxed);
             }
             if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                self.irq.fire(self.fd, true);
+                if let Some(file) = self.file.upgrade() {
+                    self.irq.fire_file(&file, true);
+                }
             }
         }
     }
@@ -576,7 +595,7 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
         let frames = ring.frames.clone();
         let probe = Arc::new(WakeProbe {
             irq: irq.clone(),
-            fd,
+            file: TcbArc::downgrade(&ops),
             calls: AtomicUsize::new(0),
             registry_free: AtomicBool::new(true),
         });
