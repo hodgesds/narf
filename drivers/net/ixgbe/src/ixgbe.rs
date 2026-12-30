@@ -2818,7 +2818,7 @@ impl Ixgbe {
         // Fresh VT epoch: drop any VF state from a previous
         // enablement (stale MACs / API versions must not leak
         // into the new one).
-        *self.vf_table.lock() = vmdq::VfTable::new();
+        self.vf_table.lock().reset();
         // VT mode rewrote `MRQC` to VMDQEN: a previously recorded
         // RSS-only config no longer matches the hardware, so drop
         // the record (callers re-apply RSS via `configure_vmdq_rss`).

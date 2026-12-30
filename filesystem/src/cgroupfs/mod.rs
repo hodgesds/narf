@@ -2109,7 +2109,9 @@ fn forget_process(pid: u64) {
     while let Some(tid) = next_thread(pid, 0) {
         forget_thread(tid);
     }
-    TASK_NS_ROOT.lock().remove(&pid);
+    let namespace = TASK_NS_ROOT.lock().remove(&pid);
+    // With the lock free: it may be the last one that keeps its cgroup.
+    drop(namespace);
 }
 
 /// What a process that has exited keeps until it is reaped (Linux keeps its `css_set`
@@ -2380,9 +2382,7 @@ pub fn unshare_cgroup_ns(pid: u64) {
 /// is what a later `setns` into this namespace is measured against.
 pub fn unshare_cgroup_ns_owned_by(pid: u64, owner: Option<Arc<dyn crate::NsOwner>>) {
     let cur = cgroup_of(pid);
-    TASK_NS_ROOT
-        .lock()
-        .insert(pid, CgroupNamespace::new_owned_by(cur, owner));
+    set_ns_root(pid, CgroupNamespace::new_owned_by(cur, owner));
 }
 
 /// Namespace object named by `/proc/<pid>/ns/cgroup`.
@@ -2397,14 +2397,20 @@ pub fn cgroup_namespace_of(pid: u64) -> Arc<CgroupNamespace> {
 /// Join an existing cgroup namespace through `setns(2)`.
 pub fn install_cgroup_namespace(pid: u64, ns: Arc<CgroupNamespace>) {
     narf_memory::debug_assert_shared(&*ns);
-    TASK_NS_ROOT.lock().insert(pid, ns);
+    set_ns_root(pid, ns);
+}
+
+fn set_ns_root(pid: u64, ns: Arc<CgroupNamespace>) {
+    let old = TASK_NS_ROOT.lock().insert(pid, ns);
+    // With the lock free, as when a process exits.
+    drop(old);
 }
 
 /// Inherit the cgroup-namespace root from parent to child at fork.
 pub fn fork_inherit_ns(parent_pid: u64, child_pid: u64) {
     let r = TASK_NS_ROOT.lock().get(&parent_pid).cloned();
     if let Some(r) = r {
-        TASK_NS_ROOT.lock().insert(child_pid, r);
+        set_ns_root(child_pid, r);
     }
 }
 
