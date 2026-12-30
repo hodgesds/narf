@@ -7,6 +7,7 @@ use super::control::*;
 use super::*;
 use crate::IoctlContext;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[path = "device_mapper/control_tests.rs"]
 mod control_tests;
@@ -80,7 +81,7 @@ impl Drop for Cleanup {
 }
 fn lifecycle() -> Result<(), &'static str> {
     let _cleanup = Cleanup;
-    let ram = Arc::new(Ram(IrqSafeSpinLock::new(vec![0x5a; 1024 * 1024])));
+    let ram = TcbArc::new(Ram(IrqSafeSpinLock::new(vec![0x5a; 1024 * 1024])));
     narf_block::register_block_device("dm-test-backing", ram.clone());
     let mut b = request("narf-dm-test");
     text_field(&mut b, 176, 129, "CRYPT-LUKS2-test");
@@ -317,7 +318,7 @@ impl BootRootFixture {
         policy::__set_root_arg_for_test(Some(Some("UUID=01234567-89ab-cdef-0123-456789abcdef")));
         registry::register_block_device(
             "dmroot-disk",
-            Arc::new(Ram(IrqSafeSpinLock::new(vec![0; 512 * 1024]))),
+            TcbArc::new(Ram(IrqSafeSpinLock::new(vec![0; 512 * 1024]))),
         );
         registry::register_partition_device(
             "dmroot-diskp2",
@@ -367,7 +368,7 @@ impl Drop for BootRootFixture {
 fn dm_count() -> usize {
     DEVICES.lock().len()
 }
-fn link_target(file: &Arc<dyn FileOps>) -> String {
+fn link_target(file: &TcbArc<dyn FileOps>) -> String {
     let mut buf = [0u8; 256];
     let n = narf_scheduler::block_on_spin(file.read(0, &mut buf)).unwrap_or(0);
     String::from_utf8_lossy(&buf[..n]).into_owned()

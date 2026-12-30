@@ -22,6 +22,7 @@ use narf_power::power_supply_ext as ext;
 
 use super::*;
 use crate::battery_charge::{acer, asus, hp, ideapad, system76, thinkpad};
+use narf_lib::tcb_arena::TcbArc;
 
 type Handler = Box<dyn Fn(&[Value]) -> Result<Option<Value>, AmlError> + Send + Sync>;
 
@@ -86,7 +87,7 @@ fn ret(v: u64) -> Result<Option<Value>, AmlError> {
 /// A battery published for one test, removed again on drop.
 struct TestBattery {
     name: &'static str,
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
 }
 
 impl TestBattery {

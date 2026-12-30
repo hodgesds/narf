@@ -281,7 +281,7 @@ pub fn register_without_usb() {
     register_pci_driver();
     narf_power::system_pm::register_async_system_pm(
         "rtw88",
-        narf_lib::sync::shared_arc(system_pm::SystemPm),
+        narf_lib::tcb_arena::TcbArc::new(system_pm::SystemPm),
     );
 }
 

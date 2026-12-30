@@ -15,8 +15,8 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_firmware_smbios::{scan_machine, PhysRead, Sources};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -191,14 +191,14 @@ fn sm_entry(base: u32, len: u16, num: u16, ver: (u8, u8), smbios: bool) -> [u8; 
     b
 }
 
-fn dir(parent: &Arc<dyn DirOps>, name: &str) -> Result<Arc<dyn DirOps>, &'static str> {
+fn dir(parent: &TcbArc<dyn DirOps>, name: &str) -> Result<TcbArc<dyn DirOps>, &'static str> {
     parent
         .lookup_dir(name)
         .ok_or("a sysfs directory is missing")
 }
 
 /// `/sys/<components>` as a directory.
-fn sys_dir(components: &[&str]) -> Result<Arc<dyn DirOps>, &'static str> {
+fn sys_dir(components: &[&str]) -> Result<TcbArc<dyn DirOps>, &'static str> {
     let mut at = SysFs::new().root();
     for name in components {
         at = dir(&at, name)?;
@@ -206,7 +206,7 @@ fn sys_dir(components: &[&str]) -> Result<Arc<dyn DirOps>, &'static str> {
     Ok(at)
 }
 
-fn read_all(file: &Arc<dyn FileOps>) -> Vec<u8> {
+fn read_all(file: &TcbArc<dyn FileOps>) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
         let mut chunk = [0u8; 512];
@@ -217,7 +217,7 @@ fn read_all(file: &Arc<dyn FileOps>) -> Vec<u8> {
     }
 }
 
-fn readlink(parent: &Arc<dyn DirOps>, name: &str) -> Option<String> {
+fn readlink(parent: &TcbArc<dyn DirOps>, name: &str) -> Option<String> {
     let link = parent.lookup(name)?;
     if link.stat().mode.file_type != FileType::Symlink {
         return None;

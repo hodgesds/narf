@@ -13,6 +13,7 @@ use crate::intel_gpu_scanout::{
 };
 use alloc::boxed::Box;
 use narf_filesystem::FsFuture;
+use narf_lib::tcb_arena::TcbArc;
 
 type ModeState = narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<Card>>;
 type Events = Arc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::DrmEventQueue>>;
@@ -1510,7 +1511,7 @@ impl<M: crate::intel_gpu_kms::Platform> Backend for crate::intel_gpu_kms::Guard<
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
-async fn wait_fences(fences: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Result<(), FsError> {
+async fn wait_fences(fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>) -> Result<(), FsError> {
     let deadline = narf_time::monotonic_ns().saturating_add(15_000_000_000);
     while fences.iter().any(|f| !f.is_signalled()) {
         if narf_time::monotonic_ns() >= deadline {
@@ -2110,7 +2111,7 @@ fn card_index_of(mode: &ModeState) -> Option<u32> {
 fn plan_dependencies(
     plan: &Plan,
     mode: &ModeState,
-) -> Result<Vec<Arc<dyn narf_filesystem::DrmFence>>, FsError> {
+) -> Result<Vec<TcbArc<dyn narf_filesystem::DrmFence>>, FsError> {
     if let Action::Cursor {
         object: Some(object),
         hardware: true,

@@ -10,8 +10,8 @@
 //! They have no `uevent` file, so no program can ask for one.
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::Kobject;
 use crate::uevent::{self, UeventAction};
@@ -35,7 +35,7 @@ pub(super) fn uevent(dev: &Kobject, queue: &Kobject, action: UeventAction) {
 
 /// The queues of `dev` with the `prefix` whose number is at least `from`, the last one
 /// first.
-fn queues_from(dev: &Kobject, prefix: &str, from: u16) -> Vec<Arc<Kobject>> {
+fn queues_from(dev: &Kobject, prefix: &str, from: u16) -> Vec<TcbArc<Kobject>> {
     let Some(queues) = dev.get_child("queues") else {
         return Vec::new();
     };

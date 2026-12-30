@@ -23,6 +23,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::api::{self, HashTfm};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -95,8 +96,8 @@ struct Tree {
     /// 1, or 0 for the original Chromium OS format: salt after the data, and
     /// digests packed without padding.
     version: u8,
-    data: Arc<TableDevice>,
-    hash: Arc<TableDevice>,
+    data: TcbArc<TableDevice>,
+    hash: TcbArc<TableDevice>,
     /// log2 of the data block size.
     data_bits: u32,
     /// log2 of the hash block size.

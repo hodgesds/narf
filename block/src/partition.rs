@@ -31,6 +31,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::shared_alloc::shared_static_str;
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
@@ -424,7 +425,7 @@ fn decode_utf16le_name(bytes: &[u8]) -> alloc::string::String {
 /// caller-supplied LBA into parent coordinates and bounds-check
 /// against the window end.
 pub struct PartitionBlockDevice {
-    parent: Arc<dyn BlockDeviceSync>,
+    parent: TcbArc<dyn BlockDeviceSync>,
     /// Start LBA on the parent device.
     start_lba: u64,
     /// Length of the partition in LBAs, which `BLKPG` may change while the
@@ -438,7 +439,7 @@ pub struct PartitionBlockDevice {
 impl PartitionBlockDevice {
     /// Wrap `parent[start_lba .. start_lba + sector_count]` as a
     /// new block device.
-    pub fn new(parent: Arc<dyn BlockDeviceSync>, start_lba: u64, sector_count: u64) -> Self {
+    pub fn new(parent: TcbArc<dyn BlockDeviceSync>, start_lba: u64, sector_count: u64) -> Self {
         Self {
             parent,
             start_lba,
@@ -497,7 +498,7 @@ impl BlockDeviceSync for PartitionBlockDevice {
     }
 
     fn partition_backing_id(&self) -> Option<usize> {
-        Some(Arc::as_ptr(&self.parent).cast::<()>() as usize)
+        Some(TcbArc::as_ptr(&self.parent).cast::<()>() as usize)
     }
 
     fn lba_size(&self) -> u32 {
@@ -771,7 +772,7 @@ fn interned(name: String) -> &'static str {
 }
 
 /// `found` as a partition of `disk`, called `{disk_name}p{partno}`.
-fn window(parent: &Arc<dyn BlockDeviceSync>, disk_name: &str, found: Found) -> NewPartition {
+fn window(parent: &TcbArc<dyn BlockDeviceSync>, disk_name: &str, found: Found) -> NewPartition {
     let Found {
         partno,
         start,
@@ -783,7 +784,7 @@ fn window(parent: &Arc<dyn BlockDeviceSync>, disk_name: &str, found: Found) -> N
     NewPartition {
         name: interned(format!("{disk_name}p{partno}")),
         partno,
-        window: shared_arc(window),
+        window: TcbArc::new(window),
         metadata,
     }
 }
@@ -792,7 +793,7 @@ fn window(parent: &Arc<dyn BlockDeviceSync>, disk_name: &str, found: Found) -> N
 /// starts past the end of the disk is left out, and one that ends there is
 /// cut.
 fn windows(
-    parent: &Arc<dyn BlockDeviceSync>,
+    parent: &TcbArc<dyn BlockDeviceSync>,
     disk_name: &str,
     table: Vec<Found>,
 ) -> Vec<NewPartition> {
@@ -815,7 +816,7 @@ fn windows(
 /// `{parent_name}p{n}` (1-indexed, matching Linux convention), in place of
 /// those it had. Nothing changes when the table cannot be read.
 pub fn scan_and_register_partitions(
-    parent: Arc<dyn BlockDeviceSync>,
+    parent: TcbArc<dyn BlockDeviceSync>,
     parent_name: &str,
 ) -> Result<ScanReport, ScanError> {
     let PartitionTable {

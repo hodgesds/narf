@@ -585,7 +585,7 @@ fn smoke_abi_shared_object_device_page_without_memory_is_bus() -> TestResult {
         let fd = crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
-                ops: Arc::new(HalfDevice(phys)),
+                ops: narf_lib::tcb_arena::TcbArc::new(HalfDevice(phys)),
                 offset: 0,
                 flags: 0,
                 status_flags: 2,

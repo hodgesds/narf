@@ -133,7 +133,7 @@ impl SocketFile {
         *self.state.lock() = SocketState::Packet { sock };
     }
 
-    pub(crate) fn packet_sock(&self) -> Option<Arc<PacketSock>> {
+    pub(crate) fn packet_sock(&self) -> Option<narf_lib::tcb_arena::TcbArc<PacketSock>> {
         match &*self.state.lock() {
             SocketState::Packet { sock } => Some(sock.clone()),
             _ => None,
@@ -147,7 +147,7 @@ impl SocketFile {
     }
 
     /// `packet_ops` / `packet_ops_spkt`.
-    pub(super) fn dispatch_packet(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_packet(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         let Some(sock) = self.packet_sock() else {
             return SocketOpResult::Err(SockError::BadFd);
         };

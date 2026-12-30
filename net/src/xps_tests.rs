@@ -54,7 +54,7 @@ fn smoke_tx_queue_by_the_hash_of_the_connection() -> TestResult {
         fn tx_queue_count(&self) -> u16 {
             8
         }
-        fn tx_queue(&self, _: u16) -> Option<alloc::sync::Arc<TxQueue>> {
+        fn tx_queue(&self, _: u16) -> Option<narf_lib::tcb_arena::TcbArc<TxQueue>> {
             Some(TxQueue::new(TxQueueGeometry {
                 ring_len: 256,
                 max_frame_descs: 20,

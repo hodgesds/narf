@@ -57,6 +57,7 @@ use crate::drm_uapi;
 
 #[path = "amdgpu_vm_pt.rs"]
 mod pt;
+use narf_lib::tcb_arena::TcbArc;
 use pt::Node;
 #[path = "amdgpu_vm_update.rs"]
 mod update;
@@ -767,7 +768,7 @@ pub(crate) const RELOCATE_WAIT_NS: u64 = 5_000_000_000;
 /// edit that needs the gate too.
 async fn settle(
     gate: &crate::amdgpu_gem::PlacementGuard,
-    fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
     deadline: u64,
 ) -> Result<(), FsError> {
     for fence in fences {
@@ -827,12 +828,12 @@ async fn jobs_ended(
 /// all chunks. A mapping, an export's `sync_file` and another device's job find
 /// it there. It signals when the move is over, however that ends; a chunk that
 /// is still queued then has its own fence beside it.
-struct MoveFence(alloc::sync::Arc<Moved>);
+struct MoveFence(narf_lib::tcb_arena::TcbArc<Moved>);
 #[derive(Debug, Default)]
 struct Moved(core::sync::atomic::AtomicBool);
 impl MoveFence {
     fn publish(object: &crate::amdgpu_gem::GemObject) -> Self {
-        let moved = alloc::sync::Arc::new(Moved::default());
+        let moved = narf_lib::tcb_arena::TcbArc::new(Moved::default());
         object.dma_buf().resv.add_fence(
             moved.clone(),
             narf_filesystem::dma_buf::DmaResvUsage::Kernel,
@@ -1144,7 +1145,7 @@ pub(crate) fn jobs_reaching(
 /// VM update dependencies and the last complete, empty reservation scan.
 #[derive(Default)]
 struct KernelFences {
-    held: narf_lib::tcb_arena::TcbVec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>,
+    held: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>>,
     revision: u64,
     clear_at: Option<u64>,
     /// The last scan found a mapped buffer whose clear was given up.
@@ -1159,7 +1160,7 @@ impl KernelFences {
 }
 
 impl crate::tcb_map::Rows for KernelFences {
-    type Row = alloc::sync::Arc<dyn narf_filesystem::DrmFence>;
+    type Row = narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>;
     fn rows(&mut self) -> &mut narf_lib::tcb_arena::TcbVec<Self::Row> {
         &mut self.held
     }
@@ -1310,7 +1311,10 @@ impl VmInner {
     }
 
     /// Make every later job in this space wait for `fences` too.
-    pub fn depend_on(&self, fences: Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>) {
+    pub fn depend_on(
+        &self,
+        fences: Vec<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>>,
+    ) {
         if fences.is_empty() {
             return;
         }
@@ -1322,7 +1326,7 @@ impl VmInner {
 
     /// The kernel fences a job here must still wait for, forgetting those
     /// that have signalled.
-    pub fn kernel_fences(&self) -> Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>> {
+    pub fn kernel_fences(&self) -> Vec<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>> {
         let epoch = narf_filesystem::dma_buf::DmaResv::kernel_fence_epoch();
         let revision = {
             let state = self.kernel_fences.lock();
@@ -1363,7 +1367,7 @@ impl VmInner {
             {
                 if !held
                     .iter()
-                    .any(|other| alloc::sync::Arc::ptr_eq(other, &fence))
+                    .any(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, &fence))
                 {
                     held.push(fence);
                 }
@@ -1377,9 +1381,11 @@ impl VmInner {
         let abandoned = objects.iter().any(|object| object.clear_abandoned());
         let mut state = self.kernel_fences.lock();
         if !done.is_empty() {
-            state
-                .held
-                .retain(|f| !done.iter().any(|d| alloc::sync::Arc::ptr_eq(d, f)));
+            state.held.retain(|f| {
+                !done
+                    .iter()
+                    .any(|d| narf_lib::tcb_arena::TcbArc::ptr_eq(d, f))
+            });
         }
         // A mapping or VM dependency added while callbacks ran invalidates
         // this scan. A concurrent reservation publication changes the epoch,
@@ -1909,7 +1915,7 @@ pub fn dispatch(
     arg: usize,
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Result<u64, FsError> {
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA {
         return Err(FsError::Unsupported);
@@ -1940,7 +1946,7 @@ pub async fn dispatch_async(
     arg: usize,
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Option<Result<u64, FsError>> {
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA {
         return None;
@@ -1983,8 +1989,8 @@ fn dispatch_placed(
     bytes: &[u8],
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
-    fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    fences: &[TcbArc<dyn crate::drm::syncobj::DmaFence>],
 ) -> Result<u64, FsError> {
     vm.make_edits();
     let jobs = unfinished_jobs(vm, bytes)?;
@@ -2131,8 +2137,8 @@ fn check_va_request(
 /// A short (40-byte) layout or no input handles is an empty list.
 fn snapshot_input_fences(
     bytes: &[u8],
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
-) -> Result<Vec<Arc<dyn crate::drm::syncobj::DmaFence>>, FsError> {
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+) -> Result<Vec<TcbArc<dyn crate::drm::syncobj::DmaFence>>, FsError> {
     if bytes.len() < 64 {
         return Ok(Vec::new());
     }
@@ -2175,7 +2181,7 @@ fn snapshot_input_fences(
 /// Unbounded while the card is live, as Linux's input-fence wait: a VA op
 /// must not proceed before its dependencies, however long they take.
 async fn wait_input_fences(
-    fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
+    fences: &[TcbArc<dyn crate::drm::syncobj::DmaFence>],
     card: Option<u32>,
 ) -> Result<(), FsError> {
     loop {
@@ -2242,8 +2248,8 @@ fn dispatch_inner(
     bytes: &[u8],
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
-    input_fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    input_fences: &[TcbArc<dyn crate::drm::syncobj::DmaFence>],
     jobs: Vec<u64>,
 ) -> Result<u64, FsError> {
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
@@ -2417,7 +2423,7 @@ fn dispatch_inner(
     // amdgpu_gem_va_update_vm: the fence of the last update, a signalled one
     // if none is left.
     if let Some(timeline) = timeline {
-        let fence: Arc<dyn crate::drm::syncobj::DmaFence> = match vm.last_update() {
+        let fence: TcbArc<dyn crate::drm::syncobj::DmaFence> = match vm.last_update() {
             Some(update) => update,
             None => crate::drm::syncobj::stub(),
         };

@@ -26,6 +26,7 @@
 //! malformed response, a timeout) or a cancelled retirement leaves the radio
 //! failed for whole-device recovery.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `NL80211_IFTYPE_P2P_CLIENT`.
 pub(super) const IFTYPE: u32 = 8;
@@ -33,13 +34,13 @@ pub(super) const IFTYPE: u32 = 8;
 /// The P2P client netdev of the current radio generation, from
 /// NEW_INTERFACE until its vdev is deleted or the generation retires. At
 /// most one exists (the radio has one client slot).
-static CLIENT: IrqSafeSpinLock<Option<Arc<Native>>> = IrqSafeSpinLock::new(None);
+static CLIENT: IrqSafeSpinLock<Option<TcbArc<Native>>> = IrqSafeSpinLock::new(None);
 
-pub(super) fn current() -> Option<Arc<Native>> {
+pub(super) fn current() -> Option<TcbArc<Native>> {
     CLIENT.lock().clone()
 }
 
-fn of(radio: &Arc<Mutex<Radio<super::super::boot::PciBoot>>>) -> Option<Arc<Native>> {
+fn of(radio: &Arc<Mutex<Radio<super::super::boot::PciBoot>>>) -> Option<TcbArc<Native>> {
     CLIENT
         .lock()
         .as_ref()
@@ -73,9 +74,9 @@ pub(super) fn retire(radio: &Arc<Mutex<Radio<super::super::boot::PciBoot>>>) {
     }
 }
 
-fn forget(device: &Arc<Native>) {
+fn forget(device: &TcbArc<Native>) {
     let mut slot = CLIENT.lock();
-    if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, device)) {
+    if slot.as_ref().is_some_and(|c| TcbArc::ptr_eq(c, device)) {
         *slot = None;
     }
 }
@@ -107,7 +108,7 @@ impl Native {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         if !p2p_wdev::P2P_ADVERTISED || !self.p2p_capable || self.client || iftype != IFTYPE {
             return Err(WirelessError::NotSupported);
         }
@@ -182,7 +183,7 @@ impl Native {
         );
         device.client = true;
         device.wiphy = self.wiphy;
-        let device = Arc::new(device);
+        let device = TcbArc::new(device);
         let registration = narf_net::registry()
             .register(&authority, Registered(device.clone()))
             .map_err(|error| match error {
@@ -303,7 +304,7 @@ impl Native {
 /// cleanup) is the large local that pushed `new_p2p_client` past the
 /// 8 KiB stack-frame budget when constructed by value there.
 #[inline(never)]
-fn spawn_serve(device: Arc<Native>, signal: Arc<super::super::irq::Signal>, delivered: bool) {
+fn spawn_serve(device: TcbArc<Native>, signal: Arc<super::super::irq::Signal>, delivered: bool) {
     let vector = signal.clone();
     super::super::irq::spawn_service(&vector, Box::pin(serve(device, signal, delivered)));
 }
@@ -311,7 +312,7 @@ fn spawn_serve(device: Arc<Native>, signal: Arc<super::super::irq::Signal>, deli
 /// The client netdev's NAPI-equivalent service worker: vdev creation, then
 /// data drains woken by its own TX kicks and the home worker's vector turns
 /// (bounded backstop), then ordered vdev retirement after DEL.
-async fn serve(device: Arc<Native>, signal: Arc<super::super::irq::Signal>, delivered: bool) {
+async fn serve(device: TcbArc<Native>, signal: Arc<super::super::irq::Signal>, delivered: bool) {
     if let Err(cause) = device.create_client_vdev().await {
         device.close();
         if !device.deleting.swap(true, Ordering::AcqRel) {

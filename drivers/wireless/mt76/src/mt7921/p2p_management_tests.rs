@@ -6,6 +6,7 @@
 //! Hardware owner; the model supplies MCU events and owned RX descriptors.
 use super::*;
 use crate::mt7921::firmware_transport::boot_p2p::management;
+use narf_lib::tcb_arena::TcbArc;
 fn action(local: [u8; 6], tag: u8) -> Vec<u8> {
     let mut frame = vec![0; 30];
     frame[0] = 0xd0;
@@ -56,7 +57,7 @@ fn register(
 ) -> Result<(), i32> {
     management::register_session(
         session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         concrete.authority().map_err(|_| 1)?,
         frame_type,
         prefix,
@@ -93,7 +94,7 @@ fn execute_as(
 ) -> Result<(), Error> {
     run(Box::pin(boot_p2p::run_session(
         session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         authority_as(concrete, source).map_err(|_| Error::Authority)?,
         operation,
         Arc::new(AtomicBool::new(true)),
@@ -292,7 +293,7 @@ fn lost() -> Result<(), &'static str> {
         .map_err(|_| "closed registered source capture fence")?;
     run(Box::pin(boot_p2p::maintain_session(
         &mut session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         concrete.binding.iface.mac(),
     )))
     .map_err(|_| "native owned ROC/device cleanup after source close")?;
@@ -307,7 +308,7 @@ fn lost() -> Result<(), &'static str> {
         .map_err(|_| "explicit actual child grant retained on replacement source")?;
     management::register_session(
         &mut session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         authority_as(&concrete, next.clone())?,
         0xd0,
         &[4, 3],

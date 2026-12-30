@@ -9,7 +9,7 @@
 //! table asks whether it is still there. What the peer acknowledges has come by it, so that
 //! it need not be asked: the next segment says so to the table.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::monotonic_ns;
@@ -64,7 +64,10 @@ pub(super) fn is_due(t: &Tcb) -> bool {
 /// is gone or has not answered is asked for anew, as one that was never known: the connection
 /// has no address of it then.
 #[inline(never)]
-pub(super) fn output(arc: &Arc<IrqSafeSpinLock<Tcb>>, dev: &NetIfaceSnapshot) -> Option<[u8; 6]> {
+pub(super) fn output(
+    arc: &TcbArc<IrqSafeSpinLock<Tcb>>,
+    dev: &NetIfaceSnapshot,
+) -> Option<[u8; 6]> {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
     let (confirms, next4, next6, way6) = {
         let mut t = arc.lock();

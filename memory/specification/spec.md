@@ -116,14 +116,15 @@ pub unsafe fn pageattr::clear_pages_protection_key(
     pages: &[PhysFrame]) -> Result<(), PageAttrError>;
 // Dynamic TCB arena: dedicated chunks keyed FRAME_TCB before
 // publication (confinement on), never returned to the frame
-// allocator; backs narf_lib::tcb_arena::TcbVec (cap-table
-// slots, cross-domain registries) so growth inside a domain
-// never re-keys storage to that domain. aarch64: untagged
-// Normal pages (no spare MTE tag for the TCB).
-// Its lock is a leaf lock: new pages are taken and keyed with no
-// arena lock held, since registries grow here under their own
-// locks. One whole keyed chunk is kept ready by the maintenance
-// drain, which also frees pages whose keying failed under a lock.
+// allocator; backs narf_lib::tcb_arena::{TcbVec,TcbBox,
+// TcbArc} (cap-table slots, cross-domain registries) so
+// growth inside a domain never re-keys storage to that
+// domain. Pre-install allocations use the lib seam's static
+// early pool (never the global heap), adopted and tagged at
+// install. aarch64: tag-14 Tagged Normal window pages carved
+// from 2 MiB superchunks whose direct-map blocks are retyped
+// Tagged Normal too (alias-complete); confinement off / no
+// MTE is dedicated untagged pages, stated in stats.
 pub fn tcb_arena::install(key_pages: bool) -> bool;
 pub fn tcb_arena::stats() -> tcb_arena::TcbArenaStats;
 pub struct GuardHit { pub stack_base: u64, pub stack_top: u64 }

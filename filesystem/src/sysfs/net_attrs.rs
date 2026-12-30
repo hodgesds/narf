@@ -8,8 +8,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -142,7 +142,7 @@ fn address(bytes: [u8; 6], len: u8) -> String {
 }
 
 /// `net_class_attrs` for the device `info` with the directory `kobj`.
-pub(super) fn publish(kobj: &Arc<Kobject>, info: &NetIfaceInfo) {
+pub(super) fn publish(kobj: &TcbArc<Kobject>, info: &NetIfaceInfo) {
     let key = info.key.as_str();
     // udev keys the device on `ifindex` (its database file is `n<ifindex>`), so it
     // must be the number that rtnetlink reports; `type` is the ARPHRD_* that

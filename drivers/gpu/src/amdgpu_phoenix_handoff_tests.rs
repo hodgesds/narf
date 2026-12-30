@@ -7,8 +7,8 @@
 //! linux-firmware (`lib -> usr/lib`, `.bin.zst` files, per-file aliases).
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FsInstance, MemFs};
 use narf_firmware::__test_support::{
@@ -104,7 +104,7 @@ const ALIASES: [(&str, &str); 3] = [
 fn cachyos_root(
     names: &[&str],
     file: impl Fn(&[u8]) -> Vec<u8>,
-) -> Option<(MemFs, Arc<dyn DirOps>)> {
+) -> Option<(MemFs, TcbArc<dyn DirOps>)> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut links: Vec<(String, String)> = Vec::new();
     for name in names {
@@ -165,7 +165,11 @@ fn resolved(name: &str) -> Option<(Vec<u8>, BlobSource)> {
     Some((view.bytes.to_vec(), narf_firmware::source_for(name)?))
 }
 
-fn request_from(root: &Arc<dyn DirOps>, name: &str, policy: Policy) -> Result<(), FirmwareError> {
+fn request_from(
+    root: &TcbArc<dyn DirOps>,
+    name: &str,
+    policy: Policy,
+) -> Result<(), FirmwareError> {
     let (_, read) = narf_firmware::bootstrap_authority();
     narf_firmware::__request_from(root.clone(), name, &read, policy).map(drop)
 }

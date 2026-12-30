@@ -278,7 +278,7 @@ pub(super) fn hash<A: PartialEq>(
     map: &mut DgramMap,
     ns: u64,
     port: u16,
-    sock: &Arc<SocketFile>,
+    sock: &TcbArc<SocketFile>,
     view: fn(&SocketFile) -> Option<BindView<A>>,
 ) {
     let chain = map.entry((ns, port)).or_default();
@@ -295,7 +295,7 @@ pub(super) fn unhash(map: &mut DgramMap, ns: u64, port: u16, sock: &SocketFile) 
         return false;
     };
     let before = v.len();
-    v.retain(|s| !core::ptr::eq(Arc::as_ptr(s), sock));
+    v.retain(|s| !core::ptr::eq(TcbArc::as_ptr(s), sock));
     let found = v.len() < before;
     if found {
         sock.leave_group();
@@ -634,7 +634,7 @@ impl SocketFile {
     }
 
     /// `bind(2)` — `__inet_bind` (`net/ipv4/af_inet.c:473`).
-    pub(super) fn inet_dgram_bind(self: &Arc<Self>, addr: &SockAddr) -> SocketOpResult {
+    pub(super) fn inet_dgram_bind(self: &TcbArc<Self>, addr: &SockAddr) -> SocketOpResult {
         // `inet_bind_sk`: `addr_len < sizeof(struct sockaddr_in)` → EINVAL
         // (`net/ipv4/af_inet.c:453`).
         if addr.body.len() < SOCKADDR_IN_BODY_LEN {
@@ -720,7 +720,7 @@ impl SocketFile {
     /// Autobind an unbound socket to INADDR_ANY and an ephemeral port
     /// (`inet_autobind`, `net/ipv4/af_inet.c:174`). Call with the table
     /// locked. Failure is EAGAIN (`net/ipv4/af_inet.c:182`, `:840`).
-    fn inet_dgram_autobind(self: &Arc<Self>, map: &mut DgramMap) -> Result<(), SockError> {
+    fn inet_dgram_autobind(self: &TcbArc<Self>, map: &mut DgramMap) -> Result<(), SockError> {
         // An autobind keeps an address the socket already has (bound
         // without a port, or kept across a disconnect).
         let (addr, addr_locked) = {
@@ -747,7 +747,7 @@ impl SocketFile {
 
     /// `connect(2)` — `inet_dgram_connect` (`net/ipv4/af_inet.c:570`) then
     /// `__ip4_datagram_connect` (`net/ipv4/datagram.c:19`).
-    pub(super) fn inet_dgram_connect(self: &Arc<Self>, addr: &SockAddr) -> SocketOpResult {
+    pub(super) fn inet_dgram_connect(self: &TcbArc<Self>, addr: &SockAddr) -> SocketOpResult {
         // AF_UNSPEC dissolves the association (`net/ipv4/af_inet.c:583`);
         // the sa_family-only length check before it is enforced by the
         // syscall's sockaddr import.
@@ -871,7 +871,7 @@ impl SocketFile {
     /// `__udp_disconnect` (`net/ipv4/udp.c:1938`): forget the peer and the
     /// device binding, give back an address or port the socket did not bind
     /// explicitly, and unhash an autobound socket entirely.
-    fn inet_dgram_disconnect(self: &Arc<Self>) {
+    fn inet_dgram_disconnect(self: &TcbArc<Self>) {
         let ns = self.net_ns_id();
         let mut bound = INET_DGRAM_BOUND.lock();
         let freed_port = {
@@ -921,7 +921,7 @@ impl SocketFile {
     /// `sendto(2)` / `send(2)` — `inet_sendmsg` → `udp_sendmsg`
     /// (`net/ipv4/udp.c:1059`), checks in Linux's order.
     pub(super) fn inet_dgram_send(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         buf: &[u8],
         flags: u32,
         addr: Option<&SockAddr>,
@@ -995,7 +995,7 @@ impl SocketFile {
 
     /// The rest of `udp_sendmsg`, once it has the addresses: for an AF_INET
     /// socket, and for an AF_INET6 one that sends to an IPv4 address.
-    pub(super) fn udp_sendmsg4(self: &Arc<Self>, buf: &[u8], send: Inet4Send) -> SocketOpResult {
+    pub(super) fn udp_sendmsg4(self: &TcbArc<Self>, buf: &[u8], send: Inet4Send) -> SocketOpResult {
         // Not one that only looks at the way, or that the device has no room for.
         let mut leaves = !send.ipc.way.probe;
         let sent = self.udp_send4(buf, send, &mut leaves);
@@ -1017,7 +1017,7 @@ impl SocketFile {
 
     /// [`Self::udp_sendmsg4`], but for its counter, which `leaves` may still say no to.
     fn udp_send4(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         buf: &[u8],
         send: Inet4Send,
         leaves: &mut bool,
@@ -1497,7 +1497,7 @@ impl SocketFile {
     ///
     /// `leaves` is as for [`Self::udp_send4`].
     fn inet_dgram_send_mcast(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         buf: &[u8],
         send: Inet4Send,
         ip_options: Option<HeaderOptions>,

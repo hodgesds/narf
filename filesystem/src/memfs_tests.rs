@@ -35,6 +35,7 @@
 extern crate alloc;
 
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -2354,7 +2355,7 @@ fn smoke_memfs_deep_tree() -> TestResult {
     const DEPTH: usize = 20_000;
     let fs = MemFs::new("memfs-deep");
     let root = fs.root();
-    let mut dir = alloc::sync::Arc::clone(&root);
+    let mut dir = TcbArc::clone(&root);
     let mut middle = None;
     for depth in 0..DEPTH {
         // Something beside the way down on each level.
@@ -2365,7 +2366,7 @@ fn smoke_memfs_deep_tree() -> TestResult {
         };
         dir = next;
         if depth == DEPTH / 2 {
-            middle = Some(alloc::sync::Arc::clone(&dir));
+            middle = Some(TcbArc::clone(&dir));
         }
     }
     drop((dir, root, fs));

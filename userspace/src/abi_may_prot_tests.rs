@@ -6,8 +6,8 @@
 //! `f_op->mmap` decide them once, when the mapping is made, and `mprotect(2)`
 //! and `pkey_mprotect(2)` are held to them (`mm/mprotect.c::mprotect_fixup`).
 
-use alloc::sync::Arc;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::{AddressSpace, AddressSpaceError, RegionPerms, VirtAddr};
 
 use crate::abi_test_support::*;
@@ -42,11 +42,11 @@ impl FileOps for PlainFile {
     }
 }
 
-fn install(ops: &Arc<dyn FileOps>, status_flags: u32) -> Result<u64, &'static str> {
+fn install(ops: &TcbArc<dyn FileOps>, status_flags: u32) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: Arc::clone(ops),
+            ops: TcbArc::clone(ops),
             offset: 0,
             flags: 0,
             status_flags,
@@ -101,7 +101,8 @@ fn with_space(body: impl FnOnce(&AddressSpace) -> Result<(), &'static str>) -> T
 /// written, and so may a shared one of a descriptor open for writing.
 fn smoke_abi_may_prot_shared_mapping_follows_the_descriptor() -> TestResult {
     with_space(|space| {
-        let files: [Arc<dyn FileOps>; 2] = [MemFdFile::new(0, "may-prot"), Arc::new(PlainFile)];
+        let files: [TcbArc<dyn FileOps>; 2] =
+            [MemFdFile::new(0, "may-prot"), TcbArc::new(PlainFile)];
         for file in &files {
             let read_only = install(file, crate::fd::O_RDONLY)?;
             let read_write = install(file, crate::fd::O_RDWR)?;
@@ -152,7 +153,7 @@ fn smoke_abi_may_prot_write_sealed_memfd() -> TestResult {
     with_space(|space| {
         for seal in [F_SEAL_WRITE, F_SEAL_FUTURE_WRITE] {
             let memfd = MemFdFile::new(MFD_ALLOW_SEALING, "may-prot-sealed");
-            let file: Arc<dyn FileOps> = Arc::clone(&memfd) as Arc<dyn FileOps>;
+            let file: TcbArc<dyn FileOps> = TcbArc::clone(&memfd) as TcbArc<dyn FileOps>;
             let fd = install(&file, crate::fd::O_RDWR)?;
             memfd.add_seals(seal).map_err(|_| "sealing failed")?;
 
@@ -185,7 +186,7 @@ fn smoke_abi_may_prot_write_seal_waits_for_shared_mappings() -> TestResult {
         .ok_or("memfd_create failed")? as u64;
         let memfd = crate::handlers::memfd_arc_from_fd(FAKE_TASK, read_write as u32)
             .ok_or("no memfd behind its descriptor")?;
-        let file: Arc<dyn FileOps> = Arc::clone(&memfd) as Arc<dyn FileOps>;
+        let file: TcbArc<dyn FileOps> = TcbArc::clone(&memfd) as TcbArc<dyn FileOps>;
         let read_only = install(&file, crate::fd::O_RDONLY)?;
         let seal = |seals: u32| {
             call(

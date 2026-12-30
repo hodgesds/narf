@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::handler_sys_statmount::MNT_UNIQUE_ID_OFFSET;
 #[allow(unused_imports)]
 use super::*;
@@ -144,7 +145,7 @@ fn exports_of(superblock: &narf_filesystem::SuperActive) -> Exports {
 
 /// The handle of `file` if it is on a mount of the kernel's own (`kern_mount`),
 /// whatever led to it.
-fn handle_of_kernel_file(file: &Arc<dyn narf_filesystem::FileOps>) -> Option<Named> {
+fn handle_of_kernel_file(file: &TcbArc<dyn narf_filesystem::FileOps>) -> Option<Named> {
     let on = PseudoFs::of_dev(file.inode_attrs().dev)?;
     let number = || FileHandle::of_number(file.ino());
     let (handle, exports) = match on {
@@ -181,7 +182,7 @@ fn handle_of_kernel_file(file: &Arc<dyn narf_filesystem::FileOps>) -> Option<Nam
 
 /// The handle of the open file `file`.
 fn handle_of_file(
-    file: &Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     description: &fd::OpenFileDescription,
 ) -> Result<Named, i64> {
     if let Some(named) = handle_of_kernel_file(file) {

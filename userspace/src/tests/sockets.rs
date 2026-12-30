@@ -1209,7 +1209,7 @@ kernel_test_in!("userspace", smoke_socket_ip_ttl_validated_and_round_trip);
 
 /// 16 concurrent UDP sockets — verify no allocator pressure / state leak.
 fn smoke_socket_inet_udp_16_concurrent() -> TestResult {
-    let mut socks: alloc::vec::Vec<alloc::sync::Arc<crate::socket::SocketFile>> =
+    let mut socks: alloc::vec::Vec<narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>> =
         alloc::vec::Vec::with_capacity(16);
     for i in 0..16u16 {
         let s = crate::socket::SocketFile::new(crate::socket::AF_INET, crate::socket::SOCK_DGRAM);
@@ -3786,13 +3786,13 @@ fn smoke_bt_socket_central_role() -> TestResult {
         BT_LINK_MODE, SOCK_STREAM, SOL_L2CAP, SOL_RFCOMM,
     };
     let _bridge = install_fake_bt_bridge();
-    let set = |s: &alloc::sync::Arc<SocketFile>, level: u32, mode: u32| {
+    let set = |s: &narf_lib::tcb_arena::TcbArc<SocketFile>, level: u32, mode: u32| {
         let value = &mode.to_ne_bytes();
         let name = BT_LINK_MODE;
         let done = s.dispatch_op(SocketOp::SetSockOpt { level, name, value });
         matches!(done, SocketOpResult::Ok(_))
     };
-    let get = |s: &alloc::sync::Arc<SocketFile>, level: u32| {
+    let get = |s: &narf_lib::tcb_arena::TcbArc<SocketFile>, level: u32| {
         let mut buf = [0u8; 4];
         let _ = s.dispatch_op(SocketOp::GetSockOpt {
             level,
@@ -3850,15 +3850,16 @@ fn smoke_bt_socket_security_level() -> TestResult {
     };
     use narf_filesystem::FileOps;
     let _bridge = install_fake_bt_bridge();
-    let set = |s: &alloc::sync::Arc<SocketFile>, level: u32, name: u32, value: &[u8]| match s
-        .dispatch_op(SocketOp::SetSockOpt { level, name, value })
-    {
-        SocketOpResult::Ok(_) => Ok(()),
-        SocketOpResult::Err(e) => Err(e),
-        _ => Err(SockError::NoProtoOpt),
-    };
+    let set =
+        |s: &narf_lib::tcb_arena::TcbArc<SocketFile>, level: u32, name: u32, value: &[u8]| match s
+            .dispatch_op(SocketOp::SetSockOpt { level, name, value })
+        {
+            SocketOpResult::Ok(_) => Ok(()),
+            SocketOpResult::Err(e) => Err(e),
+            _ => Err(SockError::NoProtoOpt),
+        };
     // Four bytes of room: `n` says how many the option has.
-    let get = |s: &alloc::sync::Arc<SocketFile>, level: u32, name: u32| {
+    let get = |s: &narf_lib::tcb_arena::TcbArc<SocketFile>, level: u32, name: u32| {
         let mut buf = [0xFFu8; 4];
         match s.dispatch_op(SocketOp::GetSockOpt {
             level,
@@ -3997,7 +3998,7 @@ fn smoke_bt_socket_buffer_sizes() -> TestResult {
     use narf_filesystem::bluetooth::{BtBuffers, BtConnectStatus, RFCOMM_SOCKET_BUFFER};
     use narf_filesystem::procfs::sys_net::{rmem_default, wmem_default};
     let _bridge = install_fake_bt_bridge();
-    let get = |s: &alloc::sync::Arc<SocketFile>, name| {
+    let get = |s: &narf_lib::tcb_arena::TcbArc<SocketFile>, name| {
         let mut out = [0u8; 4];
         let _ = s.dispatch_op(SocketOp::GetSockOpt {
             level: SOL_SOCKET,
@@ -4006,7 +4007,7 @@ fn smoke_bt_socket_buffer_sizes() -> TestResult {
         });
         u32::from_ne_bytes(out) as usize
     };
-    let set = |s: &alloc::sync::Arc<SocketFile>, name, value: u32| {
+    let set = |s: &narf_lib::tcb_arena::TcbArc<SocketFile>, name, value: u32| {
         let _ = s.dispatch_op(SocketOp::SetSockOpt {
             level: SOL_SOCKET,
             name,

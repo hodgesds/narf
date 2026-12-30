@@ -6,8 +6,8 @@
 
 //! `MSG_MORE` of send(2), and what sendfile(2) and splice(2) say of the kind.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -51,7 +51,7 @@ fn segments() -> Vec<usize> {
 
 /// `body` with a descriptor of `socket`.
 fn with_descriptor(
-    socket: Arc<SocketFile>,
+    socket: TcbArc<SocketFile>,
     body: impl FnOnce(u64) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let entry = crate::fd::FdEntry {

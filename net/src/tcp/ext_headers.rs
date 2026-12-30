@@ -17,6 +17,7 @@
 use alloc::sync::Arc;
 
 use narf_lib::sync::{shared_arc, with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::core::{dst_reset, lookup_tcb, path_mss, Tcb};
 use super::state_machine::TcpState;
@@ -140,8 +141,8 @@ pub fn of(id: u32) -> Option<Arc<TxHeaders>> {
 /// `tcp_v6_send_synack`, `tcp_v6_syn_recv_sock`: a SYN-ACK that is sent again, and a
 /// connection that is opened, has the headers that its listener has by then.
 pub(super) fn follow_listener(
-    listener: &Arc<IrqSafeSpinLock<Tcb>>,
-    child: &Arc<IrqSafeSpinLock<Tcb>>,
+    listener: &TcbArc<IrqSafeSpinLock<Tcb>>,
+    child: &TcbArc<IrqSafeSpinLock<Tcb>>,
 ) {
     let (id, headers) = {
         let listener = listener.lock();

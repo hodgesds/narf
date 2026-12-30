@@ -23,6 +23,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::OnceLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::ProcRoot;
 use crate::{
@@ -76,10 +77,10 @@ impl ProcFsOf {
 }
 
 impl FsInstance for ProcFsOf {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         match self.view.as_ref().or_else(|| INITIAL.get()) {
-            Some(view) => dir(Arc::new(ProcRoot), view),
-            None => Arc::new(ProcRoot),
+            Some(view) => dir(TcbArc::new(ProcRoot), view),
+            None => TcbArc::new(ProcRoot),
         }
     }
     fn name(&self) -> &str {
@@ -96,7 +97,7 @@ impl FsInstance for ProcFsOf {
 
 /// A node of a [`ProcFsOf`] whose renderer asks about processes.
 struct Viewed<T: ?Sized> {
-    inner: Arc<T>,
+    inner: TcbArc<T>,
     view: View,
 }
 
@@ -108,20 +109,20 @@ impl<T: ?Sized> fmt::Debug for Viewed<T> {
     }
 }
 
-fn dir(inner: Arc<dyn DirOps>, view: &View) -> Arc<dyn DirOps> {
+fn dir(inner: TcbArc<dyn DirOps>, view: &View) -> TcbArc<dyn DirOps> {
     if !inner.shows_processes() {
         return inner;
     }
     let view = view.clone();
-    Arc::new(Viewed { inner, view })
+    TcbArc::new(Viewed { inner, view })
 }
 
-fn file(inner: Arc<dyn FileOps>, view: &View) -> Arc<dyn FileOps> {
+fn file(inner: TcbArc<dyn FileOps>, view: &View) -> TcbArc<dyn FileOps> {
     if !inner.shows_processes() {
         return inner;
     }
     let view = view.clone();
-    Arc::new(Viewed { inner, view })
+    TcbArc::new(Viewed { inner, view })
 }
 
 /// A future that is polled within the view.
@@ -178,19 +179,19 @@ impl DirOps for Viewed<dyn DirOps> {
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         self.inner.as_any()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let found = self.run(|inner| inner.lookup(name))?;
         Some(file(found, &self.view))
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let found = self.run(|inner| inner.lookup_dir(name))?;
         Some(dir(found, &self.view))
     }
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         let found = self.run(|inner| inner.try_lookup(name))?;
         Ok(file(found, &self.view))
     }
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         let found = self.run(|inner| inner.try_lookup_dir(name))?;
         Ok(dir(found, &self.view))
     }
@@ -248,11 +249,11 @@ impl FileOps for Viewed<dyn FileOps> {
     fn unsigned_offsets(&self) -> bool {
         self.inner.unsigned_offsets()
     }
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         let opened = self.run(FileOps::open_instance)?;
         Some(file(opened, &self.view))
     }
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let opened = self.run(|inner| inner.open_instance_checked(write))?;
         Ok(opened.map(|opened| file(opened, &self.view)))
     }

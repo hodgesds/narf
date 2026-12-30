@@ -24,6 +24,7 @@ use narf_usbpd::tcpc::{CcState, CcStatus};
 use super::*;
 use crate::typec::{DataRole, FirmwareState, PowerRole, TypecDataRole};
 use crate::typec_class::{typec_register, typec_unregister};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Where the class devices these smokes create live.
 const TYPEC_DEVICES: &str = "/devices/virtual/typec/";
@@ -56,7 +57,7 @@ fn finish(r: Result<(), &'static str>) -> TestResult {
     }
 }
 
-fn node(parts: &[&str]) -> Option<Arc<Kobject>> {
+fn node(parts: &[&str]) -> Option<TcbArc<Kobject>> {
     let mut cur = get_root();
     for p in parts {
         cur = cur.get_child(p)?;
@@ -73,7 +74,7 @@ fn port_path(extra: &[&str]) -> Vec<String> {
     v
 }
 
-fn node_at(parts: &[String]) -> Option<Arc<Kobject>> {
+fn node_at(parts: &[String]) -> Option<TcbArc<Kobject>> {
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     node(&refs)
 }

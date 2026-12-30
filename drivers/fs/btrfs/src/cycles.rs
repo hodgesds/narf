@@ -30,6 +30,7 @@ use core::fmt::Write as _;
 use narf_filesystem::{DirOps, FileType, FsError, FsInstance};
 
 use crate::interop::{dir_at, pattern, read_exact, write_all};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Prefix of every serial line the host parses.
 pub const MARKER: &str = "BTRFS-CYCLES:";
@@ -333,8 +334,8 @@ impl Model {
 
 /// The two mounted views of one cycle.
 struct Views {
-    fs: Vec<Arc<dyn FsInstance>>,
-    roots: Vec<Arc<dyn DirOps>>,
+    fs: Vec<TcbArc<dyn FsInstance>>,
+    roots: Vec<TcbArc<dyn DirOps>>,
 }
 
 fn say(text: &str) {
@@ -380,7 +381,7 @@ fn live_generation(fsid: &[u8; 16]) -> Option<u64> {
     crate::registry::instance_for(fsid).map(|core| core.committed_generation())
 }
 
-async fn verify_seeds(roots: &[Arc<dyn DirOps>]) -> Result<(), String> {
+async fn verify_seeds(roots: &[TcbArc<dyn DirOps>]) -> Result<(), String> {
     for (sv, path, kind) in seed_files() {
         let (parent, name) = split(path);
         let dir = dir_at(&roots[sv], parent)
@@ -412,7 +413,7 @@ async fn verify_seeds(roots: &[Arc<dyn DirOps>]) -> Result<(), String> {
 
 /// Check the whole model (every live file's size and bytes, every
 /// directory's exact entry set) and the seed files.
-async fn verify(roots: &[Arc<dyn DirOps>], model: &Model) -> Result<(), String> {
+async fn verify(roots: &[TcbArc<dyn DirOps>], model: &Model) -> Result<(), String> {
     verify_seeds(roots).await?;
     for dir in &model.dirs {
         let handle = dir_at(&roots[dir.0], &dir.1)
@@ -502,7 +503,7 @@ async fn verify(roots: &[Arc<dyn DirOps>], model: &Model) -> Result<(), String> 
 /// One workload operation. Returns its description, or the description and
 /// the error that stopped it.
 async fn step(
-    roots: &[Arc<dyn DirOps>],
+    roots: &[TcbArc<dyn DirOps>],
     model: &mut Model,
     rng: &mut Rng,
     p: &Params,
@@ -872,7 +873,7 @@ fn print_manifest(model: &Model) {
 
 /// Run the cycles. `root` is the boot root mount (the harness image under
 /// `narf.disks=root-rw`), already checked to be the disposable harness root.
-pub fn run(root: Arc<dyn FsInstance>) -> narf_init::InitResult {
+pub fn run(root: TcbArc<dyn FsInstance>) -> narf_init::InitResult {
     match run_inner(root) {
         Ok(()) => narf_init::InitResult::Ok,
         Err(why) => {
@@ -882,7 +883,7 @@ pub fn run(root: Arc<dyn FsInstance>) -> narf_init::InitResult {
     }
 }
 
-fn run_inner(root: Arc<dyn FsInstance>) -> Result<(), String> {
+fn run_inner(root: TcbArc<dyn FsInstance>) -> Result<(), String> {
     let p = Params::from_cmdline();
     say(&format!(
         "START cycles={} seed={} ops={} live_kib={} big_kib={}",

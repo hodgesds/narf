@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 use narf_capabilities::{Cap, Invoke};
 use narf_ipc::{Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredReplySink;
 use narf_net::{AdminHandle, Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{ap_control::ApControlAuthority, WirelessError, WirelessNetIface};
@@ -136,7 +137,7 @@ impl WirelessNetIface for Radio {
         self.serial.try_reserve().map(Some)
     }
 }
-struct Registered(Arc<Radio>);
+struct Registered(TcbArc<Radio>);
 impl Interface for Registered {
     fn name(&self) -> &str {
         self.0.name()
@@ -179,8 +180,8 @@ impl DeferredReplySink for Source {
 struct Fixture {
     _binding: Binding,
     ifindex: u32,
-    radio: Arc<Radio>,
-    iface: Arc<dyn WirelessNetIface>,
+    radio: TcbArc<Radio>,
+    iface: TcbArc<dyn WirelessNetIface>,
     source: Arc<Source>,
     admin: AdminHandle,
     daemon: Cap<narf_net::stack::StackDaemon, Invoke>,
@@ -202,8 +203,8 @@ fn fixture(mac: [u8; 6]) -> Result<Fixture, &'static str> {
 fn fixture_for(mac: [u8; 6], mode: u32, up: bool) -> Result<Fixture, &'static str> {
     let name = narf_net::iface::register("mt76-ap-native-proof%d", mac, reject);
     let binding = Binding(name.clone());
-    let radio = Arc::new(Radio::new(name.clone(), mac, mode));
-    let iface: Arc<dyn WirelessNetIface> = radio.clone();
+    let radio = TcbArc::new(Radio::new(name.clone(), mac, mode));
+    let iface: TcbArc<dyn WirelessNetIface> = radio.clone();
     let authority = narf_net::bootstrap_authority();
     let cap = narf_net::registry()
         .register(&authority, Registered(radio.clone()))

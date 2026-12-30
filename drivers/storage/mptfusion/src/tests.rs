@@ -16,6 +16,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::Ordering;
 use core::task::{Context as TaskContext, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, BlockIoError, BlockOp, BlockRequest, QosHint};
 use narf_drivers_storage_core::scsi_cmd::{DataDir, HostStatus, Payload, ScsiCmd, ScsiResult};
@@ -2274,7 +2275,7 @@ kernel_test_in!(
 // ── live, on QEMU's device ────────────────────────────────────────
 
 /// A published disk this test may write to: only QEMU's own emulated one.
-fn live() -> Option<(Arc<Adapter>, Arc<dyn BlockDeviceSync>, u64)> {
+fn live() -> Option<(Arc<Adapter>, TcbArc<dyn BlockDeviceSync>, u64)> {
     let a = crate::adapters().into_iter().next()?;
     let e = narf_block::block_devices().into_iter().find(|e| {
         e.parent.is_none()

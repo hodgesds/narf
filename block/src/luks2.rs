@@ -21,8 +21,8 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use narf_crypto::api::Dir;
@@ -401,7 +401,7 @@ pub fn load_header(inner: &dyn BlockDeviceSync) -> Result<Luks2Header, Luks2Erro
 }
 
 pub(crate) fn unlock(
-    inner: Arc<dyn BlockDeviceSync>,
+    inner: TcbArc<dyn BlockDeviceSync>,
     passphrase: &[u8],
     policy: Luks2UnlockPolicy,
 ) -> Result<UnlockedLuks2, Luks2Error> {
@@ -1110,7 +1110,7 @@ fn base64_value(byte: u8) -> Result<u8, Luks2Error> {
 /// `payload_size` bytes, in 4096-byte encryption sectors with
 /// `iv_large_sectors`, starts at byte 163840 under the 0x00..0x1f volume key.
 #[doc(hidden)]
-pub fn __fixture_for_test(payload_size: usize) -> Arc<dyn BlockDeviceSync> {
+pub fn __fixture_for_test(payload_size: usize) -> TcbArc<dyn BlockDeviceSync> {
     tests::luks2_fixture_with_size(payload_size).0
 }
 #[doc(hidden)]
@@ -1234,13 +1234,13 @@ pub(crate) mod tests {
         image
     }
 
-    fn luks2_fixture() -> (Arc<dyn BlockDeviceSync>, [u8; 4096]) {
+    fn luks2_fixture() -> (TcbArc<dyn BlockDeviceSync>, [u8; 4096]) {
         luks2_fixture_with_size(4096)
     }
 
     pub(crate) fn luks2_fixture_with_size(
         payload_size: usize,
-    ) -> (Arc<dyn BlockDeviceSync>, [u8; 4096]) {
+    ) -> (TcbArc<dyn BlockDeviceSync>, [u8; 4096]) {
         let passphrase = b"correct horse battery staple";
         let slot_salt = [0x22u8; 32];
         let digest_salt = [0x33u8; 32];
@@ -1327,7 +1327,7 @@ pub(crate) mod tests {
         image[CHECKSUM_OFFSET] ^= 0x80;
 
         (
-            Arc::new(ImageDevice {
+            TcbArc::new(ImageDevice {
                 bytes: IrqSafeSpinLock::new(image),
             }),
             plaintext,
@@ -1346,7 +1346,7 @@ pub(crate) mod tests {
             let (raw, _) = luks2_fixture_with_size(128 * 1024);
             registry::register_block_device(
                 "luks-test-disk",
-                Arc::new(ImageDevice {
+                TcbArc::new(ImageDevice {
                     bytes: IrqSafeSpinLock::new(alloc::vec![0; 512 * 1024]),
                 }),
             );
@@ -1378,7 +1378,7 @@ pub(crate) mod tests {
             }
             policy::designate_encrypted_root("luks-test-diskp1", uuid, &view)
                 .map_err(|_| "encrypted designation")?;
-            let view = Arc::new(view);
+            let view = TcbArc::new(view);
             if registry::register_encrypted_root("wrong", "luks-test-disk", &view, view.clone())
                 .is_ok()
             {
@@ -1400,7 +1400,7 @@ pub(crate) mod tests {
                 },
             )
             .map_err(|_| "raw dm-crypt fixture")?;
-            let raw = Arc::new(raw);
+            let raw = TcbArc::new(raw);
             if registry::register_encrypted_root(
                 "luks-test-raw",
                 "luks-test-diskp1",
@@ -1411,7 +1411,7 @@ pub(crate) mod tests {
             {
                 return Err("an unauthenticated crypt table acquired encrypted-root authority");
             }
-            let view = Arc::new(
+            let view = TcbArc::new(
                 EncryptedBlockDevice::open_luks2(backing, b"correct horse battery staple")
                     .map_err(|_| "reopen")?,
             );

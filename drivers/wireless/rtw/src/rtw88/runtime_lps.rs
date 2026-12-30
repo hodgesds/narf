@@ -75,7 +75,7 @@ pub async fn lps_function(address: BusAddr, milliseconds: u32) -> Result<(), Err
     let mut retained = interface.lifecycle.retained.lock().await;
     if !up.current()
         || !crate::rtw88::functions::get(address)
-            .is_some_and(|current| alloc::sync::Arc::ptr_eq(&current, &function))
+            .is_some_and(|current| narf_lib::tcb_arena::TcbArc::ptr_eq(&current, &function))
     {
         return Err(Error::Generation);
     }
@@ -115,7 +115,7 @@ pub async fn lps_usb(slot_id: u8, milliseconds: u32) -> Result<(), Error> {
     let mut retained = station.lifecycle.retained.lock().await;
     if !up.current()
         || !crate::rtw88::usb_driver::station(slot_id)
-            .is_some_and(|current| alloc::sync::Arc::ptr_eq(&current, &station))
+            .is_some_and(|current| narf_lib::tcb_arena::TcbArc::ptr_eq(&current, &station))
     {
         return Err(Error::Generation);
     }

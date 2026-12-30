@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     parse_sector, split_args, Discards, Limits, Span, StatusType, TableDevice, TableEvent, Target,
@@ -26,7 +27,7 @@ use crate::registry::BlockIoError;
 const ERROR_THRESHOLD: u32 = 15;
 
 struct Stripe {
-    device: Arc<TableDevice>,
+    device: TcbArc<TableDevice>,
     start: u64,
     errors: AtomicU32,
 }

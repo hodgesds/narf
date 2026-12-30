@@ -155,7 +155,7 @@ pub fn register() {
     // the async phase before the interrupt-gated device fan-out.
     narf_power::system_pm::register_async_system_pm(
         "cyw43439-sdio",
-        narf_lib::sync::shared_arc(SdioSystemPm),
+        narf_lib::tcb_arena::TcbArc::new(SdioSystemPm),
     );
 }
 

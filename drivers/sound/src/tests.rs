@@ -24,6 +24,7 @@ use crate::mixer::{self, ControlInfo, ControlKind, ControlValue};
 use crate::pcm::{PcmSubstream, SubstreamState};
 use crate::{list_cards, mixer as mixer_open, open_playback, register_card, SoundError};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── #5: BDL entry encode ────────────────────────────────────────────
 
@@ -717,7 +718,7 @@ kernel_test_in!("drivers/sound", smoke_procfs_asound_vfs_lookup);
 
 // ── #37: /proc/asound/cardN/id and pcm*/sub0/* ───────────────────────
 
-fn read_proc(file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> alloc::string::String {
+fn read_proc(file: &TcbArc<dyn narf_filesystem::FileOps>) -> alloc::string::String {
     let mut buf = [0u8; 512];
     match crate::tests_support::poll_once(file.read(0, &mut buf)) {
         Ok(n) => alloc::string::String::from_utf8_lossy(&buf[..n]).into_owned(),

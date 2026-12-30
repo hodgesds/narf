@@ -95,7 +95,7 @@ pub(crate) fn sys_socketpair(ctx: &mut dyn TrapContext) {
     crate::socket::SocketFile::cross_peer_creds(&a, &b);
     let fd_flags = if cloexec { crate::fd::FD_CLOEXEC } else { 0 };
     let status_flags = crate::fd::O_RDWR | if nonblock { crate::fd::O_NONBLOCK } else { 0 };
-    let mk = |ops: alloc::sync::Arc<crate::socket::SocketFile>| crate::fd::FdEntry {
+    let mk = |ops: TcbArc<crate::socket::SocketFile>| crate::fd::FdEntry {
         ops,
         offset: 0,
         flags: fd_flags,

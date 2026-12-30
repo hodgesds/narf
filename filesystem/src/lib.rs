@@ -69,6 +69,7 @@
 //!   bootloader's initramfs region (Stage 4 hands that in).
 
 #![no_std]
+#![feature(arbitrary_self_types)]
 #![feature(allocator_api)]
 #![feature(generic_const_exprs)]
 #![allow(incomplete_features)] // narf_lib::bitmap::Bitmap's fixed-capacity storage
@@ -77,7 +78,9 @@
 
 extern crate alloc;
 use crate::tcb_map::{ArenaString, TcbMap};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::TcbWeak;
 
 pub mod bluetooth;
 pub mod bpffs;
@@ -265,7 +268,7 @@ pub use uevent::{
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
@@ -1393,7 +1396,7 @@ pub struct MmapObject {
     /// has in the mapped file. [`FileOps::mmap_fault_async`] of it serves the
     /// faults, and its [`FileOps::mmap_backing_identity`] is what
     /// [`mmap_relocation::unmap`] takes. The mapping holds it.
-    pub file: Arc<dyn FileOps>,
+    pub file: TcbArc<dyn FileOps>,
     /// As [`MmapBacking::memory_type`], for all the frames the object may ever
     /// have.
     pub memory_type: narf_memory::MemoryType,
@@ -1751,7 +1754,7 @@ pub trait IoctlContext: Sync {
     }
     /// Resolve a descriptor in the calling process without exposing its table
     /// to a driver. The retained open description also handles dup/fork.
-    fn file(&self, _fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, _fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::BadFd)
     }
     /// [`Self::file`], with what a driver needs that keeps the file for
@@ -1777,7 +1780,7 @@ pub trait IoctlContext: Sync {
     /// `anon_inode_getfd` in `virt/kvm/kvm_main.c`). A full table is
     /// [`FsError::TooManyOpenFiles`] (`EMFILE`), never `ENOMEM`. The default
     /// is unsupported.
-    fn install_file(&self, _file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, _file: TcbArc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
         Err(FsError::Unsupported)
     }
     /// Reserve the lowest free descriptor number in the calling process's
@@ -1809,7 +1812,7 @@ pub trait IoctlContext: Sync {
     /// one-step form with the same `EMFILE` and rollback semantics.
     fn install_file_flags(
         &self,
-        file: Arc<dyn FileOps>,
+        file: TcbArc<dyn FileOps>,
         cloexec: bool,
         status_flags: u32,
     ) -> Result<i32, FsError> {
@@ -1821,7 +1824,7 @@ pub trait IoctlContext: Sync {
     /// an open descriptor or names a file of another type (Linux folds both
     /// into one `NULL`). The sync_file type belongs to the syscall layer;
     /// drivers reach it only through this context.
-    fn sync_file_fences(&self, _fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, _fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         None
     }
     /// Mint and install an `O_CLOEXEC` sync_file holding `fences`, exactly as
@@ -1838,7 +1841,7 @@ pub trait IoctlContext: Sync {
     ///   installed ([`InstallFdError::Report`]).
     fn install_sync_file(
         &self,
-        _fences: Vec<Arc<dyn DrmFence>>,
+        _fences: Vec<TcbArc<dyn DrmFence>>,
         _report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
         Err(InstallFdError::Report(FsError::Unsupported))
@@ -1873,7 +1876,7 @@ pub trait IoctlContext: Sync {
 /// An open file of the calling process, as `fget` gives one to a driver
 /// ([`IoctlContext::file_opened`]).
 pub struct OpenedFile {
-    pub file: Arc<dyn FileOps>,
+    pub file: TcbArc<dyn FileOps>,
     /// It is open for writing (Linux `file->f_mode & FMODE_WRITE`).
     pub writable: bool,
     /// The open file description (`struct file`). Whoever keeps `file` keeps
@@ -1956,7 +1959,11 @@ pub trait ReservedFd: Send + core::fmt::Debug {
     /// given status flags (see [`IoctlContext::install_file_flags`]),
     /// returning the number. On error nothing is installed and the
     /// reservation is released with the guard.
-    fn install(self: Box<Self>, file: Arc<dyn FileOps>, status_flags: u32) -> Result<i32, FsError>;
+    fn install(
+        self: Box<Self>,
+        file: TcbArc<dyn FileOps>,
+        status_flags: u32,
+    ) -> Result<i32, FsError>;
 }
 
 /// Filesystem-native quota inheritance requested while creating a snapshot.
@@ -2119,7 +2126,7 @@ pub fn entries_from_ordinal(ordinal: usize, entries: Vec<(String, FileType)>) ->
 /// another read of the same open.
 #[derive(Clone)]
 pub struct DirStream {
-    state: Arc<IrqSafeSpinLock<Option<Arc<dyn core::any::Any + Send + Sync>>>>,
+    state: TcbArc<IrqSafeSpinLock<Option<TcbArc<dyn core::any::Any + Send + Sync>>>>,
 }
 
 impl Default for DirStream {
@@ -2139,19 +2146,19 @@ impl fmt::Debug for DirStream {
 impl DirStream {
     pub fn new() -> Self {
         Self {
-            state: Arc::new(IrqSafeSpinLock::new(None)),
+            state: TcbArc::new(IrqSafeSpinLock::new(None)),
         }
     }
 
     /// The state the directory stored, if it is a `T`.
-    pub fn get<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+    pub fn get<T: core::any::Any + Send + Sync>(&self) -> Option<TcbArc<T>> {
         let state = self.state.lock().clone()?;
         state.downcast::<T>().ok()
     }
 
     /// Replace the stored state (`None` empties it).
-    pub fn set<T: core::any::Any + Send + Sync>(&self, state: Option<Arc<T>>) {
-        let state = state.map(|state| state as Arc<dyn core::any::Any + Send + Sync>);
+    pub fn set<T: core::any::Any + Send + Sync>(&self, state: Option<TcbArc<T>>) {
+        let state = state.map(|state| state as TcbArc<dyn core::any::Any + Send + Sync>);
         *self.state.lock() = state;
     }
 }
@@ -2242,7 +2249,15 @@ pub trait DrmFence: Send + Sync {
 
     /// Optional cancellable wake on device progress. A wake (including an
     /// error or timeout) is a hint to recheck the actual fence status.
-    fn completion_hint(self: Arc<Self>, _deadline_ns: u64) -> Option<FsFuture<'static, bool>> {
+    /// `this` is the caller's own arena reference to this fence: a
+    /// `TcbArc<Self>` receiver would break dyn compatibility (only
+    /// `Arc<Self>` is special-cased), so the owned reference is passed
+    /// explicitly for implementations that must keep the fence alive.
+    fn completion_hint(
+        &self,
+        _this: &TcbArc<dyn DrmFence>,
+        _deadline_ns: u64,
+    ) -> Option<FsFuture<'static, bool>> {
         None
     }
 
@@ -2343,7 +2358,7 @@ pub trait FileOps: Send + Sync {
 
     /// This file without the ID mapping of the mount it was reached through
     /// ([`idmap`]); `None` where there is none.
-    fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
+    fn unmapped(&self) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
@@ -2906,7 +2921,7 @@ pub trait FileOps: Send + Sync {
     /// filesystem without `swap_activate` and `bmap` does on Linux. A
     /// filesystem that answers must keep a file's blocks in place unless the
     /// file is written, resized or removed.
-    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+    fn swap_device(&self) -> Option<TcbArc<dyn narf_block::BlockDeviceSync>> {
         None
     }
 
@@ -3469,10 +3484,7 @@ pub trait FileOps: Send + Sync {
     /// to a different file. Linux pins the real file in the VMA at `mmap`
     /// time for the same reason (`ovl_mmap`); a fresh mapping created
     /// after the switch resolves afresh and pins the new target.
-    fn mmap_pinned_file(
-        &self,
-        own: alloc::sync::Arc<dyn FileOps>,
-    ) -> alloc::sync::Arc<dyn FileOps> {
+    fn mmap_pinned_file(&self, own: TcbArc<dyn FileOps>) -> TcbArc<dyn FileOps> {
         own
     }
 
@@ -3565,7 +3577,7 @@ pub trait FileOps: Send + Sync {
     /// `RegionPerms::SHARED`, so `munmap` and address-space teardown clear the
     /// PTEs and never free it. The file owns it, and must keep owning it for
     /// as long as any mapping of the file can exist — which is what the
-    /// syscall layer's mapping-held `Arc<dyn FileOps>` guarantees.
+    /// syscall layer's mapping-held `TcbArc<dyn FileOps>` guarantees.
     ///
     /// Called from the demand-paging arm of the trap handler with no
     /// address-space lock held. The compatibility layer drives this future
@@ -3658,7 +3670,7 @@ pub trait FileOps: Send + Sync {
     /// layer calls this right after a successful EXECBUFFER to back the
     /// `VIRTGPU_EXECBUF_FENCE_FD_OUT` sync_file with the exact driver-owned
     /// completion object (falling back to a pre-signalled file on `None`).
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn DrmFence>> {
         None
     }
 
@@ -3682,20 +3694,14 @@ pub trait FileOps: Send + Sync {
     /// Linux routes `DRM_IOCTL_PRIME_HANDLE_TO_FD` through the calling
     /// `drm_file` too: an integer handle is meaningful only in that open.
     /// `NotFound` for a handle the open does not hold.
-    fn drm_prime_export_file(
-        &self,
-        _gem_handle: u32,
-    ) -> Result<alloc::sync::Arc<dyn FileOps>, FsError> {
+    fn drm_prime_export_file(&self, _gem_handle: u32) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
     /// Import a PRIME dma-buf file into this DRM open and return its local GEM
     /// handle. The source stays type-erased at the VFS boundary; a driver can
     /// recover its own dma-buf implementation through [`FileOps::as_any`].
-    fn drm_prime_import_file(
-        &self,
-        _dmabuf: &alloc::sync::Arc<dyn FileOps>,
-    ) -> Result<u32, FsError> {
+    fn drm_prime_import_file(&self, _dmabuf: &TcbArc<dyn FileOps>) -> Result<u32, FsError> {
         Err(FsError::Unsupported)
     }
 
@@ -3750,7 +3756,7 @@ pub trait FileOps: Send + Sync {
     /// The tty that writes to this file go to while console output is redirected
     /// with `TIOCCONS` (`redirected_tty_write`). Default: `None`, for a file that
     /// is not `/dev/console`.
-    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+    fn tty_redirect(&self) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
@@ -3771,7 +3777,7 @@ pub trait FileOps: Send + Sync {
     /// that resolves to a directory), return its [`DirOps`] so the
     /// `getdents64(2)` path can enumerate it. The fd's own `offset`
     /// field carries the read cursor. Default: not a directory.
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
@@ -3852,14 +3858,14 @@ pub trait FileOps: Send + Sync {
     /// Return a fresh open-file instance for clone devices such as
     /// `/dev/ptmx` and `/dev/fuse`. Path lookup and stat operate on a stable
     /// device inode; only a successful `open(2)` allocates per-open state.
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
     /// Fallible per-open setup after DAC checks. `write` denotes write access;
     /// O_PATH does not call this hook. Defaults to the existing clone-device
     /// hook. Procfs uses this to capture namespaces and opener credentials.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         Ok(self.open_instance())
     }
 
@@ -3870,7 +3876,7 @@ pub trait FileOps: Send + Sync {
         &self,
         flags: u32,
         _context: &dyn IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         self.open_instance_checked(flags & 3 != 0)
     }
 
@@ -3879,7 +3885,11 @@ pub trait FileOps: Send + Sync {
     /// checks of the mode and before `O_TRUNC` cuts the file off. `None` if there
     /// is nothing to open, and for a file that this open has `made` if it came
     /// open ([`DirOps::create_served`]).
-    fn open_file<'a>(&'a self, _flags: u32, _made: bool) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+    fn open_file<'a>(
+        &'a self,
+        _flags: u32,
+        _made: bool,
+    ) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
         None
     }
 
@@ -3891,7 +3901,7 @@ pub trait FileOps: Send + Sync {
 
     /// The inode alone, for a file that a server has open ([`Self::open_file`]):
     /// who keeps that does not keep the server's file open. `None` if it is not.
-    fn unopened(&self) -> Option<Arc<dyn FileOps>> {
+    fn unopened(&self) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
@@ -3989,7 +3999,7 @@ pub trait FileOps: Send + Sync {
     }
 
     /// Downcast hook. The default returns `None`; FileOps types that
-    /// need to be recovered from an `Arc<dyn FileOps>` (today: the
+    /// need to be recovered from an `TcbArc<dyn FileOps>` (today: the
     /// namespace-fd minted by `/proc/<pid>/ns/*`, so `setns(fd, …)` can
     /// pull the held namespace `Arc` back out) override this to return
     /// `Some(self)`. Kept out of the per-syscall hot path — only `setns`
@@ -4385,16 +4395,16 @@ pub trait DirOps: Send + Sync {
     /// caller's abandoned wait, allocation) MUST also override
     /// [`DirOps::try_lookup`] so the failure is not mistaken for a miss;
     /// its `lookup` then answers `None` for a failure as well.
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>>;
 
     /// Look up a child as a directory (so multi-segment `resolve`
-    /// can descend without round-tripping through `Arc<dyn FileOps>`).
+    /// can descend without round-tripping through `TcbArc<dyn FileOps>`).
     /// Stage 3 only has flat directories at the top level so the
     /// default returns `None`; the initramfs nests via `/`-in-name
     /// (CPIO encodes paths whole), not via subdirectory entries.
     ///
     /// Infallible convenience form; see [`DirOps::try_lookup_dir`].
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
@@ -4407,14 +4417,14 @@ pub trait DirOps: Send + Sync {
     /// The VFS path walks call this, never [`DirOps::lookup`]. The default
     /// wraps `lookup`, which is exact for a directory whose lookup cannot
     /// fail (an in-memory or synthetic one).
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.lookup(name).ok_or(FsError::NotFound)
     }
 
     /// Fallible form of [`DirOps::lookup_dir`], with the outcomes of
     /// [`DirOps::try_lookup`]. `Err(FsError::NotFound)` means no directory
     /// of that name (the name may still be a non-directory).
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         self.lookup_dir(name).ok_or(FsError::NotFound)
     }
 
@@ -4464,14 +4474,14 @@ pub trait DirOps: Send + Sync {
     /// implement the sync side (procfs, devfs, initramfs) work
     /// transparently with async callers (resolve_async). The error
     /// contract is [`DirOps::try_lookup`]'s.
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let r = self.try_lookup(name);
         Box::pin(async move { r })
     }
 
     /// Look up a child as a directory asynchronously. Default
     /// falls back to the sync `try_lookup_dir`.
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let r = self.try_lookup_dir(name);
         Box::pin(async move { r })
     }
@@ -4536,12 +4546,12 @@ pub trait DirOps: Send + Sync {
     /// `->open` of a directory where that is more than taking a reference: a
     /// server opens it for an open(2) with these flags. The answer is the
     /// directory as that open file has it. `None`: there is nothing to do.
-    fn open_dir<'a>(&'a self, _flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+    fn open_dir<'a>(&'a self, _flags: u32) -> Option<FsFuture<'a, TcbArc<dyn DirOps>>> {
         None
     }
 
     /// [`FileOps::unopened`] for a directory ([`Self::open_dir`]).
-    fn unopened(&self) -> Option<Arc<dyn DirOps>> {
+    fn unopened(&self) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
@@ -4748,7 +4758,7 @@ pub trait DirOps: Send + Sync {
     /// process-local descriptor. Drivers must reject cross-filesystem sources.
     fn snapshot_async<'a>(
         &'a self,
-        _source: Arc<dyn DirOps>,
+        _source: TcbArc<dyn DirOps>,
         _name: &'a str,
         _readonly: bool,
     ) -> FsFuture<'a, ()> {
@@ -4760,7 +4770,7 @@ pub trait DirOps: Send + Sync {
     /// hierarchical quotas reject it without changing the namespace.
     fn snapshot_with_quota_async<'a>(
         &'a self,
-        _source: Arc<dyn DirOps>,
+        _source: TcbArc<dyn DirOps>,
         _name: &'a str,
         _readonly: bool,
         _quota: FsQuotaInherit,
@@ -4776,7 +4786,7 @@ pub trait DirOps: Send + Sync {
     }
 
     /// Create a new empty file named `name` and return a handle.
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4796,7 +4806,7 @@ pub trait DirOps: Send + Sync {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let file = self.create(name).await?;
             let given = match file.set_owners(uid, gid).await {
@@ -4822,7 +4832,7 @@ pub trait DirOps: Send + Sync {
         &'a self,
         _what: ServedCreate<'a>,
         _mode: u16,
-    ) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+    ) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
         None
     }
 
@@ -4830,7 +4840,11 @@ pub trait DirOps: Send + Sync {
     /// for a pathname AF_UNIX `bind()`), with the given permission bits.
     /// Default: unsupported — `bind` to a pathname on a filesystem that can't
     /// hold a socket inode fails with EPERM.
-    fn create_socket<'a>(&'a self, _name: &'a str, _perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(
+        &'a self,
+        _name: &'a str,
+        _perms: u16,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4844,7 +4858,7 @@ pub trait DirOps: Send + Sync {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let file = self.create_socket(name, perms).await?;
             match file.set_owners(uid, gid).await {
@@ -4871,7 +4885,7 @@ pub trait DirOps: Send + Sync {
         _name: &'a str,
         _file_type: FileType,
         _rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4888,7 +4902,7 @@ pub trait DirOps: Send + Sync {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let node = self.mknod(name, file_type, rdev).await?;
             let given = match node.set_owners(uid, gid).await {
@@ -4907,7 +4921,7 @@ pub trait DirOps: Send + Sync {
     }
 
     /// Create a new empty subdirectory named `name`.
-    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4919,7 +4933,7 @@ pub trait DirOps: Send + Sync {
         &'a self,
         name: &'a str,
         attrs: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let dir = self.mkdir(name).await?;
             let given = match dir.set_dir_owners_async(attrs.uid, attrs.gid).await {
@@ -4943,7 +4957,7 @@ pub trait DirOps: Send + Sync {
         _name: &'a str,
         _mode: u16,
         _umask: u16,
-    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+    ) -> Option<FsFuture<'a, TcbArc<dyn DirOps>>> {
         None
     }
 
@@ -4954,7 +4968,11 @@ pub trait DirOps: Send + Sync {
 
     /// Create a symlink entry named `name` pointing at the textual
     /// `target` path.
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(
+        &'a self,
+        _name: &'a str,
+        _target: &'a str,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -4969,7 +4987,7 @@ pub trait DirOps: Send + Sync {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let link = self.symlink(name, target).await?;
             match link.set_owners(uid, gid).await {
@@ -5067,7 +5085,7 @@ pub trait DirOps: Send + Sync {
     /// so the caller falls back to a named temp + rename); tmpfs/memfs
     /// override it to insert the node into its directory map. `Busy` if
     /// `name` already exists (linkat never replaces an existing name).
-    fn link_node<'a>(&'a self, _name: &'a str, _node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+    fn link_node<'a>(&'a self, _name: &'a str, _node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -5079,7 +5097,12 @@ pub trait DirOps: Send + Sync {
     /// The returned node can later be materialised with [`DirOps::link_node`].
     /// Filesystems which only support named creation retain the
     /// `Unsupported` default.
-    fn tmpfile<'a>(&'a self, _mode: u32, _uid: u32, _gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(
+        &'a self,
+        _mode: u32,
+        _uid: u32,
+        _gid: u32,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
@@ -5095,7 +5118,7 @@ pub trait DirOps: Send + Sync {
     }
 
     /// This directory, if it is one of devtmpfs, for a rename to it.
-    fn devtmpfs_dir(&self) -> Option<Arc<devfs::DynamicDirectory>> {
+    fn devtmpfs_dir(&self) -> Option<TcbArc<devfs::DynamicDirectory>> {
         None
     }
 
@@ -5224,7 +5247,7 @@ pub(crate) mod single_superblock {
 pub trait FsInstance: Send + Sync + 'static {
     /// The filesystem and the ID mapping of an ID-mapped mount
     /// (`is_idmapped_mnt`); `None` for any other.
-    fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<idmap::IdMap>)> {
+    fn idmapped(&self) -> Option<(TcbArc<dyn FsInstance>, Arc<idmap::IdMap>)> {
         None
     }
 
@@ -5238,7 +5261,7 @@ pub trait FsInstance: Send + Sync + 'static {
 
     /// Root directory. Path resolution starts here for any path under
     /// the mount.
-    fn root(&self) -> Arc<dyn DirOps>;
+    fn root(&self) -> TcbArc<dyn DirOps>;
     /// Human-readable name (for logging + lookups). Must remain
     /// stable across the FS's lifetime.
     fn name(&self) -> &str;
@@ -5301,7 +5324,7 @@ pub trait FsInstance: Send + Sync + 'static {
     /// file-rooted mount the path never appears in /proc/self/mountinfo and
     /// systemd's recursive read-only remount loops 32× then fails EBUSY
     /// (226/EXIT_NAMESPACE).
-    fn root_file(&self) -> Option<Arc<dyn FileOps>> {
+    fn root_file(&self) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 
@@ -5322,7 +5345,7 @@ pub trait FsInstance: Send + Sync + 'static {
     /// them (`writeback::BackingDevInfo`). The superblock's shutdown
     /// unregisters it after the final sync. `None` (the default) for a
     /// filesystem that writes through.
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>> {
         None
     }
 
@@ -5337,7 +5360,7 @@ pub trait FsInstance: Send + Sync + 'static {
     /// `s_op->put_super`, after the last sync: gives up the superblocks that
     /// this one was made on top of. Whoever shuts it down shuts those down
     /// too, if nothing else uses them.
-    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+    fn put_super(&self) -> Vec<TcbArc<SuperActive>> {
         Vec::new()
     }
 
@@ -5416,7 +5439,7 @@ pub trait FsInstance: Send + Sync + 'static {
     /// (`mnt_root->d_parent`), where the root has the last component of
     /// [`Self::show_root`] for a name. `NotFound` for a filesystem mounted at
     /// its own root.
-    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async { Err(FsError::NotFound) })
     }
 
@@ -5587,7 +5610,7 @@ fn may_search(dir: &dyn DirOps) -> Result<(), FsError> {
 /// Returns the file at the leaf. Stage 3 has no `lookup_dir` traffic
 /// because the initramfs is single-level — every CPIO entry is a leaf
 /// directly under the root.
-pub fn resolve(root: Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn FileOps>, FsError> {
+pub fn resolve(root: TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
     resolve_dentry(pathwalk::Dentry::detached_root(root), path)
 }
 
@@ -5595,7 +5618,7 @@ pub fn resolve(root: Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn FileOps>, Fs
 ///
 /// Mount-aware callers use this form so repeated walks share Linux-style
 /// dentry identity instead of constructing a new root name object.
-pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>, FsError> {
+pub fn resolve_dentry(root: TcbArc<Dentry>, path: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
     if path.is_empty() {
         return Err(FsError::InvalidPath);
     }
@@ -5721,17 +5744,17 @@ pub fn resolve_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<dyn FileOps>,
 /// filesystems all return `None`. A returned `Result` is final for the sampled
 /// namespace state and owns every node reference it exposes.
 pub fn resolve_cached(
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     path: &str,
-) -> Option<Result<Arc<dyn FileOps>, FsError>> {
+) -> Option<Result<TcbArc<dyn FileOps>, FsError>> {
     resolve_cached_dentry(pathwalk::Dentry::detached_root(root), path)
 }
 
 /// Dentry-root form of [`resolve_cached`], used by mount-aware path walkers.
 pub fn resolve_cached_dentry(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &str,
-) -> Option<Result<Arc<dyn FileOps>, FsError>> {
+) -> Option<Result<TcbArc<dyn FileOps>, FsError>> {
     pathwalk::map_fast_file(pathwalk::resolve_file(root, path))
 }
 
@@ -5741,7 +5764,7 @@ pub fn resolve_cached_dentry(
 /// `Err(NotFound)` covers both an absent component and one that is not a
 /// directory; any other error is the filesystem's lookup failure, returned
 /// as is and never cached.
-fn resolve_directory_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<Dentry>, FsError> {
+fn resolve_directory_dentry(root: TcbArc<Dentry>, path: &str) -> Result<TcbArc<Dentry>, FsError> {
     match pathwalk::resolve_directory(root.clone(), path) {
         pathwalk::FastDirectory::Hit(directory) => return Ok(directory),
         pathwalk::FastDirectory::Negative => return Err(FsError::NotFound),
@@ -5802,14 +5825,14 @@ fn resolve_directory_dentry(root: Arc<Dentry>, path: &str) -> Result<Arc<Dentry>
 /// [`resolve_directory_dentry`] for the `Option`-shaped mount-registry
 /// helpers. A lookup failure reads as "no directory" to their callers, but
 /// nothing about it is cached, so the next walk asks the filesystem again.
-fn resolve_directory_cached(root: Arc<Dentry>, path: &str) -> Option<Arc<dyn DirOps>> {
+fn resolve_directory_cached(root: TcbArc<Dentry>, path: &str) -> Option<TcbArc<dyn DirOps>> {
     resolve_directory_dentry(root, path).ok()?.directory()
 }
 
 /// Which inode the directory at `path` below `root` is, if the dentry cache
 /// has all of the way there. Never waits for the filesystem, for a caller that
 /// may not.
-pub fn cached_directory_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey> {
+pub fn cached_directory_inode(root: TcbArc<Dentry>, path: &str) -> Option<InodeKey> {
     match pathwalk::resolve_directory(root, path) {
         pathwalk::FastDirectory::Hit(found) => Some(found.directory()?.inode_key()),
         pathwalk::FastDirectory::Negative | pathwalk::FastDirectory::Retry => None,
@@ -5817,7 +5840,7 @@ pub fn cached_directory_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey>
 }
 
 /// [`cached_directory_inode`] for what is not a directory.
-pub fn cached_file_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey> {
+pub fn cached_file_inode(root: TcbArc<Dentry>, path: &str) -> Option<InodeKey> {
     match pathwalk::resolve_file(root, path) {
         pathwalk::FastFile::Hit(found) => Some(found.inode_key()),
         pathwalk::FastFile::Negative | pathwalk::FastFile::Retry => None,
@@ -5830,9 +5853,9 @@ pub fn cached_file_inode(root: Arc<Dentry>, path: &str) -> Option<InodeKey> {
 /// used by create/rename callers so the `DirOps` they eventually mutate comes
 /// from the canonical dentry rather than a fresh filesystem wrapper.
 pub fn resolve_directory_dentry_async<'a>(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &'a str,
-) -> FsFuture<'a, Arc<Dentry>> {
+) -> FsFuture<'a, TcbArc<Dentry>> {
     Box::pin(async move {
         match pathwalk::resolve_directory(root.clone(), path) {
             pathwalk::FastDirectory::Hit(directory) => return Ok(directory),
@@ -5925,15 +5948,18 @@ pub fn resolve_directory_dentry_async<'a>(
 ///   bounds the recursion; exceeding it returns
 ///   `FsError::InvalidPath` (POSIX would name this `ELOOP`).
 /// - An absolute symlink target restarts the walk from `root`.
-pub fn resolve_async<'a>(root: Arc<dyn DirOps>, path: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+pub fn resolve_async<'a>(
+    root: TcbArc<dyn DirOps>,
+    path: &'a str,
+) -> FsFuture<'a, TcbArc<dyn FileOps>> {
     resolve_async_dentry_ext(pathwalk::Dentry::detached_root(root), path, true)
 }
 
 /// Mount-aware form of [`resolve_async`] that preserves dentry identity.
 pub fn resolve_async_dentry<'a>(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &'a str,
-) -> FsFuture<'a, Arc<dyn FileOps>> {
+) -> FsFuture<'a, TcbArc<dyn FileOps>> {
     resolve_async_dentry_ext(root, path, true)
 }
 
@@ -5944,17 +5970,17 @@ pub fn resolve_async_dentry<'a>(
 /// `lstat(2)` / `fstatat(AT_SYMLINK_NOFOLLOW)` and `open(O_NOFOLLOW)`
 /// require: they must operate on the link itself, not its target.
 pub fn resolve_async_nofollow<'a>(
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     path: &'a str,
-) -> FsFuture<'a, Arc<dyn FileOps>> {
+) -> FsFuture<'a, TcbArc<dyn FileOps>> {
     resolve_async_dentry_ext(pathwalk::Dentry::detached_root(root), path, false)
 }
 
 /// Dentry-root form of [`resolve_async_nofollow`].
 pub fn resolve_async_dentry_nofollow<'a>(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &'a str,
-) -> FsFuture<'a, Arc<dyn FileOps>> {
+) -> FsFuture<'a, TcbArc<dyn FileOps>> {
     resolve_async_dentry_ext(root, path, false)
 }
 
@@ -5966,18 +5992,18 @@ pub fn resolve_async_dentry_nofollow<'a>(
 /// itself (readlink / `*_NOFOLLOW`). Intermediate symlinks are followed
 /// in both modes, and the SYMLOOP_MAX guard applies uniformly.
 pub fn resolve_async_ext<'a>(
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     path: &'a str,
     follow_final: bool,
-) -> FsFuture<'a, Arc<dyn FileOps>> {
+) -> FsFuture<'a, TcbArc<dyn FileOps>> {
     resolve_async_dentry_ext(pathwalk::Dentry::detached_root(root), path, follow_final)
 }
 
 pub fn resolve_async_dentry_ext<'a>(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &'a str,
     follow_final: bool,
-) -> FsFuture<'a, Arc<dyn FileOps>> {
+) -> FsFuture<'a, TcbArc<dyn FileOps>> {
     Box::pin(async move {
         walk_file(root, path, follow_final, false)
             .await
@@ -5986,7 +6012,7 @@ pub fn resolve_async_dentry_ext<'a>(
 }
 
 /// The file an open resolves to and the directory the walk found it in.
-pub type OpenTarget = (Arc<dyn FileOps>, Option<Arc<dyn DirOps>>);
+pub type OpenTarget = (TcbArc<dyn FileOps>, Option<TcbArc<dyn DirOps>>);
 
 /// [`resolve_async_dentry`] for an open: the file (a final symlink
 /// followed) and the directory the walk found it in, Linux's `dget_parent`
@@ -5996,7 +6022,7 @@ pub type OpenTarget = (Arc<dyn FileOps>, Option<Arc<dyn DirOps>>);
 /// symlink is checked against the directory its target names, and a
 /// hard-linked file against the directory it was opened through.
 pub fn resolve_async_dentry_parent<'a>(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &'a str,
 ) -> FsFuture<'a, OpenTarget> {
     Box::pin(walk_file(root, path, true, true))
@@ -6006,14 +6032,17 @@ pub fn resolve_async_dentry_parent<'a>(
 /// a path whose links have been followed already, where one that is there now
 /// was put there since.
 pub fn resolve_async_dentry_parent_nofollow<'a>(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &'a str,
 ) -> FsFuture<'a, OpenTarget> {
     Box::pin(walk_file(root, path, false, true))
 }
 
 /// [`resolve_async_dentry_parent`] from a directory.
-pub fn resolve_async_parent<'a>(root: Arc<dyn DirOps>, path: &'a str) -> FsFuture<'a, OpenTarget> {
+pub fn resolve_async_parent<'a>(
+    root: TcbArc<dyn DirOps>,
+    path: &'a str,
+) -> FsFuture<'a, OpenTarget> {
     resolve_async_dentry_parent(pathwalk::Dentry::detached_root(root), path)
 }
 
@@ -6021,7 +6050,7 @@ pub fn resolve_async_parent<'a>(root: Arc<dyn DirOps>, path: &'a str) -> FsFutur
 /// [`resolve_async_dentry_parent`]: the final file, and with
 /// `want_parent` the directory it was found in.
 async fn walk_file<'a>(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &'a str,
     follow_final: bool,
     want_parent: bool,
@@ -6072,7 +6101,7 @@ async fn walk_file<'a>(
         // Walk position. `parent_chain` remembers the prefix so `..`
         // can pop one level without re-resolving from root each time.
         let mut current = root.clone();
-        let mut parent_chain: alloc::vec::Vec<Arc<Dentry>> = alloc::vec::Vec::new();
+        let mut parent_chain: alloc::vec::Vec<TcbArc<Dentry>> = alloc::vec::Vec::new();
 
         while let Some(seg) = remaining.pop_front() {
             if seg == "." {
@@ -6329,7 +6358,7 @@ async fn walk_file<'a>(
 #[derive(Clone, Debug)]
 pub struct PinnedStart {
     /// The directory itself.
-    pub dentry: Arc<Dentry>,
+    pub dentry: TcbArc<Dentry>,
     /// The attachment it belongs to (names the mount for `..`-up and
     /// for rendering the walked dentry back to a host path).
     pub mount: MountLink,
@@ -6375,8 +6404,8 @@ pub struct PinnedScope {
 /// superblock holds for a rule on it ([`SuperActive::hold_inode`]).
 #[derive(Clone)]
 pub enum HeldInode {
-    Dir(Arc<dyn DirOps>),
-    File(Arc<dyn FileOps>),
+    Dir(TcbArc<dyn DirOps>),
+    File(TcbArc<dyn FileOps>),
 }
 
 impl core::fmt::Debug for HeldInode {
@@ -6391,7 +6420,7 @@ impl core::fmt::Debug for HeldInode {
 impl HeldInode {
     /// The inode of `file`, which stays without what a server has open for that
     /// file ([`FileOps::unopened`]).
-    pub fn of_file(file: Arc<dyn FileOps>) -> Self {
+    pub fn of_file(file: TcbArc<dyn FileOps>) -> Self {
         match file.as_dir() {
             Some(dir) => Self::Dir(dir.unopened().unwrap_or(dir)),
             None => Self::File(file.unopened().unwrap_or(file)),
@@ -6457,7 +6486,7 @@ impl HeldInode {
 #[derive(Debug, Default)]
 pub struct PinnedSearch {
     /// The directories to check, in the order they were searched.
-    pub dirs: alloc::vec::Vec<Arc<Dentry>>,
+    pub dirs: alloc::vec::Vec<TcbArc<Dentry>>,
     /// A magic link on the way may not be followed by this caller.
     pub refused: bool,
     /// The owners of the links that `fs.protected_symlinks` lets nobody but
@@ -6471,7 +6500,7 @@ pub struct PinnedSearch {
     exempt: usize,
     held: Option<HeldInode>,
     /// The directories of that way so far.
-    skipped: alloc::vec::Vec<Arc<Dentry>>,
+    skipped: alloc::vec::Vec<TcbArc<Dentry>>,
     /// The owner of a link at the end of that way, for `links`.
     skipped_link: Option<u32>,
 }
@@ -6530,7 +6559,7 @@ impl PinnedSearch {
     }
 
     /// The walk is about to look a component up in `dir`.
-    fn note(&mut self, dir: &Arc<Dentry>) -> Result<(), FsError> {
+    fn note(&mut self, dir: &TcbArc<Dentry>) -> Result<(), FsError> {
         if self.exempt > 0 {
             self.exempt -= 1;
             // `end_skip` may move these over, and cannot fail.
@@ -6540,14 +6569,14 @@ impl PinnedSearch {
             self.skipped
                 .try_reserve(1)
                 .map_err(|_| FsError::OutOfMemory)?;
-            self.skipped.push(Arc::clone(dir));
+            self.skipped.push(TcbArc::clone(dir));
             return Ok(());
         }
         if self.arrived() {
             self.end_skip(dir.directory().map(HeldInode::Dir));
         }
         self.dirs.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-        self.dirs.push(Arc::clone(dir));
+        self.dirs.push(TcbArc::clone(dir));
         Ok(())
     }
 
@@ -6619,7 +6648,7 @@ pub enum PinnedTarget {
 pub struct PinnedWalk {
     /// Furthest directory dentry reached (the target itself when the
     /// walk fully resolved to a directory).
-    pub dir: Arc<Dentry>,
+    pub dir: TcbArc<Dentry>,
     /// Mount the reached directory is on.
     pub mount: MountLink,
     /// Components the walk did not consume (empty when fully resolved).
@@ -6744,10 +6773,10 @@ fn is_magic_link_target(target: &str) -> bool {
 /// the caller stops the walk at the mountpoint.
 fn follow_down_mount(
     mounts: &dyn PinnedMountLookup,
-    dentry: Arc<Dentry>,
+    dentry: TcbArc<Dentry>,
     mount: &MountLink,
     xdev: &XdevScope,
-) -> Result<(Arc<Dentry>, MountLink), FsError> {
+) -> Result<(TcbArc<Dentry>, MountLink), FsError> {
     let mut current = (dentry, mount.clone());
     // Each hop climbs to a mount attached after the one below it, so the
     // chain is finite; the bound only stops a corrupt table from spinning.
@@ -6767,7 +6796,7 @@ fn follow_down_mount(
 /// mount's root (after following any stack on it), or a file-rooted
 /// mount, which the walk classifies as a leaf in the parent.
 enum MountChildCross {
-    Directory(Arc<Dentry>, MountLink),
+    Directory(TcbArc<Dentry>, MountLink),
     File(MountLink),
 }
 
@@ -6813,9 +6842,9 @@ fn follow_down_or_child(
     parent: &Dentry,
     covering: &MountLink,
     name: &str,
-    dentry: Arc<Dentry>,
+    dentry: TcbArc<Dentry>,
     xdev: &XdevScope,
-) -> Result<(Arc<Dentry>, MountLink), FsError> {
+) -> Result<(TcbArc<Dentry>, MountLink), FsError> {
     let (next, next_mount) = follow_down_mount(mounts, dentry, covering, xdev)?;
     if next_mount.id != covering.id {
         return Ok((next, next_mount));
@@ -6831,7 +6860,7 @@ fn follow_down_or_child(
 /// The placeholder dentry for an absent ancestor of a mount: the
 /// cached one when attach synthesis published it, else a reference
 /// placeholder the walk descends without caching a negative.
-fn placeholder_child(parent: &Arc<Dentry>, name: &str) -> Arc<Dentry> {
+fn placeholder_child(parent: &TcbArc<Dentry>, name: &str) -> TcbArc<Dentry> {
     if let Some(cached) = pathwalk::cached_child(parent, name) {
         if cached.is_mountpoint_placeholder() {
             return cached;
@@ -6844,8 +6873,8 @@ fn placeholder_child(parent: &Arc<Dentry>, name: &str) -> Arc<Dentry> {
 /// It is never the mounted filesystem's root: the placeholder is a
 /// marker in the covering filesystem's namespace, and only the mount
 /// table decides whether a walk crosses it.
-fn mountpoint_placeholder_dir() -> Arc<dyn DirOps> {
-    Arc::new(EmptyDir)
+fn mountpoint_placeholder_dir() -> TcbArc<dyn DirOps> {
+    TcbArc::new(EmptyDir)
 }
 
 /// `RESOLVE_NO_XDEV` for one walk.
@@ -6937,7 +6966,10 @@ fn render_in_mount(dentry: &Dentry, mount: &MountLink) -> Option<String> {
 /// unless the dcache dropped it (eviction, not rename: a mountpoint is
 /// not renamed under its mount), in which case it is looked up again by
 /// the mount's path inside the covering filesystem.
-async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Option<Arc<Dentry>> {
+async fn mountpoint_for_follow_up(
+    mount: &MountLink,
+    covering: &MountLink,
+) -> Option<TcbArc<Dentry>> {
     match &mount.mountpoint {
         Some(mountpoint) if !mountpoint.is_dropped() => Some(mountpoint.clone()),
         _ => {
@@ -6976,7 +7008,7 @@ async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Op
 /// [`attach_child_dentry`] for a caller that can wait. A disk filesystem
 /// answers no synchronous lookup, and `/dev`, mounted before the root was, has
 /// no mountpoint recorded either: without this no walk could leave it.
-async fn mountpoint_component(parent: &Arc<Dentry>, name: &str) -> Option<Arc<Dentry>> {
+async fn mountpoint_component(parent: &TcbArc<Dentry>, name: &str) -> Option<TcbArc<Dentry>> {
     match pathwalk::cached_child(parent, name) {
         Some(cached) if cached.is_negative() => return attach_placeholder(parent, name, None),
         // A stat caches a directory in its shape as a file only, and that has no
@@ -7066,10 +7098,10 @@ fn mount_above(mounts: &dyn PinnedMountLookup, mount: &MountLink) -> Option<Moun
 /// `Err(NotFound)` when a rename or removal unhashed a directory on the way;
 /// the caller resolves its path again.
 pub fn ancestors_async<'a>(
-    dir: Arc<Dentry>,
+    dir: TcbArc<Dentry>,
     mount: MountLink,
     mounts: &'a dyn PinnedMountLookup,
-) -> FsFuture<'a, alloc::vec::Vec<(Arc<Dentry>, MountLink)>> {
+) -> FsFuture<'a, alloc::vec::Vec<(TcbArc<Dentry>, MountLink)>> {
     Box::pin(async move {
         let mut ancestors = alloc::vec::Vec::new();
         // A mount is climbed out of once. Two mounts stacked at `/` each
@@ -7078,7 +7110,7 @@ pub fn ancestors_async<'a>(
         let (mut current, mut mount) = (dir, mount);
         loop {
             ancestors.push((current.clone(), mount.clone()));
-            while Arc::ptr_eq(&current, &mount.root) {
+            while TcbArc::ptr_eq(&current, &mount.root) {
                 left.push(mount.id);
                 let above = mount_above(mounts, &mount).filter(|above| !left.contains(&above.id));
                 let Some(above) = above else {
@@ -7105,9 +7137,9 @@ pub fn ancestors_async<'a>(
 /// (A named alias so the return type stays under clippy's
 /// `type_complexity` threshold.)
 type FollowUpMount = (
-    Arc<Dentry>,
+    TcbArc<Dentry>,
     MountLink,
-    alloc::vec::Vec<(Arc<Dentry>, MountLink)>,
+    alloc::vec::Vec<(TcbArc<Dentry>, MountLink)>,
 );
 
 /// Follow-up from a mount root (Linux `follow_up`): `Ok(Some(..))` is
@@ -7137,7 +7169,7 @@ async fn follow_up_mount(
     // where the mount is, and must not lead out of the root.
     let recorded = (current_mount.mountpoint.as_ref()).is_some_and(|at| !at.is_dropped());
     let below_root = parent.id != pinned_root.mount.id
-        || Arc::ptr_eq(&pinned_root.dentry, &parent.root)
+        || TcbArc::ptr_eq(&pinned_root.dentry, &parent.root)
         || is_pinned_root(chain.first().unwrap_or(&mountpoint), &parent, pinned_root);
     if !recorded && !below_root {
         return Ok(None);
@@ -7154,13 +7186,13 @@ async fn follow_up_mount(
 /// an evicted one is replaced. So two dentries of one mount are also the same
 /// directory when they are one inode, or have one path.
 fn is_pinned_root(dentry: &Dentry, mount: &MountLink, root: &PinnedStart) -> bool {
-    if core::ptr::eq(dentry, Arc::as_ptr(&root.dentry)) {
+    if core::ptr::eq(dentry, TcbArc::as_ptr(&root.dentry)) {
         return true;
     }
     // The root of a mount does have just one.
     if mount.id != root.mount.id
-        || Arc::ptr_eq(&root.dentry, &root.mount.root)
-        || core::ptr::eq(dentry, Arc::as_ptr(&mount.root))
+        || TcbArc::ptr_eq(&root.dentry, &root.mount.root)
+        || core::ptr::eq(dentry, TcbArc::as_ptr(&mount.root))
     {
         return false;
     }
@@ -7184,16 +7216,16 @@ fn seed_parent_chain(
     from: &Dentry,
     mount: &MountLink,
     root: &PinnedStart,
-) -> alloc::vec::Vec<Arc<Dentry>> {
-    let bound = Arc::as_ptr(&root.dentry);
-    let mut chain: alloc::vec::Vec<Arc<Dentry>> = alloc::vec::Vec::new();
+) -> alloc::vec::Vec<TcbArc<Dentry>> {
+    let bound = TcbArc::as_ptr(&root.dentry);
+    let mut chain: alloc::vec::Vec<TcbArc<Dentry>> = alloc::vec::Vec::new();
     if core::ptr::eq(from, bound) {
         return chain;
     }
     let mut at_bound = false;
     let mut cursor = from.parent();
     while let Some(Some(d)) = cursor {
-        at_bound = core::ptr::eq(Arc::as_ptr(&d), bound);
+        at_bound = core::ptr::eq(TcbArc::as_ptr(&d), bound);
         cursor = if at_bound { None } else { d.parent() };
         chain.push(d);
     }
@@ -7237,7 +7269,7 @@ pub fn resolve_pinned_async<'a>(
 ) -> FsFuture<'a, PinnedWalk> {
     Box::pin(async move {
         fn outcome(
-            dir: Arc<Dentry>,
+            dir: TcbArc<Dentry>,
             mount: MountLink,
             remaining: alloc::collections::VecDeque<alloc::borrow::Cow<'_, str>>,
             error: Option<FsError>,
@@ -7303,7 +7335,7 @@ pub fn resolve_pinned_async<'a>(
         // boundary restores the mount the ancestor belongs to.
         let mut current = start.dentry.clone();
         let mut current_mount = start.mount.clone();
-        let mut parent_chain: alloc::vec::Vec<(Arc<Dentry>, MountLink)> =
+        let mut parent_chain: alloc::vec::Vec<(TcbArc<Dentry>, MountLink)> =
             seed_parent_chain(&start.dentry, &start.mount, &pinned_root)
                 .into_iter()
                 .map(|d| (d, start.mount.clone()))
@@ -7356,7 +7388,7 @@ pub fn resolve_pinned_async<'a>(
                             );
                         }
                         parent_chain.clear();
-                    } else if Arc::ptr_eq(&current, &current_mount.root)
+                    } else if TcbArc::ptr_eq(&current, &current_mount.root)
                         && (current_mount.flags & mnt_flags::PIVOTED != 0
                             || mounts.is_namespace_root(&current_mount.path))
                     {
@@ -7378,7 +7410,10 @@ pub fn resolve_pinned_async<'a>(
                         current = parent;
                         current_mount = mount;
                     } else if follow_ups < MAX_STACKED_MOUNTS
-                        && core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&current_mount.root))
+                        && core::ptr::eq(
+                            TcbArc::as_ptr(&current),
+                            TcbArc::as_ptr(&current_mount.root),
+                        )
                     {
                         // At a mount root below the pinned root: follow up
                         // onto the mountpoint (Linux `follow_up`), then
@@ -8673,7 +8708,7 @@ impl Drop for ModuleMountPins {
 /// going away. The pins are taken before the mount-table lock, so no
 /// lock order is introduced with the module registry.
 fn mount_module_pins(
-    fs: &Arc<dyn FsInstance>,
+    fs: &TcbArc<dyn FsInstance>,
     devname: Option<&str>,
 ) -> Result<Option<Arc<ModuleMountPins>>, FsError> {
     let mut owners: Vec<u64> = Vec::new();
@@ -8709,9 +8744,9 @@ fn mount_module_pins(
 /// The active reference that a filesystem context holds on the superblock it
 /// made from `source` (`fc->root`), before anything is mounted.
 pub fn activate_created(
-    fs: &Arc<dyn FsInstance>,
+    fs: &TcbArc<dyn FsInstance>,
     source: Option<&str>,
-) -> Result<Arc<SuperActive>, FsError> {
+) -> Result<TcbArc<SuperActive>, FsError> {
     let module_pins = mount_module_pins(fs, source)?;
     let active = super_active::activate(fs, module_pins);
     if let Some(source) = fs.show_devname().as_deref().or(source) {
@@ -8722,12 +8757,12 @@ pub fn activate_created(
 
 pub struct Mount {
     pub path: alloc::string::String,
-    pub fs: Arc<dyn FsInstance>,
+    pub fs: TcbArc<dyn FsInstance>,
     /// Canonical root dentry for this attachment. Filesystem `root()` methods
     /// may construct a fresh wrapper on every call; retaining one object here
     /// gives the RCU dentry cache the stable root identity Linux gets from
     /// `vfsmount::mnt_root`.
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     /// The dentry this attachment is grafted at — Linux's
     /// `struct mount.mnt_mountpoint`. `None` for the initial/root mount,
     /// which is attached at no directory, for an attachment made
@@ -8741,7 +8776,7 @@ pub struct Mount {
     /// ([`VfsRegistry::mount_at_child`]). Recorded by
     /// [`VfsRegistry::mountpoint_for_attach`], and dropped when a mount is
     /// slid in beneath this one ([`Placement::Beneath`]).
-    mountpoint: Option<Arc<Dentry>>,
+    mountpoint: Option<TcbArc<Dentry>>,
     /// The covering mount's id at attach time — Linux's
     /// `mnt_parent->mnt_id`. `None` for the initial/root mount and
     /// for an attachment made before its covering mount existed, until
@@ -8753,7 +8788,7 @@ pub struct Mount {
     /// `path_mount` derives from the caller's `MS_*`. An atomic because
     /// `mount -o remount` changes them in place on a live mount. Shared with the
     /// [`MountView`]s, which still have them when the mount is gone.
-    flags: Arc<core::sync::atomic::AtomicU64>,
+    flags: TcbArc<core::sync::atomic::AtomicU64>,
     /// Peer group, master and `MNT_UNBINDABLE` — Linux's `mnt_group_id`,
     /// `mnt_share`, `mnt_master` and `mnt_slave` (see [`propagation`]).
     /// Changed under the table's lock, through `&mut`.
@@ -8771,7 +8806,7 @@ pub struct Mount {
     module_pins: Option<Arc<ModuleMountPins>>,
     /// This mount's active reference on its superblock (`s_active`): the
     /// last one to go syncs the filesystem (see [`super_active`]).
-    active: Arc<super_active::SuperActive>,
+    active: TcbArc<super_active::SuperActive>,
     /// `mnt_cache` is SLAB_ACCOUNT.
     _memory: narf_memory::KernelCharge,
 }
@@ -8952,10 +8987,10 @@ pub mod mnt_flags {
 /// the superblock through the original mount does not reach an existing
 /// bind of it.
 pub mod sb_flags {
-    use alloc::sync::{Arc, Weak};
+
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use narf_lib::sync::IrqSafeSpinLock;
-    use narf_lib::tcb_arena::TcbVec;
+    use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 
     /// `SB_RDONLY`.
     pub const RDONLY: u64 = 1 << 0;
@@ -8975,7 +9010,7 @@ pub mod sb_flags {
     /// `dirsync` passed to a remount is refused, not ignored.
     pub const RMT_MASK: u64 = RDONLY | SYNCHRONOUS | MANDLOCK | I_VERSION | LAZYTIME;
 
-    type Entry = (Weak<dyn crate::FsInstance>, u64);
+    type Entry = (TcbWeak<dyn crate::FsInstance>, u64);
     static TABLE: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
     /// Bumped on every change so `/proc/<pid>/mountinfo` pollers see a
     /// superblock `ro`/`rw` flip the same way they see an attach.
@@ -8992,17 +9027,17 @@ pub mod sb_flags {
         ANY_SYNC.load(Ordering::Relaxed)
     }
 
-    fn key(fs: &Arc<dyn crate::FsInstance>) -> *const () {
-        Arc::as_ptr(fs) as *const ()
+    fn key(fs: &TcbArc<dyn crate::FsInstance>) -> *const () {
+        TcbArc::as_ptr(fs) as *const ()
     }
 
     /// An ID-mapped mount has the superblock of the filesystem it maps.
-    fn superblock(fs: &Arc<dyn crate::FsInstance>) -> Arc<dyn crate::FsInstance> {
+    fn superblock(fs: &TcbArc<dyn crate::FsInstance>) -> TcbArc<dyn crate::FsInstance> {
         crate::idmap::IdmappedFs::unmapped(fs)
     }
 
     /// The instance's `s_flags` (only the bits above are modelled).
-    pub fn of(fs: &Arc<dyn crate::FsInstance>) -> u64 {
+    pub fn of(fs: &TcbArc<dyn crate::FsInstance>) -> u64 {
         let k = key(&superblock(fs));
         TABLE
             .lock()
@@ -9013,7 +9048,7 @@ pub mod sb_flags {
 
     /// `WRITE_ONCE(sb->s_flags, (s_flags & ~mask) | (flags & mask))` — the
     /// last step of `reconfigure_super`.
-    pub fn update(fs: &Arc<dyn crate::FsInstance>, flags: u64, mask: u64) {
+    pub fn update(fs: &TcbArc<dyn crate::FsInstance>, flags: u64, mask: u64) {
         let fs = &superblock(fs);
         let k = key(fs);
         let mut table = narf_lib::sync::lock_with_spare(|| TABLE.lock(), 1);
@@ -9025,7 +9060,7 @@ pub mod sb_flags {
             }
             None => {
                 let value = flags & mask;
-                table.push((Arc::downgrade(fs), value));
+                table.push((TcbArc::downgrade(fs), value));
                 value
             }
         };
@@ -9094,7 +9129,7 @@ impl Mount {
 
 /// `flags`, those of a mount of `fs`, and [`mnt_flags::READONLY`] when its
 /// superblock is read-only.
-fn flags_with_superblock(flags: u64, fs: &Arc<dyn FsInstance>) -> u64 {
+fn flags_with_superblock(flags: u64, fs: &TcbArc<dyn FsInstance>) -> u64 {
     if sb_flags::of(fs) & sb_flags::RDONLY != 0 {
         flags | mnt_flags::READONLY
     } else {
@@ -9130,7 +9165,7 @@ impl Mount {
             handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
                 .expect("creator-gated mint (#1538)"),
             id: alloc_mount_id(),
-            flags: Arc::new(core::sync::atomic::AtomicU64::new(
+            flags: TcbArc::new(core::sync::atomic::AtomicU64::new(
                 self.flags() & !mnt_flags::PIVOTED,
             )),
             propagation: self.propagation.clone(),
@@ -9139,7 +9174,7 @@ impl Mount {
             // owning module(s): the pin is per attachment, and this
             // is a new attachment over the same filesystem.
             module_pins: self.module_pins.clone(),
-            active: Arc::clone(&self.active),
+            active: TcbArc::clone(&self.active),
             _memory: Self::charge(),
         }
     }
@@ -9180,7 +9215,7 @@ impl Mount {
     /// or `None` for the initial/root mount and for an attachment
     /// whose mountpoint did not resolve at attach time. A fresh
     /// mountpoint's dentry is a marked placeholder.
-    pub fn mountpoint(&self) -> Option<Arc<Dentry>> {
+    pub fn mountpoint(&self) -> Option<TcbArc<Dentry>> {
         self.mountpoint.clone()
     }
 
@@ -9225,17 +9260,17 @@ pub struct MountLink {
     pub id: u64,
     /// The filesystem as this attachment shows it: a bind mount's starts at
     /// the bound directory ([`FsInstance::show_root`]).
-    pub fs: Arc<dyn FsInstance>,
+    pub fs: TcbArc<dyn FsInstance>,
     /// Canonical root dentry of the attachment (`vfsmount::mnt_root`).
-    pub root: Arc<Dentry>,
+    pub root: TcbArc<Dentry>,
     /// The directory dentry the attachment is grafted at
     /// (`mnt_mountpoint`), if one was recorded at attach time.
-    pub mountpoint: Option<Arc<Dentry>>,
+    pub mountpoint: Option<TcbArc<Dentry>>,
     /// The covering mount's id at attach time (`mnt_parent->mnt_id`), if
     /// one was recorded at attach time.
     pub parent: Option<u64>,
     /// This attachment's superblock pin (`s_active`).
-    pub active: Arc<super_active::SuperActive>,
+    pub active: TcbArc<super_active::SuperActive>,
     /// Host-absolute path the attachment is mounted at — the prefix a
     /// walked dentry renders under. Added by the L3 pinned walk (Refs
     /// #3177): `d_path` renders inside the mount, `path` anchors it.
@@ -9443,7 +9478,7 @@ fn child_mount_entries(registry: &VfsRegistry, dir: &str) -> Vec<(String, FileTy
     });
     // Sorted by name, and a later (topmost) attachment overwrites an
     // earlier one at the same path.
-    let by_name: alloc::collections::BTreeMap<String, Arc<dyn FsInstance>> =
+    let by_name: alloc::collections::BTreeMap<String, TcbArc<dyn FsInstance>> =
         children.into_iter().collect();
     by_name
         .into_iter()
@@ -9567,12 +9602,12 @@ fn path_is_proper_descendant(path: &str, ancestor: &str) -> bool {
 /// same path in another. It outlives the mount, and does not keep it busy.
 #[derive(Clone)]
 pub struct MountView {
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     /// The mount's own filesystem object, which knows what it is a bind of.
-    fs: Weak<dyn FsInstance>,
-    superblock: Weak<super_active::SuperActive>,
+    fs: TcbWeak<dyn FsInstance>,
+    superblock: TcbWeak<super_active::SuperActive>,
     /// The `MNT_*` flags of the mount, which a remount changes here as well.
-    flags: Arc<core::sync::atomic::AtomicU64>,
+    flags: TcbArc<core::sync::atomic::AtomicU64>,
     /// The length of the mountpoint's path.
     at: usize,
 }
@@ -9595,9 +9630,9 @@ impl MountView {
     fn of(mount: &MountLookup) -> Option<Self> {
         Some(Self {
             root: mount.root.upgrade()?,
-            fs: Weak::clone(&mount.fs),
-            superblock: Weak::clone(&mount.active),
-            flags: Arc::clone(&mount.flags),
+            fs: TcbWeak::clone(&mount.fs),
+            superblock: TcbWeak::clone(&mount.active),
+            flags: TcbArc::clone(&mount.flags),
             at: mount.path.len(),
         })
     }
@@ -9620,41 +9655,41 @@ impl MountView {
     /// has its own root dentry for the same directory, and a bind mount may
     /// show at a path what is there without it.
     pub fn is_same_mount(&self, other: &Self) -> bool {
-        self.at == other.at && Arc::ptr_eq(&self.root, &other.root)
+        self.at == other.at && TcbArc::ptr_eq(&self.root, &other.root)
     }
 
     /// Whether both are mounts of one superblock (`mnt_sb`). Nothing on two is
     /// one place.
     pub fn is_same_superblock(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.superblock, &other.superblock)
+        TcbWeak::ptr_eq(&self.superblock, &other.superblock)
     }
 
     /// The mount's root and the path from there to `dir`, a directory whose
     /// path runs over the mountpoint. `None` for a mountpoint below `dir`.
-    pub fn way_to<'a>(&self, dir: &'a str) -> Option<(Arc<Dentry>, &'a str)> {
+    pub fn way_to<'a>(&self, dir: &'a str) -> Option<(TcbArc<Dentry>, &'a str)> {
         let below = dir.get(self.at..)?;
-        Some((Arc::clone(&self.root), below.trim_start_matches('/')))
+        Some((TcbArc::clone(&self.root), below.trim_start_matches('/')))
     }
 
     /// An active reference on the filesystem it is a mount of. `None` once that is
     /// shut down.
-    pub fn superblock(&self) -> Option<Arc<SuperActive>> {
+    pub fn superblock(&self) -> Option<TcbArc<SuperActive>> {
         self.superblock.upgrade()
     }
 
     /// The mount's filesystem object: a bind mount's says where in the
     /// filesystem it is from ([`FsInstance::show_root`]). `None` once the mount
     /// is gone.
-    pub fn filesystem(&self) -> Option<Arc<dyn FsInstance>> {
+    pub fn filesystem(&self) -> Option<TcbArc<dyn FsInstance>> {
         self.fs.upgrade()
     }
 
     /// The same view, to compare others with.
     pub fn downgrade(&self) -> WeakMountView {
         WeakMountView {
-            root: Arc::downgrade(&self.root),
-            superblock: Weak::clone(&self.superblock),
-            flags: Arc::downgrade(&self.flags),
+            root: TcbArc::downgrade(&self.root),
+            superblock: TcbWeak::clone(&self.superblock),
+            flags: TcbArc::downgrade(&self.flags),
             at: self.at,
         }
     }
@@ -9663,10 +9698,10 @@ impl MountView {
 /// A [`MountView`] that holds nothing, so it may be dropped under any lock.
 #[derive(Clone)]
 pub struct WeakMountView {
-    root: Weak<Dentry>,
-    superblock: Weak<super_active::SuperActive>,
+    root: TcbWeak<Dentry>,
+    superblock: TcbWeak<super_active::SuperActive>,
     /// The mount has it, and whoever has a view of it.
-    flags: Weak<core::sync::atomic::AtomicU64>,
+    flags: TcbWeak<core::sync::atomic::AtomicU64>,
     at: usize,
 }
 
@@ -9687,12 +9722,12 @@ impl WeakMountView {
 
     /// [`MountView::is_same_mount`].
     pub fn is_same_mount(&self, other: &MountView) -> bool {
-        self.at == other.at && core::ptr::eq(self.root.as_ptr(), Arc::as_ptr(&other.root))
+        self.at == other.at && core::ptr::eq(self.root.as_ptr(), TcbArc::as_ptr(&other.root))
     }
 
     /// [`MountView::is_same_superblock`].
     pub fn is_same_superblock(&self, other: &MountView) -> bool {
-        Weak::ptr_eq(&self.superblock, &other.superblock)
+        TcbWeak::ptr_eq(&self.superblock, &other.superblock)
     }
 }
 
@@ -9705,16 +9740,16 @@ impl WeakMountView {
 #[derive(Clone)]
 struct MountLookup {
     path: ArenaString,
-    fs: Weak<dyn FsInstance>,
-    root: Weak<Dentry>,
-    mountpoint: Option<Weak<Dentry>>,
+    fs: TcbWeak<dyn FsInstance>,
+    root: TcbWeak<Dentry>,
+    mountpoint: Option<TcbWeak<Dentry>>,
     parent: Option<u64>,
     id: u64,
     /// [`Mount::group_id`].
     group: u64,
     devname: Option<Arc<str>>,
-    active: Weak<super_active::SuperActive>,
-    flags: Arc<core::sync::atomic::AtomicU64>,
+    active: TcbWeak<super_active::SuperActive>,
+    flags: TcbArc<core::sync::atomic::AtomicU64>,
 }
 
 struct MountLookupTable {
@@ -9726,13 +9761,13 @@ struct MountLookupTable {
 /// of it, as one of these may be the last reference by then.
 struct PinnedMount {
     path: String,
-    fs: Option<Arc<dyn FsInstance>>,
-    root: Option<Arc<Dentry>>,
+    fs: Option<TcbArc<dyn FsInstance>>,
+    root: Option<TcbArc<Dentry>>,
     /// The outer `None` is a mountpoint that is gone, with its mount.
-    mountpoint: Option<Option<Arc<Dentry>>>,
+    mountpoint: Option<Option<TcbArc<Dentry>>>,
     parent: Option<u64>,
     id: u64,
-    active: Option<Arc<super_active::SuperActive>>,
+    active: Option<TcbArc<super_active::SuperActive>>,
     flags: u64,
 }
 
@@ -9793,19 +9828,19 @@ impl MountLookup {
 /// the last reference once its mount is detached, so they are let go of with
 /// this, which is made before the read section and outlives it.
 #[derive(Default)]
-struct MountpointPins(core::cell::RefCell<Vec<Arc<Dentry>>>);
+struct MountpointPins(core::cell::RefCell<Vec<TcbArc<Dentry>>>);
 
 impl MountpointPins {
-    fn of(&self, mount: &MountLookup) -> Option<Arc<Dentry>> {
+    fn of(&self, mount: &MountLookup) -> Option<TcbArc<Dentry>> {
         let mountpoint = mount.mountpoint.as_ref()?.upgrade()?;
-        self.0.borrow_mut().push(Arc::clone(&mountpoint));
+        self.0.borrow_mut().push(TcbArc::clone(&mountpoint));
         Some(mountpoint)
     }
 }
 
 struct MountResolution {
-    fs: Arc<dyn FsInstance>,
-    root: Arc<Dentry>,
+    fs: TcbArc<dyn FsInstance>,
+    root: TcbArc<Dentry>,
     rel_start: usize,
     id: u64,
     /// The covering mount's `mnt_devname`, which a bind of it inherits.
@@ -9819,15 +9854,15 @@ impl MountLookupTable {
                 .iter()
                 .map(|mount| MountLookup {
                     path: ArenaString::copy_from_str(&mount.path),
-                    fs: Arc::downgrade(&mount.fs),
-                    root: Arc::downgrade(&mount.root),
-                    mountpoint: mount.mountpoint.as_ref().map(Arc::downgrade),
+                    fs: TcbArc::downgrade(&mount.fs),
+                    root: TcbArc::downgrade(&mount.root),
+                    mountpoint: mount.mountpoint.as_ref().map(TcbArc::downgrade),
                     parent: mount.parent,
                     id: mount.id,
                     group: mount.group_id(),
                     devname: mount.devname.clone(),
-                    active: Arc::downgrade(&mount.active),
-                    flags: Arc::clone(&mount.flags),
+                    active: TcbArc::downgrade(&mount.active),
+                    flags: TcbArc::clone(&mount.flags),
                 })
                 .collect(),
         }
@@ -10113,7 +10148,7 @@ pub fn install_caller_capable_hook(f: fn(u32) -> bool) {
 
 /// The calling process's open file `fd`, for a request that names one and
 /// arrives where there is no [`IoctlContext`], such as a netlink message.
-pub type CallerFile = fn(i32) -> Result<Arc<dyn FileOps>, FsError>;
+pub type CallerFile = fn(i32) -> Result<TcbArc<dyn FileOps>, FsError>;
 static CALLER_FILE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Install the descriptor lookup (userspace `caller_file`). Gives the one that
@@ -10126,7 +10161,7 @@ pub fn install_caller_file_hook(f: CallerFile) -> Option<CallerFile> {
 
 /// `fget(fd)` for the calling process: `BadFd` for a descriptor that is not
 /// open, or open with `O_PATH`, and where no hook is installed.
-pub fn caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+pub fn caller_file(fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
     let v = CALLER_FILE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if v == 0 {
         return Err(FsError::BadFd);
@@ -10349,11 +10384,11 @@ fn note_private_mount_ns(ns: &Arc<MountNamespace>) {
 /// before file-rooted ones, so when a superblock is reachable both ways the
 /// kept entry is the one whose root directory can answer `syncfs`.
 ///
-/// The `Arc`s are cloned out in a read section of each table, so the caller may
+/// The `TcbArc`s are cloned out in a read section of each table, so the caller may
 /// block on the filesystems.
-pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
+pub fn all_mounted_filesystems() -> Vec<TcbArc<dyn FsInstance>> {
     let filesystems = |mount: &MountLookup| mount.fs.upgrade();
-    let mut all: Vec<Arc<dyn FsInstance>> = REGISTRY.each_mount(filesystems);
+    let mut all: Vec<TcbArc<dyn FsInstance>> = REGISTRY.each_mount(filesystems);
     PRIVATE_MOUNT_NS.lock().retain(|w| w.strong_count() > 0);
     for ns in private_mount_namespaces() {
         all.append(&mut ns.store().each_mount(filesystems));
@@ -10365,7 +10400,7 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
 
 /// The filesystems mounted, in any mount namespace, from the block device the
 /// registry calls `name`, each once (`bdev_freeze`'s superblock).
-pub fn filesystems_on_block_device(name: &str) -> Vec<Arc<dyn FsInstance>> {
+pub fn filesystems_on_block_device(name: &str) -> Vec<TcbArc<dyn FsInstance>> {
     narf_block::block_devices()
         .iter()
         .find(|entry| entry.name == name)
@@ -10421,7 +10456,7 @@ fn private_mount_namespaces() -> Vec<Arc<MountNamespace>> {
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
-pub fn dedupe_superblocks(all: Vec<Arc<dyn FsInstance>>) -> Vec<Arc<dyn FsInstance>> {
+pub fn dedupe_superblocks(all: Vec<TcbArc<dyn FsInstance>>) -> Vec<TcbArc<dyn FsInstance>> {
     let (mut dirs, files): (Vec<_>, Vec<_>) =
         all.into_iter().partition(|fs| fs.root_file().is_none());
     dirs.extend(files);
@@ -10556,7 +10591,7 @@ impl MountNamespace {
                 // In another user namespace they are locked, and so is each
                 // mount to the one it is on (`lock_mnt_tree`). The first one
                 // too: on Linux it is on the rootfs, which this table has not.
-                flags: Arc::new(core::sync::atomic::AtomicU64::new(if same_user_ns {
+                flags: TcbArc::new(core::sync::atomic::AtomicU64::new(if same_user_ns {
                     m.flags()
                 } else {
                     mnt_flags::locked(m.flags(), true)
@@ -10579,7 +10614,7 @@ impl MountNamespace {
                 // filesystem, so it shares the source mount's hold.
                 module_pins: m.module_pins.clone(),
                 // `clone_mnt` takes an `s_active` reference of its own.
-                active: Arc::clone(&m.active),
+                active: TcbArc::clone(&m.active),
                 _memory: Mount::charge(),
             })
             .collect();
@@ -10636,7 +10671,7 @@ impl MountNamespace {
 
     /// Build a private namespace seeded with the current global
     /// registry's mounts. The mounts share the underlying
-    /// `Arc<dyn FsInstance>` — a bind-mount-style relationship,
+    /// `TcbArc<dyn FsInstance>` — a bind-mount-style relationship,
     /// not a deep copy.
     pub fn snapshot_global() -> Arc<Self> {
         Self::snapshot_global_owned_by(None)
@@ -10706,7 +10741,7 @@ impl MountNamespace {
     /// repeated walks share the same RCU dentry identity.
     pub fn resolve_absolute_with_root<R, F>(&self, abs: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<Dentry>, &str) -> R,
     {
         let mount = self.store().lookup_covering_mount(abs)?;
         Some(f(&*mount.fs, mount.root, &abs[mount.rel_start..]))
@@ -10717,7 +10752,7 @@ impl MountNamespace {
     /// no registry lock or RCU read guard is held while `f` runs.
     pub fn resolve_absolute_with_root_identity<R, F>(&self, abs: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str, (u64, bool)) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<Dentry>, &str, (u64, bool)) -> R,
     {
         self.store().resolve_absolute_with_root_identity(abs, f)
     }
@@ -10737,7 +10772,7 @@ impl MountNamespace {
     /// pathname walkers that need the attachment's canonical root dentry.
     pub fn resolve_absolute_single_mount_with_root<R, F>(&self, abs: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str, u64) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<Dentry>, &str, u64) -> R,
     {
         let mount = self.store().lookup_single_mount(abs)?;
         Some(f(&*mount.fs, mount.root, &abs[mount.rel_start..], mount.id))
@@ -10761,7 +10796,7 @@ impl MountNamespace {
     /// ENOENT, so no device was ever recorded.
     pub fn resolve_parent_absolute<R, F>(&self, abs: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<dyn DirOps>, &str) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<dyn DirOps>, &str) -> R,
     {
         if abs.is_empty() || abs.as_bytes()[0] != b'/' {
             return None;
@@ -10791,7 +10826,7 @@ impl MountNamespace {
     pub fn mount_reference_at(
         &self,
         abs: &str,
-    ) -> Option<(u64, bool, Arc<super_active::SuperActive>)> {
+    ) -> Option<(u64, bool, TcbArc<super_active::SuperActive>)> {
         self.store().mount_reference_at(abs)
     }
 
@@ -10817,7 +10852,7 @@ impl MountNamespace {
     ///
     /// Equal-length entries are mount stacks; the newest entry wins, matching
     /// `resolve_absolute`.
-    pub fn fs_arc_at(&self, abs: &str) -> Option<Arc<dyn FsInstance>> {
+    pub fn fs_arc_at(&self, abs: &str) -> Option<TcbArc<dyn FsInstance>> {
         self.store()
             .lookup_covering_mount(abs)
             .map(|mount| mount.fs)
@@ -10830,7 +10865,7 @@ impl MountNamespace {
     }
 
     /// Clone the visible file or directory rooted at `abs` as a detached tree.
-    pub fn clone_tree_at(&self, abs: &str) -> Option<Arc<dyn FsInstance>> {
+    pub fn clone_tree_at(&self, abs: &str) -> Option<TcbArc<dyn FsInstance>> {
         let mount = self.store().lookup_covering_mount(abs)?;
         build_clone_fs(&mount.fs, mount.root, &abs[mount.rel_start..]).ok()
     }
@@ -10925,7 +10960,7 @@ impl MountNamespace {
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
         self.mount_arc_with_flags(authority, path, fs, mnt_flags::RELATIME)
     }
@@ -10936,7 +10971,7 @@ impl MountNamespace {
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
         flags: u64,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
         self.mount_arc_with_source(authority, path, fs, flags, None)
@@ -10948,7 +10983,7 @@ impl MountNamespace {
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
         flags: u64,
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
@@ -10961,7 +10996,7 @@ impl MountNamespace {
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
         flags: u64,
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
@@ -11062,9 +11097,9 @@ impl MountNamespace {
 /// Test support: mount `fs`, whose only reference this is, look `name` up in its
 /// root, and unmount it: the cached name must not keep the filesystem.
 #[doc(hidden)]
-pub fn __test_unmount_lets_go(fs: Arc<dyn FsInstance>, name: &str) -> Result<(), &'static str> {
+pub fn __test_unmount_lets_go(fs: TcbArc<dyn FsInstance>, name: &str) -> Result<(), &'static str> {
     const AT: &str = "/__narf_lets_go";
-    let held = Arc::downgrade(&fs);
+    let held = TcbArc::downgrade(&fs);
     let handle = registry()
         .mount_arc(&bootstrap_mount_authority(), AT, fs)
         .map_err(|_| "mount failed")?;
@@ -11124,7 +11159,7 @@ pub fn __test_ensure_mount_target(path: &str) {
 /// "/" in the initial namespace, if it is not mounted there already.
 #[doc(hidden)]
 pub fn __test_ensure_writable_root() {
-    static ROOT_FS: IrqSafeSpinLock<Option<Arc<dyn FsInstance>>> = IrqSafeSpinLock::new(None);
+    static ROOT_FS: IrqSafeSpinLock<Option<TcbArc<dyn FsInstance>>> = IrqSafeSpinLock::new(None);
 
     // The kernel-test image DOES have a root: `boot-initramfs`, and it is
     // read-only — `mkdir` on it returns `Unsupported`, exactly as on a real
@@ -11151,9 +11186,9 @@ pub fn __test_ensure_writable_root() {
             let lowers = lower.into_iter().collect::<alloc::vec::Vec<_>>();
             let overlay =
                 crate::overlayfs::OverlayFs::new("test-rootfs", FsInstance::root(&*upper), lowers);
-            *slot = Some(Arc::new(overlay) as Arc<dyn FsInstance>);
+            *slot = Some(TcbArc::new(overlay) as TcbArc<dyn FsInstance>);
         }
-        slot.as_ref().map(Arc::clone)
+        slot.as_ref().cloned()
     };
     let Some(fs) = fs else { return };
     let writable_root = registry()
@@ -11306,14 +11341,14 @@ pub fn bootstrap_mount_authority() -> Cap<MountPoint, Grant> {
 /// FsInstance adapter that exposes a directory from another filesystem as a
 /// mount root. Used to implement `bind_mount` without copying the subtree.
 struct BindMount {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     fs_name: String,
     backing_identity: usize,
     /// The filesystem this view is of. A bind mount shares the source's
     /// superblock on Linux, so a remount through it reconfigures the source
     /// (`systemd-remount-fs` remounts the installed root through the
     /// `/mnt` bind PID 1 is rooted at).
-    source: Arc<dyn FsInstance>,
+    source: TcbArc<dyn FsInstance>,
     /// The bound directory's path inside the filesystem — mountinfo's root.
     root_path: String,
 }
@@ -11327,16 +11362,16 @@ impl fmt::Debug for BindMount {
 }
 
 impl FsInstance for BindMount {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
     fn kill_sb(&self) {
         self.source.kill_sb();
     }
-    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+    fn put_super(&self) -> Vec<TcbArc<SuperActive>> {
         self.source.put_super()
     }
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>> {
         self.source.bdi()
     }
     fn name(&self) -> &str {
@@ -11374,7 +11409,7 @@ impl FsInstance for BindMount {
             }
         })
     }
-    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         bound_node_parent(&self.source, &self.root_path)
     }
     /// A bind is the source's superblock: `statfs_by_dentry` reaches the
@@ -11415,9 +11450,9 @@ impl FsInstance for BindMount {
 /// `root_path` that was bound from it: walk there from the source's root, or ask
 /// the source when this binds its root.
 fn bound_node_parent<'a>(
-    source: &'a Arc<dyn FsInstance>,
+    source: &'a TcbArc<dyn FsInstance>,
     root_path: &'a str,
-) -> FsFuture<'a, Arc<dyn DirOps>> {
+) -> FsFuture<'a, TcbArc<dyn DirOps>> {
     Box::pin(async move {
         let base = source.show_root();
         let rel = root_path
@@ -11445,7 +11480,7 @@ impl DirOps for EmptyDir {
         true
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -11458,11 +11493,11 @@ impl DirOps for EmptyDir {
 /// lands on this mount's root returns the file via [`FsInstance::root_file`];
 /// the directory `root()` is empty because a file mount has no children.
 struct FileMount {
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     fs_name: String,
     /// The filesystem the bound file lives on, whose superblock `statfs`
     /// through this mount reports.
-    source: Arc<dyn FsInstance>,
+    source: TcbArc<dyn FsInstance>,
     // A file bind is another mount attachment to the *source* inode, not a
     // new filesystem.  Preserve that identity for inode-aware VFS users such
     // as pathname AF_UNIX, which must recognise the source and target as the
@@ -11483,16 +11518,16 @@ impl fmt::Debug for FileMount {
 }
 
 impl FsInstance for FileMount {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(EmptyDir)
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(EmptyDir)
     }
     fn kill_sb(&self) {
         self.source.kill_sb();
     }
-    fn put_super(&self) -> Vec<Arc<SuperActive>> {
+    fn put_super(&self) -> Vec<TcbArc<SuperActive>> {
         self.source.put_super()
     }
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>> {
         self.source.bdi()
     }
     fn name(&self) -> &str {
@@ -11507,7 +11542,7 @@ impl FsInstance for FileMount {
     fn superblock_identity(&self) -> (usize, u64) {
         self.source.superblock_identity()
     }
-    fn root_file(&self) -> Option<Arc<dyn FileOps>> {
+    fn root_file(&self) -> Option<TcbArc<dyn FileOps>> {
         Some(self.file.clone())
     }
     fn fs_type(&self) -> &str {
@@ -11545,7 +11580,7 @@ impl FsInstance for FileMount {
     fn show_devname(&self) -> Option<String> {
         self.devname.clone()
     }
-    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         bound_node_parent(&self.source, &self.root_path)
     }
     fn show_root(&self) -> String {
@@ -11569,10 +11604,10 @@ fn join_root_path(root: &str, rel: &str) -> String {
 /// What `build` makes of `source_fs`, with its ID mapping. `clone_mnt` copies
 /// the mapping: it stays outermost, for the clone to be recognised as mapped.
 fn build_below_idmap(
-    source_fs: &Arc<dyn FsInstance>,
-    source_root: Arc<Dentry>,
-    build: impl Fn(&Arc<dyn FsInstance>, Arc<Dentry>) -> Result<Arc<dyn FsInstance>, FsError>,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+    source_fs: &TcbArc<dyn FsInstance>,
+    source_root: TcbArc<Dentry>,
+    build: impl Fn(&TcbArc<dyn FsInstance>, TcbArc<Dentry>) -> Result<TcbArc<dyn FsInstance>, FsError>,
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let Some((fs, map)) = source_fs.idmapped() else {
         return build(source_fs, source_root);
     };
@@ -11583,23 +11618,23 @@ fn build_below_idmap(
 /// Preserve the directory resolver's cached identity and dot-component
 /// semantics, then allow an ordinary file leaf or an existing file mount.
 fn build_clone_fs(
-    source_fs: &Arc<dyn FsInstance>,
-    source_root: Arc<Dentry>,
+    source_fs: &TcbArc<dyn FsInstance>,
+    source_root: TcbArc<Dentry>,
     rel: &str,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     build_below_idmap(source_fs, source_root, |fs, root| {
         build_unmapped_clone_fs(fs, root, rel)
     })
 }
 
 fn build_unmapped_clone_fs(
-    source_fs: &Arc<dyn FsInstance>,
-    source_root: Arc<Dentry>,
+    source_fs: &TcbArc<dyn FsInstance>,
+    source_root: TcbArc<Dentry>,
     rel: &str,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     if source_fs.root_file().is_none() {
         if let Some(root) = resolve_directory_cached(source_root.clone(), rel) {
-            return Ok(Arc::new(BindMount {
+            return Ok(TcbArc::new(BindMount {
                 root,
                 fs_name: String::from(source_fs.name()),
                 backing_identity: source_fs.backing_identity(),
@@ -11621,9 +11656,9 @@ fn build_unmapped_clone_fs(
 /// its own build_clone_fs adapters; no Linux C is copied. The caller resolves
 /// mount crossings and symlinks; `rel` is inside this filesystem attachment.
 pub fn clone_filesystem_subtree(
-    source: &Arc<dyn FsInstance>,
+    source: &TcbArc<dyn FsInstance>,
     rel: &str,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     build_clone_fs(source, pathwalk::Dentry::detached_root(source.root()), rel)
 }
 
@@ -11636,20 +11671,20 @@ pub fn clone_filesystem_subtree(
 /// driver's `lookup`/`lookup_dir`), so a DEEP bind source — systemd's
 /// StateDirectory=, e.g. binding /var/lib/systemd/linger for logind — resolves.
 fn build_bind_fs(
-    source_fs: &Arc<dyn FsInstance>,
-    source_root: Arc<Dentry>,
+    source_fs: &TcbArc<dyn FsInstance>,
+    source_root: TcbArc<Dentry>,
     rel: &str,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     build_below_idmap(source_fs, source_root, |fs, root| {
         build_unmapped_bind_fs(fs, root, rel)
     })
 }
 
 fn build_unmapped_bind_fs(
-    source_fs: &Arc<dyn FsInstance>,
-    source_root: Arc<Dentry>,
+    source_fs: &TcbArc<dyn FsInstance>,
+    source_root: TcbArc<Dentry>,
     rel: &str,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let fs_name = String::from(source_fs.name());
     let root_path = join_root_path(&source_fs.show_root(), rel);
     let comps: alloc::vec::Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
@@ -11662,7 +11697,7 @@ fn build_unmapped_bind_fs(
     let source_root_dir = source_root.directory().ok_or(FsError::NotFound)?;
     if comps.is_empty() {
         // Binding the source mount's root directory itself.
-        return Ok(Arc::new(BindMount {
+        return Ok(TcbArc::new(BindMount {
             root: source_root_dir,
             fs_name,
             backing_identity: source_fs.backing_identity(),
@@ -11685,7 +11720,7 @@ fn build_unmapped_bind_fs(
             if node.stat().mode.file_type == FileType::Dir {
                 match dir.try_lookup_dir(last) {
                     Ok(d) => {
-                        return Ok(Arc::new(BindMount {
+                        return Ok(TcbArc::new(BindMount {
                             root: d,
                             fs_name,
                             backing_identity: source_fs.backing_identity(),
@@ -11697,7 +11732,7 @@ fn build_unmapped_bind_fs(
                     Err(error) => return Err(error),
                 }
             }
-            return Ok(Arc::new(FileMount {
+            return Ok(TcbArc::new(FileMount {
                 file: node,
                 fs_name,
                 source: source_fs.clone(),
@@ -11711,7 +11746,7 @@ fn build_unmapped_bind_fs(
     }
     // Some filesystems only expose child directories via `lookup_dir`.
     let d = dir.try_lookup_dir(last)?;
-    Ok(Arc::new(BindMount {
+    Ok(TcbArc::new(BindMount {
         root: d,
         fs_name,
         backing_identity: source_fs.backing_identity(),
@@ -11734,10 +11769,10 @@ fn build_unmapped_bind_fs(
 /// The placeholder is marked: walkers without a mount table treat it
 /// as absent, and only the owning namespace's table crosses it.
 fn attach_child_dentry(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
     leaf_fs: Option<&dyn FsInstance>,
-) -> Option<Arc<Dentry>> {
+) -> Option<TcbArc<Dentry>> {
     if let Some(cached) = pathwalk::cached_child(parent, name) {
         if !cached.is_negative() {
             return Some(cached);
@@ -11780,10 +11815,10 @@ fn attach_child_dentry(
 /// [`attach_child_dentry`] once the covering filesystem is known not to have
 /// the name.
 fn attach_placeholder(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
     leaf_fs: Option<&dyn FsInstance>,
-) -> Option<Arc<Dentry>> {
+) -> Option<TcbArc<Dentry>> {
     let parent_dir = parent.directory()?;
     // Absent in the covering filesystem: synthesise the placeholder,
     // invalidating any negative entry for the name first.
@@ -11942,7 +11977,7 @@ impl VfsRegistry {
         &self,
         path: &str,
         fs: &dyn FsInstance,
-    ) -> (Option<Arc<Dentry>>, Option<u64>) {
+    ) -> (Option<TcbArc<Dentry>>, Option<u64>) {
         let Some(covering) = self.lookup_covering_mount(path) else {
             return (None, None);
         };
@@ -11993,7 +12028,7 @@ impl VfsRegistry {
         None
     }
 
-    fn lookup_exact_mount(&self, path: &str) -> Option<(Arc<dyn FsInstance>, Arc<Dentry>)> {
+    fn lookup_exact_mount(&self, path: &str) -> Option<(TcbArc<dyn FsInstance>, TcbArc<Dentry>)> {
         for _ in 0..LOOKUP_TRIES {
             let guard = narf_rcu::pin();
             let lookup = self.lookup.load(&guard);
@@ -12049,21 +12084,21 @@ impl VfsRegistry {
         self.attach_arc(
             authority,
             path,
-            Arc::new(fs),
+            TcbArc::new(fs),
             flags,
             None,
             Placement::Beneath,
         )
     }
 
-    /// Mount with a pre-built `Arc<dyn FsInstance>`. Used by the
+    /// Mount with a pre-built `TcbArc<dyn FsInstance>`. Used by the
     /// sys_mount path where the FS is constructed by a driver-side
     /// helper that already returns an Arc.
     pub fn mount_arc(
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
         self.mount_arc_with_flags(authority, path, fs, mnt_flags::RELATIME)
     }
@@ -12074,7 +12109,7 @@ impl VfsRegistry {
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
         flags: u64,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
         self.mount_arc_with_source(authority, path, fs, flags, None)
@@ -12095,7 +12130,7 @@ impl VfsRegistry {
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
         flags: u64,
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
@@ -12110,7 +12145,7 @@ impl VfsRegistry {
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
         flags: u64,
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
@@ -12126,7 +12161,7 @@ impl VfsRegistry {
         &self,
         authority: &Cap<MountPoint, Grant>,
         path: &str,
-        fs: Arc<dyn FsInstance>,
+        fs: TcbArc<dyn FsInstance>,
         flags: u64,
         devname: Option<&str>,
         placement: Placement,
@@ -12231,17 +12266,17 @@ impl VfsRegistry {
         authority.check_live()?;
         // Capture the directory currently at `path` as the overlay LOWER, using
         // the same longest-mount-prefix resolution as `bind_mount`. It is held
-        // as a direct `Arc<dyn DirOps>`, independent of the mount table, so the
+        // as a direct `TcbArc<dyn DirOps>`, independent of the mount table, so the
         // overmount below does not shadow the lower from the overlay's own view
         // (and there is no resolve-through-the-mount recursion).
         let source_mount = self.lookup_covering_mount(path).ok_or(FsError::NotFound)?;
         let rel = String::from(&path[source_mount.rel_start..]);
         let lower = build_bind_fs(&source_mount.fs, source_mount.root, &rel)?.root();
         // `upper.root()` (a `MemDir` Arc) owns the tmpfs tree AND its superblock
-        // (`MemDir.superblock: Arc<MemSuper>`), so the `upper` FsInstance wrapper
+        // (`MemDir.superblock: TcbArc<MemSuper>`), so the `upper` FsInstance wrapper
         // may drop here without losing the tree or its quota accounting.
         let overlay = OverlayFs::new(name, upper.root(), alloc::vec![lower]);
-        self.mount_arc(authority, path, Arc::new(overlay))
+        self.mount_arc(authority, path, TcbArc::new(overlay))
     }
 
     /// List mount paths. Used by `/proc/mounts`-shaped surfaces and by
@@ -12543,7 +12578,7 @@ impl VfsRegistry {
                 handle: Cap::<MountPoint, Write>::bootstrap_with(&crate::creator::creator())
                     .expect("creator-gated mint (#1538)"),
                 id: alloc_mount_id(),
-                flags: Arc::new(core::sync::atomic::AtomicU64::new(
+                flags: TcbArc::new(core::sync::atomic::AtomicU64::new(
                     covering_mount(&q[..], old_root)
                         .map_or(0, |mount| mount.flags() & !mnt_flags::PIVOTED),
                 )),
@@ -12719,7 +12754,7 @@ impl VfsRegistry {
     pub fn mount_reference_at(
         &self,
         abs: &str,
-    ) -> Option<(u64, bool, Arc<super_active::SuperActive>)> {
+    ) -> Option<(u64, bool, TcbArc<super_active::SuperActive>)> {
         if abs.is_empty() || abs.as_bytes()[0] != b'/' {
             return None;
         }
@@ -12888,7 +12923,7 @@ impl VfsRegistry {
             pins.of(m).is_some_and(|mp| {
                 mp.parent().is_some_and(|mp_parent| {
                     mp_parent
-                        .is_some_and(|mp_parent| core::ptr::eq(Arc::as_ptr(&mp_parent), parent))
+                        .is_some_and(|mp_parent| core::ptr::eq(TcbArc::as_ptr(&mp_parent), parent))
                 }) && mp.name().is_some_and(|mp_name| is_name(&mp_name))
             })
         };
@@ -13158,7 +13193,7 @@ impl VfsRegistry {
     /// Path-walking callers should prefer this over calling `fs.root()`.
     pub fn with_mount_root<R, F>(&self, path: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<Dentry>) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<Dentry>) -> R,
     {
         let (fs, root) = self.lookup_exact_mount(path)?;
         Some(f(&*fs, root))
@@ -13187,7 +13222,7 @@ impl VfsRegistry {
     /// repeated walks share the same RCU dentry identity.
     pub fn resolve_absolute_with_root<R, F>(&self, abs: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<Dentry>, &str) -> R,
     {
         let mount = self.lookup_covering_mount(abs)?;
         Some(f(&*mount.fs, mount.root, &abs[mount.rel_start..]))
@@ -13200,7 +13235,7 @@ impl VfsRegistry {
     /// read guard is held while `f` runs.
     pub fn resolve_absolute_with_root_identity<R, F>(&self, abs: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str, (u64, bool)) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<Dentry>, &str, (u64, bool)) -> R,
     {
         let mount = self.lookup_covering_mount(abs)?;
         let identity = (mount.id, mount.rel_start == abs.len());
@@ -13221,16 +13256,16 @@ impl VfsRegistry {
     /// pathname walkers that need the attachment's canonical root dentry.
     pub fn resolve_absolute_single_mount_with_root<R, F>(&self, abs: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str, u64) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<Dentry>, &str, u64) -> R,
     {
         let mount = self.lookup_single_mount(abs)?;
         Some(f(&*mount.fs, mount.root, &abs[mount.rel_start..], mount.id))
     }
 
-    /// Clone the `Arc<dyn FsInstance>` of the mount covering `abs` (the
+    /// Clone the `TcbArc<dyn FsInstance>` of the mount covering `abs` (the
     /// one a walk reaches). Used by the new mount API's `open_tree` /
     /// `fspick` to grab an existing mount's filesystem object.
-    pub fn fs_arc_at(&self, abs: &str) -> Option<Arc<dyn FsInstance>> {
+    pub fn fs_arc_at(&self, abs: &str) -> Option<TcbArc<dyn FsInstance>> {
         self.lookup_covering_mount(abs).map(|mount| mount.fs)
     }
 
@@ -13243,7 +13278,7 @@ impl VfsRegistry {
     }
 
     /// Clone the visible file or directory rooted at `abs` as a detached tree.
-    pub fn clone_tree_at(&self, abs: &str) -> Option<Arc<dyn FsInstance>> {
+    pub fn clone_tree_at(&self, abs: &str) -> Option<TcbArc<dyn FsInstance>> {
         let mount = self.lookup_covering_mount(abs)?;
         build_clone_fs(&mount.fs, mount.root, &abs[mount.rel_start..]).ok()
     }
@@ -13261,7 +13296,7 @@ impl VfsRegistry {
     /// absent. Returns `None` when no mount covers `abs`.
     pub fn resolve_parent_absolute<R, F>(&self, abs: &str, f: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<dyn DirOps>, &str) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<dyn DirOps>, &str) -> R,
     {
         if abs.is_empty() || abs.as_bytes()[0] != b'/' {
             return None;
@@ -13339,8 +13374,8 @@ impl InitramfsEntry {
     }
 
     /// The file of this entry, whose canonical path is `path`.
-    fn file(&self, path: &str) -> Arc<dyn FileOps> {
-        Arc::new(InitramfsFile {
+    fn file(&self, path: &str) -> TcbArc<dyn FileOps> {
+        TcbArc::new(InitramfsFile {
             data: self.data,
             mode: self.mode,
             mtime: self.mtime,
@@ -13531,8 +13566,8 @@ fn parse_hex8(bytes: &[u8]) -> Result<u32, CpioError> {
 
 /// `FsInstance` impl: each root handle shares the immutable entry table.
 impl FsInstance for Initramfs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(InitramfsRoot {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(InitramfsRoot {
             entries: self.entries.clone(),
         })
     }
@@ -13657,7 +13692,7 @@ impl DirOps for InitramfsDir {
         true
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let target = self.child_prefix(name);
         for e in self.entries.iter() {
             if canonicalize_cpio_name(e.name) == target {
@@ -13674,7 +13709,7 @@ impl DirOps for InitramfsDir {
                 .is_some()
         });
         if any_child {
-            return Some(Arc::new(InitramfsFile {
+            return Some(TcbArc::new(InitramfsFile {
                 data: &[],
                 mode: 0o040_755,
                 mtime: 0,
@@ -13686,11 +13721,11 @@ impl DirOps for InitramfsDir {
         None
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let target = self.child_prefix(name);
         // A subdirectory exists if some entry lives UNDER `target/`, or if
         // `target` is itself an explicit CPIO directory entry.
@@ -13715,13 +13750,13 @@ impl DirOps for InitramfsDir {
         if !any_match {
             return None;
         }
-        Some(Arc::new(InitramfsDir {
+        Some(TcbArc::new(InitramfsDir {
             entries: self.entries.clone(),
             prefix: target,
         }))
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
     }
 
@@ -13751,7 +13786,7 @@ impl DirOps for InitramfsRoot {
         true
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Match either bare name ("hello") or leading-slash-stripped
         // form ("/hello") — CPIO archives produced with `find ./` or
         // `find /` differ on the prefix; tolerating both keeps
@@ -13775,7 +13810,7 @@ impl DirOps for InitramfsRoot {
         });
         if any_child {
             // Mode 0o040755 = drwxr-xr-x (directory)
-            return Some(Arc::new(InitramfsFile {
+            return Some(TcbArc::new(InitramfsFile {
                 data: &[],
                 mode: 0o040_755,
                 mtime: 0,
@@ -13787,11 +13822,11 @@ impl DirOps for InitramfsRoot {
         None
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         // A subdir exists if at least one entry's canonical name starts with
         // `name/`, or is exactly `name` AND is an explicit CPIO dir entry.
         // The mode check is the operative half — see the note on
@@ -13808,13 +13843,13 @@ impl DirOps for InitramfsRoot {
         if !any_match {
             return None;
         }
-        Some(Arc::new(InitramfsDir {
+        Some(TcbArc::new(InitramfsDir {
             entries: self.entries.clone(),
             prefix: String::from(name),
         }))
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
     }
 
@@ -13944,7 +13979,7 @@ impl FileOps for InitramfsFile {
 
     /// `do_dentry_open` of a device whose number no driver has claimed, and of
     /// a socket (`no_open`), is ENXIO.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         match initramfs_file_type(self.mode) {
             FileType::Special | FileType::Block | FileType::Socket => Err(FsError::NoDeviceAddress),
             _ => Ok(None),
@@ -14125,8 +14160,8 @@ impl VirtiofsMount {
 }
 
 impl FsInstance for VirtiofsMount {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(VirtiofsRoot)
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(VirtiofsRoot)
     }
     fn name(&self) -> &str {
         self.name
@@ -14145,7 +14180,7 @@ struct VirtiofsRoot;
 // inherit the trait default of `FsError::Unsupported`, which is the
 // correct shape for a callable-but-unbacked filesystem.
 impl DirOps for VirtiofsRoot {
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
 

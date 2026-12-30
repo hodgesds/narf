@@ -70,6 +70,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::drm::card::Card;
 use crate::drm::connector_state::{mode_name, ConnectorForce};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `CLASS_ATTR_STRING(version, ...)` in `drm_sysfs.c`.
 const DRM_CLASS_VERSION: &str = "drm 1.1.0 20060810\n";
@@ -108,8 +109,8 @@ struct Node {
     /// `card<N>-<connector name>`.
     name: String,
     /// The card minor it was created below.
-    parent: Arc<Kobject>,
-    kobj: Arc<Kobject>,
+    parent: TcbArc<Kobject>,
+    kobj: TcbArc<Kobject>,
 }
 
 /// Every connector device, by card.
@@ -171,7 +172,7 @@ fn up(n: usize) -> String {
 }
 
 /// `drm_sysfs_connector_add`: the device, its attribute group and links.
-fn add_node(card: u32, connector: u32, name: String, parent: &Arc<Kobject>) -> Node {
+fn add_node(card: u32, connector: u32, name: String, parent: &TcbArc<Kobject>) -> Node {
     let kobj = Kobject::new_child(parent.clone(), name.clone());
     kobject_add_writable_attr(
         &kobj,
@@ -254,7 +255,7 @@ fn add_node(card: u32, connector: u32, name: String, parent: &Arc<Kobject>) -> N
 
 /// `drm_sysfs_connector_add`'s `ddc` link: to the connector's DDC adapter
 /// device, when it has one; none otherwise.
-fn link_ddc(kobj: &Arc<Kobject>, card: u32, connector: u32) {
+fn link_ddc(kobj: &TcbArc<Kobject>, card: u32, connector: u32) {
     kobj.remove_symlink("ddc");
     let Some(adapter) = crate::drm_i2c::connector_ddc(card, connector) else {
         return;
@@ -301,7 +302,7 @@ fn sync_nodes(card: u32) -> bool {
     } else {
         Vec::new()
     };
-    let mut events: Vec<(Arc<Kobject>, UeventAction)> = Vec::new();
+    let mut events: Vec<(TcbArc<Kobject>, UeventAction)> = Vec::new();
     {
         let mut nodes = NODES.lock();
         let mut i = 0;
@@ -309,7 +310,7 @@ fn sync_nodes(card: u32) -> bool {
             let node = &nodes[i];
             let live = parent
                 .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(p, &node.parent));
+                .is_some_and(|p| TcbArc::ptr_eq(p, &node.parent));
             let keep = node.card != card
                 || (live
                     && wanted

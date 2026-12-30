@@ -1912,7 +1912,7 @@ fn u32_of(raw: &[u8]) -> Result<u32, i32> {
 /// names disagreeing on the wiphy, is -EINVAL; nothing found, or a wiphy in
 /// another namespace, is -ENODEV.
 fn wiphy_from_attrs(
-    interfaces: &[alloc::sync::Arc<dyn crate::WirelessNetIface>],
+    interfaces: &[narf_lib::tcb_arena::TcbArc<dyn crate::WirelessNetIface>],
     attrs: &[u8],
     namespace: u64,
 ) -> Result<u32, i32> {
@@ -1990,7 +1990,7 @@ fn wiphy_from_attrs(
 /// with no netdev in the namespace is -ENODEV, a non-wireless one filters
 /// nothing. Malformed attributes are ignored, as Linux does.
 fn dump_wiphy_filter(
-    interfaces: &[alloc::sync::Arc<dyn crate::WirelessNetIface>],
+    interfaces: &[narf_lib::tcb_arena::TcbArc<dyn crate::WirelessNetIface>],
     attrs: &[u8],
     namespace: u64,
 ) -> Result<Option<u32>, i32> {

@@ -181,7 +181,7 @@ impl SocketFile {
     }
 
     /// The `proto_ops` of the four PF_CAN protocols.
-    pub(super) fn dispatch_can(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_can(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         let Some(sock) = self.can_sock() else {
             return SocketOpResult::Err(SockError::BadFd);
         };

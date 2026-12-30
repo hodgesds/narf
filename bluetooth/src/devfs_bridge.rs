@@ -19,7 +19,7 @@
 //! # Design
 //!
 //! The global `RFCOMM_REGISTRY` maps minor numbers (0-based) to
-//! `Arc<RfcommPort>`.  `rfcomm_bind` allocates the next free minor,
+//! `TcbArc<RfcommPort>`.  `rfcomm_bind` allocates the next free minor,
 //! creates the port, and installs it.  DevDir's `lookup` calls
 //! `lookup_rfcomm_file` when it sees `"rfcomm<N>"`.
 //!
@@ -34,9 +34,9 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
@@ -94,8 +94,8 @@ pub struct RfcommPort {
 
 impl RfcommPort {
     /// Create a new port with loopback disabled (production path).
-    pub fn new(minor: u32, channel: u8) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(minor: u32, channel: u8) -> TcbArc<Self> {
+        TcbArc::new(Self {
             minor,
             channel,
             rx: IrqSafeSpinLock::new(ByteRing::default()),
@@ -106,7 +106,7 @@ impl RfcommPort {
 
     /// Create a loopback port (test path).
     /// Bytes written to TX are immediately available via RX.
-    pub fn new_loopback(minor: u32, channel: u8) -> Arc<Self> {
+    pub fn new_loopback(minor: u32, channel: u8) -> TcbArc<Self> {
         let p = Self::new(minor, channel);
         p.loopback.store(true, Ordering::Relaxed);
         p
@@ -201,7 +201,7 @@ impl FileOps for RfcommPort {
 
 /// Map of minor → RfcommPort.  Analogous to Linux's `rfcomm_dev_list`
 /// (`net/bluetooth/rfcomm/tty.c:71`).
-static RFCOMM_REGISTRY: SharedRegistryLock<Vec<Arc<RfcommPort>>> =
+static RFCOMM_REGISTRY: SharedRegistryLock<Vec<TcbArc<RfcommPort>>> =
     SharedRegistryLock::new(Vec::new());
 
 /// Allocate the next free minor number, create a port, and register it.
@@ -250,7 +250,7 @@ pub fn rfcomm_release(minor: u32) {
 
 /// Look up a registered port by minor number.  Returns `None` if not
 /// found (the name was not an rfcomm node, or the port was released).
-pub fn lookup_rfcomm_port(minor: u32) -> Option<Arc<RfcommPort>> {
+pub fn lookup_rfcomm_port(minor: u32) -> Option<TcbArc<RfcommPort>> {
     RFCOMM_REGISTRY
         .lock()
         .iter()
@@ -266,11 +266,11 @@ pub fn rfcomm_minors() -> Vec<u32> {
 /// `FileOps` lookup helper: parse "rfcomm<N>" and return the port if
 /// registered.  Returns `None` if the name doesn't match or N isn't
 /// bound.
-pub fn lookup_rfcomm_file(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_rfcomm_file(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let n_str = name.strip_prefix("rfcomm")?;
     let minor: u32 = n_str.parse().ok()?;
     let port = lookup_rfcomm_port(minor)?;
-    Some(port as Arc<dyn FileOps>)
+    Some(port as TcbArc<dyn FileOps>)
 }
 
 /// Enumerate all rfcomm nodes as `(name, FileType::Special)` pairs.

@@ -27,6 +27,7 @@
 
 use alloc::boxed::Box;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::device_pm::DevicePmError;
 use crate::system_pm::{AsyncSystemPm, SystemPmFuture};
@@ -80,7 +81,7 @@ impl AsyncSystemPm for RandomResume {
 
 /// `register_pm_notifier(&random_nb)`.
 pub fn install_random_hook() {
-    crate::system_pm::register_async_system_pm("random", narf_lib::sync::shared_arc(RandomResume));
+    crate::system_pm::register_async_system_pm("random", TcbArc::new(RandomResume));
 }
 
 /// Register (or replace, by name) the battery / AC resume hook.
@@ -90,6 +91,6 @@ pub fn install_random_hook() {
 pub fn install_resume_hook() {
     crate::system_pm::register_async_system_pm(
         "power-battery-ac-resume",
-        narf_lib::sync::shared_arc(BatteryAcResume),
+        TcbArc::new(BatteryAcResume),
     );
 }

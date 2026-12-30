@@ -27,12 +27,12 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::sysfs::{get_or_create_child, get_root, Kobject};
 use narf_lib::shared_alloc::SharedAllocScope;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::TcbArc;
 
 /// One firmware node.
 ///
@@ -355,12 +355,12 @@ struct Swnode {
     parent: Option<String>,
     properties: Vec<PropertyEntry>,
     /// `/sys/kernel/software_nodes/.../<name>` (`swnode->kobj`).
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
 }
 
 static SWNODES: SharedRegistryLock<Vec<Swnode>> = SharedRegistryLock::new(Vec::new());
 
-fn swnode_kset() -> Arc<Kobject> {
+fn swnode_kset() -> TcbArc<Kobject> {
     // swnode_kset = kset_create_and_add("software_nodes", NULL, kernel_kobj)
     let kernel = get_or_create_child(&get_root(), "kernel");
     get_or_create_child(&kernel, "software_nodes")
@@ -467,7 +467,7 @@ pub fn software_node_find_by_name(name: &str) -> Option<Fwnode> {
         .map(|n| Fwnode::Software(n.id.clone()))
 }
 
-fn swnode_kobj(node: &Fwnode) -> Option<Arc<Kobject>> {
+fn swnode_kobj(node: &Fwnode) -> Option<TcbArc<Kobject>> {
     let Fwnode::Software(id) = node else {
         return None;
     };
@@ -481,7 +481,7 @@ fn swnode_kobj(node: &Fwnode) -> Option<Arc<Kobject>> {
 /// `software_node_notify`: the `software_node` link from a device whose
 /// firmware node is a software node, and the swnode's link back to the
 /// device under the device's name. A non-software node is a no-op.
-pub fn software_node_notify(dev: &Arc<Kobject>, node: &Fwnode) {
+pub fn software_node_notify(dev: &TcbArc<Kobject>, node: &Fwnode) {
     let Some(sw) = swnode_kobj(node) else {
         return;
     };

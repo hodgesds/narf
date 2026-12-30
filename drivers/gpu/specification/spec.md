@@ -15812,7 +15812,7 @@ pub fn displays_changed(lit: u8, connected: bool) -> DisplayDelta;
 pub fn apply_display_refs(delta: DisplayDelta);
 pub async fn system_prepare(); pub fn system_complete();
 pub async fn access() -> Result<Option<RpmActiveRef>, boot::Error>;
-pub fn device() -> Option<Arc<RuntimePmDevice>>; pub fn mode() -> Option<Mode>;
+pub fn device() -> Option<TcbArc<RuntimePmDevice>>; pub fn mode() -> Option<Mode>;
 
 // amdgpu_navi48_platform
 pub struct Baco { pub bamaco: bool, pub armd3: bool }

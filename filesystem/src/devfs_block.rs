@@ -5,7 +5,7 @@
 //!
 //! # Design
 //!
-//! `BlockFile` wraps a `Arc<dyn BlockDeviceSync>` and implements
+//! `BlockFile` wraps a `TcbArc<dyn BlockDeviceSync>` and implements
 //! `FileOps`, translating byte-range reads/writes into LBA-aligned
 //! I/O calls on the underlying driver.  Alignment is the caller's
 //! responsibility: the `BlockDeviceSync` trait takes LBA addresses
@@ -34,7 +34,7 @@
 //!
 //! The caller (`sys_open` in `userspace/src/handlers.rs`) is
 //! responsible for running `posix_access_ok` before handing the
-//! `Arc<dyn FileOps>` to user space.  `BlockFile` itself does NOT
+//! `TcbArc<dyn FileOps>` to user space.  `BlockFile` itself does NOT
 //! re-check — it trusts the kernel open path.
 
 use crate::tcb_map::{ArenaString, TcbMap};
@@ -42,6 +42,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::{partition, registry::BlockDeviceSync, BlockError};
@@ -141,7 +142,7 @@ pub fn __reset_block_attrs_for_test() {
 /// already reflects its partition bounds; callers may also set
 /// `start_lba=0, lba_count=dev.capacity()` for whole-disk access).
 pub struct BlockFile {
-    pub dev: Arc<dyn BlockDeviceSync>,
+    pub dev: TcbArc<dyn BlockDeviceSync>,
     /// First accessible LBA (0 for whole-disk).
     pub start_lba: u64,
     /// Number of accessible LBAs.
@@ -231,7 +232,7 @@ fn map_partition(error: partition::PartitionError) -> FsError {
 
 impl BlockFile {
     /// Construct from a registered block device.
-    pub fn from_dev(dev: Arc<dyn BlockDeviceSync>) -> Self {
+    pub fn from_dev(dev: TcbArc<dyn BlockDeviceSync>) -> Self {
         let block_size = dev.lba_size();
         let lba_count = dev.capacity();
         BlockFile {
@@ -249,7 +250,7 @@ impl BlockFile {
 
     /// The node of `dev`, which is registered as `name` and has the device
     /// number `rdev`.
-    pub(crate) fn named(dev: Arc<dyn BlockDeviceSync>, name: &str, rdev: u64) -> Self {
+    pub(crate) fn named(dev: TcbArc<dyn BlockDeviceSync>, name: &str, rdev: u64) -> Self {
         Self {
             rdev,
             node: BlockNode::of(name),
@@ -488,7 +489,7 @@ impl BlockFile {
             .into_iter()
             .find(|entry| entry.name == disk)
             // Another disk may have the name by now.
-            .filter(|entry| Arc::ptr_eq(&entry.dev, &self.dev))
+            .filter(|entry| TcbArc::ptr_eq(&entry.dev, &self.dev))
             .ok_or(FsError::NoDeviceAddress)?;
         if registered.partno.is_some() {
             return Err(FsError::InvalidData);
@@ -681,10 +682,10 @@ impl BlockFile {
 }
 
 impl FileOps for BlockFile {
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         let opener = self.dev.open()?;
-        Some(Arc::new(BlockFile {
-            dev: Arc::clone(&self.dev),
+        Some(TcbArc::new(BlockFile {
+            dev: self.dev.clone(),
             start_lba: self.start_lba,
             lba_count: self.lba_count,
             block_size: self.block_size,
@@ -796,7 +797,7 @@ impl FileOps for BlockFile {
         self.rdev
     }
 
-    fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+    fn swap_device(&self) -> Option<TcbArc<dyn BlockDeviceSync>> {
         // A node may show a window of its device only.
         (self.start_lba == 0 && self.lba_count == self.dev.capacity()).then(|| self.dev.clone())
     }
@@ -906,7 +907,7 @@ pub(crate) fn block_majors() -> Vec<BlockMajor> {
 /// `add_disk` for a disk that a driver makes on demand: publish `dev` as
 /// `name`. This does not read the disk; call
 /// [`narf_block::registry::check_block_device`] when it can be read.
-pub fn add_disk(name: &'static str, dev: Arc<dyn BlockDeviceSync>) {
+pub fn add_disk(name: &'static str, dev: TcbArc<dyn BlockDeviceSync>) {
     narf_block::registry::register_block_device_unread(name, dev);
     crate::sysfs::refresh_block_devices();
 }
@@ -957,11 +958,11 @@ pub fn read_partitions(name: &str) {
 /// a `BlockFile` if found.
 ///
 /// Called from `DevDir::lookup` after the static table misses.
-pub fn lookup_block_file(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_block_file(name: &str) -> Option<TcbArc<dyn FileOps>> {
     narf_block::find_block_device_indexed(name).map(|(minor, dev)| {
         let (major, minor) = device_number(name, minor);
         let rdev = crate::devfs::linux_makedev(major, minor);
-        Arc::new(BlockFile::named(dev, name, rdev)) as Arc<dyn FileOps>
+        TcbArc::new(BlockFile::named(dev, name, rdev)) as TcbArc<dyn FileOps>
     })
 }
 
@@ -999,23 +1000,23 @@ impl DirOps for DevDiskDir {
     fn ino(&self) -> u64 {
         10
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let _ = name;
         None // all children are directories
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         match name {
-            "by-label" => Some(Arc::new(DevDiskByLabel) as Arc<dyn DirOps>),
-            "by-uuid" => Some(Arc::new(DevDiskByUuid) as Arc<dyn DirOps>),
-            "by-partuuid" => Some(Arc::new(DevDiskByPartUuid) as Arc<dyn DirOps>),
-            "by-id" => Some(Arc::new(DevDiskByIdentity::BY_ID) as Arc<dyn DirOps>),
-            "by-path" => Some(Arc::new(DevDiskByIdentity::BY_PATH) as Arc<dyn DirOps>),
+            "by-label" => Some(TcbArc::new(DevDiskByLabel) as TcbArc<dyn DirOps>),
+            "by-uuid" => Some(TcbArc::new(DevDiskByUuid) as TcbArc<dyn DirOps>),
+            "by-partuuid" => Some(TcbArc::new(DevDiskByPartUuid) as TcbArc<dyn DirOps>),
+            "by-id" => Some(TcbArc::new(DevDiskByIdentity::BY_ID) as TcbArc<dyn DirOps>),
+            "by-path" => Some(TcbArc::new(DevDiskByIdentity::BY_PATH) as TcbArc<dyn DirOps>),
             _ => None,
         }
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, TcbArc<dyn DirOps>> {
         let r = self.lookup_dir(name).ok_or(FsError::NotFound);
         Box::pin(async move { r })
     }
@@ -1063,7 +1064,7 @@ impl DirOps for DevDiskByLabel {
         11
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
@@ -1125,7 +1126,7 @@ impl DirOps for DevDiskByUuid {
     fn ino(&self) -> u64 {
         12
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
@@ -1184,7 +1185,7 @@ impl DirOps for DevDiskByPartUuid {
         13
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         crate::root_mount::built_in_first()
             .into_iter()
             .find(|r| {
@@ -1292,7 +1293,7 @@ impl DirOps for DevDiskByIdentity {
         self.ino
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.generated()
             .into_iter()
             .find(|(link, _)| link == name)
@@ -1415,7 +1416,7 @@ fn smoke_block_ioctl_sizes() -> TestResult {
     const BLKGETSIZE64: u32 = 0x8008_1272;
     const BLKBSZGET: u32 = 0x8008_1270;
 
-    let file = BlockFile::from_dev(Arc::new(MockBlk));
+    let file = BlockFile::from_dev(TcbArc::new(MockBlk));
 
     // BLKGETSIZE64 → byte capacity (u64) = 2048 * 512 = 1 MiB.
     let ctx = CaptureCtx {
@@ -1555,7 +1556,7 @@ fn smoke_block_ioctl_blk_crypto_keys() -> TestResult {
         return TestResult::Fail("model engine");
     };
     let profile = narf_block::blk_crypto::CryptoProfile::new(engine, caps.num_slots, caps.caps);
-    let file = BlockFile::from_dev(Arc::new(WrappedKeyBlk(profile)));
+    let file = BlockFile::from_dev(TcbArc::new(WrappedKeyBlk(profile)));
     let mem = UserMem(IrqSafeSpinLock::new(alloc::vec![0; 1024]));
     let set = |words: &[u64]| {
         let mut m = mem.0.lock();
@@ -1586,7 +1587,7 @@ fn smoke_block_ioctl_blk_crypto_keys() -> TestResult {
     {
         return TestResult::Fail("a bad output pointer was not EFAULT");
     }
-    let plain = BlockFile::from_dev(Arc::new(MockBlk));
+    let plain = BlockFile::from_dev(TcbArc::new(MockBlk));
     set(&[USER_BASE + 256, 32, USER_BASE + 512, 128]);
     if poll_ready(plain.ioctl_user(BLKCRYPTOIMPORTKEY, USER_BASE, &mem))
         != Some(Err(FsError::OperationNotSupported))
@@ -1665,7 +1666,7 @@ fn smoke_block_ioctl_erase_needs_a_writer() -> TestResult {
     const BLKDISCARD: u32 = 0x1277;
     const BLKSECDISCARD: u32 = 0x127D;
     const BLKZEROOUT: u32 = 0x127F;
-    let disk = Arc::new(DiscardBlk(IrqSafeSpinLock::new(
+    let disk = TcbArc::new(DiscardBlk(IrqSafeSpinLock::new(
         alloc::vec![0x5a; 64 * 512],
     )));
     let file = BlockFile::from_dev(disk.clone());

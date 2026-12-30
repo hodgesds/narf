@@ -1710,7 +1710,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         "iwlwifi-pci-pm",
         cap,
         device,
-        alloc::sync::Arc::new(move || narf_bus::wakeup::device_may_wakeup(&device)),
+        narf_lib::tcb_arena::TcbArc::new(move || narf_bus::wakeup::device_may_wakeup(&device)),
     );
     if let Some(owner) = startup {
         bootstrap::schedule(owner);

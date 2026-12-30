@@ -7,10 +7,12 @@
 use super::*;
 use alloc::string::String;
 use core::num::NonZeroU64;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_wireless::ap_control::RadioControlRetirement;
 
 pub(in crate::iwlwifi) struct Child {
-    me: Weak<Self>,
+    me: TcbWeak<Self>,
     parent: Parent,
     name: String,
     own: [u8; 6],
@@ -77,8 +79,8 @@ impl Child {
         name: &str,
         own: [u8; 6],
         namespace: u64,
-    ) -> Result<Arc<Self>, WirelessError> {
-        let child = Arc::new_cyclic(|me| Self {
+    ) -> Result<TcbArc<Self>, WirelessError> {
+        let child = TcbArc::new_cyclic(|me| Self {
             me: me.clone(),
             parent: parent.clone(),
             name: String::from(name),
@@ -112,7 +114,7 @@ impl Child {
             })
             .map_err(|_| WirelessError::Denied)?;
         let physical = parent.iface();
-        let iface: Arc<dyn WirelessNetIface> = child.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = child.clone();
         let wdev = match narf_wireless::registry::register_control(&physical, iface.clone()) {
             Ok(wdev) => wdev,
             Err(_) => {
@@ -155,7 +157,7 @@ impl Child {
         }
         authority.check_for(self)?;
         let metadata = self.metadata()?;
-        let iface: Arc<dyn WirelessNetIface> = self.me.upgrade().ok_or(WirelessError::Denied)?;
+        let iface: TcbArc<dyn WirelessNetIface> = self.me.upgrade().ok_or(WirelessError::Denied)?;
         let role = { self.role.lock().observe() };
         let request = Request::capture(
             authority,
@@ -173,7 +175,7 @@ impl Child {
         Ok(request)
     }
     fn enqueue(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         operation: Operation,
         authority: Option<RadioControlAuthority>,
         request: Option<Arc<Request>>,
@@ -253,7 +255,7 @@ impl Child {
     /// One retained physical worker drives every command/retirement, including
     /// when the original borrowed nl80211 Future is dropped. Actual providers
     /// wake this same worker; its 1ms timer also invokes generic cap epochs.
-    pub(super) fn step(self: &Arc<Self>, cx: &mut Context<'_>) -> bool {
+    pub(super) fn step(self: &TcbArc<Self>, cx: &mut Context<'_>) -> bool {
         let _ = super::super::super::progress::poll_work(&self.work, cx);
         self.complete();
         if self.stop_requested.load(Ordering::Acquire) {
@@ -295,7 +297,9 @@ impl Child {
         }
         self.active()
     }
-    pub(in crate::iwlwifi) async fn stop_retained(self: &Arc<Self>) -> Result<(), WirelessError> {
+    pub(in crate::iwlwifi) async fn stop_retained(
+        self: &TcbArc<Self>,
+    ) -> Result<(), WirelessError> {
         if !self.active() {
             return Ok(());
         }
@@ -711,7 +715,7 @@ impl WirelessNetIface for Child {
         Err(WirelessError::NotSupported)
     }
 }
-struct Registered(Arc<Child>);
+struct Registered(TcbArc<Child>);
 impl Interface for Registered {
     fn name(&self) -> &str {
         self.0.name()

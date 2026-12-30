@@ -11,7 +11,7 @@
 //! covers it, so that the peer sends the missing data alone, and it takes effect with the
 //! segment that fills the gap.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -71,7 +71,7 @@ fn hold(t: &mut Tcb, seq: u32, payload_len: usize) {
 /// `tcp_fin`: what a segment, whose data is queued, tells of the peer's FIN. Whether the
 /// stream ends with it. The callers in FIN-WAIT leave the state themselves.
 pub(super) fn receive(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &TcbArc<IrqSafeSpinLock<Tcb>>,
     hdr: &TcpHeader,
     payload_len: usize,
 ) -> bool {

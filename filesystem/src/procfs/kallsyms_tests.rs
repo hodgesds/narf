@@ -13,10 +13,10 @@
 //! `userspace/src/abi_kallsyms_tests.rs`.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_observability::kallsyms as ksyms;
@@ -72,7 +72,7 @@ fn set_hook(hook: fn(u32) -> bool) {
 }
 
 /// `open("/proc/kallsyms", O_RDONLY)` as `sys_open` performs it.
-fn open() -> Result<Arc<dyn FileOps>, &'static str> {
+fn open() -> Result<TcbArc<dyn FileOps>, &'static str> {
     let node = super::super::ProcRoot
         .lookup("kallsyms")
         .ok_or("/proc/kallsyms does not exist")?;

@@ -18,6 +18,7 @@ use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, ReadOptions, Stat, POLL_ERR,
     POLL_HUP, POLL_IN,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{readiness::Readiness, sync::SharedRegistryLock};
 
 pub const PER_CORE: usize = 512 * 1024;
@@ -408,14 +409,14 @@ fn properties(mut address: u64, user: &dyn IoctlContext) -> Result<Config, FsErr
     Ok(config)
 }
 pub(crate) async fn open(
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     address: u64,
     user: &dyn IoctlContext,
 ) -> Result<u64, FsError> {
     open_with_gate(backend, address, user, Gate::PHYSICAL).await
 }
 async fn open_with_gate(
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     address: u64,
     user: &dyn IoctlContext,
     gate: Gate,
@@ -466,7 +467,7 @@ impl Drop for PendingOpen {
 
 struct File {
     session: crate::domain::Owned<Arc<Session>>,
-    backend: crate::domain::Owned<Arc<dyn UserBackend>>,
+    backend: crate::domain::Owned<TcbArc<dyn UserBackend>>,
     gate: Gate,
 }
 impl core::fmt::Debug for File {

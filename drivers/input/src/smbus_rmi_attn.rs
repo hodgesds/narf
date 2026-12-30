@@ -138,6 +138,7 @@
 //! when a query read fails.
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::format;
 use alloc::string::String;
@@ -949,10 +950,7 @@ fn register_rmi_pm() {
     if PM_HOOK_REGISTERED.swap(true, Ordering::AcqRel) {
         return;
     }
-    narf_power::system_pm::register_async_system_pm(
-        "rmi4-smbus",
-        narf_lib::sync::shared_arc(RmiSystemPm),
-    );
+    narf_power::system_pm::register_async_system_pm("rmi4-smbus", TcbArc::new(RmiSystemPm));
 }
 
 #[derive(Debug)]

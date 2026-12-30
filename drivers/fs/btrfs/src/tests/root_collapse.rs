@@ -6,8 +6,9 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
-type CollapseVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type CollapseVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// Every tree whose root a commit records in a ROOT_ITEM: the item's
 /// generation must be the root block's own (Linux reads the root with

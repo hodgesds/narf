@@ -68,7 +68,7 @@ pub const EXT2_ROOT_INO: u32 = 2;
 //
 // Wires the ext2/3/4 driver into narf_filesystem::root_mount so the
 // boot path's auto-mount walker can construct an Ext2Volume from
-// any `Arc<dyn BlockDeviceSync>` whose superblock detect_filesystem
+// any `TcbArc<dyn BlockDeviceSync>` whose superblock detect_filesystem
 // classified as `FsType::Ext`.
 //
 // Path:
@@ -94,11 +94,12 @@ pub fn register_initcalls() {
 /// Errors bubble up unchanged so the root-mount walker can log the
 /// reason and try the next candidate device.
 fn ext_factory(
-    dev: alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+    dev: narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     let read_only = dev.is_read_only();
     let volume = registry::mount(dev, read_only)?;
-    Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+    Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
 }
 
 /// Register named mount constructors without mounting a volume.
@@ -113,14 +114,16 @@ pub fn register_fstypes() {
 /// `mount -t ext2 <source>`: the rename flags are those of `fs/ext2`.
 fn build_ext2(
     request: &narf_filesystem::MountRequest<'_>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     build_typed(request, true)
 }
 
 /// `mount -t ext3 <source>` and `mount -t ext4 <source>`.
 fn build_named(
     request: &narf_filesystem::MountRequest<'_>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     build_typed(request, false)
 }
 
@@ -137,7 +140,8 @@ fn build_named(
 fn build_typed(
     request: &narf_filesystem::MountRequest<'_>,
     ext2_type: bool,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     use narf_filesystem::FsError;
     use volume::sb_state::Refusal;
 
@@ -159,11 +163,11 @@ fn build_typed(
     if !read_only && volume.is_read_only() {
         return match volume.refusal() {
             Some(Refusal::ReadOnlyFeature) => {
-                Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+                Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
             }
             Some(Refusal::Unsupported(_)) => Err(FsError::InvalidData),
             Some(Refusal::Gate(_)) | None => Err(FsError::ReadOnly),
         };
     }
-    Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+    Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
 }

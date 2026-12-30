@@ -34,6 +34,11 @@ use core::fmt::Write as _;
 use narf_wireless::scan::BssSecurity;
 use narf_wireless::{AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessError};
 
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
+#[cfg(feature = "builtin")]
+use narf_lib::tcb_arena::TcbArc;
+
 /// What to do once the netdev is registered.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AutoCfg {
@@ -397,7 +402,7 @@ pub const MAX_FAILURES: u32 = 6;
 /// [`RETRY_MS`] while not connected (link loss reconnects), until
 /// [`MAX_FAILURES`] attempts in a row failed. Scan-only configurations
 /// run once.
-pub async fn run<I: KernelConnect + ?Sized>(dev: alloc::sync::Arc<I>, cfg: AutoCfg) {
+pub async fn run<I: KernelConnect + ?Sized>(dev: TcbArc<I>, cfg: AutoCfg) {
     let mut failures = 0;
     loop {
         if dev.connected_bssid().is_none() {

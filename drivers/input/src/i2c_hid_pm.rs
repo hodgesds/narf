@@ -64,6 +64,7 @@
 //! by the pump's bus-error retry).
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -459,10 +460,7 @@ pub fn register_pm() {
     if HOOK_REGISTERED.swap(true, Ordering::AcqRel) {
         return;
     }
-    narf_power::system_pm::register_async_system_pm(
-        "i2c-hid",
-        narf_lib::sync::shared_arc(I2cHidSystemPm),
-    );
+    narf_power::system_pm::register_async_system_pm("i2c-hid", TcbArc::new(I2cHidSystemPm));
 }
 
 /// Test hook: drop every recorded device (and the hook flag, so a

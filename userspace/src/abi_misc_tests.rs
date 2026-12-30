@@ -11,6 +11,7 @@
 //! firmware-install. Shares the harness in [`crate::abi_test_support`].
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const BAD_PTR: u64 = 0x0001_0000_0000_0000;
 
@@ -199,7 +200,7 @@ fn smoke_abi_misc_fb_connect_needs_the_device() -> TestResult {
         let fb0 = |perms: u16, minor: u32| {
             let rdev = narf_filesystem::devfs::linux_makedev(29, minor);
             drop(narf_filesystem::devfs::__test_swap_fb0(Some(
-                alloc::sync::Arc::new(Fb0 { perms, rdev }),
+                narf_lib::tcb_arena::TcbArc::new(Fb0 { perms, rdev }),
             )));
         };
         let lowest_free_fd = || {
@@ -245,7 +246,7 @@ kernel_test_in!("syscall_abi", smoke_abi_misc_fb_connect_needs_the_device);
 /// The file of an open that the kernel makes for itself never has a descriptor.
 fn smoke_abi_misc_a_kept_file_has_no_descriptor() -> TestResult {
     with_setup(|| {
-        let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = alloc::sync::Arc::new(Fb0 {
+        let ops: TcbArc<dyn narf_filesystem::FileOps> = narf_lib::tcb_arena::TcbArc::new(Fb0 {
             perms: 0o600,
             rdev: 0,
         });
@@ -263,7 +264,7 @@ fn smoke_abi_misc_a_kept_file_has_no_descriptor() -> TestResult {
             return Err("a kept file got a descriptor");
         }
         let file = kept.lock().take();
-        if !file.is_some_and(|file| alloc::sync::Arc::ptr_eq(&file.ops, &ops)) {
+        if !file.is_some_and(|file| narf_lib::tcb_arena::TcbArc::ptr_eq(&file.ops, &ops)) {
             return Err("the file that was opened is not the one that was kept");
         }
         let again = crate::fd::reserve(FAKE_TASK).map(|reservation| reservation.fd());

@@ -26,6 +26,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -148,7 +149,7 @@ kernel_test_in!(
 fn smoke_sysfs_notify_during_show_remains_pending() -> TestResult {
     use crate::{DirOps, POLL_ERR};
     let node = Kobject::new_root("notify-during-show");
-    let weak = Arc::downgrade(&node);
+    let weak = TcbArc::downgrade(&node);
     kobject_add_attr(&node, "value", move || {
         if let Some(node) = weak.upgrade() {
             crate::sysfs::kobject_notify(&node, "value");
@@ -212,7 +213,7 @@ fn smoke_input_hotplug_publication() -> TestResult {
             return None;
         }
         crate::sysfs::populate_input_class();
-        if !Arc::ptr_eq(&input, &parent.get_child(&alloc::format!("input{}", n))?)
+        if !TcbArc::ptr_eq(&input, &parent.get_child(&alloc::format!("input{}", n))?)
             || !reader.drain(16).is_empty()
         {
             return None;
@@ -331,10 +332,10 @@ impl core::fmt::Debug for FakeBlock {
 }
 
 impl FakeBlock {
-    // Returns Arc<dyn BlockDeviceSync> rather than Self so callers get the trait object directly.
+    // Returns TcbArc<dyn BlockDeviceSync> rather than Self so callers get the trait object directly.
     #[allow(clippy::new_ret_no_self)]
-    fn new(lba_size: u32, cap: u64) -> Arc<dyn narf_block::BlockDeviceSync> {
-        Arc::new(Self {
+    fn new(lba_size: u32, cap: u64) -> TcbArc<dyn narf_block::BlockDeviceSync> {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![
                 0u8;
                 (lba_size as usize) * (cap as usize)
@@ -1832,7 +1833,7 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         // relies on the guarded block's strong reference count.
         if narf_block::block_devices()
             .iter()
-            .any(|dev| Arc::strong_count(&dev.dev) != 2)
+            .any(|dev| TcbArc::strong_count(&dev.dev) != 2)
         {
             return TestResult::Fail("sysfs retains an open block handle");
         }
@@ -1845,7 +1846,7 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         {
             return TestResult::Fail("removed block leaves stale discovery links");
         }
-        if !Arc::ptr_eq(&survivor, &canonical.get_child("smoke-refresh1").unwrap())
+        if !TcbArc::ptr_eq(&survivor, &canonical.get_child("smoke-refresh1").unwrap())
             || survivor.attr_show("dev").as_deref() != Some("259:1\n")
             || devnums.get_symlink("259:1").as_deref()
                 != Some("../../devices/virtual/block/smoke-refresh1")
@@ -1855,7 +1856,7 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         narf_block::registry::register_block_device("smoke-refresh0", FakeBlock::new(512, 16));
         crate::sysfs::refresh_block_devices();
         let replacement = canonical.get_child("smoke-refresh0").unwrap();
-        if Arc::ptr_eq(&first, &replacement)
+        if TcbArc::ptr_eq(&first, &replacement)
             || first.attr_show_result("size") != Err(crate::FsError::NoDevice)
             || replacement.attr_show("size").as_deref() != Some("16\n")
             || replacement
@@ -2802,35 +2803,35 @@ mod perf_x86_layout {
         topology_from(&types[..cpus], true)
     }
 
-    fn layout(ident: X86PmuIdent, topo: Topology) -> Arc<Kobject> {
+    fn layout(ident: X86PmuIdent, topo: Topology) -> TcbArc<Kobject> {
         let devices = Kobject::new_root("devices");
         populate_core_pmus(&devices, &ident, move || topo);
         devices
     }
 
-    fn node(dir: &Arc<Kobject>, path: &[&str]) -> Option<Arc<Kobject>> {
+    fn node(dir: &TcbArc<Kobject>, path: &[&str]) -> Option<TcbArc<Kobject>> {
         path.iter()
             .try_fold(dir.clone(), |node, part| node.get_child(part))
     }
 
-    fn read(dir: &Arc<Kobject>, path: &[&str], name: &str) -> Option<String> {
+    fn read(dir: &TcbArc<Kobject>, path: &[&str], name: &str) -> Option<String> {
         node(dir, path)?.attr_show(name)
     }
 
-    fn names(dir: &Arc<Kobject>, path: &[&str]) -> Vec<&'static str> {
+    fn names(dir: &TcbArc<Kobject>, path: &[&str]) -> Vec<&'static str> {
         let mut names = node(dir, path).map_or_else(Vec::new, |n| n.attr_names());
         names.sort_unstable();
         names
     }
 
-    fn children(dir: &Arc<Kobject>) -> Vec<String> {
+    fn children(dir: &TcbArc<Kobject>) -> Vec<String> {
         let mut names = dir.child_names();
         names.sort_unstable();
         names
     }
 
     /// Every `(name, value)` reads back exactly.
-    fn all_match<V: AsRef<str>>(dir: &Arc<Kobject>, path: &[&str], want: &[(&str, V)]) -> bool {
+    fn all_match<V: AsRef<str>>(dir: &TcbArc<Kobject>, path: &[&str], want: &[(&str, V)]) -> bool {
         want.iter()
             .all(|(name, value)| read(dir, path, name).as_deref() == Some(value.as_ref()))
     }
@@ -3193,7 +3194,7 @@ kernel_test_in!("filesystem", smoke_sysfs_thp_defrag_contains_never);
 // checks the value + that the class enumerates its device(s).
 
 /// Read+trim a kobject attr, or None if absent.
-fn attr_trimmed(kobj: &Arc<crate::sysfs::Kobject>, name: &str) -> Option<String> {
+fn attr_trimmed(kobj: &TcbArc<crate::sysfs::Kobject>, name: &str) -> Option<String> {
     kobj.attr_show(name).map(|s| s.trim().to_string())
 }
 
@@ -3875,7 +3876,7 @@ fn smoke_sysfs_alarmtimer_device() -> TestResult {
         {
             return Err("uevent or modalias");
         }
-        let link = |dir: &Option<Arc<crate::sysfs::Kobject>>| {
+        let link = |dir: &Option<TcbArc<crate::sysfs::Kobject>>| {
             dir.as_ref().and_then(|dir| dir.get_symlink(NAME))
         };
         if link(&devices).as_deref() != Some("../../../class/rtc/rtc0/alarmtimer.99.auto")

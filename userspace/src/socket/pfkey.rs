@@ -44,7 +44,7 @@ impl SocketFile {
     }
 
     /// `pfkey_ops`.
-    pub(super) fn dispatch_pfkey(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_pfkey(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         let Some(sock) = self.pfkey_sock() else {
             return SocketOpResult::Err(SockError::BadFd);
         };

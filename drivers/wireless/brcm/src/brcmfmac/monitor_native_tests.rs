@@ -8,6 +8,7 @@
 use super::*;
 use crate::brcmfmac::runtime_tests::station_model::monitor_model::Profile;
 use narf_capabilities::{Cap, Invoke};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::raw_sock::{PacketSock, ETH_P_ALL, SOCK_RAW};
 use narf_wireless::WirelessNetIface;
 fn run<F: Future>(future: F) -> F::Output {
@@ -55,10 +56,10 @@ fn raw(tsft: bool) -> Vec<u8> {
     bytes
 }
 struct Bound {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     bus: Handle,
     admin: narf_net::AdminHandle,
-    socket: Arc<PacketSock>,
+    socket: TcbArc<PacketSock>,
     database: Arc<narf_wireless::reg::db::Database>,
     name: String,
 }
@@ -94,7 +95,7 @@ impl Bound {
         })
         .map_err(|_| "monitor original administrative owner")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = device.clone();
         narf_wireless::registry::register(iface);
         run(device.monitor_fixture_setup(database.clone()))
             .map_err(|_| "monitor actual format discovery/target binding")?;

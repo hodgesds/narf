@@ -9,11 +9,11 @@
 //! waits at. What a program has the network keep is charged to its own, and so is
 //! a new process.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sysctl::ipv4;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::SockMemcg;
 use narf_net::sk_mem::{ProtoMem, SkMem, TCP_MEM, UDP_MEM};
 
@@ -69,7 +69,11 @@ fn current() -> Result<usize, &'static str> {
 }
 
 /// Send as the task in the test cgroup. All else here is done by no task.
-fn send(socket: &Arc<SocketFile>, buf: &[u8], addr: Option<&SockAddr>) -> Result<u64, SockError> {
+fn send(
+    socket: &TcbArc<SocketFile>,
+    buf: &[u8],
+    addr: Option<&SockAddr>,
+) -> Result<u64, SockError> {
     narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
     let sent = socket.dispatch_op(SocketOp::Send {
         buf,
@@ -84,7 +88,7 @@ fn send(socket: &Arc<SocketFile>, buf: &[u8], addr: Option<&SockAddr>) -> Result
     }
 }
 
-fn receive(socket: &Arc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError> {
+fn receive(socket: &TcbArc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError> {
     match socket.dispatch_op(SocketOp::Recv { buf, flags: 0 }) {
         SocketOpResult::Received { n, .. } => Ok(n),
         SocketOpResult::Err(error) => Err(error),
@@ -95,8 +99,8 @@ fn receive(socket: &Arc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError>
 /// `from` sends to `to`: charged while it waits, given back when it is
 /// received, and refused with nothing queued when the cgroup has no memory.
 fn charged_while_queued(
-    from: &Arc<SocketFile>,
-    to: &Arc<SocketFile>,
+    from: &TcbArc<SocketFile>,
+    to: &TcbArc<SocketFile>,
     addr: Option<&SockAddr>,
 ) -> Result<(), &'static str> {
     const LEN: usize = 10_000;
@@ -223,7 +227,7 @@ fn stat(key: &str) -> Result<usize, &'static str> {
 }
 
 /// Make a socket as the task in the test cgroup.
-fn open_socket(domain: u16, kind: u32) -> Arc<SocketFile> {
+fn open_socket(domain: u16, kind: u32) -> TcbArc<SocketFile> {
     narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
     let socket = SocketFile::new(domain, kind);
     narf_memory::install_cgroup_pid_provider(|| None);

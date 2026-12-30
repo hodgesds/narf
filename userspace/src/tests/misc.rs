@@ -6,6 +6,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn smoke_userspace_syscall_table_roundtrip() -> TestResult {
     use crate::{Syscall, SyscallTable};
@@ -3684,9 +3685,9 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
     }
     struct StubDir;
     impl DirOps for StubDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "f" {
-                Some(Arc::new(StubFile))
+                Some(TcbArc::new(StubFile))
             } else {
                 None
             }
@@ -3697,8 +3698,8 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
     }
     struct StubFs;
     impl FsInstance for StubFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(StubDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(StubDir)
         }
         fn name(&self) -> &str {
             "stub_abi"

@@ -24,6 +24,7 @@ use core::{
 use narf_bus::{bar, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{
     id::DomainId,
     shared_alloc::SharedAllocFuture,
@@ -3187,7 +3188,7 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     // System power management (#779): one registry entry fans out
     // over every probed controller. Registration is idempotent on
     // the name, so re-probe is safe.
-    narf_power::device_pm::register_device_pm_ops("hda", shared_arc(HdaSystemPm));
+    narf_power::device_pm::register_device_pm_ops("hda", TcbArc::new(HdaSystemPm));
     Ok(())
 }
 

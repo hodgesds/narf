@@ -59,7 +59,7 @@ pub mod tnc;
 mod tests;
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_drivers_storage_mtd::ubi::{self, UbiVolumeDesc, VolumeMode};
@@ -75,6 +75,8 @@ use crate::format::{
 };
 use crate::fs::Ubifs;
 use crate::scan::ubi_err;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// `assert=`: what a failed internal check does.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -159,11 +161,11 @@ pub struct UbifsVolume {
     pub(crate) fs: Ubifs,
     pub(crate) dev: u64,
     opts: IrqSafeSpinLock<MountOpts>,
-    self_weak: Weak<UbifsVolume>,
+    self_weak: TcbWeak<UbifsVolume>,
     /// The fscrypt master keys added on this filesystem (`s_master_keys`).
     pub(crate) fscrypt: Keyring,
     /// Inodes unlocked with an fscrypt key, for key removal to lock.
-    unlocked: IrqSafeSpinLock<TcbChunks<Weak<node::UbifsNode>>>,
+    unlocked: IrqSafeSpinLock<TcbChunks<TcbWeak<node::UbifsNode>>>,
 }
 
 impl core::fmt::Debug for UbifsVolume {
@@ -177,7 +179,7 @@ impl core::fmt::Debug for UbifsVolume {
 
 impl UbifsVolume {
     /// `ubifs_fill_super` for a read-only mount of `vol`.
-    pub fn mount(vol: UbiVolumeDesc, options: &str) -> Result<Arc<Self>, FsError> {
+    pub fn mount(vol: UbiVolumeDesc, options: &str) -> Result<TcbArc<Self>, FsError> {
         let opts = parse_options(options, MountOpts::default())?;
         let fs = mount::mount(vol)?;
         // The root must be a directory (`ubifs_iget` of `UBIFS_ROOT_INO`).
@@ -185,7 +187,7 @@ impl UbifsVolume {
         if root.mode & fs::S_IFMT != fs::S_IFDIR {
             return Err(FsError::InvalidData);
         }
-        Ok(Arc::new_cyclic(|weak| Self {
+        Ok(TcbArc::new_cyclic(|weak| Self {
             fs,
             dev: narf_filesystem::inode_id::alloc_anon_dev(),
             opts: IrqSafeSpinLock::new(opts),
@@ -211,7 +213,7 @@ impl UbifsVolume {
     }
 
     /// Remember a node that unlocked its key.
-    pub(crate) fn track_unlocked(&self, node: Weak<node::UbifsNode>) {
+    pub(crate) fn track_unlocked(&self, node: TcbWeak<node::UbifsNode>) {
         let mut list = self.unlocked.lock();
         list.retain(|w| w.strong_count() > 0);
         list.push(node);
@@ -221,28 +223,28 @@ impl UbifsVolume {
     /// inodes `mk` unlocked, then lock each one nothing else holds. One
     /// still in use keeps its key (`FILES_BUSY`) until it goes.
     pub(crate) async fn fscrypt_lock_files(&self, mk: &Arc<MasterKey>) -> Result<(), FsError> {
-        let nodes: Vec<Arc<node::UbifsNode>> = narf_lib::sync::snapshot_pre_reserved(
+        let nodes: Vec<TcbArc<node::UbifsNode>> = narf_lib::sync::snapshot_pre_reserved(
             || self.unlocked.lock(),
             |list| list.len(),
-            |list, nodes| nodes.extend(list.iter().filter_map(Weak::upgrade)),
+            |list, nodes| nodes.extend(list.iter().filter_map(TcbWeak::upgrade)),
         );
         let nodes: Vec<_> = nodes.into_iter().filter(|n| n.fscrypt_uses(mk)).collect();
         let targets: Vec<usize> = nodes
             .iter()
-            .map(|n| Arc::as_ptr(n) as *const () as usize)
+            .map(|n| TcbArc::as_ptr(n) as *const () as usize)
             .collect();
         narf_filesystem::evict_inode_dentries(&targets).await;
         for n in nodes {
             // This walk's reference is the only one left on an inode
             // nothing uses.
-            if Arc::strong_count(&n) == 1 {
+            if TcbArc::strong_count(&n) == 1 {
                 n.fscrypt_lock(mk);
             }
         }
         Ok(())
     }
 
-    fn arc(&self) -> Arc<Self> {
+    fn arc(&self) -> TcbArc<Self> {
         self.self_weak.upgrade().expect("volume alive while in use")
     }
 
@@ -265,7 +267,7 @@ impl Drop for UbifsVolume {
 }
 
 impl FsInstance for UbifsVolume {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let inode = self.fs.iget(UBIFS_ROOT_INO).unwrap_or_else(|_| fs::Inode {
             inum: UBIFS_ROOT_INO,
             mode: fs::S_IFDIR | 0o755,
@@ -440,7 +442,7 @@ pub fn open_ubi(source: &str) -> Result<UbiVolumeDesc, FsError> {
     Err(FsError::InvalidData)
 }
 
-fn build(req: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn build(req: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     // Options are checked before the volume is opened, as Linux parses
     // them before `ubifs_get_tree`.
     parse_options(req.options, MountOpts::default())?;
@@ -449,7 +451,7 @@ fn build(req: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
         return Err(FsError::ReadOnly);
     }
     let vol = open_ubi(req.source)?;
-    let fs = UbifsVolume::mount(vol, req.options)? as Arc<dyn FsInstance>;
+    let fs = UbifsVolume::mount(vol, req.options)? as TcbArc<dyn FsInstance>;
     use narf_filesystem::sb_flags::{update, RDONLY};
     update(&fs, RDONLY, RDONLY);
     Ok(fs)

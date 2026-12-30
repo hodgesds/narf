@@ -5,6 +5,7 @@
 //! API77 retained CLIENT Radio FRAME, original source and terminal cleanup.
 use super::super::{ap_host as host, p2p_client_request as source};
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 impl Device {
     pub(in crate::iwlwifi) fn client_receive_epoch(&self) -> Option<u64> {
         (self.mode.load(Ordering::Acquire) == 8
@@ -144,7 +145,7 @@ impl Device {
                 if !owner
                     .ap_hardware()
                     .p2p_client_native()
-                    .is_some_and(|current| Arc::ptr_eq(&current, &actual.native))
+                    .is_some_and(|current| TcbArc::ptr_eq(&current, &actual.native))
                 {
                     return Err("API77 client FRAME original native owner changed");
                 }

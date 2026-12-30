@@ -31,6 +31,7 @@ extern crate alloc;
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -58,7 +59,7 @@ fn wait_for_notify_interval() {
 }
 
 /// The number that `cgroup.stat` of `dir` has for `key`.
-fn stat_count(dir: &Arc<dyn DirOps>, key: &str) -> u64 {
+fn stat_count(dir: &TcbArc<dyn DirOps>, key: &str) -> u64 {
     let text = read_attr(dir, "cgroup.stat").unwrap_or_default();
     let number = text.lines().find_map(|line| {
         let (name, number) = line.split_once(' ')?;
@@ -96,12 +97,12 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     }
 }
 
-fn root_dir() -> Arc<dyn DirOps> {
+fn root_dir() -> TcbArc<dyn DirOps> {
     CgroupFs::new().root()
 }
 
 /// Read an attribute file's full contents as a String.
-fn read_attr(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
+fn read_attr(dir: &TcbArc<dyn DirOps>, name: &str) -> Option<String> {
     let f = dir.lookup(name)?;
     let mut out = String::new();
     let mut off = 0u64;
@@ -118,7 +119,7 @@ fn read_attr(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
 }
 
 /// Write bytes to an attribute file. Returns Ok(()) on success.
-fn write_attr(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> {
+fn write_attr(dir: &TcbArc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> {
     let f = dir.lookup(name).ok_or(())?;
     match poll_once(f.write(0, data)) {
         Some(Ok(_)) => Ok(()),
@@ -128,7 +129,7 @@ fn write_attr(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> 
 
 /// Move a pid into `dir`'s cgroup via a cgroup.procs write. No task has the pids of
 /// these tests, so a new one is first put where every process starts.
-fn attach_pid(dir: &Arc<dyn DirOps>, pid: u64) -> Result<(), ()> {
+fn attach_pid(dir: &TcbArc<dyn DirOps>, pid: u64) -> Result<(), ()> {
     if !crate::cgroupfs::names_a_process(pid) {
         crate::cgroupfs::attach_to_root(pid);
     }
@@ -159,8 +160,8 @@ fn as_user<R>(body: impl FnOnce() -> R) -> R {
             (USER_ID, USER_ID)
         }
     }
-    fn user() -> Arc<dyn Credential> {
-        Arc::new(User)
+    fn user() -> TcbArc<dyn Credential> {
+        TcbArc::new(User)
     }
 
     let saved = __test_swap_current_cred_hook(Some(user));
@@ -170,7 +171,7 @@ fn as_user<R>(body: impl FnOnce() -> R) -> R {
 }
 const USER_ID: u32 = 1000;
 
-fn enumerate_has(dir: &Arc<dyn DirOps>, name: &str, ft: FileType) -> bool {
+fn enumerate_has(dir: &TcbArc<dyn DirOps>, name: &str, ft: FileType) -> bool {
     dir.enumerate(0, 256)
         .into_iter()
         .any(|(n, t)| n == name && t == ft)
@@ -452,7 +453,7 @@ fn smoke_cgroup_events_pollpri_edge() -> TestResult {
     // A single, persistent open of cgroup.events — the fd whose edge
     // state we track across transitions (re-looking-up would mint a
     // fresh fd already level with the live generation).
-    let ev: Arc<dyn FileOps> = match child.lookup("cgroup.events") {
+    let ev: TcbArc<dyn FileOps> = match child.lookup("cgroup.events") {
         Some(f) => f,
         None => {
             let _ = poll_once(root.rmdir(name));
@@ -802,7 +803,7 @@ fn smoke_cgroup_freeze_effective() -> TestResult {
             return TestResult::Fail("inner mkdir failed");
         }
     };
-    let cleanup = |outer: &Arc<dyn DirOps>| {
+    let cleanup = |outer: &TcbArc<dyn DirOps>| {
         let _ = write_attr(outer, "cgroup.freeze", b"0");
         let _ = poll_once(outer.rmdir("inner"));
         let _ = poll_once(root_dir().rmdir(name));
@@ -839,8 +840,8 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_freeze_effective);
 // no-internal-process constraint before placing a process in a leaf.
 #[cfg(all(feature = "cgroup-memory", feature = "cgroup-pids"))]
 fn smoke_cgroup_systemd_sequence() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
 
     let root = root_dir();
     let pid: u64 = 3_300_000_030;
@@ -955,7 +956,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_systemd_sequence);
 fn with_root_controller(
     ctrl: &str,
     child: &str,
-    f: impl FnOnce(&Arc<dyn DirOps>) -> TestResult,
+    f: impl FnOnce(&TcbArc<dyn DirOps>) -> TestResult,
 ) -> TestResult {
     let root = root_dir();
     let mut plus = String::from("+");
@@ -963,7 +964,7 @@ fn with_root_controller(
     if write_attr(&root, "cgroup.subtree_control", plus.as_bytes()).is_err() {
         return TestResult::Fail("could not enable controller on root");
     }
-    let disable = |root: &Arc<dyn DirOps>| {
+    let disable = |root: &TcbArc<dyn DirOps>| {
         let mut minus = String::from("-");
         minus.push_str(ctrl);
         let _ = write_attr(root, "cgroup.subtree_control", minus.as_bytes());
@@ -983,7 +984,7 @@ fn with_root_controller(
 
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_pids() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     with_root_controller("pids", "t_pids", |cg| {
         if cg.lookup("pids.max").is_none() {
             return TestResult::Fail("pids.max absent after enabling pids");
@@ -1024,7 +1025,7 @@ fn smoke_cgroup_pids_fork_is_counted_before_it_joins() -> TestResult {
     const PID: u64 = 4_100_000_011;
     const CHILD: u64 = 4_100_000_012;
     const THREAD: u64 = 4_100_000_013;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     with_root_controller("pids", "t_pids_fork_count", |cg| {
         let result = (|| {
             write_attr(cg, "cgroup.subtree_control", b"+pids")
@@ -1035,7 +1036,7 @@ fn smoke_cgroup_pids_fork_is_counted_before_it_joins() -> TestResult {
             };
             attach_pid(&a, PID).map_err(|()| "attaching the pid failed")?;
             write_attr(&a, "pids.max", b"3").map_err(|()| "setting pids.max failed")?;
-            let shows = |dir: &Arc<dyn DirOps>, file: &str, want: &str| {
+            let shows = |dir: &TcbArc<dyn DirOps>, file: &str, want: &str| {
                 read_attr(dir, file).unwrap_or_default().trim() == want
             };
             let count =
@@ -1105,8 +1106,8 @@ fn smoke_cgroup_controllers_take_over_the_tasks() -> TestResult {
 
     const PID: u64 = 4_100_000_031;
     const THREAD: u64 = 4_100_000_032;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpu::CpuController));
     let weight = |id: u64| narf_scheduler::cgroup_cpu_config_for_key(id).map(|cfg| cfg.weight);
     let limited =
         |id: u64| narf_scheduler::cgroup_cpu_config_for_key(id).is_some_and(|cfg| cfg.quota != 0);
@@ -1129,7 +1130,7 @@ fn smoke_cgroup_controllers_take_over_the_tasks() -> TestResult {
             for _ in 0..2 {
                 write_attr(top, "cgroup.subtree_control", b"+pids +cpu")
                     .map_err(err("enabling the controllers failed"))?;
-                let count = |dir: &Arc<dyn DirOps>| read_attr(dir, "pids.current");
+                let count = |dir: &TcbArc<dyn DirOps>| read_attr(dir, "pids.current");
                 if count(&child).unwrap_or_default().trim() != "2"
                     || count(top).unwrap_or_default().trim() != "2"
                 {
@@ -1195,7 +1196,7 @@ fn smoke_cgroup_cpu_fork_meets_a_controller_that_goes() -> TestResult {
     let limited =
         || narf_scheduler::cgroup_cpu_config_for_key(PID).is_some_and(|config| config.quota != 0);
     for level_goes_first in [true, false] {
-        let top: Arc<dyn ControllerState> = controller.new_state(None);
+        let top: TcbArc<dyn ControllerState> = controller.new_state(None);
         let level = controller.new_state(Some(top.clone()));
         let written = top.write("cpu.max", b"50000 100000").is_ok();
         // The fork saw both levels, and the one that goes does not know of it.
@@ -1232,7 +1233,7 @@ fn smoke_cgroup_cpu_move_keeps_a_limit() -> TestResult {
     use crate::cgroupfs::with_chain_states;
 
     const PID: u64 = 4_100_371_105;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpu::CpuController));
     let limited =
         || narf_scheduler::cgroup_cpu_config_for_key(PID).is_some_and(|config| config.quota != 0);
     with_root_controller("cpu", "t_cpu_move", |cg| {
@@ -1269,7 +1270,7 @@ fn smoke_cgroup_cpu_fork_meets_a_move() -> TestResult {
     let controller = crate::cgroupfs::cpu::CpuController;
     let weight = || narf_scheduler::cgroup_cpu_config_for_key(PID).map(|config| config.weight);
     for fork_looks_first in [true, false] {
-        let top: Arc<dyn ControllerState> = controller.new_state(None);
+        let top: TcbArc<dyn ControllerState> = controller.new_state(None);
         let from = controller.new_state(Some(top.clone()));
         let to = controller.new_state(Some(top.clone()));
         let set =
@@ -1320,7 +1321,7 @@ fn smoke_cgroup_kill_is_seen_by_a_fork() -> TestResult {
         };
         attach_pid(&leaf, PID).map_err(|()| "attaching the pid failed")?;
         let begin = || crate::cgroupfs::can_fork(PID, PID).ok_or("a fork was refused");
-        let kill = |dir: &Arc<dyn DirOps>| {
+        let kill = |dir: &TcbArc<dyn DirOps>| {
             write_attr(dir, "cgroup.kill", b"1").map_err(|()| "writing cgroup.kill failed")
         };
         kill(&top)?;
@@ -1362,7 +1363,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_kill_is_seen_by_a_fork);
 
 #[cfg(feature = "cgroup-misc")]
 fn smoke_cgroup_misc() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::misc::MiscController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::misc::MiscController));
     crate::cgroupfs::misc::register_misc_resource("testres", 100);
     with_root_controller("misc", "t_misc", |cg| {
         if cg.lookup("misc.max").is_none() {
@@ -1412,7 +1413,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_psi);
 
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_memory() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_mem", |cg| {
         if cg.lookup("memory.max").is_none() || cg.lookup("memory.current").is_none() {
             return TestResult::Fail("memory.* files absent after enabling memory");
@@ -1473,7 +1474,7 @@ fn smoke_cgroup_memory_protection_is_shared_by_siblings() -> TestResult {
     const PIDS: [u64; 2] = [4_200_000_031, 4_200_000_032];
     const NAMES: [&str; 2] = ["one", "other"];
     const PAGES: [u64; 2] = [16, 48];
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_mem_protection", |above| {
         if write_attr(above, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enable memory on the cgroup above failed");
@@ -1500,7 +1501,7 @@ fn smoke_cgroup_memory_protection_is_shared_by_siblings() -> TestResult {
             if ids.contains(&0) || top == 0 {
                 return Err("a cgroup has no id");
             }
-            let set = |group: &Arc<dyn DirOps>, name: &str, pages: u64| {
+            let set = |group: &TcbArc<dyn DirOps>, name: &str, pages: u64| {
                 write_attr(group, name, alloc::format!("{}", pages * PAGE).as_bytes())
                     .map_err(|_| "a protection was refused")
             };
@@ -1558,7 +1559,7 @@ kernel_test_in!(
 // included so systemd reads them back rather than hitting ENOENT.
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_memory_limit_files_read_clean() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_mem_read", |cg| {
         // Unset limits read back as "max\n"; the two "current" counters as
         // "0\n"; min/low as "0\n". None of these reads may error.
@@ -1613,7 +1614,7 @@ fn registered_dev() -> Option<String> {
 
 #[cfg(feature = "cgroup-io")]
 fn smoke_cgroup_io() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::io::IoController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::io::IoController));
     with_root_controller("io", "t_io", |cg| {
         if cg.lookup("io.weight").is_none() || cg.lookup("io.max").is_none() {
             return TestResult::Fail("io.* files absent after enabling io");
@@ -1668,7 +1669,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_io);
 
 #[cfg(feature = "cgroup-cpu")]
 fn smoke_cgroup_cpu() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpu::CpuController));
     with_root_controller("cpu", "t_cpu", |cg| {
         if cg.lookup("cpu.weight").is_none() || cg.lookup("cpu.max").is_none() {
             return TestResult::Fail("cpu.* files absent after enabling cpu");
@@ -1694,7 +1695,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu);
 
 #[cfg(feature = "cgroup-cpuset")]
 fn smoke_cgroup_cpuset() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpuset::CpuSetController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpuset::CpuSetController));
     with_root_controller("cpuset", "t_cpuset", |cg| {
         if cg.lookup("cpuset.cpus").is_none() || cg.lookup("cpuset.cpus.effective").is_none() {
             return TestResult::Fail("cpuset.* files absent after enabling cpuset");
@@ -1730,7 +1731,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpuset);
 
 // Read `memory.current` for a cgroup as a u64 (0 on any parse trouble).
 #[cfg(feature = "cgroup-memory")]
-fn read_current(cg: &Arc<dyn DirOps>) -> u64 {
+fn read_current(cg: &TcbArc<dyn DirOps>) -> u64 {
     read_attr(cg, "memory.current")
         .unwrap_or_default()
         .trim()
@@ -1800,7 +1801,7 @@ static UNCHARGE_COUNTING_HEAP: UnchargeCountingHeap = UnchargeCountingHeap::new(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_charge_reentrancy_guard() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_mem_reentry", |cg| {
         let pid: u64 = 4_200_000_001;
         if attach_pid(cg, pid).is_err() {
@@ -1862,7 +1863,7 @@ fn smoke_cgroup_uncharge_is_allocation_free() -> TestResult {
     use narf_capabilities::{Cap, Grant};
     use narf_memory::{install_heap_backend, HeapAuthority, SLAB_BACKEND};
 
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_mem_uncharge_noalloc", |cg| {
         let pid: u64 = 4_200_000_005;
         if attach_pid(cg, pid).is_err() {
@@ -1919,7 +1920,7 @@ kernel_test_in!(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_membership_charge_reentry() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_mem_membership_reentry", |cg| {
         let pid: u64 = 4_200_000_101;
         if attach_pid(cg, pid).is_err() {
@@ -1950,7 +1951,7 @@ kernel_test_in!(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_ctrl_state_charge_reentry() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_mem_ctrl_state_reentry", |cg| {
         let pid: u64 = 4_200_000_102;
         if attach_pid(cg, pid).is_err() {
@@ -1982,7 +1983,7 @@ kernel_test_in!(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_ctrl_read_charge_reentry() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_mem_ctrl_read_reentry", |cg| {
         let pid: u64 = 4_200_000_103;
         if attach_pid(cg, pid).is_err() {
@@ -2010,7 +2011,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_ctrl_read_charge_reentry);
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_memory_limit_read_charge_reentry() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_mem_limit_read_reentry", |cg| {
         let pid: u64 = 4_200_000_104;
         if attach_pid(cg, pid).is_err() {
@@ -2050,7 +2051,7 @@ kernel_test_in!(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_memory_max_two_phase() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_mem_max", |cg| {
         let pid: u64 = 4_200_000_002;
         if attach_pid(cg, pid).is_err() {
@@ -2115,7 +2116,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_memory_max_two_phase);
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_memory_max_hierarchy_rollback_and_cas() -> TestResult {
     use crate::cgroupfs::{memory, with_chain_states};
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
 
     with_root_controller("memory", "t_mem_rollback", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
@@ -2218,7 +2219,7 @@ fn smoke_cgroup_memory_high_queues_reclaim() -> TestResult {
     use core::sync::atomic::Ordering;
 
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
 
     // Arm a mock shrinker only to prove that the charge hook does not call it.
     if !narf_memory::reclaim::__register_shrinker_first_for_test(narf_memory::reclaim::Shrinker {
@@ -2322,7 +2323,7 @@ fn smoke_cgroup_memory_max_queues_without_inline_oom() -> TestResult {
     use core::sync::atomic::Ordering;
 
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
 
     if !narf_memory::reclaim::__register_shrinker_first_for_test(narf_memory::reclaim::Shrinker {
         name: "cgroup-max-test",
@@ -2402,7 +2403,7 @@ kernel_test_in!(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_memory_limit_write_drives_enforcement() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
 
     with_root_controller("memory", "t_mem_livelimit", |cg| {
         let pid: u64 = 4_200_000_013;
@@ -2488,7 +2489,7 @@ static SCOPE_RECORDING_OOM_KILLER: ScopeRecordingOomKiller = ScopeRecordingOomKi
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_memory_max_skips_oom_in_charge_hook() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     narf_memory::oom::register_oom_killer(&SCOPE_RECORDING_OOM_KILLER);
     *SCOPED_OOM_PIDS.lock() = None;
 
@@ -2536,7 +2537,7 @@ kernel_test_in!(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_with_chain_states_walk() -> TestResult {
     use crate::cgroupfs::{memory, with_chain_states, ControllerState};
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
 
     let root = root_dir();
     // Enable memory on the root so `mid` (a root child) carries state.
@@ -2596,7 +2597,7 @@ fn smoke_cgroup_with_chain_states_walk() -> TestResult {
     let parse_current = |s: alloc::string::String| s.trim().parse::<u64>().unwrap_or(u64::MAX);
     let mut visited = 0usize;
     let mut before = alloc::vec::Vec::new();
-    with_chain_states(pid, "memory", |s: &Arc<dyn ControllerState>| {
+    with_chain_states(pid, "memory", |s: &TcbArc<dyn ControllerState>| {
         visited += 1;
         before.push(parse_current(s.read("memory.current")));
     });
@@ -2611,7 +2612,7 @@ fn smoke_cgroup_with_chain_states_walk() -> TestResult {
         return TestResult::Fail("chain charge denied");
     }
     let mut after = alloc::vec::Vec::new();
-    with_chain_states(pid, "memory", |s: &Arc<dyn ControllerState>| {
+    with_chain_states(pid, "memory", |s: &TcbArc<dyn ControllerState>| {
         after.push(parse_current(s.read("memory.current")));
     });
     let _ = memory::charge_hook_for_test(pid, -4096);
@@ -2707,7 +2708,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_nested_procs_membership);
 // be reused by a subsequent fork.
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_pids_events_and_free() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     with_root_controller("pids", "t_pids_ev", |cg| {
         if write_attr(cg, "pids.max", b"2").is_err() {
             return TestResult::Fail("set pids.max=2 failed");
@@ -2783,7 +2784,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_pids_events_and_free);
 // the bandwidth counters at zero (no quota spent).
 #[cfg(feature = "cgroup-cpu")]
 fn smoke_cgroup_cpu_nice_and_stat_fields() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpu::CpuController));
     with_root_controller("cpu", "t_cpu_nice", |cg| {
         // nice 0 is the anchor: weight must read back as the default 100.
         if write_attr(cg, "cpu.weight.nice", b"0").is_err() {
@@ -2852,10 +2853,10 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_nice_and_stat_fields);
 // root clears it (detach restore).
 #[cfg(feature = "cgroup-cpu")]
 fn smoke_cgroup_cpu_hierarchy_effective_config() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpu::CpuController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpu::CpuController));
     let root = root_dir();
     let pid: u64 = 4_100_371_101;
-    let run = |root: &Arc<dyn DirOps>| -> Option<&'static str> {
+    let run = |root: &TcbArc<dyn DirOps>| -> Option<&'static str> {
         if write_attr(root, "cgroup.subtree_control", b"+cpu").is_err() {
             return Some("enable cpu on root failed");
         }
@@ -2949,7 +2950,7 @@ fn smoke_cgroup_cpu_max_of_every_level() -> TestResult {
     const DEPTH: usize = 8;
     const PID: u64 = 4_100_371_102;
     let controller = crate::cgroupfs::cpu::CpuController;
-    let mut levels: alloc::vec::Vec<Arc<dyn ControllerState>> = alloc::vec::Vec::new();
+    let mut levels: alloc::vec::Vec<TcbArc<dyn ControllerState>> = alloc::vec::Vec::new();
     for _ in 0..DEPTH {
         levels.push(controller.new_state(levels.last().cloned()));
     }
@@ -3008,7 +3009,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpu_max_of_every_level);
 // the requested list and a non-empty effective mems set.
 #[cfg(feature = "cgroup-cpuset")]
 fn smoke_cgroup_cpuset_mems_and_inherit() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::cpuset::CpuSetController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::cpuset::CpuSetController));
     with_root_controller("cpuset", "t_cpuset_mems", |cg| {
         // Unset: requested lists are empty, but effective inherits the
         // parent (root = all online cpus / all memory nodes).
@@ -3058,7 +3059,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_cpuset_mems_and_inherit);
 // clears a single field.
 #[cfg(feature = "cgroup-io")]
 fn smoke_cgroup_io_stat_and_max_merge() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::io::IoController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::io::IoController));
     with_root_controller("io", "t_io_merge", |cg| {
         // No traffic charged in the test → io.stat is empty (well-formed).
         if !read_attr(cg, "io.stat").unwrap_or_default().is_empty() {
@@ -3128,7 +3129,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_io_stat_and_max_merge);
 // misc.current is well-formed (empty with no accounting).
 #[cfg(feature = "cgroup-misc")]
 fn smoke_cgroup_misc_max_unset_and_current() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::misc::MiscController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::misc::MiscController));
     crate::cgroupfs::misc::register_misc_resource("t_res_b", 4096);
     with_root_controller("misc", "t_misc_unset", |cg| {
         // Linux lists every registered resource even at zero usage.
@@ -3255,7 +3256,7 @@ fn smoke_cgroup_psi_member_stall_counts() -> TestResult {
     }
     task.__test_memstall(false);
 
-    let mem = |d: &Arc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
+    let mem = |d: &TcbArc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
     let (c, p, s) = (mem(&child), mem(&parent), mem(&sibling));
     task.__test_exit();
     task_exited(pid);
@@ -3319,7 +3320,7 @@ fn smoke_cgroup_pressure_off_stops_accounting() -> TestResult {
     task.__test_memstall(false);
 
     let on = write_attr(&child, "cgroup.pressure", b"1").is_ok();
-    let mem = |d: &Arc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
+    let mem = |d: &TcbArc<dyn DirOps>| read_attr(d, "memory.pressure").unwrap_or_default();
     let (c, p) = (mem(&child), mem(&parent));
     task.__test_exit();
     task_exited(pid);
@@ -3467,7 +3468,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_freeze_self_events);
 // while enabled (disabling removes them from a freshly-created child).
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_subtree_control_delegates() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     let root = root_dir();
     let name = "t_deleg";
     // Before enabling on the root, a fresh child has no pids files.
@@ -3599,7 +3600,7 @@ kernel_test_in!(
 
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_subtree_control_order_and_dependency() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     let root = root_dir();
     let parent_name = "t_sc_order";
     let cleanup = || {
@@ -3675,8 +3676,8 @@ kernel_test_in!(
 
 #[cfg(all(feature = "cgroup-misc", feature = "cgroup-pids"))]
 fn smoke_cgroup_root_controller_file_placement() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::misc::MiscController));
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::misc::MiscController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     crate::cgroupfs::misc::register_misc_resource("t_root_capacity", 77);
     let root = root_dir();
 
@@ -4155,7 +4156,7 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
         attach_pid(&top, READER).map_err(|()| "attaching the namespace's process failed")?;
         unshare_cgroup_ns(READER);
         let mount_ns = crate::MountNamespace::snapshot_global();
-        let fs = Arc::new(CgroupFs::in_namespace(&cgroup_namespace_of(READER)));
+        let fs = TcbArc::new(CgroupFs::in_namespace(&cgroup_namespace_of(READER)));
         mount_ns
             .mount_arc(&crate::bootstrap_mount_authority(), POINT, fs.clone())
             .map_err(|_| "mounting cgroup2 in the mount namespace failed")?;
@@ -4291,7 +4292,7 @@ kernel_test_in!(
 /// who made the cgroup.
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_controller_files_belong_to_who_enables_it() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     let root = root_dir();
     let result = (|| {
         write_attr(&root, "cgroup.subtree_control", b"+pids").map_err(|()| "+pids at the root")?;
@@ -4354,14 +4355,14 @@ fn smoke_cgroup_move_of_a_task_that_exits() -> TestResult {
             (0, 0)
         }
     }
-    fn thread_exits() -> Arc<dyn Credential> {
-        Arc::new(AskedAtExit(|| thread_exited(TID)))
+    fn thread_exits() -> TcbArc<dyn Credential> {
+        TcbArc::new(AskedAtExit(|| thread_exited(TID)))
     }
-    fn process_exits() -> Arc<dyn Credential> {
-        Arc::new(AskedAtExit(|| task_exited(PID)))
+    fn process_exits() -> TcbArc<dyn Credential> {
+        TcbArc::new(AskedAtExit(|| task_exited(PID)))
     }
     fn write_as(
-        dir: &Arc<dyn DirOps>,
+        dir: &TcbArc<dyn DirOps>,
         name: &str,
         id: u64,
         hook: CurrentCredHook,
@@ -4441,7 +4442,7 @@ fn smoke_cgroup_counts_follow_the_tasks() -> TestResult {
     const TID: u64 = 3_300_000_752;
     const OTHER: u64 = 3_300_000_753;
 
-    let count = |dir: &Arc<dyn DirOps>| {
+    let count = |dir: &TcbArc<dyn DirOps>| {
         read_attr(dir, "pids.current").and_then(|text| text.trim().parse::<u64>().ok())
     };
     let root = root_dir();
@@ -4787,7 +4788,7 @@ fn smoke_memcg_kernel_allocations_are_not_charged() -> TestResult {
     use alloc::vec::Vec;
 
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_memcg_kmem", |cg| {
         let pid: u64 = 4_200_000_101;
         if attach_pid(cg, pid).is_err() {
@@ -4866,7 +4867,7 @@ fn smoke_memcg_uncharge_follows_the_page() -> TestResult {
     use alloc::vec::Vec;
 
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     let root = root_dir();
     if write_attr(&root, "cgroup.subtree_control", b"+memory").is_err() {
         return TestResult::Fail("enable memory on root failed");
@@ -4992,7 +4993,7 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
     use alloc::vec::Vec;
 
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_memcg_stat", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enable memory on stat parent failed");
@@ -5014,7 +5015,7 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             cleanup();
             return TestResult::Fail("attach stat pid failed");
         }
-        let snapshot = |cg: &Arc<dyn DirOps>| -> Option<[u64; 4]> {
+        let snapshot = |cg: &TcbArc<dyn DirOps>| -> Option<[u64; 4]> {
             let stat = read_attr(cg, "memory.stat")?;
             Some([
                 stat_value(&stat, "anon")?,
@@ -5029,13 +5030,13 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             "inactive_file",
             "active_file",
         ];
-        let lists = |cg: &Arc<dyn DirOps>| {
+        let lists = |cg: &TcbArc<dyn DirOps>| {
             let stat = read_attr(cg, "memory.stat").unwrap_or_default();
             LISTS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
         };
         let lists_base = [lists(&child), lists(parent)];
         const EVENTS: [&str; 2] = ["pgactivate", "workingset_refault_file"];
-        let events = |cg: &Arc<dyn DirOps>| {
+        let events = |cg: &TcbArc<dyn DirOps>| {
             let stat = read_attr(cg, "memory.stat").unwrap_or_default();
             EVENTS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
         };
@@ -5165,7 +5166,7 @@ kernel_test_in!(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_events_are_hierarchical() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_memcg_events", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enable memory on events parent failed");
@@ -5208,7 +5209,7 @@ fn smoke_memcg_events_are_hierarchical() -> TestResult {
         let _ = narf_memory::reclaim::take_reclaim_request(node);
         crate::cgroupfs::__test_tell_of_memory_events();
         let told_after = told();
-        let max_of = |cg: &Arc<dyn DirOps>, file: &str| {
+        let max_of = |cg: &TcbArc<dyn DirOps>, file: &str| {
             read_attr(cg, file).and_then(|block| stat_value(&block, "max"))
         };
         let counts = (
@@ -5247,7 +5248,7 @@ kernel_test_in!(
 /// reads a byte count, and none of them appears on the root.
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_swap_files() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     let root = root_dir();
     let result = with_root_controller("memory", "t_memcg_swap", |cg| {
         if read_attr(cg, "memory.swap.high").as_deref() != Some("max\n") {
@@ -5288,7 +5289,7 @@ kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_files);
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_swap_charge_hierarchy() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_memcg_swapcharge", |parent| {
         let pid: u64 = 4_200_000_121;
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
@@ -5364,7 +5365,7 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
     const BASE: u64 = 0x0000_0080_3600_0000;
     const PAGES: usize = 4;
 
-    fn run(cg: &Arc<dyn DirOps>, pid: u64, swap_type: u8) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>, pid: u64, swap_type: u8) -> Result<(), &'static str> {
         let shows = |memory: u64, swap: u64| {
             read_current(cg) == memory * 4096
                 && read_attr(cg, "memory.swap.current") == Some((swap * 4096).to_string() + "\n")
@@ -5466,7 +5467,7 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     let area = narf_memory::activate_swap_area(SwapAreaSpec {
         backend: Arc::new(narf_memory::ZramBackend::new()),
         priority: i32::MAX,
@@ -5527,7 +5528,7 @@ fn smoke_memcg_counts_swap_cache() -> TestResult {
         }
     }
 
-    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
         let shows = |keys: [&str; 2]| {
             let stat = read_attr(cg, "memory.stat").unwrap_or_default();
             keys.map(|key| stat_value(&stat, key).map(|bytes| bytes / 4096))
@@ -5581,7 +5582,7 @@ fn smoke_memcg_counts_swap_cache() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     let area = narf_memory::activate_swap_area(SwapAreaSpec {
         backend: Arc::new(Slow(ZramBackend::new())),
         priority: i32::MAX,
@@ -5620,7 +5621,7 @@ fn smoke_memcg_counts_faults_and_lazyfree() -> TestResult {
     const PID: u64 = 4_200_000_194;
     const KEYS: [&str; 4] = ["pgfault", "pgmajfault", "pglazyfree", "pglazyfreed"];
 
-    let counts = |cg: &Arc<dyn DirOps>| {
+    let counts = |cg: &TcbArc<dyn DirOps>| {
         let stat = read_attr(cg, "memory.stat").unwrap_or_default();
         KEYS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
     };
@@ -5655,7 +5656,7 @@ fn smoke_memcg_counts_faults_and_lazyfree() -> TestResult {
         Ok([3, taken])
     };
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_faults", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enabling memory below the test cgroup failed");
@@ -5719,7 +5720,7 @@ fn smoke_memcg_counts_the_use_of_file_pages() -> TestResult {
     const PID: u64 = 4_200_000_195;
     const KEYS: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
 
-    let counts = |cg: &Arc<dyn DirOps>| {
+    let counts = |cg: &TcbArc<dyn DirOps>| {
         let [stat, numa] =
             ["memory.stat", "memory.numa_stat"].map(|file| read_attr(cg, file).unwrap_or_default());
         KEYS.map(
@@ -5729,7 +5730,7 @@ fn smoke_memcg_counts_the_use_of_file_pages() -> TestResult {
             },
         )
     };
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_files", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enabling memory below the test cgroup failed");
@@ -5738,7 +5739,7 @@ fn smoke_memcg_counts_the_use_of_file_pages() -> TestResult {
             return TestResult::Fail("mkdir failed");
         };
         let bdi = BackingDevInfo::register("memcg-file-use");
-        let cache = Arc::new(PageCache::new());
+        let cache = TcbArc::new(PageCache::new());
         cache.attach_bdi(&bdi);
         let told = |expected: [u64; 3], otherwise: &'static str| {
             let same = counts(&child) == expected && counts(parent) == expected;
@@ -5814,13 +5815,13 @@ fn smoke_memcg_tells_locked_pages() -> TestResult {
     const PID: u64 = 4_200_000_196;
     const BASE: u64 = 0x0000_0080_01b0_0000;
 
-    let lists = |cg: &Arc<dyn DirOps>| {
+    let lists = |cg: &TcbArc<dyn DirOps>| {
         narf_memory::lru::drain_all();
         let stat = read_attr(cg, "memory.stat").unwrap_or_default();
         ["inactive_anon", "active_anon", "unevictable"]
             .map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
     };
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_locked", |cg| {
         if attach_pid(cg, PID).is_err() {
             return TestResult::Fail("attach pid failed");
@@ -5952,7 +5953,7 @@ impl Drop for GivenUp {
 /// written.
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_reclaim_at_the_limit() -> TestResult {
-    fn run(cg: &Arc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
         let memory = GivenUp::new()?;
         let fill = |pages| memory.fill(pid, pages);
         set_test_pid(pid);
@@ -6016,7 +6017,7 @@ fn smoke_memcg_reclaim_at_the_limit() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     narf_memory::memcg::__run_requests_for_test();
     with_root_controller("memory", "t_memcg_reclaim", |cg| {
         let pid: u64 = 4_200_000_123;
@@ -6048,7 +6049,7 @@ fn smoke_memcg_counts_who_reclaims() -> TestResult {
     const LIMIT_PAGES: usize = 16;
 
     /// What kswapd, tasks and `memory.reclaim` took, and all together.
-    fn stolen(cg: &Arc<dyn DirOps>) -> Option<[u64; 4]> {
+    fn stolen(cg: &TcbArc<dyn DirOps>) -> Option<[u64; 4]> {
         let stat = read_attr(cg, "memory.stat")?;
         let taken = [
             stat_value(&stat, "pgsteal_kswapd")?,
@@ -6071,8 +6072,8 @@ fn smoke_memcg_counts_who_reclaims() -> TestResult {
     }
 
     fn run(
-        parent: &Arc<dyn DirOps>,
-        child: &Arc<dyn DirOps>,
+        parent: &TcbArc<dyn DirOps>,
+        child: &TcbArc<dyn DirOps>,
         pid: u64,
     ) -> Result<(), &'static str> {
         const PAGES: u64 = LIMIT_PAGES as u64;
@@ -6127,7 +6128,7 @@ fn smoke_memcg_counts_who_reclaims() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     narf_memory::memcg::__run_requests_for_test();
     with_root_controller("memory", "t_memcg_who", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
@@ -6188,7 +6189,7 @@ fn smoke_memcg_limit_writes_reclaim_all_at_once() -> TestResult {
     use crate::cgroupfs::{memory, with_chain_states};
     const PAGES: usize = 1200;
 
-    fn run(cg: &Arc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
         let given_up = GivenUp::new()?;
         set_test_pid(pid);
         given_up.fill(pid, PAGES)?;
@@ -6227,7 +6228,7 @@ fn smoke_memcg_limit_writes_reclaim_all_at_once() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     narf_memory::memcg::__run_requests_for_test();
     with_root_controller("memory", "t_memcg_limits", |cg| {
         let pid: u64 = 4_200_000_134;
@@ -6255,7 +6256,7 @@ fn smoke_memcg_oom_waits_for_its_victim() -> TestResult {
     use core::sync::atomic::Ordering;
     static KILLER: PickingOomKiller = PickingOomKiller;
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     narf_memory::memcg::__run_requests_for_test();
     narf_memory::oom::register_oom_killer(&KILLER);
     OOM_PICKS.store(0, Ordering::Relaxed);
@@ -6321,7 +6322,7 @@ fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
         })
     }
 
-    fn run(cg: &Arc<dyn DirOps>, pid: u64, cache: &PageCache) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>, pid: u64, cache: &PageCache) -> Result<(), &'static str> {
         // Not charged to the cgroup.
         set_test_pid(0);
         if !insert(cache, 1, 32) {
@@ -6362,8 +6363,8 @@ fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
-    let cache = Arc::new(PageCache::new());
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
+    let cache = TcbArc::new(PageCache::new());
     register_for_reclaim(&cache);
     with_root_controller("memory", "t_memcg_pagecache", |cg| {
         let pid: u64 = 4_200_000_124;
@@ -6393,7 +6394,7 @@ fn smoke_memcg_removed_cgroup_keeps_its_charges() -> TestResult {
     use alloc::vec::Vec;
 
     use crate::cgroupfs::{memory, with_chain_states};
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_memcg_parent", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enable memory on parent failed");
@@ -6467,7 +6468,7 @@ kernel_test_in!(
 
 /// The number after `key` in `memory.stat` of `cg`.
 #[cfg(feature = "cgroup-memory")]
-fn memory_stat(cg: &Arc<dyn DirOps>, key: &str) -> Option<u64> {
+fn memory_stat(cg: &TcbArc<dyn DirOps>, key: &str) -> Option<u64> {
     stat_value(&read_attr(cg, "memory.stat")?, key)
 }
 
@@ -6481,7 +6482,7 @@ fn smoke_memcg_page_tables() -> TestResult {
     const PID: u64 = 4_200_000_140;
     const BASE: u64 = 0x0000_0080_3800_0000;
 
-    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
         let tables = || memory_stat(cg, "pagetables").ok_or("memory.stat has no pagetables");
         set_test_pid(PID);
         // SAFETY: kernel tests run with paging and the frame allocator live.
@@ -6540,7 +6541,7 @@ fn smoke_memcg_page_tables() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_tables", |cg| {
         if attach_pid(cg, PID).is_err() {
             return TestResult::Fail("attach pid failed");
@@ -6564,7 +6565,7 @@ fn smoke_memcg_kernel_pages() -> TestResult {
 
     const PID: u64 = 4_200_000_141;
 
-    fn run(parent: &Arc<dyn DirOps>, leaf: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+    fn run(parent: &TcbArc<dyn DirOps>, leaf: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
         let shows = |key: &str, bytes: u64| memory_stat(leaf, key) == Some(bytes);
         set_test_pid(PID);
         let stack = UserStack::new().ok_or("no stack")?;
@@ -6630,7 +6631,7 @@ fn smoke_memcg_kernel_pages() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_pages", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enabling memory below the test cgroup failed");
@@ -6662,7 +6663,7 @@ fn smoke_memcg_guest_page_tables() -> TestResult {
     const PID: u64 = 4_200_000_148;
     const TABLES: u64 = BRIDGE_SLAT_PAGES as u64 * PAGE_SIZE;
 
-    fn run(leaf: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+    fn run(leaf: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
         let shows = |key: &str, bytes: u64| memory_stat(leaf, key) == Some(bytes);
         let mut source = crate::devfs_kvm::KernelPageSource;
         // A new cgroup and process, with nothing in the stock of this CPU.
@@ -6699,7 +6700,7 @@ fn smoke_memcg_guest_page_tables() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_guest", |cg| {
         if attach_pid(cg, PID).is_err() {
             return TestResult::Fail("could not attach the test process");
@@ -6720,7 +6721,7 @@ fn smoke_memcg_kernel_charge_has_a_row() -> TestResult {
 
     const PID: u64 = 4_200_000_142;
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_rows", |cg| {
         if attach_pid(cg, PID).is_err() {
             return TestResult::Fail("attach pid failed");
@@ -6777,10 +6778,10 @@ fn smoke_memcg_objects_are_charged_by_bytes() -> TestResult {
         KernelCharge::waiting(item, bytes).ok_or("an object below memory.max was refused")
     }
 
-    fn run(cgs: &[Arc<dyn DirOps>]) -> Result<(), &'static str> {
+    fn run(cgs: &[TcbArc<dyn DirOps>]) -> Result<(), &'static str> {
         const BATCH_BYTES: u64 = BATCH as u64 * PAGE_SIZE;
         let first = &cgs[0];
-        let rows = |cg: &Arc<dyn DirOps>| {
+        let rows = |cg: &TcbArc<dyn DirOps>| {
             ["slab_reclaimable", "slab_unreclaimable", "slab", "kernel"]
                 .map(|key| memory_stat(cg, key).unwrap_or(u64::MAX))
         };
@@ -6850,12 +6851,12 @@ fn smoke_memcg_objects_are_charged_by_bytes() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_objects", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enabling memory below the test cgroup failed");
         }
-        let cgs: Vec<Arc<dyn DirOps>> = NAMES
+        let cgs: Vec<TcbArc<dyn DirOps>> = NAMES
             .iter()
             .filter_map(|name| poll_once(parent.mkdir(name))?.ok())
             .collect();
@@ -6887,7 +6888,7 @@ fn smoke_memcg_refuses_a_fault_its_page_table() -> TestResult {
     const PID: u64 = 4_200_000_144;
     const BASE: u64 = 0x0000_0080_3900_0000;
 
-    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
         let tables = || memory_stat(cg, "pagetables").ok_or("memory.stat has no pagetables");
         // SAFETY: kernel tests run with paging and the frame allocator live.
         let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
@@ -6929,7 +6930,7 @@ fn smoke_memcg_refuses_a_fault_its_page_table() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_fault", |cg| {
         if attach_pid(cg, PID).is_err() {
             return TestResult::Fail("attach pid failed");
@@ -6956,7 +6957,7 @@ fn smoke_memcg_names_and_inodes_are_charged() -> TestResult {
     const PID: u64 = 4_200_000_145;
     const NAMES: [&str; 4] = ["one", "two", "three", "four"];
 
-    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
         let rows = || {
             ["slab_reclaimable", "slab_unreclaimable"]
                 .map(|key| memory_stat(cg, key).unwrap_or(u64::MAX))
@@ -6968,12 +6969,12 @@ fn smoke_memcg_names_and_inodes_are_charged() -> TestResult {
             return Err("what no task of the cgroup made is charged");
         }
         set_test_pid(PID);
-        let files: Vec<Arc<dyn crate::FileOps>> = NAMES
+        let files: Vec<TcbArc<dyn crate::FileOps>> = NAMES
             .iter()
             .filter_map(|name| poll_once(dir.create(name))?.ok())
             .collect();
         let inodes = rows();
-        let names: Vec<Arc<Dentry>> = NAMES
+        let names: Vec<TcbArc<Dentry>> = NAMES
             .iter()
             .zip(&files)
             .filter_map(|(name, file)| {
@@ -6997,14 +6998,14 @@ fn smoke_memcg_names_and_inodes_are_charged() -> TestResult {
 
         let mut names = names.into_iter();
         let used = names.next().ok_or("no name")?;
-        let unused: Vec<_> = names.map(|name| Arc::downgrade(&name)).collect();
+        let unused: Vec<_> = names.map(|name| TcbArc::downgrade(&name)).collect();
         // What a cache lets go of is not counted as pages (`flush_reclaim_state`), and the
         // cgroup has nothing else: so there is less to be had than was asked for.
         if write_attr(cg, "memory.reclaim", b"4K").is_ok() {
             return Err("names that went count as pages that reclaim took back");
         }
         // One that is gone may wait for lookups that can still see it.
-        let mut left = unused.iter().filter_map(alloc::sync::Weak::upgrade);
+        let mut left = unused.iter().filter_map(TcbWeak::upgrade);
         if left.any(|name| !name.is_dropped()) {
             return Err("reclaim in the cgroup leaves a name that nobody uses");
         }
@@ -7014,7 +7015,7 @@ fn smoke_memcg_names_and_inodes_are_charged() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_names", |cg| {
         if attach_pid(cg, PID).is_err() {
             return TestResult::Fail("attach pid failed");
@@ -7035,18 +7036,17 @@ kernel_test_in!(
 /// (`memcg_reparent_list_lrus`).
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_names_go_by_their_cgroup() -> TestResult {
-    use alloc::sync::Weak;
     use alloc::vec::Vec;
 
     use crate::pathwalk::{cache_file, lookup_token, Dentry};
 
     const PIDS: [u64; 2] = [4_200_000_146, 4_200_000_147];
 
-    fn run(parent: &Arc<dyn DirOps>, own: &[Arc<dyn DirOps>; 2]) -> Result<(), &'static str> {
+    fn run(parent: &TcbArc<dyn DirOps>, own: &[TcbArc<dyn DirOps>; 2]) -> Result<(), &'static str> {
         let fs = crate::MemFs::new("memcg-name-lists");
         let dir = crate::FsInstance::root(&fs);
         let root = Dentry::root(dir.clone());
-        let cached = |pid: u64, names: [&str; 2]| -> Result<Vec<Weak<Dentry>>, &'static str> {
+        let cached = |pid: u64, names: [&str; 2]| -> Result<Vec<TcbWeak<Dentry>>, &'static str> {
             names
                 .into_iter()
                 .map(|name| {
@@ -7058,12 +7058,12 @@ fn smoke_memcg_names_go_by_their_cgroup() -> TestResult {
                     });
                     set_test_pid(0);
                     let dentry = dentry.ok_or("could not cache a name")?;
-                    Ok(Arc::downgrade(&dentry))
+                    Ok(TcbArc::downgrade(&dentry))
                 })
                 .collect()
         };
-        let left = |names: &[Weak<Dentry>]| {
-            let there = names.iter().filter_map(Weak::upgrade);
+        let left = |names: &[TcbWeak<Dentry>]| {
+            let there = names.iter().filter_map(TcbWeak::upgrade);
             there.filter(|name| !name.is_dropped()).count()
         };
         let one = cached(PIDS[0], ["one", "two"])?;
@@ -7096,7 +7096,7 @@ fn smoke_memcg_names_go_by_their_cgroup() -> TestResult {
         Ok(())
     }
 
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_name_lists", |parent| {
         if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
             return TestResult::Fail("enable memory on the parent failed");
@@ -7136,7 +7136,7 @@ kernel_test_in!(
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_page_cache_is_charged() -> TestResult {
     use crate::cgroupfs::memory;
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
     with_root_controller("memory", "t_memcg_cache", |cg| {
         let pid: u64 = 4_200_000_105;
         if attach_pid(cg, pid).is_err() {
@@ -7346,7 +7346,7 @@ fn smoke_cgroup_threaded_type_is_derived() -> TestResult {
         (Some(Ok(t)), Some(Ok(s))) => (t, s),
         _ => return cleanup("mkdir children failed"),
     };
-    let ty = |d: &Arc<dyn DirOps>| read_attr(d, "cgroup.type").unwrap_or_default();
+    let ty = |d: &TcbArc<dyn DirOps>| read_attr(d, "cgroup.type").unwrap_or_default();
     if write_attr(&thr, "cgroup.type", b"threaded").is_err() {
         return cleanup("domain child could not become threaded");
     }
@@ -7460,7 +7460,7 @@ fn smoke_cgroup_threads_write_moves_one_thread() -> TestResult {
     }
     fork_thread_inherit(pid, pid, tid1);
     fork_thread_inherit(pid, pid, tid2);
-    let ids = |d: &Arc<dyn DirOps>, f: &str| -> alloc::vec::Vec<u64> {
+    let ids = |d: &TcbArc<dyn DirOps>, f: &str| -> alloc::vec::Vec<u64> {
         read_attr(d, f)
             .unwrap_or_default()
             .lines()
@@ -7687,8 +7687,8 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_freeze_per_thread);
 // controllers may be enabled next to a thread root's own processes.
 #[cfg(all(feature = "cgroup-memory", feature = "cgroup-pids"))]
 fn smoke_cgroup_threaded_controller_rules() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
 
     let root = root_dir();
     let thr_name = "t_thr_ctl_thr";
@@ -7846,14 +7846,14 @@ fn smoke_memcg_socket_memory() -> TestResult {
     use crate::cgroupfs::memory;
     use narf_memory::{KernelCharge, SockMemcg, PAGE_SIZE};
     const NAME: &str = "t_memcg_sock";
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
-    let sock_stat = |cg: &Arc<dyn DirOps>| {
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
+    let sock_stat = |cg: &TcbArc<dyn DirOps>| {
         read_attr(cg, "memory.stat")
             .unwrap_or_default()
             .lines()
             .find_map(|line| line.strip_prefix("sock ")?.parse::<u64>().ok())
     };
-    let run = |cg: &Arc<dyn DirOps>| -> Result<(), &'static str> {
+    let run = |cg: &TcbArc<dyn DirOps>| -> Result<(), &'static str> {
         let memcg = SockMemcg::current();
         if !memcg.is_some() {
             return Err("a socket made in a cgroup is not charged to it");
@@ -7942,9 +7942,9 @@ const DEEP: usize = 1500;
 /// the first inside `top`. `control` is written to `cgroup.subtree_control` of
 /// every one that gets a child. They are removed again afterwards.
 fn with_deep_tree(
-    top: &Arc<dyn DirOps>,
+    top: &TcbArc<dyn DirOps>,
     control: Option<&[u8]>,
-    f: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), &'static str>,
+    f: impl FnOnce(&TcbArc<dyn DirOps>) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let mut dirs = alloc::vec![top.clone()];
     let mut result = Ok(());
@@ -7987,7 +7987,7 @@ fn smoke_cgroup_deep_tree() -> TestResult {
     let Some(Ok(top)) = poll_once(root.mkdir("t_deep")) else {
         return TestResult::Fail("mkdir failed");
     };
-    let says = |dir: &Arc<dyn DirOps>, file: &str, line: &str| {
+    let says = |dir: &TcbArc<dyn DirOps>, file: &str, line: &str| {
         read_attr(dir, file).is_some_and(|text| text.lines().any(|l| l == line))
     };
     let mut kept = None;
@@ -8052,7 +8052,7 @@ fn smoke_cgroup_mkdir_keeps_the_limits() -> TestResult {
     let Some(Ok(top)) = poll_once(root.mkdir("t_treemax")) else {
         return TestResult::Fail("mkdir failed");
     };
-    let refused = |dir: &Arc<dyn DirOps>| {
+    let refused = |dir: &TcbArc<dyn DirOps>| {
         matches!(poll_once(dir.mkdir("over")), Some(Err(FsError::TryAgain)))
     };
     let result = (|| {
@@ -8152,7 +8152,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_populated_counts);
 #[cfg(any(feature = "cgroup-cpu", feature = "cgroup-cpuset"))]
 fn deep_states(
     ctrl: &dyn crate::cgroupfs::Controller,
-) -> [Arc<dyn crate::cgroupfs::ControllerState>; 2] {
+) -> [TcbArc<dyn crate::cgroupfs::ControllerState>; 2] {
     let first = ctrl.new_state(None);
     let mut last = first.clone();
     for _ in 1..DEEP {
@@ -8210,7 +8210,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_deep_cpuset_states);
 #[cfg(feature = "cgroup-memory")]
 fn smoke_cgroup_deep_memory_states() -> TestResult {
     use crate::cgroupfs::{memory, with_chain_states};
-    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    crate::cgroupfs::register_controller(TcbArc::new(memory::MemoryController));
 
     let pid: u64 = 4_200_000_341;
     with_root_controller("memory", "t_deep_memory", |top| {

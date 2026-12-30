@@ -199,7 +199,7 @@ fn smoke_bus_dma_configure_reserved_pools() -> TestResult {
     };
     if own_pool.phys().raw() != 0x3f_0000_0000
         || own_pool.pages() != 2
-        || !alloc::sync::Arc::ptr_eq(own_pool, default_pool)
+        || !narf_lib::tcb_arena::TcbArc::ptr_eq(own_pool, default_pool)
         || coherent.pool().is_some()
         || coherent.coherence() != DmaCoherence::Coherent
     {

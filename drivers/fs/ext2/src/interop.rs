@@ -22,9 +22,9 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsError};
 
@@ -80,7 +80,7 @@ pub fn sparse_order() -> Vec<u32> {
     order
 }
 
-async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+async fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut dir = root.clone();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         dir = dir.lookup_dir_async(part).await?;
@@ -88,7 +88,11 @@ async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, F
     Ok(dir)
 }
 
-async fn write_all(file: &Arc<dyn FileOps>, mut at: u64, mut data: &[u8]) -> Result<(), FsError> {
+async fn write_all(
+    file: &TcbArc<dyn FileOps>,
+    mut at: u64,
+    mut data: &[u8],
+) -> Result<(), FsError> {
     while !data.is_empty() {
         let n = file.write(at, data).await?;
         if n == 0 {
@@ -102,7 +106,7 @@ async fn write_all(file: &Arc<dyn FileOps>, mut at: u64, mut data: &[u8]) -> Res
 
 /// Write `data` to `dir/tmp`, fsync it, and rename it over `dir/name`, as
 /// systemd and pacman replace a file.
-async fn replace(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), FsError> {
+async fn replace(dir: &TcbArc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), FsError> {
     let tmp = format!("{name}.narf-tmp");
     let file = dir.create(&tmp).await?;
     write_all(&file, 0, data).await?;
@@ -111,7 +115,7 @@ async fn replace(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), F
     dir.rename(&tmp, name).await
 }
 
-async fn run_root(root: &Arc<dyn DirOps>) -> Result<(), (&'static str, FsError)> {
+async fn run_root(root: &TcbArc<dyn DirOps>) -> Result<(), (&'static str, FsError)> {
     let etc = dir_at(root, "/etc").await.map_err(|e| ("/etc", e))?;
     replace(&etc, "hostname", HOSTNAME)
         .await
@@ -233,7 +237,7 @@ pub const CRASH_HELD_LEN: usize = 70_000;
 ///   and that synced: the orphan file (or list) records it until the kill;
 /// - then this waits past twice the journal's commit interval, so only the
 ///   commit timer can have committed `timer`.
-async fn run_crash(root: &Arc<dyn DirOps>) -> Result<(), (&'static str, FsError)> {
+async fn run_crash(root: &TcbArc<dyn DirOps>) -> Result<(), (&'static str, FsError)> {
     let dir = root
         .mkdir("narf-crash")
         .await

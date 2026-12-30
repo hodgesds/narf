@@ -6,15 +6,16 @@
 //! child. This is private native dispatch, never an arbitrary provider trait
 //! or a way to replace the original registered parent capability.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 type Native<'a, T> = Pin<Box<dyn Future<Output = Result<T, WirelessError>> + Send + 'a>>;
 
 #[derive(Clone)]
 pub(in crate::iwlwifi) enum Parent {
-    Mld(Arc<Device>),
-    Mvm(Arc<super::super::super::mvm_device::Device>),
+    Mld(TcbArc<Device>),
+    Mvm(TcbArc<super::super::super::mvm_device::Device>),
 }
 impl Parent {
-    pub(in crate::iwlwifi) fn iface(&self) -> Arc<dyn WirelessNetIface> {
+    pub(in crate::iwlwifi) fn iface(&self) -> TcbArc<dyn WirelessNetIface> {
         match self {
             Self::Mld(device) => device.clone(),
             Self::Mvm(device) => device.clone(),

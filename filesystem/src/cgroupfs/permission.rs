@@ -12,6 +12,7 @@
 //! `clone3(CLONE_INTO_CGROUP)` asks it of the caller.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -30,7 +31,7 @@ pub trait Credential: Send + Sync {
 }
 
 /// `current_cred()`.
-pub type CurrentCredHook = fn() -> Arc<dyn Credential>;
+pub type CurrentCredHook = fn() -> TcbArc<dyn Credential>;
 
 static CURRENT_CRED_HOOK: IrqSafeSpinLock<Option<CurrentCredHook>> = IrqSafeSpinLock::new(None);
 
@@ -51,7 +52,7 @@ pub fn __test_swap_current_cred_hook(hook: Option<CurrentCredHook>) -> Option<Cu
 /// is the kernel's own, which nothing is refused to.
 #[derive(Clone)]
 pub(super) struct Mover {
-    cred: Option<Arc<dyn Credential>>,
+    cred: Option<TcbArc<dyn Credential>>,
     ns: Option<Arc<CgroupNamespace>>,
 }
 

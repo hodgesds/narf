@@ -58,6 +58,7 @@ mod tests_retry;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -6477,8 +6478,8 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
         }
     }
     let names = ns::register_namespaces(&ident, &namespaces, |nsid| {
-        alloc::sync::Arc::new(NvmeNamespaceBlock::new(instance, nsid))
-            as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
+        narf_lib::tcb_arena::TcbArc::new(NvmeNamespaceBlock::new(instance, nsid))
+            as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>
     });
     let ctrl_name = ns::controller_name(instance);
     // Record the bind in the framework's bound-driver inventory.
@@ -6495,7 +6496,7 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     // the callbacks receive none.
     narf_power::device_pm::register_device_pm_ops(
         &ctrl_name,
-        narf_lib::sync::shared_arc(NvmePm { instance, cap }),
+        narf_lib::tcb_arena::TcbArc::new(NvmePm { instance, cap }),
     );
     // `/dev/nvme<C>`: admin passthrough (smartctl / nvme-cli) for this
     // controller. devfs gates it on every one of its namespaces being
@@ -6508,13 +6509,13 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
         if let Some(name) = names.get(index) {
             narf_filesystem::devfs::register_nvme_namespace(
                 name,
-                alloc::sync::Arc::new(chardev::NvmeNsCharDev::new(instance, ns.nsid)),
+                TcbArc::new(chardev::NvmeNsCharDev::new(instance, ns.nsid)),
             );
         }
     }
     narf_filesystem::devfs::register_nvme_controller(
         instance,
-        alloc::sync::Arc::new(chardev::NvmeCharDev::new(instance)),
+        TcbArc::new(chardev::NvmeCharDev::new(instance)),
         names,
     );
 }

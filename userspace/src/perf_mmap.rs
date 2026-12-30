@@ -84,6 +84,7 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::sync::atomic::AtomicBool;
 use narf_filesystem::{FileOps, FsError, MmapBacking, MmapLifetime};
@@ -467,7 +468,7 @@ impl Drop for VmaRef {
 
 /// The ring another event's records were sent to, and the event it belongs
 /// to: `event->rb` after `PERF_EVENT_IOC_SET_OUTPUT`.
-type Redirect = (Arc<dyn FileOps>, Arc<PerfRing>);
+type Redirect = (TcbArc<dyn FileOps>, Arc<PerfRing>);
 
 impl PerfEventFile {
     /// `event->cpu == -1 && event->attr.inherit`: a per-task event its
@@ -729,7 +730,10 @@ impl PerfEventFile {
     /// Linux `perf_event_set_output`: send this event's records to the ring
     /// of `output`, a perf event, or with `None` stop sending them elsewhere.
     /// Every refusal is `EINVAL`.
-    pub(super) fn set_output(&self, output_file: Option<Arc<dyn FileOps>>) -> Result<u64, FsError> {
+    pub(super) fn set_output(
+        &self,
+        output_file: Option<TcbArc<dyn FileOps>>,
+    ) -> Result<u64, FsError> {
         let output = output_file.as_ref().and_then(as_perf_event);
         if let Some(output) = output {
             // "don't allow circular references"
@@ -779,7 +783,7 @@ impl PerfEventFile {
                 let (owner, ring) = match output.redirect() {
                     Some(redirect) => redirect,
                     None => (
-                        Arc::clone(file),
+                        TcbArc::clone(file),
                         output.own_ring().ok_or(FsError::InvalidData)?,
                     ),
                 };
@@ -788,7 +792,7 @@ impl PerfEventFile {
                     return Err(FsError::InvalidData);
                 }
                 Some(OutputTarget {
-                    file: Arc::downgrade(&owner),
+                    file: TcbArc::downgrade(&owner),
                     ring: Arc::downgrade(&ring),
                 })
             }
@@ -1056,7 +1060,7 @@ fn wake_detached(cell: &Readiness) {
 /// current task; `None` if there is no such event.
 pub(crate) fn with_mmap_mutex_for_test<R>(fd: u32, body: impl FnOnce() -> R) -> Option<R> {
     let file = crate::fd::with_table(crate::handlers::current_task_id(), |table| {
-        table.get(fd).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd).map(|entry| TcbArc::clone(&entry.ops))
     })
     .flatten()?;
     let event = as_perf_event(&file)?;
@@ -1072,7 +1076,7 @@ pub(crate) fn with_mmap_mutex_for_test<R>(fd: u32, body: impl FnOnce() -> R) -> 
 /// locker may come first.
 pub(crate) fn with_bare_mmap_mutex_for_test<R>(fd: u32, body: impl FnOnce() -> R) -> Option<R> {
     let file = crate::fd::with_table(crate::handlers::current_task_id(), |table| {
-        table.get(fd).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd).map(|entry| TcbArc::clone(&entry.ops))
     })
     .flatten()?;
     let event = as_perf_event(&file)?;
@@ -1088,7 +1092,7 @@ pub(crate) fn own_ring_attached_for_test(fd: u32) -> bool {
     crate::fd::with_table(crate::handlers::current_task_id(), |table| {
         table
             .get(fd)
-            .map(|entry| Arc::clone(&entry.ops))
+            .map(|entry| TcbArc::clone(&entry.ops))
             .is_some_and(|file| {
                 as_perf_event(&file).is_some_and(|event| event.own_ring().is_some())
             })
@@ -1100,7 +1104,7 @@ pub(crate) fn own_ring_attached_for_test(fd: u32) -> bool {
 /// as (`index`, `capabilities`, `pmc_width`, `size`).
 pub(crate) fn user_page_for_test(fd: u32) -> Option<(u32, u64, u16, u32)> {
     let file = crate::fd::with_table(crate::handlers::current_task_id(), |table| {
-        table.get(fd).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd).map(|entry| TcbArc::clone(&entry.ops))
     })??;
     let ring = as_perf_event(&file)?.own_ring()?;
     Some((
@@ -1114,7 +1118,7 @@ pub(crate) fn user_page_for_test(fd: u32) -> Option<(u32, u64, u16, u32)> {
 /// The 64-bit word at `offset` of the user page of the perf event at `fd`.
 pub(crate) fn user_page_word_for_test(fd: u32, offset: usize) -> Option<u64> {
     let file = crate::fd::with_table(crate::handlers::current_task_id(), |table| {
-        table.get(fd).map(|entry| Arc::clone(&entry.ops))
+        table.get(fd).map(|entry| TcbArc::clone(&entry.ops))
     })??;
     let ring = as_perf_event(&file)?.own_ring()?;
     Some(ring.read_u64_acquire(offset))

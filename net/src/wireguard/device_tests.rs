@@ -255,7 +255,7 @@ impl Side {
         self.dev.as_ref().ok_or("no device")
     }
 
-    fn peer(&self) -> Result<Arc<device::Peer>, &'static str> {
+    fn peer(&self) -> Result<TcbArc<device::Peer>, &'static str> {
         self.dev()?.peers().into_iter().next().ok_or("no peer")
     }
 }

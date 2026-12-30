@@ -20,13 +20,12 @@
 //! period.
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::bitmap::Bitmap;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use narf_memory::kmem::{KernelCharge, KernelItem};
 
 use crate::tcb_map::ArenaString;
@@ -56,8 +55,8 @@ const DENTRY_BUCKET_WAYS: usize = 8;
 #[derive(Clone)]
 enum DentryTarget {
     Positive {
-        file: Option<Arc<dyn FileOps>>,
-        directory: Option<Arc<dyn DirOps>>,
+        file: Option<TcbArc<dyn FileOps>>,
+        directory: Option<TcbArc<dyn DirOps>>,
         file_type: FileType,
         /// Synthesised stand-in for a mountpoint name that does not exist
         /// in the covering filesystem. It is only an identity/marker for
@@ -85,9 +84,9 @@ enum DentryTarget {
 pub struct Dentry {
     /// Arena bytes (#5565): the name is read by RCU walkers in
     /// every domain; only the RCU cell node and the public
-    /// `Arc<Dentry>` itself remain caller-allocated.
+    /// `TcbArc<Dentry>` itself remain caller-allocated.
     name: RcuAtomic<ArenaString>,
-    parent: Option<Arc<Dentry>>,
+    parent: Option<TcbArc<Dentry>>,
     target: DentryTarget,
     sequence: AtomicU64,
     hashed: AtomicBool,
@@ -166,8 +165,8 @@ impl Drop for Dentry {
 /// Out of line like the drop: each entry's own drop comes back here once, with no
 /// parent, and the stack-frame gate takes no function that calls itself.
 #[inline(never)]
-fn drop_above(mut above: Option<Arc<Dentry>>) {
-    while let Some(mut dentry) = above.and_then(Arc::into_inner) {
+fn drop_above(mut above: Option<TcbArc<Dentry>>) {
+    while let Some(mut dentry) = above.and_then(TcbArc::into_inner) {
         // Its list goes by the directory it is in.
         name_lists::remove(&dentry);
         above = dentry.parent.take();
@@ -175,22 +174,22 @@ fn drop_above(mut above: Option<Arc<Dentry>>) {
 }
 
 impl Dentry {
-    pub(crate) fn root(directory: Arc<dyn DirOps>) -> Arc<Self> {
+    pub(crate) fn root(directory: TcbArc<dyn DirOps>) -> TcbArc<Self> {
         Self::new_root(directory, true)
     }
 
-    pub(crate) fn detached_root(directory: Arc<dyn DirOps>) -> Arc<Self> {
+    pub(crate) fn detached_root(directory: TcbArc<dyn DirOps>) -> TcbArc<Self> {
         Self::new_root(directory, false)
     }
 
-    fn new_root(directory: Arc<dyn DirOps>, hashed: bool) -> Arc<Self> {
+    fn new_root(directory: TcbArc<dyn DirOps>, hashed: bool) -> TcbArc<Self> {
         let target = DentryTarget::Positive {
             file: None,
             directory: Some(directory),
             file_type: FileType::Dir,
             mountpoint_placeholder: false,
         };
-        Arc::new(Self {
+        TcbArc::new(Self {
             memory: charge_dentry(&target),
             name: RcuAtomic::new(ArenaString::copy_from_str("/")),
             parent: None,
@@ -204,7 +203,7 @@ impl Dentry {
     }
 
     /// Referenced directory inode attached to this positive dentry.
-    pub fn directory(&self) -> Option<Arc<dyn DirOps>> {
+    pub fn directory(&self) -> Option<TcbArc<dyn DirOps>> {
         match &self.target {
             DentryTarget::Positive { directory, .. } => directory.clone(),
             DentryTarget::Negative => None,
@@ -257,7 +256,7 @@ impl Dentry {
     /// The outer `None` means the dentry was dropped from the dcache or its
     /// sequence moved while the parent was read (retry); the inner `None`
     /// is a tree root, which has no parent.
-    pub fn parent(&self) -> Option<Option<Arc<Dentry>>> {
+    pub fn parent(&self) -> Option<Option<TcbArc<Dentry>>> {
         let sequence = self.live_sequence()?;
         let parent = self.parent.clone();
         self.live_sequence_valid(sequence).then_some(parent)
@@ -269,7 +268,7 @@ impl Dentry {
     /// For an operation on the name, which looks it up again in that directory
     /// (Linux: `LOOKUP_PARENT` keeps the parent and `nd->last`). A dentry that
     /// the cache let go of for want of room is still there by that name.
-    pub fn looked_up_in(&self) -> Option<(Arc<Dentry>, String)> {
+    pub fn looked_up_in(&self) -> Option<(TcbArc<Dentry>, String)> {
         let parent = self.parent.clone()?;
         let guard = narf_rcu::pin();
         let name = self.name_under(&guard)?.to_string();
@@ -283,7 +282,7 @@ impl Dentry {
         loop {
             up = match &up {
                 (Some((a, name_a)), Some((b, name_b))) if name_a == name_b => {
-                    if Arc::ptr_eq(a, b) {
+                    if TcbArc::ptr_eq(a, b) {
                         return true;
                     }
                     (a.looked_up_in(), b.looked_up_in())
@@ -301,7 +300,7 @@ impl Dentry {
         }
     }
 
-    fn file(&self) -> Option<Arc<dyn FileOps>> {
+    fn file(&self) -> Option<TcbArc<dyn FileOps>> {
         match &self.target {
             DentryTarget::Positive { file, .. } => file.clone(),
             DentryTarget::Negative => None,
@@ -436,7 +435,7 @@ struct DPathRender {
     from_sequence: Option<u64>,
     /// Ancestors strictly between `from` and `root`, bottom-up, kept alive
     /// with the sequence sampled while reading each one.
-    chain: Vec<(Arc<Dentry>, u64)>,
+    chain: Vec<(TcbArc<Dentry>, u64)>,
 }
 
 impl DPathRender {
@@ -468,11 +467,11 @@ enum DPathCollect {
 /// used); every dentry whose name IS rendered must be hashed and stable.
 fn d_path_collect(from: &Dentry, root: &Dentry) -> DPathCollect {
     let mut components: Vec<String> = Vec::new();
-    let mut chain: Vec<(Arc<Dentry>, u64)> = Vec::new();
+    let mut chain: Vec<(TcbArc<Dentry>, u64)> = Vec::new();
     let mut from_sequence: Option<u64> = None;
     let mut current: &Dentry = from;
     // Keep-alive for `current` once it is a parent Arc.
-    let mut current_arc: Option<Arc<Dentry>> = None;
+    let mut current_arc: Option<TcbArc<Dentry>> = None;
     loop {
         if core::ptr::eq(current, root) {
             break;
@@ -523,7 +522,7 @@ fn d_path_validate(from: &Dentry, render: &DPathRender) -> bool {
 struct DentryBucket {
     /// Arena-backed (#5565): snapshots are built by walkers/
     /// mutators in any domain and read locklessly by all.
-    entries: TcbVec<Arc<Dentry>>,
+    entries: TcbVec<TcbArc<Dentry>>,
     replace: usize,
     generation: u64,
 }
@@ -538,15 +537,15 @@ struct DentryBucket {
 /// lock, so it cannot race the final count check and unhash. Cloning an
 /// already owned reference needs no lock: its original already pins it.
 fn select_unused_dentries(
-    entries: &mut TcbVec<Arc<Dentry>>,
+    entries: &mut TcbVec<TcbArc<Dentry>>,
     replace: &mut usize,
-) -> Vec<Arc<Dentry>> {
+) -> Vec<TcbArc<Dentry>> {
     let mut unused = Vec::new();
     while entries.len() >= DENTRY_BUCKET_WAYS {
         let start = *replace % entries.len();
         let Some(index) = (0..entries.len())
             .map(|offset| (start + offset) % entries.len())
-            .find(|index| Arc::strong_count(&entries[*index]) == 2)
+            .find(|index| TcbArc::strong_count(&entries[*index]) == 2)
         else {
             break;
         };
@@ -738,7 +737,7 @@ pub fn rename_dentry_same_dir(
     parent: &dyn DirOps,
     old_name: &str,
     new_name: &str,
-) -> Option<Arc<Dentry>> {
+) -> Option<TcbArc<Dentry>> {
     let parent_key = directory_key(parent);
     let fold_case = parent.dcache_case_insensitive();
     let old_bucket = hash(parent_key, old_name, fold_case);
@@ -758,22 +757,23 @@ pub fn rename_dentry_same_dir(
     };
     let guard = narf_rcu::pin();
 
-    let snapshot = |bucket: usize| -> (TcbVec<Arc<Dentry>>, usize, u64) {
+    let snapshot = |bucket: usize| -> (TcbVec<TcbArc<Dentry>>, usize, u64) {
         match DENTRY_BUCKETS[bucket].load(&guard).as_ref() {
             Some(bucket) => (bucket.entries.clone(), bucket.replace, bucket.generation),
             None => (TcbVec::new(), 0, 0),
         }
     };
-    let publish = |bucket: usize, entries: TcbVec<Arc<Dentry>>, replace: usize, generation: u64| {
-        DENTRY_BUCKETS[bucket].store(
-            RcuOwned::new(DentryBucket {
-                entries,
-                replace,
-                generation: generation.wrapping_add(1),
-            }),
-            &guard,
-        );
-    };
+    let publish =
+        |bucket: usize, entries: TcbVec<TcbArc<Dentry>>, replace: usize, generation: u64| {
+            DENTRY_BUCKETS[bucket].store(
+                RcuOwned::new(DentryBucket {
+                    entries,
+                    replace,
+                    generation: generation.wrapping_add(1),
+                }),
+                &guard,
+            );
+        };
     let is_source = |dentry: &Dentry| -> bool {
         dentry
             .name_under(&guard)
@@ -793,7 +793,7 @@ pub fn rename_dentry_same_dir(
     // Every positive, hashed alias of the old name moves. (A directory
     // reached through a bind mount has one alias per attachment; all of
     // them name the same entry, so all of them take the new name.)
-    let mut moving: Vec<Arc<Dentry>> = Vec::new();
+    let mut moving: Vec<TcbArc<Dentry>> = Vec::new();
     old_entries.retain(|dentry| {
         if is_source(dentry) {
             moving.push(dentry.clone());
@@ -1005,7 +1005,7 @@ fn lookup_rcu<'guard>(
     guard: &'guard ReadGuard<'static>,
     parent: &Dentry,
     name: &str,
-) -> Option<(&'guard Arc<Dentry>, u64, LookupToken)> {
+) -> Option<(&'guard TcbArc<Dentry>, u64, LookupToken)> {
     let directory = parent.directory_ref()?;
     if !directory.rcu_walkable() {
         return None;
@@ -1124,11 +1124,11 @@ fn reusable_target(old: &DentryTarget, new: &DentryTarget) -> bool {
 }
 
 fn cache(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
     token: LookupToken,
     target: DentryTarget,
-) -> Option<Arc<Dentry>> {
+) -> Option<TcbArc<Dentry>> {
     cache_with_token(parent, name, Some(token), target)
 }
 
@@ -1137,11 +1137,11 @@ fn cache(
 /// blocks competing publications, so there is no lookup token to
 /// validate (the guard itself makes `lookup_token` refuse).
 fn cache_with_token(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
     token: Option<LookupToken>,
     target: DentryTarget,
-) -> Option<Arc<Dentry>> {
+) -> Option<TcbArc<Dentry>> {
     register_reclaimer();
     parent.read_sequence()?;
     let directory = parent.directory_ref()?;
@@ -1181,7 +1181,7 @@ fn cache_with_token(
         let merged = existing
             .map(|index| merged_target(&entries[index].target, target.clone()))
             .unwrap_or_else(|| target.clone());
-        let dentry = Arc::new(Dentry {
+        let dentry = TcbArc::new(Dentry {
             memory: charge_dentry(&merged),
             name: RcuAtomic::new(ArenaString::copy_from_str(name)),
             parent: Some(parent.clone()),
@@ -1235,7 +1235,10 @@ fn cache_with_token(
         // RCU readers take this lock before acquiring their first owned
         // reference. A pin acquired while the snapshot was being built
         // cancels eviction, even when the bucket generation did not move.
-        if unused.iter().any(|dentry| Arc::strong_count(dentry) != 2) {
+        if unused
+            .iter()
+            .any(|dentry| TcbArc::strong_count(dentry) != 2)
+        {
             continue;
         }
         for evicted in unused.into_iter().chain(replaced) {
@@ -1250,28 +1253,28 @@ fn cache_with_token(
 }
 
 pub(crate) enum FastFile {
-    Hit(Arc<dyn FileOps>),
+    Hit(TcbArc<dyn FileOps>),
     Negative,
     Retry,
 }
 
 pub(crate) enum FastDirectory {
-    Hit(Arc<Dentry>),
+    Hit(TcbArc<Dentry>),
     Negative,
     Retry,
 }
 
 /// Try a complete file lookup using only RCU dentry operations.
-pub(crate) fn resolve_file(root: Arc<Dentry>, path: &str) -> FastFile {
+pub(crate) fn resolve_file(root: TcbArc<Dentry>, path: &str) -> FastFile {
     resolve_file_in(root, path, None)
 }
 
 /// [`resolve_file`]; on a hit, `parent` (when given) receives the directory
 /// the file was found in, Linux `dget_parent` of the final dentry.
 pub(crate) fn resolve_file_in(
-    root: Arc<Dentry>,
+    root: TcbArc<Dentry>,
     path: &str,
-    parent: Option<&mut Option<Arc<dyn DirOps>>>,
+    parent: Option<&mut Option<TcbArc<dyn DirOps>>>,
 ) -> FastFile {
     if path.is_empty() || path.starts_with('/') {
         return FastFile::Retry;
@@ -1339,7 +1342,7 @@ pub(crate) fn resolve_file_in(
 }
 
 /// Try a complete directory lookup using only RCU dentry operations.
-pub(crate) fn resolve_directory(root: Arc<Dentry>, path: &str) -> FastDirectory {
+pub(crate) fn resolve_directory(root: TcbArc<Dentry>, path: &str) -> FastDirectory {
     if path.starts_with('/') {
         return FastDirectory::Retry;
     }
@@ -1384,18 +1387,18 @@ pub(crate) fn resolve_directory(root: Arc<Dentry>, path: &str) -> FastDirectory 
     let _writer = current_bucket.map(|bucket| DENTRY_WRITERS[bucket].lock());
     if current.sequence_valid(current_sequence) {
         current.note_use();
-        FastDirectory::Hit(current_arc.map_or(root, Arc::clone))
+        FastDirectory::Hit(current_arc.map_or(root, TcbArc::clone))
     } else {
         FastDirectory::Retry
     }
 }
 
 pub(crate) fn cache_directory(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
     token: LookupToken,
-    directory: Arc<dyn DirOps>,
-) -> Option<Arc<Dentry>> {
+    directory: TcbArc<dyn DirOps>,
+) -> Option<TcbArc<Dentry>> {
     cache(
         parent,
         name,
@@ -1410,17 +1413,17 @@ pub(crate) fn cache_directory(
 }
 
 pub(crate) fn reference_directory(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
-    directory: Arc<dyn DirOps>,
-) -> Arc<Dentry> {
+    directory: TcbArc<dyn DirOps>,
+) -> TcbArc<Dentry> {
     let target = DentryTarget::Positive {
         file: None,
         directory: Some(directory),
         file_type: FileType::Dir,
         mountpoint_placeholder: false,
     };
-    Arc::new(Dentry {
+    TcbArc::new(Dentry {
         memory: charge_dentry(&target),
         name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
@@ -1434,12 +1437,12 @@ pub(crate) fn reference_directory(
 }
 
 pub(crate) fn cache_file(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
     token: LookupToken,
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     file_type: FileType,
-) -> Option<Arc<Dentry>> {
+) -> Option<TcbArc<Dentry>> {
     cache(
         parent,
         name,
@@ -1453,19 +1456,19 @@ pub(crate) fn cache_file(
     )
 }
 
-pub(crate) fn cache_negative(parent: &Arc<Dentry>, name: &str, token: LookupToken) {
+pub(crate) fn cache_negative(parent: &TcbArc<Dentry>, name: &str, token: LookupToken) {
     let _ = cache(parent, name, token, DentryTarget::Negative);
 }
 
 /// The dentry currently cached for `name` under `parent`, positive or
 /// negative, when the parent is RCU-walkable and hashed.
-pub(crate) fn cached_child(parent: &Arc<Dentry>, name: &str) -> Option<Arc<Dentry>> {
+pub(crate) fn cached_child(parent: &TcbArc<Dentry>, name: &str) -> Option<TcbArc<Dentry>> {
     let guard = narf_rcu::pin();
     let (child, sequence, token) = lookup_rcu(&guard, parent.as_ref(), name)?;
     let _writer = DENTRY_WRITERS[token.bucket].lock();
     (child.sequence_valid(sequence) && token_valid(parent.as_ref(), token)).then(|| {
         child.note_use();
-        Arc::clone(child)
+        TcbArc::clone(child)
     })
 }
 
@@ -1478,11 +1481,11 @@ pub(crate) fn cached_child(parent: &Arc<Dentry>, name: &str) -> Option<Arc<Dentr
 /// (non-RCU-walkable filesystem, unhashed parent); the caller then
 /// records a [`reference_mountpoint_placeholder`] instead.
 pub(crate) fn publish_mountpoint_placeholder(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
-    directory: Arc<dyn DirOps>,
+    directory: TcbArc<dyn DirOps>,
     _attach: &PathMutationGuard,
-) -> Option<Arc<Dentry>> {
+) -> Option<TcbArc<Dentry>> {
     cache_with_token(
         parent,
         name,
@@ -1500,17 +1503,17 @@ pub(crate) fn publish_mountpoint_placeholder(
 /// gives the mount a stable mountpoint identity and a `d_path` chain;
 /// crossing into the mount is the mount table's job.
 pub(crate) fn reference_mountpoint_placeholder(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
-    directory: Arc<dyn DirOps>,
-) -> Arc<Dentry> {
+    directory: TcbArc<dyn DirOps>,
+) -> TcbArc<Dentry> {
     let target = DentryTarget::Positive {
         file: None,
         directory: Some(directory),
         file_type: FileType::Dir,
         mountpoint_placeholder: true,
     };
-    Arc::new(Dentry {
+    TcbArc::new(Dentry {
         memory: charge_dentry(&target),
         name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
@@ -1526,18 +1529,18 @@ pub(crate) fn reference_mountpoint_placeholder(
 /// Unhashed reference to an existing file mountpoint (a bind mount onto
 /// a file the dcache could not hold).
 pub(crate) fn reference_file(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     file_type: FileType,
-) -> Arc<Dentry> {
+) -> TcbArc<Dentry> {
     let target = DentryTarget::Positive {
         file: Some(file),
         directory: None,
         file_type,
         mountpoint_placeholder: false,
     };
-    Arc::new(Dentry {
+    TcbArc::new(Dentry {
         memory: charge_dentry(&target),
         name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
@@ -1555,18 +1558,18 @@ pub(crate) fn reference_file(
 /// placeholder in the global dcache would expose the bound file object
 /// to namespaces where the mount does not exist.
 pub(crate) fn reference_mountpoint_file(
-    parent: &Arc<Dentry>,
+    parent: &TcbArc<Dentry>,
     name: &str,
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     file_type: FileType,
-) -> Arc<Dentry> {
+) -> TcbArc<Dentry> {
     let target = DentryTarget::Positive {
         file: Some(file),
         directory: None,
         file_type,
         mountpoint_placeholder: true,
     };
-    Arc::new(Dentry {
+    TcbArc::new(Dentry {
         memory: charge_dentry(&target),
         name: RcuAtomic::new(ArenaString::copy_from_str(name)),
         parent: Some(parent.clone()),
@@ -1582,7 +1585,7 @@ pub(crate) fn reference_mountpoint_file(
 /// Remove exactly this placeholder from the dcache, if it is still the
 /// cached entry for its name. A real entry that replaced it, and
 /// aliases under other parent dentries, are left alone.
-pub(crate) fn invalidate_mountpoint_placeholder(dentry: &Arc<Dentry>) {
+pub(crate) fn invalidate_mountpoint_placeholder(dentry: &TcbArc<Dentry>) {
     if !dentry.is_mountpoint_placeholder() || !dentry.is_cached() {
         return;
     }
@@ -1643,7 +1646,7 @@ pub(crate) fn invalidate_mountpoint_placeholder(dentry: &Arc<Dentry>) {
     }
 }
 
-pub(crate) fn map_fast_file(result: FastFile) -> Option<Result<Arc<dyn FileOps>, FsError>> {
+pub(crate) fn map_fast_file(result: FastFile) -> Option<Result<TcbArc<dyn FileOps>, FsError>> {
     match result {
         FastFile::Hit(file) => Some(Ok(file)),
         FastFile::Negative => Some(Err(FsError::NotFound)),
@@ -1659,10 +1662,10 @@ fn target_addresses(dentry: &Dentry) -> [usize; 2] {
             file, directory, ..
         } => [
             file.as_ref()
-                .map_or(0, |f| Arc::as_ptr(f) as *const () as usize),
+                .map_or(0, |f| TcbArc::as_ptr(f) as *const () as usize),
             directory
                 .as_ref()
-                .map_or(0, |d| Arc::as_ptr(d) as *const () as usize),
+                .map_or(0, |d| TcbArc::as_ptr(d) as *const () as usize),
         ],
         DentryTarget::Negative => [0, 0],
     }
@@ -1689,9 +1692,9 @@ fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
 fn evict_from_bucket(
     bucket_index: usize,
     unused: bool,
-    matches: impl Fn(&Arc<Dentry>) -> bool,
+    matches: impl Fn(&TcbArc<Dentry>) -> bool,
 ) -> usize {
-    let may_go = |dentry: &Arc<Dentry>| !unused || Arc::strong_count(dentry) == 2;
+    let may_go = |dentry: &TcbArc<Dentry>| !unused || TcbArc::strong_count(dentry) == 2;
     loop {
         let guard = narf_rcu::pin();
         let current = DENTRY_BUCKETS[bucket_index].load(&guard);
@@ -1777,7 +1780,7 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize {
 /// LINUX-GAP: a lookup by path that began before the last mount went holds no
 /// reference on it, and may still add a name after this, which stays until
 /// others push it out.
-pub(crate) async fn shrink_dcache_for_umount(root: Arc<dyn DirOps>) {
+pub(crate) async fn shrink_dcache_for_umount(root: TcbArc<dyn DirOps>) {
     let superblock = directory_key(&*root).0;
     // A filesystem whose directories do not name their superblock has one
     // object for each, and `root` is above every name.
@@ -1809,7 +1812,7 @@ mod tests {
     fn smoke_dcache_mutation_rejects_late_negative_in_high_bucket() -> TestResult {
         let fs = crate::MemFs::new("dcache-high-negative");
         let dir = crate::FsInstance::root(&fs);
-        let root = Dentry::root(Arc::clone(&dir));
+        let root = Dentry::root(TcbArc::clone(&dir));
         let name = high_bucket_name(dir.as_ref());
         // A filesystem lookup observed absence before the creator started.
         // Its negative publication must be rejected both during the write
@@ -1825,7 +1828,7 @@ mod tests {
                 "high hash bucket escaped mutation lifetime/generation checks",
             );
         }
-        if map_fast_file(resolve_file(Arc::clone(&root), &name)).is_some() {
+        if map_fast_file(resolve_file(TcbArc::clone(&root), &name)).is_some() {
             return TestResult::Fail("a stale negative was published across directory creation");
         }
         TestResult::Pass
@@ -1838,24 +1841,24 @@ mod tests {
     fn smoke_dcache_mutation_all_names_invalidates_high_bucket() -> TestResult {
         let fs = crate::MemFs::new("dcache-all-names");
         let dir = crate::FsInstance::root(&fs);
-        let root = Dentry::root(Arc::clone(&dir));
+        let root = Dentry::root(TcbArc::clone(&dir));
         let name = high_bucket_name(dir.as_ref());
         let token = lookup_token(&root, &name).unwrap();
         cache_negative(&root, &name, token);
         if !matches!(
-            map_fast_file(resolve_file(Arc::clone(&root), &name)),
+            map_fast_file(resolve_file(TcbArc::clone(&root), &name)),
             Some(Err(FsError::NotFound))
         ) {
             return TestResult::Fail("negative dentry fixture did not warm");
         }
         let mutation = begin_path_mutation(dir.as_ref(), &[]);
         let guarded = lookup_token(&root, &name).is_none();
-        let unhashed = map_fast_file(resolve_file(Arc::clone(&root), &name)).is_none();
+        let unhashed = map_fast_file(resolve_file(TcbArc::clone(&root), &name)).is_none();
         drop(mutation);
         if !guarded
             || !unhashed
             || token_valid(&root, token)
-            || map_fast_file(resolve_file(Arc::clone(&root), &name)).is_some()
+            || map_fast_file(resolve_file(TcbArc::clone(&root), &name)).is_some()
         {
             return TestResult::Fail("whole-directory mutation omitted a high hash bucket");
         }
@@ -1869,7 +1872,7 @@ mod tests {
     fn smoke_dcache_mutation_duplicate_names_and_overlapping_writers() -> TestResult {
         let fs = crate::MemFs::new("dcache-overlap");
         let dir = crate::FsInstance::root(&fs);
-        let root = Dentry::root(Arc::clone(&dir));
+        let root = Dentry::root(TcbArc::clone(&dir));
         let name = high_bucket_name(dir.as_ref());
         let bucket = hash(directory_key(dir.as_ref()), &name, false);
         let before = ACTIVE_MUTATIONS[bucket].load(Ordering::Acquire);
@@ -1934,7 +1937,7 @@ mod tests {
     /// MemDir's own mutation guards key a different bucket space and
     /// cannot mask what this wrapper's guards do or fail to do.
     struct CaseInsensitiveDir {
-        inner: Arc<dyn DirOps>,
+        inner: TcbArc<dyn DirOps>,
     }
 
     impl CaseInsensitiveDir {
@@ -1960,7 +1963,7 @@ mod tests {
             true
         }
 
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             let canonical = self.canonical_name(name)?;
             self.inner.lookup(&canonical)
         }
@@ -1969,7 +1972,7 @@ mod tests {
             self.inner.iter()
         }
 
-        fn create<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, Arc<dyn FileOps>> {
+        fn create<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, TcbArc<dyn FileOps>> {
             Box::pin(async move {
                 let _path_mutation = begin_path_mutation(self, &[name]);
                 self.inner.create(name).await
@@ -1987,16 +1990,16 @@ mod tests {
 
     fn smoke_dcache_mutation_invalidates_case_variant_aliases() -> TestResult {
         let fs = crate::MemFs::new("dcache-case-alias");
-        let dir: Arc<dyn DirOps> = Arc::new(CaseInsensitiveDir {
+        let dir: TcbArc<dyn DirOps> = TcbArc::new(CaseInsensitiveDir {
             inner: crate::FsInstance::root(&fs),
         });
-        let root = Dentry::root(Arc::clone(&dir));
+        let root = Dentry::root(TcbArc::clone(&dir));
 
         // A lookup under one spelling publishes a negative dentry.
         let token = lookup_token(&root, "MAKEFILE").unwrap();
         cache_negative(&root, "MAKEFILE", token);
         if !matches!(
-            map_fast_file(resolve_file(Arc::clone(&root), "MAKEFILE")),
+            map_fast_file(resolve_file(TcbArc::clone(&root), "MAKEFILE")),
             Some(Err(FsError::NotFound))
         ) {
             return TestResult::Fail("negative dentry fixture did not warm");
@@ -2010,7 +2013,7 @@ mod tests {
             return TestResult::Fail("create under an alias spelling failed");
         }
         if matches!(
-            map_fast_file(resolve_file(Arc::clone(&root), "MAKEFILE")),
+            map_fast_file(resolve_file(TcbArc::clone(&root), "MAKEFILE")),
             Some(Err(FsError::NotFound))
         ) {
             return TestResult::Fail(
@@ -2028,7 +2031,7 @@ mod tests {
         let file = dir.lookup("Makefile").unwrap();
         cache_file(&root, "Makefile", token, file, crate::FileType::File);
         if !matches!(
-            map_fast_file(resolve_file(Arc::clone(&root), "Makefile")),
+            map_fast_file(resolve_file(TcbArc::clone(&root), "Makefile")),
             Some(Ok(_))
         ) {
             return TestResult::Fail("positive dentry fixture did not warm");
@@ -2037,7 +2040,7 @@ mod tests {
             return TestResult::Fail("unlink under an alias spelling failed");
         }
         if matches!(
-            map_fast_file(resolve_file(Arc::clone(&root), "Makefile")),
+            map_fast_file(resolve_file(TcbArc::clone(&root), "Makefile")),
             Some(Ok(_))
         ) {
             return TestResult::Fail(
@@ -2055,7 +2058,7 @@ mod tests {
     /// cleared — a device returning EIO, or a lookup abandoned because its
     /// caller was killed — and otherwise answer from a MemFs root.
     struct FaultyDir {
-        inner: Arc<dyn DirOps>,
+        inner: TcbArc<dyn DirOps>,
         fault: IrqSafeSpinLock<Option<FsError>>,
     }
 
@@ -2074,22 +2077,22 @@ mod tests {
             true
         }
 
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             self.try_lookup(name).ok()
         }
 
-        fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+        fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
             self.try_lookup_dir(name).ok()
         }
 
-        fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+        fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
             match self.injected() {
                 Some(error) => Err(error),
                 None => self.inner.try_lookup(name),
             }
         }
 
-        fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+        fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
             match self.injected() {
                 Some(error) => Err(error),
                 None => self.inner.try_lookup_dir(name),
@@ -2103,7 +2106,9 @@ mod tests {
 
     /// `present` (a file) and `sub/leaf` (a file in a directory) under a
     /// fault-injecting root.
-    fn faulty_tree(name: &'static str) -> Result<(Arc<FaultyDir>, Arc<Dentry>), &'static str> {
+    fn faulty_tree(
+        name: &'static str,
+    ) -> Result<(TcbArc<FaultyDir>, TcbArc<Dentry>), &'static str> {
         let fs = crate::MemFs::new(name);
         let inner = crate::FsInstance::root(&fs);
         if !matches!(poll_once(inner.create("present")), Some(Ok(_))) {
@@ -2115,23 +2120,23 @@ mod tests {
         if !matches!(poll_once(sub.create("leaf")), Some(Ok(_))) {
             return Err("creating the fixture leaf failed");
         }
-        let dir = Arc::new(FaultyDir {
+        let dir = TcbArc::new(FaultyDir {
             inner,
             fault: IrqSafeSpinLock::new(None),
         });
-        let root = Dentry::root(Arc::clone(&dir) as Arc<dyn DirOps>);
+        let root = Dentry::root(TcbArc::clone(&dir) as TcbArc<dyn DirOps>);
         Ok((dir, root))
     }
 
     /// Whether the dcache holds a negative dentry for `path` (which would
     /// make every later RCU walk answer ENOENT without asking the
     /// filesystem).
-    fn cached_negative(root: &Arc<Dentry>, path: &str) -> bool {
+    fn cached_negative(root: &TcbArc<Dentry>, path: &str) -> bool {
         matches!(
-            map_fast_file(resolve_file(Arc::clone(root), path)),
+            map_fast_file(resolve_file(TcbArc::clone(root), path)),
             Some(Err(FsError::NotFound))
         ) || matches!(
-            resolve_directory(Arc::clone(root), path),
+            resolve_directory(TcbArc::clone(root), path),
             FastDirectory::Negative
         )
     }
@@ -2144,25 +2149,28 @@ mod tests {
         let (dir, root) = faulty_tree("lookup-failure")?;
         *dir.fault.lock() = Some(error);
 
-        if crate::resolve_dentry(Arc::clone(&root), "present").err() != Some(error) {
+        if crate::resolve_dentry(TcbArc::clone(&root), "present").err() != Some(error) {
             return Err("sync walk did not return the leaf lookup's failure");
         }
-        if crate::resolve_dentry(Arc::clone(&root), "sub/leaf").err() != Some(error) {
+        if crate::resolve_dentry(TcbArc::clone(&root), "sub/leaf").err() != Some(error) {
             return Err("sync walk did not return a mid-path lookup's failure");
         }
-        if crate::resolve_directory_dentry(Arc::clone(&root), "sub").err() != Some(error) {
+        if crate::resolve_directory_dentry(TcbArc::clone(&root), "sub").err() != Some(error) {
             return Err("sync directory walk did not return the lookup's failure");
         }
-        match poll_once(crate::resolve_async_dentry(Arc::clone(&root), "present")) {
+        match poll_once(crate::resolve_async_dentry(TcbArc::clone(&root), "present")) {
             Some(Err(found)) if found == error => {}
             _ => return Err("async walk did not return the leaf lookup's failure"),
         }
-        match poll_once(crate::resolve_async_dentry(Arc::clone(&root), "sub/leaf")) {
+        match poll_once(crate::resolve_async_dentry(
+            TcbArc::clone(&root),
+            "sub/leaf",
+        )) {
             Some(Err(found)) if found == error => {}
             _ => return Err("async walk did not return a mid-path lookup's failure"),
         }
         match poll_once(crate::resolve_directory_dentry_async(
-            Arc::clone(&root),
+            TcbArc::clone(&root),
             "sub",
         )) {
             Some(Err(found)) if found == error => {}
@@ -2175,10 +2183,13 @@ mod tests {
         // The failure clears (the device recovers; another, live task
         // looks): the names are found, not answered from the dcache.
         *dir.fault.lock() = None;
-        if crate::resolve_dentry(Arc::clone(&root), "present").is_err() {
+        if crate::resolve_dentry(TcbArc::clone(&root), "present").is_err() {
             return Err("the file was not found once the lookup failure cleared");
         }
-        match poll_once(crate::resolve_async_dentry(Arc::clone(&root), "sub/leaf")) {
+        match poll_once(crate::resolve_async_dentry(
+            TcbArc::clone(&root),
+            "sub/leaf",
+        )) {
             Some(Ok(_)) => {}
             _ => return Err("the nested file was not found once the lookup failure cleared"),
         }
@@ -2221,14 +2232,16 @@ mod tests {
     fn smoke_dcache_lookup_miss_still_caches_negative() -> TestResult {
         verdict((|| {
             let (_dir, root) = faulty_tree("lookup-miss")?;
-            if crate::resolve_dentry(Arc::clone(&root), "absent").err() != Some(FsError::NotFound) {
+            if crate::resolve_dentry(TcbArc::clone(&root), "absent").err()
+                != Some(FsError::NotFound)
+            {
                 return Err("sync walk of an absent name was not ENOENT");
             }
             if !cached_negative(&root, "absent") {
                 return Err("sync walk did not cache the miss");
             }
             match poll_once(crate::resolve_async_dentry(
-                Arc::clone(&root),
+                TcbArc::clone(&root),
                 "absent-async",
             )) {
                 Some(Err(FsError::NotFound)) => {}
@@ -2248,12 +2261,17 @@ mod tests {
     /// A cached `root/a/b/c` chain: (backing dir, root, `a`, `c`).
     /// Every dentry is published through the resolver, so all of them are
     /// hashed and the parent pointers form the real cache chain.
-    type DpathTree = (Arc<dyn DirOps>, Arc<Dentry>, Arc<Dentry>, Arc<Dentry>);
+    type DpathTree = (
+        TcbArc<dyn DirOps>,
+        TcbArc<Dentry>,
+        TcbArc<Dentry>,
+        TcbArc<Dentry>,
+    );
 
     fn dpath_tree(name: &'static str) -> Result<DpathTree, &'static str> {
         let fs = crate::MemFs::new(name);
         let dir = crate::FsInstance::root(&fs);
-        let root = Dentry::root(Arc::clone(&dir));
+        let root = Dentry::root(TcbArc::clone(&dir));
         let Some(Ok(a)) = poll_once(dir.mkdir("a")) else {
             return Err("creating the fixture directory a failed");
         };
@@ -2263,9 +2281,9 @@ mod tests {
         let Some(Ok(_c)) = poll_once(b.mkdir("c")) else {
             return Err("creating the fixture directory c failed");
         };
-        let a_dentry = crate::resolve_directory_dentry(Arc::clone(&root), "a")
+        let a_dentry = crate::resolve_directory_dentry(TcbArc::clone(&root), "a")
             .map_err(|_| "resolving the fixture directory a failed")?;
-        let c_dentry = crate::resolve_directory_dentry(Arc::clone(&root), "a/b/c")
+        let c_dentry = crate::resolve_directory_dentry(TcbArc::clone(&root), "a/b/c")
             .map_err(|_| "resolving the fixture directory a/b/c failed")?;
         Ok((dir, root, a_dentry, c_dentry))
     }
@@ -2320,7 +2338,7 @@ mod tests {
     /// of their own. `vm.drop_caches` takes all that nobody uses.
     fn smoke_dcache_reclaim_takes_unused_names() -> TestResult {
         /// A root and three names below it, in the order in which they were cached.
-        type Cached = (Arc<Dentry>, [Arc<Dentry>; 3]);
+        type Cached = (TcbArc<Dentry>, [TcbArc<Dentry>; 3]);
 
         /// Each name has a bucket that is not among the `taken` ones, which it is from then on.
         fn cached(fs: &crate::MemFs, taken: &mut Vec<usize>) -> Result<Cached, &'static str> {
@@ -2347,7 +2365,7 @@ mod tests {
                 let dentry = cache_file(&root, name, token, file, FileType::File);
                 cached.push(dentry.ok_or("a name was not cached")?);
             }
-            let names = <[Arc<Dentry>; 3]>::try_from(cached);
+            let names = <[TcbArc<Dentry>; 3]>::try_from(cached);
             Ok((root, names.map_err(|_| "the names share their buckets")?))
         }
 
@@ -2363,10 +2381,10 @@ mod tests {
             if list.0 != 0 || list == other_list {
                 return Err("the names are not listed for the root and their superblock");
             }
-            let other_names = other_names.map(|name| Arc::downgrade(&name));
+            let other_names = other_names.map(|name| TcbArc::downgrade(&name));
             let looked_up = again.name().ok_or("the name is gone")?;
-            let [free, again] = [free, again].map(|name| Arc::downgrade(&name));
-            let is_gone = |name: &alloc::sync::Weak<Dentry>| {
+            let [free, again] = [free, again].map(|name| TcbArc::downgrade(&name));
+            let is_gone = |name: &narf_lib::tcb_arena::TcbWeak<Dentry>| {
                 name.upgrade().is_none_or(|name| name.is_dropped())
             };
             if !matches!(resolve_file(root.clone(), &looked_up), FastFile::Hit(_)) {
@@ -2388,7 +2406,7 @@ mod tests {
             if other_names.iter().any(is_gone) || name_lists::counted(other_list) != 3 {
                 return Err("reclaim from one superblock took names of another");
             }
-            let last = Arc::downgrade(&kept);
+            let last = TcbArc::downgrade(&kept);
             drop(kept);
             if name_lists::counted(list) != 1 {
                 return Err("a name that nobody uses any more does not count");
@@ -2424,7 +2442,7 @@ mod tests {
             }
             for (name, pin) in names.iter().zip(&pins) {
                 let cached = cached_child(&root, name).ok_or("a pinned directory was evicted")?;
-                if !Arc::ptr_eq(pin, &cached)
+                if !TcbArc::ptr_eq(pin, &cached)
                     || Dentry::d_path(pin, &root).as_deref()
                         != Some(alloc::format!("/{name}").as_str())
                 {
@@ -2432,7 +2450,7 @@ mod tests {
                 }
             }
             // Inode pruning is cache reclamation too, not directory removal.
-            let target = Arc::as_ptr(&dir) as *const () as usize;
+            let target = TcbArc::as_ptr(&dir) as *const () as usize;
             let bucket = hash(directory_key(dir.as_ref()), &names[0], false);
             if evict_bucket_targets(bucket, &[target]) != 0 || pins.iter().any(|p| p.is_dropped()) {
                 return Err("inode pruning invalidated a referenced path");
@@ -2462,13 +2480,13 @@ mod tests {
         const DEPTH: usize = 50_000;
         let fs = crate::MemFs::new("dentry-deep");
         let dir = crate::FsInstance::root(&fs);
-        let root = Dentry::root(Arc::clone(&dir));
-        let mut end = Arc::clone(&root);
+        let root = Dentry::root(TcbArc::clone(&dir));
+        let mut end = TcbArc::clone(&root);
         for _ in 0..DEPTH {
-            end = reference_directory(&end, "d", Arc::clone(&dir));
+            end = reference_directory(&end, "d", TcbArc::clone(&dir));
         }
         let middle = {
-            let mut at = Arc::clone(&end);
+            let mut at = TcbArc::clone(&end);
             for _ in 0..DEPTH / 2 {
                 let Some(above) = at.parent.clone() else {
                     return TestResult::Fail("a dentry lost its parent");
@@ -2479,11 +2497,11 @@ mod tests {
         };
         drop(end);
         // What somebody still has stays, with all that is above it.
-        if Arc::strong_count(&middle) != 1 || Arc::strong_count(&root) != 2 {
+        if TcbArc::strong_count(&middle) != 1 || TcbArc::strong_count(&root) != 2 {
             return TestResult::Fail("the wrong part of a path was freed");
         }
         drop(middle);
-        if Arc::strong_count(&root) != 1 {
+        if TcbArc::strong_count(&root) != 1 {
             return TestResult::Fail("a path stayed when its end was dropped");
         }
         TestResult::Pass
@@ -2546,15 +2564,15 @@ mod tests {
             // were never hashed. They were never dropped either, so they
             // render and climb like any live dentry (Linux `d_path`);
             // otherwise every such walk lost its result.
-            let ghost = reference_directory(&a, "ghost", Arc::clone(&dir));
-            let inner = reference_directory(&ghost, "inner", Arc::clone(&dir));
+            let ghost = reference_directory(&a, "ghost", TcbArc::clone(&dir));
+            let inner = reference_directory(&ghost, "inner", TcbArc::clone(&dir));
             if Dentry::d_path(&inner, &root).as_deref() != Some("/a/ghost/inner") {
                 return Err("d_path did not render a chain of reference dentries");
             }
             let Some(Some(parent)) = inner.parent() else {
                 return Err("a reference dentry did not report its parent");
             };
-            if !Arc::ptr_eq(&parent, &ghost) || ghost.name().as_deref() != Some("ghost") {
+            if !TcbArc::ptr_eq(&parent, &ghost) || ghost.name().as_deref() != Some("ghost") {
                 return Err("a reference dentry's parent or name was wrong");
             }
             // A reference dentry below a dropped ancestor is still dead.
@@ -2610,10 +2628,10 @@ mod tests {
             if !matches!(poll_once(dir.rename("a", "a2")), Some(Ok(()))) {
                 return Err("renaming the fixture directory failed");
             }
-            if crate::resolve_directory_dentry(Arc::clone(&root), "a/b/c").is_ok() {
+            if crate::resolve_directory_dentry(TcbArc::clone(&root), "a/b/c").is_ok() {
                 return Err("the old spelling still resolved after the rename");
             }
-            let c2 = crate::resolve_directory_dentry(Arc::clone(&root), "a2/b/c")
+            let c2 = crate::resolve_directory_dentry(TcbArc::clone(&root), "a2/b/c")
                 .map_err(|_| "resolving the renamed directory a2/b/c failed")?;
             if Dentry::d_path(&c2, &root).as_deref() != Some("/a2/b/c") {
                 return Err("d_path did not render the renamed directory's new name");
@@ -2627,7 +2645,7 @@ mod tests {
             let Some(Some(a2)) = b2.parent() else {
                 return Err("the renamed directory's parent did not resolve");
             };
-            if !Arc::ptr_eq(&a, &a2) {
+            if !TcbArc::ptr_eq(&a, &a2) {
                 return Err("the rename published a new dentry instead of moving the old one");
             }
             if a.name().as_deref() != Some("a2") {
@@ -2655,7 +2673,7 @@ mod tests {
             let Some(moved) = moved else {
                 return Err("the rename moved nothing for a cached directory");
             };
-            if !Arc::ptr_eq(&a, &moved) {
+            if !TcbArc::ptr_eq(&a, &moved) {
                 return Err("the rename returned a different dentry object");
             }
             if a.name().as_deref() != Some("a2") {
@@ -2665,13 +2683,13 @@ mod tests {
                 return Err("a child's d_path did not render the new name");
             }
             if matches!(
-                resolve_directory(Arc::clone(&root), "a"),
+                resolve_directory(TcbArc::clone(&root), "a"),
                 FastDirectory::Hit(_)
             ) {
                 return Err("the old spelling still resolved after the rename");
             }
-            match resolve_directory(Arc::clone(&root), "a2") {
-                FastDirectory::Hit(found) if Arc::ptr_eq(&a, &found) => {}
+            match resolve_directory(TcbArc::clone(&root), "a2") {
+                FastDirectory::Hit(found) if TcbArc::ptr_eq(&a, &found) => {}
                 _ => return Err("the new spelling did not resolve to the moved dentry"),
             }
             Ok(())
@@ -2717,11 +2735,11 @@ mod tests {
             }
             // Warm the victim through the reference walk, which publishes
             // its dentry; the fast walk below then answers from the cache.
-            if crate::resolve_dentry(Arc::clone(&root), "target").is_err() {
+            if crate::resolve_dentry(TcbArc::clone(&root), "target").is_err() {
                 return Err("resolving the victim file failed");
             }
             if !matches!(
-                map_fast_file(resolve_file(Arc::clone(&root), "target")),
+                map_fast_file(resolve_file(TcbArc::clone(&root), "target")),
                 Some(Ok(_))
             ) {
                 return Err("the victim file fixture did not warm");
@@ -2733,15 +2751,15 @@ mod tests {
             let Some(moved) = moved else {
                 return Err("the rename moved nothing for a cached directory");
             };
-            if !Arc::ptr_eq(&a, &moved) {
+            if !TcbArc::ptr_eq(&a, &moved) {
                 return Err("the rename returned a different dentry object");
             }
-            match resolve_directory(Arc::clone(&root), "target") {
-                FastDirectory::Hit(found) if Arc::ptr_eq(&a, &found) => {}
+            match resolve_directory(TcbArc::clone(&root), "target") {
+                FastDirectory::Hit(found) if TcbArc::ptr_eq(&a, &found) => {}
                 _ => return Err("the new spelling did not resolve to the moved dentry"),
             }
             if matches!(
-                map_fast_file(resolve_file(Arc::clone(&root), "target")),
+                map_fast_file(resolve_file(TcbArc::clone(&root), "target")),
                 Some(Ok(_))
             ) {
                 return Err("the victim file still answered under the renamed-over name");
@@ -2780,7 +2798,7 @@ mod tests {
                 return Err("the unhashed source dentry still reported a name");
             }
             // And the new spelling resolves fresh under the destination.
-            let c2 = crate::resolve_directory_dentry(Arc::clone(&root), "dest/a2/b/c")
+            let c2 = crate::resolve_directory_dentry(TcbArc::clone(&root), "dest/a2/b/c")
                 .map_err(|_| "resolving the cross-directory renamed path failed")?;
             if Dentry::d_path(&c2, &root).as_deref() != Some("/dest/a2/b/c") {
                 return Err("d_path did not render the cross-directory renamed path");
@@ -2832,12 +2850,12 @@ mod tests {
     fn smoke_dcache_mountpoint_placeholder_protection() -> TestResult {
         let fs = crate::MemFs::new("dcache-placeholder");
         let dir = crate::FsInstance::root(&fs);
-        let root = Dentry::root(Arc::clone(&dir));
+        let root = Dentry::root(TcbArc::clone(&dir));
         // A negative entry predates the attach.
         let token = lookup_token(&root, "fresh").unwrap();
         cache_negative(&root, "fresh", token);
         if !matches!(
-            map_fast_file(resolve_file(Arc::clone(&root), "fresh")),
+            map_fast_file(resolve_file(TcbArc::clone(&root), "fresh")),
             Some(Err(FsError::NotFound))
         ) {
             return TestResult::Fail("negative dentry fixture did not warm");
@@ -2858,9 +2876,9 @@ mod tests {
         // The fast path treats it as absent-without-publishing: Retry,
         // never a hit and never a negative.
         if !matches!(
-            resolve_directory(Arc::clone(&root), "fresh"),
+            resolve_directory(TcbArc::clone(&root), "fresh"),
             FastDirectory::Retry
-        ) || !matches!(resolve_file(Arc::clone(&root), "fresh"), FastFile::Retry)
+        ) || !matches!(resolve_file(TcbArc::clone(&root), "fresh"), FastFile::Retry)
         {
             return TestResult::Fail("fast path returned the placeholder");
         }
@@ -2868,7 +2886,7 @@ mod tests {
         let token = lookup_token(&root, "fresh").unwrap();
         cache_negative(&root, "fresh", token);
         match cached_child(&root, "fresh") {
-            Some(cached) if Arc::ptr_eq(&cached, &placeholder) => {}
+            Some(cached) if TcbArc::ptr_eq(&cached, &placeholder) => {}
             _ => return TestResult::Fail("a negative dentry replaced the placeholder"),
         }
         // Targeted invalidation removes exactly the placeholder, and a
@@ -2880,7 +2898,7 @@ mod tests {
         let token = lookup_token(&root, "fresh").unwrap();
         cache_negative(&root, "fresh", token);
         if !matches!(
-            map_fast_file(resolve_file(Arc::clone(&root), "fresh")),
+            map_fast_file(resolve_file(TcbArc::clone(&root), "fresh")),
             Some(Err(FsError::NotFound))
         ) {
             return TestResult::Fail("negative did not publish after invalidation");
@@ -2898,14 +2916,14 @@ mod tests {
     fn smoke_dcache_evict_inode_dentries_drops_cached_references() -> TestResult {
         let fs = crate::MemFs::new("dcache-evict-inode");
         let dir = crate::FsInstance::root(&fs);
-        let root = Dentry::root(Arc::clone(&dir));
+        let root = Dentry::root(TcbArc::clone(&dir));
         if poll_once(dir.create("victim")).is_none() || poll_once(dir.create("other")).is_none() {
             return TestResult::Fail("create failed");
         }
         let (Some(victim), Some(other)) = (dir.lookup("victim"), dir.lookup("other")) else {
             return TestResult::Fail("lookup failed");
         };
-        let cached = |name: &str, file: &Arc<dyn FileOps>| {
+        let cached = |name: &str, file: &TcbArc<dyn FileOps>| {
             lookup_token(&root, name).and_then(|token| {
                 cache_file(&root, name, token, file.clone(), crate::FileType::File)
             })
@@ -2914,8 +2932,8 @@ mod tests {
         else {
             return TestResult::Fail("caching the fixtures failed");
         };
-        let before = Arc::strong_count(&victim);
-        let target = Arc::as_ptr(&victim) as *const () as usize;
+        let before = TcbArc::strong_count(&victim);
+        let target = TcbArc::as_ptr(&victim) as *const () as usize;
         drop(victim_dentry);
         let targets = [target];
         let mut fut = Box::pin(evict_inode_dentries(&targets));
@@ -2932,7 +2950,7 @@ mod tests {
         if cached_child(&root, "victim").is_some() || cached_child(&root, "other").is_none() {
             return TestResult::Fail("eviction hit the wrong dentry");
         }
-        if Arc::strong_count(&victim) >= before {
+        if TcbArc::strong_count(&victim) >= before {
             return TestResult::Fail("the evicted dentry still holds the file");
         }
         TestResult::Pass

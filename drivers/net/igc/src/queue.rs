@@ -17,6 +17,7 @@ use core::{
     sync::atomic::{fence, Ordering},
 };
 use narf_io::{dma_alloc_coherent, pool::DmaPool, DmaBuffer, DmaDevice};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_net::bypass::{
     umem::DmaLease,
@@ -167,11 +168,11 @@ pub(crate) struct Queue {
     tx: IrqSafeSpinLock<Tx>,
     /// Stop/wake state and waiters shared with the stack. Its thresholds
     /// come from this ring's length, whatever `ethtool -G` made it.
-    txq: Arc<narf_net::txq::TxQueue>,
+    txq: TcbArc<narf_net::txq::TxQueue>,
     /// This ring's TX buffers (Linux has none: it maps the skb). The stack
     /// builds zero-copy frames in them and the copy path copies into them;
     /// completion returns them here, on the core that cleans this ring.
-    tx_pool: Arc<DmaPool>,
+    tx_pool: TcbArc<DmaPool>,
     /// Most buffers `tx_pool` may own: [`tx_frame_capacity`] of this ring.
     tx_pool_cap: usize,
     /// Replacement RX buffers. A received frame leaves its buffer with the
@@ -309,7 +310,7 @@ impl Queue {
             buffers.push(allocate(&dma, BUFFER)?);
         }
         let tx_pool_cap = tx_frame_capacity(tx_count);
-        let tx_pool = Arc::new(DmaPool::new_for(
+        let tx_pool = TcbArc::new(DmaPool::new_for(
             dma.clone(),
             crate::packet::MAX_TSO,
             DomainId::DRIVER_0,
@@ -366,12 +367,12 @@ impl Queue {
         Ok(q)
     }
 
-    pub(crate) fn txq(&self) -> &Arc<narf_net::txq::TxQueue> {
+    pub(crate) fn txq(&self) -> &TcbArc<narf_net::txq::TxQueue> {
         &self.txq
     }
 
     /// The pool the stack builds this queue's zero-copy frames in.
-    pub(crate) fn tx_pool(&self) -> &Arc<DmaPool> {
+    pub(crate) fn tx_pool(&self) -> &TcbArc<DmaPool> {
         &self.tx_pool
     }
     /// Most buffers the TX pool may own.

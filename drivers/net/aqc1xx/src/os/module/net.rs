@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
-
 //! `narf_net`, `narf_ipc` and `narf_drivers_net_core` for the module build:
 //! the netdev as a module-owned Ethernet interface
 //! (`narf_netif_register_with_context`).
@@ -27,6 +26,8 @@
 //! the `HwNic` view and ethtool (`NicControl`).
 
 #![allow(clippy::result_unit_err)]
+
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 pub mod narf_net {
     use alloc::vec::Vec;
@@ -456,6 +457,7 @@ pub mod narf_net {
         use narf_module_rt::sync::SpinLock;
 
         use super::super::super::ffi;
+        use super::super::TcbArc;
         use super::{OffloadCapabilities, RxMeta, TxMeta};
 
         /// `narf_net::iface::DriverSetup`: the kernel tells of a module's device itself, when
@@ -567,7 +569,7 @@ pub mod narf_net {
             target: Option<Arc<dyn OpenStopTarget>>,
             /// The driver's `ndo_set_mac_address` / `ndo_change_mtu` /
             /// `ndo_set_rx_mode`.
-            control: Option<Arc<dyn DeviceControl>>,
+            control: Option<TcbArc<dyn DeviceControl>>,
         }
 
         static NETIFS: SpinLock<Vec<Netif>> = SpinLock::new(Vec::new());
@@ -901,7 +903,7 @@ pub mod narf_net {
         /// The driver's device control, reached by the stack through
         /// `narf_netif_set_config_callback` and, for its ethtool ops
         /// (`nic()`), `narf_netif_set_ethtool_callback`.
-        pub fn set_device_control(name: &str, ops: Arc<dyn DeviceControl>) -> bool {
+        pub fn set_device_control(name: &str, ops: TcbArc<dyn DeviceControl>) -> bool {
             let ethtool = ops.clone();
             let Some((dev, ifindex)) = with_netif(name, |n| {
                 n.control = Some(ops);
@@ -930,7 +932,7 @@ pub mod narf_net {
         /// (`narf_netif_set_tx_backpressure`).
         pub fn set_tx_backpressure(
             name: &str,
-            driver: Arc<dyn super::txq::TxBackpressure>,
+            driver: TcbArc<dyn super::txq::TxBackpressure>,
         ) -> bool {
             super::super::super::data::set_tx_backpressure(name, driver)
         }
@@ -940,7 +942,7 @@ pub mod narf_net {
             name: &str,
             cookie: u64,
             send: SendFrameCtxFn,
-            pools: Vec<Arc<super::super::super::bus::narf_io::pool::DmaPool>>,
+            pools: Vec<TcbArc<super::super::super::bus::narf_io::pool::DmaPool>>,
             headroom: usize,
             flow_affine: bool,
         ) {

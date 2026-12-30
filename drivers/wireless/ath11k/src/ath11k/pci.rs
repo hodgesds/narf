@@ -1459,7 +1459,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         "ath11k-pci-pm",
         cap,
         device,
-        alloc::sync::Arc::new(super::iface::wow_armed_any),
+        narf_lib::tcb_arena::TcbArc::new(super::iface::wow_armed_any),
     );
     narf_power::system::register_shutdown_hook("ath11k", shutdown_hook);
     match start {

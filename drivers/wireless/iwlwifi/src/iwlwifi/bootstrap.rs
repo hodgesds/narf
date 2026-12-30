@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Read, Write};
 use narf_firmware::{FirmwareError, FirmwareRegistry};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,12 +23,12 @@ pub enum ProvisionState {
     Failed = 4,
 }
 struct State {
-    interface: Option<Arc<dyn narf_wireless::WirelessNetIface>>,
+    interface: Option<TcbArc<dyn narf_wireless::WirelessNetIface>>,
     discovery: Option<narf_bus::MmioRegion>,
     gen2: Option<super::gen2_profile::Profile>,
     gen3: Option<super::gen3_profile::Profile>,
     bz: Option<super::bz_profile::Profile>,
-    mvm: Option<Arc<super::mvm_device::Device>>,
+    mvm: Option<TcbArc<super::mvm_device::Device>>,
 }
 pub(super) struct Owner {
     device: BusDevice,

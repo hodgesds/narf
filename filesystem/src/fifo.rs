@@ -34,6 +34,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -322,7 +323,7 @@ pub struct FifoHandle {
     shared: Arc<FifoShared>,
     /// Retains a named VFS inode after unlink until this open description
     /// closes. Anonymous/test handles leave this empty.
-    inode_owner: Option<Arc<dyn FileOps>>,
+    inode_owner: Option<TcbArc<dyn FileOps>>,
     ino: u64,
     perms: u16,
     uid: u32,
@@ -366,7 +367,7 @@ impl FifoHandle {
     #[allow(clippy::too_many_arguments)]
     pub fn open_owned(
         shared: Arc<FifoShared>,
-        inode_owner: Arc<dyn FileOps>,
+        inode_owner: TcbArc<dyn FileOps>,
         ino: u64,
         perms: u16,
         uid: u32,
@@ -389,7 +390,7 @@ impl FifoHandle {
     #[allow(clippy::too_many_arguments)]
     fn open_inner(
         shared: Arc<FifoShared>,
-        inode_owner: Option<Arc<dyn FileOps>>,
+        inode_owner: Option<TcbArc<dyn FileOps>>,
         ino: u64,
         perms: u16,
         uid: u32,

@@ -13,6 +13,7 @@ use crate::{FsError, FsInstance};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 mod builtins;
@@ -97,12 +98,12 @@ pub fn check_disk_blocks(
 }
 
 /// Source/options constructor retained for drivers and external filesystems.
-pub type FsBuilder = fn(source: &str, data: &str) -> Result<Arc<dyn FsInstance>, FsError>;
-pub type FsInit = fn(&MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError>;
+pub type FsBuilder = fn(source: &str, data: &str) -> Result<TcbArc<dyn FsInstance>, FsError>;
+pub type FsInit = fn(&MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError>;
 /// The filesystem of a network namespace.
-pub type FsOfNet = fn(u64) -> Arc<dyn FsInstance>;
+pub type FsOfNet = fn(u64) -> TcbArc<dyn FsInstance>;
 /// The filesystem of another namespace of its context.
-pub type FsOfNamespace = fn(&MountRequest<'_>, &MadeIn) -> Result<Arc<dyn FsInstance>, FsError>;
+pub type FsOfNamespace = fn(&MountRequest<'_>, &MadeIn) -> Result<TcbArc<dyn FsInstance>, FsError>;
 
 /// The namespaces of who made a context that a type can show (`fc->net_ns`,
 /// `mqueue_init_fs_context`, `cgroup_init_fs_context`). The default is that of the
@@ -262,7 +263,7 @@ impl FileSystemType {
     }
 
     /// [`Self::init_in`] for the calling task's namespaces.
-    pub fn init(&self, request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+    pub fn init(&self, request: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
         self.init_in(request, &MadeIn::new(crate::sysfs::mounter_net_ns(), None))
     }
 
@@ -272,7 +273,7 @@ impl FileSystemType {
         &self,
         request: &MountRequest<'_>,
         made_in: &MadeIn,
-    ) -> Result<Arc<dyn FsInstance>, FsError> {
+    ) -> Result<TcbArc<dyn FsInstance>, FsError> {
         let normalized;
         let mut request_view;
         let request = if self.requires_device {
@@ -350,7 +351,7 @@ pub fn try_register_fs_type(fs_type: FileSystemType) -> bool {
 /// check keeps a module from unregistering a built-in that replaced
 /// its name after it registered. Returns whether an entry was
 /// removed. Live mounts are unaffected: they hold their
-/// `Arc<dyn FsInstance>`, not the descriptor.
+/// `TcbArc<dyn FsInstance>`, not the descriptor.
 pub fn unregister_fs_type_if(name: &str, init: FsInit) -> bool {
     let mut guard = FSTYPES.lock();
     let types = guard.get_or_insert_with(builtins::types);

@@ -5,20 +5,21 @@
 //! Real NEW/DEL dispatch, registration and exact-socket terminal ownership.
 //! Held callbacks model only the shared boundary; native MCU tests are separate.
 use super::*;
-use alloc::sync::Weak;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_net::netlink_generic::{
     build_replies_with_endpoint, DeferredReplySink, ReplyOptions, RequestContext,
 };
 #[derive(Clone)]
 pub(in crate::ap_control::tests) struct Factory {
-    parent: Weak<dyn WirelessNetIface>,
+    parent: TcbWeak<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
-    children: Arc<IrqSafeSpinLock<Vec<Arc<ControlRadio>>>>,
+    children: Arc<IrqSafeSpinLock<Vec<TcbArc<ControlRadio>>>>,
 }
 pub(super) type RetirementHook = fn(&ControlRadio) -> Result<(), WirelessError>;
 pub(super) struct Successor {
-    radio: Arc<Radio>,
-    iface: Arc<dyn WirelessNetIface>,
+    radio: TcbArc<Radio>,
+    iface: TcbArc<dyn WirelessNetIface>,
     admin: AdminHandle,
     ifindex: u32,
     _owner: crate::nl80211::ConnectionOwnerFixture,
@@ -29,9 +30,9 @@ fn seed_successor(child: &ControlRadio) -> Result<(), WirelessError> {
     // unrelated ordinary station with the same name before old DEL returns.
     let name = narf_net::iface::register(child.name(), [2, 0, 0, 0, 0x76, 0x41], reject);
     let binding = Binding(name.clone());
-    let radio = Arc::new(Radio::new(name));
+    let radio = TcbArc::new(Radio::new(name));
     radio.mode.store(2, Ordering::Release);
-    let iface: Arc<dyn WirelessNetIface> = radio.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = radio.clone();
     let cap = narf_net::registry()
         .register(&narf_net::bootstrap_authority(), Registered(radio.clone()))
         .map_err(|_| WirelessError::Denied)?;
@@ -105,7 +106,7 @@ impl Successor {
             .is_err()
             || !crate::registry::list()
                 .iter()
-                .any(|actual| Arc::ptr_eq(actual, &self.iface))
+                .any(|actual| TcbArc::ptr_eq(actual, &self.iface))
             || !self
                 .query(32, 0x301)?
                 .iter()
@@ -126,7 +127,7 @@ pub(in crate::ap_control::tests) async fn create(
     name: &str,
     iftype: u32,
     mac: Option<[u8; 6]>,
-) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
     if iftype != 10 || mac.is_some() {
         return Err(WirelessError::NotSupported);
     }
@@ -149,7 +150,7 @@ pub(in crate::ap_control::tests) async fn create(
     let parent = factory.parent.upgrade().ok_or(WirelessError::Denied)?;
     let mut inner = Radio::new(name.into());
     inner.serial = radio.serial.clone();
-    let child = Arc::new(ControlRadio {
+    let child = TcbArc::new(ControlRadio {
         inner,
         namespace: 0,
         physical: parent.wiphy_id(),
@@ -170,7 +171,7 @@ pub(in crate::ap_control::tests) async fn create(
             RegisteredControl(child.clone()),
         )
         .map_err(|_| WirelessError::Denied)?;
-    let iface: Arc<dyn WirelessNetIface> = child.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = child.clone();
     let wdev = match crate::registry::register_control(&parent, iface.clone()) {
         Ok(wdev) => wdev,
         Err(_) => {
@@ -279,7 +280,7 @@ impl Endpoint {
 }
 fn factory(parent: &Fixture) -> Factory {
     let factory = Factory {
-        parent: Arc::downgrade(&parent.iface),
+        parent: TcbArc::downgrade(&parent.iface),
         cap: parent.cap,
         children: Arc::new(IrqSafeSpinLock::new(Vec::new())),
     };
@@ -434,7 +435,7 @@ fn reachable() -> Result<(), &'static str> {
         .last()
         .cloned()
         .ok_or("actual same-name new child")?;
-    if Arc::ptr_eq(&successor, &child)
+    if TcbArc::ptr_eq(&successor, &child)
         || selector(&successor)? == selector_from_messages(&endpoint)?
     {
         return Err("same-name NEW reused an old object or WDEV");
@@ -521,7 +522,7 @@ fn retired() -> Result<(), &'static str> {
             || crate::registry::control_by_id(child.registration.id(), 0).is_some()
             || crate::registry::list()
                 .iter()
-                .any(|actual| Arc::ptr_eq(actual, &child.iface))
+                .any(|actual| TcbArc::ptr_eq(actual, &child.iface))
         {
             return Err("hidden retired child restored normal authority or public discovery");
         }

@@ -745,7 +745,7 @@ mod tests {
             if vetoed != Err(DeviceError(1)) || up() || take() != [NETDEV_PRE_UP] {
                 return Err("a NETDEV_PRE_UP veto did not stop the open");
             }
-            crate::iface::set_device_control(&dev, alloc::sync::Arc::new(Absent));
+            crate::iface::set_device_control(&dev, narf_lib::tcb_arena::TcbArc::new(Absent));
             if admin.set_link(true) != Err(DeviceError(19)) || up() || !take().is_empty() {
                 return Err("a detached device's open not -ENODEV before PRE_UP");
             }
@@ -866,7 +866,7 @@ mod tests {
             {
                 return Err("MAC change not PRE_CHANGEADDR then CHANGEADDR");
             }
-            crate::iface::set_device_control(&dev, alloc::sync::Arc::new(Absent));
+            crate::iface::set_device_control(&dev, narf_lib::tcb_arena::TcbArc::new(Absent));
             if crate::iface::try_set_mtu(&dev, 1400) != Err(19)
                 || crate::iface::try_set_mac(&dev, mac) != Err(19)
                 || !take().is_empty()

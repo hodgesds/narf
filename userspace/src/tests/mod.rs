@@ -350,7 +350,7 @@ fn install_ready_file(task_id: u64, mask: u32) -> u32 {
     crate::fd::install(
         task_id,
         crate::fd::FdEntry {
-            ops: Arc::new(ReadyFile(AtomicU32::new(mask))),
+            ops: narf_lib::tcb_arena::TcbArc::new(ReadyFile(AtomicU32::new(mask))),
             offset: 0,
             flags: 0,
             status_flags: 0,

@@ -4,10 +4,7 @@
 
 //! Terminal job completion. Cancelling a wait never cancels GPU ownership.
 
-use alloc::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-};
+use alloc::collections::BTreeMap;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -34,7 +31,7 @@ struct State {
 pub struct CompletionFence {
     state: SharedRegistryLock<State>,
     /// What [`CompletionFence::as_drm_fence`] gave out last.
-    view: SharedRegistryLock<Weak<CompletionFenceRef>>,
+    view: SharedRegistryLock<Option<narf_lib::tcb_arena::TcbWeak<CompletionFenceRef>>>,
 }
 
 impl Default for CompletionFence {
@@ -52,7 +49,7 @@ impl CompletionFence {
                 waiters: BTreeMap::new(),
                 next_waiter: 0,
             }),
-            view: SharedRegistryLock::new(Weak::new()),
+            view: SharedRegistryLock::new(None),
         }
     }
 
@@ -146,7 +143,7 @@ impl narf_filesystem::DrmFence for CompletionFence {
     }
 }
 
-/// `Arc<dyn DrmFence>` view of an arena-held completion fence:
+/// `TcbArc<dyn DrmFence>` view of an arena-held completion fence:
 /// the fence object itself lives in the TCB arena, so the
 /// trait-object holder wraps the arena reference.
 #[derive(Debug)]
@@ -175,17 +172,17 @@ impl narf_filesystem::DrmFence for CompletionFenceRef {
 
 impl CompletionFence {
     /// The fence for reservations, syncobjs and sync files. It is the same
-    /// `Arc` for as long as someone holds one: a job is one `dma_fence`, and
+    /// `TcbArc` for as long as someone holds one: a job is one `dma_fence`, and
     /// users tell fences apart by their address.
     pub fn as_drm_fence(
         this: &narf_lib::tcb_arena::TcbArc<Self>,
-    ) -> Arc<dyn narf_filesystem::DrmFence> {
+    ) -> narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence> {
         let mut view = this.view.lock();
-        if let Some(live) = view.upgrade() {
+        if let Some(live) = view.as_ref().and_then(|weak| weak.upgrade()) {
             return live;
         }
-        let new = Arc::new(CompletionFenceRef(this.clone()));
-        *view = Arc::downgrade(&new);
+        let new = narf_lib::tcb_arena::TcbArc::new(CompletionFenceRef(this.clone()));
+        *view = Some(narf_lib::tcb_arena::TcbArc::downgrade(&new));
         new
     }
 }
@@ -231,6 +228,7 @@ impl Drop for FenceWait<'_> {
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
     use alloc::task::Wake;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -310,7 +308,10 @@ mod tests {
     fn smoke_a_job_is_one_drm_fence() -> TestResult {
         let fence = narf_lib::tcb_arena::TcbArc::new(CompletionFence::new());
         let first = CompletionFence::as_drm_fence(&fence);
-        assert!(Arc::ptr_eq(&first, &CompletionFence::as_drm_fence(&fence)));
+        assert!(narf_lib::tcb_arena::TcbArc::ptr_eq(
+            &first,
+            &CompletionFence::as_drm_fence(&fence)
+        ));
         assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&fence), 2);
         drop(first);
         assert_eq!(narf_lib::tcb_arena::TcbArc::strong_count(&fence), 1);

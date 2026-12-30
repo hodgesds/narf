@@ -652,7 +652,7 @@ fn newlink_locked(
     narf_lib::sync::lock_with_spare(|| DEVS.lock(), 1).push(dev.clone());
     netdev_update_features(&dev);
     crate::iface::set_ndo_open_stop(&name, macsec_open_stop);
-    crate::iface::set_device_control(&name, Arc::new(MacsecControl { dev: dev.clone() }));
+    crate::iface::set_device_control(&name, TcbArc::new(MacsecControl { dev: dev.clone() }));
     // netif_stacked_transfer_operstate.
     crate::iface::starts_with_carrier(&name);
     crate::iface::set_link_metadata(&name, real.carrier, None, None);

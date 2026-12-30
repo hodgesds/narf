@@ -8,13 +8,13 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
 use narf_filesystem::{DirOps, FileOps, FsError, FsInstance};
 use narf_ipc::{Consumer, Producer};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::iface::{HwCaps, WirelessModes};
 use narf_wireless::{
@@ -31,8 +31,8 @@ struct FakeRadio {
 }
 
 impl FakeRadio {
-    fn new(name: &'static str, wiphy: u64, mac80211: bool) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(name: &'static str, wiphy: u64, mac80211: bool) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             name,
             wiphy,
             mac80211,
@@ -129,18 +129,18 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     }
 }
 
-fn read(dir: &Arc<dyn DirOps>, name: &str) -> Result<String, FsError> {
-    let file: Arc<dyn FileOps> = dir.lookup(name).ok_or(FsError::NotFound)?;
+fn read(dir: &TcbArc<dyn DirOps>, name: &str) -> Result<String, FsError> {
+    let file: TcbArc<dyn FileOps> = dir.lookup(name).ok_or(FsError::NotFound)?;
     let mut buf = alloc::vec![0u8; 256];
     let n = poll_once(file.read(0, &mut buf)).ok_or(FsError::WouldBlock)??;
     Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
-fn mode(dir: &Arc<dyn DirOps>, name: &str) -> u16 {
+fn mode(dir: &TcbArc<dyn DirOps>, name: &str) -> u16 {
     dir.lookup(name).map_or(0, |f| f.stat().mode.perms)
 }
 
-fn phy_dir(wiphy: u64) -> Option<Arc<dyn DirOps>> {
+fn phy_dir(wiphy: u64) -> Option<TcbArc<dyn DirOps>> {
     let index = narf_wireless::registry::wiphy_index(wiphy)?;
     narf_filesystem::debugfs::DebugFs::new()
         .root()

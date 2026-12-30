@@ -22,6 +22,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Read, Write};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_power::runtime_pm::{RpmError, RpmFuture, RpmStatus, RuntimePmOps, SchedulerEnv};
 
@@ -369,9 +370,10 @@ struct Owner {
     /// The endpoint's gated D3cold platform provider, registered with
     /// the runtime-PM node; `park` opens its gate only for a park
     /// `d3cold::allowed` admitted and VRAM eviction proved.
-    d3cold_platform: Arc<narf_power::runtime_pm_pci::GatedPlatformPm>,
+    d3cold_platform: narf_lib::tcb_arena::TcbArc<narf_power::runtime_pm_pci::GatedPlatformPm>,
     /// The root port's provider, for its `_PR3` fact only.
-    root_d3cold_platform: Option<Arc<narf_power::runtime_pm_pci::GatedPlatformPm>>,
+    root_d3cold_platform:
+        Option<narf_lib::tcb_arena::TcbArc<narf_power::runtime_pm_pci::GatedPlatformPm>>,
 }
 
 #[derive(Debug)]
@@ -1666,7 +1668,7 @@ impl narf_capabilities::CapOp<BusDeviceCap, Write> for ClearVramChunk<'_> {
 }
 
 /// A runtime-PM usage reference: the function stays in D0 until it drops.
-struct Awake(Arc<narf_power::runtime_pm::RuntimePmDevice>);
+struct Awake(TcbArc<narf_power::runtime_pm::RuntimePmDevice>);
 impl Awake {
     async fn take(owner: &Owner) -> Result<Self, narf_filesystem::FsError> {
         let device = owner.pm.device.clone();
@@ -1939,7 +1941,7 @@ pub(crate) fn start_pending() {
     let pending = core::mem::take(&mut *PENDING.lock());
     for p in pending {
         let name = alloc::format!("intel-gt-{}", p.index);
-        let ops = Arc::new(PmOps(IrqSafeSpinLock::new(
+        let ops = TcbArc::new(PmOps(IrqSafeSpinLock::new(
             narf_lib::tcb_arena::TcbWeak::new(),
         )));
         // The probe and forbid references keep the function in D0 until a
@@ -1955,8 +1957,9 @@ pub(crate) fn start_pending() {
             p.cap,
             p.device,
             ops.clone(),
-            Some(d3cold_platform.clone() as Arc<dyn narf_power::runtime_pm_pci::PciPlatformPm>),
-            Arc::new(SchedulerEnv),
+            Some(d3cold_platform.clone()
+                as narf_lib::tcb_arena::TcbArc<dyn narf_power::runtime_pm_pci::PciPlatformPm>),
+            narf_lib::tcb_arena::TcbArc::new(SchedulerEnv),
         ) {
             Ok(node) => node,
             Err(_) => {
@@ -2106,7 +2109,7 @@ pub(crate) fn start_pending() {
             root_d3cold_platform,
         });
         *ops.0.lock() = narf_lib::tcb_arena::TcbArc::downgrade(&owner);
-        let backend = Arc::new(Backend {
+        let backend = TcbArc::new(Backend {
             owner: narf_lib::tcb_arena::TcbArc::downgrade(&owner),
             epoch: owner.user_epoch.clone(),
             version: owner.user_version.clone(),
@@ -2148,17 +2151,13 @@ pub(crate) fn start_pending() {
         // only while the device may wake) and resume_noirq restores D0
         // and config before the async relight. Direct-complete, when
         // granted, skips both and leaves the runtime wake setting.
-        let bus_pm =
-            narf_lib::sync::shared_arc(narf_power::pci_pm::PciSystemPm::new_async_prepared(
-                owner.pci_pm.clone(),
-                narf_lib::sync::shared_arc(OwnerPm(owner.clone())),
-            ));
+        let bus_pm = TcbArc::new(narf_power::pci_pm::PciSystemPm::new_async_prepared(
+            owner.pci_pm.clone(),
+            TcbArc::new(OwnerPm(owner.clone())),
+        ));
         narf_power::device_pm::register_device_pm_ops(&name, bus_pm);
-        narf_power::system_pm::register_async_system_pm(
-            &name,
-            narf_lib::sync::shared_arc(OwnerPm(owner.clone())),
-        );
-        crate::domain::spawn(async move { Owner::run(owner).await });
+        narf_power::system_pm::register_async_system_pm(&name, TcbArc::new(OwnerPm(owner.clone())));
+        narf_scheduler::spawn(async move { Owner::run(owner).await });
     }
 }
 
@@ -4784,7 +4783,7 @@ const RESTORE_WAIT_NS: u64 = 60_000_000_000;
 /// refused while its restore is pending.
 async fn restore_pinned_after_resume(
     card: u32,
-    backend: Arc<dyn crate::intel_gpu_user::UserBackend>,
+    backend: narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>,
     pool: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>,
 ) {
     let deadline = narf_time::monotonic_ns().saturating_add(RESTORE_WAIT_NS);

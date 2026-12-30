@@ -11,8 +11,8 @@
 //! The frame builders of [`super::core`] write a header as for a socket that says
 //! nothing. [`stamp`] puts in what differs.
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -202,7 +202,7 @@ pub(super) fn set(t: &mut Tcb, fields: IpFields) {
 /// Whether `arc` drops a segment that arrived with the TTL `ttl`, or with the hop
 /// limit `ttl` over IPv6 (`v6`): it asks for more. Connections that a listener has not
 /// opened yet ask for nothing, nor does what is left of one ([`super::tw`]).
-pub(super) fn refuses(arc: &Arc<IrqSafeSpinLock<Tcb>>, v6: bool, ttl: u8) -> bool {
+pub(super) fn refuses(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, v6: bool, ttl: u8) -> bool {
     if !MINIMUM_ASKED.load(Ordering::Relaxed) {
         return false;
     }

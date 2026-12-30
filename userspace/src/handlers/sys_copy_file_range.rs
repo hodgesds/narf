@@ -144,7 +144,7 @@ pub(crate) fn sys_copy_file_range(ctx: &mut dyn TrapContext) {
     // Don't allow overlapped copying within the same file -> -EINVAL. This
     // uses the EOF-shortened count: copying [0, 1000) of a 15-byte file to
     // offset 200 does not overlap.
-    let same_file = Arc::ptr_eq(&input.ops, &output.ops)
+    let same_file = TcbArc::ptr_eq(&input.ops, &output.ops)
         || (input.ops.ino() != 0
             && input.ops.ino() == output.ops.ino()
             && input.ops.inode_attrs().dev == output.ops.inode_attrs().dev);

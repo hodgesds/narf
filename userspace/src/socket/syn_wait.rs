@@ -14,10 +14,11 @@
 //! two rings as at once ([`SocketFile::tcp_offer`]), and the connection of the stack is over.
 
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::tcp::within_host;
@@ -37,13 +38,13 @@ static ARRIVED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
 static WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(answer_syns));
 
 struct Waiting {
-    sockets: BTreeMap<u32, Weak<SocketFile>>,
+    sockets: BTreeMap<u32, TcbWeak<SocketFile>>,
     /// With so many, those that are gone are taken out before one is added.
     sweep_at: usize,
 }
 
 impl Waiting {
-    fn add(&mut self, id: u32, socket: Weak<SocketFile>) {
+    fn add(&mut self, id: u32, socket: TcbWeak<SocketFile>) {
         if self.sockets.len() >= self.sweep_at {
             self.sockets.retain(|_, socket| socket.strong_count() != 0);
             // At twice of what is left, so that one that is added costs the same however
@@ -66,7 +67,7 @@ fn syn_arrived(id: u32) {
 fn answer_syns(_: WorkRef) {
     let arrived = core::mem::take(&mut *ARRIVED.lock());
     for id in arrived {
-        let socket = WAITING.lock().sockets.get(&id).and_then(Weak::upgrade);
+        let socket = WAITING.lock().sockets.get(&id).and_then(TcbWeak::upgrade);
         if let Some(socket) = socket {
             socket.tcp_answer_syn(id);
         }
@@ -76,7 +77,7 @@ fn answer_syns(_: WorkRef) {
 impl SocketFile {
     /// `tcp_connect`: the listener for `conn` has dropped the first SYN. The port of this
     /// end stays with the socket, until the connect fails.
-    pub(super) fn tcp_syn_sent(self: &Arc<Self>, conn: Arriving) -> SocketOpResult {
+    pub(super) fn tcp_syn_sent(self: &TcbArc<Self>, conn: Arriving) -> SocketOpResult {
         let options = ConnectOptions {
             on_syn: Some(syn_arrived),
             ..self.tcp_unheard_options()
@@ -84,7 +85,7 @@ impl SocketFile {
         let begun = match tcp_stack::connect_unheard_in(conn.ns, conn.from, conn.to, options) {
             Ok(id) => {
                 *self.syn_wait.lock() = Some(conn);
-                WAITING.lock().add(id, Arc::downgrade(self));
+                WAITING.lock().add(id, TcbArc::downgrade(self));
                 within_host::syn_dropped(conn.ns);
                 self.inet_connect_begun(id, self.wired_to(id, conn.to))
             }
@@ -97,7 +98,7 @@ impl SocketFile {
     }
 
     /// The SYN of the connection `id`, which this socket waits for, comes in again.
-    fn tcp_answer_syn(self: &Arc<Self>, id: u32) {
+    fn tcp_answer_syn(self: &TcbArc<Self>, id: u32) {
         let conn = *self.syn_wait.lock();
         let Some(conn) = conn.filter(|_| self.kernel_tcb_id() == Some(id)) else {
             WAITING.lock().sockets.remove(&id);
@@ -219,7 +220,7 @@ mod tests {
 
     const PORT: u16 = 46_470;
 
-    struct Socket(Arc<SocketFile>);
+    struct Socket(TcbArc<SocketFile>);
 
     impl Socket {
         fn new(family: u16) -> Self {

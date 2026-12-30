@@ -8,7 +8,7 @@
 //! check goes by the policies of the namespace: each raw socket has one of its own, by its
 //! own policy if it has one (`IP_XFRM_POLICY`).
 
-use alloc::sync::Weak;
+use narf_lib::tcb_arena::TcbWeak;
 
 use super::input::{current, decode_if_id, disables_policy4, set_verified};
 use super::policy::policy_check;
@@ -20,7 +20,7 @@ use crate::ipv6::raw::Received;
 
 /// `xfrm4_policy_check(sk, XFRM_POLICY_IN, skb)`: whether the raw socket `sock` may have the
 /// IPv4 packet `packet`, which `iface` received.
-pub fn lets_in4(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, iface: &str, packet: &[u8]) -> bool {
+pub fn lets_in4(sock: &TcbWeak<dyn XfrmSock>, net_ns_id: u64, iface: &str, packet: &[u8]) -> bool {
     if !super::active() {
         return true;
     }
@@ -31,7 +31,7 @@ pub fn lets_in4(sock: &Weak<dyn XfrmSock>, net_ns_id: u64, iface: &str, packet: 
 
 /// `xfrm6_policy_check(sk, XFRM_POLICY_IN, skb)`: whether a raw socket may have the IPv6
 /// packet. `sock` is `None` for one without a policy of its own.
-pub fn lets_in6(sock: Option<&Weak<dyn XfrmSock>>, packet: &Received<'_>) -> bool {
+pub fn lets_in6(sock: Option<&TcbWeak<dyn XfrmSock>>, packet: &Received<'_>) -> bool {
     if !super::active() {
         return true;
     }
@@ -56,7 +56,7 @@ pub fn lets_in6(sock: Option<&Weak<dyn XfrmSock>>, packet: &Received<'_>) -> boo
 /// `__xfrm_policy_check2`.
 #[inline(never)]
 fn lets_in(
-    sock: Option<&Weak<dyn XfrmSock>>,
+    sock: Option<&TcbWeak<dyn XfrmSock>>,
     net_ns_id: u64,
     iface: &str,
     flow: &dyn Fn() -> Option<Flow>,

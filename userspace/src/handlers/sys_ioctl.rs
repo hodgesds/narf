@@ -4,6 +4,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -120,7 +121,7 @@ impl narf_filesystem::ReservedFd for ReservedDeviceFd {
 
     fn install(
         self: Box<Self>,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         status_flags: u32,
     ) -> Result<i32, narf_filesystem::FsError> {
         narf_filesystem::validate_install_status_flags(status_flags)?;
@@ -403,7 +404,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     fn file(
         &self,
         number: i32,
-    ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+    ) -> Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
         self.file_opened(number).map(|opened| opened.file)
     }
     fn file_opened(
@@ -417,7 +418,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     }
     fn install_file(
         &self,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         cloexec: bool,
     ) -> Result<i32, narf_filesystem::FsError> {
         self.install_file_flags(file, cloexec, narf_filesystem::INSTALL_O_RDONLY)
@@ -440,7 +441,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 
     fn install_file_flags(
         &self,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         cloexec: bool,
         status_flags: u32,
     ) -> Result<i32, narf_filesystem::FsError> {
@@ -462,13 +463,13 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         .ok_or(narf_filesystem::FsError::TooManyOpenFiles)
     }
 
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
         sync_file_leaves(current_task_id(), fd)
     }
 
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), narf_filesystem::FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         // get_unused_fd_flags(O_CLOEXEC) first, then dma_resv_get_singleton
@@ -527,7 +528,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 /// `sync_file_fdget(fd)` + `dma_fence_unwrap`: the leaf fences of the
 /// sync_file at `fd` in `task`'s table, or `None` for a bad descriptor or a
 /// file of another type.
-fn sync_file_leaves(task: u64, fd: i32) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
+fn sync_file_leaves(task: u64, fd: i32) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
     let ops = fd::with_table(task, |table| {
         table
             .get(u32::try_from(fd).ok()?)
@@ -590,11 +591,11 @@ impl narf_filesystem::DrmFence for StubFence {
 static STUB_TIMESTAMP_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// `dma_fence_get_stub()`.
-fn global_stub_fence() -> Arc<dyn narf_filesystem::DrmFence> {
+fn global_stub_fence() -> TcbArc<dyn narf_filesystem::DrmFence> {
     use core::sync::atomic::Ordering;
     let now = narf_time::wall::monotonic_ns().max(1);
     let _ = STUB_TIMESTAMP_NS.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
-    Arc::new(StubFence {
+    TcbArc::new(StubFence {
         timestamp_ns: STUB_TIMESTAMP_NS.load(Ordering::Acquire),
     })
 }
@@ -664,7 +665,7 @@ const DEVICE_RECHECK_NS: u64 = 1_000_000;
 
 /// One leaf of a sync_file's fence (Linux `dma_fence_unwrap` yields these).
 struct SyncPoint {
-    fence: Arc<dyn narf_filesystem::DrmFence>,
+    fence: TcbArc<dyn narf_filesystem::DrmFence>,
     kind: PointKind,
     /// First `CLOCK_MONOTONIC` instant this file saw the fence signalled; the
     /// reported timestamp for fences whose driver records none.
@@ -672,7 +673,7 @@ struct SyncPoint {
 }
 
 impl SyncPoint {
-    fn new(fence: Arc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
+    fn new(fence: TcbArc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
         Self {
             fence,
             kind,
@@ -796,7 +797,7 @@ fn sync_neg(errno: i64) -> Result<u64, narf_filesystem::FsError> {
 }
 
 impl DrmSyncFile {
-    fn single(fence: Arc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
+    fn single(fence: TcbArc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
         let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self {
             ready: Default::default(),
@@ -816,7 +817,7 @@ impl DrmSyncFile {
     fn vblank(deadline_ns: u64) -> Self {
         let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self::single(
-            Arc::new(VblankFence {
+            TcbArc::new(VblankFence {
                 deadline_ns,
                 context: fence_context_alloc(),
             }),
@@ -825,7 +826,7 @@ impl DrmSyncFile {
     }
 
     /// `sync_file_create(fence)` for a driver device fence.
-    fn device(fence: Arc<dyn narf_filesystem::DrmFence>) -> Self {
+    fn device(fence: TcbArc<dyn narf_filesystem::DrmFence>) -> Self {
         Self::single(fence, PointKind::Device)
     }
 
@@ -833,7 +834,7 @@ impl DrmSyncFile {
     /// `dma_buf_export_sync_file` composes them: no fence is the stub, one
     /// fence is itself, several become one `dma_fence_array` (context from
     /// `dma_fence_context_alloc(1)`, seqno 1, no de-duplication).
-    fn from_singleton(fences: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Self {
+    fn from_singleton(fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>) -> Self {
         let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         match fences.len() {
             0 => Self::signalled_stub(),
@@ -898,7 +899,7 @@ impl DrmSyncFile {
                     PointKind::Vblank(at) => at,
                     PointKind::Device | PointKind::Stub => now.saturating_add(DEVICE_RECHECK_NS),
                 };
-                let mut hint = point.fence.clone().completion_hint(deadline);
+                let mut hint = point.fence.completion_hint(&point.fence, deadline);
                 let mut timer = core::pin::pin!(narf_time::SleepUntil::new(
                     narf_time::Deadline::after_ns(deadline.saturating_sub(now)).as_instant()
                 ));
@@ -924,7 +925,7 @@ impl DrmSyncFile {
         }
     }
 
-    fn leaves(&self) -> Vec<Arc<dyn narf_filesystem::DrmFence>> {
+    fn leaves(&self) -> Vec<TcbArc<dyn narf_filesystem::DrmFence>> {
         self.points
             .iter()
             .map(|point| point.fence.clone())
@@ -971,7 +972,7 @@ impl DrmSyncFile {
         strscpy(&mut user_name, name);
         if pending.is_empty() {
             let mut file = Self::single(
-                Arc::new(StubFence {
+                TcbArc::new(StubFence {
                     timestamp_ns: timestamp,
                 }),
                 PointKind::Stub,
@@ -990,7 +991,7 @@ impl DrmSyncFile {
         let mut points: Vec<SyncPoint> = Vec::with_capacity(pending.len());
         for point in pending {
             let duplicate = points.last().is_some_and(|kept: &SyncPoint| {
-                Arc::ptr_eq(&kept.fence, &point.fence)
+                TcbArc::ptr_eq(&kept.fence, &point.fence)
                     || (kept.fence.context().is_some()
                         && kept.fence.context() == point.fence.context())
             });
@@ -1309,7 +1310,7 @@ mod tests {
         // Near enough that the watches this starts end soon after the test.
         let far = narf_time::wall::monotonic_ns().saturating_add(50_000_000);
         let pending = [
-            DrmSyncFile::device(Arc::new(PendingFence)),
+            DrmSyncFile::device(TcbArc::new(PendingFence)),
             DrmSyncFile::vblank(far),
             DrmSyncFile::merge(&DrmSyncFile::vblank(far), &DrmSyncFile::vblank(1), &[0; 32]),
         ];
@@ -1354,8 +1355,8 @@ mod tests {
                 self.1
             }
         }
-        let early = DrmSyncFile::device(Arc::new(Seq(7, 1)));
-        let late = DrmSyncFile::device(Arc::new(Seq(7, 9)));
+        let early = DrmSyncFile::device(TcbArc::new(Seq(7, 1)));
+        let late = DrmSyncFile::device(TcbArc::new(Seq(7, 9)));
         let same = DrmSyncFile::merge(&early, &late, &[0; 32]);
         if same.points.len() != 1
             || same.array_context.is_some()
@@ -1363,7 +1364,7 @@ mod tests {
         {
             return TestResult::Fail("same-context merge must keep only the later fence");
         }
-        let other = DrmSyncFile::device(Arc::new(Seq(3, 1)));
+        let other = DrmSyncFile::device(TcbArc::new(Seq(3, 1)));
         let both = DrmSyncFile::merge(&late, &other, &[0; 32]);
         if both.points.len() != 2
             || both.array_context.is_none()
@@ -1464,7 +1465,7 @@ const BTRFS_SUBVOL_SPEC_BY_ID: u64 = 1 << 4;
 /// Who answers a btrfs ioctl on a file, by the superblock it was opened on.
 enum BtrfsIoctlTarget {
     /// A btrfs, or a file that no superblock is known of.
-    Btrfs(Option<Arc<narf_filesystem::SuperActive>>),
+    Btrfs(Option<TcbArc<narf_filesystem::SuperActive>>),
     /// A FUSE server, which answers the ioctls on its files itself.
     Server,
     /// A filesystem without such ioctls, whoever the caller is.
@@ -2293,8 +2294,8 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
-        let ops_dyn: Arc<dyn narf_filesystem::FileOps> = slave;
-        let peer = Arc::clone(&ops_dyn);
+        let ops_dyn: TcbArc<dyn narf_filesystem::FileOps> = slave;
+        let peer = TcbArc::clone(&ops_dyn);
         // `FD_ADD(flags, dentry_open(slave, flags))`: O_CLOEXEC becomes the
         // new descriptor's FD_CLOEXEC, and the open file description keeps
         // the access mode and the F_SETFL bits (O_NONBLOCK, O_APPEND, ...)
@@ -2531,7 +2532,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 return;
             }
             if let Some(nsfd) = flavour.and_then(|f| namespace_fd_for_task(target_task, f)) {
-                let ops_dyn: Arc<dyn narf_filesystem::FileOps> = nsfd;
+                let ops_dyn: TcbArc<dyn narf_filesystem::FileOps> = nsfd;
                 // Linux mints these O_CLOEXEC (pidfs open_namespace).
                 let new_fd = fd::install(
                     task,
@@ -3296,7 +3297,7 @@ mod btrfs_tests {
             // EOVERFLOW, EOPNOTSUPP, ENOBUFS, ENOTCONN, ESTALE, EUCLEAN.
             for errno in [2, 5, 12, 26, 30, 34, 36, 39, 75, 95, 105, 107, 116, 117] {
                 let entry = crate::fd::FdEntry {
-                    ops: Arc::new(Answers(errno)),
+                    ops: TcbArc::new(Answers(errno)),
                     offset: 0,
                     flags: 0,
                     status_flags: crate::fd::O_RDWR,

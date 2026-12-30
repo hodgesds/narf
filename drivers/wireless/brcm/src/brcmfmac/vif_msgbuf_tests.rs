@@ -17,6 +17,7 @@ use crate::brcmfmac::{
     vif_wire::Features,
 };
 use crate::cyw43439::fullmac_fixture::{cache, request};
+use narf_lib::tcb_arena::TcbArc;
 
 fn block<F: Future>(future: F) -> F::Output {
     // This RAM ring model supplies no IRQ for timed control/retirement
@@ -326,7 +327,7 @@ fn primary_station_secondary_ap() -> Result<(), &'static str> {
         })
         .map_err(|_| "secondary admin authority")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = vap.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = vap.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             admin,
@@ -483,7 +484,7 @@ fn primary_station_secondary_ap_channel_refusal() -> Result<(), &'static str> {
         })
         .map_err(|_| "secondary admin authority")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = vap.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = vap.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             admin,
@@ -587,7 +588,7 @@ fn primary_ap_secondary_ap_mbss() -> Result<(), &'static str> {
     })
     .map_err(|_| "primary admin authority")?
     .admin;
-    let iface: Arc<dyn WirelessNetIface> = device.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = device.clone();
     narf_wireless::registry::register(iface.clone());
     narf_net::iface::set_link_state(&name, true);
     let result = (|| {
@@ -632,7 +633,7 @@ fn primary_ap_secondary_ap_mbss() -> Result<(), &'static str> {
         })
         .map_err(|_| "secondary admin authority")?
         .admin;
-        let secondary_iface: Arc<dyn WirelessNetIface> = vap.clone();
+        let secondary_iface: TcbArc<dyn WirelessNetIface> = vap.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             secondary_admin,
@@ -761,7 +762,7 @@ fn secondary_ap_mbss_channel_mismatch() -> Result<(), &'static str> {
     })
     .map_err(|_| "primary admin authority")?
     .admin;
-    let iface: Arc<dyn WirelessNetIface> = device.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = device.clone();
     narf_wireless::registry::register(iface.clone());
     narf_net::iface::set_link_state(&name, true);
     let result = (|| {
@@ -806,7 +807,7 @@ fn secondary_ap_mbss_channel_mismatch() -> Result<(), &'static str> {
         })
         .map_err(|_| "secondary admin authority")?
         .admin;
-        let secondary_iface: Arc<dyn WirelessNetIface> = vap.clone();
+        let secondary_iface: TcbArc<dyn WirelessNetIface> = vap.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             secondary_admin,
@@ -948,7 +949,7 @@ fn p2p_go_lifecycle() -> Result<(), &'static str> {
         })
         .map_err(|_| "GO admin authority")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = go.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = go.clone();
         let source = Arc::new(Source::new());
         let authority = ApControlAuthority::bind(
             admin,

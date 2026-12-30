@@ -8,6 +8,7 @@ use super::super::{firmware_parser_tests, runtime::model, rx_rfh::CompletionForm
 use super::*;
 use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::{udp_ipv4, DhcpServer, FakeAp, NetworkPlan};
 use narf_wireless::reg::{db::Database, RegFlags, RegRule};
 #[path = "mvm_active_scan_tests.rs"]
@@ -1164,7 +1165,7 @@ impl Actor {
     }
 }
 struct Harness {
-    device: Arc<Device>,
+    device: TcbArc<Device>,
     actor: Arc<IrqSafeSpinLock<Actor>>,
     db: Arc<Database>,
     firmware: Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>,
@@ -1175,7 +1176,7 @@ struct Harness {
     ap_power:
         Arc<IrqSafeSpinLock<Option<Cap<narf_firmware::FirmwareBlob, narf_capabilities::Read>>>>,
 }
-type Endpoint = (Arc<Device>, Arc<IrqSafeSpinLock<Actor>>);
+type Endpoint = (TcbArc<Device>, Arc<IrqSafeSpinLock<Actor>>);
 static CURRENT: IrqSafeSpinLock<Option<Endpoint>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = CURRENT.lock().as_ref().map(|p| p.0.clone()).ok_or(())?;
@@ -1761,7 +1762,7 @@ impl Drop for Harness {
                 let mut active = ACTIVE.lock();
                 if active
                     .as_ref()
-                    .is_some_and(|device| Arc::ptr_eq(device, &self.device))
+                    .is_some_and(|device| TcbArc::ptr_eq(device, &self.device))
                 {
                     active.take()
                 } else {

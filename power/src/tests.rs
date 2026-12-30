@@ -8,6 +8,7 @@
 //! `power` subsystem.
 
 extern crate alloc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -1066,7 +1067,10 @@ fn smoke_s2idle_event_during_the_suspend() -> TestResult {
 
     let _pm_registry = s2idle_fixture_reset();
     // Registered after the counting device, so it suspends first.
-    crate::device_pm::register_device_pm_ops("s2idle-event", alloc::sync::Arc::new(S2idleEvent));
+    crate::device_pm::register_device_pm_ops(
+        "s2idle-event",
+        narf_lib::tcb_arena::TcbArc::new(S2idleEvent),
+    );
     crate::s2idle::__test_arm_s2idle();
     crate::s2idle::__test_set_park_step_hook(Some(s2idle_hook_record_phase));
     let cap: Cap<crate::Power, Invoke> =
@@ -3076,7 +3080,6 @@ fn hib_b_restore() -> Result<(), crate::device_pm::DeviceSuspendError> {
 /// replace them. The recovering flag reads back as set.
 fn smoke_device_pm_hibernation_fanouts() -> TestResult {
     use crate::device_pm::{self as pm, DevicePmOps, DeviceSuspendError, HibernationFns};
-    use alloc::sync::Arc;
     struct C;
     impl DevicePmOps for C {
         fn suspend(&self) -> Result<(), DeviceSuspendError> {
@@ -3100,7 +3103,7 @@ fn smoke_device_pm_hibernation_fanouts() -> TestResult {
             restore: hib_b_restore,
         },
     );
-    pm::register_device_pm_ops("c", Arc::new(C));
+    pm::register_device_pm_ops("c", TcbArc::new(C));
     let run = |fan: fn() -> pm::FanoutReport| {
         HIB_LOG.lock().clear();
         let ok = fan().ok();
@@ -3130,7 +3133,6 @@ kernel_test_in!("power/device_pm", smoke_device_pm_hibernation_fanouts);
 /// by later hardware tests, including trait-backed registrations.
 fn smoke_device_pm_fixture_restores_on_early_return() -> TestResult {
     use crate::device_pm::{self, DevicePmOps, DeviceSuspendError};
-    use alloc::sync::Arc;
 
     let _boot_registry = device_pm::__test_isolate_registry();
     struct ProbedDevice;
@@ -3142,7 +3144,7 @@ fn smoke_device_pm_fixture_restores_on_early_return() -> TestResult {
             smoke_pm_record_b_resume()
         }
     }
-    let ops: Arc<dyn DevicePmOps> = Arc::new(ProbedDevice);
+    let ops: TcbArc<dyn DevicePmOps> = TcbArc::new(ProbedDevice);
     device_pm::register_device_pm(
         "probe-a",
         smoke_pm_record_a_suspend,
@@ -3163,7 +3165,7 @@ fn smoke_device_pm_fixture_restores_on_early_return() -> TestResult {
         || !restored[1]
             .ops
             .as_ref()
-            .is_some_and(|saved| Arc::ptr_eq(saved, &ops))
+            .is_some_and(|saved| TcbArc::ptr_eq(saved, &ops))
     {
         return TestResult::Fail("a failing fixture lost the original PM registrations");
     }
@@ -3409,7 +3411,6 @@ fn smoke_device_pm_ops_round_trip() -> TestResult {
         __reset_for_test, register_device_pm_ops, resume_all_devices, suspend_all_devices,
         DevicePmError, DevicePmOps,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     let _pm_registry = crate::device_pm::__test_isolate_registry();
@@ -3429,7 +3430,7 @@ fn smoke_device_pm_ops_round_trip() -> TestResult {
             Ok(())
         }
     }
-    let drv = Arc::new(FakeDriver {
+    let drv = TcbArc::new(FakeDriver {
         state: AtomicU32::new(0),
     });
     register_device_pm_ops("fake-driver", drv.clone());
@@ -3471,7 +3472,6 @@ fn smoke_pci_config_save_restore_round_trip_via_ops() -> TestResult {
         __reset_for_test, register_device_pm_ops, resume_all_devices, suspend_all_devices,
         DevicePmError, DevicePmOps,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -3517,7 +3517,7 @@ fn smoke_pci_config_save_restore_round_trip_via_ops() -> TestResult {
             Ok(())
         }
     }
-    let drv = Arc::new(FakePcieDriver {
+    let drv = TcbArc::new(FakePcieDriver {
         live: IrqSafeSpinLock::new(FakeCfg {
             command: 0x0007, // MEM|BUS_MASTER|IO
             bar0: 0xFEDC_0000,

@@ -656,10 +656,15 @@ static DEVICE_NODE: crate::amdgpu_hwmon::DeviceNode = crate::amdgpu_hwmon::Devic
 /// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
 /// as the class node, once both exist, in whichever order they arrive
 /// ([`crate::amdgpu_hwmon::DeviceNode`]).
-pub(crate) fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
+pub(crate) fn publish_device_hwmon(
+    dev_kobj: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+) {
     DEVICE_NODE.device_dir(dev_kobj, publish_device);
 }
-fn publish_device(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, index: u32) {
+fn publish_device(
+    dev_kobj: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+    index: u32,
+) {
     let limits = snapshot().and_then(|s| s.limits);
     crate::amdgpu_hwmon::publish_under_device(
         dev_kobj,

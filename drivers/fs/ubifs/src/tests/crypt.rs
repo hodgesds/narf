@@ -17,7 +17,6 @@
 //! to the build.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -32,6 +31,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::{fixture, mount_lebs, nodes, patch_sb, recrc, zlib_text, Lebs, Ubi};
 use crate::format::*;
 use crate::UbifsVolume;
+use narf_lib::tcb_arena::TcbArc;
 
 const CRYPT: &[u8] = include_bytes!("../../testdata/crypt.lebs");
 /// The LEB the generator puts every leaf node in.
@@ -79,7 +79,7 @@ fn crypt_lebs() -> Lebs {
     out
 }
 
-fn mounted(lebs: &Lebs) -> Result<(Ubi, Arc<UbifsVolume>), &'static str> {
+fn mounted(lebs: &Lebs) -> Result<(Ubi, TcbArc<UbifsVolume>), &'static str> {
     let (u, m) = mount_lebs(lebs)?;
     let v = m.map_err(|_| "the image did not mount")?;
     Ok((u, v))

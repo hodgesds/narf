@@ -9,18 +9,18 @@ use super::{
     IPPROTO_ICMPV6, IPPROTO_TCP, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Bound;
 use core::sync::atomic::Ordering;
 use narf_filesystem::procfs::net::{Tcb6Snapshot, TcbSnapshot, TcpRow};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_net::netlink_diag::{DiagSocket, UserTcpPlace};
 
 // Address family, socket type, IP protocol, inode.
 type SocketKey = (u16, u32, u32, u64);
 
-static SOCKETS: IrqSafeSpinLock<BTreeMap<SocketKey, Weak<SocketFile>>> =
+static SOCKETS: IrqSafeSpinLock<BTreeMap<SocketKey, TcbWeak<SocketFile>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
 pub(super) fn tracked(domain: u16, kind: u32, protocol: u32) -> bool {
@@ -29,7 +29,7 @@ pub(super) fn tracked(domain: u16, kind: u32, protocol: u32) -> bool {
     domain == AF_UNIX || inet && (ping || matches!(kind, SOCK_RAW | SOCK_STREAM))
 }
 
-pub(super) fn track(socket: &Arc<SocketFile>) {
+pub(super) fn track(socket: &TcbArc<SocketFile>) {
     SOCKETS.lock().insert(
         (
             socket.domain,
@@ -37,7 +37,7 @@ pub(super) fn track(socket: &Arc<SocketFile>) {
             socket.protocol,
             socket.inode.ino,
         ),
-        Arc::downgrade(socket),
+        TcbArc::downgrade(socket),
     );
 }
 
@@ -63,7 +63,7 @@ pub(super) fn sockets_in(
     namespace: u64,
     kind: Option<u32>,
     protocol: Option<u32>,
-) -> impl Iterator<Item = Arc<SocketFile>> {
+) -> impl Iterator<Item = TcbArc<SocketFile>> {
     // The last reference can run SocketFile::drop. Release the index lock
     // before upgrading weak references, inspecting socket state or dropping them.
     let first = (domain, kind.unwrap_or(0), protocol.unwrap_or(0), 0);
@@ -90,7 +90,7 @@ pub(super) fn sockets_in(
 pub(super) fn raw_sockets_in(
     namespace: u64,
     protocol: u32,
-) -> impl Iterator<Item = Arc<SocketFile>> {
+) -> impl Iterator<Item = TcbArc<SocketFile>> {
     sockets_in(AF_INET, namespace, Some(SOCK_RAW), Some(protocol))
 }
 
@@ -98,7 +98,7 @@ pub(super) fn raw_sockets_in(
 pub(super) fn raw6_sockets_in(
     namespace: u64,
     protocol: u32,
-) -> impl Iterator<Item = Arc<SocketFile>> {
+) -> impl Iterator<Item = TcbArc<SocketFile>> {
     sockets_in(AF_INET6, namespace, Some(SOCK_RAW), Some(protocol))
 }
 
@@ -108,7 +108,7 @@ pub(super) fn raw6_sockets_in(
 pub(super) fn tcp_sockets_behind(
     family: u16,
     from: UserTcpPlace,
-) -> Vec<(UserTcpPlace, Option<Arc<SocketFile>>)> {
+) -> Vec<(UserTcpPlace, Option<TcbArc<SocketFile>>)> {
     const AT_ONCE: usize = 32;
     let first = (family, SOCK_STREAM, from.protocol, from.inode);
     let last = (family, SOCK_STREAM, u32::MAX, u64::MAX);
@@ -120,7 +120,7 @@ pub(super) fn tcp_sockets_behind(
         .take(AT_ONCE)
         .map(|(key, socket)| (*key, socket.clone()))
         .collect();
-    let of = |((_, _, protocol, inode), socket): (SocketKey, Weak<SocketFile>)| {
+    let of = |((_, _, protocol, inode), socket): (SocketKey, TcbWeak<SocketFile>)| {
         (UserTcpPlace { protocol, inode }, socket.upgrade())
     };
     sockets.into_iter().map(of).collect()
@@ -133,7 +133,7 @@ pub(super) fn inet_socket(
     kind: u32,
     protocol: u32,
     inode: u64,
-) -> Option<Arc<SocketFile>> {
+) -> Option<TcbArc<SocketFile>> {
     // As socket(2) had the protocol.
     let weak = [0, protocol].into_iter().find_map(|protocol| {
         let key = (family, kind, protocol, inode);
@@ -143,7 +143,7 @@ pub(super) fn inet_socket(
 }
 
 /// The TCP socket of the address family `family` with the inode `inode`.
-pub(super) fn tcp_socket(family: u16, inode: u64) -> Option<Arc<SocketFile>> {
+pub(super) fn tcp_socket(family: u16, inode: u64) -> Option<TcbArc<SocketFile>> {
     inet_socket(family, SOCK_STREAM, IPPROTO_TCP, inode)
 }
 
@@ -230,7 +230,7 @@ pub fn raw4_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw
         .filter_map(|socket| {
             let state = socket.state.lock();
             let SocketState::InetRaw {
-                protocol,
+                ref protocol,
                 local_addr,
                 peer,
                 rx_bytes,
@@ -258,8 +258,8 @@ pub fn raw6_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw
         .filter_map(|socket| {
             let state = socket.state.lock();
             let SocketState::Inet6Raw {
-                protocol,
-                local_addr,
+                ref protocol,
+                ref local_addr,
                 peer,
                 rx_bytes,
                 icmp6_sock_id,
@@ -309,7 +309,7 @@ pub(crate) fn render_unix(namespace: u64) -> Vec<u8> {
             }
         };
         // Mask the kernel address (%pK); exclude our temporary snapshot reference.
-        let refs = Arc::strong_count(&socket) - 1;
+        let refs = TcbArc::strong_count(&socket) - 1;
         let prefix = alloc::format!(
             "0000000000000000: {refs:08X} 00000000 {flags:08X} {:04X} {state:02X} {inode:5}",
             socket.kind

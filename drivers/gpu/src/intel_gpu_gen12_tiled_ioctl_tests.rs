@@ -169,7 +169,12 @@ fn admission(
         1,
     ))
 }
-fn submit(q: &queue::Queue, cpu: &Cpu, events: &Events, pitch: u32) -> Arc<queue::Completion> {
+fn submit(
+    q: &queue::Queue,
+    cpu: &Cpu,
+    events: &Events,
+    pitch: u32,
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     admission(q, cpu, events, pitch, 7, drm_uapi::DRM_IOCTL_MODE_ATOMIC)
         .unwrap()
         .unwrap()

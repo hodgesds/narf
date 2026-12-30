@@ -267,7 +267,6 @@ pub fn install_entropy() {
 /// module executor that sleeps one period between steps.
 pub mod watchdog_work {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::pin::Pin;
 
@@ -276,13 +275,15 @@ pub mod watchdog_work {
         /// The device has been withdrawn: the work stops.
         fn watchdog_stopped(&self) -> bool;
         /// One watchdog period's step.
-        fn watchdog_step(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+        fn watchdog_step(
+            self: super::narf_lib::tcb_arena::TcbArc<Self>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     }
 
     /// Run `device`'s watchdog every `period_ms`, the first run one period
     /// from now, until a run finds the device stopped.
-    pub fn start<D: Watchdog>(device: &Arc<D>, period_ms: u64) {
-        let weak = Arc::downgrade(device);
+    pub fn start<D: Watchdog>(device: &super::narf_lib::tcb_arena::TcbArc<D>, period_ms: u64) {
+        let weak = super::narf_lib::tcb_arena::TcbArc::downgrade(device);
         super::spawn(async move {
             loop {
                 narf_module_rt::time::sleep_ms(period_ms).await;

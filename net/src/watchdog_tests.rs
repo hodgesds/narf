@@ -6,8 +6,8 @@
 
 extern crate alloc;
 
-use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -54,13 +54,13 @@ fn rounds_until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
 /// device is checked and left alone; once the device is gone the watchdog
 /// stops and frees itself.
 fn smoke_dev_watchdog_recovers_stuck_tx_from_work() -> TestResult {
-    let nic = Arc::new(FakeNic {
+    let nic = TcbArc::new(FakeNic {
         stuck: AtomicBool::new(false),
         checks: AtomicUsize::new(0),
         recoveries: AtomicUsize::new(0),
         task_context: AtomicBool::new(false),
     });
-    let weak: Weak<dyn NetdevWatchdog> = Arc::downgrade(&nic) as Weak<dyn NetdevWatchdog>;
+    let weak: TcbWeak<dyn NetdevWatchdog> = TcbArc::downgrade(&nic) as TcbWeak<dyn NetdevWatchdog>;
     let wd = DevWatchdog::start(weak, 5_000_000);
     let checked = rounds_until(1000, || nic.checks.load(Ordering::Acquire) >= 2);
     let idle_recoveries = nic.recoveries.load(Ordering::Acquire);
@@ -71,19 +71,19 @@ fn smoke_dev_watchdog_recovers_stuck_tx_from_work() -> TestResult {
     let armed = wd.is_armed();
     drop(wd);
     // Detached form: stops with the device.
-    let probe = Arc::new(FakeNic {
+    let probe = TcbArc::new(FakeNic {
         stuck: AtomicBool::new(false),
         checks: AtomicUsize::new(0),
         recoveries: AtomicUsize::new(0),
         task_context: AtomicBool::new(false),
     });
     DevWatchdog::start_for_device(
-        Arc::downgrade(&probe) as Weak<dyn NetdevWatchdog>,
+        TcbArc::downgrade(&probe) as TcbWeak<dyn NetdevWatchdog>,
         5_000_000,
     );
     let probed = rounds_until(1000, || probe.checks.load(Ordering::Acquire) >= 1);
     // The watchdog holds the device weakly: dropping it frees it.
-    let gone = Arc::downgrade(&probe);
+    let gone = TcbArc::downgrade(&probe);
     drop(probe);
     if !checked || idle_recoveries != 0 {
         return TestResult::Fail("a healthy device was not checked, or was recovered");

@@ -103,6 +103,7 @@ use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 use crate::rtnl::rtnl_lock;
 use crate::rx_core::{RxSkb, VLAN_HLEN, VLAN_VID_MASK};
 use crate::rx_mode::{defer_busy, retry_busy};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `enum vlan_flags` (include/uapi/linux/if_vlan.h).
 pub const VLAN_FLAG_REORDER_HDR: u32 = 0x1;
@@ -719,7 +720,7 @@ fn register_vlan_device_common(
         g.push(v);
         NR_VLANS.store(g.len(), Ordering::Release);
     }
-    let _ = iface::set_device_control(&name, Arc::new(VlanControl { name: name.clone() }));
+    let _ = iface::set_device_control(&name, TcbArc::new(VlanControl { name: name.clone() }));
     iface::set_ndo_open_stop(&name, vlan_open_stop);
     // `vlan_dev_init` starts with carrier off; `register_vlan_dev` then
     // transfers the real device's operstate.

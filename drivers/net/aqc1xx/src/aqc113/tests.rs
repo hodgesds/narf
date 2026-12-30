@@ -43,6 +43,7 @@ use crate::hw_atl::b0;
 use crate::hw_atl::b0::ring as b0ring;
 use crate::hw_atl2::hw::HW_ATL2_OPS;
 use crate::nic::{AqNic, AqNicInner, CarrierEvent};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Spec literals (transcribed from Linux atlantic; independent ────
 // of the driver's constants — a mismatch between the two sides is
@@ -949,10 +950,10 @@ kernel_test_in!("drivers/net/aqc113", smoke_aqc113_nic_cfg_start);
 // ── Stage 6: the aq_nic state machine over the fake ────────────────
 
 /// Build an AQC113 `AqNic` over `fake` with 64-slot rings.
-fn fake_nic(fake: &Arc<FakeRegs>) -> Arc<AqNic> {
+fn fake_nic(fake: &Arc<FakeRegs>) -> TcbArc<AqNic> {
     let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
     let board = aqc113_board();
-    let nic = Arc::new(AqNic::new(board, AqHw::new(regs, board.caps), None, 1));
+    let nic = TcbArc::new(AqNic::new(board, AqHw::new(regs, board.caps), None, 1));
     nic.disable_timer_tasks();
     nic.aq_nic_cfg_start();
     {
@@ -964,7 +965,7 @@ fn fake_nic(fake: &Arc<FakeRegs>) -> Arc<AqNic> {
     nic
 }
 
-fn nic_state_machine(fake: &Arc<FakeRegs>, nic: &Arc<AqNic>) -> TestResult {
+fn nic_state_machine(fake: &Arc<FakeRegs>, nic: &TcbArc<AqNic>) -> TestResult {
     // ndev_register's hardware half: prepare, MAC, one vector.
     if nic.aq_nic_ndev_prepare().is_err() {
         return TestResult::Fail("aq_nic_ndev_prepare failed");
@@ -1278,7 +1279,7 @@ fn smoke_aqc113_multi_instance_cookie_dispatch() -> TestResult {
         return TestResult::Fail("controller(n) Some with n NICs");
     }
     let mut names: Vec<&str> = Vec::new();
-    let mut ctrls: Vec<Arc<AqNic>> = Vec::new();
+    let mut ctrls: Vec<TcbArc<AqNic>> = Vec::new();
     for (i, addr) in aqc_addrs.iter().enumerate().take(n) {
         let Some(ctrl) = super::controller(i) else {
             return TestResult::Fail("controller(i) None after probe");
@@ -1305,7 +1306,7 @@ fn smoke_aqc113_multi_instance_cookie_dispatch() -> TestResult {
     let _ = probe_all_pci(&bootstrap_registry_authority());
     for (i, ctrl) in ctrls.iter().enumerate() {
         match super::controller(i) {
-            Some(c) if Arc::ptr_eq(&c, ctrl) => {}
+            Some(c) if TcbArc::ptr_eq(&c, ctrl) => {}
             _ => return TestResult::Fail("re-probe replaced controller(i)"),
         }
     }
@@ -1322,7 +1323,7 @@ fn smoke_aqc113_multi_instance_cookie_dispatch() -> TestResult {
     frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
     frame[12] = 0xFF;
     frame[13] = 0xFF;
-    let tails = |cs: &[Arc<AqNic>]| -> Vec<u32> {
+    let tails = |cs: &[TcbArc<AqNic>]| -> Vec<u32> {
         cs.iter()
             .map(|c| c.with_ring0(true, |r| r.sw_tail).unwrap_or(0))
             .collect()

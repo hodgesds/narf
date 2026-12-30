@@ -12,7 +12,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 fn smoke_drivers_gpu_mode_and_family() -> TestResult {
     use crate::{GpuFamily, Mode, ModeList, SubmitKind};
@@ -8962,7 +8962,7 @@ fn smoke_drm_sched_dependency_blocks_run() -> TestResult {
             alloc::boxed::Box::new(NoopPayload),
         )
         .unwrap();
-    let dep: alloc::sync::Arc<dyn DmaFence> = f_a.clone();
+    let dep: narf_lib::tcb_arena::TcbArc<dyn DmaFence> = f_a.clone();
     let f_b = sched
         .submit(ctx, alloc::vec![dep], alloc::boxed::Box::new(NoopPayload))
         .unwrap();
@@ -12448,7 +12448,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_parks_until_signal() -> TestResult {
         .get_mut(sync_handle)
         .unwrap()
         .replace_fence(fence.clone());
-    let syncobjs = IrqSafeSpinLock::new(table);
+    let syncobjs = narf_lib::sync::SharedRegistryLock::new(table);
 
     // A 64-byte MAP with one input fence (the layout `dispatch_inner`
     // reads only when `ioc_size(cmd) >= 64`).
@@ -12543,7 +12543,6 @@ fn smoke_amdgpu_vm_gem_va_input_fence_signalled_returns_at_once() -> TestResult 
     use crate::amdgpu_vm::{self as vm, VmState};
     use crate::drm::syncobj::{BinaryFence, DmaFence, SyncObjTable};
     use crate::drm_uapi::{self, DRM_COMMAND_BASE};
-    use narf_lib::sync::IrqSafeSpinLock;
 
     let gem = GemState::new();
     let state = VmState::new();
@@ -12572,7 +12571,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_signalled_returns_at_once() -> TestResult 
         .get_mut(sync_handle)
         .unwrap()
         .replace_fence(fence.clone());
-    let syncobjs = IrqSafeSpinLock::new(table);
+    let syncobjs = narf_lib::sync::SharedRegistryLock::new(table);
 
     const BASE_VA: u64 = 0x1_0000_0000;
     const RW: u32 = u::AMDGPU_VM_PAGE_READABLE | u::AMDGPU_VM_PAGE_WRITEABLE;
@@ -12626,7 +12625,6 @@ fn smoke_amdgpu_vm_gem_va_input_fence_unknown_handle() -> TestResult {
     use crate::drm::syncobj::SyncObjTable;
     use crate::drm_uapi::{self, DRM_COMMAND_BASE};
     use narf_filesystem::FsError;
-    use narf_lib::sync::IrqSafeSpinLock;
 
     let gem = GemState::new();
     let state = VmState::new();
@@ -12645,7 +12643,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_unknown_handle() -> TestResult {
     let handle = u32::from_le_bytes(create[0..4].try_into().unwrap());
 
     let table = SyncObjTable::new();
-    let syncobjs = IrqSafeSpinLock::new(table);
+    let syncobjs = narf_lib::sync::SharedRegistryLock::new(table);
 
     const BASE_VA: u64 = 0x1_0000_0000;
     const RW: u32 = u::AMDGPU_VM_PAGE_READABLE | u::AMDGPU_VM_PAGE_WRITEABLE;
@@ -12694,7 +12692,6 @@ fn smoke_amdgpu_vm_gem_va_input_fence_sync_signalled_ok() -> TestResult {
     use crate::amdgpu_vm::{self as vm, VmState};
     use crate::drm::syncobj::{BinaryFence, DmaFence, SyncObjTable};
     use crate::drm_uapi::{self, DRM_COMMAND_BASE};
-    use narf_lib::sync::IrqSafeSpinLock;
 
     let gem = GemState::new();
     let state = VmState::new();
@@ -12723,7 +12720,7 @@ fn smoke_amdgpu_vm_gem_va_input_fence_sync_signalled_ok() -> TestResult {
         .get_mut(sync_handle)
         .unwrap()
         .replace_fence(fence.clone());
-    let syncobjs = IrqSafeSpinLock::new(table);
+    let syncobjs = narf_lib::sync::SharedRegistryLock::new(table);
 
     const BASE_VA: u64 = 0x1_0000_0000;
     const RW: u32 = u::AMDGPU_VM_PAGE_READABLE | u::AMDGPU_VM_PAGE_WRITEABLE;
@@ -13573,7 +13570,6 @@ fn gem_create_flags_on(
 
 #[cfg(feature = "amdgpu")]
 fn amdgpu_vm_reuses_only_current_empty_fence_scans() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use narf_filesystem::{dma_buf::DmaResvUsage, DrmFence};
 
@@ -13582,8 +13578,8 @@ fn amdgpu_vm_reuses_only_current_empty_fence_scans() -> TestResult {
         samples: AtomicU64,
     }
     impl Fence {
-        fn pending() -> Arc<Self> {
-            Arc::new(Self {
+        fn pending() -> TcbArc<Self> {
+            TcbArc::new(Self {
                 done: AtomicBool::new(false),
                 samples: AtomicU64::new(0),
             })
@@ -13659,7 +13655,7 @@ fn amdgpu_vm_reuses_only_current_empty_fence_scans() -> TestResult {
     // is finishing. The old scan must not install a clean result over it.
     struct Publish {
         vm: crate::amdgpu_vm::VmState,
-        next: Arc<Fence>,
+        next: TcbArc<Fence>,
     }
     impl DrmFence for Publish {
         fn is_signalled(&self) -> bool {
@@ -13671,7 +13667,7 @@ fn amdgpu_vm_reuses_only_current_empty_fence_scans() -> TestResult {
         }
     }
     let next = Fence::pending();
-    vm.depend_on(alloc::vec![Arc::new(Publish {
+    vm.depend_on(alloc::vec![TcbArc::new(Publish {
         vm: vm.clone(),
         next: next.clone()
     })]);
@@ -13954,12 +13950,15 @@ impl crate::amdgpu_gem::VramClear for FakeVramClear {
         address: u64,
         bytes: u64,
         _held: alloc::sync::Arc<dyn Send + Sync>,
-    ) -> Result<alloc::sync::Arc<dyn narf_filesystem::DrmFence>, narf_filesystem::FsError> {
+    ) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>, narf_filesystem::FsError>
+    {
         if self.refuse.load(core::sync::atomic::Ordering::Relaxed) {
             return Err(narf_filesystem::FsError::NoDevice);
         }
         self.calls.lock().push((address, bytes));
-        Ok(alloc::sync::Arc::new(FakeClearFence(self.done.clone())))
+        Ok(narf_lib::tcb_arena::TcbArc::new(FakeClearFence(
+            self.done.clone(),
+        )))
     }
 }
 
@@ -14484,7 +14483,7 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
             vm: &'a VmState,
             s: &'a crate::amdgpu_cs::Submission,
             health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-            deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
+            deps: &'a [narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>],
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>>
         {
             Box::pin(async move {
@@ -14590,7 +14589,8 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         w
     };
     let card = 0x7ffe_0000;
-    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs =
+        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let bo_lists = crate::amdgpu_bo_list::BoListTable::new();
     let cs_open = crate::amdgpu_cs::CsOpen {
         vm: &state,
@@ -14813,7 +14813,7 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
             }
         }
         gem.object(handle)?.dma_buf().resv.add_fence(
-            alloc::sync::Arc::new(Foreign),
+            narf_lib::tcb_arena::TcbArc::new(Foreign),
             narf_filesystem::dma_buf::DmaResvUsage::Bookkeep,
         );
         let (_keep, listed) = list(handle);
@@ -14984,7 +14984,8 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
                 Some(0xdead)
             }
         }
-        let gate = alloc::sync::Arc::new(Gate(core::sync::atomic::AtomicBool::new(false)));
+        let gate =
+            narf_lib::tcb_arena::TcbArc::new(Gate(core::sync::atomic::AtomicBool::new(false)));
         resv.add_fence(gate.clone(), narf_filesystem::dma_buf::DmaResvUsage::Write);
         let seen = fake.seen.lock().len();
         let mut c = cs_with(&[(u::AMDGPU_CHUNK_ID_BO_HANDLES, listed.clone())]);
@@ -15027,7 +15028,8 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         )
         .ok()?;
         let explicit = u32::from_le_bytes(create[0..4].try_into().unwrap());
-        let closed = alloc::sync::Arc::new(Gate(core::sync::atomic::AtomicBool::new(false)));
+        let closed =
+            narf_lib::tcb_arena::TcbArc::new(Gate(core::sync::atomic::AtomicBool::new(false)));
         gem.object(explicit)?
             .dma_buf()
             .resv
@@ -16697,7 +16699,7 @@ fn smoke_amdgpu_info_available_rings_follow_the_submitter() -> TestResult {
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
             _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-            _: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
+            _: &'a [narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>],
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>>
         {
             Box::pin(async { Err(FsError::Unsupported) })

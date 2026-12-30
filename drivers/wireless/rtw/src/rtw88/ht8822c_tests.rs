@@ -413,7 +413,7 @@ impl cases::Fixture for Case {
         }
         Ok(Self { e, cap })
     }
-    fn device(&self) -> &Arc<TestDevice> {
+    fn device(&self) -> &narf_lib::tcb_arena::TcbArc<TestDevice> {
         &self.e.h.device
     }
     fn peer(&self) -> &Arc<IrqSafeSpinLock<Peer>> {

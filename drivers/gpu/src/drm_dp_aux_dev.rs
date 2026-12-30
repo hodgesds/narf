@@ -61,9 +61,10 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::id::DomainId;
-use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::drm_dp_helper::{DpAux, DP_AUX_MAX_PAYLOAD_BYTES, E2BIG};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The `aux` character major (dynamic in Linux; see the module docs).
 pub const AUX_MAJOR: u32 = 238;
@@ -131,18 +132,18 @@ impl Drop for AuxDev {
 }
 
 struct Published {
-    dev: Arc<AuxDev>,
+    dev: TcbArc<AuxDev>,
     /// The device directory, the class directory it sits in and the
     /// directory that holds that.
-    dir: Arc<Kobject>,
-    holder: Arc<Kobject>,
-    base: Arc<Kobject>,
+    dir: TcbArc<Kobject>,
+    holder: TcbArc<Kobject>,
+    base: TcbArc<Kobject>,
 }
 
 static PUBLISHED: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Published>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
-fn sys_child(path: &[&str]) -> Arc<Kobject> {
+fn sys_child(path: &[&str]) -> TcbArc<Kobject> {
     let mut k = get_root();
     for c in path {
         k = get_or_create_child(&k, c);
@@ -177,7 +178,7 @@ pub fn init() {
 
 /// The `/sys/devices/` directory of `parent` (a path below
 /// `/sys/devices/`), when it exists.
-fn parent_device(parent: Option<&str>) -> Option<Arc<Kobject>> {
+fn parent_device(parent: Option<&str>) -> Option<TcbArc<Kobject>> {
     let mut k = sys_child(&["devices"]);
     for c in parent?.split('/').filter(|c| !c.is_empty()) {
         k = k.get_child(c)?;
@@ -199,7 +200,7 @@ pub fn register_devnode(aux: &Arc<DpAux>, parent: Option<&str>) -> Option<u32> {
         }
         let index = (0..DRM_AUX_MINORS).find(|i| !published.iter().any(|p| p.dev.index == *i))?;
         // The device file: whoever opens it holds and drops it.
-        let dev = shared_arc(AuxDev {
+        let dev = TcbArc::new(AuxDev {
             index,
             aux: Some(aux.clone()),
             domain: DomainId::new(narf_arch::current_domain_byte() & 0xF),
@@ -283,7 +284,7 @@ pub fn unregister_devnode(aux: &Arc<DpAux>) {
 }
 
 /// The device of channel `aux`, while registered.
-pub fn devnode_of(aux: &Arc<DpAux>) -> Option<Arc<AuxDev>> {
+pub fn devnode_of(aux: &Arc<DpAux>) -> Option<TcbArc<AuxDev>> {
     PUBLISHED
         .lock()
         .iter()
@@ -292,7 +293,7 @@ pub fn devnode_of(aux: &Arc<DpAux>) -> Option<Arc<AuxDev>> {
 }
 
 /// The device of minor `index` (`drm_dp_aux_dev_get_by_minor`).
-pub fn get_by_minor(index: u32) -> Option<Arc<AuxDev>> {
+pub fn get_by_minor(index: u32) -> Option<TcbArc<AuxDev>> {
     PUBLISHED
         .lock()
         .iter()
@@ -300,12 +301,12 @@ pub fn get_by_minor(index: u32) -> Option<Arc<AuxDev>> {
         .map(|p| p.dev.clone())
 }
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let index: u32 = name.strip_prefix("drm_dp_aux")?.parse().ok()?;
     if format!("drm_dp_aux{index}") != name {
         return None;
     }
-    let dev: Arc<dyn FileOps> = get_by_minor(index)?;
+    let dev: TcbArc<dyn FileOps> = get_by_minor(index)?;
     Some(dev)
 }
 
@@ -472,7 +473,7 @@ impl FileOps for AuxDev {
 
     /// `auxdev_open`, behind NARF's `CAP_SYS_RAWIO` gate (module docs):
     /// `ENODEV` once the channel is gone.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !narf_filesystem::caller_capable(CAP_SYS_RAWIO) {
             return Err(FsError::OperationNotPermitted);
         }

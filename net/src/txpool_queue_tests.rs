@@ -20,7 +20,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_io::pool::DmaPool;
@@ -31,6 +30,7 @@ use crate::iface;
 use crate::rss::RssConfig;
 use crate::tcp::core::{self, Tcb};
 use crate::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
+use narf_lib::tcb_arena::TcbArc;
 
 const QUEUES: usize = 4;
 /// igc's indirection table length (`RssConfig::standard(count, 128)`).
@@ -42,12 +42,12 @@ const RSS_TABLE: usize = 128;
 #[derive(Debug)]
 struct RssNic {
     rss: RssConfig,
-    queues: Vec<Arc<TxQueue>>,
+    queues: Vec<TcbArc<TxQueue>>,
 }
 
 impl RssNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             rss: RssConfig::standard(QUEUES, RSS_TABLE),
             queues: (0..QUEUES)
                 .map(|_| {
@@ -65,7 +65,7 @@ impl TxBackpressure for RssNic {
     fn tx_queue_count(&self) -> u16 {
         QUEUES as u16
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         self.queues.get(usize::from(q)).cloned()
     }
     fn tx_select_queue(&self, frame: &[u8]) -> u16 {
@@ -103,11 +103,11 @@ fn owned_send(_frame: crate::Frame, _meta: crate::TxMeta) -> Result<(), ()> {
 
 /// A registered interface with one prefilled pool per queue, flow-affine as
 /// igc publishes it, and `nic` as its transmit-queue contract.
-fn pooled_iface(name: &str, nic: &Arc<RssNic>) -> Result<iface::NetIfaceSnapshot, &'static str> {
+fn pooled_iface(name: &str, nic: &TcbArc<RssNic>) -> Result<iface::NetIfaceSnapshot, &'static str> {
     let name = iface::register(name, [2, 0, 0, 0, 0x7a, 0x11], plain_send);
     let mut pools = Vec::new();
     for _ in 0..QUEUES {
-        let pool = Arc::new(DmaPool::new(2048, DomainId::DRIVER_0, 8));
+        let pool = TcbArc::new(DmaPool::new(2048, DomainId::DRIVER_0, 8));
         if pool.prefill(8) != 8 {
             return Err("could not prefill a queue's TX pool");
         }

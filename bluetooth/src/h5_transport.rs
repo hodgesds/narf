@@ -464,7 +464,7 @@ impl H5Transport {
         // re-binding the same UART replaces its ops.
         narf_power::device_pm::register_device_pm_ops(
             &alloc::format!("h5-{}", transport.port_name()),
-            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
+            narf_lib::tcb_arena::TcbArc::new(H5TransportPm::new(transport.clone())),
         );
         Some(transport)
     }
@@ -1151,6 +1151,7 @@ fn send_unreliable(
 pub mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
 
     use crate::controller::{BringupPhase, Controller};
     use crate::opcode as op;
@@ -1708,7 +1709,7 @@ pub mod tests {
         );
         device_pm::register_device_pm_ops(
             "h5-pm-fixture",
-            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
+            TcbArc::new(H5TransportPm::new(transport.clone())),
         );
         Some((peer, transport, index))
     }
@@ -1844,7 +1845,7 @@ pub mod tests {
         }
         device_pm::register_device_pm_ops(
             "h5-pm-no-index",
-            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
+            TcbArc::new(H5TransportPm::new(transport.clone())),
         );
         if !device_pm::suspend_all_devices().ok() || !peer.saw_link(LinkControlKind::Sleep) {
             return TestResult::Fail("suspend without an index did not send SLEEP");

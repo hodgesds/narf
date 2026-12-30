@@ -620,7 +620,7 @@ fn smoke_a_removed_tree_is_closed_down_to_its_leaves() -> TestResult {
         }
     }
     let beside = Kobject::new_child(root.clone(), "beside");
-    let open = |dir: &Arc<Kobject>| dir.active("file", || ()).is_some();
+    let open = |dir: &TcbArc<Kobject>| dir.active("file", || ()).is_some();
     let before = dirs.iter().all(open);
     root.remove_child("top");
     let after = dirs.iter().any(open);

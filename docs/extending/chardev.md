@@ -12,7 +12,7 @@ devfs via one of four patterns.
 
 ## 1. What you implement: `FileOps`
 
-Your char device is an `Arc<dyn FileOps>` (`filesystem/src/lib.rs:346`). Only
+Your char device is an `TcbArc<dyn FileOps>` (`filesystem/src/lib.rs:346`). Only
 three methods are required; the ~30 others have defaults tuned for a plain file,
 which you override to give your node character-device behaviour:
 
@@ -47,12 +47,12 @@ usable from an out-of-tree crate.
 
 ### Pattern A — static singleton node
 
-For a single fixed node. Register your `Arc<dyn FileOps>` once:
+For a single fixed node. Register your `TcbArc<dyn FileOps>` once:
 
 ```rust
-pub fn register_fp(node: Arc<dyn FileOps>);                          // filesystem/src/devfs.rs:197  → /dev/fp0
-pub fn register_fb0(node: Arc<dyn FileOps>);                        // :215  → /dev/fb0
-pub fn register_tpm(tpm0: Arc<dyn FileOps>, tpmrm0: Arc<dyn FileOps>); // :491  → /dev/tpm0, /dev/tpmrm0
+pub fn register_fp(node: TcbArc<dyn FileOps>);                          // filesystem/src/devfs.rs:197  → /dev/fp0
+pub fn register_fb0(node: TcbArc<dyn FileOps>);                        // :215  → /dev/fb0
+pub fn register_tpm(tpm0: TcbArc<dyn FileOps>, tpmrm0: TcbArc<dyn FileOps>); // :491  → /dev/tpm0, /dev/tpmrm0
 ```
 
 `DevDir::lookup` returns a proxy that delegates to the registered node. Simple,
@@ -65,7 +65,7 @@ For a family of nodes with a numeric suffix (`ttyUSB0`, `video1`, …). Install 
 
 ```rust
 pub fn install_tty_usb_hooks(                                        // filesystem/src/devfs.rs:269
-    lookup: fn(&str) -> Option<Arc<dyn FileOps>>,
+    lookup: fn(&str) -> Option<TcbArc<dyn FileOps>>,
     enumerate: fn() -> Vec<(String, FileType)>,
 );
 pub fn install_video_hooks(/* same shape */);                       // :313  → /dev/video<N>
@@ -81,8 +81,8 @@ of same-class devices.
 For an entire `/dev/<subdir>/`. Register a `DirOps` that owns the subtree:
 
 ```rust
-pub fn register_dri_dir(dir: Arc<dyn DirOps>);   // filesystem/src/devfs.rs:368  → /dev/dri/
-pub fn register_snd_dir(dir: Arc<dyn DirOps>);   // :384                          → /dev/snd/
+pub fn register_dri_dir(dir: TcbArc<dyn DirOps>);   // filesystem/src/devfs.rs:368  → /dev/dri/
+pub fn register_snd_dir(dir: TcbArc<dyn DirOps>);   // :384                          → /dev/snd/
 ```
 
 `DevDir::lookup_dir` returns your directory; you control everything under it.

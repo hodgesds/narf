@@ -10,6 +10,7 @@ mod client;
 #[path = "mvm_go_native_tests.rs"]
 mod go;
 use narf_capabilities::Invoke;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredReplySink;
 use narf_wireless::ap_control::ApControlAuthority;
 
@@ -459,7 +460,7 @@ impl Fixture {
         })
     }
     fn authority(&self) -> Result<ApControlAuthority, &'static str> {
-        let iface: Arc<dyn WirelessNetIface> = self.h.device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.h.device.clone();
         let link = narf_net::iface::lookup(self.h.device.name()).ok_or("API77 AP netdev absent")?;
         ApControlAuthority::bind(
             self.admin.clone(),

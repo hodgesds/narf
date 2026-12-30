@@ -149,7 +149,7 @@ fn retired_parent() -> Result<(), &'static str> {
         || crate::registry::control_for(child.radio.as_ref()).is_some()
         || crate::registry::wiphys()
             .iter()
-            .any(|iface| Arc::ptr_eq(iface, &child.iface))
+            .any(|iface| TcbArc::ptr_eq(iface, &child.iface))
     {
         return Err("retired physical parent left a discoverable/orphan-physical control child");
     }

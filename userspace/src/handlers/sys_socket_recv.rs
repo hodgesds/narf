@@ -615,7 +615,7 @@ pub(super) const SMALL_MESSAGE: usize = 256;
 /// `nonblocking` (`O_NONBLOCK`) an empty queue is `EAGAIN`.
 pub(super) fn unix_blocking_recv(
     ctx: &mut dyn TrapContext,
-    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    sock: &narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>,
     buf_ptr: u64,
     buf_len: usize,
     mut resumed: Option<u64>,

@@ -16,6 +16,7 @@ use alloc::vec;
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 
 use crate::fw_tests::{fake_netif, FwFake};
+use narf_lib::tcb_arena::TcbArc;
 
 fn send(_: &[u8], _: narf_net::TxMeta) -> core::result::Result<(), ()> {
     Ok(())
@@ -59,7 +60,7 @@ fn smoke_aqc_w3_glinksettings_four_word_masks() -> TestResult {
         [2, 0x17, 0xb6, 0, 0, 3],
         send,
     ));
-    narf_net::iface::set_device_control(&name.0, Arc::new(nif));
+    narf_net::iface::set_device_control(&name.0, TcbArc::new(nif));
     let run = |b: &mut [u8]| narf_net::ethtool::execute(&name.0, b);
 
     let mut base = vec![0u8; 48];
@@ -135,7 +136,7 @@ fn smoke_aqc_w3_ethtool_gets_skip_firmware() -> TestResult {
         [2, 0x17, 0xb6, 0, 0, 4],
         send,
     ));
-    narf_net::iface::set_device_control(&name.0, Arc::new(nif));
+    narf_net::iface::set_device_control(&name.0, TcbArc::new(nif));
     let run = |b: &mut [u8]| narf_net::ethtool::execute(&name.0, b);
     fake.clear_writes();
 

@@ -9,9 +9,9 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -38,16 +38,16 @@ impl core::fmt::Debug for FakeBlockDevice {
 
 impl FakeBlockDevice {
     /// Create a `n_blocks`-block device with `lba_size`-byte sectors.
-    fn new(n_blocks: usize, lba_size: u32) -> Arc<Self> {
-        Arc::new(FakeBlockDevice {
+    fn new(n_blocks: usize, lba_size: u32) -> TcbArc<Self> {
+        TcbArc::new(FakeBlockDevice {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; n_blocks * lba_size as usize]),
             lba_size,
         })
     }
 
     /// Pre-fill with `fill_byte`.
-    fn filled(n_blocks: usize, lba_size: u32, fill_byte: u8) -> Arc<Self> {
-        Arc::new(FakeBlockDevice {
+    fn filled(n_blocks: usize, lba_size: u32, fill_byte: u8) -> TcbArc<Self> {
+        TcbArc::new(FakeBlockDevice {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![
                 fill_byte;
                 n_blocks * lba_size as usize
@@ -410,7 +410,7 @@ fn smoke_devfs_block_disk_by_label_lookup() -> TestResult {
 
     // Walk manually: DevDir → "disk" → "by-label" → "NARF_ROOT_TEST".
     use crate::FsInstance;
-    let root: Arc<dyn crate::DirOps> = crate::DevFs::new().root();
+    let root: TcbArc<dyn crate::DirOps> = crate::DevFs::new().root();
 
     let disk_dir = root.lookup_dir("disk");
     __restore_for_test(snap);
@@ -690,7 +690,7 @@ kernel_test_in!(
 // and can be unlinked.
 
 /// `/dev/disk/<name>` as programs see it.
-fn dev_disk_dir(name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+fn dev_disk_dir(name: &str) -> Option<narf_lib::tcb_arena::TcbArc<dyn crate::DirOps>> {
     use crate::FsInstance;
     let root = crate::devfs::DevFs::new().root();
     root.lookup_dir("disk")?.lookup_dir(name)
@@ -876,7 +876,7 @@ kernel_test_in!(
 /// Wraps a [`FakeBlockDevice`] and records every call's block count, so a
 /// test can see how a large request was split.
 struct CountingDev {
-    inner: Arc<FakeBlockDevice>,
+    inner: TcbArc<FakeBlockDevice>,
     calls: narf_lib::sync::IrqSafeSpinLock<Vec<u16>>,
 }
 
@@ -915,7 +915,7 @@ fn smoke_devfs_block_large_request_is_chunked() -> TestResult {
     const LBAS: usize = 70_000;
     const BS: u32 = 8;
     let fake = FakeBlockDevice::filled(LBAS + 2, BS, 0x5A);
-    let dev = Arc::new(CountingDev {
+    let dev = TcbArc::new(CountingDev {
         inner: fake.clone(),
         calls: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
     });
@@ -1021,7 +1021,7 @@ kernel_test_in!(
 
 /// A fake disk whose primary btrfs superblock (64 KiB) carries `fsid` and
 /// `num_devices`.
-fn fake_btrfs_member(fsid: [u8; 16], num_devices: u64) -> Arc<FakeBlockDevice> {
+fn fake_btrfs_member(fsid: [u8; 16], num_devices: u64) -> TcbArc<FakeBlockDevice> {
     let dev = FakeBlockDevice::new(256, 512); // 128 KiB
     let mut sb = vec![0u8; 4096];
     sb[0x20..0x30].copy_from_slice(&fsid);

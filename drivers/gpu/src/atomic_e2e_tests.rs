@@ -1028,7 +1028,7 @@ fn smoke_atomic_syncobj_signalled_after_commit() -> TestResult {
     let out_fence = BinaryFence::new();
     {
         let obj = table.get_mut(handle).expect("syncobj not found");
-        obj.replace_fence(out_fence.clone() as alloc::sync::Arc<dyn DmaFence>);
+        obj.replace_fence(out_fence.clone() as narf_lib::tcb_arena::TcbArc<dyn DmaFence>);
     }
     // Commit done — signal the fence.
     out_fence.signal();

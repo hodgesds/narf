@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, MmapLifetime, Mode, Stat};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tcb_arena::TcbWeak;
 use narf_lib::tcb_map::TcbChunks;
 use narf_memory::shmem::ShmemError;
 use narf_memory::shmem_object::ShmemObject;
@@ -35,6 +36,7 @@ use narf_memory::{
 };
 
 use crate::fd::{Description, OpenFileDescription};
+use narf_lib::tcb_arena::TcbArc;
 
 #[path = "mapped_file/futex_index.rs"]
 mod futex_index;
@@ -147,7 +149,7 @@ pub(crate) fn new_anonymous_shared_file(
     len: u64,
     no_reserve: bool,
     space: &AddressSpace,
-) -> Result<Arc<dyn FileOps>, FsError> {
+) -> Result<TcbArc<dyn FileOps>, FsError> {
     use narf_memory::commit::SharedCommit;
 
     let commit = if no_reserve {
@@ -157,8 +159,8 @@ pub(crate) fn new_anonymous_shared_file(
         SharedCommit::of_size(len, Some(space.total_vm())).map_err(|_| FsError::OutOfMemory)?
     };
     let object = ShmemObject::new(len.div_ceil(4096), commit);
-    Arc::try_new(AnonymousSharedFile { len, object })
-        .map(|file| file as Arc<dyn FileOps>)
+    TcbArc::try_new(AnonymousSharedFile { len, object })
+        .map(|file| file as TcbArc<dyn FileOps>)
         .map_err(|_| FsError::OutOfMemory)
 }
 
@@ -600,7 +602,7 @@ struct MappingOwner {
     /// address back into the file offset `FileOps::mmap_fault` expects, and
     /// therefore adjusted wherever `base` moves (`punch`).
     file_offset: u64,
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     /// Stable shared-futex object identity, captured before publication.
     /// Splits, aliases and fork inherit it with the owner reference.
     futex_identity: Option<SharedFutexIdentity>,
@@ -685,7 +687,7 @@ pub(crate) struct MappingProvenance {
     /// fork copy of the mapping, so a lazily detached filesystem with a
     /// mapping left is not synced and torn down until the last one goes.
     /// Held for its drop.
-    pub(crate) _mount: Option<Arc<narf_filesystem::SuperActive>>,
+    pub(crate) _mount: Option<TcbArc<narf_filesystem::SuperActive>>,
     /// The open file, for the rows of the mapping to hold.
     pub(crate) file: Option<Weak<OpenFileDescription>>,
 }
@@ -699,7 +701,7 @@ pub(crate) struct ProcMapping {
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
     pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
     pub(crate) madvise: u8,
-    pub(crate) ops: Arc<dyn FileOps>,
+    pub(crate) ops: TcbArc<dyn FileOps>,
 }
 
 /// `shmem_swap_usage`: how many pages of the file of `ops`, which `region` maps from `offset`
@@ -862,7 +864,7 @@ fn copy_rows(
                 provenance: owner.provenance.clone(),
                 vm_flags: owner.vm_flags,
                 madvise: owner.madvise,
-                ops: Arc::clone(&owner.ops),
+                ops: TcbArc::clone(&owner.ops),
             }));
             return snapshot;
         }
@@ -1106,7 +1108,7 @@ impl MappingOwner {
             base: self.base,
             len: self.len,
             file_offset: self.file_offset,
-            ops: Arc::clone(&self.ops),
+            ops: TcbArc::clone(&self.ops),
             futex_identity: self.futex_identity,
             lifetime: self.lifetime.clone(),
             private_copy: self.private_copy,
@@ -1294,7 +1296,7 @@ pub(crate) fn interleave_position(address_space_id: u64, va: u64) -> Option<u64>
 /// interleave position, for a mapping of the file that is not there yet
 /// ([`shared_policy_at`], [`interleave_position`]).
 pub(crate) fn file_page_policy(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     index: u64,
 ) -> (Option<narf_memory::RangePolicy>, u64) {
     let mut policy = None;
@@ -1323,7 +1325,7 @@ pub(crate) fn shared_policy_at(
 
 /// What keeps the policies of its pages itself.
 enum PolicyKeeper {
-    File(Arc<dyn FileOps>),
+    File(TcbArc<dyn FileOps>),
     /// A System V segment, by its handle.
     Segment(u64),
 }
@@ -1376,7 +1378,7 @@ pub(crate) fn shared_policy_files(
         let to = m.base.saturating_add(m.len).min(end);
         let first = m.file_offset.wrapping_add(base - m.base) >> 12;
         files.push(PolicyFile {
-            keeper: PolicyKeeper::File(Arc::clone(&m.ops)),
+            keeper: PolicyKeeper::File(TcbArc::clone(&m.ops)),
             base,
             first,
             last: first.saturating_add(to.saturating_sub(base) >> 12),
@@ -1410,25 +1412,25 @@ pub(crate) fn set_shared_policy(
 }
 
 /// The file that a shared mapping has at `va`, and the offset in it.
-pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn FileOps>, u64)> {
+pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(TcbArc<dyn FileOps>, u64)> {
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
     let mapping = find_owner(&owners, va).filter(|m| !m.private_copy && m.pfn.is_none())?;
     Some((
-        Arc::clone(&mapping.ops),
+        TcbArc::clone(&mapping.ops),
         mapping.file_offset.checked_add(va - mapping.base)?,
     ))
 }
 
 /// The file that the mapping at `va` has, shared or not. `None` if there is none, or it is
 /// what shared anonymous memory has, which nobody opens.
-pub(crate) fn file_at(address_space_id: u64, va: u64) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn file_at(address_space_id: u64, va: u64) -> Option<TcbArc<dyn FileOps>> {
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
     let ops = &find_owner(&owners, va).filter(|m| m.pfn.is_none())?.ops;
     let nameless =
         (ops.as_any()).is_some_and(|ops| ops.downcast_ref::<AnonymousSharedFile>().is_some());
-    (!nameless).then(|| Arc::clone(ops))
+    (!nameless).then(|| TcbArc::clone(ops))
 }
 
 /// `mmput` by the last user of an address space: its mappings keep no file open any
@@ -1524,7 +1526,7 @@ pub(crate) struct MappingOwnerRegistration {
     pub(crate) base: u64,
     pub(crate) len: u64,
     pub(crate) file_offset: u64,
-    pub(crate) ops: Arc<dyn FileOps>,
+    pub(crate) ops: TcbArc<dyn FileOps>,
     /// Captured outside the VMA/shared-mapping transaction; None for private
     /// and PFN mappings. Publication must not invoke filesystem metadata hooks.
     pub(crate) futex_identity: Option<SharedFutexIdentity>,
@@ -2133,7 +2135,7 @@ struct SharedFilePage {
     /// [`writeback::CachedFile`] does, for as long as the file has a mapped
     /// or unwritten page, and this names that entry's open — so it upgrades
     /// exactly while writeback can still reach the page.
-    ops: Weak<dyn FileOps>,
+    ops: TcbWeak<dyn FileOps>,
     /// `mmap_backing_identity` of the file this page caches.
     identity: SharedFileIdentity,
     offset: u64,
@@ -2230,12 +2232,12 @@ struct FileSlot {
     /// The open that brought the file into the cache. Never replaced: every
     /// page's weak `ops` names it, which is how a page tells that its file
     /// still has an entry. Dropped only outside the cache lock.
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     /// The open writeback writes through, once a mapping whose descriptor
     /// is open for writing has reached the file ([`writeback::note_writer`]).
     /// On a filesystem whose opens carry their access mode (9p, FUSE) the
     /// first open may be read-only and unable to commit a page.
-    writer: Option<Arc<dyn FileOps>>,
+    writer: Option<TcbArc<dyn FileOps>>,
     /// Pages with a mapping or a pending publication.
     held: usize,
     /// Pages listed in [`SharedFilePages::idle_dirty`].
@@ -2420,7 +2422,7 @@ impl SharedFilePages {
     /// that last vouched for the page — and the page leaves the idle-dirty
     /// list, since a mapping can now change it. Call BEFORE the counter
     /// moves.
-    fn page_held(&mut self, phys: u64, ops: Option<&Arc<dyn FileOps>>) {
+    fn page_held(&mut self, phys: u64, ops: Option<&TcbArc<dyn FileOps>>) {
         let Some(page) = self.by_phys.get_mut(&phys) else {
             return;
         };
@@ -2455,7 +2457,7 @@ impl SharedFilePages {
         if was_dirty {
             slot.idle_dirty = slot.idle_dirty.saturating_sub(1);
         }
-        let entry_ops = Arc::downgrade(&slot.ops);
+        let entry_ops = TcbArc::downgrade(&slot.ops);
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.ops = entry_ops;
         }
@@ -2512,7 +2514,7 @@ impl SharedFilePages {
     /// that raced a writeback batch). No-op for a mapped or listed page.
     /// `ops` is the open that made the change: if the file's entry has
     /// already been collected, it is what writeback will write through.
-    fn mark_idle_dirty(&mut self, phys: u64, ops: &Arc<dyn FileOps>) {
+    fn mark_idle_dirty(&mut self, phys: u64, ops: &TcbArc<dyn FileOps>) {
         let Some(page) = self.by_phys.get_mut(&phys) else {
             return;
         };
@@ -2531,11 +2533,11 @@ impl SharedFilePages {
         let identity = page.identity;
         self.idle_dirty.insert(key);
         writeback::IDLE_DIRTY_PAGES.fetch_add(1, Ordering::Relaxed);
-        let Some(slot) = self.ensure_slot(identity, || Some(Arc::clone(ops))) else {
+        let Some(slot) = self.ensure_slot(identity, || Some(TcbArc::clone(ops))) else {
             return;
         };
         slot.idle_dirty += 1;
-        let entry_ops = Arc::downgrade(&slot.ops);
+        let entry_ops = TcbArc::downgrade(&slot.ops);
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.ops = entry_ops;
         }
@@ -2547,7 +2549,7 @@ impl SharedFilePages {
     fn ensure_slot(
         &mut self,
         identity: SharedFileIdentity,
-        owner: impl FnOnce() -> Option<Arc<dyn FileOps>>,
+        owner: impl FnOnce() -> Option<TcbArc<dyn FileOps>>,
     ) -> Option<&mut FileSlot> {
         if let alloc::collections::btree_map::Entry::Vacant(vacant) = self.files.entry(identity) {
             let ops = owner()?;
@@ -2688,7 +2690,7 @@ pub(crate) struct SharedFilePublication {
 /// Reuse a complete generation-valid run of generic shared-file pages.
 /// Pending holds close the gap between this lookup and VMA publication.
 pub(crate) fn reserve_cached_shared_file_pages(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     offset: u64,
     count: usize,
 ) -> Option<(Vec<PhysAddr>, SharedFilePublication)> {
@@ -2815,7 +2817,7 @@ fn current_address_space_id() -> Option<u64> {
 struct FaultExpansion {
     owner_base: u64,
     owner_len: u64,
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     offset: u64,
     /// The pages of the aligned window around the fault, a power of two.
     window: u64,
@@ -2940,7 +2942,7 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
         }
         (
             owner.file_offset.checked_add(first_page - owner.base)?,
-            Arc::clone(&owner.ops),
+            TcbArc::clone(&owner.ops),
             owner.base,
             owner.len,
             // A row that does not say is taken to be writable.
@@ -3041,12 +3043,12 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
 fn still_maps(
     owners: &TcbChunks<MappingOwner>,
     page: u64,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     offset: u64,
 ) -> bool {
     find_owner(owners, page).is_some_and(|mapping| {
         mapping.fallback
-            && Arc::ptr_eq(&mapping.ops, ops)
+            && TcbArc::ptr_eq(&mapping.ops, ops)
             && mapping.file_offset.checked_add(page - mapping.base) == Some(offset)
     })
 }
@@ -3114,7 +3116,7 @@ fn demand_frame_inner(
                 .file_offset
                 .checked_add(page - owner.base)
                 .ok_or(FileFaultError::Bus)?,
-            Arc::clone(&owner.ops),
+            TcbArc::clone(&owner.ops),
             owner.fallback,
             owner.private_copy,
             owner.zero_from,
@@ -3177,7 +3179,7 @@ fn demand_frame_inner(
                 let expansion = (fault_task != 0 && window > 1).then(|| FaultExpansion {
                     owner_base,
                     owner_len,
-                    ops: Arc::clone(&ops),
+                    ops: TcbArc::clone(&ops),
                     offset,
                     window,
                     cached: false,
@@ -3346,7 +3348,7 @@ fn fault_around(
     fault_page: u64,
     owner_base: u64,
     owner_len: u64,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     fault_offset: u64,
     window: u64,
 ) {
@@ -3390,7 +3392,7 @@ fn fault_around(
 /// every other filesystem error is `VM_FAULT_SIGBUS`. `ops` is the file whose
 /// page was refused: shared memory waits where the policy at the address puts
 /// the page, a regular file's cache where the task's own does.
-pub(crate) fn fault_error(ops: &Arc<dyn FileOps>, error: FsError) -> FileFaultError {
+pub(crate) fn fault_error(ops: &TcbArc<dyn FileOps>, error: FsError) -> FileFaultError {
     match error {
         FsError::OutOfMemory if ops.with_shared_policy(&mut |_| {}) => {
             FileFaultError::NoMemory(None)
@@ -3448,7 +3450,7 @@ fn shared_file_page_present(identity: SharedFileIdentity, offset: u64, generatio
 /// across the fill I/O (`load_file_demand_page` may park in
 /// `poll_io_to_completion`); the cache lock is taken only inside the
 /// presence check and the publication, in the fault path's order.
-pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64) -> u64 {
+pub(crate) fn populate_file_cache(ops: &TcbArc<dyn FileOps>, offset: u64, len: u64) -> u64 {
     if len == 0 || ops.supports_mmap_fault() {
         return 0;
     }
@@ -3514,7 +3516,7 @@ pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64)
 pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) {
     /// Of a mapping: its base, its length, where in the file it begins, whether the cache
     /// here has its pages, and the file.
-    type Row = (u64, u64, u64, bool, Arc<dyn FileOps>);
+    type Row = (u64, u64, u64, bool, TcbArc<dyn FileOps>);
 
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
@@ -3534,7 +3536,7 @@ pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) 
                     mapping.len,
                     mapping.file_offset,
                     mapping.fallback && !mapping.private_copy,
-                    Arc::clone(&mapping.ops),
+                    TcbArc::clone(&mapping.ops),
                 )
             }));
         },
@@ -3568,7 +3570,7 @@ struct AdviceRecord {
     /// forgets; NARF's batch API asks for the batch to be named again
     /// at fault time, so it is recorded. The `Arc` is dropped with the
     /// record, which is short-lived and capped — see below.)
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
 }
 
 /// Recorded batches per address space, sharded exactly like the
@@ -3654,7 +3656,7 @@ fn insert_advice_record(records: &mut Vec<AdviceRecord>, mut record: AdviceRecor
         let existing = &records[index];
         let existing_end = existing.base.saturating_add(existing.len);
         let record_end = record.base.saturating_add(record.len);
-        if Arc::ptr_eq(&existing.ops, &record.ops)
+        if TcbArc::ptr_eq(&existing.ops, &record.ops)
             && existing.base <= record_end
             && record.base <= existing_end
         {
@@ -3696,7 +3698,7 @@ pub(crate) fn record_advice_range(address_space_id: u64, base: u64, len: u64) {
         let start = base.max(mapping.base);
         let stop = end.min(mapping.base.saturating_add(mapping.len));
         (mapping.fallback && !mapping.private_copy && start < stop)
-            .then(|| (start, stop - start, Arc::clone(&mapping.ops)))
+            .then(|| (start, stop - start, TcbArc::clone(&mapping.ops)))
     };
     let intersections = narf_lib::sync::snapshot_pre_reserved(
         || bucket.lock(),
@@ -3742,7 +3744,7 @@ pub(crate) fn scrub_advice_range(address_space_id: u64, base: u64, len: u64) {
                 AdviceRecord {
                     base: record.base,
                     len: base - record.base,
-                    ops: Arc::clone(&record.ops),
+                    ops: TcbArc::clone(&record.ops),
                 },
             );
         }
@@ -3848,7 +3850,7 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
     let (first_va, owner_base, owner_end, file_offset, ops) = {
         let owners = bucket.lock();
         let Some(owner) = find_owner(&owners, fault_page).filter(|mapping| {
-            mapping.fallback && !mapping.private_copy && Arc::ptr_eq(&mapping.ops, &record.ops)
+            mapping.fallback && !mapping.private_copy && TcbArc::ptr_eq(&mapping.ops, &record.ops)
         }) else {
             return false;
         };
@@ -3857,7 +3859,7 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
             owner.base,
             owner.base.saturating_add(owner.len),
             owner.file_offset,
-            Arc::clone(&owner.ops),
+            TcbArc::clone(&owner.ops),
         )
     };
     // FileOps::stat may enter the filesystem or block. The owner snapshot
@@ -3927,8 +3929,13 @@ fn classify_owner(address_space_id: u64, page: u64) -> OwnerClass {
     // constant leaf getter, but the discipline costs nothing).
     let snapshot = {
         let owners = bucket.lock();
-        find_owner(&owners, page)
-            .map(|owner| (owner.private_copy, owner.fallback, Arc::clone(&owner.ops)))
+        find_owner(&owners, page).map(|owner| {
+            (
+                owner.private_copy,
+                owner.fallback,
+                TcbArc::clone(&owner.ops),
+            )
+        })
     };
     let Some((private_copy, has_writeback, ops)) = snapshot else {
         return OwnerClass::None;
@@ -4200,7 +4207,7 @@ fn check_replaced_page(stale: &SharedFilePage, candidate: PhysAddr, ino: u64) {
 /// page; in that case use its physical page and return the unused allocation
 /// to the frame allocator.
 pub(crate) fn publish_shared_file_pages(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     offset: u64,
     candidates: Vec<PhysAddr>,
     expected_generation: Option<u64>,
@@ -4224,7 +4231,7 @@ const FRESH_FILL_ATTEMPTS: usize = 16;
 /// are unaffected (that page is used). `None`: nothing was published, the
 /// candidates were freed, and the caller reads again.
 pub(crate) fn publish_shared_file_pages_checked(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     offset: u64,
     candidates: Vec<PhysAddr>,
     expected_generation: Option<u64>,
@@ -4364,7 +4371,7 @@ pub(crate) fn publish_shared_file_pages_checked(
                         .insert(
                             phys,
                             SharedFilePage {
-                                ops: Arc::downgrade(ops),
+                                ops: TcbArc::downgrade(ops),
                                 identity,
                                 offset: page_offset,
                                 phys: candidate,
@@ -4714,7 +4721,7 @@ fn register(
     base: u64,
     len: u64,
     file_offset: u64,
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     lifetime: Option<Arc<dyn MmapLifetime>>,
     fallback: bool,
 ) {
@@ -5494,7 +5501,7 @@ fn owner_count(address_space_id: u64) -> usize {
 /// process's mapping, or left behind by one that has exited, are just as
 /// much `fsync`'s responsibility (`file_write_and_wait_range` works on the
 /// inode's mapping, whoever dirtied it).
-pub(crate) fn flush_current_file(ops: &Arc<dyn FileOps>) -> Result<(), FsError> {
+pub(crate) fn flush_current_file(ops: &TcbArc<dyn FileOps>) -> Result<(), FsError> {
     writeback::sync_file(ops, 0, u64::MAX)
 }
 
@@ -5515,7 +5522,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
     };
     // A mapping at a time, as `msync` goes on with the next VMA after it has let
     // go of `mmap_lock` to wait. A program decides how many there are.
-    let mut files: Vec<(Arc<dyn FileOps>, _)> = Vec::new();
+    let mut files: Vec<(TcbArc<dyn FileOps>, _)> = Vec::new();
     let mut from = base;
     while from < end {
         let owners = owner_bucket.lock();
@@ -5530,7 +5537,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
                 mapping.file_offset.saturating_add(high - mapping.base),
             )
         });
-        let ops = Arc::clone(&mapping.ops);
+        let ops = TcbArc::clone(&mapping.ops);
         let shared = (!mapping.private_copy).then(|| mapping.provenance.clone());
         drop(owners);
         from = high;
@@ -5538,7 +5545,7 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
             writeback::sync_file(&ops, low, high)?;
         }
         if let Some(provenance) = shared {
-            if !files.iter().any(|(file, _)| Arc::ptr_eq(file, &ops)) {
+            if !files.iter().any(|(file, _)| TcbArc::ptr_eq(file, &ops)) {
                 files.push((ops, provenance));
             }
         }
@@ -5727,7 +5734,7 @@ pub(crate) fn holds_file_pages(ops: &dyn FileOps) -> bool {
 /// generation a filesystem can no longer vouch for must still fail reuse
 /// validation, exactly as before.
 pub(crate) fn note_file_written(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     offset: u64,
     bytes: &[u8],
     stamp: writeback::WriteStamp,
@@ -5930,7 +5937,7 @@ mod tests {
             AdviceRecord {
                 base: 0x1000,
                 len: 128 * 4096,
-                ops: Arc::new(FixedRemapOwner),
+                ops: TcbArc::new(FixedRemapOwner),
             },
         );
         let result = (|| {
@@ -5966,11 +5973,11 @@ mod tests {
         let base = |n: u64| BASE + n * 0x4000;
         drop_address_space(PARENT);
         drop_address_space(CHILD);
-        let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         // 7 and the number of rows have no common divisor.
         for n in 0..ROWS {
             let at = base(n * 7 % ROWS);
-            register(PARENT, at, 0x3000, at, Arc::clone(&owner), None, false);
+            register(PARENT, at, 0x3000, at, TcbArc::clone(&owner), None, false);
         }
         // The middle of the first quarter's rows, and the second quarter whole.
         for n in 0..ROWS / 4 {
@@ -6021,14 +6028,14 @@ mod tests {
         DROPS.store(0, Ordering::Relaxed);
         LIFETIME_DROPS.store(0, Ordering::Relaxed);
 
-        let owner: Arc<dyn FileOps> = Arc::new(TestOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(TestOwner);
         let lifetime: Arc<dyn MmapLifetime> = Arc::new(TestLifetime);
         register(
             PARENT,
             0x1000,
             0x3000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             Some(Arc::clone(&lifetime)),
             false,
         );
@@ -6087,7 +6094,7 @@ mod tests {
             0x1000,
             0x3000,
             0,
-            Arc::new(TestOwner),
+            TcbArc::new(TestOwner),
             Some(Arc::new(TestLifetime) as Arc<dyn MmapLifetime>),
             false,
         );
@@ -6158,7 +6165,15 @@ mod tests {
         const BASE: u64 = 0x1000;
         const LEN: u64 = 0x3000;
         let map = || {
-            register(WITNESSED, BASE, LEN, 0, Arc::new(LockWitness), None, false);
+            register(
+                WITNESSED,
+                BASE,
+                LEN,
+                0,
+                TcbArc::new(LockWitness),
+                None,
+                false,
+            );
         };
         let closed = || CLOSED.load(Ordering::Relaxed);
         drop_address_space(WITNESSED);
@@ -6217,13 +6232,13 @@ mod tests {
         const EARLY_FAILURE: u64 = 0x8000;
         const SPLIT: u64 = 0xc000;
         drop_address_space(ADDRESS_SPACE);
-        let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         register(
             ADDRESS_SPACE,
             POST_PUNCH,
             0x1000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6232,7 +6247,7 @@ mod tests {
             EARLY_FAILURE,
             0x1000,
             0x1000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6241,7 +6256,7 @@ mod tests {
             SPLIT,
             0x3000,
             0x2000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6301,13 +6316,13 @@ mod tests {
         const ADDRESS_SPACE: u64 = u64::MAX - 21;
         const BASE: u64 = 0x1_0000;
         drop_address_space(ADDRESS_SPACE);
-        let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         register(
             ADDRESS_SPACE,
             BASE,
             0x3000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             true,
         );
@@ -6487,7 +6502,7 @@ mod tests {
         // static whose address is this file's volume-anchored identity.
         static ANCHOR: AtomicU64 = AtomicU64::new(0);
         let identity = &ANCHOR as *const AtomicU64 as usize;
-        let owner = Arc::new(ZapRaceOwner {
+        let owner = TcbArc::new(ZapRaceOwner {
             size: AtomicU64::new(8192),
             generation: AtomicU64::new(11),
             store: IrqSafeSpinLock::new(alloc::vec![0xA1u8; 8192]),
@@ -6497,8 +6512,8 @@ mod tests {
             zap_armed: core::sync::atomic::AtomicBool::new(true),
             zap_outcome: AtomicU64::new(0),
         });
-        let ops: Arc<dyn FileOps> = owner.clone();
-        register(id, VB, 8192, 0, Arc::clone(&ops), None, true);
+        let ops: TcbArc<dyn FileOps> = owner.clone();
+        register(id, VB, 8192, 0, TcbArc::clone(&ops), None, true);
         if aspace
             .map_region(narf_memory::Region {
                 base: narf_memory::VirtAddr::new(VB),
@@ -6620,13 +6635,13 @@ mod tests {
         const TARGET: u64 = 0x40_000;
         const DESTINATION: u64 = 0x60_000;
         drop_address_space(ADDRESS_SPACE);
-        let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         register(
             ADDRESS_SPACE,
             SOURCE,
             0x4000,
             0x80_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             true,
         );
@@ -6635,7 +6650,7 @@ mod tests {
             TARGET,
             0x3000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6703,13 +6718,13 @@ mod tests {
         const EARLY_TARGET: u64 = 0xc0_000;
         const POST_TARGET: u64 = 0x100_000;
         drop_address_space(ADDRESS_SPACE);
-        let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
         register(
             ADDRESS_SPACE,
             SOURCE,
             0x4000,
             0x20_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             true,
         );
@@ -6742,7 +6757,7 @@ mod tests {
             FIXED - 0x1000,
             0x3000,
             0x30_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6753,7 +6768,7 @@ mod tests {
             EARLY_TARGET,
             0x1000,
             0x40_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6770,7 +6785,7 @@ mod tests {
             POST_TARGET,
             0x1000,
             0x50_000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6831,15 +6846,23 @@ mod tests {
         const DESTINATION: u64 = 0x60_000;
         drop_address_space(GAP_AS);
         drop_address_space(OVERLAP_AS);
-        let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        let owner: TcbArc<dyn FileOps> = TcbArc::new(FixedRemapOwner);
 
-        register(GAP_AS, SOURCE, 0x1000, 0, Arc::clone(&owner), None, false);
+        register(
+            GAP_AS,
+            SOURCE,
+            0x1000,
+            0,
+            TcbArc::clone(&owner),
+            None,
+            false,
+        );
         register(
             GAP_AS,
             SOURCE + 0x2000,
             0x1000,
             0x2000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6854,7 +6877,7 @@ mod tests {
             SOURCE,
             0x2000,
             0,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6863,7 +6886,7 @@ mod tests {
             SOURCE + 0x1000,
             0x1000,
             0x1000,
-            Arc::clone(&owner),
+            TcbArc::clone(&owner),
             None,
             false,
         );
@@ -6904,7 +6927,7 @@ mod tests {
     );
 
     fn smoke_shared_file_pending_publications_do_not_free_peer_page() -> TestResult {
-        let ops: Arc<dyn FileOps> = Arc::new(TestOwner);
+        let ops: TcbArc<dyn FileOps> = TcbArc::new(TestOwner);
         let first_candidate = match narf_memory::alloc_frame() {
             Ok(frame) => frame.start_address(),
             Err(_) => return TestResult::Skip("frame allocator drained"),
@@ -6963,10 +6986,10 @@ mod tests {
 
     fn smoke_shared_file_idle_cache_requires_current_generation() -> TestResult {
         const OFFSET: u64 = 0x7ffe_0000;
-        let owner = Arc::new(CacheableOwner {
+        let owner = TcbArc::new(CacheableOwner {
             generation: AtomicU64::new(1),
         });
-        let ops: Arc<dyn FileOps> = owner.clone();
+        let ops: TcbArc<dyn FileOps> = owner.clone();
         let first_candidate = match narf_memory::alloc_frame() {
             Ok(frame) => frame.start_address(),
             Err(_) => return TestResult::Skip("frame allocator drained"),
@@ -7045,7 +7068,7 @@ mod tests {
         static ANCHOR: AtomicU64 = AtomicU64::new(0);
         let identity = &ANCHOR as *const _ as usize;
         let generation = Arc::new(AtomicU64::new(7));
-        let open1: Arc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let open1: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0x12340001,
             identity,
             generation: generation.clone(),
@@ -7062,7 +7085,7 @@ mod tests {
             publish_shared_file_pages(&open1, 0, alloc::vec![candidate], Some(7));
         publication.commit();
         drop(open1);
-        let other: Arc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let other: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0x12340002,
             identity,
             generation,
@@ -7135,7 +7158,7 @@ mod tests {
             Ok(frame) => frame.start_address(),
             Err(_) => return TestResult::Skip("frame allocator drained"),
         };
-        let open1: Arc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let open1: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0,
             identity,
             generation: Arc::clone(&generation),
@@ -7157,7 +7180,7 @@ mod tests {
 
         // A fresh open of the same file (a new object, same anchored
         // identity and generation) must reuse the retained page.
-        let open2: Arc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let open2: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0,
             identity,
             generation: Arc::clone(&generation),
@@ -7199,7 +7222,7 @@ mod tests {
             Ok(frame) => frame.start_address(),
             Err(_) => return TestResult::Skip("frame allocator drained"),
         };
-        let plain: Arc<dyn FileOps> = Arc::new(TestOwner);
+        let plain: TcbArc<dyn FileOps> = TcbArc::new(TestOwner);
         let (plain_phys, plain_pub) =
             publish_shared_file_pages(&plain, OFFSET, alloc::vec![plain_candidate], None);
         let plain_canonical = plain_phys == alloc::vec![plain_candidate];
@@ -7244,7 +7267,7 @@ mod tests {
             ]
             .map(|item| node_pages(Some(node), item))
         };
-        let file: Arc<dyn FileOps> = Arc::new(AnchoredOwner {
+        let file: TcbArc<dyn FileOps> = TcbArc::new(AnchoredOwner {
             device: 0,
             identity: &ANCHOR as *const AtomicU64 as usize,
             generation: Arc::new(AtomicU64::new(7)),

@@ -17,11 +17,11 @@
 //! that is removed leaves its lists to the one above it, so a name is on the list of the cgroup
 //! that is charged for it or of one above that.
 
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_memory::lru::{nearest_online, parent_of};
 use narf_memory::reclaim::shrink_objects;
 
@@ -39,10 +39,10 @@ type Key = (u32, usize, usize);
 #[derive(Default)]
 struct List {
     /// Those that a pass looks at next, the oldest first.
-    names: TcbMap<u64, Weak<Dentry>>,
+    names: TcbMap<u64, TcbWeak<Dentry>>,
     /// Those that had a user when a pass came to them, and those that one is about to let go
     /// of. They are back in `names` at the next pass if they are still cached and unused.
-    in_use: TcbMap<u64, Weak<Dentry>>,
+    in_use: TcbMap<u64, TcbWeak<Dentry>>,
     /// `nr_deferred`: what passes were to ask for and did not.
     deferred: u64,
 }
@@ -79,7 +79,7 @@ fn superblock_of(dentry: &Dentry) -> usize {
 }
 
 /// `d_lru_add`: `dentry` is in the cache from now on.
-pub(super) fn add(dentry: &Arc<Dentry>) {
+pub(super) fn add(dentry: &TcbArc<Dentry>) {
     let superblock = superblock_of(dentry);
     let (charged, node) = dentry.memory.place();
     let mut lists = LISTS.lock();
@@ -88,7 +88,7 @@ pub(super) fn add(dentry: &Arc<Dentry>) {
     // Under the lock: one that is removed leaves what it has by then (`reparent`).
     let key = (nearest_online(charged), node, superblock);
     let list = lists.by_place.get_or_insert_default(key);
-    list.names.insert(ticket, Arc::downgrade(dentry));
+    list.names.insert(ticket, TcbArc::downgrade(dentry));
 }
 
 /// `d_lru_del`: `dentry` is not in the cache any more. For any context.
@@ -231,7 +231,7 @@ pub(super) fn shrink(id: u32, node: usize, priority: u32, may_go: bool) -> u64 {
 /// name of the list has its turn, and those that share a bucket with one that goes go with it:
 /// the bucket is copied, and for a while the copy uses them.
 pub(super) fn scan(key: Key, names: usize, all: bool) -> usize {
-    let mut victims: Vec<(usize, Weak<Dentry>)> = Vec::new();
+    let mut victims: Vec<(usize, TcbWeak<Dentry>)> = Vec::new();
     for _ in 0..names {
         match look(key) {
             Look::Nothing => break,
@@ -242,7 +242,7 @@ pub(super) fn scan(key: Key, names: usize, all: bool) -> usize {
                     break;
                 }
                 let bucket = bucket_of(&name);
-                victims.extend(bucket.map(|bucket| (bucket, Arc::downgrade(&name))));
+                victims.extend(bucket.map(|bucket| (bucket, TcbArc::downgrade(&name))));
             }
         }
     }
@@ -250,7 +250,8 @@ pub(super) fn scan(key: Key, names: usize, all: bool) -> usize {
     let mut gone = 0;
     for of_bucket in victims.chunk_by(|a, b| a.0 == b.0) {
         gone += evict_from_bucket(of_bucket[0].0, true, |name| {
-            let is_victim = |victim: &(usize, Weak<Dentry>)| victim.1.as_ptr() == Arc::as_ptr(name);
+            let is_victim =
+                |victim: &(usize, TcbWeak<Dentry>)| victim.1.as_ptr() == TcbArc::as_ptr(name);
             of_bucket.iter().any(is_victim)
                 || (all && is_on(name, key) && !name.used.load(Ordering::Relaxed))
         });
@@ -262,7 +263,7 @@ enum Look {
     /// The list is empty.
     Nothing,
     Stays,
-    Goes(Arc<Dentry>),
+    Goes(TcbArc<Dentry>),
 }
 
 /// `dentry_lru_isolate` for the oldest name of a list.
@@ -280,7 +281,7 @@ fn look(key: Key) -> Look {
         return Look::Nothing;
     };
     let name = list.names.remove(&old);
-    let name = name.unwrap_or_else(|| Arc::downgrade(&dentry));
+    let name = name.unwrap_or_else(|| TcbArc::downgrade(&dentry));
     let was_used = dentry.used.swap(is_used, Ordering::Relaxed);
     let look = if is_used {
         // Its use counts as one since the last look.

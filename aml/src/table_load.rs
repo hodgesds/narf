@@ -21,7 +21,7 @@
 //! sysfs `tables/dynamic/` projection sits above this crate and registers
 //! itself, so no crate depends on the other's internals.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 
 use narf_acpi::SdtHeader;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -29,19 +29,20 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::interpreter::WAIT_MS;
 use crate::sync::{execution_owner, wait_until, ExecutionOwner};
 use crate::AmlError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `sizeof(struct acpi_table_header)`.
 pub const TABLE_HEADER_LEN: usize = 36;
 
 /// The install handler [`subscribe`] registers: called once per table
 /// `Load` installs, with the table's bytes.
-pub type LoadHook = fn(Arc<[u8]>);
+pub type LoadHook = fn(TcbArc<[u8]>);
 
 #[derive(Debug)]
 struct Installed {
     /// Arena-backed: `Load` runs inside a method evaluation in
     /// any domain and the table stays for later loads/reads.
-    /// Snapshots handed to the hook / sysfs stay `Arc<[u8]>`.
+    /// Snapshots handed to the hook / sysfs stay `TcbArc<[u8]>`.
     bytes: narf_lib::tcb_arena::TcbVec<u8>,
     loaded: bool,
 }
@@ -111,22 +112,22 @@ fn serialize_until(deadline: narf_time::Deadline) -> Result<LoadSerial, AmlError
 /// Register the install handler and return the tables installed before it,
 /// in install order. Every install is reported exactly once: either in the
 /// returned list or through `hook`, which runs outside every AML lock.
-pub fn subscribe(hook: LoadHook) -> Vec<Arc<[u8]>> {
+pub fn subscribe(hook: LoadHook) -> Vec<TcbArc<[u8]>> {
     let mut reg = REGISTRY.lock();
     reg.hook = Some(hook);
     reg.installed
         .iter()
-        .map(|t| Arc::from(t.bytes.as_slice()))
+        .map(|t| TcbArc::from_slice(t.bytes.as_slice()))
         .collect()
 }
 
 /// Every table `Load` installed, in install order.
-pub fn installed_tables() -> Vec<Arc<[u8]>> {
+pub fn installed_tables() -> Vec<TcbArc<[u8]>> {
     REGISTRY
         .lock()
         .installed
         .iter()
-        .map(|t| Arc::from(t.bytes.as_slice()))
+        .map(|t| TcbArc::from_slice(t.bytes.as_slice()))
         .collect()
 }
 
@@ -324,7 +325,7 @@ pub(crate) fn load(source: Vec<u8>) -> Result<(), AmlError> {
     let (found, report) = match duplicate(&table)? {
         Some(found) => (found, None),
         None => {
-            let bytes: Arc<[u8]> = Arc::from(table.as_slice());
+            let bytes: TcbArc<[u8]> = TcbArc::from_slice(table.as_slice());
             let (index, hook) = install(&table);
             (Found::Installed(index), hook.map(|h| (h, bytes)))
         }
@@ -461,7 +462,7 @@ mod tests {
         }
     }
 
-    fn count_install(_: Arc<[u8]>) {
+    fn count_install(_: TcbArc<[u8]>) {
         INSTALLS.fetch_add(1, Ordering::AcqRel);
     }
 

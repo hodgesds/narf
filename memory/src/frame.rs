@@ -5972,7 +5972,7 @@ fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, buddy::Zone, u64)> {
 /// touched shard per window) and publishes through `FRAME_RETURN_CHUNK` spills.
 /// Two such windows are on the deepest call path of the kernel, which
 /// `build/frame-worst-path.txt` bounds.
-const FREE_BATCH_WINDOW: usize = 232;
+const FREE_BATCH_WINDOW: usize = 64;
 
 /// Return one window (`<= FREE_BATCH_WINDOW`) of already-filtered final-owner
 /// candidates. No heap allocation occurs: released frames are collected into a

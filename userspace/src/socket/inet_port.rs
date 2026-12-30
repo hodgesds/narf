@@ -121,14 +121,18 @@ impl Binding {
 struct Reservation {
     port: u16,
     binding: Binding,
-    owner: Weak<SocketFile>,
+    owner: TcbWeak<SocketFile>,
 }
 
 static RESERVATIONS: IrqSafeSpinLock<TcbChunks<Reservation>> =
     IrqSafeSpinLock::new(TcbChunks::new());
 
 /// Take `port` at `addr` for `sock` (`udp_lib_get_port`).
-pub(super) fn reserve(sock: &Arc<SocketFile>, port: u16, addr: BindAddr) -> Result<(), SockError> {
+pub(super) fn reserve(
+    sock: &TcbArc<SocketFile>,
+    port: u16,
+    addr: BindAddr,
+) -> Result<(), SockError> {
     let mut reservations = RESERVATIONS.lock();
     let binding = Binding::of(sock, addr);
     reservations.retain(|entry| entry.owner.strong_count() != 0);
@@ -141,7 +145,7 @@ pub(super) fn reserve(sock: &Arc<SocketFile>, port: u16, addr: BindAddr) -> Resu
     reservations.push(Reservation {
         port,
         binding,
-        owner: Arc::downgrade(sock),
+        owner: TcbArc::downgrade(sock),
     });
     Ok(())
 }
@@ -151,7 +155,7 @@ pub(super) fn reserve(sock: &Arc<SocketFile>, port: u16, addr: BindAddr) -> Resu
 /// options allow them to share one (`udp_lib_lport_inuse` with a bitmap),
 /// reserved at once. `None` when there is none left, which bind() reports as
 /// EADDRINUSE and an autobind as EAGAIN (`inet_autobind`).
-pub(super) fn pick_and_reserve(sock: &Arc<SocketFile>, addr: BindAddr) -> Option<u16> {
+pub(super) fn pick_and_reserve(sock: &TcbArc<SocketFile>, addr: BindAddr) -> Option<u16> {
     let range = sock.options.lock().ext.ip_local_port_range;
     let ports = LocalPorts::of(sock.net_ns_id(), range);
     let mut reservations = RESERVATIONS.lock();
@@ -168,7 +172,7 @@ pub(super) fn pick_and_reserve(sock: &Arc<SocketFile>, addr: BindAddr) -> Option
     reservations.push(Reservation {
         port,
         binding,
-        owner: Arc::downgrade(sock),
+        owner: TcbArc::downgrade(sock),
     });
     Some(port)
 }

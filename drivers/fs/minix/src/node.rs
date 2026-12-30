@@ -35,10 +35,11 @@ use narf_filesystem::{
 use super::dir::{clear_entry, find_entry, DirEntry as MxDirEntry};
 use super::inode::{mode, Inode};
 use super::volume::MinixVolume;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 pub struct MinixNode<B: BlockDevice> {
-    pub volume: Arc<MinixVolume<B>>,
+    pub volume: TcbArc<MinixVolume<B>>,
     pub ino: u32,
     /// The volume's shared cell holding this inode's cached decode
     /// (see `MinixVolume::inode_cell`). Every node minted for the
@@ -58,7 +59,7 @@ pub struct MinixNode<B: BlockDevice> {
 }
 
 impl<B: BlockDevice + 'static> MinixNode<B> {
-    pub fn new(volume: Arc<MinixVolume<B>>, ino: u32) -> Self {
+    pub fn new(volume: TcbArc<MinixVolume<B>>, ino: u32) -> Self {
         let inode = volume.inode_cell(ino);
         Self {
             volume,
@@ -68,7 +69,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         }
     }
 
-    pub fn new_with_inode(volume: Arc<MinixVolume<B>>, ino: u32, decoded: Inode) -> Self {
+    pub fn new_with_inode(volume: TcbArc<MinixVolume<B>>, ino: u32, decoded: Inode) -> Self {
         // The decode seeds the shared cell only if it is empty; a
         // cell another open already filled holds the current state
         // and wins over a decode made moments ago (see
@@ -768,7 +769,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         &self,
         perms: u16,
         (uid, gid): (u32, u32),
-    ) -> Result<Arc<dyn FileOps>, FsError> {
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         let _update = self.volume.lock_updates().await;
         if !self.ensure_inode().await?.is_dir() {
             return Err(FsError::InvalidPath);
@@ -787,7 +788,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         }
         let node = MinixNode::new_with_inode(self.volume.clone(), ino, inode);
         self.volume.hold_unnamed(&node.inode);
-        Ok(Arc::new(node) as Arc<dyn FileOps>)
+        Ok(TcbArc::new(node) as TcbArc<dyn FileOps>)
     }
 
     /// The owner as an inode of this volume holds it, if it can.
@@ -862,7 +863,7 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
         perms: u16,
         rdev: u32,
         (uid, gid): (u32, u32),
-    ) -> Result<Arc<dyn FileOps>, FsError> {
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(FsError::InvalidPath);
         }
@@ -882,11 +883,11 @@ impl<B: BlockDevice + 'static> MinixNode<B> {
             .await?;
         self.volume.write_inode(self.ino, &dir_inode).await?;
         self.inode.store(dir_inode);
-        Ok(Arc::new(MinixNode::new_with_inode(
+        Ok(TcbArc::new(MinixNode::new_with_inode(
             self.volume.clone(),
             new_ino,
             inode,
-        )) as Arc<dyn FileOps>)
+        )) as TcbArc<dyn FileOps>)
     }
 }
 
@@ -1234,7 +1235,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.volume) as *const () as usize,
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
             0,
             u64::from(self.ino),
         )
@@ -1244,7 +1245,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         true
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         // MINIX lookups are inherently async (block reads). VFS
         // prefers `lookup_async` automatically.
         None
@@ -1252,36 +1253,37 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
 
     // No synchronous answer: `lookup`'s `None` is not proof of absence, so
     // the fallible forms say so and the VFS caches nothing from them.
-    fn try_lookup(&self, _name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn try_lookup_dir(&self, _name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _reading = self.volume.lock_reads().await;
             let entries = self.read_entries().await?;
             for (n, ino) in entries {
                 if n == name {
                     let child = self.volume.read_inode(ino).await?;
-                    return Ok(
-                        Arc::new(MinixNode::new_with_inode(self.volume.clone(), ino, child))
-                            as Arc<dyn FileOps>,
-                    );
+                    return Ok(TcbArc::new(MinixNode::new_with_inode(
+                        self.volume.clone(),
+                        ino,
+                        child,
+                    )) as TcbArc<dyn FileOps>);
                 }
             }
             Err(FsError::NotFound)
         })
     }
 
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _reading = self.volume.lock_reads().await;
             let entries = self.read_entries().await?;
@@ -1291,10 +1293,11 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
                     if child.mode & mode::IFMT != mode::IFDIR {
                         return Err(FsError::InvalidPath);
                     }
-                    return Ok(
-                        Arc::new(MinixNode::new_with_inode(self.volume.clone(), ino, child))
-                            as Arc<dyn DirOps>,
-                    );
+                    return Ok(TcbArc::new(MinixNode::new_with_inode(
+                        self.volume.clone(),
+                        ino,
+                        child,
+                    )) as TcbArc<dyn DirOps>);
                 }
             }
             Err(FsError::NotFound)
@@ -1381,7 +1384,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_with_attrs(name, 0o644, 0, 0)
     }
 
@@ -1394,7 +1397,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
@@ -1425,15 +1428,15 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             .await?;
             self.volume.write_inode(self.ino, &dir_inode).await?;
             self.inode.store(dir_inode);
-            Ok(Arc::new(MinixNode::new_with_inode(
+            Ok(TcbArc::new(MinixNode::new_with_inode(
                 self.volume.clone(),
                 new_ino,
                 file_inode,
-            )) as Arc<dyn FileOps>)
+            )) as TcbArc<dyn FileOps>)
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let attrs = NewDirAttrs {
             perms: 0o755,
             uid: 0,
@@ -1447,7 +1450,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         &'a self,
         name: &'a str,
         attrs: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
@@ -1500,11 +1503,11 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             dir_inode.nlinks = dir_inode.nlinks.saturating_add(1);
             self.volume.write_inode(self.ino, &dir_inode).await?;
             self.inode.store(dir_inode);
-            Ok(Arc::new(MinixNode::new_with_inode(
+            Ok(TcbArc::new(MinixNode::new_with_inode(
                 self.volume.clone(),
                 new_ino,
                 child_inode,
-            )) as Arc<dyn DirOps>)
+            )) as TcbArc<dyn DirOps>)
         })
     }
 
@@ -1571,7 +1574,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.symlink_with_owner(name, target, 0, 0)
     }
 
@@ -1582,7 +1585,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
@@ -1616,11 +1619,11 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
             .await?;
             self.volume.write_inode(self.ino, &dir_inode).await?;
             self.inode.store(dir_inode);
-            Ok(Arc::new(MinixNode::new_with_inode(
+            Ok(TcbArc::new(MinixNode::new_with_inode(
                 self.volume.clone(),
                 new_ino,
                 link_inode,
-            )) as Arc<dyn FileOps>)
+            )) as TcbArc<dyn FileOps>)
         })
     }
 
@@ -1648,7 +1651,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let (volume_id, _, new_parent) = new_dir.dcache_identity();
-            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+            if volume_id != TcbArc::as_ptr(&self.volume) as *const () as usize {
                 return Err(FsError::CrossDevice);
             }
             let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
@@ -1674,7 +1677,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     ) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let (volume_id, _, new_parent) = new_dir.dcache_identity();
-            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+            if volume_id != TcbArc::as_ptr(&self.volume) as *const () as usize {
                 return Err(FsError::CrossDevice);
             }
             let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
@@ -1684,12 +1687,12 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
     }
 
     /// `linkat(2)` of an open file.
-    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+    fn link_node<'a>(&'a self, name: &'a str, node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let source = node
                 .as_any()
                 .and_then(|any| any.downcast_ref::<MinixNode<B>>())
-                .filter(|source| Arc::ptr_eq(&source.volume, &self.volume))
+                .filter(|source| TcbArc::ptr_eq(&source.volume, &self.volume))
                 .ok_or(FsError::CrossDevice)?;
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             self.link_open(source, name).await
@@ -1702,7 +1705,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
 
     /// `O_TMPFILE`. The format has no record of a file without a name: after
     /// a crash its inode stays allocated, for `fsck.minix` to find.
-    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let perms = (mode & 0o7777) as u16;
             self.create_unnamed(perms, (uid, gid)).await
@@ -1716,7 +1719,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         name: &'a str,
         file_type: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
     }
 
@@ -1728,7 +1731,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let ifmt = match file_type {
@@ -1744,7 +1747,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         })
     }
 
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_socket_with_attrs(name, perms, 0, 0)
     }
 
@@ -1754,7 +1757,7 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.mknod_with_attrs(name, FileType::Socket, 0, perms, uid, gid)
     }
 }

@@ -30,9 +30,9 @@
 //! could not be started. `reboot(2)` does not sync (Linux: "reboot doesn't
 //! sync: do that yourself before calling this").
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 /// [`sync_all`] passes started this boot.
 static RUNS: AtomicU64 = AtomicU64::new(0);
@@ -60,7 +60,7 @@ pub struct SyncReport {
 
 /// `syncfs` one filesystem through its root (or, for a file-rooted mount,
 /// its root file).
-pub async fn sync_one(fs: &Arc<dyn FsInstance>) -> Result<(), FsError> {
+pub async fn sync_one(fs: &TcbArc<dyn FsInstance>) -> Result<(), FsError> {
     match fs.root_file() {
         Some(file) => file.syncfs().await,
         None => fs.root().syncfs().await,
@@ -70,7 +70,7 @@ pub async fn sync_one(fs: &Arc<dyn FsInstance>) -> Result<(), FsError> {
 /// `iterate_supers(sync_fs_one_sb, &wait)` over `filesystems`: every one is
 /// synced even if an earlier one fails (Linux `sync(2)` ignores per-sb
 /// errors). Returns `(synced, failed)`.
-pub async fn sync_filesystems(filesystems: &[Arc<dyn FsInstance>]) -> (usize, usize) {
+pub async fn sync_filesystems(filesystems: &[TcbArc<dyn FsInstance>]) -> (usize, usize) {
     let mut failed = 0;
     for fs in filesystems {
         if sync_one(fs).await.is_err() {
@@ -101,7 +101,7 @@ pub fn flush_block_devices() -> (usize, usize) {
     let devices: Vec<_> = entries
         .into_iter()
         .filter(|entry| !entry.dev.is_ram_backed())
-        .map(|entry| (entry.disk, Arc::downgrade(&entry.dev)))
+        .map(|entry| (entry.disk, TcbArc::downgrade(&entry.dev)))
         .collect();
     let mut done: Vec<narf_block::disk_policy::DiskId> = Vec::new();
     let mut flushed = 0;
@@ -144,10 +144,10 @@ mod tests {
     extern crate alloc;
 
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
 
     use crate::{DirEntry, DirOps, FileOps, FsFuture, FsInstance};
 
@@ -157,7 +157,7 @@ mod tests {
     }
 
     impl DirOps for CountDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -171,11 +171,11 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct CountFs {
-        root: Arc<CountDir>,
+        root: TcbArc<CountDir>,
     }
 
     impl FsInstance for CountFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {
@@ -238,8 +238,8 @@ mod tests {
             return TestResult::Fail("the baseline sync(2) did not finish");
         };
         let auth = crate::bootstrap_mount_authority();
-        let shared = Arc::new(CountFs::default());
-        let private = Arc::new(CountFs::default());
+        let shared = TcbArc::new(CountFs::default());
+        let private = TcbArc::new(CountFs::default());
         let a = "/__narf_sync_a";
         let b = "/__narf_sync_b";
         let c = "/__narf_sync_bind";
@@ -259,7 +259,7 @@ mod tests {
             return TestResult::Fail("private-namespace mount failed");
         }
 
-        let disk = Arc::new(FlushDev::default());
+        let disk = TcbArc::new(FlushDev::default());
         narf_block::register_block_device("narfsync0", disk.clone());
         narf_block::register_partition_device("narfsync0p1", "narfsync0", disk.clone(), None);
 
@@ -321,7 +321,7 @@ mod tests {
     /// from this boot, so it gets no flush either.
     fn smoke_sync_all_skips_read_only_disks() -> TestResult {
         use narf_block::disk_policy::{self, DiskPolicy};
-        let disk = Arc::new(FlushDev::default());
+        let disk = TcbArc::new(FlushDev::default());
         disk_policy::__set_policy_for_test(Some(DiskPolicy::RootRo));
         narf_block::register_block_device("narfsyncro0", disk.clone());
         let (_, _) = super::flush_block_devices();

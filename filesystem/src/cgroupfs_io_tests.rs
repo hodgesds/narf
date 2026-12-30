@@ -13,11 +13,11 @@
 //! are driven through the controller's charge entry point directly.
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, BlockIoError, IoDir};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -92,7 +92,7 @@ fn dev_of(name: &str) -> Option<String> {
 }
 
 /// `name`'s `io.stat` row for `dev`, without the device.
-fn stat_row(cg: &Arc<dyn DirOps>, dev: &str) -> String {
+fn stat_row(cg: &TcbArc<dyn DirOps>, dev: &str) -> String {
     let stat = read_attr(cg, "io.stat").unwrap_or_default();
     stat.lines()
         .find_map(|l| l.strip_prefix(dev).and_then(|r| r.strip_prefix(' ')))
@@ -107,13 +107,13 @@ fn with_io_disk(
     disk: &'static str,
     parent: &str,
     pid: u64,
-    f: impl FnOnce(&Arc<dyn DirOps>, &Arc<dyn DirOps>, &str) -> TestResult,
+    f: impl FnOnce(&TcbArc<dyn DirOps>, &TcbArc<dyn DirOps>, &str) -> TestResult,
 ) -> TestResult {
-    register_controller(Arc::new(IoController));
+    register_controller(TcbArc::new(IoController));
     let snap = narf_block::registry::__snapshot_for_test();
     narf_block::registry::register_block_device(
         disk,
-        Arc::new(RamDisk {
+        TcbArc::new(RamDisk {
             data: IrqSafeSpinLock::new(vec![0x5a; 64 * LBA as usize]),
         }),
     );

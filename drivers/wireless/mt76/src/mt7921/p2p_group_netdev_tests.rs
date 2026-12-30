@@ -6,6 +6,7 @@
 //! iftype 8 on the actual registered parent, its own Ethernet entry and
 //! vif slot, role admission and worker-ordered native retirement.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 fn group_netdev() -> Result<(), &'static str> {
     let (_session, concrete) = setup()?;
     let parent = concrete.binding.iface.clone();
@@ -49,7 +50,7 @@ fn group_netdev() -> Result<(), &'static str> {
         || group.control_namespace().is_some()
         || !narf_wireless::registry::list()
             .iter()
-            .any(|iface| Arc::ptr_eq(iface, &group))
+            .any(|iface| TcbArc::ptr_eq(iface, &group))
         || group.get_wireless_info().modes != narf_wireless::iface::WirelessModes::STATION
     {
         return Err("group netdev metadata, address, carrier or rings");
@@ -70,7 +71,7 @@ fn group_netdev() -> Result<(), &'static str> {
     if narf_net::iface::lookup("p2p-grp0").is_some()
         || narf_wireless::registry::list()
             .iter()
-            .any(|iface| Arc::ptr_eq(iface, &group))
+            .any(|iface| TcbArc::ptr_eq(iface, &group))
         || group.delete_virtual_interface().is_ok()
     {
         return Err("DEL left the netdev discoverable or repeated");

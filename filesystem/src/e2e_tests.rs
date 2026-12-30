@@ -25,10 +25,10 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -57,9 +57,9 @@ impl core::fmt::Debug for FakeBlockDevice {
 }
 
 impl FakeBlockDevice {
-    fn new_1mib() -> Arc<Self> {
+    fn new_1mib() -> TcbArc<Self> {
         const N: usize = 1024 * 1024;
-        Arc::new(Self {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![0u8; N]),
             lba_size: 512,
             read_count: AtomicU64::new(0),
@@ -217,7 +217,7 @@ macro_rules! with_clean_registry {
 // ── Smoke 1: full path — register → DevDir lookup → read ─────────────
 //
 // 1. Register FakeBlockDevice as "fake0".
-// 2. Obtain the DevFs root and call lookup("fake0") → Arc<dyn FileOps>.
+// 2. Obtain the DevFs root and call lookup("fake0") → TcbArc<dyn FileOps>.
 // 3. Read 512 bytes at offset 0 via FileOps::read.
 // 4. Verify 512 bytes returned matching the fake's LBA-0 backing.
 // 5. Verify read_count == 1 (one driver dispatch).
@@ -233,7 +233,7 @@ fn smoke_e2e_full_path_register_lookup_read() -> TestResult {
             *b = 0xDE;
         }
     }
-    let dev_arc = dev.clone() as Arc<dyn BlockDeviceSync>;
+    let dev_arc = dev.clone() as TcbArc<dyn BlockDeviceSync>;
 
     with_clean_registry!(snap, {
         narf_block::register_block_device("fake0", dev_arc);
@@ -302,11 +302,12 @@ fn smoke_e2e_gpt_partition_label_partuuid_resolution() -> TestResult {
             *b = 0xF5;
         }
     }
-    let parent: Arc<dyn BlockDeviceSync> = dev.clone();
+    let parent: TcbArc<dyn BlockDeviceSync> = dev.clone();
 
     // Build the PartitionBlockDevice for partition 1 (LBAs 34..=2047).
     // PartitionBlockDevice translates sub-LBAs to parent LBAs.
-    let part_dev: Arc<dyn BlockDeviceSync> = Arc::new(PartitionBlockDevice::new(parent, 34, 2014));
+    let part_dev: TcbArc<dyn BlockDeviceSync> =
+        TcbArc::new(PartitionBlockDevice::new(parent, 34, 2014));
 
     // Build PartitionMetadata matching the GPT entry.
     // The partuuid string must match what the GPT scanner produces from
@@ -408,7 +409,7 @@ fn smoke_e2e_unregister_cleanup() -> TestResult {
     use narf_block::registry::{register_block_device_with_meta, unregister_block_device};
 
     let dev = FakeBlockDevice::new_1mib();
-    let dev_arc = dev.clone() as Arc<dyn BlockDeviceSync>;
+    let dev_arc = dev.clone() as TcbArc<dyn BlockDeviceSync>;
     let meta = PartitionMetadata {
         gpt_type_guid: String::new(),
         partlabel: String::from("TESTPART"),
@@ -459,7 +460,7 @@ fn smoke_e2e_block_file_poll_readiness() -> TestResult {
     use crate::{FileOps, POLL_IN, POLL_OUT};
 
     let dev = FakeBlockDevice::new_1mib();
-    let dev_arc = dev as Arc<dyn BlockDeviceSync>;
+    let dev_arc = dev as TcbArc<dyn BlockDeviceSync>;
     let bf = BlockFile::from_dev(dev_arc);
 
     let ready = bf.poll_readiness();
@@ -484,7 +485,7 @@ fn smoke_e2e_block_file_stat_size_and_type() -> TestResult {
     use crate::{FileOps, FileType};
 
     let dev = FakeBlockDevice::new_1mib();
-    let dev_arc = dev as Arc<dyn BlockDeviceSync>;
+    let dev_arc = dev as TcbArc<dyn BlockDeviceSync>;
     let bf = BlockFile::from_dev(dev_arc);
 
     let stat = bf.stat();
@@ -549,9 +550,9 @@ fn smoke_e2e_efi_mount_selects_only_gpt_esp() -> TestResult {
 kernel_test_in!("filesystem/e2e", smoke_e2e_efi_mount_selects_only_gpt_esp);
 
 fn test_fat_factory(
-    _dev: Arc<dyn BlockDeviceSync>,
-) -> Result<Arc<dyn crate::FsInstance>, crate::FsError> {
-    Ok(Arc::new(crate::MemFs::new("test-fat")))
+    _dev: TcbArc<dyn BlockDeviceSync>,
+) -> Result<TcbArc<dyn crate::FsInstance>, crate::FsError> {
+    Ok(TcbArc::new(crate::MemFs::new("test-fat")))
 }
 
 // The distro PID 1 is rooted at /mnt, while firmware-facing NARF paths use

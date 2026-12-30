@@ -10,6 +10,7 @@ use super::*;
 use alloc::boxed::Box;
 use narf_filesystem::{DirOps, FileOps, FileType, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A card with no real device behind it (a vendor no fixture uses), so its
 /// parent is the test PCI slot `drm_sysfs_bridge` reserves.
@@ -66,14 +67,14 @@ pub(crate) fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
     }
 }
 
-pub(crate) fn read_text(file: &Arc<dyn FileOps>) -> Result<String, narf_filesystem::FsError> {
+pub(crate) fn read_text(file: &TcbArc<dyn FileOps>) -> Result<String, narf_filesystem::FsError> {
     let mut buf = alloc::vec![0u8; 512];
     let n = poll_once(file.read(0, &mut buf)).ok_or(narf_filesystem::FsError::WouldBlock)??;
     Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
 /// `/sys/kernel/debug/dri` as the VFS sees it.
-pub(crate) fn vfs_dri() -> Option<Arc<dyn DirOps>> {
+pub(crate) fn vfs_dri() -> Option<TcbArc<dyn DirOps>> {
     narf_filesystem::debugfs::DebugFs::new()
         .root()
         .lookup_dir("dri")
@@ -99,7 +100,7 @@ kernel_test_in!("drivers/gpu/drm_debugfs", smoke_drm_debugfs_name_text);
 /// 256 entries and the registry keeps every card an earlier test
 /// registered, so a single page no longer covers the directory once the
 /// suite holds ~85 live cards (three entries each).
-fn dri_listing(dri: &Arc<dyn DirOps>) -> Vec<(String, FileType)> {
+fn dri_listing(dri: &TcbArc<dyn DirOps>) -> Vec<(String, FileType)> {
     let mut all = Vec::new();
     let mut cursor = 0;
     loop {

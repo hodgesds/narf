@@ -4,6 +4,7 @@
 
 //! Independent AP/probe observer around actual native firmware/USB/Device.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Default)]
 struct Probes {
@@ -163,7 +164,7 @@ impl Io for ProbeLink {
     }
 }
 type ProbeDevice = Device<Fake, ProbeLink, Env>;
-static ACTIVE_PROBE: IrqSafeSpinLock<Option<Arc<ProbeDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_PROBE: IrqSafeSpinLock<Option<TcbArc<ProbeDevice>>> = IrqSafeSpinLock::new(None);
 fn send_probe_device(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_PROBE.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -173,7 +174,7 @@ fn drain_probe_device() -> bool {
     device.is_some_and(|device| device.drain())
 }
 struct Harness {
-    device: Arc<ProbeDevice>,
+    device: TcbArc<ProbeDevice>,
     link: ProbeLink,
     control: Fake,
     source: Cap<FirmwareBlob, Read>,
@@ -259,7 +260,7 @@ impl Harness {
             .map_err(|_| "probe actual native service")?;
         drive(service.park())?.map_err(|_| "probe initial administrative park")?;
         let name = narf_net::iface::register("wlan%d", factory.mac, send_probe_device);
-        let device = Arc::new(Device::new(&name, service));
+        let device = TcbArc::new(Device::new(&name, service));
         device
             .bind_admin(narf_net::iface::lookup(&name).ok_or("probe actual registration")?)
             .map_err(|_| "probe actual admin target")?;

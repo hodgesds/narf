@@ -5,22 +5,20 @@
 //! Registered wireless objects. A control-only P2P wdev has an actual
 //! typed interface/control grant, but no fabricated netdev or ifindex.
 use crate::*;
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::vec::Vec;
 use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 struct Entry {
-    iface: Arc<dyn WirelessNetIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
     name: alloc::string::String,
     wiphy: u64,
     control: Option<ControlWdev>,
-    parent: Option<Weak<dyn WirelessNetIface>>,
+    parent: Option<TcbWeak<dyn WirelessNetIface>>,
     retired: bool,
     native_lifetime: narf_net::native_emission::ProviderLifetime,
 }
@@ -31,7 +29,8 @@ fn parent_current(registry: &[Entry], entry: &Entry) -> bool {
     entry.control.is_none()
         || entry.parent.as_ref().is_some_and(|parent| {
             registry.iter().any(|actual| {
-                actual.control.is_none() && Weak::ptr_eq(parent, &Arc::downgrade(&actual.iface))
+                actual.control.is_none()
+                    && TcbWeak::ptr_eq(parent, &TcbArc::downgrade(&actual.iface))
             })
         })
 }
@@ -65,7 +64,7 @@ pub enum ControlRegistrationError {
 
 /// Ordinary netdev registration keeps its existing discovery behavior.
 /// A control-only owner must use `register_control` instead.
-pub fn register(iface: Arc<dyn WirelessNetIface>) {
+pub fn register(iface: TcbArc<dyn WirelessNetIface>) {
     // Netlink, wireless extensions and the drivers all call through it.
     narf_memory::debug_assert_shared(&*iface);
     let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
@@ -89,8 +88,8 @@ pub fn register(iface: Arc<dyn WirelessNetIface>) {
 /// grants and current request authority; this function mints no capability.
 /// The control namespace is immutable for this registration's lifetime.
 pub fn register_control(
-    parent: &Arc<dyn WirelessNetIface>,
-    iface: Arc<dyn WirelessNetIface>,
+    parent: &TcbArc<dyn WirelessNetIface>,
+    iface: TcbArc<dyn WirelessNetIface>,
 ) -> Result<ControlWdev, ControlRegistrationError> {
     narf_memory::debug_assert_shared(&*iface);
     let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
@@ -111,7 +110,7 @@ pub fn register_control(
     let mut registry = REGISTRY.lock();
     if !registry
         .iter()
-        .any(|entry| entry.control.is_none() && Arc::ptr_eq(&entry.iface, parent))
+        .any(|entry| entry.control.is_none() && TcbArc::ptr_eq(&entry.iface, parent))
     {
         return Err(ControlRegistrationError::ParentGone);
     }
@@ -136,7 +135,7 @@ pub fn register_control(
         name,
         wiphy,
         control: Some(control),
-        parent: Some(Arc::downgrade(parent)),
+        parent: Some(TcbArc::downgrade(parent)),
         retired: false,
         native_lifetime: narf_net::native_emission::ProviderLifetime::new(),
     });
@@ -145,21 +144,21 @@ pub fn register_control(
 /// The actual registered parent-child objects, not matching names/MACs or
 /// merely a shared wiphy number. This observation creates no grant.
 pub(crate) fn control_parent_matches(
-    parent: &Arc<dyn WirelessNetIface>,
-    child: &Arc<dyn WirelessNetIface>,
+    parent: &TcbArc<dyn WirelessNetIface>,
+    child: &TcbArc<dyn WirelessNetIface>,
 ) -> bool {
     let registry = REGISTRY.lock();
     registry
         .iter()
-        .any(|entry| entry.control.is_none() && Arc::ptr_eq(&entry.iface, parent))
+        .any(|entry| entry.control.is_none() && TcbArc::ptr_eq(&entry.iface, parent))
         && registry.iter().any(|entry| {
-            Arc::ptr_eq(&entry.iface, child)
+            TcbArc::ptr_eq(&entry.iface, child)
                 && !entry.retired
                 && entry.control.is_some()
                 && entry
                     .parent
                     .as_ref()
-                    .is_some_and(|actual| Weak::ptr_eq(actual, &Arc::downgrade(parent)))
+                    .is_some_and(|actual| TcbWeak::ptr_eq(actual, &TcbArc::downgrade(parent)))
         })
 }
 pub fn control_for<I: WirelessNetIface + ?Sized>(iface: &I) -> Option<ControlWdev> {
@@ -168,11 +167,12 @@ pub fn control_for<I: WirelessNetIface + ?Sized>(iface: &I) -> Option<ControlWde
     registry
         .iter()
         .find(|entry| {
-            Arc::as_ptr(&entry.iface).cast::<()>() == expected && parent_current(&registry, entry)
+            TcbArc::as_ptr(&entry.iface).cast::<()>() == expected
+                && parent_current(&registry, entry)
         })
         .and_then(|entry| entry.control)
 }
-pub fn control_by_id(id: u64, namespace: u64) -> Option<Arc<dyn WirelessNetIface>> {
+pub fn control_by_id(id: u64, namespace: u64) -> Option<TcbArc<dyn WirelessNetIface>> {
     let registry = REGISTRY.lock();
     let iface = registry
         .iter()
@@ -199,7 +199,7 @@ pub fn unregister_control<I: WirelessNetIface + ?Sized>(expected: ControlWdev, i
             .iter()
             .position(|entry| {
                 entry.control == Some(expected)
-                    && Arc::as_ptr(&entry.iface).cast::<()>() == receiver
+                    && TcbArc::as_ptr(&entry.iface).cast::<()>() == receiver
             })
             .map(|index| {
                 let native = registry[index].native_lifetime.retire();
@@ -216,11 +216,11 @@ pub fn unregister_control<I: WirelessNetIface + ?Sized>(expected: ControlWdev, i
 }
 /// Hide the exact natively retired object from every public selector while
 /// retaining its observation identity for its original terminal ACK only.
-pub(crate) fn retire_control(expected: ControlWdev, iface: &Arc<dyn WirelessNetIface>) -> bool {
+pub(crate) fn retire_control(expected: ControlWdev, iface: &TcbArc<dyn WirelessNetIface>) -> bool {
     let mut registry = REGISTRY.lock();
     let Some(index) = registry.iter().position(|entry| {
         entry.control == Some(expected)
-            && Arc::ptr_eq(&entry.iface, iface)
+            && TcbArc::ptr_eq(&entry.iface, iface)
             && !entry.retired
             && parent_current(&registry, entry)
     }) else {
@@ -234,17 +234,17 @@ pub(crate) fn retire_control(expected: ControlWdev, iface: &Arc<dyn WirelessNetI
 }
 pub(crate) fn retired_control_current(
     expected: ControlWdev,
-    iface: &Arc<dyn WirelessNetIface>,
+    iface: &TcbArc<dyn WirelessNetIface>,
 ) -> bool {
     let registry = REGISTRY.lock();
     registry.iter().any(|entry| {
         entry.control == Some(expected)
-            && Arc::ptr_eq(&entry.iface, iface)
+            && TcbArc::ptr_eq(&entry.iface, iface)
             && entry.retired
             && parent_current(&registry, entry)
     })
 }
-pub fn list() -> Vec<Arc<dyn WirelessNetIface>> {
+pub fn list() -> Vec<TcbArc<dyn WirelessNetIface>> {
     let registry = REGISTRY.lock();
     registry
         .iter()
@@ -260,7 +260,7 @@ pub(crate) fn owns_netdev(name: &str) -> bool {
         .any(|entry| entry.control.is_none() && entry.name == name)
 }
 /// One representative per physical radio, preserving legacy order/indices.
-pub fn wiphys() -> Vec<Arc<dyn WirelessNetIface>> {
+pub fn wiphys() -> Vec<TcbArc<dyn WirelessNetIface>> {
     let mut ids = Vec::new();
     let mut out = Vec::new();
     for entry in REGISTRY.lock().iter() {
@@ -321,7 +321,7 @@ pub(crate) fn native_registration<I: WirelessNetIface + ?Sized>(
         .find(|entry| {
             !entry.retired
                 && entry.control.is_none()
-                && Arc::as_ptr(&entry.iface).cast::<()>() == receiver
+                && TcbArc::as_ptr(&entry.iface).cast::<()>() == receiver
         })
         .map(|entry| entry.native_lifetime.observe())
 }
@@ -341,13 +341,13 @@ pub(crate) fn native_control_registration<I: WirelessNetIface + ?Sized>(
     let child = registry.iter().find(|entry| {
         !entry.retired
             && entry.control == Some(expected)
-            && Arc::as_ptr(&entry.iface).cast::<()>() == receiver
+            && TcbArc::as_ptr(&entry.iface).cast::<()>() == receiver
     })?;
     let actual_parent = child.parent.as_ref()?;
     let parent = registry.iter().find(|entry| {
         !entry.retired
             && entry.control.is_none()
-            && Weak::ptr_eq(actual_parent, &Arc::downgrade(&entry.iface))
+            && TcbWeak::ptr_eq(actual_parent, &TcbArc::downgrade(&entry.iface))
     })?;
     Some((
         child.native_lifetime.observe(),

@@ -8,12 +8,12 @@
 //! ([`crate::DirOps::rcu_walkable`]).
 
 use crate::tcb_map::{ArenaString, TcbMap};
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use super::{FuseConnection, FuseInode};
 
@@ -27,9 +27,9 @@ type Name = (u64, ArenaString);
 
 struct Entry {
     /// Keeps the node of the directory known while it has names here.
-    parent: Arc<FuseInode>,
+    parent: TcbArc<FuseInode>,
     /// `None`: the server said that there is no such name.
-    node: Option<Arc<FuseInode>>,
+    node: Option<TcbArc<FuseInode>>,
     /// Until when that holds, as [`FuseConnection::valid_until`].
     valid: u64,
     /// [`FuseConnection::notify_epoch`] when the server said so.
@@ -137,14 +137,14 @@ impl FuseInode {
     /// keeps a node that does not until the server has said more: most likely it
     /// is still the one, and so are its pages.
     pub(super) fn known_entry(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         name: &str,
-    ) -> Option<(Option<Arc<FuseInode>>, bool)> {
+    ) -> Option<(Option<TcbArc<FuseInode>>, bool)> {
         let key = self.name(name);
         let epoch = self.conn.notify_epoch.load(Ordering::Acquire);
         let mut cache = self.conn.entries.lock();
         let entry = cache.entries.get(&key)?;
-        if Arc::ptr_eq(&entry.parent, self) {
+        if TcbArc::ptr_eq(&entry.parent, self) {
             let holds = entry.epoch >= epoch
                 && FuseConnection::holds(entry.valid)
                 && entry.node.as_ref().is_none_or(|node| !node.is_bad());
@@ -164,15 +164,15 @@ impl FuseInode {
     /// With `None` the caller has made the name itself, and what was asked for
     /// before is out of date.
     pub(super) fn remember(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         name: &str,
-        node: Option<&Arc<FuseInode>>,
+        node: Option<&TcbArc<FuseInode>>,
         valid: u64,
         changes: Option<u64>,
     ) {
         let key = self.name(name);
         let entry = Entry {
-            parent: Arc::clone(self),
+            parent: TcbArc::clone(self),
             node: node.cloned(),
             valid,
             epoch: self.conn.notify_epoch.load(Ordering::Acquire),
@@ -197,7 +197,7 @@ impl FuseInode {
 
     /// `fuse_invalidate_entry`: `name` in this directory is to be asked for
     /// again. Returns the node it had, `None` if the name was not known.
-    pub(super) fn forget_entry(&self, name: &str) -> Option<Option<Arc<FuseInode>>> {
+    pub(super) fn forget_entry(&self, name: &str) -> Option<Option<TcbArc<FuseInode>>> {
         let key = self.name(name);
         let gone = {
             let mut cache = self.conn.entries.lock();
@@ -219,14 +219,14 @@ impl FuseInode {
 
     /// `d_move` after a rename: `name` here is `new_name` in `target` now, for
     /// as long as it held before.
-    pub(super) fn move_entry(&self, name: &str, target: &Arc<FuseInode>, new_name: &str) {
+    pub(super) fn move_entry(&self, name: &str, target: &TcbArc<FuseInode>, new_name: &str) {
         let (key, new_key) = (self.name(name), target.name(new_name));
         let mut cache = self.conn.entries.lock();
         cache.changes += 1;
         let moved = cache.remove(&key);
         let gone = match moved {
             Some(mut entry) => {
-                let old = core::mem::replace(&mut entry.parent, Arc::clone(target));
+                let old = core::mem::replace(&mut entry.parent, TcbArc::clone(target));
                 let gone = cache.insert(new_key, entry);
                 drop(cache);
                 drop(old);
@@ -242,8 +242,8 @@ impl FuseInode {
     }
 }
 
-type SharedCache = Arc<IrqSafeSpinLock<EntryCache>>;
-static REGISTRY: IrqSafeSpinLock<TcbVec<Weak<IrqSafeSpinLock<EntryCache>>>> =
+type SharedCache = TcbArc<IrqSafeSpinLock<EntryCache>>;
+static REGISTRY: IrqSafeSpinLock<TcbVec<TcbWeak<IrqSafeSpinLock<EntryCache>>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -251,7 +251,7 @@ pub(super) fn register(cache: &SharedCache) {
     {
         let mut registry = lock_with_spare(|| REGISTRY.lock(), 1);
         registry.retain(|weak| weak.strong_count() > 0);
-        registry.push(Arc::downgrade(cache));
+        registry.push(TcbArc::downgrade(cache));
     }
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
@@ -276,7 +276,7 @@ fn shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     let registry = REGISTRY.lock();
     let pages = registry
         .iter()
-        .filter_map(Weak::upgrade)
+        .filter_map(TcbWeak::upgrade)
         .map(|cache| cache.lock().bytes / 4096)
         .sum();
     narf_memory::slab::share_of_node(ctx, pages)
@@ -295,7 +295,7 @@ fn shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
         let caches: Vec<SharedCache> = narf_lib::sync::snapshot_pre_reserved(
             || REGISTRY.lock(),
             |caches| caches.len(),
-            |caches, live| live.extend(caches.iter().filter_map(Weak::upgrade)),
+            |caches, live| live.extend(caches.iter().filter_map(TcbWeak::upgrade)),
         );
         let mut progressed = false;
         for cache in caches {
@@ -350,8 +350,8 @@ mod tests {
             bytes: 64 * 4096,
             ..EntryCache::default()
         };
-        let cache: SharedCache = Arc::new(IrqSafeSpinLock::new(cache));
-        REGISTRY.lock().push(Arc::downgrade(&cache));
+        let cache: SharedCache = TcbArc::new(IrqSafeSpinLock::new(cache));
+        REGISTRY.lock().push(TcbArc::downgrade(&cache));
         let anywhere = ReclaimCtx::global(1);
         let nofs = ReclaimCtx {
             flags: ReclaimFlags::NO_FS,

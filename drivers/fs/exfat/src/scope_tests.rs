@@ -82,7 +82,7 @@ fn smoke_exfat_allocates_without_a_filesystem() -> TestResult {
     }
     let root = volume.root();
     let used = || -> Option<Result<(), FsError>> {
-        let file: Arc<dyn FileOps> = match poll_once(root.create("NEW"))? {
+        let file: narf_lib::tcb_arena::TcbArc<dyn FileOps> = match poll_once(root.create("NEW"))? {
             Ok(file) => file,
             Err(error) => return Some(Err(error)),
         };

@@ -5,6 +5,7 @@
 //! The structure of tree nodes (Linux `fs/btrfs/tree-checker.c`).
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const SECTOR: u64 = 4096;
 /// Where the hand-made trees of [`trees`] begin.
@@ -85,7 +86,7 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_check_node_structure);
 
 /// The fixture with `nodes` after its end, the one at index `i` at the logical
 /// address `LOGICAL + i * SECTOR`.
-fn trees(nodes: Vec<Vec<u8>>) -> Option<Arc<BtrfsVolume<narf_block::SyncBlock>>> {
+fn trees(nodes: Vec<Vec<u8>>) -> Option<TcbArc<BtrfsVolume<narf_block::SyncBlock>>> {
     let (total, mut runs) = decode_sparse_runs(FIXTURE_SPARSE);
     let length = nodes.len() as u64 * SECTOR;
     for (i, mut node) in nodes.into_iter().enumerate() {
@@ -96,12 +97,12 @@ fn trees(nodes: Vec<Vec<u8>>) -> Option<Arc<BtrfsVolume<narf_block::SyncBlock>>>
         node[..4].copy_from_slice(&sum.to_le_bytes());
         runs.push((total + offset, node));
     }
-    let device = Arc::new(SparseImageDevice {
+    let device = TcbArc::new(SparseImageDevice {
         runs,
         total: total + length,
         lba_size: 512,
     });
-    let block = narf_block::SyncBlock::new(device as Arc<dyn narf_block::BlockDeviceSync>);
+    let block = narf_block::SyncBlock::new(device as TcbArc<dyn narf_block::BlockDeviceSync>);
     let vol = poll_once(BtrfsVolume::mount(block, DomainId::DRIVER_0))?.ok()?;
     if vol.nodesize() as u64 != SECTOR {
         return None;

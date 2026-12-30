@@ -6,8 +6,9 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
-type ScaleVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type ScaleVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// `(blocks, root level, free extents)` of the committed free-space tree.
 fn fst_shape(vol: &ScaleVol) -> Option<(usize, u8, usize)> {
@@ -62,7 +63,7 @@ fn fragmented_groups(vol: &ScaleVol) -> Option<usize> {
 /// this filesystem's counters, and the node visits and writes per tree.
 fn probe_commit(
     vol: &ScaleVol,
-    dir: &Arc<dyn narf_filesystem::DirOps>,
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
     name: &str,
 ) -> Option<(crate::stats::CommitStatsSnapshot, crate::stats::Totals)> {
     poll_once(vol.sync_to_disk())?.ok()?;
@@ -84,7 +85,7 @@ fn probe_commit(
 /// every other one, leaving `count / 2` single-sector holes in the data
 /// block groups (one `FREE_SPACE_EXTENT` each).
 fn fragment(
-    dir: &Arc<dyn narf_filesystem::DirOps>,
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
     prefix: &str,
     count: usize,
 ) -> Result<(), &'static str> {

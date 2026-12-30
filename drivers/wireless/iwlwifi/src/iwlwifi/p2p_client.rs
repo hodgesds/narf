@@ -9,9 +9,10 @@ use super::{
     native_band::{Band, Channel},
     p2p_go,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) const UPDATE_REQUIRED: &str = "P2P client native CTWindow receipt required";
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,12 +191,12 @@ impl Native {
         plan: Plan,
         role: narf_net::native_emission::Lifetime,
         gen2: bool,
-    ) -> Result<Arc<Self>, &'static str> {
+    ) -> Result<TcbArc<Self>, &'static str> {
         if !role.current() {
             return Err("P2P client original role retired");
         }
         let window = u32::from(plan.noa.as_ref().map_or(0, |noa| noa.ctwindow));
-        Ok(Arc::new(Self {
+        Ok(TcbArc::new(Self {
             noa: IrqSafeSpinLock::new(plan.noa.clone()),
             plan,
             role,

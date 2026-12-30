@@ -37,8 +37,8 @@
 //! written, in the session and after a remount, and `btrfs check` (with data
 //! checksums) judges the image.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use narf_drivers_fs_btrfs::stats::{self, Totals};
@@ -68,7 +68,11 @@ fn err<E: std::fmt::Debug>(what: &str) -> impl Fn(E) -> String + '_ {
     move |e| format!("{what}: {e:?}")
 }
 
-async fn write_all(file: &Arc<dyn FileOps>, mut off: u64, mut body: &[u8]) -> Result<(), String> {
+async fn write_all(
+    file: &TcbArc<dyn FileOps>,
+    mut off: u64,
+    mut body: &[u8],
+) -> Result<(), String> {
     while !body.is_empty() {
         let n = file.write(off, body).await.map_err(err("write"))?;
         if n == 0 {
@@ -120,7 +124,7 @@ impl std::fmt::Display for PerWrite {
 struct Fragmented {
     id: u64,
     name: String,
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     versions: Vec<u64>,
     build: PerWrite,
     random: PerWrite,
@@ -135,7 +139,7 @@ async fn overwrite(f: &mut Fragmented, index: usize) -> Result<(), String> {
 }
 
 fn build(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     id: u64,
     pages: usize,
     shuffled: bool,
@@ -202,7 +206,7 @@ fn build(
 
 /// Read `name` back and compare it with `want(page index)`.
 fn verify_pages(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     name: &str,
     pages: usize,
     want: impl Fn(u64) -> [u8; PAGE],
@@ -241,7 +245,7 @@ struct Sequential {
 }
 
 fn sequential(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     dev: &RecDev,
     id: u64,
     mib: usize,
@@ -286,7 +290,7 @@ fn sequential(
 /// write whose buffer cannot be allocated (`databuf::fail_from`) must fail
 /// with `OutOfMemory` and leave the file as it was. The image is checked by
 /// Linux afterwards with the rest of the scenario.
-fn large_writes(top: &Arc<dyn DirOps>) -> Result<String, String> {
+fn large_writes(top: &TcbArc<dyn DirOps>) -> Result<String, String> {
     use narf_drivers_fs_btrfs::databuf;
     let mut largest = 0usize;
     for mib in [1usize, 8, 64] {
@@ -374,8 +378,8 @@ pub fn run(args: &Args) -> Result<String, String> {
         },
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |img: &Path| -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
-        let dev = Arc::new(RecDev::open(img, 512, fsid, nodesize));
+    let open = |img: &Path| -> Result<(TcbArc<RecDev>, TcbArc<dyn FsInstance>), String> {
+        let dev = TcbArc::new(RecDev::open(img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
         Ok((
             dev.clone(),
@@ -403,7 +407,7 @@ pub fn run(args: &Args) -> Result<String, String> {
         sequential(&top, &dev, 100, 192 * scale / 3000, 128 << 10)?,
         sequential(&top, &dev, 101, 48 * scale / 3000, PAGE)?,
     ];
-    let check_all = |top: &Arc<dyn DirOps>, what: &str| -> Result<(), String> {
+    let check_all = |top: &TcbArc<dyn DirOps>, what: &str| -> Result<(), String> {
         for f in &files {
             let (id, versions) = (f.id, &f.versions);
             verify_pages(

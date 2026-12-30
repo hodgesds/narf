@@ -18,6 +18,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -43,7 +44,7 @@ fn setup() -> i32 {
     iface::ifindex_of(IFACE).map_or(0, |i| i as i32)
 }
 
-fn open(ifindex: i32, rcvbuf: usize) -> Arc<PacketSock> {
+fn open(ifindex: i32, rcvbuf: usize) -> TcbArc<PacketSock> {
     let s = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), rcvbuf);
     let _ = s.bind(None, ifindex, ETH_P_ALL.to_be());
     s
@@ -69,7 +70,7 @@ fn udp_frame(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) -> Vec<u8> {
     f
 }
 
-fn release(socks: &[&Arc<PacketSock>]) {
+fn release(socks: &[&TcbArc<PacketSock>]) {
     for s in socks {
         s.release();
     }
@@ -347,7 +348,7 @@ kernel_test_in!("net/fanout", smoke_fanout_defrag);
 /// (`packet_do_bind`'s `need_rehook`).
 fn smoke_fanout_hooks_run_newest_first() -> TestResult {
     let ifindex = setup();
-    let id = |s: &Arc<PacketSock>| (false, Arc::as_ptr(s) as usize);
+    let id = |s: &TcbArc<PacketSock>| (false, TcbArc::as_ptr(s) as usize);
     let a = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 212_992);
     let b = open(ifindex, 212_992);
     let c = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 212_992);

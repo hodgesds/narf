@@ -29,16 +29,16 @@
 //! bound to when sysfs added it; [`preset_companion`] finds the child.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_aml::acpi_scan;
 use narf_filesystem::sysfs::acpi_bus::{
     acpi_companion, acpi_platform_device, acpi_primary_physical_node,
 };
 use narf_filesystem::sysfs::{get_root, Kobject};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The device at `path` below `/sys/devices`, when it is published.
-pub(crate) fn devices_node(path: &str) -> Option<Arc<Kobject>> {
+pub(crate) fn devices_node(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root().get_child("devices")?;
     for c in path.split('/').filter(|c| !c.is_empty()) {
         k = k.get_child(c)?;

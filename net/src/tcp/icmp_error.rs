@@ -6,7 +6,7 @@
 
 //! What a connection does with an ICMP error about one of its segments.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -75,7 +75,7 @@ pub(crate) fn opening6(
 }
 
 /// [`opening4`] of the connection `arc`.
-pub(super) fn opening(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32) -> Option<u32> {
+pub(super) fn opening(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, seq: u32) -> Option<u32> {
     let t = arc.lock();
     (!is_request(&t) && worth(&t, seq, true) == Worth::End).then_some(t.id)
 }

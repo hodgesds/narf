@@ -456,6 +456,13 @@ pub mod lib {
         }
     }
 
+    /// `narf_lib::tcb_arena`: a module has no arena, and what it
+    /// shares stays with its own domain, so these are on the
+    /// module's heap.
+    pub mod tcb_arena {
+        pub use alloc::sync::{Arc as TcbArc, Weak as TcbWeak};
+    }
+
     /// `narf_lib::mutex`: the async mutex.
     pub mod mutex {
         pub use narf_module_rt::sync::{Mutex, MutexGuard};
@@ -793,19 +800,21 @@ pub mod future_heap {
 /// `narf-drivers-wireless-core::watchdog_work`: the periodic step as a task
 /// on the module's executor, holding the device weakly.
 pub mod watchdog_work {
-    use alloc::{boxed::Box, sync::Arc};
+    use alloc::boxed::Box;
     use core::{future::Future, pin::Pin};
 
     /// A device whose watchdog step runs periodically.
     pub trait Watchdog: Send + Sync + 'static {
         fn watchdog_stopped(&self) -> bool;
-        fn watchdog_step(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+        fn watchdog_step(
+            self: super::lib::tcb_arena::TcbArc<Self>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     }
 
     /// Run `device`'s step every `period_ms`, the first one period from now,
     /// until the device is gone or reports itself withdrawn.
-    pub fn start<D: Watchdog>(device: &Arc<D>, period_ms: u64) {
-        let device = Arc::downgrade(device);
+    pub fn start<D: Watchdog>(device: &super::lib::tcb_arena::TcbArc<D>, period_ms: u64) {
+        let device = super::lib::tcb_arena::TcbArc::downgrade(device);
         super::scheduler::spawn(async move {
             loop {
                 super::time::sleep_cycles(period_ms.saturating_mul(1_000_000)).await;

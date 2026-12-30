@@ -6,6 +6,7 @@
 //! registered through the production family publisher and context callback.
 use super::*;
 use crate::rtw89::{endpoints, interface};
+use narf_lib::tcb_arena::TcbArc;
 
 const SECOND: [u8; 6] = [2, 4, 6, 8, 10, 14];
 impl Harness {
@@ -36,7 +37,7 @@ impl Harness {
         let name = kept
             .and_then(narf_net::iface::rebind_name)
             .unwrap_or_else(|| narf_net::iface::reserve_name("r89-multi%d"));
-        let device = Arc::new(Device::new(name, own, lifecycle.clone(), env.clone()));
+        let device = TcbArc::new(Device::new(name, own, lifecycle.clone(), env.clone()));
         interface::publish(device.clone()).unwrap();
         if set_up {
             narf_net::iface::set_link_state(name, true);

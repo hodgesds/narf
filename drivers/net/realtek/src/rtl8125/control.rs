@@ -7,6 +7,10 @@ use super::*;
 use crate::phy_access::PhyAccess;
 #[path = "../../../../../net/src/nic_protocol.rs"]
 pub(crate) mod protocol;
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
+#[cfg(feature = "builtin")]
+use narf_lib::tcb_arena::TcbArc;
 use protocol as p;
 
 #[derive(Clone, Copy)]
@@ -396,7 +400,7 @@ impl RtlNic {
 
 #[cfg(feature = "builtin")]
 #[derive(Debug)]
-pub struct Native(pub Arc<RtlNic>);
+pub struct Native(pub TcbArc<RtlNic>);
 #[cfg(feature = "builtin")]
 impl narf_net::nic_wire::Transport for Native {
     fn request(&self, op: u32, data: &mut [u8]) -> Result<(), i32> {

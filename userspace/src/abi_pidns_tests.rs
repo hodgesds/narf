@@ -21,6 +21,7 @@
 #![cfg(feature = "container")]
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Register a task in every table a real spawned task appears in: the
 /// refcounted scheduler registry and the outer-pid ↔ TaskId maps. Only ever
@@ -60,20 +61,19 @@ fn build_manager_worker(
 /// that the namespace does not have finds no `self` there (ENOENT).
 fn smoke_abi_pidns_proc_shows_the_namespace_of_the_mount() -> TestResult {
     use alloc::string::{String, ToString};
-    use alloc::sync::Arc;
     use narf_filesystem::procfs::view::ProcFsOf;
     use narf_filesystem::{DirOps, FsError, FsInstance};
 
     const INNER_TASK: u64 = 0xD941;
     const INNER_PID: u64 = 0xD841;
     /// What readlink(2) gives of `self`.
-    fn own(root: &Arc<dyn DirOps>) -> Result<String, FsError> {
+    fn own(root: &TcbArc<dyn DirOps>) -> Result<String, FsError> {
         let link = root.lookup("self").ok_or(FsError::Unsupported)?;
         let mut text = [0u8; 24];
         let len = narf_filesystem::wait_sync(link.read(0, &mut text))?;
         Ok(String::from_utf8_lossy(&text[..len]).into_owned())
     }
-    fn lists(root: &Arc<dyn DirOps>, pid: u64) -> bool {
+    fn lists(root: &TcbArc<dyn DirOps>, pid: u64) -> bool {
         let name = pid.to_string();
         root.iter().any(|entry| entry.name == name.as_str())
     }
@@ -1682,8 +1682,8 @@ fn smoke_abi_initial_mount_ns_shares_the_registry() -> TestResult {
         // Mount through the REGISTRY, not through either namespace object —
         // that is the path the initial namespace has to observe.
         let auth = narf_filesystem::bootstrap_mount_authority();
-        let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("nstree-probe"));
+        let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("nstree-probe"));
         let handle = match narf_filesystem::registry().mount_arc(&auth, "/abi-nstree-probe", fs) {
             Ok(h) => h,
             Err(_) => return Err("could not mount the probe filesystem in the registry"),
@@ -1950,7 +1950,7 @@ kernel_test_in!("syscall_abi", smoke_abi_nstree_adjoined_walks_one_flavour);
 /// Install `held` as an fd in the harness task's table.
 #[cfg(feature = "container")]
 fn install_ns_fd(held: crate::namespaces::HeldNs) -> Result<u32, &'static str> {
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = crate::namespaces::NsFd::new(held);
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = crate::namespaces::NsFd::new(held);
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -2369,7 +2369,7 @@ fn smoke_abi_nsfs_inode_is_ns_inum_pos() -> TestResult {
     const OTHER: u64 = 0x7f_5e11;
     with_setup(|| {
         use crate::namespaces::{ns_fd_for, ns_inum, NsFlavour};
-        let install = |f: alloc::sync::Arc<crate::namespaces::NsFd>| {
+        let install = |f: narf_lib::tcb_arena::TcbArc<crate::namespaces::NsFd>| {
             crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {

@@ -201,7 +201,7 @@ impl SocketFile {
 
 /// The socket of the TCP connection `id` of a namespace, and the port that a segment
 /// `quoted` is for.
-fn opening(id: u32, namespace: u64, quoted: &[u8]) -> Option<(Arc<SocketFile>, u16)> {
+fn opening(id: u32, namespace: u64, quoted: &[u8]) -> Option<(TcbArc<SocketFile>, u16)> {
     let (_, inode) = crate::handlers::tcb_socket(id)?;
     let mut families = [AF_INET, AF_INET6].into_iter();
     let socket = families.find_map(|family| proc_sockets::tcp_socket(family, inode))?;
@@ -241,7 +241,7 @@ pub(super) fn raw_or_ping4(error: &Quoted<'_, [u8; 4]>) {
         // `raw_v4_match`.
         let (sent, connected) = match &*socket.state.lock() {
             SocketState::InetRaw {
-                local_addr,
+                ref local_addr,
                 peer: connected,
                 ..
             } => (
@@ -284,7 +284,9 @@ pub(super) fn raw_or_ping6(error: &Quoted<'_, [u8; 16]>) {
         // `raw_v6_match`.
         let (sent, connected) = match &*socket.state.lock() {
             SocketState::Inet6Raw {
-                local_addr, peer, ..
+                ref local_addr,
+                peer,
+                ..
             } => (
                 (*local_addr == [0; 16] || *local_addr == error.local)
                     && peer.is_none_or(|(ip, _)| ip == error.peer),

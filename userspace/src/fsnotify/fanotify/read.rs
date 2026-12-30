@@ -12,6 +12,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsError, FsFuture, HeldInode, Mode, Stat};
 
@@ -345,7 +346,7 @@ impl Listener {
         if let Some((reservation, process)) = pidfd {
             // `pidfd_prepare` opens it O_RDWR | O_CLOEXEC.
             let _ = reservation.install(fd::FdEntry {
-                ops: Arc::new(PidFdFile::new(process)),
+                ops: TcbArc::new(PidFdFile::new(process)),
                 offset: 0,
                 flags: fd::FD_CLOEXEC,
                 status_flags: fd::O_RDWR,
@@ -358,7 +359,7 @@ impl Listener {
     /// reader and with its credentials. The file tells nobody of what is done by it.
     fn open_event(&self, task: u64, opened: Opened) -> Result<NewFile, i64> {
         let mut reservation = fd::reserve(task).ok_or(EMFILE)?;
-        let ops = Arc::clone(&opened.ops);
+        let ops = TcbArc::clone(&opened.ops);
         let name = opened.place.name().ok_or(ENXIO)?;
         let access = self.file_flags & fd::O_ACCMODE;
         let writes = access != fd::O_RDONLY;

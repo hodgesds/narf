@@ -12,19 +12,19 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_interrupts::irq_desc::{self, IrqDescInfo};
 
 use super::{get_or_create_child, get_root, kobject_add_attr, Kobject};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `/sys/kernel/irq` (`irq_kobj_base`), present even with no descriptor.
-fn base() -> Arc<Kobject> {
+fn base() -> TcbArc<Kobject> {
     get_or_create_child(&get_or_create_child(&get_root(), "kernel"), "irq")
 }
 
 /// Create `/sys/kernel/irq` itself (`irq_sysfs_init`).
-pub(super) fn populate(kernel: &Arc<Kobject>) {
+pub(super) fn populate(kernel: &TcbArc<Kobject>) {
     let _ = get_or_create_child(kernel, "irq");
 }
 

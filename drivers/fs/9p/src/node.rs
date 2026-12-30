@@ -14,6 +14,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, StatSync, WallNs,
@@ -756,40 +757,40 @@ impl DirOps for NinepNode {
         Box::pin(self.wstat_times(atime_ns, mtime_ns))
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Async-only; the VFS routes to lookup_async automatically.
         None
     }
 
     // No synchronous answer: `lookup`'s `None` is not proof of absence, so
     // the fallible forms say so and the VFS caches nothing from them.
-    fn try_lookup(&self, _name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn try_lookup_dir(&self, _name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (newfid, qid) = self.walk_one(name).await?;
-            Ok(Arc::new(self.stat_child(newfid, qid).await?) as Arc<dyn FileOps>)
+            Ok(TcbArc::new(self.stat_child(newfid, qid).await?) as TcbArc<dyn FileOps>)
         })
     }
 
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let (newfid, qid) = self.walk_one(name).await?;
             if (qid.qid_type & qtype::DIR) == 0 {
                 let _ = self.tclunk(newfid).await;
                 return Err(FsError::InvalidPath);
             }
-            Ok(Arc::new(self.stat_child(newfid, qid).await?) as Arc<dyn DirOps>)
+            Ok(TcbArc::new(self.stat_child(newfid, qid).await?) as TcbArc<dyn DirOps>)
         })
     }
 

@@ -1485,7 +1485,7 @@ mod kernel_smoke {
         result((|| {
             setup()?;
             let port = iface::ifindex_of(P0).ok_or("the port is gone")?;
-            iface::set_device_control(P0, alloc::sync::Arc::new(Refuses));
+            iface::set_device_control(P0, narf_lib::tcb_arena::TcbArc::new(Refuses));
             crate::bridge::remove_port(BRIDGE, P0).map_err(|_| "remove a port")?;
             if iface::dev_promisc_counts(0, port) != Some((0, 0)) {
                 return Err("a former port still counts as promiscuous");

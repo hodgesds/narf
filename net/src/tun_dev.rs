@@ -242,7 +242,8 @@ struct TunControl(u64);
 
 /// Give the new device `name` its [`TunControl`].
 pub(super) fn set_control(name: &str, cookie: u64) {
-    let control: Arc<dyn iface::DeviceControl> = shared_arc(TunControl(cookie));
+    let control: narf_lib::tcb_arena::TcbArc<dyn iface::DeviceControl> =
+        narf_lib::tcb_arena::TcbArc::new(TunControl(cookie));
     let _ = iface::set_device_control(name, control);
 }
 

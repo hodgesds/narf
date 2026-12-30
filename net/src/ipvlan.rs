@@ -242,7 +242,7 @@ fn register(
         .and_then(|()| iface::lookup_uid(lower.uid).ok_or(ENODEV));
     match linked {
         Ok(lower) => {
-            iface::set_device_control(&name, Arc::new(IpvlanControl { id, uid }));
+            iface::set_device_control(&name, TcbArc::new(IpvlanControl { id, uid }));
             iface::set_ndo_open_stop(&name, ipvlan_open_stop);
             if let Some(flags) = data.flags {
                 port.state.lock().flags = flags;

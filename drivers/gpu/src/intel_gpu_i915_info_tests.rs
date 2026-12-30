@@ -66,8 +66,8 @@ impl MmioWindow for FuseImage {
         panic!("discovery wrote fuses");
     }
 }
-fn observed(platform: GtPlatform) -> (DeviceInfo, Arc<Facts>) {
-    let backend = Arc::new(Facts {
+fn observed(platform: GtPlatform) -> (DeviceInfo, TcbArc<Facts>) {
+    let backend = TcbArc::new(Facts {
         live: AtomicBool::new(true),
         platform,
         clock: 19_200_000,
@@ -203,7 +203,7 @@ fn smoke_i915_discovery_missing_cross_platform_and_faulted_copies() -> TestResul
             Err(FsError::NoDevice)
         );
     }
-    info.backend = Some(Arc::new(Facts {
+    info.backend = Some(TcbArc::new(Facts {
         live: AtomicBool::new(false),
         platform: info.platform,
         clock: 0,

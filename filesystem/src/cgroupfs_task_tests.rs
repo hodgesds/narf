@@ -7,13 +7,12 @@
 //! (`kernel/cgroup/freezer.c`, `kernel/cgroup/pids.c`), and many tasks at once.
 
 use alloc::string::ToString;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{
-    attach_pid, poll_once, read_attr, root_dir, stat_count, task_exited, wait_for_notify_interval,
-    write_attr,
+    attach_pid, poll_once, read_attr, root_dir, task_exited, wait_for_notify_interval, write_attr,
 };
 use crate::cgroupfs::{
     __test_swap_freeze_hook, enter_frozen, fork_thread_inherit, leader_exited, leave_frozen,
@@ -31,7 +30,7 @@ fn done(result: Result<(), &'static str>) -> TestResult {
     }
 }
 
-fn mkdir(dir: &Arc<dyn DirOps>, name: &str) -> Result<Arc<dyn DirOps>, &'static str> {
+fn mkdir(dir: &TcbArc<dyn DirOps>, name: &str) -> Result<TcbArc<dyn DirOps>, &'static str> {
     match poll_once(dir.mkdir(name)) {
         Some(Ok(child)) => Ok(child),
         _ => Err("mkdir failed"),
@@ -42,7 +41,7 @@ fn mkdir(dir: &Arc<dyn DirOps>, name: &str) -> Result<Arc<dyn DirOps>, &'static 
 /// thawed and removed afterwards, with `child` in it.
 fn with_cgroup(
     name: &str,
-    body: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), &'static str>,
+    body: impl FnOnce(&TcbArc<dyn DirOps>) -> Result<(), &'static str>,
     clean: impl FnOnce(),
 ) -> TestResult {
     let hook = __test_swap_freeze_hook(Some(tell_nobody));
@@ -59,7 +58,7 @@ fn with_cgroup(
     done(result)
 }
 
-fn says(dir: &Arc<dyn DirOps>, file: &str, line: &str) -> bool {
+fn says(dir: &TcbArc<dyn DirOps>, file: &str, line: &str) -> bool {
     read_attr(dir, file)
         .unwrap_or_default()
         .lines()
@@ -242,7 +241,7 @@ fn smoke_cgroup_goes_through_many_tasks() -> TestResult {
         }
     }
     let pids = || FIRST..FIRST + COUNT;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     with_cgroup(
         "t_many_tasks",
         |cg| {
@@ -285,13 +284,13 @@ fn smoke_cgroup_pids_counts_until_the_process_is_reaped() -> TestResult {
 
     const PID: u64 = 4_100_000_131;
     const LATER: u64 = 4_100_000_132;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     super::with_root_controller("pids", "t_pids_zombie", |cg| {
         let result = (|| {
             let child = mkdir(cg, "child")?;
             write_attr(cg, "cgroup.subtree_control", b"+pids")
                 .map_err(|()| "enabling pids failed")?;
-            let counts = |dir: &Arc<dyn DirOps>, want: &str| says(dir, "pids.current", want);
+            let counts = |dir: &TcbArc<dyn DirOps>, want: &str| says(dir, "pids.current", want);
             for pid in [PID, LATER] {
                 attach_pid(&child, pid).map_err(|()| "attaching a pid failed")?;
             }
@@ -344,7 +343,7 @@ fn smoke_cgroup_pids_limit_and_its_events() -> TestResult {
     use alloc::vec::Vec;
 
     const PID: u64 = 4_100_000_141;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     super::with_root_controller("pids", "t_pids_events", |cg| {
         let result = (|| {
             let write = |value: &str| {
@@ -374,7 +373,7 @@ fn smoke_cgroup_pids_limit_and_its_events() -> TestResult {
                 .collect();
             let told = |want: usize| {
                 let changed =
-                    |file: &&Arc<dyn crate::FileOps>| file.poll_readiness() & POLL_PRI != 0;
+                    |file: &&TcbArc<dyn crate::FileOps>| file.poll_readiness() & POLL_PRI != 0;
                 files.iter().filter(changed).count() == want
             };
             if files.len() != 2 || !told(0) {
@@ -414,11 +413,11 @@ kernel_test_in!(
 /// one that is read down.
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_stat_counts_controllers() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     super::with_root_controller("pids", "t_stat_subsys", |cg| {
         let result = (|| {
             let child = mkdir(cg, "child")?;
-            let on = |dir: &Arc<dyn DirOps>, count: &str| {
+            let on = |dir: &TcbArc<dyn DirOps>, count: &str| {
                 let line = alloc::format!("nr_subsys_pids {count}");
                 says(dir, "cgroup.stat", &line)
             };
@@ -524,13 +523,13 @@ fn smoke_cgroup_stat_counts_what_is_dying() -> TestResult {
     use crate::cgroupfs::task_released;
 
     const PID: u64 = 4_100_000_171;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     super::with_root_controller("pids", "t_dying", |cg| {
         let result = (|| {
             write_attr(cg, "cgroup.subtree_control", b"+pids")
                 .map_err(|()| "enabling pids failed")?;
             let child = mkdir(cg, "child")?;
-            let dying = |dir: &Arc<dyn DirOps>| {
+            let dying = |dir: &TcbArc<dyn DirOps>| {
                 [
                     "nr_dying_descendants",
                     "nr_dying_subsys_pids",

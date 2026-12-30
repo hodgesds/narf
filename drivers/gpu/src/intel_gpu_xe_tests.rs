@@ -8,6 +8,7 @@
 use super::*;
 use crate::{drm::syncobj as so, intel_gpu_xe_uapi as xe};
 use narf_filesystem::{IoctlContext, MmapBacking};
+use narf_lib::tcb_arena::TcbArc;
 
 struct Cpu {
     wire: User,
@@ -221,7 +222,7 @@ impl IoctlContext for Cpu {
 }
 #[derive(Debug)]
 struct Native {
-    mailbox: Arc<Mailbox>,
+    mailbox: TcbArc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     /// A published standalone media GT (native Xe gt_id 1), if any.
     media: Option<crate::intel_gpu_user::MediaGtStatus>,
@@ -272,7 +273,7 @@ fn setup<M: MmioWindow, A: BootAllocator>(
     gt: &mut GuCGt<M, A>,
     w: &Window,
     platform: GtPlatform,
-) -> (Arc<Mailbox>, DeviceInfo) {
+) -> (TcbArc<Mailbox>, DeviceInfo) {
     setup_media(gt, w, platform, None)
 }
 fn setup_media<M: MmioWindow, A: BootAllocator>(
@@ -280,11 +281,11 @@ fn setup_media<M: MmioWindow, A: BootAllocator>(
     w: &Window,
     platform: GtPlatform,
     media: Option<crate::intel_gpu_user::MediaGtStatus>,
-) -> (Arc<Mailbox>, DeviceInfo) {
+) -> (TcbArc<Mailbox>, DeviceInfo) {
     w.0.borrow_mut().regs.insert(0xd00, 0x1e); // 25MHz crystal, timestamp /1
     let facts = gt.device_facts().unwrap();
     assert_eq!(facts.reference_clock, 25_000_000);
-    let mailbox = Arc::new(Mailbox {
+    let mailbox = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
@@ -314,7 +315,7 @@ fn setup_media<M: MmioWindow, A: BootAllocator>(
         }),
         topology: gt.topology().cloned().map(Arc::new),
         vram: None,
-        backend: Some(Arc::new(Native {
+        backend: Some(TcbArc::new(Native {
             mailbox: mailbox.clone(),
             facts,
             media,
@@ -748,10 +749,10 @@ fn smoke_xe_native_exec_user_fence_close_and_retirement() -> TestResult {
             Poll::Ready(Some(Ok(0)))
         );
         let payload = core.find_fence(9).unwrap();
-        let exact: Arc<dyn narf_filesystem::DrmFence> = CompletionFence::as_drm_fence(&fence);
+        let exact: TcbArc<dyn narf_filesystem::DrmFence> = CompletionFence::as_drm_fence(&fence);
         assert!(so::to_drm_leaves(&payload)
             .iter()
-            .any(|leaf| Arc::ptr_eq(leaf, &exact)));
+            .any(|leaf| TcbArc::ptr_eq(leaf, &exact)));
         assert!(!payload.is_signalled());
         for handle in handles {
             assert_eq!(close(&file, &info, &user, abi::GEM_CLOSE, handle), Ok(0));
@@ -1657,7 +1658,7 @@ impl UserBackend for CcsBackend {
 fn smoke_xe2_compressed_binds_clear_flat_ccs_once() -> TestResult {
     use core::sync::atomic::Ordering;
     let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);
-    let backend = Arc::new(CcsBackend {
+    let backend = TcbArc::new(CcsBackend {
         platform,
         clears: core::sync::atomic::AtomicU32::new(0),
     });
@@ -1742,7 +1743,7 @@ fn smoke_xe_bind_keeps_i915_read_only_userptr_read_only() -> TestResult {
         hwconfig: None,
         topology: None,
         vram: None,
-        backend: Some(Arc::new(CcsBackend {
+        backend: Some(TcbArc::new(CcsBackend {
             platform,
             clears: core::sync::atomic::AtomicU32::new(0),
         })),

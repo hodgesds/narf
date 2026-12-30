@@ -91,6 +91,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::amdgpu_uapi as uapi;
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
 use crate::drm_uapi;
+use narf_lib::tcb_arena::TcbArc;
 #[path = "amdgpu_gem_accounting.rs"]
 pub(crate) mod accounting;
 #[path = "amdgpu_cpu_mapping.rs"]
@@ -287,7 +288,7 @@ pub trait VramClear: Send + Sync + core::fmt::Debug {
         address: u64,
         bytes: u64,
         held: Arc<dyn Send + Sync>,
-    ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError>;
+    ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError>;
 }
 
 /// Each card's engine for clearing visible VRAM the CPU could also zero
@@ -655,7 +656,7 @@ impl core::fmt::Debug for ForeignLease {
     }
 }
 /// The fence of the clear a VRAM buffer was created with.
-struct CreateClear(Arc<dyn narf_filesystem::DrmFence>);
+struct CreateClear(TcbArc<dyn narf_filesystem::DrmFence>);
 impl core::fmt::Debug for CreateClear {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("CreateClear")
@@ -806,7 +807,7 @@ impl GemObject {
     /// The engine's clear of this new buffer ends with `fence`: the buffer's
     /// KERNEL fence, so no job and no CPU mapping reads it before the zeros
     /// land.
-    fn cleared_by(&mut self, fence: Arc<dyn narf_filesystem::DrmFence>) {
+    fn cleared_by(&mut self, fence: TcbArc<dyn narf_filesystem::DrmFence>) {
         self.dma_buf.resv.add_fence(
             fence.clone(),
             narf_filesystem::dma_buf::DmaResvUsage::Kernel,

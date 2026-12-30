@@ -418,7 +418,7 @@ impl SocketFile {
         }
     }
 
-    pub(super) fn dispatch_inet6_dgram(self: &Arc<Self>, op: SocketOp<'_>) -> SocketOpResult {
+    pub(super) fn dispatch_inet6_dgram(self: &TcbArc<Self>, op: SocketOp<'_>) -> SocketOpResult {
         match op {
             SocketOp::Bind { addr } => self.inet6_dgram_bind(&addr),
             SocketOp::Connect { addr } => self.inet6_dgram_connect(&addr),
@@ -493,7 +493,7 @@ impl SocketFile {
 
     /// Autobind a socket without a port to an ephemeral one, at the address
     /// that it has (`inet_autobind`).
-    fn inet6_dgram_autobind(self: &Arc<Self>, map: &mut DgramMap) -> Result<(), SockError> {
+    fn inet6_dgram_autobind(self: &TcbArc<Self>, map: &mut DgramMap) -> Result<(), SockError> {
         let (addr, scope_id) = match &*self.state.lock() {
             SocketState::Inet6Dgram { local_port, .. } if *local_port != 0 => return Ok(()),
             SocketState::Inet6Dgram {
@@ -554,7 +554,7 @@ impl SocketFile {
         Ok(scope)
     }
 
-    fn inet6_dgram_bind(self: &Arc<Self>, addr: &SockAddr) -> SocketOpResult {
+    fn inet6_dgram_bind(self: &TcbArc<Self>, addr: &SockAddr) -> SocketOpResult {
         let (ip, requested_port, scope_id) = match inet6_sockaddr_scoped(addr) {
             Ok(v) => v,
             Err(e) => return SocketOpResult::Err(e),
@@ -608,7 +608,7 @@ impl SocketFile {
         SocketOpResult::Ok(0)
     }
 
-    fn inet6_dgram_connect(self: &Arc<Self>, addr: &SockAddr) -> SocketOpResult {
+    fn inet6_dgram_connect(self: &TcbArc<Self>, addr: &SockAddr) -> SocketOpResult {
         if addr.family == AF_UNSPEC {
             self.inet6_dgram_disconnect();
             return SocketOpResult::Ok(0);
@@ -802,7 +802,7 @@ impl SocketFile {
     /// AF_INET socket does. The source that `cmsg` names may be v4-mapped
     /// (IPV6_PKTINFO) or an IPv4 one (IP_PKTINFO), see `ip_cmsg_send`.
     fn udp6_sendmsg4(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         buf: &[u8],
         flags: u32,
         dest: (u32, u16),
@@ -872,7 +872,7 @@ impl SocketFile {
         }
     }
 
-    fn inet6_dgram_disconnect(self: &Arc<Self>) {
+    fn inet6_dgram_disconnect(self: &TcbArc<Self>) {
         let ns = self.net_ns_id();
         let mut bound = INET6_DGRAM_BOUND.lock();
         let v6only = self.options.lock().ipv6_v6only;
@@ -919,7 +919,7 @@ impl SocketFile {
         if let Some(port) = freed {
             if let Some(map) = bound.as_mut() {
                 if let Some(sockets) = map.get_mut(&(ns, port)) {
-                    sockets.retain(|socket| !Arc::ptr_eq(socket, self));
+                    sockets.retain(|socket| !TcbArc::ptr_eq(socket, self));
                     if sockets.is_empty() {
                         map.remove(&(ns, port));
                     }
@@ -930,7 +930,7 @@ impl SocketFile {
     }
 
     pub(super) fn inet6_dgram_send(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         buf: &[u8],
         flags: u32,
         addr: Option<&SockAddr>,
@@ -1308,7 +1308,7 @@ impl SocketFile {
     /// never sets IPV6_MULTICAST_IF.
     #[allow(clippy::too_many_arguments)]
     fn inet6_dgram_send_mcast(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         buf: &[u8],
         local: [u8; 16],
         local_port: u16,

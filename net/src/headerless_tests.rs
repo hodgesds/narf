@@ -9,6 +9,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_lib::tcb_arena::TcbArc;
+
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::bypass::classifier::{self, Verdict, XdpAction, XdpProgram, XDP_FLAGS_SKB_MODE};
@@ -64,7 +66,7 @@ fn sockaddr(protocol: u16, ifindex: u32) -> [u8; 20] {
     sll
 }
 
-struct Socks(Vec<Arc<PacketSock>>);
+struct Socks(Vec<TcbArc<PacketSock>>);
 
 impl Socks {
     fn open(ifindex: u32) -> Result<Self, &'static str> {
@@ -79,7 +81,7 @@ impl Socks {
     }
 
     /// Whether each of `socks` has heard `packet` as `pkttype`.
-    fn heard(socks: &[Arc<PacketSock>], packet: &[u8], pkttype: u8) -> bool {
+    fn heard(socks: &[TcbArc<PacketSock>], packet: &[u8], pkttype: u8) -> bool {
         let is_it = |record: &PacketRecord| {
             record.data == packet
                 && record.origlen as usize == packet.len()

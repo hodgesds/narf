@@ -19,6 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -49,7 +50,7 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
     }
 }
 
-fn read_at(file: &Arc<dyn FileOps>, offset: u64, len: usize) -> Option<Vec<u8>> {
+fn read_at(file: &TcbArc<dyn FileOps>, offset: u64, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];
     match poll_once(file.read(offset, &mut buf)) {
         Some(Ok(n)) => {
@@ -60,7 +61,7 @@ fn read_at(file: &Arc<dyn FileOps>, offset: u64, len: usize) -> Option<Vec<u8>> 
     }
 }
 
-fn names(dir: &Arc<dyn DirOps>) -> Vec<(String, FileType)> {
+fn names(dir: &TcbArc<dyn DirOps>) -> Vec<(String, FileType)> {
     dir.iter()
         .map(|e| (String::from(&*e.name), e.file_type))
         .collect()

@@ -9,6 +9,7 @@ use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A fence the test signals by hand: an in-flight job, a clear, or a move
 /// fence.
@@ -30,15 +31,15 @@ impl core::fmt::Debug for FakeFence {
     }
 }
 impl FakeFence {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             signalled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             fail_next: AtomicBool::new(false),
             held: SharedRegistryLock::new(None),
         })
     }
-    fn signalled() -> Arc<Self> {
+    fn signalled() -> TcbArc<Self> {
         let fence = Self::new();
         fence.signal();
         fence
@@ -80,7 +81,7 @@ struct FakeClear {
     virt: u64,
     fb_base: u64,
     /// The fence of the next clear, when the test wants to signal it itself.
-    pending: SharedRegistryLock<Option<Arc<FakeFence>>>,
+    pending: SharedRegistryLock<Option<TcbArc<FakeFence>>>,
 }
 impl VramClear for FakeClear {
     fn clear(
@@ -88,7 +89,7 @@ impl VramClear for FakeClear {
         address: u64,
         bytes: u64,
         held: Arc<dyn Send + Sync>,
-    ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
+    ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         if self.virt != 0 {
             // SAFETY: the fixture owns the visible pool's memory for its
@@ -119,7 +120,7 @@ impl VramClear for FakeClear {
 struct Engine {
     reads: AtomicUsize,
     writes: AtomicUsize,
-    fence: SharedRegistryLock<Option<Arc<FakeFence>>>,
+    fence: SharedRegistryLock<Option<TcbArc<FakeFence>>>,
     /// The next moves leave no fence behind.
     settled: AtomicBool,
     /// The last move ran under a KERNEL fence of its buffer.
@@ -773,7 +774,7 @@ impl crate::amdgpu_cs::Submitter for Jobs {
         _: &'a crate::amdgpu_vm::VmState,
         _: &'a crate::amdgpu_cs::Submission,
         _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>,
     > {

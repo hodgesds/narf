@@ -12,7 +12,7 @@ use super::*;
 impl SocketFile {
     /// Send `buf` with the flags `flags`, for a call that knows the socket as a file.
     pub(super) fn send_from_file(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         buf: &[u8],
         flags: u32,
     ) -> Result<usize, FsError> {
@@ -28,13 +28,17 @@ impl SocketFile {
     }
 
     /// One message of `splice_to_socket`, with MSG_MORE if `more`.
-    pub(crate) fn splice_send(self: &Arc<Self>, buf: &[u8], more: bool) -> Result<usize, FsError> {
+    pub(crate) fn splice_send(
+        self: &TcbArc<Self>,
+        buf: &[u8],
+        more: bool,
+    ) -> Result<usize, FsError> {
         self.send_from_file(buf, if more { MSG_MORE } else { 0 })
     }
 
     /// `sock_splice_eof`: the last message said that more follows, but the file has ended.
     /// UDP over IPv6 has no such operation, so that its datagram waits for the next send.
-    pub(crate) fn splice_eof(self: &Arc<Self>) {
+    pub(crate) fn splice_eof(self: &TcbArc<Self>) {
         match (self.domain, self.kind, self.protocol) {
             (AF_INET, SOCK_DGRAM, 0 | IPPROTO_UDP) => {
                 if !self.options.lock().ext.udp_cork {

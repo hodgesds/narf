@@ -23,6 +23,7 @@ use core::{
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Interface, TxMeta};
 use narf_wifi_fixtures::{udp_ipv4, ApPhase, DhcpServer, FakeAp, NetworkPlan};
 use narf_wireless::eapol::{KeyFrame, KeyMgmt, Ptk};
@@ -1080,7 +1081,7 @@ unsafe impl crate::rtw89::station::Io for DriverModel {
 }
 
 type TestDevice = Device<DriverModel>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 /// AP for the next `Harness` build (PMF/SAE profiles); consumed once.
 static NEXT_AP: IrqSafeSpinLock<Option<Box<FakeAp>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: TxMeta) -> Result<(), ()> {
@@ -1104,7 +1105,7 @@ fn complete<T>(future: impl Future<Output = T>) -> T {
     panic!("RTL8852B retained station fixture stalled");
 }
 struct Harness {
-    device: Arc<TestDevice>,
+    device: TcbArc<TestDevice>,
     lifecycle: Arc<Lifecycle<DriverModel>>,
     peer: Arc<IrqSafeSpinLock<Peer>>,
     env: Arc<Env>,
@@ -1190,7 +1191,7 @@ impl Harness {
         let sleep = io.sleep.is_some();
         let lifecycle = Arc::new(Lifecycle::new(io));
         let name = narf_net::iface::reserve_name("r89-source%d");
-        let device = Arc::new(Device::new(name, OWN, lifecycle.clone(), env.clone()));
+        let device = TcbArc::new(Device::new(name, OWN, lifecycle.clone(), env.clone()));
         if sleep {
             let mut retained = lifecycle.retained.try_lock().unwrap();
             let io = &mut retained.as_mut().unwrap().io;
@@ -1397,7 +1398,7 @@ impl Drop for Harness {
         let mut active = ACTIVE_TEST.lock();
         if active
             .as_ref()
-            .is_some_and(|held| Arc::ptr_eq(held, &self.device))
+            .is_some_and(|held| TcbArc::ptr_eq(held, &self.device))
         {
             *active = None;
         }

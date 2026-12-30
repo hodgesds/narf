@@ -51,11 +51,11 @@ it.
 Re-exported from the crate root (`block/src/lib.rs:57`):
 
 ```rust
-pub fn register_block_device(name: &'static str, dev: Arc<dyn BlockDeviceSync>);
+pub fn register_block_device(name: &'static str, dev: TcbArc<dyn BlockDeviceSync>);
     // block/src/registry.rs:87
 pub fn register_block_device_with_meta(                     // block/src/registry.rs:95
     name: &'static str,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
 );
 ```
@@ -84,8 +84,8 @@ Filesystems want the *async* `BlockDevice`; the registry stores
 other by running the sync read/write inside the future body:
 
 ```rust
-pub struct SyncBlock(pub Arc<dyn BlockDeviceSync>);      // block/src/registry.rs:202
-impl SyncBlock { pub fn new(dev: Arc<dyn BlockDeviceSync>) -> Arc<Self>; }  // :214
+pub struct SyncBlock(pub TcbArc<dyn BlockDeviceSync>);      // block/src/registry.rs:202
+impl SyncBlock { pub fn new(dev: TcbArc<dyn BlockDeviceSync>) -> Arc<Self>; }  // :214
 impl BlockDevice for SyncBlock { /* … */ }               // :219
 ```
 
@@ -100,8 +100,8 @@ From the probe (`drivers/virtio/src/blk_pci.rs:930`):
 ```rust
 narf_block::register_block_device(
     "vblk0",
-    alloc::sync::Arc::new(VirtioBlkBlockSync)
-        as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
+    TcbArc::new(VirtioBlkBlockSync)    // narf_lib::tcb_arena::TcbArc
+        as TcbArc<dyn narf_block::BlockDeviceSync>,
 );
 ```
 
@@ -139,7 +139,7 @@ boot-time root-mount walker (or explicit mount code) calls it.
 
 ```rust
 pub type FsFactory =                                        // filesystem/src/root_mount.rs:43
-    fn(Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError>;
+    fn(TcbArc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError>;
 
 pub fn register_fs_factory(fs_type: FsType, factory: FsFactory);  // filesystem/src/root_mount.rs:51
 ```
@@ -159,7 +159,7 @@ pub fn register_fs_factory(fs_type: FsType, factory: FsFactory);  // filesystem/
 
 ```rust
 pub trait FsInstance: Send + Sync + 'static {   // filesystem/src/lib.rs:782
-    fn root(&self) -> Arc<dyn DirOps>;           // :785
+    fn root(&self) -> TcbArc<dyn DirOps>;           // :785
     fn name(&self) -> &str;
 }
 ```
@@ -169,9 +169,9 @@ pub trait FsInstance: Send + Sync + 'static {   // filesystem/src/lib.rs:782
 
 ```rust
 pub trait DirOps: Send + Sync {                  // filesystem/src/lib.rs:678
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;              // :680 (required)
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>>;              // :680 (required)
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a>;      // :694 (required)
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> { None }  // default
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> { None }  // default
     // async fallbacks (default to the sync method), and Stage-4 mutations
     // (create/mkdir/unlink/rmdir/symlink/rename) that default to Unsupported.
 }
@@ -210,7 +210,7 @@ pub fn register_initcalls() {
     });
 }
 
-fn fat_factory(dev: Arc<dyn narf_block::BlockDeviceSync>)   // drivers/fs/fat/src/lib.rs:123
+fn fat_factory(dev: TcbArc<dyn narf_block::BlockDeviceSync>)   // drivers/fs/fat/src/lib.rs:123
     -> Result<Arc<dyn FsInstance>, FsError>
 {
     let async_dev = narf_block::SyncBlock::new(dev);        // sync → async bridge

@@ -11,8 +11,8 @@
 //! not wait for it, and a wait for the server ends with a fatal signal.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::tcb_map::TcbQueue;
 
@@ -30,7 +30,7 @@ use crate::{FsError, FsFuture, PAGE_SIZE};
 /// (`struct fuse_writepage_args`).
 struct PagesWrite {
     /// Stays open until the answer.
-    handle: Arc<FuseHandle>,
+    handle: TcbArc<FuseHandle>,
     folios: Vec<WritebackFolio>,
     /// Empty, with room for the request: once the pages are taken on nothing can
     /// fail here any more.
@@ -71,7 +71,7 @@ impl Drop for NoPageWrites<'_> {
 /// It is not `write_inode_now`, which has `I_SYNC` until the server has answered:
 /// the flusher and the sync of the superblock's shutdown wait for who has that, and
 /// neither may wait for a server.
-pub(super) async fn write_last(host: &Arc<WbInode>) {
+pub(super) async fn write_last(host: &TcbArc<WbInode>) {
     let mut failed = Ok(());
     loop {
         let sent = writeback::filemap_fdatawrite_range(host, 0, u64::MAX).await;
@@ -106,12 +106,12 @@ pub(super) struct LastWrites {
 
 /// One of them. It ends with the answer to the FUSE_RELEASE of the file that it
 /// goes through (`FuseHandle::last`): some servers keep what they got no sooner.
-pub(super) struct LastWrite(Arc<FuseConnection>);
+pub(super) struct LastWrite(TcbArc<FuseConnection>);
 
 impl LastWrite {
-    pub(super) fn new(conn: &Arc<FuseConnection>) -> Self {
+    pub(super) fn new(conn: &TcbArc<FuseConnection>) -> Self {
         conn.last_writes.lock().going_on += 1;
-        Self(Arc::clone(conn))
+        Self(TcbArc::clone(conn))
     }
 }
 
@@ -157,12 +157,12 @@ impl FuseConnection {
 
 impl FuseInode {
     /// The writeback state of the inode, if it has a page cache.
-    pub(super) fn host(&self) -> Option<&Arc<WbInode>> {
+    pub(super) fn host(&self) -> Option<&TcbArc<WbInode>> {
         self.pages.get()?.host()
     }
 
     /// `fuse_write_file_get`: a file that is open for writing.
-    pub(super) fn writer(&self) -> Option<Arc<FuseHandle>> {
+    pub(super) fn writer(&self) -> Option<TcbArc<FuseHandle>> {
         let mut writers = self.writers.lock();
         writers.retain(|writer| writer.strong_count() != 0);
         writers.iter().find_map(|writer| writer.upgrade())
@@ -175,7 +175,7 @@ impl FuseInode {
     /// once.
     fn send_pages(
         &self,
-        handle: &Arc<FuseHandle>,
+        handle: &TcbArc<FuseHandle>,
         mut folios: Vec<WritebackFolio>,
         wbc: &mut WritebackControl,
     ) -> Result<(), FsError> {
@@ -200,7 +200,7 @@ impl FuseInode {
             }
             rest.extend(folios.drain(pages..));
             let write = PagesWrite {
-                handle: Arc::clone(handle),
+                handle: TcbArc::clone(handle),
                 folios: core::mem::replace(&mut folios, rest),
                 message,
             };
@@ -475,7 +475,7 @@ impl FuseHandle {
     /// `filemap_fault`: the page at `offset`, for a mapping of `anchor`, with
     /// some around it.
     pub(super) async fn fault(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         offset: u64,
         anchor: usize,
     ) -> Result<u64, FsError> {
@@ -509,9 +509,10 @@ impl FuseHandle {
     /// the file went, and what was stored through a mapping of it is still here, or
     /// on its way to the server, from where the end of the connection would take it
     /// back.
-    pub(super) fn last_use(self: Arc<Self>) {
-        let owes =
-            |host: &&Arc<WbInode>| host.state() & I_DIRTY != 0 || host.mapping_tagged_writeback();
+    pub(super) fn last_use(self: TcbArc<Self>) {
+        let owes = |host: &&TcbArc<WbInode>| {
+            host.state() & I_DIRTY != 0 || host.mapping_tagged_writeback()
+        };
         let Some(host) = self.inode.host().filter(owes).cloned() else {
             return;
         };

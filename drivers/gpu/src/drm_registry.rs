@@ -190,7 +190,7 @@ pub trait DrmCard: Send + Sync {
     /// Default: no hwmon device under the device directory.
     fn populate_hwmon_device_dir(
         &self,
-        _dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
+        _dev_kobj: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
     ) {
     }
 
@@ -214,7 +214,9 @@ pub trait DrmCard: Send + Sync {
     }
 
     #[cfg(feature = "intel")]
-    fn intel_user_backend(&self) -> Option<Arc<dyn crate::intel_gpu_user::UserBackend>> {
+    fn intel_user_backend(
+        &self,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>> {
         None
     }
 

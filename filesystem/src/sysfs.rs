@@ -39,7 +39,7 @@
 //!
 //! # Design notes
 //!
-//! The kobject tree is represented as `Arc<Kobject>` nodes in a
+//! The kobject tree is represented as `TcbArc<Kobject>` nodes in a
 //! parent→children `Vec`.  Attributes are `fn() -> String` function
 //! pointers stored by `&'static str` key in a `BTreeMap`.
 //!
@@ -121,13 +121,14 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::sync::{lock_with_spare, shared_arc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::cpumask::CpuMask;
@@ -594,9 +595,9 @@ pub struct Kobject {
     node_inos: IrqSafeSpinLock<TcbMap<ArenaString, u64>>,
     /// Strong reference to parent so we can compute the full path.
     /// `None` for the tree root.
-    parent: Option<Arc<Kobject>>,
+    parent: Option<TcbArc<Kobject>>,
     /// Direct children.
-    children: IrqSafeSpinLock<TcbVec<Arc<Kobject>>>,
+    children: IrqSafeSpinLock<TcbVec<TcbArc<Kobject>>>,
     /// Text attribute files (`show` callbacks).
     attrs: IrqSafeSpinLock<TcbMap<&'static str, FallibleAttrShow>>,
     /// Lazily allocated kernfs notification state, shared by all opens of an
@@ -676,9 +677,9 @@ impl fmt::Debug for Kobject {
 
 impl Kobject {
     /// Create a root kobject (no parent).
-    pub fn new_root(name: impl Into<String>) -> Arc<Self> {
+    pub fn new_root(name: impl Into<String>) -> TcbArc<Self> {
         let name: String = name.into();
-        shared_arc(Self {
+        TcbArc::new(Self {
             name: ArenaString::copy_from_str(&name),
             // `kernfs_create_root`: the root is the first node of its
             // hierarchy, id 1.
@@ -708,19 +709,19 @@ impl Kobject {
 
     /// Create a child kobject attached to `parent`.
     /// Linux ref: `kobject_add_internal` (lib/kobject.c:193).
-    pub fn new_child(parent: Arc<Kobject>, name: impl Into<String>) -> Arc<Self> {
+    pub fn new_child(parent: TcbArc<Kobject>, name: impl Into<String>) -> TcbArc<Self> {
         Self::new_child_in(parent, name, None)
     }
 
     /// [`Self::new_child`] for the sysfs of one network namespace
     /// (`kobject_namespace`).
     fn new_child_in(
-        parent: Arc<Kobject>,
+        parent: TcbArc<Kobject>,
         name: impl Into<String>,
         net_ns: Option<u64>,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let name: String = name.into();
-        let child = shared_arc(Self {
+        let child = TcbArc::new(Self {
             name: ArenaString::copy_from_str(&name),
             ino: kernfs_next_ino(),
             node_inos: IrqSafeSpinLock::new(TcbMap::new()),
@@ -818,7 +819,7 @@ impl Kobject {
 
     /// The children there are now.
     /// In pieces, as many ask with a spinlock held.
-    fn children_now(&self) -> TcbChunks<Arc<Kobject>> {
+    fn children_now(&self) -> TcbChunks<TcbArc<Kobject>> {
         self.children.lock().iter().cloned().collect()
     }
 
@@ -834,11 +835,11 @@ impl Kobject {
     }
 
     /// Look up a child by name, as the initial network namespace has them.
-    pub fn get_child(&self, name: &str) -> Option<Arc<Kobject>> {
+    pub fn get_child(&self, name: &str) -> Option<TcbArc<Kobject>> {
         self.get_child_in(name, 0)
     }
 
-    fn get_child_in(&self, name: &str, net_ns: u64) -> Option<Arc<Kobject>> {
+    fn get_child_in(&self, name: &str, net_ns: u64) -> Option<TcbArc<Kobject>> {
         self.children
             .lock()
             .iter()
@@ -867,7 +868,7 @@ impl Kobject {
         drop(children);
         child.close_files();
         if !child.drain() && !may_wait() {
-            UNSETTLED.lock().push(Arc::downgrade(&child));
+            UNSETTLED.lock().push(TcbArc::downgrade(&child));
         }
         drop(child);
         true
@@ -922,7 +923,7 @@ impl Kobject {
     }
 
     /// [`Self::close_files`] of this directory alone. Its children go to `below`.
-    fn close_own_files(&self, below: &mut Vec<Arc<Kobject>>) {
+    fn close_own_files(&self, below: &mut Vec<TcbArc<Kobject>>) {
         self.removed.store(true, Ordering::Release);
         for gate in self.gates.lock().values() {
             gate.close();
@@ -934,7 +935,7 @@ impl Kobject {
     /// of what the binary files hold, and take the files' pages from the programs
     /// that mapped them. False if a callback still runs, other than the caller's
     /// own.
-    fn drain(self: &Arc<Self>) -> bool {
+    fn drain(self: &TcbArc<Self>) -> bool {
         let mut over = true;
         let mut next = 0;
         loop {
@@ -961,7 +962,7 @@ impl Kobject {
     }
 
     /// Call `f` for each child, with no lock held.
-    fn for_children(&self, mut f: impl FnMut(&Arc<Kobject>)) {
+    fn for_children(&self, mut f: impl FnMut(&TcbArc<Kobject>)) {
         let mut next = 0;
         loop {
             let child = self.children.lock().get(next).cloned();
@@ -1194,7 +1195,7 @@ impl Kobject {
 
 /// Directories that were removed where nobody could wait for their callbacks.
 /// Whoever runs one keeps the directory alive.
-static UNSETTLED: IrqSafeSpinLock<TcbVec<Weak<Kobject>>> = IrqSafeSpinLock::new(TcbVec::new());
+static UNSETTLED: IrqSafeSpinLock<TcbVec<TcbWeak<Kobject>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// For a caller that removes directories with a lock held, which does not wait
 /// for their callbacks ([`Kobject::remove_child`]). Make one before the lock is
@@ -1228,9 +1229,9 @@ impl Drop for SettleRemovals {
 
 /// The single sysfs root kobject.
 /// Linux: `sysfs_root_kobj` (fs/sysfs/mount.c:43).
-static SYSFS_ROOT: IrqSafeSpinLock<Option<Arc<Kobject>>> = IrqSafeSpinLock::new(None);
+static SYSFS_ROOT: IrqSafeSpinLock<Option<TcbArc<Kobject>>> = IrqSafeSpinLock::new(None);
 
-fn ensure_root() -> Arc<Kobject> {
+fn ensure_root() -> TcbArc<Kobject> {
     let mut g = SYSFS_ROOT.lock();
     if let Some(r) = g.as_ref() {
         return r.clone();
@@ -1248,16 +1249,16 @@ fn ensure_root() -> Arc<Kobject> {
 /// Exposed so out-of-crate bridges (e.g. the DRM sysfs bridge) can root
 /// devices under `/sys/devices/...` and hang class symlinks off them,
 /// matching Linux's topology.
-pub fn get_root() -> Arc<Kobject> {
+pub fn get_root() -> TcbArc<Kobject> {
     ensure_root()
 }
 
 /// Return the sysfs root kobject. Used by tests to navigate the tree
 /// after `populate_*` calls.
 ///
-/// Returns a clone of the root `Arc<Kobject>`; the root is created
+/// Returns a clone of the root `TcbArc<Kobject>`; the root is created
 /// lazily on first call (same as `ensure_root`).
-pub fn sysfs_root() -> Arc<Kobject> {
+pub fn sysfs_root() -> TcbArc<Kobject> {
     get_root()
 }
 
@@ -1265,7 +1266,7 @@ pub fn sysfs_root() -> Arc<Kobject> {
 
 /// Register (or return existing) `/sys/class/<class>/` kobject.
 /// Linux ref: `class_register` (drivers/base/class.c:219).
-pub fn class_register(class: &'static str) -> Arc<Kobject> {
+pub fn class_register(class: &'static str) -> TcbArc<Kobject> {
     let root = get_root();
     let class_dir = get_or_create_child(&root, "class");
     get_or_create_child(&class_dir, class)
@@ -1274,7 +1275,7 @@ pub fn class_register(class: &'static str) -> Arc<Kobject> {
 /// Register a device under `/sys/class/<class>/<name>/`.
 /// Returns the new (or existing) device kobject.
 /// Linux ref: `device_register` → `kobject_add` (drivers/base/core.c:3549).
-pub fn class_device_register(class: Arc<Kobject>, name: &str) -> Arc<Kobject> {
+pub fn class_device_register(class: TcbArc<Kobject>, name: &str) -> TcbArc<Kobject> {
     get_or_create_child(&class, name)
 }
 
@@ -1289,7 +1290,7 @@ pub fn class_device_register(class: Arc<Kobject>, name: &str) -> Arc<Kobject> {
 /// Linux ref: `device_unregister` → `device_del` → `kobject_del`
 /// (drivers/base/core.c), which removes the class link and the
 /// device directory from sysfs.
-pub fn class_device_unregister(class: &Arc<Kobject>, name: &str) -> bool {
+pub fn class_device_unregister(class: &TcbArc<Kobject>, name: &str) -> bool {
     let removed_dir = class.remove_child(name);
     let removed_link = class.remove_symlink(name);
     removed_dir || removed_link
@@ -1534,14 +1535,14 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
 /// a freshly started udevd never runs its rules against the device and never
 /// writes the `/run/udev/data` entry userspace (libinput, kwin's DRM seat
 /// lookup) depends on. The `Weak` ref avoids a closure↔kobject refcount cycle.
-pub fn kobject_add_uevent_attr(kobj: &Arc<Kobject>, body: String) {
+pub fn kobject_add_uevent_attr(kobj: &TcbArc<Kobject>, body: String) {
     kobject_add_live_uevent_attr(kobj, move || body.clone());
 }
 
 /// [`kobject_add_uevent_attr`] for a device whose variables change
 /// (`uevent_ops->uevent` runs for each event and each read): `body` makes
 /// them.
-pub fn kobject_add_live_uevent_attr<F>(kobj: &Arc<Kobject>, body: F)
+pub fn kobject_add_live_uevent_attr<F>(kobj: &TcbArc<Kobject>, body: F)
 where
     F: Fn() -> String + Send + Sync + 'static,
 {
@@ -1568,9 +1569,9 @@ pub(crate) fn kobject_synth_uevent(kobj: &Kobject, data: &[u8]) -> Result<(), cr
 /// `uevent_store`: what writing to the `uevent` file of the device `kobj` does. The file
 /// does not keep the object.
 pub(crate) fn uevent_store(
-    kobj: &Arc<Kobject>,
+    kobj: &TcbArc<Kobject>,
 ) -> impl Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static {
-    let weak = Arc::downgrade(kobj);
+    let weak = TcbArc::downgrade(kobj);
     move |data: &[u8]| match weak.upgrade() {
         Some(kobj) => kobject_synth_uevent(&kobj, data)
             .inspect_err(|_| synth_uevent::log_device_refusal(&kobj)),
@@ -1700,7 +1701,7 @@ pub fn coldplug() -> usize {
 /// Depth-first walk emitting an ADD for every device kobject. A kobject is
 /// treated as a device iff it exposes a `uevent` attr (matching Linux's
 /// `dev->kobj` having a `uevent` sysfs file only for registered devices).
-fn coldplug_walk(kobj: &Arc<Kobject>, count: &mut usize) {
+fn coldplug_walk(kobj: &TcbArc<Kobject>, count: &mut usize) {
     if kobj.has_attr("uevent") {
         // No device is new, so devtmpfs gets no node.
         kobject_emit_uevent_env(kobj, UeventAction::Add, &[]);
@@ -1719,7 +1720,7 @@ fn coldplug_walk(kobj: &Arc<Kobject>, count: &mut usize) {
 /// Return `parent`'s child named `name`, creating an empty container
 /// kobject if it doesn't exist yet. Exposed so out-of-crate bridges can
 /// build shared paths like `/sys/devices/platform/...` idempotently.
-pub fn get_or_create_child(parent: &Arc<Kobject>, name: &str) -> Arc<Kobject> {
+pub fn get_or_create_child(parent: &TcbArc<Kobject>, name: &str) -> TcbArc<Kobject> {
     if let Some(c) = parent.get_child(name) {
         return c;
     }
@@ -1840,11 +1841,11 @@ static BLOCK_PUBLICATION: IrqSafeSpinLock<TcbMap<&'static str, BlockProjection>>
     IrqSafeSpinLock::new(TcbMap::new());
 
 fn block_node(
-    devices: &Arc<Kobject>,
+    devices: &TcbArc<Kobject>,
     dir: &str,
     name: &str,
     parent: Option<&str>,
-) -> Option<Arc<Kobject>> {
+) -> Option<TcbArc<Kobject>> {
     let container = block_host::lookup(devices, dir)?;
     match parent {
         Some(parent) => container.get_child(parent)?.get_child(name),
@@ -2044,7 +2045,7 @@ pub fn refresh_block_devices() {
         // Linux reports size in 512-byte sectors for every logical block size.
         // Sysfs must not retain an open block handle: device-mapper counts
         // guarded handles when deciding whether DM_DEV_REMOVE is busy.
-        let volume = Arc::downgrade(&dev.dev);
+        let volume = TcbArc::downgrade(&dev.dev);
         let stats = dev.stats.clone();
         kobject_add_attr(&kobj, "stat", move || {
             crate::procfs::aggregate::disk_stat_line(&stats, is_partition)
@@ -2061,7 +2062,7 @@ pub fn refresh_block_devices() {
             });
             format!("{sectors}\n")
         });
-        let volume = Arc::downgrade(&dev.dev);
+        let volume = TcbArc::downgrade(&dev.dev);
         kobject_add_attr(&kobj, "ro", move || {
             format!(
                 "{}\n",
@@ -2144,7 +2145,7 @@ pub fn refresh_block_devices() {
     populate_device_mapper_control(&root);
 }
 
-fn add_dm_attrs(node: &Arc<Kobject>, name: &'static str, id: narf_block::disk_policy::DevId) {
+fn add_dm_attrs(node: &TcbArc<Kobject>, name: &'static str, id: narf_block::disk_policy::DevId) {
     let dm = get_or_create_child(node, "dm");
     for attr in ["name", "uuid", "suspended"] {
         kobject_add_attr(&dm, attr, move || {
@@ -2168,7 +2169,7 @@ fn add_dm_attrs(node: &Arc<Kobject>, name: &'static str, id: narf_block::disk_po
     }
 }
 
-fn populate_device_mapper_control(root: &Arc<Kobject>) {
+fn populate_device_mapper_control(root: &TcbArc<Kobject>) {
     let devices = get_or_create_child(root, "devices");
     let virtual_devices = get_or_create_child(&devices, "virtual");
     let misc = get_or_create_child(&virtual_devices, "misc");
@@ -2201,7 +2202,7 @@ fn partition_parent(dev: &narf_block::registry::RegisteredBlockDevice) -> Option
 /// the reciprocal links after all canonical nodes exist. Both must exist:
 /// multipath's `sysfs_is_multipathed` and lsblk scan `holders/` on every
 /// device and report an error when the directory cannot be opened.
-fn add_block_stacking_dirs(node: &Arc<Kobject>, is_partition: bool) {
+fn add_block_stacking_dirs(node: &TcbArc<Kobject>, is_partition: bool) {
     let _ = get_or_create_child(node, "holders");
     if !is_partition {
         let _ = get_or_create_child(node, "slaves");
@@ -2210,7 +2211,11 @@ fn add_block_stacking_dirs(node: &Arc<Kobject>, is_partition: bool) {
 
 /// `device_dir`: no physical parent carries the controller strings, so
 /// they go in a `device/` directory of the disk itself.
-fn add_identity_attrs(node: &Arc<Kobject>, id: &Arc<narf_block::DiskIdentity>, device_dir: bool) {
+fn add_identity_attrs(
+    node: &TcbArc<Kobject>,
+    id: &Arc<narf_block::DiskIdentity>,
+    device_dir: bool,
+) {
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
@@ -2554,7 +2559,7 @@ fn publish_bindings() {
 /// statistics, each an empty line without a source. As in Linux,
 /// `wakeup_abort_count` shows `wakeup_count`.
 pub fn pm_wakeup_attr_group(
-    kobj: &Arc<Kobject>,
+    kobj: &TcbArc<Kobject>,
     device: narf_bus::wakeup::WakeupDevice,
     capable: bool,
 ) {
@@ -2891,12 +2896,12 @@ fn emit_block_event(name: &str, action: UeventAction) {
 }
 
 /// The canonical `/sys/devices/...` kobject of `entry`.
-fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
+fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<TcbArc<Kobject>> {
     published_block(entry.name)
 }
 
 /// The kobject of the published block device `name`.
-fn published_block(name: &str) -> Option<Arc<Kobject>> {
+fn published_block(name: &str) -> Option<TcbArc<Kobject>> {
     let (name, dir, parent) = BLOCK_PUBLICATION
         .lock()
         .get_key_value(name)
@@ -2908,7 +2913,7 @@ fn published_block(name: &str) -> Option<Arc<Kobject>> {
 /// The kobjects of `disk`'s partitions, to be taken before a change for
 /// [`partitions_changed`]: anyone may refresh the tree as soon as a partition
 /// is gone.
-pub(crate) fn partition_nodes(disk: &str) -> Vec<Arc<Kobject>> {
+pub(crate) fn partition_nodes(disk: &str) -> Vec<TcbArc<Kobject>> {
     let names: Vec<&'static str> = BLOCK_PUBLICATION
         .lock()
         .iter()
@@ -2925,7 +2930,7 @@ pub(crate) fn partition_nodes(disk: &str) -> Vec<Arc<Kobject>> {
 /// what [`partition_nodes`] gave.
 pub(crate) fn partitions_changed(
     disk: &str,
-    before: &[Arc<Kobject>],
+    before: &[TcbArc<Kobject>],
     change: &narf_block::registry::PartitionChange,
 ) {
     // The nodes in /dev go too, and with them what was set on them.
@@ -2934,7 +2939,7 @@ pub(crate) fn partitions_changed(
     }
     let announce = BLOCK_ADDS_EMITTED.load(core::sync::atomic::Ordering::Acquire);
     if announce {
-        let gone = |node: &&Arc<Kobject>| change.removed.iter().any(|e| e.name == node.name());
+        let gone = |node: &&TcbArc<Kobject>| change.removed.iter().any(|e| e.name == node.name());
         for kobj in before.iter().filter(gone) {
             kobject_emit_uevent(kobj, UeventAction::Remove);
         }
@@ -3077,7 +3082,7 @@ pub(crate) fn net_rx_queue_errno(errno: i32) -> FsError {
 /// device under another name or in another namespace: its queues are the same.
 ///
 /// With `emit` there is a uevent for each directory that comes or goes.
-fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str, moved: bool, emit: bool) {
+fn add_net_rx_queues(kobj: &TcbArc<Kobject>, name: &str, moved: bool, emit: bool) {
     let Some(hooks) = *NET_RX_QUEUE_HOOKS.lock() else {
         return;
     };
@@ -3142,7 +3147,7 @@ pub fn install_net_tx_queue_hooks(hooks: NetTxQueueHooks) {
 /// directories at or past the count are removed (a channel change
 /// lowered it), as `netdev_queue_update_kobjects` removes them. With `emit` there is
 /// a uevent for each directory that comes or goes.
-fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str, emit: bool) {
+fn add_net_tx_queues(kobj: &TcbArc<Kobject>, name: &str, emit: bool) {
     let Some(hooks) = *NET_TX_QUEUE_HOOKS.lock() else {
         return;
     };
@@ -3202,13 +3207,13 @@ fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str, emit: bool) {
 }
 
 /// [`get_or_create_child`] for the directory of a device of namespace `net_ns`.
-fn get_or_create_net_child(parent: &Arc<Kobject>, name: &str, net_ns: u64) -> Arc<Kobject> {
+fn get_or_create_net_child(parent: &TcbArc<Kobject>, name: &str, net_ns: u64) -> TcbArc<Kobject> {
     parent
         .get_child_in(name, net_ns)
         .unwrap_or_else(|| Kobject::new_child_in(parent.clone(), name, Some(net_ns)))
 }
 
-fn pci_net_dir(devices: &Arc<Kobject>, parent: &NetPciParent) -> Option<Arc<Kobject>> {
+fn pci_net_dir(devices: &TcbArc<Kobject>, parent: &NetPciParent) -> Option<TcbArc<Kobject>> {
     let host_name = format!("pci{:04x}:{:02x}", parent.segment, parent.bus);
     let slot_name = format!(
         "{:04x}:{:02x}:{:02x}.{}",
@@ -3222,11 +3227,11 @@ fn pci_net_dir(devices: &Arc<Kobject>, parent: &NetPciParent) -> Option<Arc<Kobj
 
 /// The directories that hold the net devices: `virtual/net`, and `net` of
 /// each PCI function that has one.
-fn net_dirs(devices: &Arc<Kobject>) -> Vec<Arc<Kobject>> {
+fn net_dirs(devices: &TcbArc<Kobject>) -> Vec<TcbArc<Kobject>> {
     let virtual_net = devices
         .get_child("virtual")
         .and_then(|virtual_devices| virtual_devices.get_child("net"));
-    let mut dirs: Vec<Arc<Kobject>> = virtual_net.into_iter().collect();
+    let mut dirs: Vec<TcbArc<Kobject>> = virtual_net.into_iter().collect();
     let hosts = devices.children_now();
     for host in hosts
         .iter()
@@ -3240,10 +3245,10 @@ fn net_dirs(devices: &Arc<Kobject>) -> Vec<Arc<Kobject>> {
 
 /// The directories of the device `name` of namespace `net_ns`, each with its parent.
 fn find_net_kobjects(
-    devices: &Arc<Kobject>,
+    devices: &TcbArc<Kobject>,
     net_ns: u64,
     name: &str,
-) -> Vec<(Arc<Kobject>, Arc<Kobject>)> {
+) -> Vec<(TcbArc<Kobject>, TcbArc<Kobject>)> {
     net_dirs(devices)
         .into_iter()
         .filter_map(|dir| {
@@ -3253,8 +3258,8 @@ fn find_net_kobjects(
         .collect()
 }
 
-fn remove_phy0_if_unused(root: &Arc<Kobject>, devices: &Arc<Kobject>) {
-    let net_has_phy80211 = |net: &Arc<Kobject>| {
+fn remove_phy0_if_unused(root: &TcbArc<Kobject>, devices: &TcbArc<Kobject>) {
+    let net_has_phy80211 = |net: &TcbArc<Kobject>| {
         let devices = net.children_now();
         let mut here = devices.iter().filter(|kobj| kobj.is_in(0));
         here.any(|kobj| kobj.get_symlink("phy80211").is_some())
@@ -3393,7 +3398,7 @@ fn net_dev_attr_hooks() -> Option<NetDevAttrHooks> {
 }
 
 /// `tun_attr_group`.
-fn publish_tun_attrs(kobj: &Arc<Kobject>, key: &str) {
+fn publish_tun_attrs(kobj: &TcbArc<Kobject>, key: &str) {
     let show = |key: &str, attr| net_dev_attr_hooks().and_then(|hooks| (hooks.tun_attr)(key, attr));
     for attr in ["tun_flags", "owner", "group"] {
         if show(key, attr).is_some() {
@@ -3404,7 +3409,7 @@ fn publish_tun_attrs(kobj: &Arc<Kobject>, key: &str) {
 }
 
 /// `bond_prepare_sysfs_group`: the `bonding` group of a bond device.
-fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
+fn publish_bonding_attrs(kobj: &TcbArc<Kobject>, name: &str) {
     let Some(hooks) = bonding_attr_hooks().filter(|hooks| (hooks.is_bond)(name)) else {
         return;
     };
@@ -3430,7 +3435,7 @@ fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
 
 /// `bond_kobj_init`, `bond_sysfs_slave_add` and their undoing: the
 /// `bonding_slave` directory of a device that is a bond's slave.
-fn publish_bonding_slave(kobj: &Arc<Kobject>, key: &str) {
+fn publish_bonding_slave(kobj: &TcbArc<Kobject>, key: &str) {
     const IFF_SLAVE: u32 = 0x800;
     let Some(hooks) = bonding_attr_hooks() else {
         return;
@@ -3458,7 +3463,7 @@ pub fn sync_bonding_slave(key: &str) {
 
 /// Call `publish` with `/sys/devices` and each directory that device `key` is
 /// published in.
-fn sync_net_kobjects(key: &str, publish: impl Fn(&Arc<Kobject>, &Arc<Kobject>)) {
+fn sync_net_kobjects(key: &str, publish: impl Fn(&TcbArc<Kobject>, &TcbArc<Kobject>)) {
     let _settle = SettleRemovals::after_unlock();
     let published = NET_PUBLICATION.lock();
     let Some((net_ns, name)) = published.get(key) else {
@@ -3511,7 +3516,7 @@ fn bridge_port_hooks() -> Option<BridgePortHooks> {
 /// The files `attrs`, each with its mode, of the directory `dir` that the bridge
 /// or the port `key` has; `show` and `store` pick what the hooks have for them.
 fn publish_bridge_attrs(
-    dir: &Arc<Kobject>,
+    dir: &TcbArc<Kobject>,
     key: &str,
     attrs: &'static [(&'static str, u16)],
     show: fn(&BridgePortHooks) -> BridgeShowFn,
@@ -3546,7 +3551,7 @@ type BridgeStoreFn = fn(&str, &str, &[u8]) -> Result<(), crate::FsError>;
 /// `br_sysfs_addbr` (its `bridge` and `brif`), `br_sysfs_addif` and the end of a
 /// port: the directory `brport` of a port with a link to its bridge, and a link
 /// to it in the bridge's `brif`.
-fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
+fn publish_bridge_port(devices: &TcbArc<Kobject>, kobj: &TcbArc<Kobject>, key: &str) {
     let Some(hooks) = bridge_port_hooks() else {
         return;
     };
@@ -3602,7 +3607,7 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
 
 /// Take the port `name` of namespace `net_ns` out of the `brif` that has it:
 /// its former bridge is not known.
-fn unlink_bridge_port(devices: &Arc<Kobject>, net_ns: u64, name: &str) {
+fn unlink_bridge_port(devices: &TcbArc<Kobject>, net_ns: u64, name: &str) {
     for dir in net_dirs(devices) {
         let devices = dir.children_now();
         let there = devices.iter().filter(|dev| dev.is_in(net_ns));
@@ -3649,7 +3654,7 @@ fn relative_path(from: &str, to: &str) -> String {
 
 /// `netdev_adjacent_sysfs_add` / `netdev_adjacent_sysfs_del`: the links in
 /// the directory of device `key` as its neighbours are now.
-fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
+fn publish_net_links(devices: &TcbArc<Kobject>, kobj: &TcbArc<Kobject>, key: &str) {
     let hook = *NET_LINKS_HOOK.lock();
     let Some(links_of) = hook else {
         return;
@@ -3826,10 +3831,10 @@ fn unpublish_net_iface_locked(
 }
 
 fn publish_net_iface_entry(
-    root: &Arc<Kobject>,
-    class_net: &Arc<Kobject>,
-    devices: &Arc<Kobject>,
-    virtual_net: &Arc<Kobject>,
+    root: &TcbArc<Kobject>,
+    class_net: &TcbArc<Kobject>,
+    devices: &TcbArc<Kobject>,
+    virtual_net: &TcbArc<Kobject>,
     info: &NetIfaceInfo,
     emit: bool,
     moved: bool,
@@ -3846,7 +3851,7 @@ fn publish_net_iface_entry(
     for (existing_net_dir, existing_kobj) in find_net_kobjects(devices, net_ns, &name_owned) {
         let same_parent = canonical_net_dir
             .as_ref()
-            .is_some_and(|canonical| Arc::ptr_eq(&existing_net_dir, canonical));
+            .is_some_and(|canonical| TcbArc::ptr_eq(&existing_net_dir, canonical));
         if !same_parent {
             if emit {
                 net_queues::remove(&existing_kobj);
@@ -4275,10 +4280,10 @@ fn input_device_changed(
 /// A `/dev/input` node beside `eventN` as a device of its own under
 /// `parent`, `devpath` being where that is below `/sys/devices`.
 fn publish_legacy_input_node(
-    parent: &Arc<Kobject>,
+    parent: &TcbArc<Kobject>,
     devpath: &str,
     node: crate::devfs_input::legacy::LegacyNode,
-) -> Arc<Kobject> {
+) -> TcbArc<Kobject> {
     let (name, minor) = (node.name(), node.minor());
     let kobj = Kobject::new_child(parent.clone(), name.clone());
     kobject_add_attr(&kobj, "dev", move || format!("13:{minor}\n"));
@@ -4787,7 +4792,7 @@ fn show_u32(slot: &'static AtomicU32) -> impl Fn() -> String {
     move || format!("{}\n", slot.load(Ordering::Relaxed))
 }
 
-fn populate_thp_dir(mm: &Arc<Kobject>) {
+fn populate_thp_dir(mm: &TcbArc<Kobject>) {
     let thp = get_or_create_child(mm, "transparent_hugepage");
     // THP_ENABLED stores the index into THP_ENABLED_CHOICES reversed so the
     // default (0) is `never`; map both ways here.
@@ -5004,7 +5009,7 @@ pub fn populate_numa_nodes() {
     }
 }
 
-fn populate_numa_node(node_dir: &Arc<Kobject>, node: u32) -> Arc<Kobject> {
+fn populate_numa_node(node_dir: &TcbArc<Kobject>, node: u32) -> TcbArc<Kobject> {
     let name = format!("node{}", node);
     let kobj = get_or_create_child(node_dir, &name);
     hugetlb::populate_node(&kobj, node);
@@ -5316,10 +5321,10 @@ pub(super) fn populate_test_cpu_devices() {
 }
 
 fn populate_cpu_devices_with(
-    root: &Arc<Kobject>,
+    root: &TcbArc<Kobject>,
     locations: &[CpuLocation],
     online_mask: fn() -> CpuMask,
-) -> Arc<Kobject> {
+) -> TcbArc<Kobject> {
     let devices = get_or_create_child(root, "devices");
     let system = get_or_create_child(&devices, "system");
     let cpu_dir = get_or_create_child(&system, "cpu");
@@ -5465,7 +5470,7 @@ fn group_masks<K: PartialEq>(
     group_of.into_iter().map(|g| shared[g].clone()).collect()
 }
 
-fn populate_smt(cpu: &Arc<Kobject>, locations: &[CpuLocation], online: fn() -> CpuMask) {
+fn populate_smt(cpu: &TcbArc<Kobject>, locations: &[CpuLocation], online: fn() -> CpuMask) {
     let mut cores: Vec<(CpuLocation, CpuMask)> = Vec::new();
     for (id, &location) in locations.iter().enumerate() {
         if let Some((_, mask)) = cores.iter_mut().find(|(core, _)| *core == location) {
@@ -5586,7 +5591,7 @@ kernel_test_in!("filesystem/sysfs/lscpu", smoke_sysfs_lscpu_siblings);
 /// buffer in use, which NARF has not.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn populate_arm_pmu(
-    devices: &Arc<Kobject>,
+    devices: &TcbArc<Kobject>,
     pmu: &'static narf_arch::aarch64::pmu::ArmPmu,
 ) {
     use narf_arch::aarch64::pmu_events::{EVENT_ATTRS, FORMAT_ATTRS};
@@ -5684,7 +5689,6 @@ pub use perf_x86::{install_perf_rdpmc_hooks, PerfRdpmcHooks};
 pub(crate) mod perf_x86 {
     use alloc::format;
     use alloc::string::{String, ToString};
-    use alloc::sync::Arc;
 
     use narf_arch::x86_64::pmu_hybrid::{CorePmu, Topology};
 
@@ -5693,6 +5697,7 @@ pub(crate) mod perf_x86 {
     };
     use crate::FsError;
     use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::tcb_arena::TcbArc;
 
     /// The cpu PMU's `rdpmc` attribute as the perf core serves it: Linux
     /// `get_attr_rdpmc` and the part of `set_attr_rdpmc` after `kstrtoul`.
@@ -6413,7 +6418,7 @@ pub(crate) mod perf_x86 {
     ///
     /// `topology` is called once now for the device set and attribute
     /// visibility, and again on every read of a hybrid PMU's `cpus`.
-    pub(crate) fn populate_core_pmus<T>(devices: &Arc<Kobject>, ident: &X86PmuIdent, topology: T)
+    pub(crate) fn populate_core_pmus<T>(devices: &TcbArc<Kobject>, ident: &X86PmuIdent, topology: T)
     where
         T: Fn() -> Topology + Clone + Send + Sync + 'static,
     {
@@ -6461,7 +6466,7 @@ pub(crate) mod perf_x86 {
     /// `group_format_evtsel_ext`, `group_format_acr` and (hybrid)
     /// `hybrid_group_format_extra`.
     fn populate_formats(
-        dir: &Arc<Kobject>,
+        dir: &TcbArc<Kobject>,
         ident: &X86PmuIdent,
         topo: &Topology,
         model: &IntelModel,
@@ -6519,7 +6524,7 @@ pub(crate) mod perf_x86 {
     /// `hybrid_group_events_td`, `_mem` and `_tsx`.
     #[allow(clippy::too_many_arguments)]
     fn populate_events(
-        dir: &Arc<Kobject>,
+        dir: &TcbArc<Kobject>,
         ident: &X86PmuIdent,
         topo: &Topology,
         model: &IntelModel,
@@ -6568,7 +6573,7 @@ pub(crate) mod perf_x86 {
 
     /// The `cpu` PMU of an AMD CPU: `amd_format_attr`, `amd_event_map`'s events
     /// as `amd_event_sysfs_show` prints them, and `amd_attr_update`.
-    fn populate_amd_cpu(devices: &Arc<Kobject>, ident: &X86PmuIdent) {
+    fn populate_amd_cpu(devices: &TcbArc<Kobject>, ident: &X86PmuIdent) {
         use narf_arch::x86_64::pmu_events::{resolve_hardware_on, PmuModel};
         let cpu = get_or_create_child(devices, "cpu");
         add_text(&cpu, "type", "4\n".to_string());
@@ -6624,7 +6629,7 @@ pub(crate) mod perf_x86 {
 /// Attach a writable `uevent` attr to `kobj` whose show-fn returns `text` and
 /// whose store-fn re-broadcasts the device's uevent (coldplug trigger). The
 /// weak upgrade breaks the closure↔kobject Arc cycle.
-fn add_writable_uevent(kobj: &Arc<Kobject>, text: String) {
+fn add_writable_uevent(kobj: &TcbArc<Kobject>, text: String) {
     kobject_add_writable_attr(kobj, "uevent", move || text.clone(), uevent_store(kobj));
 }
 
@@ -6796,7 +6801,7 @@ pub fn add_alarmtimer_device(name: &'static str) {
 /// `device_add` for a platform device that may wake the system, at `path` below
 /// `/sys` and bound to `driver`: its files, and its links to the platform bus and
 /// the driver and theirs to it. `name` is its `dev_name`.
-fn platform_device_add(device: &Arc<Kobject>, path: &str, name: &'static str, driver: &str) {
+fn platform_device_add(device: &TcbArc<Kobject>, path: &str, name: &'static str, driver: &str) {
     let modalias = format!("platform:{driver}\n");
     let uevent = format!("DRIVER={driver}\nMODALIAS={modalias}");
     kobject_add_attr(device, "modalias", move || modalias.clone());
@@ -7206,7 +7211,8 @@ pub struct SysFs {
 }
 
 /// The sysfs of each network namespace, while something has it.
-static INSTANCES: IrqSafeSpinLock<TcbMap<u64, Weak<SysFs>>> = IrqSafeSpinLock::new(TcbMap::new());
+static INSTANCES: IrqSafeSpinLock<TcbMap<u64, TcbWeak<SysFs>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 
 impl Default for SysFs {
     fn default() -> Self {
@@ -7230,17 +7236,17 @@ impl SysFs {
 
     /// `kernfs_get_tree`, `kernfs_test_super`: the sysfs of `net_ns`, the one that
     /// is there if there is one.
-    pub fn for_mount(net_ns: u64) -> Arc<dyn FsInstance> {
-        let new = shared_arc(Self::of_net_ns(net_ns));
+    pub fn for_mount(net_ns: u64) -> TcbArc<dyn FsInstance> {
+        let new = TcbArc::new(Self::of_net_ns(net_ns));
         let mut instances = INSTANCES.lock();
-        let there = instances.get(&net_ns).and_then(Weak::upgrade);
+        let there = instances.get(&net_ns).and_then(|fs| fs.upgrade());
         let Some(there) = there else {
             instances.retain(|_, fs| fs.strong_count() != 0);
-            instances.insert(net_ns, Arc::downgrade(&new));
+            instances.insert(net_ns, TcbArc::downgrade(&new));
             return new;
         };
         drop(instances);
-        let there: Arc<dyn FsInstance> = there;
+        let there: TcbArc<dyn FsInstance> = there;
         if crate::active_of(&*there).is_none() && crate::sb_flags::of(&there) != 0 {
             // The superblock was shut down, though something still has the object:
             // the new one starts afresh.
@@ -7261,8 +7267,8 @@ impl SysFs {
 }
 
 impl FsInstance for SysFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(SysRoot { sb: self.info() })
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(SysRoot { sb: self.info() })
     }
     fn name(&self) -> &str {
         "sysfs"
@@ -7302,25 +7308,25 @@ impl DirOps for SysRoot {
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         get_root().chmod(SELF, perms)
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let kobj = get_root();
         // Text attrs: use find_attr_key so any dynamically-registered attr
         // is visible without a separate static allowlist.
         if let Some(attr_s) = kobj.find_attr_key(name) {
-            return Some(Arc::new(SysAttrFile::new(kobj.clone(), attr_s, self.sb)));
+            return Some(TcbArc::new(SysAttrFile::new(kobj.clone(), attr_s, self.sb)));
         }
         // Sub-kobjects look like directories
         if let Some(kobj) = kobj.get_child(name) {
             let sb = self.sb;
-            return Some(Arc::new(SysDirMarker { kobj, sb }));
+            return Some(TcbArc::new(SysDirMarker { kobj, sb }));
         }
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let kobj = get_root().get_child(name)?;
         let sb = self.sb;
-        Some(Arc::new(SysNetDir { kobj, sb }))
+        Some(TcbArc::new(SysNetDir { kobj, sb }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -7369,14 +7375,14 @@ impl DirOps for SysRoot {
 /// `sb` shows it.
 #[derive(Debug, Clone)]
 struct SysNetDir {
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
     sb: SuperInfo,
 }
 
 /// The directory of `kobj` as the sysfs of network namespace `net_ns` has it.
 #[doc(hidden)]
-pub(crate) fn __net_dir_for_test(kobj: &Arc<Kobject>, net_ns: u64) -> Arc<dyn DirOps> {
-    Arc::new(SysNetDir {
+pub(crate) fn __net_dir_for_test(kobj: &TcbArc<Kobject>, net_ns: u64) -> TcbArc<dyn DirOps> {
+    TcbArc::new(SysNetDir {
         kobj: kobj.clone(),
         sb: SysFs::of_net_ns(net_ns).info(),
     })
@@ -7401,11 +7407,11 @@ impl DirOps for SysNetDir {
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         self.kobj.chmod(SELF, perms)
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Text attrs: use find_attr_key so any dynamically-registered attr
         // (backlight, leds, hwmon, etc.) is visible without a static list.
         if let Some(attr_s) = self.kobj.find_attr_key(name) {
-            return Some(Arc::new(SysAttrFile::new(
+            return Some(TcbArc::new(SysAttrFile::new(
                 self.kobj.clone(),
                 attr_s,
                 self.sb,
@@ -7418,7 +7424,7 @@ impl DirOps for SysNetDir {
         // card's PCI `config` blob (libdrm reads it to identify the device)
         // and `/sys/kernel/notes`.
         if let Some(bin) = self.kobj.find_bin_attr_key(name) {
-            return Some(Arc::new(SysBinAttrFile {
+            return Some(TcbArc::new(SysBinAttrFile {
                 kobj: self.kobj.clone(),
                 attr_name: bin,
                 sb: self.sb,
@@ -7426,7 +7432,7 @@ impl DirOps for SysNetDir {
         }
         // Symlinks (subsystem/device/driver, …) — readlink reads the target.
         if let Some(link) = self.kobj.symlink_in(name, self.sb.net_ns) {
-            return Some(Arc::new(SysSymlinkFile {
+            return Some(TcbArc::new(SysSymlinkFile {
                 target: link.target.into(),
                 ino: link.ino,
                 node: LinkNode {
@@ -7438,15 +7444,15 @@ impl DirOps for SysNetDir {
         // Child dirs look like files so resolve() can stat them
         let sb = self.sb;
         if let Some(kobj) = self.kobj.get_child_in(name, sb.net_ns) {
-            return Some(Arc::new(SysDirMarker { kobj, sb }));
+            return Some(TcbArc::new(SysDirMarker { kobj, sb }));
         }
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let sb = self.sb;
         let kobj = self.kobj.get_child_in(name, sb.net_ns)?;
-        Some(Arc::new(Self { kobj, sb }))
+        Some(TcbArc::new(Self { kobj, sb }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -7524,7 +7530,7 @@ impl DirOps for SysNetDir {
 /// A directory of the sysfs of the initial network namespace.
 #[derive(Debug, Clone)]
 pub struct SysKobjDir {
-    pub kobj: Arc<Kobject>,
+    pub kobj: TcbArc<Kobject>,
 }
 
 impl SysKobjDir {
@@ -7555,10 +7561,10 @@ impl DirOps for SysKobjDir {
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
         self.kobj.chmod(SELF, perms)
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.dir().lookup(name)
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.dir().lookup_dir(name)
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -7590,7 +7596,7 @@ impl DirOps for SysKobjDir {
 /// `DirOps`, so `ls` (and libudev's `/sys/class/*` scan) saw it empty.
 #[derive(Debug)]
 struct SysDirMarker {
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
     sb: SuperInfo,
 }
 
@@ -7628,8 +7634,8 @@ impl FileOps for SysDirMarker {
             mtime_cycles: 0,
         }
     }
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
-        Some(Arc::new(SysNetDir {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
+        Some(TcbArc::new(SysNetDir {
             kobj: self.kobj.clone(),
             sb: self.sb,
         }))
@@ -7694,7 +7700,7 @@ impl FileOps for SysSymlinkFile {
 /// registered reader at an arbitrary offset. Linux ref: `struct
 /// bin_attribute` (include/linux/sysfs.h).
 struct SysBinAttrFile {
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
     attr_name: &'static str,
     sb: SuperInfo,
 }
@@ -7712,7 +7718,7 @@ impl FileOps for SysBinAttrFile {
         &self,
         flags: u32,
         _context: &dyn crate::IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         node_attrs::may_open(self.stat().mode.perms, true, flags)?;
         Ok(None)
     }
@@ -7797,7 +7803,7 @@ struct AttrEvents {
 }
 
 struct SysAttrFile {
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
     /// The key into `kobj.attrs`; must be `&'static str` because it
     /// is stored as such in the `BTreeMap`.
     attr_name: &'static str,
@@ -7810,7 +7816,7 @@ struct SysAttrFile {
 }
 
 impl SysAttrFile {
-    fn new(kobj: Arc<Kobject>, attr_name: &'static str, sb: SuperInfo) -> Self {
+    fn new(kobj: TcbArc<Kobject>, attr_name: &'static str, sb: SuperInfo) -> Self {
         let events = kobj
             .attr_events
             .lock()
@@ -7891,16 +7897,16 @@ impl FileOps for SysAttrFile {
         &self,
         flags: u32,
         _context: &dyn crate::IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let stores = self.kobj.attr_is_writable(self.attr_name);
         node_attrs::may_open(self.perms(), stores, flags)?;
         Ok(self.open_instance())
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         // Path lookup may be cached; only dup/fork share an open's cursor.
         let file = Self::new(self.kobj.clone(), self.attr_name, self.sb);
-        Some(Arc::new(file))
+        Some(TcbArc::new(file))
     }
 
     fn poll_readiness(&self) -> u32 {

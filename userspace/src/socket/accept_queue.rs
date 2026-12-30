@@ -16,14 +16,14 @@
 //! The backlog of a listener is for these connections and those from other hosts together,
 //! so the listener in the stack counts them too (`narf_net::tcp::backlog`).
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::POLL_IN;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use narf_lib::sysctl::tcp::Tunables;
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 use narf_net::netlink_diag::DiagRequest;
 use narf_net::tcp::backlog::{self, Waiting, WithinHost};
@@ -74,17 +74,17 @@ pub(super) struct HalfOpen {
     /// The listener's end, which has the counters.
     end: End,
     net_ns_id: u64,
-    listener: Weak<SocketFile>,
+    listener: TcbWeak<SocketFile>,
     /// Where the listener waits for connections.
     readiness: Arc<Readiness>,
     /// The socket that nobody will accept any more.
-    orphan: IrqSafeSpinLock<Option<Arc<SocketFile>>>,
+    orphan: IrqSafeSpinLock<Option<TcbArc<SocketFile>>>,
 }
 
 /// Those of [`HalfOpen::orphan`] whose client has sent something: it is reset, as with every
 /// connection that is closed before `accept` returned it. And the listeners that a timer has
 /// looked at.
-static TO_RESET: IrqSafeSpinLock<TcbChunks<Arc<SocketFile>>> =
+static TO_RESET: IrqSafeSpinLock<TcbChunks<TcbArc<SocketFile>>> =
     IrqSafeSpinLock::new(TcbChunks::new());
 /// Those which have been reset: they leave the queue of their listener.
 static TO_FORGET: IrqSafeSpinLock<TcbChunks<Arc<HalfOpen>>> =
@@ -93,7 +93,7 @@ static RESET_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(reset_work));
 
 /// Let go of `socket` in a work. The last reference to a socket ends it, and its network
 /// namespace may end with it, which is not for a timer to do.
-fn end_in_work(socket: Arc<SocketFile>) {
+fn end_in_work(socket: TcbArc<SocketFile>) {
     TO_RESET.lock().push(socket);
     // SAFETY: a static work, which is never freed. One that is pending finds this socket too.
     let _ = unsafe { schedule_work(&RESET_WORK) };
@@ -131,7 +131,7 @@ fn timeout_ns(timeouts: u8) -> u64 {
 impl HalfOpen {
     /// For a connection to `listener`, whose end is `end`. The caller has not locked the
     /// state of the listener.
-    pub(super) fn new(listener: &Arc<SocketFile>, end: End) -> Arc<Self> {
+    pub(super) fn new(listener: &TcbArc<SocketFile>, end: End) -> Arc<Self> {
         let within = match &*listener.state.lock() {
             SocketState::InetListener { pending, .. }
             | SocketState::Inet6Listener { pending, .. } => Some(pending.within.clone()),
@@ -148,7 +148,7 @@ impl HalfOpen {
             net_ns_id: listener.net_ns_id(),
             // One that does not listen any more takes no connection.
             within: within.unwrap_or_else(|| TcbArc::new(WithinHost::default())),
-            listener: Arc::downgrade(listener),
+            listener: TcbArc::downgrade(listener),
             readiness: listener.listener_readiness.clone(),
             orphan: IrqSafeSpinLock::new(None),
         };
@@ -341,7 +341,7 @@ impl HalfOpen {
     }
 
     /// `socket` is the end of a connection that its listener has forgotten.
-    fn keep(&self, socket: Arc<SocketFile>) {
+    fn keep(&self, socket: TcbArc<SocketFile>) {
         // A connection that nobody accepts holds no port.
         socket.tcp_release_port();
         *self.orphan.lock() = Some(socket);
@@ -353,7 +353,7 @@ impl HalfOpen {
 
     /// The listener stops, and `socket` is not established: the client does not notice
     /// until it sends something.
-    fn leave(self: &Arc<Self>, socket: Arc<SocketFile>) {
+    fn leave(self: &Arc<Self>, socket: TcbArc<SocketFile>) {
         // A connection that nobody accepts holds no port.
         socket.tcp_release_port();
         *self.orphan.lock() = Some(socket);
@@ -397,7 +397,7 @@ fn timed_out(timer: TimerRef) {
 /// One connection.
 #[derive(Debug)]
 struct Child {
-    socket: Arc<SocketFile>,
+    socket: TcbArc<SocketFile>,
     /// When it was established, unless [`Self::half_open`] says that.
     turn: u64,
     half_open: Option<Arc<HalfOpen>>,
@@ -480,7 +480,7 @@ impl AcceptQueue {
     /// `half_open`. Whether `accept` may return it.
     pub(super) fn push_back(
         &mut self,
-        socket: Arc<SocketFile>,
+        socket: TcbArc<SocketFile>,
         half_open: Option<Arc<HalfOpen>>,
     ) -> bool {
         match &half_open {
@@ -501,7 +501,7 @@ impl AcceptQueue {
     }
 
     /// `reqsk_queue_remove`: the connection that was established first.
-    pub(super) fn pop_front(&mut self) -> Option<Arc<SocketFile>> {
+    pub(super) fn pop_front(&mut self) -> Option<TcbArc<SocketFile>> {
         let first = match self.deferring {
             false => 0,
             true => {
@@ -523,7 +523,7 @@ impl AcceptQueue {
     }
 
     /// The socket of `half_open`, which leaves the queue without having been established.
-    fn forget(&mut self, half_open: &Arc<HalfOpen>) -> Option<Arc<SocketFile>> {
+    fn forget(&mut self, half_open: &Arc<HalfOpen>) -> Option<TcbArc<SocketFile>> {
         let is_it = |child: &Child| match &child.half_open {
             Some(of_child) => Arc::ptr_eq(of_child, half_open),
             None => false,

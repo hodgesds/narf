@@ -18,6 +18,7 @@ use core::fmt::Write;
 use narf_filesystem::sysfs::{
     acpi_bus, class_glue, kobject_add_attr, kobject_add_fallible_attr, kobject_add_uevent_attr,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Copy)]
 enum Unit {
@@ -218,7 +219,7 @@ pub(super) fn publish(path: &str, name: &'static str, slot: u8, info: &SbsInfo) 
 }
 
 fn attach(
-    node: &Arc<narf_filesystem::sysfs::Kobject>,
+    node: &TcbArc<narf_filesystem::sysfs::Kobject>,
     name: &'static str,
     date: ManufactureDate,
     serial: u16,

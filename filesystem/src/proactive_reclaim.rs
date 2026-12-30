@@ -7,7 +7,7 @@
 //! to `memory.reclaim` of a cgroup or to `/sys/devices/system/node/nodeN/reclaim`.
 
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_memory::direct_reclaim::reclaim_proactively;
 use narf_memory::memcg::MAX_RECLAIM_RETRIES;
@@ -80,7 +80,7 @@ fn reclaim_node(node: usize, buf: &[u8]) -> Result<(), FsError> {
 }
 
 /// `reclaim_register_node`.
-pub(crate) fn register_node(kobj: &Arc<Kobject>, node: usize) {
+pub(crate) fn register_node(kobj: &TcbArc<Kobject>, node: usize) {
     kobject_add_writable_attr(kobj, "reclaim", String::new, move |buf| {
         reclaim_node(node, buf)
     });

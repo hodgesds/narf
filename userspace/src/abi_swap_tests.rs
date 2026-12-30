@@ -38,8 +38,8 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(data: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(data: Vec<u8>) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             data: IrqSafeSpinLock::new(data),
             trims: IrqSafeSpinLock::new(Vec::new()),
         })
@@ -766,7 +766,7 @@ fn run<T>(future: narf_filesystem::FsFuture<'_, T>) -> Result<T, FsError> {
 }
 
 /// A memfd with a page full of each of `bytes`.
-fn shmem_file(bytes: &[u8]) -> Result<Arc<dyn FileOps>, &'static str> {
+fn shmem_file(bytes: &[u8]) -> Result<narf_lib::tcb_arena::TcbArc<dyn FileOps>, &'static str> {
     let file = memfs::new_shmem_file();
     for (index, byte) in (0u64..).zip(bytes) {
         let page = alloc::vec![*byte; PAGE];

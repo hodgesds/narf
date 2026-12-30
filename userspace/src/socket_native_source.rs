@@ -5,9 +5,9 @@
 //! Exact actual generic socket source; never keep SocketFile alive for an AP.
 use super::*;
 impl GenericReplyEndpoint {
-    pub(super) fn capture(socket: &Arc<SocketFile>, portid: u32) -> Self {
+    pub(super) fn capture(socket: &TcbArc<SocketFile>, portid: u32) -> Self {
         Self {
-            socket: Arc::downgrade(socket),
+            socket: TcbArc::downgrade(socket),
             namespace: socket.net_ns_id(),
             portid,
             source: socket.native_source.lock().observe(),

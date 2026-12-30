@@ -5,12 +5,10 @@
 //! Retained AP work and exact concrete-interface publication.
 use super::*;
 use crate::platform::ap_control::ApControlAuthority;
-use alloc::{
-    boxed::Box,
-    sync::{Arc, Weak},
-};
+use alloc::{boxed::Box, sync::Arc};
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 use narf_net::Interface;
 
 pub(crate) enum Request {
@@ -40,7 +38,7 @@ pub(crate) fn progress() -> Result<bool, Error> {
         Poll::Pending => Ok(false),
     }
 }
-pub(crate) async fn cleanup(iface: Weak<crate::iface::Mt76Iface>) -> Result<(), Error> {
+pub(crate) async fn cleanup(iface: TcbWeak<crate::iface::Mt76Iface>) -> Result<(), Error> {
     let concrete = iface.upgrade().ok_or(Error::Authority)?;
     concrete
         .ap_cleanup_current()
@@ -151,7 +149,7 @@ impl Drop for Caller {
 /// The actual registered iface supplies this weak identity after check_for.
 /// No new authority is created by retaining a result cell or cancellation flag.
 pub(crate) async fn request(
-    iface: Weak<crate::iface::Mt76Iface>,
+    iface: TcbWeak<crate::iface::Mt76Iface>,
     authority: Arc<ApControlAuthority>,
     operation: Request,
 ) -> Result<Reply, Error> {
@@ -222,7 +220,7 @@ pub(crate) async fn request(
 /// result. A dropped borrowed callback cannot strand an uncommitted beacon.
 pub(super) async fn run_session<B: Backend>(
     session: &mut Session<B>,
-    iface: Weak<crate::iface::Mt76Iface>,
+    iface: TcbWeak<crate::iface::Mt76Iface>,
     authority: Arc<ApControlAuthority>,
     operation: Request,
     alive: Arc<AtomicBool>,

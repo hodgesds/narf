@@ -6,6 +6,8 @@
 use super::*;
 #[cfg(feature = "container")]
 use crate::namespaces::{HeldNs, NsFlavour};
+#[cfg(feature = "container")]
+use narf_lib::tcb_arena::TcbArc;
 
 /// The namespaces that `setns` with a pidfd takes, in the order in which
 /// `validate_nsset` installs them.
@@ -104,8 +106,8 @@ fn join(caller: u64, set: &[HeldNs]) -> Result<(), i64> {
         // "Update the pwd and root". Nobody else has them
         // (`setns_install_check`), and where they were is in the namespace that
         // the caller left.
-        let pin = || Some((Arc::clone(&root.root), root.id));
-        let active = || Some(Arc::clone(&root.active));
+        let pin = || Some((TcbArc::clone(&root.root), root.id));
+        let active = || Some(TcbArc::clone(&root.active));
         set_fs_root(caller, root.path.clone(), active(), pin());
         set_fs_pwd(caller, alloc::string::String::from("/"), active(), pin());
     }

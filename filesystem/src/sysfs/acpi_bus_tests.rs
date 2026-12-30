@@ -10,12 +10,12 @@
 //! groups, and `firmware_node` / `physical_node[N]` binding.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn s(v: &str) -> String {
     String::from(v)
@@ -99,7 +99,7 @@ fn fixture() -> Vec<AcpiSysfsDevice> {
     alloc::vec![root, sybus, pci0, bridge, power, scu, button]
 }
 
-fn walk(root: &Arc<Kobject>, path: &[&str]) -> Result<Arc<Kobject>, &'static str> {
+fn walk(root: &TcbArc<Kobject>, path: &[&str]) -> Result<TcbArc<Kobject>, &'static str> {
     path.iter()
         .try_fold(root.clone(), |node, part| node.get_child(part))
         .ok_or("expected sysfs directory missing")
@@ -304,7 +304,7 @@ fn smoke_sysfs_acpi_bind_physical_nodes() -> TestResult {
             "physical_node1 link",
         )?;
         check(
-            primary_in(&slot, "\\_SB.PCI0").is_some_and(|p| Arc::ptr_eq(&p, &host)),
+            primary_in(&slot, "\\_SB.PCI0").is_some_and(|p| TcbArc::ptr_eq(&p, &host)),
             "primary physical node",
         )?;
         check(
@@ -320,7 +320,7 @@ fn smoke_sysfs_acpi_bind_physical_nodes() -> TestResult {
             "unbind left a link",
         )?;
         check(
-            primary_in(&slot, "\\_SB.PCI0").is_some_and(|p| Arc::ptr_eq(&p, &pdev)),
+            primary_in(&slot, "\\_SB.PCI0").is_some_and(|p| TcbArc::ptr_eq(&p, &pdev)),
             "primary after unbind",
         )?;
         // The freed id 0 is reused.
@@ -330,7 +330,7 @@ fn smoke_sysfs_acpi_bind_physical_nodes() -> TestResult {
             "physical_node id not reused",
         )?;
         check(
-            primary_in(&slot, "\\_SB.PCI0").is_some_and(|p| Arc::ptr_eq(&p, &host)),
+            primary_in(&slot, "\\_SB.PCI0").is_some_and(|p| TcbArc::ptr_eq(&p, &host)),
             "list not kept sorted by id",
         )?;
         check(primary_in(&slot, "\\_SB.SCU0").is_none(), "unbound primary")?;
@@ -377,7 +377,7 @@ fn smoke_sysfs_acpi_platform_device() -> TestResult {
         let pdev = platform_device_in(&slot, "\\_SB.PCI0", "narf-test")
             .ok_or("no platform device for a present device")?;
         check(
-            Arc::ptr_eq(&pdev, &walk(&root, &["devices", "platform", "PNP0A08:00"])?),
+            TcbArc::ptr_eq(&pdev, &walk(&root, &["devices", "platform", "PNP0A08:00"])?),
             "not under /sys/devices/platform",
         )?;
         check(
@@ -404,14 +404,14 @@ fn smoke_sysfs_acpi_platform_device() -> TestResult {
         )?;
         check(
             platform_device_in(&slot, "\\_SB.PCI0", "narf-test")
-                .is_some_and(|again| Arc::ptr_eq(&again, &pdev)),
+                .is_some_and(|again| TcbArc::ptr_eq(&again, &pdev)),
             "second call made another device",
         )?;
         // The ACPI parent's primary physical node is the parent.
         let child = platform_device_in(&slot, "\\_SB.PCI0.P0ST", "narf-test")
             .ok_or("no platform device for the child")?;
         check(
-            Arc::ptr_eq(
+            TcbArc::ptr_eq(
                 &child,
                 &walk(&root, &["devices", "platform", "PNP0A08:00", "LNXPOWER:00"])?,
             ),
