@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 
 use narf_filesystem::{FileOps, FsError, FsFuture, MmapBacking, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr};
+use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr, VmaAdvice};
 
 use crate::abi_test_support::*;
 
@@ -370,6 +370,56 @@ fn smoke_abi_shared_object_moves_of_a_segment_are_told() -> TestResult {
 kernel_test_in!(
     "syscall_abi/shared_object",
     smoke_abi_shared_object_moves_of_a_segment_are_told
+);
+
+/// A fork while a call changes a part of an attachment gives the child the mappings that there
+/// are then, and `shm_nattch` counts them for both, until the child goes.
+fn smoke_abi_shared_object_fork_during_a_change_counts_mappings() -> TestResult {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    with_space(|space| {
+        let id = call(Syscall::Shmget.raw(), a2(0, 3 * PAGE, IPC_CREAT | 0o600))
+            .filter(|id| *id > 0)
+            .ok_or("setup: shmget failed")? as u64;
+        let mappings = || segment_told(id).map(|told| told.0);
+        let verdict = (|| -> Result<(), &'static str> {
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .ok_or("setup: shmat failed")? as u64;
+            if mappings() != Some(1) {
+                return Err("a new attachment is not one mapping");
+            }
+            let (from, to) = (base + PAGE, base + 2 * PAGE);
+            let change = || -> Result<AddressSpace, &'static str> {
+                space
+                    .with_vma_transaction(|| {
+                        // SAFETY: the VMA transaction is held.
+                        unsafe { space.advise_vmas_locked(from, to, VmaAdvice::DontDump) }
+                    })
+                    .map_err(|_| "setup: the change failed")?;
+                // SAFETY: the parent has a live root, and the test owns the child.
+                unsafe { space.clone_for_fork() }.map_err(|_| "fork failed")
+            };
+            let child = crate::handlers::with_shm_modify(space, from, to, change)?;
+            if mappings() != Some(6) {
+                return Err("the mappings of parent and child do not count each");
+            }
+            drop(child);
+            if mappings() != Some(3) {
+                return Err("the mappings of the child did not go with it");
+            }
+            if call(Syscall::Shmdt.raw(), a0(base)) != Some(0) || mappings() != Some(0) {
+                return Err("shmdt left something attached");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shared_object",
+    smoke_abi_shared_object_fork_during_a_change_counts_mappings
 );
 
 /// `ksys_shmdt` goes by the mappings: the one at the address, whatever its length, and then

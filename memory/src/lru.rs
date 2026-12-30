@@ -6,7 +6,8 @@
 // `lru_activate`, `lru_deactivate`, `lru_deactivate_file`, `lru_lazyfree`, `lru_move_tail`,
 // `folio_batch_move_lru`, `lru_add_drain`), mm/vmscan.c (`isolate_lru_folios`,
 // `move_folios_to_lru`), mm/memcontrol.c (`mem_cgroup_update_lru_size`,
-// `lru_reparent_memcg`, `mem_cgroup_iter`), kernel/cgroup/cgroup.c (`css_next_descendant_pre`).
+// `lru_reparent_memcg`, `mem_cgroup_iter`, `invalidate_reclaim_iterators`),
+// kernel/cgroup/cgroup.c (`css_next_descendant_pre`).
 
 //! The pages of programs and of files, in the order of their last use.
 //!
@@ -673,9 +674,10 @@ impl Iterator for Turns {
                 return None;
             }
             let at = lists.cursor.load(Ordering::Acquire);
-            // One that is gone is no place to go on from (`invalidate_reclaim_iterators`).
-            let (next, walk) = if at == root || (is_online(at) && is_within(at, root)) {
-                let mut walk = Walk::after(root, at);
+            // One that is gone is no place to go on from. One that is held stays below `root`.
+            let mut walk = Walk::after(root, at);
+            let goes_on = at == root || (walk.at == at && is_within(at, root));
+            let (next, walk) = if goes_on {
                 (walk.next(), walk)
             } else {
                 (Some(root), Walk::below(root))
@@ -685,6 +687,11 @@ impl Iterator for Turns {
             let moved = lists.cursor.compare_exchange(at, new, order, failed);
             if moved.is_err() {
                 continue;
+            }
+            if new != root && !is_online(new) {
+                // Removed just now, maybe after [`forget_place`].
+                let start = Lruvec::START;
+                let _ = lists.cursor.compare_exchange(new, start, order, failed);
             }
             self._there = walk;
             if next.is_none() {
@@ -902,6 +909,18 @@ pub fn nearest_online(mut id: u32) -> u32 {
     id
 }
 
+/// `invalidate_reclaim_iterators`: no pass over `node` goes on from cgroup `id`, which is gone,
+/// or later from another one with its number ([`Turns`]).
+fn forget_place(id: u32, node: usize) {
+    let mut above = id;
+    while above != 0 {
+        above = parent_of(above);
+        let (order, failed) = (Ordering::AcqRel, Ordering::Relaxed);
+        let cursor = &lruvec(above, node).cursor;
+        let _ = cursor.compare_exchange(id, Lruvec::START, order, failed);
+    }
+}
+
 /// `memcg_reparent_objcgs`, as far as it is about the lists: cgroup `id` is removed. Its
 /// pages are on the lists of the one above it from now on.
 pub fn memcg_offline(id: u32) {
@@ -915,6 +934,7 @@ pub fn memcg_offline(id: u32) {
     for (node, own) in group.nodes.iter().enumerate() {
         // SAFETY: only `get_or_keep` stores there, lists that are kept for good.
         if let Some(from) = unsafe { own.load(Ordering::Acquire).as_ref() } {
+            forget_place(id, node);
             loop {
                 let to = settled(parent, node);
                 if move_all(from, to) {

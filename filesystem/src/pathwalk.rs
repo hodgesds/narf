@@ -2393,6 +2393,9 @@ mod tests {
             if name_lists::counted(list) != 1 {
                 return Err("a name that nobody uses any more does not count");
             }
+            if name_lists::shrink(list.0, list.1, 0, false) != 0 || is_gone(&last) {
+                return Err("a pass that has to leave the names alone took one");
+            }
             narf_memory::reclaim::drop_slab();
             if !is_gone(&last) || !other_names.iter().all(is_gone) {
                 return Err("a name that nobody uses outlives vm.drop_caches");

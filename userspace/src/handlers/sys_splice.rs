@@ -243,21 +243,29 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
     // the rollback then overfilled the pipe. A future zero-copy path needs an
     // explicit reservation/commit protocol before it can replace this path.
     let outcome = if in_is_pipe && out_is_pipe {
-        crate::pipe::transfer(input.ops.as_ref(), output.ops.as_ref(), requested, false)
-            .map(|result| result.map_err(CopyFdError::Fs))
-            .unwrap_or_else(|| {
-                copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested, more)
-            })
+        let moved =
+            crate::pipe::transfer(input.ops.as_ref(), output.ops.as_ref(), requested, false)
+                .map(|result| result.map_err(CopyFdError::Fs))
+                .unwrap_or_else(|| {
+                    copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested, more)
+                });
+        Some(moved)
     } else if let Some(lock) = output.ops.tty_write_lock() {
-        match copy_fd_to_tty(ctx, &input, &output, lock, explicit_in, requested) {
-            Some(copied) => copied,
-            None => {
-                restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
-                return;
-            }
-        }
+        copy_fd_to_tty(ctx, &input, &output, lock, explicit_in, requested)
     } else {
-        copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested, more)
+        handler_sys_sendfile::copy_and_wait(
+            ctx,
+            &input,
+            &output,
+            explicit_in,
+            explicit_out,
+            requested,
+            more,
+        )
+    };
+    let Some(outcome) = outcome else {
+        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
+        return;
     };
     match outcome {
         Err(CopyFdError::Fs(narf_filesystem::FsError::WouldBlock)) => {

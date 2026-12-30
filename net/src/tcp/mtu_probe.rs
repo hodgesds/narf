@@ -189,8 +189,8 @@ pub(super) fn acknowledged(t: &mut Tcb) {
     let Some(probe) = t.mtup.probe.filter(|probe| seq_leq(probe.end, una)) else {
         return;
     };
-    // `net_header_len` and `struct tcphdr`.
-    let headers = if t.is_ipv6 { 60 } else { 40 };
+    // `net_header_len`, `struct tcphdr` and `icsk_ext_hdr_len` (`tcp_mss_to_mtu`).
+    let headers = t.ext_headers.len() + if t.is_ipv6 { 60 } else { 40 };
     t.loss.prior_ssthresh = recovery::current_ssthresh(t);
     let bytes = u64::from(t.cong.cwnd) * u64::from(path_mss(t) + headers);
     t.cong.cwnd = (bytes / u64::from(probe.size + headers)).max(1) as u32;

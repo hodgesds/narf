@@ -22,11 +22,7 @@ impl SocketFile {
             addr: None,
         }) {
             SocketOpResult::Ok(n) => Ok(n as usize),
-            SocketOpResult::Err(SockError::WouldBlock) => Err(FsError::WouldBlock),
-            SocketOpResult::Err(SockError::Pipe) => Err(FsError::BrokenPipe),
-            SocketOpResult::Err(e) if e.is_reset() => Err(FsError::ConnectionReset),
-            SocketOpResult::Err(SockError::PermDenied) => Err(FsError::OperationNotPermitted),
-            SocketOpResult::Err(SockError::MsgSize) => Err(FsError::MessageTooLong),
+            SocketOpResult::Err(e) => Err(FsError::from_errno(e.errno())),
             _ => Err(FsError::Unsupported),
         }
     }

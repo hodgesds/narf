@@ -48,19 +48,6 @@ struct List {
 }
 
 impl List {
-    /// Put those back that nobody uses any more.
-    fn settle(&mut self) {
-        let Self { names, in_use, .. } = self;
-        in_use.retain(|&ticket, name| {
-            // The cache has one.
-            let is_used = name.strong_count() > 1;
-            if !is_used {
-                names.insert(ticket, name.clone());
-            }
-            is_used
-        });
-    }
-
     fn is_empty(&self) -> bool {
         self.names.is_empty() && self.in_use.is_empty()
     }
@@ -135,34 +122,83 @@ pub(super) fn remove(dentry: &Dentry) {
 /// of the one above it.
 #[cfg(feature = "cgroup-memory")]
 pub(crate) fn reparent(id: u32) {
+    let mut lists = LISTS.lock();
+    // Under the lock, as in `add`.
     let above = nearest_online(id);
     if above == id {
         return;
     }
-    let mut lists = LISTS.lock();
     let all = (id, 0, 0)..=(id, usize::MAX, usize::MAX);
     loop {
         let first = lists.by_place.range(all.clone()).next();
         let first = first.map(|(key, _)| *key);
-        let Some((key, mut own)) = first.and_then(|key| lists.by_place.remove_entry(&key)) else {
+        let Some((key, own)) = first.and_then(|key| lists.by_place.remove_entry(&key)) else {
             return;
         };
         let list = (lists.by_place).get_or_insert_default((above, key.1, key.2));
-        list.names.append(&mut own.names);
-        list.in_use.append(&mut own.in_use);
+        // One by one: those above are many more, and stay as they are.
+        list.names.extend(own.names);
+        list.in_use.extend(own.in_use);
         list.deferred = list.deferred.saturating_add(own.deferred);
+    }
+}
+
+/// Put those of a list back that nobody uses any more. They can be as many as there are cached
+/// names, so the lock is let go of now and then.
+fn settle(key: Key) {
+    const STEP: usize = 32;
+    let mut from: u64 = 0;
+    loop {
+        let mut lists = LISTS.lock();
+        let Some(list) = lists.by_place.get_mut(&key) else {
+            return;
+        };
+        let mut unused = [0u64; STEP];
+        let mut count = 0;
+        let mut last = None;
+        for (&ticket, name) in list.in_use.range(from..).take(STEP) {
+            // The cache has one.
+            if name.strong_count() <= 1 {
+                unused[count] = ticket;
+                count += 1;
+            }
+            last = Some(ticket);
+        }
+        for ticket in &unused[..count] {
+            if let Some(name) = list.in_use.remove(ticket) {
+                list.names.insert(*ticket, name);
+            }
+        }
+        let Some(last) = last else {
+            return;
+        };
+        from = last + 1;
     }
 }
 
 /// `super_cache_count` of the first superblock from `from` on that has names of cgroup `id` on
 /// `node`: the superblock, how many names, and what is deferred, which the caller has then.
-fn count(id: u32, node: usize, from: usize) -> Option<(usize, u64, u64)> {
-    let mut lists = LISTS.lock();
+/// Names that were in use count only once a pass that `may_go` finds them unused, since putting
+/// them back can take memory.
+fn count(id: u32, node: usize, from: usize, may_go: bool) -> Option<(usize, u64, u64)> {
     let place = (id, node, from)..=(id, node, usize::MAX);
-    let (key, list) = lists.by_place.range_mut(place).next()?;
-    list.settle();
-    let deferred = core::mem::take(&mut list.deferred);
-    Some((key.2, list.names.len() as u64, deferred))
+    let first = LISTS
+        .lock()
+        .by_place
+        .range(place)
+        .next()
+        .map(|(key, _)| *key);
+    let key = first?;
+    if may_go {
+        settle(key);
+    }
+    let mut lists = LISTS.lock();
+    let list = lists.by_place.get_mut(&key);
+    // It may be gone by now, and the next one is still to come.
+    Some(list.map_or((key.2, 0, 0), |list| {
+        let deferred = core::mem::take(&mut list.deferred);
+        (key.2, list.names.len() as u64, deferred)
+    }))
 }
 
 /// `shrink_slab` for the names that are listed for memory cgroup `id`, 0 for the root, on
@@ -172,7 +208,8 @@ fn count(id: u32, node: usize, from: usize) -> Option<(usize, u64, u64)> {
 pub(super) fn shrink(id: u32, node: usize, priority: u32, may_go: bool) -> u64 {
     let mut freed = 0;
     let mut from = Some(0);
-    while let Some((superblock, names, deferred)) = from.and_then(|from| count(id, node, from)) {
+    let next = |from| count(id, node, from, may_go);
+    while let Some((superblock, names, deferred)) = from.and_then(next) {
         let key = (id, node, superblock);
         let deferred = AtomicU64::new(deferred);
         let freeable = vfs_pressure_ratio(names);
@@ -285,9 +322,7 @@ pub(super) fn place_of(dentry: &Dentry) -> Key {
 
 /// Test-only: how many names a pass over a list finds.
 pub(super) fn counted(key: Key) -> usize {
-    let mut lists = LISTS.lock();
-    lists.by_place.get_mut(&key).map_or(0, |list| {
-        list.settle();
-        list.names.len()
-    })
+    settle(key);
+    let lists = LISTS.lock();
+    lists.by_place.get(&key).map_or(0, |list| list.names.len())
 }

@@ -140,14 +140,12 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
         return;
     }
     let copied = match output.ops.tty_write_lock() {
-        Some(lock) => match copy_fd_to_tty(ctx, &input, &output, lock, transfer_offset, count) {
-            Some(copied) => copied,
-            None => {
-                restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
-                return;
-            }
-        },
-        None => copy_fd_to_fd(&input, &output, transfer_offset, None, count, false),
+        Some(lock) => copy_fd_to_tty(ctx, &input, &output, lock, transfer_offset, count),
+        None => copy_and_wait(ctx, &input, &output, transfer_offset, None, count, false),
+    };
+    let Some(copied) = copied else {
+        restart_interrupted_syscall(ctx, crate::user_task::SYSCALL_RESTART_SYS);
+        return;
     };
     let (result, advanced) = match copied {
         Ok(total) => {
@@ -192,4 +190,256 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
         initial_offset.saturating_add(advanced),
         result,
     );
+}
+
+/// [`copy_fd_to_fd`] for sendfile(2) and splice(2). Where a socket that may block has no room
+/// for the rest, they wait for it, as each `sock_sendmsg` of `splice_to_socket` does
+/// (`sk_stream_wait_memory`): the call is short only at the end of the input, or because of a
+/// signal, an error or SO_SNDTIMEO. `None` if a signal came before anything was moved, for the
+/// call to be made again.
+#[inline(never)]
+pub(super) fn copy_and_wait(
+    ctx: &mut dyn TrapContext,
+    input: &CopyFdEndpoint,
+    output: &CopyFdEndpoint,
+    explicit_in: Option<u64>,
+    explicit_out: Option<u64>,
+    count: usize,
+    more: bool,
+) -> Option<Result<usize, CopyFdError>> {
+    /// 16 pages, which `splice_direct_to_actor` and `splice_to_socket` send at once.
+    const MESSAGE: usize = 64 * 1024;
+    let socket = socket_from_file_ops(output.ops.clone()).filter(|_| !output.nonblocking());
+    let Some(socket) = socket else {
+        return Some(copy_fd_to_fd(
+            input,
+            output,
+            explicit_in,
+            explicit_out,
+            count,
+            more,
+        ));
+    };
+    let timeout_ns = crate::socket::timeo_ns(socket.sndtimeo());
+    let interest = socket.send_wait_interest() | narf_filesystem::POLL_ERR;
+    // The waits of one message have the time together, and each message anew.
+    let mut left = (0, timeout_ns);
+    let mut wait = |moved: usize| {
+        let message = moved / MESSAGE;
+        if message != left.0 {
+            left = (message, timeout_ns);
+        }
+        let since = narf_scheduler::narf_time::monotonic_ns();
+        let end = wait_for_room(ctx, output.ops.as_ref(), interest, left.1);
+        let took = narf_scheduler::narf_time::monotonic_ns().saturating_sub(since);
+        left.1 = left.1.map(|ns| ns.saturating_sub(took));
+        end
+    };
+    match copy_in_turns(input, output, explicit_in, count, more, &mut wait) {
+        Ok(total) => Some(Ok(total)),
+        Err(Some(error)) => Some(Err(error)),
+        // `sock_intr_errno`.
+        Err(None) => {
+            timeout_ns.map(|_| Err(CopyFdError::Fs(narf_filesystem::FsError::Interrupted)))
+        }
+    }
+}
+
+/// Sleep until the socket `ops` shows `interest`, for `timeout_ns` at most.
+fn wait_for_room(
+    ctx: &mut dyn TrapContext,
+    ops: &dyn narf_filesystem::FileOps,
+    interest: u32,
+    timeout_ns: Option<u64>,
+) -> WaitEnd {
+    let task = current_task_id();
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    let deadline = timeout_ns.map(|ns| SleepTarget::at(false, now.saturating_add(ns)));
+    // Whether the socket told of room as it took the waker, or `false` if it takes none.
+    let told = core::cell::Cell::new(None);
+    let end = wait_event_interruptible(
+        ctx,
+        deadline,
+        || told.get().is_some() || ops.poll_readiness() & interest != 0,
+        |waker| {
+            told.set(match ops.arm_readiness(task, interest, waker) {
+                Some(Poll::Ready(_)) => Some(true),
+                Some(Poll::Pending) => None,
+                None => Some(false),
+            });
+        },
+    );
+    ops.disarm_readiness(task);
+    match told.get() {
+        Some(false) => WaitEnd::NoStack,
+        _ => end,
+    }
+}
+
+/// The part of [`copy_and_wait`] that moves the data: `wait` is called as often as the output
+/// has no room, with what was moved until then. The error, or `None` for a signal, is of a
+/// call that moved nothing.
+fn copy_in_turns(
+    input: &CopyFdEndpoint,
+    output: &CopyFdEndpoint,
+    explicit_in: Option<u64>,
+    count: usize,
+    more: bool,
+    wait: &mut dyn FnMut(usize) -> WaitEnd,
+) -> Result<usize, Option<CopyFdError>> {
+    use narf_filesystem::{FsError, POLL_IN};
+    let task = current_task_id();
+    let from_pipe = crate::pipe::is_pipe(input.ops.as_ref());
+    // Once something of a pipe was moved, the call does not wait for more of it.
+    let is_empty = || from_pipe && input.ops.poll_readiness() & POLL_IN == 0;
+    let mut total = 0usize;
+    let error = loop {
+        let at = explicit_in.map(|start| start.saturating_add(total as u64));
+        match copy_fd_to_fd(input, output, at, None, count - total, more) {
+            Ok(moved) => {
+                total += moved;
+                if moved == 0 || total == count || is_empty() || is_signal_pending(task) {
+                    return Ok(total);
+                }
+                // Another turn shows whether that was the end of the input or of the room.
+                continue;
+            }
+            Err(CopyFdError::Fs(FsError::WouldBlock)) if !is_empty() => {}
+            Err(error) => break error,
+        }
+        // `sk_stream_wait_memory` looks for a signal before it sleeps, too.
+        let end = match is_signal_pending(task) {
+            true => WaitEnd::Interrupted,
+            false => wait(total),
+        };
+        match end {
+            WaitEnd::Done => {}
+            WaitEnd::Interrupted if total == 0 => return Err(None),
+            // Not `WouldBlock`, for which the caller would wait.
+            WaitEnd::TimedOut => break CopyFdError::Fs(FsError::Other(EAGAIN as i32)),
+            WaitEnd::Interrupted | WaitEnd::NoStack => break CopyFdError::Fs(FsError::WouldBlock),
+        }
+    };
+    if total == 0 {
+        return Err(Some(error));
+    }
+    if matches!(error, CopyFdError::Fs(FsError::BrokenPipe)) && output.epipe_raises_sigpipe() {
+        // `sk_stream_error`, also where the count is what the call returns.
+        raise_signal_pending(task, 13); // SIGPIPE
+    }
+    Ok(total)
+}
+
+#[cfg(feature = "kernel-test")]
+mod kernel_smoke {
+    use alloc::vec::Vec;
+
+    use narf_filesystem::FsError;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::{copy_fd_endpoint, copy_in_turns, poll_blocking, CopyFdError, WaitEnd, EAGAIN};
+    use crate::abi_test_support::{a0, a2, a3, call, call_open, with_memfs, FAKE_TASK};
+    use crate::syscall::Syscall;
+
+    /// `splice_to_socket`: a file that is longer than the buffer of a blocking socket arrives
+    /// whole, with a wait each time that the buffer is full. A signal or SO_SNDTIMEO ends that
+    /// with the count so far, or with an error if nothing was moved.
+    fn sendfile_waits_for_room_in_the_socket() -> TestResult {
+        const AF_UNIX: u64 = 1;
+        const SOCK_STREAM: u64 = 1;
+        // The buffer takes 212992 bytes at most.
+        let data: Vec<u8> = (0..700_000u32).map(|at| (at / 251) as u8).collect();
+        with_memfs("/room", "room", &[("f", &data[..])], || {
+            let path = b"/room/f\0";
+            let file = call_open(path.as_ptr() as u64, u64::from(crate::fd::O_RDWR))
+                .filter(|&file| file >= 0)
+                .ok_or("open failed")? as u64;
+            let mut ends = [0i32; 2];
+            let args = a3(AF_UNIX, SOCK_STREAM, 0, ends.as_mut_ptr() as u64);
+            if call(Syscall::SocketPair.raw(), args) != Some(0) {
+                return Err("socketpair failed");
+            }
+            let ends = ends.map(|end| end as u64);
+            let endpoint = |fd: u64| copy_fd_endpoint(FAKE_TASK, fd as u32).ok_or("no descriptor");
+            let (input, output, reader) = (endpoint(file)?, endpoint(ends[0])?, endpoint(ends[1])?);
+            let mut seen: Vec<u8> = Vec::new();
+            let mut take = |most: usize| {
+                let mut part = alloc::vec![0u8; most];
+                let taken = poll_blocking(reader.ops.read(0, &mut part));
+                let taken = taken.and_then(Result::ok).unwrap_or(0);
+                seen.extend_from_slice(&part[..taken]);
+                taken
+            };
+            let len = data.len();
+
+            let mut waits = 0;
+            let sent = copy_in_turns(&input, &output, Some(0), len, false, &mut |_| {
+                waits += 1;
+                match take(100_000) {
+                    0 => WaitEnd::NoStack,
+                    _ => WaitEnd::Done,
+                }
+            });
+            if !matches!(sent, Ok(sent) if sent == len) || waits < 2 {
+                return Err("the file was not sent whole, or without a wait");
+            }
+            while take(100_000) != 0 {}
+
+            let ended =
+                |end: WaitEnd| copy_in_turns(&input, &output, Some(0), len, false, &mut |_| end);
+            if !matches!(ended(WaitEnd::Interrupted), Ok(sent) if (1..len).contains(&sent)) {
+                return Err("a signal did not end the call with the count so far");
+            }
+            if !matches!(ended(WaitEnd::Interrupted), Err(None)) {
+                return Err("a call that a signal ended at once is not made again");
+            }
+            let again = CopyFdError::Fs(FsError::Other(EAGAIN as i32));
+            let timed_out = ended(WaitEnd::TimedOut).err().flatten();
+            if timed_out.map(errno_of) != Some(errno_of(again)) {
+                return Err("SO_SNDTIMEO did not end the call with EAGAIN");
+            }
+            while take(100_000) != 0 {}
+            for fd in [file, ends[0], ends[1]] {
+                let _ = call(Syscall::Close.raw(), a0(fd));
+            }
+            if seen[..len] != data[..] || seen[len..] != data[..seen.len() - len] {
+                return Err("the data of the file did not arrive as it is");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "syscall_abi/sendfile",
+        sendfile_waits_for_room_in_the_socket
+    );
+
+    /// `sock_sendmsg`: a socket that takes nothing says why, as to send(2).
+    fn sendfile_has_the_error_of_the_socket() -> TestResult {
+        const AF_INET: u64 = 2;
+        const SOCK_DGRAM: u64 = 2;
+        const EDESTADDRREQ: i64 = -89;
+        with_memfs("/why", "why", &[("f", b"data")], || {
+            let path = b"/why/f\0";
+            let file = call_open(path.as_ptr() as u64, u64::from(crate::fd::O_RDWR))
+                .filter(|&file| file >= 0)
+                .ok_or("open failed")? as u64;
+            let socket = call(Syscall::SocketOpen.raw(), a2(AF_INET, SOCK_DGRAM, 0))
+                .filter(|&socket| socket >= 0)
+                .ok_or("socket failed")? as u64;
+            let sent = call(Syscall::Sendfile.raw(), a3(socket, file, 0, 4));
+            for fd in [file, socket] {
+                let _ = call(Syscall::Close.raw(), a0(fd));
+            }
+            if sent != Some(EDESTADDRREQ) {
+                return Err("a datagram socket without a peer is not EDESTADDRREQ");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("syscall_abi/sendfile", sendfile_has_the_error_of_the_socket);
+
+    fn errno_of(error: CopyFdError) -> i64 {
+        let CopyFdError::Fs(error) = error;
+        super::copy_fs_errno(error)
+    }
 }

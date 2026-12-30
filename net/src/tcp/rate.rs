@@ -212,6 +212,7 @@ fn piece(t: &Tcb, max_tso_bytes: u32, mss: u32) -> u32 {
     if max_tso_bytes == 0 {
         return mss;
     }
+    let mss = mss.max(1);
     let most = max_tso_bytes.saturating_sub(HEADROOM).max(mss);
     let rate = pacing_rate(t);
     let mut bytes = rate >> 10;
@@ -220,13 +221,13 @@ fn piece(t: &Tcb, max_tso_bytes: u32, mss: u32) -> u32 {
     if far < 32 {
         bytes = bytes.saturating_add(u64::from(most) >> far);
     }
-    let segs = bytes.min(u64::from(most)) as u32 / mss.max(1);
+    let segs = bytes.min(u64::from(most)) as u32 / mss;
     let least = match t.cc.has_cong_control() {
         // `bbr_min_tso_segs`: one below 1.2 Mbit/s.
         true => 1 + u32::from(rate >= 1_200_000 / 8),
         false => t.ctl.min_tso_segs.unsigned(),
     };
-    segs.max(least).saturating_mul(mss).min(most).max(mss)
+    segs.max(least).clamp(1, most / mss) * mss
 }
 
 /// `tcp_tso_should_defer`: whether data that makes more than one segment waits for the

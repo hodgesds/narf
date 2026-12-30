@@ -26527,6 +26527,7 @@ impl ShmVmaKind {
 /// if the changed part is like its neighbour now, that becomes longer instead. No mapping of a
 /// segment goes when it is like the ones beside it, as it has a `close`
 /// (`can_merge_remove_vma`): so cut once, it stays cut.
+#[derive(Clone, Copy)]
 #[must_use = "the change is to be told with `finish`"]
 struct ShmModify {
     start: u64,
@@ -26536,6 +26537,12 @@ struct ShmModify {
     /// What came after the mapping at `start` before the change, and where.
     next: Option<(u64, ShmVmaKind)>,
 }
+
+/// The changes that are being made, by address space. A fork meanwhile makes the cuts first
+/// ([`fork_address_space_shm`]): the child has the mappings as they are then.
+static SHM_MODIFYING: narf_lib::sync::IrqSafeSpinLock<
+    narf_lib::tcb_map::TcbChunks<(u64, ShmModify)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_map::TcbChunks::new());
 
 impl ShmModify {
     /// To be asked before the change. `None` if neither end of the range is in an attachment.
@@ -26552,12 +26559,19 @@ impl ShmModify {
             .and_then(|map| map.mapping_at(shm_as_key_ref(space), start));
         let next = first.and_then(|first| Some((first.end, ShmVmaKind::at(space, first.end)?)));
         let caller = current_task_id();
-        Some(Self {
+        let modify = Self {
             start,
             end,
             lpid: task_to_pid_raw(caller).unwrap_or(caller),
             next,
-        })
+        };
+        let mut modifying = SHM_MODIFYING.lock();
+        // Without memory for it only a fork just now would count fewer mappings.
+        if modifying.try_reserve_one().is_ok() {
+            modifying.push((shm_as_key_ref(space), modify));
+        }
+        drop(modifying);
+        Some(modify)
     }
 
     /// The change is made, or stopped somewhere before the end of the range.
@@ -26566,10 +26580,23 @@ impl ShmModify {
         let as_key = shm_as_key_ref(space);
         let transaction = shm_mapping_transaction(as_key);
         let _held = transaction.lock();
-        space.with_vma_transaction(|| {
-            self.cut_at_start(space, as_key);
-            self.cut_at_end(space, as_key);
-        });
+        space.with_vma_transaction(|| self.cut(space, as_key));
+        // One with the same range and process has the same cuts, whichever of them goes.
+        let what = |modify: &Self| (modify.start, modify.end, modify.lpid);
+        let mut modifying = SHM_MODIFYING.lock();
+        let at =
+            (modifying.iter()).position(|(key, row)| *key == as_key && what(row) == what(&self));
+        if let Some(at) = at {
+            modifying.swap_remove(at);
+        }
+    }
+
+    /// The mappings that the range cuts, as far as the change is made. A second time does
+    /// nothing. The caller holds the VMA transaction of `space`.
+    #[inline(never)]
+    fn cut(&self, space: &AddressSpace, as_key: u64) {
+        self.cut_at_start(space, as_key);
+        self.cut_at_end(space, as_key);
     }
 
     /// The mapping that has a byte on either side of `at`, if these differ now.
@@ -26873,7 +26900,9 @@ fn shm_fragments_in(
             next += 1;
             let (start, stop) = (at.max(base), at.saturating_add(size).min(end));
             let of_this = kept.len() > before;
-            let last = kept.last_mut().filter(|last| of_this && last.0 + last.1 == start);
+            let last = kept
+                .last_mut()
+                .filter(|last| of_this && last.0 + last.1 == start);
             if let Some(last) = last {
                 // `mapped` has it in more parts than Linux has mappings.
                 last.1 += stop - start;
@@ -26906,6 +26935,17 @@ pub(crate) fn fork_address_space_shm(
         .is_some_and(|map| map.spaces.contains_key(&parent_key));
     if !attached {
         return Ok(());
+    }
+    // Another thread may be about to tell of the mappings that it cut.
+    let mut changes = narf_lib::tcb_map::TcbChunks::new();
+    for &(key, change) in SHM_MODIFYING.lock().iter() {
+        if key == parent_key {
+            changes.try_reserve(1).map_err(|()| no_memory)?;
+            changes.push(change);
+        }
+    }
+    for change in &changes {
+        change.cut(parent, parent_key);
     }
     let mut mapped = ShmFragments::new();
     for (start, end) in crate::mapped_file::mappings_with(child, RegionPerms::SYSV_SHM) {
@@ -27787,6 +27827,9 @@ impl PreparedShmMremapAlias {
                     return stays;
                 };
                 segment.unmapped((before, after), cut, self.lpid, now);
+                if stays {
+                    return true;
+                }
                 if segment.nattch == 0 && (segment.removed || shm_forced_rmid(object.0)) {
                     if let Some(segment) = shm_rmid(segment_map, &object) {
                         // Capacity was reserved for every possibly detached

@@ -2011,6 +2011,11 @@ goes with `MSG_MORE` (`splice_direct_to_actor`). If the file ends before that,
 record of kernel TLS, and UDP over IPv4. `splice(2)` from a pipe makes one message of 16 pipe
 buffers, with `MSG_MORE` if the pipe holds more of what was asked for or with
 `SPLICE_F_MORE` (`pipe::splice_to_socket`).
+Where a socket that blocks has no room for the rest, both wait for it in the call
+(`copy_and_wait`, `sk_stream_wait_memory`). They return less than was asked for only at the
+end of the input, or after a signal, an error or the time of `SO_SNDTIMEO`; if nothing was
+moved, a signal makes the call again, or ends it with `EINTR` where `SO_SNDTIMEO` is set, and
+the time ends it with `EAGAIN`. Another error of the socket is that of send(2).
 `copy_file_range(2)` likewise serializes and commits implicit positions through
 the pinned descriptions. Explicit `loff_t` imports and write-backs use guarded
 user copies, so an unmapped or concurrently protected offset word returns
@@ -2246,7 +2251,8 @@ only one (`EFAULT`), and a part that comes back beside a like one is one VMA wit
 later `shmdt(2)` removes the lowest VMA that fits its address, whatever its length, and
 those of the same `shmat` that fit and end within the segment. What `mremap` added past
 the end of the segment stays if `mprotect` made VMAs of its own of it. Fork duplicates each inherited attachment and its count,
-in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
+in the VMA transaction that copies the mappings (`fork_address_space_shm`), with the VMAs
+that a change of another thread has made until then, since
 the child finds the segment's pages through its attachments; `shmat` prepares the
 attachment before the mapping and publishes both in one such transaction.
 `CLONE_VM` processes share one mm-level attachment; exec and final
