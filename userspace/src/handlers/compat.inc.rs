@@ -13046,8 +13046,10 @@ pub fn proc_task_info(
     }
     // The thread whose own state is asked for.
     let thread = match query {
-        TaskInfoQuery::Thread(visible) => task_of_visible_tid(visible)
-            .filter(|&thread| thread == tid || task_to_pid_raw(thread) == Some(pid))?,
+        TaskInfoQuery::Thread(visible) | TaskInfoQuery::ThreadStat(visible) => {
+            task_of_visible_tid(visible)
+                .filter(|&thread| thread == tid || task_to_pid_raw(thread) == Some(pid))?
+        }
         _ => tid,
     };
     // lookup/stat ownership checks do not need an mm, argv, descriptors,
@@ -13139,23 +13141,38 @@ pub fn proc_task_info(
             ..Default::default()
         });
     }
-    if query == TaskInfoQuery::Stat {
+    if matches!(query, TaskInfoQuery::Stat | TaskInfoQuery::ThreadStat(_)) {
         let stats = as_arc
             .as_ref()
             .map(|space| space.memory_stats())
             .unwrap_or_default();
         let (tty_nr, tpgid) = proc_stat_tty(tid);
-        let used = proc_stat_usage(tid, true);
+        // Follow NARF's proc_stat_usage split for do_task_stat (this file,
+        // https://github.com/hodgesds/narf at 9896421a87). Summing every
+        // member here and replacing the result with a thread's times made
+        // reading all the thread rows quadratic in the size of the group.
+        let (number, whole) = match query {
+            TaskInfoQuery::ThreadStat(visible) => (visible, false),
+            _ => (visible_pid, true),
+        };
+        let used = proc_stat_usage(thread, whole);
         return Some(ProcTaskInfo {
-            pid: visible_pid,
-            comm: proc_comm_of_task(tid).unwrap_or_else(|| {
-                if pid == 0 {
+            pid: number,
+            comm: proc_comm_of_task(thread).unwrap_or_else(|| {
+                if whole && pid == 0 {
                     alloc::string::String::from("kernel")
                 } else {
-                    alloc::format!("task-{pid}")
+                    let id = if whole { pid } else { number };
+                    alloc::format!("task-{id}")
                 }
             }),
-            state: if zombie { 'Z' } else { live_task_state(tid) },
+            state: if thread != tid {
+                task_state(thread)
+            } else if zombie {
+                'Z'
+            } else {
+                live_task_state(tid)
+            },
             ppid: parent_of_get(pid)
                 .map(|parent| report_pid_to(current, task_to_pid_raw(parent).unwrap_or(parent)))
                 .unwrap_or(0),
@@ -13172,8 +13189,8 @@ pub fn proc_task_info(
             starttime_ticks: seen_start_ticks(tid),
             vm_size_bytes: stats.mapped_bytes,
             resident_pages: stats.resident_pages,
-            processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
-            priority: crate::proc_task::priority_of(tid),
+            processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(thread)).unwrap_or(0),
+            priority: crate::proc_task::priority_of(thread),
             ..Default::default()
         });
     }

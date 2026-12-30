@@ -493,6 +493,9 @@ pub enum TaskInfoQuery {
     Statm,
     /// Fields rendered by stat only: no argv, signals, caps, fd table or VMAs.
     Stat,
+    /// `task/<tid>/stat` for the reader-visible TID. Read one member's
+    /// accounting and the group's children without summing every sibling.
+    ThreadStat(u64),
     /// Saved exec arguments only; no mm or status metadata.
     Cmdline,
     Basic,
@@ -695,9 +698,12 @@ pub(crate) fn pid_report(n: u64) -> Option<u64> {
 /// readdir lists only leaders, but `proc_pid_lookup` resolves any tid.
 /// Returns the thread group's outer pid, or `None` when `n` is a group
 /// leader (or names no thread). `n` is in the reader's namespace.
-fn thread_group_of_visible_tid(n: u64) -> Option<u64> {
-    let tgid = hook_thread_stat(n)?.tgid?;
-    (pid_resolve(n) != Some(tgid)).then_some(tgid)
+fn thread_group_of_visible_tid(n: u64, outer: u64) -> Option<u64> {
+    if let Ok(ops) = task_ops::ops() {
+        return ops.nonleader_tgid(outer);
+    }
+    // A standalone thread-stat provider can also identify a sibling.
+    hook_thread_stat(n)?.tgid.filter(|&tgid| outer != tgid)
 }
 
 fn list_pids() -> Vec<u64> {
@@ -2838,10 +2844,9 @@ pub(crate) struct ProcDirMarker {
     /// sees the marker) and `fstat` of an open fd (which sees the DirOps)
     /// agree.
     pub(crate) ino: u64,
-    /// The directory's attributes, for the same `stat`/`fstat` agreement.
-    /// Most procfs directories report the untracked defaults; `task` reports
-    /// its live `2 + nr_threads` link count.
-    pub(crate) attrs: crate::InodeAttrs,
+    /// Only a `task` directory needs a live thread count for stat. Merely
+    /// crossing it during a path walk must not enumerate the whole group.
+    task_dir: Option<pid_ext::ProcTaskDir>,
     /// Resolve task credentials at stat time, including after setuid/setgid.
     pub(crate) owner_pid: Option<u64>,
     /// Whose the directory is where it is no task's.
@@ -2853,7 +2858,7 @@ impl ProcDirMarker {
     pub(crate) fn new(ino: u64) -> Self {
         Self {
             ino,
-            attrs: proc_attrs(),
+            task_dir: None,
             owner_pid: None,
             owners: (0, 0),
             perms: Mode::DIR_RO.perms,
@@ -2880,7 +2885,9 @@ impl FileOps for ProcDirMarker {
         self.ino
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        self.attrs
+        self.task_dir
+            .as_ref()
+            .map_or_else(proc_attrs, crate::DirOps::inode_attrs)
     }
     fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move { Err(FsError::Unsupported) })
@@ -2965,9 +2972,10 @@ impl DirOps for ProcPidDir {
         // Subdirectory markers — resolve_async calls lookup_dir next.
         if name == "task" {
             let dir = pid_ext::ProcTaskDir { pid: self.pid };
+            let marker = ProcDirMarker::for_task(dir.ino(), self.pid);
             return try_proc_file_node(ProcDirMarker {
-                attrs: crate::DirOps::inode_attrs(&dir),
-                ..ProcDirMarker::for_task(dir.ino(), self.pid)
+                task_dir: Some(dir),
+                ..marker
             });
         }
         if pid_ext::DIRS.contains(&name) {
@@ -3416,17 +3424,13 @@ impl DirOps for ProcRoot {
                     // A non-leader thread's id (see `thread_group_of_visible_tid`).
                     // First: the process lookup's raw-task fallback would
                     // otherwise answer for it as a one-thread process.
-                    if let Some(tgid) = thread_group_of_visible_tid(n) {
-                        let ino = pid_dir_ino(pid_resolve(n)?);
+                    let pid = pid_resolve(n)?;
+                    if let Some(tgid) = thread_group_of_visible_tid(n, pid) {
+                        let ino = pid_dir_ino(pid);
                         return Some(TcbArc::new(ProcDirMarker::for_task(ino, tgid)));
                     }
-                    if let Some(pid) = pid_resolve(n) {
-                        if task_info(pid, TaskInfoQuery::Identity).is_some() {
-                            return Some(TcbArc::new(ProcDirMarker::for_task(
-                                pid_dir_ino(pid),
-                                pid,
-                            )));
-                        }
+                    if task_info(pid, TaskInfoQuery::Identity).is_some() {
+                        return Some(TcbArc::new(ProcDirMarker::for_task(pid_dir_ino(pid), pid)));
                     }
                 }
                 None
@@ -3463,17 +3467,16 @@ impl DirOps for ProcRoot {
         // namespace; translate to the outer ProcessId (None → not visible) and
         // validate liveness before materialising the dir keyed on the outer id.
         if let Ok(n) = name.parse::<u64>() {
-            if let Some(tgid) = thread_group_of_visible_tid(n) {
+            let pid = pid_resolve(n)?;
+            if let Some(tgid) = thread_group_of_visible_tid(n, pid) {
                 return Some(TcbArc::new(ProcPidDir {
                     pid: tgid,
-                    task: pid_resolve(n)?,
+                    task: pid,
                     thread: Some(n),
                 }));
             }
-            if let Some(pid) = pid_resolve(n) {
-                if task_info(pid, TaskInfoQuery::Identity).is_some() {
-                    return Some(TcbArc::new(ProcPidDir::of_process(pid)));
-                }
+            if task_info(pid, TaskInfoQuery::Identity).is_some() {
+                return Some(TcbArc::new(ProcPidDir::of_process(pid)));
             }
         }
         None
@@ -6053,7 +6056,7 @@ fn smoke_proc_maps_query_skips_residency() -> TestResult {
             match query {
                 TaskInfoQuery::Identity => 4,
                 TaskInfoQuery::Statm => 5,
-                TaskInfoQuery::Stat => 6,
+                TaskInfoQuery::Stat | TaskInfoQuery::ThreadStat(_) => 6,
                 TaskInfoQuery::Cmdline => 7,
                 TaskInfoQuery::Basic | TaskInfoQuery::Thread(_) => 1,
                 TaskInfoQuery::Maps | TaskInfoQuery::MapsChunk { .. } => 2,

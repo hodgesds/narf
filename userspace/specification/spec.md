@@ -3344,6 +3344,13 @@ to the target's VMA count.
 `Identity` snapshots stop after PID validation and comm/effective credential
 lookup; `Statm` stops after the shared mm counters and exec-time text extent.
 Neither constructs argv, signal dispositions, fd metadata or a thread census.
+`ProcTaskOps::nonleader_tgid` maps an outer Linux TID to its group after
+checking the registered task and both TID bindings. Leaders and unknown
+numbers return `None`. The `ThreadStat(visible_tid)` query resolves the TID
+in the reader's PID namespace, checks membership and reports the member's
+CPU time and faults alongside the group's child counters. A process
+`Stat` query continues to sum the group.
+
 The per-task initialization installs memory's demand-page waiter. A fault
 competing with a live page claim parks its own-stack continuation, without
 holding mm locks, until that claim is published or cancelled. SIGKILL ends

@@ -1661,6 +1661,11 @@ wrapping SEEK_CUR, `EINVAL` otherwise). `unsigned_offsets()` (default
 `false`) is Linux `FOP_UNSIGNED_OFFSET`: `rw_verify_area` then admits a
 position at or past `LLONG_MAX` (`EOVERFLOW` only when the count would
 wrap), as `/proc/<pid>/mem` addresses kernel-half virtual addresses.
+For an individual entry in `/proc/<pid>/task`, procfs resolves the visible
+TID in the reader's namespace. A sibling must map back to that TID and
+`ProcTaskOps::nonleader_tgid` must return the directory's outer PID. Only a
+directory listing or a request for the live link count needs the group list.
+
 `/proc/<pid>/task/<tid>/` serves `comm`, `mem`, `stat`, `stack`, `syscall`
 and `wchan`; the last two describe that thread, from the `syscall` frame and
 `wchan` name the thread-stat hook's `ThreadStat` carries. `wchan` has no
@@ -3651,9 +3656,10 @@ counts of each CPU's last scheduler tick.
 The procfs task-info hook takes a `TaskInfoQuery`: liveness, inode ownership
 and `comm` use `Identity` (pid/comm/effective uid/gid only, no mm, argv, fd or
 signal snapshot); `statm` uses `Statm` (maintained mm counters and exec text
-extent only). Process and thread `stat` use `Stat`, which gathers only the
-rendered identity, parent/terminal, CPU, thread count and mm-counter fields;
-it never clones argv or snapshots signal dispositions, capabilities or fds.
+extent only). Process `stat` uses `Stat` and `task/<tid>/stat` uses
+`ThreadStat(visible_tid)`. Both gather only the rendered identity, parent,
+terminal, CPU, thread count and mm counters. The thread query validates
+group membership and reads that member's usage directly.
 `cmdline` uses `Cmdline` (saved exec arguments only). `status` uses `Basic`,
 whose memory fields use aggregate counters and whose VMA vector remains empty.
 For own-stack tasks, procfs splits total scheduler runtime into monotonic
@@ -6108,7 +6114,7 @@ each vector (`narf_lib::kstat`, mapping in `lib/` §3.10) for every online CPU.
 `ProcTaskInfo::{utime,stime,cutime,cstime}_ticks` are stat fields 14-17:
 the thread group's times and its reaped children's for `/proc/<pid>/stat`; a
 `/proc/<pid>/task/<tid>/stat` row substitutes the thread's own utime/stime
-from `ThreadStat` and keeps the group's cutime/cstime (`do_task_stat`).
+and keeps the group's cutime/cstime (`do_task_stat`).
 
 `/proc/schedstat` follows `kernel/sched/stats.c::show_schedstat` at version
 17: `version 17`, `timestamp <jiffies>`, then per online CPU a
@@ -6176,6 +6182,7 @@ thread; what the threads of a process share is the same in both.
 // number, the pid of a process or the tid of any thread.
 pub trait ProcTaskOps: Sync {
     fn exists(&self, task: u64) -> bool;
+    fn nonleader_tgid(&self, tid: u64) -> Option<u64>;
     fn may_access(&self, task: u64) -> bool;     // PTRACE_MODE_READ_FSCREDS
     fn sys_admin(&self) -> bool;
     fn mm(&self, task: u64, check: bool) -> Result<MmUser, FsError>; // mm_access

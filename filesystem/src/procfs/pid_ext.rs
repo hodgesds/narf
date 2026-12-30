@@ -1675,23 +1675,11 @@ impl FileOps for ProcTaskTidStat {
         let pid = self.pid;
         let tid = self.tid;
         Box::pin(async move {
-            let Some(mut info) = task_info(pid, super::TaskInfoQuery::Stat) else {
+            let Some(info) = task_info(pid, super::TaskInfoQuery::ThreadStat(tid)) else {
                 // Thread gone: Linux answers ESRCH, and every other per-pid
                 // file here surfaces that as a zero-length read.
                 return Ok(0);
             };
-            if let Some(thread) = super::hook_thread_stat(tid) {
-                info.comm = thread.comm;
-                info.utime_ticks = thread.utime_ticks;
-                info.stime_ticks = thread.stime_ticks;
-                info.faults = thread.faults;
-                info.state = thread.state;
-                info.processor = thread.processor;
-                info.priority = thread.priority;
-            }
-            // Field 1 is the THREAD's id, which is what makes a reader able to
-            // tell two rows of the same process apart.
-            info.pid = tid;
             slice_read(super::render_stat(&info).as_bytes(), offset, buf)
         })
     }
@@ -1939,12 +1927,12 @@ impl ProcTaskDir {
                 // the group list in order and callers read the first entry
                 // as the main thread.
                 tids.sort_unstable();
-                if let Some(i) = tids.iter().position(|&t| t == leader) {
-                    tids.remove(i);
+                if let Ok(i) = tids.binary_search(&leader) {
+                    tids[..=i].rotate_right(1);
+                } else {
+                    tids.insert(0, leader);
                 }
-                let mut out = alloc::vec![leader];
-                out.extend(tids);
-                out
+                tids
             }
             _ => alloc::vec![leader],
         }
@@ -1952,6 +1940,23 @@ impl ProcTaskDir {
 }
 
 impl ProcTaskDir {
+    /// Look up one entry without collecting and sorting the group for
+    /// each thread a monitor visits. Use the same reader view as readdir.
+    fn resolve_tid(&self, tid: u64) -> Option<u64> {
+        let outer = super::pid_resolve(tid)?;
+        if outer == self.pid {
+            return (tid == self.visible_tid()).then_some(outer);
+        }
+        if tid == 0 || super::pid_report(outer) != Some(tid) {
+            return None;
+        }
+        let member = match super::task_ops::ops() {
+            Ok(ops) => ops.nonleader_tgid(outer) == Some(self.pid),
+            Err(_) => self.tids().contains(&tid),
+        };
+        member.then_some(outer)
+    }
+
     /// Inode of `/proc/<pid>/task/<tid>`, keyed on the tid as the reader
     /// names it (the directory's entry name).
     fn tid_dir_ino(&self, tid: u64) -> u64 {
@@ -1982,7 +1987,12 @@ impl DirOps for ProcTaskDir {
     /// single-threaded iff `st_nlink == 3`) and aborts when the count is
     /// missing.
     fn inode_attrs(&self) -> crate::InodeAttrs {
-        let threads = u32::try_from(self.tids().len()).unwrap_or(u32::MAX);
+        // Count the same entries as tids(), without sorting or moving
+        // them. A provider without the leader still lists it first.
+        let leader = self.visible_tid();
+        let count = super::hook_thread_list(self.pid)
+            .map_or(1, |tids| tids.len() + usize::from(!tids.contains(&leader)));
+        let threads = u32::try_from(count).unwrap_or(u32::MAX);
         crate::InodeAttrs {
             nlink: threads.saturating_add(2),
             tracked: true,
@@ -1991,27 +2001,21 @@ impl DirOps for ProcTaskDir {
     }
     fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let tid: u64 = name.parse().ok()?;
-        if self.tids().contains(&tid) {
-            Some(TcbArc::new(ProcDirMarker::for_task(
-                self.tid_dir_ino(tid),
-                self.pid,
-            )))
-        } else {
-            None
-        }
+        self.resolve_tid(tid)?;
+        Some(TcbArc::new(ProcDirMarker::for_task(
+            self.tid_dir_ino(tid),
+            self.pid,
+        )))
     }
     fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let tid: u64 = name.parse().ok()?;
-        if self.tids().contains(&tid) {
-            Some(TcbArc::new(ProcTaskTidDir {
-                pid: self.pid,
-                tid,
-                task: super::pid_resolve(tid)?,
-                ino: self.tid_dir_ino(tid),
-            }))
-        } else {
-            None
-        }
+        let task = self.resolve_tid(tid)?;
+        Some(TcbArc::new(ProcTaskTidDir {
+            pid: self.pid,
+            tid,
+            task,
+            ino: self.tid_dir_ino(tid),
+        }))
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
         let entries: Vec<DirEntry> = self
