@@ -670,6 +670,36 @@ kernel_test_in!(
     vm_fragments_respect_physical_runs_and_mapping_length
 );
 
+/// A cold four-level walk needs three child maps. More than eleven siblings
+/// also splits a B-tree node. Clear them in one range while keeping a neighbour.
+fn vm_grows_and_retires_sparse_leaf_tables() -> TestResult {
+    let gem = crate::amdgpu_gem::GemState::new();
+    let vm = VmState::new();
+    let base = 1u64 << 30;
+    let stride = 512 * GPU_PAGE_SIZE;
+    let count = 32;
+    for i in 0..=count {
+        map_gtt(&gem, &vm, base + i * stride, 1);
+    }
+    let kept = vm.leaf_entry(base);
+    if kept.is_none_or(|pte| pte & PTE_VALID == 0) || vm.table_count() != 3 + count + 1 {
+        return TestResult::Fail("sparse walk lost a directory or leaf table");
+    }
+    unmap(&gem, &vm, base + stride, count * stride / GPU_PAGE_SIZE);
+    if vm.table_count() != 4 || vm.mapping_count() != 1 || vm.leaf_entry(base) != kept {
+        return TestResult::Fail("sparse clear changed a neighbour or retained a table");
+    }
+    unmap(&gem, &vm, base, 1);
+    if vm.table_count() != 0 {
+        return TestResult::Fail("sparse clear kept the empty hierarchy");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-vm/ranges",
+    vm_grows_and_retires_sparse_leaf_tables
+);
+
 /// Clearing a range costs what its page tables cost, not what its size
 /// would: nearly the whole address space is cleared around a handful of
 /// mappings, each loses its entries and its tables, and a mapping outside the

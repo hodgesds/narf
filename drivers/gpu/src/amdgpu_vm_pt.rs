@@ -17,7 +17,7 @@
 //! until no job of this space can walk it. The TLB sequence is raised before,
 //! so that the next job flushes what the hubs cached of it.
 use super::*;
-use alloc::collections::BTreeMap;
+use narf_lib::tcb_map::{TcbChunks, TcbMap};
 
 /// `max_frag` of `amdgpu_vm_pte_fragment` from Vega 10 on: the most that
 /// `AMDGPU_PTE_FRAG` holds.
@@ -109,11 +109,17 @@ fn fragment_at(
     Ok(Fragment { first, order, phys })
 }
 
+// The ioctl grows the tree under the VM lock and a worker can retire it.
+// Keep both sets of owners in the shared arena. A single B-tree node used
+// a whole 4 KiB atomic slab block, and one walk can need three of them.
+// NARF (https://github.com/hodgesds/narf), lib/src/tcb_map.rs at a4e7cff508.
+type Detached = TcbChunks<Node>;
+
 /// A table and those that its entries point at, by entry.
 #[derive(Debug)]
 pub(super) struct Node {
     pub(super) table: PageTable,
-    pub(super) children: BTreeMap<u64, Node>,
+    pub(super) children: TcbMap<u64, Node>,
     /// Entries of this table that translate by themselves.
     leaves: u64,
 }
@@ -121,7 +127,7 @@ pub(super) struct Node {
 /// What a clear took out of the tree.
 #[derive(Default)]
 struct Cleared {
-    tables: Vec<Node>,
+    tables: Detached,
     /// An entry that a hub may have cached is gone.
     any: bool,
 }
@@ -130,7 +136,7 @@ impl Node {
     pub(super) fn new(table: PageTable) -> Self {
         Node {
             table,
-            children: BTreeMap::new(),
+            children: TcbMap::new(),
             leaves: 0,
         }
     }
@@ -184,8 +190,9 @@ impl Node {
                 child.leaves = child.table.entries;
                 self.leaves -= 1;
             }
-            self.set(index, pde);
+            // Retain the table before publishing its address to the hub.
             self.children.insert(index, child);
+            self.set(index, pde);
         }
         self.children.get_mut(&index).ok_or(FsError::InvalidData)
     }
@@ -199,7 +206,7 @@ impl Node {
         fragment: Fragment,
         flags: u64,
         heap: Option<&TableHeap>,
-        freed: &mut Vec<Node>,
+        freed: &mut Detached,
     ) -> Result<u64, FsError> {
         let va = fragment.first << GPU_PAGE_SHIFT;
         let mut node = self;
@@ -323,7 +330,7 @@ impl Node {
     /// addresses in a tree that was built apart ([`VmInner::build_tables`]).
     /// Nothing here translates what they map. An empty table that one of its
     /// entries takes the place of goes to `freed`.
-    fn graft(&mut self, geometry: &Geometry, mut new: Node, freed: &mut Vec<Node>) {
+    fn graft(&mut self, geometry: &Geometry, mut new: Node, freed: &mut Detached) {
         for index in 0..new.table.entries {
             let entry = new.read(index);
             if let Some(child) = new.children.remove(&index) {
@@ -335,8 +342,8 @@ impl Node {
                     self.leaves -= 1;
                 }
                 // Leads to `child`, whose entries are complete.
-                self.set(index, entry);
                 self.children.insert(index, child);
+                self.set(index, entry);
             } else if geometry.format.translates(entry) {
                 let table = self.children.remove(&index);
                 if table.is_some() || !geometry.format.translates(self.read(index)) {
@@ -447,7 +454,7 @@ impl VmInner {
         let mut pieces = fragments(mapping, address);
         let mut tree = None;
         // A tree of one mapping has no table that another takes the place of.
-        let mut freed = Vec::new();
+        let mut freed = Detached::new();
         while Self::write_step(
             &self.geometry,
             &mut tree,
@@ -464,7 +471,7 @@ impl VmInner {
 
     /// Add `tree`, from [`Self::build_tables`], to this space's tables.
     pub(super) fn graft(&self, tree: Node) {
-        let mut freed = Vec::new();
+        let mut freed = Detached::new();
         {
             let mut root = self.root.lock();
             match root.as_mut() {
@@ -529,7 +536,7 @@ impl VmInner {
         flags: u64,
         grow: bool,
     ) -> Result<(), FsError> {
-        let mut freed = Vec::new();
+        let mut freed = Detached::new();
         let result = loop {
             let mut root = self.root.lock();
             let heap = if grow {
@@ -568,7 +575,7 @@ impl VmInner {
         heap: Option<&TableHeap>,
         fragments: &mut dyn Iterator<Item = Result<Fragment, FsError>>,
         flags: u64,
-        freed: &mut Vec<Node>,
+        freed: &mut Detached,
     ) -> Result<bool, FsError> {
         let mut written = 0;
         while written < ENTRIES_PER_HOLD {
@@ -623,10 +630,10 @@ impl VmInner {
 
     /// [`Self::dematerialise`] that gives the caller the tables which no longer
     /// hold anything.
-    pub(super) fn take_entries(&self, va: u64, size: u64) -> Vec<Node> {
+    pub(super) fn take_entries(&self, va: u64, size: u64) -> Detached {
         let pages = size / GPU_PAGE_SIZE;
         if pages == 0 {
-            return Vec::new();
+            return Detached::new();
         }
         let mut page = va / GPU_PAGE_SIZE;
         let last = page + (pages - 1);
@@ -660,7 +667,7 @@ impl VmInner {
 
     /// Hold tables that left the tree until no job can walk them, and have the
     /// next one flush what was cached of them.
-    fn retire_tables(&self, tables: Vec<Node>) {
+    fn retire_tables(&self, tables: Detached) {
         if tables.is_empty() {
             return;
         }

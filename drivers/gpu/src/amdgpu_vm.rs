@@ -2842,8 +2842,8 @@ impl VmInner {
     /// hub walking from `root_pde` reads them.
     pub fn describe_va(&self, va: u64) -> FaultVa {
         let geometry = self.geometry;
-        let mut walk = Vec::new();
         let mut levels = geometry.levels().count();
+        let mut walk = Vec::with_capacity(levels);
         {
             let g = self.root.lock();
             let mut node = g.as_ref();

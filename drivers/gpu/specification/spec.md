@@ -15454,6 +15454,11 @@ paths; only the tables differ.
   only once no job that could walk it is left; the TLB sequence advances
   before. There is no limit on their number: like a GTT buffer's pages, tables
   count against half of RAM (`amdgpu_gem::charge_table`), and are ENOMEM beyond.
+  The VM keeps child indices and detached table owners in the shared arena
+  (`TcbMap` and `TcbChunks`). A page walk can create several directory levels
+  under one lock. The indices, retirement list and queued edits grow in
+  bounded blocks without drawing on the calling driver's atomic slab reserve.
+  Each parent retains the child before publishing its device address.
 - GEM_VA:
   `DRM_IOCTL_AMDGPU_GEM_VA` accepts both the legacy 40-byte and modern 64-byte
   (DRM >= 3.64) layouts, waiting on `input_fence_syncobj_handles` and signaling
