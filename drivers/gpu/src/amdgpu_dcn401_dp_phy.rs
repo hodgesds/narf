@@ -139,7 +139,7 @@ impl<I: Io> Engine<I> {
         // The selected backend/PHY and any retained frontend/timing have their
         // own configuration and transition witnesses. All unrelated consumers
         // must be stopped. No inherited active-link adoption.
-        for (reg, mask) in l.idle {
+        for (reg, mask) in l.idle() {
             if [
                 at(0x20bb),
                 at(0x20bd),

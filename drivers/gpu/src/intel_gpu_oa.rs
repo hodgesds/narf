@@ -3211,9 +3211,8 @@ impl<A: BootAllocator> Unit<A> {
         io.write(self.regs.tail, gtt & PTR_MASK)?;
         self.tail = 0;
         let backing = self.backing.as_ref().ok_or(FsError::NoDevice)?;
-        for at in (0..u64::from(session.buffer)).step_by(4) {
-            backing.write32(at, 0);
-        }
+        // `memset(stream->oa_buffer.vaddr, 0, ...)`.
+        backing.zero_range(0, u64::from(session.buffer));
         fence(Ordering::Release);
         let mut control = session.format.control(self.regs.counter_sel_mask) | COUNTER_ENABLE;
         if session.hwe.is_compute() {
