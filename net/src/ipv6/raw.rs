@@ -20,6 +20,7 @@ use super::route::{self, Flow6, NextHop};
 use super::{addrs, mcast};
 use crate::pkt::{write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
+use crate::sock_tstamp::{xmit_tstamped, TxReq};
 use crate::{iface, netfilter, softnet};
 
 /// `::1`.
@@ -75,17 +76,27 @@ pub enum SendError {
     NoRoom,
 }
 
+/// What a socket says of a packet beside its bytes, for [`send_whole`].
+#[derive(Clone, Debug, Default)]
+pub struct Whole {
+    /// `IPV6_MULTICAST_LOOP`: this host gets a copy of a packet to a group that the device
+    /// is in.
+    pub loops: bool,
+    /// `sockc->priority`, `sockc->transmit_time`.
+    pub info: iface::TxSkbInfo,
+    /// `skb_setup_tx_timestamp`.
+    pub tstamp: Option<TxReq>,
+}
+
 /// `rawv6_send_hdrinc` (IPV6_HDRINCL): send `packet` as it is, header and all, to `to`, which
 /// `flow` leads to, out of the device `out` if there is one. The header need not name `to`.
-/// With `loops` (IPV6_MULTICAST_LOOP), this host gets a copy of a packet to a group that the
-/// device is in.
 pub fn send_whole(
     net_ns_id: u64,
     packet: &[u8],
     to: &[u8; 16],
     out: Option<&str>,
     flow: &Flow6<'_>,
-    loops: bool,
+    whole: Whole,
 ) -> Result<(), SendError> {
     let _stack = crate::crossing::into_stack();
     let local = *to == LOOPBACK || addrs::is_local_in(net_ns_id, to);
@@ -121,7 +132,7 @@ pub fn send_whole(
     group.copy_from_slice(&packet[24..40]);
     let to_group = group[0] == 0xff;
     if to_group && name != "lo" {
-        if loops && mcast::hears(net_ns_id, &name, &group, Some(&from)) {
+        if whole.loops && mcast::hears(net_ns_id, &name, &group, Some(&from)) {
             // `dev_loopback_xmit`
             softnet::netif_rx(&dev, packet.to_vec(), softnet::Entry::Ipv6);
             if packet[7] == 0 {
@@ -140,8 +151,12 @@ pub fn send_whole(
     let mut frame = alloc::vec![0; ETH_HDR_LEN + packet.len()];
     let _ = write_eth_header(&mut frame, [0; 6], dev.mac, ETHERTYPE_IPV6);
     frame[ETH_HDR_LEN..].copy_from_slice(packet);
+    let xmit = move |frame: &[u8]| {
+        let meta = crate::TxMeta::plain();
+        xmit_tstamped(&dev, frame, meta, whole.info, whole.tstamp.as_ref())
+    };
     let leave = |frame: &[u8]| {
-        dev.xmit(frame).map_err(|()| {
+        xmit(frame).map_err(|()| {
             counters.ip(Ip6::OutDiscards, 1);
             SendError::NoRoom
         })
@@ -164,7 +179,7 @@ pub fn send_whole(
     let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
         if let Some(mac) = mac {
             frame[..6].copy_from_slice(&mac);
-            refuses.store(dev.xmit(&frame).is_err(), Ordering::Release);
+            refuses.store(xmit(&frame).is_err(), Ordering::Release);
         }
     });
     crate::ipv6_stack::neigh_output6(net_ns_id, &name, source, next_hop, len, cont);

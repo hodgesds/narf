@@ -459,7 +459,7 @@ kernel_test_in!("net/ipv6_net", packets_within_the_host_are_counted);
 /// of its own is counted, comes back from a group that the device is in, and does not leave
 /// for a group of this node alone.
 fn packets_with_their_own_header_are_sent_as_others() -> TestResult {
-    use crate::ipv6::raw::{send_whole, SendError};
+    use crate::ipv6::raw::{send_whole, SendError, Whole};
     const NAME: &str = "v6net-whole";
     const THIS_NODE: [u8; 16] = [0xff, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     with_net(0x7636_0093, &[NAME], |net| {
@@ -468,7 +468,11 @@ fn packets_with_their_own_header_are_sent_as_others() -> TestResult {
         let send = |to, loops| {
             let packet = packet(global(0, 1), to, 253, &[0; 8]);
             let flow = crate::ipv6::route::Flow6::default();
-            let sent = send_whole(net, &packet, &to, Some(NAME), &flow, loops);
+            let whole = Whole {
+                loops,
+                ..Whole::default()
+            };
+            let sent = send_whole(net, &packet, &to, Some(NAME), &flow, whole);
             (sent, sent_to().len())
         };
         let [requests, discards, copies] = counters();
