@@ -829,8 +829,8 @@ fn smoke_af_alg_hmac_keys() -> TestResult {
 
         // The same key through the keyring.
         crate::keyring::__test_keyring_reset();
-        let ktype = b"user\0";
-        let desc = b"af_alg:jefe\0";
+        let ktype = c"user";
+        let desc = c"af_alg:jefe";
         let payload = b"Jefe";
         let serial = call(
             Syscall::AddKey.raw(),
