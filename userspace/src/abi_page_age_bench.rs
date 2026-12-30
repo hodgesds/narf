@@ -113,7 +113,7 @@ impl Meeting {
 
     /// Do the work of one CPU.
     fn take_part(&self, share: &Share) {
-        let steps: [fn(&Share) -> Result<(), Missed>; 4] = [anon, cache, map, touch];
+        let steps: [Step; 4] = [anon, cache, map, touch];
         for (at, step) in steps.into_iter().enumerate() {
             self.meet(at);
             let since = now_ns();
@@ -134,6 +134,8 @@ impl Meeting {
 
 /// The page that could not be had, and why.
 type Missed = (u64, String);
+/// The work of one CPU on one kind of page.
+type Step = fn(&Share) -> Result<(), Missed>;
 
 fn each_page<E: core::fmt::Debug>(
     base: u64,
