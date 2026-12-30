@@ -43,7 +43,7 @@ use narf_module_rt::sync::SpinLock;
 use super::bus::narf_io::DmaBuffer;
 use super::data_ffi as ffi;
 use super::net::narf_net::{RxMeta, TxMeta, TxTiming};
-use narf_lib::tcb_arena::TcbArc;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 /// `narf_net::txq`: the per-queue transmit contract.
 pub mod txq {
@@ -51,7 +51,7 @@ pub mod txq {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::super::data_ffi as ffi;
-    use super::{Frame, TxMeta};
+    use super::{Frame, TcbArc, TxMeta};
 
     /// `TxQueueGeometry`.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]

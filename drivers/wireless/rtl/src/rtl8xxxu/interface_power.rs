@@ -4,9 +4,9 @@
 
 //! Original-receiver ndo_open/ndo_stop with scheduler-owned native USB work.
 use super::*;
+use crate::platform::lib::tcb_arena::TcbArc;
+use crate::platform::lib::tcb_arena::TcbWeak;
 use crate::platform::net::iface::{NetIfaceSnapshot, OpenStopEvent, OpenStopTarget};
-use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::TcbWeak;
 
 pub(super) struct Admin {
     binding: Option<NetIfaceSnapshot>,

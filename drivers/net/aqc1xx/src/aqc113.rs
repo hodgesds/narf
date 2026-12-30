@@ -12,8 +12,8 @@
 #![allow(dead_code)]
 
 use crate::nic::AqNic;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use crate::pci::AqFamily;
-use narf_lib::tcb_arena::TcbArc;
 
 pub use crate::hw::NicError;
 pub use crate::hw_atl::b0::ring::{

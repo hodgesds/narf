@@ -54,6 +54,9 @@ use super::platform::narf_lib::sync::IrqSafeSpinLock;
 use super::platform::{self, narf_console};
 use super::usb::{self, Endpoints, Speed};
 use super::usb_driver::{self, Backend, Factory, Station};
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 /// KABI exports this binding calls.

@@ -5,7 +5,7 @@
 //! Per-logical-device stack dispatch. Cookies never wrap or identify a new
 //! device after removal; callers clone the exact endpoint before unlocking.
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
+use crate::platform::lib::tcb_arena::TcbArc;
 pub(super) struct Routes {
     next: u64,
     entries: Vec<(u64, TcbArc<dyn Endpoint>)>,

@@ -23,6 +23,9 @@ use narf_wireless::reg::RegulatoryDomain;
 use super::super::native_band::Channel;
 use super::super::runtime::Hardware;
 use super::kernel::narf_net::native_emission::Lifetime;
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 /// No value: the role does not exist in the module build.

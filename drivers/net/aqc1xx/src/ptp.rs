@@ -75,9 +75,9 @@ use crate::hw_atl2::internal::{
     HW_ATL2_PTP_OFFSET_INGRESS_2500, HW_ATL2_PTP_OFFSET_INGRESS_5000,
 };
 use crate::nic::{AqNic, AqNicInner, AQ_NAPI_BUDGET};
+use crate::os::narf_lib::tcb_arena::TcbArc;
+use crate::os::narf_lib::tcb_arena::TcbWeak;
 use crate::ring::{AqRing, AqRingParam, AqRxFrame, AtlRingType, TxTsEvent, TxTsHook};
-use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::TcbWeak;
 
 /// `enum aq_ptp_state`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -4,7 +4,7 @@
 
 //! Fresh firmware and packet rings after verified physical retirement.
 use super::*;
-use narf_lib::tcb_arena::TcbWeak;
+use crate::platform::lib::tcb_arena::TcbWeak;
 impl
     recovery::Rebuild<
         super::super::firmware_transport::PacketIo<super::super::firmware_native::PciIo>,

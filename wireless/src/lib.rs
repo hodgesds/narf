@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(feature = "kernel")]
 use async_trait::async_trait;
+#[cfg(feature = "kernel")]
 use narf_lib::tcb_arena::TcbArc;
 #[cfg(feature = "kernel")]
 use narf_net::Interface;

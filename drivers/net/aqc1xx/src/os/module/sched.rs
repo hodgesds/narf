@@ -189,7 +189,7 @@ pub mod narf_lib {
     /// with its own domain, so this box and `TcbArc` are on the module's heap.
     pub mod tcb_arena {
         use alloc::boxed::Box;
-        pub use alloc::sync::Arc as TcbArc;
+        pub use alloc::sync::{Arc as TcbArc, Weak as TcbWeak};
 
         #[derive(Debug)]
         pub struct TcbBox<T>(Box<T>);

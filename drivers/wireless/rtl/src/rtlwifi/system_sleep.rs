@@ -4,7 +4,7 @@
 
 //! System sleep and inactive power save share the retained transition owner.
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
+use crate::platform::lib::tcb_arena::TcbArc;
 #[cfg(feature = "builtin")]
 use narf_power::{
     device_pm::DevicePmError,

@@ -21,7 +21,7 @@ const PCI_IDS: &[(u16, &str)] = &[
 static DEVICES: platform::Lock<Vec<Arc<Nic>>> = platform::Lock::new(Vec::new());
 struct Nic {
     device: BusDevice,
-    controller: narf_lib::tcb_arena::TcbArc<rtl8125::RtlNic>,
+    controller: Arc<rtl8125::RtlNic>,
     // 0: waiting for firmware registry; 1: configured; 2: failed.
     state: AtomicU8,
     firmware_deadline: platform::time::Deadline,

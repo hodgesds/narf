@@ -44,7 +44,7 @@ use super::firmware_transport::Owner as FirmwareOwner;
 use super::mac;
 use super::power;
 use super::regs::*;
-use narf_lib::tcb_arena::TcbArc;
+use crate::platform::lib::tcb_arena::TcbArc;
 
 /// A bound rtlwifi PCIe device.  Holds BAR2 + MAC + device-ID.
 pub struct RtlwifiDevice {

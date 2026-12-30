@@ -51,8 +51,8 @@ use crate::hw::{
 };
 use crate::netdev::AqNetIf;
 use crate::nic::{link_mode, AqDuplex, AqLinkKsettings, AqNic, AqNicInner, AqPort};
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use crate::ring::AtlRingType;
-use narf_lib::tcb_arena::TcbArc;
 
 type R<T> = narf_net::nic::Result<T>;
 

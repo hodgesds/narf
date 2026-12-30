@@ -66,7 +66,10 @@ use crate::platform::{
     console as narf_console, scheduler as narf_scheduler, time as narf_time,
     Lock as IrqSafeSpinLock,
 };
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
 use cmd::CmdOp;
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]

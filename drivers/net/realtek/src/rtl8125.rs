@@ -64,8 +64,11 @@
 mod control;
 mod link;
 mod power;
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
 use link::LinkState;
 pub use link::{LinkInfo, LinkPhase};
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]

@@ -1598,7 +1598,7 @@ pub mod narf_power {
         struct Registered {
             token: u64,
             name: alloc::string::String,
-            ops: narf_lib::tcb_arena::TcbArc<dyn DevicePmOps>,
+            ops: crate::os::narf_lib::tcb_arena::TcbArc<dyn DevicePmOps>,
         }
 
         static OPS: SpinLock<Vec<Registered>> = SpinLock::new(Vec::new());
@@ -1635,7 +1635,7 @@ pub mod narf_power {
         pub fn register_pci_driver_pm(
             name: &str,
             pm: Arc<PciDevPm>,
-            ops: narf_lib::tcb_arena::TcbArc<dyn DevicePmOps>,
+            ops: crate::os::narf_lib::tcb_arena::TcbArc<dyn DevicePmOps>,
         ) {
             let ifindex = super::super::super::net::narf_net::iface::ifindex_of(name).unwrap_or(0);
             OPS.lock().push(Registered {

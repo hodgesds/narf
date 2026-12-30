@@ -25,8 +25,11 @@
 //!   for the stack's nested synchronous drain.
 
 use crate::platform::{self, ffi, network, time::Deadline, BusDevice, DmaBuffer, Lock, MmioRegion};
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 const NAME: &[u8] = b"rtl8139";

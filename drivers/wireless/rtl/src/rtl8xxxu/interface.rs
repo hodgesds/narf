@@ -14,12 +14,12 @@ use super::{
     service_runtime::{self, Environment, Service},
 };
 use crate::platform::ipc::{Consumer, Producer};
+use crate::platform::lib::tcb_arena::TcbArc;
 use crate::platform::lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use crate::platform::net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use crate::platform::wireless::WirelessNetIface;
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::{
     AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessConfig, WirelessError,
 };

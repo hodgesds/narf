@@ -92,11 +92,11 @@ use crate::hw::{
 };
 use crate::macsec::AqMacsecCfg;
 use crate::netdev::{AqNdev, AqNdevCfg};
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use crate::pci::{AqBoardRevision, AqPciDev};
 use crate::ptp::{AqPtp, AqPtpState};
 use crate::ring::AqRxFrame;
 use crate::vec::{AqVec, TxRingRef, AQ_VEC_TX_ID};
-use narf_lib::tcb_arena::TcbArc;
 
 /// NAPI budget of one `aq_vec_poll` pass (`NAPI_POLL_WEIGHT`).
 pub const AQ_NAPI_BUDGET: i32 = 64;
@@ -2460,7 +2460,7 @@ pub fn aq_tx_chunks(len: usize) -> u32 {
 #[derive(Debug)]
 pub enum AqSkb<'a> {
     Lent(&'a [u8]),
-    Owned(narf_lib::tcb_arena::TcbBox<narf_net::Frame>),
+    Owned(crate::os::narf_lib::tcb_arena::TcbBox<narf_net::Frame>),
 }
 
 impl AqSkb<'_> {

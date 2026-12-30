@@ -5,12 +5,12 @@
 //! Retained hardware transitions. Public cancellation drops only a waiter;
 //! the persistent device continues polling the exact card transition.
 use super::{recovery::Rebuild, *};
+use crate::platform::lib::tcb_arena::TcbArc;
 use core::{
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {

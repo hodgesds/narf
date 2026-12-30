@@ -79,6 +79,9 @@ use super::mac_frame::{self as frame, freq_band, Band};
 use super::mac_reg::chan_flag;
 use super::platform::{self, Console, IrqSafeSpinLock, Mutex};
 use super::runtime::{Port, ScanLease, Shared};
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 type Io = super::core::Bar0;

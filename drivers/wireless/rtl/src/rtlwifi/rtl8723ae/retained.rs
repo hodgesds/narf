@@ -5,6 +5,7 @@
 //! Exact registered AE cold/factory/calibration capsule and lifetime retention.
 use super::{cold_storage, factory};
 use crate::platform::bus::BusAddr;
+use crate::platform::lib::tcb_arena::TcbArc;
 use crate::platform::lib::{
     mutex::Mutex,
     sync::{IrqSafeSpinLock, OnceLock},
@@ -21,7 +22,6 @@ use core::{
     mem::ManuallyDrop,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
-use narf_lib::tcb_arena::TcbArc;
 
 /// Sealed to the rtlwifi package. Production implements only original PciIo;
 /// fixtures implement it over native Rust capability-checked register actors.

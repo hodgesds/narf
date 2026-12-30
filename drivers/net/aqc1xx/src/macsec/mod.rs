@@ -69,10 +69,10 @@ use crate::hw_atl::utils_defs::{
     CAPS_LO_MACSEC,
 };
 use crate::nic::{AqNic, AqNicInner};
+use crate::os::narf_lib::tcb_arena::TcbArc;
+use crate::os::narf_lib::tcb_arena::TcbWeak;
 use macsec_api::*;
 use macsec_struct::*;
-use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::TcbWeak;
 
 /// `ETH_P_PAE`.
 const ETH_P_PAE: u32 = 0x888E;

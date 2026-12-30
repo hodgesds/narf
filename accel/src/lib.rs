@@ -8,6 +8,7 @@ extern crate alloc;
 
 #[cfg(feature = "builtin")]
 use alloc::boxed::Box;
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]

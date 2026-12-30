@@ -48,9 +48,9 @@ use crate::hw::{
     IFF_PROMISC,
 };
 use crate::nic::{AqNic, AqSkb, CarrierEvent};
+use crate::os::narf_lib::tcb_arena::TcbArc;
+use crate::os::narf_lib::tcb_arena::TcbWeak;
 use crate::ring::AqRxFrame;
-use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::TcbWeak;
 
 /// `NETIF_MSG_DRV` / `NETIF_MSG_LINK`.
 pub const NETIF_MSG_DRV: u32 = 0x0001;
@@ -762,7 +762,7 @@ pub fn aq_ndev_start_xmit(nic: &AqNic, frame: &[u8], meta: &TxMeta) -> AqResult 
 pub fn aq_ndev_start_xmit_frame(nic: &AqNic, frame: Frame, meta: &TxMeta) -> AqResult {
     aq_ndev_xmit(
         nic,
-        AqSkb::Owned(narf_lib::tcb_arena::TcbBox::new(frame)),
+        AqSkb::Owned(crate::os::narf_lib::tcb_arena::TcbBox::new(frame)),
         meta,
         None,
     )
@@ -1356,7 +1356,7 @@ pub fn aq_ndev_try_xmit_requeue(
     };
     match aq_ndev_xmit_skb(
         nic,
-        AqSkb::Owned(narf_lib::tcb_arena::TcbBox::new(frame)),
+        AqSkb::Owned(crate::os::narf_lib::tcb_arena::TcbBox::new(frame)),
         &meta,
         Some(q),
     ) {

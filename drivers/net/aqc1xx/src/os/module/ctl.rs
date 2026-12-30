@@ -17,7 +17,6 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,7 +24,7 @@ use narf_module_rt::sync::SpinLock;
 
 use super::ffi;
 use super::net::narf_net::iface::DeviceControl;
-use narf_lib::tcb_arena::TcbArc;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 /// The type universe [`abi`] encodes (`super::nic`, `super::rss`).
 pub(crate) use super::ctl_nic as nic;

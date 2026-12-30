@@ -27,7 +27,7 @@
 
 #![allow(clippy::result_unit_err)]
 
-use narf_lib::tcb_arena::TcbArc;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 pub mod narf_net {
     use alloc::vec::Vec;
@@ -457,6 +457,7 @@ pub mod narf_net {
         use narf_module_rt::sync::SpinLock;
 
         use super::super::super::ffi;
+        use super::super::TcbArc;
         use super::{OffloadCapabilities, RxMeta, TxMeta};
 
         /// `narf_net::iface::DriverSetup`: the kernel tells of a module's device itself, when

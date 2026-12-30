@@ -28,7 +28,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hw::{AqResult, FwOp, HwOp, EIO, EOPNOTSUPP};
 use crate::nic::AqNic;
-use narf_lib::tcb_arena::TcbArc;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 /// `atl_temp_label[]`.
 pub const ATL_TEMP_LABEL: [&str; 2] = ["PHY Temperature", "MAC Temperature"];

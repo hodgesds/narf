@@ -20,10 +20,10 @@
 
 #![allow(dead_code)]
 
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use narf_lib::tcb_arena::TcbArc;
 
 use narf_driver_runtime::{BusDevice, BusDeviceCap, Cap, Lock as IrqSafeSpinLock, Write};
 
@@ -1865,7 +1865,7 @@ pub fn aq_pm_resume_restore(nic: &TcbArc<AqNic>) -> AqResult {
 /// `pci_prepare_to_sleep` (PME per `device_may_wakeup`, D3hot) after
 /// suspend / poweroff, the save after freeze, and D0 + `pci_restore_state`
 /// + `pci_pme_restore` before resume / restore / thaw.
-pub struct AqPmOps(pub narf_lib::tcb_arena::TcbWeak<AqNic>);
+pub struct AqPmOps(pub crate::os::narf_lib::tcb_arena::TcbWeak<AqNic>);
 
 /// A `dev_pm_ops` callback's result.
 type PmResult = Result<(), narf_power::device_pm::DevicePmError>;

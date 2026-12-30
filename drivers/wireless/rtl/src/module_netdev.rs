@@ -40,9 +40,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_wireless::scan::BssSecurity;
 use narf_wireless::{AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessError};
 
+use crate::platform::lib::tcb_arena::TcbArc;
 use crate::platform::wireless::WirelessNetIface;
 use crate::platform::{self, Console, IrqSafeSpinLock};
-use narf_lib::tcb_arena::TcbArc;
 
 /// KABI exports the netdev glue calls.
 mod ffi {

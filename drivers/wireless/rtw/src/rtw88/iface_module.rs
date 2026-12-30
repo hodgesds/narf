@@ -37,6 +37,9 @@ use super::platform::narf_net::TxMeta;
 use super::platform::narf_wireless::WirelessNetIface;
 use super::platform::{self, narf_console};
 use super::station;
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
+#[cfg(feature = "builtin")]
 use narf_lib::tcb_arena::TcbArc;
 
 /// The shell's own name (the stack's name is the bridge's `wlan%d`).
