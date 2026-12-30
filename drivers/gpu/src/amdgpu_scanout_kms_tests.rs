@@ -162,20 +162,23 @@ fn atomic(objects: &[u32], counts: &[u32], props: &[u32], values: &[u64]) -> Req
         values: values.to_vec(),
     })
 }
+fn snapshot(request: &Request, mode: &ModeState) -> Result<Targets, FsError> {
+    let storage = request.reserve_targets()?;
+    request.targets(storage, &mode.lock())
+}
+
 fn one_target(
     request: &Request,
-    card: &Card,
+    mode: &ModeState,
     object: &narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> bool {
-    request
-        .targets(request.reserve_targets().unwrap(), card)
-        .is_ok_and(|targets| {
-            let mut objects = targets.objects();
-            objects
-                .next()
-                .is_some_and(|bo| narf_lib::tcb_arena::TcbArc::ptr_eq(bo, object))
-                && objects.next().is_none()
-        })
+    snapshot(request, mode).is_ok_and(|targets| {
+        let mut objects = targets.objects();
+        objects
+            .next()
+            .is_some_and(|bo| narf_lib::tcb_arena::TcbArc::ptr_eq(bo, object))
+            && objects.next().is_none()
+    })
 }
 
 fn kms_linear_primary_retains_gem_and_resolves_atomic_preparation() -> TestResult {
@@ -202,7 +205,7 @@ fn kms_linear_primary_retains_gem_and_resolves_atomic_preparation() -> TestResul
         &[PLANE_FB_ID_PROP_ID, PLANE_CRTC_ID_PROP_ID],
         &[u64::from(fb), u64::from(CRTC)],
     );
-    if !one_target(&request, &f.mode.lock(), &object) {
+    if !one_target(&request, &f.mode, &object) {
         return TestResult::Fail("linear atomic FB bypassed placement preparation");
     }
     if request.validate(f.index, &f.mode, MASTER, None).is_err()
@@ -369,6 +372,7 @@ fn kms_prepare_exact_inherited_cross_open_and_cursor_targets() -> TestResult {
     cursor.crtc_id = Some(CRTC);
     cursor.fb_id = Some(fc);
     cursor.internal_fb = true;
+    drop(card);
     let inherited = atomic(&[PRIMARY], &[1], &[PLANE_CRTC_X_PROP_ID], &[3]);
     let replaced = atomic(&[PRIMARY], &[1], &[PLANE_FB_ID_PROP_ID], &[u64::from(fb)]);
     let disabled = atomic(&[PRIMARY], &[1], &[PLANE_CRTC_ID_PROP_ID], &[0]);
@@ -417,12 +421,12 @@ fn kms_prepare_exact_inherited_cross_open_and_cursor_targets() -> TestResult {
     );
     let mut plane = vec![0u8; 48];
     plane[8..12].copy_from_slice(&fb.to_le_bytes());
-    if !one_target(&inherited, &card, &a)
-        || !one_target(&property, &card, &a)
-        || !one_target(&last_wins, &card, &a)
-        || !one_target(&replaced, &card, &b)
-        || !one_target(&Request::PageFlip(f.flip(fb)), &card, &b)
-        || !one_target(&Request::SetPlane(plane), &card, &b)
+    if !one_target(&inherited, &f.mode, &a)
+        || !one_target(&property, &f.mode, &a)
+        || !one_target(&last_wins, &f.mode, &a)
+        || !one_target(&replaced, &f.mode, &b)
+        || !one_target(&Request::PageFlip(f.flip(fb)), &f.mode, &b)
+        || !one_target(&Request::SetPlane(plane), &f.mode, &b)
         || !one_target(
             &Request::SetCrtc(
                 DrmModeCrtcUapi {
@@ -431,15 +435,14 @@ fn kms_prepare_exact_inherited_cross_open_and_cursor_targets() -> TestResult {
                 },
                 None,
             ),
-            &card,
+            &f.mode,
             &b,
         )
-        || !one_target(&move_cursor, &card, &c)
-        || !one_target(&new_cursor, &card, &b)
-        || [disabled, removed, disable_cursor].iter().any(|r| {
-            r.targets(r.reserve_targets().unwrap(), &card)
-                .map_or(true, |t| t.objects().next().is_some())
-        })
+        || !one_target(&move_cursor, &f.mode, &c)
+        || !one_target(&new_cursor, &f.mode, &b)
+        || [disabled, removed, disable_cursor]
+            .iter()
+            .any(|r| snapshot(r, &f.mode).map_or(true, |t| t.objects().next().is_some()))
     {
         return TestResult::Fail("prepare targets differ from final/inherited plane state");
     }
@@ -779,9 +782,7 @@ fn kms_prepare_commit_rechecks_target_identity_and_master() -> TestResult {
     };
     f.mode.lock().crtcs[0].primary_fb = Some(fa);
     let req = atomic(&[PRIMARY], &[1], &[PLANE_CRTC_X_PROP_ID], &[0]);
-    let targets = req
-        .targets(req.reserve_targets().unwrap(), &f.mode.lock())
-        .unwrap();
+    let targets = snapshot(&req, &f.mode).unwrap();
     let admission = CommitAdmission {
         open: MASTER,
         request: &req,
@@ -845,9 +846,7 @@ fn kms_prepare_commit_rechecks_target_identity_and_master() -> TestResult {
         },
     ];
     for request in &requests {
-        let targets = request
-            .targets(request.reserve_targets().unwrap(), &f.mode.lock())
-            .unwrap();
+        let targets = snapshot(request, &f.mode).unwrap();
         let proof = CommitAdmission {
             open: MASTER,
             request,
@@ -1144,7 +1143,7 @@ fn kms_prepare_cursor_uses_native_dumb_alias_in_own_open() -> TestResult {
     let Ok(request) = Request::copy(0xa3, cursor.as_ptr() as usize, &f.gem) else {
         return TestResult::Fail("own native dumb cursor lookup");
     };
-    if !one_target(&request, &f.mode.lock(), &object) || !object.system() {
+    if !one_target(&request, &f.mode, &object) || !object.system() {
         return TestResult::Fail("cursor prepared wrong own-open BO");
     }
     cursor[16..20].copy_from_slice(&32u32.to_le_bytes());
@@ -1367,7 +1366,7 @@ fn kms_linear_native_primary_keeps_target_and_placement() -> TestResult {
         &props,
         &values,
     );
-    if !one_target(&request, &f.mode.lock(), &object) {
+    if !one_target(&request, &f.mode, &object) {
         return TestResult::Fail("primary's framebuffer is no prepare_fb target");
     }
     if request.validate(f.index, &f.mode, MASTER, None).is_err() {

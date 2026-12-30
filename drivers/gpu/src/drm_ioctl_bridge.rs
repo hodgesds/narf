@@ -50,7 +50,7 @@ use crate::drm_uapi::{
 // lock. Only the amdgpu native KMS has displays to request anything
 // of, so without the driver the request types are uninhabited and
 // the collections are empty by construction.
-#[cfg(feature = "amdgpu")]
+#[cfg(any(feature = "amdgpu", feature = "intel"))]
 type ColorBlob = narf_lib::tcb_arena::TcbArc<narf_lib::tcb_arena::TcbVec<u8>>;
 #[cfg(feature = "amdgpu")]
 struct CrtcColorRequest {
@@ -76,12 +76,62 @@ impl CrtcColorRequest {
 }
 #[cfg(not(feature = "amdgpu"))]
 type CrtcColorRequest = core::convert::Infallible;
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Retain the committed blob just like the CRTC LUTs. Both connector
+// paths hand owned bytes to the backend after releasing the card.
 enum ConnectorColorRequest {
     #[cfg(feature = "amdgpu")]
-    Amdgpu(crate::amdgpu_native_kms::ConnectorColorRequest),
+    Amdgpu {
+        connector: u32,
+        colorspace: u32,
+        color_format: crate::drm::card::ColorFormat,
+        hdr: Option<ColorBlob>,
+    },
     #[cfg(feature = "intel")]
-    Intel(crate::intel_gpu_hdr::IntelConnectorColorRequest),
+    Intel {
+        connector: u32,
+        colorspace: u32,
+        broadcast_rgb: u8,
+        hdr: Option<ColorBlob>,
+    },
+}
+
+impl ConnectorColorRequest {
+    fn send(self) {
+        match self {
+            #[cfg(feature = "amdgpu")]
+            Self::Amdgpu {
+                connector,
+                colorspace,
+                color_format,
+                hdr,
+            } => {
+                crate::amdgpu_native_kms::request_connector_color(
+                    crate::amdgpu_native_kms::ConnectorColorRequest {
+                        connector,
+                        colorspace,
+                        color_format,
+                        hdr_output_metadata: hdr.map(|blob| blob.as_slice().to_vec()),
+                    },
+                );
+            }
+            #[cfg(feature = "intel")]
+            Self::Intel {
+                connector,
+                colorspace,
+                broadcast_rgb,
+                hdr,
+            } => {
+                crate::intel_gpu_hdr::request_connector_color(
+                    crate::intel_gpu_hdr::IntelConnectorColorRequest {
+                        connector,
+                        colorspace,
+                        broadcast_rgb,
+                        hdr_output_metadata: hdr.map(|blob| blob.as_slice().to_vec()),
+                    },
+                );
+            }
+        }
+    }
 }
 /// The GEM buffer a legacy cursor request names (amdgpu only).
 #[cfg(feature = "amdgpu")]
@@ -4634,53 +4684,33 @@ fn apply_connector_color(
         native.color_format,
     );
     card.collect_blobs();
+    if after == before {
+        return None;
+    }
+    #[cfg(any(feature = "amdgpu", feature = "intel"))]
+    let hdr = after
+        .1
+        .filter(|&id| id != 0)
+        .and_then(|id| card.shared_property_blob(id));
     match crate::drm_registry::driver_name(card_index) {
         #[cfg(feature = "amdgpu")]
-        Some("amdgpu") => {
-            if after == before {
-                return None;
-            }
-            let hdr = after
-                .1
-                .filter(|&id| id != 0)
-                .and_then(|id| card.property_blob(id))
-                .map(<[u8]>::to_vec);
-            Some(ConnectorColorRequest::Amdgpu(
-                crate::amdgpu_native_kms::ConnectorColorRequest {
-                    connector,
-                    colorspace: after.0.unwrap_or(0),
-                    color_format: after.2.unwrap_or_default(),
-                    hdr_output_metadata: hdr,
-                },
-            ))
-        }
+        Some("amdgpu") => Some(ConnectorColorRequest::Amdgpu {
+            connector,
+            colorspace: after.0.unwrap_or(0),
+            color_format: after.2.unwrap_or_default(),
+            hdr,
+        }),
         #[cfg(feature = "intel")]
-        Some("intel-gpu") => {
-            if after == before {
-                return None;
-            }
-            let hdr = after
-                .1
-                .filter(|&id| id != 0)
-                .and_then(|id| card.property_blob(id))
-                .map(<[u8]>::to_vec);
-            let broadcast_rgb = card
+        Some("intel-gpu") => Some(ConnectorColorRequest::Intel {
+            connector,
+            colorspace: after.0.unwrap_or(0),
+            broadcast_rgb: card
                 .native_output(connector)
                 .and_then(|n| n.broadcast_rgb)
-                .unwrap_or(0);
-            Some(ConnectorColorRequest::Intel(
-                crate::intel_gpu_hdr::IntelConnectorColorRequest {
-                    connector,
-                    colorspace: after.0.unwrap_or(0),
-                    broadcast_rgb,
-                    hdr_output_metadata: hdr,
-                },
-            ))
-        }
-        _ => {
-            let _ = (before, after);
-            None
-        }
+                .unwrap_or(0),
+            hdr,
+        }),
+        _ => None,
     }
 }
 
@@ -4950,18 +4980,10 @@ fn handle_set_property(
         if connector_color_check(&card, native, obj_id, crtc, color)? {
             return Err(invalid_at(line!()));
         }
-        let _request = apply_connector_color(card_index, &mut card, obj_id, color);
+        let request = apply_connector_color(card_index, &mut card, obj_id, color);
         drop(card);
-        match _request {
-            #[cfg(feature = "amdgpu")]
-            Some(ConnectorColorRequest::Amdgpu(request)) => {
-                crate::amdgpu_native_kms::request_connector_color(request);
-            }
-            #[cfg(feature = "intel")]
-            Some(ConnectorColorRequest::Intel(request)) => {
-                crate::intel_gpu_hdr::request_connector_color(request);
-            }
-            _ => {}
+        if let Some(request) = request {
+            request.send();
         }
         return Ok(0);
     }
@@ -7607,18 +7629,7 @@ fn atomic_commit(
         request.send(display);
     }
     for request in connector_requests {
-        match request {
-            #[cfg(feature = "amdgpu")]
-            ConnectorColorRequest::Amdgpu(req) => {
-                crate::amdgpu_native_kms::request_connector_color(req);
-            }
-            #[cfg(feature = "intel")]
-            ConnectorColorRequest::Intel(req) => {
-                crate::intel_gpu_hdr::request_connector_color(req);
-            }
-            #[allow(unreachable_patterns)]
-            _ => {}
-        }
+        request.send();
     }
     send_cursor_requests(cursor_requests);
     #[cfg(feature = "amdgpu")]
