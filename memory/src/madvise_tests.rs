@@ -97,9 +97,9 @@ fn smoke_madvise_goes_mapping_by_mapping() -> TestResult {
         )?;
         check(
             space.madvise_free(at(3), 2 * PAGE) == Err(refused)
-                && space.madvise_cold(at(2), 2 * PAGE) == Err(refused)
-                && space.madvise_cold(at(0), 2 * PAGE) == Err(hole)
-                && space.madvise_cold(at(4), PAGE) == Ok(())
+                && space.madvise_cold(at(2), 2 * PAGE, None) == Err(refused)
+                && space.madvise_cold(at(0), 2 * PAGE, None) == Err(hole)
+                && space.madvise_cold(at(4), PAGE, None) == Ok(())
                 && byte(&space, at(3)) == Some(4)
                 && byte(&space, at(4)) == Some(5),
             "MADV_FREE or MADV_COLD does not end at a locked mapping",

@@ -2298,6 +2298,10 @@ pub unsafe fn online_memory_range(
             return Err(MemoryHotplugError::MetadataCapacity);
         }
         new_sections = installed;
+        // The lists that its pages will be on, and their links.
+        if !cow::cover_with_links(first_frame, frame_count) || !crate::lru::node_added(node) {
+            return Err(MemoryHotplugError::MetadataCapacity);
+        }
     }
     // Claim the range as pending, then release the registry: preparing
     // the buddy capacity below allocates, and an allocation (or the free
@@ -2493,6 +2497,7 @@ pub unsafe fn online_memory_range(
         drop(retired_normal);
         crate::reclaim::recompute_watermarks_after_hotplug();
         crate::commit::memory_changed(true);
+        crate::reclaim::run_kswapd(node);
         notify_memory_hotplug();
         return Ok(());
     }
@@ -2859,7 +2864,7 @@ fn reserve_permits_zoned(
     // bit when a lock may be held, so this is safe under allocator locks.
     let low = crate::reclaim::under_low_watermark_node_zone(node, zone);
     if low {
-        crate::reclaim::wake_kswapd(node);
+        crate::reclaim::wake_kswapd_at_low_mark(node, zone);
     }
     if flags.contains(crate::context::AllocFlags::ATOMIC) {
         return Ok(ReserveClaim::INERT);
@@ -2892,14 +2897,14 @@ fn reserve_permits_zoned(
     if ctx.may_use_reserve() {
         note_block_failure(pages.trailing_zeros() as u8, BLOCK_FAIL_RESERVE);
         if flags.may_reclaim() && crate::reclaim::zone_is_short(zone) {
-            crate::reclaim::request_reclaim_with_oom(reclaim_node(node), pages);
+            crate::reclaim::request_reclaim_with_oom_in(reclaim_node(node), zone, pages);
         } else {
-            crate::reclaim::request_reclaim(reclaim_node(node), pages);
+            crate::reclaim::request_reclaim_in(reclaim_node(node), zone, pages);
         }
         return Err(FrameAllocError::Exhausted);
     }
     if !any_zone {
-        crate::reclaim::request_reclaim(reclaim_node(node), pages);
+        crate::reclaim::request_reclaim_in(reclaim_node(node), zone, pages);
         return Err(FrameAllocError::Exhausted);
     }
     Err(pressure_ticket(node, ctx))
@@ -2939,7 +2944,7 @@ fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim
         return Ok(ReserveClaim::INERT);
     }
     if crate::reclaim::under_low_watermark_node(node) {
-        crate::reclaim::wake_kswapd(node);
+        crate::reclaim::wake_kswapd_at_low_mark(node, zone);
     }
     let min = crate::reclaim::watermark_min_node_zone(node, zone);
     let claim = |floor| {
@@ -3054,8 +3059,6 @@ pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
     let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
         return;
     };
-    crate::active::count_word(old, word, -1);
-    crate::active::count_word(new, word, 1);
     count_staying(old, word, -1);
     count_staying(new, word, 1);
     // Migration moves one base page, and its counts with it.
@@ -3208,9 +3211,7 @@ pub fn charge_graphics_frame_to_current(
     order: u8,
 ) -> Result<(), FrameAllocError> {
     charge_shmem_frame_to_current(frame, order)?;
-    let head = frame.start_address();
-    let word = crate::vmstat::of_graphics(cow::frame_memcg_word(head));
-    cow::set_frame_memcg(head, word);
+    mark_graphics(frame.start_address());
     count_event(VmEvent::UnevictablePgculled, 1 << order);
     Ok(())
 }
@@ -3324,8 +3325,16 @@ pub(crate) fn count_uncharged(frame: PhysFrame, order: u8, kind: PageKind) {
 /// tmpfs on Linux (`drm_gem_get_pages`).
 pub fn count_as_shmem(frame: PhysFrame, order: u8) {
     count_uncharged(frame, order, PageKind::Shmem);
-    cow::set_frame_memcg(frame.start_address(), crate::vmstat::graphics_word());
+    mark_graphics(frame.start_address());
     count_event(VmEvent::UnevictablePgculled, 1 << order);
+}
+
+/// The page of shared memory at `head` is one of a graphics buffer. It never went to swap
+/// ([`crate::vmstat::SHMEM_STAYS`]), so it stays on its list.
+fn mark_graphics(head: PhysAddr) {
+    cow::change_frame_word(head, |word| {
+        (word != 0).then_some(crate::vmstat::of_graphics(word))
+    });
 }
 
 /// `pages` pages at `phys` with the word `word` begin or cease to be there. Counts them if
@@ -3353,8 +3362,8 @@ pub(crate) fn set_shmem_stays(phys: PhysAddr, stays: bool) {
         (word & SHMEM_STAYS != 0).then_some(word & !SHMEM_STAYS)
     }
     if kind_is_shmem(phys) {
-        if let Some((before, after)) = cow::change_frame_word(phys, if stays { stay } else { go }) {
-            crate::active::count_word(phys, before, -1);
+        if let Some((before, after)) = crate::lru::change_word(phys, if stays { stay } else { go })
+        {
             count_staying(phys, before, -1);
             count_staying(phys, after, 1);
         }
@@ -3372,9 +3381,10 @@ pub(crate) fn turn_into_shmem(phys: PhysAddr) {
     fn turn(word: u32) -> Option<u32> {
         let (_, kind) = split_frame_word(word)?;
         let to = frame_word(0, PageKind::Shmem);
-        (kind == PageKind::Anon).then_some((word & !frame_word(0, PageKind::Anon)) | to)
+        let kept = !(frame_word(0, PageKind::Anon) | crate::vmstat::LAZYFREE);
+        (kind == PageKind::Anon).then_some((word & kept) | to)
     }
-    let Some((before, _)) = cow::change_frame_word(phys, turn) else {
+    let Some((before, _)) = crate::lru::change_word(phys, turn) else {
         return;
     };
     let node = phys_to_node(phys.raw());
@@ -3389,6 +3399,15 @@ pub(crate) fn turn_into_shmem(phys: PhysAddr) {
     let _ = before;
 }
 
+/// The folio of `pages` pages at `head` is new and gets `word`. It is on its way to the list
+/// that this names from then on ([`crate::lru`]).
+#[inline]
+fn set_new_word(head: PhysAddr, word: u32, pages: u64, key: crate::lru::FileKey) {
+    crate::lru::prepare(head, pages, key);
+    cow::set_frame_memcg(head, (word & !crate::vmstat::LRU) | crate::vmstat::PENDING);
+    crate::lru::add(head, pages);
+}
+
 /// Record on `head` that its `bytes` block holds `kind` and is charged to memory
 /// cgroup `id` (0 for none), and count it on the block's node.
 fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
@@ -3398,25 +3417,31 @@ fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
         word |= crate::vmstat::SHMEM_STAYS;
         count_staying(head, word, (bytes / PAGE_SIZE) as i64);
     }
-    cow::set_frame_memcg(head, word);
+    set_new_word(head, word, bytes / PAGE_SIZE, [0; 3]);
     let node = phys_to_node(head.raw());
     crate::vmstat::count_kind(node, head, kind, (bytes / PAGE_SIZE) as i64);
     #[cfg(feature = "cgroup")]
     crate::cgroup_charge::page_stat(id, node, kind, bytes as i64);
 }
 
-/// The `bytes` block at `head` is being freed: count it no more, and return the
-/// memory-cgroup charge recorded on it. Allocation-free.
+/// The `bytes` block at `head` is being freed: take it off its list, count it no more, and
+/// return the memory-cgroup charge recorded on it. Allocation-free.
 #[inline]
 fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
     let word = cow::take_frame_memcg(head);
+    crate::lru::remove_all([(head, word)]);
+    uncharge_freed_word(head, word, bytes);
+}
+
+/// The part of [`uncharge_freed_block`] once the block is on no list. `word` was its word.
+#[inline]
+fn uncharge_freed_word(head: PhysAddr, word: u32, bytes: u64) {
     let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
         if word != 0 {
             crate::kmem::uncharge_frame(head, word, bytes / PAGE_SIZE);
         }
         return;
     };
-    crate::active::count_word(head, word, -((bytes / PAGE_SIZE) as i64));
     count_staying(head, word, -((bytes / PAGE_SIZE) as i64));
     let node = phys_to_node(head.raw());
     crate::vmstat::count_kind(node, head, kind, -((bytes / PAGE_SIZE) as i64));
@@ -5815,6 +5840,45 @@ fn buddy_return_unreferenced_frame(f: PhysFrame) {
 
 /// Complete work that must precede publication of a final-owner frame.
 fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
+    assert_unmapped(phys);
+    // Memory-cgroup uncharge: only here, where the frame is genuinely
+    // returned to the buddy — i.e. the COW refcount has reached 0 — does
+    // it balance the single charge taken when the page was allocated. The
+    // intermediate `dec_ref > 0` frees above (fork-shared pages) take no
+    // uncharge, matching the fact that `clone_for_fork` `inc_ref`s
+    // rather than re-allocating (no second charge was ever taken). The
+    // charge goes back to the cgroup recorded on the frame, whichever task
+    // is running now; a kernel frame has one only from `kmem`.
+    uncharge_freed_block(phys, PAGE_SIZE);
+    // Optional scrub of the frame's contents on its way back to the
+    // buddy. The frame's COW refcount just hit 0 and it is NOT yet on
+    // any free list, so we hold exclusive access — no lock needed and
+    // no allocator can hand it out mid-scrub.
+    scrub_freed_frame(phys);
+}
+
+/// [`buddy_prepare_unreferenced_frame`] for many. As in `folios_put_refs`, up to
+/// [`crate::lru::BATCH`] of them leave the lists of reclaim under one hold of the lock, if
+/// they are on those of one cgroup and node.
+#[inline(never)]
+fn buddy_prepare_unreferenced_frames(released: &[PhysAddr]) {
+    for part in released.chunks(crate::lru::BATCH) {
+        let mut words = [0u32; crate::lru::BATCH];
+        for (word, &phys) in words.iter_mut().zip(part) {
+            assert_unmapped(phys);
+            *word = cow::take_frame_memcg(phys);
+        }
+        crate::lru::remove_all(part.iter().copied().zip(words));
+        for (&phys, word) in part.iter().zip(words) {
+            uncharge_freed_word(phys, word, PAGE_SIZE);
+            scrub_freed_frame(phys);
+        }
+    }
+}
+
+/// A frame that nobody has any more is mapped nowhere.
+#[inline]
+fn assert_unmapped(phys: PhysAddr) {
     // DEBUG_VM analogue of Linux `free_pages_prepare`'s "nonzero mapcount"
     // `bad_page` check (mm/page_alloc.c): a frame genuinely returning to the
     // buddy (COW refcount just reached 0) must have no reverse-map owners. A
@@ -5879,20 +5943,8 @@ fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
             );
         }
     }
-    // Memory-cgroup uncharge: only here, where the frame is genuinely
-    // returned to the buddy — i.e. the COW refcount has reached 0 — does
-    // it balance the single charge taken when the page was allocated. The
-    // intermediate `dec_ref > 0` frees above (fork-shared pages) take no
-    // uncharge, matching the fact that `clone_for_fork` `inc_ref`s
-    // rather than re-allocating (no second charge was ever taken). The
-    // charge goes back to the cgroup recorded on the frame, whichever task
-    // is running now; a kernel frame has one only from `kmem`.
-    uncharge_freed_block(phys, PAGE_SIZE);
-    // Optional scrub of the frame's contents on its way back to the
-    // buddy. The frame's COW refcount just hit 0 and it is NOT yet on
-    // any free list, so we hold exclusive access — no lock needed and
-    // no allocator can hand it out mid-scrub.
-    scrub_freed_frame(phys);
+    #[cfg(not(any(debug_assertions, feature = "rmap-free-audit")))]
+    let _ = phys;
 }
 
 /// Resolve the allocator destination after final-owner accounting/scrub:
@@ -5919,7 +5971,7 @@ fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, buddy::Zone, u64)> {
 /// touched shard per window) and publishes through `FRAME_RETURN_CHUNK` spills.
 /// Two such windows are on the deepest call path of the kernel, which
 /// `build/frame-worst-path.txt` bounds.
-const FREE_BATCH_WINDOW: usize = 248;
+const FREE_BATCH_WINDOW: usize = 232;
 
 /// Return one window (`<= FREE_BATCH_WINDOW`) of already-filtered final-owner
 /// candidates. No heap allocation occurs: released frames are collected into a
@@ -5955,9 +6007,7 @@ fn free_released_window(released: &[PhysAddr]) -> usize {
     // From here no allocation is permitted: every entry has already lost its
     // final owner. Complete scalar-equivalent accounting/scrub with the COW
     // shard locks dropped, then publish through fixed-size stack chunks.
-    for &phys in released {
-        buddy_prepare_unreferenced_frame(phys);
-    }
+    buddy_prepare_unreferenced_frames(released);
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return 0;
     }
@@ -6839,7 +6889,9 @@ pub mod cow {
         // between count the holds without a pin (`GET_MASK`, `FOLL_GET`).
         node_plus_one: AtomicU32,
         // Independent slab bookkeeping. Zeroed before publication, protected
-        // exclusively by the owning slab size-class lock, never by COW locks.
+        // exclusively by the owning slab size-class lock, never by COW locks. While the
+        // frame holds a page of a program or of a file it is the links of its list
+        // (`page_links`).
         slab: core::cell::UnsafeCell<crate::slab::FrameState>,
     }
     // SAFETY: ownership/pins/provenance use their original atomics. Only slab
@@ -6885,8 +6937,10 @@ pub mod cow {
         let table = |frames: &AtomicUsize, entry: usize| {
             (frames.load(Ordering::Relaxed) * entry).div_ceil(super::PAGE_SIZE as usize) as u64
         };
+        let block = LATER_FRAMES * core::mem::size_of::<crate::lru::PageLinks>();
         table(&FLAT_FRAMES, core::mem::size_of::<FlatCowSlot>())
             + table(&MEMCG_FRAMES, core::mem::size_of::<AtomicU32>())
+            + table(&LATER_BLOCKS, block)
     }
 
     /// Record `id`, a `vmstat::frame_word`, for `phys`, the head of a block of a
@@ -6969,11 +7023,37 @@ pub mod cow {
 
     /// Move the word of `old` to `new` (page migration: Linux
     /// `mem_cgroup_migrate`). The new frame inherits the old one's cgroup and
-    /// the old frame's final free then uncharges nothing.
+    /// the old frame's final free then uncharges nothing. The page leaves its list, and
+    /// comes on it anew in the new frame (`folio_migrate_flags`, `folio_add_lru`). Returns
+    /// the word.
     pub(crate) fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) -> u32 {
         let word = take_frame_memcg(old);
-        set_frame_memcg(new, word);
+        if word & crate::vmstat::KIND_BITS == 0 {
+            set_frame_memcg(new, word);
+        } else {
+            let key = crate::lru::remove(old, word);
+            super::set_new_word(new, word, 1, key);
+        }
         word
+    }
+
+    /// Give `phys` the word `after`, if it has `before` now.
+    pub(crate) fn replace_frame_word(phys: PhysAddr, before: u32, after: u32) -> bool {
+        if let Some(word) = memcg_word(phys.raw()) {
+            return word
+                .compare_exchange(before, after, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        }
+        let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
+        let slot = (guard.as_mut())
+            .and_then(|map| map.iter_mut().find(|(p, _)| *p == phys.raw()))
+            .filter(|(_, word)| *word == before);
+        if let Some((_, word)) = slot {
+            *word = after;
+            true
+        } else {
+            false
+        }
     }
 
     /// Allocate the per-frame memcg words for `frames` boot frames. Same
@@ -7052,6 +7132,108 @@ pub mod cow {
         phys: PhysAddr,
     ) -> Option<&'static core::cell::UnsafeCell<crate::slab::FrameState>> {
         flat_entry(phys.raw()).map(|slot| &slot.slab)
+    }
+
+    // The lists of pages keep their links in the part of the descriptor that a frame of the
+    // heap has for its bookkeeping: a frame is one or the other, and each leaves zeroes
+    // behind (Linux has both in one union of `struct page`).
+    const _: () = assert!(
+        core::mem::size_of::<crate::lru::PageLinks>()
+            <= core::mem::size_of::<crate::slab::FrameState>()
+    );
+    const _: () = assert!(
+        core::mem::align_of::<crate::lru::PageLinks>()
+            <= core::mem::align_of::<crate::slab::FrameState>()
+    );
+
+    /// The links of the page in the frame at `phys`. Only for a frame that holds a page of
+    /// a program or of a file, as its word says. `None` for a frame without a descriptor.
+    #[inline]
+    pub(crate) fn page_links(phys: PhysAddr) -> Option<&'static crate::lru::PageLinks> {
+        match flat_entry(phys.raw()) {
+            // SAFETY: the table is permanent, the part is large enough for the links and
+            // aligned for them, and any bytes are valid ones, which are all atomics. The
+            // heap has no frame that holds such a page.
+            Some(slot) => Some(unsafe { &*slot.slab.get().cast::<crate::lru::PageLinks>() }),
+            None => later_links(phys),
+        }
+    }
+
+    /// Frames that share a block of [`LATER_LINKS`]: 128 MiB of them.
+    const LATER_SHIFT: u32 = 15;
+    const LATER_FRAMES: usize = 1 << LATER_SHIFT;
+    const LATER_ROW: usize = 512;
+    type LaterRow = [AtomicPtr<crate::lru::PageLinks>; LATER_ROW];
+    /// The links of frames that came after the table (hot-plugged RAM), by block. Made
+    /// before a page of the block is given out, and kept.
+    static LATER_LINKS: [AtomicPtr<LaterRow>; LATER_ROW] =
+        [const { AtomicPtr::new(core::ptr::null_mut()) }; LATER_ROW];
+    static LATER_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+    fn later_links(phys: PhysAddr) -> Option<&'static crate::lru::PageLinks> {
+        let frame = (phys.raw() >> super::PAGE_SHIFT) as usize;
+        let block = frame >> LATER_SHIFT;
+        let row = LATER_LINKS.get(block / LATER_ROW)?.load(Ordering::Acquire);
+        // SAFETY: only `cover_with_links` stores there, a row that is kept for good.
+        let links = unsafe { row.as_ref() }?[block % LATER_ROW].load(Ordering::Acquire);
+        if links.is_null() {
+            return None;
+        }
+        // SAFETY: the same for a block, which has the links of `LATER_FRAMES` frames.
+        Some(unsafe { &*links.add(frame % LATER_FRAMES) })
+    }
+
+    /// `bytes` bytes of zeroes in `slot`, unless it has something already. `false` without
+    /// memory for them.
+    fn zeroes_in<T>(slot: &AtomicPtr<T>, bytes: usize) -> bool {
+        if !slot.load(Ordering::Acquire).is_null() {
+            return true;
+        }
+        let Some(made) = crate::vmalloc::valloc(bytes) else {
+            return false;
+        };
+        // SAFETY: `valloc` gave so many bytes that nobody else has.
+        unsafe { core::ptr::write_bytes(made.as_ptr(), 0, bytes) };
+        let null = core::ptr::null_mut();
+        let new = made.as_ptr().cast();
+        if (slot.compare_exchange(null, new, Ordering::AcqRel, Ordering::Acquire)).is_err() {
+            // SAFETY: from `valloc` above with this size, and never published.
+            unsafe { crate::vmalloc::vfree(made, bytes) };
+        }
+        true
+    }
+
+    /// Make links for the `count` frames from `first` on, as far as they have none. `false`
+    /// if there is no memory for them. Allocates: no lock may be held.
+    pub(super) fn cover_with_links(first: u64, count: u64) -> bool {
+        // Without the table nothing has links yet, and all of boot memory gets them there.
+        let known = FLAT_FRAMES.load(Ordering::Acquire) as u64;
+        let (first, end) = (first.max(known), first + count);
+        if known == 0 || first >= end {
+            return true;
+        }
+        for block in (first as usize >> LATER_SHIFT)..=((end - 1) as usize >> LATER_SHIFT) {
+            let Some(row) = LATER_LINKS.get(block / LATER_ROW) else {
+                return false;
+            };
+            if !zeroes_in(row, core::mem::size_of::<LaterRow>()) {
+                return false;
+            }
+            // SAFETY: as in `later_links`; null pointers are zeroes.
+            let Some(row) = (unsafe { row.load(Ordering::Acquire).as_ref() }) else {
+                return false;
+            };
+            let slot = &row[block % LATER_ROW];
+            let there = !slot.load(Ordering::Acquire).is_null();
+            let bytes = LATER_FRAMES * core::mem::size_of::<crate::lru::PageLinks>();
+            if !zeroes_in(slot, bytes) {
+                return false;
+            }
+            if !there {
+                LATER_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        true
     }
 
     /// Constant-time lookup for registered boot RAM. No ownership counter changes,

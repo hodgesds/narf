@@ -10,8 +10,8 @@
 //! spaces without a dependency cycle — a pluggable **resolver** that maps a
 //! page-table `root` back to its live `Arc<AddressSpace>`. The task/scheduler
 //! layer implements [`AddressSpaceResolver`] and installs it at boot, exactly
-//! like the [`oom::OomKiller`](crate::oom::OomKiller) and
-//! [`reclaim::AnonReclaimer`](crate::reclaim::AnonReclaimer) seams.
+//! like the [`oom::OomKiller`](crate::oom::OomKiller) seam. Reclaim finds the mappings of a
+//! page the same way ([`crate::vmscan`]).
 //!
 //! `migrate_frame` (a later change) walks a frame's rmap owners, resolves each
 //! owning address space through this seam, and relocates via
@@ -31,6 +31,11 @@ use crate::PhysAddr;
 /// root with no live address space (already torn down, or a kernel-only root).
 pub trait AddressSpaceResolver: Sync {
     fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>>;
+
+    /// [`Self::resolve`], with a process that has it (`mm->owner`), 0 if that is not known.
+    fn resolve_with_process(&self, root: PhysAddr) -> Option<(Arc<AddressSpace>, u64)> {
+        self.resolve(root).map(|space| (space, 0))
+    }
 }
 
 static RESOLVER: IrqSafeSpinLock<Option<&'static dyn AddressSpaceResolver>> =
@@ -50,10 +55,54 @@ pub fn resolver_armed() -> bool {
 /// Resolve `root` to its live address space, or `None` if no resolver is
 /// installed or the root is unknown (already torn down).
 pub fn resolve_address_space(root: PhysAddr) -> Option<Arc<AddressSpace>> {
+    resolve_with_process(root).map(|(space, _)| space)
+}
+
+/// [`resolve_address_space`], with a process that has it, 0 if that is not known.
+pub(crate) fn resolve_with_process(root: PhysAddr) -> Option<(Arc<AddressSpace>, u64)> {
+    if cfg!(feature = "kernel-test") {
+        if let Some(found) = test_space(root) {
+            return Some(found);
+        }
+    }
     // `&'static dyn` is Copy, so drop the registry lock before calling the
     // task-enumerating resolver.
     let resolver = (*RESOLVER.lock())?;
-    resolver.resolve(root)
+    resolver.resolve_with_process(root)
+}
+
+/// Address spaces of tests, which no task has.
+static TEST_SPACES: IrqSafeSpinLock<alloc::vec::Vec<(alloc::sync::Weak<AddressSpace>, u64)>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Test-only: `space` is found by its root as long as it is there, as that of a task is.
+#[doc(hidden)]
+pub fn __resolve_for_test(space: &Arc<AddressSpace>) {
+    __resolve_with_process_for_test(space, 0);
+}
+
+/// Test-only: [`__resolve_for_test`], as the address space of process `pid`.
+#[doc(hidden)]
+pub fn __resolve_with_process_for_test(space: &Arc<AddressSpace>, pid: u64) {
+    let mut spaces = narf_lib::sync::lock_with_spare(|| TEST_SPACES.lock(), 1);
+    spaces.retain(|(other, _)| other.strong_count() != 0 && other.as_ptr() != Arc::as_ptr(space));
+    spaces.push((Arc::downgrade(space), pid));
+}
+
+fn test_space(root: PhysAddr) -> Option<(Arc<AddressSpace>, u64)> {
+    let mut index = 0;
+    loop {
+        // One at a time: what this drops may be the last one, and not under the lock.
+        let (space, pid) = {
+            let spaces = TEST_SPACES.lock();
+            let (space, pid) = spaces.get(index)?;
+            (space.upgrade(), *pid)
+        };
+        if let Some(space) = space.filter(|space| space.root == root) {
+            return Some((space, pid));
+        }
+        index += 1;
+    }
 }
 
 /// Why a physical-frame migration could not proceed.

@@ -1243,8 +1243,8 @@ all that was stored; what was stored there is written back whether or not the pa
 mapped. The huge pages of a private `MAP_HUGETLB` mapping that lie in the range as a
 whole read as zero afterwards. One that a device has pinned keeps its contents there,
 and the mapping gets another, or keeps it too, with `ENOMEM`, if the pool has none.
-`MADV_COLD` and `MADV_PAGEOUT` do nothing, and return
-what that walk returns, `EINVAL` for hugetlb mappings included. `process_madvise(2)`
+`MADV_COLD` and `MADV_PAGEOUT` go through the mappings in the same way, with `EINVAL` for
+a locked, a `VM_PFNMAP` and a hugetlb one (`can_madv_lru_vma`). `process_madvise(2)`
 is the same call for each of its ranges (`do_madvise`), whatever the advice: it
 returns the bytes of the ranges before the first one that fails, or its error if that
 is the first (`vector_madvise`). A private mapping that is locked and
@@ -1297,6 +1297,10 @@ file's EOF, a guard page) `EFAULT`; a killed task leaves with `EINTR`. A page in
 swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
+`MADV_COLD` makes the pages of the range inactive that no other mapping has, and
+`MADV_PAGEOUT` has them go to swap or back to their file at once, the pages of a file
+only if the caller owns it or could open it for writing (`can_do_file_pageout`,
+`AddressSpace::madvise_cold`).
 `madvise(2)` accepts unimplemented performance-only hints
 as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 `MADV_WIPEONFORK` and `MADV_DONTDUMP` (and `MADV_DOFORK`, `MADV_KEEPONFORK`,
@@ -1305,8 +1309,10 @@ as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 they go with a mapping through `mprotect`, `mremap` and `fork` and end with it.
 `EINVAL` is for a mapping that cannot have the advice (`MADV_WIPEONFORK` on a
 shared or file mapping, `MADV_DOFORK` on a device's, `MADV_DODUMP` on a special
-one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole. A
-fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
+one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole.
+`MADV_SEQUENTIAL`, `MADV_RANDOM` and `MADV_NORMAL` set or clear `SEQ_READ` and
+`RAND_READ` in the same way; what a program uses through such a mapping does not stay
+in memory for that. A fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
 or memory policy, and has a `WIPE_ON_FORK` one empty. A driver's own
 `VM_DONTCOPY` and `VM_DONTDUMP` stay in the mapping's owner row.
 
@@ -4840,7 +4846,7 @@ whoever's job that is.
   the descriptor's device), an unmount and the forced power-off's emergency sync write every
   file's, including files nothing has open any more. The flusher is an
   ordinary task that may run on any CPU; it exists from the first writable
-  shared file mapping, or from the first time reclaim wants mapped pages back,
+  shared file mapping, or from the first time reclaim meets dirty pages,
   until no user task is left and nothing unmapped is
   waiting for writeback, and teardown restarts it when pages were left.
   Oldest unwritten store with no sync: an unmapped page is written by the
@@ -4848,10 +4854,9 @@ whoever's job that is.
   has been seen dirty for 30 s (about 40 s from the store, Linux about 35 s,
   because the clock starts when a pass first sees the page, not at the
   store), longer when more writable mapped pages exist than one pass's
-  16,384-page sweep covers. When memory is short, on one node too, and there are
-  not enough clean pages, a mapped page does not wait for its 30 s. Clean mapped pages are
-  unmapped for reclaim, here and in a filesystem's own cache, except those of a
-  locked mapping.
+  16,384-page sweep covers. When reclaim meets dirty pages alone, a mapped page does
+  not wait for its 30 s. Reclaim unmaps the oldest pages itself, here and in a
+  filesystem's own cache, except those of a locked mapping, and frees the clean ones.
 - *One batch.* Every writer runs the same engine. Per batch it takes the
   file's writeback lock; pins up to 256 pages (1 MiB) under the cache lock
   without comparing or copying anything; with the cache lock released

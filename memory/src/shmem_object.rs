@@ -183,6 +183,7 @@ impl ShmemObject {
                         TcbArc::<ObjectPages>::downgrade(&self.pages);
                     file
                 });
+                pages.info.place(&page, index);
                 Ok(page)
             }
             Err(error) => {

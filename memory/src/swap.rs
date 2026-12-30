@@ -126,7 +126,7 @@ use crate::leaf::walk_to_leaf;
 use crate::paging::{SWP_MARKER, SWP_OFFSET_BITS, SWP_OFFSET_SHIFT, SWP_TYPE_SHIFT};
 use crate::region_backing::AnonPlace;
 use crate::swap_cache::Put;
-use crate::vmstat::{count_event, count_node_event, VmEvent};
+use crate::vmstat::{count_event, VmEvent};
 use crate::zpool::{Zpool, ZpoolError, ZpoolHandle, ZPAGE_COMPRESSED_MAX, ZPAGE_SIZE};
 use crate::zspages::Spare;
 use crate::PhysAddr;
@@ -721,7 +721,7 @@ struct SlotCluster {
     memcgs: TcbVec<u16>,
     /// What each page left behind when reclaim took it ([`crate::workingset`]), 0 for
     /// nothing.
-    shadows: TcbVec<u32>,
+    shadows: TcbVec<u64>,
     /// What the swap cache has for each slot: a word of [`crate::swap_cache`], 0 for
     /// nothing.
     pages: TcbVec<u64>,
@@ -1055,7 +1055,7 @@ impl SlotAllocator {
     }
 
     /// What the page of `slot` left behind ([`SlotCluster::shadows`]).
-    fn shadow_mut(&mut self, slot: u64) -> Option<&mut u32> {
+    fn shadow_mut(&mut self, slot: u64) -> Option<&mut u64> {
         let index = usize::try_from(slot / SLOTS_PER_CLUSTER as u64).ok()?;
         self.clusters
             .get_mut(index)?
@@ -1472,8 +1472,6 @@ pub(crate) struct SwapAreas {
     turn: u64,
     /// The slot of each page in the swap cache.
     pub(crate) frames: crate::swap_cache::FrameIndex,
-    /// Where reclaim goes on in the swap cache.
-    pub(crate) clock: crate::swap_cache::Place,
 }
 
 impl SwapAreas {
@@ -1482,7 +1480,6 @@ impl SwapAreas {
             areas: [const { None }; MAX_SWAP_AREAS],
             turn: 0,
             frames: crate::swap_cache::FrameIndex::new(),
-            clock: crate::swap_cache::Place::START,
         }
     }
 
@@ -1501,7 +1498,7 @@ impl SwapAreas {
     }
 
     /// The memory cgroup that the page of `entry` was charged to, and what it left behind.
-    pub(crate) fn left_behind(&mut self, entry: SwapPte) -> (u32, u32) {
+    pub(crate) fn left_behind(&mut self, entry: SwapPte) -> (u32, u64) {
         let Some(area) = self.area_mut(entry.swap_type) else {
             return (0, 0);
         };
@@ -1520,7 +1517,7 @@ impl SwapAreas {
     }
 
     /// The page of `entry` leaves `shadow` behind.
-    pub(crate) fn remember(&mut self, entry: SwapPte, shadow: u32) {
+    pub(crate) fn remember(&mut self, entry: SwapPte, shadow: u64) {
         let area = self.area_mut(entry.swap_type);
         if let Some(at) = area.and_then(|area| area.slots.shadow_mut(entry.offset)) {
             *at = shadow;
@@ -2034,9 +2031,15 @@ fn remember_pages(ty: u8, base: u64, frames: &[PhysAddr]) {
     };
     for (slot, phys) in (base..).zip(frames) {
         if let Some(shadow) = area.slots.shadow_mut(slot) {
-            *shadow = crate::workingset::evicted(*phys, 1);
+            *shadow = crate::workingset::evicted(*phys, 1, false);
         }
     }
+}
+
+/// `NR_VMSCAN_WRITE`: the page at `phys` was written to its slot. Before the frame is freed.
+fn count_written(phys: PhysAddr) {
+    let node = node_for_phys(phys.raw());
+    crate::lru::count_state(crate::memcg::of_frame(phys), node, VmEvent::VmscanWrite, 1);
 }
 
 /// Give back charges that no slot carries.
@@ -2613,7 +2616,7 @@ pub(crate) unsafe fn swap_out_batch_owned(
     //       stays with its owner (and its pin). ──
     for (index, phys) in frames.iter().enumerate().filter(|(index, _)| !keep[*index]) {
         if index < n {
-            count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
+            count_written(*phys);
         }
         crate::frame::free_frame(crate::frame::PhysFrame::new(*phys));
         if let Some(old) = index.checked_sub(n) {
@@ -2867,7 +2870,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
     }
     if gone != 0 && backend.is_some() {
         // Before the frame can be somebody else's.
-        count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
+        count_written(phys);
         count_pages_out(swap_type, 1);
     }
     for _ in 0..gone {
@@ -2918,7 +2921,7 @@ pub(crate) fn store_pages(frames: &[PhysAddr]) -> Vec<SwapPte> {
         slots_are_written(swap_type, base, n);
         remember_pages(swap_type, base, &left[..n]);
         for phys in &left[..n] {
-            count_node_event(node_for_phys(phys.raw()), VmEvent::VmscanWrite, 1);
+            count_written(*phys);
         }
         count_pages_out(swap_type, n as u64);
         entries.extend(slots.iter().map(|slot| SwapPte {

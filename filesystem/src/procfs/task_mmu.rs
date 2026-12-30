@@ -264,8 +264,8 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
         ("pf", device || vm_flags.pfn_map),
         ("lo", perms.contains(RegionPerms::LOCKED)),
         ("io", vm_flags.io),
-        ("sr", advised(0)),
-        ("rr", advised(1)),
+        ("sr", advised(0) || perms.contains(RegionPerms::SEQ_READ)),
+        ("rr", advised(1) || perms.contains(RegionPerms::RAND_READ)),
         (
             "dc",
             vm_flags.dont_copy || perms.contains(RegionPerms::DONT_FORK),

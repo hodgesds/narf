@@ -729,10 +729,6 @@ impl Selection {
 /// key present, unspecified keys defaulting to `"y"` (§5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverConfig {
-    /// `[mm] kswapd_threads_per_node`: build-time default parallel
-    /// kswapd workers per node (0 = auto). Exported to the kernel
-    /// build as `NARF_KSWAPD_THREADS_PER_NODE`.
-    pub mm_kswapd_threads_per_node: Option<u32>,
     /// `[drivers.net]`, one entry per key in [`NET_KEYS`].
     pub net: BTreeMap<&'static str, Selection>,
     /// `[drivers.storage]`, one entry per key in [`STORAGE_KEYS`].
@@ -770,7 +766,6 @@ impl DriverConfig {
     /// file and of `configs/all.toml`.
     fn all_yes() -> DriverConfig {
         DriverConfig {
-            mm_kswapd_threads_per_node: None,
             net: NET_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             storage: STORAGE_KEYS.iter().map(|k| (*k, Selection::Yes)).collect(),
             accel: BTreeMap::from([("intel_npu", Selection::Yes)]),
@@ -816,8 +811,6 @@ pub struct ResolvedConfig {
     /// union rule). Empty for `all` / `minimal` and for any file
     /// with no `"m"` key.
     pub modules: Vec<ModuleSelection>,
-    /// `[mm] kswapd_threads_per_node` build-time default, if set.
-    pub mm_kswapd_threads_per_node: Option<u32>,
     /// Where the config came from (preset path or the given path),
     /// for error messages and logs.
     pub source: PathBuf,
@@ -836,41 +829,14 @@ pub fn parse(text: &str, file: &Path) -> Result<DriverConfig> {
         );
     };
     for key in top.keys() {
-        if key != "drivers" && key != "mm" {
+        if key != "drivers" {
             bail!(
-                "unknown table in {}: {key:?} is not a [drivers.*] or [mm] table",
+                "unknown table in {}: {key:?} is not a [drivers.*] table",
                 file.display()
             );
         }
     }
     let mut config = DriverConfig::all_yes();
-    if let Some(mm) = top.get("mm") {
-        let Some(mm) = mm.as_table() else {
-            bail!("invalid [mm] in {}: expected a table", file.display());
-        };
-        for (key, raw) in mm {
-            if key != "kswapd_threads_per_node" {
-                bail!(
-                    "unknown key in {}: [mm] {key:?} (known: kswapd_threads_per_node)",
-                    file.display()
-                );
-            }
-            let Some(value) = raw.as_integer() else {
-                bail!(
-                    "invalid value for [mm] kswapd_threads_per_node in {}: expected integer 0..=16 (0 = auto), got {}",
-                    file.display(),
-                    describe_toml_value(raw)
-                );
-            };
-            if !(0..=16).contains(&value) {
-                bail!(
-                    "invalid value for [mm] kswapd_threads_per_node in {}: {value} outside 0..=16 (0 = auto)",
-                    file.display()
-                );
-            }
-            config.mm_kswapd_threads_per_node = Some(value as u32);
-        }
-    }
     let Some(drivers) = top.get("drivers") else {
         return Ok(config);
     };
@@ -1206,7 +1172,6 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
         no_default_features: true,
         features,
         modules,
-        mm_kswapd_threads_per_node: config.mm_kswapd_threads_per_node,
         source,
     })
 }
@@ -1344,20 +1309,6 @@ mod tests {
         let err = resolve_text("[drivers.bluetooth]\nhci_uart = \"y\"\n")
             .expect_err("unknown bluetooth key must fail");
         assert!(err.to_string().contains("hci_uart"), "{err}");
-    }
-
-    #[test]
-    fn mm_kswapd_threads_parses_and_validates() {
-        let resolved = resolve_text("[mm]\nkswapd_threads_per_node = 4\n").expect("mm key");
-        assert_eq!(resolved.mm_kswapd_threads_per_node, Some(4));
-        assert_eq!(resolved.features, all_features());
-        assert!(resolve_text("[mm]\nkswapd_threads_per_node = 17\n").is_err());
-        assert!(resolve_text("[mm]\nkswapd_threads_per_node = -1\n").is_err());
-        assert!(resolve_text("[mm]\nbogus = 1\n").is_err());
-        assert_eq!(
-            resolve_text("").expect("empty").mm_kswapd_threads_per_node,
-            None
-        );
     }
 
     #[test]

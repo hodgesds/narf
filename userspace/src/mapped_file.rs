@@ -1420,6 +1420,17 @@ pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn 
     ))
 }
 
+/// The file that the mapping at `va` has, shared or not. `None` if there is none, or it is
+/// what shared anonymous memory has, which nobody opens.
+pub(crate) fn file_at(address_space_id: u64, va: u64) -> Option<Arc<dyn FileOps>> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let ops = &find_owner(&owners, va).filter(|m| m.pfn.is_none())?.ops;
+    let nameless =
+        (ops.as_any()).is_some_and(|ops| ops.downcast_ref::<AnonymousSharedFile>().is_some());
+    (!nameless).then(|| Arc::clone(ops))
+}
+
 /// `mmput` by the last user of an address space: its mappings keep no file open any
 /// more. What else belongs to it stays until the last reference to it is gone,
 /// which may be long after the parent of a process has seen its exit.
@@ -2244,9 +2255,9 @@ struct SharedFilePages {
     /// Frames of pages removed from the cache while a writeback batch held
     /// them, with the number of holds left. The last release frees the frame.
     doomed: BTreeMap<u64, usize>,
-    /// Unmapped clean pages kept for reuse, by frame: the list eviction
-    /// takes its victims from (Linux reclaim works on an LRU list, never by
-    /// scanning a mapping). Bounded by [`MAX_RETAINED_SHARED_FILE_PAGES`].
+    /// Unmapped clean pages kept for reuse, by frame. They stay until reclaim takes
+    /// them off its lists, or `drop_caches` off this one, as Linux keeps the pages of
+    /// a file in its cache.
     idle_clean: alloc::collections::BTreeSet<u64>,
 }
 
@@ -2272,12 +2283,11 @@ pub(crate) fn release_deferred_slots() {
 }
 
 /// What [`SharedFilePages::page_idle`] hands back for the caller to let go
-/// of once the cache lock is released: the page's own frame and that of a
-/// page evicted to make room for it, and the file's entry if this was the
-/// last page that needed it.
+/// of once the cache lock is released: the page's frame if it does not stay,
+/// and the file's entry if this was the last page that needed it.
 #[derive(Default)]
 struct IdleOutcome {
-    frames: [Option<PhysAddr>; 2],
+    frame: Option<PhysAddr>,
     slot: Option<FileSlot>,
 }
 
@@ -2386,6 +2396,9 @@ impl SharedFilePages {
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.wb_pins = page.wb_pins.saturating_sub(1);
             page.count();
+            if page.wb_pins == 0 {
+                narf_memory::vmscan::end_writeback(page.phys);
+            }
             return (true, None);
         }
         match self.doomed.get_mut(&phys) {
@@ -2469,7 +2482,7 @@ impl SharedFilePages {
         }
         match fate {
             // Clean, or of a file no open can ever write again.
-            IdleFate::Retire => outcome.frames[0] = self.retire_phys_discarding(phys),
+            IdleFate::Retire => outcome.frame = self.retire_phys_discarding(phys),
             IdleFate::KeepDirty => {
                 if let Some(page) = self.by_phys.get_mut(&phys) {
                     page.idle_dirty = true;
@@ -2479,7 +2492,7 @@ impl SharedFilePages {
                 self.idle_dirty.insert(key);
                 writeback::IDLE_DIRTY_PAGES.fetch_add(1, Ordering::Relaxed);
             }
-            IdleFate::KeepClean => outcome.frames[1] = self.keep_idle_clean(phys),
+            IdleFate::KeepClean => self.keep_idle_clean(phys),
         }
         if unused {
             outcome.slot = self.remove_slot(identity);
@@ -2487,24 +2500,12 @@ impl SharedFilePages {
         outcome
     }
 
-    /// List the unmapped clean page at `phys` for reuse. The list has a
-    /// cap; past it one other listed page is evicted — one list operation,
-    /// whatever the size of the cache — and its frame returned.
-    fn keep_idle_clean(&mut self, phys: u64) -> Option<PhysAddr> {
+    /// List the unmapped clean page at `phys` for reuse.
+    fn keep_idle_clean(&mut self, phys: u64) {
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.idle_clean = true;
         }
         self.idle_clean.insert(phys);
-        if self.idle_clean.len() <= MAX_RETAINED_SHARED_FILE_PAGES {
-            return None;
-        }
-        let victim = self
-            .idle_clean
-            .iter()
-            .find(|listed| **listed != phys)
-            .copied()?;
-        writeback::EVICTIONS.fetch_add(1, Ordering::Relaxed);
-        self.retire_phys(victim)
     }
 
     /// Mark an idle page as holding bytes the file does not (a `write(2)`
@@ -2592,11 +2593,6 @@ impl SharedFilePages {
 static SHARED_FILE_PAGES: IrqSafeSpinLock<SharedFilePages> =
     IrqSafeSpinLock::new(SharedFilePages::new());
 
-/// Clean idle pages retained between mappings. Dirty pages remain cached
-/// until an explicit writeback makes them reclaimable; dropping them would
-/// lose MAP_SHARED writes. Linux makes the same distinction in its page cache.
-const MAX_RETAINED_SHARED_FILE_PAGES: usize = 1024;
-
 /// `page` caches `ops`'s file. A page with live mappings or pending holds is
 /// pinned by those mappers' strong `FileOps` references, so its identity
 /// cannot have been reused. An idle page falls into one of two regimes:
@@ -2663,8 +2659,8 @@ fn idle_shared_page_fate(page: &SharedFilePage) -> IdleFate {
         // can ever reach it again and its identity cannot be trusted across
         // opens; retaining the frame only leaks it. A generation-carrying
         // page is the opposite case: its file is identified by (identity,
-        // generation), a later open can still reuse it, and the cap on the
-        // idle-clean list bounds retention.
+        // generation), a later open can still reuse it, and reclaim takes it
+        // when the memory is needed.
         return IdleFate::Retire;
     }
     if page.dirty {
@@ -2769,7 +2765,7 @@ impl SharedFilePublication {
                 };
                 if idle {
                     let outcome = pages.page_idle(phys.raw());
-                    free.extend(outcome.frames.into_iter().flatten());
+                    free.extend(outcome.frame);
                     unused.extend(outcome.slot);
                 }
             }
@@ -4359,6 +4355,9 @@ pub(crate) fn publish_shared_file_pages_checked(
                 phys
             } else {
                 let phys = candidate.raw();
+                narf_memory::lru::set_file_key(candidate, writeback::PAGE_KEY);
+                // `filemap_add_folio`: a page that reclaim took a moment ago is active.
+                writeback::shadows_of(identity).refault(page_offset >> 12, candidate, 1);
                 assert!(
                     pages
                         .by_phys
@@ -4400,21 +4399,6 @@ pub(crate) fn publish_shared_file_pages_checked(
                 .get_mut(&phys.raw())
                 .expect("shared-file key points to no physical page");
             retain_pending_shared_page(page);
-        }
-        // Bound the retained set while this publication already holds the
-        // cache lock. Victims come off the idle-clean list — one list
-        // operation each — so a publication costs the same however large
-        // the cache is. Pages that may be dirty are not on that list: they
-        // leave only through writeback.
-        while pages.idle_clean.len() > MAX_RETAINED_SHARED_FILE_PAGES {
-            let Some(victim) = pages.idle_clean.iter().next().copied() else {
-                break;
-            };
-            writeback::EVICTIONS.fetch_add(1, Ordering::Relaxed);
-            // Unlisted whether or not its frame can be freed yet.
-            if let Some(evicted) = pages.retire_phys(victim) {
-                retired.push(evicted);
-            }
         }
     }
     for phys in rejected.into_iter().chain(retired) {
@@ -4684,6 +4668,7 @@ fn ghost_write_fault(pages: &mut SharedFilePages, phys: u64) -> bool {
     let identity = page.identity;
     let key = SharedFilePages::key(identity, page.offset);
     let owner = page.ops.clone();
+    narf_memory::lru::set_file_key(page.phys, writeback::PAGE_KEY);
     pages.by_phys.insert(phys, page);
     pages.by_file.insert(key, phys);
     writeback::page_filter_add(identity);
@@ -4699,7 +4684,7 @@ fn ghost_write_fault(pages: &mut SharedFilePages, phys: u64) -> bool {
 /// `execve` — does no I/O and waits for nothing (Linux `zap_pte_range` only
 /// transfers the PTE dirty bit to the folio).
 pub(crate) fn release_shared_file_page(phys: u64) -> bool {
-    let IdleOutcome { frames, slot } = {
+    let IdleOutcome { frame, slot } = {
         let mut pages = SHARED_FILE_PAGES.lock();
         let Some(page) = pages.by_phys.get_mut(&phys) else {
             return false;
@@ -4718,7 +4703,7 @@ pub(crate) fn release_shared_file_page(phys: u64) -> bool {
     if let Some(slot) = slot {
         defer_slot(slot);
     }
-    for frame in frames.into_iter().flatten() {
+    if let Some(frame) = frame {
         narf_memory::free_frame(narf_memory::PhysFrame::new(frame));
     }
     true
@@ -5254,8 +5239,8 @@ pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
 }
 
 /// `madvise_vma_behavior` for the advice a mapping keeps
-/// (`MADV_DONTFORK`, `MADV_WIPEONFORK`, `MADV_DONTDUMP` and their opposites) on
-/// `[start, end)`. `AlignmentMismatch` is `EINVAL`, `MappingLimit` and
+/// (`MADV_DONTFORK`, `MADV_WIPEONFORK`, `MADV_DONTDUMP` and their opposites, and
+/// `MADV_NORMAL`, `MADV_RANDOM` and `MADV_SEQUENTIAL`) on `[start, end)`. `AlignmentMismatch` is `EINVAL`, `MappingLimit` and
 /// `AllocationFailed` are `EAGAIN`; holes are the caller's to report.
 ///
 /// A driver's `VM_DONTCOPY`, `VM_DONTDUMP`, `VM_IO` and the like are in its
@@ -5306,6 +5291,10 @@ fn next_row_for_advice(
             VmaAdvice::KeepOnFork => (false, false),
             VmaAdvice::DontDump => (flags.dont_dump, false),
             VmaAdvice::DoDump => (false, flags.io || flags.pfn_map || flags.dont_expand),
+            // [`madvise_unsplittable`] did it.
+            VmaAdvice::Normal | VmaAdvice::Random | VmaAdvice::Sequential => {
+                (flags.no_split, false)
+            }
         };
         if refused {
             return (m.base.max(from), None);
@@ -5792,12 +5781,11 @@ pub(crate) fn cached_page_state_for_test(
     let page = pages.by_phys.get(phys)?;
     Some((page.dirty, page.idle_dirty, page.mappings))
 }
-/// Kernel tests: run the flusher's mapped-page reclaim step directly.
+/// Kernel tests: have reclaim take pages of the cache, mapped or not.
 /// Used by the x86_64 `sys_mmap` tests only.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn reclaim_mapped_for_test(target: usize) -> usize {
-    let pass = narf_memory::reclaim::ReclaimCtx::for_node(0, target);
-    writeback::reclaim_mapped(u64::MAX, &pass)
+    writeback::reclaim_for_test(target)
 }
 pub(crate) use writeback::shrink_all_for_test;
 /// Read by the x86_64 `sys_mmap` writeback tests only.
