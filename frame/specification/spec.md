@@ -42,6 +42,7 @@ pub fn report(how: &str, hit: GuardHit, fault: u64, pc: u64, sp: u64, fp: u64)
     -> Option<(u64, u64)>;
 // x86_64
 pub fn gdt::df_ist_top() -> u64;              // this CPU's #DF IST stack top
+pub fn percpu::install_softirq_stack();       // per CPU, memory::softirq_stack
 // aarch64
 pub fn aarch64::trap::init_percpu_stacks();  // per CPU, sets TPIDR_EL1
 pub fn aarch64::trap::irq_stack_report() -> Option<IrqStackReport>;
@@ -604,6 +605,9 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   in place), and the preempt/signal tail stays on the interrupted stack.
   Sync exceptions never switch. `irq_stack_report` gives depth, entries
   and the paint-scan high-water mark.
+- `init_percpu_stacks` also installs the CPU's stack for received frames
+  (`memory::softirq_stack`); on x86_64 `percpu::install_softirq_stack` does,
+  right after the hardirq stack is guarded.
 - SP_EL0 for user, SP_EL1 for kernel; SPSel=1 on entry.
 - CPU-time boundary (`scheduler/` §3.4.1): `__narf_vec_sync_el0` calls
   `narf_cputime_user_exit` before its dispatcher and
