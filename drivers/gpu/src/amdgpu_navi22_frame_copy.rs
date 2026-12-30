@@ -762,7 +762,7 @@ mod tests {
     /// waits for OWNER) applies it, so a move during a present is late but
     /// never lost.
     fn navi22_drm_cursor_moves_are_recorded_without_owner() -> TestResult {
-        use crate::amdgpu_navi48_platform::{CursorContent, CursorImage};
+        use crate::amdgpu_navi48_platform::{CursorContent, CursorImage, CursorUpdate};
         let mut c = super::super::DrmCursor {
             image: None,
             pending: None,
@@ -775,12 +775,15 @@ mod tests {
             height: 1,
             pixels: vec![0xff00_0000, 0xffff_ffff],
         };
-        super::super::record_cursor(&mut c, Some(CursorContent::Image(image())), (10, 20));
+        let update = CursorUpdate::prepare(Some(CursorContent::Image(image())), || None);
+        drop(super::super::record_cursor(&mut c, update, (10, 20)));
         let first = c.image.clone();
         // Moves while the task is still waiting: the latest position stays,
         // the unchanged image is not replaced (no re-upload).
         for x in 11..40 {
-            super::super::record_cursor(&mut c, Some(CursorContent::Image(image())), (x, 20));
+            let update =
+                CursorUpdate::prepare(Some(CursorContent::Image(image())), || c.image.clone());
+            drop(super::super::record_cursor(&mut c, update, (x, 20)));
         }
         if !c.dirty
             || c.position != (39, 20)
@@ -792,7 +795,11 @@ mod tests {
         {
             return TestResult::Fail("cursor moves lost or image replaced");
         }
-        super::super::record_cursor(&mut c, None, (-5, -5));
+        drop(super::super::record_cursor(
+            &mut c,
+            CursorUpdate::Image(None),
+            (-5, -5),
+        ));
         if c.image.is_some() || c.position != (-5, -5) {
             return TestResult::Fail("cursor off not recorded");
         }

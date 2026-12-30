@@ -1543,6 +1543,10 @@ fn scanout_cursor(image: (u32, u32, &[u32]), position: Option<(i32, i32)>) -> bo
 
 // ── DRM cursor plane (amdgpu_dm_crtc_init's DRM_PLANE_TYPE_CURSOR) ────
 
+// NARF (https://github.com/hodgesds/narf), drivers/gpu/src/amdgpu_navi22_platform.rs
+// at cf4190e6f4. Prepare images before publication as on the DCN401 path.
+use crate::amdgpu_navi48_platform::{exchange_cursor_image, CursorImage, CursorUpdate, GemCursor};
+
 /// CRTC 0's DRM cursor plane as last committed: the image to show (None:
 /// off) at CRTC_X/Y, and a GEM framebuffer whose rows are read once its
 /// writes land. Kept apart from OWNER so a commit or move is recorded at
@@ -1550,8 +1554,8 @@ fn scanout_cursor(image: (u32, u32, &[u32]), position: Option<(i32, i32)>) -> bo
 /// next holds OWNER (amdgpu_dm_commit_cursors programs the cursor without
 /// waiting for a vblank).
 struct DrmCursor {
-    image: Option<alloc::sync::Arc<crate::amdgpu_navi48_platform::CursorImage>>,
-    pending: Option<crate::amdgpu_navi48_platform::GemCursor>,
+    image: Option<alloc::sync::Arc<CursorImage>>,
+    pending: Option<GemCursor>,
     position: (i32, i32),
     dirty: bool,
     running: bool,
@@ -1578,12 +1582,14 @@ pub(crate) fn request_display_cursor(
     if display != 0 {
         return false;
     }
-    let spawn = {
+    let update = CursorUpdate::prepare(content, || DRM_CURSOR.lock().image.clone());
+    let (spawn, retired) = {
         let mut c = DRM_CURSOR.lock();
         DRM_CURSOR_OWNED.store(true, Ordering::Release);
-        record_cursor(&mut c, content, position);
-        !core::mem::replace(&mut c.running, true)
+        let retired = record_cursor(&mut c, update, position);
+        (!core::mem::replace(&mut c.running, true), retired)
     };
+    drop(retired);
     if spawn {
         crate::domain::spawn(drm_cursor_task());
     }
@@ -1591,28 +1597,27 @@ pub(crate) fn request_display_cursor(
 }
 
 /// The new cursor state of a commit: a dumb buffer's image as is, a GEM
-/// framebuffer's once read, off, and the position in every case.
+/// framebuffer's once read, off, and the position in every case. Return
+/// displaced pins and images for destruction outside the cursor lock.
 fn record_cursor(
     c: &mut DrmCursor,
-    content: Option<crate::amdgpu_navi48_platform::CursorContent>,
+    update: CursorUpdate,
     position: (i32, i32),
-) {
-    use crate::amdgpu_navi48_platform::CursorContent;
-    match content {
-        Some(CursorContent::Gem(gem)) => c.pending = Some(gem),
-        Some(CursorContent::Image(image)) => {
-            c.pending = None;
-            if c.image.as_deref() != Some(&image) {
-                c.image = Some(alloc::sync::Arc::new(image));
-            }
+) -> (Option<GemCursor>, Option<alloc::sync::Arc<CursorImage>>) {
+    let pending = c.pending.take();
+    let retired = match update {
+        CursorUpdate::Gem(gem) => {
+            c.pending = Some(gem);
+            None
         }
-        None => {
-            c.pending = None;
-            c.image = None;
+        CursorUpdate::Image(mut image) => {
+            exchange_cursor_image(&mut c.image, &mut image);
+            image
         }
-    }
+    };
     c.position = position;
     c.dirty = true;
+    (pending, retired)
 }
 
 async fn drm_cursor_task() {
@@ -1639,11 +1644,12 @@ async fn drm_cursor_task() {
             {
                 narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
             }
-            let image = gem.read();
+            let previous = DRM_CURSOR.lock().image.clone();
+            let mut image = gem.read(previous);
             let mut c = DRM_CURSOR.lock();
             if c.pending.as_ref().is_some_and(|p| p.same(&gem)) {
                 c.pending = None;
-                c.image = image.map(alloc::sync::Arc::new);
+                exchange_cursor_image(&mut c.image, &mut image);
             }
         }
         let mut owner = OWNER.lock().await;
@@ -1678,11 +1684,13 @@ fn apply_drm_cursor(boot: &mut boot::ColdBoot) {
 /// Lastclose: the cursor plane's client is gone; the console's pointer
 /// may use the hardware cursor again.
 fn release_drm_cursor() {
-    let mut c = DRM_CURSOR.lock();
-    c.image = None;
-    c.pending = None;
-    c.dirty = true;
-    DRM_CURSOR_OWNED.store(false, Ordering::Release);
+    let retired = {
+        let mut c = DRM_CURSOR.lock();
+        c.dirty = true;
+        DRM_CURSOR_OWNED.store(false, Ordering::Release);
+        (c.image.take(), c.pending.take())
+    };
+    drop(retired);
 }
 
 /// Put the console on the lit pipe's front buffer, or withdraw it.

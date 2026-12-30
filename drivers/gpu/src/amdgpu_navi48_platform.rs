@@ -6224,6 +6224,55 @@ pub enum CursorContent {
     Image(CursorImage),
     Gem(GemCursor),
 }
+
+// NARF's DCN30 and DCN401 cursor workers (https://github.com/hodgesds/narf,
+// drivers/gpu/src/amdgpu_navi{22,48}_platform.rs at cf4190e6f4) share this
+// handoff. The pixel vector and its Arc must both be ready before taking
+// the cursor lock. A driver over its slab quota cannot grow in atomic context.
+pub(crate) enum CursorUpdate {
+    Image(Option<Arc<CursorImage>>),
+    Gem(GemCursor),
+}
+
+impl CursorUpdate {
+    pub(crate) fn prepare(
+        content: Option<CursorContent>,
+        previous: impl FnOnce() -> Option<Arc<CursorImage>>,
+    ) -> Self {
+        match content {
+            Some(CursorContent::Gem(gem)) => Self::Gem(gem),
+            Some(CursorContent::Image(image)) => Self::Image(image.share(previous())),
+            None => Self::Image(None),
+        }
+    }
+}
+
+impl CursorImage {
+    // Compare the pixels after releasing the lock. An unchanged pointer
+    // image can reuse its allocation even under quota pressure.
+    fn share(self, previous: Option<Arc<Self>>) -> Option<Arc<Self>> {
+        if previous.as_deref() == Some(&self) {
+            return previous;
+        }
+        Arc::try_new(self).ok()
+    }
+}
+
+/// Swap only a changed image. Drop the old (or duplicate) reference after
+/// unlocking. An unreadable or unallocatable cursor is hidden.
+pub(crate) fn exchange_cursor_image(
+    current: &mut Option<Arc<CursorImage>>,
+    incoming: &mut Option<Arc<CursorImage>>,
+) -> bool {
+    match (&*current, &*incoming) {
+        (Some(old), Some(new)) if Arc::ptr_eq(old, new) => return false,
+        (None, None) => return false,
+        _ => {}
+    }
+    core::mem::swap(current, incoming);
+    true
+}
+
 /// A GEM cursor framebuffer: the pin prepare_fb took on its buffer, its
 /// rows' offset and pitch and its size. The cursor task waits for the
 /// buffer's WRITE fences (the plane-state fence
@@ -6240,23 +6289,33 @@ pub struct GemCursor {
 }
 impl GemCursor {
     /// The rows as premultiplied ARGB8888 pixels.
-    pub(crate) fn read(&self) -> Option<CursorImage> {
-        let row = self.width as usize * 4;
-        let mut line = alloc::vec![0u8; row];
-        let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
+    pub(crate) fn read(&self, previous: Option<Arc<CursorImage>>) -> Option<Arc<CursorImage>> {
+        // DCN30 has the larger of the two cursor sizes. The plane already
+        // checked its own limit. Keep row scratch off the domain heap.
+        const MAX: u32 = crate::amdgpu_dcn30_cursor::CURSOR_MAX;
+        if !(1..=MAX).contains(&self.width) || !(1..=MAX).contains(&self.height) {
+            return None;
+        }
+        let mut scratch = [0u8; MAX as usize * 4];
+        let line = &mut scratch[..self.width as usize * 4];
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact((self.width * self.height) as usize)
+            .ok()?;
         for y in 0..self.height {
             let at = u64::from(self.offset) + u64::from(y) * u64::from(self.pitch);
-            self.pin.placement().read_bytes(at, &mut line)?;
+            self.pin.placement().read_bytes(at, line)?;
             pixels.extend(
                 line.chunks_exact(4)
                     .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
             );
         }
-        Some(CursorImage {
+        CursorImage {
             width: self.width,
             height: self.height,
             pixels,
-        })
+        }
+        .share(previous)
     }
     /// The same commit's content: the same pin.
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -6341,7 +6400,8 @@ pub fn request_display_cursor_content(
     let Some(slot) = DRM_CURSORS.get(usize::from(display)) else {
         return false;
     };
-    let spawn = {
+    let update = CursorUpdate::prepare(content, || slot.lock().image.clone());
+    let (spawn, old_pending, retired) = {
         let mut c = slot.lock();
         // Pair admission with gate_presenters' pending-pin drain.
         if PRESENT_GATED.load(Ordering::Acquire) {
@@ -6349,25 +6409,28 @@ pub fn request_display_cursor_content(
         }
         DRM_CURSOR_OWNED.fetch_or(1 << display, Ordering::AcqRel);
         CONSOLE_CURSOR_STALE.fetch_and(!(1 << display), Ordering::AcqRel);
-        match content {
-            Some(CursorContent::Gem(gem)) => c.pending = Some((gem, position)),
-            Some(CursorContent::Image(image)) => {
-                c.pending = None;
-                if c.image.as_deref() != Some(&image) {
-                    c.image = Some(Arc::new(image));
-                    c.upload = true;
+        let old_pending = c.pending.take();
+        let retired = match update {
+            CursorUpdate::Gem(gem) => {
+                c.pending = Some((gem, position));
+                None
+            }
+            CursorUpdate::Image(mut image) => {
+                if exchange_cursor_image(&mut c.image, &mut image) {
+                    c.upload = c.image.is_some();
                 }
                 c.position = position;
+                image
             }
-            None => {
-                c.pending = None;
-                c.image = None;
-                c.position = position;
-            }
-        }
+        };
         c.dirty = true;
-        !core::mem::replace(&mut c.running, true)
+        (
+            !core::mem::replace(&mut c.running, true),
+            old_pending,
+            retired,
+        )
     };
+    drop((old_pending, retired));
     if spawn {
         crate::domain::spawn(drm_cursor_task(display));
     }
@@ -6378,15 +6441,15 @@ pub fn request_display_cursor_content(
 fn release_drm_cursors() {
     let owned = DRM_CURSOR_OWNED.swap(0, Ordering::AcqRel);
     for display in (0..DRM_CURSORS.len() as u8).filter(|d| owned & (1 << d) != 0) {
-        let (spawn, pending) = {
+        let (spawn, pending, image) = {
             let mut c = DRM_CURSORS[usize::from(display)].lock();
-            c.image = None;
+            let image = c.image.take();
             c.upload = false;
             c.dirty = true;
             let pending = c.pending.take();
-            (!core::mem::replace(&mut c.running, true), pending)
+            (!core::mem::replace(&mut c.running, true), pending, image)
         };
-        drop(pending);
+        drop((pending, image));
         if spawn {
             crate::domain::spawn(drm_cursor_task(display));
         }
@@ -6444,18 +6507,13 @@ async fn drm_cursor_task(display: u8) {
             if PRESENT_GATED.load(Ordering::Acquire) {
                 continue;
             }
-            let image = gem.read();
+            let previous = slot.lock().image.clone();
+            let mut image = gem.read(previous);
             let mut c = slot.lock();
             if c.pending.as_ref().is_some_and(|(p, _)| p.same(&gem)) {
                 c.pending = None;
-                match image {
-                    Some(image) => {
-                        if c.image.as_deref() != Some(&image) {
-                            c.image = Some(Arc::new(image));
-                            c.upload = true;
-                        }
-                    }
-                    None => c.image = None,
+                if exchange_cursor_image(&mut c.image, &mut image) {
+                    c.upload = c.image.is_some();
                 }
                 c.position = position;
             }
