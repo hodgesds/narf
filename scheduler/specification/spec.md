@@ -2767,13 +2767,6 @@ contract.
   callback. A task with a stack of its own that keeps neither its CPU nor a
   lock waits for the end. For anybody else a task of `domain` does it, and
   `false` says so.
-- **A wait finds the task it waits for.** A round inside another frame runs only kernel
-  tasks, or, in the wait of a plain kernel task for a lock or a callback, only tasks that
-  were switched out with one (`device_lock::HolderMark`). A task that the policy picks and
-  that the round does not run gives way to one that it runs, whatever their virtual times:
-  the one that was picked cannot run before the frame goes on. Of those that the round runs,
-  the class and the realtime order decide, and tasks of one fair class take turns. A round
-  polls at most as often as there are tasks that it runs, and ends when none of them is ready.
 - **A waiter runs foreign work as the kernel, or not at all.** Sleep pumps,
   due soft timers and nested executor rounds run from a wait
   (`sleep_pumps::run`, `responsive_spin_until`, `block_on`,

@@ -291,69 +291,6 @@ mod tests {
         smoke_callback_gate_waits_for_the_run
     );
 
-    /// The task that is in the callback goes on also if another one is ready beside it that
-    /// used the CPU less, and so comes first. That one cannot run while a plain task waits on
-    /// the executor's stack.
-    fn smoke_callback_gate_waits_beside_a_ready_task() -> TestResult {
-        static GATE: CallbackGate = CallbackGate::new();
-        static INSIDE: AtomicBool = AtomicBool::new(false);
-        static CLOSING: AtomicBool = AtomicBool::new(false);
-        static BESIDE: AtomicU32 = AtomicU32::new(0);
-        static SEEN: AtomicU32 = AtomicU32::new(0);
-        INSIDE.store(false, Ordering::Release);
-        CLOSING.store(false, Ordering::Release);
-        BESIDE.store(0, Ordering::Release);
-        SEEN.store(0, Ordering::Release);
-        GATE.runs.store(0, Ordering::Release);
-        let _on = crate::tests::InterruptsOn::new();
-        crate::__reset_queues_for_test();
-        crate::spawn_stackful(async {
-            GATE.run(|| {
-                let used = narf_time::Deadline::after_ms(20);
-                while !used.expired() {
-                    core::hint::spin_loop();
-                }
-                INSIDE.store(true, Ordering::Release);
-                give_way_until(&CLOSING);
-                give_way();
-            });
-        });
-        crate::spawn(async {
-            while !INSIDE.load(Ordering::Acquire) {
-                crate::yield_now().await;
-            }
-            for _ in 0..2 {
-                crate::spawn(async {
-                    BESIDE.fetch_add(1, Ordering::AcqRel);
-                });
-            }
-            CLOSING.store(true, Ordering::Release);
-            let started = narf_time::Deadline::after_ms(LIMIT_MS / 2);
-            let over = GATE.close_and_wait();
-            SEEN.store(
-                if over && !started.expired() { 1 } else { 2 },
-                Ordering::Release,
-            );
-        });
-        crate::run_until_empty();
-        if SEEN.load(Ordering::Acquire) != 1 {
-            return TestResult::Fail("the task in the callback did not get the CPU");
-        }
-        // They may be on another CPU.
-        let deadline = narf_time::Deadline::after_ms(2_000);
-        while BESIDE.load(Ordering::Acquire) != 2 && !deadline.expired() {
-            core::hint::spin_loop();
-        }
-        if BESIDE.load(Ordering::Acquire) != 2 {
-            return TestResult::Fail("a task that was put back did not run at all");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "scheduler/callback_gate",
-        smoke_callback_gate_waits_beside_a_ready_task
-    );
-
     /// A callback may take itself back, also two runs of it at a time, and does
     /// not wait for itself. The other run is over before one of them goes on.
     fn smoke_callback_gate_closed_from_inside() -> TestResult {

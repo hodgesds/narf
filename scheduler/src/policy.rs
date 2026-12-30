@@ -2017,79 +2017,36 @@ pub(crate) fn pick_next_slot(
     pick_slot(scheduler, cpu, q, true)
 }
 
-/// [`pick_next_slot`] for an executor round that runs only the tasks that are
-/// `wanted` and puts others back as they were. One that wins a pick and does not
-/// run is charged nothing, so it wins the next pick too, and as long as the frame
-/// around the round waits it never runs. So the winner gives way to a wanted task,
-/// if one can run ([`next_wanted`]). The frame may be waiting for just that one.
-///
-/// The winner goes to the end of the queue as it does when an executor puts it
-/// back: it owes nothing for the pick, and the policy hears of both moves.
+/// [`pick_next_slot`] for an executor round that runs kernel tasks only and
+/// puts user tasks back as they were. A user task that wins one pick therefore
+/// wins the next, and boosted ones often would: they are charged little. Under
+/// the boost policy the winner gives way to a kernel task, if one can run: the
+/// first in the queue of the highest class.
 pub(crate) fn pick_next_slot_in_turn(
     scheduler: Option<&dyn Scheduler>,
     cpu: CpuId,
     q: &mut ArenaDeque<crate::TaskSlot>,
-    wanted: impl Fn(&crate::TaskSlot) -> bool,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
-    let mut picked = pick_slot(scheduler, cpu, q, false)?;
-    if wanted(&picked.1) {
+    let picked = pick_slot(scheduler, cpu, q, false)?;
+    if !picked.1.awake.mm.is_user() || !crate::boost::active(cpu.0 as usize) {
         return Some(picked);
     }
-    let Some(slot) = next_wanted(cpu, q, wanted).and_then(|index| q.remove(index)) else {
+    let mut kernel: Option<(usize, u8)> = None;
+    for (index, slot) in q.iter().enumerate() {
+        let rank = slot.spec.class.rank();
+        if !slot.awake.mm.is_user()
+            && slot.awake.executor_runnable()
+            && slot.spec.budget.period.is_none()
+            && kernel.is_none_or(|(_, best)| rank > best)
+        {
+            kernel = Some((index, rank));
+        }
+    }
+    let Some(slot) = kernel.and_then(|(index, _)| q.remove(index)) else {
         return Some(picked);
     };
-    picked.1.dispatch_reason = DispatchReason::Policy;
-    crate::blocking::note_queued(cpu.0 as usize, &picked.1.awake);
-    if let Some(scheduler) = scheduler.filter(|policy| observes_queue_events(*policy)) {
-        scheduler.on_task_queue_event(
-            cpu,
-            TaskQueueEvent::Enqueued {
-                task: TaskMeta::from_slot(&picked.1),
-                reason: TaskEnqueueReason::Requeued,
-            },
-        );
-        scheduler.on_task_queue_event(
-            cpu,
-            TaskQueueEvent::Dequeued {
-                task: TaskMeta::from_slot(&slot),
-                reason: TaskDequeueReason::Selected,
-            },
-        );
-    }
     q.push_back(picked.1);
     Some((TaskHandle::from_id(slot.id), slot))
-}
-
-/// The queued task that is `wanted` and can run now, of the best budget tier and
-/// the highest class. Realtime and deadline tasks come in the order of their
-/// class, the others in that of the queue: one that has run is behind those that
-/// have not, however little it used, so that each gets its turn while the frame
-/// waits.
-fn next_wanted(
-    cpu: CpuId,
-    q: &ArenaDeque<crate::TaskSlot>,
-    wanted: impl Fn(&crate::TaskSlot) -> bool,
-) -> Option<usize> {
-    let now = narf_time::now_cycles();
-    let mut best: Option<(usize, crate::StealKey)> = None;
-    for (index, slot) in q.iter().enumerate() {
-        if !slot.awake.executor_runnable() || !wanted(slot) {
-            continue;
-        }
-        let eligibility = crate::user_policy::budget_view(slot, now).eligibility;
-        if eligibility == BudgetEligibility::Throttled {
-            continue;
-        }
-        let mut key = crate::steal_key(slot, eligibility, cpu.0 as usize);
-        if !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline) {
-            key.vruntime = 0;
-            key.priority = Priority::NORMAL;
-        }
-        if best.is_none_or(|(_, other)| crate::steal_better(key, other)) {
-            best = Some((index, key));
-        }
-    }
-    best.map(|(index, _)| index)
 }
 
 fn pick_slot(

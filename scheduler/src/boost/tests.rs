@@ -472,7 +472,6 @@ kernel_test_in!("scheduler/policy", smoke_boost_alone_carries_the_floor);
 /// of its turn, nor a user task that is due, while a kernel task can run.
 fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
     use crate::policy::pick_next_slot_in_turn;
-    let kernel_only = |slot: &crate::TaskSlot| !slot.awake.mm.is_user();
     with_boost(|cpu| {
         let id = CpuId(cpu as u32);
         let floor = 1_000 * BASE;
@@ -480,7 +479,7 @@ fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
         let slots = [boosted(0, floor), boosted(3, floor + reach(1024) / 2)];
         let due = slots[0].id;
         let mut queue = ArenaDeque::from(slots);
-        let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue, kernel_only);
+        let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue);
         check(
             picked.is_some_and(|(_, slot)| {
                 slot.id == due && slot.dispatch_reason == DispatchReason::Policy
@@ -498,7 +497,7 @@ fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
         let (user_id, kernel_id) = (user.id, kernel.id);
         let mut queue = ArenaDeque::from([user, kernel]);
         for wanted in [kernel_id, user_id] {
-            let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue, kernel_only);
+            let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue);
             check(
                 picked.is_some_and(|(_, slot)| slot.id == wanted),
                 "a round of kernel tasks went to a user task first",
@@ -508,101 +507,6 @@ fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
     })
 }
 kernel_test_in!("scheduler/policy", smoke_boost_leaves_kernel_rounds_alone);
-
-/// Under any policy a task that a round does not run gives way to those that it
-/// runs. It owes nothing for having been picked, and the policy hears that it is in
-/// its queue again. Those that run take turns, after the strongest realtime task.
-fn smoke_policy_round_gives_way_in_turn() -> TestResult {
-    use crate::policy::{pick_next_slot_in_turn, TaskQueueEvent};
-    /// The ids of the tasks that the policy was told are in its queue, added up.
-    static QUEUED: AtomicU64 = AtomicU64::new(0);
-
-    /// Takes who woke for I/O, else the first in the queue.
-    struct Counting;
-
-    impl Scheduler for Counting {
-        fn name(&self) -> &'static str {
-            "counting"
-        }
-
-        fn pick_next(&self, _cpu: CpuId, queue: &RunQueue<'_>) -> Option<TaskHandle> {
-            queue.front()
-        }
-
-        fn pick_wakeup(&self, _cpu: CpuId, queue: &RunQueue<'_>) -> Option<TaskHandle> {
-            queue
-                .iter_sched()
-                .find(|row| row.wake_reason.is_some())
-                .map(|row| row.handle)
-        }
-
-        fn on_task_queue_event(&self, _cpu: CpuId, event: TaskQueueEvent) {
-            match event {
-                TaskQueueEvent::Enqueued { task, .. } => {
-                    QUEUED.fetch_add(task.id.raw(), Ordering::Relaxed);
-                }
-                TaskQueueEvent::Dequeued { task, .. } => {
-                    QUEUED.fetch_sub(task.id.raw(), Ordering::Relaxed);
-                }
-            }
-        }
-    }
-
-    fn kernel(class: SchedClass, priority: Priority) -> TaskSlot {
-        let mut task = slot();
-        task.spec.class = class;
-        task.spec.priority = priority;
-        task
-    }
-
-    let wanted = |slot: &TaskSlot| !slot.awake.mm.is_user();
-    with_boost(|cpu| {
-        let id = CpuId(cpu as u32);
-        // SAFETY: the kernel's own mappings are set up, and nothing switches to
-        // this address space.
-        let space = unsafe { narf_memory::AddressSpace::new_for_user() };
-        let space = space.map_err(|_| "no address space for the user task")?;
-        let user = slot();
-        user.awake.mm.put(Some(alloc::sync::Arc::new(space)));
-        user.awake.blocking_wake.store(true, Ordering::SeqCst);
-        crate::blocking::mark_possible(cpu);
-        let first = kernel(SchedClass::Default, Priority::NORMAL);
-        let second = kernel(SchedClass::Default, Priority::HIGH);
-        let user_id = user.id;
-        let turns = [first.id, second.id, first.id, second.id];
-        let all = user.id.raw() + first.id.raw() + second.id.raw();
-        let mut queue = ArenaDeque::from([user, first, second]);
-        for turn in turns {
-            QUEUED.store(all, Ordering::Relaxed);
-            let picked = pick_next_slot_in_turn(Some(&Counting), id, &mut queue, wanted);
-            let Some((_, slot)) = picked else {
-                return Err("a round found nothing to run");
-            };
-            check(slot.id == turn, "the tasks of a round did not take turns")?;
-            check(
-                queue.iter().any(|slot| {
-                    slot.id == user_id && slot.dispatch_reason == DispatchReason::Policy
-                }),
-                "a task that gave way is gone, or owes for the pick",
-            )?;
-            check(
-                QUEUED.load(Ordering::Relaxed) == all - turn.raw(),
-                "the policy was not told which tasks are in its queue",
-            )?;
-            queue.push_back(slot);
-        }
-        let strongest = kernel(SchedClass::Realtime, Priority::HIGH);
-        let strongest_id = strongest.id;
-        queue.push_back(kernel(SchedClass::Realtime, Priority::NORMAL));
-        queue.push_back(strongest);
-        let picked = pick_next_slot_in_turn(Some(&Counting), id, &mut queue, wanted);
-        check(
-            picked.is_some_and(|(_, slot)| slot.id == strongest_id),
-            "the strongest realtime task did not come first",
-        )
-    })
-}
-kernel_test_in!("scheduler/policy", smoke_policy_round_gives_way_in_turn);
 
 /// A tunable takes the values of its range and no others.
 fn smoke_boost_tunables_have_bounds() -> TestResult {

@@ -10921,16 +10921,6 @@ enum Round {
     LockHolders,
 }
 
-impl Round {
-    /// Whether it polls the task of `slot`, which the caller owns or has the queue of.
-    fn runs(self, slot: &TaskSlot) -> bool {
-        match self {
-            Round::KernelTasks => !slot.awake.mm.is_user(),
-            Round::LockHolders => stackful::off_cpu_lock_holder(&slot.awake),
-        }
-    }
-}
-
 /// One step of a plain kernel task's wait for a lock whose holder may be a task
 /// of this CPU that was switched out: poll such holders. False if there was
 /// none, or the caller may not run others.
@@ -10981,12 +10971,10 @@ fn poll_round(round: Round) -> (usize, usize) {
     // Fold any cross-core wakes into READY first (Linux `sched_ttwu_pending`)
     // so a remote-pushed task is visited this round.
     drain_wake_list(cpu);
-    // As many polls as there are tasks that the round runs. The others may be
-    // many, and one that is always ready would be polled in place of each.
     let round_len = {
         let q = READY[cpu].lock();
         match q.as_ref() {
-            Some(d) => d.iter().filter(|slot| round.runs(slot)).count(),
+            Some(d) => d.len(),
             None => return (0, 0),
         }
     };
@@ -11007,9 +10995,8 @@ fn poll_round(round: Round) -> (usize, usize) {
         let cpu_id = CpuId(cpu as u32);
         let Some((_handle, mut slot)) = policy::with_scheduler(cpu_id, |scheduler| {
             let mut q = READY[cpu].lock();
-            q.as_mut().and_then(|d| {
-                policy::pick_next_slot_in_turn(scheduler, cpu_id, d, |slot| round.runs(slot))
-            })
+            q.as_mut()
+                .and_then(|d| policy::pick_next_slot_in_turn(scheduler, cpu_id, d))
         }) else {
             break;
         };
@@ -11019,13 +11006,16 @@ fn poll_round(round: Round) -> (usize, usize) {
             enqueue_after_poll(cpu, slot);
             continue;
         }
-        // Not the others: see `Round`. One of them is picked only if none that
-        // the round runs is ready. Re-push it so that the outer run loop still
-        // sees it when this returns.
+        // Skip user-mode tasks — see fn-level comment. Re-push so
+        // the outer run loop still sees them when this returns.
         let user = slot.awake.mm.is_user();
-        if !round.runs(&slot) {
+        let skip = match round {
+            Round::KernelTasks => user,
+            Round::LockHolders => !stackful::off_cpu_lock_holder(&slot.awake),
+        };
+        if skip {
             enqueue_after_poll(cpu, slot);
-            break;
+            continue;
         }
         // Settle any pending donation claim before deciding to
         // drop. A revoked donation cap rolls back both sides; the
