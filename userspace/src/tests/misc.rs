@@ -4829,7 +4829,9 @@ fn smoke_userspace_hung_task_reports_blocked_kernel_task() -> TestResult {
     let due_text = narf_console::klog::text_since(seq);
     let disabled = crate::task::check_hung_kernel_tasks(now + 9 * TIMEOUT, 0, &warnings);
     drop(holder);
-    let deadline = narf_scheduler::narf_time::monotonic_ns() + SEC;
+    // Another CPU may have the task, and a host with fewer CPUs than this machine can leave
+    // that one off for more than a second.
+    let deadline = narf_scheduler::narf_time::monotonic_ns() + 30 * SEC;
     while !TOOK.load(Ordering::Acquire) && narf_scheduler::narf_time::monotonic_ns() < deadline {
         // The task may be on a CPU that waits for this one's answer.
         narf_lib::sync::service_masked_spin();
