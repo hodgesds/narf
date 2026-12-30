@@ -129,11 +129,30 @@ pub fn tcb_arena::stats() -> tcb_arena::TcbArenaStats;
 pub struct GuardHit { pub stack_base: u64, pub stack_top: u64 }
 pub fn guard_hit(addr: u64) -> Option<GuardHit>;      // lock-free, fault path
 pub fn stack_containing(addr: u64) -> Option<(u64, u64)>;
-pub enum CpuStack { Executor, Irq, Entry, Exception }
+pub enum CpuStack { Executor, Irq, Entry, Softirq, Exception }
 pub fn set_cpu_stack(which: CpuStack, index: usize, base: u64, top: u64);
 pub fn cpu_stacks() -> [(u64, u64); CPU_STACKS];      // the running CPU's, lock-free
 pub fn area_contains(addr: u64) -> bool;
 pub fn randomize_window();
+```
+
+**The stack for received frames (`softirq_stack`, Linux
+`do_softirq_own_stack`).** Every CPU has one guarded stack of 128 KiB, installed
+with its interrupt stack, on which `narf_net::softnet` receives what `netif_rx`
+is given, so that the depth of the caller and that of the receive path do not
+add up. `run` stays on the caller's stack where the CPU has none yet or is on it
+already. The caller has preemption off or interrupts masked until `run`
+returns, and nothing in it sleeps. The stack-frame check of the build knows the
+first function on it by name, and holds the longest call path from there against
+its size (`frame_budget::OWN_STACKS`).
+
+```rust
+pub const softirq_stack::SOFTIRQ_STACK_BYTES: usize;   // 128 KiB
+pub fn softirq_stack::install(stack: KernelStack);     // for the running CPU, once
+pub fn softirq_stack::bounds() -> Option<(usize, usize)>;   // the running CPU's
+pub fn softirq_stack::on_it() -> bool;
+pub fn softirq_stack::in_use() -> bool;
+pub unsafe fn softirq_stack::run<F: FnOnce()>(f: F);
 ```
 
 **Deferred VA-range frees (`deferred_free`, Linux lazy `vfree`).**

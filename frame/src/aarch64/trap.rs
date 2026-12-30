@@ -1209,8 +1209,10 @@ pub fn irq_stack_report() -> Option<IrqStackReport> {
 }
 
 /// Give this CPU its overflow and IRQ stacks and publish them in
-/// `TPIDR_EL1`, which `vec.S` reads before it may store anything.
-/// Both are guarded `KernelStack`s and live for the life of the
+/// `TPIDR_EL1`, which `vec.S` reads before it may store anything,
+/// and the stack that it receives frames on
+/// (`narf_memory::softirq_stack`).
+/// All are guarded `KernelStack`s and live for the life of the
 /// CPU. Must run on each CPU before it runs anything on a guarded
 /// stack and before IRQs are unmasked on it; until it runs,
 /// `TPIDR_EL1` is zero and IRQ dispatch stays on the interrupted
@@ -1273,6 +1275,13 @@ pub fn init_percpu_stacks() {
                 Writer,
                 "  kstack: no IRQ stack for this CPU, IRQ dispatch stays on the task stack: {e:?}"
             );
+        }
+    }
+    use narf_memory::softirq_stack::{install, SOFTIRQ_STACK_BYTES};
+    match narf_memory::kstack::KernelStack::alloc(SOFTIRQ_STACK_BYTES) {
+        Ok(stack) => install(stack),
+        Err(e) => {
+            let _ = writeln!(Writer, "  kstack: no softirq stack for this CPU: {e:?}");
         }
     }
     // Publish last: before this write TPIDR_EL1 is zero and every
