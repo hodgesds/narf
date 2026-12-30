@@ -336,7 +336,7 @@ fn with_mseal_as(
         Ok(a) => alloc::sync::Arc::new(a),
         Err(_) => return Err("failed to create an mseal test address space"),
     };
-    *MSEAL_AS.lock() = Some(alloc::sync::Arc::clone(&as_ref));
+    crate::tests::set_parent_as(&MSEAL_AS, Some(alloc::sync::Arc::clone(&as_ref)));
     crate::handlers::install_address_space_lookup(lookup_mseal_as);
     let base = as_ref.reserve_mmap_va(LEN);
     let result = if base == 0 {
@@ -1379,7 +1379,7 @@ fn smoke_abi_mem2_fork_child_moves_untouched_pages() -> TestResult {
             let child =
                 unsafe { parent.clone_for_fork() }.map_err(|_| "forking the address space")?;
             let child = alloc::sync::Arc::new(child);
-            *MSEAL_AS.lock() = Some(alloc::sync::Arc::clone(&child));
+            crate::tests::set_parent_as(&MSEAL_AS, Some(alloc::sync::Arc::clone(&child)));
             let mremap = |old: u64, old_len: u64, new_len: u64, flags: u64| match call(
                 Syscall::Mremap.raw(),
                 a4(old, old_len, new_len, flags, 0),

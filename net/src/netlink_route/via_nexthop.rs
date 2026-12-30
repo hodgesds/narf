@@ -21,7 +21,7 @@ use super::{
     NLMSG_HDRLEN, NLM_F_REPLACE, RTATTR_MAX, RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE,
     RTN_BLACKHOLE,
 };
-use crate::ipv6::route::{Group, RouteKey, Share};
+use crate::ipv6::route::{Group, RouteKey};
 use crate::nexthop::{self, Info, Nexthop, Shape, Users};
 use crate::prefix_trie::Place;
 use crate::route::{refusal, FibAlias};
@@ -120,23 +120,18 @@ pub(super) fn add6(
     let nh = nh.ok_or_else(|| explained(NO_OBJECT, msg))?;
     let fits = nh.shape().fits6();
     fits.map_err(|refusal| explained(refusal, msg))?;
-    let table = route.table;
-    let share = Share {
-        kind: route.kind,
-        weight: 1,
-        metrics: route.metrics,
-    };
+    // `nexthop_fib6_nh`: a blackhole is out of lo.
+    let dev = nh.shape().infos().next().map(|info| info.iface.clone());
+    let dev = dev.as_deref().filter(|dev| !dev.is_empty()).unwrap_or("lo");
+    next_hop::check_source6(net_ns_id, route.preferred_src, dev, msg)?;
+    let (table, share) = (route.table, route.share(1));
     let entry = route.out_of(String::new());
-    let group = Group {
-        metrics: share.metrics,
-        nh: Some(nh.clone()),
-        ..Group::of_one(table, share.kind, entry.clone())
-    };
-    crate::ipv6::route::insert_via_in(net_ns_id, table, share, entry, nh.clone(), nlflags)?;
+    let added =
+        crate::ipv6::route::insert_via_in(net_ns_id, table, share, entry, nh.clone(), nlflags)?;
     if nh.is_dead() {
         crate::ipv6::route::forget_objects(net_ns_id);
     }
-    Ok(event6(&group, RTM_NEWROUTE, 0))
+    Ok(super::ipv6_route_added(net_ns_id, &added))
 }
 
 /// `ip6_route_del`: delete the first route that `which` names if that is one through an
@@ -294,12 +289,10 @@ pub(super) fn event4(alias: &FibAlias, msg_type: u16, flags: u16) -> Event {
 /// `inet6_rt_notify`: the message about the IPv6 route `group`, which leads through an
 /// object, for the listeners.
 pub(super) fn event6(group: &Group, msg_type: u16, flags: u16) -> Event {
-    /// `RTNLGRP_IPV6_ROUTE` as a legacy group mask.
-    const IPV6_ROUTE_GROUP: u32 = 1 << (11 - 1);
     let mut message = message6(group, 0, 0);
     message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
     message[6..8].copy_from_slice(&flags.to_ne_bytes());
-    (IPV6_ROUTE_GROUP, message)
+    (super::IPV6_ROUTE_GROUP, message)
 }
 
 /// The IPv6 route `group`, which leads through an object, in a dump.
@@ -316,6 +309,7 @@ pub(super) fn message6(group: &Group, seq: u32, pid: u32) -> Vec<u8> {
         rtm_flags: 0,
         metrics: group.metrics,
         mtu: None,
+        prefsrc: group.prefsrc,
         hops: &[alone],
         nh: group.nh.as_deref(),
         packets: None,

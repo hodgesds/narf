@@ -1573,6 +1573,7 @@ pub fn tun_set_iff(
     // `tun_setup`: "We prefer our own queue length".
     let _ = iface::change_tx_queue_len(&name, TUN_READQ_SIZE);
     let carrier = flags & IFF_NO_CARRIER == 0;
+    iface::starts_with_carrier(&name);
     set_carrier(&name, carrier);
     dev::set_control(&name, id);
     let txq = new_txq();

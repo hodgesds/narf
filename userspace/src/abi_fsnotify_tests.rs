@@ -249,7 +249,7 @@ fn smoke_abi_inotify_mapping_keeps_the_file_open() -> TestResult {
         // kernel half and is owned by this fixture.
         let aspace = unsafe { AddressSpace::new_for_user() }
             .map_err(|_| "fixture: no test address space")?;
-        *MAPPED_AS.lock() = Some(Arc::new(aspace));
+        crate::tests::set_parent_as(&MAPPED_AS, Some(Arc::new(aspace)));
         let before = crate::handlers::address_space_lookup();
         crate::handlers::install_address_space_lookup(mapped_as);
         let outcome = body();

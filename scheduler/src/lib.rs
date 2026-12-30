@@ -10921,6 +10921,16 @@ enum Round {
     LockHolders,
 }
 
+impl Round {
+    /// Whether it polls the task of `slot`, which the caller owns or has the queue of.
+    fn runs(self, slot: &TaskSlot) -> bool {
+        match self {
+            Round::KernelTasks => !slot.awake.mm.is_user(),
+            Round::LockHolders => stackful::off_cpu_lock_holder(&slot.awake),
+        }
+    }
+}
+
 /// One step of a plain kernel task's wait for a lock whose holder may be a task
 /// of this CPU that was switched out: poll such holders. False if there was
 /// none, or the caller may not run others.
@@ -10995,8 +11005,9 @@ fn poll_round(round: Round) -> (usize, usize) {
         let cpu_id = CpuId(cpu as u32);
         let Some((_handle, mut slot)) = policy::with_scheduler(cpu_id, |scheduler| {
             let mut q = READY[cpu].lock();
-            q.as_mut()
-                .and_then(|d| policy::pick_next_slot_in_turn(scheduler, cpu_id, d))
+            q.as_mut().and_then(|d| {
+                policy::pick_next_slot_in_turn(scheduler, cpu_id, d, |slot| round.runs(slot))
+            })
         }) else {
             break;
         };
@@ -11006,14 +11017,10 @@ fn poll_round(round: Round) -> (usize, usize) {
             enqueue_after_poll(cpu, slot);
             continue;
         }
-        // Skip user-mode tasks — see fn-level comment. Re-push so
+        // Skip the others — see fn-level comment. Re-push so
         // the outer run loop still sees them when this returns.
         let user = slot.awake.mm.is_user();
-        let skip = match round {
-            Round::KernelTasks => user,
-            Round::LockHolders => !stackful::off_cpu_lock_holder(&slot.awake),
-        };
-        if skip {
+        if !round.runs(&slot) {
             enqueue_after_poll(cpu, slot);
             continue;
         }

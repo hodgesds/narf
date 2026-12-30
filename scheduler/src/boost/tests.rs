@@ -472,6 +472,7 @@ kernel_test_in!("scheduler/policy", smoke_boost_alone_carries_the_floor);
 /// of its turn, nor a user task that is due, while a kernel task can run.
 fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
     use crate::policy::pick_next_slot_in_turn;
+    let kernel_only = |slot: &crate::TaskSlot| !slot.awake.mm.is_user();
     with_boost(|cpu| {
         let id = CpuId(cpu as u32);
         let floor = 1_000 * BASE;
@@ -479,7 +480,7 @@ fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
         let slots = [boosted(0, floor), boosted(3, floor + reach(1024) / 2)];
         let due = slots[0].id;
         let mut queue = ArenaDeque::from(slots);
-        let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue);
+        let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue, kernel_only);
         check(
             picked.is_some_and(|(_, slot)| {
                 slot.id == due && slot.dispatch_reason == DispatchReason::Policy
@@ -497,7 +498,7 @@ fn smoke_boost_leaves_kernel_rounds_alone() -> TestResult {
         let (user_id, kernel_id) = (user.id, kernel.id);
         let mut queue = ArenaDeque::from([user, kernel]);
         for wanted in [kernel_id, user_id] {
-            let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue);
+            let picked = pick_next_slot_in_turn(Some(&BoostScheduler), id, &mut queue, kernel_only);
             check(
                 picked.is_some_and(|(_, slot)| slot.id == wanted),
                 "a round of kernel tasks went to a user task first",

@@ -3158,6 +3158,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::Deadlock => 35, // EDEADLK
                         narf_filesystem::FsError::NoLocks => 37,  // ENOLCK
                         narf_filesystem::FsError::TooManyOpenFiles => 24, // EMFILE
+                        narf_filesystem::FsError::Other(errno) => errno,
                         narf_filesystem::FsError::OutOfMemory => 12,
                         narf_filesystem::FsError::QuotaExceeded => 122,
                         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
@@ -7542,6 +7543,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,
         narf_filesystem::FsError::TooManyOpenFiles => EMFILE,
+        narf_filesystem::FsError::Other(errno) => i64::from(errno),
     }
 }
 
@@ -26124,7 +26126,9 @@ struct ShmSegment {
 struct ShmAttachment {
     ipc_ns: u64,
     shmid: u64,
-    /// Original address passed to `shmdt`. `SHM_REMAP` may punch this mapping
+    /// `vm_file`: which `shmat` it comes from. `fork` and `mremap` hand it on.
+    file: u64,
+    /// Where it began when it was made. `SHM_REMAP` may punch this mapping
     /// into fragments, which remain one logical attachment.
     base: u64,
     /// The byte of the segment that is mapped at `base` (`vm_pgoff`): not 0 for
@@ -26141,7 +26145,16 @@ struct ShmAttachment {
 /// `(base, length)`. Holes make as many as a process may have mappings.
 type ShmFragments = narf_lib::tcb_map::TcbChunks<(u64, u64)>;
 
-type ShmAttachmentKey = (u64, u64); // (address-space incarnation, detach base)
+impl ShmAttachment {
+    /// The address that `shmdt` knows it by: where the first byte of the segment is, or would
+    /// be, as `ksys_shmdt` has it from `vm_start` and `vm_pgoff`. `None` for one that a
+    /// running call has not made yet.
+    fn detach_address(&self) -> Option<u64> {
+        (self.base.checked_sub(self.offset)).filter(|_| self.pending_mremap.is_none())
+    }
+}
+
+type ShmAttachmentKey = (u64, u64); // (address-space incarnation, `ShmAttachment::base`)
 
 /// The attachments of one address space that start at one address.
 type ShmAttachmentRow = (ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>);
@@ -26206,6 +26219,17 @@ impl ShmAttachmentRegistry {
 
     fn rows_mut(&mut self, as_key: u64) -> impl Iterator<Item = &mut ShmAttachmentRow> {
         self.spaces.get_mut(&as_key).into_iter().flatten()
+    }
+
+    /// The attachments of the address space of `from` that begin at its address or above it, in
+    /// the order of where they begin.
+    fn attachments_from(&self, from: ShmAttachmentKey) -> impl Iterator<Item = &ShmAttachment> {
+        self.spaces.get(&from.0).into_iter().flat_map(move |rows| {
+            let first = rows.partition_point(|(key, _)| *key < from);
+            (first..rows.len())
+                .filter_map(move |at| rows.get(at))
+                .flat_map(|(_, entries)| entries)
+        })
     }
 
     /// Ensure a key exists and its value Vec can accept `additional` records.
@@ -26294,6 +26318,8 @@ type ShmMappingTransactions =
 static SHM_MAPPING_TRANSACTIONS: narf_lib::sync::IrqSafeSpinLock<Option<ShmMappingTransactions>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
 static SHM_NEXT_MREMAP_PREPARATION: AtomicU64 = AtomicU64::new(1);
+/// The next [`ShmAttachment::file`].
+static SHM_NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 #[cfg(not(feature = "container"))]
 static SHM_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -26592,6 +26618,7 @@ pub(crate) fn fork_address_space_shm(
         let inherited = ShmAttachment {
             ipc_ns: entry.ipc_ns,
             shmid: entry.shmid,
+            file: entry.file,
             base: entry.base,
             offset: entry.offset,
             fragments,
@@ -27195,7 +27222,8 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
                     }
                     let object = (attachment.ipc_ns, attachment.shmid);
                     let offset = attachment.offset + (old_base - attachment.base);
-                    if source.replace((object, offset)).is_some() {
+                    let of_file = (attachment.file, offset);
+                    if source.replace((object, of_file)).is_some() {
                         return Err(ShmMremapPrepareError::AmbiguousSysvSource);
                     }
                 }
@@ -27207,7 +27235,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         source
     };
 
-    let Some((object, offset)) = source else {
+    let Some((object, of_file)) = source else {
         return Ok(PreparedShmMremapAlias {
             as_key,
             new_base,
@@ -27228,14 +27256,15 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
     shm_prepare_attachment(
         as_key,
         object,
-        offset,
+        of_file,
         (new_base, new_len),
         lpid,
         destroy_after_punch,
     )
 }
 
-/// Install the hidden attachment of the segment `object`, from its byte `offset` on, for the
+/// Install the hidden attachment of the segment `object`, by the `shmat` that `file` is for
+/// ([`ShmAttachment::file`]), from its byte `offset` on, for the
 /// mapping `(base, length)` that `mremap` or `shmat` is about to make. So that call has
 /// nothing left to fail once the mapping is there, and a fault in it finds its segment.
 /// `destroy_after_punch` has room for the segments that go with what is replaced.
@@ -27244,7 +27273,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
 fn shm_prepare_attachment(
     as_key: u64,
     object: ShmObjectKey,
-    offset: u64,
+    (file, offset): (u64, u64),
     (new_base, new_len): (u64, u64),
     lpid: u64,
     destroy_after_punch: alloc::vec::Vec<u64>,
@@ -27279,6 +27308,7 @@ fn shm_prepare_attachment(
             ShmAttachment {
                 ipc_ns: object.0,
                 shmid: object.1,
+                file,
                 base: new_base,
                 offset,
                 fragments,
@@ -27616,6 +27646,7 @@ mod shm_mremap_registry_tests {
         let attachment = ShmAttachment {
             ipc_ns: object.0,
             shmid: object.1,
+            file: base,
             base,
             offset: 0,
             fragments: fragments.into_iter().collect(),

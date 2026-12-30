@@ -89,11 +89,11 @@ fn with_ipc_shm_as(
         Ok(as_ref) => Arc::new(as_ref),
         Err(_) => return Err("failed to create shared-memory test address space"),
     };
-    *IPC_SHM_AS.lock() = Some(Arc::clone(&as_ref));
+    crate::tests::set_parent_as(&IPC_SHM_AS, Some(Arc::clone(&as_ref)));
     crate::handlers::install_address_space_lookup(lookup_ipc_shm_as);
     let result = body(&as_ref);
     crate::handlers::restore_address_space_lookup(None);
-    *IPC_SHM_AS.lock() = None;
+    crate::tests::set_parent_as(&IPC_SHM_AS, None);
     result
 }
 

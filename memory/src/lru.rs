@@ -6,7 +6,8 @@
 // `lru_activate`, `lru_deactivate`, `lru_deactivate_file`, `lru_lazyfree`, `lru_move_tail`,
 // `folio_batch_move_lru`, `lru_add_drain`), mm/vmscan.c (`isolate_lru_folios`,
 // `move_folios_to_lru`), mm/memcontrol.c (`mem_cgroup_update_lru_size`,
-// `lru_reparent_memcg`).
+// `lru_reparent_memcg`, `mem_cgroup_iter`), mm/list_lru.c (`list_lru_add`),
+// kernel/cgroup/cgroup.c (`css_next_descendant_pre`).
 
 //! The pages of programs and of files, in the order of their last use.
 //!
@@ -235,9 +236,14 @@ pub(crate) struct Lruvec {
     pub(crate) refaults: [AtomicU64; 2],
     /// `cost`, likewise.
     pub(crate) cost: IrqSafeSpinLock<[Cost; 2]>,
-    /// Where partial walks through the cgroups below go on (`mem_cgroup_reclaim_iter`).
-    pub(crate) cursor: AtomicU32,
-    /// `nr_deferred` of the objects that are charged to the cgroup and those below it.
+    /// The cgroup that partial walks through those below met last (`position` and `generation`
+    /// of `mem_cgroup_reclaim_iter`), and how often they came to the end ([`next_in_turn`]).
+    cursor: AtomicU32,
+    cycle: AtomicU32,
+    /// The objects in caches that are charged to the cgroup, or to one below it that is gone
+    /// (`nr_items` of a `list_lru_one`). Changes with `lists` locked.
+    objects: AtomicU64,
+    /// `nr_deferred` of these objects.
     pub(crate) deferred: AtomicU64,
     /// `LRUVEC_CGROUP_CONGESTED`: reclaim for the cgroup met no dirty page that is not being
     /// written already.
@@ -245,6 +251,9 @@ pub(crate) struct Lruvec {
 }
 
 impl Lruvec {
+    /// `cursor` of a walk that comes to its root next.
+    const START: u32 = u32::MAX;
+
     const fn new() -> Self {
         const NONE: Ends = Ends {
             newest: 0,
@@ -263,7 +272,9 @@ impl Lruvec {
             counted: [const { AtomicU64::new(0) }; COUNTED],
             refaults: [const { AtomicU64::new(0) }; 2],
             cost: IrqSafeSpinLock::new([NO_COST; 2]),
-            cursor: AtomicU32::new(0),
+            cursor: AtomicU32::new(Self::START),
+            cycle: AtomicU32::new(0),
+            objects: AtomicU64::new(0),
             deferred: AtomicU64::new(0),
             congested: AtomicBool::new(false),
         }
@@ -358,9 +369,10 @@ struct Group {
     parent: AtomicU32,
     /// It was not removed (`mem_cgroup_online`).
     online: AtomicU32,
-    /// `serial_nr`: higher than that of each cgroup that was made before, those that had its
-    /// number too. Changed under [`TREE`], as is all below.
-    serial: AtomicU64,
+    /// Who needs its place in the tree though it may be gone (`css_get`): each [`Walk`] that
+    /// is there, and each cgroup below it that is gone and has its place still. Changed under
+    /// [`TREE`], as is all below.
+    refs: AtomicU32,
     /// The cgroups with the same parent that were made next and before, 0 for none.
     next: AtomicU32,
     before: AtomicU32,
@@ -368,8 +380,8 @@ struct Group {
     nodes: [AtomicPtr<Lruvec>; MAX_NUMA_NODES],
 }
 
-/// The cgroups right below one that are not gone, the oldest first (`children` of a
-/// `cgroup_subsys_state`). 0 for none.
+/// The cgroups right below one, the oldest first (`children` of a `cgroup_subsys_state`), also
+/// those that are gone and still have [`Group::refs`]. 0 for none.
 struct Children {
     first: AtomicU32,
     last: AtomicU32,
@@ -386,9 +398,10 @@ impl Children {
 
 /// The cgroups right below the root.
 static TOP: Children = Children::new();
-/// Held for each change of the tree of cgroups, and for each step of a [`Walk`] through it.
-/// The last `serial` that was given out. No other lock is taken under it.
-static TREE: IrqSafeSpinLock<u64> = IrqSafeSpinLock::new(0);
+/// Held for each change of the tree of cgroups, and by a [`Walk`] for at most [`HOPS`] from one
+/// cgroup to the next, however large the tree is. No other lock is taken under it.
+static TREE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+const HOPS: usize = 32;
 
 type GroupTable = [AtomicPtr<Group>; GROUPS_IN_TABLE];
 
@@ -450,21 +463,14 @@ fn children(id: u32) -> Option<&'static Children> {
     group(id).map(|group| &group.children)
 }
 
-/// `serial` of the cgroup that has the number `id`, or had it last. Under [`TREE`].
-fn serial_of(id: u32) -> u64 {
-    group(id).map_or(0, |group| group.serial.load(Ordering::Relaxed))
-}
-
 impl Group {
     /// The cgroup with these lists, `id`, is there from now on, as the newest one below
-    /// `parent`, whose cgroups are `siblings` (`online_css`).
+    /// `parent`, whose cgroups are `siblings` (`online_css`). Nobody has a reference to it.
     fn join(&self, id: u32, parent: u32, siblings: &Children) {
-        let mut newest = TREE.lock();
+        let _tree = TREE.lock();
         if self.online.load(Ordering::Relaxed) != 0 {
             self.unlink();
         }
-        *newest += 1;
-        self.serial.store(*newest, Ordering::Relaxed);
         self.parent.store(parent, Ordering::Release);
         let before = siblings.last.swap(id, Ordering::Relaxed);
         self.before.store(before, Ordering::Relaxed);
@@ -475,13 +481,15 @@ impl Group {
         self.online.store(1, Ordering::Release);
     }
 
-    /// The cgroup is gone from now on. It still knows what was above it, and its `serial`.
-    /// `false` if it was gone already.
+    /// The cgroup is gone from now on. It keeps its place, and that of the one above it, for
+    /// as long as a walk is there. `false` if it was gone already.
     fn leave(&self) -> bool {
         let _tree = TREE.lock();
         let was_there = self.online.swap(0, Ordering::AcqRel) != 0;
-        if was_there {
+        if was_there && self.refs.load(Ordering::Relaxed) == 0 {
             self.unlink();
+        } else if was_there {
+            hold(self.parent.load(Ordering::Relaxed));
         }
         was_there
     }
@@ -500,23 +508,43 @@ impl Group {
             .map_or(&siblings.last, |next| &next.before)
             .store(before, Ordering::Relaxed);
     }
+}
 
-    /// `css_next_child`: the sibling that was made next, 0 for none. If the cgroup is gone,
-    /// that is the first one with a higher `serial`. Under [`TREE`].
-    fn next_sibling(&self, siblings: &Children) -> u32 {
-        if self.online.load(Ordering::Relaxed) != 0 {
-            return self.next.load(Ordering::Relaxed);
-        }
-        let serial = self.serial.load(Ordering::Relaxed);
-        let mut at = siblings.first.load(Ordering::Relaxed);
-        while let Some(sibling) = group(at) {
-            if sibling.serial.load(Ordering::Relaxed) > serial {
-                break;
-            }
-            at = sibling.next.load(Ordering::Relaxed);
-        }
-        at
+/// `css_get`: cgroup `id`, which has a place in the tree, keeps it. Under [`TREE`].
+fn hold(id: u32) {
+    if let Some(group) = group(id) {
+        group.refs.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// `css_put` after [`hold`]. If that was the last reference to a cgroup that is gone, it loses
+/// its place. The cgroup above it, 0 for none, is to be let go of next then ([`let_go`]).
+/// Under [`TREE`].
+fn put(id: u32) -> u32 {
+    let Some(group) = group(id) else {
+        return 0;
+    };
+    let left = group.refs.load(Ordering::Relaxed).saturating_sub(1);
+    group.refs.store(left, Ordering::Release);
+    if left != 0 || group.online.load(Ordering::Relaxed) != 0 {
+        return 0;
+    }
+    group.unlink();
+    group.parent.load(Ordering::Relaxed)
+}
+
+/// [`put`] cgroup `id`, and those above it that nobody else needs. Takes [`TREE`] for each.
+fn let_go(mut id: u32) {
+    while id != 0 {
+        let _tree = TREE.lock();
+        id = put(id);
+    }
+}
+
+/// Whether a walk still needs the place in the tree that cgroup `id` had: so long the number
+/// is not free for another one. That does not begin for one that is gone.
+pub fn is_walked(id: u32) -> bool {
+    group(id).is_some_and(|group| group.refs.load(Ordering::Acquire) != 0)
 }
 
 /// A walk through all that is below a cgroup and not gone, each before what is below it
@@ -525,24 +553,35 @@ impl Group {
 /// deep they are and however many there are elsewhere.
 pub(crate) struct Walk {
     root: u32,
+    /// Where it is: `root` at first, and then a cgroup that it has [`hold`] of.
     at: u32,
-    /// `serial` of `at` when the walk came there: its number can be given out again.
-    serial: u64,
 }
 
 impl Walk {
     /// Through all below cgroup `root`, everything for 0.
     pub(crate) fn below(root: u32) -> Self {
-        Self::after(root, root)
+        Self { root, at: root }
     }
 
-    /// The rest of [`Self::below`] `root` once it met `at`, which is there.
+    /// The rest of [`Self::below`] `root` once it met `at`; all of it if that is gone.
     pub(crate) fn after(root: u32, at: u32) -> Self {
         let _tree = TREE.lock();
-        Self {
-            root,
-            at,
-            serial: serial_of(at),
+        if at == root || !is_online(at) {
+            return Self::below(root);
+        }
+        hold(at);
+        Self { root, at }
+    }
+
+    /// Go to `next`, which has a place in the tree. What is to be [`let_go`] of. Under
+    /// [`TREE`].
+    fn go_to(&mut self, next: u32) -> u32 {
+        hold(next);
+        let last = core::mem::replace(&mut self.at, next);
+        if last == self.root {
+            0
+        } else {
+            put(last)
         }
     }
 }
@@ -551,36 +590,93 @@ impl Iterator for Walk {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
-        let below = children(self.at)?;
+        let below = &children(self.at)?.first;
         // Most cgroups have none below them.
-        if self.at == self.root && below.first.load(Ordering::Acquire) == 0 {
+        if self.at == self.root && below.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let _tree = TREE.lock();
-        let mut serial = serial_of(self.at);
-        if serial != self.serial {
-            return None;
-        }
-        let mut next = below.first.load(Ordering::Relaxed);
-        let mut at = self.at;
-        while next == 0 {
-            if at == self.root {
-                return None;
+        // What is below `up` comes next, or if it is done with, what comes after it. Cgroups
+        // above the one where the walk is keep their places.
+        let (mut up, mut done) = (self.at, false);
+        loop {
+            let tree = TREE.lock();
+            let mut next = 0;
+            for _ in 0..HOPS {
+                if !done {
+                    next = children(up)?.first.load(Ordering::Relaxed);
+                    done = true;
+                } else if up != self.root {
+                    let group = group(up)?;
+                    next = group.next.load(Ordering::Relaxed);
+                    if next == 0 {
+                        up = group.parent.load(Ordering::Relaxed);
+                    }
+                }
+                if next != 0 || up == self.root {
+                    break;
+                }
             }
-            let gone_by = group(at)?;
-            at = gone_by.parent.load(Ordering::Relaxed);
-            // What is above was made first. If not, its number was given out again, and it
-            // is somewhere else.
-            let above = serial_of(at);
-            if above > serial {
-                return None;
+            if next == 0 {
+                if up == self.root {
+                    return None;
+                }
+                continue;
             }
-            serial = above;
-            next = gone_by.next_sibling(children(at)?);
+            let rest = self.go_to(next);
+            // One that is gone has nobody below it any more, and is there for walks alone.
+            let is_there = is_online(next);
+            drop(tree);
+            let_go(rest);
+            if is_there {
+                return Some(next);
+            }
+            up = next;
         }
-        self.at = next;
-        self.serial = serial_of(next);
-        Some(next)
+    }
+}
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        if self.at != self.root {
+            let_go(self.at);
+        }
+    }
+}
+
+/// `mem_cgroup_iter` for passes that go through a part of the cgroups at a time: the next one
+/// of `root` and those below it for a pass over `node`, where the last pass stopped. Passes at
+/// the same time share the walk. `cycle` is `None` at first; when all were met since, by this
+/// pass or by another, there is no next one.
+pub(crate) fn next_in_turn(root: u32, node: usize, cycle: &mut Option<u32>) -> Option<u32> {
+    let lists = lruvec(root, node);
+    let is_first = cycle.is_none();
+    let now = lists.cycle.load(Ordering::Acquire);
+    if *cycle.get_or_insert(now) != now {
+        return None;
+    }
+    loop {
+        let at = lists.cursor.load(Ordering::Acquire);
+        // One that is gone is no place to go on from (`invalidate_reclaim_iterators`).
+        let next = if at == root || (is_online(at) && is_within(at, root)) {
+            Walk::after(root, at).next()
+        } else {
+            Some(root)
+        };
+        let new = next.unwrap_or(Lruvec::START);
+        let (order, failed) = (Ordering::AcqRel, Ordering::Acquire);
+        let moved = lists.cursor.compare_exchange(at, new, order, failed);
+        if moved.is_err() {
+            continue;
+        }
+        if next.is_none() {
+            let before = lists.cycle.fetch_add(1, Ordering::AcqRel);
+            if is_first {
+                // Who comes at the end begins the next one, so that it meets somebody.
+                *cycle = Some(before.wrapping_add(1));
+                continue;
+            }
+        }
+        return next;
     }
 }
 
@@ -596,11 +692,11 @@ pub(crate) fn lruvec(id: u32, node: usize) -> &'static Lruvec {
 }
 
 /// Make lists for cgroup `id`, which is new and below `parent`, 0 for the root. `false`:
-/// there is no memory for them, or `parent` has none, and the cgroup cannot be. Nobody is
-/// charged for `id` yet, or any more.
+/// there is no memory for them, `parent` has none, or `id` [`is_walked`], and the cgroup cannot
+/// be. Nobody is charged for `id` yet, or any more.
 pub fn memcg_online(id: u32, parent: u32) -> bool {
     let at = id as usize;
-    let Some(siblings) = children(parent) else {
+    let Some(siblings) = children(parent).filter(|_| !is_walked(id)) else {
         return false;
     };
     let Some(slot) = GROUPS.get(at / GROUPS_IN_TABLE).filter(|_| id != 0) else {
@@ -613,7 +709,7 @@ pub fn memcg_online(id: u32, parent: u32) -> bool {
     let made = get_or_keep(&table[at % GROUPS_IN_TABLE], || Group {
         parent: AtomicU32::new(0),
         online: AtomicU32::new(0),
-        serial: AtomicU64::new(0),
+        refs: AtomicU32::new(0),
         next: AtomicU32::new(0),
         before: AtomicU32::new(0),
         children: Children::new(),
@@ -642,6 +738,8 @@ pub fn memcg_online(id: u32, parent: u32) -> bool {
         }
         *lists.cost.lock() = [Cost::default(); 2];
         lists.deferred.store(0, Ordering::Relaxed);
+        lists.objects.store(0, Ordering::Relaxed);
+        lists.cursor.store(Lruvec::START, Ordering::Relaxed);
     }
     group.join(id, parent, siblings);
     true
@@ -849,9 +947,32 @@ fn move_all(from: &'static Lruvec, to: &'static Lruvec) -> bool {
     for (from, to) in from.counted.iter().zip(&to.counted) {
         to.fetch_add(from.swap(0, Ordering::Relaxed), Ordering::Relaxed);
     }
+    // `memcg_reparent_list_lrus`, `reparent_shrinker_deferred`.
+    for (from, to) in [(&from.objects, &to.objects), (&from.deferred, &to.deferred)] {
+        to.fetch_add(from.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+    }
     let to = core::ptr::from_ref(to).cast_mut();
     from.moved_to.store(to, Ordering::Release);
     true
+}
+
+/// `list_lru_add`, or with `added` false `list_lru_del`: an object that is charged to cgroup
+/// `id` on `node` came into a cache, or left it. For any context.
+pub(crate) fn count_object(id: u32, node: usize, added: bool) {
+    let held = Held::lock(id, node.min(MAX_NUMA_NODES - 1));
+    let objects = &held.lists.objects;
+    let now = objects.load(Ordering::Relaxed);
+    let now = if added {
+        now + 1
+    } else {
+        now.saturating_sub(1)
+    };
+    objects.store(now, Ordering::Relaxed);
+}
+
+/// `list_lru_count_one`: what [`count_object`] has of cgroup `id` on `node`.
+pub(crate) fn objects_of(id: u32, node: usize) -> u64 {
+    lruvec(id, node).objects.load(Ordering::Relaxed)
 }
 
 /// The lists that a page belongs to, locked.

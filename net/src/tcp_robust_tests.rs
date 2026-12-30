@@ -46,6 +46,7 @@ use crate::tcp::tw;
 use crate::tcp::window::receive_window;
 
 mod comp_sack;
+mod cork;
 mod delack;
 mod dual_stack;
 mod incoming_cpu;
@@ -5927,9 +5928,14 @@ fn smoke_locally_dropped_segment_stays_unsent() -> TestResult {
     let _ = drain();
     let _ = __with_tcb_mut(id, |t| t.persist_deadline_cycles = 1);
     tick(id);
+    // One segment, whose ACK brings the others.
+    if data_sent() != [(0x10000, mss)] || state(id) != Some((mss as u32, mss + 100, 1, false)) {
+        return TestResult::Fail("the probe timer did not send the first segment");
+    }
+    ack_of(id, mss as u32, Vec::new());
     let sent: usize = data_sent().iter().map(|(_, len)| len).sum();
-    if sent != 2 * mss + 100 || state(id) != Some((sent as u32, 0, 3, false)) {
-        return TestResult::Fail("the probe timer did not send the data");
+    if sent != mss + 100 || state(id) != Some(((mss + sent) as u32, 0, 2, false)) {
+        return TestResult::Fail("the ACK did not send the rest");
     }
 
     let (id, _, mss) = sack_conn("tcpnolink", local, PORT + 1);

@@ -42,9 +42,6 @@ pub struct MemcgUsage {
     pub max: u64,
     /// Page cache charged here and below, tmpfs not counted.
     pub file: u64,
-    /// Objects charged here and below that a cache can let go of
-    /// ([`KernelItem::SlabReclaimable`]).
-    pub slab: u64,
 }
 
 /// What the memory controller provides. Cgroups go by their
@@ -293,40 +290,76 @@ impl SwapScope {
 
 // ── Reclaim ────────────────────────────────────────────────────────
 
-/// `fn(id, pages)`: have the caches of objects that are charged to cgroup `id` and below
-/// let go of `pages` pages of them. Returns the pages that went.
-pub type SlabReclaimer = fn(id: u32, pages: usize) -> usize;
+/// `scan_objects`, `fn(id, node, objects)`: have the cache of names and inodes look at `objects`
+/// of those that are listed for cgroup `id` on `node` ([`list_object`]), and let go of the ones
+/// that nobody uses and that nobody used since the last look. Returns how many went. Called with
+/// no spinlock held.
+pub type SlabReclaimer = fn(id: u32, node: usize, objects: usize) -> usize;
 
 static SLAB_RECLAIMER: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the part of cgroup reclaim that the cache of names and inodes has.
+/// Install the part of reclaim that the cache of names and inodes has.
 pub fn register_slab_reclaimer(reclaimer: SlabReclaimer) {
     SLAB_RECLAIMER.store(reclaimer as usize, Ordering::Release);
 }
 
-/// `shrink_slab` for a cgroup: put the pressure of a pass at `priority` for cgroup `id` on the
-/// objects that are charged to it or to one below it. The caches do not know on which node
-/// they are, so a pass over `node` counts those of all.
-///
-/// What goes is not told, and does not count as pages that the pass took back
-/// (`flush_reclaim_state`): a page of objects can hold those of several cgroups, and is
-/// free only when all of them went. Whether there is room now the charges say.
+/// `list_lru_add_obj`: an object with `charge` is in the cache of [`register_slab_reclaimer`]
+/// from now on, or with `added` false (`list_lru_del_obj`) it is not any more. It is listed for
+/// the cgroup that is charged, for the nearest one above it that is not gone
+/// (`memcg_reparent_list_lrus`), or for the root, on the node of the charge. For any context.
+pub fn list_object(charge: &crate::KernelCharge, added: bool) {
+    let (id, node) = charge.place();
+    crate::lru::count_object(id, node, added);
+}
+
+/// Whether an object with `charge` is listed for cgroup `id` on `node` ([`list_object`]).
+pub fn is_listed_for(charge: &crate::KernelCharge, id: u32, node: usize) -> bool {
+    let place = charge.place();
+    place.1 == node && crate::lru::nearest_online(place.0) == id
+}
+
+/// `batch` of the shrinker of a superblock (`alloc_super`).
+const NAMES_BATCH: u64 = 1024;
+
+/// `shrink_slab_memcg`, and for the root, 0, the part of `shrink_slab` that knows cgroups: put
+/// the pressure of a pass at `priority` for `ctx` on the objects that are listed for cgroup `id`
+/// on `node` ([`list_object`]), and on no others. Returns how many went.
 #[inline(never)]
-pub(crate) fn shrink_slab(id: u32, node: usize, priority: u32) {
+pub(crate) fn shrink_slab(ctx: &ReclaimCtx, id: u32, node: usize, priority: u32) -> u64 {
     let reclaimer = SLAB_RECLAIMER.load(Ordering::Acquire);
-    let Some(usage) = ops().and_then(|ops| (ops.usage)(id)) else {
-        return;
-    };
-    if reclaimer == 0 {
-        return;
+    if reclaimer == 0 || !crate::lru::is_online(id) {
+        return 0;
     }
     // SAFETY: stored only by `register_slab_reclaimer`, from a `SlabReclaimer`; the round
     // trip through `usize` keeps the pointer.
     let reclaimer: SlabReclaimer = unsafe { core::mem::transmute(reclaimer) };
+    let freeable = crate::lru::objects_of(id, node);
     let deferred = &crate::lru::lruvec(id, node).deferred;
-    // Less than a page of objects feels the last of the pressure too.
-    let freeable = usage.slab.div_ceil(crate::PAGE_SIZE);
-    crate::reclaim::shrink_objects(freeable, deferred, priority, |pages| reclaimer(id, pages));
+    // `super_cache_scan`: the caller may hold locks of a filesystem. And a pass in place for
+    // an allocation that failed must not allocate, as this does.
+    let in_place = ctx.memcg == 0 && ctx.flags.contains(ReclaimFlags::NO_UNMAP);
+    let may_go = !in_place && !ctx.flags.contains(ReclaimFlags::NO_FS);
+    crate::reclaim::shrink_objects(freeable, NAMES_BATCH, deferred, priority, |objects| {
+        may_go.then(|| reclaimer(id, node, objects))
+    })
+}
+
+/// `drop_slab` for the objects that are listed for the cgroups and for the root: ask for all of
+/// them until few go.
+pub(crate) fn drop_objects() {
+    let ctx = ReclaimCtx::global(0);
+    let nodes = crate::frame::online_node_mask() | 1;
+    for shift in 0..u64::BITS {
+        let mut freed = 0;
+        for node in (0..MAX_NUMA_NODES).filter(|node| (nodes >> node) & 1 != 0) {
+            for id in core::iter::once(0).chain(crate::lru::Walk::below(0)) {
+                freed += shrink_slab(&ctx, id, node, 0);
+            }
+        }
+        if freed >> shift <= 1 {
+            break;
+        }
+    }
 }
 
 /// `event` happened to `pages` pages of cgroup `id` on `node`.
@@ -415,11 +448,22 @@ fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, flags: ReclaimFlags) 
     Reclaimed { freed, dirty }
 }
 
+/// One pass for a program that asked for it (`MEMCG_RECLAIM_PROACTIVE`), over cgroup `id` and
+/// those below it, for `pages` pages or a cluster if that is more, by its own `swappiness` if it
+/// gave one. Returns how many went; `None` if the cgroup is gone (`memcg_is_dying`). Does I/O,
+/// and may sleep: call it with no lock held.
+pub fn reclaim_proactively(id: u32, pages: usize, swappiness: Option<u64>) -> Option<usize> {
+    if id == 0 || !crate::lru::is_online(id) {
+        return None;
+    }
+    let pages = pages.max(crate::lru::CLUSTER);
+    Some(reclaim(id, pages, swappiness, ReclaimFlags::PROACTIVE).freed)
+}
+
 /// Reclaim from one cgroup, round by round, until it gets nowhere.
 #[derive(Debug)]
 pub struct ReclaimRounds {
     id: u32,
-    swappiness: Option<u64>,
     /// Who reclaims, and what it must not do.
     flags: ReclaimFlags,
     /// Rounds without progress that are left, and how many there were.
@@ -435,10 +479,9 @@ pub struct ReclaimRounds {
 impl ReclaimRounds {
     /// Reclaim from cgroup `id` and those below it, for a task that needs memory
     /// there or lowered its limit.
-    pub fn new(id: u32, swappiness: Option<u64>) -> Self {
+    pub fn new(id: u32) -> Self {
         Self {
             id,
-            swappiness,
             flags: ReclaimFlags::DIRECT,
             left: RECLAIM_RETRIES,
             retries: RECLAIM_RETRIES,
@@ -453,7 +496,7 @@ impl ReclaimRounds {
             left: BRIEF_RETRIES,
             retries: BRIEF_RETRIES,
             writeback: 0,
-            ..Self::new(id, None)
+            ..Self::new(id)
         }
     }
 
@@ -480,7 +523,7 @@ impl ReclaimRounds {
         } else {
             self.flags
         };
-        let Reclaimed { freed, dirty } = reclaim(self.id, pages, self.swappiness, flags);
+        let Reclaimed { freed, dirty } = reclaim(self.id, pages, None, flags);
         // `vmpressure_calc_level` past `vmpressure_level_med`, 60%, with what
         // was asked for in place of what was scanned.
         if freed * 100 < pages * 40 {
@@ -774,7 +817,7 @@ pub fn take_requests(node: usize) -> MemcgRequests {
             pages: (request >> PAGES_SHIFT) & PAGES_MASK,
             flags,
             rounds: if flags & OOM != 0 {
-                ReclaimRounds::new(id, None)
+                ReclaimRounds::new(id)
             } else {
                 ReclaimRounds::brief(id)
             }

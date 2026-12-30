@@ -158,3 +158,36 @@ fn smoke_dummy_default_name_and_random_mac() -> TestResult {
     })())
 }
 kernel_test_in!("net/dummy", smoke_dummy_default_name_and_random_mac);
+
+/// `netif_carrier_on` and `netif_carrier_off` count what changes. A dummy has carrier from the
+/// start, so a new one shows no change, and its first loss of carrier is the first one.
+fn a_new_dummy_counts_no_change_of_its_carrier() -> TestResult {
+    result((|| {
+        teardown();
+        let ops = rtnl_link_ops_get("dummy").ok_or("dummy kind not registered")?;
+        (ops.newlink)(&req(Some(DEV)), None).map_err(|_| "dummy newlink")?;
+        let counts = || {
+            let dev = iface::lookup(DEV)?;
+            let changes = (dev.carrier_up_count, dev.carrier_down_count);
+            Some((dev.carrier, dev.carrier_changes, changes))
+        };
+        if counts() != Some((true, 0, (0, 0))) {
+            return Err("a new dummy has changes of its carrier");
+        }
+        // The same again is no change either.
+        iface::dev_change_carrier(DEV, true).map_err(|_| "carrier on")?;
+        if counts() != Some((true, 0, (0, 0))) {
+            return Err("a carrier that was there is counted");
+        }
+        iface::dev_change_carrier(DEV, false).map_err(|_| "carrier off")?;
+        if counts() != Some((false, 1, (0, 1))) {
+            return Err("the first loss of carrier is not counted once");
+        }
+        iface::dev_change_carrier(DEV, true).map_err(|_| "carrier on again")?;
+        if counts() != Some((true, 2, (1, 1))) {
+            return Err("the return of the carrier is not counted once");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/dummy", a_new_dummy_counts_no_change_of_its_carrier);

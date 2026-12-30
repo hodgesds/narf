@@ -152,7 +152,7 @@ pub struct LossState {
     /// Some record of the retransmit queue is marked lost or resent.
     marked: bool,
     /// `tcp_write_wakeup`: with nothing in flight the next segment goes out by itself, cut to
-    /// the peer's window.
+    /// the peer's window, whatever Nagle's algorithm and TCP_CORK say.
     pub wakeup: bool,
     /// `TCP_NAGLE_OFF`: send small segments too.
     pub nagle_off: bool,
@@ -463,13 +463,16 @@ pub(crate) fn process_tlp_ack(t: &mut Tcb, ack: u32, flags: &AckFlags) {
     }
 }
 
-/// The length of the next segment of new data (`tcp_send_head`); 0 if
-/// nothing waits to be sent.
+/// What the next segment of new data takes of the sequence space, a FIN that goes with
+/// it too (`tcp_send_head`); 0 if nothing waits to be sent.
 pub(super) fn send_head(t: &Tcb) -> u32 {
-    match t.send_buf.unsent_len().min(send_mss(t) as usize) as u32 {
-        0 => u32::from(t.fin_sent && t.snd_nxt == t.fin_seq),
-        n => n,
+    let mss = send_mss(t);
+    let unsent = t.send_buf.unsent_len();
+    if unsent > mss as usize {
+        return mss;
     }
+    let fin = t.fin_sent && t.snd_nxt.wrapping_add(unsent as u32) == t.fin_seq;
+    unsent as u32 + u32::from(fin)
 }
 
 /// The peer's window from `seq` on.

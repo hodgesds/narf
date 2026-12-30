@@ -25,11 +25,11 @@ fn with_mem_test_as(
         Ok(as_ref) => Arc::new(as_ref),
         Err(_) => return Err("failed to create memory-test address space"),
     };
-    *MEM_TEST_AS.lock() = Some(Arc::clone(&as_ref));
+    crate::tests::set_parent_as(&MEM_TEST_AS, Some(Arc::clone(&as_ref)));
     crate::handlers::install_address_space_lookup(lookup_mem_test_as);
     let result = body(&as_ref);
     crate::handlers::restore_address_space_lookup(None);
-    *MEM_TEST_AS.lock() = None;
+    crate::tests::set_parent_as(&MEM_TEST_AS, None);
     result
 }
 
@@ -2054,7 +2054,7 @@ fn smoke_abi_mem_process_mrelease_only_dying() -> TestResult {
             Err(_) => return Err("could not build a victim address space"),
         };
         let prev = crate::handlers::__test_swap_as_for_task_lookup(Some(victim_as_lookup));
-        VICTIM_AS.lock().replace(as_arc.clone());
+        crate::tests::set_parent_as(&VICTIM_AS, Some(as_arc.clone()));
         let live = call(Syscall::ProcessMrelease.raw(), a1(fd as u64, 0));
 
         // Now mark it dying, exactly as `exit_group(2)` would.
@@ -2064,7 +2064,7 @@ fn smoke_abi_mem_process_mrelease_only_dying() -> TestResult {
         }
         let dying = call(Syscall::ProcessMrelease.raw(), a1(fd as u64, 0));
 
-        *VICTIM_AS.lock() = None;
+        crate::tests::set_parent_as(&VICTIM_AS, None);
         crate::handlers::__test_swap_as_for_task_lookup(prev);
 
         if live != Some(EINVAL) {

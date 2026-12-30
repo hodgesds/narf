@@ -212,6 +212,11 @@ fn smoke_attrs_carrier_and_proto_down() -> TestResult {
         if set(OTHER, "proto_down", b"1") != Ok(()) || carrier(OTHER) {
             return Err("proto_down left a macvlan device its carrier");
         }
+        // What the lower device tells meanwhile does not bring it back.
+        let toggled = set(LOWER, "carrier", b"0").and_then(|()| set(LOWER, "carrier", b"1"));
+        if toggled != Ok(()) || !carrier(LOWER) || carrier(OTHER) {
+            return Err("a macvlan device has a carrier while proto_down is set");
+        }
         if set(OTHER, "proto_down", b"0") != Ok(()) || !carrier(OTHER) {
             return Err("the carrier did not come back");
         }

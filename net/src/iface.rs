@@ -5384,6 +5384,17 @@ pub fn set_link_metadata(
     true
 }
 
+/// The software device `name`, just registered, has carrier until its driver says otherwise
+/// (`__LINK_STATE_NOCARRIER` is clear). So the first carrier that the driver tells of is no
+/// change to count (`netif_carrier_on`), and none is the first loss of it
+/// (`netif_carrier_off`). The driver tells of it with [`set_link_metadata`] right after.
+pub(crate) fn starts_with_carrier(name: &str) {
+    let _ = with_features(name, |entry| {
+        entry.carrier = true;
+        entry.carrier_known = false;
+    });
+}
+
 /// Identity-fenced physical-link observation from a trusted device owner.
 /// A copied snapshot is not an administrative/device grant; the caller
 /// supplies its native receipt and current capability checks independently.
@@ -5585,6 +5596,8 @@ fn update_link_metadata(
     speed_mbps: Option<u32>,
     duplex: Option<LinkDuplex>,
 ) -> Option<CarrierChange> {
+    // `netif_carrier_on` does nothing while `proto_down` is set.
+    let carrier = carrier && !entry.proto_down;
     let changed = entry.carrier != carrier;
     let told = changed || !entry.carrier_known;
     entry.carrier_known = true;

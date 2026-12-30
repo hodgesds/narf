@@ -223,6 +223,7 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
                     &sock,
                     tcb,
                     count,
+                    false,
                     resumed,
                     |done, want| gather_iovecs(&iovecs, done, want),
                 )

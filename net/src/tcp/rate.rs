@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_output.c (tcp_cwnd_validate, tcp_cwnd_restart,
 // tcp_tso_autosize, tcp_tso_should_defer, tcp_nagle_test, tcp_minshall_update,
-// tcp_mss_split_point), net/ipv4/tcp_input.c (tcp_update_pacing_rate,
-// tcp_update_rtt_min), net/ipv4/tcp.c (tcp_should_autocork) of v7.4.
+// tcp_snd_wnd_test, tcp_mss_split_point), net/ipv4/tcp_input.c (tcp_update_pacing_rate,
+// tcp_update_rtt_min), net/ipv4/tcp.c (tcp_should_autocork, tcp_skb_entail,
+// __tcp_sock_set_cork, __tcp_sock_set_nodelay) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! How fast a connection sends, and how much at a time: what its congestion window is
@@ -37,6 +38,8 @@ pub struct Usage {
     sent_ns: u64,
     /// `snd_sml`: the end of the last segment that was shorter than an MSS.
     short_end: Option<u32>,
+    /// `TCP_NAGLE_PUSH`: what is queued goes, whatever TCP_CORK says.
+    pushed: bool,
 }
 
 impl Usage {
@@ -241,25 +244,94 @@ pub(super) fn note_short(t: &mut Tcb, len: u32, mss: u32) {
     }
 }
 
-/// `tcp_nagle_test`, `tcp_nagle_check`: whether the end of the data waits for an ACK if it
-/// fills no segment, so that more may join it. That is while a short segment is on its way,
-/// but not if the FIN or urgent data goes with it. With `TCP_CORK` it waits for any segment.
-pub(super) fn nagle_holds(t: &Tcb) -> bool {
-    let urgent = t.urg_send_seq.is_some_and(|urg| !seq_lt(urg, t.snd_una));
-    if t.snd_nxt == t.snd_una || t.fin_sent || urgent || t.loss.nagle_off {
-        return false;
-    }
-    // `tcp_minshall_check`.
-    let short_out = |end| seq_gt(end, t.snd_una) && !seq_gt(end, t.snd_nxt);
-    t.cork_enabled || (t.nagle_enabled && t.usage.short_end.is_some_and(short_out))
+/// How what waits to be sent is asked for (the `nonagle` of `tcp_push`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Push {
+    /// As the options of the socket say (`tp->nonagle`).
+    Pending,
+    /// More follows soon (`MSG_MORE`): `TCP_NAGLE_CORK`.
+    More,
+    /// All of it now: `TCP_NAGLE_PUSH`.
+    All,
 }
 
-/// `tcp_mss_split_point` where the short end of `len` bytes waits: the whole segments of
-/// `mss` before it, or all if there is none.
-pub(super) fn whole_segments(len: u32, mss: u32) -> u32 {
-    match len % mss {
-        end if end < len => len - end,
-        _ => len,
+/// `__tcp_sock_set_nodelay`: TCP_NODELAY is `on`. What is queued by then goes even with
+/// TCP_CORK.
+pub(super) fn set_nodelay(t: &mut Tcb, on: bool) {
+    t.nagle_enabled = !on;
+    t.usage.pushed |= on;
+}
+
+/// `__tcp_sock_set_cork`: TCP_CORK is `on`.
+pub(super) fn set_cork(t: &mut Tcb, on: bool) {
+    t.cork_enabled = on;
+    t.usage.pushed |= !on && !t.nagle_enabled;
+}
+
+/// `tcp_skb_entail`: `len` bytes were queued behind `before` that wait already. Once they
+/// begin a buffer of their own, what TCP_NODELAY pushed is not the end of the data any
+/// more.
+pub(super) fn queued(t: &mut Tcb, before: usize, len: usize) {
+    if !t.usage.pushed || len == 0 {
+        return;
+    }
+    let mss = send_mss(t);
+    // `tcp_xmit_size_goal`.
+    let device = t.egress.as_ref();
+    let most = device.map_or(0, |egress| tso_max(&egress.dev, t.is_ipv6));
+    let goal = (most.saturating_sub(HEADROOM) / mss).max(1) * mss;
+    if before == 0 || before + len > goal as usize {
+        t.usage.pushed = false;
+    }
+}
+
+/// `tcp_nagle_test`, `tcp_nagle_check`: whether the end of the data waits if it fills no
+/// segment, so that more may join it. With Nagle's algorithm that is while a short segment
+/// is on its way, and with `TCP_CORK` or `MSG_MORE` always; but not if the FIN or urgent
+/// data goes with it.
+pub(super) fn nagle_holds(t: &Tcb, push: Push) -> bool {
+    let urgent = t.urg_send_seq.is_some_and(|urg| !seq_lt(urg, t.snd_una));
+    if t.fin_sent || urgent || t.loss.nagle_off {
+        return false;
+    }
+    match push {
+        Push::All => false,
+        Push::More => true,
+        Push::Pending if t.usage.pushed => false,
+        Push::Pending if t.cork_enabled => true,
+        Push::Pending => {
+            // `tcp_minshall_check`.
+            let short_out = |end| seq_gt(end, t.snd_una) && !seq_gt(end, t.snd_nxt);
+            t.nagle_enabled && t.usage.short_end.is_some_and(short_out)
+        }
+    }
+}
+
+/// How much of the next `most` bytes goes out now in pieces of `piece` bytes, of which a
+/// device cuts segments of `mss`; `holds` is [`nagle_holds`]. A segment that is sent by
+/// itself waits if it does not fit the peer's window whole with its FIN
+/// (`tcp_snd_wnd_test`), or if Nagle's algorithm holds it. A larger piece goes up to the
+/// end of that window, less the short end that Nagle's algorithm holds
+/// (`tcp_mss_split_point`).
+pub(super) fn fitting(t: &Tcb, most: u32, piece: u32, mss: u32, holds: bool) -> u32 {
+    let unsent = t.send_buf.unsent_len().min(u32::MAX as usize) as u32;
+    let len = unsent.min(most);
+    let last = match len % piece {
+        0 => piece.min(len),
+        last => last,
+    };
+    let short = last % mss;
+    let held = short != 0 && holds;
+    if last > mss {
+        return len - if held { short } else { 0 };
+    }
+    let fits = match len < unsent {
+        true => short == 0,
+        false => !t.fin_sent || recovery::receiver_room(t, t.snd_nxt) > len,
+    };
+    match held || !fits {
+        true => len - last,
+        false => len,
     }
 }
 
@@ -348,6 +420,51 @@ mod tests {
         __reset_for_test();
         result
     }
+
+    /// `tcp_cwnd_test`: the congestion window has room for whole segments, and always for
+    /// one with nothing in flight.
+    fn the_window_has_room_for_whole_segments() -> TestResult {
+        let room = |cwnd: u32, out: u32| {
+            with_connection(|t| {
+                t.cong.cwnd = cwnd;
+                t.snd_nxt = t.snd_una.wrapping_add(out);
+                t.usable_send_window()
+            })
+        };
+        kt_assert_eq!(room(2500, 0), Some(2000));
+        kt_assert_eq!(room(2500, 1000), Some(1000));
+        kt_assert_eq!(room(2500, 2000), Some(0));
+        kt_assert_eq!(room(500, 0), Some(1000));
+        // The segments in flight had shorter options.
+        kt_assert_eq!(room(3000, 2012), Some(1000));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/rate", the_window_has_room_for_whole_segments);
+
+    /// `tcp_snd_wnd_test`, `tcp_mss_split_point`: a segment by itself waits for a window
+    /// that it fits in, with its FIN. A piece that a device cuts goes up to the end of the
+    /// window, but for the short end that Nagle's algorithm holds.
+    fn a_segment_waits_for_a_window_that_it_fits_in() -> TestResult {
+        let sent = |window: u32, piece: u32, holds: bool, fin: bool| {
+            with_connection(|t| {
+                t.send_buf.push(&[0; 5000]);
+                t.snd_wnd = window;
+                t.fin_sent = fin;
+                t.fin_seq = t.snd_nxt.wrapping_add(5000);
+                let len = fitting(t, t.usable_send_window(), piece, 1000, holds);
+                t.fin_sent = false;
+                len
+            })
+        };
+        kt_assert_eq!(sent(2500, 1000, false, false), Some(2000));
+        kt_assert_eq!(sent(2500, 4000, false, false), Some(2500));
+        kt_assert_eq!(sent(2500, 4000, true, false), Some(2000));
+        kt_assert_eq!(sent(5000, 1000, false, false), Some(5000));
+        kt_assert_eq!(sent(5000, 1000, false, true), Some(4000));
+        kt_assert_eq!(sent(5001, 1000, false, true), Some(5000));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/rate", a_segment_waits_for_a_window_that_it_fits_in);
 
     /// The first segment is in flight, sent `ago_ns` before now.
     fn send_one(t: &mut Tcb, ago_ns: u64) {

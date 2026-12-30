@@ -249,6 +249,7 @@ fn register(
             }
             ipvlan_set_port_mode(port, data.mode.unwrap_or(IPVLAN_MODE_L3));
             transfer_features(&name, &lower);
+            iface::starts_with_carrier(&name);
             transfer_operstate(&name, &lower);
             Ok(name)
         }

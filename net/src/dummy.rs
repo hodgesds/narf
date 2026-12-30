@@ -138,6 +138,7 @@ fn dummy_newlink(req: &LinkReq<'_>, _data: Option<&[u8]>) -> Result<String, i32>
     iface::flags::setup(&name, IFF_NOARP, IFF_MULTICAST);
     iface::set_change_carrier(&name, id, dummy_change_carrier);
     // Carrier on from creation (`dummy_setup` never turns it off).
+    iface::starts_with_carrier(&name);
     iface::set_link_metadata(&name, true, None, None);
     Ok(name)
 }

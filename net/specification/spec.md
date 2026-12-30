@@ -525,7 +525,10 @@ it to `RTNLGRP_LINK`; `rtmsg_ifinfo_change(net_ns_id, name, changed)` does for o
 whose flags `changed`, or 0. `iface` calls that for a driver's carrier change on an
 up device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
 such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. A carrier change
-on a down device is not announced; it shows when the device opens.
+on a down device is not announced; it shows when the device opens. The counters
+(`carrier_changes`, `IFLA_CARRIER_UP_COUNT`, `IFLA_CARRIER_DOWN_COUNT`) count changes
+alone: a software device has carrier from its registration, which is none
+(`iface::starts_with_carrier`). While `proto_down` is set a device gets no carrier.
 
 There is one message for each change, whoever makes it: `call_netdevice_notifiers`
 calls `rtnetlink_event` for every event (`rtnetlink_dev_notifier`), `register` and
@@ -1150,8 +1153,8 @@ pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Con
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv4_route(admin: &AdminHandle, route: AdminIpv4Route, nlflags: u16, any_iface: bool) -> Result<Option<RouteEvent>, AdminError>;
 pub fn del_ipv4_route(admin: &AdminHandle, key: AdminIpv4RouteKey) -> Result<Option<RouteEvent>, AdminError>;
-pub fn add_ipv6_route(admin: &AdminHandle, route: AdminIpv6Route, nlflags: u16, any_iface: bool) -> Result<(), AdminError>;
-pub fn del_ipv6_route(admin: &AdminHandle, key: AdminIpv6RouteKey, any_iface: bool) -> Result<bool, AdminError>;
+pub fn add_ipv6_route(admin: &AdminHandle, route: AdminIpv6Route, nlflags: u16, any_iface: bool) -> Result<RouteEvent, AdminError>;
+pub fn del_ipv6_route(admin: &AdminHandle, key: AdminIpv6RouteKey, any_iface: bool) -> Result<Option<RouteEvent>, AdminError>;
 pub fn set_neighbor(admin: &AdminHandle, neighbor: Neighbor) -> Result<(), AdminError>;
 pub fn del_neighbor(admin: &AdminHandle, key: NeighborKey) -> Result<(), AdminError>;
 pub fn stats   (iface: &Cap<NetIface, Read>) -> IfaceStats;
@@ -1536,7 +1539,14 @@ flags of the message are those of `fib_table_insert`: `NLM_F_CREATE`, with
 `NLM_F_EXCL` for the first route of a prefix, type of service and metric and with
 `NLM_F_APPEND` for one appended to others, or `NLM_F_REPLACE` for one that takes the
 place of another. A replacement by the very same route changes nothing and is
-not told. Link notifications contain the
+not told. That about an IPv6 route is of the table too (`inet6_rt_notify`,
+`rt6_fill_node`), with the flags that `fib6_add_rt2node` gives it: `NLM_F_CREATE`, with
+`NLM_F_EXCL` for the first route of a prefix, `NLM_F_APPEND` for one beside others and
+`NLM_F_REPLACE` for one in place of another. A route with several next hops is one
+message, and a next hop that joins or leaves such a route is told as the route that it
+is part of (`ip6_route_mpath_notify`, `__ip6_del_rt_siblings`). One that the kernel
+takes away says why in `RTA_DEL_REASON`: 1 at the end of its lifetime, 2 when a router
+withdrew it. Link notifications contain the
 complete post-mutation interface snapshot (flags including `IFF_LOWER_UP`,
 operstate, carrier, address, MTU, queue metadata, and statistics), rather than
 echoing the caller's partial `RTM_SETLINK` request. Only sockets subscribed
@@ -2192,6 +2202,12 @@ address of this host is an `RTN_LOCAL` route through lo and a group an
 link-local address, only a route out of `RTA_OIF` will do (`ENETUNREACH`), else one
 out of it is preferred. With `RTM_F_FIB_MATCH` a route of either family whose message is
 longer than `NLMSG_GOODSIZE` is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
+`RTA_PREFSRC` of an IPv6 route has to be an address of this host (`EINVAL`), or of the
+device where it is link-local; messages and dumps show it. `ipv6::route::source_in(net,
+dst, device, flow)` gives the source of a packet: that which its route prefers, else the
+one that `ipv6_dev_get_saddr` chooses (`ip6_route_get_saddr`). A connection, a datagram, an
+echo request and an ICMPv6 error of this host have it (`icmpv6_rt_has_prefsrc`). A route
+forgets it when the address leaves the host (`rt6_remove_prefsrc`).
 IPv6 routes carry `ipv6::route::Route::{protocol, pref}`: an RA's default
 route is `RTPROT_RA` at metric 1024 with the RA's router preference
 (`rt6_add_dflt_router`), a PIO prefix route `RTPROT_KERNEL` at 256, and an
@@ -4059,8 +4075,10 @@ pub fn listen_inet6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize,
 pub fn bound_device(id: u32) -> u32;
 pub fn set_bound_device(id: u32, oif: u32);
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;
+pub fn send_errno_more(id: u32, buf: &[u8], more: bool) -> Result<usize, i32>; // MSG_MORE
+pub fn push_pending(id: u32); // `tcp_push_pending_frames`, after TCP_NODELAY or TCP_CORK
 // `tcp_sendmsg_locked`'s `sockc`: `tcp_tx_timestamp` keys on the last byte.
-pub fn send_errno_sockc(id: u32, buf: &[u8],
+pub fn send_errno_sockc(id: u32, buf: &[u8], more: bool,
                         tstamp: Option<(&Arc<SockTstamp>, &Sockcm)>) -> Result<usize, i32>;
 pub fn recv_errno(id: u32, buf: &mut [u8]) -> Result<usize, i32>; // Ok(0) = EOF
 pub fn recv_peek_errno(id: u32, buf: &mut [u8]) -> Result<usize, i32>;
@@ -4494,10 +4512,17 @@ probe repaired a loss, and reduces the window (`tcp_process_tlp_ack`).
 
 The end of the data that fills no segment waits while a segment below the MSS
 is in flight, so that more may join it, but never with a FIN or urgent data
-(`tcp_nagle_test`, `rate::nagle_holds`); with `TCP_CORK` it waits while anything
-is in flight. A segment that does not fit the peer's window waits as a whole
-(`tcp_snd_wnd_test`). Only the timer that asks for a window, with nothing in
-flight, sends what fits (`tcp_write_wakeup`).
+(`tcp_nagle_test`, `rate::nagle_holds`). With `TCP_CORK`, and for a write with
+`MSG_MORE`, it waits with nothing in flight too, until the timer that asks for a
+window sends it, after a timeout and 200 ms at least (`tcp_check_probe_timer`).
+`setsockopt_int` sends nothing: `push_pending` after it does, for TCP_NODELAY and the
+end of TCP_CORK (`__tcp_sock_set_nodelay`, `__tcp_sock_set_cork`). The congestion
+window has room for whole segments, and always for one with nothing in flight
+(`tcp_cwnd_test`). A segment that does not fit the peer's window, with the FIN that goes
+with it, waits as a whole (`tcp_snd_wnd_test`); a larger piece, which the device cuts,
+goes up to the end of the window (`tcp_mss_split_point`, `rate::fitting`). The timer that
+asks for a window, with nothing in flight, sends one segment, cut to what fits
+(`tcp_write_wakeup`).
 
 Congestion states are Linux's (`recovery::CaState`, reported as
 `tcpi_ca_state`: Open, Disorder, CWR, Recovery, Loss) and

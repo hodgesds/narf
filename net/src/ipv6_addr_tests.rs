@@ -858,6 +858,11 @@ fn a_router_says_which_prefixes_are_behind_it() -> TestResult {
         if route().is_some() || kinds_with(&messages, &prefix) != [rt::RTM_DELROUTE] {
             return Err("the lifetime 0 did not end the route");
         }
+        // RTA_DEL_REASON: RT_DEL_REASON_RA_WITHDRAWN.
+        let reason = messages.first().and_then(|m| attr(m, 12, 32));
+        if reason != Some(&2u32.to_ne_bytes()[..]) {
+            return Err("nobody was told why the route ended");
+        }
         // No prefix at all: the router is a default router, with the usual metric.
         hear(&[route_info("::", 0, 0, 1, 600)]);
         let defaults = route::list_prefix_in(net, &[0; 16], 0);

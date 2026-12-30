@@ -5,10 +5,11 @@
 //! Which route packets take, for one who asks to see it (`inet6_rtm_getroute`).
 
 use alloc::string::String;
+use core::sync::atomic::Ordering;
 
 use super::{
     ask_soon, find_in, redirected, Flow6, Group, NextHop, Oif, Route, PREF_MEDIUM, ROUTES,
-    RTPROT_KERNEL,
+    RTPROT_KERNEL, SOURCED,
 };
 use crate::ipv6::addrs::{self, LOOPBACK};
 use crate::ipv6::anycast;
@@ -96,6 +97,44 @@ pub(crate) fn taken_in(
         mtu: known.map(|(mtu, _)| mtu),
         cached,
     })
+}
+
+/// `rt6_get_prefsrc`: the source that the route of the packets of `flow` to `dst`, out of
+/// `oif` alone if that is given, prefers for those without one.
+pub(crate) fn preferred_source_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    oif: Option<&str>,
+    flow: &Flow6<'_>,
+) -> Option<[u8; 16]> {
+    // Groups, link-local addresses and those of this host have routes that no table here
+    // has, and that prefer none.
+    if !SOURCED.load(Ordering::Acquire)
+        || dst[0] == 0xff
+        || addrs::scope_of(dst) == addrs::AddrScope::LinkLocal
+        || addrs::is_local_in(net_ns_id, dst)
+    {
+        return None;
+    }
+    let tables = ROUTES.of(net_ns_id);
+    let mut tables = tables.lock();
+    let oif = oif.map_or(Oif::Any, Oif::Only);
+    let found = tables.lookup(net_ns_id, dst, oif, flow, &mut false)?;
+    let (id, node, at) = found.ok()?;
+    tables.table(id)?.items(node)[at].prefsrc
+}
+
+/// `ip6_route_get_saddr`: the source of the packets of `flow` to `dst`, which leave by
+/// `device` and have none yet: the one that their route prefers, else the best by the
+/// device ([`addrs::source_preferring`]).
+pub fn source_in(
+    net_ns_id: u64,
+    dst: &[u8; 16],
+    device: &str,
+    flow: &Flow6<'_>,
+) -> Option<[u8; 16]> {
+    preferred_source_in(net_ns_id, dst, Some(device), flow)
+        .or_else(|| addrs::source_preferring(net_ns_id, device, dst, flow.prefs))
 }
 
 /// The metrics of the route of the packets of `flow` to `dst`, out of `oif` alone if

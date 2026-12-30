@@ -558,6 +558,72 @@ fn routes_keep_to_their_keys() -> TestResult {
 }
 kernel_test_in!("net/ipv6_net", routes_keep_to_their_keys);
 
+/// `icmpv6_rt_has_prefsrc`, `ip6_route_get_saddr`: an error about a packet for another host
+/// has the source that the route to its sender prefers, as other packets by that route have,
+/// and else the best one by the device that the packet came in on. A route prefers no address
+/// that the host has no longer.
+fn packets_have_the_source_that_their_route_prefers() -> TestResult {
+    const NAMES: [&str; 2] = ["v6net-src0", "v6net-src1"];
+    with_net(0x7636_0033, &NAMES, |net| {
+        let error_to = |sender: [u8; 16]| -> Option<[u8; 16]> {
+            crate::icmp_limit::__reset_for_test();
+            let about = packet(sender, global(9, 9), 17, &[7; 20]);
+            let kind = Icmp6ErrorKind::TimeExceeded(0);
+            crate::ip_forward::ip6_forward_error(net, NAMES[0], &about, kind, 0);
+            sent().pop()?.get(8..24)?.try_into().ok()
+        };
+        let echo_to = |to: [u8; 16]| -> Option<[u8; 16]> {
+            let _ = ipv6_stack::send_echo_request_in(net, NAMES[0], to, 7, 1, b"narf");
+            sent().pop()?.get(8..24)?.try_into().ok()
+        };
+        let (near, own, other) = (global(0, 2), global(0, 1), global(1, 1));
+        if error_to(near) != Some(own) || echo_to(near) != Some(own) {
+            return Err("a packet has not the address of its device");
+        }
+        // The error leaves by the other device, but the packet did not come in there.
+        neighbour(net, NAMES[0], global(0, 3));
+        let by_first = addrs::source_for(net, NAMES[0], &global(1, 2));
+        if by_first.is_none() || error_to(global(1, 2)) != by_first {
+            return Err("the device that a packet came in on does not choose the source");
+        }
+        let to_sender = route::Route {
+            prefix: near,
+            prefix_len: 128,
+            gateway: None,
+            iface: NAMES[0].into(),
+            metric: 1024,
+            valid_deadline_ns: 0,
+            protocol: route::RTPROT_BOOT,
+            pref: route::PREF_MEDIUM,
+        };
+        let share = route::Share {
+            kind: crate::netlink_route::RTN_UNICAST,
+            weight: 1,
+            metrics: Default::default(),
+            prefsrc: Some(other),
+        };
+        let (main, create) = (crate::route::TABLE_MAIN, crate::netlink_route::NLM_F_CREATE);
+        if route::insert_share_in(net, main, share, to_sender, create, true).is_err() {
+            return Err("the route was refused");
+        }
+        if error_to(near) != Some(other) || echo_to(near) != Some(other) {
+            return Err("a packet has not the source that its route prefers");
+        }
+        if error_to(global(0, 3)) != Some(own) {
+            return Err("the source of one route is that of another");
+        }
+        addrs::remove_in(net, NAMES[1], &other);
+        if error_to(near) != Some(own) || echo_to(near) != Some(own) {
+            return Err("a route prefers an address that is gone");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_net",
+    packets_have_the_source_that_their_route_prefers
+);
+
 /// `ip6_default_advmss`: the offered MSS is what the device has room for, and no less
 /// than `min_adv_mss`.
 fn the_offered_mss_has_a_floor() -> TestResult {

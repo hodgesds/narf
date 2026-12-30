@@ -11,7 +11,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::multipath::set_nexthop_compat_mode;
 
-use super::multipath_tests::{shares, with_devices, DEVS};
+use super::multipath_tests::{hops, shares, with_devices, DEVS};
 use super::nexthop_tests::{
     add, answers, body, del, group, via4, via6, CREATE, NHA_BLACKHOLE, NHA_FDB, NHA_GATEWAY,
     NHA_ID, NHA_OIF, PORT, REPLACE, ROUTER, ROUTER6,
@@ -833,6 +833,175 @@ fn a_message_about_a_route_is_that_of_the_table() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", a_message_about_a_route_is_that_of_the_table);
+
+/// The device and the last byte of the router of each next hop that the message `m` about
+/// an IPv6 route shows, in its order.
+fn hops6_in(m: &[u8]) -> Vec<(u32, u8)> {
+    let word = |raw: &[u8], at: usize| {
+        let raw = raw.get(at..at + 4).and_then(|raw| raw.try_into().ok());
+        raw.map_or(0, u32::from_ne_bytes)
+    };
+    let Some(paths) = find_rtattr(m, 12, RTA_MULTIPATH) else {
+        let oif = find_rtattr(m, 12, RTA_OIF).unwrap_or_default();
+        let router = find_rtattr(m, 12, RTA_GATEWAY).unwrap_or_default();
+        return Vec::from([(word(&oif, 0), router.last().copied().unwrap_or(0))]);
+    };
+    // `struct rtnexthop` with one RTA_GATEWAY.
+    let of = |path: &[u8]| (word(path, 4), path.last().copied().unwrap_or(0));
+    paths.chunks(8 + 4 + 16).map(of).collect()
+}
+
+/// `rt6_fill_node`, `inet6_rt_notify`: the message about an IPv6 route has what the table
+/// has of it, the new next hop before those that it joins, and its flags say how it came
+/// there (`fib6_add_rt2node`). One message tells of several next hops that come or go
+/// together (`ip6_route_mpath_notify`, `__ip6_del_rt_siblings`), and if one of them is
+/// refused, others tell that those before it went again.
+fn a_message_about_an_ipv6_route_is_that_of_the_table() -> TestResult {
+    const NET: u64 = 0x6e73_72a9;
+    const APPEND: u16 = NLM_F_CREATE | NLM_F_APPEND;
+    let router = |last: u8| {
+        let mut router = ROUTER6;
+        router[15] = last;
+        router
+    };
+    let route =
+        |attrs: &[(u16, &[u8])]| route_body(AF_INET6, 64, TABLE_MAIN, RTN_UNICAST, &NEAR6, attrs);
+    with_devices(NET, |oifs| {
+        let [a, b] = oifs;
+        let one = |(oif, last): (u32, u8)| {
+            route(&[(RTA_OIF, &oif.to_ne_bytes()), (RTA_GATEWAY, &router(last))])
+        };
+        let two = |first: (u32, u8), second: (u32, u8)| {
+            let routers = [router(first.1), router(second.1)];
+            let raw = hops(&[(first.0, 1, &routers[0]), (second.0, 1, &routers[1])]);
+            route(&[(RTA_MULTIPATH, &raw)])
+        };
+        type Step = (u16, u16, Vec<u8>, Vec<(u16, Vec<(u32, u8)>)>);
+        let all = Vec::from([(a, 1), (b, 2), (a, 3), (b, 4)]);
+        let steps: [Step; 9] = [
+            (
+                RTM_NEWROUTE,
+                CREATE,
+                one((a, 1)),
+                Vec::from([(CREATE, Vec::from([(a, 1)]))]),
+            ),
+            (
+                RTM_NEWROUTE,
+                APPEND,
+                one((b, 2)),
+                Vec::from([(APPEND, Vec::from([(b, 2), (a, 1)]))]),
+            ),
+            // Nothing changes.
+            (RTM_NEWROUTE, NLM_F_CREATE, one((a, 1)), Vec::new()),
+            (
+                RTM_NEWROUTE,
+                REPLACE,
+                one((a, 3)),
+                Vec::from([(NLM_F_REPLACE, Vec::from([(a, 3)]))]),
+            ),
+            (
+                RTM_DELROUTE,
+                0,
+                route(&[]),
+                Vec::from([(0, Vec::from([(a, 3)]))]),
+            ),
+            (
+                RTM_NEWROUTE,
+                CREATE,
+                two((a, 1), (b, 2)),
+                Vec::from([(NLM_F_CREATE, all[..2].to_vec())]),
+            ),
+            (
+                RTM_NEWROUTE,
+                APPEND,
+                two((a, 3), (b, 4)),
+                Vec::from([(APPEND, all.clone())]),
+            ),
+            (RTM_DELROUTE, 0, route(&[]), Vec::from([(0, all)])),
+            (
+                RTM_NEWROUTE,
+                NLM_F_CREATE,
+                two((a, 5), (a, 5)),
+                Vec::from([
+                    (NLM_F_CREATE, Vec::from([(a, 5)])),
+                    (0, Vec::from([(a, 5)])),
+                ]),
+            ),
+        ];
+        for (msg_type, flags, body, want) in steps {
+            let heard = told_of(NET, msg_type, flags, &body);
+            let about = |m: &Vec<u8>| (u16::from_ne_bytes([m[6], m[7]]), hops6_in(m));
+            if heard.iter().map(about).collect::<Vec<_>>() != want {
+                return Err("the messages do not say how the IPv6 routes changed");
+            }
+            let is_whole = |m: &Vec<u8>| {
+                find_rtattr(m, 12, RTA_TABLE).as_deref() == Some(&TABLE_MAIN.to_ne_bytes()[..])
+                    && find_rtattr(m, 12, RTA_PRIORITY).as_deref()
+                        == Some(&1024u32.to_ne_bytes()[..])
+                    && find_rtattr(m, 12, RTA_DST).as_deref() == Some(&NEAR6[..])
+            };
+            if !heard.iter().all(is_whole) {
+                return Err("a message has not what the table has of the IPv6 route");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/nexthop",
+    a_message_about_an_ipv6_route_is_that_of_the_table
+);
+
+/// `ip6_route_info_create_nh`: the source that an IPv6 route prefers is an address of this
+/// host. What tells of the route shows it, and `ip -6 route get` takes it.
+fn an_ipv6_route_prefers_an_address_of_the_host() -> TestResult {
+    use crate::ipv6::addrs::{configure_in, Ifa6Config, IFA_F_NODAD};
+    const NET: u64 = 0x6e73_72aa;
+    let own = |last: u8| {
+        let mut own = NEAR6;
+        (own[5], own[15]) = (2, last);
+        own
+    };
+    with_devices(NET, |oifs| {
+        for last in [1, 2] {
+            let config = Ifa6Config {
+                flags: IFA_F_NODAD,
+                ..Ifa6Config::default()
+            };
+            if configure_in(NET, DEVS[1], own(last), 128, config).is_err() {
+                return Err("a device takes no address");
+            }
+        }
+        let oif = oifs[0].to_ne_bytes();
+        let route = |source: &[u8; 16]| {
+            let attrs = [(RTA_OIF, &oif[..]), (RTA_PREFSRC, &source[..])];
+            route_body(AF_INET6, 64, TABLE_MAIN, RTN_UNICAST, &NEAR6, &attrs)
+        };
+        if new(NET, &route(&own(9))) != -EINVAL {
+            return Err("a route prefers an address that the host has not");
+        }
+        let source = |m: &[u8]| find_rtattr(m, 12, RTA_PREFSRC);
+        for (flags, last) in [(CREATE, 1), (REPLACE, 2)] {
+            let heard = told_of(NET, RTM_NEWROUTE, flags, &route(&own(last)));
+            let shown = heard.first().and_then(|m| source(m));
+            if shown.as_deref() != Some(&own(last)[..]) {
+                return Err("the message about a route has not the source that it prefers");
+            }
+            let mut dst = NEAR6;
+            dst[15] = 7;
+            let mut ask = Vec::from([AF_INET6, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            push_rtattr(&mut ask, RTA_DST, &dst);
+            let ask = frame_message(RTM_GETROUTE, NLM_F_REQUEST, 8, 0, &ask);
+            let answer = build_dump_in(NET, &ask);
+            let taken = answer.first().and_then(|m| source(m));
+            if taken.as_deref() != Some(&own(last)[..]) {
+                return Err("packets do not take the source that their route prefers");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", an_ipv6_route_prefers_an_address_of_the_host);
 
 /// `fib_check_nh_v4_gw`, `ip_neigh_gw4`: 255.0.0.1 and up, but for the broadcast address,
 /// are routers and destinations like others, with routes through IPv6 routers beside

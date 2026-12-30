@@ -910,6 +910,7 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
         rtm_flags: 0,
         metrics: Metrics::default(),
         mtu: None,
+        prefsrc: None,
         hops: &[Hop6 {
             route: &route,
             ifindex: 7,
@@ -1854,7 +1855,10 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
             };
         frame_message(kind, flags, 206, 1, &body)
     };
-    let add_route = build_replies_authorized(&route_request(RTM_NEWROUTE), Some(&admin)).unwrap();
+    let request = route_request(RTM_NEWROUTE);
+    let options = ReplyOptions::default();
+    let (add_route, route_events) =
+        build_replies_and_notifications_in(0, &request, Some(&admin), options).unwrap();
     narf_kernel_test::kt_assert_eq!(
         i32::from_ne_bytes(
             add_route[0][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
@@ -1866,7 +1870,6 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
     narf_kernel_test::kt_assert!(crate::ipv6::route::list_all()
         .iter()
         .any(|route| { route.iface == name && route.prefix == prefix && route.prefix_len == 64 }));
-    let route_events = successful_mutation_notifications(&route_request(RTM_NEWROUTE), &add_route);
     narf_kernel_test::kt_assert_eq!(route_events.len(), 1);
     narf_kernel_test::kt_assert_eq!(route_events[0].0, 1u32 << (11 - 1));
 

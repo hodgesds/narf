@@ -1088,12 +1088,15 @@ pub trait DirOps {
 }
 
 impl FsError {
+    pub fn from_errno(errno: i32) -> FsError; // the inverse of the errno of an error
     pub fn is_walk_failure(self) -> bool; // Io | Interrupted | OutOfMemory
     // A walk failure, or an entry the filesystem refuses to use
     // or cannot make out (OperationNotPermitted | InvalidData | Corrupted |
     // BadChecksum): the syscall's answer, never ENOENT.
     pub fn stops_lookup(self) -> bool;
 }
+// FsError::from_errno(errno) is the error that the system call boundary turns back
+// into `errno`; one that has no name here is FsError::Other(errno).
 // FsError::Interrupted: a killable wait (narf_filesystem::killable) was
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
 // FsError::Restart: a signal or the freezer ended an interruptible wait
@@ -2555,8 +2558,12 @@ for the pages of a vCPU is made before the lock of the VM is taken; without it
 to nobody, as with the DMA API of Linux; `SecPageTables` of `/proc/meminfo` has both.
 `slab_reclaimable` has the cached names and what a filesystem makes of an inode for
 them (`FileOps::inode_is_charged` is true where the filesystem pays for the inode itself,
-as tmpfs does, whose inodes are unreclaimable, and `ENOSPC` without room). Reclaim in a cgroup lets go of the names
-charged there that nobody uses, which do not count as pages reclaimed (`flush_reclaim_state`). A `fork` whose kernel stack or page tables
+as tmpfs does, whose inodes are unreclaimable, and `ENOSPC` without room). Every name in the
+cache is listed for the cgroup that is charged, or if that is gone for the nearest one above
+it, and for the root without one, on its node (`narf_memory::memcg::list_object`). Reclaim
+asks for them by cgroup and node, in objects (`super_cache_scan`): those that nobody uses go,
+and one that was looked up again since the last look stays for one more. They do not count as
+pages reclaimed (`flush_reclaim_state`). A `fork` whose kernel stack or page tables
 find no room below `memory.max` is `ENOMEM`; a page fault past it gets no page table,
 waits for room and is tried again. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
@@ -2597,8 +2604,9 @@ Crossing `memory.high` commits the charge, bumps `high` and requests reclaim fro
 the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
 `memory.high` below the usage reclaims before the write returns, and
 `memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
-optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
-`EAGAIN` when less could be reclaimed
+optional `swappiness=` (0 to 200, or `max` for anonymous memory alone). It asks for a quarter
+of the rest in each round (`user_proactive_reclaim`), and is
+`EAGAIN` when less could be reclaimed, once 17 rounds freed nothing
 (`FsError::TryAgain`, which never waits). The pages that reclaim looked at and took
 count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
 who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
@@ -2709,7 +2717,8 @@ slab but for a part of them, above what the kernel keeps. `nr_inactive_*`, `nr_a
 `pgrefill`, `pgrotated`, `pgrotate_anon`, `pgrotate_file`, `pgscan_*` and `pgsteal_*` what
 happens there. A write of a size, and `swappiness=`
 as in `memory.reclaim`, to `nodeN/reclaim` reclaims that much there
-(`filesystem/src/proactive_reclaim.rs`); every failure is `EAGAIN`.
+(`filesystem/src/proactive_reclaim.rs`), with the same errors, and `EBUSY` while another task
+reclaims there.
 `/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
 names: `allocstall_*`, `pgskip_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
 `pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`, and what pages went through:

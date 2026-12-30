@@ -35,9 +35,11 @@ fn route_with(hosts: &Routed, given: &[(Metric, u32)]) -> Result<(), &'static st
         kind: RTN_UNICAST,
         weight: 1,
         metrics,
+        prefsrc: None,
     };
     let flags = NLM_F_CREATE | NLM_F_REPLACE;
     insert_share_in(0, TABLE_MAIN, share, route, flags, true)
+        .map(|_| ())
         .map_err(|_| "setup: the route was refused")
 }
 

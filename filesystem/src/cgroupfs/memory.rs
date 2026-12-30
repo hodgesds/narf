@@ -109,7 +109,6 @@ use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::kmem::KernelItem;
 use narf_memory::lru::Lru;
 use narf_memory::memcg::{FileUse, MemcgOps, MemcgUsage, ReclaimRounds};
-use narf_memory::reclaim::ReclaimFlags;
 use narf_memory::vmstat::VmEvent;
 use narf_memory::MemcgPageKind;
 
@@ -539,7 +538,12 @@ fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn Cont
         .and_then(|p| p.as_any().downcast_ref::<MemoryState>())
         .map_or(0, MemoryState::memcg_id);
     let id = {
-        let reused = MEMCG_FREE_IDS.lock().pop();
+        let reused = {
+            let mut free = MEMCG_FREE_IDS.lock();
+            // Reclaim may still stand where the last cgroup with the number was.
+            let at = (free.iter()).rposition(|id| !narf_memory::lru::is_walked(*id));
+            at.map(|at| free.swap_remove(at))
+        };
         match reused {
             Some(id) => id,
             None => {
@@ -838,21 +842,11 @@ fn memcg_usage(id: u32) -> Option<MemcgUsage> {
     let m = state.as_any().downcast_ref::<MemoryState>()?;
     let high = *m.high.lock();
     let max = *m.max.lock();
-    let row = KernelItem::SlabReclaimable as usize;
-    let mut slab: i64 = (m.kernel.iter())
-        .map(|rows| rows[row].load(Ordering::Relaxed) as i64)
-        .sum();
-    narf_memory::kmem::stocked(id, |_, item, bytes| {
-        if item == KernelItem::SlabReclaimable {
-            slab += bytes;
-        }
-    });
     Some(MemcgUsage {
         current: m.current_bytes(),
         high: high.unwrap_or(u64::MAX),
         max: max.unwrap_or(u64::MAX),
         file: m.total_pages(MemcgPageKind::File),
-        slab: slab.max(0) as u64,
     })
 }
 
@@ -1961,7 +1955,7 @@ impl MemoryState {
             let go_on = over != 0 && now == max && !signals.interrupted();
             go_on.then(|| over.div_ceil(narf_memory::PAGE_SIZE) as usize)
         };
-        let mut rounds = ReclaimRounds::new(id, None);
+        let mut rounds = ReclaimRounds::new(id);
         while let Some(pages) = over() {
             if reclaim_round(&mut rounds, pages).is_some() {
                 continue;
@@ -1976,7 +1970,7 @@ impl MemoryState {
                 }
                 crate::wait_sync(narf_time::sleep_ms(OOM_PAUSE_MS));
             }
-            rounds = ReclaimRounds::new(id, None);
+            rounds = ReclaimRounds::new(id);
         }
     }
 
@@ -1992,7 +1986,7 @@ impl MemoryState {
             narf_memory::sock_memcg::drain(id);
         }
         let signals = SignalWatch::new();
-        let mut rounds = ReclaimRounds::new(id, None);
+        let mut rounds = ReclaimRounds::new(id);
         loop {
             let over = self.current_bytes().saturating_sub(mark);
             let now = *self.high.lock();
@@ -2007,20 +2001,13 @@ impl MemoryState {
     }
 
     /// `memory_reclaim` ([`crate::proactive_reclaim`]). `EAGAIN` when less
-    /// than what was asked for could be reclaimed.
+    /// than what was asked for could be reclaimed, or the cgroup goes.
     fn write_reclaim(&self, buf: &[u8]) -> Result<(), FsError> {
-        let (mut left, swappiness) = crate::proactive_reclaim::parse(buf)?;
-        let signals = SignalWatch::new();
-        let mut rounds =
-            ReclaimRounds::new(self.memcg_id(), swappiness).with_flags(ReclaimFlags::PROACTIVE);
-        while left != 0 {
-            if signals.interrupted() {
-                return Err(FsError::Interrupted);
-            }
-            let freed = reclaim_round(&mut rounds, left).ok_or(FsError::TryAgain)?;
-            left = left.saturating_sub(freed);
-        }
-        Ok(())
+        let (pages, swappiness) = crate::proactive_reclaim::parse(buf)?;
+        crate::proactive_reclaim::reclaim_in_portions(pages, |pages| {
+            narf_memory::memcg::reclaim_proactively(self.memcg_id(), pages, swappiness)
+                .ok_or(FsError::TryAgain)
+        })
     }
 
     /// Record that a charge was ultimately rejected for exceeding

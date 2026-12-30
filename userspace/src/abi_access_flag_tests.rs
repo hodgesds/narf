@@ -48,11 +48,11 @@ fn with_page(body: impl FnOnce(&AddressSpace) -> Result<(), &'static str>) -> Te
             .map_err(|_| "fixture mapping")?;
         // SAFETY: the page lies in a region of a live user root.
         unsafe { space.demand_alloc_page(VirtAddr::new(BASE)) }.map_err(|_| "fixture page")?;
-        *SPACE.lock() = Some(Arc::clone(&space));
+        crate::tests::set_parent_as(&SPACE, Some(Arc::clone(&space)));
         crate::handlers::install_address_space_lookup(current_space);
         let outcome = body(&space);
         crate::handlers::restore_address_space_lookup(None);
-        *SPACE.lock() = None;
+        crate::tests::set_parent_as(&SPACE, None);
         outcome
     })
 }

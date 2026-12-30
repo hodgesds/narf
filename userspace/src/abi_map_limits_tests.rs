@@ -40,7 +40,7 @@ fn with_space(body: impl FnOnce(&Arc<AddressSpace>) -> Result<(), &'static str>)
         let space = unsafe { AddressSpace::new_for_user() }
             .map(Arc::new)
             .map_err(|_| "failed to create the test address space")?;
-        *LIMITED_AS.lock() = Some(Arc::clone(&space));
+        crate::tests::set_parent_as(&LIMITED_AS, Some(Arc::clone(&space)));
         crate::handlers::install_address_space_lookup(lookup_test_as);
         let map_count = narf_memory::max_map_count();
         let result = body(&space);
@@ -48,7 +48,7 @@ fn with_space(body: impl FnOnce(&Arc<AddressSpace>) -> Result<(), &'static str>)
         set_limit(RLIMIT_AS, u64::MAX);
         set_limit(RLIMIT_DATA, u64::MAX);
         crate::handlers::restore_address_space_lookup(None);
-        *LIMITED_AS.lock() = None;
+        crate::tests::set_parent_as(&LIMITED_AS, None);
         result
     })
 }

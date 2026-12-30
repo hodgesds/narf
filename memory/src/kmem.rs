@@ -693,9 +693,9 @@ mod charged {
             }
         }
 
-        /// Whether cgroup `id`, or one below it, is charged.
-        pub fn is_charged_to(&self, id: u32) -> bool {
-            self.id != 0 && memcg::installed().is_some_and(|ops| (ops.within)(self.id, id))
+        /// The cgroup that is charged, 0 for none, and the node that it is charged for.
+        pub(crate) fn place(&self) -> (u32, usize) {
+            (self.id, self.node.into())
         }
 
         /// The bytes that a cgroup is charged for.
@@ -869,8 +869,8 @@ mod uncharged {
             Self::NONE
         }
 
-        pub fn is_charged_to(&self, _id: u32) -> bool {
-            false
+        pub(crate) fn place(&self) -> (u32, usize) {
+            (0, 0)
         }
 
         pub fn bytes(&self) -> u64 {

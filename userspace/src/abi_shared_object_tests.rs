@@ -30,11 +30,11 @@ fn with_space(body: impl FnOnce(&Arc<AddressSpace>) -> Result<(), &'static str>)
         let space = unsafe { AddressSpace::new_for_user() }
             .map(Arc::new)
             .map_err(|_| "failed to create the test address space")?;
-        *SHARED_AS.lock() = Some(Arc::clone(&space));
+        crate::tests::set_parent_as(&SHARED_AS, Some(Arc::clone(&space)));
         crate::handlers::install_address_space_lookup(lookup_test_as);
         let result = body(&space);
         crate::handlers::restore_address_space_lookup(None);
-        *SHARED_AS.lock() = None;
+        crate::tests::set_parent_as(&SHARED_AS, None);
         result
     })
 }
@@ -151,6 +151,132 @@ fn smoke_abi_shared_object_grown_shm_mapping_is_one_attachment() -> TestResult {
 kernel_test_in!(
     "syscall_abi/shared_object",
     smoke_abi_shared_object_grown_shm_mapping_is_one_attachment
+);
+
+/// `ksys_shmdt` goes by the mappings: the one at the address, whatever its length, and then
+/// those that end no later than the segment does. What `mremap` added past the end of the
+/// segment stays if `mprotect` made mappings of its own of it, each for another `shmdt`.
+fn smoke_abi_shared_object_shmdt_of_a_cut_attachment() -> TestResult {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const PROT_READ: u64 = 1;
+    with_space(|space| {
+        let id = call(Syscall::Shmget.raw(), a2(0, 2 * PAGE, IPC_CREAT | 0o600))
+            .filter(|id| *id > 0)
+            .ok_or("setup: shmget failed")? as u64;
+        let verdict = (|| -> Result<(), &'static str> {
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .ok_or("setup: shmat failed")? as u64;
+            let args = a3(base, 2 * PAGE, 5 * PAGE, MREMAP_MAYMOVE);
+            let grown = call(Syscall::Mremap.raw(), args)
+                .filter(|grown| *grown > 0)
+                .ok_or("growing an attachment failed")? as u64;
+            for page in [1, 3] {
+                let args = a2(grown + page * PAGE, PAGE, PROT_READ);
+                if call(Syscall::Mprotect.raw(), args) != Some(0) {
+                    return Err("setup: mprotect failed");
+                }
+            }
+            let detach = || call(Syscall::Shmdt.raw(), a0(grown));
+            let there = || {
+                [0, 1, 2, 3, 4].map(|page| {
+                    let va = VirtAddr::new(grown + page * PAGE);
+                    space.lookup(va).is_some()
+                })
+            };
+            for left in [
+                [false, false, true, true, true],
+                [false, false, false, true, true],
+                [false, false, false, false, true],
+                [false; 5],
+            ] {
+                if detach() != Some(0) || there() != left {
+                    return Err("shmdt took other mappings than those within the segment");
+                }
+            }
+            if detach() != Some(-22) {
+                return Err("shmdt found an attachment that is gone");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shared_object",
+    smoke_abi_shared_object_shmdt_of_a_cut_attachment
+);
+
+/// `ksys_shmdt` knows a mapping by where the segment would begin with it. So a part that
+/// `mremap` moved goes by that address, and one that came back to its place goes with the
+/// rest, but not one that another `shmat` made.
+fn smoke_abi_shared_object_shmdt_of_moved_parts() -> TestResult {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const MAYMOVE_FIXED: u64 = 3;
+    with_space(|space| {
+        let id = call(Syscall::Shmget.raw(), a2(0, 2 * PAGE, IPC_CREAT | 0o600))
+            .filter(|id| *id > 0)
+            .ok_or("setup: shmget failed")? as u64;
+        let attach = || {
+            call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .map(|base| base as u64)
+                .ok_or("setup: shmat failed")
+        };
+        let detach = |addr| call(Syscall::Shmdt.raw(), a0(addr));
+        let is_there = |va| space.lookup(VirtAddr::new(va)).is_some();
+        let move_page = |from, to| {
+            let args = SyscallArgs {
+                arg0: from,
+                arg1: PAGE,
+                arg2: PAGE,
+                arg3: MAYMOVE_FIXED,
+                arg4: to,
+                ..Default::default()
+            };
+            (call(Syscall::Mremap.raw(), args) == Some(to as i64))
+                .then_some(())
+                .ok_or("moving a page of an attachment failed")
+        };
+        let verdict = (|| -> Result<(), &'static str> {
+            let base = attach()?;
+            let away = base + 64 * PAGE;
+            move_page(base + PAGE, away)?;
+            if detach(away) != Some(-22) || detach(away - PAGE) != Some(0) || is_there(away) {
+                return Err("a moved part does not go by the address of the segment");
+            }
+            if !is_there(base) || detach(base) != Some(0) || is_there(base) {
+                return Err("the part that stayed did not go by itself");
+            }
+
+            let base = attach()?;
+            let away = base + 64 * PAGE;
+            move_page(base + PAGE, away)?;
+            move_page(away, base + PAGE)?;
+            if detach(base) != Some(0) || is_there(base) || is_there(base + PAGE) {
+                return Err("a part that came back did not go with the rest");
+            }
+
+            let (base, other) = (attach()?, attach()?);
+            move_page(other + PAGE, base + PAGE)?;
+            if detach(base) != Some(0) || is_there(base) || !is_there(base + PAGE) {
+                return Err("shmdt took a part of another attachment");
+            }
+            if detach(base) != Some(0) || is_there(base + PAGE) || detach(other) != Some(0) {
+                return Err("the parts of the other attachment did not go");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shared_object",
+    smoke_abi_shared_object_shmdt_of_moved_parts
 );
 
 /// A device with one page of memory for two of its file.

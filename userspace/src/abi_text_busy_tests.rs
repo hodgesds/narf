@@ -317,7 +317,7 @@ fn smoke_abi_text_busy_mapping_keeps_the_file_open() -> TestResult {
         let aspace = unsafe { AddressSpace::new_for_user() }
             .map_err(|_| "fixture: no test address space")?;
         let aspace = Arc::new(aspace);
-        *MAPPED_AS.lock() = Some(Arc::clone(&aspace));
+        crate::tests::set_parent_as(&MAPPED_AS, Some(Arc::clone(&aspace)));
         let before = crate::handlers::address_space_lookup();
         crate::handlers::install_address_space_lookup(mapped_as);
         let map = |fd: u64| {
@@ -367,7 +367,7 @@ fn smoke_abi_text_busy_mapping_keeps_the_file_open() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(before);
-        *MAPPED_AS.lock() = None;
+        crate::tests::set_parent_as(&MAPPED_AS, None);
         result
     })
 }

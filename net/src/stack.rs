@@ -270,9 +270,21 @@ pub struct AdminIpv6Route {
     pub pref: u8,
     /// RTA_METRICS.
     pub metrics: crate::route::metrics::Metrics,
+    /// RTA_PREFSRC.
+    pub preferred_src: Option<[u8; 16]>,
 }
 
 impl AdminIpv6Route {
+    /// What the route has besides its next hop, which has the share `weight` of its packets.
+    pub(crate) fn share(&self, weight: u16) -> crate::ipv6::route::Share {
+        crate::ipv6::route::Share {
+            kind: self.kind,
+            weight,
+            metrics: self.metrics,
+            prefsrc: self.preferred_src,
+        }
+    }
+
     /// `ip6_route_info_create`: the route as it is held, out of `iface`. No
     /// RTA_PRIORITY is IP6_RT_PRIO_USER, and RTPROT_UNSPEC is RTPROT_BOOT.
     pub(crate) fn out_of(&self, iface: String) -> crate::ipv6::route::Route {
@@ -638,38 +650,37 @@ impl AdminHandle {
 
     /// Add a route as an RTM_NEWROUTE with the flags `nlflags` does
     /// (`fib6_add_rt2node`). Errors and `any_iface` are as for
-    /// [`Self::add_ipv4_route`].
+    /// [`Self::add_ipv4_route`]. Returns the message for the listeners
+    /// (`inet6_rt_notify`), which is the caller's to send.
     pub fn add_ipv6_route(
         &self,
         route: AdminIpv6Route,
         nlflags: u16,
         any_iface: bool,
-    ) -> Result<(), AdminError> {
+    ) -> Result<crate::netlink_route::RouteEvent, AdminError> {
         self.check_live()?;
         if route.prefix_len > 128 {
             return Err(AdminError::InvalidPrefix);
         }
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         let new = route.out_of(self.iface_name.clone());
-        let share = crate::ipv6::route::Share {
-            kind: route.kind,
-            weight: 1,
-            metrics: route.metrics,
-        };
+        let share = route.share(1);
         let (net_ns_id, table) = (iface.net_ns_id, route.table);
-        crate::ipv6::route::insert_share_in(net_ns_id, table, share, new, nlflags, any_iface)
-            .map_err(AdminError::DeviceError)
+        let added =
+            crate::ipv6::route::insert_share_in(net_ns_id, table, share, new, nlflags, any_iface)
+                .map_err(AdminError::DeviceError)?;
+        Ok(crate::netlink_route::ipv6_route_added(net_ns_id, &added))
     }
 
     /// `ip6_route_del` on this interface: remove the first route that `key`
     /// names, and those that share its packets if `key` names no gateway, out
-    /// of other interfaces too with `any_iface`. `Ok(false)` when there was
-    /// none.
+    /// of other interfaces too with `any_iface`. Returns the message for the listeners,
+    /// which is the caller's to send, or `None` when there was no such route.
     pub fn del_ipv6_route(
         &self,
         key: AdminIpv6RouteKey,
         any_iface: bool,
-    ) -> Result<bool, AdminError> {
+    ) -> Result<Option<crate::netlink_route::RouteEvent>, AdminError> {
         self.check_live()?;
         if key.prefix_len > 128 {
             return Err(AdminError::InvalidPrefix);
@@ -684,11 +695,9 @@ impl AdminHandle {
             metric: key.metric,
             protocol: key.protocol,
         };
-        Ok(crate::ipv6::route::delete_in(
-            iface.net_ns_id,
-            &which,
-            any_iface,
-        ))
+        let net_ns_id = iface.net_ns_id;
+        let gone = crate::ipv6::route::take_in(net_ns_id, &which, any_iface);
+        Ok(gone.map(|gone| crate::netlink_route::ipv6_route_deleted(net_ns_id, &gone)))
     }
 
     /// `neigh_add` for IPv4: the neighbour `ip`, one that `lasts` until it is taken away.

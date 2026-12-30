@@ -796,16 +796,17 @@ pub(super) enum SendAll {
 /// call spans many waits; the bytes already queued stay in `done` across
 /// them (the waits run in place, see [`stream_wait_with_progress`]). A signal or SO_SNDTIMEO ends the wait
 /// with the partial count, as does an error after some progress
-/// (`do_error: if (copied) goto out`).
+/// (`do_error: if (copied) goto out`). `more` is MSG_MORE.
 pub(super) fn tcp_send_all(
     ctx: &mut dyn TrapContext,
     sock: &crate::socket::SocketFile,
     tcb: u32,
     user_ptr: u64,
     len: usize,
+    more: bool,
     resumed_timeo: Option<u64>,
 ) -> SendAll {
-    tcp_send_all_with(ctx, sock, tcb, len, resumed_timeo, |done, want| {
+    tcp_send_all_with(ctx, sock, tcb, len, more, resumed_timeo, |done, want| {
         // SAFETY: the caller validated the whole user range; the guarded
         // copy still reports a racing unmap.
         unsafe { copy_from_user_vec(user_ptr + done as u64, want) }
@@ -820,6 +821,7 @@ pub(super) fn tcp_send_all_with(
     sock: &crate::socket::SocketFile,
     tcb: u32,
     len: usize,
+    more: bool,
     mut resumed_timeo: Option<u64>,
     mut copy: impl FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
 ) -> SendAll {
@@ -832,7 +834,9 @@ pub(super) fn tcp_send_all_with(
             Err(_) if done > 0 => return SendAll::Done(done),
             Err(e) => return SendAll::Err(crate::socket::SockError::Stack(e as i32)),
         };
-        match narf_net::tcp_stack::send_errno(tcb, &payload) {
+        // The next range of the same call follows at once.
+        let more = more || done + want < len;
+        match narf_net::tcp_stack::send_errno_more(tcb, &payload, more) {
             Ok(n) => {
                 done += n;
                 if n == want {

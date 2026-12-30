@@ -13,9 +13,9 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use narf_lib::sysctl::ipv6::hop_limit as hop_limit_of;
 use narf_net::icmp_sock::{IcmpEchoSocket, ReplyIp};
-use narf_net::ipv6::addrs::{is_local_in, is_loopback_in, source_for};
+use narf_net::ipv6::addrs::{is_local_in, is_loopback_in};
 use narf_net::ipv6::echo::{supported, Within, CHECKSUM_AT};
-use narf_net::ipv6::route::{find_in, hop_limit_in, Flow6, NextHop};
+use narf_net::ipv6::route::{find_in, hop_limit_in, source_in, Flow6, NextHop};
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::ipv6_stack::{send_icmp6_headers_in, Icmp6SendError, Icmp6TxOpts};
 use narf_net::ping_table::{self, PingPlace};
@@ -549,7 +549,7 @@ impl SocketFile {
             return Err(SockError::NetUnreach);
         }
         if way.src == ANY6 {
-            way.src = source_for(ns, &device, &way.dst).ok_or(SockError::AddrNotAvail)?;
+            way.src = source_in(ns, &way.dst, &device, &flow).ok_or(SockError::AddrNotAvail)?;
         }
         if options.ipv6_unicast_hops < 0 {
             way.hop_limit = hop_limit_in(ns, &way.dst, &device, &flow);

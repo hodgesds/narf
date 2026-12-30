@@ -850,6 +850,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     }
     iface::set_driver_info(&name, "vxlan", None, String::new());
     iface::set_offloads(&name, OFFLOADS);
+    iface::starts_with_carrier(&name);
     iface::set_link_metadata(&name, true, None, None);
     {
         let mut g = lock_with_spare(|| DEVS.lock(), 1);

@@ -8688,19 +8688,6 @@ impl SocketFile {
             out[14..14 + n].copy_from_slice(&name[..n]);
             out
         }
-        fn errno_to_fs(errno: i32) -> FsError {
-            match errno {
-                1 => FsError::OperationNotPermitted,
-                2 => FsError::NotFound,
-                12 => FsError::OutOfMemory,
-                16 => FsError::Busy,
-                17 => FsError::AlreadyExists,
-                19 => FsError::NoDevice,
-                77 => FsError::BadFileState,
-                95 => FsError::OperationNotSupported,
-                _ => FsError::InvalidData,
-            }
-        }
         let task = crate::handlers::current_task_id();
         match cmd {
             BNEPCONNADD => {
@@ -8760,7 +8747,7 @@ impl SocketFile {
                         pending,
                     },
                 )
-                .map_err(errno_to_fs)?;
+                .map_err(FsError::from_errno)?;
                 // The session owns the channel now: closing the socket must
                 // not disconnect it, and the socket reads nothing more.
                 {
@@ -8792,7 +8779,7 @@ impl SocketFile {
                     .map_err(|_| FsError::BadAddress)?;
                 let flags = u32::from_ne_bytes(req[0..4].try_into().unwrap());
                 let dst: [u8; 6] = req[4..10].try_into().unwrap();
-                narf_filesystem::bluetooth::bnep_del(flags, dst).map_err(errno_to_fs)?;
+                narf_filesystem::bluetooth::bnep_del(flags, dst).map_err(FsError::from_errno)?;
                 Ok(0)
             }
             BNEPGETCONNLIST => {
@@ -10944,6 +10931,12 @@ impl SocketFile {
                     }
                 }
             });
+        }
+        if level == IPPROTO_TCP && matches!(name, TCP_NODELAY | TCP_CORK) {
+            // `__tcp_sock_set_nodelay`, `__tcp_sock_set_cork`: what waited goes now.
+            if let Some(id) = self.kernel_tcb_id() {
+                narf_net::tcp_stack::push_pending(id);
+            }
         }
         self.ip_option_was_set(level);
         if level == SOL_SOCKET && name == SO_KEEPALIVE {
@@ -15130,7 +15123,8 @@ impl SocketFile {
             if flags & MSG_OOB != 0 {
                 return narf_net::tcp_stack::send_oob_errno(id, buf).map_err(SockError::from_stack);
             }
-            return narf_net::tcp_stack::send_errno_sockc(id, buf, tstamp)
+            let more = flags & MSG_MORE != 0;
+            return narf_net::tcp_stack::send_errno_sockc(id, buf, more, tstamp)
                 .map_err(SockError::from_stack);
         }
         let tx = match &*state {

@@ -2212,8 +2212,8 @@ of what it replaces in the same VMA transaction, and with them the lifetime
 they hold (a perf ring's last mapping closes the ring); it refuses with
 `EINVAL` to cut an unsplittable mapping in two.
 `SHM_RDONLY` and `SHM_EXEC` produce the corresponding shared VMA permissions.
-Attachments retain their original detach address across VMA splits and partial
-replacement. A single mm-level transaction serializes SysV VMA creation,
+Attachments retain their detach address, where the first byte of the segment is or would
+be, across VMA splits, partial replacement and a move of a part. A single mm-level transaction serializes SysV VMA creation,
 fixed-range punching, attachment publication/removal, and `shm_nattch` changes
 across `CLONE_VM` siblings. SysV VMAs carry an internal provenance marker;
 ordinary `munmap(2)` inspects the affected range under the mm-level VMA
@@ -2221,8 +2221,9 @@ transaction and bypasses SysV owner/attachment registries when none overlap,
 so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 `MAP_FIXED`, `SHM_REMAP`, and an
 `MREMAP_FIXED` destination replacement update `shm_nattch`; a
-later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
-logical attachment. Fork duplicates each inherited attachment and its count,
+later `shmdt(2)` removes the lowest VMA that fits its address, whatever its length, and
+those of the same `shmat` that fit and end within the segment. What `mremap` added past
+the end of the segment stays if `mprotect` made VMAs of its own of it. Fork duplicates each inherited attachment and its count,
 in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
 the child finds the segment's pages through its attachments; `shmat` prepares the
 attachment before the mapping and publishes both in one such transaction.

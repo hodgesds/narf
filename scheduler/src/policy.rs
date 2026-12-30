@@ -2017,32 +2017,34 @@ pub(crate) fn pick_next_slot(
     pick_slot(scheduler, cpu, q, true)
 }
 
-/// [`pick_next_slot`] for an executor round that runs kernel tasks only and
-/// puts user tasks back as they were. A user task that wins one pick therefore
-/// wins the next, and boosted ones often would: they are charged little. Under
-/// the boost policy the winner gives way to a kernel task, if one can run: the
-/// first in the queue of the highest class.
+/// [`pick_next_slot`] for an executor round that runs only the tasks that are
+/// `wanted` and puts others back as they were. One that wins a pick and does not
+/// run is charged nothing, so it wins the next pick too, and as long as the frame
+/// around the round waits it never runs. So the winner gives way to a wanted task,
+/// if one can run: the first in the queue of the highest class. The frame may be
+/// waiting for just that one.
 pub(crate) fn pick_next_slot_in_turn(
     scheduler: Option<&dyn Scheduler>,
     cpu: CpuId,
     q: &mut ArenaDeque<crate::TaskSlot>,
+    wanted: impl Fn(&crate::TaskSlot) -> bool,
 ) -> Option<(TaskHandle, crate::TaskSlot)> {
     let picked = pick_slot(scheduler, cpu, q, false)?;
-    if !picked.1.awake.mm.is_user() || !crate::boost::active(cpu.0 as usize) {
+    if wanted(&picked.1) {
         return Some(picked);
     }
-    let mut kernel: Option<(usize, u8)> = None;
+    let mut found: Option<(usize, u8)> = None;
     for (index, slot) in q.iter().enumerate() {
         let rank = slot.spec.class.rank();
-        if !slot.awake.mm.is_user()
-            && slot.awake.executor_runnable()
+        if slot.awake.executor_runnable()
             && slot.spec.budget.period.is_none()
-            && kernel.is_none_or(|(_, best)| rank > best)
+            && found.is_none_or(|(_, best)| rank > best)
+            && wanted(slot)
         {
-            kernel = Some((index, rank));
+            found = Some((index, rank));
         }
     }
-    let Some(slot) = kernel.and_then(|(index, _)| q.remove(index)) else {
+    let Some(slot) = found.and_then(|(index, _)| q.remove(index)) else {
         return Some(picked);
     };
     q.push_back(picked.1);

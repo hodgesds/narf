@@ -902,7 +902,7 @@ fn smoke_killable_msync_commit_ends_on_sigkill_within_one_pass() -> TestResult {
         // only the kernel half and is owned by this test.
         let aspace = unsafe { narf_memory::AddressSpace::new_for_user() }
             .map_err(|_| "failed to create the test address space")?;
-        *MSYNC_AS.lock() = Some(Arc::new(aspace));
+        crate::tests::set_parent_as(&MSYNC_AS, Some(Arc::new(aspace)));
         crate::handlers::install_address_space_lookup(lookup_msync_as);
         let outcome = msync_case();
         crate::handlers::restore_address_space_lookup(None);

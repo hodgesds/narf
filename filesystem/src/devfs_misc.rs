@@ -406,25 +406,6 @@ fn tun_hooks() -> Result<TunHooks, FsError> {
     hooks.ok_or(FsError::NoDevice)
 }
 
-fn errno_to_fs(errno: i32) -> FsError {
-    match errno {
-        1 => FsError::OperationNotPermitted,
-        5 => FsError::Io(narf_block::BlockError::IOError),
-        7 => FsError::ArgumentListTooLong,
-        11 => FsError::WouldBlock,
-        12 => FsError::OutOfMemory,
-        14 => FsError::BadAddress,
-        19 => FsError::NoDevice,
-        17 => FsError::AlreadyExists,
-        16 => FsError::Busy,
-        77 => FsError::BadFileState,
-        90 => FsError::MessageTooLong,
-        95 => FsError::OperationNotSupported,
-        99 => FsError::AddressNotAvailable,
-        _ => FsError::InvalidData,
-    }
-}
-
 /// `/dev/net` directory (`tun` node inside).
 #[derive(Debug)]
 pub struct DevNetDir;
@@ -508,7 +489,7 @@ impl DevTun {
         if count != 0 {
             context.read(user_offset(arg, 4)?, &mut addrs)?;
         }
-        (tun_hooks()?.set_tx_filter)(id, flags, &addrs).map_err(errno_to_fs)
+        (tun_hooks()?.set_tx_filter)(id, flags, &addrs).map_err(FsError::from_errno)
     }
 
     /// `tun_attach_filter`, with `bpf_check_basics_ok` of
@@ -527,7 +508,7 @@ impl DevTun {
         }
         let mut insns = alloc::vec![0u8; len * 8];
         context.read(filter, &mut insns)?;
-        (tun_hooks()?.attach_filter)(id, fprog, &insns).map_err(errno_to_fs)?;
+        (tun_hooks()?.attach_filter)(id, fprog, &insns).map_err(FsError::from_errno)?;
         Ok(0)
     }
 
@@ -545,7 +526,7 @@ impl DevTun {
             -1 => None,
             fd => Some(context.file(fd)?),
         };
-        (tun_hooks()?.set_ebpf)(id, steering, program).map_err(errno_to_fs)?;
+        (tun_hooks()?.set_ebpf)(id, steering, program).map_err(FsError::from_errno)?;
         Ok(0)
     }
 
@@ -573,7 +554,7 @@ impl DevTun {
                 ifindex: self.ifindex.load(core::sync::atomic::Ordering::Relaxed),
                 fasync: Some(&self.fasync),
             };
-            (hooks.set_iff)(template, flags, &caller).map_err(errno_to_fs)?
+            (hooks.set_iff)(template, flags, &caller).map_err(FsError::from_errno)?
         };
         put_ifr_name(ifr, &name);
         let taken = {
@@ -684,7 +665,7 @@ impl crate::MessageOps for DevTun {
             let _instance_scope =
                 crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
             let id = self.device()?;
-            (tun_hooks()?.read)(id, max).map_err(errno_to_fs)?
+            (tun_hooks()?.read)(id, max).map_err(FsError::from_errno)?
         };
         let (head, rest) = bytes.split_at(at);
         if !head.is_empty() {
@@ -722,7 +703,7 @@ impl crate::MessageOps for DevTun {
                 let _instance_scope =
                     crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
                 let (id, hooks) = (self.device()?, tun_hooks()?);
-                let layout = (hooks.write_layout)(id).map_err(errno_to_fs)?;
+                let layout = (hooks.write_layout)(id).map_err(FsError::from_errno)?;
                 (id, hooks, layout)
             };
             // The bytes that mean nothing are not even read.
@@ -745,7 +726,7 @@ impl crate::MessageOps for DevTun {
             match (hooks.write)(id, layout, &packet, parts) {
                 // `TUNSETVNETHDRSZ` came in between.
                 Err(ESTALE) => {}
-                written => return written.map_err(errno_to_fs),
+                written => return written.map_err(FsError::from_errno),
             }
         }
     }
@@ -893,12 +874,12 @@ impl FileOps for DevTun {
                 TUNATTACHFILTER => self.attach_filter(arg, context),
                 TUNDETACHFILTER => {
                     let id = self.tap()?;
-                    (tun_hooks()?.detach_filter)(id).map_err(errno_to_fs)?;
+                    (tun_hooks()?.detach_filter)(id).map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 TUNGETFILTER => {
                     let id = self.tap()?;
-                    let fprog = (tun_hooks()?.get_filter)(id).map_err(errno_to_fs)?;
+                    let fprog = (tun_hooks()?.get_filter)(id).map_err(FsError::from_errno)?;
                     context.write(arg, &fprog)?;
                     Ok(0)
                 }
@@ -908,7 +889,7 @@ impl FileOps for DevTun {
                     let flags = u16::from_ne_bytes([ifr[16], ifr[17]]);
                     // A file without a device has no queue to give up or get.
                     let id = self.device().map_err(|_| FsError::InvalidData)?;
-                    (tun_hooks()?.set_queue)(id, flags).map_err(errno_to_fs)?;
+                    (tun_hooks()?.set_queue)(id, flags).map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 TUNSETIFINDEX => {
@@ -928,24 +909,24 @@ impl FileOps for DevTun {
                 }
                 TUNSETDEBUG => {
                     let id = self.device()?;
-                    (tun_hooks()?.set_debug)(id, arg as u32).map_err(errno_to_fs)?;
+                    (tun_hooks()?.set_debug)(id, arg as u32).map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 TUNSETLINK => {
                     let id = self.device()?;
-                    (tun_hooks()?.set_link)(id, arg).map_err(errno_to_fs)?;
+                    (tun_hooks()?.set_link)(id, arg).map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 TUNGETSNDBUF => {
                     let id = self.device()?;
-                    let sndbuf = (tun_hooks()?.get_sndbuf)(id).map_err(errno_to_fs)?;
+                    let sndbuf = (tun_hooks()?.get_sndbuf)(id).map_err(FsError::from_errno)?;
                     context.write(arg, &sndbuf.to_ne_bytes())?;
                     Ok(0)
                 }
                 TUNSETSNDBUF => {
                     let id = self.device()?;
                     let sndbuf = read_int(arg, context)?;
-                    (tun_hooks()?.set_sndbuf)(id, sndbuf).map_err(errno_to_fs)?;
+                    (tun_hooks()?.set_sndbuf)(id, sndbuf).map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 SIOCGIFHWADDR | SIOCSIFHWADDR => {
@@ -959,10 +940,10 @@ impl FileOps for DevTun {
                         (hooks.set_hwaddr)(id, addr).map_err(|errno| match errno {
                             // Of a request about a device `InvalidData` is EFAULT.
                             22 => FsError::InvalidPath,
-                            errno => errno_to_fs(errno),
+                            errno => FsError::from_errno(errno),
                         })?;
                     } else {
-                        addr = (hooks.get_hwaddr)(id).map_err(errno_to_fs)?;
+                        addr = (hooks.get_hwaddr)(id).map_err(FsError::from_errno)?;
                         ifr[16..32].copy_from_slice(&addr);
                         context.write(arg, &ifr)?;
                     }
@@ -975,31 +956,33 @@ impl FileOps for DevTun {
                 }
                 TUNGETDEVNETNS => {
                     let id = self.device()?;
-                    let net_ns_id = (tun_hooks()?.net_ns)(id).map_err(errno_to_fs)?;
+                    let net_ns_id = (tun_hooks()?.net_ns)(id).map_err(FsError::from_errno)?;
                     let net = context.net_ns_by_id(net_ns_id).ok_or(FsError::NoDevice)?;
                     open_net_ns(&*net, context)
                 }
                 TUNSETCARRIER => {
                     let id = self.device()?;
                     let carrier = read_int(arg, context)? != 0;
-                    (tun_hooks()?.set_carrier)(id, carrier).map_err(errno_to_fs)?;
+                    (tun_hooks()?.set_carrier)(id, carrier).map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 TUNSETOFFLOAD => {
                     let id = self.device()?;
-                    (tun_hooks()?.set_offload)(id, arg).map_err(errno_to_fs)?;
+                    (tun_hooks()?.set_offload)(id, arg).map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 TUNGETVNETHDRSZ | TUNGETVNETLE | TUNGETVNETBE => {
                     let id = self.device()?;
-                    let value = (tun_hooks()?.get_vnet)(id, u64::from(cmd)).map_err(errno_to_fs)?;
+                    let value =
+                        (tun_hooks()?.get_vnet)(id, u64::from(cmd)).map_err(FsError::from_errno)?;
                     context.write(arg, &value.to_ne_bytes())?;
                     Ok(0)
                 }
                 TUNSETVNETHDRSZ | TUNSETVNETLE | TUNSETVNETBE => {
                     let id = self.device()?;
                     let value = read_int(arg, context)?;
-                    (tun_hooks()?.set_vnet)(id, u64::from(cmd), value).map_err(errno_to_fs)?;
+                    (tun_hooks()?.set_vnet)(id, u64::from(cmd), value)
+                        .map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 TUNSETSTEERINGEBPF => self.set_ebpf(true, arg, context),
@@ -1028,7 +1011,7 @@ impl FileOps for DevTun {
                             )
                         }
                     }
-                    .map_err(errno_to_fs)?;
+                    .map_err(FsError::from_errno)?;
                     Ok(0)
                 }
                 // `tun_vnet_ioctl`'s default, once there is a device.

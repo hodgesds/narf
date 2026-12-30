@@ -10,7 +10,7 @@ use alloc::string::String;
 
 use narf_lib::sysctl::ipv6::{device_in, Key};
 
-use super::{addrs, ndp, route, word, Route, SECOND_NS};
+use super::{addrs, ndp, route, word, Route, Told6, SECOND_NS};
 
 /// `ND_OPT_ROUTE_INFO`.
 pub(super) const ND_OPT_ROUTE_INFO: u8 = 24;
@@ -64,7 +64,14 @@ pub(super) fn received(
             if len == 0 {
                 ndp::router_remove_in(net_ns_id, iface, &router);
             }
-            route::forget_learned_in(net_ns_id, &prefix, len, iface, Some(router));
+            route::forget_learned_in(
+                net_ns_id,
+                &prefix,
+                len,
+                iface,
+                Some(router),
+                Told6::withdrawn(),
+            );
             return Some(());
         }
         // For ever.

@@ -837,8 +837,10 @@ pub fn register_shrinker(shrinker: Shrinker);
 /// or another shrinker's scan; a busy shrinker is left out, and what a pass would
 /// have asked it for is deferred. A pass asks each for twice the part of its pages that it
 /// looks at of a list, in batches of 8 pages; what is less waits for a later pass
-/// (`do_shrink_slab`). A pass for a cgroup asks for the objects that are charged there in the
-/// same way (`memcg::register_slab_reclaimer`), and what goes there does not count as pages
+/// (`do_shrink_slab`). The objects that are listed for a cgroup and a node
+/// (`memcg::list_object`) are asked for in the same way after the lists of that cgroup
+/// (`shrink_slab_memcg`), by number and in batches of 1024 (`memcg::register_slab_reclaimer`),
+/// and those of the root with the shrinkers; what goes there does not count as pages
 /// freed (`flush_reclaim_state`). Those that hold pages of files run for
 /// `vm.drop_caches` alone: reclaim takes such pages from the lists (`vmscan`).
 /// What could be freed without swap: pages of files on the lists, and objects.
@@ -946,6 +948,18 @@ pub fn lru::drain_all();
 /// (`lru_reparent_memcg`). `parent` has to have lists.
 pub fn lru::memcg_online(id: u32, parent: u32) -> bool;
 pub fn lru::memcg_offline(id: u32);
+/// Whether reclaim, which goes through the cgroups as a tree (`css_next_descendant_pre`),
+/// still stands where the cgroup `id` was: the number is not for another one yet.
+pub fn lru::is_walked(id: u32) -> bool;
+/// The objects in the cache of names, by the cgroup that is charged and the node of the
+/// charge (`list_lru_add`). Those of a cgroup that is removed go to the one above it.
+pub fn memcg::list_object(charge: &KernelCharge, added: bool);
+pub fn memcg::is_listed_for(charge: &KernelCharge, id: u32, node: usize) -> bool;
+/// `scan_objects`: `fn(id, node, objects)`.
+pub fn memcg::register_slab_reclaimer(reclaimer: SlabReclaimer);
+/// One pass for `memory.reclaim`.
+pub fn memcg::reclaim_proactively(id: u32, pages: usize, swappiness: Option<u64>)
+    -> Option<usize>;
 /// The name by which the cache of a file finds a page again. It is given before anybody
 /// else can find the page there, and goes with the page when that is migrated.
 pub type lru::FileKey = [u64; 3];

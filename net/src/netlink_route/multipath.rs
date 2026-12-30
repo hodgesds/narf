@@ -12,8 +12,8 @@ use core::sync::atomic::AtomicBool;
 
 use super::{
     iface_name_for_index_in, next_hop, push_rtattr, rta_align, via_nexthop, MutationAuthority,
-    RouteEvent, EINVAL, ENODEV, EOPNOTSUPP, EPERM, ESRCH, MAX_CONFIGURED, NLM_F_CREATE, NLM_F_EXCL,
-    NLM_F_REPLACE, RTA_GATEWAY,
+    RouteEvent, EINVAL, ENODEV, EOPNOTSUPP, EPERM, ESRCH, MAX_CONFIGURED, NLM_F_APPEND,
+    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTA_GATEWAY,
 };
 use crate::route::{refusal, Gateway, Hop, HopMatch, Scope};
 
@@ -215,19 +215,17 @@ pub(super) fn named4(
     hops.iter().map(named).collect()
 }
 
-/// `ip6_route_multipath_add`: add `route` once for each next hop in `raw`. They
-/// become siblings, so each needs a gateway. If one is refused, those before it
-/// go again, but what they replaced does not come back.
+/// `ip6_route_multipath_add`: `route` with each next hop in `raw`, and the weight of that.
+/// They are to become siblings, so each needs a gateway.
 #[inline(never)]
-pub(super) fn add6(
+pub(super) fn hops6(
     authority: &MutationAuthority<'_>,
     route: &crate::AdminIpv6Route,
     raw: &[u8],
     oif: Option<&str>,
     onlink: bool,
-    mut nlflags: u16,
     msg: &mut Option<&'static str>,
-) -> Result<(), i32> {
+) -> Result<Vec<(crate::ipv6::route::Route, u16)>, i32> {
     if !authority.net_admin {
         return Err(EPERM);
     }
@@ -244,43 +242,64 @@ pub(super) fn add6(
             net_ns_id,
             route.table,
             gateway,
+            route.preferred_src,
             named.as_deref().or(oif),
             onlink || asked.onlink,
             msg,
         )?;
+        next_hop::check_source6(net_ns_id, route.preferred_src, &dev, msg)?;
         let hop = crate::AdminIpv6Route { gateway, ..*route };
         entries.push((hop.out_of(dev), asked.weight));
     }
-    let mut added: Vec<crate::ipv6::route::Route> = Vec::new();
-    for (entry, weight) in entries {
-        let sibling = entry.clone();
-        let share = crate::ipv6::route::Share {
-            kind: route.kind,
-            weight,
-            metrics: route.metrics,
+    Ok(entries)
+}
+
+/// The second half of `ip6_route_multipath_add`: add `route` once for each of `hops`. If
+/// one is refused, those before it go again, but what they replaced does not come back.
+/// One of `events` tells of the route with all its next hops, or if one is refused with
+/// those before it, whose ends the others tell of then.
+#[inline(never)]
+pub(super) fn add6(
+    net_ns_id: u64,
+    route: &crate::AdminIpv6Route,
+    hops: Vec<(crate::ipv6::route::Route, u16)>,
+    mut nlflags: u16,
+    events: &mut Vec<RouteEvent>,
+) -> Result<(), i32> {
+    use crate::ipv6::route::{insert_share_in, siblings_of_in, take_in};
+    let table = route.table;
+    let told = nlflags & NLM_F_APPEND
+        | match nlflags & NLM_F_REPLACE {
+            0 => NLM_F_CREATE,
+            _ => NLM_F_REPLACE,
         };
-        let result = crate::ipv6::route::insert_share_in(
-            net_ns_id,
-            route.table,
-            share,
-            sibling,
-            nlflags,
-            true,
-        );
-        if let Err(errno) = result {
-            if nlflags & NLM_F_REPLACE == 0 {
-                for entry in &added {
-                    crate::ipv6::route::delete_in(net_ns_id, &key_of(route.table, entry), true);
-                }
-            }
-            return Err(errno);
+    let mut added: Vec<crate::ipv6::route::Route> = Vec::new();
+    let mut result = Ok(());
+    for (entry, weight) in hops {
+        let (sibling, share) = (entry.clone(), route.share(weight));
+        if let Err(errno) = insert_share_in(net_ns_id, table, share, sibling, nlflags, true) {
+            result = Err(errno);
+            break;
         }
         added.push(entry);
         // The flags are for the route as a whole.
         nlflags &= !(NLM_F_EXCL | NLM_F_REPLACE);
         nlflags |= NLM_F_CREATE;
     }
-    Ok(())
+    // `ip6_route_mpath_notify`: those that were appended to others are told of with them.
+    let appended = told & NLM_F_APPEND != 0;
+    let first = added.first();
+    if let Some(group) = first.and_then(|first| siblings_of_in(net_ns_id, table, first, appended)) {
+        let whole = crate::ipv6::route::Added { group, flags: told };
+        events.push(super::ipv6_route_added(net_ns_id, &whole));
+    }
+    if result.is_err() {
+        for entry in &added {
+            let gone = take_in(net_ns_id, &key_of(table, entry), true);
+            events.extend(gone.map(|gone| super::ipv6_route_deleted(net_ns_id, &gone)));
+        }
+    }
+    result
 }
 
 fn key_of(table: u32, route: &crate::ipv6::route::Route) -> crate::ipv6::route::RouteKey<'_> {
@@ -302,6 +321,7 @@ pub(super) fn delete6(
     authority: &MutationAuthority<'_>,
     key: &crate::ipv6::route::RouteKey<'_>,
     raw: &[u8],
+    events: &mut Vec<RouteEvent>,
     msg: &mut Option<&'static str>,
 ) -> Result<(), i32> {
     if !authority.net_admin {
@@ -316,8 +336,9 @@ pub(super) fn delete6(
             gateway: asked.gateway6()?.or(key.gateway),
             ..*key
         };
-        if !crate::ipv6::route::delete_in(net_ns_id, &which, true) {
-            result = Err(ESRCH);
+        match crate::ipv6::route::take_in(net_ns_id, &which, true) {
+            Some(gone) => events.push(super::ipv6_route_deleted(net_ns_id, &gone)),
+            None => result = Err(ESRCH),
         }
     }
     result

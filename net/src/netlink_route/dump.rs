@@ -1926,7 +1926,9 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         for (dst, exceptions) in found {
             let mut messages = Vec::new();
-            for (table, route, mtu) in exceptions.iter().filter(|(table, ..)| shown(*table)) {
+            for (table, route, mtu, prefsrc) in
+                exceptions.iter().filter(|(table, ..)| shown(*table))
+            {
                 let ifindex = numbers
                     .of(&route.iface)
                     .filter(|ifindex| filter.matches(route.protocol, RTN_UNICAST, *ifindex));
@@ -1939,6 +1941,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                     rtm_flags: RTM_F_CLONED,
                     metrics: Default::default(),
                     mtu: *mtu,
+                    prefsrc: *prefsrc,
                     hops: &[Hop6 {
                         route,
                         ifindex,
@@ -2003,6 +2006,7 @@ fn group_messages(
             rtm_flags: 0,
             metrics: group.metrics,
             mtu: None,
+            prefsrc: group.prefsrc,
             hops,
             nh: None,
             packets: None,

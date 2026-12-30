@@ -6268,10 +6268,16 @@ fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
         if read_current(cg) > 512 * 1024 || !events.contains("oom 0\n") {
             return Err("the limit was not kept by reclaim");
         }
-        let before = read_current(cg);
+        // Without the 64 pages that a CPU takes ahead for memory of the kernel once there is
+        // room for them, which is after this.
+        let in_use = || {
+            narf_memory::kmem::__drain_for_test();
+            read_current(cg)
+        };
+        let before = in_use();
         write_attr(cg, "memory.reclaim", b"64K swappiness=0")
             .map_err(|()| "memory.reclaim found no page cache")?;
-        let after = read_current(cg);
+        let after = in_use();
         if after + 64 * 1024 > before {
             let rows = ["file", "kernel"].map(|key| memory_stat(cg, key).unwrap_or(u64::MAX));
             return Err(alloc::format!(
@@ -6283,7 +6289,7 @@ fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
             .leak());
         }
         let _ = write_attr(cg, "memory.reclaim", b"1G");
-        if read_current(cg) != 0 || cache.len() != 32 {
+        if in_use() != 0 || cache.len() != 32 {
             return Err("reclaim did not take exactly the pages of the cgroup");
         }
         Ok(())
@@ -6955,6 +6961,107 @@ fn smoke_memcg_names_and_inodes_are_charged() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs/memcg",
     smoke_memcg_names_and_inodes_are_charged
+);
+
+/// Reclaim in a cgroup asks for the names that are charged there and to those below it, not for
+/// those of the cgroup beside it. The names of one that is removed are its parent's
+/// (`memcg_reparent_list_lrus`).
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_names_go_by_their_cgroup() -> TestResult {
+    use alloc::sync::Weak;
+    use alloc::vec::Vec;
+
+    use crate::pathwalk::{cache_file, lookup_token, Dentry};
+
+    const PIDS: [u64; 2] = [4_200_000_146, 4_200_000_147];
+
+    fn run(parent: &Arc<dyn DirOps>, own: &[Arc<dyn DirOps>; 2]) -> Result<(), &'static str> {
+        let fs = crate::MemFs::new("memcg-name-lists");
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(dir.clone());
+        let cached = |pid: u64, names: [&str; 2]| -> Result<Vec<Weak<Dentry>>, &'static str> {
+            names
+                .into_iter()
+                .map(|name| {
+                    set_test_pid(pid);
+                    let file = poll_once(dir.create(name)).and_then(Result::ok);
+                    let dentry = file.and_then(|file| {
+                        let token = lookup_token(&root, name)?;
+                        cache_file(&root, name, token, file, crate::FileType::File)
+                    });
+                    set_test_pid(0);
+                    let dentry = dentry.ok_or("could not cache a name")?;
+                    Ok(Arc::downgrade(&dentry))
+                })
+                .collect()
+        };
+        let left = |names: &[Weak<Dentry>]| {
+            let there = names.iter().filter_map(Weak::upgrade);
+            there.filter(|name| !name.is_dropped()).count()
+        };
+        let one = cached(PIDS[0], ["one", "two"])?;
+        let other = cached(PIDS[1], ["three", "four"])?;
+        if [&own[0], &own[1]]
+            .iter()
+            .any(|cg| memory_stat(cg, "slab_reclaimable") == Some(0))
+        {
+            return Err("a name is not charged to the cgroup of its task");
+        }
+        // They do not count as pages.
+        let _ = write_attr(&own[0], "memory.reclaim", b"4K");
+        if left(&one) != 0 {
+            return Err("reclaim in the cgroup leaves names that nobody uses");
+        }
+        if left(&other) != 2 {
+            return Err("reclaim in a cgroup took the names of another one");
+        }
+        task_exited(PIDS[1]);
+        if !matches!(poll_once(parent.rmdir("other")), Some(Ok(()))) {
+            return Err("could not remove the cgroup");
+        }
+        if left(&other) != 2 {
+            return Err("the names went with the cgroup that was charged");
+        }
+        let _ = write_attr(parent, "memory.reclaim", b"4K");
+        if left(&other) != 0 {
+            return Err("the cgroup above does not have the names of a removed one");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_name_lists", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on the parent failed");
+        }
+        let children = ["one", "other"].map(|name| poll_once(parent.mkdir(name)));
+        let outcome = match children {
+            [Some(Ok(one)), Some(Ok(other))] => {
+                let own = [one, other];
+                let attached = own
+                    .iter()
+                    .zip(PIDS)
+                    .all(|(cg, pid)| attach_pid(cg, pid).is_ok());
+                if attached {
+                    with_test_pid_provider(|| run(parent, &own))
+                } else {
+                    Err("attach pid failed")
+                }
+            }
+            _ => Err("could not set the cgroups up"),
+        };
+        PIDS.into_iter().for_each(task_exited);
+        for name in ["one", "other"] {
+            let _ = poll_once(parent.rmdir(name));
+        }
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_names_go_by_their_cgroup
 );
 
 /// Page-cache and shmem pages are user memory: charged to the task that

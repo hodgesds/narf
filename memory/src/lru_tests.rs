@@ -474,7 +474,8 @@ fn smoke_lru_walk_goes_through_the_tree() -> TestResult {
             "a removed cgroup is still in the tree",
         )?;
 
-        // A number that is given out again is another cgroup, and the newest one.
+        // A number that is given out again is another cgroup, and the newest one. It is not
+        // given out as long as a walk is there.
         check(memcg_online(id(3), id(0)), "no lists for a new cgroup")?;
         check(
             below(0).eq([1, 2, 3].map(id)) && below(1).next().is_none(),
@@ -486,14 +487,140 @@ fn smoke_lru_walk_goes_through_the_tree() -> TestResult {
             "the first cgroup is another one",
         )?;
         memcg_offline(id(1));
+        check(
+            is_walked(id(1)) && !memcg_online(id(1), id(6)),
+            "a number was given out again under a walk",
+        )?;
+        check(
+            below(0).eq([2, 3].map(id)) && walk.next() == Some(id(2)),
+            "a walk does not go on from a removed cgroup",
+        )?;
+        check(!is_walked(id(1)), "a walk left a cgroup and still holds it")?;
+        drop(walk);
         check(memcg_online(id(1), id(6)), "no lists for a new cgroup")?;
         check(
-            walk.next().is_none() && below(6).eq([7, 1].map(id)),
-            "a walk goes on below another cgroup",
+            below(6).eq([7, 1].map(id)),
+            "a new cgroup is not below its parent",
         )
     })())
 }
 kernel_test_in!("memory/lru", smoke_lru_walk_goes_through_the_tree);
+
+/// A walk that stands at the last of many levels when all of them are removed goes on with what
+/// comes after them, and lets go of each. It climbs further than it does in one step.
+fn smoke_lru_walk_survives_a_deep_tree() -> TestResult {
+    const LEVELS: usize = 2 * HOPS + 3;
+    result((|| {
+        // The top, a chain below it, and a second cgroup below the top.
+        let parents: Vec<Option<usize>> = (0..=LEVELS)
+            .map(|place| place.checked_sub(1))
+            .chain([Some(0)])
+            .collect();
+        let groups = Groups::new(&parents)?;
+        let last = groups.id(LEVELS + 1);
+        let mut walk = Walk::below(groups.id(0));
+        check(
+            walk.nth(LEVELS - 1) == Some(groups.id(LEVELS)),
+            "a walk does not come to the last level",
+        )?;
+        for place in (1..=LEVELS).rev() {
+            memcg_offline(groups.id(place));
+        }
+        check(
+            (1..=LEVELS).all(|place| is_walked(groups.id(place))),
+            "a removed cgroup above a walk is not held",
+        )?;
+        check(
+            Walk::below(groups.id(0)).eq([last]),
+            "another walk meets a cgroup that is gone",
+        )?;
+        check(
+            walk.next() == Some(last) && walk.next().is_none(),
+            "a walk does not find out of a removed tree",
+        )?;
+        check(
+            (1..=LEVELS).all(|place| !is_walked(groups.id(place))),
+            "a removed cgroup is held after the walk left it",
+        )
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_walk_survives_a_deep_tree);
+
+/// Passes that take a part of the cgroups each go on where the last one stopped. One that began
+/// before others came to the end ends there too, and a new one begins at the root.
+fn smoke_lru_partial_walks_take_turns() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None, Some(0), Some(0), Some(0)])?;
+        let ids = [0, 1, 2, 3].map(|place| groups.id(place));
+        let next = |cycle: &mut Option<u32>| next_in_turn(ids[0], 0, cycle);
+        let (mut first, mut second) = (None, None);
+        check(
+            next(&mut first) == Some(ids[0])
+                && next(&mut second) == Some(ids[1])
+                && next(&mut first) == Some(ids[2]),
+            "two passes do not share their way",
+        )?;
+        check(
+            next(&mut second) == Some(ids[3]) && next(&mut second).is_none(),
+            "a pass does not end with the last cgroup",
+        )?;
+        check(
+            next(&mut first).is_none(),
+            "a pass goes on into the next round",
+        )?;
+        let mut third = None;
+        check(
+            next(&mut third) == Some(ids[0]) && next(&mut third) == Some(ids[1]),
+            "a new pass does not begin with the first cgroup",
+        )?;
+        // Where it stopped is gone.
+        memcg_offline(ids[1]);
+        check(
+            next(&mut None) == Some(ids[0]),
+            "a pass goes on from a removed cgroup",
+        )?;
+        for id in [ids[2], ids[3], ids[0]] {
+            check(
+                next(&mut None) == Some(id),
+                "a pass that comes at the end meets nobody",
+            )?;
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_partial_walks_take_turns);
+
+/// The objects of a cgroup are counted for it by node, and those of one that is removed for the
+/// one above it, as is what passes still have to ask for.
+fn smoke_lru_objects_go_to_the_cgroup_above() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[None, Some(0)])?;
+        let (above, below) = (groups.id(0), groups.id(1));
+        for _ in 0..3 {
+            count_object(below, 0, true);
+        }
+        count_object(above, 0, true);
+        lruvec(below, 0).deferred.store(5, Ordering::Relaxed);
+        lruvec(above, 0).deferred.store(2, Ordering::Relaxed);
+        check(
+            (objects_of(above, 0), objects_of(below, 0)) == (1, 3),
+            "an object does not count for its cgroup alone",
+        )?;
+        memcg_offline(below);
+        count_object(below, 0, false);
+        check(
+            (objects_of(above, 0), objects_of(below, 0)) == (3, 0)
+                && lruvec(above, 0).deferred.load(Ordering::Relaxed) == 7,
+            "the objects of a removed cgroup are not those of the one above it",
+        )?;
+        for _ in 0..2 {
+            count_object(below, 0, false);
+        }
+        count_object(above, 0, false);
+        check(objects_of(above, 0) == 0, "an object is still counted")
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_objects_go_to_the_cgroup_above);
 
 /// A folio is one entry on its list, and counts with all its pages.
 fn smoke_lru_folio_counts_with_all_pages() -> TestResult {

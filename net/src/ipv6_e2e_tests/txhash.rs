@@ -44,6 +44,7 @@ fn two_routers(hosts: &Routed) -> Result<(), &'static str> {
             kind: RTN_UNICAST,
             weight: 1,
             metrics: Default::default(),
+            prefsrc: None,
         };
         let flags = NLM_F_CREATE | NLM_F_APPEND;
         insert_share_in(0, TABLE_MAIN, share, route, flags, true)

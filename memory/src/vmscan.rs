@@ -1129,44 +1129,21 @@ impl<'a> Pass<'a> {
         lru::count_state(id, node, rotate_kind, rotated);
     }
 
-    /// `shrink_node_memcgs`, but for the caches of objects ([`Self::shrink_slab`]).
+    /// `shrink_node_memcgs`.
     fn shrink_memcgs(&mut self, node: usize) {
-        let cursor = &lru::lruvec(self.memcg, node).cursor;
-        let partial = !(self.kswapd || self.full_walk);
-        // A part goes on where the last one stopped, and once around at most.
-        let start = if partial {
-            let at = cursor.load(Ordering::Relaxed);
-            if at != 0 && lru::is_online(at) && lru::is_within(at, self.memcg) {
-                at
-            } else {
-                self.memcg
+        if self.kswapd || self.full_walk {
+            self.shrink_memcg(self.memcg, node);
+            for id in lru::Walk::below(self.memcg) {
+                self.shrink_memcg(id, node);
             }
-        } else {
-            self.memcg
-        };
-        let mut id = start;
-        let mut walk = lru::Walk::after(self.memcg, start);
-        let mut wrapped = false;
-        loop {
+            return;
+        }
+        let mut cycle = None;
+        while let Some(id) = lru::next_in_turn(self.memcg, node, &mut cycle) {
             self.shrink_memcg(id, node);
-            let (next, ends) = match walk.next() {
-                Some(next) => (next, wrapped && next == start),
-                None => {
-                    let again = core::mem::replace(&mut wrapped, true);
-                    walk = lru::Walk::below(self.memcg);
-                    (self.memcg, again || start == self.memcg)
-                }
-            };
-            if partial {
-                cursor.store(next, Ordering::Relaxed);
-                if self.freed >= self.goal {
-                    break;
-                }
-            }
-            if ends {
+            if self.freed >= self.goal {
                 break;
             }
-            id = next;
         }
     }
 
@@ -1188,6 +1165,7 @@ impl<'a> Pass<'a> {
             }
         }
         self.shrink_lists(id, node);
+        self.freed += self.shrink_slab(id, node);
     }
 
     /// `shrink_node`.
@@ -1197,7 +1175,6 @@ impl<'a> Pass<'a> {
         self.taken = 0;
         self.prepare(node);
         self.shrink_memcgs(node);
-        self.freed += self.shrink_slab(node);
         self.throttle(node);
         if self.freed == before && self.cache_trim {
             self.cache_trim_failed = true;
@@ -1256,14 +1233,17 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// `shrink_slab`: the objects feel the pressure of the pass as the lists do. Those of the
-    /// cgroup that it is for and of all below it are asked for together. Returns the pages that
-    /// went and count as taken back.
-    fn shrink_slab(&self, node: usize) -> u64 {
-        if self.memcg == 0 {
+    /// `shrink_slab`: the objects that cgroup `id` is charged for feel the pressure of the pass
+    /// as its lists do, and with the root those of nobody. Returns the pages that went.
+    ///
+    /// Only for the whole machine they count as taken back (`flush_reclaim_state`): a page of
+    /// objects can hold those of several cgroups, and is free when all of them went. What a
+    /// cache lets go of when no lookup can see it any more is not told at all.
+    fn shrink_slab(&self, id: u32, node: usize) -> u64 {
+        crate::memcg::shrink_slab(self.ctx, id, node, self.priority);
+        if id == 0 {
             crate::reclaim::shrink_slab(self.ctx, node, self.priority)
         } else {
-            crate::memcg::shrink_slab(self.memcg, node, self.priority);
             0
         }
     }

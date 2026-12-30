@@ -373,6 +373,7 @@ fn register(
             iface::set_device_control(&name, control);
             iface::set_ndo_open_stop(&name, filter::macvlan_open_stop);
             transfer_features(&name, &lower);
+            iface::starts_with_carrier(&name);
             transfer_operstate(&name, &lower);
             Ok(name)
         }

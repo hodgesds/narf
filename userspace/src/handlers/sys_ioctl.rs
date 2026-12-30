@@ -3012,12 +3012,6 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 Some(Err(narf_filesystem::FsError::Unsupported)) => {
                     ctx.set_return(errno_ret(ENOTTY));
                 }
-                Some(Err(narf_filesystem::FsError::PermissionDenied)) => {
-                    ctx.set_return(errno_ret(EACCES));
-                }
-                Some(Err(narf_filesystem::FsError::OperationNotPermitted)) => {
-                    ctx.set_return(errno_ret(EPERM));
-                }
                 Some(Err(narf_filesystem::FsError::Busy)) => {
                     let errno = match cmd {
                         0x5000_940f | 0x5000_943f => -ENOTEMPTY,
@@ -3026,47 +3020,12 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                     };
                     ctx.set_return(SyscallReturn::ok(errno as u64));
                 }
-                Some(Err(narf_filesystem::FsError::NotFound)) => {
-                    ctx.set_return(errno_ret(ENOENT));
-                }
-                Some(Err(narf_filesystem::FsError::NoSpace)) => {
-                    ctx.set_return(errno_ret(ENOSPC));
-                }
-                Some(Err(narf_filesystem::FsError::ReadOnly)) => {
-                    ctx.set_return(errno_ret(EROFS));
-                }
-                Some(Err(narf_filesystem::FsError::QuotaExceeded)) => {
-                    ctx.set_return(errno_ret(EDQUOT));
-                }
-                Some(Err(narf_filesystem::FsError::NotConnected)) => {
-                    // ENOTCONN. btrfs answers every qgroup ioctl this way when
-                    // quotas are off, rather than ENOENT, so `btrfs qgroup
-                    // show` can say "quotas are not enabled" instead of
-                    // reporting a missing qgroup.
-                    ctx.set_return(errno_ret(ENOTCONN));
-                }
-                Some(Err(narf_filesystem::FsError::ArgumentListTooLong)) => {
-                    ctx.set_return(errno_ret(E2BIG));
-                }
-                // `BTRFS_IOC_DEV_INFO` for a devid the filesystem does not
-                // have (`btrfs_ioctl_dev_info`): btrfs-progs walks every
-                // devid up to `max_id` and skips the ENODEV ones.
-                Some(Err(narf_filesystem::FsError::NoDevice)) => {
-                    ctx.set_return(errno_ret(ENODEV));
-                }
-                Some(Err(narf_filesystem::FsError::Io(_))) => {
-                    ctx.set_return(errno_ret(EIO));
-                }
-                // EUCLEAN and EBADMSG: FITRIM over damaged bitmaps. EBADF:
-                // what a FUSE server answers.
-                Some(Err(
-                    e @ (narf_filesystem::FsError::Corrupted
-                    | narf_filesystem::FsError::BadChecksum
-                    | narf_filesystem::FsError::BadFd),
-                )) => {
-                    ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
-                }
-                _ => ctx.set_return(errno_ret(EINVAL)),
+                // What the filesystem says is what the caller hears (`vfs_ioctl`). Programs
+                // go by it: ENOTCONN is btrfs's answer to a qgroup ioctl while quotas are
+                // off, and ENODEV that for a devid it does not have, which btrfs-progs
+                // skips on its way up to `max_id`.
+                Some(Err(e)) => ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e))),
+                None => ctx.set_return(errno_ret(EINVAL)),
             }
         }
         Err(narf_filesystem::FsError::PermissionDenied) => {
@@ -3283,6 +3242,82 @@ mod btrfs_tests {
     kernel_test_in!(
         "syscall_abi/btrfs",
         smoke_ioctl_btrfs_deletes_the_checked_subvolume
+    );
+
+    /// A filesystem that knows the request, and answers it with this errno.
+    struct Answers(i32);
+    impl narf_filesystem::FileOps for Answers {
+        fn read<'a>(
+            &'a self,
+            _offset: u64,
+            _buf: &'a mut [u8],
+        ) -> narf_filesystem::FsFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+        fn write<'a>(
+            &'a self,
+            _offset: u64,
+            buf: &'a [u8],
+        ) -> narf_filesystem::FsFuture<'a, usize> {
+            Box::pin(async move { Ok(buf.len()) })
+        }
+        fn ioctl_async<'a>(
+            &'a self,
+            _cmd: u32,
+            _arg: u64,
+            _input: &'a [u8],
+            _out_size: usize,
+        ) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsIoctlReply> {
+            Box::pin(async move { Err(narf_filesystem::FsError::from_errno(self.0)) })
+        }
+        fn stat(&self) -> narf_filesystem::Stat {
+            narf_filesystem::Stat {
+                size: 0,
+                blocks: 0,
+                mode: narf_filesystem::Mode::FILE_RW,
+                mtime_cycles: 0,
+            }
+        }
+    }
+
+    /// `vfs_ioctl` returns what the filesystem answered, whether or not an `FsError` has a
+    /// name for it, and every errno is itself again after the way through one.
+    fn smoke_ioctl_returns_the_errno_of_the_filesystem() -> TestResult {
+        /// `_IO('X', 0x7e)`: no request of any file, and one without an argument.
+        const REQUEST: u64 = 0x587e;
+        crate::abi_test_support::with_setup(|| {
+            for errno in 1..=133 {
+                let error = narf_filesystem::FsError::from_errno(errno);
+                if crate::handlers::copy_fs_errno(error) != i64::from(errno) {
+                    return Err("an errno is another one after the way through FsError");
+                }
+            }
+            // ENOENT, EIO, ENOMEM, ETXTBSY, EROFS, ERANGE, ENAMETOOLONG, ENOTEMPTY,
+            // EOVERFLOW, EOPNOTSUPP, ENOBUFS, ENOTCONN, ESTALE, EUCLEAN.
+            for errno in [2, 5, 12, 26, 30, 34, 36, 39, 75, 95, 105, 107, 116, 117] {
+                let entry = crate::fd::FdEntry {
+                    ops: Arc::new(Answers(errno)),
+                    offset: 0,
+                    flags: 0,
+                    status_flags: crate::fd::O_RDWR,
+                };
+                let file =
+                    crate::fd::with_table(crate::abi_test_support::FAKE_TASK, |t| t.open(entry))
+                        .flatten()
+                        .ok_or("no descriptor")?;
+                let args = crate::abi_test_support::a1(u64::from(file), REQUEST);
+                let answer =
+                    crate::abi_test_support::call(crate::syscall::Syscall::Ioctl.raw(), args);
+                if answer != Some(-i64::from(errno)) {
+                    return Err("ioctl does not return the errno of the filesystem");
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "syscall_abi/btrfs",
+        smoke_ioctl_returns_the_errno_of_the_filesystem
     );
 }
 
