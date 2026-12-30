@@ -6489,6 +6489,61 @@ fn commit_vec<T>(count: usize) -> Result<Vec<T>, FsError> {
     Ok(storage)
 }
 
+/// Small atomic updates need at most two IDs per object (old and new).
+/// Keep six such objects inline. Larger requests reserve their full bound
+/// before locking, so inserting an ID never has to grow in atomic context.
+pub(crate) enum CrtcIds {
+    Inline { ids: [u32; 12], len: usize },
+    Reserved(Vec<u32>),
+}
+
+impl CrtcIds {
+    pub(crate) fn new(bound: usize) -> Result<Self, FsError> {
+        if bound <= 12 {
+            Ok(Self::Inline {
+                ids: [0; 12],
+                len: 0,
+            })
+        } else {
+            Ok(Self::Reserved(commit_vec(bound)?))
+        }
+    }
+
+    pub(crate) fn ids(&self) -> &[u32] {
+        match self {
+            Self::Inline { ids, len } => &ids[..*len],
+            Self::Reserved(ids) => ids,
+        }
+    }
+
+    #[cfg(feature = "amdgpu")]
+    pub(crate) fn sort(&mut self) {
+        match self {
+            Self::Inline { ids, len } => ids[..*len].sort_unstable(),
+            Self::Reserved(ids) => ids.sort_unstable(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: u32) -> Result<(), FsError> {
+        if self.ids().contains(&id) {
+            return Ok(());
+        }
+        match self {
+            Self::Inline { ids, len } => {
+                *ids.get_mut(*len).ok_or(FsError::OutOfMemory)? = id;
+                *len += 1;
+            }
+            Self::Reserved(ids) => {
+                if ids.len() == ids.capacity() {
+                    return Err(FsError::OutOfMemory);
+                }
+                ids.push(id);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// drm_atomic_commit for a decoded request: decode each object's
 /// properties into the atomic state, check it, then commit and present
 /// (or stop after the check for TEST_ONLY).
@@ -6557,7 +6612,7 @@ fn atomic_commit(
         0
     };
     let mut event_crtc_ids = if req.flags & PAGE_FLIP_EVENT != 0 {
-        Some(commit_vec(event_bound)?)
+        Some(CrtcIds::new(event_bound)?)
     } else {
         None
     };
@@ -6587,9 +6642,9 @@ fn atomic_commit(
     #[cfg(feature = "amdgpu")]
     let mut route_changes: Vec<(u32, Option<u32>)> = commit_vec(live)?;
     #[cfg(feature = "amdgpu")]
-    let plane_crtcs = commit_vec(2 * objects.len())?;
+    let plane_crtcs = CrtcIds::new(objects.len())?;
     #[cfg(feature = "amdgpu")]
-    let cursor_crtcs = commit_vec(2 * objects.len())?;
+    let cursor_crtcs = CrtcIds::new(objects.len())?;
     // The exact timing an atomic MODE_ID set, for the native display.
     let mut native_modes: Vec<(u32, crate::drm::ioctl::DrmModeModeInfo)> = commit_vec(modes)?;
     // MODE_ID blob each CRTC names in this request (0: none), recorded as
@@ -6673,9 +6728,7 @@ fn atomic_commit(
                 // A native card's plane, primary, overlay or cursor: its
                 // committed state plus amdgpu_dm's properties.
                 if let (Some(crtc_ids), Some(crtc_id)) = (event_crtc_ids.as_mut(), plane.crtc_id) {
-                    if !crtc_ids.contains(&crtc_id) {
-                        crtc_ids.push(crtc_id);
-                    }
+                    crtc_ids.insert(crtc_id)?;
                 }
                 // A SRC_* fraction (amdgpu_dm ignores it on other planes).
                 let mut fraction = false;
@@ -6725,18 +6778,14 @@ fn atomic_commit(
                     ));
                 }
                 if let (Some(crtc_ids), Some(crtc_id)) = (event_crtc_ids.as_mut(), plane.crtc_id) {
-                    if !crtc_ids.contains(&crtc_id) {
-                        crtc_ids.push(crtc_id);
-                    }
+                    crtc_ids.insert(crtc_id)?;
                 }
                 state.planes.push(plane);
             } else if let Some(crtc_index) = primary_plane_index(&card, object_id) {
                 let crtc = &card.crtcs[crtc_index];
                 let old_crtc_id = crtc.primary_fb.map(|_| crtc.id);
                 if let (Some(crtc_ids), Some(crtc_id)) = (event_crtc_ids.as_mut(), old_crtc_id) {
-                    if !crtc_ids.contains(&crtc_id) {
-                        crtc_ids.push(crtc_id);
-                    }
+                    crtc_ids.insert(crtc_id)?;
                 }
                 let fb = crtc.primary_fb.and_then(|id| card.framebuffer(id).ok());
                 let width = fb
@@ -6797,9 +6846,7 @@ fn atomic_commit(
                     }
                 }
                 if let (Some(crtc_ids), Some(crtc_id)) = (event_crtc_ids.as_mut(), plane.crtc_id) {
-                    if !crtc_ids.contains(&crtc_id) {
-                        crtc_ids.push(crtc_id);
-                    }
+                    crtc_ids.insert(crtc_id)?;
                 }
                 state.planes.push(plane);
             } else if let Ok(crtc) = card.crtc(object_id) {
@@ -6922,9 +6969,7 @@ fn atomic_commit(
                     crtc_state.mode != old_mode || timing_changed || crtc_state.vrr_changed;
                 crtc_state.active_changed = crtc_state.active != old_active;
                 if let Some(crtc_ids) = event_crtc_ids.as_mut() {
-                    if !crtc_ids.contains(&crtc_state.id) {
-                        crtc_ids.push(crtc_state.id);
-                    }
+                    crtc_ids.insert(crtc_state.id)?;
                 }
                 state.crtcs.push(crtc_state);
             } else if card.connector(object_id).is_ok() {
@@ -6939,9 +6984,7 @@ fn atomic_commit(
                 if let (Some(crtc_ids), Some(crtc_id)) =
                     (event_crtc_ids.as_mut(), connector_state.crtc_id)
                 {
-                    if !crtc_ids.contains(&crtc_id) {
-                        crtc_ids.push(crtc_id);
-                    }
+                    crtc_ids.insert(crtc_id)?;
                 }
                 let mut color = ConnectorColorChange::default();
                 let mut protection = ContentProtectionChange::default();
@@ -7008,9 +7051,7 @@ fn atomic_commit(
                 if let (Some(crtc_ids), Some(crtc_id)) =
                     (event_crtc_ids.as_mut(), connector_state.crtc_id)
                 {
-                    if !crtc_ids.contains(&crtc_id) {
-                        crtc_ids.push(crtc_id);
-                    }
+                    crtc_ids.insert(crtc_id)?;
                 }
                 state.connectors.push(connector_state);
             } else {
@@ -7279,7 +7320,10 @@ fn atomic_commit(
         // exhausting this drm_file's 4 KiB event budget is ENOMEM and must not
         // mutate display state.
         let mut event_queue = if req.flags & PAGE_FLIP_EVENT != 0 {
-            let crtc_ids = event_crtc_ids.as_ref().ok_or_else(|| invalid_at(line!()))?;
+            let crtc_ids = event_crtc_ids
+                .as_ref()
+                .ok_or_else(|| invalid_at(line!()))?
+                .ids();
             if crtc_ids.is_empty() {
                 return Err(invalid_at(line!()));
             }
@@ -7476,7 +7520,7 @@ fn atomic_commit(
             // Resolve only requested events. The active planes and cursor
             // updates already identify their CRTCs under this card lock.
             if let (Some(queue), Some(crtc_ids)) = (event_queue.as_mut(), event_crtc_ids) {
-                for crtc_id in crtc_ids {
+                for &crtc_id in crtc_ids.ids() {
                     #[cfg(feature = "amdgpu")]
                     let hardware_display = if amdgpu {
                         crate::amdgpu_native_kms::crtc_display(crtc_id).filter(|&display| {

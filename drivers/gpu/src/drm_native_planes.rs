@@ -46,7 +46,7 @@ use crate::amdgpu_dcn401_spl::{Rect, Rotation};
 use crate::amdgpu_navi48_boot::{DrmPlaneState, OverlayPlane, PlaneGeometry, PlaneSetup};
 use crate::drm::atomic::{AtomicState, PlaneState};
 use crate::drm::card::{Card, NativePlane, PlaneProps};
-use crate::drm_ioctl_bridge::{refused, ObjectProperties};
+use crate::drm_ioctl_bridge::{refused, CrtcIds, ObjectProperties};
 use alloc::vec::Vec;
 use narf_filesystem::FsError;
 
@@ -788,7 +788,14 @@ pub fn check(
     mode_of: impl Fn(u32) -> Option<crate::Mode>,
 ) -> Result<Vec<DisplayPlanes>, FsError> {
     let mut out = Vec::new();
-    check_into(card, state, mode_of, &mut out, Vec::new(), Vec::new())?;
+    check_into(
+        card,
+        state,
+        mode_of,
+        &mut out,
+        CrtcIds::new(state.crtcs.len() + state.planes.len())?,
+        CrtcIds::new(state.planes.len())?,
+    )?;
     Ok(out)
 }
 
@@ -798,8 +805,8 @@ pub(crate) fn check_into(
     state: &AtomicState,
     mode_of: impl Fn(u32) -> Option<crate::Mode>,
     out: &mut Vec<DisplayPlanes>,
-    mut crtcs: Vec<u32>,
-    mut cursor_crtcs: Vec<u32>,
+    mut crtcs: CrtcIds,
+    mut cursor_crtcs: CrtcIds,
 ) -> Result<(), FsError> {
     out.clear();
     // Cursor planes alone: drm_atomic_plane_check and the cursor checks;
@@ -819,13 +826,11 @@ pub(crate) fn check_into(
         }
         return Ok(());
     }
-    // One old and one new CRTC per plane, plus explicit CRTC state.
-    // Atomic ioctl callers supply both scratch buffers before locking.
-    crtcs
-        .try_reserve_exact(state.crtcs.len() + 2 * state.planes.len())
-        .and_then(|()| cursor_crtcs.try_reserve_exact(2 * state.planes.len()))
-        .map_err(|_| FsError::OutOfMemory)?;
-    crtcs.extend(state.crtcs.iter().map(|c| c.id));
+    // Direct moves between CRTCs fail below. Each plane can therefore
+    // contribute at most one distinct ID, just like an explicit CRTC.
+    for c in &state.crtcs {
+        crtcs.insert(c.id)?;
+    }
     for p in &state.planes {
         let Some(native) = card.native_plane(p.id) else {
             continue;
@@ -845,7 +850,9 @@ pub(crate) fn check_into(
         }
         if native.is_cursor() {
             check_cursor_plane(card, native, p)?;
-            cursor_crtcs.extend(old.into_iter().chain(p.crtc_id));
+            if let Some(id) = old.or(p.crtc_id) {
+                cursor_crtcs.insert(id)?;
+            }
             continue;
         }
         if let Some(fb) = p.fb_id {
@@ -859,14 +866,16 @@ pub(crate) fn check_into(
                 return Err(refused("plane FB_ID: framebuffer format not in the plane's format list (drm_atomic_plane_check)"));
             }
         }
-        crtcs.extend(old.into_iter().chain(p.crtc_id));
+        if let Some(id) = old.or(p.crtc_id) {
+            crtcs.insert(id)?;
+        }
     }
-    crtcs.sort_unstable();
-    crtcs.dedup();
+    crtcs.sort();
+    let crtcs = crtcs.ids();
     // A CRTC a cursor plane brings in gets dm_crtc_helper_atomic_check
     // (its primary whenever it is enabled), and DC no planes: a cursor
     // update is FAST.
-    for crtc_id in cursor_crtcs {
+    for &crtc_id in cursor_crtcs.ids() {
         if crtcs.contains(&crtc_id) {
             continue;
         }
@@ -889,7 +898,7 @@ pub(crate) fn check_into(
     }
     out.try_reserve_exact(crtcs.len().min(card.crtcs.len()))
         .map_err(|_| FsError::OutOfMemory)?;
-    for crtc_id in crtcs {
+    for &crtc_id in crtcs {
         let Ok(crtc) = card.crtc(crtc_id) else {
             continue;
         };

@@ -11627,7 +11627,11 @@ A legacy cursor BO update captures only its own open's handle through
 MOVE-only request inherits the cursor plane's current framebuffer.
 
 Placement admission precedes the inherited-state snapshot, then the KMS
-spinlock is released before any wait or migration. Before migration, the
+spinlock is released before any wait or migration. When an atomic request's
+GEM targets are all in this card's VRAM under that admission, the real
+commit performs the full check once before event reservation or pinning.
+A failed snapshot or a target requiring migration takes the ordinary path
+and resolves the targets again after validation. Before migration, the
 owned request passes the commit's ordinary checks: atomic/property requests
 use a TEST_ONLY view, SETCRTC/PAGE_FLIP/SETPLANE stop at their existing pin
 boundary, and cursor requests validate own-open source/shape and native

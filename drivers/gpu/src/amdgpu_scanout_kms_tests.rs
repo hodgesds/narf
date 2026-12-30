@@ -1083,29 +1083,38 @@ fn kms_prepare_invalid_requests_do_not_migrate_or_reclaim() -> TestResult {
     let objects = [PRIMARY];
     let counts = [2u32];
     let props = [PLANE_FB_ID_PROP_ID, u32::MAX];
-    let values = [u64::from(fb), 0];
-    let mut header = DrmModeAtomicUapi {
-        count_objs: 1,
-        objs_ptr: objects.as_ptr() as u64,
-        count_props_ptr: counts.as_ptr() as u64,
-        props_ptr: props.as_ptr() as u64,
-        prop_values_ptr: values.as_ptr() as u64,
-        ..Default::default()
-    };
-    if narf_scheduler::block_on_spin(dispatch(
-        f.index,
-        MASTER,
-        drm_uapi::DRM_IOCTL_MODE_ATOMIC,
-        (&mut header as *mut DrmModeAtomicUapi) as usize,
-        &f.gem,
-        Some(&events),
-        None,
-    )) != Some(Err(FsError::InvalidData))
-        || idle.system()
-        || !target.system()
-        || target.pinned()
-    {
-        return TestResult::Fail("invalid atomic property promoted target or reclaimed idle BO");
+    // The resident front is checked by the real commit alone. The
+    // evicted target must fail validation before any relocation.
+    for id in [fa, fb] {
+        let values = [u64::from(id), 0];
+        let mut header = DrmModeAtomicUapi {
+            count_objs: 1,
+            objs_ptr: objects.as_ptr() as u64,
+            count_props_ptr: counts.as_ptr() as u64,
+            props_ptr: props.as_ptr() as u64,
+            prop_values_ptr: values.as_ptr() as u64,
+            ..Default::default()
+        };
+        if narf_scheduler::block_on_spin(dispatch(
+            f.index,
+            MASTER,
+            drm_uapi::DRM_IOCTL_MODE_ATOMIC,
+            (&mut header as *mut DrmModeAtomicUapi) as usize,
+            &f.gem,
+            Some(&events),
+            None,
+        )) != Some(Err(FsError::InvalidData))
+            || idle.system()
+            || !target.system()
+            || target.pinned()
+            || f.mode.lock().crtcs[0].primary_fb != Some(fa)
+            || !events.lock().is_empty()
+            || gem::try_placement(f.index).is_none()
+        {
+            return TestResult::Fail(
+                "invalid atomic property changed placement, admission or display state",
+            );
+        }
     }
     TestResult::Pass
 }

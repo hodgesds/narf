@@ -689,18 +689,18 @@ impl Request {
         events: Option<&Events>,
     ) -> Result<Placed, FsError> {
         use crate::amdgpu_cs::{lock_serving, resetting};
-        let resolve = || -> Result<Targets, FsError> {
+        let snapshot = || {
+            let storage = self.reserve_targets()?;
+            let c = mode.lock();
+            if !c.is_master(open) {
+                return Err(FsError::PermissionDenied);
+            }
+            self.targets(storage, &c)
+        };
+        let resolve = || {
             self.validate(card, mode, open, events)
                 .map_err(|e| note_kms_step(nr, "validate", e))?;
-            let storage = self.reserve_targets()?;
-            let resolved = {
-                let c = mode.lock();
-                if !c.is_master(open) {
-                    return Err(FsError::PermissionDenied);
-                }
-                self.targets(storage, &c)
-            };
-            resolved.map_err(|e| note_kms_step(nr, "targets", e))
+            snapshot().map_err(|e| note_kms_step(nr, "targets", e))
         };
         loop {
             if resetting(card) {
@@ -718,9 +718,29 @@ impl Request {
                     });
                 }
             }
-            let gate = lock_serving(card)
+            let mut gate = lock_serving(card)
                 .await
                 .map_err(|e| note_kms_step(nr, "placement-gate", e))?;
+            // The extra TEST_ONLY pass protects against migrating on an
+            // invalid request. If no move is needed, the real atomic commit
+            // checks the complete state before reserving events or pinning.
+            // On a miss, keep validation/error order and resolve again after
+            // validation since another thread may have changed the planes.
+            if matches!(self, Self::Atomic(_)) {
+                if let Ok(targets) = snapshot() {
+                    let resident = gate.try_resident_scanout(targets.objects());
+                    match resident {
+                        Ok(prepared) => {
+                            return Ok(Placed {
+                                targets,
+                                _gate: Some(prepared),
+                                _pins: Vec::new(),
+                            })
+                        }
+                        Err(held) => gate = held,
+                    }
+                }
+            }
             let targets = resolve()?;
             match crate::amdgpu_gem::prepare_scanout_locked(gate, targets.objects()).await {
                 Ok(prepared) => {

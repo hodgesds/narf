@@ -2433,6 +2433,25 @@ pub struct ScanoutPreparation {
     _gate: PlacementGuard,
 }
 
+impl PlacementGuard {
+    /// Take the fast path only when no prepare_fb move or eviction can
+    /// occur. Preserve the same placement exclusion through the real
+    /// commit, where pin_scanout still checks visibility and DCC alignment.
+    pub(crate) fn try_resident_scanout<'a>(
+        self,
+        mut objects: impl Iterator<Item = &'a narf_lib::tcb_arena::TcbArc<GemObject>>,
+    ) -> Result<ScanoutPreparation, Self> {
+        if objects.all(|bo| {
+            bo.card() == Some(self.card())
+                && bo.peek(|p| matches!(p.backing, Backing::Vram { .. } | Backing::Unmapped { .. }))
+        }) {
+            Ok(ScanoutPreparation { _gate: self })
+        } else {
+            Err(self)
+        }
+    }
+}
+
 /// amdgpu_dm_plane_helper_prepare_fb's amdgpu_bo_pin validation, ahead of
 /// the commit that pins: each of `objects` that has left VRAM (suspend's
 /// evict_all, or eviction for another allocation) and is not pinned moves
