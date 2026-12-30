@@ -1517,6 +1517,13 @@ description accepts only Linux's path-safe command whitelist; other commands
 return `EBADF`. `F_GETFL` reads status from the shared open-file description.
 An `ioctl(2)` whose argument names a descriptor returns `EBADF` when that one is
 not open, unless Linux gives another errno for the request.
+GPU ioctls reserve space in both slot arrays under the table lock, then
+allocate storage for the shared open-file description after releasing the
+lock and before reporting the number. Exhausting the descriptor limit gives `EMFILE`.
+Failure to reserve the arrays or description gives `ENOMEM`. A failed copyout
+before installation releases the reservation without a close notification.
+Installation rechecks the reservation under the table lock. The slot arrays,
+descriptions and RCU directory remain accessible after the driver scope ends.
 Ordinary single-fd resolution uses a lazily initialized RCU directory of
 direct-indexed descriptor slots, including for tables shared by `CLONE_FILES`.
 Each task has a separate, cache-line-isolated ownership binding to its table;

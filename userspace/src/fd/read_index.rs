@@ -234,12 +234,12 @@ impl Slot {
 
 #[derive(Debug)]
 struct Directory {
-    slots: Vec<narf_rcu::Atomic<Option<Slot>>>,
+    slots: narf_memory::SharedVec<narf_rcu::Atomic<Option<Slot>>>,
 }
 
 impl Directory {
     fn snapshot(table: &FdTable) -> Option<Self> {
-        let mut slots = Vec::new();
+        let mut slots = Vec::new_in(narf_memory::SharedAlloc);
         // Match the existing geometric fdtable extent. Growing once per new
         // numeric fd would turn monotonically increasing opens quadratic.
         slots.try_reserve_exact(table.max_fds).ok()?;

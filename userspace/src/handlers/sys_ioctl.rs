@@ -4,9 +4,9 @@
 
 #[allow(unused_imports)]
 use super::*;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A device driver's `mmgrab` of an ioctl caller's address space
 /// ([`narf_filesystem::IoctlContext::remote_mm`]). The `Arc` keeps the
@@ -431,8 +431,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         // `get_unused_fd_flags(cloexec ? O_CLOEXEC : 0)`: the number is
         // secured (lowest free, below RLIMIT_NOFILE) before the driver
         // creates anything, so EMFILE cannot orphan a created object.
-        let reservation =
-            fd::reserve(current_task_id()).ok_or(narf_filesystem::FsError::TooManyOpenFiles)?;
+        let reservation = fd::reserve_checked(current_task_id())?;
         Ok(Box::new(ReservedDeviceFd {
             reservation,
             cloexec,
@@ -475,8 +474,12 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         // get_unused_fd_flags(O_CLOEXEC) first, then dma_resv_get_singleton
         // + sync_file_create, then copy_to_user, and fd_install only once the
         // number reached the caller (put_unused_fd otherwise).
-        let reservation =
-            fd::reserve(current_task_id()).ok_or(narf_filesystem::InstallFdError::NoDescriptor)?;
+        let reservation = fd::reserve_checked(current_task_id()).map_err(|error| match error {
+            narf_filesystem::FsError::TooManyOpenFiles => {
+                narf_filesystem::InstallFdError::NoDescriptor
+            }
+            other => narf_filesystem::InstallFdError::Report(other),
+        })?;
         let file = DrmSyncFile::from_singleton(fences);
         report(reservation.fd() as i32).map_err(narf_filesystem::InstallFdError::Report)?;
         reservation
@@ -1048,8 +1051,10 @@ impl DrmSyncFile {
         ctx: &dyn narf_filesystem::IoctlContext,
     ) -> Result<u64, narf_filesystem::FsError> {
         let task = current_task_id();
-        let Some(reservation) = fd::reserve(task) else {
-            return sync_neg(EMFILE);
+        let reservation = match fd::reserve_checked(task) {
+            Ok(reservation) => reservation,
+            Err(narf_filesystem::FsError::TooManyOpenFiles) => return sync_neg(EMFILE),
+            Err(error) => return Err(error),
         };
         let mut data = [0u8; SYNC_MERGE_DATA_SIZE];
         ctx.read(arg, &mut data)?;
@@ -2655,9 +2660,12 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             return;
         }
         if flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0 {
-            let Some(reservation) = fd::reserve(task) else {
-                ctx.set_return(errno_ret(EMFILE));
-                return;
+            let reservation = match fd::reserve_checked(task) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    ctx.set_return(errno_ret(copy_fs_errno(error)));
+                    return;
+                }
             };
             out_fence = Some(reservation);
         }
@@ -2751,20 +2759,24 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         const DRM_IOCTL_MODE_ATOMIC: u32 = 0xc038_64bc;
         if cmd == DRM_IOCTL_MODE_ATOMIC {
             for (user_ptr, deadline_ns) in ops.drm_take_out_fences() {
-                let Some(reservation) = fd::reserve(task) else {
-                    ctx.set_return(errno_ret(EMFILE));
+                let reservation = match fd::reserve_checked(task) {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        ctx.set_return(errno_ret(copy_fs_errno(error)));
+                        return;
+                    }
+                };
+                let Some(fence_fd) = reservation.install(fd::FdEntry {
+                    ops: narf_filesystem::ioctl_domain::shared_file(DrmSyncFile::vblank(
+                        deadline_ns,
+                    )),
+                    offset: 0,
+                    flags: fd::FD_CLOEXEC,
+                    status_flags: 0,
+                }) else {
+                    ctx.set_return(errno_ret(ENOMEM));
                     return;
                 };
-                let fence_fd = reservation
-                    .install(fd::FdEntry {
-                        ops: narf_filesystem::ioctl_domain::shared_file(DrmSyncFile::vblank(
-                            deadline_ns,
-                        )),
-                        offset: 0,
-                        flags: fd::FD_CLOEXEC,
-                        status_flags: 0,
-                    })
-                    .expect("reserved atomic out-fence fd disappeared");
                 let fence_bytes = (fence_fd as i32).to_ne_bytes();
                 // SAFETY: `user_ptr` is the OUT_FENCE_PTR property value the
                 // caller provided — an `s32*` in its own address space; the
@@ -2788,14 +2800,15 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 )),
                 None => DrmSyncFile::signalled_stub(),
             };
-            let fence_fd = reservation
-                .install(fd::FdEntry {
-                    ops: narf_filesystem::ioctl_domain::shared_file(file),
-                    offset: 0,
-                    flags: fd::FD_CLOEXEC,
-                    status_flags: 0,
-                })
-                .expect("reserved VirtIO-GPU fence fd disappeared");
+            let Some(fence_fd) = reservation.install(fd::FdEntry {
+                ops: narf_filesystem::ioctl_domain::shared_file(file),
+                offset: 0,
+                flags: fd::FD_CLOEXEC,
+                status_flags: 0,
+            }) else {
+                ctx.set_return(errno_ret(ENOMEM));
+                return;
+            };
             // Linux installs the sync_file before drm_ioctl_kernel copies the
             // modified struct back.  Preserve that order (including the
             // installed-but-unreported fd if this final copy faults).

@@ -21,16 +21,19 @@
 //! `detach(task_id)` removes the whole table on task exit.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbSet;
+use narf_memory::{SharedAlloc, SharedVec};
 
 pub mod locks;
 pub(crate) mod names;
@@ -747,9 +750,11 @@ impl core::fmt::Debug for FdEntry {
 /// `attach_console_stdio`).
 #[derive(Debug)]
 pub struct FdTable {
-    slots: Vec<Option<FdEntry>>,
+    // A driver ioctl can grow the table. Its storage must still be accessible
+    // to syscall, fork and close paths after the driver scope ends.
+    slots: SharedVec<Option<FdEntry>>,
     /// Parallel to `slots`. An occupied fd always has exactly one description.
-    descriptions: Vec<Option<Description>>,
+    descriptions: SharedVec<Option<Description>>,
     /// Exact lowest descriptor that is neither open nor reserved. Keeping the
     /// same cursor as Linux's `files_struct::next_fd` makes the common
     /// monotonically-growing allocation path O(1), while close/release lowers
@@ -758,7 +763,7 @@ pub struct FdTable {
     /// In-flight fd-number reservations (fanotify delivery). Reserved slots
     /// are not visible through get()/procfs/fork and contain no published file,
     /// but concurrent opens skip them until commit or rollback.
-    reserved: BTreeSet<u32>,
+    reserved: TcbSet<u32>,
     // Linux exposes the allocated fdtable extent to select(2): positive
     // `nfds` is clamped to this value, not to libc's FD_SETSIZE. Keep the
     // semantic extent explicit instead of depending on Vec's allocator-
@@ -820,10 +825,10 @@ impl FdTable {
 
     pub const fn new() -> Self {
         Self {
-            slots: Vec::new(),
-            descriptions: Vec::new(),
+            slots: Vec::new_in(SharedAlloc),
+            descriptions: Vec::new_in(SharedAlloc),
             next_fd: 0,
-            reserved: BTreeSet::new(),
+            reserved: TcbSet::new(),
             max_fds: Self::INITIAL_MAX_FDS,
             // Until a task's rlimits are consulted, impose no limit: the
             // boot path seeds stdio into tables that have no task behind
@@ -867,8 +872,8 @@ impl FdTable {
     fn take_all(&mut self) -> Vec<ClosedFile> {
         self.reserved.clear();
         self.next_fd = 0;
-        let descriptions = core::mem::take(&mut self.descriptions);
-        let closed = core::mem::take(&mut self.slots)
+        let descriptions = core::mem::replace(&mut self.descriptions, Vec::new_in(SharedAlloc));
+        let closed = core::mem::replace(&mut self.slots, Vec::new_in(SharedAlloc))
             .into_iter()
             .zip(descriptions)
             .filter_map(|(entry, description)| Some(self.closed(entry?, description)))
@@ -1060,31 +1065,40 @@ impl FdTable {
     /// This is Linux's `get_unused_fd_flags()` half of `FD_ADD`: path lookup
     /// and `O_CREAT` run only after the descriptor number is secured, so an
     /// `EMFILE` failure cannot leave a newly-created inode behind.
-    fn reserve_fd(&mut self) -> Option<u32> {
-        let candidate = self.next_free_from(0)? as u32;
-        self.reserved.insert(candidate);
-        self.grow_max_fds_for(candidate as usize);
+    fn reserve_fd(&mut self) -> Result<u32, FsError> {
+        let candidate = self.next_free_from(0).ok_or(FsError::TooManyOpenFiles)?;
+        // Secure both arrays before reporting the fd. Keep the lengths unchanged
+        // until installation so a failed reservation never publishes a slot.
+        let needed = (candidate + 1).saturating_sub(self.slots.len());
+        if needed != 0 {
+            self.slots
+                .try_reserve(needed)
+                .map_err(|_| FsError::OutOfMemory)?;
+            self.descriptions
+                .try_reserve(needed)
+                .map_err(|_| FsError::OutOfMemory)?;
+        }
+        self.reserved.insert(candidate as u32);
+        self.grow_max_fds_for(candidate);
         self.next_fd = self.next_fd.saturating_add(1);
         self.advance_next_fd();
-        Some(candidate)
+        Ok(candidate as u32)
     }
 
     fn install_reserved(
         &mut self,
         fd: u32,
         entry: FdEntry,
-        landlock_denied: u32,
-        writer: Option<TcbArc<WriteCount>>,
+        description: Description,
         unnotified: bool,
-    ) -> bool {
+    ) -> Result<(), (FdEntry, Description)> {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
         {
-            return false;
+            return Err((entry, description));
         }
-        let description = Self::description_with(&entry, landlock_denied, writer);
         description.set_unnotified(unnotified);
         self.set_with_description(fd, entry, description);
-        true
+        Ok(())
     }
 
     /// Each entry with the Landlock rights that its opener lacked.
@@ -1122,7 +1136,21 @@ impl FdTable {
         landlock_denied: u32,
         write_count: Option<TcbArc<WriteCount>>,
     ) -> Description {
-        Arc::new(OpenFileDescription {
+        shared_arc(Self::description_state(
+            entry,
+            landlock_denied,
+            write_count,
+            false,
+        ))
+    }
+
+    fn description_state(
+        entry: &FdEntry,
+        landlock_denied: u32,
+        write_count: Option<TcbArc<WriteCount>>,
+        unnotified: bool,
+    ) -> OpenFileDescription {
+        OpenFileDescription {
             state: IrqSafeSpinLock::new(OpenFileState {
                 offset: entry.offset,
                 readahead: readahead::FileRaState::default(),
@@ -1144,7 +1172,7 @@ impl FdTable {
             fasync_waiter_id: next_fasync_waiter_id(),
             fasync_ops: TcbArc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
-            unnotified: AtomicBool::new(false),
+            unnotified: AtomicBool::new(unnotified),
             asked_about: AtomicBool::new(false),
             mount: IrqSafeSpinLock::new(None),
             landlock_denied,
@@ -1154,7 +1182,7 @@ impl FdTable {
             _write_count: write_count,
             dir_stream: narf_filesystem::DirStream::new(),
             _memory: narf_memory::KernelCharge::current_anyway(OPEN_FILE_BYTES),
-        })
+        }
     }
 
     /// Duplicate `oldfd` into the lowest free slot, sharing its open-file
@@ -1675,6 +1703,9 @@ pub(crate) struct FdReservation {
     landlock_denied: u32,
     writer: Option<TcbArc<WriteCount>>,
     unnotified: bool,
+    // Like the file allocated before fd_install in Linux, this is private to
+    // the reservation until the FileOps and open-time metadata are known.
+    storage: Option<Arc<MaybeUninit<OpenFileDescription>>>,
     kept: Option<Arc<KeptFile>>,
 }
 
@@ -1719,23 +1750,26 @@ impl FdReservation {
             *kept.lock() = Some(entry);
             return None;
         }
-        let installed = with_table(self.task_id, |table| {
-            let writer = self.writer.take();
-            table.install_reserved(
-                self.fd,
-                entry,
-                self.landlock_denied,
-                writer,
-                self.unnotified,
-            )
-        })
-        .unwrap_or(false);
-        if installed {
-            self.active = false;
-            Some(self.fd)
-        } else {
-            None
-        }
+        // No driver callback under the table lock. An unpublished description
+        // cannot send a close event if the reservation has been withdrawn.
+        let mut storage = self.storage.take()?;
+        Arc::get_mut(&mut storage)?.write(FdTable::description_state(
+            &entry,
+            self.landlock_denied,
+            self.writer.take(),
+            true,
+        ));
+        // SAFETY: the unique Arc was fully initialized immediately above. No
+        // reference to the uninitialized allocation has ever been published.
+        let description = unsafe { storage.assume_init() };
+        // Return a rejected pair through the guard so its last references and
+        // write count are released outside the table lock.
+        with_table(self.task_id, |table| {
+            table.install_reserved(self.fd, entry, description, self.unnotified)
+        })?
+        .ok()?;
+        self.active = false;
+        Some(self.fd)
     }
 }
 
@@ -1747,17 +1781,35 @@ impl Drop for FdReservation {
     }
 }
 
-/// Reserve the descriptor number for an `open(2)`-shaped transaction.
-/// `None` is `EMFILE`; no path lookup or filesystem mutation should run.
+/// Reserve the number and the backing storage before an open can have side effects.
+/// Callers with a single descriptor-exhaustion error use this form.
 pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
-    let fd = with_table_alloc(task_id, FdTable::reserve_fd).flatten()?;
-    Some(FdReservation {
+    reserve_checked(task_id).ok()
+}
+
+/// Driver ioctls distinguish descriptor exhaustion from allocation failure.
+pub(crate) fn reserve_checked(task_id: u64) -> Result<FdReservation, FsError> {
+    let mut reservation = reserve_number(task_id)?;
+    // SYNC_IOC_MERGE can run inside a driver domain. Only the allocation goes
+    // in shared memory, after the table lock and before any user copyout.
+    // On failure the guard releases its number.
+    reservation.storage = Some(
+        with_shared_alloc(Arc::<OpenFileDescription>::try_new_uninit)
+            .map_err(|_| FsError::OutOfMemory)?,
+    );
+    Ok(reservation)
+}
+
+fn reserve_number(task_id: u64) -> Result<FdReservation, FsError> {
+    let fd = with_table_alloc(task_id, FdTable::reserve_fd).ok_or(FsError::TooManyOpenFiles)??;
+    Ok(FdReservation {
         task_id,
         fd,
         active: true,
         landlock_denied: 0,
         writer: None,
         unnotified: false,
+        storage: None,
         kept: None,
     })
 }
@@ -1767,7 +1819,7 @@ pub(crate) fn reserve(task_id: u64) -> Option<FdReservation> {
 /// can put another one in its place.
 pub(crate) fn reserve_kept(task_id: u64) -> Option<(FdReservation, Arc<KeptFile>)> {
     let kept = Arc::new(KeptFile::new(None));
-    let mut reservation = reserve(task_id)?;
+    let mut reservation = reserve_number(task_id).ok()?;
     reservation.kept = Some(Arc::clone(&kept));
     Some((reservation, kept))
 }
@@ -2670,7 +2722,11 @@ pub fn fork(parent: u64, child: u64) -> usize {
                 table.max_fds,
             )
         }
-        None => (Vec::new(), Vec::new(), FdTable::INITIAL_MAX_FDS),
+        None => (
+            Vec::new_in(SharedAlloc),
+            Vec::new_in(SharedAlloc),
+            FdTable::INITIAL_MAX_FDS,
+        ),
     };
     let copied = parent_slots.iter().filter(|s| s.is_some()).count();
     let mut child_table = FdTable::new();
