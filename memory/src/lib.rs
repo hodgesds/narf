@@ -81,6 +81,7 @@ pub mod memtype;
 pub mod migrate;
 pub mod mmu_notifier;
 pub mod module_text;
+mod move_room;
 pub mod numa_tier;
 pub mod oom;
 pub mod page_blocks;
@@ -166,7 +167,7 @@ pub use address_space::{
     FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
     MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
     PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    SharedSwapOut, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
+    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 

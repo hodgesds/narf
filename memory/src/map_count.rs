@@ -183,25 +183,30 @@ impl RegionTable {
             let mut found = [0u64; JOIN_BATCH];
             let mut joins = 0usize;
             let mut resume = None;
-            let mut before = self.predecessor(cursor).map(|region| {
+            // Where a mapping ends, its flags, and how far away its pages belong.
+            let end_of = |region: &Region| {
                 (
                     region.base.as_u64().saturating_add(region.len),
                     region.perms,
+                    region.phys.home_offset(),
                 )
-            });
+            };
+            let mut before = self.predecessor(cursor).map(end_of);
             for (base, entry) in self.by_base.range(cursor, u64::MAX) {
                 if joins == JOIN_BATCH {
                     resume = Some(base);
                     break;
                 }
                 let region = &entry.region;
-                if before.is_some_and(|(end, perms)| {
-                    end == base && Self::anonymous_merge_compatible(perms, region.perms)
+                if before.is_some_and(|(end, perms, offset)| {
+                    end == base
+                        && Self::anonymous_merge_compatible(perms, region.perms)
+                        && offset == region.phys.home_offset()
                 }) {
                     found[joins] = base;
                     joins += 1;
                 }
-                before = Some((base.saturating_add(region.len), region.perms));
+                before = Some(end_of(region));
             }
             for &base in &found[..joins] {
                 let Some(slots) = self.join_predecessor(base) else {
@@ -246,12 +251,14 @@ impl RegionTable {
             debug_assert!(replaced.is_none());
             return None;
         }
+        let len_before = destination.len;
         destination.len = destination.len.saturating_add(source.len);
         // As `coalesce_anonymous_around`: the COW mark and the one for pages that
         // are gone stay if either had it, and the soft-dirty one goes unless both were clean.
         destination.perms.0 |= source.perms.0 & (RegionPerms::COW.0 | RegionPerms::HAD_PAGES.0);
         destination.perms.0 &= source.perms.0 | !RegionPerms::SOFT_CLEAN.0;
         self.acct.add_region(&source);
+        self.resize_moved(into, len_before);
         self.invalidate_mapping(into);
         Some(slots)
     }

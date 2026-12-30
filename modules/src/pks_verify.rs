@@ -411,25 +411,33 @@ mod imp {
             };
             let mut live_pkrs = 0u64;
             if decision == FrameCloseDecision::Close {
-                // SAFETY: closed scope live; RDMSR IA32_PKRS and
-                // the foreign load are the whole window. The load
-                // must fault PF_PK, delivered through the
-                // read-only TCB tables onto the domain trap stack.
-                unsafe {
-                    core::arch::asm!(
-                        "mov ecx, 0x6e1",
-                        "rdmsr",
-                        "mov {pkrs:e}, eax",
-                        "mov {t}, qword ptr [{q}]",
-                        "98:",
-                        pkrs = out(reg) live_pkrs,
-                        q = in(reg) foreign_word,
-                        t = out(reg) _,
-                        out("ecx") _,
-                        out("edx") _,
-                        options(nostack),
-                    );
-                }
+                // Inlined, as `recovery` names the label in here.
+                live_pkrs = scope.run_closed(
+                    #[inline(always)]
+                    || {
+                        let pkrs: u64;
+                        // SAFETY: closed scope live; RDMSR IA32_PKRS and
+                        // the foreign load are the whole window. The load
+                        // must fault PF_PK, delivered through the
+                        // read-only TCB tables onto the domain trap stack.
+                        unsafe {
+                            core::arch::asm!(
+                                "mov ecx, 0x6e1",
+                                "rdmsr",
+                                "mov {pkrs:e}, eax",
+                                "mov {t}, qword ptr [{q}]",
+                                "98:",
+                                pkrs = out(reg) pkrs,
+                                q = in(reg) foreign_word,
+                                t = out(reg) _,
+                                out("ecx") _,
+                                out("edx") _,
+                                options(nostack),
+                            );
+                        }
+                        pkrs
+                    },
+                );
             }
             drop(scope);
             (decision, live_pkrs, probe::disarm())

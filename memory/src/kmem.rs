@@ -693,6 +693,21 @@ mod charged {
             }
         }
 
+        /// The new frame at `phys` is a page table of what `self` is charged for, which another
+        /// task makes: whoever is charged for `self` is charged for it, past any limit if there
+        /// is no room, until the frame is freed. The locks may be held that [`charge_table`]
+        /// allows.
+        pub(crate) fn charge_table(&self, phys: PhysAddr) {
+            let Some(ops) = memcg::installed().filter(|_| self.id != 0) else {
+                return;
+            };
+            let id = try_charge(ops, self.id, PAGE_SIZE)
+                .unwrap_or_else(|_| charge_anyway(ops, self.id, PAGE_SIZE));
+            if id != 0 {
+                note_table(ops, id, phys);
+            }
+        }
+
         /// Whether cgroup `id`, or one below it, is charged.
         pub fn is_charged_to(&self, id: u32) -> bool {
             self.id != 0 && memcg::installed().is_some_and(|ops| (ops.within)(self.id, id))
@@ -758,11 +773,16 @@ mod charged {
             }
         };
         if id != 0 {
-            let item = KernelItem::PageTables;
-            cow::set_frame_memcg(phys, crate::vmstat::kernel_word(id, item));
-            count(ops, id, node, item, PAGE_SIZE as i64);
+            note_table(ops, id, phys);
         }
         Ok(())
+    }
+
+    /// Cgroup `id` was charged for the page table at `phys`.
+    fn note_table(ops: &MemcgOps, id: u32, phys: PhysAddr) {
+        let item = KernelItem::PageTables;
+        cow::set_frame_memcg(phys, crate::vmstat::kernel_word(id, item));
+        count(ops, id, node_for_phys(phys.raw()), item, PAGE_SIZE as i64);
     }
 
     /// The frame at `phys` with `word`, of `pages` pages, is freed. Allocation-free, and may
@@ -869,6 +889,8 @@ mod uncharged {
             Self::NONE
         }
 
+        pub(crate) fn charge_table(&self, _phys: PhysAddr) {}
+
         pub fn is_charged_to(&self, _id: u32) -> bool {
             false
         }
@@ -915,3 +937,19 @@ pub use uncharged::{
 };
 #[cfg(not(feature = "cgroup"))]
 pub(crate) use uncharged::{charge_table, uncharge_frame};
+
+/// The new frame at `phys` is a page table of a program. Whoever is charged for `space` is
+/// charged for it ([`KernelCharge::charge_table`]), or the current task without one
+/// ([`charge_table`], which refuses nothing here).
+pub(crate) fn charge_table_to(
+    space: Option<&KernelCharge>,
+    phys: crate::PhysAddr,
+) -> Result<(), crate::reclaim::ReclaimTicket> {
+    match space {
+        Some(space) => {
+            space.charge_table(phys);
+            Ok(())
+        }
+        None => charge_table(phys, false),
+    }
+}
