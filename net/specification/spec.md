@@ -5178,7 +5178,8 @@ depth of the caller: a round runs on the CPU's own stack for it
 (`memory::softirq_stack`, Linux `do_softirq_own_stack`). A frame that comes
 while a task has taken that stack for another CPU's backlog waits for a task.
 A caller that waits and polls the devices itself (`iface::drain_pump`) does it
-as such a round, on the same stack.
+as such a round, on the same stack. So does an ESP packet that goes out over a
+TCP connection (`softnet::queue_esp_in_tcp`, Linux `xfrm_trans_queue_net`).
 Transmits
 that lead into another device's transmit nest at most 1 +
 `XMIT_RECURSION_LIMIT` (8) deep per task (`dev_xmit_recursion`); past that, or

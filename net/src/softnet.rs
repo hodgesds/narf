@@ -36,6 +36,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::rps::NETDEV_MAX_BACKLOG;
 use crate::tun_pi::WriteCharge;
+use crate::xfrm::espintcp::Outgoing;
 
 /// `dev_weight` (`net.core.dev_weight`): the waiting frames one round takes.
 const DEV_WEIGHT: usize = 64;
@@ -83,10 +84,19 @@ struct Waiting {
     charge: Option<WriteCharge>,
 }
 
+/// What waits in a backlog.
+#[derive(Debug)]
+enum Work {
+    Frame(Waiting),
+    /// An ESP packet for a TCP connection: Linux has a queue of its own for it
+    /// (`xfrm_trans_queue_net`), which a tasklet empties, on the same stack.
+    EspInTcp(Outgoing),
+}
+
 /// `softnet_data->input_pkt_queue` of one CPU.
 #[derive(Debug)]
 struct Backlog {
-    queue: TcbDeque<Waiting>,
+    queue: TcbDeque<Work>,
     /// `NAPI_STATE_SCHED`: a call or a task receives this queue. Only that
     /// owner clears it, under the lock and with the queue empty, so a frame
     /// queued while it is set is always received.
@@ -114,7 +124,7 @@ pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, frame: Vec<u8>, entry: Entry) -> 
 /// stack is done with it.
 pub(crate) fn netif_rx_charged(
     dev: &NetIfaceSnapshot,
-    mut frame: Vec<u8>,
+    frame: Vec<u8>,
     entry: Entry,
     charge: Option<WriteCharge>,
 ) -> bool {
@@ -123,43 +133,97 @@ pub(crate) fn netif_rx_charged(
     // CPU until the round is over.
     let _bh = narf_scheduler::preempt_disable();
     let cpu = current_cpu().min(MAX_CPUS - 1);
-    {
-        let mut backlog = BACKLOG[cpu].lock();
-        // The stack for received frames is taken, by a task that empties the
-        // queue of another CPU: this frame, an answer or an interrupt's, waits
-        // for a task of its own.
-        let stack_taken = !backlog.draining && narf_memory::softirq_stack::in_use();
-        if backlog.draining || stack_taken {
-            if backlog.queue.len() > NETDEV_MAX_BACKLOG {
-                drop(backlog);
-                iface::note_rx_drop(&dev.name, 1);
-                return false;
-            }
-            narf_memory::debug_assert_shared(frame.as_slice());
-            backlog.queue.push_back(Waiting {
-                net_ns_id: dev.net_ns_id,
-                dev: dev.uid,
-                entry,
-                frame,
-                charge,
-            });
-            backlog.draining = true;
-            drop(backlog);
-            if stack_taken {
-                defer(cpu);
-            }
-            return true;
+    let mut owned = Some((frame, charge));
+    let waits = wait_in_backlog(cpu, || {
+        let (frame, charge) = owned.take()?;
+        narf_memory::debug_assert_shared(frame.as_slice());
+        Some(Work::Frame(Waiting {
+            net_ns_id: dev.net_ns_id,
+            dev: dev.uid,
+            entry,
+            frame,
+            charge,
+        }))
+    });
+    match waits {
+        Turn::Waits => return true,
+        Turn::Dropped => {
+            iface::note_rx_drop(&dev.name, 1);
+            return false;
         }
-        backlog.draining = true;
+        Turn::Round => {}
     }
     let first = || {
-        deliver(dev, &mut frame, entry);
-        drop(charge);
+        if let Some((mut frame, charge)) = owned.take() {
+            deliver(dev, &mut frame, entry);
+            drop(charge);
+        }
     };
     if !process_backlog(cpu, first) {
         defer(cpu);
     }
     true
+}
+
+/// `xfrm_trans_queue_net`: hand `packet` to its TCP connection, now or, in the
+/// middle of a round, when what it receives is done. `false` when the backlog is
+/// full and the packet was dropped.
+pub(crate) fn queue_esp_in_tcp(packet: Outgoing) -> bool {
+    let _stack = crate::crossing::into_stack();
+    // `local_bh_disable`
+    let _bh = narf_scheduler::preempt_disable();
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let mut owned = Some(packet);
+    match wait_in_backlog(cpu, || owned.take().map(Work::EspInTcp)) {
+        Turn::Waits => return true,
+        Turn::Dropped => return false,
+        Turn::Round => {}
+    }
+    let first = || {
+        if let Some(packet) = owned.take() {
+            packet.push();
+        }
+    };
+    if !process_backlog(cpu, first) {
+        defer(cpu);
+    }
+    true
+}
+
+/// What becomes of the work of a caller.
+enum Turn {
+    /// The caller has the queue, and does its work in a round of its own.
+    Round,
+    /// It was added to the queue.
+    Waits,
+    /// The queue is full.
+    Dropped,
+}
+
+/// `enqueue_to_backlog`: add `work` to the queue of `cpu`, which the caller is
+/// on and stays on, or else take the queue for a round.
+fn wait_in_backlog(cpu: usize, work: impl FnOnce() -> Option<Work>) -> Turn {
+    let mut backlog = BACKLOG[cpu].lock();
+    // The stack for received frames is taken, by a task that empties the queue
+    // of another CPU: this work, an answer or an interrupt's, waits for a task
+    // of its own.
+    let stack_taken = !backlog.draining && narf_memory::softirq_stack::in_use();
+    if !backlog.draining && !stack_taken {
+        backlog.draining = true;
+        return Turn::Round;
+    }
+    if backlog.queue.len() > NETDEV_MAX_BACKLOG {
+        return Turn::Dropped;
+    }
+    if let Some(work) = work() {
+        backlog.queue.push_back(work);
+    }
+    backlog.draining = true;
+    drop(backlog);
+    if stack_taken {
+        defer(cpu);
+    }
+    Turn::Waits
 }
 
 /// Let `poll` receive what devices have, as a round of this CPU's backlog: for
@@ -223,10 +287,17 @@ fn receive_waiting(cpu: usize, left: &mut usize) {
         // A statement of its own: the lock is free again before the frame is
         // received.
         let next = BACKLOG[cpu].lock().queue.pop_front();
-        let Some(mut waiting) = next else {
+        let Some(work) = next else {
             return;
         };
         *left -= 1;
+        let mut waiting = match work {
+            Work::Frame(waiting) => waiting,
+            Work::EspInTcp(packet) => {
+                packet.push();
+                continue;
+            }
+        };
         // `flush_backlog`: a frame does not outlive its device, or follow it
         // into another namespace.
         let dev = iface::lookup_uid(waiting.dev);
