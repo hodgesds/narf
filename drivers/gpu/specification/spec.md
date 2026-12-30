@@ -13143,8 +13143,13 @@ HPD/DMUB-outbox and SMU11 thermal/CTF/MP1 ids.
 SDMA engines, the sources Linux's fence driver arms with `amdgpu_irq_get` (the
 KIQ stays polled). `Stage::FenceInterrupts`, the final ColdBoot stage, runs it
 with the queue routes subscribed before unmasking. One task handles `GFX_EOP`,
-`SDMA0_TRAP` through `SDMA3_TRAP`, and the three CP faults. Its sources share
-a mailbox waiter and polling fallback timer. Each retains its own bounded FIFO.
+`SDMA0_TRAP` through `SDMA3_TRAP`, and the three CP faults. With MSI or MSI-X
+the fence task takes over the boot drain and consumes its mailboxes in the
+same poll after releasing the IH engine and mailbox locks. The handoff samples
+the ring once. Other subscribers still receive their own wakes. Replacing the
+drain on resume preserves the fence subscription and its wake path.
+Polled delivery uses a shared mailbox waiter and fallback timer.
+Each source retains its own bounded FIFO.
 The task visits ready sources round-robin and calls
 `amdgpu_fence_navi22::notify` for the decoded engine (`notify_all` on a
 terminal IH error). VCN/JPEG traps use a separate task with the same mailbox
@@ -15624,7 +15629,10 @@ retired; what waits for it goes (`Submitter::gone`) once no job before it on
 its ring is left, since an address space keeps only the last ticket of each
 context.
 A wrapped ticket allocator returns `Busy` on a still-tracked handle.
-On RDNA2, ring-space and VMID waits recheck writeback on a 1 ms timer
+On RDNA2, publication reuses the IRQ observations and checks deferred holds.
+The full writeback sample expires after 1 ms even under continuous interrupts.
+Device-wide queries also refresh it on a change. Ring-space waits sample only
+the throttled ring. Ring-space and VMID waits recheck writeback on a 1 ms timer
 fallback while keeping their overall deadlines. GFX11 uses its own poll
 interval. The per-entity software queues grow independently of hardware queue depth. Each
 backend enforces its engine's ring capacity and in-flight resource limits.

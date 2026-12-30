@@ -103,34 +103,40 @@ impl DrainWake {
         }
     }
 
+    /// Run at most one bounded drain. A racing IRQ or an exhausted budget
+    /// requests another poll. Ready retires this generation's worker.
+    pub(crate) fn poll_drain(
+        &self,
+        generation: u64,
+        cx: &core::task::Context<'_>,
+        drain: impl FnOnce() -> bool,
+    ) -> core::task::Poll<()> {
+        use core::task::Poll;
+        {
+            let mut state = self.0.lock();
+            if state.generation != generation {
+                return Poll::Ready(());
+            }
+            let old = match &state.waker {
+                Some(w) if w.will_wake(cx.waker()) => None,
+                _ => state.waker.replace(cx.waker().clone()),
+            };
+            let pending = core::mem::take(&mut state.pending);
+            drop(state);
+            drop(old);
+            if !pending {
+                return Poll::Pending;
+            }
+        }
+        if drain() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+
     pub(crate) async fn serve(&self, generation: u64, mut drain: impl FnMut() -> bool) {
-        core::future::poll_fn(|cx| {
-            use core::task::Poll;
-            {
-                let mut state = self.0.lock();
-                if state.generation != generation {
-                    return Poll::Ready(());
-                }
-                let old = match &state.waker {
-                    Some(w) if w.will_wake(cx.waker()) => None,
-                    _ => state.waker.replace(cx.waker().clone()),
-                };
-                let pending = core::mem::take(&mut state.pending);
-                drop(state);
-                drop(old);
-                if !pending {
-                    return Poll::Pending;
-                }
-            }
-            // Exactly one bounded drain per poll. A racing IRQ or a drain
-            // that exhausted its budget already requested the next poll.
-            if drain() {
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
-        })
-        .await;
+        core::future::poll_fn(|cx| self.poll_drain(generation, cx, &mut drain)).await;
     }
 }
 

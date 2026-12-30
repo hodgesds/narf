@@ -517,6 +517,72 @@ kernel_test_in!(
     ih_navi22_vector_wakes_one_drainer_then_only_the_addressed_source
 );
 
+fn ih_navi22_fence_router_runs_in_the_drain_poll() -> TestResult {
+    let (_pool, shared, handle) = fixture();
+    enable(&shared, true).unwrap();
+    shared.hub.set_delivery(Delivery::MsiX { vector: 0x60 });
+    let mut gfx = handle.subscribe(source::GFX_EOP).unwrap();
+    let mut hpd = handle.subscribe(source::DCN_HPD).unwrap();
+    let seen = AtomicUsize::new(0);
+    let router = async {
+        while let Ok(entry) = gfx.wait().await {
+            assert!(shared.engine.try_lock().is_some());
+            seen.store(entry.src_data[0] as usize, Ordering::Relaxed);
+        }
+    };
+    let wakes = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let other = Arc::new(Count(AtomicUsize::new(0)));
+    let other_waker = Waker::from(other.clone());
+    let mut hpd_wait = core::pin::pin!(hpd.wait());
+    assert!(hpd_wait
+        .as_mut()
+        .poll(&mut Context::from_waker(&other_waker))
+        .is_pending());
+
+    // The boot worker's pending edge must survive transfer to the router.
+    let boot = shared.hub.service.reset();
+    with(&shared, |e| e.io.push(iv(source::GFX_EOP, 0, 7)));
+    shared.hub.record_interrupt();
+    let generation = shared.hub.service.reset();
+    let mut worker = core::pin::pin!(handle.drain_and_route(generation, router));
+    assert!(shared
+        .hub
+        .service
+        .poll_drain(boot, &cx, || panic!("stale drain"))
+        .is_ready());
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(seen.load(Ordering::Relaxed), 7);
+    with(&shared, |e| {
+        e.io.push(iv(source::GFX_EOP, 0, 8));
+        e.io.push(iv(source::DCN_HPD, 0, 9));
+    });
+    shared.hub.record_interrupt();
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(seen.load(Ordering::Relaxed), 8);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert_eq!(other.0.load(Ordering::Relaxed), 1);
+
+    // Resume replaces the drain, preserving the subscription. A different
+    // task draining the ring must still wake the original router.
+    shared.hub.service.reset();
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    let before = wakes.0.load(Ordering::Relaxed);
+    with(&shared, |e| e.io.push(iv(source::GFX_EOP, 0, 10)));
+    assert_eq!(handle.drain(), Ok(1));
+    assert_eq!(wakes.0.load(Ordering::Relaxed), before + 1);
+    assert!(worker.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(seen.load(Ordering::Relaxed), 10);
+    shared.hub.close(Closed::Disabled);
+    assert!(worker.as_mut().poll(&mut cx).is_ready());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/ih-navi22",
+    ih_navi22_fence_router_runs_in_the_drain_poll
+);
+
 fn ih_navi22_revocation_retires_stale_generations() -> TestResult {
     let (_pool, shared, handle) = fixture();
     enable(&shared, true).unwrap();
@@ -576,9 +642,9 @@ fn ih_navi22_group_isolates_overflow_and_revocation() -> TestResult {
     }
     let eop = |seq| Iv::decode(iv(source::GFX_EOP, 0, seq));
     let fault = Iv::decode(iv(source::GFX_BAD_OPCODE, 0, 55));
-    shared.hub.dispatch(&[fault]);
+    shared.hub.dispatch(&[fault], None);
     for seq in 0..=QUEUE as u32 {
-        shared.hub.dispatch(&[eop(seq)]);
+        shared.hub.dispatch(&[eop(seq)], None);
     }
     if handle.stats().dropped != 1
         || group.try_next() != Ok(Some(eop(1)))
@@ -589,12 +655,12 @@ fn ih_navi22_group_isolates_overflow_and_revocation() -> TestResult {
     }
     handle.revoke(source::GFX_EOP);
     let mut replacement = handle.subscribe(source::GFX_EOP).unwrap();
-    shared.hub.dispatch(&[eop(100), fault]);
+    shared.hub.dispatch(&[eop(100), fault], None);
     if group.try_next() != Ok(Some(fault)) || replacement.try_next() != Ok(Some(eop(100))) {
         return TestResult::Fail("revoked route crossed ownership generations");
     }
     drop(group);
-    shared.hub.dispatch(&[eop(101)]);
+    shared.hub.dispatch(&[eop(101)], None);
     if replacement.try_next() != Ok(Some(eop(101))) {
         return TestResult::Fail("dropping group removed replacement owner");
     }

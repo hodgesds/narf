@@ -223,6 +223,22 @@ const SAMPLE_MAX_AGE_NS: u64 = 1_000_000; // linux: n/a (NARF poll policy)
 /// Maximum timer interval between writeback checks when a fence IRQ is delayed.
 const POLL_CAP_NS: u64 = 1_000_000; // linux: n/a (NARF poll policy)
 
+/// NARF's Jobs::published reconciles early completions (drivers/gpu/src/
+/// amdgpu_jobs.rs, https://github.com/hodgesds/narf at 52988f71d).
+/// The IRQ router adopts the signalling ring's writeback before waking
+/// waiters. Only a consumer asking for a device-wide snapshot needs to
+/// invalidate that snapshot on every interrupt. Publication already
+/// reconciled the new ticket with the ring's observed sequence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleReason {
+    Snapshot,
+    Published,
+}
+
+fn needs_sample(reason: SampleReason, age_ns: u64, changed: bool) -> bool {
+    age_ns >= SAMPLE_MAX_AGE_NS || (reason == SampleReason::Snapshot && changed)
+}
+
 /// `amdgpu_ctx_get_entity` for this ASIC: gfx ring 0, compute rings 0–3 on
 /// the one kernel compute queue, one entity per SDMA engine.
 pub fn ring_id(ip_type: u32, ip_instance: u32, ring: u32) -> Option<usize> {
@@ -382,6 +398,10 @@ impl Submitter {
     /// leave a query stale forever). Publication reconciles with the cached
     /// writeback even when an interrupt beat the drainer to the ledger.
     fn progress(&self) -> Option<[u32; RING_IDS]> {
+        self.refresh(SampleReason::Snapshot)
+    }
+
+    fn refresh(&self, reason: SampleReason) -> Option<[u32; RING_IDS]> {
         use core::sync::atomic::Ordering;
         if self.epoch != crate::amdgpu_fence_navi22::generation() {
             self.jobs.lock().finish(FsError::Canceled);
@@ -392,9 +412,14 @@ impl Submitter {
         }
         let now = narf_time::monotonic_ns();
         let changed = crate::amdgpu_fence_navi22::change_sequence();
-        if self.last_change.load(Ordering::Acquire) == changed
-            && now.saturating_sub(self.sampled_at.load(Ordering::Acquire)) < SAMPLE_MAX_AGE_NS
-        {
+        let age = now.saturating_sub(self.sampled_at.load(Ordering::Acquire));
+        if !needs_sample(
+            reason,
+            age,
+            self.last_change.load(Ordering::Acquire) != changed,
+        ) {
+            // An IRQ may have beaten publication. Sweep any resulting
+            // retirements even when no hardware sample is due.
             return jobs::record_progress(&self.jobs, self.card, |_| {});
         }
         let completed = match self.sample_progress() {
@@ -448,6 +473,11 @@ impl Submitter {
             crate::amdgpu_fence_navi22::notify_all();
             return None;
         };
+        // As with a full snapshot, a reset can race the writeback read.
+        if self.epoch != crate::amdgpu_fence_navi22::generation() {
+            self.jobs.lock().finish(FsError::Canceled);
+            return None;
+        }
         jobs::record_progress(&self.jobs, self.card, |jobs| jobs.observe_ring(id, seq))
             .map(|completed| completed[id])
     }
@@ -535,14 +565,13 @@ impl Submitter {
         self.progress_ring(0).is_some() && self.jobs.lock().has_pending(0)
     }
 
-    /// Wait for a hardware fence (the throttle's older sequence), by
-    /// sampling writebacks. Unlike [`wait_for`](Self::wait_for), the
-    /// sequence is a ring sequence, not a scheduler ticket.
-    async fn wait_hw(&self, ticket: u64, deadline_ns: u64) -> Result<bool, FsError> {
+    /// A full ring waits only for its own oldest hardware sequence. Other
+    /// rings' writebacks cannot release its submission credit.
+    async fn wait_hw(&self, id: usize, seq: u32, deadline_ns: u64) -> Result<bool, FsError> {
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
-            let completed = self.progress().ok_or(FsError::NoDevice)?;
-            if job_done(self.epoch, completed, ticket) {
+            let completed = self.progress_ring(id).ok_or(FsError::NoDevice)?;
+            if crate::amdgpu_fence_navi22::signaled(completed, seq) {
                 return Ok(true);
             }
             if narf_time::monotonic_ns() >= deadline_ns {
@@ -678,7 +707,7 @@ impl Submitter {
             self.jobs
                 .lock()
                 .published(job.ticket, u64::from(index) << 32 | u64::from(seq), 0);
-            let _ = self.progress();
+            let _ = self.refresh(SampleReason::Published);
             return Ok(());
         }
         let ring = RINGS[id].ok_or(FsError::InvalidData)?;
@@ -792,7 +821,6 @@ impl Submitter {
             // and without the permit (dropped at the attempt's end).
             // The throttle sequence is a hardware fence, not a
             // scheduler ticket.
-            let oldest = u64::from(index) << 32 | u64::from(throttle);
             if narf_time::monotonic_ns() >= deadline {
                 return Err(FsError::Busy);
             }
@@ -800,11 +828,11 @@ impl Submitter {
                 // The backend refused the same slot after its fence was
                 // observed. Park before retrying an unchanged busy ring.
                 wait_for_progress(observed, deadline).await;
-            } else if !self.wait_hw(oldest, deadline).await? {
+            } else if !self.wait_hw(id, throttle, deadline).await? {
                 return Err(FsError::Busy);
             }
         }
-        let _ = self.progress();
+        let _ = self.refresh(SampleReason::Published);
         Ok(())
     }
 }
@@ -1397,6 +1425,22 @@ fn withdraw_keeping(keep_media_sessions: bool, keep_vmids: bool) {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn navi22_publish_reuses_irq_observations_until_poll_deadline() -> TestResult {
+        let fresh = SAMPLE_MAX_AGE_NS - 1;
+        assert!(!needs_sample(SampleReason::Published, fresh, true));
+        assert!(needs_sample(SampleReason::Snapshot, fresh, true));
+        for reason in [SampleReason::Published, SampleReason::Snapshot] {
+            assert!(!needs_sample(reason, fresh, false));
+            assert!(needs_sample(reason, SAMPLE_MAX_AGE_NS, false));
+            assert!(needs_sample(reason, SAMPLE_MAX_AGE_NS, true));
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/rdna2",
+        navi22_publish_reuses_irq_observations_until_poll_deadline
+    );
 
     fn navi22_cs_rejects_mixed_entities_before_submission() -> TestResult {
         let ib = crate::amdgpu_cs::Ib {
