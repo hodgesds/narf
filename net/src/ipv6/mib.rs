@@ -336,17 +336,17 @@ pub(crate) fn group_copy(net_ns_id: u64, name: &str, len: usize, class: u8, rece
 }
 
 /// [`within_host`] for `len` bytes of a TCP stream: in segments as large as `lo` takes
-/// them, with the option of time stamps.
-pub fn stream_within_host(net_ns_id: u64, to: &[u8; 16], class: u8, len: usize) {
-    const HEADERS: usize = 40 + 32;
+/// them, with the option of time stamps and `extension` bytes of extension headers.
+pub fn stream_within_host(net_ns_id: u64, to: &[u8; 16], class: u8, len: usize, extension: usize) {
+    let headers = 40 + 32 + extension;
     let mtu = || crate::iface::lookup_in(net_ns_id, "lo").map_or(65_536, |lo| lo.mtu as usize);
     // Every MTU that IPv6 has has room for a short one.
-    let segments = if len + HEADERS <= 1280 {
+    let segments = if len + headers <= 1280 {
         1
     } else {
-        len.div_ceil(mtu().min(65_536).saturating_sub(HEADERS).max(1))
+        len.div_ceil(mtu().min(65_536).saturating_sub(headers).max(1))
     };
-    let octets = len + segments * HEADERS;
+    let octets = len + segments * headers;
     within_host(net_ns_id, to, (segments, octets), class, Some(true));
 }
 

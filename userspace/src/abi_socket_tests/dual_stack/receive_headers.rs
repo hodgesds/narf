@@ -343,6 +343,8 @@ fn smoke_abi_receive_headers_of_a_label() -> TestResult {
             return Err("the datagram has not the headers of its label");
         }
         sockopt_close(&[rx, tx]);
+        // The label would stay for some seconds, and keep others from labels of theirs.
+        narf_net::ipv6::flowlabel::__forget_unused_for_test(0);
         Ok(())
     })
 }

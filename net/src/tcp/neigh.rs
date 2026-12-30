@@ -15,6 +15,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::core::{flow6, nexthop6, Tcb};
+use super::ext_headers::routed_to;
 use crate::iface::NetIfaceSnapshot;
 use crate::{arp_cache, ipv6::ndp};
 
@@ -73,7 +74,7 @@ pub(super) fn output(
         t.neigh.looked_ns = monotonic_ns();
         let confirms = core::mem::take(&mut t.neigh.confirms);
         let next6 = t.neigh.next6;
-        let way6 = (t.is_ipv6 && next6.is_none()).then(|| (t.remote_addr6, t.oif, flow6(&t)));
+        let way6 = (t.is_ipv6 && next6.is_none()).then(|| (routed_to(&t), t.oif, flow6(&t)));
         (confirms, t.nexthop, next6, way6)
     };
     let next6 = match way6 {

@@ -6,7 +6,9 @@
 //! what its connection is called.
 
 use super::*;
+use crate::reuseport::{self, Group};
 use crate::tcp::core::ConnectOptions;
+use crate::tcp::listeners::{set_choice, Choice};
 
 const PORT: u16 = 7_951;
 const LOCAL: [u8; 4] = [10, 0, 146, 1];
@@ -178,6 +180,17 @@ kernel_test_in!("net/tcp/dual_stack", smoke_tcp_ipv4_listener_before_any6);
 /// ones on `::` share them once they are alone.
 fn reuseport_groups_have_one_family(peer: [u8; 4]) -> Result<(), &'static str> {
     let duals = [listen6(ANY6, false)?, listen6(ANY6, false)?];
+    let group = Group::of(u64::from(duals[0]), -1);
+    group.add(u64::from(duals[1]), -1);
+    for id in duals {
+        let choice = Choice {
+            place: reuseport::next_place(true),
+            group: Some(group.clone()),
+            key: u64::from(id),
+            ..Default::default()
+        };
+        set_choice(id, choice);
+    }
     let any = listen([0; 4], PORT, 8).map_err(|()| "listen failed")?;
     for port in 46_040..46_048 {
         let _ = open(any, peer, port)?;

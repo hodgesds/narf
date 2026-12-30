@@ -14,7 +14,7 @@
 // - net/tls/tls_sw.c (GPL-2.0 OR Linux-OpenIB)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/tls/tls_sw.c
 //   Original authors: Mellanox Technologies, Dave Watson, Lance Chao, Fridolin Pokorny, Nikos Mavrogiannopoulos, Covalent IO
-//   tls_sw_sendmsg / tls_sw_recvmsg / tls_sw_splice_read / tls_sk_poll semantics, tls_process_cmsg, tls_rx_rec_wait, tls_check_pending_rekey.
+//   tls_sw_sendmsg / tls_sw_recvmsg / tls_sw_splice_read / tls_sw_splice_eof / tls_sk_poll semantics, tls_process_cmsg, tls_rx_rec_wait, tls_check_pending_rekey.
 // - net/tls/tls_device.c (GPL-2.0 OR Linux-OpenIB)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.3-rc4/net/tls/tls_device.c
 //   Original authors: Mellanox Technologies
@@ -948,6 +948,18 @@ impl SocketFile {
                 Err(lost)
             }
         }
+    }
+
+    /// `tls_sw_splice_eof`: the open record goes as it is. Whether this socket sends TLS.
+    pub(super) fn ktls_splice_eof(&self) -> bool {
+        let Some(ctx) = self.ktls().filter(|ctx| ctx.tx_on.load(Ordering::Acquire)) else {
+            return false;
+        };
+        let mut tx = ctx.tx.lock();
+        if !tx.open.is_empty() && ctx.sk_err.load(Ordering::Acquire) == 0 {
+            let _ = self.ktls_push_open(&ctx, &mut tx, k::TLS_RECORD_TYPE_DATA);
+        }
+        true
     }
 
     /// `tls_sw_sendmsg`.

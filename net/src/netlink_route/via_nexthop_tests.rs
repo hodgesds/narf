@@ -11,7 +11,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::multipath::set_nexthop_compat_mode;
 
-use super::multipath_tests::{shares, with_devices, DEVS};
+use super::multipath_tests::{hops, shares, with_devices, DEVS};
 use super::nexthop_tests::{
     add, answers, body, del, group, via4, via6, CREATE, NHA_BLACKHOLE, NHA_FDB, NHA_GATEWAY,
     NHA_ID, NHA_OIF, PORT, REPLACE, ROUTER, ROUTER6,
@@ -69,6 +69,19 @@ pub(super) fn told(f: impl FnOnce()) -> Vec<Vec<u8>> {
         None => clear_event_sink(),
     }
     core::mem::take(&mut *HEARD.lock())
+}
+
+/// What the listeners are told of the route request `body`: the notifications that its
+/// sender hands to them (`rtnl_notify`).
+fn told_of(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> Vec<Vec<u8>> {
+    let request = frame_message(msg_type, NLM_F_REQUEST | flags, 7, 0, body);
+    let options = ReplyOptions {
+        net_admin: true,
+        ..ReplyOptions::default()
+    };
+    let done = build_replies_and_notifications_in(net_ns_id, &request, None, options);
+    let (_, told) = done.unwrap_or_default();
+    told.into_iter().map(|(_, message)| message).collect()
 }
 
 /// The routes among `messages`: the type and the flags of each, and its object.
@@ -701,10 +714,11 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
         if request_in(NET, RTM_DELROUTE, 0, &single) != -ESRCH {
             return Err("a route that is not there was deleted");
         }
-        let heard = told(|| {
-            new(NET, &single);
-        });
-        if !has(heard.last(), RTA_VIA, &router) || !has(heard.last(), RTA_OIF, &oif) {
+        let heard = told_of(NET, RTM_NEWROUTE, CREATE, &single);
+        if heard.len() != 1
+            || !has(heard.last(), RTA_VIA, &router)
+            || !has(heard.last(), RTA_OIF, &oif)
+        {
             return Err("an IPv6 router of an IPv4 route is not shown");
         }
         if heard
@@ -715,8 +729,11 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
         }
         let (dev, next_hop) = way(1).ok_or("a route through an IPv6 router leads nowhere")?;
         let mac = || crate::arp_cache::lookup(&dev, next_hop);
-        if dev != DEVS[0] || mac().is_some() {
-            return Err("a neighbour that nobody told of has an address");
+        // The device is a dummy, which asks nobody (IFF_NOARP): a neighbour that nobody told
+        // of has the address of the device (`ndisc_constructor`).
+        let of_device = crate::iface::flags::noarp_ha(&dev);
+        if dev != DEVS[0] || of_device.is_none() || mac() != of_device {
+            return Err("a neighbour that nobody told of has an address of its own");
         }
         let neigh = Neigh {
             iface: dev.clone(),
@@ -746,9 +763,7 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
         let mut hops = hop(oifs[0], RTA_VIA, &router);
         hops.extend_from_slice(&hop(oifs[1], RTA_VIA, &via(&ROUTER)));
         let several = route(&[(RTA_MULTIPATH, &hops)]);
-        let heard = told(|| {
-            new(NET, &several);
-        });
+        let heard = told_of(NET, RTM_NEWROUTE, CREATE, &several);
         let mut shown = hop(oifs[0], RTA_VIA, &router);
         shown.extend_from_slice(&hop(oifs[1], RTA_GATEWAY, &ROUTER));
         if !has(heard.last(), RTA_MULTIPATH, &shown) {
@@ -770,6 +785,237 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", an_ipv4_route_has_an_ipv6_router);
+
+/// `rtmsg_fib`: the message about an IPv4 route has what the table has of it, and its flags
+/// say how it came there (`fib_table_insert`). Nobody is told of a request that changes
+/// nothing.
+fn a_message_about_a_route_is_that_of_the_table() -> TestResult {
+    const NET: u64 = 0x6e73_72a8;
+    const APPEND: u16 = NLM_F_CREATE | NLM_F_APPEND;
+    let word = |m: &Vec<u8>, at: usize| u16::from_ne_bytes([m[at], m[at + 1]]);
+    with_devices(NET, |oifs| {
+        let oif = [oifs[0].to_ne_bytes(), oifs[1].to_ne_bytes()];
+        let out_of = |dev: usize| {
+            // To IPv4 a gateway of 0 is none.
+            let attrs = [(RTA_GATEWAY, &[0u8; 4][..]), (RTA_OIF, &oif[dev][..])];
+            let mut route = route_body(AF_INET, 24, TABLE_MAIN, RTN_UNICAST, &NEAR, &attrs);
+            // RT_SCOPE_LINK.
+            route[6] = 253;
+            route
+        };
+        let steps = [
+            (RTM_NEWROUTE, CREATE, 0, Some(NLM_F_CREATE | NLM_F_EXCL)),
+            (RTM_NEWROUTE, APPEND, 1, Some(APPEND)),
+            // The very same route as the first, and then another in its place.
+            (RTM_NEWROUTE, REPLACE, 0, None),
+            (RTM_DELROUTE, 0, 1, Some(0)),
+            (RTM_NEWROUTE, REPLACE, 1, Some(NLM_F_REPLACE)),
+            (RTM_DELROUTE, 0, 1, Some(0)),
+        ];
+        for (msg_type, flags, dev, want) in steps {
+            let heard = told_of(NET, msg_type, flags, &out_of(dev));
+            let about: Vec<_> = heard.iter().map(|m| (word(m, 4), word(m, 6))).collect();
+            let want: Vec<_> = want.into_iter().map(|flags| (msg_type, flags)).collect();
+            if about != want {
+                return Err("the messages do not say how the table changed");
+            }
+            let is_whole = |m: &Vec<u8>| {
+                find_rtattr(m, 12, RTA_OIF).as_deref() == Some(&oif[dev][..])
+                    && find_rtattr(m, 12, RTA_TABLE).as_deref()
+                        == Some(&TABLE_MAIN.to_ne_bytes()[..])
+                    && find_rtattr(m, 12, RTA_GATEWAY).is_none()
+            };
+            if !heard.iter().all(is_whole) {
+                return Err("a message has not what the table has of the route");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", a_message_about_a_route_is_that_of_the_table);
+
+/// The device and the last byte of the router of each next hop that the message `m` about
+/// an IPv6 route shows, in its order.
+fn hops6_in(m: &[u8]) -> Vec<(u32, u8)> {
+    let word = |raw: &[u8], at: usize| {
+        let raw = raw.get(at..at + 4).and_then(|raw| raw.try_into().ok());
+        raw.map_or(0, u32::from_ne_bytes)
+    };
+    let Some(paths) = find_rtattr(m, 12, RTA_MULTIPATH) else {
+        let oif = find_rtattr(m, 12, RTA_OIF).unwrap_or_default();
+        let router = find_rtattr(m, 12, RTA_GATEWAY).unwrap_or_default();
+        return Vec::from([(word(&oif, 0), router.last().copied().unwrap_or(0))]);
+    };
+    // `struct rtnexthop` with one RTA_GATEWAY.
+    let of = |path: &[u8]| (word(path, 4), path.last().copied().unwrap_or(0));
+    paths.chunks(8 + 4 + 16).map(of).collect()
+}
+
+/// `rt6_fill_node`, `inet6_rt_notify`: the message about an IPv6 route has what the table
+/// has of it, the new next hop before those that it joins, and its flags say how it came
+/// there (`fib6_add_rt2node`). One message tells of several next hops that come or go
+/// together (`ip6_route_mpath_notify`, `__ip6_del_rt_siblings`), and if one of them is
+/// refused, others tell that those before it went again.
+fn a_message_about_an_ipv6_route_is_that_of_the_table() -> TestResult {
+    const NET: u64 = 0x6e73_72a9;
+    const APPEND: u16 = NLM_F_CREATE | NLM_F_APPEND;
+    let router = |last: u8| {
+        let mut router = ROUTER6;
+        router[15] = last;
+        router
+    };
+    let route =
+        |attrs: &[(u16, &[u8])]| route_body(AF_INET6, 64, TABLE_MAIN, RTN_UNICAST, &NEAR6, attrs);
+    with_devices(NET, |oifs| {
+        let [a, b] = oifs;
+        let one = |(oif, last): (u32, u8)| {
+            route(&[(RTA_OIF, &oif.to_ne_bytes()), (RTA_GATEWAY, &router(last))])
+        };
+        let two = |first: (u32, u8), second: (u32, u8)| {
+            let routers = [router(first.1), router(second.1)];
+            let raw = hops(&[(first.0, 1, &routers[0]), (second.0, 1, &routers[1])]);
+            route(&[(RTA_MULTIPATH, &raw)])
+        };
+        type Step = (u16, u16, Vec<u8>, Vec<(u16, Vec<(u32, u8)>)>);
+        let all = Vec::from([(a, 1), (b, 2), (a, 3), (b, 4)]);
+        let steps: [Step; 12] = [
+            (
+                RTM_NEWROUTE,
+                CREATE,
+                one((a, 1)),
+                Vec::from([(CREATE, Vec::from([(a, 1)]))]),
+            ),
+            (
+                RTM_NEWROUTE,
+                APPEND,
+                one((b, 2)),
+                Vec::from([(APPEND, Vec::from([(b, 2), (a, 1)]))]),
+            ),
+            // Nothing changes.
+            (RTM_NEWROUTE, NLM_F_CREATE, one((a, 1)), Vec::new()),
+            (
+                RTM_NEWROUTE,
+                REPLACE,
+                one((a, 3)),
+                Vec::from([(NLM_F_REPLACE, Vec::from([(a, 3)]))]),
+            ),
+            (
+                RTM_DELROUTE,
+                0,
+                route(&[]),
+                Vec::from([(0, Vec::from([(a, 3)]))]),
+            ),
+            (
+                RTM_NEWROUTE,
+                CREATE,
+                two((a, 1), (b, 2)),
+                Vec::from([(NLM_F_CREATE, all[..2].to_vec())]),
+            ),
+            (
+                RTM_NEWROUTE,
+                APPEND,
+                two((a, 3), (b, 4)),
+                Vec::from([(APPEND, all.clone())]),
+            ),
+            (RTM_DELROUTE, 0, route(&[]), Vec::from([(0, all)])),
+            // A next hop that is named twice.
+            (RTM_NEWROUTE, NLM_F_CREATE, two((a, 5), (a, 5)), Vec::new()),
+            (
+                RTM_NEWROUTE,
+                CREATE,
+                one((a, 5)),
+                Vec::from([(CREATE, Vec::from([(a, 5)]))]),
+            ),
+            (
+                RTM_NEWROUTE,
+                NLM_F_CREATE,
+                two((a, 6), (a, 5)),
+                Vec::from([
+                    (NLM_F_CREATE, Vec::from([(a, 6), (a, 5)])),
+                    (0, Vec::from([(a, 6)])),
+                ]),
+            ),
+            (
+                RTM_DELROUTE,
+                0,
+                route(&[]),
+                Vec::from([(0, Vec::from([(a, 5)]))]),
+            ),
+        ];
+        for (msg_type, flags, body, want) in steps {
+            let heard = told_of(NET, msg_type, flags, &body);
+            let about = |m: &Vec<u8>| (u16::from_ne_bytes([m[6], m[7]]), hops6_in(m));
+            if heard.iter().map(about).collect::<Vec<_>>() != want {
+                return Err("the messages do not say how the IPv6 routes changed");
+            }
+            let is_whole = |m: &Vec<u8>| {
+                find_rtattr(m, 12, RTA_TABLE).as_deref() == Some(&TABLE_MAIN.to_ne_bytes()[..])
+                    && find_rtattr(m, 12, RTA_PRIORITY).as_deref()
+                        == Some(&1024u32.to_ne_bytes()[..])
+                    && find_rtattr(m, 12, RTA_DST).as_deref() == Some(&NEAR6[..])
+            };
+            if !heard.iter().all(is_whole) {
+                return Err("a message has not what the table has of the IPv6 route");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/nexthop",
+    a_message_about_an_ipv6_route_is_that_of_the_table
+);
+
+/// `ip6_route_info_create_nh`: the source that an IPv6 route prefers is an address of this
+/// host. What tells of the route shows it, and `ip -6 route get` takes it.
+fn an_ipv6_route_prefers_an_address_of_the_host() -> TestResult {
+    use crate::ipv6::addrs::{configure_in, Ifa6Config, IFA_F_NODAD};
+    const NET: u64 = 0x6e73_72aa;
+    let own = |last: u8| {
+        let mut own = NEAR6;
+        (own[5], own[15]) = (2, last);
+        own
+    };
+    with_devices(NET, |oifs| {
+        for last in [1, 2] {
+            let config = Ifa6Config {
+                flags: IFA_F_NODAD,
+                ..Ifa6Config::default()
+            };
+            if configure_in(NET, DEVS[1], own(last), 128, config).is_err() {
+                return Err("a device takes no address");
+            }
+        }
+        let oif = oifs[0].to_ne_bytes();
+        let route = |source: &[u8; 16]| {
+            let attrs = [(RTA_OIF, &oif[..]), (RTA_PREFSRC, &source[..])];
+            route_body(AF_INET6, 64, TABLE_MAIN, RTN_UNICAST, &NEAR6, &attrs)
+        };
+        if new(NET, &route(&own(9))) != -EINVAL {
+            return Err("a route prefers an address that the host has not");
+        }
+        let source = |m: &[u8]| find_rtattr(m, 12, RTA_PREFSRC);
+        for (flags, last) in [(CREATE, 1), (REPLACE, 2)] {
+            let heard = told_of(NET, RTM_NEWROUTE, flags, &route(&own(last)));
+            let shown = heard.first().and_then(|m| source(m));
+            if shown.as_deref() != Some(&own(last)[..]) {
+                return Err("the message about a route has not the source that it prefers");
+            }
+            let mut dst = NEAR6;
+            dst[15] = 7;
+            let mut ask = Vec::from([AF_INET6, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            push_rtattr(&mut ask, RTA_DST, &dst);
+            let ask = frame_message(RTM_GETROUTE, NLM_F_REQUEST, 8, 0, &ask);
+            let answer = build_dump_in(NET, &ask);
+            let taken = answer.first().and_then(|m| source(m));
+            if taken.as_deref() != Some(&own(last)[..]) {
+                return Err("packets do not take the source that their route prefers");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", an_ipv6_route_prefers_an_address_of_the_host);
 
 /// `fib_check_nh_v4_gw`, `ip_neigh_gw4`: 255.0.0.1 and up, but for the broadcast address,
 /// are routers and destinations like others, with routes through IPv6 routers beside
@@ -820,12 +1066,14 @@ fn a_router_from_255_0_0_1_is_one_like_others() -> TestResult {
         {
             return Err("a packet does not go to the router of its route");
         }
-        // Its neighbour is asked for by ARP, and is none of the IPv6 router.
+        // Its neighbour is one of ARP, and none of the IPv6 router, which has the address of
+        // the device, as nobody is asked on a dummy (IFF_NOARP).
+        let of_device = crate::iface::flags::noarp_ha(DEVS[0]);
         crate::arp_cache::insert(DEVS[0], HIGH, MAC);
         let known = crate::arp_cache::lookup(DEVS[0], HIGH);
         let other = crate::arp_cache::lookup(DEVS[0], Gateway::V6(ROUTER6));
         crate::arp_cache::remove(DEVS[0], HIGH);
-        if known != Some(MAC) || other.is_some() {
+        if known != Some(MAC) || of_device.is_none() || other != of_device {
             return Err("two routers have one neighbour");
         }
         let table = crate::route::snapshot_in(NET);
@@ -919,9 +1167,7 @@ fn a_route_through_a_large_group_has_all_next_hops() -> TestResult {
         if add(NET, CREATE, &group(9000, &members)) != 0 {
             return Err("a large group was refused");
         }
-        let heard = told(|| {
-            new(NET, &route4(9000));
-        });
+        let heard = told_of(NET, RTM_NEWROUTE, CREATE, &route4(9000));
         if heard.last().and_then(paths) != whole {
             return Err("the listeners do not see all next hops");
         }

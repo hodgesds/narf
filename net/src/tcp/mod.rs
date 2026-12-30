@@ -10,13 +10,15 @@
 //!   `Shutdown` / `DropCause` value spaces.
 //! - [`retransmit`] — RFC 6298 RTO computation + Karn's algorithm.
 //! - [`comp_sack`] — one ACK for several segments past a gap.
-//! - [`congestion`] — CUBIC (RFC 9438) + NewReno (RFC 5681) + BBR v1 (Linux tcp_bbr).
+//! - [`congestion`] — NewReno (RFC 5681) + BBR v1 (Linux tcp_bbr).
+//! - [`cubic`] — CUBIC (RFC 9438).
 //! - [`sack`] — RFC 2018 selective ACK book-keeping.
 //! - [`rack`] — RFC 8985 RACK loss detection + Tail Loss Probe, wired into `core`.
 //! - [`recovery`] — the transmit timer, giving up, loss probes, undo.
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
 //! - [`flow_label`] — the flow labels of IPv6 segments.
 //! - [`ip_fields`] — what the socket says for the IP headers of its segments.
+//! - [`ext_headers`] — the IPv6 extension headers of its segments.
 //! - [`dst`] — what a connection takes from the metrics of its route.
 //! - [`mem`] — what the buffers of a connection may take.
 //! - `metrics` — what connections found out about the path, for the next ones.
@@ -53,10 +55,12 @@ pub mod backlog;
 pub mod comp_sack;
 pub mod congestion;
 pub mod core;
+pub mod cubic;
 pub mod defer;
 pub mod delack;
 pub mod delivery;
 pub mod dst;
+pub mod ext_headers;
 mod fin_wait;
 pub mod flow_label;
 pub(crate) mod icmp_error;

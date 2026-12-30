@@ -24,7 +24,7 @@ const NEAR: [u8; 4] = [198, 51, 100, 0];
 const NEAR6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// `struct rtnexthop` for each device, weight and gateway.
-fn hops(hops: &[(u32, u8, &[u8])]) -> Vec<u8> {
+pub(super) fn hops(hops: &[(u32, u8, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     for (ifindex, weight, gateway) in hops {
         let len = 8 + if gateway.is_empty() {

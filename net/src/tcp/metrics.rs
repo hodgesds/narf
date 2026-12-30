@@ -277,11 +277,6 @@ fn with<R>(
     Some(f(&mut chain[at]))
 }
 
-/// `bytes` of a window in segments.
-fn segments(t: &Tcb, bytes: u32) -> u32 {
-    bytes / t.cong.mss.max(1)
-}
-
 /// `tcp_update_metrics`: the open connection `t` ends.
 pub(super) fn update(t: &Tcb) {
     if t.ctl.no_metrics_save.is_on() {
@@ -296,11 +291,8 @@ pub(super) fn update(t: &Tcb) {
     let learned = Learned {
         srtt,
         mdev: microseconds(t.rtt.mdev_ns),
-        cwnd: segments(t, t.cong.cwnd),
-        ssthresh: match t.cong.ssthresh {
-            INFINITE_SSTHRESH => INFINITE_SSTHRESH,
-            bytes => segments(t, bytes),
-        },
+        cwnd: t.cong.cwnd,
+        ssthresh: t.cong.ssthresh,
         open: t.loss.ca_state == CaState::Open,
         reordering: t.rack.reordering,
         usual_reordering: t.rack.reordering == t.ctl.reordering.unsigned(),
@@ -323,13 +315,11 @@ pub(super) fn init(t: &mut Tcb) {
     let known = with(&ends, &|| t.dst.get(), false, |block| *block);
     let mut rtt = 0;
     if let Some(known) = known {
-        let mss = t.cong.mss;
         if let Some(most) = known.cwnd_clamp() {
             t.cong.cwnd_clamp = most;
         }
         if known.get(Value::SsThresh) != 0 && !t.ctl.no_ssthresh_metrics_save.is_on() {
-            let ssthresh = known.get(Value::SsThresh).min(t.cong.cwnd_clamp);
-            t.cong.ssthresh = ssthresh.saturating_mul(mss);
+            t.cong.ssthresh = known.get(Value::SsThresh).min(t.cong.cwnd_clamp);
         }
         if known.get(Value::Reordering) != 0 {
             t.rack.reordering = known.get(Value::Reordering);

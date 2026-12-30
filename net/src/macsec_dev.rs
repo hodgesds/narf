@@ -654,6 +654,7 @@ fn newlink_locked(
     crate::iface::set_ndo_open_stop(&name, macsec_open_stop);
     crate::iface::set_device_control(&name, TcbArc::new(MacsecControl { dev: dev.clone() }));
     // netif_stacked_transfer_operstate.
+    crate::iface::starts_with_carrier(&name);
     crate::iface::set_link_metadata(&name, real.carrier, None, None);
     GENERATION.fetch_add(1, Ordering::AcqRel);
     Ok(dev)

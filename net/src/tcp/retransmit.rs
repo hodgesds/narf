@@ -283,8 +283,10 @@ pub struct OutSeg {
     pub flags: u8,
     /// `tx.delivered`: `tp->delivered` when the segment was sent.
     pub delivered: u32,
-    /// `tcp_skb_seglen`: the data of the longest packet it last went out in. A
-    /// super-frame that the device cut counts as one packet.
+    /// `tcp_skb_pcount`: how many segments it went out in, each of which is one
+    /// in the congestion window.
+    pub segs: u32,
+    /// `tcp_skb_seglen`: the data of the longest of them.
     pub seglen: u32,
     pub mark: super::delivery::Mark,
 }
@@ -304,6 +306,28 @@ impl OutSeg {
         self.spread_cycles != 0
     }
 
+    /// `skb->len`: its bytes of data.
+    #[inline]
+    pub fn data_len(&self) -> u32 {
+        self.len - u32::from(self.flags & crate::pkt_tcp::FLAG_FIN != 0)
+    }
+
+    /// How many segments its first `head` bytes of data make and how many the rest,
+    /// which may be a FIN alone, where the path takes `mss` bytes (`tcp_fragment`,
+    /// `tcp_trim_head`: `tcp_set_skb_tso_segs`). Of a record that holds shorter ones the
+    /// first part has its share of them.
+    pub fn parts(&self, head: u32, mss: u32) -> (u32, u32) {
+        let data = self.data_len();
+        if self.segs > segments_of(data, mss) {
+            let share = u64::from(self.segs) * u64::from(head);
+            let share = share.div_ceil(u64::from(data.max(1))) as u32;
+            let share = share.clamp(1, self.segs - 1);
+            return (share, self.segs - share);
+        }
+        let tail = data.saturating_sub(head);
+        (segments_of(head, mss), segments_of(tail, mss))
+    }
+
     /// End of the sequence-space range this segment covers
     /// (exclusive). The retransmit queue uses this to find
     /// segments that are now fully acked.
@@ -313,11 +337,50 @@ impl OutSeg {
     }
 }
 
+/// `tcp_set_skb_tso_segs`: how many segments of `mss` bytes `len` bytes of data make. A
+/// segment without data is one too.
+pub(crate) fn segments_of(len: u32, mss: u32) -> u32 {
+    len.div_ceil(mss.max(1)).max(1)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    /// `tcp_set_skb_tso_segs`: how many segments the two parts of a record are.
+    fn parts_of_a_record_have_their_segments() -> narf_kernel_test::TestResult {
+        use crate::pkt_tcp::FLAG_FIN;
+        let parts = |len: u32, segs: u32, head: u32, flags: u8| {
+            let record = OutSeg {
+                seq: 1,
+                len,
+                sent_at_cycles: 0,
+                spread_cycles: 0,
+                retransmitted: false,
+                lost: false,
+                resent: false,
+                sacked: false,
+                flags,
+                delivered: 0,
+                segs,
+                seglen: 1000,
+                mark: Default::default(),
+            };
+            record.parts(head, 1000)
+        };
+        // One segment that is cut, and a frame that the device cut.
+        narf_kernel_test::kt_assert_eq!(parts(1000, 1, 400, 0), (1, 1));
+        narf_kernel_test::kt_assert_eq!(parts(3500, 4, 2000, 0), (2, 2));
+        // The FIN by itself.
+        narf_kernel_test::kt_assert_eq!(parts(2001, 2, 2000, FLAG_FIN), (2, 1));
+        // Ten segments of 100 bytes that share the record.
+        narf_kernel_test::kt_assert_eq!(parts(1000, 10, 300, 0), (3, 7));
+        narf_kernel_test::kt_assert_eq!(parts(1000, 10, 999, 0), (9, 1));
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/retransmit", parts_of_a_record_have_their_segments);
 
     /// `tcp_rtt_estimator`'s first measurement: mdev = 2R ("make sure
     /// rto = 3*rtt"), and RTO = R + max(2R, 200 ms).

@@ -587,6 +587,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     iface::set_hw_features(&name, main::BOND_VLAN_FILTER, main::BOND_VLAN_FILTER);
     iface::set_ndo_open_stop(&name, main::bond_open_stop);
     // `netif_carrier_off(bond_dev)`.
+    iface::starts_with_carrier(&name);
     iface::set_link_metadata(&name, false, None, None);
     proc::proc_add_dev(&name, net_ns_id);
     if let Some(raw) = data {

@@ -46,7 +46,8 @@ pub(crate) fn sys_munlock(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    match as_ref.munlock_range(VirtAddr::new(start), len) {
+    let unlock = || as_ref.munlock_range(VirtAddr::new(start), len);
+    match with_shm_modify(&as_ref, start, start + len, unlock) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         // Linux munlock(2): EINVAL for an out-of-range request, else ENOMEM for
         // a range that spans an unmapped hole.

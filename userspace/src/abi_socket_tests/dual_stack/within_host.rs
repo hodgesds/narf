@@ -59,7 +59,7 @@ fn smoke_abi_tcp_maxseg_within_the_host() -> TestResult {
     const PORT: u16 = 46_464;
     const TCP_MAXSEG: u64 = 2;
     const TCP_INFO: u64 = 11;
-    const HALF_WINDOW: u32 = 32_768;
+    const WINDOW: i32 = 65_536;
     let shown = |fd: u64| -> Result<[u32; 3], &'static str> {
         let read = sockopt_get_int(fd, IPPROTO_TCP, TCP_MAXSEG)? as u32;
         let mut info = [0u8; 104];
@@ -77,6 +77,10 @@ fn smoke_abi_tcp_maxseg_within_the_host() -> TestResult {
                 let listener = bound(at, SOCK_STREAM, PORT)?;
                 let client = socket_for(at, SOCK_STREAM)?;
                 for (fd, own) in [(client, ours), (listener, theirs)] {
+                    // The window is half of what SO_RCVBUF doubles.
+                    if sockopt_set_int(fd, SOL_SOCKET, so::SO_RCVBUF, WINDOW)? != 0 {
+                        return Err("SO_RCVBUF was refused");
+                    }
                     if own != 0 && sockopt_set_int(fd, IPPROTO_TCP, TCP_MAXSEG, own)? != 0 {
                         return Err("TCP_MAXSEG was refused");
                     }
@@ -91,7 +95,7 @@ fn smoke_abi_tcp_maxseg_within_the_host() -> TestResult {
                     0 => of_lo,
                     own => own as u32 - 12,
                 });
-                let mss = announced[0].min(announced[1]).min(HALF_WINDOW);
+                let mss = announced[0].min(announced[1]).min(WINDOW as u32 / 2);
                 if shown(client)? != [mss, mss, announced[0]] {
                     return Err("the end that connects shows another MSS");
                 }

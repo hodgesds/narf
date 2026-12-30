@@ -1313,7 +1313,8 @@ shared or file mapping, `MADV_DOFORK` on a device's, `MADV_DODUMP` on a special
 one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole.
 `MADV_SEQUENTIAL`, `MADV_RANDOM` and `MADV_NORMAL` set or clear `SEQ_READ` and
 `RAND_READ` in the same way; what a program uses through such a mapping does not stay
-in memory for that. A fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
+in memory for that. `MADV_HUGEPAGE` and `MADV_NOHUGEPAGE` set `HUGEPAGE` or `NO_HUGEPAGE`,
+which only `smaps` and the cuts show. A fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
 or memory policy, and has a `WIPE_ON_FORK` one empty. A driver's own
 `VM_DONTCOPY` and `VM_DONTDUMP` stay in the mapping's owner row.
 
@@ -1710,8 +1711,8 @@ call again. A signal or the SO_RCVTIMEO timeout ends it as described for
 sends above.
 A `FileOps` read that answers `FsError::Restart` (`-ERESTARTSYS`: a
 `/dev/hwrng` read that a signal or the freezer stopped before its first
-byte) leaves `read`, `readv`, `pread64`, `preadv` and `sendfile`
-with a restart-pending frame (`splice` refuses character devices): the task freezes there if it has to, and the
+byte), or such a write (one to `memory.reclaim`), leaves `read`, `readv`, `pread64`, `preadv`,
+`sendfile`, `write`, `writev`, `pwrite64` and `pwritev` with a restart-pending frame (`splice` refuses character devices): the task freezes there if it has to, and the
 call runs again, `O_NONBLOCK` or not, unless a handler without `SA_RESTART`
 makes it `EINTR`. In an `io_submit` request it is `-EINTR` (`aio_rw_done`).
 These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
@@ -2005,6 +2006,17 @@ inputs currently fail closed because their `FileOps` do not expose Linux's
 transactional `splice_read` source operation. The generic non-pipe splice
 source is limited to regular and block-backed files; character devices such
 as `/dev/zero` likewise return `EINVAL` when they lack that operation.
+Into a socket each piece of `sendfile(2)`, 64 KiB, but the one that completes the request
+goes with `MSG_MORE` (`splice_direct_to_actor`). If the file ends before that,
+`SocketFile::splice_eof` has the socket send what waits (`sock_splice_eof`): TCP, the open
+record of kernel TLS, and UDP over IPv4. `splice(2)` from a pipe makes one message of 16 pipe
+buffers, with `MSG_MORE` if the pipe holds more of what was asked for or with
+`SPLICE_F_MORE` (`pipe::splice_to_socket`).
+Where a socket that blocks has no room for the rest, both wait for it in the call
+(`copy_and_wait`, `sk_stream_wait_memory`). They return less than was asked for only at the
+end of the input, or after a signal, an error or the time of `SO_SNDTIMEO`; if nothing was
+moved, a signal makes the call again, or ends it with `EINTR` where `SO_SNDTIMEO` is set, and
+the time ends it with `EAGAIN`. Another error of the socket is that of send(2).
 `copy_file_range(2)` likewise serializes and commits implicit positions through
 the pinned descriptions. Explicit `loff_t` imports and write-backs use guarded
 user copies, so an unmapped or concurrently protected offset word returns
@@ -2219,18 +2231,29 @@ of what it replaces in the same VMA transaction, and with them the lifetime
 they hold (a perf ring's last mapping closes the ring); it refuses with
 `EINVAL` to cut an unsplittable mapping in two.
 `SHM_RDONLY` and `SHM_EXEC` produce the corresponding shared VMA permissions.
-Attachments retain their original detach address across VMA splits and partial
-replacement. A single mm-level transaction serializes SysV VMA creation,
+Attachments retain their detach address, where the first byte of the segment is or would
+be, across VMA splits, partial replacement and a move of a part. A single mm-level transaction serializes SysV VMA creation,
 fixed-range punching, attachment publication/removal, and `shm_nattch` changes
 across `CLONE_VM` siblings. SysV VMAs carry an internal provenance marker;
 ordinary `munmap(2)` inspects the affected range under the mm-level VMA
 transaction and bypasses SysV owner/attachment registries when none overlap,
 so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 `MAP_FIXED`, `SHM_REMAP`, and an
-`MREMAP_FIXED` destination replacement update `shm_nattch`; a
-later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
-logical attachment. Fork duplicates each inherited attachment and its count,
-in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
+`MREMAP_FIXED` destination replacement update `shm_nattch`. It counts VMAs, as
+`shm_open` and `shm_close` do, and an attachment keeps a list of its own of them, by
+Linux's rules for what is one VMA (`vma_modify`). `mprotect`, `mlock`, `mlock2`,
+`munlock`, `madvise`, `mseal`, `mbind` and `set_mempolicy_home_node` on a part cut the
+VMA at the ends of the range (`with_shm_modify`), and each new VMA sets `shm_atime` and
+`shm_lpid`. A part that is then like the VMA beside it goes to that one instead. VMAs
+that become alike stay as many, as they have a `close`. A range that goes sets
+`shm_dtime` and `shm_lpid`, also when it is only a part of an attachment, and
+`shm_atime` too if a VMA was cut for that. `mremap` moves each VMA of its range, lengthens
+only one (`EFAULT`), and a part that comes back beside a like one is one VMA with it. A
+later `shmdt(2)` removes the lowest VMA that fits its address, whatever its length, and
+those of the same `shmat` that fit and end within the segment. What `mremap` added past
+the end of the segment stays if `mprotect` made VMAs of its own of it. Fork duplicates each inherited attachment and its count,
+in the VMA transaction that copies the mappings (`fork_address_space_shm`), with the VMAs
+that a change of another thread has made until then, since
 the child finds the segment's pages through its attachments; `shmat` prepares the
 attachment before the mapping and publishes both in one such transaction.
 `CLONE_VM` processes share one mm-level attachment; exec and final
@@ -5567,8 +5590,11 @@ the flags of the first part count.
 `IP_OPTIONS` gives every packet of such a socket options (`narf_net::ip_options`:
 checked, `EINVAL`, and compiled as `ip_options_compile`), and the options with the
 names of the extension headers give it those (`ipv6_set_opt_hdr`), unless a message
-of the send has its own. A stream socket checks `IP_OPTIONS` and reads them back,
-its segments have none, and it has no such extension headers. With
+of the send has its own. The segments of a stream socket have its extension headers
+(`narf_net::tcp::ext_headers`), and an accepted socket has those of its listener.
+`IPV6_2292PKTOPTIONS` sets all of them at once from the messages in its value, at most 64 KiB
+(`ipv6_datagram_send_ctl`), and an empty value takes them away. A stream socket checks `IP_OPTIONS` and
+reads them back, and its segments have none. With
 `IPV6_FLOWINFO_SEND` the flow label is that of the `sockaddr` of the send or of the
 connect, for TCP too. A packet that is not bound to a device leaves by that of
 `IPV6_PKTINFO`, then by `IPV6_MULTICAST_IF` or `IPV6_UNICAST_IF`.
@@ -5705,8 +5731,10 @@ interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
-authorizes its one device. Invalid MTU, hardware type, or address values
-return `EINVAL`. `SIOCSIFFLAGS` sets all the flags of `iface::flags` to those of
+authorizes its one device. An invalid MTU, hardware type or IPv4 address is
+`EINVAL`, a hardware address of zeros or of a group `EADDRNOTAVAIL`
+(`eth_prepare_mac_addr_change`), and a request that the device does not have
+`EOPNOTSUPP`. `SIOCSIFFLAGS` sets all the flags of `iface::flags` to those of
 `ifr_flags`, and the listeners of `RTNLGRP_LINK` hear of those that changed.
 
 The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous

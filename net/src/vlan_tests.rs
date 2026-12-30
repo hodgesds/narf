@@ -1041,6 +1041,7 @@ fn smoke_vlan_follows_real_device() -> TestResult {
         return TestResult::Fail("carrier did not follow the real device up");
     }
     let _ = iface::set_link_metadata(IFACE, false, None, None);
+    iface::linkwatch_run_queue();
     if carrier(name) {
         return TestResult::Fail("carrier did not follow the real device down");
     }

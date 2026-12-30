@@ -293,8 +293,8 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
                 && (!perms.contains(RegionPerms::SOFT_CLEAN) || vm_flags.pfn_map),
         ),
         ("mm", perms.contains(RegionPerms::BPF_RAM)),
-        ("hg", advised(2)),
-        ("nh", advised(3)),
+        ("hg", advised(2) || perms.contains(RegionPerms::HUGEPAGE)),
+        ("nh", advised(3) || perms.contains(RegionPerms::NO_HUGEPAGE)),
         ("mg", perms.contains(RegionPerms::MERGEABLE)),
     ] {
         if set {

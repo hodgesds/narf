@@ -499,6 +499,7 @@ fn create(
     // `wg_setup`.
     crate::iface::flags::setup_headerless(&name, IFF_POINTOPOINT | IFF_NOARP);
     // A software tunnel has carrier whenever it is up.
+    crate::iface::starts_with_carrier(&name);
     crate::iface::set_link_metadata(&name, true, None, None);
     Ok(name)
 }

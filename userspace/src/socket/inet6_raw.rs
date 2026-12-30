@@ -7,7 +7,6 @@
 
 use core::net::{IpAddr, SocketAddr};
 
-use narf_net::ipv6::addrs;
 use narf_net::ipv6::echo::Within;
 use narf_net::ipv6::icmp6_sock::{self, Alert, Icmp6Rx, Raw6Place};
 use narf_net::ipv6::raw::Received;
@@ -64,7 +63,7 @@ pub(super) fn way_to(
     let source = if flow.src != ANY6 {
         flow.src
     } else {
-        addrs::source_preferring(ns, &iface, to, flow.prefs).ok_or(SockError::AddrNotAvail)?
+        route::source_in(ns, to, &iface, flow).ok_or(SockError::AddrNotAvail)?
     };
     Ok(Way {
         iface,

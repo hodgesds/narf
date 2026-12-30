@@ -52,23 +52,24 @@ pub(crate) fn sys_mlock2(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let result = if a.arg2 as u32 & MLOCK_ONFAULT != 0 {
+    let lock = || {
+        if a.arg2 as u32 & MLOCK_ONFAULT == 0 {
+            return as_ref.mlock_range_limited_interruptible(
+                VirtAddr::new(start),
+                len,
+                authority.limit_bytes,
+                authority.bypass_limit,
+                current_task_fatal_signal_pending,
+            );
+        }
         as_ref.mlock_range_onfault_limited(
             VirtAddr::new(start),
             len,
             authority.limit_bytes,
             authority.bypass_limit,
         )
-    } else {
-        as_ref.mlock_range_limited_interruptible(
-            VirtAddr::new(start),
-            len,
-            authority.limit_bytes,
-            authority.bypass_limit,
-            current_task_fatal_signal_pending,
-        )
     };
-    match result {
+    match with_shm_modify(&as_ref, start, start + len, lock) {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         Err(error) => ctx.set_return(errno_ret(super::handler_sys_mlock::mlock_errno(error))),
     }

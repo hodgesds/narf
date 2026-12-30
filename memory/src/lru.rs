@@ -6,7 +6,8 @@
 // `lru_activate`, `lru_deactivate`, `lru_deactivate_file`, `lru_lazyfree`, `lru_move_tail`,
 // `folio_batch_move_lru`, `lru_add_drain`), mm/vmscan.c (`isolate_lru_folios`,
 // `move_folios_to_lru`), mm/memcontrol.c (`mem_cgroup_update_lru_size`,
-// `lru_reparent_memcg`).
+// `lru_reparent_memcg`, `mem_cgroup_iter`, `invalidate_reclaim_iterators`),
+// kernel/cgroup/cgroup.c (`css_next_descendant_pre`).
 
 //! The pages of programs and of files, in the order of their last use.
 //!
@@ -235,16 +236,19 @@ pub(crate) struct Lruvec {
     pub(crate) refaults: [AtomicU64; 2],
     /// `cost`, likewise.
     pub(crate) cost: IrqSafeSpinLock<[Cost; 2]>,
-    /// Where partial walks through the cgroups below go on (`mem_cgroup_reclaim_iter`).
-    pub(crate) cursor: AtomicU32,
-    /// `nr_deferred` of the objects that are charged to the cgroup and those below it.
-    pub(crate) deferred: AtomicU64,
+    /// The cgroup that partial walks through those below met last (`position` and `generation`
+    /// of `mem_cgroup_reclaim_iter`), and how often they came to the end ([`Turns`]).
+    cursor: AtomicU32,
+    cycle: AtomicU32,
     /// `LRUVEC_CGROUP_CONGESTED`: reclaim for the cgroup met no dirty page that is not being
     /// written already.
     pub(crate) congested: AtomicBool,
 }
 
 impl Lruvec {
+    /// `cursor` of a walk that comes to its root next.
+    const START: u32 = u32::MAX;
+
     const fn new() -> Self {
         const NONE: Ends = Ends {
             newest: 0,
@@ -263,8 +267,8 @@ impl Lruvec {
             counted: [const { AtomicU64::new(0) }; COUNTED],
             refaults: [const { AtomicU64::new(0) }; 2],
             cost: IrqSafeSpinLock::new([NO_COST; 2]),
-            cursor: AtomicU32::new(0),
-            deferred: AtomicU64::new(0),
+            cursor: AtomicU32::new(Self::START),
+            cycle: AtomicU32::new(0),
             congested: AtomicBool::new(false),
         }
     }
@@ -358,8 +362,39 @@ struct Group {
     parent: AtomicU32,
     /// It was not removed (`mem_cgroup_online`).
     online: AtomicU32,
+    /// Who needs its place in the tree though it may be gone (`css_get`): each [`Walk`] that
+    /// is there, and each cgroup below it that is gone and has its place still. Changed under
+    /// [`TREE`], as is all below.
+    refs: AtomicU32,
+    /// The cgroups with the same parent that were made next and before, 0 for none.
+    next: AtomicU32,
+    before: AtomicU32,
+    children: Children,
     nodes: [AtomicPtr<Lruvec>; MAX_NUMA_NODES],
 }
+
+/// The cgroups right below one, the oldest first (`children` of a `cgroup_subsys_state`), also
+/// those that are gone and still have [`Group::refs`]. 0 for none.
+struct Children {
+    first: AtomicU32,
+    last: AtomicU32,
+}
+
+impl Children {
+    const fn new() -> Self {
+        Self {
+            first: AtomicU32::new(0),
+            last: AtomicU32::new(0),
+        }
+    }
+}
+
+/// The cgroups right below the root.
+static TOP: Children = Children::new();
+/// Held for each change of the tree of cgroups, and by a [`Walk`] for at most [`HOPS`] from one
+/// cgroup to the next, however large the tree is. No other lock is taken under it.
+static TREE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+const HOPS: usize = 32;
 
 type GroupTable = [AtomicPtr<Group>; GROUPS_IN_TABLE];
 
@@ -413,6 +448,264 @@ fn group(id: u32) -> Option<&'static Group> {
     unsafe { table[id % GROUPS_IN_TABLE].load(Ordering::Acquire).as_ref() }
 }
 
+/// What is right below cgroup `id`, or below the root for 0. `None` if it never had lists.
+fn children(id: u32) -> Option<&'static Children> {
+    if id == 0 {
+        return Some(&TOP);
+    }
+    group(id).map(|group| &group.children)
+}
+
+impl Group {
+    /// The cgroup with these lists, `id`, is there from now on, as the newest one below
+    /// `parent`, whose cgroups are `siblings` (`online_css`). Nobody has a reference to it.
+    fn join(&self, id: u32, parent: u32, siblings: &Children) {
+        let _tree = TREE.lock();
+        if self.online.load(Ordering::Relaxed) != 0 {
+            self.unlink();
+        }
+        self.parent.store(parent, Ordering::Release);
+        let before = siblings.last.swap(id, Ordering::Relaxed);
+        self.before.store(before, Ordering::Relaxed);
+        self.next.store(0, Ordering::Relaxed);
+        group(before)
+            .map_or(&siblings.first, |before| &before.next)
+            .store(id, Ordering::Release);
+        self.online.store(1, Ordering::Release);
+    }
+
+    /// The cgroup is gone from now on. It keeps its place, and that of the one above it, for
+    /// as long as a walk is there. `false` if it was gone already.
+    fn leave(&self) -> bool {
+        let _tree = TREE.lock();
+        let was_there = self.online.swap(0, Ordering::AcqRel) != 0;
+        if was_there && self.refs.load(Ordering::Relaxed) == 0 {
+            self.unlink();
+        } else if was_there {
+            hold(self.parent.load(Ordering::Relaxed));
+        }
+        was_there
+    }
+
+    /// Take it out from among its siblings. Under [`TREE`].
+    fn unlink(&self) {
+        let Some(siblings) = children(self.parent.load(Ordering::Relaxed)) else {
+            return;
+        };
+        let next = self.next.swap(0, Ordering::Relaxed);
+        let before = self.before.swap(0, Ordering::Relaxed);
+        group(before)
+            .map_or(&siblings.first, |before| &before.next)
+            .store(next, Ordering::Release);
+        group(next)
+            .map_or(&siblings.last, |next| &next.before)
+            .store(before, Ordering::Relaxed);
+    }
+}
+
+/// `css_get`: cgroup `id`, which has a place in the tree, keeps it. Under [`TREE`].
+fn hold(id: u32) {
+    if let Some(group) = group(id) {
+        group.refs.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `css_put` after [`hold`]. If that was the last reference to a cgroup that is gone, it loses
+/// its place. The cgroup above it, 0 for none, is to be let go of next then ([`let_go`]).
+/// Under [`TREE`].
+fn put(id: u32) -> u32 {
+    let Some(group) = group(id) else {
+        return 0;
+    };
+    let left = group.refs.load(Ordering::Relaxed).saturating_sub(1);
+    group.refs.store(left, Ordering::Release);
+    if left != 0 || group.online.load(Ordering::Relaxed) != 0 {
+        return 0;
+    }
+    group.unlink();
+    group.parent.load(Ordering::Relaxed)
+}
+
+/// [`put`] cgroup `id`, and those above it that nobody else needs. Takes [`TREE`] for each.
+fn let_go(mut id: u32) {
+    while id != 0 {
+        let _tree = TREE.lock();
+        id = put(id);
+    }
+}
+
+/// Whether a walk still needs the place in the tree that cgroup `id` had: so long the number
+/// is not free for another one. That does not begin for one that is gone.
+pub fn is_walked(id: u32) -> bool {
+    group(id).is_some_and(|group| group.refs.load(Ordering::Acquire) != 0)
+}
+
+/// A walk through all that is below a cgroup and not gone, each before what is below it
+/// (`css_next_descendant_pre`). Cgroups may come and go meanwhile: one that is there from the
+/// first step to the last is met. It takes as many steps as there are cgroups below, however
+/// deep they are and however many there are elsewhere.
+pub(crate) struct Walk {
+    root: u32,
+    /// Where it is: `root` at first, and then a cgroup that it has [`hold`] of.
+    at: u32,
+}
+
+impl Walk {
+    /// Through all below cgroup `root`, everything for 0.
+    pub(crate) fn below(root: u32) -> Self {
+        Self { root, at: root }
+    }
+
+    /// The rest of [`Self::below`] `root` once it met `at`; all of it if that is gone.
+    pub(crate) fn after(root: u32, at: u32) -> Self {
+        let _tree = TREE.lock();
+        if at == root || !is_online(at) {
+            return Self::below(root);
+        }
+        hold(at);
+        Self { root, at }
+    }
+
+    /// Go to `next`, which has a place in the tree. What is to be [`let_go`] of. Under
+    /// [`TREE`].
+    fn go_to(&mut self, next: u32) -> u32 {
+        hold(next);
+        let last = core::mem::replace(&mut self.at, next);
+        if last == self.root {
+            0
+        } else {
+            put(last)
+        }
+    }
+}
+
+impl Iterator for Walk {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let below = &children(self.at)?.first;
+        // Most cgroups have none below them.
+        if self.at == self.root && below.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        // What is below `up` comes next, or if it is done with, what comes after it. Cgroups
+        // above the one where the walk is keep their places.
+        let (mut up, mut done) = (self.at, false);
+        loop {
+            let tree = TREE.lock();
+            let mut next = 0;
+            for _ in 0..HOPS {
+                if !done {
+                    next = children(up)?.first.load(Ordering::Relaxed);
+                    done = true;
+                } else if up != self.root {
+                    let group = group(up)?;
+                    next = group.next.load(Ordering::Relaxed);
+                    if next == 0 {
+                        up = group.parent.load(Ordering::Relaxed);
+                    }
+                }
+                if next != 0 || up == self.root {
+                    break;
+                }
+            }
+            if next == 0 {
+                if up == self.root {
+                    return None;
+                }
+                continue;
+            }
+            let rest = self.go_to(next);
+            // One that is gone has nobody below it any more, and is there for walks alone.
+            let is_there = is_online(next);
+            drop(tree);
+            let_go(rest);
+            if is_there {
+                return Some(next);
+            }
+            up = next;
+        }
+    }
+}
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        if self.at != self.root {
+            let_go(self.at);
+        }
+    }
+}
+
+/// `mem_cgroup_iter` for a pass over a node that goes through a part of the cgroups, a root
+/// first and then what is below it: it goes on where the last such pass stopped, and passes at
+/// the same time share the walk. It ends when all were met since it began, by it or by others.
+pub(crate) struct Turns {
+    root: u32,
+    node: usize,
+    /// `generation` of the `mem_cgroup_reclaim_cookie`: [`Lruvec::cycle`] when it began.
+    cycle: Option<u32>,
+    /// Holds the cgroup that it met last (`css_tryget`).
+    _there: Walk,
+}
+
+impl Turns {
+    pub(crate) fn new(root: u32, node: usize) -> Self {
+        Self {
+            root,
+            node,
+            cycle: None,
+            _there: Walk::below(root),
+        }
+    }
+}
+
+impl Iterator for Turns {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let root = self.root;
+        let lists = lruvec(root, self.node);
+        let is_first = self.cycle.is_none();
+        loop {
+            let now = lists.cycle.load(Ordering::Acquire);
+            if is_first {
+                self.cycle = Some(now);
+            } else if self.cycle != Some(now) {
+                return None;
+            }
+            let at = lists.cursor.load(Ordering::Acquire);
+            // One that is gone is no place to go on from. One that is held stays below `root`.
+            let mut walk = Walk::after(root, at);
+            let goes_on = at == root || (walk.at == at && is_within(at, root));
+            let (next, walk) = if goes_on {
+                (walk.next(), walk)
+            } else {
+                (Some(root), Walk::below(root))
+            };
+            let new = next.unwrap_or(Lruvec::START);
+            let (order, failed) = (Ordering::AcqRel, Ordering::Acquire);
+            let moved = lists.cursor.compare_exchange(at, new, order, failed);
+            if moved.is_err() {
+                continue;
+            }
+            if new != root && !is_online(new) {
+                // Removed just now, maybe after [`forget_place`].
+                let start = Lruvec::START;
+                let _ = lists.cursor.compare_exchange(new, start, order, failed);
+            }
+            self._there = walk;
+            if next.is_none() {
+                lists.cycle.fetch_add(1, Ordering::AcqRel);
+                if is_first {
+                    // Who comes at the end begins the next round, so that it meets somebody.
+                    continue;
+                }
+            }
+            return next;
+        }
+    }
+}
+
 /// `mem_cgroup_lruvec`: the lists of cgroup `id` on `node`, those of the root if it has
 /// none.
 pub(crate) fn lruvec(id: u32, node: usize) -> &'static Lruvec {
@@ -425,10 +718,13 @@ pub(crate) fn lruvec(id: u32, node: usize) -> &'static Lruvec {
 }
 
 /// Make lists for cgroup `id`, which is new and below `parent`, 0 for the root. `false`:
-/// there is no memory for them, and the cgroup cannot be. Nobody is charged for `id` yet, or
-/// any more.
+/// there is no memory for them, `parent` has none, or `id` [`is_walked`], and the cgroup cannot
+/// be. Nobody is charged for `id` yet, or any more.
 pub fn memcg_online(id: u32, parent: u32) -> bool {
     let at = id as usize;
+    let Some(siblings) = children(parent).filter(|_| !is_walked(id)) else {
+        return false;
+    };
     let Some(slot) = GROUPS.get(at / GROUPS_IN_TABLE).filter(|_| id != 0) else {
         return false;
     };
@@ -439,6 +735,10 @@ pub fn memcg_online(id: u32, parent: u32) -> bool {
     let made = get_or_keep(&table[at % GROUPS_IN_TABLE], || Group {
         parent: AtomicU32::new(0),
         online: AtomicU32::new(0),
+        refs: AtomicU32::new(0),
+        next: AtomicU32::new(0),
+        before: AtomicU32::new(0),
+        children: Children::new(),
         nodes: [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_NUMA_NODES],
     });
     let Some(group) = made else {
@@ -463,10 +763,9 @@ pub fn memcg_online(id: u32, parent: u32) -> bool {
             count.store(0, Ordering::Relaxed);
         }
         *lists.cost.lock() = [Cost::default(); 2];
-        lists.deferred.store(0, Ordering::Relaxed);
+        lists.cursor.store(Lruvec::START, Ordering::Relaxed);
     }
-    group.parent.store(parent, Ordering::Release);
-    group.online.store(1, Ordering::Release);
+    group.join(id, parent, siblings);
     true
 }
 
@@ -480,7 +779,7 @@ pub(crate) fn node_added(node: usize) -> bool {
 }
 
 /// The cgroup above `id`, 0 for the root and for what is right below it.
-pub(crate) fn parent_of(id: u32) -> u32 {
+pub fn parent_of(id: u32) -> u32 {
     group(id).map_or(0, |group| group.parent.load(Ordering::Acquire))
 }
 
@@ -503,25 +802,15 @@ pub(crate) fn is_online(id: u32) -> bool {
     id == 0 || group(id).is_some_and(|group| group.online.load(Ordering::Acquire) != 0)
 }
 
-/// The cgroup after `id` in a walk through `root` and all below it that are not gone, which
-/// starts at `root`. `None` at its end.
-pub(crate) fn next_within(root: u32, id: u32) -> Option<u32> {
-    let after = if id == root { 0 } else { id };
-    (after + 1..=HIGHEST.load(Ordering::Acquire))
-        .find(|&next| next != root && is_online(next) && is_within(next, root))
-}
-
 /// `f` of the lists of `root` and of all cgroups below it on `node`, added up.
 fn sum_within(root: u32, node: usize, f: impl Fn(&Lruvec) -> u64) -> u64 {
     let mut sum = f(lruvec(root, node));
-    let mut at = root;
-    while let Some(next) = next_within(root, at) {
-        let lists = lruvec(next, node);
+    for id in Walk::below(root) {
+        let lists = lruvec(id, node);
         // One without lists of its own has the root's.
         if !core::ptr::eq(lists, &ROOT[node.min(MAX_NUMA_NODES - 1)]) {
             sum = sum.wrapping_add(f(lists));
         }
-        at = next;
     }
     sum
 }
@@ -613,11 +902,23 @@ pub(crate) fn now(id: u32, node: usize) -> u64 {
 }
 
 /// Cgroup `id`, or if it is gone the nearest one above it that is not.
-pub(crate) fn nearest_online(mut id: u32) -> u32 {
+pub fn nearest_online(mut id: u32) -> u32 {
     while id != 0 && !is_online(id) {
         id = parent_of(id);
     }
     id
+}
+
+/// `invalidate_reclaim_iterators`: no pass over `node` goes on from cgroup `id`, which is gone,
+/// or later from another one with its number ([`Turns`]).
+fn forget_place(id: u32, node: usize) {
+    let mut above = id;
+    while above != 0 {
+        above = parent_of(above);
+        let (order, failed) = (Ordering::AcqRel, Ordering::Relaxed);
+        let cursor = &lruvec(above, node).cursor;
+        let _ = cursor.compare_exchange(id, Lruvec::START, order, failed);
+    }
 }
 
 /// `memcg_reparent_objcgs`, as far as it is about the lists: cgroup `id` is removed. Its
@@ -626,13 +927,14 @@ pub fn memcg_offline(id: u32) {
     let Some(group) = group(id) else {
         return;
     };
-    if group.online.swap(0, Ordering::AcqRel) == 0 {
+    if !group.leave() {
         return;
     }
     let parent = group.parent.load(Ordering::Acquire);
     for (node, own) in group.nodes.iter().enumerate() {
         // SAFETY: only `get_or_keep` stores there, lists that are kept for good.
         if let Some(from) = unsafe { own.load(Ordering::Acquire).as_ref() } {
+            forget_place(id, node);
             loop {
                 let to = settled(parent, node);
                 if move_all(from, to) {

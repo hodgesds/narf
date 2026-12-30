@@ -33,6 +33,11 @@ use narf_rcu::{Atomic as RcuAtomic, Owned as RcuOwned, ReadGuard};
 
 use crate::{DirOps, FileOps, FileType, FsError};
 
+mod name_lists;
+
+#[cfg(feature = "cgroup-memory")]
+pub(crate) use name_lists::reparent as reparent_names;
+
 // 2048 × 8 = 16384 cacheable names. The previous 64 × 8 = 512 held less
 // than a single large directory: any workload cycling through more names
 // than that (stress-ng --chdir walks 8192 directories; a compiler walks a
@@ -91,6 +96,10 @@ pub struct Dentry {
     /// root -- is never unhashed, so `hashed == false` does not mean it
     /// was dropped: it stays live for as long as it is referenced.
     in_dcache: bool,
+    /// Its place on the list that reclaim goes through, 0 for none ([`name_lists`]).
+    ticket: AtomicU64,
+    /// `DCACHE_REFERENCED`: it was looked up again since reclaim looked at it last.
+    used: AtomicBool,
     /// Who pays for this and for the inode object it names ([`charge_dentry`]).
     memory: KernelCharge,
 }
@@ -118,31 +127,11 @@ fn charge_dentry(target: &DentryTarget) -> KernelCharge {
     KernelCharge::anyway(KernelItem::SlabReclaimable, bytes as u64)
 }
 
-/// `super_cache_scan` for memory cgroup `id` and those below it: let go of dentries that are
-/// charged there and that nobody uses, until `pages` pages are free. Returns how many are.
-/// Their memory is back when no lookup can still see them. Call it with no spinlock held.
-fn reclaim_dentries(id: u32, pages: usize) -> usize {
-    /// Where the next call goes on.
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let wanted = pages.saturating_mul(narf_memory::PAGE_SIZE as usize);
-    let mut freed = 0;
-    for _ in 0..DENTRY_BUCKET_COUNT {
-        if freed >= wanted {
-            break;
-        }
-        let bucket = NEXT.fetch_add(1, Ordering::Relaxed) % DENTRY_BUCKET_COUNT;
-        let gone = evict_from_bucket(bucket, true, |dentry| dentry.memory.is_charged_to(id));
-        // Without the inodes that go with them.
-        freed += gone * core::mem::size_of::<Dentry>();
-    }
-    freed.div_ceil(narf_memory::PAGE_SIZE as usize)
-}
-
-/// Have [`reclaim_dentries`] called for a memory cgroup that is short of memory.
+/// Have the [`name_lists`] asked when memory is short, in a memory cgroup or at all.
 fn register_reclaimer() {
     static REGISTERED: AtomicBool = AtomicBool::new(false);
     if !REGISTERED.load(Ordering::Relaxed) && !REGISTERED.swap(true, Ordering::AcqRel) {
-        narf_memory::memcg::register_slab_reclaimer(reclaim_dentries);
+        narf_memory::memcg::register_slab_reclaimer(name_lists::shrink);
     }
 }
 
@@ -165,6 +154,7 @@ impl Drop for Dentry {
     /// one above.
     #[inline(never)]
     fn drop(&mut self) {
+        name_lists::remove(self);
         drop_above(self.parent.take());
     }
 }
@@ -177,6 +167,8 @@ impl Drop for Dentry {
 #[inline(never)]
 fn drop_above(mut above: Option<TcbArc<Dentry>>) {
     while let Some(mut dentry) = above.and_then(TcbArc::into_inner) {
+        // Its list goes by the directory it is in.
+        name_lists::remove(&dentry);
         above = dentry.parent.take();
     }
 }
@@ -205,6 +197,8 @@ impl Dentry {
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(hashed),
             in_dcache: hashed,
+            ticket: AtomicU64::new(0),
+            used: AtomicBool::new(false),
         })
     }
 
@@ -393,6 +387,14 @@ impl Dentry {
     fn unhash(&self) {
         self.sequence.fetch_add(1, Ordering::AcqRel);
         self.hashed.store(false, Ordering::Release);
+        name_lists::remove(self);
+    }
+
+    /// The part of `retain_dentry` for a name that was found and had a reference.
+    fn note_use(&self) {
+        if !self.used.load(Ordering::Relaxed) {
+            self.used.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Render the path of `from` relative to `root` (Linux `d_path`).
@@ -1187,6 +1189,8 @@ fn cache_with_token(
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(true),
             in_dcache: true,
+            ticket: AtomicU64::new(0),
+            used: AtomicBool::new(false),
         });
 
         let (replaced, unused) = if let Some(index) = existing {
@@ -1223,6 +1227,7 @@ fn cache_with_token(
         if let Some(index) = reusable {
             let existing = current.as_ref()?.entries[index].clone();
             if existing.read_sequence().is_some() {
+                existing.note_use();
                 return Some(existing);
             }
             continue;
@@ -1239,6 +1244,7 @@ fn cache_with_token(
         for evicted in unused.into_iter().chain(replaced) {
             evicted.unhash();
         }
+        name_lists::add(&dentry);
         DENTRY_BUCKETS[bucket_index].store(next, &guard);
         drop(guard);
         drop(writer);
@@ -1323,6 +1329,7 @@ pub(crate) fn resolve_file_in(
             if let Some(parent) = parent {
                 *parent = current.directory();
             }
+            child.note_use();
             return FastFile::Hit(file);
         }
         if child.file_type() == Some(FileType::Symlink) || child.directory().is_none() {
@@ -1379,6 +1386,7 @@ pub(crate) fn resolve_directory(root: TcbArc<Dentry>, path: &str) -> FastDirecto
     // Serialize the first owned reference with cache-pressure eviction.
     let _writer = current_bucket.map(|bucket| DENTRY_WRITERS[bucket].lock());
     if current.sequence_valid(current_sequence) {
+        current.note_use();
         FastDirectory::Hit(current_arc.map_or(root, TcbArc::clone))
     } else {
         FastDirectory::Retry
@@ -1423,6 +1431,8 @@ pub(crate) fn reference_directory(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        ticket: AtomicU64::new(0),
+        used: AtomicBool::new(false),
     })
 }
 
@@ -1456,8 +1466,10 @@ pub(crate) fn cached_child(parent: &TcbArc<Dentry>, name: &str) -> Option<TcbArc
     let guard = narf_rcu::pin();
     let (child, sequence, token) = lookup_rcu(&guard, parent.as_ref(), name)?;
     let _writer = DENTRY_WRITERS[token.bucket].lock();
-    (child.sequence_valid(sequence) && token_valid(parent.as_ref(), token))
-        .then(|| TcbArc::clone(child))
+    (child.sequence_valid(sequence) && token_valid(parent.as_ref(), token)).then(|| {
+        child.note_use();
+        TcbArc::clone(child)
+    })
 }
 
 /// Publish the synthesised placeholder for a mountpoint name that does
@@ -1509,6 +1521,8 @@ pub(crate) fn reference_mountpoint_placeholder(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        ticket: AtomicU64::new(0),
+        used: AtomicBool::new(false),
     })
 }
 
@@ -1534,6 +1548,8 @@ pub(crate) fn reference_file(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        ticket: AtomicU64::new(0),
+        used: AtomicBool::new(false),
     })
 }
 
@@ -1561,6 +1577,8 @@ pub(crate) fn reference_mountpoint_file(
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
         in_dcache: false,
+        ticket: AtomicU64::new(0),
+        used: AtomicBool::new(false),
     })
 }
 
@@ -1674,7 +1692,7 @@ fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
 fn evict_from_bucket(
     bucket_index: usize,
     unused: bool,
-    matches: impl Fn(&Dentry) -> bool,
+    matches: impl Fn(&TcbArc<Dentry>) -> bool,
 ) -> usize {
     let may_go = |dentry: &TcbArc<Dentry>| !unused || TcbArc::strong_count(dentry) == 2;
     loop {
@@ -1772,7 +1790,7 @@ pub(crate) async fn shrink_dcache_for_umount(root: TcbArc<dyn DirOps>) {
             .any(|directory| directory_key(directory).0 == superblock)
     };
     for bucket in 0..DENTRY_BUCKET_COUNT {
-        evict_from_bucket(bucket, false, is_of);
+        evict_from_bucket(bucket, false, |dentry| is_of(dentry));
     }
     drop(root);
     // Retired buckets still hold them, and names that went earlier.
@@ -2313,6 +2331,97 @@ mod tests {
         "filesystem/dcache",
         smoke_dcache_pressure_preserves_referenced_cwd_chain
     );
+
+    /// Reclaim for the whole machine takes names that nobody is charged for, the oldest first: one
+    /// that nobody uses at the first look, one that was looked up again at the next. One in use
+    /// does not count until its user lets go of it. The names of another filesystem are on a list
+    /// of their own. `vm.drop_caches` takes all that nobody uses.
+    fn smoke_dcache_reclaim_takes_unused_names() -> TestResult {
+        /// A root and three names below it, in the order in which they were cached.
+        type Cached = (TcbArc<Dentry>, [TcbArc<Dentry>; 3]);
+
+        /// Each name has a bucket that is not among the `taken` ones, which it is from then on.
+        fn cached(fs: &crate::MemFs, taken: &mut Vec<usize>) -> Result<Cached, &'static str> {
+            let dir = crate::FsInstance::root(fs);
+            let root = Dentry::root(dir.clone());
+            let mut names: Vec<(usize, String)> = Vec::new();
+            for at in 0..64 {
+                let name = alloc::format!("name{at}");
+                let bucket = hash(directory_key(dir.as_ref()), &name, false);
+                if names.len() < 3 && !taken.contains(&bucket) {
+                    taken.push(bucket);
+                    names.push((bucket, name));
+                }
+            }
+            // If one went from a bucket later, its last table would hold what else was there.
+            for (bucket, _) in &names {
+                evict_from_bucket(*bucket, true, |_| true);
+            }
+            let mut cached = Vec::new();
+            for (_, name) in &names {
+                let file = poll_once(dir.create(name)).and_then(Result::ok);
+                let file = file.ok_or("could not make a file")?;
+                let token = lookup_token(&root, name).ok_or("no lookup token")?;
+                let dentry = cache_file(&root, name, token, file, FileType::File);
+                cached.push(dentry.ok_or("a name was not cached")?);
+            }
+            let names = <[TcbArc<Dentry>; 3]>::try_from(cached);
+            Ok((root, names.map_err(|_| "the names share their buckets")?))
+        }
+
+        verdict((|| {
+            let [one, other] = ["dcache-reclaim", "dcache-reclaim-2"].map(crate::MemFs::new);
+            let mut taken = Vec::new();
+            let (root, [free, again, kept]) = cached(&one, &mut taken)?;
+            let (_other_root, other_names) = cached(&other, &mut taken)?;
+            let (list, other_list) = (
+                name_lists::place_of(&free),
+                name_lists::place_of(&other_names[0]),
+            );
+            if list.0 != 0 || list == other_list {
+                return Err("the names are not listed for the root and their superblock");
+            }
+            let other_names = other_names.map(|name| TcbArc::downgrade(&name));
+            let looked_up = again.name().ok_or("the name is gone")?;
+            let [free, again] = [free, again].map(|name| TcbArc::downgrade(&name));
+            let is_gone = |name: &narf_lib::tcb_arena::TcbWeak<Dentry>| {
+                name.upgrade().is_none_or(|name| name.is_dropped())
+            };
+            if !matches!(resolve_file(root.clone(), &looked_up), FastFile::Hit(_)) {
+                return Err("the name is not found in the cache");
+            }
+            if name_lists::scan(list, 1, false) != 1 || !is_gone(&free) {
+                return Err("reclaim did not take the oldest name");
+            }
+            // The next one was looked up, and the last one is in use.
+            if name_lists::scan(list, 2, false) != 0 || is_gone(&again) {
+                return Err("a name that was looked up did not stay for one more look");
+            }
+            if name_lists::scan(list, 8, false) != 1 || !is_gone(&again) {
+                return Err("reclaim did not take a name at the second look");
+            }
+            if kept.is_dropped() || name_lists::counted(list) != 0 {
+                return Err("a name in use went, or still counts");
+            }
+            if other_names.iter().any(is_gone) || name_lists::counted(other_list) != 3 {
+                return Err("reclaim from one superblock took names of another");
+            }
+            let last = TcbArc::downgrade(&kept);
+            drop(kept);
+            if name_lists::counted(list) != 1 {
+                return Err("a name that nobody uses any more does not count");
+            }
+            if name_lists::shrink(list.0, list.1, 0, false) != 0 || is_gone(&last) {
+                return Err("a pass that has to leave the names alone took one");
+            }
+            narf_memory::reclaim::drop_slab();
+            if !is_gone(&last) || !other_names.iter().all(is_gone) {
+                return Err("a name that nobody uses outlives vm.drop_caches");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("filesystem/dcache", smoke_dcache_reclaim_takes_unused_names);
 
     fn smoke_dcache_full_bucket_retains_all_pinned_directories() -> TestResult {
         verdict((|| {

@@ -910,6 +910,7 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
         rtm_flags: 0,
         metrics: Metrics::default(),
         mtu: None,
+        prefsrc: None,
         hops: &[Hop6 {
             route: &route,
             ifindex: 7,
@@ -1235,7 +1236,8 @@ fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestRes
         ("2001::1", 6),
         ("2001:10::1", 7),
         ("fec0::1", 11),
-        ("::", 1),
+        // `::` has no type of its own, and no more has the entry `::/96`.
+        ("::", 3),
     ];
     for (text, label) in labels {
         narf_kernel_test::kt_assert_eq!(label_of(NET, &address(text)), label);
@@ -1853,7 +1855,10 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
             };
         frame_message(kind, flags, 206, 1, &body)
     };
-    let add_route = build_replies_authorized(&route_request(RTM_NEWROUTE), Some(&admin)).unwrap();
+    let request = route_request(RTM_NEWROUTE);
+    let options = ReplyOptions::default();
+    let (add_route, route_events) =
+        build_replies_and_notifications_in(0, &request, Some(&admin), options).unwrap();
     narf_kernel_test::kt_assert_eq!(
         i32::from_ne_bytes(
             add_route[0][NLMSG_HDRLEN..NLMSG_HDRLEN + 4]
@@ -1865,7 +1870,6 @@ fn delegated_admin_can_add_and_delete_ipv6_address_and_route() -> narf_kernel_te
     narf_kernel_test::kt_assert!(crate::ipv6::route::list_all()
         .iter()
         .any(|route| { route.iface == name && route.prefix == prefix && route.prefix_len == 64 }));
-    let route_events = successful_mutation_notifications(&route_request(RTM_NEWROUTE), &add_route);
     narf_kernel_test::kt_assert_eq!(route_events.len(), 1);
     narf_kernel_test::kt_assert_eq!(route_events[0].0, 1u32 << (11 - 1));
 
@@ -2256,9 +2260,15 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         let (_, notes) = super::link_event_tests::heard_all(|| {
             ask(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
         });
-        let [note] = notes.as_slice() else {
-            return Err("create: not one notification");
+        // NETDEV_CHANGEUPPER of the device below comes first (`rtnetlink_event`).
+        let [below, note] = notes.as_slice() else {
+            return Err("create: not a message of the device below and one of the new device");
         };
+        if parse_hdr(below).map(|h| h.msg_type) != Some(RTM_NEWLINK)
+            || index_of(below) != real_ifindex
+        {
+            return Err("create: the first message is not that of the device below");
+        }
         let name = find_rtattr(note, 16, IFLA_IFNAME)
             .and_then(|n| {
                 alloc::string::String::from_utf8(n.split(|b| *b == 0).next()?.to_vec()).ok()
@@ -2395,6 +2405,8 @@ fn carrier_change_multicasts_newlink() -> narf_kernel_test::TestResult {
             return Err("an unchanged carrier was multicast");
         }
         crate::iface::set_link_metadata(name, false, None, None);
+        // One within a second of another is told of when that second is over.
+        crate::iface::linkwatch_run_queue();
         let events = take();
         let [(_, _, message)] = events.as_slice() else {
             return Err("carrier off: not exactly one RTM_NEWLINK");
@@ -2484,6 +2496,7 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
     const PEER: &str = "nsveth1";
     const MOVED: &str = "nsdummy0";
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x6e, 0x73];
+    const ENOTCONN: i32 = 107;
     const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
     let (one, two, three) = (1u32.to_ne_bytes(), 2u32.to_ne_bytes(), 3u32.to_ne_bytes());
     let kind = |kind: &[u8], data: Option<&[u8]>| {
@@ -2498,25 +2511,29 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
     let result = (|| {
         crate::create_network_namespace(NET_BY_FD);
         crate::create_network_namespace(NET_BY_PID);
-        let peer = ifinfo_with(
-            0,
-            IFF_UP,
-            &[
-                (IFLA_IFNAME, b"nsveth1\0"),
-                (IFLA_ADDRESS, &PEER_MAC),
-                (IFLA_MTU, &1400u32.to_ne_bytes()),
-                (NET_NS_PID, &one),
-            ],
-        );
-        let mut data = Vec::new();
-        push_rtattr(&mut data, 1, &peer); // VETH_INFO_PEER
-        let info = kind(b"veth\0", Some(&data));
+        let with_peer = |flags: u32| {
+            let peer = ifinfo_with(
+                0,
+                flags,
+                &[
+                    (IFLA_IFNAME, b"nsveth1\0"),
+                    (IFLA_ADDRESS, &PEER_MAC),
+                    (IFLA_MTU, &1400u32.to_ne_bytes()),
+                    (NET_NS_PID, &one),
+                ],
+            );
+            let mut data = Vec::new();
+            push_rtattr(&mut data, 1, &peer); // VETH_INFO_PEER
+            kind(b"veth\0", Some(&data))
+        };
+        let (info, up) = (with_peer(0), with_peer(IFF_UP));
         let name: (u16, &[u8]) = (IFLA_IFNAME, b"nsveth0\0");
-        let new = |attrs: &[(u16, &[u8])]| {
-            let mut all = vec![name, (IFLA_LINKINFO, info.as_slice())];
+        let new_by = |info: &[u8], attrs: &[(u16, &[u8])]| {
+            let mut all = vec![name, (IFLA_LINKINFO, info)];
             all.extend_from_slice(attrs);
             link_request(RTM_NEWLINK, CREATE, &ifinfo_with(0, 0, &all))
         };
+        let new = |attrs: &[(u16, &[u8])]| new_by(&info, attrs);
         if new(&[(NET_NS_FD, &two)]) != -EPERM {
             return Err("a namespace the sender does not administer not -EPERM");
         }
@@ -2528,6 +2545,10 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
         {
             return Err("two namespaces, or an id that names none, not -EINVAL");
         }
+        // `veth_open`: the peer is set up before it has the other end.
+        if new_by(&up, &[(NET_NS_FD, &one)]) != -ENOTCONN {
+            return Err("a peer that is to be up at once not -ENOTCONN");
+        }
         if ns_of(DEV).is_some() || ns_of(PEER).is_some() {
             return Err("a refused request made a device");
         }
@@ -2538,8 +2559,8 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
         if ns_of(DEV) != Some(NET_BY_FD) || peer.net_ns_id != NET_BY_PID {
             return Err("an end of the pair is not in the namespace named for it");
         }
-        if peer.mac != PEER_MAC || peer.mtu != 1400 || !peer.link_up {
-            return Err("the peer's address, MTU or IFF_UP not applied");
+        if peer.mac != PEER_MAC || peer.mtu != 1400 || peer.link_up {
+            return Err("the peer's address or MTU not applied, or it is up");
         }
         if peer.name_assign_type != crate::iface::NET_NAME_USER {
             return Err("the peer's name is not one that user space gave");

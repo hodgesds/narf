@@ -35,10 +35,10 @@ const fn own(host: u8) -> [u8; 16] {
 }
 
 /// An extension header with one PadN option.
-const PADDED: [u8; 8] = [0, 0, 1, 4, 0, 0, 0, 0];
+pub(super) const PADDED: [u8; 8] = [0, 0, 1, 4, 0, 0, 0, 0];
 
 /// A routing header of type 2 that names `node`.
-fn by_way_of(node: [u8; 16]) -> [u8; 24] {
+pub(super) fn by_way_of(node: [u8; 16]) -> [u8; 24] {
     let mut header = [0; 24];
     header[1..4].copy_from_slice(&[2, 2, 1]);
     header[8..].copy_from_slice(&node);

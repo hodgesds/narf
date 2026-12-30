@@ -16,7 +16,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::{
     bonding_attr_hooks, kobject_add_attr, kobject_add_bytes_attr, kobject_add_fallible_attr,
     kobject_add_writable_attr, net_rx_queue_errno, net_snapshot, Kobject, NetDuplex, NetIfaceInfo,
-    NET_IFLINK_HOOK,
+    NET_IFLINK_HOOK, NET_LINK_SYNC_HOOK,
 };
 use crate::FsError;
 
@@ -212,7 +212,14 @@ pub(super) fn publish(kobj: &TcbArc<Kobject>, info: &NetIfaceInfo) {
     });
 
     read_write(kobj, key, "carrier", |dev| {
-        dev.link_up.then(|| line(u8::from(dev.carrier)))
+        if !dev.link_up {
+            return None;
+        }
+        let sync = *NET_LINK_SYNC_HOOK.lock();
+        if let Some(sync) = sync {
+            sync(&dev.key);
+        }
+        Some(line(u8::from(dev.carrier)))
     });
     read_write(kobj, key, "mtu", |dev| Some(line(dev.mtu)));
     read_write(kobj, key, "netdev_group", |dev| {

@@ -231,7 +231,11 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
             };
             // `shm_get_stat`.
             let (resident_pages, swapped_pages) = (shmem_vtable().into_iter())
-                .flat_map(|vtable| handles.iter().map(|handle| (vtable.usage)(*handle, 0, u64::MAX)))
+                .flat_map(|vtable| {
+                    handles
+                        .iter()
+                        .map(|handle| (vtable.usage)(*handle, 0, u64::MAX))
+                })
                 .fold((0, 0), |sum, more| (sum.0 + more.0, sum.1 + more.1));
             let mut out = [0u8; SHM_INFO_SIZE];
             shm_put_u32(&mut out, 0, used_ids);

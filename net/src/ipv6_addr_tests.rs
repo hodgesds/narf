@@ -581,7 +581,14 @@ fn the_address_of_lo_can_be_taken_away() -> TestResult {
             let _ = iface::change_namespace_loopback(net, iface::LoopbackChange::Link(up));
         };
         let own: (u16, &[u8]) = (rt::IFA_ADDRESS, &addrs::LOOPBACK);
-        let heard = |messages: Vec<Vec<u8>>| kinds_with(&messages, own.1);
+        // The messages about the address. That of the link has numbers that may look like it.
+        let heard = |messages: Vec<Vec<u8>>| -> Vec<u16> {
+            let of_address = messages.iter().filter(|m| {
+                matches!(kind_of(m), rt::RTM_NEWADDR | rt::RTM_DELADDR)
+                    && attr(m, 8, rt::IFA_ADDRESS) == Some(own.1)
+            });
+            of_address.map(|m| kind_of(m)).collect()
+        };
         if heard(told(net, || link(true))) != [rt::RTM_NEWADDR] {
             return Err("nobody was told that lo has ::1");
         }
@@ -850,6 +857,11 @@ fn a_router_says_which_prefixes_are_behind_it() -> TestResult {
         let messages = told(net, || hear(&[info(0, 0)]));
         if route().is_some() || kinds_with(&messages, &prefix) != [rt::RTM_DELROUTE] {
             return Err("the lifetime 0 did not end the route");
+        }
+        // RTA_DEL_REASON: RT_DEL_REASON_RA_WITHDRAWN.
+        let reason = messages.first().and_then(|m| attr(m, 12, 32));
+        if reason != Some(&2u32.to_ne_bytes()[..]) {
+            return Err("nobody was told why the route ended");
         }
         // No prefix at all: the router is a default router, with the usual metric.
         hear(&[route_info("::", 0, 0, 1, 600)]);

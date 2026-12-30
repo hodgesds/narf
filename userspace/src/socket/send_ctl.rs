@@ -21,6 +21,9 @@ const FLOWINFO_MASK: u32 = 0x0fff_ffff;
 /// `sizeof(struct in6_pktinfo)`.
 const IN6_PKTINFO_LEN: usize = 20;
 
+/// The most bytes of control messages that `IPV6_2292PKTOPTIONS` takes.
+pub(crate) const PKTOPTIONS_MAX: usize = 64 * 1024;
+
 /// One control message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
@@ -49,6 +52,27 @@ impl SendIpCmsg {
                 data: data.to_vec(),
             });
         }
+    }
+
+    /// `for_each_cmsghdr`: the messages in the control buffer `control`.
+    fn of_control(control: &[u8]) -> Result<Self, SockError> {
+        const HEADER: usize = 16;
+        let mut all = Self::default();
+        let mut rest = control;
+        while let Some((header, _)) = rest.split_first_chunk::<HEADER>() {
+            let word = |at: usize| {
+                let bytes = [header[at], header[at + 1], header[at + 2], header[at + 3]];
+                i32::from_ne_bytes(bytes)
+            };
+            // The upper half of the length is behind the lower one on both architectures.
+            let len = word(0) as u32 as usize;
+            if word(4) != 0 || len < HEADER || len > rest.len() {
+                return Err(SockError::InvalidArg);
+            }
+            all.push(word(8), word(12), &rest[HEADER..len]);
+            rest = rest.get(len.next_multiple_of(8)..).unwrap_or_default();
+        }
+        Ok(all)
     }
 
     /// The same for a send with `flags`.
@@ -283,7 +307,44 @@ impl SocketFile {
         if *headers != TxHeaders::default() {
             o.ext.ipv6_headers = Some(headers);
         }
+        drop(o);
+        self.sticky_headers_were_set();
         Ok(())
+    }
+
+    /// `IPV6_2292PKTOPTIONS`: every packet of this socket has the extension headers that the
+    /// control messages in `value` give, and none with an empty `value`. What else they say
+    /// is looked at, and counts for nothing.
+    pub(super) fn set_pktoptions(&self, value: &[u8]) -> Result<(), SockError> {
+        if value.len() > PKTOPTIONS_MAX {
+            return Err(SockError::InvalidArg);
+        }
+        let messages = SendIpCmsg::of_control(value)?;
+        let oif = self.options.lock().bindtodevice_index;
+        let given = self.read_send_ctl6(&messages, oif, 0)?.headers;
+        let headers = TxHeaders {
+            flow_label: 0,
+            ..given
+        };
+        let sticky = (headers != TxHeaders::default()).then(|| Arc::new(headers));
+        self.options.lock().ext.ipv6_headers = sticky;
+        self.sticky_headers_were_set();
+        Ok(())
+    }
+
+    /// `ipv6_update_options`: a connection or listener has the extension headers of this
+    /// socket from its next segment on. They take room from the data.
+    fn sticky_headers_were_set(&self) {
+        self.update_tcb(|id, options| {
+            narf_net::tcp::ext_headers::set(id, options.ext.ipv6_headers.as_deref());
+        });
+        if let Some(end) = self.end_within_host() {
+            let options = self.options.lock();
+            // Without any the segments stay as they were.
+            if options.ext.ipv6_headers.is_some() {
+                end.set_extension(options.sticky_headers_len(), false);
+            }
+        }
     }
 
     /// `fl6->flowi6_oif` before the control messages: the scope of the destination,

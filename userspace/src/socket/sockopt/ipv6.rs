@@ -25,15 +25,16 @@ impl SocketFile {
                 narf_net::tcp::core::set_pmtudisc6(id, val as u32);
             }
         }
-        // LINUX-GAP: np->opt of a stream socket — its segments have no extension
-        // headers, and the options that set them are refused.
-        let sticky = self.kind != SOCK_STREAM;
-        if sticky
-            && matches!(
-                name,
-                IPV6_HOPOPTS | IPV6_RTHDRDSTOPTS | IPV6_RTHDR | IPV6_DSTOPTS
-            )
-        {
+        if name == IPV6_2292PKTOPTIONS {
+            return Some(
+                self.set_pktoptions(value)
+                    .map_or_else(SocketOpResult::Err, |()| OK),
+            );
+        }
+        if matches!(
+            name,
+            IPV6_HOPOPTS | IPV6_RTHDRDSTOPTS | IPV6_RTHDR | IPV6_DSTOPTS
+        ) {
             return Some(
                 self.set_sticky_header(name, value)
                     .map_or_else(SocketOpResult::Err, |()| OK),

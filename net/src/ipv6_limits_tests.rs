@@ -34,6 +34,7 @@ use crate::pkt_ipv6::{
     NA_FLAG_OVERRIDE, NA_FLAG_ROUTER, NA_FLAG_SOLICITED, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH,
     NEXT_HEADER_ICMPV6, NEXT_HEADER_TCP, NEXT_HEADER_UDP,
 };
+use crate::route::metrics::Metric;
 
 type Outcome = Result<(), &'static str>;
 
@@ -542,42 +543,51 @@ fn smoke_v6_ping_hears_of_a_silent_neighbour() -> TestResult {
 }
 kernel_test_in!("net/ipv6_limits", smoke_v6_ping_hears_of_a_silent_neighbour);
 
-/// `neigh_forced_gc`: what waits for a neighbour that makes room for another
-/// is freed, and its sender is not called in the middle of the other's packet.
-fn smoke_v6_neighbour_that_makes_room_drops_its_queue() -> TestResult {
+/// `neigh_forced_gc`: a neighbour that is asked for makes no room for another, so what
+/// waits for it goes on to wait when the table is full. It is freed with the namespace,
+/// and its sender is not called then.
+fn smoke_v6_neighbour_that_is_asked_for_makes_no_room() -> TestResult {
     const CROWDED: u64 = 7_303;
+    let asked_for = global(19, 2);
     let told = Arc::new(AtomicU32::new(0));
     let sender = told.clone();
     ipv6_stack::neigh_output6(
         CROWDED,
         "v6lim-r",
         global(19, 1),
-        global(19, 2),
+        asked_for,
         100,
         Box::new(move |_| {
             sender.fetch_add(1, Ordering::Relaxed);
         }),
     );
-    let waited = Arc::strong_count(&told) == 2;
+    let waits = || Arc::strong_count(&told) == 2;
+    let waited = waits();
     for i in 0..ndp::GC_THRESH3 as u32 {
         let mut ip = global(20, 0);
         ip[12..].copy_from_slice(&i.to_be_bytes());
         ndp::neigh_upsert_in(CROWDED, neigh("v6lim-r", ip, None, NeighState::Incomplete));
     }
-    let left = Arc::strong_count(&told) == 1;
-    let calls = told.load(Ordering::Relaxed);
+    let table = ndp::neigh_list_in(CROWDED);
+    let is_full = table.len() == ndp::GC_THRESH3;
+    let kept = waits() && table.iter().any(|n| n.ip == asked_for);
     ndp::remove_namespace(CROWDED);
     ipv6_stack::remove_namespace(CROWDED);
-    result(match (waited, left, calls) {
-        (true, true, 0) => Ok(()),
-        (false, ..) => Err("a packet did not wait for its neighbour"),
-        (_, false, _) => Err("the queue of a neighbour that made room was kept"),
-        _ => Err("the sender of a packet that was dropped was called"),
-    })
+    let left = !waits();
+    result(
+        match (waited, is_full, kept, left, told.load(Ordering::Relaxed)) {
+            (true, true, true, true, 0) => Ok(()),
+            (false, ..) => Err("a packet did not wait for its neighbour"),
+            (_, false, ..) => Err("the table does not hold gc_thresh3 neighbours"),
+            (_, _, false, ..) => Err("a neighbour that is asked for made room for another"),
+            (_, _, _, false, _) => Err("the queue of a neighbour outlived its namespace"),
+            _ => Err("the sender of a packet that was dropped was called"),
+        },
+    )
 }
 kernel_test_in!(
     "net/ipv6_limits",
-    smoke_v6_neighbour_that_makes_room_drops_its_queue
+    smoke_v6_neighbour_that_is_asked_for_makes_no_room
 );
 
 /// `tcp_v6_connect`: the SYN waits for a neighbour that is not known yet, and
@@ -1686,9 +1696,10 @@ fn smoke_v6_path_mtu_only_for_own_traffic() -> TestResult {
             return Err("the path MTU of our own traffic was not taken");
         }
         // `rt6_nh_dump_exceptions`: it is a route of its own.
-        let own_route = route::exceptions_in(0).into_iter().any(|(_, route, mtu)| {
+        let own_route = route::exceptions_in(0).into_iter().any(|own| {
+            let (route, mtu) = (&own.route, own.metrics.get(Metric::Mtu));
             (route.prefix, route.prefix_len, route.gateway) == (dst, 128, Some(router))
-                && (mtu, route.iface.as_str()) == (Some(1400), iface)
+                && (mtu, route.iface.as_str()) == (1400, iface)
                 && route.valid_deadline_ns > monotonic_ns()
         });
         if !own_route {
