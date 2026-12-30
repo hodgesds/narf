@@ -10,8 +10,8 @@
 //! if a later one keeps it, the earlier ones find it again.
 
 use super::{release_shared_phys, AddressSpace, RegionPerms};
+use crate::leaf::test_and_clear_accessed_for_reclaim;
 use crate::mmu_notifier::MmuNotifierEvent;
-use crate::x86_64::paging::test_and_clear_accessed;
 use crate::{PhysAddr, VirtAddr};
 
 impl AddressSpace {
@@ -19,7 +19,7 @@ impl AddressSpace {
     pub(crate) fn shmem_page_used(&self, va: VirtAddr) -> bool {
         let _table = self.regions.lock();
         // SAFETY: the region lock keeps this live root's tables.
-        let used = unsafe { test_and_clear_accessed(self.root, va) };
+        let used = unsafe { test_and_clear_accessed_for_reclaim(self.root, va) };
         used == Some(true)
     }
 

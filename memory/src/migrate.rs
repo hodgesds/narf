@@ -90,7 +90,6 @@ pub enum MigrateError {
 /// COW-shared frame (more than one rmap owner) is migrated by
 /// [`migrate_frame_multi`]. [`MigrateError::MultiOwner`] is retained in the API
 /// but no longer returned here.
-#[cfg(target_arch = "x86_64")]
 pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => migrate_frame_cached(src),
@@ -105,15 +104,8 @@ pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 
 /// Move a page that several mappings share after a fork or a merge to `node`, for all of
 /// them (`move_pages` with `MPOL_MF_MOVE_ALL`).
-#[cfg(target_arch = "x86_64")]
 pub fn migrate_shared_frame(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
     migrate_frame_multi(src, node).inspect_err(|error| count_failed(*error))
-}
-
-/// Pages stay where they are if several mappings share them.
-#[cfg(not(target_arch = "x86_64"))]
-pub fn migrate_shared_frame(_src: PhysAddr, _node: usize) -> Result<PhysAddr, MigrateError> {
-    Err(MigrateError::MultiOwner)
 }
 
 /// Count a page that was to move and did not (`PGMIGRATE_FAIL`). One that moves counts
@@ -205,7 +197,6 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// `folio_migrate_mapping`'s expected-refcount test. Here the frame-level
 /// test runs before any copy, and each owner rechecks under its own region
 /// lock, the lock its pins are taken under, before it is repointed.
-#[cfg(target_arch = "x86_64")]
 fn migrate_frame_multi(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
@@ -657,7 +648,6 @@ pub(crate) fn try_direct_compact(node: usize, order: usize) -> Option<usize> {
 /// COW-shared frame is left in place ([`MigrateError::MultiOwner`]) and the
 /// scanner skips it. `dst` is consumed only on `Ok`; on any error the caller
 /// still owns `dst` and must release its reservation.
-#[cfg(target_arch = "x86_64")]
 pub fn migrate_frame_to(src: PhysAddr, dst: PhysAddr) -> Result<(), MigrateError> {
     match crate::rmap::owner_count(src) {
         0 => return Err(MigrateError::NotMapped),
@@ -678,27 +668,22 @@ pub fn migrate_frame_to(src: PhysAddr, dst: PhysAddr) -> Result<(), MigrateError
 }
 
 /// Number of NUMA nodes the compaction cursors are sized for.
-#[cfg(target_arch = "x86_64")]
 const COMPACT_NODES: usize = crate::frame::MAX_NUMA_NODES;
 
 /// Frames either scanner may examine per background dual-scanner call, bounding
 /// its latency; the persistent cursors resume the sweep on the next call.
-#[cfg(target_arch = "x86_64")]
 const DUALSCAN_MAX_SCAN: usize = 8192;
 
 /// Persistent per-node dual-scanner cursors (frame numbers). `u64::MAX` means
 /// "no pass in flight — (re)start from the node bounds". The migrate scanner
 /// climbs from the low end, the free scanner descends from the high end; a pass
 /// completes when they meet, resetting both to the sentinel.
-#[cfg(target_arch = "x86_64")]
 static COMPACT_MIGRATE_CURSOR: [core::sync::atomic::AtomicU64; COMPACT_NODES] =
     [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; COMPACT_NODES];
-#[cfg(target_arch = "x86_64")]
 static COMPACT_FREE_CURSOR: [core::sync::atomic::AtomicU64; COMPACT_NODES] =
     [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; COMPACT_NODES];
 /// Per-node "compaction in progress" guard so concurrent callers on one node
 /// don't share cursors or double-migrate; a busy node yields 0 for the round.
-#[cfg(target_arch = "x86_64")]
 static COMPACT_IN_PROGRESS: [core::sync::atomic::AtomicBool; COMPACT_NODES] =
     [const { core::sync::atomic::AtomicBool::new(false) }; COMPACT_NODES];
 
@@ -716,7 +701,6 @@ static COMPACT_IN_PROGRESS: [core::sync::atomic::AtomicBool; COMPACT_NODES] =
 ///
 /// `budget` bounds migrations per call so a background caller (kswapd/kcompactd)
 /// consolidates gently. COW/multi-owner and unmovable frames are skipped.
-#[cfg(target_arch = "x86_64")]
 pub fn compact_node_dualscan(node: usize, budget: usize) -> usize {
     use core::sync::atomic::Ordering;
     if node >= COMPACT_NODES || budget == 0 {
@@ -776,7 +760,6 @@ pub fn compact_node_dualscan(node: usize, budget: usize) -> usize {
 /// the caller persist progress or detect a completed pass (`migrate_cur >=
 /// free_cur`). All allocator side effects (frame reserve / migrate / free) stay
 /// within the span.
-#[cfg(target_arch = "x86_64")]
 fn compact_span(
     node: usize,
     mut migrate_cur: u64,
@@ -848,7 +831,6 @@ fn compact_span(
 }
 
 /// Test-only: reset the dual-scanner cursors so a test starts from a clean pass.
-#[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub fn __reset_dualscan_for_test() {
     use core::sync::atomic::Ordering;
@@ -944,7 +926,6 @@ mod tests {
     }
     static NESTING_RESOLVER: NestingResolver = NestingResolver;
 
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_frame_relocates() -> TestResult {
         use super::{migrate_frame, MigrateError};
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1016,7 +997,6 @@ mod tests {
         crate::rmap::__reset_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_relocates);
 
     // A frame mapped SHARED by multiple owners (SysV/native shmem, wl_shm, a device
@@ -1026,7 +1006,6 @@ mod tests {
     // — and repointing a SHARED owner to a private copy breaks MAP_SHARED coherence.
     // The multi-owner path must refuse it, just as the single-owner path refuses a
     // SHARED region.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_multi_refuses_shared_owner() -> TestResult {
         use super::migrate_frame;
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1091,7 +1070,6 @@ mod tests {
         crate::frame::free_frame(crate::frame::PhysFrame::new(p));
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_multi_refuses_shared_owner);
 
     // A user store that lands right as the migration invalidates the page must
@@ -1211,25 +1189,20 @@ mod tests {
 
     // A resolver backed by several test-owned address spaces, so a fork-shared
     // frame's owners (parent + child) both resolve.
-    #[cfg(target_arch = "x86_64")]
     static TEST_AS_LIST: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<Arc<AddressSpace>>> =
         narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
-    #[cfg(target_arch = "x86_64")]
     struct ListAsResolver;
-    #[cfg(target_arch = "x86_64")]
     impl AddressSpaceResolver for ListAsResolver {
         fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
             TEST_AS_LIST.lock().iter().find(|a| a.root == root).cloned()
         }
     }
-    #[cfg(target_arch = "x86_64")]
     static LIST_AS_RESOLVER: ListAsResolver = ListAsResolver;
 
     /// Multi-owner (COW) migration: a fork-shared frame must move to a fresh
     /// shared frame carried by BOTH owners, preserving contents, freeing the
     /// source, and keeping the copy COW so a later write still splits privately.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_frame_multi_owner() -> TestResult {
         use super::migrate_frame;
         use crate::frame::cow;
@@ -1336,12 +1309,10 @@ mod tests {
         cow::__test_clear();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_owner);
 
     /// A page that KSM merged moves for all who have it. It is a merged page at its new
     /// place, and ksmd merges others into it there.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_merged_page_for_all() -> TestResult {
         use super::migrate_shared_frame;
         use crate::frame::cow;
@@ -1379,7 +1350,6 @@ mod tests {
         __reset_resolver_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_merged_page_for_all);
 
     /// A COW-shared frame pinned for device access is not migrated: the
@@ -1387,7 +1357,6 @@ mod tests {
     /// alone, and an owner's repoint refuses the pinned source on its own.
     /// The device's writes through the pin stay visible to the owners, and
     /// once the pin is gone the frame migrates with those bytes.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_frame_multi_refuses_pinned() -> TestResult {
         use super::{migrate_frame, MigrateError};
         use crate::frame::cow;
@@ -1451,9 +1420,9 @@ mod tests {
                 || parent.regions_snapshot()[0].phys[0] != p
                 || child.regions_snapshot()[0].phys[0] != p
                 // SAFETY: both roots are live test roots.
-                || unsafe { crate::x86_64::paging::translate(parent.root, va) } != Some(p)
+                || unsafe { crate::paging::translate(parent.root, va) } != Some(p)
                 // SAFETY: as above.
-                || unsafe { crate::x86_64::paging::translate(child.root, va) } != Some(p)
+                || unsafe { crate::paging::translate(child.root, va) } != Some(p)
             {
                 return TestResult::Fail("the refusal changed an owner");
             }
@@ -1491,24 +1460,17 @@ mod tests {
         __reset_resolver_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_refuses_pinned);
 
     /// The resolver of `TEST_AS_LIST`. On the last look-up of `LOOKUPS_LEFT` the
     /// second space there unmaps `WRITTEN_VA`, and the first one, now alone with
     /// the page, writes to it.
-    #[cfg(target_arch = "x86_64")]
     struct WritingResolver;
-    #[cfg(target_arch = "x86_64")]
     static WRITING_RESOLVER: WritingResolver = WritingResolver;
-    #[cfg(target_arch = "x86_64")]
     static LOOKUPS_LEFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    #[cfg(target_arch = "x86_64")]
     const WRITTEN_VA: u64 = 0x0000_0080_00B8_0000;
-    #[cfg(target_arch = "x86_64")]
     const WRITTEN: u32 = 0x5EE0_57A2;
 
-    #[cfg(target_arch = "x86_64")]
     impl AddressSpaceResolver for WritingResolver {
         fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
             let spaces = TEST_AS_LIST.lock().clone();
@@ -1534,7 +1496,6 @@ mod tests {
 
     /// An owner that is left alone with the page while it migrates writes to it in
     /// place, and what it wrote stays.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_frame_multi_keeps_last_write() -> TestResult {
         use super::migrate_frame;
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1600,7 +1561,7 @@ mod tests {
             return TestResult::Fail("migration lost a write by the last owner");
         }
         // SAFETY: the test's own live root.
-        if unsafe { crate::x86_64::paging::translate(parent.root, va) } != Some(phys) {
+        if unsafe { crate::paging::translate(parent.root, va) } != Some(phys) {
             return TestResult::Fail("the page has no leaf, or that of another frame");
         }
         if migrated.is_ok() || phys != p {
@@ -1608,7 +1569,6 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_keeps_last_write);
 
     fn smoke_compact_block_evacuates_movable() -> TestResult {
@@ -2015,7 +1975,6 @@ mod tests {
     /// into a free frame the free-scanner reserves at the high end — proving
     /// destinations land above sources (the non-thrashing invariant), contents
     /// are preserved, and the source frame is released.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_compact_dualscan_moves_page_upward() -> TestResult {
         use super::compact_span;
         use crate::vmstat::{events, VmEvent};
@@ -2121,6 +2080,5 @@ mod tests {
         super::__reset_dualscan_for_test();
         result
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_compact_dualscan_moves_page_upward);
 }

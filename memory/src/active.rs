@@ -151,7 +151,6 @@ pub fn passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool {
 
 /// `folio_check_references` for the anonymous page at `phys`, whose accessed bit was as
 /// given: whether reclaim may take it. `memcg` is as in [`passes_over`].
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn may_go(memcg: u32, phys: PhysAddr, accessed: bool) -> bool {
     if passes_over(memcg, phys, 1) {
         return false;
@@ -166,14 +165,12 @@ pub(crate) fn may_go(memcg: u32, phys: PhysAddr, accessed: bool) -> bool {
 
 /// The page at `phys` came back from swap because one beside it was needed
 /// (`folio_set_readahead`).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn mark_read_ahead(phys: PhysAddr) {
     cow::change_frame_word(phys, |word| (word != 0).then_some(word | READAHEAD));
 }
 
 /// The page at `phys` is needed. Whether it was read ahead and this is the first time
 /// (`folio_test_clear_readahead`).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn take_read_ahead(phys: PhysAddr) -> bool {
     let hit = |word: u32| (word & READAHEAD != 0).then_some(word & !READAHEAD);
     cow::change_frame_word(phys, hit).is_some()

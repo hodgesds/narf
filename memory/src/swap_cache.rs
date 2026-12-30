@@ -33,8 +33,6 @@
 //! The cache does not know who maps a page or what it is for. Page tables, reverse map and
 //! memory of a file are its callers' affair.
 
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -397,7 +395,6 @@ impl CachedPage {
     /// Whether the page, which KSM did not merge, belongs to the mapping that has it at
     /// `place` too (`folio_anon_rmap_compatible`). If nobody had it mapped since it was
     /// read, it belongs there from now on.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn belongs_to(&self, place: AnonPlace) -> bool {
         let mut swap = SWAP.lock();
         let is_here = swap.frames.get(self.phys) == Some(self.entry);
@@ -934,7 +931,7 @@ impl Moving {
     }
 }
 
-/// Free the page at `phys` if nobody but the cache has it. Whether that was so.
+/// Free the page at `phys` if nobody but the cache has it, for compaction. Whether that was so.
 pub(crate) fn free_unmapped(phys: PhysAddr) -> bool {
     if !is_cached(phys) || cow::count(phys) > 1 {
         return false;

@@ -32,11 +32,12 @@ use alloc::vec::Vec;
 
 use super::{vma_lock, AddressSpace, LateUser, SwapPageState};
 use crate::frame::cow;
+use crate::leaf::test_and_clear_accessed_for_reclaim;
+use crate::paging::translate;
 use crate::reclaim::{AnonScan, ReclaimFlags};
 use crate::rmap::Owner;
 use crate::swap::{SwapError, SwapVictim};
 use crate::vmstat::ReclaimTally;
-use crate::x86_64::paging::{test_and_clear_accessed, translate};
 use crate::{PhysAddr, VirtAddr};
 
 /// Pages looked at under one hold of a region lock.
@@ -89,7 +90,7 @@ impl AddressSpace {
     fn shared_page_used(&self, va: VirtAddr) -> Option<bool> {
         let _table = self.regions.lock();
         // SAFETY: the region lock keeps this live root's tables.
-        unsafe { test_and_clear_accessed(self.root, va) }
+        unsafe { test_and_clear_accessed_for_reclaim(self.root, va) }
     }
 
     /// The swap entry in the leaf of `va` owns the page from here on. False if a

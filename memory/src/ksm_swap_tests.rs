@@ -14,10 +14,10 @@ use super::{AddressSpace, LateUser, SharedSwapOut};
 use crate::frame::cow;
 use crate::ksm;
 use crate::ksm_tests::{check, merge, scan, scan_until, space_with, with_ksm, Check};
+use crate::paging::flags_at;
 use crate::reclaim::AnonScan;
 use crate::swap::{swap_entry_at, SwapPte};
 use crate::vmstat::{events, VmEvent};
-use crate::x86_64::paging::{flags_at, PtFlags};
 use crate::{MemSizeStats, PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
@@ -372,8 +372,7 @@ fn smoke_ksm_page_of_the_swap_cache_stays_read_only() -> TestResult {
         let at = VirtAddr::new(ONE);
         let writable = || {
             // SAFETY: the fixture's live root.
-            unsafe { flags_at(child.root, at) }
-                .is_some_and(|flags| flags.contains(PtFlags::WRITABLE))
+            unsafe { flags_at(child.root, at) }.is_some_and(|flags| flags.may_write())
         };
         check(!writable(), "a merged page can be written to")?;
         // SAFETY: the fixture's live root; the two steps of a write fault.

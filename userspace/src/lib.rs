@@ -187,6 +187,8 @@ mod vsock_files;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
+#[cfg(target_arch = "aarch64")]
+mod abi_access_flag_tests;
 mod abi_af_alg_tests;
 mod abi_af_key_tests;
 mod abi_aio_tests;
@@ -323,7 +325,6 @@ pub use tests::proc_tcp::{
 };
 mod abi_socket_tests;
 mod abi_sound_tests;
-#[cfg(target_arch = "x86_64")]
 mod abi_swap_tests;
 mod abi_sync_file_tests;
 mod abi_test_support;

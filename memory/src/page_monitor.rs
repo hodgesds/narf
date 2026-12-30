@@ -224,17 +224,15 @@ impl AddressSpace {
     #[cfg(target_arch = "aarch64")]
     fn leaf_state(&self, page: u64) -> Option<Leaf> {
         use crate::aarch64::paging::{leaf_flags_at, PtFlags};
-        /// The whole AP field: its user bit is also set in a read-only page.
-        const ACCESS: u64 = PtFlags::AP_RO_EL0.bits();
         // SAFETY: as on x86_64.
         let (flags, _) = unsafe { leaf_flags_at(self.root, VirtAddr::new(page)) }?;
         Some(Leaf {
-            young: flags.bits() & PtFlags::AF.bits() != 0,
+            young: flags.contains(PtFlags::ACCESSED),
             // `pte_hw_dirty`: the hardware keeps no dirty bit here, so a page
             // counts as written once it can be.
-            dirty: flags.bits() & ACCESS == PtFlags::AP_RW_EL0.bits(),
+            dirty: flags.may_write(),
             soft_clean: false,
-            lazy_free: false,
+            lazy_free: flags.contains(PtFlags::LAZYFREE),
         })
     }
 
@@ -375,7 +373,6 @@ impl AddressSpace {
                     view.flags |= PageView::GUARD;
                     continue;
                 }
-                #[cfg(target_arch = "x86_64")]
                 if regions.swap_pages.contains_key(&va) {
                     // The region lock keeps this root's tables in place.
                     if let Some(slot) = crate::swap::swap_entry_at(self.root, VirtAddr::new(va)) {
@@ -517,41 +514,42 @@ impl AddressSpace {
         cfg!(target_arch = "x86_64") && self.soft_dirty.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    /// `soft_dirty` only where [`Self::begin_soft_dirty`] said yes.
     fn clear_refs_batch(&self, base: u64, pages: u64, soft_dirty: bool) {
-        use crate::x86_64::paging::{mark_soft_clean_4kb, test_and_clear_accessed};
         // A mapping that went away since the snapshot has no leaves, and one
         // that came has lost nothing but a hint or the right to write without a
         // fault.
         let _regions = self.regions.lock();
-        let mut protected = false;
+        #[cfg(target_arch = "x86_64")]
+        if soft_dirty {
+            let mut protected = false;
+            for page in 0..pages {
+                let va = VirtAddr::new(base + page * PAGE);
+                // SAFETY: `self` keeps its root alive; a missing or huge leaf is
+                // left alone.
+                protected |= unsafe { crate::x86_64::paging::mark_soft_clean_4kb(self.root, va) };
+            }
+            // `clear_soft_dirty` took write access away, so every CPU has to forget
+            // these translations (`flush_tlb_mm`), and before the region lock goes:
+            // a fork that finds a leaf read-only shares the page without a flush of
+            // its own. Linux keeps fork out until the flush with the lock of the mm,
+            // and has the others look at `mm_tlb_flush_pending`.
+            if protected {
+                self.flush_region_broadcast(VirtAddr::new(base), pages);
+            }
+            return;
+        }
+        debug_assert!(!soft_dirty);
+        if self.root.as_u64() == 0 {
+            return;
+        }
         for page in 0..pages {
             let va = VirtAddr::new(base + page * PAGE);
-            // SAFETY: `self` keeps its root alive; a missing or huge leaf is
-            // left alone.
-            unsafe {
-                if soft_dirty {
-                    protected |= mark_soft_clean_4kb(self.root, va);
-                } else {
-                    test_and_clear_accessed(self.root, va);
-                }
-            }
-        }
-        // `clear_soft_dirty` took write access away, so every CPU has to forget
-        // these translations (`flush_tlb_mm`), and before the region lock goes:
-        // a fork that finds a leaf read-only shares the page without a flush of
-        // its own. Linux keeps fork out until the flush with the lock of the mm,
-        // and has the others look at `mm_tlb_flush_pending`. The accessed bit is
-        // a hint, and Linux does not flush for it either.
-        if protected {
-            self.flush_region_broadcast(VirtAddr::new(base), pages);
+            // The accessed bit is a hint, and Linux does not flush for it here either.
+            // SAFETY: `self` keeps its root alive.
+            unsafe { crate::leaf::test_and_clear_accessed(self.root, va) };
         }
     }
-
-    /// NARF sets the access flag when it maps a page and has no handler for an
-    /// access flag fault, so it has to stay.
-    #[cfg(not(target_arch = "x86_64"))]
-    fn clear_refs_batch(&self, _base: u64, _pages: u64, _soft_dirty: bool) {}
 }
 
 /// `/proc/<pid>/pagemap`: the bits of one entry.

@@ -3128,7 +3128,6 @@ fn memcg_limit_hit(node: usize, id: u32, pid: u64, bytes: u64) -> FrameAllocErro
 /// `ahead` is the page's distance from the one that is needed. A page that is
 /// only read ahead does not have its cgroup reclaimed when that is at its
 /// `memory.max`.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, FrameAllocError> {
     let needed = ahead == 0;
     let node = current_cpu_node();
@@ -3368,7 +3367,6 @@ fn kind_is_shmem(phys: PhysAddr) -> bool {
 
 /// The page at `phys`, which was read back from swap, is one of shared memory from now on,
 /// and may go to swap again (`shmem_update_stats`). Nobody else has it.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn turn_into_shmem(phys: PhysAddr) {
     use crate::vmstat::{frame_word, split_frame_word};
     fn turn(word: u32) -> Option<u32> {

@@ -73,6 +73,7 @@ const CLEAN: u64 = 1 << 4;
 const FLAGS: u64 = PAGE_SIZE - 1;
 /// The page could not be read back (`make_poisoned_swp_entry`). Neither a page nor an entry.
 const LOST: u64 = 1 << 2;
+const _: () = assert!(LOST & IN_MEMORY == 0 && SwapPte::decode(LOST).is_none());
 
 /// Why a page cannot be used at once. [`bring_back`] sees to it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -876,7 +877,6 @@ struct WriteOut {
     no_unmap: bool,
     /// The address spaces met so far, by page-table root, each kept from exiting. `None` is
     /// one that is gone or about to be.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     spaces: BTreeMap<u64, Option<LateUser>>,
     looked: usize,
 }
@@ -980,7 +980,6 @@ impl WriteOut {
 
     /// Whether one of `owners` has used its page since this was last asked. `None` if one of
     /// them is about to exit.
-    #[cfg(target_arch = "x86_64")]
     fn used(&mut self, owners: &[Owner]) -> Option<bool> {
         let mut used = false;
         for owner in owners {
@@ -990,7 +989,6 @@ impl WriteOut {
         Some(used)
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn unmap_from(&mut self, owners: &[Owner], phys: PhysAddr) -> bool {
         owners.iter().all(|owner| {
             self.space(owner.root)
@@ -999,23 +997,11 @@ impl WriteOut {
     }
 
     /// The address space with the page tables at `root`, kept from exiting for the pass.
-    #[cfg(target_arch = "x86_64")]
     fn space(&mut self, root: PhysAddr) -> Option<&crate::AddressSpace> {
         let space = self.spaces.entry(root.as_u64()).or_insert_with(|| {
             crate::migrate::resolve_address_space(root).and_then(|space| LateUser::of(&space))
         });
         space.as_deref()
-    }
-
-    /// Nothing is written out where there is no swap.
-    #[cfg(not(target_arch = "x86_64"))]
-    fn used(&mut self, _owners: &[Owner]) -> Option<bool> {
-        None
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    fn unmap_from(&mut self, _owners: &[Owner], _phys: PhysAddr) -> bool {
-        false
     }
 
     /// The end of what [`Self::isolate`] began. Whether the page was freed.
@@ -1046,7 +1032,6 @@ impl WriteOut {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn store(frames: &[PhysAddr]) -> Vec<SwapPte> {
     let entries = crate::swap::store_pages(frames);
     #[cfg(feature = "kernel-test")]
@@ -1054,23 +1039,18 @@ fn store(frames: &[PhysAddr]) -> Vec<SwapPte> {
     entries
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn store(_frames: &[PhysAddr]) -> Vec<SwapPte> {
-    Vec::new()
-}
-
 /// Runs once in the next pass, when its pages were written and are not gone yet.
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+#[cfg(feature = "kernel-test")]
 static AFTER_STORE: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
 
 /// Test hook, see [`AFTER_STORE`].
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+#[cfg(feature = "kernel-test")]
 #[doc(hidden)]
 pub fn __test_after_store(hook: Option<fn()>) {
     *AFTER_STORE.lock() = hook;
 }
 
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+#[cfg(feature = "kernel-test")]
 fn run_after_store() {
     let hook = AFTER_STORE.lock().take();
     if let Some(hook) = hook {

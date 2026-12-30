@@ -147,11 +147,7 @@ fn smoke_madvise_free_is_for_anonymous_memory() -> TestResult {
         if space.madvise_free(at(0), 3 * PAGE) != Err(AddressSpaceError::OutOfRange) {
             return Err(TestResult::Fail("MADV_FREE went past a file mapping"));
         }
-        // On aarch64 the pages go at once.
-        #[cfg(target_arch = "x86_64")]
-        {
-            space.discard_lazyfree_pages(8);
-        }
+        space.discard_lazyfree_pages(8);
         let bytes = || [0, 1, 2].map(|page| byte(&space, at(page)));
         if bytes() != [None, Some(2), Some(3)] {
             return Err(TestResult::Fail("MADV_FREE gave up the wrong pages"));

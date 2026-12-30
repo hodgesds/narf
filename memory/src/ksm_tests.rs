@@ -422,7 +422,6 @@ kernel_test_in!("memory/ksm", smoke_ksm_new_space_waits_for_the_next_scan);
 
 /// A KSM page with one mapping can move. ksmd finds it at its new place and merges others
 /// into it, but not while somebody is at work on it.
-#[cfg(target_arch = "x86_64")]
 fn smoke_ksm_page_that_moves_keeps_its_node() -> TestResult {
     with_ksm(|| {
         let one = space_with(BASE, &[0x62])?;
@@ -459,5 +458,4 @@ fn smoke_ksm_page_that_moves_keeps_its_node() -> TestResult {
         check(first_byte(moved) == 0x62, "the contents changed")
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory/ksm", smoke_ksm_page_that_moves_keeps_its_node);

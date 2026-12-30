@@ -134,7 +134,6 @@ impl FileOps for AnonymousSharedFile {
 
 /// Have up to `pages` pages of `ops`, which [`new_anonymous_shared_file`] made, written to
 /// swap.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn __test_write_out_anonymous(ops: &dyn FileOps, pages: usize) -> usize {
     ops.as_any()
         .and_then(|file| file.downcast_ref::<AnonymousSharedFile>())

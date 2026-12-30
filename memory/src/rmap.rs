@@ -1171,7 +1171,6 @@ pub fn sole_owner(phys: PhysAddr) -> Option<Owner> {
 
 /// Whether `f` holds for an owner of `phys`. Allocates nothing; `f` runs under the
 /// shard lock and takes no lock itself.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn any_owner(phys: PhysAddr, mut f: impl FnMut(&Owner) -> bool) -> bool {
     let key = phys.raw();
     if key == 0 {

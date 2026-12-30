@@ -302,9 +302,9 @@ pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn 
             }
         }
         // MADV_FREE is LAZY: resident pages are marked discardable (clean +
-        // LAZYFREE leaf) but stay mapped and writable, so a freed-then-reused
-        // page re-dirties purely in hardware instead of paying the demand-
-        // fault + zero path per page. Reclaim discards still-clean marked
+        // LAZYFREE leaf) but stay mapped, so a freed-then-reused page becomes
+        // dirty in hardware on x86_64, and by one short fault on aarch64, instead
+        // of paying the demand-fault + zero path per page. Reclaim discards still-clean marked
         // pages first (see `discard_lazyfree_pages`), swap second — Linux's
         // shape. MADV_DONTNEED keeps the eager release semantics ("next read
         // observes zeroes") that its contract requires. Guard markers

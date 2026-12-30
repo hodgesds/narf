@@ -8705,7 +8705,6 @@ kernel_test_in!("memory", smoke_memory_demand_alloc_installs_pte);
 /// pages fault back through `demand_alloc_page`, while teardown discards the
 /// remaining swap slot without treating its zero `Region::phys` entry as an
 /// anonymous demand-zero page or double-freeing the old frame.
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
     use crate::reclaim::{plan_reclaim_ranges, ReclaimRangeCandidate};
     use crate::{AddressSpace, Region, RegionPerms, VirtAddr, ZramBackend};
@@ -8918,13 +8917,11 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
     }
     TestResult::Pass
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_address_space_batched_swap_lifecycle);
 
 /// The anon-reclaim VMA scan must emit exactly the runs the swap executor
 /// accepts: page-aligned resident private-anon runs (split at holes), never
 /// shared/locked/file/COW/PROT_NONE regions, and bounded by `max_pages`.
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
     use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
@@ -8982,6 +8979,9 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
     if unsafe { aspace.materialize() }.is_err() {
         return TestResult::Fail("materialize failed");
     }
+
+    // A page counts as used when it is mapped on aarch64.
+    aspace.clear_refs(crate::ClearRefs::All);
 
     let result = (|| {
         let mut out = alloc::vec::Vec::new();
@@ -9050,13 +9050,11 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
     let _ = aspace.unmap_region(base_b);
     result
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_collect_anon_reclaim_candidates);
 
 /// Bounded reclaim batches must continue where the preceding batch stopped.
 /// Restarting at the first VMA makes sustained pressure quadratic once an
 /// early prefix is swapped because every kswapd wake rescans that dead prefix.
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_anon_reclaim_cursor_rotates() -> TestResult {
     use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
 
@@ -9090,6 +9088,9 @@ fn smoke_memory_anon_reclaim_cursor_rotates() -> TestResult {
     if unsafe { aspace.materialize() }.is_err() {
         return TestResult::Fail("materialize failed");
     }
+
+    // A page counts as used when it is mapped on aarch64.
+    aspace.clear_refs(crate::ClearRefs::All);
 
     let result = (|| {
         for batch in 0..3usize {
@@ -9139,14 +9140,12 @@ fn smoke_memory_anon_reclaim_cursor_rotates() -> TestResult {
     let _ = aspace.unmap_region(base);
     result
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_anon_reclaim_cursor_rotates);
 
 /// End-to-end anon reclaim: the VMA scan's candidates must feed
 /// `plan_reclaim_ranges` and `swap_out_reclaim_plan` and actually swap the
 /// pages out — proving the scan emits executor-compatible ranges (the risk the
 /// hand-built swap-lifecycle test cannot catch).
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_anon_reclaim_scan_drives_swap() -> TestResult {
     use crate::reclaim::plan_reclaim_ranges;
     use crate::{AddressSpace, Region, RegionPerms, VirtAddr, ZramBackend};
@@ -9188,6 +9187,9 @@ fn smoke_memory_anon_reclaim_scan_drives_swap() -> TestResult {
         return TestResult::Fail("materialize failed");
     }
 
+    // A page counts as used when it is mapped on aarch64.
+    aspace.clear_refs(crate::ClearRefs::All);
+
     let result = (|| {
         let mut candidates = alloc::vec::Vec::new();
         aspace.collect_anon_reclaim_candidates(&mut candidates, N);
@@ -9218,13 +9220,11 @@ fn smoke_memory_anon_reclaim_scan_drives_swap() -> TestResult {
     }
     result
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_anon_reclaim_scan_drives_swap);
 
-/// CLOCK aging: the scan must spare a recently-accessed (A-bit set) page — its
-/// bit cleared for a second chance — and reclaim it only on a later pass once
-/// it stays cold. Proves the scan no longer swaps out hot pages.
-#[cfg(target_arch = "x86_64")]
+/// CLOCK aging: the scan must spare a recently-accessed page (its accessed bit or
+/// access flag is set) — it is cleared for a second chance — and reclaim it only on a
+/// later pass once it stays cold. Proves the scan no longer swaps out hot pages.
 fn smoke_memory_anon_reclaim_clock_second_chance() -> TestResult {
     use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
 
@@ -9258,12 +9258,15 @@ fn smoke_memory_anon_reclaim_clock_second_chance() -> TestResult {
         return TestResult::Fail("materialize failed");
     }
 
+    // A page counts as used when it is mapped on aarch64.
+    aspace.clear_refs(crate::ClearRefs::All);
+
     let result = (|| {
-        // Freshly-mapped leaves have A=0 (no access happened). Mark page 1 as
-        // recently accessed, as hardware would on a real touch.
+        // No page was used since. Mark page 1 as recently accessed, as hardware
+        // would on a real touch.
         let hot = VirtAddr::new(base.as_u64() + 4096);
         // SAFETY: aspace owns a live root; `hot` is a materialized 4 KiB leaf.
-        if !unsafe { crate::x86_64::paging::__set_accessed_for_test(aspace.root, hot) } {
+        if !unsafe { crate::leaf::__set_accessed_for_test(aspace.root, hot) } {
             return TestResult::Fail("could not set the accessed bit on the hot page");
         }
 
@@ -9294,7 +9297,6 @@ fn smoke_memory_anon_reclaim_clock_second_chance() -> TestResult {
     let _ = aspace.unmap_region(base);
     result
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_anon_reclaim_clock_second_chance);
 
 // Demand-paged brk exercises the x86_64 demand-fault path (like the other
@@ -9799,7 +9801,6 @@ kernel_test_in!(
 
 /// rmap across a swap round-trip: swap-out must drop the evicted frame's rmap,
 /// and the fault-in must record the fresh frame.
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_rmap_swap_roundtrip() -> TestResult {
     use crate::reclaim::{plan_reclaim_ranges, ReclaimRangeCandidate};
     use crate::{AddressSpace, Region, RegionPerms, VirtAddr, ZramBackend};
@@ -9886,13 +9887,11 @@ fn smoke_memory_rmap_swap_roundtrip() -> TestResult {
     crate::rmap::__reset_for_test();
     result
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_rmap_swap_roundtrip);
 
 /// `relocate_page` (the compaction primitive) must move a private page to a
 /// fresh frame, preserving its contents, and update both `Region.phys` and the
 /// reverse map to the new frame.
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_relocate_page_moves_frame() -> TestResult {
     use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
 
@@ -9967,7 +9966,6 @@ fn smoke_memory_relocate_page_moves_frame() -> TestResult {
     crate::rmap::__reset_for_test();
     result
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_relocate_page_moves_frame);
 
 /// `demand_alloc_page` on an already-present, backed slot models a spurious
@@ -19110,17 +19108,14 @@ fn smoke_memory_sparse_backing_fork_split_move_discard() -> TestResult {
         if !crate::rmap::contains_owner(private, child.root, moved_va) {
             return Err("relocation lost far reverse-map ownership");
         }
-        #[cfg(target_arch = "x86_64")]
+        child
+            .madvise_free(moved_va, 4096)
+            .map_err(|_| "sparse lazy-free mark failed")?;
+        if child.discard_lazyfree_pages(1) != 1
+            || child.memory_stats().resident_pages != 2
+            || crate::rmap::contains_owner(private, child.root, moved_va)
         {
-            child
-                .madvise_free(moved_va, 4096)
-                .map_err(|_| "sparse lazy-free mark failed")?;
-            if child.discard_lazyfree_pages(1) != 1
-                || child.memory_stats().resident_pages != 2
-                || crate::rmap::contains_owner(private, child.root, moved_va)
-            {
-                return Err("sparse lazy-free lost its page offset or ownership");
-            }
+            return Err("sparse lazy-free lost its page offset or ownership");
         }
         child
             .madvise_dontneed(target, middle_len + 4096)
